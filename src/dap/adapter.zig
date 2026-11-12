@@ -1,0 +1,843 @@
+//! The debug adapter (doc 86 §8.1): DAP requests in, responses and events
+//! out, driving a `debug.Session`. It does no I/O of its own. A `Host`
+//! supplies the transport (a blocking and a polling receive, a send), the
+//! clock, the program's source and the VM's configuration, so the same
+//! adapter runs under stdio (`host_stdio.zig`) and under a scripted test.
+//!
+//! One thread runs the adapter and the VM together. A request is handled in
+//! one of three contexts:
+//!
+//! - **idle**, outside a run: before `launch` and `configurationDone`, and
+//!   after the program ended. `serve` receives (blocking) and dispatches;
+//! - **running**: between two instructions of the program, from
+//!   `Driver.requests`. Only what is safe with the program live is served
+//!   (breakpoints, pause, terminate, threads);
+//! - **stopped**: from `Driver.stopped`, the program held in place. Every
+//!   inspection and every resume request is served, and the VM waits for
+//!   the one that resumes.
+//!
+//! A reader thread (the host's) queues the messages and, while a program
+//! runs, calls `Session.notifyRequests` so the VM comes to take them.
+
+const std = @import("std");
+const wire = @import("wire.zig");
+const types = @import("types.zig");
+const debug = @import("../debug.zig");
+const interp = @import("../interp.zig");
+const parser = @import("../parser.zig");
+const compiler = @import("../compiler.zig");
+const ast = @import("../ast.zig");
+const repl = @import("../repl.zig");
+const coroutine = @import("../coroutine.zig");
+const Diagnostics = @import("../diag.zig").Diagnostics;
+
+const Allocator = std.mem.Allocator;
+const Session = debug.Session;
+const Stop = debug.session.Stop;
+const Resume = debug.session.Resume;
+const Breakpoint = debug.session.Breakpoint;
+const BreakpointRequest = debug.session.BreakpointRequest;
+const ExceptionFilters = debug.session.ExceptionFilters;
+const Granularity = debug.session.Granularity;
+const Vm = interp.Vm;
+const inspect = debug.inspect;
+
+/// What the host's receive found.
+pub const Recv = union(enum) {
+    /// One message body, allocated with the adapter's allocator (which
+    /// frees it).
+    body: []u8,
+    /// Nothing queued (a non-blocking receive only).
+    empty,
+    /// The input is closed: the client is gone.
+    eof,
+};
+
+/// DAP's `launch` arguments (§8.2) the adapter and its host act on. Members
+/// the adapter does not know are ignored.
+pub const LaunchConfig = struct {
+    program: ?[]const u8 = null,
+    args: []const []const u8 = &.{},
+    cwd: ?[]const u8 = null,
+    stdin: ?[]const u8 = null,
+    system: ?[]const u8 = null,
+    stopOnEntry: bool = false,
+};
+
+pub const Host = struct {
+    ctx: *anyopaque,
+    /// The next message from the client; `block` waits for one.
+    recv: *const fn (ctx: *anyopaque, gpa: Allocator, block: bool) Recv,
+    /// One message body to the client; the host frames it.
+    send: *const fn (ctx: *anyopaque, body: []const u8) void,
+    /// Which session to wake (`notifyRequests`) when a message arrives
+    /// while the program runs; null stops waking. The host's reader thread
+    /// calls it, so the host must serialise this against its own calls.
+    watch: *const fn (ctx: *anyopaque, s: ?*Session) void,
+    /// A monotonic clock, for coalescing output.
+    now_ns: *const fn (ctx: *anyopaque) u64,
+    /// The program's text, NUL-terminated and allocated with `gpa`, or null
+    /// when it cannot be read.
+    read_file: *const fn (ctx: *anyopaque, gpa: Allocator, path: []const u8) ?[:0]u8,
+    /// Apply the launch configuration to the VM: system groups, arguments,
+    /// stdin, working directory. Null when done, else why it was refused.
+    /// `program` is the resolved path.
+    configure: *const fn (ctx: *anyopaque, vm: *Vm, cfg: LaunchConfig) ?[]const u8,
+};
+
+const Context = enum { idle, running, stopped };
+
+const Command = enum {
+    initialize,
+    launch,
+    configurationDone,
+    setBreakpoints,
+    setExceptionBreakpoints,
+    threads,
+    pause,
+    @"continue",
+    next,
+    stepIn,
+    stepOut,
+    stackTrace,
+    scopes,
+    variables,
+    evaluate,
+    exceptionInfo,
+    disconnect,
+    terminate,
+};
+
+/// The program, compiled and kept for the run: the session borrows its
+/// source until detach.
+const Program = struct {
+    name: []u8,
+    source: [:0]u8,
+    tree: ast.Ast,
+    chunk: compiler.Chunk,
+
+    fn deinit(self: *Program, gpa: Allocator) void {
+        self.chunk.deinit();
+        self.tree.deinit();
+        gpa.free(self.source);
+        gpa.free(self.name);
+    }
+};
+
+/// Where `print` and `io.write` go: the program's output as `output` events.
+/// Writes coalesce, since a program may print a million lines and a client
+/// cannot take an event for each: pending text goes out when it is large,
+/// when it has waited `flush_interval_ns`, and at every stop and at the end.
+const Sink = struct {
+    adapter: *Adapter,
+    category: []const u8,
+    writer: std.Io.Writer,
+    pending: std.ArrayList(u8) = .empty,
+    /// When the oldest pending byte was written.
+    since_ns: u64 = 0,
+
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    fn init(adapter: *Adapter, category: []const u8) Sink {
+        return .{ .adapter = adapter, .category = category, .writer = .{ .vtable = &vtable, .buffer = &.{} } };
+    }
+
+    /// The writer has no buffer of its own, so everything arrives here.
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Sink = @fieldParentPtr("writer", w);
+        const a = self.adapter;
+        // Text of the other stream goes out first, so the two keep their
+        // order; so at most one of them has anything pending.
+        const other = if (self == &a.out) &a.err else &a.out;
+        if (other.pending.items.len != 0) a.emitPending(other);
+        if (self.pending.items.len == 0) self.since_ns = a.host.now_ns(a.host.ctx);
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            self.pending.appendSlice(a.gpa, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        var i: usize = 0;
+        while (i < splat) : (i += 1) self.pending.appendSlice(a.gpa, last) catch return error.WriteFailed;
+        n += last.len * splat;
+        a.outputWritten(self);
+        return n;
+    }
+};
+
+/// Bytes of pending output that go out at once.
+const max_pending = 8192;
+/// The most text one `output` event carries.
+const max_event_text = 32 * 1024;
+
+pub const Adapter = struct {
+    gpa: Allocator,
+    host: Host,
+    vm: *Vm,
+    session: Session = undefined,
+    /// One message's scratch: reset when a message is taken.
+    arena: std.heap.ArenaAllocator,
+    /// One outgoing event's scratch.
+    events: std.heap.ArenaAllocator,
+    seq: i64 = 0,
+    lines_from_1: bool = true,
+    columns_from_1: bool = true,
+    launched: bool = false,
+    configured: bool = false,
+    /// The program has run (and ended, or been ended).
+    ran: bool = false,
+    /// `disconnect` or `terminate` came, or the client is gone.
+    done: bool = false,
+    program: ?Program = null,
+    /// How the program ended, when it ended in an error.
+    end_err: ?interp.Error = null,
+    /// The stop being served, during a stopped context.
+    cur_stop: ?Stop = null,
+    out: Sink = undefined,
+    err: Sink = undefined,
+    /// How long output may wait before it goes out, or null for never: only
+    /// size, stops and the end flush it (tests).
+    flush_interval_ns: ?u64 = 10 * std.time.ns_per_ms,
+    exit_code: u8 = 0,
+
+    /// Build the adapter in place (the session points back at it, so it must
+    /// not move) and attach to `vm`, which must be idle.
+    pub fn init(self: *Adapter, gpa: Allocator, vm: *Vm, host: Host) void {
+        self.* = .{
+            .gpa = gpa,
+            .host = host,
+            .vm = vm,
+            .arena = .init(gpa),
+            .events = .init(gpa),
+        };
+        self.out = .init(self, "stdout");
+        self.err = .init(self, "stderr");
+        self.session.attach(gpa, vm, .{
+            .ctx = self,
+            .stopped = &onStopped,
+            .requests = &onRequests,
+            .breakpoint_changed = &onBreakpointChanged,
+            .console = &onConsole,
+        }, .{});
+        vm.out = &self.out.writer;
+        vm.err = &self.err.writer;
+    }
+
+    pub fn deinit(self: *Adapter) void {
+        self.vm.out = null;
+        self.vm.err = null;
+        self.session.detach();
+        if (self.program) |*p| p.deinit(self.gpa);
+        self.out.pending.deinit(self.gpa);
+        self.err.pending.deinit(self.gpa);
+        self.arena.deinit();
+        self.events.deinit();
+    }
+
+    /// Serve the client until it disconnects or goes away. Returns the
+    /// adapter's exit code.
+    pub fn serve(self: *Adapter) u8 {
+        self.host.watch(self.host.ctx, &self.session);
+        defer self.host.watch(self.host.ctx, null);
+        while (!self.done) {
+            if (self.launched and self.configured and !self.ran) {
+                self.runProgram();
+                continue;
+            }
+            switch (self.host.recv(self.host.ctx, self.gpa, true)) {
+                .body => |b| {
+                    defer self.gpa.free(b);
+                    _ = self.handleBody(b, .idle);
+                },
+                .empty => {},
+                .eof => self.done = true,
+            }
+        }
+        return self.exit_code;
+    }
+
+    // ---- running ---------------------------------------------------------
+
+    fn runProgram(self: *Adapter) void {
+        self.ran = true;
+        const result = self.session.run(self.program.?.chunk.proto);
+        self.flushOutput();
+        var status: u8 = 0;
+        if (result) |_| {} else |err| switch (err) {
+            // The client ended the program.
+            error.DebugTerminated => {},
+            error.Exit => status = @truncate(@as(u32, @bitCast(self.vm.exit_status))),
+            else => {
+                status = 1;
+                self.reportFault(err);
+            },
+        }
+        self.flushOutput();
+        self.event("exited", types.ExitedEvent{ .exitCode = status });
+        self.event("terminated", {});
+    }
+
+    /// The uncaught error as the CLI prints it, on the program's stderr.
+    fn reportFault(self: *Adapter, err: interp.Error) void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+        if (self.vm.describeFault(err, arena.allocator())) |fault| {
+            repl.writeFault(&aw.writer, fault, "mahina: runtime error: ") catch return;
+        } else |_| {
+            aw.writer.print("mahina: runtime error: {s}\n", .{@errorName(err)}) catch return;
+        }
+        self.emitText("stderr", aw.writer.buffered());
+    }
+
+    // ---- the session's callbacks -----------------------------------------
+
+    fn onStopped(ctx: *anyopaque, _: *Session, stop: Stop) Resume {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        self.flushOutput();
+        // No history yet (P4): the end of the program is not a stop. The
+        // run's own result is what `runProgram` reports.
+        if (stop.reason == .ended) {
+            self.end_err = stop.err;
+            return .@"continue";
+        }
+        self.cur_stop = stop;
+        defer self.cur_stop = null;
+        self.sendStopped(stop);
+        while (true) {
+            switch (self.host.recv(self.host.ctx, self.gpa, true)) {
+                .body => |b| {
+                    defer self.gpa.free(b);
+                    if (self.handleBody(b, .stopped)) |r| return r;
+                },
+                .empty => {},
+                .eof => {
+                    self.done = true;
+                    return .terminate;
+                },
+            }
+        }
+    }
+
+    fn onRequests(ctx: *anyopaque, s: *Session) void {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        self.flushDue();
+        while (true) {
+            switch (self.host.recv(self.host.ctx, self.gpa, false)) {
+                .body => |b| {
+                    defer self.gpa.free(b);
+                    _ = self.handleBody(b, .running);
+                },
+                .empty => return,
+                .eof => {
+                    self.done = true;
+                    s.requestTerminate();
+                    return;
+                },
+            }
+        }
+    }
+
+    fn onBreakpointChanged(ctx: *anyopaque, _: *Session, bp: Breakpoint) void {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        self.event("breakpoint", types.BreakpointEvent{ .reason = "changed", .breakpoint = self.toBreakpoint(bp) });
+    }
+
+    fn onConsole(ctx: *anyopaque, _: *Session, text: []const u8) void {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        self.emitText("console", text);
+        self.emitText("console", "\n");
+    }
+
+    // ---- output ----------------------------------------------------------
+
+    /// A sink took bytes: send them on if they are many or old, else make
+    /// sure the program comes back to look (`Flags.requests`).
+    fn outputWritten(self: *Adapter, sink: *Sink) void {
+        if (sink.pending.items.len >= max_pending or self.isDue(sink)) {
+            self.emitPending(sink);
+        } else if (self.flush_interval_ns != null) {
+            self.session.notifyRequests();
+        }
+    }
+
+    fn isDue(self: *Adapter, sink: *const Sink) bool {
+        const interval = self.flush_interval_ns orelse return false;
+        return self.host.now_ns(self.host.ctx) -% sink.since_ns >= interval;
+    }
+
+    /// From the request hook: send what has waited long enough, and ask to
+    /// be called again while something still waits.
+    fn flushDue(self: *Adapter) void {
+        var waiting = false;
+        for ([_]*Sink{ &self.out, &self.err }) |sink| {
+            if (sink.pending.items.len == 0) continue;
+            if (self.isDue(sink)) self.emitPending(sink) else waiting = true;
+        }
+        if (waiting) self.session.notifyRequests();
+    }
+
+    /// Send all pending output.
+    fn flushOutput(self: *Adapter) void {
+        self.emitPending(&self.out);
+        self.emitPending(&self.err);
+    }
+
+    fn emitPending(self: *Adapter, sink: *Sink) void {
+        if (sink.pending.items.len == 0) return;
+        self.emitText(sink.category, sink.pending.items);
+        sink.pending.clearRetainingCapacity();
+    }
+
+    /// An `output` event per `max_event_text` of `text`, which may be any
+    /// bytes: invalid UTF-8 is replaced, since JSON cannot carry it.
+    fn emitText(self: *Adapter, category: []const u8, text: []const u8) void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const clean = lossy(scratch.allocator(), text) catch return;
+        var rest = clean;
+        while (rest.len != 0) {
+            var n = @min(rest.len, max_event_text);
+            if (n < rest.len) while (n > 0 and rest[n] & 0xC0 == 0x80) : (n -= 1) {};
+            if (n == 0) n = @min(rest.len, max_event_text);
+            self.event("output", types.OutputEvent{ .category = category, .output = rest[0..n] });
+            rest = rest[n..];
+        }
+    }
+
+    // ---- sending ---------------------------------------------------------
+
+    fn event(self: *Adapter, name: []const u8, body: anytype) void {
+        _ = self.events.reset(.retain_capacity);
+        self.seq += 1;
+        const bytes = wire.encodeEvent(self.events.allocator(), self.seq, name, body) catch return;
+        self.host.send(self.host.ctx, bytes);
+    }
+
+    fn respond(self: *Adapter, req: wire.Request, body: anytype) Allocator.Error!void {
+        self.seq += 1;
+        const bytes = try wire.encodeResponse(self.arena.allocator(), self.seq, req.seq, req.command, body);
+        self.host.send(self.host.ctx, bytes);
+    }
+
+    fn fail(self: *Adapter, req: wire.Request, message: []const u8) Allocator.Error!void {
+        self.seq += 1;
+        const bytes = try wire.encodeFailure(self.arena.allocator(), self.seq, req.seq, req.command, message);
+        self.host.send(self.host.ctx, bytes);
+    }
+
+    // ---- requests --------------------------------------------------------
+
+    /// Handle one message in `ctx`. Returns how to go on when it was a
+    /// request that resumes the stopped program.
+    fn handleBody(self: *Adapter, body: []const u8, ctx: Context) ?Resume {
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const req = wire.parse(a, body) catch |e| {
+            self.emitText("console", switch (e) {
+                error.OutOfMemory => "mahina dap: out of memory\n",
+                error.NotARequest => "mahina dap: ignored a message that is not a request\n",
+                error.Malformed => "mahina dap: ignored a malformed message\n",
+            });
+            return null;
+        };
+        return self.dispatch(req, ctx) catch {
+            self.fail(req, "out of memory") catch {};
+            return null;
+        };
+    }
+
+    fn dispatch(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!?Resume {
+        const cmd = std.meta.stringToEnum(Command, req.command) orelse {
+            const msg = try std.fmt.allocPrint(self.arena.allocator(), "unsupported request '{s}'", .{req.command});
+            try self.fail(req, msg);
+            return null;
+        };
+        // What a running program cannot serve (§8.1).
+        if (ctx == .running) switch (cmd) {
+            .setBreakpoints, .setExceptionBreakpoints, .threads, .pause, .disconnect, .terminate, .configurationDone => {},
+            else => {
+                try self.fail(req, "the program is running");
+                return null;
+            },
+        };
+        switch (cmd) {
+            .initialize => try self.initialize(req),
+            .launch => try self.launch(req, ctx),
+            .configurationDone => {
+                self.configured = true;
+                try self.respond(req, {});
+            },
+            .setBreakpoints => try self.setBreakpoints(req),
+            .setExceptionBreakpoints => try self.setExceptionBreakpoints(req),
+            .threads => try self.threads(req),
+            .pause => {
+                if (ctx == .running) self.session.requestPause();
+                try self.respond(req, {});
+            },
+            .disconnect, .terminate => return self.end(req, ctx),
+            .@"continue", .next, .stepIn, .stepOut, .stackTrace, .scopes, .variables, .evaluate, .exceptionInfo => {
+                if (ctx != .stopped) {
+                    try self.fail(req, if (self.ran) "the program has ended" else "the program is not running");
+                    return null;
+                }
+                return self.stopped(req, cmd);
+            },
+        }
+        return null;
+    }
+
+    fn initialize(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const Args = struct { linesStartAt1: bool = true, columnsStartAt1: bool = true };
+        const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch Args{};
+        self.lines_from_1 = args.linesStartAt1;
+        self.columns_from_1 = args.columnsStartAt1;
+        try self.respond(req, types.Capabilities{});
+        self.event("initialized", {});
+    }
+
+    fn launch(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!void {
+        if (self.launched or ctx != .idle) return self.fail(req, "the program was already launched");
+        const a = self.arena.allocator();
+        var cfg = wire.decodeArgs(LaunchConfig, a, req) catch return self.fail(req, "launch: the arguments are malformed");
+        const given = cfg.program orelse return self.fail(req, "launch needs a `program`");
+        const path = if (cfg.cwd != null and !std.fs.path.isAbsolute(given))
+            try std.fs.path.join(a, &.{ cfg.cwd.?, given })
+        else
+            given;
+        cfg.program = path;
+        if (self.host.configure(self.host.ctx, self.vm, cfg)) |why| return self.fail(req, why);
+        const source = self.host.read_file(self.host.ctx, self.gpa, path) orelse
+            return self.fail(req, try std.fmt.allocPrint(a, "cannot read {s}", .{path}));
+        if (self.compile(path, source)) |why| {
+            self.emitText("stderr", why);
+            return self.fail(req, "the program does not compile; see the output");
+        }
+        const program = &self.program.?;
+        self.session.addSource(&program.chunk, program.source) catch return error.OutOfMemory;
+        // Bind the breakpoints set so far: they are verified before the run.
+        self.session.load(program.chunk.proto) catch return error.OutOfMemory;
+        if (cfg.stopOnEntry) {
+            self.session.entry_pending = true;
+            self.session.requestPause();
+        }
+        self.launched = true;
+        try self.respond(req, {});
+    }
+
+    /// Parse and compile `source` as the program. Null on success, else the
+    /// diagnostics as text; takes ownership of `source` either way.
+    fn compile(self: *Adapter, path: []const u8, source: [:0]u8) ?[]const u8 {
+        var owned = true;
+        defer if (owned) self.gpa.free(source);
+        var diags = Diagnostics.init(self.gpa);
+        defer diags.deinit();
+        var tree = parser.parse(self.gpa, source, &diags) catch return "mahina: parse failed\n";
+        var kept = false;
+        defer if (!kept) tree.deinit();
+        if (diags.hasErrors()) return self.diagnosticsText(path, &diags) orelse "mahina: parse failed\n";
+        const name = self.gpa.dupe(u8, path) catch return "mahina: out of memory\n";
+        errdefer self.gpa.free(name);
+        var chunk = compiler.compileWithOptions(self.gpa, self.vm.heap, source, tree.root, &diags, .{
+            .known_globals = &interp.builtin_global_names,
+            .chunk_name = name,
+        }) catch return self.diagnosticsText(path, &diags) orelse "mahina: compile failed\n";
+        if (diags.hasErrors()) {
+            chunk.deinit();
+            return self.diagnosticsText(path, &diags) orelse "mahina: compile failed\n";
+        }
+        // Warnings do not stop the run, as in the CLI.
+        if (diags.count() > 0) if (self.diagnosticsText(path, &diags)) |text| self.emitText("stderr", text);
+        owned = false;
+        kept = true;
+        self.program = .{ .name = name, .source = source, .tree = tree, .chunk = chunk };
+        return null;
+    }
+
+    fn diagnosticsText(self: *Adapter, path: []const u8, diags: *const Diagnostics) ?[]const u8 {
+        const a = self.arena.allocator();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        for (diags.list.items) |d| {
+            aw.writer.print("{s}:{d}: {s}: {s}\n", .{ path, d.line, @tagName(d.severity), d.message }) catch return null;
+        }
+        return aw.writer.buffered();
+    }
+
+    /// `disconnect` and `terminate`: end the program, however it is held.
+    fn end(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!?Resume {
+        try self.respond(req, {});
+        self.done = true;
+        switch (ctx) {
+            .stopped => return .terminate,
+            .running => self.session.requestTerminate(),
+            .idle => {},
+        }
+        return null;
+    }
+
+    fn setBreakpoints(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const SourceBreakpoint = struct { line: u32, condition: ?[]const u8 = null, hitCondition: ?[]const u8 = null };
+        const Args = struct { source: types.Source = .{}, breakpoints: []const SourceBreakpoint = &.{} };
+        const a = self.arena.allocator();
+        const args = wire.decodeArgs(Args, a, req) catch return self.fail(req, "setBreakpoints: the arguments are malformed");
+        const source = args.source.path orelse args.source.name orelse return self.fail(req, "setBreakpoints needs a source");
+        const reqs = try a.alloc(BreakpointRequest, args.breakpoints.len);
+        for (args.breakpoints, reqs) |b, *r| r.* = .{
+            .line = self.toLine(b.line),
+            .condition = b.condition,
+            .hit_condition = b.hitCondition,
+        };
+        const out = try a.alloc(Breakpoint, reqs.len);
+        self.session.setBreakpoints(source, reqs, out) catch return error.OutOfMemory;
+        const body = try a.alloc(types.Breakpoint, out.len);
+        for (out, body) |bp, *dst| dst.* = self.toBreakpoint(bp);
+        try self.respond(req, types.BreakpointsBody{ .breakpoints = body });
+    }
+
+    fn setExceptionBreakpoints(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const Args = struct { filters: []const []const u8 = &.{} };
+        const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch return self.fail(req, "setExceptionBreakpoints: the arguments are malformed");
+        var filters: ExceptionFilters = .{ .uncaught = false, .caught = false };
+        for (args.filters) |f| {
+            if (std.mem.eql(u8, f, "uncaught")) filters.uncaught = true;
+            if (std.mem.eql(u8, f, "caught")) filters.caught = true;
+        }
+        self.session.setExceptionFilters(filters);
+        try self.respond(req, {});
+    }
+
+    fn threads(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const a = self.arena.allocator();
+        const list = self.session.threads(a) catch return error.OutOfMemory;
+        const body = try a.alloc(types.Thread, list.len);
+        for (list, body) |t, *dst| dst.* = .{ .id = t.id, .name = try lossy(a, t.name) };
+        try self.respond(req, types.ThreadsBody{ .threads = body });
+    }
+
+    /// The requests only a stopped program serves.
+    fn stopped(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {
+        switch (cmd) {
+            .@"continue" => {
+                try self.respond(req, types.ContinueBody{});
+                return .@"continue";
+            },
+            .next, .stepIn, .stepOut => return self.step(req, cmd),
+            else => try self.inspection(req, cmd),
+        }
+        return null;
+    }
+
+    /// The requests that read the stopped program.
+    fn inspection(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!void {
+        const a = self.arena.allocator();
+        switch (cmd) {
+            .stackTrace => {
+                const Args = struct { threadId: u32 = 1, startFrame: u32 = 0, levels: u32 = 0 };
+                const args = wire.decodeArgs(Args, a, req) catch return self.malformed(req);
+                const page = self.session.stackTrace(a, args.threadId, args.startFrame, args.levels) catch |e| return self.inspectFailure(req, e);
+                const frames = try a.alloc(types.StackFrame, page.frames.len);
+                for (page.frames, frames) |f, *dst| dst.* = try self.toFrame(f);
+                try self.respond(req, types.StackTraceBody{ .stackFrames = frames, .totalFrames = page.total });
+            },
+            .scopes => {
+                const Args = struct { frameId: u32 };
+                const args = wire.decodeArgs(Args, a, req) catch return self.malformed(req);
+                const list = self.session.scopes(a, args.frameId) catch |e| return self.inspectFailure(req, e);
+                const body = try a.alloc(types.Scope, list.len);
+                for (list, body) |s, *dst| dst.* = .{ .name = s.name, .variablesReference = s.ref, .expensive = s.expensive };
+                try self.respond(req, types.ScopesBody{ .scopes = body });
+            },
+            .variables => {
+                const Args = struct { variablesReference: u32, filter: ?[]const u8 = null, start: u32 = 0, count: u32 = 0 };
+                const args = wire.decodeArgs(Args, a, req) catch return self.malformed(req);
+                const filter: inspect.Filter = if (args.filter) |f|
+                    (if (std.mem.eql(u8, f, "indexed")) .indexed else if (std.mem.eql(u8, f, "named")) .named else .all)
+                else
+                    .all;
+                const list = self.session.variables(a, args.variablesReference, filter, args.start, args.count) catch |e| return self.inspectFailure(req, e);
+                const body = try a.alloc(types.Variable, list.len);
+                for (list, body) |v, *dst| dst.* = try toVariable(a, v);
+                try self.respond(req, types.VariablesBody{ .variables = body });
+            },
+            .evaluate => try self.evaluate(req),
+            .exceptionInfo => {
+                const ex = (self.cur_stop orelse return self.fail(req, "the program is not stopped")).exception orelse
+                    return self.fail(req, "the program did not stop on an error");
+                const text = try lossy(a, ex.text);
+                try self.respond(req, types.ExceptionInfoBody{
+                    .exceptionId = if (ex.caught) "caught" else "uncaught",
+                    .description = text,
+                    .breakMode = if (ex.caught) "always" else "unhandled",
+                    .details = .{ .message = text },
+                });
+            },
+            else => unreachable,
+        }
+    }
+
+    fn step(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {
+        const Args = struct { threadId: u32 = 1, granularity: ?[]const u8 = null };
+        const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch {
+            try self.malformed(req);
+            return null;
+        };
+        const at = self.session.stopped_at orelse {
+            try self.fail(req, "the program is not stopped");
+            return null;
+        };
+        if (args.threadId != threadIdOf(at.thread)) {
+            try self.fail(req, "only the running coroutine can be stepped");
+            return null;
+        }
+        const granularity: Granularity = if (args.granularity) |g|
+            (if (std.mem.eql(u8, g, "instruction")) .instruction else .line)
+        else
+            .line;
+        try self.respond(req, {});
+        return .{ .step = .{
+            .kind = switch (cmd) {
+                .next => .over,
+                .stepIn => .in,
+                else => .out,
+            },
+            .granularity = granularity,
+        } };
+    }
+
+    fn evaluate(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const Args = struct { expression: []const u8, frameId: ?u32 = null };
+        const a = self.arena.allocator();
+        const args = wire.decodeArgs(Args, a, req) catch return self.malformed(req);
+        const outcome = blk: {
+            if (args.frameId) |f| break :blk self.session.evaluateIn(f, args.expression) catch |e| return self.inspectFailure(req, e);
+            break :blk self.session.evaluate(args.expression) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The evaluator runs no guest code, so no other error comes out.
+                else => return self.fail(req, "the expression could not be evaluated"),
+            };
+        };
+        switch (outcome) {
+            .ok => |val| {
+                const v = self.session.describe(a, "", val) catch |e| return self.inspectFailure(req, e);
+                const shown = try toVariable(a, v);
+                try self.respond(req, types.EvaluateBody{
+                    .result = shown.value,
+                    .type = shown.type,
+                    .variablesReference = shown.variablesReference,
+                    .namedVariables = shown.namedVariables,
+                    .indexedVariables = shown.indexedVariables,
+                });
+            },
+            .refused, .failed => |why| try self.fail(req, try lossy(a, try a.dupe(u8, why))),
+        }
+    }
+
+    fn malformed(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const msg = try std.fmt.allocPrint(self.arena.allocator(), "{s}: the arguments are malformed", .{req.command});
+        try self.fail(req, msg);
+    }
+
+    fn inspectFailure(self: *Adapter, req: wire.Request, e: inspect.Error) Allocator.Error!void {
+        switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidReference => try self.fail(req, "the reference is stale: the program has run since it was given"),
+            error.ReferencesExhausted => try self.fail(req, "too many references were handed out"),
+            error.UnknownThread => try self.fail(req, "unknown thread"),
+        }
+    }
+
+    // ---- conversions -----------------------------------------------------
+
+    fn toLine(self: *const Adapter, client: u32) u32 {
+        return if (self.lines_from_1) client else client + 1;
+    }
+
+    fn fromLine(self: *const Adapter, line: u32) u32 {
+        return if (self.lines_from_1 or line == 0) line else line - 1;
+    }
+
+    fn fromColumn(self: *const Adapter, column: u32) u32 {
+        return if (self.columns_from_1 or column == 0) column else column - 1;
+    }
+
+    fn toBreakpoint(self: *const Adapter, bp: Breakpoint) types.Breakpoint {
+        return .{ .id = bp.id, .verified = bp.verified, .line = self.fromLine(bp.line), .message = bp.message };
+    }
+
+    fn toFrame(self: *Adapter, f: inspect.StackFrame) Allocator.Error!types.StackFrame {
+        const a = self.arena.allocator();
+        var source: ?types.Source = null;
+        if (!f.native and f.chunk.len != 0) {
+            const clean = try lossy(a, f.chunk);
+            const synthetic = clean[0] == '=' or clean[0] == '[' or clean[0] == '<';
+            source = .{ .name = std.fs.path.basename(clean), .path = if (synthetic) null else clean };
+        }
+        return .{
+            .id = f.id,
+            .name = try lossy(a, f.name),
+            .source = source,
+            .line = self.fromLine(f.line),
+            .column = self.fromColumn(f.column),
+            .presentationHint = if (f.native) "subtle" else null,
+        };
+    }
+
+    fn sendStopped(self: *Adapter, stop: Stop) void {
+        const at = self.session.stopped_at orelse return;
+        var body: types.StoppedEvent = .{ .reason = @tagName(stop.reason), .threadId = threadIdOf(at.thread) };
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        switch (stop.reason) {
+            .breakpoint => body.hitBreakpointIds = stop.hits,
+            .exception => if (stop.exception) |ex| {
+                const text = lossy(scratch.allocator(), ex.text) catch "";
+                body.description = "Paused on exception";
+                body.text = text;
+            },
+            .entry => body.description = "Paused on entry",
+            .pause => body.description = "Paused",
+            .step, .ended => {},
+        }
+        self.event("stopped", body);
+    }
+};
+
+/// DAP's `threadId` for a stack: 1 is the main stack, a coroutine its header
+/// id plus 1 (`inspect.ThreadInfo`).
+fn threadIdOf(thread: ?*coroutine.Thread) u32 {
+    return if (thread) |t| t.header.id + 1 else 1;
+}
+
+fn toVariable(a: Allocator, v: inspect.Variable) Allocator.Error!types.Variable {
+    return .{
+        .name = try lossy(a, v.name),
+        .value = try lossy(a, v.value),
+        .type = if (v.type_name.len == 0) null else v.type_name,
+        .variablesReference = v.ref,
+        .namedVariables = if (v.ref != 0 and v.named != 0) v.named else null,
+        .indexedVariables = if (v.ref != 0 and v.indexed != 0) v.indexed else null,
+    };
+}
+
+/// `bytes` as valid UTF-8: each byte that is not part of a well-formed
+/// sequence becomes U+FFFD. Returns `bytes` itself when it is valid.
+pub fn lossy(a: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            try out.appendSlice(a, "\u{FFFD}");
+            i += 1;
+            continue;
+        };
+        if (i + n <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + n])) {
+            try out.appendSlice(a, bytes[i .. i + n]);
+            i += n;
+        } else {
+            try out.appendSlice(a, "\u{FFFD}");
+            i += 1;
+        }
+    }
+    return out.items;
+}

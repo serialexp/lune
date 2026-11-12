@@ -369,7 +369,7 @@ pub const Inspector = struct {
                 const sv = self.stackView(vm, fr.thread);
                 const f = &sv.frames[fr.index];
                 const lo = @min(start, f.varargs_count);
-                const hi = if (count == 0) f.varargs_count else @min(f.varargs_count, lo + count);
+                const hi = if (count == 0) f.varargs_count else @min(f.varargs_count, lo +| count);
                 var i = lo;
                 while (i < hi) : (i += 1) {
                     const slot = f.varargs_base + i;
@@ -596,7 +596,7 @@ pub const Inspector = struct {
 
     /// `v` as a variable: its text and type, and a reference when it has
     /// children to list.
-    fn variable(self: *Inspector, arena: Allocator, name: []const u8, v: Value) Error!Variable {
+    pub fn variable(self: *Inspector, arena: Allocator, name: []const u8, v: Value) Error!Variable {
         var out: Variable = .{ .name = name, .value = try render(arena, v), .type_name = if (v.isRowView()) "table" else v.typeName() };
         if (v.isRowView() or !v.isHeap()) return out;
         switch (v.heapType()) {

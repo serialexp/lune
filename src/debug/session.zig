@@ -402,6 +402,15 @@ pub const Session = struct {
         return self.inspector.variables(self.vm, arena, ref, filter, start, count);
     }
 
+    /// An evaluation's result as a variable, expandable like any other
+    /// (§7.3: `evaluate` hands back a reference when the value has children).
+    pub fn describe(self: *Session, arena: std.mem.Allocator, name: []const u8, val: eval.Val) inspect.Error!inspect.Variable {
+        return switch (val) {
+            .value => |v| self.inspector.variable(arena, name, v),
+            .text => |t| .{ .name = name, .value = try arena.dupe(u8, t) },
+        };
+    }
+
     /// `evaluate` in the frame `frame` names (DAP's `frameId`), on any
     /// stack, not only the running one.
     pub fn evaluateIn(self: *Session, frame: u32, expression: []const u8) inspect.Error!eval.Outcome {
@@ -466,6 +475,14 @@ pub const Session = struct {
             _ = self.hooks.flags.fetchAnd(~Flags.breakpoints, .acq_rel)
         else
             _ = self.hooks.flags.fetchOr(Flags.breakpoints, .acq_rel);
+    }
+
+    /// Index `root`'s chunk for the breakpoint table now, so a host that
+    /// compiled the program before running it binds pending breakpoints
+    /// (and reports them verified) before the run starts. `run` does the
+    /// same for the chunk it runs, if this has not.
+    pub fn load(self: *Session, root: *const Proto) Error!void {
+        try self.addChunk(root);
     }
 
     /// Index one chunk for the breakpoint table, and report the

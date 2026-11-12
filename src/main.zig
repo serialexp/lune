@@ -60,6 +60,8 @@ const usage =
     \\                                  serve the trace visualiser on localhost
     \\                                  (`mahina viz --help`; a script named
     \\                                  `viz` runs as `./viz`)
+    \\  mahina dap                      run the debug adapter on stdin/stdout
+    \\                                  (`mahina dap --help`)
     \\  mahina lsp                      run the language server on stdin/stdout
     \\                                  (`mahina lsp --help`; a script named
     \\                                  `lsp` runs as `./lsp`)
@@ -299,6 +301,7 @@ pub fn main(init: std.process.Init) u8 {
     var pending = it.next();
     if (pending) |arg| if (std.mem.eql(u8, arg, "viz")) return vizMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "lsp")) return lspMain(init, &it);
+    if (pending) |arg| if (std.mem.eql(u8, arg, "dap")) return dapMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "fmt")) return fmtMain(init, &it);
 
     // Leading options precede the script / `-e`; the first non-option argument
@@ -606,6 +609,99 @@ fn lspMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
         .cache_dir = lspCacheDir(init.arena.allocator(), init.environ_map),
     }) catch |err| {
         mahina.io.eprint("mahina lsp: error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+}
+
+const dap_usage =
+    \\usage: mahina dap [--stdio]
+    \\
+    \\Run the debug adapter (Debug Adapter Protocol, doc 86) on stdin/stdout. An
+    \\editor starts it and sends `launch` with the program to debug; the program
+    \\runs in this process, on the tier-0 interpreter.
+    \\
+    \\The protocol owns stdin and stdout. The program's stdout and stderr reach the
+    \\client as `output` events, and its stdin is the file the launch
+    \\configuration names (`stdin`), else empty.
+    \\
+    \\Launch configuration: `program` (required), `args`, `cwd`, `stdin`,
+    \\`system` (as `--system`), `stopOnEntry`.
+    \\
+    \\options:
+    \\  --stdio     the only transport; accepted because many clients always pass it
+    \\  -h, --help  show this help
+    \\
+;
+
+/// What `mahina dap` needs of the process to run a launched program: the real
+/// system behind it, and its stdin.
+const DapEnv = struct {
+    gpa: std.mem.Allocator,
+    io: mahina.io.Io,
+    real_sys: mahina.host_system.RealSystem,
+    aio_host: mahina.aio_host.AioHost,
+    /// The file the program reads as stdin, opened at launch.
+    stdin: ?std.Io.File = null,
+
+    /// `Hooks.configure`: apply a launch configuration to the idle VM.
+    fn configure(ctx: *anyopaque, vm: *mahina.interp.Vm, cfg: mahina.dap.adapter.LaunchConfig) ?[]const u8 {
+        const self: *DapEnv = @ptrCast(@alignCast(ctx));
+        var topts: TraceOpts = .{};
+        if (cfg.system) |groups| {
+            topts.system = mahina.system.Groups.parse(groups) orelse
+                return "launch: `system` must be all, none, or a comma-separated list of files, stdio, env, time, clock, random";
+        }
+        if (cfg.cwd) |dir| std.process.setCurrentPath(self.io, dir) catch return "launch: cannot change to the `cwd` directory";
+        const stdin_path = cfg.stdin orelse if (builtin.os.tag == .windows) "NUL" else "/dev/null";
+        const stdin = std.Io.Dir.cwd().openFile(self.io, stdin_path, .{}) catch return "launch: cannot open the `stdin` file";
+        self.stdin = stdin;
+        self.real_sys.stdin_file = stdin;
+        const argv = self.gpa.alloc([]const u8, cfg.args.len + 1) catch return "launch: out of memory";
+        defer self.gpa.free(argv);
+        argv[0] = cfg.program orelse "";
+        @memcpy(argv[1..], cfg.args);
+        if (configureVm(vm, topts, &self.real_sys, &self.aio_host, argv) != null) return "launch: the VM could not be configured; see the adapter's stderr";
+        return null;
+    }
+};
+
+/// `mahina dap`: serve the debug adapter over stdio.
+fn dapMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            mahina.io.print("{s}", .{dap_usage});
+            return 0;
+        } else if (std.mem.eql(u8, arg, "--stdio")) {
+            // The only transport; accepted because many clients always pass it.
+        } else {
+            mahina.io.eprint("mahina dap: error: unknown argument '{s}'\n{s}", .{ arg, dap_usage });
+            return 2;
+        }
+    }
+    // Before anything is written: the protocol leaves fds 0 and 1.
+    const channel = mahina.dap.stdio.isolate(init.io) catch |err| {
+        mahina.io.eprint("mahina dap: error: cannot take over stdin and stdout: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    // `init.gpa` is the thread-safe process allocator: the reader thread
+    // allocates message bodies the adapter frees.
+    const gpa = init.gpa;
+    var vm = mahina.interp.Vm.init(gpa) catch |err| {
+        mahina.io.eprint("mahina dap: error: vm init failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer vm.deinit();
+    var env: DapEnv = .{
+        .gpa = gpa,
+        .io = init.io,
+        .real_sys = mahina.host_system.RealSystem.init(gpa, init.io, init.environ_map),
+        .aio_host = mahina.aio_host.AioHost.init(gpa, init.io),
+    };
+    defer env.aio_host.deinit();
+    defer env.real_sys.deinit();
+    defer if (env.stdin) |f| f.close(init.io);
+    return mahina.dap.stdio.run(gpa, &vm, channel, .{ .ctx = &env, .configure = DapEnv.configure }, .{}) catch |err| {
+        mahina.io.eprint("mahina dap: error: {s}\n", .{@errorName(err)});
         return 1;
     };
 }

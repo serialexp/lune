@@ -1,0 +1,565 @@
+//! The adapter, driven the way a client drives it: a scripted client reacts
+//! to each message the adapter sends by queueing the requests it would send
+//! next. No threads and no I/O: a blocking receive with nothing queued means
+//! the client is silent for good, so it reads as end of input.
+
+const std = @import("std");
+const testing = std.testing;
+const adapter_mod = @import("adapter.zig");
+const interp = @import("../interp.zig");
+const debug = @import("../debug.zig");
+
+const Allocator = std.mem.Allocator;
+const Adapter = adapter_mod.Adapter;
+const Session = debug.Session;
+const Vm = interp.Vm;
+const Json = std.json.Value;
+
+const program_path = "/t/a.lua";
+
+const Script = struct {
+    gpa: Allocator,
+    queue: std.ArrayList([]u8) = .empty,
+    head: usize = 0,
+    /// Every message the adapter sent, as text.
+    log: std.ArrayList([]u8) = .empty,
+    /// `kind:name` of each, in order: `res:launch`, `evt:stopped`, ...
+    names: std.ArrayList([]u8) = .empty,
+    seq: i64 = 0,
+    session: ?*Session = null,
+    react: *const fn (*Script, []const u8, Json) anyerror!void,
+    source: [:0]const u8,
+    /// Free for the client's use.
+    state: usize = 0,
+    clock: u64 = 0,
+    /// The line each stop reported, from the stack trace the client asks for.
+    lines: std.ArrayList(i64) = .empty,
+    /// The first frame id of the first stack trace.
+    first_frame: i64 = 0,
+    /// Requests the adapter answered with `success: false`, as `command: message`.
+    failures: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *Script) void {
+        for (self.queue.items) |b| self.gpa.free(b);
+        self.queue.deinit(self.gpa);
+        for (self.log.items) |b| self.gpa.free(b);
+        self.log.deinit(self.gpa);
+        for (self.names.items) |b| self.gpa.free(b);
+        self.names.deinit(self.gpa);
+        for (self.failures.items) |b| self.gpa.free(b);
+        self.failures.deinit(self.gpa);
+        self.lines.deinit(self.gpa);
+    }
+
+    /// The text of every `output` event of `category`, joined.
+    fn output(self: *Script, a: Allocator, category: []const u8) ![]u8 {
+        var text: std.ArrayList(u8) = .empty;
+        for (self.names.items, self.log.items) |n, body| {
+            if (!std.mem.eql(u8, n, "evt:output")) continue;
+            const o = try std.json.parseFromSlice(Json, a, body, .{});
+            if (!std.mem.eql(u8, field(o.value, &.{ "body", "category" }).string, category)) continue;
+            try text.appendSlice(a, field(o.value, &.{ "body", "output" }).string);
+        }
+        return text.items;
+    }
+
+    fn failed(self: *const Script, needle: []const u8) bool {
+        for (self.failures.items) |f| {
+            if (std.mem.indexOf(u8, f, needle) != null) return true;
+        }
+        return false;
+    }
+
+    fn push(self: *Script, command: []const u8, args: []const u8) !void {
+        self.seq += 1;
+        const body = try std.fmt.allocPrint(self.gpa, "{{\"seq\":{d},\"type\":\"request\",\"command\":\"{s}\",\"arguments\":{s}}}", .{ self.seq, command, args });
+        try self.queue.append(self.gpa, body);
+    }
+
+    /// Wake the running program, as the host's reader thread does.
+    fn wake(self: *Script) void {
+        if (self.session) |s| s.notifyRequests();
+    }
+
+    fn host(self: *Script) adapter_mod.Host {
+        return .{ .ctx = self, .recv = recv, .send = send, .watch = watch, .now_ns = nowNs, .read_file = readFile, .configure = configure };
+    }
+
+    fn recv(ctx: *anyopaque, gpa: Allocator, block: bool) adapter_mod.Recv {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        if (self.head == self.queue.items.len) return if (block) .eof else .empty;
+        const b = self.queue.items[self.head];
+        self.head += 1;
+        return .{ .body = gpa.dupe(u8, b) catch return .eof };
+    }
+
+    fn send(ctx: *anyopaque, body: []const u8) void {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        self.deliver(body) catch |e| std.debug.panic("scripted client: {s}", .{@errorName(e)});
+    }
+
+    fn deliver(self: *Script, body: []const u8) !void {
+        const copy = try self.gpa.dupe(u8, body);
+        try self.log.append(self.gpa, copy);
+        var parsed = try std.json.parseFromSlice(Json, self.gpa, copy, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const kind = obj.get("type").?.string;
+        const name = if (std.mem.eql(u8, kind, "response")) obj.get("command").?.string else obj.get("event").?.string;
+        const label = try std.fmt.allocPrint(self.gpa, "{s}:{s}", .{ if (std.mem.eql(u8, kind, "event")) "evt" else "res", name });
+        try self.names.append(self.gpa, label);
+        if (std.mem.eql(u8, kind, "response") and !obj.get("success").?.bool) {
+            try self.failures.append(self.gpa, try std.fmt.allocPrint(self.gpa, "{s}: {s}", .{ name, obj.get("message").?.string }));
+        }
+        try self.react(self, label, parsed.value);
+    }
+
+    fn watch(ctx: *anyopaque, s: ?*Session) void {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        self.session = s;
+    }
+
+    fn nowNs(ctx: *anyopaque) u64 {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        self.clock += 1;
+        return self.clock;
+    }
+
+    fn readFile(ctx: *anyopaque, gpa: Allocator, path: []const u8) ?[:0]u8 {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, path, program_path)) return null;
+        return gpa.dupeSentinel(u8, self.source, 0) catch null;
+    }
+
+    fn configure(_: *anyopaque, _: *Vm, _: adapter_mod.LaunchConfig) ?[]const u8 {
+        return null;
+    }
+
+    /// The most recent message named `label`, parsed.
+    fn last(self: *Script, label: []const u8) !std.json.Parsed(Json) {
+        var i = self.names.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.names.items[i], label)) return std.json.parseFromSlice(Json, self.gpa, self.log.items[i], .{});
+        }
+        return error.NotSent;
+    }
+
+    fn count(self: *const Script, label: []const u8) usize {
+        var n: usize = 0;
+        for (self.names.items) |x| {
+            if (std.mem.eql(u8, x, label)) n += 1;
+        }
+        return n;
+    }
+
+    /// All names joined with spaces, for one comparison.
+    fn trace(self: *const Script, a: Allocator) ![]u8 {
+        return std.mem.join(a, " ", self.names.items);
+    }
+};
+
+fn field(v: Json, comptime path: []const []const u8) Json {
+    var cur = v;
+    inline for (path) |p| cur = cur.object.get(p).?;
+    return cur;
+}
+
+/// Run `source` under an adapter whose client is `react`, queueing
+/// `opening` first. The caller inspects the script afterwards.
+fn drive(script: *Script, opening: []const [2][]const u8) !u8 {
+    for (opening) |o| try script.push(o[0], o[1]);
+    var vm = try Vm.init(testing.allocator);
+    defer vm.deinit();
+    var a: Adapter = undefined;
+    a.init(testing.allocator, &vm, script.host());
+    a.flush_interval_ns = null;
+    defer a.deinit();
+    return a.serve();
+}
+
+fn nobody(_: *Script, _: []const u8, _: Json) anyerror!void {}
+
+const lifecycle_source =
+    \\local a = 10
+    \\local b = a + 5
+    \\print("hi")
+    \\a = a + b
+    \\print(a)
+;
+
+fn lifecycleClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("threads", "{}");
+        try s.push("stackTrace", "{\"threadId\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        const id = field(msg, &.{ "body", "stackFrames" }).array.items[0].object.get("id").?.integer;
+        const args = try std.fmt.allocPrint(s.gpa, "{{\"frameId\":{d}}}", .{id});
+        defer s.gpa.free(args);
+        try s.push("scopes", args);
+        const ev = try std.fmt.allocPrint(s.gpa, "{{\"frameId\":{d},\"expression\":\"a + b\"}}", .{id});
+        defer s.gpa.free(ev);
+        try s.push("evaluate", ev);
+    } else if (std.mem.eql(u8, label, "res:scopes")) {
+        const ref = field(msg, &.{ "body", "scopes" }).array.items[0].object.get("variablesReference").?.integer;
+        const args = try std.fmt.allocPrint(s.gpa, "{{\"variablesReference\":{d}}}", .{ref});
+        defer s.gpa.free(args);
+        try s.push("variables", args);
+    } else if (std.mem.eql(u8, label, "res:variables")) {
+        try s.push("continue", "{\"threadId\":1}");
+    }
+}
+
+test "doc 86 P3: initialize, breakpoint, inspect, continue, exit" {
+    var script: Script = .{ .gpa = testing.allocator, .react = lifecycleClient, .source = lifecycle_source };
+    defer script.deinit();
+    const code = try drive(&script, &.{
+        .{ "initialize", "{\"adapterID\":\"mahina\"}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+        .{ "setBreakpoints", "{\"source\":{\"path\":\"" ++ program_path ++ "\"},\"breakpoints\":[{\"line\":4}]}" },
+        .{ "setExceptionBreakpoints", "{\"filters\":[\"uncaught\"]}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+
+    const t = try script.trace(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(
+        "res:initialize evt:initialized res:launch res:setBreakpoints res:setExceptionBreakpoints res:configurationDone " ++
+            "evt:output evt:stopped res:threads res:stackTrace res:scopes res:evaluate res:variables res:continue " ++
+            "evt:output evt:exited evt:terminated",
+        t,
+    );
+
+    var caps = try script.last("res:initialize");
+    defer caps.deinit();
+    try testing.expect(field(caps.value, &.{ "body", "supportsConfigurationDoneRequest" }).bool);
+
+    // The breakpoint was verified at launch, on the line asked for.
+    var bps = try script.last("res:setBreakpoints");
+    defer bps.deinit();
+    const bp = field(bps.value, &.{ "body", "breakpoints" }).array.items[0].object;
+    try testing.expect(bp.get("verified").?.bool);
+    try testing.expectEqual(@as(i64, 4), bp.get("line").?.integer);
+
+    var stopped = try script.last("evt:stopped");
+    defer stopped.deinit();
+    try testing.expectEqualStrings("breakpoint", field(stopped.value, &.{ "body", "reason" }).string);
+    try testing.expectEqual(@as(i64, 1), field(stopped.value, &.{ "body", "threadId" }).integer);
+    try testing.expectEqual(@as(i64, bp.get("id").?.integer), field(stopped.value, &.{ "body", "hitBreakpointIds" }).array.items[0].integer);
+
+    var stack = try script.last("res:stackTrace");
+    defer stack.deinit();
+    const top = field(stack.value, &.{ "body", "stackFrames" }).array.items[0].object;
+    try testing.expectEqual(@as(i64, 4), top.get("line").?.integer);
+    try testing.expectEqualStrings(program_path, top.get("source").?.object.get("path").?.string);
+
+    var vars = try script.last("res:variables");
+    defer vars.deinit();
+    const list = field(vars.value, &.{ "body", "variables" }).array.items;
+    try testing.expectEqualStrings("a", list[0].object.get("name").?.string);
+    try testing.expectEqualStrings("10", list[0].object.get("value").?.string);
+    try testing.expectEqualStrings("b", list[1].object.get("name").?.string);
+    try testing.expectEqualStrings("15", list[1].object.get("value").?.string);
+
+    var ev = try script.last("res:evaluate");
+    defer ev.deinit();
+    try testing.expectEqualStrings("25", field(ev.value, &.{ "body", "result" }).string);
+
+    // The program's output reached the client, in order, the first before
+    // the stop and the second at the end.
+    var out_text: std.ArrayList(u8) = .empty;
+    defer out_text.deinit(testing.allocator);
+    for (script.names.items, script.log.items) |n, body| {
+        if (!std.mem.eql(u8, n, "evt:output")) continue;
+        var o = try std.json.parseFromSlice(Json, testing.allocator, body, .{});
+        defer o.deinit();
+        try testing.expectEqualStrings("stdout", field(o.value, &.{ "body", "category" }).string);
+        try out_text.appendSlice(testing.allocator, field(o.value, &.{ "body", "output" }).string);
+    }
+    try testing.expectEqualStrings("hi\n25\n", out_text.items);
+}
+
+const open_run = [_][2][]const u8{
+    .{ "initialize", "{}" },
+    .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+    .{ "configurationDone", "{}" },
+};
+
+fn setBreakpointsArgs(comptime line: u32) []const u8 {
+    return "{\"source\":{\"path\":\"" ++ program_path ++ "\"},\"breakpoints\":[{\"line\":" ++ std.fmt.comptimePrint("{d}", .{line}) ++ "}]}";
+}
+
+test "doc 86 P3: bad requests fail with a reason and leave the session alive" {
+    var script: Script = .{ .gpa = testing.allocator, .react = nobody, .source = "" };
+    defer script.deinit();
+    const code = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "bogus", "{}" },
+        .{ "launch", "{\"program\":\"/nope.lua\"}" },
+        .{ "launch", "{}" },
+        .{ "stackTrace", "{\"threadId\":1}" },
+        .{ "setBreakpoints", "{\"breakpoints\":[]}" },
+        .{ "disconnect", "{}" },
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqual(@as(usize, 5), script.failures.items.len);
+    try testing.expectEqualStrings("bogus: unsupported request 'bogus'", script.failures.items[0]);
+    try testing.expectEqualStrings("launch: cannot read /nope.lua", script.failures.items[1]);
+    try testing.expectEqualStrings("launch: launch needs a `program`", script.failures.items[2]);
+    try testing.expectEqualStrings("stackTrace: the program is not running", script.failures.items[3]);
+    try testing.expectEqualStrings("setBreakpoints: setBreakpoints needs a source", script.failures.items[4]);
+    // Nothing ran, so nothing ended.
+    try testing.expectEqual(@as(usize, 0), script.count("evt:exited"));
+    try testing.expectEqual(@as(usize, 1), script.count("res:disconnect"));
+}
+
+test "doc 86 P3: a program that does not compile is reported on stderr" {
+    var script: Script = .{ .gpa = testing.allocator, .react = nobody, .source = "local = 1\n" };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+        .{ "disconnect", "{}" },
+    });
+    try testing.expectEqual(@as(usize, 1), script.failures.items.len);
+    try testing.expectEqualStrings("launch: the program does not compile; see the output", script.failures.items[0]);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const text = try script.output(arena.allocator(), "stderr");
+    try testing.expect(std.mem.startsWith(u8, text, program_path ++ ":1:"));
+}
+
+fn pendingClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) try s.push("continue", "{}");
+}
+
+test "doc 86 P3: a breakpoint set before launch binds when the program loads" {
+    var script: Script = .{ .gpa = testing.allocator, .react = pendingClient, .source = lifecycle_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "setBreakpoints", setBreakpointsArgs(4) },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    var first = try std.json.parseFromSlice(Json, testing.allocator, script.log.items[2], .{});
+    defer first.deinit();
+    // The response to setBreakpoints: pending, on the line asked for.
+    try testing.expectEqualStrings("setBreakpoints", field(first.value, &.{"command"}).string);
+    const bp = field(first.value, &.{ "body", "breakpoints" }).array.items[0].object;
+    try testing.expect(!bp.get("verified").?.bool);
+    try testing.expectEqual(@as(i64, 4), bp.get("line").?.integer);
+    // Loading the program verifies it, with a `breakpoint` event.
+    var changed = try script.last("evt:breakpoint");
+    defer changed.deinit();
+    try testing.expectEqualStrings("changed", field(changed.value, &.{ "body", "reason" }).string);
+    try testing.expect(field(changed.value, &.{ "body", "breakpoint", "verified" }).bool);
+    try testing.expectEqual(bp.get("id").?.integer, field(changed.value, &.{ "body", "breakpoint", "id" }).integer);
+    try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
+}
+
+const step_source =
+    \\local function f(x)
+    \\  local y = x + 1
+    \\  return y * 2
+    \\end
+    \\local a = f(1)
+    \\local b = f(a)
+    \\print(a + b)
+;
+
+/// Steps through `step_source` by the plan in `state`'s order, noting the line
+/// of each stop.
+fn stepClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    const plan = [_][]const u8{ "next", "stepIn", "next", "stepOut", "next" };
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        if (s.lines.items.len == 2) {
+            // A frame id from an earlier stop names nothing now.
+            const stale = try std.fmt.allocPrint(s.gpa, "{{\"frameId\":{d}}}", .{s.first_frame});
+            defer s.gpa.free(stale);
+            try s.push("scopes", stale);
+        }
+        try s.push("stackTrace", "{\"threadId\":1,\"levels\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        const top = field(msg, &.{ "body", "stackFrames" }).array.items[0].object;
+        if (s.lines.items.len == 0) s.first_frame = top.get("id").?.integer;
+        try s.lines.append(s.gpa, top.get("line").?.integer);
+        if (s.state < plan.len) {
+            try s.push(plan[s.state], "{\"threadId\":1}");
+            s.state += 1;
+        } else try s.push("continue", "{}");
+    }
+}
+
+test "doc 86 P3: stop on entry, then each step kind, and stale references are refused" {
+    var script: Script = .{ .gpa = testing.allocator, .react = stepClient, .source = step_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"stopOnEntry\":true}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqualSlices(i64, &.{ 1, 5, 2, 3, 6, 7 }, script.lines.items);
+    try testing.expectEqual(@as(usize, 1), script.failures.items.len);
+    try testing.expect(script.failed("scopes: the reference is stale"));
+    var entry = try script.last("evt:stopped");
+    defer entry.deinit();
+    try testing.expectEqualStrings("step", field(entry.value, &.{ "body", "reason" }).string);
+    try testing.expectEqual(@as(usize, 6), script.count("evt:stopped"));
+}
+
+const error_source =
+    \\local function boom() error("kaboom") end
+    \\local ok = pcall(boom)
+    \\print(ok)
+    \\boom()
+;
+
+fn errorClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("exceptionInfo", "{\"threadId\":1}");
+        try s.push("continue", "{}");
+    }
+}
+
+test "doc 86 P3: error stops, exceptionInfo, the uncaught fault and the exit code" {
+    var script: Script = .{ .gpa = testing.allocator, .react = errorClient, .source = error_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+        .{ "setExceptionBreakpoints", "{\"filters\":[\"uncaught\",\"caught\"]}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    try testing.expectEqual(@as(usize, 2), script.count("evt:stopped"));
+    try testing.expectEqual(@as(usize, 2), script.count("res:exceptionInfo"));
+    var info = try script.last("res:exceptionInfo");
+    defer info.deinit();
+    try testing.expectEqualStrings("uncaught", field(info.value, &.{ "body", "exceptionId" }).string);
+    try testing.expect(std.mem.indexOf(u8, field(info.value, &.{ "body", "description" }).string, "kaboom") != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("false\n", try script.output(arena.allocator(), "stdout"));
+    try testing.expect(std.mem.startsWith(u8, try script.output(arena.allocator(), "stderr"), "mahina: runtime error: "));
+    var exited = try script.last("evt:exited");
+    defer exited.deinit();
+    try testing.expectEqual(@as(i64, 1), field(exited.value, &.{ "body", "exitCode" }).integer);
+}
+
+const loop_source =
+    \\local n = 0
+    \\while true do
+    \\  n = n + 1
+    \\end
+;
+
+/// A program that never ends, stopped from outside: pause while it runs,
+/// then a breakpoint set at the stop, which the next pass hits, then
+/// terminate.
+fn loopClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "res:configurationDone")) {
+        try s.push("pause", "{}");
+        s.wake();
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
+        const reason = field(msg, &.{ "body", "reason" }).string;
+        if (std.mem.eql(u8, reason, "pause")) {
+            try s.push("setBreakpoints", setBreakpointsArgs(3));
+            try s.push("continue", "{}");
+        } else try s.push("terminate", "{}");
+    }
+}
+
+test "doc 86 P3: pause a running program, set a breakpoint, terminate" {
+    var script: Script = .{ .gpa = testing.allocator, .react = loopClient, .source = loop_source };
+    defer script.deinit();
+    _ = try drive(&script, &open_run);
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    const t = try script.trace(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(
+        "res:initialize evt:initialized res:launch res:configurationDone res:pause evt:stopped " ++
+            "res:setBreakpoints res:continue evt:stopped res:terminate evt:exited evt:terminated",
+        t,
+    );
+}
+
+fn runningTerminateClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "res:configurationDone")) {
+        try s.push("terminate", "{}");
+        s.wake();
+    }
+}
+
+test "doc 86 P3: terminate reaches a program that is running" {
+    var script: Script = .{ .gpa = testing.allocator, .react = runningTerminateClient, .source = loop_source };
+    defer script.deinit();
+    _ = try drive(&script, &open_run);
+    const t = try script.trace(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(
+        "res:initialize evt:initialized res:launch res:configurationDone res:terminate evt:exited evt:terminated",
+        t,
+    );
+}
+
+fn runningRefuseClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "res:configurationDone")) {
+        try s.push("stackTrace", "{\"threadId\":1}");
+        try s.push("threads", "{}");
+        try s.push("terminate", "{}");
+        s.wake();
+    }
+}
+
+test "doc 86 P3: a running program serves threads but not the stack" {
+    var script: Script = .{ .gpa = testing.allocator, .react = runningRefuseClient, .source = loop_source };
+    defer script.deinit();
+    _ = try drive(&script, &open_run);
+    try testing.expectEqual(@as(usize, 1), script.failures.items.len);
+    try testing.expectEqualStrings("stackTrace: the program is running", script.failures.items[0]);
+    var th = try script.last("res:threads");
+    defer th.deinit();
+    try testing.expectEqualStrings("main", field(th.value, &.{ "body", "threads" }).array.items[0].object.get("name").?.string);
+}
+
+const output_source =
+    \\print("a")
+    \\io.stderr:write("e1\n")
+    \\print("b")
+    \\io.write("c\n")
+;
+
+test "doc 86 P3: invalid UTF-8 is replaced, byte by byte" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("héllo", try adapter_mod.lossy(a, "héllo"));
+    try testing.expectEqualStrings("a\u{FFFD}b\u{FFFD}", try adapter_mod.lossy(a, "a\xffb\xc3"));
+    // A sequence cut short, then valid text.
+    try testing.expectEqualStrings("\u{FFFD}\u{FFFD}x", try adapter_mod.lossy(a, "\xe2\x82x"));
+}
+
+test "doc 86 P3: output keeps its order across streams" {
+    var script: Script = .{ .gpa = testing.allocator, .react = nobody, .source = output_source };
+    defer script.deinit();
+    _ = try drive(&script, &open_run);
+    // a (stdout), e1 (stderr), b + c (stdout): three events.
+    var cats: std.ArrayList(u8) = .empty;
+    defer cats.deinit(testing.allocator);
+    for (script.names.items, script.log.items) |n, body| {
+        if (!std.mem.eql(u8, n, "evt:output")) continue;
+        var o = try std.json.parseFromSlice(Json, testing.allocator, body, .{});
+        defer o.deinit();
+        // The fourth letter tells `stdout` from `stderr`.
+        try cats.append(testing.allocator, field(o.value, &.{ "body", "category" }).string[3]);
+    }
+    try testing.expectEqualStrings("oeo", cats.items);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("a\nb\nc\n", try script.output(arena.allocator(), "stdout"));
+    try testing.expectEqualStrings("e1\n", try script.output(arena.allocator(), "stderr"));
+}

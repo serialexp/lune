@@ -75,6 +75,8 @@ pub const resolve = @import("resolve.zig");
 pub const lsp = @import("lsp.zig");
 /// Doc 86: the debugger core (sessions, breakpoints, stepping), sans-IO.
 pub const debug = @import("debug.zig");
+/// Doc 86 §8: the debug adapter protocol server (`mahina dap`).
+pub const dap = @import("dap.zig");
 
 /// Phase 3 — runtime heap objects + bytecode ISA + tier-0 interpreter.
 pub const string = @import("string.zig");
@@ -211,6 +213,7 @@ test {
     _ = resolve;
     _ = lsp;
     _ = debug;
+    _ = dap;
     _ = @import("strlit.zig");
     _ = string;
     _ = array;

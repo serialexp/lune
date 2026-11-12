@@ -236,3 +236,132 @@ test "[REQ-76.4] --effect-log-limit caps the recording, and the failure names th
     try testing.expect(r.status != 0);
     try testing.expect(std.mem.indexOf(u8, r.out, "--effect-log-limit") != null);
 }
+
+/// A regular file holding `bytes`, rewound, for a child's stdin.
+fn stdinFile(bytes: []const u8) !i32 {
+    const fd: i32 = @intCast(try expectOk(linux.memfd_create("cli-stdin", 0)));
+    _ = try expectOk(linux.write(fd, bytes.ptr, bytes.len));
+    _ = try expectOk(linux.lseek(fd, 0, linux.SEEK.SET));
+    return fd;
+}
+
+/// The bodies of the `Content-Length` frames in `bytes`; an error if
+/// anything else is in the stream.
+fn frameBodies(gpa: std.mem.Allocator, bytes: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const header = "Content-Length: ";
+    var rest = bytes;
+    while (rest.len != 0) {
+        if (!std.mem.startsWith(u8, rest, header)) return error.StrayBytesInProtocolStream;
+        const eol = std.mem.indexOf(u8, rest, "\r\n\r\n") orelse return error.BadFrame;
+        const len = try std.fmt.parseUnsigned(usize, rest[header.len..eol], 10);
+        const start_at = eol + 4;
+        if (rest.len < start_at + len) return error.BadFrame;
+        try out.append(gpa, rest[start_at..][0..len]);
+        rest = rest[start_at + len ..];
+    }
+}
+
+/// Read `fd` into `out` until `needle` appears, or fail after `ms` of
+/// silence (a bound on waiting for something that must happen).
+fn readUntil(gpa: std.mem.Allocator, fd: i32, out: *std.ArrayList(u8), needle: []const u8, ms: i32) !void {
+    while (std.mem.indexOf(u8, out.items, needle) == null) {
+        var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
+        if (try expectOk(linux.poll(&fds, 1, ms)) == 0) return error.TimedOutWaiting;
+        var buf: [4096]u8 = undefined;
+        const n = try expectOk(linux.read(fd, &buf, buf.len));
+        if (n == 0) return error.UnexpectedEof;
+        try out.appendSlice(gpa, buf[0..n]);
+    }
+}
+
+fn writeFrames(gpa: std.mem.Allocator, fd: i32, requests: []const []const u8) !void {
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(gpa);
+    for (requests) |r| try input.print(gpa, "Content-Length: {d}\r\n\r\n{s}", .{ r.len, r });
+    _ = try expectOk(linux.write(fd, input.items.ptr, input.items.len));
+}
+
+test "doc 86 P3: mahina dap serves a whole session on private descriptors" {
+    try onlyLinux();
+    const gpa = testing.allocator;
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd_len = try expectOk(linux.getcwd(&cwd_buf, cwd_buf.len));
+    const prog = try std.fmt.allocPrintSentinel(gpa, "{s}/dap-test-prog.lua", .{cwd_buf[0 .. cwd_len - 1]}, 0);
+    defer gpa.free(prog);
+    const fd: i32 = @intCast(try expectOk(linux.open(prog, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644)));
+    const source =
+        \\local a = 10
+        \\local b = a + 5
+        \\print("hi")
+        \\io.write("raw\n")
+        \\a = a + b
+        \\print(a)
+        \\
+    ;
+    _ = try expectOk(linux.write(fd, source.ptr, source.len));
+    _ = linux.close(fd);
+    defer _ = linux.unlink(prog);
+
+    var in_pipe: [2]i32 = undefined;
+    _ = try expectOk(linux.pipe2(&in_pipe, .{ .CLOEXEC = true }));
+    var out_pipe: [2]i32 = undefined;
+    _ = try expectOk(linux.pipe2(&out_pipe, .{ .CLOEXEC = true }));
+    const pid = try start(&.{"dap"}, in_pipe[0], out_pipe[1]);
+    _ = linux.close(in_pipe[0]);
+    _ = linux.close(out_pipe[1]);
+    defer _ = linux.close(out_pipe[0]);
+    var in_open = true;
+    defer if (in_open) {
+        _ = linux.close(in_pipe[1]);
+    };
+
+    const launch = try std.fmt.allocPrint(gpa, "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":\"{s}\"}}}}", .{prog});
+    defer gpa.free(launch);
+    const breakpoints = try std.fmt.allocPrint(gpa, "{{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{s}\"}},\"breakpoints\":[{{\"line\":5}}]}}}}", .{prog});
+    defer gpa.free(breakpoints);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try writeFrames(gpa, in_pipe[1], &.{
+        "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}",
+        launch,
+        breakpoints,
+        "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\",\"arguments\":{}}",
+    });
+    // The rest waits for the stop, as a client's would.
+    try readUntil(gpa, out_pipe[0], &out, "\"event\":\"stopped\"", 10_000);
+    try writeFrames(gpa, in_pipe[1], &.{
+        "{\"seq\":5,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}",
+        "{\"seq\":6,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+    });
+    try readUntil(gpa, out_pipe[0], &out, "\"event\":\"terminated\"", 10_000);
+    try writeFrames(gpa, in_pipe[1], &.{
+        "{\"seq\":7,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}",
+    });
+    _ = linux.close(in_pipe[1]);
+    in_open = false;
+    // Until the adapter ends and closes its output.
+    while (true) {
+        var buf: [4096]u8 = undefined;
+        const n = try expectOk(linux.read(out_pipe[0], &buf, buf.len));
+        if (n == 0) break;
+        try out.appendSlice(gpa, buf[0..n]);
+    }
+    try testing.expectEqual(@as(u8, 0), try finish(pid));
+
+    // Nothing but frames reached the protocol stream, though the program
+    // wrote to its own stdout.
+    var bodies: std.ArrayList([]const u8) = .empty;
+    defer bodies.deinit(gpa);
+    try frameBodies(gpa, out.items, &bodies);
+    var all: std.ArrayList(u8) = .empty;
+    defer all.deinit(gpa);
+    for (bodies.items) |b| try all.print(gpa, "{s}\n", .{b});
+    try testing.expect(std.mem.indexOf(u8, all.items, "\"event\":\"stopped\",\"body\":{\"reason\":\"breakpoint\"") != null);
+    try testing.expect(std.mem.indexOf(u8, all.items, "\"line\":5") != null);
+    try testing.expect(std.mem.indexOf(u8, all.items, "\"output\":\"hi\\nraw\\n\"") != null);
+    try testing.expect(std.mem.indexOf(u8, all.items, "\"output\":\"25\\n\"") != null);
+    try testing.expect(std.mem.indexOf(u8, all.items, "\"event\":\"exited\",\"body\":{\"exitCode\":0}") != null);
+    try testing.expect(std.mem.indexOf(u8, all.items, "\"event\":\"terminated\"") != null);
+    try testing.expect(std.mem.indexOf(u8, all.items, "\"command\":\"disconnect\"") != null);
+}

@@ -36,6 +36,10 @@ pub const RealSystem = struct {
     /// The bytes behind the last borrowed result (`readFile`), freed on the
     /// next call that borrows and at `deinit`.
     last: ?[]u8 = null,
+    /// The file the program's stdin reads, in place of the process's own
+    /// (`mahina dap` gives a debugged program a file, since the process's
+    /// stdin is the protocol). Not closed by this system; null reads fd 0.
+    stdin_file: ?Io.File = null,
     /// The open files, by the VM's handle id (doc 65 §4.1). stdin (id 0) is
     /// added on its first use. Files the program never closed are flushed
     /// and closed by `deinit`.
@@ -249,7 +253,7 @@ pub const RealSystem = struct {
         if (id != seam.stdin_id) return null;
         // stdin on first use. A redirected regular file reads positionally;
         // a terminal or pipe streams.
-        const file = Io.File.stdin();
+        const file = self.stdin_file orelse Io.File.stdin();
         const st = file.stat(self.io) catch null;
         return self.addHandle(id, file, .{ .positional = if (st) |s| s.kind == .file else false, .borrowed = true }) catch null;
     }
