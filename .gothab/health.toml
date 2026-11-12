@@ -1,0 +1,6 @@
+# Files the code-health analysis leaves out.
+[paths]
+exclude = [
+    # Emitted by binschema; regenerated, never edited by hand.
+    "viz/src/gen/**",
+]
