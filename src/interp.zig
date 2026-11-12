@@ -835,6 +835,17 @@ pub const ResumePoint = struct { call_seq: u64, pc: usize };
 /// Doc 86 §3, §5.1: what a debug session hangs on a VM (`Vm.debug`). The VM
 /// calls `check` from the dispatch prologue through it, so the session
 /// (`src/debug/`) depends on the VM and never the reverse.
+/// An unrecordable native running live under a recording (`Vm.beginBarrier`).
+pub const Barrier = struct {
+    vm: *Vm,
+    mode: EffectMode,
+
+    /// The call is over: the VM records or replays again.
+    pub fn end(self: Barrier) void {
+        self.vm.effect_mode = self.mode;
+    }
+};
+
 pub const DebugHooks = struct {
     /// The step at or after which the next prologue calls `check` whatever
     /// `flags` says: a keyframe falling due, a replay's target step. Max
@@ -876,6 +887,12 @@ pub const DebugHooks = struct {
     /// this has not moved across its call: guest code that raised leaves a
     /// count behind, and the error then is not new.
     raises: u64 = 0,
+    /// A native that no recording can replay (`proc.spawn`, a pipe that
+    /// inherits stdio) is about to run live, while the VM records or
+    /// replays (doc 86 §6.2). Returning normally lets it run, unrecorded: a
+    /// history barrier. An error refuses the call, as a plain recording
+    /// does. Null refuses it too.
+    barrier: ?*const fn (ctx: *anyopaque, vm: *Vm) Error!void = null,
 
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
@@ -1836,6 +1853,20 @@ pub const Vm = struct {
         }
         self.effect_log = log;
         self.effect_log_owned = false;
+    }
+
+    /// An unrecordable native's entry (doc 86 §6.2). Without a debug session
+    /// that allows it, the call is refused (`ProcNotRecordable`). With one it
+    /// runs live: the VM's effect mode is `off` until `Barrier.end`, so the
+    /// call neither reads nor writes the log, and the session is told so it
+    /// can start history afresh after the call.
+    pub fn beginBarrier(self: *Vm) Error!Barrier {
+        const dbg = self.debug orelse return Error.ProcNotRecordable;
+        const f = dbg.barrier orelse return Error.ProcNotRecordable;
+        try f(dbg.ctx, self);
+        const saved = self.effect_mode;
+        self.effect_mode = .off;
+        return .{ .vm = self, .mode = saved };
     }
 
     /// Give this VM a log of its own again, after `shareEffectLog`: the
@@ -14148,7 +14179,7 @@ fn nextLoggedEffect(self: *Vm, kind: EffectKind) Error!Value {
 /// (`pinSessionConstant`) — see the cursor-truthfulness contract above.
 fn peekLoggedEffect(self: *Vm, kind: EffectKind) Error!Effect.Result {
     if (self.effect_cursor >= self.effect_log.len()) return Error.EffectLogExhausted;
-    const e = self.effect_log.entries.items[self.effect_cursor];
+    const e = self.effect_log.at(self.effect_cursor);
     if (e.kind != kind) return Error.EffectKindMismatch;
     return e.result;
 }

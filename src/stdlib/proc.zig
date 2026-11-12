@@ -528,8 +528,11 @@ fn reserveLog(vm: *Vm, o: *const Options) !void {
 /// The one body of both calls: ask the host (or the log), log the answer,
 /// build the Lua result from the record.
 fn execute(vm: *Vm, o: *const Options, pipeline: bool, out: []Value) anyerror!usize {
-    // A recording is a promise to replay: refuse a call it could not.
-    if (vm.effect_mode != .off and !o.recordable()) return error.ProcNotRecordable;
+    // A recording is a promise to replay: refuse a call it could not, unless
+    // a debug session takes it as a history barrier (doc 86 §6.2).
+    var barrier: ?interp.Barrier = null;
+    defer if (barrier) |b| b.end();
+    if (vm.effect_mode != .off and !o.recordable()) barrier = try vm.beginBarrier();
     if (vm.effect_mode == .record) try reserveLog(vm, o);
     if (o.stdout == .inherit or o.stderr == .inherit) io.flushStandardStreams(vm);
 
@@ -607,7 +610,9 @@ fn spawnN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     var o: Options = .{ .stdout = .inherit, .stderr = .inherit };
     defer o.deinit(vm.gpa);
     try parseRun(vm, args, &o);
-    if (vm.effect_mode != .off) return error.ProcNotRecordable;
+    var barrier: ?interp.Barrier = null;
+    defer if (barrier) |b| b.end();
+    if (vm.effect_mode != .off) barrier = try vm.beginBarrier();
     if (o.stdout == .inherit or o.stderr == .inherit) io.flushStandardStreams(vm);
 
     var name_buf: [max_stages][]const u8 = undefined;
@@ -697,7 +702,9 @@ fn jobResult(vm: *Vm, ref: JobRef, state: system.ProcJobState, out: []Value) any
 /// `job:wait()`: block until it ends; its result, or the raised failure.
 fn jobWaitN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const vm = vmOf(ctx);
-    if (vm.effect_mode != .off) return error.ProcNotRecordable;
+    var barrier: ?interp.Barrier = null;
+    defer if (barrier) |b| b.end();
+    if (vm.effect_mode != .off) barrier = try vm.beginBarrier();
     const ref = try jobRef(vm, args);
     return jobResult(vm, ref, jobState(vm, ref, true), out);
 }
@@ -705,7 +712,9 @@ fn jobWaitN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
 /// `job:poll()`: nil while it runs, else as `wait`.
 fn jobPollN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const vm = vmOf(ctx);
-    if (vm.effect_mode != .off) return error.ProcNotRecordable;
+    var barrier: ?interp.Barrier = null;
+    defer if (barrier) |b| b.end();
+    if (vm.effect_mode != .off) barrier = try vm.beginBarrier();
     const ref = try jobRef(vm, args);
     return jobResult(vm, ref, jobState(vm, ref, false), out);
 }
@@ -715,7 +724,9 @@ fn jobPollN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
 /// when the job had already ended.
 fn jobKillN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const vm = vmOf(ctx);
-    if (vm.effect_mode != .off) return error.ProcNotRecordable;
+    var barrier: ?interp.Barrier = null;
+    defer if (barrier) |b| b.end();
+    if (vm.effect_mode != .off) barrier = try vm.beginBarrier();
     const ref = try jobRef(vm, args);
     const sig: []const u8 = if (args.len >= 2 and !args[1].isNil())
         interp.strBytes(args[1]) orelse return vm.badArg(2, "string", args[1])

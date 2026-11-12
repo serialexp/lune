@@ -168,6 +168,7 @@ pub fn encodeFile(gpa: std.mem.Allocator, log: *const EffectLog) ![]u8 {
 
 /// `encodeFile` for the first `n` entries only (a log cut at a keyframe).
 pub fn encodePrefix(gpa: std.mem.Allocator, log: *const EffectLog, n: usize) ![]u8 {
+    std.debug.assert(log.base == 0);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();

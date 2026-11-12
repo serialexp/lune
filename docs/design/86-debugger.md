@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P3 landed; P4–P7 outstanding
+Status: partial — P0 to P4 landed; P5–P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-13
 
@@ -111,17 +111,47 @@ everything inside them is checked.
     program's stdin is a file (`RealSystem.stdin_file`). A test runs the
     real `mahina dap` over pipes (`tests/cli_stdio_test.zig`).
 
+- [x] **P4 — history and reverse** (§6). Landed 2026-11-13. How it
+  differs from the plan is in §6.7's follow-up.
+  - [x] The session records its run into a log it owns that the live VM
+    and the scratch VMs share (`Session.startRecording`, `history.zig`),
+    with count-based adaptive keyframes under one memory budget, thinned
+    by gap over age, zoom keyframes first.
+  - [x] Scratch VMs restored from keyframes replay history in
+    `.replay` mode (`travel.zig`): `stepBack` (over, in, line or
+    instruction), `reverseContinue` (breakpoints, error stops, then the
+    start of history), forward steps and continue in history, the hand-off
+    to the live VM at the frontier (prologue, raise and end), terminate
+    in history, zoom-in keyframes, and output that prints once.
+  - [x] The end of the program is a stop when history is on, so it can
+    be stepped back from.
+  - [x] The effect log is cut before the oldest keyframe when keyframes
+    are dropped (`EffectLog.dropBefore`), so the budget holds for the log
+    as well.
+  - [x] Barriers: every `proc` call that cannot be recorded runs live
+    (`Vm.beginBarrier`, `DebugHooks.barrier`), and history restarts at the
+    next keyframe.
+  - [x] DAP: `stepBack`, `reverseContinue`, `loadedSources`, the launch
+    members `history`, `historyBudget`, `stepBackMode` and `verifyFrontier`,
+    and `console` events for entering and leaving history, trimming and
+    barriers. Tests: `history_test.zig`, `travel_test.zig`, the P4 tests of
+    `adapter_test.zig`.
+
 ### Outstanding
 
-- [ ] **P3 leftovers.** `restart`, `loadedSources` and `source` are not
-  served, and `supportsStepBack` is not advertised, until P4 gives them
-  something to do. The end of the program is not a stop yet (§8.1's
-  follow-up); the history of P4 is what it stops on.
-- [ ] **P4 — history and reverse** (§6). The live VM records into the
-  session log, with adaptive keyframes under the 1 GB budget. Scratch VMs
-  replay history. This phase adds `stepBack`, `reverseContinue`, zoom-in
-  keyframes and the hand-off back to the live VM at the frontier.
-  Barriers include every `proc` call that cannot be recorded.
+- [ ] **P4 leftovers.**
+  - `restart` (§6.5) and `source` are not served. `restart` needs the
+    host to hand the adapter a fresh VM, which `Host` cannot do yet.
+  - Host functions without a pure or effect flag are barriers too (§6.2);
+    that arrives with the embedded API (P6).
+  - A barrier takes a keyframe at the next capturable prologue, so a
+    program that polls `job:poll()` in a tight loop takes one per poll.
+    Whether that needs a rate limit is for P7 to measure.
+  - Keyframe and zoom overhead against the 15% budget, and the keyframe
+    ratio (Q-B), are unmeasured (P7).
+  - A stop past a barrier that cannot take a keyframe (inside a native
+    activation, or at the end of the program) cannot be reversed from
+    until the next one; the replay says so on the console.
 - [ ] **P5 — Zed** (§8.3). The extension registers the debug adapter
   through `get_dap_binary`, in `extension.toml` `[debug_adapters.mahina]`.
   `tests/dap/` drives `mahina dap` through scripted request sequences.
@@ -956,6 +986,47 @@ found through a dirty bit in the write paths. Restore would apply a chain
 of deltas on top of a full keyframe. Build it only once measured sessions
 show the full form falls short.
 
+**As built (P4, 2026-11-13).** `history.zig` holds the log, the keyframes
+and the budget; `travel.zig` goes back; `session.zig` dispatches to it.
+
+- **Live side.** The live VM never moves backwards. It stays blocked in
+  its stop (the frontier) while scratch VMs, restored from keyframes in
+  `.replay` mode over the shared log, serve the client. A scratch VM leaves
+  `exec` only through `Error.DebugRewind`, with the reason in `Trip.pending`.
+- **Keyframes.** One is taken at the start of `Session.check`, before the
+  line visit is observed and breakpoints are admitted, at a stoppable
+  prologue that `canSuspendHere` and has no `pending_error`. A restored VM
+  resumes past that check, so the scratch driver runs it once itself before
+  `exec`. The interval is `max(min_steps, ratio × units)` steps with
+  `units = bytes / 16`; the defaults (20000, 32, zoom at 20000) are
+  provisional until Q-B. Breakpoint hit counts are stored per keyframe.
+- **Thinning.** Over budget, the keyframe whose loss widens the gap least
+  per step of age goes, zoom keyframes first; the oldest and newest stay
+  while another can go. Two left: the oldest goes. A keyframe larger than
+  the budget replaces all the others. Dropping the oldest cuts the log
+  before the next one's cursor, unless a scratch VM still reads it
+  (`History.hold`).
+- **Positions.** `Position{step, phase}`; stops, the frontier and replay
+  targets are all positions. Reverse scans replay keyframe intervals
+  backwards and keep the latest candidate. `stepBack` candidates are line
+  visits in the same coroutine at depth ≤ the current one (`stepBackMode:
+  "in"` lifts both). With no candidate the target is the oldest keyframe,
+  reason `entry`, and its description says whether that is the start of the
+  program, of the history kept, or of the history after a barrier.
+- **Barriers.** `Vm.beginBarrier` is the entry of a native no recording
+  can replay. Without a session that records it refuses the call as before
+  (`ProcNotRecordable`). With one, the VM's effect mode is `off` until the
+  call ends, and the session cuts history at the next keyframe: older
+  keyframes and the log before the new one go. A scratch VM that reaches
+  such a call stops the replay with a message.
+- **`verifyFrontier`.** Compares the snapshots of the scratch VM and the
+  live VM at each hand-off and reports a difference on the console. Every
+  history test runs with it on and fails on a difference.
+- **Output.** A scratch VM's output goes to a discarding writer.
+- **Approximation.** After a replay's line-visit reset the scratch VM's
+  `fresh` test falls back on the static predecessor, which is not always
+  what the live run saw.
+
 ## 7. Inspecting state
 
 ### 7.1 Scopes
@@ -1118,27 +1189,29 @@ text and the VM's configuration, so the same adapter runs under
   stream sends the other's pending text first so their order holds, and
   bytes that are not UTF-8 become U+FFFD.
 - **Stdin.** The `stdin` launch member names a file, else the empty device.
-  It is read as an ordinary file by `RealSystem`, not through the recorded
-  `file_read_op` effect (P4's concern).
-- **End of the program.** There is no post-exit stop yet, since nothing
-  could be stepped back into. `exited` follows the run, with the program's
-  status (`os.exit`'s, 1 for an uncaught error whose report goes to stderr as
-  the CLI prints it, else 0; 0 when the client ended it), then `terminated`.
-  A `disconnect` is answered first and the two events follow when the
-  program has unwound.
+  A read goes through the recorded effects, so a replay sees the same bytes
+  and the program reads each only once (P4).
+- **End of the program.** With history on, the end is a stop (reason
+  `pause`, description "The program has ended", or "...exited" or "...ended
+  with an error"), so the client can step back from it; the uncaught error
+  is reported on stderr before that stop. `exited` follows the continue,
+  with the program's status (`os.exit`'s, 1 for an uncaught error, else 0;
+  0 when the client ended it), then `terminated`. Without history (`"history":
+  false`) there is no such stop and `exited` follows the run. A `disconnect`
+  is answered first and the two events follow when the program has unwound.
 - **Capabilities.** The response lists `supportsConfigurationDoneRequest`,
   conditional and hit-conditional breakpoints, `supportsEvaluateForHovers`,
   `supportsSteppingGranularity`, `supportsTerminateRequest`,
-  `supportsExceptionInfoRequest` and the two exception filters. The three
-  the list above names that are missing (`supportsStepBack`,
-  `supportsRestartRequest`, `supportsLoadedSourcesRequest`) wait for the
-  features behind them.
+  `supportsExceptionInfoRequest`, `supportsStepBack`,
+  `supportsLoadedSourcesRequest` and the two exception filters.
+  `supportsRestartRequest` waits for `restart` (P4 leftovers).
 - **Launch members.** `program`, `args`, `cwd` (the process changes to it),
   `stdin`, `system` and `stopOnEntry` are acted on. A relative `program` is
   joined to `cwd` and otherwise used as given, and the breakpoints match
   it as the chunk name, so a client should send absolute paths. The history
-  members (`historyBudget`, `stepBackMode`, `verifyFrontier`) and unknown
-  ones are ignored until P4.
+  members are `history` (default true), `historyBudget` (a size such as
+  "512MB"; a malformed one fails the launch), `stepBackMode` and
+  `verifyFrontier`. Unknown members are ignored.
 - **Not covered.** A pause or terminate does not wake a blocking host call
   (Q-C). `variables` and `stackTrace` take client-supplied paging numbers;
   the one arithmetic that could overflow on them (`varargs` paging) now

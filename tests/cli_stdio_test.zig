@@ -334,6 +334,11 @@ test "doc 86 P3: mahina dap serves a whole session on private descriptors" {
         "{\"seq\":5,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}",
         "{\"seq\":6,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
     });
+    // The program's end is a stop too (history is on): one more continue.
+    try readUntil(gpa, out_pipe[0], &out, "The program has ended", 10_000);
+    try writeFrames(gpa, in_pipe[1], &.{
+        "{\"seq\":8,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}",
+    });
     try readUntil(gpa, out_pipe[0], &out, "\"event\":\"terminated\"", 10_000);
     try writeFrames(gpa, in_pipe[1], &.{
         "{\"seq\":7,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}",

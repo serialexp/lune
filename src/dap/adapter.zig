@@ -62,7 +62,42 @@ pub const LaunchConfig = struct {
     stdin: ?[]const u8 = null,
     system: ?[]const u8 = null,
     stopOnEntry: bool = false,
+    /// Record the run so it can be taken back (§6). On by default.
+    history: bool = true,
+    /// The history's memory budget (§6.3): a size such as "512MB" or "1GB".
+    historyBudget: ?[]const u8 = null,
+    /// `"over"` (default) or `"in"`: what `stepBack` goes back to (§6.5).
+    stepBackMode: ?[]const u8 = null,
+    /// Compare a scratch VM's state with the live VM's at the frontier
+    /// (§6.4).
+    verifyFrontier: bool = false,
 };
+
+/// `text` as a byte count: digits, then an optional unit (`B`, `K`/`KB`,
+/// `M`/`MB`, `G`/`GB`, powers of 1024, any case). Null when malformed or
+/// when it overflows.
+pub fn parseBytes(text: []const u8) ?usize {
+    const t = std.mem.trim(u8, text, " ");
+    var i: usize = 0;
+    while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    if (i == 0) return null;
+    const n = std.fmt.parseInt(usize, t[0..i], 10) catch return null;
+    const unit = std.mem.trim(u8, t[i..], " ");
+    var buf: [2]u8 = undefined;
+    if (unit.len > buf.len) return null;
+    const u = std.ascii.lowerString(&buf, unit);
+    const shift: u6 = if (u.len == 0 or std.mem.eql(u8, u, "b"))
+        0
+    else if (std.mem.eql(u8, u, "k") or std.mem.eql(u8, u, "kb"))
+        10
+    else if (std.mem.eql(u8, u, "m") or std.mem.eql(u8, u, "mb"))
+        20
+    else if (std.mem.eql(u8, u, "g") or std.mem.eql(u8, u, "gb"))
+        30
+    else
+        return null;
+    return std.math.shlExact(usize, n, shift) catch null;
+}
 
 pub const Host = struct {
     ctx: *anyopaque,
@@ -106,7 +141,15 @@ const Command = enum {
     exceptionInfo,
     disconnect,
     terminate,
+    stepBack,
+    reverseContinue,
+    loadedSources,
 };
+
+/// How the program is compiled, here and again when a keyframe restores it.
+fn compile_options(name: []const u8) compiler.Options {
+    return .{ .known_globals = &interp.builtin_global_names, .chunk_name = name };
+}
 
 /// The program, compiled and kept for the run: the session borrows its
 /// source until detach.
@@ -199,6 +242,16 @@ pub const Adapter = struct {
     /// size, stops and the end flush it (tests).
     flush_interval_ns: ?u64 = 10 * std.time.ns_per_ms,
     exit_code: u8 = 0,
+    /// `stepBackMode` is `"in"`.
+    step_back_in: bool = false,
+    /// The program records its run, so it can be taken back.
+    recording: bool = false,
+    /// The stop being served is in history, not at the frontier.
+    in_history: bool = false,
+    /// The uncaught error was reported on the program's stderr.
+    fault_reported: bool = false,
+    /// The client ended the program at its end stop.
+    client_ended: bool = false,
 
     /// Build the adapter in place (the session points back at it, so it must
     /// not move) and attach to `vm`, which must be idle.
@@ -267,11 +320,10 @@ pub const Adapter = struct {
             // The client ended the program.
             error.DebugTerminated => {},
             error.Exit => status = @truncate(@as(u32, @bitCast(self.vm.exit_status))),
-            else => {
-                status = 1;
-                self.reportFault(err);
-            },
+            // Reported at the end stop (`onStopped`).
+            else => status = 1,
         }
+        if (self.client_ended) status = 0;
         self.flushOutput();
         self.event("exited", types.ExitedEvent{ .exitCode = status });
         self.event("terminated", {});
@@ -295,14 +347,28 @@ pub const Adapter = struct {
     fn onStopped(ctx: *anyopaque, _: *Session, stop: Stop) Resume {
         const self: *Adapter = @ptrCast(@alignCast(ctx));
         self.flushOutput();
-        // No history yet (P4): the end of the program is not a stop. The
-        // run's own result is what `runProgram` reports.
         if (stop.reason == .ended) {
             self.end_err = stop.err;
-            return .@"continue";
+            if (stop.err) |err| if (!self.fault_reported) switch (err) {
+                error.Exit, error.DebugTerminated => {},
+                else => {
+                    self.fault_reported = true;
+                    self.reportFault(err);
+                },
+            };
+            // Without history there is nothing to go back to: the end is
+            // not a stop, and the run's result is what `runProgram` reports.
+            if (!self.recording) return .@"continue";
         }
         self.cur_stop = stop;
         defer self.cur_stop = null;
+        if (stop.in_history != self.in_history) {
+            self.in_history = stop.in_history;
+            self.emitText("console", if (stop.in_history)
+                "history: the program is at an earlier point; continue or step to return to the present\n"
+            else
+                "history: back at the present\n");
+        }
         self.sendStopped(stop);
         while (true) {
             switch (self.host.recv(self.host.ctx, self.gpa, true)) {
@@ -475,8 +541,9 @@ pub const Adapter = struct {
                 if (ctx == .running) self.session.requestPause();
                 try self.respond(req, {});
             },
+            .loadedSources => try self.loadedSources(req),
             .disconnect, .terminate => return self.end(req, ctx),
-            .@"continue", .next, .stepIn, .stepOut, .stackTrace, .scopes, .variables, .evaluate, .exceptionInfo => {
+            .@"continue", .next, .stepIn, .stepOut, .stepBack, .reverseContinue, .stackTrace, .scopes, .variables, .evaluate, .exceptionInfo => {
                 if (ctx != .stopped) {
                     try self.fail(req, if (self.ran) "the program has ended" else "the program is not running");
                     return null;
@@ -506,6 +573,10 @@ pub const Adapter = struct {
         else
             given;
         cfg.program = path;
+        const budget = if (cfg.historyBudget) |b|
+            parseBytes(b) orelse return self.fail(req, "launch: `historyBudget` is not a size such as \"1GB\"")
+        else
+            debug.history.default_budget;
         if (self.host.configure(self.host.ctx, self.vm, cfg)) |why| return self.fail(req, why);
         const source = self.host.read_file(self.host.ctx, self.gpa, path) orelse
             return self.fail(req, try std.fmt.allocPrint(a, "cannot read {s}", .{path}));
@@ -514,6 +585,15 @@ pub const Adapter = struct {
             return self.fail(req, "the program does not compile; see the output");
         }
         const program = &self.program.?;
+        self.step_back_in = if (cfg.stepBackMode) |m| std.mem.eql(u8, m, "in") else false;
+        if (cfg.history) {
+            self.session.startRecording(.{
+                .program = .{ .source = .{ .text = program.source, .options = compile_options(program.name) } },
+                .budget = budget,
+                .verify_frontier = cfg.verifyFrontier,
+            });
+            self.recording = true;
+        }
         self.session.addSource(&program.chunk, program.source) catch return error.OutOfMemory;
         // Bind the breakpoints set so far: they are verified before the run.
         self.session.load(program.chunk.proto) catch return error.OutOfMemory;
@@ -538,10 +618,7 @@ pub const Adapter = struct {
         if (diags.hasErrors()) return self.diagnosticsText(path, &diags) orelse "mahina: parse failed\n";
         const name = self.gpa.dupe(u8, path) catch return "mahina: out of memory\n";
         errdefer self.gpa.free(name);
-        var chunk = compiler.compileWithOptions(self.gpa, self.vm.heap, source, tree.root, &diags, .{
-            .known_globals = &interp.builtin_global_names,
-            .chunk_name = name,
-        }) catch return self.diagnosticsText(path, &diags) orelse "mahina: compile failed\n";
+        var chunk = compiler.compileWithOptions(self.gpa, self.vm.heap, source, tree.root, &diags, compile_options(name)) catch return self.diagnosticsText(path, &diags) orelse "mahina: compile failed\n";
         if (diags.hasErrors()) {
             chunk.deinit();
             return self.diagnosticsText(path, &diags) orelse "mahina: compile failed\n";
@@ -568,7 +645,12 @@ pub const Adapter = struct {
         try self.respond(req, {});
         self.done = true;
         switch (ctx) {
-            .stopped => return .terminate,
+            .stopped => {
+                if (self.cur_stop) |s| if (s.reason == .ended) {
+                    self.client_ended = true;
+                };
+                return .terminate;
+            },
             .running => self.session.requestTerminate(),
             .idle => {},
         }
@@ -622,6 +704,7 @@ pub const Adapter = struct {
                 return .@"continue";
             },
             .next, .stepIn, .stepOut => return self.step(req, cmd),
+            .stepBack, .reverseContinue => return self.reverse(req, cmd),
             else => try self.inspection(req, cmd),
         }
         return null;
@@ -673,6 +756,36 @@ pub const Adapter = struct {
             },
             else => unreachable,
         }
+    }
+
+    /// `stepBack` and `reverseContinue` (§6.5).
+    fn reverse(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {
+        if (!self.recording) {
+            try self.fail(req, "the program was launched without history");
+            return null;
+        }
+        if (cmd == .reverseContinue) {
+            try self.respond(req, {});
+            return .reverse_continue;
+        }
+        const Args = struct { threadId: u32 = 1, granularity: ?[]const u8 = null };
+        const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch {
+            try self.malformed(req);
+            return null;
+        };
+        const granularity: Granularity = if (args.granularity) |g|
+            (if (std.mem.eql(u8, g, "instruction")) .instruction else .line)
+        else
+            .line;
+        try self.respond(req, {});
+        return .{ .back = .{ .in = self.step_back_in, .granularity = granularity } };
+    }
+
+    fn loadedSources(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const a = self.arena.allocator();
+        const sources = try a.alloc(types.Source, if (self.program != null) 1 else 0);
+        if (self.program) |p| sources[0] = .{ .name = std.fs.path.basename(p.name), .path = p.name };
+        try self.respond(req, types.LoadedSourcesBody{ .sources = sources });
     }
 
     fn step(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {
@@ -783,8 +896,10 @@ pub const Adapter = struct {
     }
 
     fn sendStopped(self: *Adapter, stop: Stop) void {
-        const at = self.session.stopped_at orelse return;
-        var body: types.StoppedEvent = .{ .reason = @tagName(stop.reason), .threadId = threadIdOf(at.thread) };
+        // The end of the program has no location: it is on the main stack.
+        const thread: ?*coroutine.Thread = if (self.session.stopped_at) |at| at.thread else null;
+        if (self.session.stopped_at == null and stop.reason != .ended) return;
+        var body: types.StoppedEvent = .{ .reason = @tagName(stop.reason), .threadId = threadIdOf(thread) };
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         switch (stop.reason) {
@@ -796,8 +911,17 @@ pub const Adapter = struct {
             },
             .entry => body.description = "Paused on entry",
             .pause => body.description = "Paused",
-            .step, .ended => {},
+            .step => {},
+            .ended => {
+                // DAP has no reason for this; the client shows the words.
+                body.reason = "pause";
+                body.description = if (stop.err) |e| switch (e) {
+                    error.Exit => "The program exited",
+                    else => "The program ended with an error",
+                } else "The program has ended";
+            },
         }
+        if (stop.description) |d| body.description = d;
         self.event("stopped", body);
     }
 };

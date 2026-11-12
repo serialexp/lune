@@ -145,6 +145,17 @@ const Script = struct {
         return error.NotSent;
     }
 
+    /// The `n`th (from 0) message named `label`, parsed.
+    fn nth(self: *Script, label: []const u8, n: usize) !std.json.Parsed(Json) {
+        var seen: usize = 0;
+        for (self.names.items, self.log.items) |name, body| {
+            if (!std.mem.eql(u8, name, label)) continue;
+            if (seen == n) return std.json.parseFromSlice(Json, self.gpa, body, .{});
+            seen += 1;
+        }
+        return error.NotSent;
+    }
+
     fn count(self: *const Script, label: []const u8) usize {
         var n: usize = 0;
         for (self.names.items) |x| {
@@ -188,8 +199,16 @@ const lifecycle_source =
     \\print(a)
 ;
 
+/// The `stopped` event is the end of the program (history is on).
+fn atEnd(msg: Json) bool {
+    const d = field(msg, &.{"body"}).object.get("description") orelse return false;
+    return std.mem.eql(u8, d.string, "The program has ended");
+}
+
 fn lifecycleClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
-    if (std.mem.eql(u8, label, "evt:stopped")) {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        try s.push("continue", "{}");
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
         try s.push("threads", "{}");
         try s.push("stackTrace", "{\"threadId\":1}");
     } else if (std.mem.eql(u8, label, "res:stackTrace")) {
@@ -228,7 +247,7 @@ test "doc 86 P3: initialize, breakpoint, inspect, continue, exit" {
     try testing.expectEqualStrings(
         "res:initialize evt:initialized res:launch res:setBreakpoints res:setExceptionBreakpoints res:configurationDone " ++
             "evt:output evt:stopped res:threads res:stackTrace res:scopes res:evaluate res:variables res:continue " ++
-            "evt:output evt:exited evt:terminated",
+            "evt:output evt:stopped res:continue evt:exited evt:terminated",
         t,
     );
 
@@ -243,7 +262,7 @@ test "doc 86 P3: initialize, breakpoint, inspect, continue, exit" {
     try testing.expect(bp.get("verified").?.bool);
     try testing.expectEqual(@as(i64, 4), bp.get("line").?.integer);
 
-    var stopped = try script.last("evt:stopped");
+    var stopped = try script.nth("evt:stopped", 0);
     defer stopped.deinit();
     try testing.expectEqualStrings("breakpoint", field(stopped.value, &.{ "body", "reason" }).string);
     try testing.expectEqual(@as(i64, 1), field(stopped.value, &.{ "body", "threadId" }).integer);
@@ -358,7 +377,8 @@ test "doc 86 P3: a breakpoint set before launch binds when the program loads" {
     try testing.expectEqualStrings("changed", field(changed.value, &.{ "body", "reason" }).string);
     try testing.expect(field(changed.value, &.{ "body", "breakpoint", "verified" }).bool);
     try testing.expectEqual(bp.get("id").?.integer, field(changed.value, &.{ "body", "breakpoint", "id" }).integer);
-    try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
+    // The breakpoint's stop, then the end of the program (P4).
+    try testing.expectEqual(@as(usize, 2), script.count("evt:stopped"));
 }
 
 const step_source =
@@ -375,7 +395,9 @@ const step_source =
 /// of each stop.
 fn stepClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
     const plan = [_][]const u8{ "next", "stepIn", "next", "stepOut", "next" };
-    if (std.mem.eql(u8, label, "evt:stopped")) {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        try s.push("continue", "{}");
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
         if (s.lines.items.len == 2) {
             // A frame id from an earlier stop names nothing now.
             const stale = try std.fmt.allocPrint(s.gpa, "{{\"frameId\":{d}}}", .{s.first_frame});
@@ -405,10 +427,11 @@ test "doc 86 P3: stop on entry, then each step kind, and stale references are re
     try testing.expectEqualSlices(i64, &.{ 1, 5, 2, 3, 6, 7 }, script.lines.items);
     try testing.expectEqual(@as(usize, 1), script.failures.items.len);
     try testing.expect(script.failed("scopes: the reference is stale"));
-    var entry = try script.last("evt:stopped");
+    var entry = try script.nth("evt:stopped", 5);
     defer entry.deinit();
     try testing.expectEqualStrings("step", field(entry.value, &.{ "body", "reason" }).string);
-    try testing.expectEqual(@as(usize, 6), script.count("evt:stopped"));
+    // The six, and the end of the program.
+    try testing.expectEqual(@as(usize, 7), script.count("evt:stopped"));
 }
 
 const error_source =
@@ -430,7 +453,9 @@ test "doc 86 P3: error stops, exceptionInfo, the uncaught fault and the exit cod
     defer script.deinit();
     _ = try drive(&script, &.{
         .{ "initialize", "{}" },
-        .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+        // Without history the end is not a stop (the error text and the
+        // exit code are what the run reports).
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"history\":false}" },
         .{ "setExceptionBreakpoints", "{\"filters\":[\"uncaught\",\"caught\"]}" },
         .{ "configurationDone", "{}" },
     });
@@ -562,4 +587,137 @@ test "doc 86 P3: output keeps its order across streams" {
     defer arena.deinit();
     try testing.expectEqualStrings("a\nb\nc\n", try script.output(arena.allocator(), "stdout"));
     try testing.expectEqualStrings("e1\n", try script.output(arena.allocator(), "stderr"));
+}
+
+// ---- P4: history over the protocol ----------------------------------------
+
+/// Walks `lifecycle_source` forward, back and reverse by `reverse_plan`,
+/// noting the line of each stop.
+const reverse_plan = [_][]const u8{ "next", "next", "next", "stepBack", "stepBack", "reverseContinue" };
+
+fn reverseClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        try s.push("continue", "{}");
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("stackTrace", "{\"threadId\":1,\"levels\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        const top = field(msg, &.{ "body", "stackFrames" }).array.items[0].object;
+        try s.lines.append(s.gpa, top.get("line").?.integer);
+        if (s.state < reverse_plan.len) {
+            try s.push(reverse_plan[s.state], "{\"threadId\":1}");
+            s.state += 1;
+        } else try s.push("continue", "{}");
+    }
+}
+
+test "doc 86 P4: stepBack and reverseContinue over the protocol" {
+    var script: Script = .{ .gpa = testing.allocator, .react = reverseClient, .source = lifecycle_source };
+    defer script.deinit();
+    const code = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"stopOnEntry\":true}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    // Forward to line 4, back twice, then to the start; then on, to the end.
+    try testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4, 3, 2, 1 }, script.lines.items);
+    var back = try script.nth("evt:stopped", 4);
+    defer back.deinit();
+    try testing.expectEqualStrings("step", field(back.value, &.{ "body", "reason" }).string);
+    var start = try script.nth("evt:stopped", 6);
+    defer start.deinit();
+    try testing.expectEqualStrings("entry", field(start.value, &.{ "body", "reason" }).string);
+    // The program's output appears once, though the past was replayed.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const console = try script.output(arena.allocator(), "console");
+    try testing.expect(std.mem.indexOf(u8, console, "history: the program is at an earlier point") != null);
+    try testing.expect(std.mem.indexOf(u8, console, "history: back at the present") != null);
+    try testing.expectEqualStrings("hi\n25\n", try script.output(arena.allocator(), "stdout"));
+    try testing.expect(script.count("evt:exited") == 1);
+}
+
+fn endBackClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        // From the end: back to the last line, then on to the end again.
+        if (s.state == 0) {
+            s.state = 1;
+            try s.push("stepBack", "{\"threadId\":1}");
+        } else try s.push("continue", "{}");
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("stackTrace", "{\"threadId\":1,\"levels\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        const top = field(msg, &.{ "body", "stackFrames" }).array.items[0].object;
+        try s.lines.append(s.gpa, top.get("line").?.integer);
+        try s.push("continue", "{}");
+    }
+}
+
+test "doc 86 P4: the end of the program is a stop the client can step back from" {
+    var script: Script = .{ .gpa = testing.allocator, .react = endBackClient, .source = lifecycle_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    // End, back to line 5, a continue returns to the end, a continue exits.
+    try testing.expectEqualSlices(i64, &.{5}, script.lines.items);
+    try testing.expectEqual(@as(usize, 3), script.count("evt:stopped"));
+    try testing.expectEqual(@as(usize, 1), script.count("evt:exited"));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("hi\n25\n", try script.output(arena.allocator(), "stdout"));
+}
+
+fn noHistoryClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("stepBack", "{\"threadId\":1}");
+        try s.push("reverseContinue", "{\"threadId\":1}");
+        try s.push("continue", "{}");
+    }
+}
+
+test "doc 86 P4: without history the reverse requests are refused" {
+    var script: Script = .{ .gpa = testing.allocator, .react = noHistoryClient, .source = lifecycle_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"stopOnEntry\":true,\"history\":false}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqual(@as(usize, 2), script.failures.items.len);
+    try testing.expect(script.failed("stepBack: the program was launched without history"));
+    try testing.expect(script.failed("reverseContinue: the program was launched without history"));
+    // And the end is not a stop.
+    try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
+}
+
+test "doc 86 P4: historyBudget is a size" {
+    try testing.expectEqual(@as(?usize, 1 << 30), adapter_mod.parseBytes("1GB"));
+    try testing.expectEqual(@as(?usize, 512 << 20), adapter_mod.parseBytes("512 mb"));
+    try testing.expectEqual(@as(?usize, 64 << 10), adapter_mod.parseBytes("64K"));
+    try testing.expectEqual(@as(?usize, 100), adapter_mod.parseBytes("100"));
+    try testing.expectEqual(@as(?usize, null), adapter_mod.parseBytes("lots"));
+    try testing.expectEqual(@as(?usize, null), adapter_mod.parseBytes("1TB"));
+    try testing.expectEqual(@as(?usize, null), adapter_mod.parseBytes(""));
+    try testing.expectEqual(@as(?usize, null), adapter_mod.parseBytes("99999999999999999999GB"));
+}
+
+test "doc 86 P4: a malformed historyBudget fails the launch; loadedSources names the program" {
+    var script: Script = .{ .gpa = testing.allocator, .react = nobody, .source = lifecycle_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"historyBudget\":\"lots\"}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"historyBudget\":\"64MB\"}" },
+        .{ "loadedSources", "{}" },
+    });
+    try testing.expectEqual(@as(usize, 1), script.failures.items.len);
+    try testing.expect(script.failed("`historyBudget`"));
+    var ls = try script.last("res:loadedSources");
+    defer ls.deinit();
+    try testing.expectEqualStrings(program_path, field(ls.value, &.{ "body", "sources" }).array.items[0].object.get("path").?.string);
 }

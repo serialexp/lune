@@ -37,6 +37,11 @@ pub const Options = struct {
     ratio: u64 = 32,
     /// A replay longer than this takes keyframes on the way (§6.4).
     zoom_steps: u64 = 20_000,
+    /// At the frontier, compare the scratch VM's state with the live VM's
+    /// (§6.4): a difference means the replay is not exact, and is reported
+    /// on the console. Costs two snapshots per hand-off; for tests and bug
+    /// reports.
+    verify_frontier: bool = false,
 };
 
 pub const default_budget: usize = 1 << 30;
@@ -57,6 +62,9 @@ pub const Keyframe = struct {
     hits: []HitCount,
     /// Taken by a replay, not the live run (§6.4): thinned first.
     zoom: bool = false,
+    /// The log position the keyframe's VM was at: replay from it reads the
+    /// log from here, so nothing before the oldest keyframe's is needed.
+    cursor: usize = 0,
 
     fn cost(self: Keyframe) usize {
         return self.bytes.len + self.hits.len * @sizeOf(HitCount);
@@ -79,6 +87,14 @@ pub const History = struct {
     /// ones were dropped to stay in the budget, or a barrier cut history
     /// (§6.2, §6.3).
     trimmed: bool = false,
+    /// The earliest log position a running scratch VM still reads, while
+    /// one runs.
+    hold: usize = std.math.maxInt(usize),
+    /// A call that cannot be recorded ran live (§6.2): history starts afresh
+    /// at the next keyframe, and until then reaches no further than the call.
+    barrier_pending: bool = false,
+    /// History starts where a barrier cut it, not where the program did.
+    barrier: bool = false,
 
     pub fn init(gpa: Allocator, options: Options) History {
         return .{ .gpa = gpa, .options = options, .next_due = 0 };
@@ -135,6 +151,23 @@ pub const History = struct {
     pub fn capture(self: *History, vm: *Vm, hits: []const HitCount) !void {
         const units = try self.take(vm, hits, false);
         self.next_due = vm.safepoint_seq +| @max(self.options.min_steps, self.options.ratio *| units);
+        if (self.barrier_pending) self.cutAtNewest();
+    }
+
+    /// An unrecordable call ran (§6.2): the next live keyframe becomes the
+    /// start of history, and the one due now is taken at the next
+    /// prologue that can carry one.
+    pub fn markBarrier(self: *History) void {
+        self.barrier_pending = true;
+        self.next_due = 0;
+    }
+
+    /// Every keyframe before the newest goes, and the log before it: the
+    /// replay from an older one would run the barrier's call again.
+    fn cutAtNewest(self: *History) void {
+        while (self.keyframes.items.len > 1) self.drop(0);
+        self.barrier_pending = false;
+        self.barrier = true;
     }
 
     /// Take a zoom keyframe of a scratch VM (§6.4): the periodic schedule
@@ -147,7 +180,14 @@ pub const History = struct {
         const bytes = try keyframeser.encodeSnapshot(self.gpa, vm);
         errdefer self.gpa.free(bytes);
         const units: u64 = @max(1, bytes.len / bytes_per_unit);
-        try self.add(.{ .step = vm.safepoint_seq, .bytes = bytes, .hits = try self.gpa.dupe(HitCount, hits), .zoom = zoom });
+        try self.add(.{
+            .step = vm.safepoint_seq,
+            .bytes = bytes,
+            .hits = try self.gpa.dupe(HitCount, hits),
+            .zoom = zoom,
+            // As `keyframeser.encodeSnapshot` records it.
+            .cursor = if (vm.effect_mode == .record) vm.effect_log.len() else vm.effect_cursor,
+        });
         return units;
     }
 
@@ -184,10 +224,32 @@ pub const History = struct {
     }
 
     fn drop(self: *History, ix: usize) void {
-        if (ix == 0) self.trimmed = true;
         const k = self.keyframes.orderedRemove(ix);
         self.keyframe_bytes -= k.cost();
         self.free(k);
+        if (ix == 0) {
+            self.trimmed = true;
+            self.trimLog();
+        }
+    }
+
+    /// Cut the log before the oldest keyframe's position, which nothing
+    /// reads any more (§6.3), unless a running scratch VM still does.
+    pub fn trimLog(self: *History) void {
+        if (self.keyframes.items.len == 0) return;
+        const upto = @min(self.keyframes.items[0].cursor, self.hold, self.log.len());
+        if (upto > self.log.base) self.log.dropBefore(upto);
+    }
+
+    /// A scratch VM that reads the log from `cursor` on is about to run.
+    pub fn holdLog(self: *History, cursor: usize) void {
+        self.hold = cursor;
+    }
+
+    /// The scratch VM is gone: the log may be cut again.
+    pub fn releaseLog(self: *History) void {
+        self.hold = std.math.maxInt(usize);
+        self.trimLog();
     }
 
     /// Bring `resident` under the budget (§6.3): drop the keyframe whose

@@ -227,3 +227,137 @@ test "doc 86 P4: detaching a recording session hands the VM its own log and mode
     try testing.expectEqual(limit, vm.effect_log_limit);
     try testing.expect(vm.effect_log_owned);
 }
+
+const clock_source =
+    \\local last = 0
+    \\for i = 1, 600 do
+    \\    last = os.clock()
+    \\end
+    \\return last
+;
+
+const CounterClock = struct {
+    next: i64 = 1000,
+    fn nowNs(ctx: *anyopaque) i64 {
+        const self: *CounterClock = @ptrCast(@alignCast(ctx));
+        self.next += 7;
+        return self.next;
+    }
+    fn install(self: *CounterClock, vm: *Vm) !void {
+        try vm.enableSystem(.{ .clock = true });
+        vm.setClockSource(.{ .ctx = self, .nowNs = &CounterClock.nowNs });
+    }
+};
+
+test "doc 86 P4: dropping the oldest keyframes cuts the log, and the rest still replay" {
+    const gpa = testing.allocator;
+    // The size of one keyframe, from a run with room to spare.
+    const one: usize = size: {
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var clock: CounterClock = .{};
+        try clock.install(&vm);
+        var prog = try Program.init(gpa, &vm, clock_source);
+        defer prog.deinit();
+        var script: Script = .{ .gpa = gpa, .decide = &testutil.alwaysContinue };
+        defer script.deinit();
+        var s: Session = undefined;
+        s.attach(gpa, &vm, script.driver(), .{ .history = recording(clock_source, 300) });
+        defer s.detach();
+        _ = try s.run(prog.chunk.proto);
+        try testing.expectEqual(@as(usize, 0), s.hist.?.log.base);
+        break :size s.hist.?.keyframes.items[0].bytes.len;
+    };
+
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var clock: CounterClock = .{};
+    try clock.install(&vm);
+    var prog = try Program.init(gpa, &vm, clock_source);
+    defer prog.deinit();
+    var script: Script = .{ .gpa = gpa, .decide = &testutil.alwaysContinue };
+    defer script.deinit();
+    var opts = recording(clock_source, 300);
+    opts.budget = 3 * one;
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{ .history = opts });
+    defer s.detach();
+    _ = try s.run(prog.chunk.proto);
+    const final = try keyframeser.encodeSnapshot(gpa, &vm);
+    defer gpa.free(final);
+
+    const h = &s.hist.?;
+    try testing.expect(h.trimmed);
+    try testing.expect(h.log.base > 0);
+    try testing.expectEqual(h.keyframes.items[0].cursor, h.log.base);
+    try testing.expect(h.keyframes.items.len >= 2);
+    for (h.keyframes.items) |k| {
+        const r = try keyframeser.restore(gpa, k.bytes, h.options.program, h.options.natives);
+        defer {
+            r.deinit();
+            gpa.destroy(r);
+        }
+        r.shareEffectLog(&h.log);
+        r.effect_mode = .replay;
+        try testing.expect((try r.exec()) == .finished);
+        const again = try keyframeser.encodeSnapshot(gpa, r);
+        defer gpa.free(again);
+        try testing.expectEqualSlices(u8, final, again);
+    }
+}
+
+test "doc 86 P4: an unrecordable call is a barrier, and history starts again after it" {
+    const gpa = testing.allocator;
+    const system = @import("../system.zig");
+    const FakeHost = @import("../interp_testutil.zig").FakeHost;
+    const source: [:0]const u8 =
+        \\local n = 0
+        \\for i = 1, 300 do n = n + i end
+        \\proc.run({'x', stdout = 'inherit'})
+        \\for i = 1, 300 do n = n + i end
+        \\return n
+    ;
+    var host = FakeHost.init(gpa);
+    defer host.deinit();
+    const stages = [_]system.ProcStage{.{ .status = .{ .exited = 0 }, .stderr = "" }};
+    host.proc_result = .{ .done = .{ .stages = &stages, .stdout = "", .timed_out = false, .truncated = false } };
+
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    try vm.enableSystem(.{ .proc = true });
+    vm.system = host.system();
+    var prog = try Program.init(gpa, &vm, source);
+    defer prog.deinit();
+    var script: Script = .{ .gpa = gpa, .decide = &testutil.alwaysContinue };
+    defer script.deinit();
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{ .history = recording(source, 150) });
+    defer s.detach();
+    _ = try s.run(prog.chunk.proto);
+    const final = try keyframeser.encodeSnapshot(gpa, &vm);
+    defer gpa.free(final);
+
+    // The call ran once, live, and was not recorded.
+    try testing.expectEqual(@as(usize, 1), host.proc_calls);
+    const h = &s.hist.?;
+    try testing.expect(h.barrier);
+    try testing.expect(!h.barrier_pending);
+    try testing.expect(h.keyframes.items[0].step > 0);
+    try testing.expectEqual(h.keyframes.items[0].cursor, h.log.base);
+    // Every keyframe left restores and replays to the same end, without
+    // running the call again.
+    for (h.keyframes.items) |k| {
+        const r = try keyframeser.restore(gpa, k.bytes, h.options.program, h.options.natives);
+        defer {
+            r.deinit();
+            gpa.destroy(r);
+        }
+        r.shareEffectLog(&h.log);
+        r.effect_mode = .replay;
+        try testing.expect((try r.exec()) == .finished);
+        const again = try keyframeser.encodeSnapshot(gpa, r);
+        defer gpa.free(again);
+        try testing.expectEqualSlices(u8, final, again);
+    }
+    try testing.expectEqual(@as(usize, 1), host.proc_calls);
+}

@@ -275,7 +275,9 @@ const Found = union(enum) {
 };
 
 fn startText(s: *Session) []const u8 {
-    return if (s.hist.?.trimmed) "the start of the history kept; earlier steps were dropped" else "the start of the program";
+    const h = &s.hist.?;
+    if (h.barrier) return "the start of the history kept: a call that cannot be recorded ran just before it, and earlier steps were dropped";
+    return if (h.trimmed) "the start of the history kept; earlier steps were dropped" else "the start of the program";
 }
 
 /// Scan keyframe intervals from the one before `first.until` back to the
@@ -330,8 +332,10 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
         else => return .{ .failed = try std.fmt.allocPrint(trip.arena.allocator(), "history: restoring the state at step {d} failed: {s}", .{ kf.step, @errorName(e) }) },
     };
     trip.vm = vm;
+    h.holdLog(kf.cursor);
     defer {
         dropScratch(s, trip);
+        h.releaseLog();
         s.hooks.flags.store(s.hooks.flags.load(.acquire) & ~Flags.scan, .release);
     }
     vm.shareEffectLog(&h.log);
@@ -454,6 +458,12 @@ fn zoomKeyframe(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto) Error!vo
     arm(s, trip);
 }
 
+/// A scratch VM reached an unrecordable call: history ends here, for what
+/// this replay was going to (§6.2).
+pub fn barrier(trip: *Trip) Error {
+    return rewind(trip, .{ .failed = "history: the replay reached a call that cannot be replayed (a barrier); the program is past it" });
+}
+
 fn rewind(trip: *Trip, p: Pending) Error {
     trip.pending = p;
     trip.rewinding = true;
@@ -529,8 +539,21 @@ pub fn check(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, pc: usize) 
 /// Forward in history reached the frontier: leave through `rewind`, with
 /// the stop the client should see there, if any.
 fn arrive(s: *Session, trip: *Trip, stop: ?Stop) Error {
-    _ = s;
+    if (s.hist.?.options.verify_frontier) verifyFrontier(s, trip);
     return rewind(trip, .{ .arrived = stop });
+}
+
+/// `verifyFrontier` (§6.4): the replay and the live run, at the same
+/// position, must have the same state. A position that cannot be captured
+/// (a raise in a native) is not compared.
+fn verifyFrontier(s: *Session, trip: *Trip) void {
+    const replayed = keyframeser.encodeSnapshot(s.gpa, trip.vm.?) catch return;
+    defer s.gpa.free(replayed);
+    const live = keyframeser.encodeSnapshot(s.gpa, s.vm) catch return;
+    defer s.gpa.free(live);
+    if (!std.mem.eql(u8, replayed, live)) {
+        console(s, "history: the replay differs from the live run at step {d} (this is a bug in the debugger)", .{trip.frontier.step});
+    }
 }
 
 /// Stop in the scratch VM, serve the client, and carry out its answer.

@@ -77,10 +77,24 @@ pub const Script = struct {
     /// What `followPlan` answers, one entry per stop; `continue` once it
     /// runs out.
     plan: []const Resume = &.{},
+    /// Every `console` message, in order.
+    console_lines: std.ArrayList([]u8) = .empty,
 
     pub fn driver(self: *Script) session_mod.Driver {
         if (self.driver_override) |d| return d;
-        return .{ .ctx = self, .stopped = &stopped, .requests = &requests, .breakpoint_changed = &breakpointChanged };
+        return .{ .ctx = self, .stopped = &stopped, .requests = &requests, .breakpoint_changed = &breakpointChanged, .console = &console };
+    }
+
+    fn console(ctx: *anyopaque, _: *Session, text: []const u8) void {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        const copy = self.gpa.dupe(u8, text) catch @panic("OOM in a test driver");
+        self.console_lines.append(self.gpa, copy) catch @panic("OOM in a test driver");
+    }
+
+    /// Whether some `console` message contains `needle`.
+    pub fn consoleHas(self: *const Script, needle: []const u8) bool {
+        for (self.console_lines.items) |l| if (std.mem.indexOf(u8, l, needle) != null) return true;
+        return false;
     }
 
     fn breakpointChanged(ctx: *anyopaque, _: *Session, bp: session_mod.Breakpoint) void {
@@ -126,9 +140,14 @@ pub const Script = struct {
     }
 
     pub fn deinit(self: *Script) void {
+        // Every test with history also checks `verify_frontier`'s verdict,
+        // when it asks for it.
+        if (self.consoleHas("the replay differs from the live run")) @panic("history: a replay differed from the live run");
         for (self.seen.items) |x| self.gpa.free(x.text);
         self.seen.deinit(self.gpa);
         self.changed.deinit(self.gpa);
+        for (self.console_lines.items) |l| self.gpa.free(l);
+        self.console_lines.deinit(self.gpa);
     }
 };
 

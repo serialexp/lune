@@ -21,6 +21,8 @@ pub const Capabilities = struct {
     supportsSteppingGranularity: bool = true,
     supportsTerminateRequest: bool = true,
     supportsExceptionInfoRequest: bool = true,
+    supportsStepBack: bool = true,
+    supportsLoadedSourcesRequest: bool = true,
     exceptionBreakpointFilters: []const ExceptionFilter = &exception_filters,
 };
 
@@ -44,6 +46,8 @@ pub const BreakpointEvent = struct {
 };
 
 pub const Thread = struct { id: u32, name: []const u8 };
+
+pub const LoadedSourcesBody = struct { sources: []const Source };
 
 pub const ThreadsBody = struct { threads: []const Thread };
 

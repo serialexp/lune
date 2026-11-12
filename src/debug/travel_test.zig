@@ -27,6 +27,7 @@ fn recording(source: []const u8, min_steps: u64) history.Options {
         .ratio = 0,
         .zoom_steps = 12,
         .budget = 64 << 20,
+        .verify_frontier = true,
     };
 }
 
@@ -86,6 +87,7 @@ test "doc 86 P4: stepBack returns through the lines, forward steps return to the
         try testing.expectEqual(w.history, got.history);
     }
     try testing.expect(script.seen.items[7].described);
+    try testing.expect(!script.consoleHas("differs"));
     // The program printed once, whatever was replayed.
     try testing.expectEqualStrings("2\n", sink.buffered());
 }
@@ -290,6 +292,7 @@ test "doc 86 P4: terminate in history ends the program" {
 }
 
 test "doc 86 P4: from the end after an uncaught error, back and forward return to the same end" {
+    // (verify_frontier is on: the replay must equal the live run at the end.)
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
@@ -311,4 +314,64 @@ test "doc 86 P4: from the end after an uncaught error, back and forward return t
     try testing.expectEqual(Reason.exception, items[0].reason);
     try testing.expectEqual(Reason.ended, items[items.len - 1].reason);
     try testing.expect(!items[items.len - 1].history);
+}
+
+test "doc 86 P4: history after a barrier starts at the barrier, and stepBack stops there" {
+    const gpa = testing.allocator;
+    const system = @import("../system.zig");
+    const FakeHost = @import("../interp_testutil.zig").FakeHost;
+    var host = FakeHost.init(gpa);
+    defer host.deinit();
+    const stages = [_]system.ProcStage{.{ .status = .{ .exited = 0 }, .stderr = "" }};
+    host.proc_result = .{ .done = .{ .stages = &stages, .stdout = "", .timed_out = false, .truncated = false } };
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    try vm.enableSystem(.{ .proc = true });
+    vm.system = host.system();
+    const source =
+        \\local a = 1
+        \\local b = a + 1
+        \\proc.run({'x', stdout = 'inherit'})
+        \\local c = b + 1
+        \\local d = c + 1
+        \\return d
+    ;
+    var prog = try Program.init(gpa, &vm, source);
+    defer prog.deinit();
+
+    const plan = [_]Resume{
+        step_over, step_over, step_over, step_over, // 2, 3, 4, 5 live
+        back_over,    back_over, // 4, then the start of the history kept
+        .@"continue",
+    };
+    var script: Script = .{ .gpa = gpa, .decide = &testutil.followPlan, .plan = &plan };
+    defer script.deinit();
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{ .stop_on_entry = true, .history = recording(source, 2) });
+    defer s.detach();
+    try testing.expectEqual(@as(i64, 4), (try s.run(prog.chunk.proto)).asInt());
+
+    const Want = struct { reason: Reason, line: u32, history: bool };
+    const want = [_]Want{
+        .{ .reason = .entry, .line = 1, .history = false },
+        .{ .reason = .step, .line = 2, .history = false },
+        .{ .reason = .step, .line = 3, .history = false },
+        .{ .reason = .step, .line = 4, .history = false },
+        .{ .reason = .step, .line = 5, .history = false },
+        .{ .reason = .step, .line = 4, .history = true },
+        .{ .reason = .entry, .line = 4, .history = true },
+        .{ .reason = .ended, .line = 0, .history = false },
+    };
+    try testing.expectEqual(want.len, script.seen.items.len);
+    for (want, script.seen.items, 0..) |w, got, i| {
+        errdefer std.debug.print("stop {d}: want {s} line {d} history {}, got {s} line {d} history {}\n", .{ i, @tagName(w.reason), w.line, w.history, @tagName(got.reason), got.line, got.history });
+        try testing.expectEqual(w.reason, got.reason);
+        try testing.expectEqual(w.line, got.line);
+        try testing.expectEqual(w.history, got.history);
+    }
+    try testing.expect(script.seen.items[6].described);
+    try testing.expect(!script.consoleHas("differs"));
+    try testing.expect(s.hist.?.barrier);
+    // The call ran once: replaying never ran it again.
+    try testing.expectEqual(@as(usize, 1), host.proc_calls);
 }

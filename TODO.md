@@ -43,6 +43,21 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
       10 ms each time. Measure it with a print-heavy program under the
       adapter before P7's budgets are set.
 
+## Debug history leftovers (doc 86 P4, noted 2026-11-13)
+
+- [ ] **`restart` is not served.** It needs `Adapter.Host` to hand the
+      adapter a fresh VM (and `supportsRestartRequest` advertised).
+- [ ] **A barrier takes a keyframe at the next capturable prologue.** A
+      program that polls `job:poll()` in a tight loop on a large heap takes
+      one per poll. Measure it in P7; a rate limit trades it for a longer
+      window past the barrier that cannot be reversed into.
+- [ ] **The scratch VM's `fresh` line-visit test is approximate after a
+      replay's visit reset** (static-predecessor fallback), so a `stepBack`
+      can differ from the live run's own line visits in rare loops. Find a
+      case, then make it exact.
+- [ ] **Keyframe cost and the keyframe ratio are unmeasured** (doc 86 Q-B,
+      P7): the 15% tier-0 budget is a calculation, not a measurement.
+
 ## JIT coverage: library calls by qualified name, heap values out of tables (doc 85)
 
 - [x] **`math.floor(x)` or `obj.name` in a hot loop never traced.** Fixed

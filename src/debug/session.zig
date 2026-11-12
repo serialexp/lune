@@ -363,6 +363,7 @@ pub const Session = struct {
                 .raise = &raise,
                 .protect_enter = &protectEnter,
                 .protect_leave = &protectLeave,
+                .barrier = &barrier,
             },
             .entry_pending = opts.stop_on_entry,
             .breakpoints = .init(gpa),
@@ -372,17 +373,23 @@ pub const Session = struct {
             .saved_effects = .{ .mode = vm.effect_mode, .limit = vm.effect_log_limit },
         };
         if (opts.stop_on_entry) self.hooks.flags.store(Flags.pause, .release);
-        if (opts.history) |ho| {
-            // Every effect goes into the session's log, with no cap: the
-            // history budget takes the cap's place (§6.2).
-            self.hist = .init(gpa, ho);
-            vm.shareEffectLog(&self.hist.?.log);
-            vm.effect_mode = .record;
-            vm.effect_log_limit = 0;
-            self.hooks.next_event_step = self.hist.?.next_due;
-        }
+        if (opts.history) |ho| self.startRecording(ho);
         vm.trace.raiseSuspend();
         vm.debug = &self.hooks;
+    }
+
+    /// Begin recording the run (§6): every effect goes into the session's
+    /// log, with no cap, since the history budget takes the cap's place
+    /// (§6.2). For a host that learns the program after `attach` (the
+    /// adapter at `launch`). The VM must not have run yet, and the session
+    /// must not already record.
+    pub fn startRecording(self: *Session, opts: history.Options) void {
+        std.debug.assert(self.hist == null);
+        self.hist = .init(self.gpa, opts);
+        self.vm.shareEffectLog(&self.hist.?.log);
+        self.vm.effect_mode = .record;
+        self.vm.effect_log_limit = 0;
+        self.hooks.next_event_step = self.hist.?.next_due;
     }
 
     /// Detach from the VM, which then runs undebugged again. Not while the
@@ -684,12 +691,22 @@ pub const Session = struct {
         }
     }
 
+    /// `Vm.beginBarrier`: an unrecordable native is about to run live.
+    fn barrier(ctx: *anyopaque, vm: *Vm) Error!void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.trip) |t| if (t.vm == vm) return travel.barrier(t);
+        const h = if (self.hist) |*h| h else return Error.ProcNotRecordable;
+        h.markBarrier();
+        self.hooks.next_event_step = h.next_due;
+    }
+
     /// Take the periodic keyframe (§6.3) if this prologue can carry one;
     /// else the next prologue is asked again, since `next_event_step` stays
     /// due.
     fn takeKeyframe(self: *Session, vm: *Vm, proto: *const Proto) Error!void {
         const h = &self.hist.?;
         if (!vm.canSuspendHere(proto) or vm.pending_error != null) return;
+        const was_pending = h.barrier_pending;
         var counts: std.ArrayList(history.HitCount) = .empty;
         defer counts.deinit(self.gpa);
         try self.breakpoints.hitCounts(self.gpa, &counts);
@@ -705,6 +722,11 @@ pub const Session = struct {
             },
         };
         self.hooks.next_event_step = h.next_due;
+        if (was_pending and !h.barrier_pending) {
+            var buf: [200]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "history: a call that cannot be recorded ran; history now starts at step {d}", .{vm.safepoint_seq}) catch "history: a call that cannot be recorded ran; history now starts after it";
+            if (self.driver.console) |f| f(self.driver.ctx, self, text);
+        }
     }
 
     /// The header id of the running coroutine, 0 for the main stack.
