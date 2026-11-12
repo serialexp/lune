@@ -312,3 +312,101 @@ test "doc 86 P2: terminate where a multiple-result call is pending leaves the VM
     defer again.deinit();
     try testing.expectEqual(@as(i64, 1), (try s.run(again.chunk.proto)).asInt());
 }
+
+test "doc 86 P2: a native xpcall handler that raises is a raise of its own" {
+    _ = try expectErrorStops(
+        \\local function bad() error("boom") end
+        \\local ok, e = xpcall(bad, error)
+        \\return e
+    , both, &.{
+        .{ .line = 1, .caught = true, .text = "boom" },
+        // The handler is a native: no frame of its own, so the stop is in
+        // the frame that was running, which the handler runs on top of.
+        .{ .line = 1, .caught = true, .text = "boom" },
+    });
+}
+
+test "doc 86 P2: a native __close that raises is a raise of its own" {
+    _ = try expectErrorStops(
+        \\local ok = pcall(function()
+        \\    local x <close> = setmetatable({}, { __close = error })
+        \\    return 1
+        \\end)
+        \\return ok
+    , both, &.{
+        .{ .line = 3, .caught = true, .text = "" },
+    });
+}
+
+test "doc 86 P2: a native coroutine body that raises stops at the resume that catches it" {
+    _ = try expectErrorStops(
+        \\local co = coroutine.create(error)
+        \\local ok, e = coroutine.resume(co, "in native co")
+        \\return e
+    , both, &.{
+        .{ .line = 2, .caught = true, .text = "in native co" },
+    });
+}
+
+test "doc 86 P2: a native wrap body that raises stops once, where the wrap function is called" {
+    _ = try expectErrorStops(
+        \\local f = coroutine.wrap(error)
+        \\f("in native wrap")
+    , both, &.{
+        .{ .line = 2, .caught = false, .text = "in native wrap" },
+    });
+}
+
+test "doc 86 P2: a native __close that raises while an error unwinds is a raise of its own" {
+    _ = try expectErrorStops(
+        \\local ok = pcall(function()
+        \\    local x <close> = setmetatable({}, { __close = error })
+        \\    error("first")
+        \\end)
+        \\return ok
+    , both, &.{
+        .{ .line = 3, .caught = true, .text = "first" },
+        .{ .line = 3, .caught = true, .text = "" },
+    });
+}
+
+fn evaluateThenStep(self: *Script, s: *Session, stop: Stop) Resume {
+    if (stop.reason != .exception) return .@"continue";
+    // The stop is in the resumer, so its local is readable, not the
+    // coroutine's (which has only the VM's own frame).
+    switch (s.evaluate("co ~= nil") catch @panic("evaluate failed")) {
+        .ok => |v| if (v.truthy()) {
+            self.n += 1;
+        },
+        .refused, .failed => {},
+    }
+    return .{ .step = .{ .kind = .over } };
+}
+
+test "doc 86 P2: a stop on the resumer's stack evaluates there, and steps from there" {
+    const gpa = testing.allocator;
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var prog = try Program.init(gpa, &vm,
+        \\local co = coroutine.create(error)
+        \\local ok, e = coroutine.resume(co, "in native co")
+        \\return e, co
+    );
+    defer prog.deinit();
+    var script: Script = .{ .gpa = gpa, .decide = &evaluateThenStep };
+    defer script.deinit();
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{});
+    defer s.detach();
+    s.setExceptionFilters(both);
+    _ = try s.run(prog.chunk.proto);
+    try testing.expectEqual(@as(usize, 1), script.n);
+    const seen = script.seen.items;
+    try testing.expectEqual(@as(usize, 3), seen.len);
+    try testing.expectEqual(Reason.exception, seen[0].reason);
+    try testing.expectEqual(@as(u32, 2), seen[0].line);
+    // Step over: the next line the resumer runs.
+    try testing.expectEqual(Reason.step, seen[1].reason);
+    try testing.expectEqual(@as(u32, 3), seen[1].line);
+    try testing.expectEqual(Reason.ended, seen[2].reason);
+}

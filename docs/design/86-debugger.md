@@ -454,9 +454,12 @@ breakpoint binds, the session sends a `breakpoint` event with reason
   visit begins (`session.LineVisits`). The test compares the activation
   (`CallFrame.call_seq` and proto) and pc of the previous prologue the
   check saw: a new visit is a change of line, or a pc at or before the
-  previous one (a back-edge). When the activation differs (entry, a
-  call returning, a coroutine resuming after its yield), the
-  instruction before this pc is taken as its predecessor. The tracker
+  previous one (a back-edge). The tracker keeps the last pc of each of
+  the 32 most recent activations, so a frame returned into (by a call,
+  or by a comparison metamethod, whose return may jump) is judged by the
+  instruction it really ran last. When the activation is not kept
+  (entry, a coroutine resuming after its yield, one older than that),
+  the instruction before this pc is taken as its predecessor. The tracker
   resets whenever every flag clears, since after that the check stops
   observing prologues. Stepping (§5.3) uses the same tracker.
 
@@ -569,6 +572,23 @@ faulting frames still live. The table's five sites collapse to two:
   (`pcall(error, "x")`) raises outside any dispatch. The hook gets the
   error value the call already holds, and the stop is at the `pcall`'s
   line.
+
+**Raises with no dispatch of their own (2026-11-13).** Three more places
+stop, all reached through the same hook:
+
+- **A native handler or `__close` that raises** (`xpcall(f, error)`,
+  `__close = error`) is a raise of its own, though no guest code ran
+  since the error that brought the site there. The three sites that call
+  a handler (`catchProtected`, `protectedCallSync`, `callClose`) call
+  `DebugHooks.onNativeRaise`, which fires when the callee is a native and
+  `DebugHooks.raises` did not move across the call (if it did, guest code
+  inside raised and was reported). The stop is in the frame that was
+  running: a native has no frame of its own.
+- **A coroutine whose body is a native** (`coroutine.create(error)`,
+  `coroutine.wrap(error)`) has only the VM's own frame. The stop is on
+  the nearest resumer's stack that has a frame of the program's, at the
+  resume (or the wrap function's call). `Location.thread` names the
+  stack, and a step from that stop is of that stack.
 
 **One stop per raise.** An error passes `catchExec` once per dispatch it
 propagates out of. `DebugHooks.raise_seen` is set when the hook sees a
@@ -1385,14 +1405,21 @@ Fixed without a failing run first: the empty-condition, re-sent-line and
 `idsAt` changes, the epoch and group-test changes. They were written
 together with their tests.
 
-Open (in TODO.md, Bart's call):
+Decided by Bart and fixed afterwards (2026-11-13):
 
-- **A Lua comparison metamethod can miss a line visit.** `LineVisits`
-  judges a frame it re-enters by the static predecessor `pc - 1`, but a
-  comparison metamethod returns into a branch that may jump. Reproduced.
-- **A native-bodied raise makes no exception stop** (`xpcall(f, error)`,
+- **A Lua comparison metamethod could miss a line visit.** `LineVisits`
+  judged a frame it re-entered by the static predecessor `pc - 1`, but a
+  comparison metamethod returns into a branch that may jump. Bart chose
+  an activation stack: `LineVisits` keeps the last pc of the 32 most
+  recent activations (§5.2).
+- **A native-bodied raise made no exception stop** (`xpcall(f, error)`,
   `coroutine.resume(coroutine.create(error), x)`, `coroutine.wrap(error)(x)`).
-  Reproduced. It widens §5.4's two hook sites.
+  Bart chose a boundary hook (§5.4, "Raises with no dispatch of their
+  own"). A `__close` that is a native and raises while an error unwinds
+  stops too.
+
+Open (in TODO.md):
+
 - **P6:** `capi.zig` treats `DebugTerminated` as fatal, and `runProtected`
   natives have no boundary raise hook.
 - **Seen, not changed:** `repeat` stops on its `repeat` line every pass,

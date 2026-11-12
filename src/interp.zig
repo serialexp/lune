@@ -866,6 +866,11 @@ pub const DebugHooks = struct {
     /// raise calls `raise` once. Cleared at the next prologue's `check`,
     /// since any error raised after guest code ran again is a new one.
     raise_seen: bool = false,
+    /// How many raises `raise` has been called for. A native a site calls
+    /// back into (an `xpcall` handler, a `__close`) raised on its own when
+    /// this has not moved across its call: guest code that raised leaves a
+    /// count behind, and the error then is not new.
+    raises: u64 = 0,
 
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
@@ -875,7 +880,19 @@ pub const DebugHooks = struct {
     pub fn onRaise(self: *DebugHooks, vm: *Vm, err: Error, raised: ?Value) void {
         if (self.raise_seen or !catchable(err)) return;
         self.markRaiseSeen();
+        self.raises +%= 1;
         self.raise(self.ctx, vm, err, raised);
+    }
+
+    /// A native that a site called (`handler`) raised `err` out of itself,
+    /// with no guest code between the error that brought the site here and
+    /// this one: a raise of its own, though `raise_seen` still holds. `seen`
+    /// is `raises` as it was before the call; if it moved, guest code raised
+    /// inside the call and the dispatch already reported it.
+    pub fn onNativeRaise(self: *DebugHooks, vm: *Vm, handler: Value, seen: u64, err: Error, raised: ?Value) void {
+        if (self.raises != seen or !(handler.isHeap() and handler.heapType() == .native)) return;
+        self.raise_seen = false;
+        self.onRaise(vm, err, raised);
     }
 
     /// The error about to be raised again was already seen (`raise_seen`).
@@ -4181,8 +4198,11 @@ pub const Vm = struct {
         const entry_depth = self.depth;
         const entry_top = self.stack_top;
         const entry_in_flight = entry_depth > 0 and self.frames[entry_depth - 1].in_flight;
+        const raises_before = if (self.debug) |d| d.raises else 0;
         _ = self.callValue(handler, &.{ v, err }, &.{}) catch |e| {
             if (!catchable(e)) return e;
+            // Doc 86 §5.4: a native `__close`'s own error.
+            if (self.debug) |d| d.onNativeRaise(self, handler, raises_before, e, null);
             const errval = self.pending_error orelse try self.synthErrorValue(e);
             self.pending_error = null;
             self.reg_top_pending = false;
@@ -4293,8 +4313,11 @@ pub const Vm = struct {
                 // `callValue` lays the handler's window above the faulting
                 // registers and marks the top faulting frame in flight for
                 // its run (doc 61 §4.4).
+                const raises_before = if (self.debug) |d| d.raises else 0;
                 n = self.callValue(h, &.{errval}, results) catch |herr| blk: {
                     if (!catchable(herr)) return herr;
+                    // Doc 86 §5.4: a native handler's own error.
+                    if (self.debug) |d| d.onNativeRaise(self, h, raises_before, herr, null);
                     self.pending_error = null;
                     if (results.len > 0) results[0] = try self.heap.internValue("error in error handling");
                     break :blk 1;
@@ -5066,11 +5089,15 @@ pub const Vm = struct {
             // sees where the error happened. `callValue` marks the faulting
             // top frame in flight for the run (doc 61 §4.4) and lays the
             // handler's window above them.
-            n = self.callValue(self.regGet(dst), &.{errval}, out) catch |herr| blk: {
+            const handler = self.regGet(dst);
+            const raises_before = if (self.debug) |d| d.raises else 0;
+            n = self.callValue(handler, &.{errval}, out) catch |herr| blk: {
                 // A non-catchable handler fault propagates unchanged, with
                 // the frames still live; a catchable one becomes the fixed
                 // message (the handler never runs twice).
                 if (!catchable(herr)) return herr;
+                // Doc 86 §5.4: a native handler's own error.
+                if (self.debug) |d| d.onNativeRaise(self, handler, raises_before, herr, null);
                 self.pending_error = null;
                 out[0] = try self.heap.internValue("error in error handling");
                 break :blk 1;

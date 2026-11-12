@@ -106,7 +106,7 @@ pub const Variable = struct {
 /// `variables`' `filter`.
 pub const Filter = enum { all, indexed, named };
 
-const FrameRef = struct {
+pub const FrameRef = struct {
     /// The coroutine whose stack holds the frame; null is the main stack.
     thread: ?*Thread,
     index: u32,
@@ -328,7 +328,7 @@ pub const Inspector = struct {
         return self.scopeAt(vm, h.frame);
     }
 
-    fn scopeAt(self: *const Inspector, vm: *Vm, fr: FrameRef) eval.Scope {
+    pub fn scopeAt(self: *const Inspector, vm: *Vm, fr: FrameRef) eval.Scope {
         const sv = self.stackView(vm, fr.thread);
         var sc = eval.Scope.ofStack(sv.frames, sv.tags, sv.payloads, fr.index, sv.live);
         sc.source = self.sourceOf(vm, sc.proto.id);

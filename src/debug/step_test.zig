@@ -365,3 +365,25 @@ test "doc 86 P2: step over a call that ends its statement stops on the next line
         ended(),
     });
 }
+
+test "doc 86 P2: a Lua comparison metamethod does not hide the visit to the line a jump lands on" {
+    // `y < x` is false, so the branch jumps to `r = r + 1`, which shares its
+    // line with the end of the body it skips. The metamethod ran in between;
+    // numbers (the second `if`) take the same path without it. Both stop.
+    try expectStops(
+        \\local mt = {__lt = function(a, b) return a.v < b.v end}
+        \\local x = setmetatable({v = 1}, mt)
+        \\local y = setmetatable({v = 2}, mt)
+        \\local r = 0
+        \\if y < x then
+        \\    r = 1 end r = r + 1
+        \\local p, q = 1, 2
+        \\if q < p then
+        \\    r = 1 end r = r + 1
+        \\return r
+    , &.{ 6, 9 }, &.{}, &.{
+        .{ .reason = .breakpoint, .line = 6 },
+        .{ .reason = .breakpoint, .line = 9 },
+        ended(),
+    });
+}

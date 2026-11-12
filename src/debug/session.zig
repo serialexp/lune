@@ -160,9 +160,13 @@ pub const Options = struct {
 pub const Location = struct {
     proto: *const Proto,
     pc: usize,
-    /// The frame's index in the running coroutine's frames: the top one,
-    /// except at an error raised inside the VM's own code, where it is the
-    /// topmost frame of the program's.
+    /// The stack the frame is on: the running coroutine (null is the main
+    /// stack), or, for an error a native coroutine body raised with no
+    /// frame of the program's of its own, the nearest resumer that has one.
+    thread: ?*coroutine.Thread,
+    /// The frame's index in that stack's frames: the top one, except at an
+    /// error raised inside the VM's own code, where it is the topmost frame
+    /// of the program's.
     frame: u32,
 
     /// The source line, or 0 for an instruction with no span.
@@ -177,38 +181,63 @@ pub const Location = struct {
 /// end`, where each pass is a new visit). A breakpoint stops at the start
 /// of a visit to its line, and so will a step.
 ///
+/// Each activation's last observed pc is kept while it is suspended in a
+/// call, so a frame that is returned into (by a call, or by a comparison
+/// metamethod, whose return may jump) is judged by the instruction it
+/// really ran last. The most recent `depth` activations are kept; an
+/// activation that is not found (new, a resumed coroutine, or older than
+/// that) falls back to the static predecessor, as does the first
+/// observation after `reset`.
+///
 /// The test sees only the prologues the check runs at, so `reset` must be
 /// called whenever the check stops running at every prologue (all flags
-/// cleared): the next observation then falls back to the static
-/// predecessor, as it does when a call returns into the frame.
+/// cleared).
 pub const LineVisits = struct {
-    /// The activation (`CallFrame.call_seq`, plus its proto, which a tail
-    /// call replaces in place) and pc of the last prologue observed.
-    last_seq: u64 = 0,
-    last_proto: ?*const Proto = null,
-    last_pc: usize = 0,
+    /// An activation (`CallFrame.call_seq`, plus its proto, which a tail
+    /// call replaces in place) and the pc of its last prologue observed.
+    const Entry = struct { seq: u64, proto: *const Proto, pc: usize };
+    const depth = 32;
+
+    entries: [depth]Entry = undefined,
+    len: usize = 0,
 
     pub fn reset(self: *LineVisits) void {
-        self.last_proto = null;
+        self.len = 0;
     }
 
     /// Observe the prologue of `pc` in activation `seq`, and say whether
     /// it starts a visit to its line.
     pub fn observe(self: *LineVisits, seq: u64, proto: *const Proto, pc: usize) bool {
         const line = lineOf(proto, pc);
-        const same = self.last_proto == proto and self.last_seq == seq;
+        // The activation, if kept: the callees above it have returned.
+        var found: ?usize = null;
+        var i = self.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.entries[i].seq == seq and self.entries[i].proto == proto) {
+                found = i;
+                break;
+            }
+        }
         const fresh = if (line == 0)
             false
-        else if (same)
-            pc <= self.last_pc or lineOf(proto, self.last_pc) != line
+        else if (found) |at|
+            pc <= self.entries[at].pc or lineOf(proto, self.entries[at].pc) != line
         else
-            // Entered the frame (pc 0), or came back to it from a call, a
-            // resumed coroutine's yield, or an unobserved stretch: the
-            // instruction before this one is its predecessor.
+            // Entered the frame (pc 0), or came back to it from a resumed
+            // coroutine's yield or an unobserved stretch: the instruction
+            // before this one is its predecessor.
             pc == 0 or lineOf(proto, pc - 1) != line;
-        self.last_seq = seq;
-        self.last_proto = proto;
-        self.last_pc = pc;
+        if (found) |at| {
+            self.len = at + 1;
+        } else {
+            if (self.len == depth) {
+                std.mem.copyForwards(Entry, self.entries[0 .. depth - 1], self.entries[1..depth]);
+                self.len = depth - 1;
+            }
+            self.len += 1;
+        }
+        self.entries[self.len - 1] = .{ .seq = seq, .proto = proto, .pc = pc };
         return fresh;
     }
 
@@ -326,8 +355,13 @@ pub const Session = struct {
         if (self.inspector.ended or (self.stopped_at == null and self.vm.depth == 0))
             return .{ .refused = "the program has ended" };
         _ = self.eval_arena.reset(.retain_capacity);
-        var scope: eval.Scope = if (self.stopped_at) |at| .ofFrame(self.vm, at.frame) else .top(self.vm);
-        scope.source = self.inspector.sourceOf(self.vm, scope.proto.id);
+        const scope: eval.Scope = if (self.stopped_at) |at|
+            self.inspector.scopeAt(self.vm, .{ .thread = at.thread, .index = at.frame })
+        else blk: {
+            var sc: eval.Scope = .top(self.vm);
+            sc.source = self.inspector.sourceOf(self.vm, sc.proto.id);
+            break :blk sc;
+        };
         const arena = self.eval_arena.allocator();
         return switch (expression) {
             .text => |t| eval.evaluate(arena, self.vm, scope, t),
@@ -531,7 +565,7 @@ pub const Session = struct {
             else
                 .step;
             self.entry_pending = false;
-            try self.stop(.{ .reason = reason, .hits = hits orelse &.{} }, .{ .proto = proto, .pc = pc, .frame = vm.depth - 1 });
+            try self.stop(.{ .reason = reason, .hits = hits orelse &.{} }, .{ .proto = proto, .pc = pc, .thread = vm.current, .frame = vm.depth - 1 });
         }
     }
 
@@ -629,23 +663,38 @@ pub const Session = struct {
         const caught = self.raiseCaught();
         if (!(if (caught) filters.caught else filters.uncaught)) return;
         // The topmost frame of the program's own code: an error a native
-        // raises from inside the VM's code (a coroutine's native body)
-        // stops at its caller. With none on this stack, there is nowhere
-        // to stop.
+        // raises from inside the VM's code stops at its caller. A
+        // coroutine whose body is a native has no frame of the program's
+        // of its own, so the stop is in the resumer's, at the resume that
+        // meets the error (or the wrap function's call). With none on the
+        // chain, there is nowhere to stop.
+        var owner: ?*coroutine.Thread = vm.current;
         const fi: u32 = blk: {
-            var i = vm.depth;
-            while (i > 0) {
-                i -= 1;
-                if (stoppable(vm.frames[i].closure.proto)) break :blk i;
+            while (true) {
+                const frames: []const interp.CallFrame = if (owner == vm.current)
+                    vm.frames[0..vm.depth]
+                else blk2: {
+                    const sv = coroutine.savedOf(vm, owner);
+                    break :blk2 sv.frames[0..sv.depth];
+                };
+                var i = frames.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (stoppable(frames[i].closure.proto)) break :blk @intCast(i);
+                }
+                const t = owner orelse return;
+                owner = t.resumer;
             }
-            return;
         };
-        const fr = &vm.frames[fi];
+        const fr = if (owner == vm.current) &vm.frames[fi] else &coroutine.savedOf(vm, owner).frames[fi];
+        // A resumer is inside its call: at the call, as `Scope.ofStack`
+        // places it, unless it is in flight.
+        const pc: usize = if (owner == vm.current or fr.in_flight) fr.pc else fr.pc -| 1;
         _ = self.stop_arena.reset(.retain_capacity);
         const a = self.stop_arena.allocator();
         const text = (if (value) |v| Vm.renderErrorValue(v, a) else vm.faultText(err, a)) catch "(out of memory describing the error)";
         const ex: Exception = .{ .text = text, .caught = caught, .err = err, .value = value orelse vm.pending_error };
-        self.stop(.{ .reason = .exception, .exception = ex }, .{ .proto = fr.closure.proto, .pc = fr.pc, .frame = fi }) catch |e| {
+        self.stop(.{ .reason = .exception, .exception = ex }, .{ .proto = fr.closure.proto, .pc = pc, .thread = owner, .frame = fi }) catch |e| {
             // The client ended the program. The catchers run as they would
             // undebugged; the next prologue, or `run`, ends it.
             std.debug.assert(e == Error.DebugTerminated);
@@ -700,7 +749,10 @@ pub const Session = struct {
         switch (r) {
             .@"continue" => {},
             .step => |st| {
-                self.stepping = .{ .step = st, .co = runningId(self.vm), .depth = self.vm.depth };
+                // The step is of the stack the stop is on, which an error a
+                // native coroutine body raised puts in its resumer.
+                const depth = if (at.thread == self.vm.current) self.vm.depth else coroutine.savedOf(self.vm, at.thread).depth;
+                self.stepping = .{ .step = st, .co = if (at.thread) |t| t.header.id else 0, .depth = depth };
                 _ = self.hooks.flags.fetchOr(Flags.step, .acq_rel);
             },
             .terminate => return Error.DebugTerminated,

@@ -4396,26 +4396,8 @@ test in `src/interp_phaseq_test.zig` and were dodged there, not fixed.
 
 ## Debugger review findings awaiting a decision (doc 86 P2, 2026-11-12)
 
-Reproduced by a failing probe each; the fix shape is Bart's call.
+The first two review items are fixed (doc 86 §14); these remain.
 
-- [ ] **A Lua `__lt`/`__le`/`__eq` metamethod comparison can miss a line visit.**
-      `LineVisits.observe` judges a frame re-entered after a call by the
-      *static* predecessor `pc - 1`. A comparison metamethod returns into
-      `cmpBranchTail`, which may jump, so the dynamic predecessor is the
-      compare, not `pc - 1`. `if y < x then\n  r = 1 end r = r + 1` with
-      tables and a Lua `__lt` (false) never stops a line-3 breakpoint at
-      `r = r + 1`; the same code with numbers does. Options: a stack of
-      suspended activations' last pcs in `LineVisits`; the VM reporting the
-      compare's pc on a metamethod return; or treating a return into a
-      compare as fresh.
-- [ ] **A native-bodied raise makes no exception stop.** `xpcall(f, error)`
-      (native message handler), `coroutine.resume(coroutine.create(error), "x")`
-      and `coroutine.wrap(error)("x")` raise with no Lua frame, so neither
-      raise hook runs. Only the first `error` of such a program stops.
-      Options: a raise hook at the boundary where the VM turns a native
-      error into a Lua-visible one (widens doc 86's "two hook sites"), or
-      document that natives raising straight out of a native body do not
-      stop.
 - [ ] **`capi.zig` treats `Error.DebugTerminated` as fatal** (poisons the
       embedded VM) and `runProtected` natives have no boundary raise hook.
       Both belong to P6 (embedding).
