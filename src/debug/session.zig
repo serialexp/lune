@@ -25,6 +25,7 @@ const compiler = @import("../compiler.zig");
 const breakpoints = @import("breakpoints.zig");
 const eval = @import("eval.zig");
 const inspect = @import("inspect.zig");
+const history = @import("history.zig");
 
 const Vm = interp.Vm;
 const Proto = bytecode.Proto;
@@ -153,6 +154,10 @@ pub const Breakpoint = breakpoints.Breakpoint;
 pub const Options = struct {
     /// Stop at the first stoppable point (DAP's `stopOnEntry`).
     stop_on_entry: bool = false,
+    /// Record the run and keep keyframes (§6), so the program can be taken
+    /// back. Null runs forward only. The VM then records every effect into
+    /// the session's log, and must not have run yet.
+    history: ?history.Options = null,
 };
 
 /// A stopped program's position: the instruction about to run, or the
@@ -276,6 +281,11 @@ pub const Session = struct {
     stop_arena: std.heap.ArenaAllocator,
     /// The references handed out while stopped, and the sources held.
     inspector: inspect.Inspector,
+    /// The log and keyframes (§6), when the session records.
+    hist: ?history.History = null,
+    /// The VM's effect mode and log limit before `attach`, which `detach`
+    /// puts back.
+    saved_effects: struct { mode: interp.EffectMode, limit: usize } = undefined,
 
     /// A protected call made in Zig: on coroutine `co` (a header id, 0 for
     /// the main stack), entered at frame depth `depth`.
@@ -312,8 +322,18 @@ pub const Session = struct {
             .eval_arena = .init(gpa),
             .stop_arena = .init(gpa),
             .inspector = .init(gpa),
+            .saved_effects = .{ .mode = vm.effect_mode, .limit = vm.effect_log_limit },
         };
         if (opts.stop_on_entry) self.hooks.flags.store(Flags.pause, .release);
+        if (opts.history) |ho| {
+            // Every effect goes into the session's log, with no cap: the
+            // history budget takes the cap's place (§6.2).
+            self.hist = .init(gpa, ho);
+            vm.shareEffectLog(&self.hist.?.log);
+            vm.effect_mode = .record;
+            vm.effect_log_limit = 0;
+            self.hooks.next_event_step = self.hist.?.next_due;
+        }
         vm.trace.raiseSuspend();
         vm.debug = &self.hooks;
     }
@@ -325,6 +345,16 @@ pub const Session = struct {
         std.debug.assert(self.vm.debug == &self.hooks);
         self.vm.debug = null;
         self.vm.trace.lowerSuspend();
+        if (self.hist) |*h| {
+            // The VM gets a log of its own back before the session's goes.
+            // Failing to allocate one leaves it sharing a log that is freed,
+            // so it must not run again.
+            self.vm.unshareEffectLog() catch @panic("out of memory detaching a recording session");
+            self.vm.effect_mode = self.saved_effects.mode;
+            self.vm.effect_log_limit = self.saved_effects.limit;
+            h.deinit();
+            self.hist = null;
+        }
         self.breakpoints.deinit();
         self.eval_arena.deinit();
         self.passing.deinit(self.gpa);
@@ -563,6 +593,7 @@ pub const Session = struct {
         std.debug.assert(vm.depth > 0 and vm.frames[vm.depth - 1].closure.proto == proto);
         const fresh = self.visits.observe(vm.frames[vm.depth - 1].call_seq, proto, pc);
         if (!stoppable(proto)) return;
+        if (self.hist) |*h| if (h.due(vm.safepoint_seq)) try self.takeKeyframe(vm, proto);
         var hits: ?[]const u32 = null;
         if (f & Flags.breakpoints != 0) {
             if (self.chunks_seen != vm.loaded_chunks.items.len) try self.syncChunks();
@@ -584,6 +615,29 @@ pub const Session = struct {
             self.entry_pending = false;
             try self.stop(.{ .reason = reason, .hits = hits orelse &.{} }, .{ .proto = proto, .pc = pc, .thread = vm.current, .frame = vm.depth - 1 });
         }
+    }
+
+    /// Take the periodic keyframe (§6.3) if this prologue can carry one;
+    /// else the next prologue is asked again, since `next_event_step` stays
+    /// due.
+    fn takeKeyframe(self: *Session, vm: *Vm, proto: *const Proto) Error!void {
+        const h = &self.hist.?;
+        if (!vm.canSuspendHere(proto) or vm.pending_error != null) return;
+        var counts: std.ArrayList(history.HitCount) = .empty;
+        defer counts.deinit(self.gpa);
+        try self.breakpoints.hitCounts(self.gpa, &counts);
+        h.capture(vm, counts.items) catch |e| switch (e) {
+            error.CaptureInsideNativeActivation => return,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                // Not worth ending the program for: try again later.
+                h.next_due = vm.safepoint_seq +| h.options.min_steps;
+                var buf: [160]u8 = undefined;
+                const text = std.fmt.bufPrint(&buf, "history: no keyframe at step {d}: {s}", .{ vm.safepoint_seq, @errorName(e) }) catch "history: a keyframe could not be taken";
+                if (self.driver.console) |f| f(self.driver.ctx, self, text);
+            },
+        };
+        self.hooks.next_event_step = h.next_due;
     }
 
     /// The header id of the running coroutine, 0 for the main stack.

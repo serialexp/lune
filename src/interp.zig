@@ -1833,6 +1833,17 @@ pub const Vm = struct {
         self.effect_log_owned = false;
     }
 
+    /// Give this VM a log of its own again, after `shareEffectLog`: the
+    /// shared one is left as it is, and its entries are not carried over.
+    pub fn unshareEffectLog(self: *Vm) std.mem.Allocator.Error!void {
+        if (self.effect_log_owned) return;
+        const own = try self.gpa.create(EffectLog);
+        own.* = .{};
+        self.effect_log = own;
+        self.effect_log_owned = true;
+        self.effect_cursor = 0;
+    }
+
     /// Frees the heap (and every object on it, including globals) and the
     /// register stack. Any `Value` returned by `run` that is a heap reference
     /// dangles after this — inspect results first.

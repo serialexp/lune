@@ -77,6 +77,9 @@ pub const HitCondition = union(enum) {
     }
 };
 
+/// A breakpoint's hit count at some step (a keyframe stores them, §5.2).
+pub const HitCount = struct { id: u32, hits: u64 };
+
 pub const Entry = struct {
     id: u32,
     req_line: u32,
@@ -289,6 +292,13 @@ pub const Table = struct {
         for (old, 0..) |e, i| if (!taken.isSet(i) and e.req_line == line) return i;
         for (old, 0..) |e, i| if (!taken.isSet(i) and e.verified and e.line == line) return i;
         return null;
+    }
+
+    /// Every breakpoint's hit count, appended to `out`.
+    pub fn hitCounts(self: *const Table, gpa: Allocator, out: *std.ArrayList(HitCount)) !void {
+        for (self.sources.items) |s| {
+            for (s.entries.items) |e| try out.append(gpa, .{ .id = e.id, .hits = e.hits });
+        }
     }
 
     /// The breakpoint `id`, while it is set. The pointer lives until the
