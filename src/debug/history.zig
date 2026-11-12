@@ -75,6 +75,10 @@ pub const History = struct {
     next_due: u64 = 0,
     /// Resident bytes of `keyframes`.
     keyframe_bytes: usize = 0,
+    /// The oldest keyframe is no longer the start of the program: older
+    /// ones were dropped to stay in the budget, or a barrier cut history
+    /// (§6.2, §6.3).
+    trimmed: bool = false,
 
     pub fn init(gpa: Allocator, options: Options) History {
         return .{ .gpa = gpa, .options = options, .next_due = 0 };
@@ -129,11 +133,22 @@ pub const History = struct {
     /// `error.CaptureInsideNativeActivation` where capture is refused, and
     /// leaves the history as it was.
     pub fn capture(self: *History, vm: *Vm, hits: []const HitCount) !void {
+        const units = try self.take(vm, hits, false);
+        self.next_due = vm.safepoint_seq +| @max(self.options.min_steps, self.options.ratio *| units);
+    }
+
+    /// Take a zoom keyframe of a scratch VM (§6.4): the periodic schedule
+    /// is the live run's, and is left alone.
+    pub fn captureZoom(self: *History, vm: *Vm, hits: []const HitCount) !void {
+        _ = try self.take(vm, hits, true);
+    }
+
+    fn take(self: *History, vm: *Vm, hits: []const HitCount, zoom: bool) !u64 {
         const bytes = try keyframeser.encodeSnapshot(self.gpa, vm);
         errdefer self.gpa.free(bytes);
-        try self.add(.{ .step = vm.safepoint_seq, .bytes = bytes, .hits = try self.gpa.dupe(HitCount, hits) });
         const units: u64 = @max(1, bytes.len / bytes_per_unit);
-        self.next_due = vm.safepoint_seq +| @max(self.options.min_steps, self.options.ratio *| units);
+        try self.add(.{ .step = vm.safepoint_seq, .bytes = bytes, .hits = try self.gpa.dupe(HitCount, hits), .zoom = zoom });
+        return units;
     }
 
     /// Add `k`, owned from here on, in step order, then thin to the budget.
@@ -169,6 +184,7 @@ pub const History = struct {
     }
 
     fn drop(self: *History, ix: usize) void {
+        if (ix == 0) self.trimmed = true;
         const k = self.keyframes.orderedRemove(ix);
         self.keyframe_bytes -= k.cost();
         self.free(k);

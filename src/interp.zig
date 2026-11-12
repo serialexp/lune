@@ -159,6 +159,11 @@ pub const Error = error{
     /// `terminate` or `disconnect`). Like `Exit`, an unwind no `pcall` may
     /// stop, and `run` leaves the VM idle and reusable.
     DebugTerminated,
+    /// Doc 86 §3.1: a debug session's scratch VM, replaying history, is
+    /// being dropped from inside its own stop (the client went further
+    /// back, or forward to the frontier). An unwind no `pcall` may stop,
+    /// which ends the scratch VM's `exec`; nothing resumes it.
+    DebugRewind,
 };
 
 /// Fixed VM register/call stack: every frame's register window is a slice of
@@ -3088,6 +3093,10 @@ pub const Vm = struct {
         };
         if (err == Error.DebugTerminated) return .{
             .message = try arena.dupe(u8, "the debugger ended the program"),
+            .self_located = true,
+        };
+        if (err == Error.DebugRewind) return .{
+            .message = try arena.dupe(u8, "the debugger moved the program back"),
             .self_located = true,
         };
         if (err == Error.Interrupted) return .{
@@ -13927,6 +13936,7 @@ pub fn narrowError(e: anyerror) Error {
         error.Exit => Error.Exit,
         error.Interrupted => Error.Interrupted,
         error.DebugTerminated => Error.DebugTerminated,
+        error.DebugRewind => Error.DebugRewind,
         else => Error.HostError,
     };
 }
@@ -13964,6 +13974,7 @@ pub fn catchable(e: Error) bool {
         Error.Exit,
         Error.Interrupted,
         Error.DebugTerminated,
+        Error.DebugRewind,
         // A top-level `run`/`start` contract violation — it can never surface inside
         // a `pcall`/`xpcall` (those don't re-enter top-level), so it is unreachable
         // here; classified not-catchable for completeness (doc 17, H-3 / 9-A(ii)).

@@ -42,6 +42,11 @@ pub const Seen = struct {
     line: u32,
     depth: u32,
     reentry: u16,
+    /// The VM's step count at the stop, and whether the stop was in history.
+    step: u64 = 0,
+    history: bool = false,
+    /// The stop's description, when it has one.
+    described: bool = false,
     /// The first breakpoint id the stop names, or 0.
     hit: u32 = 0,
     /// How many breakpoint ids it names.
@@ -100,11 +105,14 @@ pub const Script = struct {
         self.seen.append(self.gpa, .{
             .reason = stop.reason,
             .line = line,
-            .depth = s.vm.depth,
-            .reentry = s.vm.native_reentry_depth,
+            .step = s.cur().safepoint_seq,
+            .history = stop.in_history,
+            .described = stop.description != null,
+            .depth = s.cur().depth,
+            .reentry = s.cur().native_reentry_depth,
             .hit = if (stop.hits.len > 0) stop.hits[0] else 0,
             .hits = stop.hits.len,
-            .co = if (s.vm.current) |t| t.header.id else 0,
+            .co = if (s.cur().current) |t| t.header.id else 0,
             .text = if (stop.exception) |e| self.gpa.dupe(u8, e.text) catch @panic("OOM in a test driver") else "",
             .caught = if (stop.exception) |e| e.caught else false,
         }) catch @panic("OOM in a test driver");

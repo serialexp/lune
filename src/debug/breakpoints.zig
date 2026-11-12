@@ -225,6 +225,22 @@ pub const Table = struct {
         }
     }
 
+    /// Forget the chunks rooted at `roots` (a scratch VM's, about to be
+    /// freed), and bind every breakpoint again over the ones left.
+    pub fn forgetChunks(self: *Table, roots: []const *const Proto) !void {
+        var i = self.chunks.items.len;
+        while (i > 0) {
+            i -= 1;
+            for (roots) |r| {
+                if (self.chunks.items[i].root != r) continue;
+                self.gpa.free(self.chunks.items[i].sites);
+                _ = self.chunks.orderedRemove(i);
+                break;
+            }
+        }
+        try self.rebind();
+    }
+
     /// Replace the breakpoints of `source` with `requests`, and write each
     /// one's binding to `out` (same length, same order). A request for a
     /// line that already had a breakpoint keeps that breakpoint's id and
@@ -292,6 +308,20 @@ pub const Table = struct {
         for (old, 0..) |e, i| if (!taken.isSet(i) and e.req_line == line) return i;
         for (old, 0..) |e, i| if (!taken.isSet(i) and e.verified and e.line == line) return i;
         return null;
+    }
+
+    /// Set every breakpoint's hit count to its entry in `counts`, or 0
+    /// when it has none (a breakpoint set after those were taken).
+    pub fn setHitCounts(self: *Table, counts: []const HitCount) void {
+        for (self.sources.items) |s| {
+            for (s.entries.items) |*e| {
+                e.hits = 0;
+                for (counts) |c| if (c.id == e.id) {
+                    e.hits = c.hits;
+                    break;
+                };
+            }
+        }
     }
 
     /// Every breakpoint's hit count, appended to `out`.

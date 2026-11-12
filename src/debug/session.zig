@@ -26,6 +26,7 @@ const breakpoints = @import("breakpoints.zig");
 const eval = @import("eval.zig");
 const inspect = @import("inspect.zig");
 const history = @import("history.zig");
+const travel = @import("travel.zig");
 
 const Vm = interp.Vm;
 const Proto = bytecode.Proto;
@@ -47,6 +48,9 @@ pub const Flags = struct {
     pub const breakpoints: u32 = 1 << 3;
     /// A step is under way (`Session.stepping`).
     pub const step: u32 = 1 << 4;
+    /// A scratch VM is scanning history for a line visit or a stop (§6.5):
+    /// look at every prologue.
+    pub const scan: u32 = 1 << 6;
     /// The error in flight was seen (`DebugHooks.raise_seen`); the next
     /// prologue clears both.
     pub const raise_seen: u32 = interp.DebugHooks.flag_raise_seen;
@@ -70,6 +74,20 @@ pub const Reason = enum {
     ended,
 };
 
+/// A point in the run (§6.1): the step, and where in it. Positions order
+/// by step, then phase.
+pub const Position = struct {
+    step: u64,
+    phase: Phase,
+
+    pub const Phase = enum { prologue, raise, ended };
+
+    pub fn order(a: Position, b: Position) std.math.Order {
+        if (a.step != b.step) return std.math.order(a.step, b.step);
+        return std.math.order(@intFromEnum(a.phase), @intFromEnum(b.phase));
+    }
+};
+
 pub const Stop = struct {
     reason: Reason,
     /// How the program ended, for `.ended`: null when it returned.
@@ -79,6 +97,12 @@ pub const Stop = struct {
     hits: []const u32 = &.{},
     /// For `.exception`, the error. Valid during the stop only.
     exception: ?Exception = null,
+    /// Words for the client when the reason alone does not say enough: a
+    /// stop at the start of history says whether that is the start of the
+    /// program. Valid during the stop only.
+    description: ?[]const u8 = null,
+    /// The stop is in history, not at the live frontier (§3.1).
+    in_history: bool = false,
 };
 
 /// An error stop's error (DAP's `exceptionInfo`).
@@ -111,6 +135,20 @@ pub const Resume = union(enum) {
     step: Step,
     /// End the program, as `terminate` or `disconnect` does.
     terminate,
+    /// Go back (§6.5): to the latest earlier line visit, over calls unless
+    /// `Back.in`. Only a session with history.
+    back: Back,
+    /// Go back to the latest earlier breakpoint or error stop (§6.5), or
+    /// to the start of history.
+    reverse_continue,
+};
+
+/// DAP's `stepBack`.
+pub const Back = struct {
+    /// Reverse step in (`stepBackMode: "in"`): the latest earlier line
+    /// visit of any depth and coroutine.
+    in: bool = false,
+    granularity: Granularity = .line,
 };
 
 /// DAP's `stepIn`, `next` and `stepOut`.
@@ -283,13 +321,15 @@ pub const Session = struct {
     inspector: inspect.Inspector,
     /// The log and keyframes (§6), when the session records.
     hist: ?history.History = null,
+    /// Going back in history (§3.1), while the live VM waits in its stop.
+    trip: ?*travel.Trip = null,
     /// The VM's effect mode and log limit before `attach`, which `detach`
     /// puts back.
     saved_effects: struct { mode: interp.EffectMode, limit: usize } = undefined,
 
     /// A protected call made in Zig: on coroutine `co` (a header id, 0 for
     /// the main stack), entered at frame depth `depth`.
-    const Protect = struct { co: u32, depth: u32 };
+    pub const Protect = struct { co: u32, depth: u32 };
 
     /// Where a step started (§5.3): the coroutine `C` and the depth `D` of
     /// its frame. `C` is named by its header id, 0 for the main stack, so
@@ -300,6 +340,13 @@ pub const Session = struct {
         co: u32,
         depth: usize,
     };
+
+    /// The VM the client is looking at: a scratch VM replaying history while
+    /// the user is back in it (§3.1), else the live one.
+    pub fn cur(self: *Session) *Vm {
+        if (self.trip) |t| if (t.vm) |v| return v;
+        return self.vm;
+    }
 
     /// Attach to `vm`, which must be idle and not already debugged. The
     /// session must stay where it is until `detach` (the VM points at it).
@@ -379,23 +426,24 @@ pub const Session = struct {
 
     const Expression = union(enum) { text: []const u8, parsed: *const eval.Condition };
 
-    fn evaluateWith(self: *Session, expression: Expression) Error!eval.Outcome {
+    pub fn evaluateWith(self: *Session, expression: Expression) Error!eval.Outcome {
         // At the end stop no frame is left to read (after an error, the
         // VM's frames are the host's for its traceback, not the program's).
-        if (self.inspector.ended or (self.stopped_at == null and self.vm.depth == 0))
+        const vm = self.cur();
+        if (self.inspector.ended or (self.stopped_at == null and vm.depth == 0))
             return .{ .refused = "the program has ended" };
         _ = self.eval_arena.reset(.retain_capacity);
         const scope: eval.Scope = if (self.stopped_at) |at|
-            self.inspector.scopeAt(self.vm, .{ .thread = at.thread, .index = at.frame })
+            self.inspector.scopeAt(vm, .{ .thread = at.thread, .index = at.frame })
         else blk: {
-            var sc: eval.Scope = .top(self.vm);
-            sc.source = self.inspector.sourceOf(self.vm, sc.proto.id);
+            var sc: eval.Scope = .top(vm);
+            sc.source = self.inspector.sourceOf(vm, sc.proto.id);
             break :blk sc;
         };
         const arena = self.eval_arena.allocator();
         return switch (expression) {
-            .text => |t| eval.evaluate(arena, self.vm, scope, t),
-            .parsed => |p| eval.evaluateCondition(arena, self.vm, scope, p),
+            .text => |t| eval.evaluate(arena, vm, scope, t),
+            .parsed => |p| eval.evaluateCondition(arena, vm, scope, p),
         };
     }
 
@@ -414,22 +462,22 @@ pub const Session = struct {
 
     /// The main stack, and every coroutine that has not died.
     pub fn threads(self: *Session, arena: std.mem.Allocator) Error![]inspect.ThreadInfo {
-        return self.inspector.threads(self.vm, arena);
+        return self.inspector.threads(self.cur(), arena);
     }
 
     /// One page of a thread's stack, deepest frame first (§5.5).
     pub fn stackTrace(self: *Session, arena: std.mem.Allocator, thread_id: u32, start: u32, levels: u32) inspect.Error!inspect.StackPage {
-        return self.inspector.stackTrace(self.vm, arena, thread_id, start, levels);
+        return self.inspector.stackTrace(self.cur(), arena, thread_id, start, levels);
     }
 
     /// A frame's scopes: locals, upvalues and globals (§7.1).
     pub fn scopes(self: *Session, arena: std.mem.Allocator, frame: u32) inspect.Error![]inspect.ScopeInfo {
-        return self.inspector.scopes(self.vm, arena, frame);
+        return self.inspector.scopes(self.cur(), arena, frame);
     }
 
     /// The children of a scope or variable reference, paged (§7.2).
     pub fn variables(self: *Session, arena: std.mem.Allocator, ref: u32, filter: inspect.Filter, start: u32, count: u32) inspect.Error![]inspect.Variable {
-        return self.inspector.variables(self.vm, arena, ref, filter, start, count);
+        return self.inspector.variables(self.cur(), arena, ref, filter, start, count);
     }
 
     /// An evaluation's result as a variable, expandable like any other
@@ -444,9 +492,9 @@ pub const Session = struct {
     /// `evaluate` in the frame `frame` names (DAP's `frameId`), on any
     /// stack, not only the running one.
     pub fn evaluateIn(self: *Session, frame: u32, expression: []const u8) inspect.Error!eval.Outcome {
-        const scope = try self.inspector.scopeOf(self.vm, frame);
+        const scope = try self.inspector.scopeOf(self.cur(), frame);
         _ = self.eval_arena.reset(.retain_capacity);
-        return eval.evaluate(self.eval_arena.allocator(), self.vm, scope, expression);
+        return eval.evaluate(self.eval_arena.allocator(), self.cur(), scope, expression);
     }
 
     /// Run `proto` as the program, to its end, then make the end stop
@@ -530,7 +578,7 @@ pub const Session = struct {
     }
 
     /// Index the chunks the VM has compiled since the last call.
-    fn syncChunks(self: *Session) Error!void {
+    pub fn syncChunks(self: *Session) Error!void {
         if (self.vm.root_chunk) |rc| try self.addChunk(rc.chunk.proto);
         const loaded = self.vm.loaded_chunks.items;
         while (self.chunks_seen < loaded.len) {
@@ -558,18 +606,37 @@ pub const Session = struct {
             self.inspector.ended = false;
             self.inspector.clear();
         }
-        return self.driver.stopped(self.driver.ctx, self, .{ .reason = .ended, .err = err });
+        const s: Stop = .{ .reason = .ended, .err = err };
+        var r = self.driver.stopped(self.driver.ctx, self, s);
+        // The end is the frontier: going back from it explores history as
+        // from any stop (§6.5), and a way forward returns to it.
+        while ((r == .back or r == .reverse_continue) and self.hist != null) {
+            self.inspector.ended = false;
+            self.inspector.clear();
+            const out = travel.go(self, r, s, null) catch |e| switch (e) {
+                // A terminate the client chose in history.
+                Error.DebugTerminated => return .terminate,
+                else => return .@"continue",
+            };
+            self.inspector.ended = true;
+            switch (out) {
+                .stop => |again| r = self.driver.stopped(self.driver.ctx, self, again),
+                .resumed => |next| r = next,
+            }
+        }
+        return r;
     }
 
     /// A point the program may stop at (§5.1): any prologue outside the
     /// VM's own code. A native's re-entry is stoppable, because a stop is
     /// in place; a keyframe suspend's `canSuspendHere` is not the test.
-    fn stoppable(proto: *const Proto) bool {
+    pub fn stoppable(proto: *const Proto) bool {
         return !proto.system and proto.id != coroutine.native_body_proto_id;
     }
 
     fn check(ctx: *anyopaque, vm: *Vm, proto: *const Proto, pc: usize) Error!void {
         const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.trip) |t| if (t.vm != null) return travel.check(self, t, vm, proto, pc);
         std.debug.assert(vm == self.vm);
         var f = self.hooks.flags.load(.acquire);
         if (f & Flags.raise_seen != 0) {
@@ -641,14 +708,14 @@ pub const Session = struct {
     }
 
     /// The header id of the running coroutine, 0 for the main stack.
-    fn runningId(vm: *const Vm) u32 {
+    pub fn runningId(vm: *const Vm) u32 {
         return if (vm.current) |t| t.header.id else 0;
     }
 
     /// Whether coroutine `id` is on the running chain: it runs, or it is
     /// `normal`, waiting on a coroutine it resumed. Walks the live chain
     /// only, so it never touches a coroutine that has died.
-    fn onChain(vm: *const Vm, id: u32) bool {
+    pub fn onChain(vm: *const Vm, id: u32) bool {
         if (id == 0) return true; // the main stack is the chain's root
         var t = vm.current;
         while (t) |th| : (t = th.resumer) {
@@ -659,9 +726,9 @@ pub const Session = struct {
 
     /// Whether the step under way stops at this stoppable pc (§5.3).
     /// `fresh` says whether the pc starts a line visit.
-    fn stepDone(self: *Session, fresh: bool) bool {
+    pub fn stepDone(self: *Session, fresh: bool) bool {
         const s = self.stepping orelse return false;
-        const vm = self.vm;
+        const vm = self.cur();
         const visit = fresh or s.step.granularity == .instruction;
         if (runningId(vm) != s.co) {
             // C yielded, finished or died out to its resumer: stop at the
@@ -682,7 +749,7 @@ pub const Session = struct {
 
     /// The breakpoints among `ids` that stop: those whose condition holds
     /// and whose hit condition admits this hit. Null for none.
-    fn admit(self: *Session, ids: []const u32) Error!?[]const u32 {
+    pub fn admit(self: *Session, ids: []const u32) Error!?[]const u32 {
         self.passing.clearRetainingCapacity();
         for (ids) |id| {
             const e = self.breakpoints.entry(id) orelse continue;
@@ -728,11 +795,29 @@ pub const Session = struct {
     /// frames still live. Stop if the filters admit it.
     fn raise(ctx: *anyopaque, vm: *Vm, err: Error, value: ?Value) void {
         const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.trip) |t| if (t.vm != null) return travel.raise(self, t, vm, err, value);
         std.debug.assert(vm == self.vm);
+        _ = self.stop_arena.reset(.retain_capacity);
+        const site = self.raiseSite(vm, self.stop_arena.allocator(), err, value) orelse return;
+        self.stop(.{ .reason = .exception, .exception = site.ex }, site.at) catch |e| {
+            // The client ended the program. The catchers run as they would
+            // undebugged; the next prologue, or `run`, ends it.
+            std.debug.assert(e == Error.DebugTerminated);
+            self.requestTerminate();
+        };
+    }
+
+    /// An error stop's site: what `exceptionInfo` says, and where it stops.
+    pub const RaiseStop = struct { ex: Exception, at: Location };
+
+    /// Whether the exception filters admit the error `err` that is leaving
+    /// an instruction or a native in `vm`, and where it would stop. The
+    /// text is allocated in `a`.
+    pub fn raiseSite(self: *Session, vm: *Vm, a: std.mem.Allocator, err: Error, value: ?Value) ?RaiseStop {
         const filters = self.exception_filters;
-        if (!filters.caught and !filters.uncaught) return;
-        const caught = self.raiseCaught();
-        if (!(if (caught) filters.caught else filters.uncaught)) return;
+        if (!filters.caught and !filters.uncaught) return null;
+        const caught = self.raiseCaught(vm);
+        if (!(if (caught) filters.caught else filters.uncaught)) return null;
         // The topmost frame of the program's own code: an error a native
         // raises from inside the VM's code stops at its caller. A
         // coroutine whose body is a native has no frame of the program's
@@ -753,7 +838,7 @@ pub const Session = struct {
                     i -= 1;
                     if (stoppable(frames[i].closure.proto)) break :blk @intCast(i);
                 }
-                const t = owner orelse return;
+                const t = owner orelse return null;
                 owner = t.resumer;
             }
         };
@@ -761,16 +846,9 @@ pub const Session = struct {
         // A resumer is inside its call: at the call, as `Scope.ofStack`
         // places it, unless it is in flight.
         const pc: usize = if (owner == vm.current or fr.in_flight) fr.pc else fr.pc -| 1;
-        _ = self.stop_arena.reset(.retain_capacity);
-        const a = self.stop_arena.allocator();
         const text = (if (value) |v| Vm.renderErrorValue(v, a) else vm.faultText(err, a)) catch "(out of memory describing the error)";
         const ex: Exception = .{ .text = text, .caught = caught, .err = err, .value = value orelse vm.pending_error };
-        self.stop(.{ .reason = .exception, .exception = ex }, .{ .proto = fr.closure.proto, .pc = pc, .thread = owner, .frame = fi }) catch |e| {
-            // The client ended the program. The catchers run as they would
-            // undebugged; the next prologue, or `run`, ends it.
-            std.debug.assert(e == Error.DebugTerminated);
-            self.requestTerminate();
-        };
+        return .{ .ex = ex, .at = .{ .proto = fr.closure.proto, .pc = pc, .thread = owner, .frame = fi } };
     }
 
     /// Whether something will catch the error in flight (§5.4). It walks
@@ -780,8 +858,7 @@ pub const Session = struct {
     /// neither dies of it, and its resume returns it, which is a catch;
     /// a `wrap` function raises it again in the resumer, where the walk
     /// goes on. Reads frames only.
-    fn raiseCaught(self: *Session) bool {
-        const vm = self.vm;
+    fn raiseCaught(self: *Session, vm: *Vm) bool {
         var ctx: ?*coroutine.Thread = vm.current;
         while (true) {
             const id: u32 = if (ctx) |t| t.header.id else 0;
@@ -814,11 +891,28 @@ pub const Session = struct {
         self.stepping = null;
         _ = self.hooks.flags.fetchAnd(~Flags.step, .acq_rel);
         self.stopped_at = at;
-        const r = self.driver.stopped(self.driver.ctx, self, s);
+        var r = self.driver.stopped(self.driver.ctx, self, s);
+        // Going back leaves this stop standing: its frames stay live while
+        // history is explored, and it is the frontier (§3.1).
+        while (r == .back or r == .reverse_continue) {
+            if (self.hist == null) {
+                r = .@"continue";
+                break;
+            }
+            self.stopped_at = null;
+            self.inspector.clear();
+            const out = try travel.go(self, r, s, at);
+            self.stopped_at = at;
+            switch (out) {
+                .stop => |again| r = self.driver.stopped(self.driver.ctx, self, again),
+                .resumed => |next| r = next,
+            }
+        }
         self.stopped_at = null;
         self.inspector.clear();
         switch (r) {
             .@"continue" => {},
+            .back, .reverse_continue => unreachable,
             .step => |st| {
                 // The step is of the stack the stop is on, which an error a
                 // native coroutine body raised puts in its resumer.
