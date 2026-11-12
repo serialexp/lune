@@ -1,8 +1,8 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0, P1 and P2 landed; P3–P7 outstanding
+Status: partial — P0 to P3 landed; P4–P7 outstanding
 Owner: Bart
-Last updated: 2026-11-12
+Last updated: 2026-11-13
 
 ## Implementation status
 
@@ -94,12 +94,29 @@ everything inside them is checked.
     One shows that inspecting everything at every stop leaves the step
     count and the final snapshot bytes unchanged.
 
+- [x] **P3 — `mahina dap`** (§8). `src/dap/`, with `mahina dap` in
+  `main.zig`. How it differs from the plan is in §8.1's follow-up.
+  - [x] The DAP envelope (`wire.zig`) and the message bodies (`types.zig`).
+  - [x] The adapter (`adapter.zig`), which does no I/O: initialize,
+    launch, `configurationDone`, breakpoints (conditions, hit counts,
+    pending ones that bind at launch), exception filters, threads, pause,
+    continue, the three steps with granularity, stack trace, scopes,
+    variables, evaluate with expandable results, `exceptionInfo`,
+    `disconnect` and `terminate`. Program output goes to `output` events.
+    Tests are in `src/dap/adapter_test.zig`: a scripted client that reacts
+    to each message.
+  - [x] The stdio host (`stdio.zig`): a reader thread that wakes the
+    running program through `Session.notifyRequests`, and the descriptors
+    moved off fds 0 and 1 so a program cannot reach the protocol. The
+    program's stdin is a file (`RealSystem.stdin_file`). A test runs the
+    real `mahina dap` over pipes (`tests/cli_stdio_test.zig`).
+
 ### Outstanding
 
-- [ ] **P3 — `mahina dap`** (§8). The DAP server on stdio, with the full
-  lifecycle (initialize, configuration, disconnect and terminate) and a
-  post-exit stop. Program output goes to `output` events, and stdin comes
-  from a file.
+- [ ] **P3 leftovers.** `restart`, `loadedSources` and `source` are not
+  served, and `supportsStepBack` is not advertised, until P4 gives them
+  something to do. The end of the program is not a stop yet (§8.1's
+  follow-up); the history of P4 is what it stops on.
 - [ ] **P4 — history and reverse** (§6). The live VM records into the
   session log, with adaptive keyframes under the 1 GB budget. Scratch VMs
   replay history. This phase adds `stepBack`, `reverseContinue`, zoom-in
@@ -681,9 +698,7 @@ Scratch-VM replays are P4.
 - **Frame pcs.** A frame below the top is placed at its call instruction
   (`pc - 1`), as a traceback places it, so liveness and names are those of
   the call. The earlier `Scope.ofFrame` used the return address there.
-- **Not covered yet.** Step requests aimed at a coroutine that is not
-  running (the message in the bullet above) are the transport's (P3).
-  Typed arrays and grid rows list no children.
+- **Not covered yet.** Typed arrays and grid rows list no children.
 
 ### 5.6 Why tier 0 (D3)
 
@@ -1069,6 +1084,65 @@ never changes the heap, the step counter or the logs. The `watch`,
   - `exceptionBreakpointFilters` (§5.4).
 - **Debugger notices** use output category `console`. Program output uses
   `stdout` and `stderr`.
+
+**As built (P3, 2026-11-13).** `src/dap.zig` is the hub. `adapter.zig` does
+no I/O: a `Host` supplies the receive, the send, the clock, the program's
+text and the VM's configuration, so the same adapter runs under
+`stdio.zig` and under the scripted client of `adapter_test.zig`.
+
+- **Three contexts, one thread.** The adapter and the VM share a thread.
+  Outside a run (before the run starts, and after the program ended) it
+  receives and dispatches. While the program runs, `Driver.requests` serves
+  `setBreakpoints`, `setExceptionBreakpoints`, `threads`, `pause`,
+  `configurationDone`, `disconnect` and `terminate`, and answers anything
+  else with "the program is running". At a stop, `Driver.stopped` serves
+  everything and waits for the request that resumes.
+- **When the run starts.** The run starts when both `launch` and
+  `configurationDone` have arrived, in either order. `launch` compiles the
+  program and loads its chunk into the session (`Session.load`), so
+  breakpoints set earlier are verified in `launch`'s wake, with a
+  `breakpoint` event of reason `changed`, before any code runs.
+- **Wakeups.** The reader thread calls `Session.notifyRequests` while it
+  holds the queue's lock, and `Host.watch` sets and clears the session under
+  the same lock, so the reader never touches a session that was let go.
+- **Descriptors.** `isolate` duplicates fds 0 and 1 to private
+  close-on-exec descriptors for the protocol, then makes fd 1 a copy of
+  stderr and fd 0 the empty device. A child of `proc.run` cannot write into
+  or read from the protocol. On Windows the protocol stays on the standard
+  handles.
+- **Output.** `Vm.out` and `Vm.err` are sinks that turn writes into `output`
+  events. A write goes out at once past 8 KiB, otherwise after 10 ms: the
+  sink sets `Flags.requests` and the request hook sends what has waited long
+  enough, so a program that prints and then loops does not hold its output
+  back. Everything goes out at each stop and at the end, a write to one
+  stream sends the other's pending text first so their order holds, and
+  bytes that are not UTF-8 become U+FFFD.
+- **Stdin.** The `stdin` launch member names a file, else the empty device.
+  It is read as an ordinary file by `RealSystem`, not through the recorded
+  `file_read_op` effect (P4's concern).
+- **End of the program.** There is no post-exit stop yet, since nothing
+  could be stepped back into. `exited` follows the run, with the program's
+  status (`os.exit`'s, 1 for an uncaught error whose report goes to stderr as
+  the CLI prints it, else 0; 0 when the client ended it), then `terminated`.
+  A `disconnect` is answered first and the two events follow when the
+  program has unwound.
+- **Capabilities.** The response lists `supportsConfigurationDoneRequest`,
+  conditional and hit-conditional breakpoints, `supportsEvaluateForHovers`,
+  `supportsSteppingGranularity`, `supportsTerminateRequest`,
+  `supportsExceptionInfoRequest` and the two exception filters. The three
+  the list above names that are missing (`supportsStepBack`,
+  `supportsRestartRequest`, `supportsLoadedSourcesRequest`) wait for the
+  features behind them.
+- **Launch members.** `program`, `args`, `cwd` (the process changes to it),
+  `stdin`, `system` and `stopOnEntry` are acted on. A relative `program` is
+  joined to `cwd` and otherwise used as given, and the breakpoints match
+  it as the chunk name, so a client should send absolute paths. The history
+  members (`historyBudget`, `stepBackMode`, `verifyFrontier`) and unknown
+  ones are ignored until P4.
+- **Not covered.** A pause or terminate does not wake a blocking host call
+  (Q-C). `variables` and `stackTrace` take client-supplied paging numbers;
+  the one arithmetic that could overflow on them (`varargs` paging) now
+  saturates.
 
 ### 8.2 Launch configuration (D13)
 

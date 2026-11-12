@@ -24,6 +24,25 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
       it. It must land before the JIT runs in a debug session. Decided by
       Bart, 2026-11-12.
 
+## Debug adapter leftovers (doc 86 P3, noted 2026-11-13)
+
+- [ ] **Breakpoints in `require`d modules are matched by exact chunk name.**
+      `setBreakpoints` hands the session the client's `source.path`, and a
+      chunk is found by comparing that string with its chunk name. The
+      program's own chunk is named by `launch`'s resolved path, so it
+      matches an absolute client path. Check what chunk name `require` and
+      `dofile` give a module (relative, resolved, or as written) and make
+      the adapter normalise both sides the same way, or the client's
+      breakpoints in modules stay pending.
+- [ ] **A `hover` evaluate while the program runs is refused.** Only
+      `threads` is served while running (§8.1 follow-up). If a client turns
+      out to send hover requests mid-run, a refusal per hover is noisy.
+- [ ] **The output flush costs a request check per prologue while output
+      is pending.** The sink sets `Flags.requests` until the 10 ms are up,
+      so a program printing in a tight loop pays the check cost for those
+      10 ms each time. Measure it with a print-heavy program under the
+      adapter before P7's budgets are set.
+
 ## JIT coverage: library calls by qualified name, heap values out of tables (doc 85)
 
 - [x] **`math.floor(x)` or `obj.name` in a hot loop never traced.** Fixed
