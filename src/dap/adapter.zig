@@ -124,6 +124,12 @@ pub const Host = struct {
     /// it could not, leaving `vm` as it was. A host that leaves this null
     /// does not offer `restart`.
     renew: ?*const fn (ctx: *anyopaque, vm: *Vm) ?[]const u8 = null,
+    /// The working directory the program runs in, absolute and allocated
+    /// with `gpa`, asked for once `configure` has applied `cwd`. A chunk
+    /// named by a relative path (`require` finds `./mod.mah`) is resolved
+    /// against it, so its breakpoints and frames use the path a client
+    /// sends. Null, or a null answer, leaves such names as they are.
+    cwd: ?*const fn (ctx: *anyopaque, gpa: Allocator) ?[]u8 = null,
 };
 
 const Context = enum { idle, running, stopped };
@@ -272,6 +278,8 @@ pub const Adapter = struct {
     /// `breakpoint` events are held back: a restart reports only the
     /// bindings it changed.
     quiet_breakpoints: bool = false,
+    /// The program's working directory (`Host.cwd`), owned.
+    base_dir: ?[]u8 = null,
 
     /// Build the adapter in place (the session points back at it, so it must
     /// not move) and attach to `vm`, which must be idle.
@@ -291,6 +299,7 @@ pub const Adapter = struct {
             .requests = &onRequests,
             .breakpoint_changed = &onBreakpointChanged,
             .console = &onConsole,
+            .source_name = &sourceName,
         }, .{});
         vm.out = &self.out.writer;
         vm.err = &self.err.writer;
@@ -303,6 +312,7 @@ pub const Adapter = struct {
         if (self.program) |*p| p.deinit(self.gpa);
         if (self.launch_args) |b| self.gpa.free(b);
         if (self.pending_restart) |r| if (r.args) |b| self.gpa.free(b);
+        if (self.base_dir) |b| self.gpa.free(b);
         self.out.pending.deinit(self.gpa);
         self.err.pending.deinit(self.gpa);
         self.arena.deinit();
@@ -752,6 +762,8 @@ pub const Adapter = struct {
         else
             debug.history.default_budget;
         if (self.host.configure(self.host.ctx, self.vm, cfg)) |why| return why;
+        if (self.base_dir) |b| self.gpa.free(b);
+        self.base_dir = if (self.host.cwd) |f| f(self.host.ctx, self.gpa) else null;
         const source = self.host.read_file(self.host.ctx, self.gpa, path) orelse
             return try std.fmt.allocPrint(a, "cannot read {s}", .{path});
         if (self.compile(path, source)) |why| {
@@ -841,7 +853,10 @@ pub const Adapter = struct {
         const Args = struct { source: types.Source = .{}, breakpoints: []const SourceBreakpoint = &.{} };
         const a = self.arena.allocator();
         const args = wire.decodeArgs(Args, a, req) catch return self.fail(req, "setBreakpoints: the arguments are malformed");
-        const source = args.source.path orelse args.source.name orelse return self.fail(req, "setBreakpoints needs a source");
+        const source = if (args.source.path) |p|
+            try self.clientPath(a, p)
+        else
+            args.source.name orelse return self.fail(req, "setBreakpoints needs a source");
         const reqs = try a.alloc(BreakpointRequest, args.breakpoints.len);
         for (args.breakpoints, reqs) |b, *r| r.* = .{
             .line = self.toLine(b.line),
@@ -991,9 +1006,30 @@ pub const Adapter = struct {
     fn toSource(self: *Adapter, c: inspect.ChunkSource) Allocator.Error!types.Source {
         const a = self.arena.allocator();
         const clean = try lossy(a, c.name);
-        if (clean.len == 0 or clean[0] == '=' or clean[0] == '[' or clean[0] == '<')
-            return .{ .name = clean, .sourceReference = c.first + 1 };
-        return .{ .name = std.fs.path.basename(clean), .path = clean };
+        if (!namesFile(clean)) return .{ .name = clean, .sourceReference = c.first + 1 };
+        const path = try self.clientPath(a, clean);
+        return .{ .name = std.fs.path.basename(path), .path = path };
+    }
+
+    /// Whether a chunk name is a file's path, not `=stdin`,
+    /// `[string "..."]` or `<...>`.
+    fn namesFile(name: []const u8) bool {
+        return !(name.len == 0 or name[0] == '=' or name[0] == '[' or name[0] == '<');
+    }
+
+    /// A file name as the client names it: absolute (against the program's
+    /// working directory) and normalised. Any other name is kept.
+    fn clientPath(self: *const Adapter, gpa: Allocator, name: []const u8) Allocator.Error![]u8 {
+        if (!namesFile(name)) return gpa.dupe(u8, name);
+        if (std.fs.path.isAbsolute(name)) return std.fs.path.resolveAlloc(gpa, &.{name});
+        const base = self.base_dir orelse return gpa.dupe(u8, name);
+        return std.fs.path.resolveAlloc(gpa, &.{ base, name });
+    }
+
+    /// `Driver.source_name`: breakpoints are set under client paths.
+    fn sourceName(ctx: *anyopaque, gpa: Allocator, chunk: []const u8) Allocator.Error![]u8 {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        return self.clientPath(gpa, chunk);
     }
 
     fn step(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {

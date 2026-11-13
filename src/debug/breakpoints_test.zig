@@ -386,6 +386,41 @@ test "doc 86 P2: the breakpoint table leaks and double-frees nothing when an all
     try testing.checkAllAllocationFailures(gpa, tableUnderFailure, .{prog.chunk.proto});
 }
 
+/// A transport's naming: every chunk lives under `/work/`.
+fn underWork(_: *anyopaque, gpa: std.mem.Allocator, chunk: []const u8) std.mem.Allocator.Error![]u8 {
+    return std.mem.concat(gpa, u8, &.{ "/work/", chunk });
+}
+
+fn tableWithNames(gpa: std.mem.Allocator, root: *const @import("../bytecode.zig").Proto) !void {
+    var t = table_mod.Table.init(gpa);
+    defer t.deinit();
+    var dummy: u8 = 0;
+    t.names = .{ .ctx = &dummy, .of = &underWork };
+    var out: [2]Breakpoint = undefined;
+    // Set under the chunk's own name: it never binds.
+    try t.set("main", &.{.{ .line = 3 }}, out[0..1]);
+    try t.set("/work/main", &.{.{ .line = 3 }}, out[1..2]);
+    try t.addChunk(root, null);
+    var views: std.ArrayList(Breakpoint) = .empty;
+    defer views.deinit(gpa);
+    try t.views(gpa, &views);
+    try testing.expectEqual(@as(usize, 2), views.items.len);
+    for (views.items) |v| try testing.expectEqual(v.id == out[1].id, v.verified);
+    // Binding again over the known chunks (a later `set`) names it the same.
+    try t.set("/work/main", &.{.{ .line = 5 }}, out[1..2]);
+    try testing.expect(out[1].verified);
+}
+
+test "doc 86 P5: a transport's names bind a chunk under the path its client sends, and nothing leaks when an allocation fails" {
+    const gpa = testing.allocator;
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var prog = try Program.init(gpa, &vm, "local s = 0\nfor i = 1, 3 do\n    s = s + i\nend\nreturn s");
+    defer prog.deinit();
+    try tableWithNames(gpa, prog.chunk.proto);
+    try testing.checkAllAllocationFailures(gpa, tableWithNames, .{prog.chunk.proto});
+}
+
 fn resetInCallback(ctx: *anyopaque, s: *Session, bp: Breakpoint) void {
     const script: *Script = @ptrCast(@alignCast(ctx));
     script.changed.append(script.gpa, bp) catch @panic("OOM in a test driver");

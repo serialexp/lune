@@ -1,0 +1,25 @@
+{"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsEvaluateForHovers":true,"supportsSteppingGranularity":true,"supportsTerminateRequest":true,"supportsExceptionInfoRequest":true,"supportsStepBack":true,"supportsLoadedSourcesRequest":true,"supportsRestartRequest":true,"exceptionBreakpointFilters":[{"filter":"uncaught","label":"Uncaught errors","default":true},{"filter":"caught","label":"Errors caught by pcall, xpcall or a coroutine resume","default":false}]}}
+{"type":"event","event":"initialized"}
+{"type":"response","request_seq":2,"success":true,"command":"launch"}
+{"type":"response","request_seq":3,"success":true,"command":"setBreakpoints","body":{"breakpoints":[{"id":1,"verified":false,"line":4}]}}
+{"type":"response","request_seq":4,"success":true,"command":"setBreakpoints","body":{"breakpoints":[{"id":2,"verified":true,"line":4},{"id":3,"verified":true,"line":6}]}}
+{"type":"response","request_seq":5,"success":true,"command":"configurationDone"}
+{"type":"event","event":"breakpoint","body":{"reason":"changed","breakpoint":{"id":1,"verified":true,"line":4}}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":6,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"double","source":{"name":"bp_mod.mah","path":"$DIR/bp_mod.mah"},"line":4,"column":12},{"id":2,"name":"main chunk","source":{"name":"breakpoints.mah","path":"$DIR/breakpoints.mah"},"line":4,"column":30}],"totalFrames":2}}
+{"type":"response","request_seq":7,"success":true,"command":"evaluate","body":{"result":"2","type":"number","variablesReference":0}}
+{"type":"response","request_seq":8,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[2]}}
+{"type":"response","request_seq":9,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":3,"name":"main chunk","source":{"name":"breakpoints.mah","path":"$DIR/breakpoints.mah"},"line":4,"column":13}],"totalFrames":1}}
+{"type":"response","request_seq":10,"success":true,"command":"evaluate","body":{"result":"4","type":"number","variablesReference":0}}
+{"type":"response","request_seq":11,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[3]}}
+{"type":"response","request_seq":12,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":4,"name":"main chunk","source":{"name":"breakpoints.mah","path":"$DIR/breakpoints.mah"},"line":6,"column":1}],"totalFrames":1}}
+{"type":"response","request_seq":13,"success":true,"command":"setBreakpoints","body":{"breakpoints":[]}}
+{"type":"response","request_seq":14,"success":true,"command":"setBreakpoints","body":{"breakpoints":[]}}
+{"type":"response","request_seq":15,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"stdout","output":"30\n"}}
+{"type":"event","event":"exited","body":{"exitCode":0}}
+{"type":"event","event":"terminated"}
+{"type":"response","request_seq":16,"success":true,"command":"disconnect"}
+exit 0

@@ -721,7 +721,7 @@ fn dapMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
     defer env.aio_host.deinit();
     defer env.real_sys.deinit();
     defer if (env.stdin) |f| f.close(init.io);
-    return mahina.dap.stdio.run(gpa, &vm, channel, .{ .ctx = &env, .configure = DapEnv.configure, .renew = DapEnv.renew }, .{}) catch |err| {
+    return mahina.dap.stdio.run(gpa, init.io, &vm, channel, .{ .ctx = &env, .configure = DapEnv.configure, .renew = DapEnv.renew }, .{}) catch |err| {
         mahina.io.eprint("mahina dap: error: {s}\n", .{@errorName(err)});
         return 1;
     };

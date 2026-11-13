@@ -1,11 +1,13 @@
 //! The stdio host of the debug adapter (doc 86 §8.1): the thread and I/O
 //! side of the sans-IO `adapter.zig`.
 //!
-//! Two threads. The **reader** (spawned) reads bytes, frames them and queues
-//! the bodies; whenever it queues one it calls `Session.notifyRequests`, so a
+//! Two threads. The **reader** (a concurrent task on the caller's `Io`)
+//! reads bytes, frames them and queues the bodies; whenever it queues one it calls `Session.notifyRequests`, so a
 //! running program comes to take it at its next prologue. The **adapter** (the
 //! caller's thread) runs the VM and serves the queue. Only the adapter thread
-//! touches the VM, the session and the output.
+//! touches the VM, the session and the output. When the adapter is done the
+//! reader is canceled, which interrupts a `read` a client holds open, and
+//! joined: nothing of the transport outlives `run`.
 //!
 //! The protocol owns stdin and stdout, which a debugged program must not
 //! reach: `isolate` moves the protocol onto private descriptors first, and
@@ -97,8 +99,8 @@ fn dupPrivate(fd: posix.fd_t) !posix.fd_t {
 
 // ---- the queue -----------------------------------------------------------
 
-/// State shared by the two threads. Reference counted: the reader may be
-/// blocked in `read` when the adapter is done, and must outlive it safely.
+/// State shared by the two threads. `run` owns it and frees it once the
+/// reader has been joined.
 const Shared = struct {
     gpa: Allocator,
     io: Io,
@@ -118,13 +120,11 @@ const Shared = struct {
     session: ?*debug.Session = null,
     cfg: Config,
     channel: Channel,
-    refs: std.atomic.Value(u32) = .init(2),
 
-    fn release(self: *Shared) void {
-        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+    /// Free what is still queued. Only once the reader has been joined.
+    fn deinit(self: *Shared) void {
         for (self.queue.items[self.head..]) |b| self.gpa.free(b);
         self.queue.deinit(self.gpa);
-        self.gpa.destroy(self);
     }
 
     fn lock(self: *Shared) void {
@@ -188,10 +188,13 @@ const Shared = struct {
 };
 
 fn readerMain(sh: *Shared) void {
-    defer sh.release();
-    readLoop(sh) catch |e| {
-        var buf: [96]u8 = undefined;
-        sh.cfg.log(std.fmt.bufPrint(&buf, "input stopped: {s}", .{@errorName(e)}) catch "input stopped");
+    readLoop(sh) catch |e| switch (e) {
+        // The adapter is done and stopped the reader.
+        error.Canceled => {},
+        else => {
+            var buf: [96]u8 = undefined;
+            sh.cfg.log(std.fmt.bufPrint(&buf, "input stopped: {s}", .{@errorName(e)}) catch "input stopped");
+        },
     };
     sh.closeInput();
 }
@@ -249,6 +252,7 @@ const Host = struct {
             .read_file = readFile,
             .configure = configure,
             .renew = if (self.hooks.renew != null) renew else null,
+            .cwd = cwd,
         };
     }
 
@@ -299,6 +303,13 @@ const Host = struct {
         return self.hooks.configure(self.hooks.ctx, vm, cfg);
     }
 
+    fn cwd(ctx: *anyopaque, gpa: Allocator) ?[]u8 {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        const z = std.process.currentPathAlloc(self.sh.io, gpa) catch return null;
+        defer gpa.free(z);
+        return gpa.dupe(u8, z) catch null;
+    }
+
     fn renew(ctx: *anyopaque, vm: *interp.Vm) ?[]const u8 {
         const self: *Host = @ptrCast(@alignCast(ctx));
         return self.hooks.renew.?(self.hooks.ctx, vm);
@@ -308,20 +319,20 @@ const Host = struct {
 /// Run the adapter on `channel` until the client disconnects or goes away.
 /// Returns the process exit code. `vm` must be idle and outlive the call;
 /// `gpa` must be thread-safe (the reader allocates what the adapter frees).
-pub fn run(gpa: Allocator, vm: *interp.Vm, channel: Channel, hooks: Hooks, cfg: Config) !u8 {
-    const sh = try gpa.create(Shared);
-    sh.* = .{ .gpa = gpa, .io = io_mod.hostIo(), .cfg = cfg, .channel = channel };
-    // The adapter's reference is released on the way out; if the thread can't
-    // start, both are.
-    defer sh.release();
-    const reader = std.Thread.spawn(.{}, readerMain, .{sh}) catch {
-        sh.release();
-        return error.ThreadSpawnFailed;
-    };
-    // The reader may be blocked in `read` for good (a client that holds the
-    // pipe open), so it is detached; `Shared` is reference counted for that.
-    reader.detach();
-    defer sh.stop();
+/// `io` must run concurrent tasks (the process's `std.process.Init.io`): the
+/// reader is one.
+pub fn run(gpa: Allocator, io: Io, vm: *interp.Vm, channel: Channel, hooks: Hooks, cfg: Config) !u8 {
+    var shared: Shared = .{ .gpa = gpa, .io = io, .cfg = cfg, .channel = channel };
+    const sh = &shared;
+    defer sh.deinit();
+    var reader = io.concurrent(readerMain, .{sh}) catch return error.ThreadSpawnFailed;
+    defer {
+        // A reader waiting for room sees the stop; one blocked in `read`
+        // (a client that keeps the pipe open) is interrupted. Either way it
+        // is joined before `shared` goes.
+        sh.stop();
+        reader.cancel(io);
+    }
 
     var host: Host = .{ .sh = sh, .hooks = hooks };
     defer host.frame.deinit(gpa);

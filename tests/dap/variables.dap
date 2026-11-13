@@ -1,0 +1,40 @@
+# Variables: a table's array part paged by position, its large hash part
+# as groups of slots, a group expanded, nested tables, and the start/count
+# paging DAP clients use.
+> initialize {}
+< event initialized
+> launch {"program":"$DIR/variables.mah","history":false}
+< response launch
+> setBreakpoints {"source":{"path":"$DIR/variables.mah"},"breakpoints":[{"line":15}]}
+< response setBreakpoints
+> configurationDone {}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> scopes {"frameId":$stackTrace.body.stackFrames.0.id}
+< response scopes
+> variables {"variablesReference":$scopes.body.scopes.0.variablesReference}
+< response variables
+# `big`: its indexed part, a page of it, then its named part (groups).
+> variables {"variablesReference":$variables.body.variables.0.variablesReference,"filter":"indexed","start":100,"count":3}
+< response variables
+# (Each child is named from the last `variables` answer, so the locals
+# are asked for again before the next.)
+> variables {"variablesReference":$scopes.body.scopes.0.variablesReference}
+< response variables
+> variables {"variablesReference":$variables.body.variables.0.variablesReference,"filter":"named"}
+< response variables
+# The first group of the hash part.
+> variables {"variablesReference":$variables.body.variables.0.variablesReference,"start":0,"count":2}
+< response variables
+> variables {"variablesReference":$scopes.body.scopes.0.variablesReference}
+< response variables
+# `nested`, then its `inner`.
+> variables {"variablesReference":$variables.body.variables.1.variablesReference}
+< response variables
+> variables {"variablesReference":$variables.body.variables.0.variablesReference}
+< response variables
+> continue {}
+< event terminated
+> disconnect {}
+< response disconnect

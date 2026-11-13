@@ -1,0 +1,27 @@
+# A call that cannot be recorded (a process that writes to the adapter's
+# own stdout) runs live: history starts again after it, and stepping back
+# stops at that start.
+> initialize {}
+< event initialized
+> launch {"program":"$DIR/barrier.mah","system":"proc","verifyFrontier":true}
+< response launch
+> setBreakpoints {"source":{"path":"$DIR/barrier.mah"},"breakpoints":[{"line":7}]}
+< response setBreakpoints
+> configurationDone {}
+< event stopped
+> stepBack {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> stepBack {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> continue {}
+< event stopped
+> continue {}
+< event stopped
+> continue {}
+< event terminated
+> disconnect {}
+< response disconnect

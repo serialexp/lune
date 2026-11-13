@@ -1,0 +1,86 @@
+# Each step kind from the entry: over (through a loop), in through a
+# `return f(x)` call, out of it, into a coroutine, and one instruction. (A
+# one-line loop, which stops on every pass, is not a formatted shape; the
+# session's own tests pin it.)
+> initialize {}
+< event initialized
+> launch {"program":"$DIR/stepping.mah","stopOnEntry":true,"history":false}
+< response launch
+> configurationDone {}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+# The loop's header, then its body on each of three passes, then out of it.
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> next {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+# Into tail, then into inner through `return inner(x)` (mahina has no
+# tail calls, so tail's frame stays), and out to tail's line; out of tail
+# the stop is the next line, since nothing of the calling line is left.
+> stepIn {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1}
+< response stackTrace
+> stepIn {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1}
+< response stackTrace
+> stepOut {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1}
+< response stackTrace
+> stepOut {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1}
+< response stackTrace
+# Into `co()`: the stop is on the coroutine's own thread, and only that
+# thread steps.
+> stepIn {"threadId":1}
+< event stopped
+> stackTrace {"threadId":$stopped.body.threadId}
+< response stackTrace
+> next {"threadId":1}
+< response next
+> next {"threadId":$stopped.body.threadId,"granularity":"instruction"}
+< event stopped
+> stackTrace {"threadId":$stopped.body.threadId,"levels":1}
+< response stackTrace
+# Over the `yield`: the coroutine suspends, so the step ends in the code
+# that resumed it.
+> next {"threadId":$stopped.body.threadId}
+< event stopped
+> stackTrace {"threadId":$stopped.body.threadId}
+< response stackTrace
+> continue {}
+< event terminated
+> disconnect {}
+< response disconnect

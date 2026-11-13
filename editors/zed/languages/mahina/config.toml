@@ -1,6 +1,7 @@
 name = "Mahina"
 grammar = "mahina"
 path_suffixes = ["mah"]
+debuggers = ["mahina"]
 line_comments = ["-- "]
 block_comment = { start = "--[[ ", prefix = "", end = "]]", tab_size = 0 }
 autoclose_before = ";:.,=}])>"

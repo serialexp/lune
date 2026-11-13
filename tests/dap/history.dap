@@ -1,0 +1,53 @@
+# History across keyframes, with verifyFrontier on (a replay that differs
+# from the live run says so on the console). A breakpoint that stops every
+# 20000th pass: three live stops, back to the 2nd and 1st (hit counts in
+# replay), forward to the present; then the end stop, back from it and on.
+> initialize {}
+< event initialized
+> launch {"program":"$DIR/history.mah","verifyFrontier":true}
+< response launch
+> setBreakpoints {"source":{"path":"$DIR/history.mah"},"breakpoints":[{"line":3,"hitCondition":"% 20000"}]}
+< response setBreakpoints
+> configurationDone {}
+< event stopped
+> continue {}
+< event stopped
+> continue {}
+< event stopped
+> evaluate {"expression":"i","context":"watch"}
+< response evaluate
+> reverseContinue {"threadId":1}
+< event stopped
+> evaluate {"expression":"i","context":"watch"}
+< response evaluate
+> reverseContinue {"threadId":1}
+< event stopped
+> evaluate {"expression":"i","context":"watch"}
+< response evaluate
+> continue {}
+< event stopped
+> evaluate {"expression":"i","context":"watch"}
+< response evaluate
+> continue {}
+< event stopped
+> evaluate {"expression":"i","context":"watch"}
+< response evaluate
+# On to the end; back two lines, then forward to the end again.
+> continue {}
+< event stopped
+> stepBack {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> stepBack {"threadId":1}
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> evaluate {"expression":"s","frameId":$stackTrace.body.stackFrames.0.id}
+< response evaluate
+> continue {}
+< event stopped
+> continue {}
+< event terminated
+> disconnect {}
+< response disconnect

@@ -17,3 +17,6 @@ bench/embed/.cache/
 
 # JUnit fragments and the merged unit-test report (doc 79)
 test-results/
+
+# A DAP transcript that differs from its .out, left to read (tests/dap_test.zig)
+tests/dap/*.out.actual

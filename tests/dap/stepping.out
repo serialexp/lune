@@ -1,0 +1,58 @@
+{"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsEvaluateForHovers":true,"supportsSteppingGranularity":true,"supportsTerminateRequest":true,"supportsExceptionInfoRequest":true,"supportsStepBack":true,"supportsLoadedSourcesRequest":true,"supportsRestartRequest":true,"exceptionBreakpointFilters":[{"filter":"uncaught","label":"Uncaught errors","default":true},{"filter":"caught","label":"Errors caught by pcall, xpcall or a coroutine resume","default":false}]}}
+{"type":"event","event":"initialized"}
+{"type":"response","request_seq":2,"success":true,"command":"launch"}
+{"type":"response","request_seq":3,"success":true,"command":"configurationDone"}
+{"type":"event","event":"stopped","body":{"reason":"entry","description":"Paused on entry","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":4,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":1,"column":1}],"totalFrames":1}}
+{"type":"response","request_seq":5,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":6,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":2,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":5,"column":1}],"totalFrames":1}}
+{"type":"response","request_seq":7,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":8,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":3,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":9,"column":12}],"totalFrames":1}}
+{"type":"response","request_seq":9,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":10,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":4,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":13,"column":11}],"totalFrames":1}}
+{"type":"response","request_seq":11,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":12,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":5,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":14,"column":9}],"totalFrames":1}}
+{"type":"response","request_seq":13,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":14,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":6,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":15,"column":9}],"totalFrames":1}}
+{"type":"response","request_seq":15,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":16,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":7,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":15,"column":9}],"totalFrames":1}}
+{"type":"response","request_seq":17,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":18,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":8,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":15,"column":9}],"totalFrames":1}}
+{"type":"response","request_seq":19,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":20,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":9,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":17,"column":11}],"totalFrames":1}}
+{"type":"response","request_seq":21,"success":true,"command":"stepIn"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":22,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":10,"name":"tail","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":6,"column":12},{"id":11,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":17,"column":16}],"totalFrames":2}}
+{"type":"response","request_seq":23,"success":true,"command":"stepIn"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":24,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":12,"name":"inner","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":2,"column":12},{"id":13,"name":"tail","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":6,"column":18},{"id":14,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":17,"column":16}],"totalFrames":3}}
+{"type":"response","request_seq":25,"success":true,"command":"stepOut"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":26,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":15,"name":"tail","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":6,"column":18},{"id":16,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":17,"column":16}],"totalFrames":2}}
+{"type":"response","request_seq":27,"success":true,"command":"stepOut"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":28,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":17,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":18,"column":11}],"totalFrames":1}}
+{"type":"response","request_seq":29,"success":true,"command":"stepIn"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":332,"allThreadsStopped":true}}
+{"type":"response","request_seq":30,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":18,"name":"anonymous","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":10,"column":5},{"id":19,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":18,"column":11}],"totalFrames":2}}
+{"type":"response","request_seq":31,"success":false,"command":"next","message":"only the running coroutine can be stepped"}
+{"type":"response","request_seq":32,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":332,"allThreadsStopped":true}}
+{"type":"response","request_seq":33,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":20,"name":"anonymous","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":10,"column":5}],"totalFrames":2}}
+{"type":"response","request_seq":34,"success":true,"command":"next"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":35,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":21,"name":"main chunk","source":{"name":"stepping.mah","path":"$DIR/stepping.mah"},"line":19,"column":11}],"totalFrames":1}}
+{"type":"response","request_seq":36,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"stdout","output":"7\t1\t2\n"}}
+{"type":"event","event":"exited","body":{"exitCode":0}}
+{"type":"event","event":"terminated"}
+{"type":"response","request_seq":37,"success":true,"command":"disconnect"}
+exit 0

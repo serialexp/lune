@@ -1,0 +1,37 @@
+# Error stops: with the `caught` filter, each caught raise (an error()
+# call, a runtime error in an instruction, a native body), then the
+# uncaught one; exceptionInfo at each. Without history the end is no stop.
+> initialize {}
+< event initialized
+> launch {"program":"$DIR/errors.mah","history":false}
+< response launch
+> setExceptionBreakpoints {"filters":["uncaught","caught"]}
+< response setExceptionBreakpoints
+> configurationDone {}
+< event stopped
+> exceptionInfo {"threadId":1}
+< response exceptionInfo
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> continue {}
+< event stopped
+> exceptionInfo {"threadId":1}
+< response exceptionInfo
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> continue {}
+< event stopped
+> exceptionInfo {"threadId":1}
+< response exceptionInfo
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> continue {}
+< event stopped
+> exceptionInfo {"threadId":1}
+< response exceptionInfo
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> continue {}
+< event terminated
+> disconnect {}
+< response disconnect

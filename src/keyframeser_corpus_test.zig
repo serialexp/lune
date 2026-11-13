@@ -2,7 +2,9 @@
 //!
 //! Every program under `tests/` (a `.lua` or `.mah` file; `build.zig` embeds
 //! them as the `program_corpus` module, so a new program joins without a list
-//! to keep) is recorded once, uninterrupted, against a fake clock, a fixed
+//! to keep) except the debug adapter's fixtures (`tests/dap/`, which run under
+//! `mahina dap` with the system groups their scripts launch them with, and
+//! some of which end in an uncaught error on purpose) is recorded once, uninterrupted, against a fake clock, a fixed
 //! seed and a fake environment. Then, for several cut steps k spread over the run, a VM replays the
 //! recording to k and stops, the keyframe captured there is restored into a
 //! fresh VM, and that VM replays on to the end. It must match the recording:
@@ -28,6 +30,9 @@ const io = @import("io.zig");
 const Diagnostics = @import("diag.zig").Diagnostics;
 const Vm = interp.Vm;
 const EffectLog = interp.EffectLog;
+
+/// The debug adapter's fixtures, which are not corpus programs (see the top).
+const dap_fixtures = "/dap/";
 
 /// How many cuts each program is resumed from, spread evenly over its run.
 const cuts_per_program = 9;
@@ -191,6 +196,7 @@ test "doc 86 P1: every corpus program resumes exactly from a keyframe at every s
     // the GC schedule a keyframe carries.
     var collections: u64 = 0;
     for (corpus.files) |file| {
+        if (std.mem.startsWith(u8, file.path, dap_fixtures)) continue;
         errdefer std.debug.print("corpus program: {s}\n", .{file.path});
         const source = try gpa.dupeSentinel(u8, file.data, 0);
         defer gpa.free(source);

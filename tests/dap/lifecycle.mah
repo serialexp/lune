@@ -1,0 +1,5 @@
+local a = 10
+local b = a + 5
+print("hi")
+a = a + b
+print(a)

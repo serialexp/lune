@@ -92,8 +92,9 @@ pub fn build(b: *std.Build) void {
 
     // Doc 86 P1: every program under tests/, for the exact-resume gate
     // (src/keyframeser_corpus_test.zig). A program added there joins the
-    // gate without a list to keep. It reads a WriteFile copy of the tree, as
-    // the web UI's embedding does, so an edit re-runs the generator.
+    // gate without a list to keep; the test skips `tests/dap/` (the debug
+    // adapter's fixtures). It reads a WriteFile copy of the tree, as the web
+    // UI's embedding does, so an edit re-runs the generator.
     const program_corpus_mod = blk: {
         const copy = b.addWriteFiles();
         const tree = copy.addCopyDirectory(b.path("tests"), "tests", .{ .include_extensions = &.{ ".lua", ".mah" } });
@@ -256,6 +257,26 @@ pub fn build(b: *std.Build) void {
     run_cli_tests.setCwd(exe.getEmittedBin().dirname());
     junitReport(run_cli_tests, test_junit);
     test_step.dependOn(&run_cli_tests.step);
+
+    // `mahina dap` driven over its stdio by the scripts in tests/dap
+    // (tests/dap_test.zig, doc 86 §8.3), run the same way.
+    const dap_opts = b.addOptions();
+    // Absolute: the test runs in the CLI's output directory.
+    dap_opts.addOption([]const u8, "dir", b.root.joinString(b.allocator, "tests/dap") catch @panic("OOM"));
+    const dap_mod = b.createModule(.{
+        .root_source_file = b.path("tests/dap_test.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "dap_options", .module = dap_opts.createModule() }},
+    });
+    runner.addImports(dap_mod);
+    const dap_tests = b.addTest(.{ .root_module = dap_mod, .filters = test_filters, .test_runner = runner.config() });
+    const run_dap_tests = b.addRunArtifact(dap_tests);
+    run_dap_tests.setCwd(exe.getEmittedBin().dirname());
+    // The scripts are read at run time: a changed script or transcript
+    // reruns the test.
+    run_dap_tests.has_side_effects = true;
+    junitReport(run_dap_tests, test_junit);
+    test_step.dependOn(&run_dap_tests.step);
 
     // --- embedding C ABI (doc 59) -------------------------------------------
     //

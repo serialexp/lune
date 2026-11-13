@@ -4465,3 +4465,16 @@ The first two review items are fixed (doc 86 §14); these remain.
 - [ ] **`capi.zig` treats `Error.DebugTerminated` as fatal** (poisons the
       embedded VM) and `runProtected` natives have no boundary raise hook.
       Both belong to P6 (embedding).
+
+## `mahina lsp`'s stdio reader is a detached thread (found in doc 86 P5)
+
+- [ ] **The LSP host can abort on exit in Debug builds.** `src/lsp/host_stdio.zig`
+      has the pattern `src/dap/stdio.zig` had before doc 86 P5: a reader thread
+      spawned and detached, sharing a reference-counted state with the server.
+      If the server returns before the reader has seen the end of stdin (or the
+      client keeps the pipe open), the reader still holds its reference when
+      `main` returns, and the Debug allocator's leak check aborts the process.
+      The DAP fix (doc 86 §8.3, as built): run the reader as a concurrent task
+      on the process's `Io` (`std.process.Init.io`, not `io.hostIo()`, which is
+      single-threaded), then stop, `cancel` and join it at the end. Noted
+      2026-11-13.

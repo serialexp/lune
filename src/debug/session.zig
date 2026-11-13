@@ -184,6 +184,12 @@ pub const Driver = struct {
     /// A message for the client's console (DAP's `output` event, category
     /// `console`): a breakpoint condition that cannot be evaluated.
     console: ?*const fn (ctx: *anyopaque, s: *Session, text: []const u8) void = null,
+    /// The source name breakpoints are set under for a chunk named
+    /// `chunk`, allocated with `gpa` (`breakpoints.Names`): a transport
+    /// whose client names sources by file path resolves a relative chunk
+    /// name (`require`'s `./mod.mah`) to that path. Null keeps the chunk
+    /// name. It runs while the program is held, so it runs no guest code.
+    source_name: ?*const fn (ctx: *anyopaque, gpa: std.mem.Allocator, chunk: []const u8) std.mem.Allocator.Error![]u8 = null,
 };
 
 pub const BreakpointRequest = breakpoints.Request;
@@ -324,6 +330,7 @@ pub const Session = struct {
             .inspector = .init(gpa),
             .saved_effects = .{ .mode = vm.effect_mode, .limit = vm.effect_log_limit },
         };
+        if (driver.source_name) |f| self.breakpoints.names = .{ .ctx = driver.ctx, .of = f };
         if (opts.stop_on_entry) self.hooks.flags.store(Flags.pause, .release);
         if (opts.history) |ho| self.startRecording(ho);
         vm.trace.raiseSuspend();

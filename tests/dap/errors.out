@@ -1,0 +1,27 @@
+{"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsEvaluateForHovers":true,"supportsSteppingGranularity":true,"supportsTerminateRequest":true,"supportsExceptionInfoRequest":true,"supportsStepBack":true,"supportsLoadedSourcesRequest":true,"supportsRestartRequest":true,"exceptionBreakpointFilters":[{"filter":"uncaught","label":"Uncaught errors","default":true},{"filter":"caught","label":"Errors caught by pcall, xpcall or a coroutine resume","default":false}]}}
+{"type":"event","event":"initialized"}
+{"type":"response","request_seq":2,"success":true,"command":"launch"}
+{"type":"response","request_seq":3,"success":true,"command":"setExceptionBreakpoints"}
+{"type":"response","request_seq":4,"success":true,"command":"configurationDone"}
+{"type":"event","event":"stopped","body":{"reason":"exception","description":"Paused on exception","threadId":1,"allThreadsStopped":true,"text":"$DIR/errors.mah:2: raised by error()"}}
+{"type":"response","request_seq":5,"success":true,"command":"exceptionInfo","body":{"exceptionId":"caught","description":"$DIR/errors.mah:2: raised by error()","breakMode":"always","details":{"message":"$DIR/errors.mah:2: raised by error()"}}}
+{"type":"response","request_seq":6,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"anonymous","source":{"name":"errors.mah","path":"$DIR/errors.mah"},"line":2,"column":11}],"totalFrames":2}}
+{"type":"response","request_seq":7,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"stopped","body":{"reason":"exception","description":"Paused on exception","threadId":1,"allThreadsStopped":true,"text":"$DIR/errors.mah:6: attempt to index a nil value (local 't')"}}
+{"type":"response","request_seq":8,"success":true,"command":"exceptionInfo","body":{"exceptionId":"caught","description":"$DIR/errors.mah:6: attempt to index a nil value (local 't')","breakMode":"always","details":{"message":"$DIR/errors.mah:6: attempt to index a nil value (local 't')"}}}
+{"type":"response","request_seq":9,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":2,"name":"anonymous","source":{"name":"errors.mah","path":"$DIR/errors.mah"},"line":6,"column":12}],"totalFrames":2}}
+{"type":"response","request_seq":10,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"stopped","body":{"reason":"exception","description":"Paused on exception","threadId":1,"allThreadsStopped":true,"text":"raised by a native body"}}
+{"type":"response","request_seq":11,"success":true,"command":"exceptionInfo","body":{"exceptionId":"caught","description":"raised by a native body","breakMode":"always","details":{"message":"raised by a native body"}}}
+{"type":"response","request_seq":12,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":3,"name":"main chunk","source":{"name":"errors.mah","path":"$DIR/errors.mah"},"line":8,"column":46}],"totalFrames":1}}
+{"type":"response","request_seq":13,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"stdout","output":"false\tfalse\tfalse\n"}}
+{"type":"event","event":"stopped","body":{"reason":"exception","description":"Paused on exception","threadId":1,"allThreadsStopped":true,"text":"$DIR/errors.mah:11: attempt to perform arithmetic on a nil value"}}
+{"type":"response","request_seq":14,"success":true,"command":"exceptionInfo","body":{"exceptionId":"uncaught","description":"$DIR/errors.mah:11: attempt to perform arithmetic on a nil value","breakMode":"unhandled","details":{"message":"$DIR/errors.mah:11: attempt to perform arithmetic on a nil value"}}}
+{"type":"response","request_seq":15,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":4,"name":"main chunk","source":{"name":"errors.mah","path":"$DIR/errors.mah"},"line":11,"column":8}],"totalFrames":1}}
+{"type":"response","request_seq":16,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"stderr","output":"mahina: runtime error: attempt to perform arithmetic on a nil value at $DIR/errors.mah:11\n"}}
+{"type":"event","event":"exited","body":{"exitCode":1}}
+{"type":"event","event":"terminated"}
+{"type":"response","request_seq":17,"success":true,"command":"disconnect"}
+exit 0

@@ -1,0 +1,11 @@
+local ok1, e1 = pcall(function()
+    error("raised by error()")
+end)
+local ok2, e2 = pcall(function()
+    local t = nil
+    return t.field
+end)
+local ok3, e3 = pcall(coroutine.wrap(error), "raised by a native body")
+print(ok1, ok2, ok3)
+local x = nil
+return x + 1

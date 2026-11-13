@@ -1,0 +1,31 @@
+# The whole life of a session: initialize, launch, a breakpoint, a look at
+# the stopped frame, on to the end stop (history is on by default), on
+# again to exit, disconnect. The client keeps its end of the pipe open
+# after that: the adapter exits all the same.
+! hold stdin
+> initialize {"adapterID":"mahina","linesStartAt1":true,"columnsStartAt1":true}
+< event initialized
+> launch {"program":"$DIR/lifecycle.mah"}
+< response launch
+> setBreakpoints {"source":{"path":"$DIR/lifecycle.mah"},"breakpoints":[{"line":4}]}
+< response setBreakpoints
+> setExceptionBreakpoints {"filters":["uncaught"]}
+< response setExceptionBreakpoints
+> configurationDone {}
+< event stopped
+> threads {}
+< response threads
+> stackTrace {"threadId":1}
+< response stackTrace
+> scopes {"frameId":$stackTrace.body.stackFrames.0.id}
+< response scopes
+> variables {"variablesReference":$scopes.body.scopes.0.variablesReference}
+< response variables
+> evaluate {"expression":"a + b","frameId":$stackTrace.body.stackFrames.0.id,"context":"hover"}
+< response evaluate
+> continue {"threadId":1}
+< event stopped
+> continue {"threadId":1}
+< event terminated
+> disconnect {}
+< response disconnect

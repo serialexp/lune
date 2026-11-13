@@ -1,0 +1,44 @@
+{"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsEvaluateForHovers":true,"supportsSteppingGranularity":true,"supportsTerminateRequest":true,"supportsExceptionInfoRequest":true,"supportsStepBack":true,"supportsLoadedSourcesRequest":true,"supportsRestartRequest":true,"exceptionBreakpointFilters":[{"filter":"uncaught","label":"Uncaught errors","default":true},{"filter":"caught","label":"Errors caught by pcall, xpcall or a coroutine resume","default":false}]}}
+{"type":"event","event":"initialized"}
+{"type":"response","request_seq":2,"success":true,"command":"launch"}
+{"type":"response","request_seq":3,"success":true,"command":"setBreakpoints","body":{"breakpoints":[{"id":1,"verified":true,"line":3}]}}
+{"type":"response","request_seq":4,"success":true,"command":"configurationDone"}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":5,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":6,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":7,"success":true,"command":"evaluate","body":{"result":"60000","type":"number","variablesReference":0}}
+{"type":"response","request_seq":8,"success":true,"command":"reverseContinue"}
+{"type":"event","event":"output","body":{"category":"console","output":"history: stepping back from step 120004\nhistory: the program is at an earlier point; continue or step to return to the present\n"}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":9,"success":true,"command":"evaluate","body":{"result":"40000","type":"number","variablesReference":0}}
+{"type":"response","request_seq":10,"success":true,"command":"reverseContinue"}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":11,"success":true,"command":"evaluate","body":{"result":"20000","type":"number","variablesReference":0}}
+{"type":"response","request_seq":12,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":13,"success":true,"command":"evaluate","body":{"result":"40000","type":"number","variablesReference":0}}
+{"type":"response","request_seq":14,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"console","output":"history: back at step 120004\nhistory: back at the present\n"}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":15,"success":true,"command":"evaluate","body":{"result":"60000","type":"number","variablesReference":0}}
+{"type":"response","request_seq":16,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"stdout","output":"1800030000\n3600060000\n"}}
+{"type":"event","event":"stopped","body":{"reason":"pause","description":"The program has ended","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":17,"success":true,"command":"stepBack"}
+{"type":"event","event":"output","body":{"category":"console","output":"history: stepping back from step 120018\nhistory: the program is at an earlier point; continue or step to return to the present\n"}}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":18,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"main chunk","source":{"name":"history.mah","path":"$DIR/history.mah"},"line":12,"column":1}],"totalFrames":1}}
+{"type":"response","request_seq":19,"success":true,"command":"stepBack"}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":20,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":2,"name":"main chunk","source":{"name":"history.mah","path":"$DIR/history.mah"},"line":11,"column":11}],"totalFrames":1}}
+{"type":"response","request_seq":21,"success":true,"command":"evaluate","body":{"result":"1800030000","type":"number","variablesReference":0}}
+{"type":"response","request_seq":22,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"console","output":"history: back at step 120018\nhistory: back at the present\n"}}
+{"type":"event","event":"stopped","body":{"reason":"pause","description":"The program has ended","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":23,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"exited","body":{"exitCode":0}}
+{"type":"event","event":"terminated"}
+{"type":"response","request_seq":24,"success":true,"command":"disconnect"}
+exit 0

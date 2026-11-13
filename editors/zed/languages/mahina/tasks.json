@@ -1,0 +1,8 @@
+[
+  {
+    "label": "mahina: run $ZED_FILENAME",
+    "command": "mahina",
+    "args": ["$ZED_FILE"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

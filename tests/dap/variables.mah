@@ -1,0 +1,15 @@
+local big = {}
+for i = 1, 300 do
+    big[i] = i * i
+end
+for i = 1, 150 do
+    big["k" .. i] = i
+end
+local nested = {
+    inner = {
+        deep = { "x" },
+    },
+    list = { 1, 2, 3 },
+}
+local s = "text"
+print(#big, s, nested.list[2])

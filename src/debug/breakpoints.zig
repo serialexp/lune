@@ -2,8 +2,10 @@
 //! stops at, and what each client breakpoint is bound to.
 //!
 //! A source is named by its chunk name (`Proto.chunk`), exactly as the
-//! compiler recorded it; mapping a client's file path to that name is the
-//! transport's job. Each chunk the session learns of is indexed once: the
+//! compiler recorded it, unless the transport gives `Table.names`: then by
+//! what that makes of the chunk name (a relative `./mod.mah` from
+//! `require`, resolved to the absolute path a client sends). Mapping a
+//! client's path to that name is the transport's job. Each chunk the session learns of is indexed once: the
 //! first pc of every line in every proto, sorted by line. Binding a line
 //! then costs a binary search, and the dispatch-time test is one bitset
 //! probe in the current proto (`at`).
@@ -130,6 +132,8 @@ const Site = struct {
 
 const Chunk = struct {
     root: *const Proto,
+    /// The source name it is bound under (`Table.names`); owned.
+    name: []u8,
     /// Sorted by line, then proto, then pc.
     sites: []Site,
 };
@@ -159,8 +163,17 @@ const ProtoPcs = struct {
     }
 };
 
+/// How a chunk's name becomes the source name its breakpoints are set
+/// under, allocated with `gpa`.
+pub const Names = struct {
+    ctx: *anyopaque,
+    of: *const fn (ctx: *anyopaque, gpa: Allocator, chunk: []const u8) Allocator.Error![]u8,
+};
+
 pub const Table = struct {
     gpa: Allocator,
+    /// Null names a source by its chunk name.
+    names: ?Names = null,
     next_id: u32 = 1,
     sources: std.ArrayList(Source) = .empty,
     chunks: std.ArrayList(Chunk) = .empty,
@@ -184,7 +197,7 @@ pub const Table = struct {
             s.entries.deinit(self.gpa);
         }
         self.sources.deinit(self.gpa);
-        for (self.chunks.items) |c| self.gpa.free(c.sites);
+        for (self.chunks.items) |c| freeChunk(self.gpa, c);
         self.chunks.deinit(self.gpa);
         self.clearBound();
         self.by_proto.deinit(self.gpa);
@@ -208,15 +221,20 @@ pub const Table = struct {
     /// table. A chunk of the VM's own code (`system`) is never indexed.
     pub fn addChunk(self: *Table, root: *const Proto, changed: ?*std.ArrayList(Breakpoint)) !void {
         if (root.system or self.hasChunk(root)) return;
-        const sites = try indexChunk(self.gpa, root);
-        self.chunks.append(self.gpa, .{ .root = root, .sites = sites }) catch |err| {
-            self.gpa.free(sites);
+        const name = if (self.names) |n| try n.of(n.ctx, self.gpa, root.chunk) else try self.gpa.dupe(u8, root.chunk);
+        const sites = indexChunk(self.gpa, root) catch |err| {
+            self.gpa.free(name);
             return err;
         };
-        // From here the table owns `sites`. A failure while binding leaves
-        // the chunk indexed and the table consistent, with some breakpoints
-        // unbound until the next `set` binds them all again.
-        const s = self.findSourceMut(root.chunk) orelse return;
+        const chunk_entry: Chunk = .{ .root = root, .name = name, .sites = sites };
+        self.chunks.append(self.gpa, chunk_entry) catch |err| {
+            freeChunk(self.gpa, chunk_entry);
+            return err;
+        };
+        // From here the table owns `sites` and `name`. A failure while
+        // binding leaves the chunk indexed and the table consistent, with
+        // some breakpoints unbound until the next `set` binds them all again.
+        const s = self.findSourceMut(name) orelse return;
         const chunk = self.chunks.items[self.chunks.items.len - 1];
         for (s.entries.items) |*e| {
             const was = e.view();
@@ -233,7 +251,7 @@ pub const Table = struct {
             i -= 1;
             for (roots) |r| {
                 if (self.chunks.items[i].root != r) continue;
-                self.gpa.free(self.chunks.items[i].sites);
+                freeChunk(self.gpa, self.chunks.items[i]);
                 _ = self.chunks.orderedRemove(i);
                 break;
             }
@@ -244,7 +262,7 @@ pub const Table = struct {
     /// Forget every chunk (the VM that compiled them is going away): every
     /// breakpoint is pending again until `addChunk` binds it.
     pub fn forgetAll(self: *Table) void {
-        for (self.chunks.items) |c| self.gpa.free(c.sites);
+        for (self.chunks.items) |c| freeChunk(self.gpa, c);
         self.chunks.clearRetainingCapacity();
         self.clearBound();
         for (self.sources.items) |*s| {
@@ -375,6 +393,11 @@ pub const Table = struct {
         return self.hit_ids.items;
     }
 
+    fn freeChunk(gpa: Allocator, c: Chunk) void {
+        gpa.free(c.sites);
+        gpa.free(c.name);
+    }
+
     fn findSourceMut(self: *Table, name: []const u8) ?*Source {
         for (self.sources.items) |*s| if (std.mem.eql(u8, s.name, name)) return s;
         return null;
@@ -407,7 +430,7 @@ pub const Table = struct {
                 e.verified = false;
                 e.line = 0;
                 for (self.chunks.items) |c| {
-                    if (std.mem.eql(u8, c.root.chunk, s.name)) try self.bindIn(e, c);
+                    if (std.mem.eql(u8, c.name, s.name)) try self.bindIn(e, c);
                 }
             }
         }

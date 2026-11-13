@@ -1,0 +1,25 @@
+{"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsEvaluateForHovers":true,"supportsSteppingGranularity":true,"supportsTerminateRequest":true,"supportsExceptionInfoRequest":true,"supportsStepBack":true,"supportsLoadedSourcesRequest":true,"supportsRestartRequest":true,"exceptionBreakpointFilters":[{"filter":"uncaught","label":"Uncaught errors","default":true},{"filter":"caught","label":"Errors caught by pcall, xpcall or a coroutine resume","default":false}]}}
+{"type":"event","event":"initialized"}
+{"type":"response","request_seq":2,"success":true,"command":"launch"}
+{"type":"response","request_seq":3,"success":true,"command":"setBreakpoints","body":{"breakpoints":[{"id":1,"verified":true,"line":7}]}}
+{"type":"response","request_seq":4,"success":true,"command":"configurationDone"}
+{"type":"event","event":"output","body":{"category":"console","output":"history: a call that cannot be recorded ran; history now starts at step 214\n"}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":5,"success":true,"command":"stepBack"}
+{"type":"event","event":"output","body":{"category":"console","output":"history: stepping back from step 215\nhistory: the program is at an earlier point; continue or step to return to the present\n"}}
+{"type":"event","event":"stopped","body":{"reason":"step","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":6,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"main chunk","source":{"name":"barrier.mah","path":"$DIR/barrier.mah"},"line":6,"column":5}],"totalFrames":1}}
+{"type":"response","request_seq":7,"success":true,"command":"stepBack"}
+{"type":"event","event":"stopped","body":{"reason":"entry","description":"the start of the history kept: a call that cannot be recorded ran just before it, and earlier steps were dropped","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":8,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":2,"name":"main chunk","source":{"name":"barrier.mah","path":"$DIR/barrier.mah"},"line":6,"column":5}],"totalFrames":1}}
+{"type":"response","request_seq":9,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"console","output":"history: back at step 215\nhistory: back at the present\n"}}
+{"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":1,"allThreadsStopped":true,"hitBreakpointIds":[1]}}
+{"type":"response","request_seq":10,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"output","body":{"category":"stdout","output":"5051\n"}}
+{"type":"event","event":"stopped","body":{"reason":"pause","description":"The program has ended","threadId":1,"allThreadsStopped":true}}
+{"type":"response","request_seq":11,"success":true,"command":"continue","body":{"allThreadsContinued":true}}
+{"type":"event","event":"exited","body":{"exitCode":0}}
+{"type":"event","event":"terminated"}
+{"type":"response","request_seq":12,"success":true,"command":"disconnect"}
+exit 0

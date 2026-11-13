@@ -1,0 +1,38 @@
+# Breakpoints: one in a module the program has not loaded yet (pending,
+# then bound when `require` loads it, with a hit condition), a conditional
+# one in the program, and one on a line with no code.
+> initialize {}
+< event initialized
+> launch {"program":"$DIR/breakpoints.mah","cwd":"$DIR","system":"files","history":false}
+< response launch
+> setBreakpoints {"source":{"path":"$DIR/bp_mod.mah"},"breakpoints":[{"line":4,"hitCondition":"2"}]}
+< response setBreakpoints
+> setBreakpoints {"source":{"path":"$DIR/breakpoints.mah"},"breakpoints":[{"line":4,"condition":"i == 4"},{"line":5}]}
+< response setBreakpoints
+> configurationDone {}
+# The module's line 4 on its second call (i = 2).
+< event stopped
+> stackTrace {"threadId":1}
+< response stackTrace
+> evaluate {"expression":"x","frameId":$stackTrace.body.stackFrames.0.id}
+< response evaluate
+> continue {}
+# Line 4 where i == 4.
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> evaluate {"expression":"i","frameId":$stackTrace.body.stackFrames.0.id}
+< response evaluate
+> continue {}
+# The `end` line (5) was moved to the next line with code, or none.
+< event stopped
+> stackTrace {"threadId":1,"levels":1}
+< response stackTrace
+> setBreakpoints {"source":{"path":"$DIR/breakpoints.mah"},"breakpoints":[]}
+< response setBreakpoints
+> setBreakpoints {"source":{"path":"$DIR/bp_mod.mah"},"breakpoints":[]}
+< response setBreakpoints
+> continue {}
+< event terminated
+> disconnect {}
+< response disconnect

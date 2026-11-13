@@ -1,6 +1,6 @@
 id = "mahina"
 name = "mahina"
-description = "mahina language support: highlighting and the `mahina lsp` language server."
+description = "mahina language support: highlighting, the `mahina lsp` language server and the `mahina dap` time-travel debugger."
 version = "0.1.0"
 schema_version = 1
 authors = ["Bart Riepe"]
@@ -16,3 +16,11 @@ path = "editors/tree-sitter-mahina"
 [language_servers.mahina]
 name = "mahina"
 languages = ["Mahina"]
+
+# `mahina dap` over stdio (doc 86 §8.3). The launch configuration's schema is
+# debug_adapter_schemas/mahina.json.
+[debug_adapters.mahina]
+
+# Turns the "mahina: run" task (languages/mahina/tasks.json) into a debug
+# scenario for the same file.
+[debug_locators.mahina]

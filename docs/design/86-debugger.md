@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P4 landed; P5–P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5 landed; P6, P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-13
 
@@ -151,6 +151,14 @@ everything inside them is checked.
     launch arguments (or the ones the request sends), empty history and
     the same breakpoints (P4 leftovers, 2026-11-13). Tests: the restart
     tests of `adapter_test.zig`.
+- [x] **P5 — Zed** (§8.3, 2026-11-13). `editors/zed` registers
+  `[debug_adapters.mahina]` (schema `debug_adapter_schemas/mahina.json`)
+  and a debug locator over the "mahina: run" task; `get_dap_binary` starts
+  `mahina dap` from the binary the language server uses. `tests/dap/`
+  drives the real `mahina dap` through seven scripts and compares the
+  transcripts (`tests/dap_test.zig`). Building it found and fixed two
+  bugs: a breakpoint in a `require`d module never bound, and the adapter
+  could abort on exit in Debug builds (§8.3, as built).
 
 ### Outstanding
 
@@ -165,9 +173,6 @@ everything inside them is checked.
   - A stop past a barrier that cannot take a keyframe (inside a native
     activation, or at the end of the program) cannot be reversed from
     until the next one; the replay says so on the console.
-- [ ] **P5 — Zed** (§8.3). The extension registers the debug adapter
-  through `get_dap_binary`, in `extension.toml` `[debug_adapters.mahina]`.
-  `tests/dap/` drives `mahina dap` through scripted request sequences.
 - [ ] **P6 — embedded attach** (§9).
   - The C and Rust APIs gain a sans-IO byte pump, a blocking wait
     callback and an optional TCP helper.
@@ -1339,6 +1344,60 @@ and events, with `seq` numbers and paths normalised. The sequences cover:
 - the post-exit stop;
 - `verifyFrontier`;
 - variables paging and groups.
+
+**As built (P5, 2026-11-13).**
+
+- **Extension.** `zed_extension_api` 0.7.0 (the pinned version) has the
+  debugger hooks: `get_dap_binary`, `dap_request_kind`,
+  `dap_config_to_scenario`, `dap_locator_create_scenario` and
+  `run_dap_locator`. The adapter is the binary from
+  `lsp.mahina.binary.path`, else `mahina` on `PATH`, run as `mahina dap`.
+  The configuration's `env` goes over Zed's shell environment and `cwd`
+  defaults to the worktree root; both are the adapter process's, which
+  the program inherits, so a `restart` keeps them. `attach` is refused
+  until P6. The language's `config.toml` names the debugger, and its
+  `tasks.json` gives the "mahina: run" task the locator turns into a
+  scenario.
+- **The harness.** `tests/dap_test.zig` forks `./mahina dap`, sends each
+  `*.dap` script's requests and waits for the responses and events it
+  names. It writes every received message, without `seq` and with the
+  directory as `$DIR`, to a transcript compared with `<name>.out`. A
+  script names fields of earlier messages (`$stackTrace.body...`,
+  `$stopped.body.threadId`) and can keep the adapter's stdin open after
+  `disconnect`. On a difference or a failure it writes
+  `<name>.out.actual` to be read. The scripts are lifecycle, breakpoints,
+  stepping, errors, history (with `verifyFrontier`), barrier and
+  variables.
+- **The programs are formatted.** `just test` checks every `.mah` under
+  `tests/` with `mahina fmt`, which has no one-line loop form and no
+  ignore directive (doc 83). So the scripts step through a multi-line
+  loop, and the one-line loop stays pinned by the session's tests
+  (`step_test.zig`, `breakpoints_test.zig`, `travel_test.zig`). mahina
+  has no tail-call instruction (§5.3), so the "tail call" case is
+  `return f(x)`, whose caller's frame stays.
+- **Not corpus programs.** The fixtures need the system groups their
+  scripts launch with (`files`, `proc`), and `errors.mah` ends in an
+  uncaught error on purpose, so the keyframe corpus gate
+  (`keyframeser_corpus_test.zig`) skips `tests/dap/`.
+- **Found: module breakpoints never bound.** `require` names a module's
+  chunk by its search-path candidate (`./bp_mod.mah`), while a client
+  sets breakpoints on the absolute path, so a pending breakpoint in a
+  module never bound, and frames of it carried a relative `path`. The
+  breakpoint table now compares through `breakpoints.Names`, which the
+  transport supplies as `Driver.source_name`. The adapter resolves a file
+  chunk name against the program's working directory (`Host.cwd`, asked
+  for after `configure`) and normalises a client's path the same way. The
+  chunk names themselves are unchanged, so error messages and replay are
+  too. A program that changes its working directory while running would
+  resolve later modules against the old one; mahina has no `chdir`.
+- **Found: an abort on exit.** The stdio reader was a detached thread
+  holding a reference to the shared queue. When the adapter returned
+  before the reader had seen the end of stdin, the Debug build's leak
+  check aborted the process (3 in 420 script runs, and every time when a
+  client keeps the pipe open). The reader is now a concurrent task on
+  the process's `Io`. At the end it is stopped, canceled (which
+  interrupts a blocked `read`) and joined, so nothing outlives
+  `stdio.run`. `lifecycle.dap` keeps stdin open to pin it.
 
 ## 9. Embedded attach (P6, D12, D14)
 

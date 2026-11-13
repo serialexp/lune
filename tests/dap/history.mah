@@ -1,0 +1,12 @@
+local s = 0
+for i = 1, 60000 do
+    s = s + i
+end
+print(s)
+
+local function f(n)
+    return n * 2
+end
+
+local r = f(s)
+print(r)
