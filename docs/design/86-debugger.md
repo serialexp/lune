@@ -207,13 +207,24 @@ everything inside them is checked.
       attach branch, `dap_config_to_scenario`, the README); tests:
       `an_attach_connects_to_the_hosts_port`.
   - [ ] **P6b — host function flags** (planned in §9.6, reviewed in round 4).
-    - [ ] First: the Rust crate's leak of every VM that registered a
-      function (`Weak` in `CallbackData`).
-    - [ ] `mh_register_fn` takes flags, and Rust's `FnKind`.
-    - [ ] Registrations with slot-and-generation ids; a pure one's host
-      side kept until history no longer reaches its Native's death.
-    - [ ] Snapshot v27 `HeapHostNative { registration, flags }`, the
-      session's host resolver, and the scratch binding.
+    - [x] First: the Rust crate's leak of every VM that registered a
+      function (`Weak` in `CallbackData`, 0bef94b). Test:
+      `dropping_the_last_vm_frees_a_vm_that_registered_a_function`.
+    - [x] `mh_register_fn` takes flags (`MH_FN_PURE`, `MH_FN_EFFECT`),
+      and Rust's `register_fn` takes `FnKind`. Registrations
+      (`capi.Registration`, `Registrations`) have slot-and-generation
+      ids, and `HostBinding` carries the id and the kind
+      (`function.HostKind`). Tests: the flags and registration-id tests
+      of `capi_test.zig`.
+    - [ ] A pure registration's host side kept until history no longer
+      reaches its Native's death.
+    - [x] Snapshot v27 `HeapHostNative { registration, flags }` (obj_type
+      10), restored through `NativeRegistry.host` (`HostResolver`) with
+      `Native.createHost`. Test: "doc 86 v27" in
+      `keyframeser_restore_test.zig` (UnknownNative without a resolver or
+      for an unknown registration; two registrations of one name restore
+      as two).
+    - [ ] The session's host resolver, and the scratch binding.
     - [ ] `restoreInto` and the scratch box. In Rust, the handle's pointer
       is swapped to the scratch box for the call, with a scratch epoch.
     - [ ] Pure calls are made again; effect, wait and plain functions are

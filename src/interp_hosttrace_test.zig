@@ -166,22 +166,15 @@ const Hosts = struct {
         Log.ncounts += 1;
         return 0;
     }
-
-    // Never called: a host native dispatches through its binding.
-    fn stub(_: *anyopaque, _: []const Value) anyerror!Value {
-        return error.TypeError;
-    }
 };
 
 fn install(vm: *Vm, name: []const u8, call: function.HostFn) !void {
     const gpa = vm.heap.gpa;
     const binding = try gpa.create(function.HostBinding);
     errdefer gpa.destroy(binding);
-    binding.* = .{ .call = call, .name = try gpa.dupe(u8, name) };
+    binding.* = .{ .call = call, .name = try gpa.dupe(u8, name), .registration = 0, .kind = .plain };
     errdefer gpa.free(binding.name);
-    const native = try vm.heap.newNative(&Hosts.stub, binding.name);
-    native.host = binding;
-    native.protocol = .host;
+    const native = try vm.heap.newHostNative(binding);
     try vm.globals.set(gpa, try vm.heap.internValue(name), Value.heap(&native.header));
 }
 

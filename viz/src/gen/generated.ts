@@ -2890,6 +2890,80 @@ export class HeapNativeDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
+ * A native an embedding host registered (`mh_register_fn`, doc 86 §9.6), identified by its registration, not its name: registering a name again replaces the global, and the old native lives on while anything holds it, so two natives can share a name. `registration` is the box's registration id (slot in the low 32 bits, generation in the high 32). `flags` are the registration's `MH_FN_*` flags (1 = pure, 2 = effect, 0 = neither). Restore resolves the registration through a resolver the debug session supplies; without one (a `.replay` file, the visualiser) a keyframe holding one fails with UnknownNative.
+ */
+export interface HeapHostNativeInput {
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  registration: bigint;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  flags: number;
+}
+
+/**
+ * A native an embedding host registered (`mh_register_fn`, doc 86 §9.6), identified by its registration, not its name: registering a name again replaces the global, and the old native lives on while anything holds it, so two natives can share a name. `registration` is the box's registration id (slot in the low 32 bits, generation in the high 32). `flags` are the registration's `MH_FN_*` flags (1 = pure, 2 = effect, 0 = neither). Restore resolves the registration through a resolver the debug session supplies; without one (a `.replay` file, the visualiser) a keyframe holding one fails with UnknownNative.
+ */
+export interface HeapHostNativeOutput {
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  registration: bigint;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  flags: number;
+}
+
+export type HeapHostNative = HeapHostNativeOutput;
+
+export class HeapHostNativeEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: HeapHostNativeInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint64(value.registration, "little_endian");
+    this.writeUint8(value.flags);
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a HeapHostNative value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: HeapHostNative): number {
+    return 9; // registration + flags
+  }
+}
+
+export class HeapHostNativeDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): HeapHostNativeOutput {
+    const value: any = {};
+
+    value.registration = this.readUint64("little_endian");
+    value.flags = this.readUint8();
+    return value;
+  }
+}
+
+/**
  * A file as the host saw it when the keyframe was captured (doc 65 Q7): its size and modification time (nanoseconds since the epoch), and the handle's byte position. A live resume reopens the file only if size and mtime still match, then seeks to the position.
  */
 export interface FileFingerprintInput {
@@ -3848,7 +3922,7 @@ export class HeapThreadDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
+ * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8, bytebuf=9; one value has no ObjectType of its own: 10 is a native an embedding host registered, HeapHostNative, whose ObjectType is native). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
  */
 export interface HeapObjectInput {
   /**
@@ -3868,7 +3942,7 @@ export interface HeapObjectInput {
    * @remarks
    *
    * Discriminator: field 'obj_type'
-   * Variants: 8
+   * Variants: 9
    * - HeapString (when value === 0)
    * - HeapTable (when value === 1)
    * - HeapClosure (when value === 2)
@@ -3877,12 +3951,13 @@ export interface HeapObjectInput {
    * - HeapFile (when value === 7)
    * - HeapThread (when value === 8)
    * - HeapBytes (when value === 9)
+   * - HeapHostNative (when value === 10)
    */
-  body: { type: 'HeapString'; value: HeapStringInput } | { type: 'HeapTable'; value: HeapTableInput } | { type: 'HeapClosure'; value: HeapClosureInput } | { type: 'HeapNative'; value: HeapNativeInput } | { type: 'HeapUpvalue'; value: HeapUpvalueInput } | { type: 'HeapFile'; value: HeapFileInput } | { type: 'HeapThread'; value: HeapThreadInput } | { type: 'HeapBytes'; value: HeapBytesInput };
+  body: { type: 'HeapString'; value: HeapStringInput } | { type: 'HeapTable'; value: HeapTableInput } | { type: 'HeapClosure'; value: HeapClosureInput } | { type: 'HeapNative'; value: HeapNativeInput } | { type: 'HeapUpvalue'; value: HeapUpvalueInput } | { type: 'HeapFile'; value: HeapFileInput } | { type: 'HeapThread'; value: HeapThreadInput } | { type: 'HeapBytes'; value: HeapBytesInput } | { type: 'HeapHostNative'; value: HeapHostNativeInput };
 }
 
 /**
- * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
+ * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8, bytebuf=9; one value has no ObjectType of its own: 10 is a native an embedding host registered, HeapHostNative, whose ObjectType is native). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
  */
 export interface HeapObjectOutput {
   /**
@@ -3902,7 +3977,7 @@ export interface HeapObjectOutput {
    * @remarks
    *
    * Discriminator: field 'obj_type'
-   * Variants: 8
+   * Variants: 9
    * - HeapString (when value === 0)
    * - HeapTable (when value === 1)
    * - HeapClosure (when value === 2)
@@ -3911,8 +3986,9 @@ export interface HeapObjectOutput {
    * - HeapFile (when value === 7)
    * - HeapThread (when value === 8)
    * - HeapBytes (when value === 9)
+   * - HeapHostNative (when value === 10)
    */
-  body: { type: 'HeapString'; value: HeapStringOutput } | { type: 'HeapTable'; value: HeapTableOutput } | { type: 'HeapClosure'; value: HeapClosureOutput } | { type: 'HeapNative'; value: HeapNativeOutput } | { type: 'HeapUpvalue'; value: HeapUpvalueOutput } | { type: 'HeapFile'; value: HeapFileOutput } | { type: 'HeapThread'; value: HeapThreadOutput } | { type: 'HeapBytes'; value: HeapBytesOutput };
+  body: { type: 'HeapString'; value: HeapStringOutput } | { type: 'HeapTable'; value: HeapTableOutput } | { type: 'HeapClosure'; value: HeapClosureOutput } | { type: 'HeapNative'; value: HeapNativeOutput } | { type: 'HeapUpvalue'; value: HeapUpvalueOutput } | { type: 'HeapFile'; value: HeapFileOutput } | { type: 'HeapThread'; value: HeapThreadOutput } | { type: 'HeapBytes'; value: HeapBytesOutput } | { type: 'HeapHostNative'; value: HeapHostNativeOutput };
 }
 
 export type HeapObject = HeapObjectOutput;
@@ -3929,6 +4005,7 @@ export const enum HeapObjectBodyVariant {
   HeapFile = 'HeapFile',
   HeapThread = 'HeapThread',
   HeapBytes = 'HeapBytes',
+  HeapHostNative = 'HeapHostNative',
 }
 
 export class HeapObjectEncoder extends BitStreamEncoder {
@@ -3999,6 +4076,13 @@ export class HeapObjectEncoder extends BitStreamEncoder {
       for (const byte of encoded_value) {
         this.writeUint8(byte);
       }
+    }
+    else if (value.body.type === 'HeapHostNative') {
+      const encoder_value = new HeapHostNativeEncoder();
+      const encoded_value = encoder_value.encode(value.body.value);
+      for (const byte of encoded_value) {
+        this.writeUint8(byte);
+      }
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.body as any).type}`);
     }
@@ -4042,6 +4126,10 @@ export class HeapObjectEncoder extends BitStreamEncoder {
     }
     else if (value.body.type === 'HeapBytes') {
       const _enc = new HeapBytesEncoder();
+      size += _enc.calculateSize(value.body.value);
+    }
+    else if (value.body.type === 'HeapHostNative') {
+      const _enc = new HeapHostNativeEncoder();
       size += _enc.calculateSize(value.body.value);
     }
     else {
@@ -4109,6 +4197,12 @@ export class HeapObjectDecoder extends SeekableBitStreamDecoder {
       const payload = decoder.decode();
       this.byteOffset += decoder.byteOffset;
       value.body = { type: 'HeapBytes', value: payload };
+    }
+    else if (value.obj_type === 10) {
+      const decoder = new HeapHostNativeDecoder(this.bytes.slice(this.byteOffset), value);
+      const payload = decoder.decode();
+      this.byteOffset += decoder.byteOffset;
+      value.body = { type: 'HeapHostNative', value: payload };
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${value.obj_type}`);
     }
@@ -4933,6 +5027,12 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
         const payload = decoder.decode();
         this.byteOffset += decoder.byteOffset;
         objects__iter.body = { type: 'HeapBytes', value: payload };
+      }
+      else if (objects__iter.obj_type === 10) {
+        const decoder = new HeapHostNativeDecoder(this.bytes.slice(this.byteOffset), objects__iter);
+        const payload = decoder.decode();
+        this.byteOffset += decoder.byteOffset;
+        objects__iter.body = { type: 'HeapHostNative', value: payload };
       } else {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${objects__iter.obj_type}`);
       }
@@ -5925,6 +6025,12 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
         const payload = decoder.decode();
         this.byteOffset += decoder.byteOffset;
         keyframe_objects__iter.body = { type: 'HeapBytes', value: payload };
+      }
+      else if (keyframe_objects__iter.obj_type === 10) {
+        const decoder = new HeapHostNativeDecoder(this.bytes.slice(this.byteOffset), keyframe_objects__iter);
+        const payload = decoder.decode();
+        this.byteOffset += decoder.byteOffset;
+        keyframe_objects__iter.body = { type: 'HeapHostNative', value: payload };
       } else {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${keyframe_objects__iter.obj_type}`);
       }

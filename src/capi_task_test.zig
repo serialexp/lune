@@ -90,7 +90,7 @@ fn hostWait(vm: ?*capi.VmBox, userdata: ?*anyopaque) callconv(.c) Status {
 fn newVm(host: *Host) !*capi.VmBox {
     const box = try capi.createVm(testing.allocator, .{});
     errdefer _ = capi.mh_vm_free(box);
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("start_op"), &hostStartOp, host, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("start_op"), 0, &hostStartOp, host, null));
     return box;
 }
 

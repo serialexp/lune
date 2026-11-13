@@ -387,7 +387,7 @@ test "host fn: register, call from guest, destructor at vm free" {
     {
         const box = try newVm();
         defer freeVm(box);
-        try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("add"), &hostAdd, &ctx, &hostDestroy));
+        try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("add"), 0, &hostAdd, &ctx, &hostDestroy));
         const v = try evalOne(box, "return add(2, 3)");
         try expectInt(v, 5);
         try testing.expectEqual(@as(usize, 1), ctx.calls);
@@ -400,7 +400,7 @@ test "host fn: module.field registration" {
     var ctx: AddCtx = .{};
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("mymod.add"), &hostAdd, &ctx, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("mymod.add"), 0, &hostAdd, &ctx, null));
     const v = try evalOne(box, "return mymod.add(20, 22)");
     try expectInt(v, 42);
 }
@@ -409,7 +409,7 @@ test "host fn: guest dropping the last reference runs the destructor at GC" {
     var ctx: AddCtx = .{};
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("temp"), &hostAdd, &ctx, &hostDestroy));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("temp"), 0, &hostAdd, &ctx, &hostDestroy));
     _ = try evalOne(box, "temp = nil\nreturn 0");
     try testing.expect(!ctx.destroyed);
     try testing.expectEqual(capi.mh_status.ok, capi.mh_collect(box));
@@ -420,10 +420,58 @@ test "host fn: name collisions with builtins are rejected" {
     var ctx: AddCtx = .{};
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("print"), &hostAdd, &ctx, null));
-    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("string.format"), &hostAdd, &ctx, null));
-    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("string"), &hostAdd, &ctx, null));
-    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("a.b.c"), &hostAdd, &ctx, null));
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("print"), 0, &hostAdd, &ctx, null));
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("string.format"), 0, &hostAdd, &ctx, null));
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("string"), 0, &hostAdd, &ctx, null));
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("a.b.c"), 0, &hostAdd, &ctx, null));
+}
+
+test "host fn: flags are one of MH_FN_PURE, MH_FN_EFFECT or 0 (doc 86 §9.6)" {
+    var ctx: AddCtx = .{};
+    const box = try newVm();
+    defer freeVm(box);
+    for ([_]u32{ capi.MH_FN_PURE | capi.MH_FN_EFFECT, 4, 0x8000_0000, capi.MH_FN_PURE | 8 }) |bad| {
+        try testing.expectEqual(capi.mh_status.err_api, capi.mh_register_fn(box, s("f"), bad, &hostAdd, &ctx, &hostDestroy));
+        // A refused registration takes no slot and keeps no userdata.
+        try testing.expectEqual(@as(usize, 0), box.registrations.slots.items.len);
+        try testing.expect(!ctx.destroyed);
+    }
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("p"), capi.MH_FN_PURE, &hostAdd, &ctx, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("e"), capi.MH_FN_EFFECT, &hostAdd, &ctx, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("n"), 0, &hostAdd, &ctx, null));
+    try testing.expectEqual(mahina.function.HostKind.pure, box.registrations.get(0).?.kind);
+    try testing.expectEqual(mahina.function.HostKind.effect, box.registrations.get(1).?.kind);
+    try testing.expectEqual(mahina.function.HostKind.plain, box.registrations.get(2).?.kind);
+    try expectInt(try evalOne(box, "return p(1, 2) + e(3, 4) + n(5, 6)"), 21);
+}
+
+test "host fn: each registration has its own id, and a freed slot comes back under a new generation" {
+    var first: AddCtx = .{};
+    var second: AddCtx = .{};
+    var third: AddCtx = .{};
+    const box = try newVm();
+    defer freeVm(box);
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("f"), 0, &hostAdd, &first, &hostDestroy));
+    // Registering the name again replaces the global; until a collection
+    // sweeps the old Native, both registrations are alive under one name.
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("f"), 0, &hostAdd, &second, &hostDestroy));
+    try testing.expectEqual(@as(usize, 2), box.registrations.slots.items.len);
+    const old = box.registrations.get(0).?;
+    const new = box.registrations.get(1).?;
+    try testing.expect(old.id != new.id);
+    try testing.expectEqualStrings(old.name, new.name);
+
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_collect(box));
+    try testing.expect(first.destroyed and !second.destroyed);
+    try testing.expectEqual(@as(?*capi.Registration, null), box.registrations.get(0));
+
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("g"), 0, &hostAdd, &third, &hostDestroy));
+    try testing.expectEqual(@as(usize, 2), box.registrations.slots.items.len);
+    const reused = box.registrations.get(@as(u64, 1) << 32).?;
+    try testing.expectEqualStrings("g", reused.name);
+    // The old id stays dead: it never names the slot's new registration.
+    try testing.expectEqual(@as(?*capi.Registration, null), box.registrations.get(0));
+    try expectInt(try evalOne(box, "return f(1, 2) + g(3, 4)"), 10);
 }
 
 fn hostFail(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) capi.mh_status {
@@ -440,7 +488,7 @@ fn hostFail(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, n
 test "host fn: failure surfaces as a catchable located guest error" {
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("fail"), &hostFail, null, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("fail"), 0, &hostFail, null, null));
     var results: [2]mh_value = undefined;
     var n: usize = 0;
     try testing.expectEqual(capi.mh_status.ok, capi.mh_eval(box, s("local ok, e = pcall(fail)\nreturn ok, e"), s("p"), &results, 2, &n));
@@ -471,7 +519,7 @@ test "host fn: returning a boolean that isn't 0 or 1 is a catchable error, and t
     // becomes guest state (table keys hash and match by raw bits).
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("wide"), &hostWideTrue, null, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("wide"), 0, &hostWideTrue, null, null));
     var results: [1]mh_value = undefined;
     var n: usize = 0;
     try testing.expectEqual(capi.mh_status.ok, capi.mh_eval(box, s("return (pcall(wide))"), s("p"), &results, 1, &n));
@@ -505,7 +553,7 @@ test "host fn: reentrant mh_call from inside a callback; vm_free refused" {
     var ctx: ReentryCtx = .{};
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("twice"), &hostReenter, &ctx, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("twice"), 0, &hostReenter, &ctx, null));
     const v = try evalOne(box, "return twice(function(x) return x * 2 end)");
     try expectInt(v, 42);
     try testing.expectEqual(capi.mh_status.err_api, ctx.vm_free_status);
@@ -528,7 +576,7 @@ fn hostReverse(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value
 test "host fn: args and results don't alias when called through pcall, xpcall or __call" {
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("rev"), &hostReverse, null, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("rev"), 0, &hostReverse, null, null));
     try expectInt(try evalOne(box,
         \\local function same(a, b, c, d, e, f)
         \\  return a == b and c == d and e == f
@@ -578,7 +626,7 @@ fn hostFillThenCall(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_
 test "host fn: results already written survive a nested mh_call" {
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("fillcall"), &hostFillThenCall, null, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("fillcall"), 0, &hostFillThenCall, null, null));
     // `check(fillcall(g))` wants every result, so the host's buffer reaches
     // past the caller's window, where `g`'s frame and its native calls land.
     try expectInt(try evalOne(box,
@@ -681,7 +729,7 @@ test "[REQ-83.7] [REQ-83.8] [REQ-57.3] os.exit: MH_EXIT with the status, the VM 
     try expectInt(try evalOne(box, "return 7"), 7);
 
     var inner: capi.mh_status = .ok;
-    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("callit"), &hostCallExiting, &inner, null));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("callit"), 0, &hostCallExiting, &inner, null));
     try testing.expectEqual(capi.mh_status.exit, capi.mh_eval(box, s(
         \\print(pcall(callit, function() os.exit(false) end))
         \\print("not reached")

@@ -186,6 +186,14 @@
       ]
     },
 
+    "HeapHostNative": {
+      "description": "A native an embedding host registered (`mh_register_fn`, doc 86 §9.6), identified by its registration, not its name: registering a name again replaces the global, and the old native lives on while anything holds it, so two natives can share a name. `registration` is the box's registration id (slot in the low 32 bits, generation in the high 32). `flags` are the registration's `MH_FN_*` flags (1 = pure, 2 = effect, 0 = neither). Restore resolves the registration through a resolver the debug session supplies; without one (a `.replay` file, the visualiser) a keyframe holding one fails with UnknownNative.",
+      "sequence": [
+        { "name": "registration", "type": "uint64" },
+        { "name": "flags",        "type": "uint8" }
+      ]
+    },
+
     "FileFingerprint": {
       "description": "A file as the host saw it when the keyframe was captured (doc 65 Q7): its size and modification time (nanoseconds since the epoch), and the handle's byte position. A live resume reopens the file only if size and mtime still match, then seeks to the position.",
       "sequence": [
@@ -242,7 +250,7 @@
     },
 
     "HeapObject": {
-      "description": "One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.",
+      "description": "One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8, bytebuf=9; one value has no ObjectType of its own: 10 is a native an embedding host registered, HeapHostNative, whose ObjectType is native). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.",
       "sequence": [
         { "name": "id",       "type": "uint32" },
         { "name": "obj_type", "type": "uint8" },
@@ -258,7 +266,8 @@
             { "type": "HeapUpvalue", "when": "value === 4" },
             { "type": "HeapFile",    "when": "value === 7" },
             { "type": "HeapThread",  "when": "value === 8" },
-            { "type": "HeapBytes",   "when": "value === 9" }
+            { "type": "HeapBytes",   "when": "value === 9" },
+            { "type": "HeapHostNative", "when": "value === 10" }
           ]
         }
       ]

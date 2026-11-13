@@ -255,7 +255,38 @@ pub const HostBinding = struct {
     ctx: ?*anyopaque = null,
     destroy: ?*const fn (?*anyopaque) void = null,
     name: []u8,
+    /// The embedder's registration this binding stands for (doc 86 §9.6):
+    /// a keyframe names a host native by it, not by `name`, since two
+    /// registrations can share a name. Opaque to the VM core; the C API
+    /// mints it (`capi.Registration`), so capture reads it here without
+    /// the core reaching into capi (Rule Z-2).
+    registration: u64,
+    kind: HostKind,
 };
+
+/// What a host function promises about its calls (doc 86 §9.2, §9.6). The
+/// values are the C API's `MH_FN_*` flags and the keyframe's
+/// `HeapHostNative.flags`, so they must never be renumbered.
+pub const HostKind = enum(u8) {
+    /// Neither flag: a replay cannot repeat the call, so it is a barrier
+    /// while a debug session records.
+    plain = 0,
+    /// `MH_FN_PURE`: a strict leaf whose results are a function of its
+    /// arguments and the guest state; a replay calls it again.
+    pure = 1,
+    /// `MH_FN_EFFECT`: its outcome is logged, and a replay returns the
+    /// logged outcome instead of calling it.
+    effect = 2,
+};
+
+/// `Native.func` for a host native. Never invoked: the invocation funnel
+/// short-circuits on `host != null` (`Vm.callHostNative`). A defensive
+/// fault rather than `unreachable`, in case an unknown path ever calls it.
+pub fn hostFuncStub(ctx: *anyopaque, args: []const Value) anyerror!Value {
+    _ = ctx;
+    _ = args;
+    return error.TypeError;
+}
 
 /// Which **recordable builtin** a native is, if any — the JIT's stable,
 /// replay-safe identity for a native whose calls the trace recorder knows how
@@ -580,6 +611,21 @@ pub const Native = struct {
     ) std.mem.Allocator.Error!*Native {
         const self = try gpa.create(Native);
         self.* = .{ .header = GcHeader.init(.native), .func = func, .name = name };
+        return self;
+    }
+
+    /// A host native (doc 59 §3.5) that takes ownership of `binding`: its
+    /// name aliases the binding's, and `destroy` frees both. Raw
+    /// allocation only; the heap GC-links it.
+    pub fn createHost(gpa: std.mem.Allocator, binding: *HostBinding) std.mem.Allocator.Error!*Native {
+        const self = try gpa.create(Native);
+        self.* = .{
+            .header = GcHeader.init(.native),
+            .func = &hostFuncStub,
+            .name = binding.name,
+            .host = binding,
+            .protocol = protocolOf(true, false, null, false),
+        };
         return self;
     }
 

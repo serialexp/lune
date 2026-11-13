@@ -3730,11 +3730,6 @@ const SelfDrop = struct {
     fn destroy(_: ?*anyopaque) void {
         destroyed = true;
     }
-
-    // Never called: a host Native dispatches through its binding.
-    fn call_stub(_: *anyopaque, _: []const Value) anyerror!Value {
-        return error.TypeError;
-    }
 };
 
 test "doc 61 P3: a native callee reached through a metamethod stays rooted while it runs" {
@@ -3748,10 +3743,8 @@ test "doc 61 P3: a native callee reached through a metamethod stays rooted while
     vm.out = &sink;
 
     const binding = try gpa.create(function.HostBinding);
-    binding.* = .{ .call = &SelfDrop.call, .destroy = &SelfDrop.destroy, .name = try gpa.dupe(u8, "selfdrop") };
-    const native = try vm.heap.newNative(&SelfDrop.call_stub, binding.name);
-    native.host = binding;
-    native.protocol = .host;
+    binding.* = .{ .call = &SelfDrop.call, .destroy = &SelfDrop.destroy, .name = try gpa.dupe(u8, "selfdrop"), .registration = 0, .kind = .plain };
+    const native = try vm.heap.newHostNative(binding);
     try vm.globals.set(gpa, try vm.heap.internValue("selfdrop"), Value.heap(&native.header));
 
     // `make` builds the metatable in its own frame, so no stale register of

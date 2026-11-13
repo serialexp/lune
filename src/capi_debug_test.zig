@@ -190,7 +190,7 @@ test "doc 86 P6a: a terminate in a nested entry ends the outermost one, whatever
     try f.init();
     defer f.deinit();
     var calls: Calls = .{};
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("callit"), &hostCallTwice, &calls, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("callit"), 0, &hostCallTwice, &calls, null));
     _ = try f.eval(work_src, "w");
     try f.breakAt("w", 3);
     const work = try f.global("work");
@@ -290,7 +290,7 @@ test "doc 86 P6a: a native the host calls reports its error to the session, and 
     try f.init();
     defer f.deinit();
     var sw: Swallowed = .{};
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("swallow"), &hostSwallowError, &sw, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("swallow"), 0, &hostSwallowError, &sw, null));
     f.session.setExceptionFilters(.{ .uncaught = true, .caught = true });
 
     // Inside a callback of guest code's: the error never leaves the host
@@ -529,7 +529,7 @@ test "doc 86 P6a: a stop in a nested mh_call, then disconnect: the host goes on 
     try t.init();
     defer t.deinit();
     t.client.react = disconnectAtStop;
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("callwork"), &callWork, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("callwork"), 0, &callWork, null, null));
     _ = try t.eval(main_src, "main.mah");
     _ = try t.eval("function outer() return callwork() end", "outer.mah");
     try t.connect(&.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":2}]}" }});
@@ -602,7 +602,7 @@ test "doc 86 P6a: a detach inside a callback ends the session now and frees the 
     try t.init();
     defer t.deinit();
     _ = try t.eval(main_src, "main.mah");
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("detach_me"), &detachInCallback, &t.client, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("detach_me"), 0, &detachInCallback, &t.client, null));
     _ = try t.eval("function outer() detach_me() end", "outer.mah");
     try t.connect(&.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3}]}" }});
     const writes = t.client.names.items.len;
@@ -632,7 +632,7 @@ test "doc 86 P6a: a detach inside a callback with no session frees the handle at
     var t: Attached = undefined;
     try t.init();
     defer t.deinit();
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("detach_me"), &detachNoSession, &t.client, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("detach_me"), 0, &detachNoSession, &t.client, null));
     _ = try t.eval("detach_me()", "main.mah");
     try testing.expectEqual(@as(?*capi.DebugHandle, null), t.box.debug_handle);
 }

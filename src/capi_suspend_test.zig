@@ -58,7 +58,7 @@ const program =
 fn newVm() !*capi.VmBox {
     const box = try capi.createVm(testing.allocator, .{});
     errdefer _ = capi.mh_vm_free(box);
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("susp"), &hostSusp, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("susp"), 0, &hostSusp, null, null));
     var n: usize = 0;
     try testing.expectEqual(Status.ok, capi.mh_eval(box, s(program), s("prog"), null, 0, &n));
     return box;
@@ -414,7 +414,7 @@ fn hostRegion(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value,
 test "doc 63 suspend: a suspended callback leaves an open region accumulator alone" {
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("region"), &hostRegion, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("region"), 0, &hostRegion, null, null));
     var n: usize = 0;
     try testing.expectEqual(Status.ok, capi.mh_eval(box, s(
         \\function rout(name, k) local r = region(name, k) return r + 0 end

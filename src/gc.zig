@@ -1100,6 +1100,14 @@ pub const Heap = struct {
         return n;
     }
 
+    /// Allocate a host native that owns `binding` (`Native.createHost`) and
+    /// register it with the heap.
+    pub fn newHostNative(self: *Heap, binding: *function.HostBinding) std.mem.Allocator.Error!*Native {
+        const n = try Native.createHost(self.gpa, binding);
+        self.link(&n.header);
+        return n;
+    }
+
     /// Allocate a copy of `template` (an unlinked native, e.g. a registry
     /// row's `interp.base_templates` entry) and register it with the heap.
     pub fn newNativeFrom(self: *Heap, template: *const Native) std.mem.Allocator.Error!*Native {

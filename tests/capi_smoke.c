@@ -93,7 +93,7 @@ int main(void) {
     assert(sv.len == 4 && memcmp(sv.ptr, "id-7", 4) == 0);
 
     /* host fn + guest call-out */
-    assert(mh_register_fn(vm, MH_STR("add"), host_add, NULL, NULL) == MH_OK);
+    assert(mh_register_fn(vm, MH_STR("add"), 0, host_add, NULL, NULL) == MH_OK);
     assert(mh_eval(vm, MH_STR("return add(40, 2)"), MH_STR("smoke"), out, 1, &n) == MH_OK);
     assert(mh_value_int(out[0], &x) == MH_OK && x == 42 && add_calls == 1);
 
@@ -157,7 +157,7 @@ int main(void) {
     assert(o.len >= 2 && memmem(o.ptr, o.len, "hi", 2) != NULL);
 
     /* tasks: an await on a host operation hands MH_WAITING back */
-    assert(mh_register_fn(vm, MH_STR("start_op"), host_start_op, NULL, NULL) == MH_OK);
+    assert(mh_register_fn(vm, MH_STR("start_op"), 0, host_start_op, NULL, NULL) == MH_OK);
     assert(mh_eval(vm, MH_STR("return (await start_op()) + 1"), MH_STR("smoke"), out, 1, &n) == MH_WAITING);
     assert(n == 1);
     mh_ref task_ref;

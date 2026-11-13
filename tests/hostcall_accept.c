@@ -45,7 +45,7 @@ int main(void) {
     int64_t x = 0;
 
     if (mh_vm_new(NULL, &vm) != MH_OK) return 2;
-    if (mh_register_fn(vm, MH_STR("cb"), host_cb, NULL, NULL) != MH_OK) return 3;
+    if (mh_register_fn(vm, MH_STR("cb"), 0, host_cb, NULL, NULL) != MH_OK) return 3;
     if (mh_eval(vm,
                 MH_STR("function f(x) return cb(x) + 1 end\n"
                        "function many() return 's1', 's2', 's3', 's4', 's5', 's6', 's7', 's8' end\n"

@@ -15,7 +15,7 @@
 
 use std::time::Instant;
 
-use mahina::{Value, Vm};
+use mahina::{FnKind, Value, Vm};
 
 fn bench(name: &str, iters: u64, mut f: impl FnMut()) {
     // One untimed warmup round lets the JIT tier up / caches settle.
@@ -46,7 +46,7 @@ fn main() {
     });
 
     // --- guest → host: guest loop hammering a registered callback ----------
-    vm.register_fn("host_id", |_vm, args| Ok(vec![args[0].clone()]))
+    vm.register_fn("host_id", FnKind::Plain, |_vm, args| Ok(vec![args[0].clone()]))
         .unwrap();
     let cb_loop = vm
         .compile("local s = 0 for i = 1, 100000 do s = s + host_id(1) end return s", "cb")

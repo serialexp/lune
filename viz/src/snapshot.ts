@@ -75,6 +75,7 @@ function heapRefDisplay(id: number, obj: HeapObjectOutput | undefined): string {
     case "HeapClosure":
       return `function#${id}`;
     case "HeapNative":
+    case "HeapHostNative":
       return `native#${id}`;
     case "HeapUpvalue":
       return `upvalue#${id}`;

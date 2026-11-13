@@ -5,7 +5,7 @@ const binschema = @import("binschema");
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_ConstString = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, ConstString: ConstString };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_HeapRef = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, HeapRef: HeapRef };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_HeapRef_DeadSlot = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, HeapRef: HeapRef, DeadSlot: DeadSlot };
-pub const BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes = union(enum) { HeapString: HeapString, HeapTable: HeapTable, HeapClosure: HeapClosure, HeapNative: HeapNative, HeapUpvalue: HeapUpvalue, HeapFile: HeapFile, HeapThread: HeapThread, HeapBytes: HeapBytes };
+pub const BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative = union(enum) { HeapString: HeapString, HeapTable: HeapTable, HeapClosure: HeapClosure, HeapNative: HeapNative, HeapUpvalue: HeapUpvalue, HeapFile: HeapFile, HeapThread: HeapThread, HeapBytes: HeapBytes, HeapHostNative: HeapHostNative };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_ConstString_EffectBytes_HostFail = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, ConstString: ConstString, EffectBytes: EffectBytes, HostFail: HostFail };
 
 pub const ConstInt = struct {
@@ -908,6 +908,40 @@ pub const HeapNative = struct {
     }
 };
 
+pub const HeapHostNative = struct {
+    registration: u64,
+    flags: u8,
+
+    pub fn encode(self: HeapHostNative, allocator: std.mem.Allocator) binschema.Error![]u8 {
+        var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
+        errdefer enc.deinit();
+        var ctx = binschema.EncodeContext.init(allocator);
+        defer ctx.deinit();
+        try self.encodeInto(&enc, &ctx);
+        return enc.finish();
+    }
+
+    pub fn encodeInto(self: HeapHostNative, enc: *binschema.BitStreamEncoder, ctx: *binschema.EncodeContext) binschema.Error!void {
+        _ = ctx;
+        try enc.writeUint64(self.registration, .little_endian);
+        try enc.writeUint8(self.flags);
+    }
+
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!HeapHostNative {
+        var dec = binschema.BitStreamDecoder.init(bytes, .lsb_first);
+        return decodeWith(allocator, &dec, null);
+    }
+
+    pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!HeapHostNative {
+        _ = allocator;
+        _ = root;
+        var result: HeapHostNative = undefined;
+        result.registration = try dec.readUint64(.little_endian);
+        result.flags = try dec.readUint8();
+        return result;
+    }
+};
+
 pub const FileFingerprint = struct {
     size: u64,
     mtime_ns: i64,
@@ -1175,7 +1209,7 @@ pub const HeapThread = struct {
 pub const HeapObject = struct {
     id: u32,
     obj_type: u8,
-    body: BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes,
+    body: BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative,
 
     pub fn encode(self: HeapObject, allocator: std.mem.Allocator) binschema.Error![]u8 {
         var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
@@ -1198,6 +1232,7 @@ pub const HeapObject = struct {
             .HeapFile => |_uv_5| try _uv_5.encodeInto(enc, ctx),
             .HeapThread => |_uv_6| try _uv_6.encodeInto(enc, ctx),
             .HeapBytes => |_uv_7| try _uv_7.encodeInto(enc, ctx),
+            .HeapHostNative => |_uv_8| try _uv_8.encodeInto(enc, ctx),
         }
     }
 
@@ -1233,6 +1268,9 @@ pub const HeapObject = struct {
         }
         else if (result.obj_type == 9) {
             result.body = .{ .HeapBytes = try HeapBytes.decodeWith(allocator, dec, root) };
+        }
+        else if (result.obj_type == 10) {
+            result.body = .{ .HeapHostNative = try HeapHostNative.decodeWith(allocator, dec, root) };
         }
         else {
             return error.InvalidVariant;

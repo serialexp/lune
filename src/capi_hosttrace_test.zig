@@ -110,10 +110,10 @@ const Fixture = struct {
         self.* = .{ .box = try capi.createVm(testing.allocator, .{}) };
         errdefer _ = capi.mh_vm_free(self.box);
         self.box.vm.trace.config.trace_host_calls = trace_host_calls;
-        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hid"), &hostId, &self.id, null));
-        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hfail"), &hostFail, &self.fail, null));
-        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hcb"), &hostCb, &self.cb, null));
-        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hpick"), &hostPick, &self.pick, null));
+        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hid"), 0, &hostId, &self.id, null));
+        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hfail"), 0, &hostFail, &self.fail, null));
+        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hcb"), 0, &hostCb, &self.cb, null));
+        try testing.expectEqual(Status.ok, capi.mh_register_fn(self.box, s("hpick"), 0, &hostPick, &self.pick, null));
         var n: usize = 0;
         try testing.expectEqual(Status.ok, capi.mh_eval(self.box, s(program), s("prog"), null, 0, &n));
     }

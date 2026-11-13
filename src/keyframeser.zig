@@ -181,7 +181,17 @@ pub const schema = @import("gen/trace_schema.zig");
 /// stops where the live run did. A VM no session debugs writes `no_visit`
 /// for every frame: the field is stale there (the native inline push does
 /// not write it), and the bytes must not differ between tiers.
-pub const snapshot_format_version: u32 = 26;
+///
+/// v27 (doc 86 §9.6): `HeapHostNative` (obj_type 10), a native an embedding
+/// host registered, named by its registration and carrying its `MH_FN_*`
+/// flags. Two registrations can share a name, so the name cannot identify
+/// one. Restore binds it through `NativeRegistry.host`.
+pub const snapshot_format_version: u32 = 27;
+
+/// `HeapObject.obj_type` of a `HeapHostNative`. Every other value mirrors
+/// `object.ObjectType`; a host native's ObjectType is `native`, but its body
+/// is not a `HeapNative`, so it has a tag of its own.
+const obj_type_host_native: u8 = 10;
 
 /// Map a live `Value` to its wire form. A `heap_ref` becomes a `HeapRef` holding
 /// the referenced object's stable id — **never** a pointer. Scalars carry inline.
@@ -296,7 +306,7 @@ fn sortedHashEntries(a: std.mem.Allocator, t: *const table.Table) ![]HashKV {
 /// Otherwise a file carries the fingerprint it was restored with, if any.
 /// A coroutine's stack is read through `vm` (`toSchemaThread`).
 pub fn toSchemaHeapObject(a: std.mem.Allocator, vm: *Vm, h: *GcHeader, live: ?system.HostSystem) !schema.HeapObject {
-    const Body = schema.BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes;
+    const Body = schema.BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative;
     const body: Body = switch (h.type) {
         .string => .{ .HeapString = .{ .bytes = string.String.fromHeader(h).bytes() } },
         .table => blk: {
@@ -356,6 +366,14 @@ pub fn toSchemaHeapObject(a: std.mem.Allocator, vm: *Vm, h: *GcHeader, live: ?sy
         },
         .native => blk: {
             const n = function.Native.fromHeader(h);
+            if (n.host) |hb| {
+                // A host native binds no values (`Native.createHost`).
+                std.debug.assert(n.bound.len == 0);
+                return .{ .id = h.id, .obj_type = obj_type_host_native, .body = .{ .HeapHostNative = .{
+                    .registration = hb.registration,
+                    .flags = @intFromEnum(hb.kind),
+                } } };
+            }
             const bound = try a.alloc(schema.SnapValue, n.bound.len);
             for (n.bound, bound) |v, *s| s.* = toSchemaValue(v);
             break :blk .{ .HeapNative = .{ .name = n.name, .bound = bound } };
@@ -730,8 +748,11 @@ const IdMap = std.AutoHashMap(u32, *GcHeader);
 
 /// Resolves a serialized native (by name) back to its function. Backed by the
 /// single `interp.base_natives` table, so install and restore share one truth.
+/// A host native (`HeapHostNative`) resolves through `host` instead, which
+/// only a debug session supplies (doc 86 §9.6).
 pub const NativeRegistry = struct {
     entries: []const interp.BaseNative,
+    host: ?HostResolver = null,
 
     /// The default registry — every built-in the VM installs at `init`.
     pub fn base() NativeRegistry {
@@ -742,6 +763,17 @@ pub const NativeRegistry = struct {
         for (self.entries) |e| if (std.mem.eql(u8, e.name, name)) return e;
         return null;
     }
+};
+
+/// Binds a host registration in a restored VM (doc 86 §9.6). The debug
+/// session supplies it, knowing the box the registrations live in; the VM
+/// core sees only this. `bind` returns a fresh binding the restored Native
+/// takes ownership of (its `name`, the binding itself and, through its
+/// `destroy`, its `ctx`, all from `gpa`), or null when `registration` is not
+/// a registration the resolver knows, or not one of `kind`.
+pub const HostResolver = struct {
+    ctx: *anyopaque,
+    bind: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, registration: u64, kind: function.HostKind) std.mem.Allocator.Error!?*function.HostBinding,
 };
 
 /// Inverse of `toSchemaValue`: a scalar maps back directly; a `HeapRef` resolves
@@ -1302,6 +1334,20 @@ pub fn restoreSnapshot(
                 vm.heap.linkRestored(&n.header, o.id);
                 break :blk &n.header;
             },
+            .HeapHostNative => |hh| blk: {
+                const kind = std.enums.fromInt(function.HostKind, hh.flags) orelse return error.InvalidNative;
+                const r = natives.host orelse return error.UnknownNative;
+                const binding = (try r.bind(r.ctx, gpa, hh.registration, kind)) orelse return error.UnknownNative;
+                const n = function.Native.createHost(gpa, binding) catch |e| {
+                    // Not yet owned by a Native: free it as `Native.destroy` would.
+                    if (binding.destroy) |d| d(binding.ctx);
+                    gpa.free(binding.name);
+                    gpa.destroy(binding);
+                    return e;
+                };
+                vm.heap.linkRestored(&n.header, o.id);
+                break :blk &n.header;
+            },
         };
         idmap.putAssumeCapacityNoClobber(o.id, header);
     }
@@ -1344,7 +1390,7 @@ pub fn restoreSnapshot(
     for (kf.objects) |o| {
         const h = idmap.get(o.id).?;
         switch (o.body) {
-            .HeapString, .HeapFile, .HeapBytes => {},
+            .HeapString, .HeapFile, .HeapBytes, .HeapHostNative => {},
             .HeapNative => |hn| {
                 const n = function.Native.fromHeader(h);
                 for (hn.bound, n.bound) |sv, *v| v.* = try fromSchemaValue(sv, &idmap);

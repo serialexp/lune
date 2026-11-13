@@ -273,7 +273,19 @@ mh_status mh_ref_free(mh_vm *vm, mh_ref ref);
  * the vm handle; you may NOT mh_vm_free it here. A registered name must not
  * collide with a builtin ("print", "string.format", "string", ...); shape
  * is "name" or "module.field". userdata is released by destroy (if given)
- * when the function is garbage-collected or the VM is freed. */
+ * when the function is garbage-collected or the VM is freed.
+ *
+ * flags say what the function promises, so a debugger's history can step
+ * back over its calls (doc 86 §9.6). At most one flag; 0 is neither:
+ *   MH_FN_PURE    its results depend only on its arguments and the guest
+ *                 state. A replay calls it again, every time, so it must
+ *                 keep nothing on the host side from one call to the next.
+ *   MH_FN_EFFECT  it changes or reads the host's world. A replay does not
+ *                 call it; it returns the outcome the live call had.
+ *   0             neither: a replay cannot go back past a call of it. */
+
+#define MH_FN_PURE   1u
+#define MH_FN_EFFECT 2u
 
 typedef mh_status (*mh_host_fn)(mh_vm *vm, void *userdata,
                                 const mh_value *args, size_t nargs,
@@ -281,8 +293,9 @@ typedef mh_status (*mh_host_fn)(mh_vm *vm, void *userdata,
                                 size_t *nresults);
 typedef void (*mh_host_fn_destroy)(void *userdata);
 
-mh_status mh_register_fn(mh_vm *vm, mh_str name, mh_host_fn fn,
-                         void *userdata, mh_host_fn_destroy destroy);
+mh_status mh_register_fn(mh_vm *vm, mh_str name, uint32_t flags,
+                         mh_host_fn fn, void *userdata,
+                         mh_host_fn_destroy destroy);
 /* Stage the error message for a failing return from the current callback. */
 void mh_error_set(mh_vm *vm, mh_str msg);
 

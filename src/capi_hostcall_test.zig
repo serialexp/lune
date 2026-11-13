@@ -1123,7 +1123,7 @@ test "hostcall diff: park overflow on input and on results, and the idle clear o
     try eachTier(struct {
         fn run(pr: *Pair) !void {
             pr.keyframes = false; // host functions registered (doc 59 E6/E8)
-            for (pr.box) |b| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("spend"), &spendFn, null, null));
+            for (pr.box) |b| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("spend"), 0, &spendFn, null, null));
             try pr.eval(shapes_src ++
                 \\function spendthenmany(n) spend(n) return many() end
                 \\function fnmany() return p0, "s1", "s2", "s3", "s4", "s5", "s6", "s7" end
@@ -1233,8 +1233,8 @@ test "hostcall diff: fresh tables and capturing closures, and mid-call state und
             var peeks = [2]PeekCtx{ .{}, .{} };
             defer for (&peeks) |*pk| pk.deinit();
             for (pr.box, &reent, &peeks) |b, *rc, *pk| {
-                try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), &reenterFn, rc, null));
-                try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("peek"), &peekFn, pk, null));
+                try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), 0, &reenterFn, rc, null));
+                try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("peek"), 0, &peekFn, pk, null));
             }
             try pr.eval(shapes_src ++
                 \\function mk(n)
@@ -1308,7 +1308,7 @@ test "hostcall diff: re-entrant calls, up to and past the reentry and depth limi
         fn run(pr: *Pair) !void {
             pr.keyframes = false;
             var ctxs = [2]ReenterCtx{ .{ .stage = pr.stage, .leg = 0 }, .{ .stage = pr.stage, .leg = 1 } };
-            for (pr.box, &ctxs) |b, *c| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), &reenterFn, c, null));
+            for (pr.box, &ctxs) |b, *c| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), 0, &reenterFn, c, null));
             try pr.eval(
                 \\function chain(n) if n <= 0 then return 0 end return reenter(chain, n) end
                 \\function chain2(n) if n <= 0 then return 0 end return (function() return reenter(chain2, n) end)() end
@@ -1330,7 +1330,7 @@ test "hostcall diff: register capacity, at the outer entry and at a nested host 
         fn run(pr: *Pair) !void {
             pr.keyframes = false;
             var ctxs = [2]ReenterCtx{ .{ .stage = pr.stage, .leg = 0 }, .{ .stage = pr.stage, .leg = 1 } };
-            for (pr.box, &ctxs) |b, *c| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), &reenterFn, c, null));
+            for (pr.box, &ctxs) |b, *c| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), 0, &reenterFn, c, null));
             try pr.eval(shapes_src ++
                 \\function w40(a)
                 \\  local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10 = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
@@ -1407,7 +1407,7 @@ test "hostcall diff: effects through every path of the entry, recorded and repla
         fn run(pr: *Pair) !void {
             pr.keyframes = false; // a host function is registered (doc 59 E8)
             var ctxs = [2]ReenterCtx{ .{ .stage = pr.stage, .leg = 0 }, .{ .stage = pr.stage, .leg = 1 } };
-            for (pr.box, &ctxs) |b, *c| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), &reenterFn, c, null));
+            for (pr.box, &ctxs) |b, *c| try testing.expectEqual(Status.ok, capi.mh_register_fn(b, s("reenter"), 0, &reenterFn, c, null));
             try pr.eval(effects_src);
             const chain_before = if (capi.hostcall_asm) capi.hostcall_counts.chain else 0;
             for (0..2) |_| {
@@ -1645,7 +1645,7 @@ test "the .S entry's register-capacity check is exact, with and without surplus 
     const box = try capi.createVm(testing.allocator, .{ .jit = 0 });
     defer capi.destroyVm(box);
     var ctx: CapCtx = .{};
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("capprobe"), &capFn, &ctx, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("capprobe"), 0, &capFn, &ctx, null));
     var out: [1]mh_value = .{.{}};
     var n: usize = 0;
     try testing.expectEqual(Status.ok, capi.mh_eval(box, s(shapes_src ++

@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
     };
     for (size_t i = 0; i < sizeof hosts / sizeof hosts[0]; i++) {
         mh_str name = {(const uint8_t *)hosts[i].name, strlen(hosts[i].name)};
-        if (mh_register_fn(vm, name, hosts[i].fn, &refs, NULL) != MH_OK) return fail_with(vm, "register");
+        if (mh_register_fn(vm, name, 0, hosts[i].fn, &refs, NULL) != MH_OK) return fail_with(vm, "register");
     }
 
     size_t n;

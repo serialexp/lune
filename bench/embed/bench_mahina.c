@@ -69,7 +69,7 @@ int main(void) {
     report("call", now_ns() - t0, N_CALL, sum);
 
     /* ---- guest -> host callback --------------------------------------- */
-    check(mh_register_fn(vm, MH_STR("host_id"), host_id_cb, NULL, NULL), vm, "callback-setup");
+    check(mh_register_fn(vm, MH_STR("host_id"), 0, host_id_cb, NULL, NULL), vm, "callback-setup");
     check(mh_eval(vm, MH_STR(SRC_CALLBACK_LOOP), MH_STR("bench"), out, 1, &n), vm, "callback");
     t0 = now_ns();
     check(mh_eval(vm, MH_STR(SRC_CALLBACK_LOOP), MH_STR("bench"), out, 1, &n), vm, "callback");

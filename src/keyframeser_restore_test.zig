@@ -2335,3 +2335,107 @@ test "doc 86 §6.1: the last clock value is taken from the result, so os.clock's
     _ = try vm.run(chunk.proto);
     try testing.expectEqual(@as(i64, 1_500_000_001), vm.clock_last_ns);
 }
+
+// ---------------------------------------------------------------------------
+// Host natives (doc 86 §9.6, v27): named by registration, bound by a resolver
+// ---------------------------------------------------------------------------
+
+const HostTest = struct {
+    fn call(_: ?*anyopaque, _: *anyopaque, _: []const Value, _: []Value) anyerror!usize {
+        return 0;
+    }
+
+    /// Install a host native named `name` for `registration` as global `as`.
+    fn install(vm: *Vm, as: []const u8, name: []const u8, registration: u64, kind: function.HostKind) !*function.Native {
+        const gpa = vm.heap.gpa;
+        const binding = try gpa.create(function.HostBinding);
+        errdefer gpa.destroy(binding);
+        binding.* = .{ .call = &call, .name = try gpa.dupe(u8, name), .registration = registration, .kind = kind };
+        errdefer gpa.free(binding.name);
+        const n = try vm.heap.newHostNative(binding);
+        try vm.globals.set(gpa, try vm.heap.internValue(as), Value.heap(&n.header));
+        return n;
+    }
+
+    /// A resolver that knows `known` and counts its binds.
+    const Resolver = struct {
+        known: []const u64,
+        binds: usize = 0,
+
+        fn bind(ctx: *anyopaque, gpa: std.mem.Allocator, registration: u64, kind: function.HostKind) std.mem.Allocator.Error!?*function.HostBinding {
+            const self: *Resolver = @ptrCast(@alignCast(ctx));
+            if (std.mem.indexOfScalar(u64, self.known, registration) == null) return null;
+            self.binds += 1;
+            const b = try gpa.create(function.HostBinding);
+            errdefer gpa.destroy(b);
+            b.* = .{ .call = &call, .name = try gpa.dupe(u8, "h"), .registration = registration, .kind = kind };
+            return b;
+        }
+
+        fn registry(self: *Resolver) NativeRegistry {
+            var r = NativeRegistry.base();
+            r.host = .{ .ctx = self, .bind = &bind };
+            return r;
+        }
+    };
+
+    fn global(vm: *Vm, name: []const u8) !*function.Native {
+        const v = vm.globals.get(try vm.heap.internValue(name));
+        try testing.expect(v.isHeap() and v.heapType() == .native);
+        return function.Native.fromHeader(v.asHeap());
+    }
+};
+
+test "doc 86 v27: a host native restores through the resolver, by registration" {
+    const gpa = testing.allocator;
+    const source = "x = 1";
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    // Two registrations of one name (a re-registration keeps the old Native
+    // alive while something holds it): a name cannot tell them apart.
+    const old_id: u64 = 3;
+    const new_id: u64 = (@as(u64, 1) << 32) | 3;
+    _ = try HostTest.install(&vm, "a", "h", old_id, .pure);
+    _ = try HostTest.install(&vm, "b", "h", new_id, .effect);
+    // The chunk outlives the capture, which reads its protos.
+    var diags = Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try mahina_parser.parse(gpa, source, &diags);
+    defer tree.deinit();
+    var chunk = try mahina_compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+    defer chunk.deinit();
+    try testing.expect(!diags.hasErrors());
+    _ = try vm.run(chunk.proto);
+
+    const b0 = try encodeSnapshot(gpa, &vm);
+    defer gpa.free(b0);
+
+    // No resolver (a `.replay` file, the visualiser): UnknownNative.
+    try testing.expectError(error.UnknownNative, restore(gpa, b0, .of(source), NativeRegistry.base()));
+
+    // A resolver that does not know one of them: UnknownNative.
+    var partial: HostTest.Resolver = .{ .known = &.{old_id} };
+    try testing.expectError(error.UnknownNative, restore(gpa, b0, .of(source), partial.registry()));
+
+    var resolver: HostTest.Resolver = .{ .known = &.{ old_id, new_id } };
+    const vm2 = try restore(gpa, b0, .of(source), resolver.registry());
+    defer {
+        vm2.deinit();
+        gpa.destroy(vm2);
+    }
+    try testing.expectEqual(@as(usize, 2), resolver.binds);
+    const a = try HostTest.global(vm2, "a");
+    const b = try HostTest.global(vm2, "b");
+    try testing.expect(a != b);
+    try testing.expectEqual(old_id, a.host.?.registration);
+    try testing.expectEqual(function.HostKind.pure, a.host.?.kind);
+    try testing.expectEqual(new_id, b.host.?.registration);
+    try testing.expectEqual(function.HostKind.effect, b.host.?.kind);
+    try testing.expectEqualStrings("h", a.name);
+    try testing.expect(a.protocolConsistent() and b.protocolConsistent());
+
+    // Restore is the exact inverse of capture here too.
+    const b1 = try encodeSnapshot(gpa, vm2);
+    defer gpa.free(b1);
+    try testing.expectEqualSlices(u8, b0, b1);
+}

@@ -130,7 +130,7 @@ test "doc 63 epoch: every non-exempt C API entry bumps at its boundary" {
     try testing.expect(capi.mh_ref_free(box, 0xdead_beef) != .ok);
     try expectDelta(box, "mh_ref_free", b, 1);
     b = epoch(box);
-    try testing.expectEqual(Status.err_api, capi.mh_register_fn(box, s("nop"), null, null, null));
+    try testing.expectEqual(Status.err_api, capi.mh_register_fn(box, s("nop"), 0, null, null, null));
     try expectDelta(box, "mh_register_fn", b, 1);
     b = epoch(box);
     try testing.expectEqual(Status.err_api, capi.mh_table_get(box, t, capi.mh_int(1), null));
@@ -170,7 +170,7 @@ test "doc 63 epoch: every non-exempt C API entry bumps at its boundary" {
     try testing.expectEqual(Status.ok, capi.mh_table_get(box, t, capi.mh_int(1), &v));
     try expectDelta(box, "mh_table_get (ok)", b, 1);
     b = epoch(box);
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("nop"), &hostNop, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("nop"), 0, &hostNop, null, null));
     try expectDelta(box, "mh_register_fn (ok)", b, 1);
 }
 
@@ -278,7 +278,7 @@ fn hostFreesSelf(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_val
 test "doc 63 epoch: mh_vm_free refused mid-call leaves it alone" {
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("frees"), &hostFreesSelf, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("frees"), 0, &hostFreesSelf, null, null));
     var out: [1]mh_value = undefined;
     _ = try eval(box, "return frees()", &out);
     try testing.expectEqual(@as(u8, @intFromEnum(capi.mh_type.boolean)), @intFromEnum(capi.mh_value_type(out[0])));
@@ -393,8 +393,8 @@ fn hostCallsBack(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_val
 test "doc 63 disturbs: pure and allocating hosts never disturb" {
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("pure"), &hostPure, null, null));
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("allocs"), &hostAllocs, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("pure"), 0, &hostPure, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("allocs"), 0, &hostAllocs, null, null));
     var out: [1]mh_value = undefined;
     _ = try eval(box,
         \\local s = 0
@@ -409,7 +409,7 @@ test "doc 63 disturbs: a calling-back host counts on success and on failure, thr
     const box = try newVm();
     defer freeVm(box);
     var fail = false;
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("back"), &hostCallsBack, &fail, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("back"), 0, &hostCallsBack, &fail, null));
     var out: [1]mh_value = undefined;
     _ = try eval(box, "cb = function() return 5 end", &out);
     const nat = try nativeOf(box, "back");
@@ -446,7 +446,7 @@ test "doc 63 disturbs: a calling-back host counts on success and on failure, thr
 test "doc 63 epoch: a staged host error followed by a successful return raises nothing" {
     const box = try newVm();
     defer freeVm(box);
-    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("stages"), &hostStagesThenSucceeds, null, null));
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("stages"), 0, &hostStagesThenSucceeds, null, null));
     var out: [1]mh_value = undefined;
     const n = try eval(box, "return stages()", &out);
     try testing.expectEqual(@as(usize, 1), n);

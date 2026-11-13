@@ -1,7 +1,7 @@
 //! Integration tests for the safe `mahina` crate (doc 59 E4). These also
 //! exercise `mahina-sys`'s build.rs (`zig build lib`) end to end.
 
-use mahina::{shared, Config, Debugger, Error, Feeder, Pending, Step, System, Task, Transport, Value, Vm};
+use mahina::{shared, Config, Debugger, Error, Feeder, FnKind, Pending, Step, System, Task, Transport, Value, Vm};
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -29,7 +29,7 @@ fn dropping_the_last_vm_frees_a_vm_that_registered_a_function() {
     {
         let vm = Vm::new().unwrap();
         let guard = DropGuard(drops.clone());
-        vm.register_fn("probe", move |_vm, _args| {
+        vm.register_fn("probe", FnKind::Plain, move |_vm, _args| {
             let _ = &guard;
             Ok(vec![])
         })
@@ -262,7 +262,7 @@ fn register_fn_stateful_closure() {
     let vm = Vm::new().unwrap();
     let count = shared(0i64);
     let c = count.clone();
-    vm.register_fn("tick", move |_vm, _args| {
+    vm.register_fn("tick", FnKind::Plain, move |_vm, _args| {
         *c.borrow_mut() += 1;
         Ok(vec![Value::Int(*c.borrow())])
     })
@@ -280,12 +280,12 @@ fn register_fn_called_as_a_statement() {
     let vm = Vm::new().unwrap();
     let count = shared(0i64);
     let c = count.clone();
-    vm.register_fn("bump", move |_vm, _args| {
+    vm.register_fn("bump", FnKind::Plain, move |_vm, _args| {
         *c.borrow_mut() += 1;
         Ok(vec![Value::Int(*c.borrow())])
     })
     .unwrap();
-    vm.register_fn("noop", |_vm, _args| Ok(vec![])).unwrap();
+    vm.register_fn("noop", FnKind::Plain, |_vm, _args| Ok(vec![])).unwrap();
     let out = vm.eval("bump() noop() bump() noop() return bump()", "t").unwrap();
     assert_eq!(out[0], Value::Int(3));
     assert_eq!(*count.borrow(), 3);
@@ -294,7 +294,7 @@ fn register_fn_called_as_a_statement() {
 #[test]
 fn register_fn_module_field() {
     let vm = Vm::new().unwrap();
-    vm.register_fn("host.add", |_vm, args| {
+    vm.register_fn("host.add", FnKind::Plain, |_vm, args| {
         let a = args[0].as_int().map_err(|e| e.to_string())?;
         let b = args[1].as_int().map_err(|e| e.to_string())?;
         Ok(vec![Value::Int(a + b)])
@@ -307,7 +307,7 @@ fn register_fn_module_field() {
 fn register_fn_rejects_builtin_names() {
     let vm = Vm::new().unwrap();
     for name in ["print", "string.format", "string"] {
-        match vm.register_fn(name, |_, _| Ok(vec![])) {
+        match vm.register_fn(name, FnKind::Plain, |_, _| Ok(vec![])) {
             Err(Error::Api(_)) => {}
             other => panic!("registering {name:?} should be rejected, got {other:?}"),
         }
@@ -317,7 +317,7 @@ fn register_fn_rejects_builtin_names() {
 #[test]
 fn host_error_is_pcall_catchable() {
     let vm = Vm::new().unwrap();
-    vm.register_fn("fail", |_vm, _args| Err("host says no".into())).unwrap();
+    vm.register_fn("fail", FnKind::Plain, |_vm, _args| Err("host says no".into())).unwrap();
     let out = vm.eval("local ok, err = pcall(fail) return ok, err", "t").unwrap();
     assert_eq!(out[0], Value::Bool(false));
     let msg = out[1].as_str().unwrap().to_string_lossy();
@@ -333,7 +333,7 @@ fn host_error_is_pcall_catchable() {
 #[test]
 fn host_panic_is_contained() {
     let vm = Vm::new().unwrap();
-    vm.register_fn("explode", |_vm, _args| -> Result<Vec<Value>, String> {
+    vm.register_fn("explode", FnKind::Plain, |_vm, _args| -> Result<Vec<Value>, String> {
         panic!("rust panic inside callback");
     })
     .unwrap();
@@ -348,7 +348,7 @@ fn host_panic_is_contained() {
 fn callback_can_reenter_the_vm() {
     let vm = Vm::new().unwrap();
     vm.eval("function guest_square(x) return x * x end", "t").unwrap();
-    vm.register_fn("via_host", |vm, args| {
+    vm.register_fn("via_host", FnKind::Plain, |vm, args| {
         let f = vm.global("guest_square").map_err(|e| e.to_string())?;
         let f = f.as_function().map_err(|e| e.to_string())?;
         let out: Vec<Value> = f.call(&args[0]).map_err(|e| e.to_string())?;
@@ -478,7 +478,7 @@ fn proc_group_installs_proc_run_only_when_enabled() {
 /// closure owns a handle) and returned to the guest.
 fn register_start_op(vm: &Vm) {
     vm.eval("ops = {}", "ops").unwrap();
-    vm.register_fn("start_op", |vm, _args| {
+    vm.register_fn("start_op", FnKind::Plain, |vm, _args| {
         let p = vm.pending().map_err(|e| e.to_string())?;
         let ops = vm.global("ops").map_err(|e| e.to_string())?;
         let ops = ops.as_table().map_err(|e| e.to_string())?;
@@ -610,7 +610,7 @@ fn call_step_hands_back_a_waiting_task() {
 #[test]
 fn a_prelude_can_reassign_print_and_stream() {
     let vm = Vm::new().unwrap();
-    vm.register_fn("emit", |_vm, args| {
+    vm.register_fn("emit", FnKind::Plain, |_vm, args| {
         let _ = args;
         Ok(vec![])
     })
@@ -787,7 +787,7 @@ fn debugger_over_tcp_serves_a_client_and_tells_it_on_drop() {
 #[test]
 fn a_debugger_dropped_inside_a_callback_is_detached() {
     let vm = Vm::new().unwrap();
-    vm.register_fn("attach_and_drop", |vm, _| {
+    vm.register_fn("attach_and_drop", FnKind::Plain, |vm, _| {
         let (dbg, _) = Debugger::attach_tcp(vm, 0, "").map_err(|e| e.to_string())?;
         drop(dbg);
         Ok(vec![])

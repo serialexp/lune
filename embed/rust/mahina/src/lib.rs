@@ -2,7 +2,7 @@
 //! layer over `mahina-sys`/`libmahina`.
 //!
 //! ```no_run
-//! use mahina::{Vm, Value, Function};
+//! use mahina::{FnKind, Function, Value, Vm};
 //!
 //! let vm = Vm::new().unwrap();
 //! let out = vm.eval("return 1 + 2", "demo").unwrap();
@@ -15,7 +15,7 @@
 //! let sum: i64 = add.call((40, 2)).unwrap();
 //! assert_eq!(sum, 42);
 //!
-//! vm.register_fn("hadd", |_vm, args| {
+//! vm.register_fn("hadd", FnKind::Pure, |_vm, args| {
 //!     let (Some(Value::Int(a)), Some(Value::Int(b))) = (args.get(0), args.get(1)) else {
 //!         return Err("hadd wants two ints".into());
 //!     };
@@ -328,6 +328,31 @@ pub struct Table(Handle);
 /// A guest function (closure or native), rooted.
 #[derive(Clone)]
 pub struct Function(Handle);
+
+/// What a host function promises about its calls, so a debugger's history
+/// can step back over them (doc 86 §9.6, `mh_register_fn`'s flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnKind {
+    /// Its results depend only on its arguments and the guest state. A
+    /// replay calls it again, every time, so it must keep nothing on the
+    /// host side from one call to the next.
+    Pure,
+    /// It changes or reads the host's world. A replay does not call it; it
+    /// returns the outcome the live call had.
+    Effect,
+    /// Neither: a replay cannot go back past a call of it.
+    Plain,
+}
+
+impl FnKind {
+    fn flags(self) -> u32 {
+        match self {
+            FnKind::Pure => sys::MH_FN_PURE,
+            FnKind::Effect => sys::MH_FN_EFFECT,
+            FnKind::Plain => 0,
+        }
+    }
+}
 
 /// A rooted guest value of a type the safe layer doesn't model further.
 #[derive(Clone)]
@@ -1067,10 +1092,11 @@ impl Vm {
 
     /// Register a host function callable from guest code as `name` (either a
     /// bare global `"myfn"` or a module field `"mymod.myfn"`; names of
-    /// builtins are rejected). The closure receives this VM and the call
+    /// builtins are rejected). `kind` is what the function promises about
+    /// its calls ([`FnKind`]). The closure receives this VM and the call
     /// arguments; `Err(message)` raises a (pcall-catchable) located guest
     /// error. Panics are caught and surfaced the same way.
-    pub fn register_fn<F>(&self, name: &str, f: F) -> Result<()>
+    pub fn register_fn<F>(&self, name: &str, kind: FnKind, f: F) -> Result<()>
     where
         F: Fn(&Vm, &[Value]) -> std::result::Result<Vec<Value>, String> + 'static,
     {
@@ -1082,6 +1108,7 @@ impl Vm {
             sys::mh_register_fn(
                 self.inner.raw,
                 sys::mh_str::from_slice(name.as_bytes()),
+                kind.flags(),
                 host_trampoline,
                 Box::into_raw(data) as *mut c_void,
                 Some(host_destroy),

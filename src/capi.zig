@@ -285,6 +285,8 @@ pub const VmBox = struct {
     wait_fn: ?mh_wait_fn = null,
     wait_userdata: ?*anyopaque = null,
     host_wait: interp.HostWait = undefined,
+    /// Doc 86 §9.6: what `mh_register_fn` registered, by id.
+    registrations: Registrations = .{},
 };
 
 /// What refuses an entry (`checkFatal`).
@@ -689,6 +691,8 @@ pub fn createVm(backing: std.mem.Allocator, config: mh_config) !*VmBox {
 pub fn destroyVm(box: *VmBox) void {
     const backing = box.backing;
     box.vm.deinit();
+    // After the VM: its teardown sweep releases the registrations.
+    box.registrations.deinit(backing);
     box.real_sys.deinit();
     box.out_sink.deinit();
     box.err_sink.deinit();
@@ -1536,30 +1540,115 @@ fn staleRef(box: *VmBox) mh_status {
 // host functions (doc 59 §3.5)
 // ---------------------------------------------------------------------------
 
-/// Per-registration C context the generic `HostBinding` points at.
-const CHostCtx = struct {
+/// `mh_register_fn`'s flags (doc 86 §9.6). Their values are
+/// `function.HostKind`'s.
+pub const MH_FN_PURE: u32 = 1;
+pub const MH_FN_EFFECT: u32 = 2;
+
+comptime {
+    std.debug.assert(MH_FN_PURE == @intFromEnum(function.HostKind.pure));
+    std.debug.assert(MH_FN_EFFECT == @intFromEnum(function.HostKind.effect));
+}
+
+/// One `mh_register_fn` call (doc 86 §9.6): the embedder's callback and
+/// what it promised about it. The `HostBinding` of the Native it made
+/// points at it (`ctx`) and carries its `id`, which is what a keyframe
+/// names the Native by. Individually allocated (from the VM's allocator,
+/// so `mh_mem_stats` sees it), so the binding's pointer stays valid while
+/// the box's table grows.
+pub const Registration = struct {
     cfn: mh_host_fn,
     userdata: ?*anyopaque,
     user_destroy: ?mh_host_fn_destroy,
+    kind: function.HostKind,
+    /// The registered name, the registration's own copy: it may outlive
+    /// the Native, whose name is the binding's.
+    name: []u8,
+    id: u64,
     box: *VmBox,
-    gpa: std.mem.Allocator,
 };
 
+/// The box's registrations, by id (doc 86 §9.6). An id is a slot in the low
+/// 32 bits and the slot's generation in the high 32, so a freed slot is
+/// reused and the table grows only with the registrations alive at once,
+/// while an id never names two registrations.
+pub const Registrations = struct {
+    slots: std.ArrayList(Slot) = .empty,
+    /// Free slot indices. Its capacity is kept at least `slots.len`, so
+    /// `release` (which runs in a GC sweep) never allocates.
+    free: std.ArrayList(u32) = .empty,
+
+    const Slot = struct {
+        reg: ?*Registration = null,
+        generation: u32 = 0,
+    };
+
+    fn idOf(slot: u32, generation: u32) u64 {
+        return @as(u64, generation) << 32 | slot;
+    }
+
+    /// Take a slot for `reg` and stamp its id.
+    fn add(self: *Registrations, backing: std.mem.Allocator, reg: *Registration) error{OutOfMemory}!void {
+        if (self.free.pop()) |slot| {
+            const s = &self.slots.items[slot];
+            s.reg = reg;
+            reg.id = idOf(slot, s.generation);
+            return;
+        }
+        const slot = std.math.cast(u32, self.slots.items.len) orelse return error.OutOfMemory;
+        try self.free.ensureTotalCapacity(backing, self.slots.items.len + 1);
+        try self.slots.append(backing, .{ .reg = reg });
+        reg.id = idOf(slot, 0);
+    }
+
+    /// The registration `id` names, if it is still registered.
+    pub fn get(self: *const Registrations, id: u64) ?*Registration {
+        const slot: u32 = @truncate(id);
+        if (slot >= self.slots.items.len) return null;
+        const s = self.slots.items[slot];
+        if (s.generation != @as(u32, @truncate(id >> 32))) return null;
+        return s.reg;
+    }
+
+    /// Free `id`'s slot; a later registration reuses it under a new
+    /// generation.
+    fn release(self: *Registrations, id: u64) void {
+        const slot: u32 = @truncate(id);
+        const s = &self.slots.items[slot];
+        std.debug.assert(s.reg != null and s.generation == @as(u32, @truncate(id >> 32)));
+        s.reg = null;
+        s.generation +%= 1;
+        self.free.appendAssumeCapacity(slot);
+    }
+
+    fn deinit(self: *Registrations, backing: std.mem.Allocator) void {
+        self.slots.deinit(backing);
+        self.free.deinit(backing);
+    }
+};
+
+/// Run the embedder's destructor and free a registration.
+fn releaseRegistration(reg: *Registration) void {
+    const box = reg.box;
+    box.registrations.release(reg.id);
+    if (reg.user_destroy) |d| d(reg.userdata);
+    const gpa = box.vm.gpa;
+    gpa.free(reg.name);
+    gpa.destroy(reg);
+}
+
 /// `HostBinding.destroy`: runs at GC time when the guest drops the last
-/// reference to the Native (or at VM teardown). Calls the embedder's
-/// destructor, then frees the context.
+/// reference to the Native (or at VM teardown), and releases the
+/// registration.
 fn cHostDestroy(ctx: ?*anyopaque) void {
-    const h: *CHostCtx = @ptrCast(@alignCast(ctx.?));
-    if (h.user_destroy) |d| d(h.userdata);
-    const gpa = h.gpa;
-    gpa.destroy(h);
+    releaseRegistration(@ptrCast(@alignCast(ctx.?)));
 }
 
 /// `HostBinding.call`: the generic→C adaptation. A non-OK status raises a
 /// located guest error carrying the `mh_error_set` message (so `pcall`
 /// observes the embedder's text, not a generic HostError — doc 59 §3.5).
 fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
-    const h: *CHostCtx = @ptrCast(@alignCast(ctx.?));
+    const h: *Registration = @ptrCast(@alignCast(ctx.?));
     const vm: *Vm = @ptrCast(@alignCast(vm_opaque));
     std.debug.assert(vm == &h.box.vm);
     var nres: usize = 0;
@@ -1593,15 +1682,6 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
     return n;
 }
 
-/// `Native.func` for host natives — never invoked (the invocation funnel
-/// short-circuits on `host != null`); a defensive fault, not `unreachable`,
-/// in case an unknown path ever calls it.
-fn hostFnStub(ctx: *anyopaque, args: []const Value) anyerror!Value {
-    _ = ctx;
-    _ = args;
-    return error.TypeError;
-}
-
 /// Stage the message for the next failing return from a host callback.
 ///
 /// Doc 63 §5.6 exempt: stages text in the box's `host_error` buffer (the
@@ -1614,11 +1694,21 @@ pub export fn mh_error_set(vm: ?*VmBox, msg: mh_str) void {
     box.host_error.appendSlice(box.backing, m) catch {};
 }
 
-pub export fn mh_register_fn(vm: ?*VmBox, name: mh_str, cfn: ?mh_host_fn, userdata: ?*anyopaque, destroy: ?mh_host_fn_destroy) mh_status {
+pub export fn mh_register_fn(vm: ?*VmBox, name: mh_str, flags: u32, cfn: ?mh_host_fn, userdata: ?*anyopaque, destroy: ?mh_host_fn_destroy) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     if (checkFatal(box)) |s| return s;
     const f = cfn orelse return .err_api;
+    // Doc 86 §9.6: at most one flag, and no unknown bit.
+    const kind: function.HostKind = switch (flags) {
+        0 => .plain,
+        MH_FN_PURE => .pure,
+        MH_FN_EFFECT => .effect,
+        else => {
+            setLastErrorFmt(box, "invalid host function flags {d} (MH_FN_PURE, MH_FN_EFFECT or 0)", .{flags});
+            return .err_api;
+        },
+    };
     const n = strSlice(name) orelse return badStr(box);
     if (n.len == 0) {
         setLastError(box, "empty host function name");
@@ -1647,30 +1737,47 @@ pub export fn mh_register_fn(vm: ?*VmBox, name: mh_str, cfn: ?mh_host_fn, userda
     const vmi = &box.vm;
     const gpa = vmi.gpa;
 
-    const hctx = gpa.create(CHostCtx) catch return oom(box);
-    hctx.* = .{ .cfn = f, .userdata = userdata, .user_destroy = destroy, .box = box, .gpa = gpa };
+    // Until the Native owns the binding, a failure frees what exists so
+    // far; the registration is released (its slot freed) without running
+    // the embedder's destructor, as before any registration existed.
+    const reg = gpa.create(Registration) catch return oom(box);
+    reg.* = .{ .cfn = f, .userdata = userdata, .user_destroy = null, .kind = kind, .name = &.{}, .id = undefined, .box = box };
+    reg.name = gpa.dupe(u8, n) catch {
+        gpa.destroy(reg);
+        return oom(box);
+    };
+    box.registrations.add(box.backing, reg) catch {
+        gpa.free(reg.name);
+        gpa.destroy(reg);
+        return oom(box);
+    };
     const binding = gpa.create(function.HostBinding) catch {
-        gpa.destroy(hctx);
+        releaseRegistration(reg);
         return oom(box);
     };
     const name_copy = gpa.dupe(u8, n) catch {
         gpa.destroy(binding);
-        gpa.destroy(hctx);
+        releaseRegistration(reg);
         return oom(box);
     };
-    binding.* = .{ .call = &cHostCall, .ctx = hctx, .destroy = &cHostDestroy, .name = name_copy };
-
-    // From here the Native owns the binding: any later failure leaves an
-    // unreferenced heap Native whose sweep runs the destroy hook — no leak,
-    // no double free.
-    const native = vmi.heap.newNative(&hostFnStub, name_copy) catch {
+    binding.* = .{
+        .call = &cHostCall,
+        .ctx = reg,
+        .destroy = &cHostDestroy,
+        .name = name_copy,
+        .registration = reg.id,
+        .kind = kind,
+    };
+    const native = vmi.heap.newHostNative(binding) catch {
         gpa.free(name_copy);
         gpa.destroy(binding);
-        gpa.destroy(hctx);
+        releaseRegistration(reg);
         return oom(box);
     };
-    native.host = binding;
-    native.protocol = .host;
+    // From here the Native owns the binding and the registration: any
+    // later failure leaves an unreferenced heap Native whose sweep runs the
+    // embedder's destructor — no leak, no double free.
+    reg.user_destroy = destroy;
 
     if (std.mem.indexOfScalar(u8, n, '.')) |dot| {
         const mod = n[0..dot];

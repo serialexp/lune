@@ -23,6 +23,10 @@ pub const MH_EXIT: mh_status = 5;
 pub const MH_WAITING: mh_status = 6;
 pub const MH_TERMINATED: mh_status = 7;
 
+/// `mh_register_fn` flags (doc 86 §9.6): at most one, 0 for neither.
+pub const MH_FN_PURE: u32 = 1;
+pub const MH_FN_EFFECT: u32 = 2;
+
 pub type mh_type = c_int;
 pub const MH_NIL: mh_type = 0;
 pub const MH_BOOL: mh_type = 1;
@@ -243,6 +247,7 @@ extern "C" {
     pub fn mh_register_fn(
         vm: *mut mh_vm,
         name: mh_str,
+        flags: u32,
         f: mh_host_fn,
         userdata: *mut c_void,
         destroy: Option<mh_host_fn_destroy>,
