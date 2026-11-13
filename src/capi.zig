@@ -436,11 +436,14 @@ fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, err: interp.Error
         // Doc 65 §7 (Q6): `os.exit` ends the program, never the host. The
         // boundary is restored as for a catchable fault, so the VM stays
         // usable; a nested entry leaves the exit pending for its callback's
-        // caller.
+        // caller. Nested means inside a callback: guest frames below it, or
+        // a native the host called directly (`callValue` counts it in
+        // `native_reentry_depth`, back to its entry value by now), whose
+        // callback's guest call starts at depth 0.
         setLastErrorFmt(box, "the program called os.exit({d})", .{vm.exit_status});
         vm.pending_error = null;
         vm.unwindTo(entry_depth, entry_top);
-        box.exit_pending = entry_depth > 0;
+        box.exit_pending = entry_depth > 0 or vm.native_reentry_depth > 0;
         return .exit;
     }
     renderFault(box, err);

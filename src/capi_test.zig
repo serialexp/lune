@@ -672,6 +672,19 @@ test "[REQ-83.7] [REQ-83.8] [REQ-57.3] os.exit: MH_EXIT with the status, the VM 
     try testing.expectEqual(@as(usize, 0), out.len);
     try expectInt(try evalOne(box, "return 8"), 8);
 
+    // The host calls the registered native itself: its callback's guest
+    // call is at depth 0, yet still nested in the host's own entry, so the
+    // exit must end that entry too.
+    var callit: mh_value = undefined;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_global_get(box, s("callit"), &callit));
+    var exiting: mh_value = undefined;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_eval(box, s("return function() os.exit(9) end"), s("z"), (&exiting)[0..1], 1, &n));
+    inner = .ok;
+    try testing.expectEqual(capi.mh_status.exit, capi.mh_call(box, callit, (&exiting)[0..1], 1, &results, 1, &n));
+    try testing.expectEqual(capi.mh_status.exit, inner);
+    try testing.expectEqual(@as(c_int, 9), capi.mh_exit_status(box));
+    try expectInt(try evalOne(box, "return 10"), 10);
+
     // Without the environment group there is no `os.exit` at all.
     const plain = try newVm();
     defer freeVm(plain);
