@@ -467,6 +467,20 @@ pub const Session = struct {
         try self.inspector.addSource(chunk, text);
     }
 
+    /// The chunk that compiled proto `id`, as the client sees the program:
+    /// the scratch VM's while in history, else the live one's. The live VM
+    /// has loaded every chunk a scratch VM has (it is ahead), so it answers
+    /// for the rest.
+    pub fn chunkOf(self: *Session, id: u32) ?inspect.ChunkSource {
+        if (self.inspector.chunkOf(self.cur(), id)) |c| return c;
+        return self.inspector.chunkOf(self.vm, id);
+    }
+
+    /// Every chunk of guest code the live run has loaded, oldest first.
+    pub fn chunks(self: *Session, arena: std.mem.Allocator) std.mem.Allocator.Error![]inspect.ChunkSource {
+        return self.inspector.chunks(self.vm, arena);
+    }
+
     /// The main stack, and every coroutine that has not died.
     pub fn threads(self: *Session, arena: std.mem.Allocator) Error![]inspect.ThreadInfo {
         return self.inspector.threads(self.cur(), arena);

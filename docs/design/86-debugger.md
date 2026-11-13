@@ -136,12 +136,17 @@ everything inside them is checked.
     and `console` events for entering and leaving history, trimming and
     barriers. Tests: `history_test.zig`, `travel_test.zig`, the P4 tests of
     `adapter_test.zig`.
+  - [x] `source`: a chunk with no file of its own (`load`ed text, a
+    synthetic name such as `=stdin`) gets a `sourceReference` (its root
+    proto's id + 1, the same in every VM of the session), and `source`
+    serves its text. `loadedSources` lists every chunk of guest code the
+    live run has loaded (P4 leftovers, 2026-11-13).
 
 ### Outstanding
 
 - [ ] **P4 leftovers.**
-  - `restart` (§6.5) and `source` are not served. `restart` needs the
-    host to hand the adapter a fresh VM, which `Host` cannot do yet.
+  - `restart` (§6.5) is not served. It needs the host to hand the
+    adapter a fresh VM, which `Host` cannot do yet.
   - Host functions without a pure or effect flag are barriers too (§6.2);
     that arrives with the embedded API (P6).
   - A barrier takes a keyframe at the next capturable prologue, so a
@@ -1205,6 +1210,11 @@ text and the VM's configuration, so the same adapter runs under
   `supportsExceptionInfoRequest`, `supportsStepBack`,
   `supportsLoadedSourcesRequest` and the two exception filters.
   `supportsRestartRequest` waits for `restart` (P4 leftovers).
+- **Sources.** A frame of a chunk that names a file carries its `path`. A
+  chunk whose name is not a file (`=name`, `[string ...]`, `<...>`)
+  carries a `sourceReference` instead, and `source` serves its text;
+  `loadedSources` lists both kinds. No `loadedSource` event is sent when a
+  chunk loads: the client asks.
 - **Launch members.** `program`, `args`, `cwd` (the process changes to it),
   `stdin`, `system` and `stopOnEntry` are acted on. A relative `program` is
   joined to `cwd` and otherwise used as given, and the breakpoints match

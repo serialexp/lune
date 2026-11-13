@@ -721,3 +721,66 @@ test "doc 86 P4: a malformed historyBudget fails the launch; loadedSources names
     defer ls.deinit();
     try testing.expectEqualStrings(program_path, field(ls.value, &.{ "body", "sources" }).array.items[0].object.get("path").?.string);
 }
+
+const load_source =
+    \\local f = load("local a = 1\nreturn a + 1\n", "=gen")
+    \\local r = f()
+    \\print(r)
+;
+
+fn sourceClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        try s.push("continue", "{}");
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("stackTrace", "{\"threadId\":1,\"levels\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        const top = field(msg, &.{ "body", "stackFrames" }).array.items[0].object;
+        try s.lines.append(s.gpa, top.get("line").?.integer);
+        switch (s.state) {
+            0, 1 => try s.push(if (s.state == 0) "next" else "stepIn", "{\"threadId\":1}"),
+            else => {
+                // In the loaded chunk: it has no file, so it comes by reference.
+                const src = top.get("source").?.object;
+                try testing.expect(src.get("path") == null);
+                const ref = src.get("sourceReference").?.integer;
+                const args = try std.fmt.allocPrint(s.gpa, "{{\"sourceReference\":{d}}}", .{ref});
+                defer s.gpa.free(args);
+                try s.push("source", args);
+                const nested = try std.fmt.allocPrint(s.gpa, "{{\"source\":{{\"sourceReference\":{d}}},\"sourceReference\":7}}", .{ref});
+                defer s.gpa.free(nested);
+                try s.push("source", nested);
+                try s.push("source", "{\"sourceReference\":0}");
+                try s.push("source", "{\"sourceReference\":9999}");
+                try s.push("loadedSources", "{}");
+                try s.push("continue", "{}");
+            },
+        }
+        s.state += 1;
+    }
+}
+
+test "doc 86 P4: a loaded chunk is served by reference; loadedSources lists it" {
+    var script: Script = .{ .gpa = testing.allocator, .react = sourceClient, .source = load_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"stopOnEntry\":true}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqualSlices(i64, &.{ 1, 2, 1 }, script.lines.items);
+    try testing.expectEqual(@as(usize, 2), script.failures.items.len);
+    try testing.expect(script.failed("source: only a source with a sourceReference is served"));
+    try testing.expect(script.failed("source: no such source"));
+    inline for (.{ 0, 1 }) |n| {
+        var res = try script.nth("res:source", n);
+        defer res.deinit();
+        try testing.expectEqualStrings("local a = 1\nreturn a + 1\n", field(res.value, &.{ "body", "content" }).string);
+    }
+    var ls = try script.last("res:loadedSources");
+    defer ls.deinit();
+    const sources = field(ls.value, &.{ "body", "sources" }).array.items;
+    try testing.expectEqual(@as(usize, 2), sources.len);
+    try testing.expectEqualStrings(program_path, sources[0].object.get("path").?.string);
+    try testing.expectEqualStrings("=gen", sources[1].object.get("name").?.string);
+    try testing.expect(sources[1].object.get("sourceReference").?.integer > 0);
+}

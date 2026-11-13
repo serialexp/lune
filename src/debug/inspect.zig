@@ -124,7 +124,11 @@ const Handle = union(enum) {
 
 /// A chunk's source text, held for the columns of its spans and for its
 /// folded `<const>`s.
-const SourceEntry = struct { first: u32, count: u32, text: []const u8 };
+const SourceEntry = struct { first: u32, count: u32, name: []const u8, text: []const u8 };
+
+/// A compiled chunk's source: the id of its root proto (the chunk owns
+/// `[first, first + count)`), its chunk name and its text.
+pub const ChunkSource = struct { first: u32, name: []const u8, text: []const u8 };
 
 /// One stack's frames and registers, in the running state or saved.
 const StackView = struct {
@@ -180,18 +184,48 @@ pub const Inspector = struct {
     /// Hold the source text of `chunk`, borrowed, for as long as the
     /// session lives. Chunks the VM compiled itself carry their own.
     pub fn addSource(self: *Inspector, chunk: *const compiler.Chunk, text: []const u8) Allocator.Error!void {
-        try self.sources.append(self.gpa, .{ .first = chunk.proto.id, .count = chunk.proto_count, .text = text });
+        try self.sources.append(self.gpa, .{ .first = chunk.proto.id, .count = chunk.proto_count, .name = chunk.proto.chunk, .text = text });
     }
 
     /// The source text of the chunk that holds proto `id`, if anything holds it.
     pub fn sourceOf(self: *const Inspector, vm: *const Vm, id: u32) ?[]const u8 {
-        for (self.sources.items) |e| if (id >= e.first and id - e.first < e.count) return e.text;
-        if (vm.loadedChunkIndexOf(id)) |i| return vm.loaded_chunks.items[i].source;
+        return if (self.chunkOf(vm, id)) |c| c.text else null;
+    }
+
+    /// The chunk that holds proto `id`, if anything holds it.
+    pub fn chunkOf(self: *const Inspector, vm: *const Vm, id: u32) ?ChunkSource {
+        for (self.sources.items) |e| if (id >= e.first and id - e.first < e.count)
+            return .{ .first = e.first, .name = e.name, .text = e.text };
+        if (vm.loadedChunkIndexOf(id)) |i| {
+            const lc = &vm.loaded_chunks.items[i];
+            return .{ .first = lc.chunk.proto.id, .name = lc.chunk.proto.chunk, .text = lc.source };
+        }
         if (vm.root_chunk) |rc| {
             const first = rc.chunk.proto.id;
-            if (id >= first and id - first < rc.chunk.proto_count) return rc.source;
+            if (id >= first and id - first < rc.chunk.proto_count)
+                return .{ .first = first, .name = rc.chunk.proto.chunk, .text = rc.source };
         }
         return null;
+    }
+
+    /// Every chunk of guest code `vm` holds, oldest first: the sources the
+    /// host added, then what the VM compiled itself. The VM's own
+    /// library chunks (`Proto.system`) are left out.
+    pub fn chunks(self: *const Inspector, vm: *const Vm, arena: Allocator) Allocator.Error![]ChunkSource {
+        var out: std.ArrayList(ChunkSource) = .empty;
+        for (self.sources.items) |e| try out.append(arena, .{ .first = e.first, .name = e.name, .text = e.text });
+        if (vm.root_chunk) |rc| if (!self.holds(rc.chunk.proto.id))
+            try out.append(arena, .{ .first = rc.chunk.proto.id, .name = rc.chunk.proto.chunk, .text = rc.source });
+        for (vm.loaded_chunks.items) |*lc| {
+            if (lc.chunk.proto.system or self.holds(lc.chunk.proto.id)) continue;
+            try out.append(arena, .{ .first = lc.chunk.proto.id, .name = lc.chunk.proto.chunk, .text = lc.source });
+        }
+        return out.items;
+    }
+
+    fn holds(self: *const Inspector, id: u32) bool {
+        for (self.sources.items) |e| if (id >= e.first and id - e.first < e.count) return true;
+        return false;
     }
 
     fn stackView(self: *const Inspector, vm: *Vm, t: ?*Thread) StackView {

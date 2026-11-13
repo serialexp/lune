@@ -144,6 +144,7 @@ const Command = enum {
     stepBack,
     reverseContinue,
     loadedSources,
+    source,
 };
 
 /// How the program is compiled, here and again when a keyframe restores it.
@@ -542,6 +543,7 @@ pub const Adapter = struct {
                 try self.respond(req, {});
             },
             .loadedSources => try self.loadedSources(req),
+            .source => try self.sourceText(req),
             .disconnect, .terminate => return self.end(req, ctx),
             .@"continue", .next, .stepIn, .stepOut, .stepBack, .reverseContinue, .stackTrace, .scopes, .variables, .evaluate, .exceptionInfo => {
                 if (ctx != .stopped) {
@@ -783,9 +785,38 @@ pub const Adapter = struct {
 
     fn loadedSources(self: *Adapter, req: wire.Request) Allocator.Error!void {
         const a = self.arena.allocator();
-        const sources = try a.alloc(types.Source, if (self.program != null) 1 else 0);
-        if (self.program) |p| sources[0] = .{ .name = std.fs.path.basename(p.name), .path = p.name };
+        const chunks = try self.session.chunks(a);
+        const sources = try a.alloc(types.Source, chunks.len);
+        for (chunks, sources) |c, *s| s.* = try self.toSource(c);
         try self.respond(req, types.LoadedSourcesBody{ .sources = sources });
+    }
+
+    /// The text of a chunk named by the `sourceReference` a stack frame or
+    /// `loadedSources` gave (§8.1). A source with a path is the client's to
+    /// read.
+    fn sourceText(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const Ref = struct { sourceReference: u32 = 0 };
+        const Args = struct { sourceReference: u32 = 0, source: ?Ref = null };
+        const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch return self.malformed(req);
+        // The reference inside `source` wins, as the protocol says.
+        const ref = if (args.source) |s| (if (s.sourceReference != 0) s.sourceReference else args.sourceReference) else args.sourceReference;
+        if (ref == 0) return self.fail(req, "source: only a source with a sourceReference is served; it has a path to read");
+        const chunk = self.session.chunkOf(ref - 1) orelse return self.fail(req, "source: no such source");
+        // A reference names a chunk by its root proto, never by a proto
+        // inside it.
+        if (chunk.first != ref - 1) return self.fail(req, "source: no such source");
+        try self.respond(req, types.SourceBody{ .content = try lossy(self.arena.allocator(), chunk.text) });
+    }
+
+    /// How the client names a chunk: by its path, or, when its name is not
+    /// a file (`=stdin`, `[string "..."]`, `<...>`), by a reference it
+    /// reads with `source`.
+    fn toSource(self: *Adapter, c: inspect.ChunkSource) Allocator.Error!types.Source {
+        const a = self.arena.allocator();
+        const clean = try lossy(a, c.name);
+        if (clean.len == 0 or clean[0] == '=' or clean[0] == '[' or clean[0] == '<')
+            return .{ .name = clean, .sourceReference = c.first + 1 };
+        return .{ .name = std.fs.path.basename(clean), .path = clean };
     }
 
     fn step(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {
@@ -879,16 +910,17 @@ pub const Adapter = struct {
 
     fn toFrame(self: *Adapter, f: inspect.StackFrame) Allocator.Error!types.StackFrame {
         const a = self.arena.allocator();
-        var source: ?types.Source = null;
+        var src: ?types.Source = null;
         if (!f.native and f.chunk.len != 0) {
-            const clean = try lossy(a, f.chunk);
-            const synthetic = clean[0] == '=' or clean[0] == '[' or clean[0] == '<';
-            source = .{ .name = std.fs.path.basename(clean), .path = if (synthetic) null else clean };
+            src = if (self.session.chunkOf(f.proto_id)) |c|
+                try self.toSource(c)
+            else
+                .{ .name = std.fs.path.basename(try lossy(a, f.chunk)) };
         }
         return .{
             .id = f.id,
             .name = try lossy(a, f.name),
-            .source = source,
+            .source = src,
             .line = self.fromLine(f.line),
             .column = self.fromColumn(f.column),
             .presentationHint = if (f.native) "subtle" else null,

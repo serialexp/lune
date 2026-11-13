@@ -29,7 +29,12 @@ pub const Capabilities = struct {
 pub const Source = struct {
     name: ?[]const u8 = null,
     path: ?[]const u8 = null,
+    /// A chunk with no file of its own (`load`ed text, `=stdin`): the
+    /// client fetches its text with `source`.
+    sourceReference: ?u32 = null,
 };
+
+pub const SourceBody = struct { content: []const u8 };
 
 pub const Breakpoint = struct {
     id: u32,
