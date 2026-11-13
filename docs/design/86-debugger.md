@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5 and P6a landed; P6b, P6c, P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5 and P6a landed; P6b and P6c planned (§9.6); P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-14
 
@@ -15,6 +15,8 @@ everything inside them is checked.
 - [x] **Decisions D1–D14** (§2): settled with Bart, 2026-11-11.
 - [x] **Review round 1** (§14): Codex and Antigravity, 2026-11-11. Every
   finding is applied or answered there.
+- [x] **Review round 4** (§14): the P6b and P6c plan (§9.6), by Codex and
+  a Claude agent, 2026-11-14. Every finding is taken or answered there.
 - [x] **P0 — variable names in every Proto** (§4). The compiler emits
   `locals` rows (name, pc range, location: register or folded literal) and
   `upval_names` (`src/bytecode.zig` `LocalVar`, `Proto.localName`,
@@ -173,8 +175,9 @@ everything inside them is checked.
   - A stop past a barrier that cannot take a keyframe (inside a native
     activation, or at the end of the program) cannot be reversed from
     until the next one; the replay says so on the console.
-- [ ] **P6 — embedded attach** (§9; the plan is §9.4, reviewed by Codex
-  and a Sonnet agent, with two decisions open in §9.5).
+- [ ] **P6 — embedded attach** (§9; the plan is §9.4 for P6a and §9.6
+  for P6b and P6c, reviewed in rounds 3 and 4; the decisions open are in
+  §9.5 and §9.6).
   - [x] **P6a — attach, forward only.** The byte pump and its queue,
     `mh_debug_*`, the TCP helper, DAP `attach`, `MH_TERMINATED`, the
     boundary raise hook, Zed's attach configuration, the Rust `Debugger`.
@@ -203,10 +206,34 @@ everything inside them is checked.
       `get_dap_binary` returning the host's connection, the schema's
       attach branch, `dap_config_to_scenario`, the README); tests:
       `an_attach_connects_to_the_hosts_port`.
-  - [ ] **P6b — host function flags.** Pure, effect or barrier, and the
-    session's native registry.
-  - [ ] **P6c — the host-transaction log and the synthetic driver.**
-    History and reverse stepping in an attach session.
+  - [ ] **P6b — host function flags** (planned in §9.6, reviewed in round 4).
+    - [ ] First: the Rust crate's leak of every VM that registered a
+      function (`Weak` in `CallbackData`).
+    - [ ] `mh_register_fn` takes flags, and Rust's `FnKind`.
+    - [ ] Registrations with slot-and-generation ids; a pure one's host
+      side kept until history no longer reaches its Native's death.
+    - [ ] Snapshot v27 `HeapHostNative { registration, flags }`, the
+      session's host resolver, and the scratch binding.
+    - [ ] `restoreInto` and the scratch box. In Rust, the handle's pointer
+      is swapped to the scratch box for the call, with a scratch epoch.
+    - [ ] Pure calls are made again; effect, wait and plain functions are
+      barriers, coalesced; the pure contract is enforced always; the
+      purity digest under `verifyFrontier`.
+  - [ ] **P6c — the host log and the synthetic driver** (planned in
+    §9.6). History and reverse stepping in an attach session.
+    - [ ] The outermost host entry as a boundary a keyframe can carry
+      (`Vm.host_entry`, the descriptor, `resumeHostEntry`).
+    - [ ] `src/hostops.zig`: the entries rebuilt on host operations, which
+      are logged in the session's effect log (begin/end pairs around guest
+      code, `park_clear` per entry, statuses in every record).
+    - [ ] Values by object id, and the scratch id index (seeded by
+      restore, kept exact by the sweep).
+    - [ ] Positions as `(step, cursor, phase)`; idle keyframes,
+      `Program.none`, and the box state kept next to each keyframe.
+    - [ ] The driver: performing operations, effect and wait replay, and
+      divergence.
+    - [ ] The adapter: history in attach, on by default.
+    - [ ] The embedded corpus gate.
 - [ ] **P7 — performance budgets** (§10). `zig build bench-debug` measures
   at the sizes in §10.
 - [ ] **Q-B — the keyframe interval ratio** (§6.3). Measure tier-0 `.full`
@@ -1474,7 +1501,8 @@ constructor, and no history in an attach session until P6c.
   attached, and costs nothing otherwise.
 
 Scratch VMs get the host's registrations through the `NativeRegistry` that
-`restore` takes (`keyframeser.zig:1213`). The session owns that registry
+`restore` takes (`keyframeser.zig:1213`; round 4 corrects this to
+`restoreSnapshot`, ~1139, and `NativeRegistry`, ~733). The session owns that registry
 for as long as the session lives. Dropping a scratch VM never runs a
 host's destroy callbacks (`function.zig:613`). Those run only when the
 live VM dies.
@@ -1895,6 +1923,478 @@ both are cheap to change until P6a is reviewed.
   (S9). That needs a session started from inside a callback, a follow-up
   if such a host turns up.
 
+### 9.6 The plan for P6b and P6c (2026-11-14)
+
+§9.2 and §9.3 are the design. This section is the plan for building
+them, written after P6a landed. Codex and a Claude agent reviewed it
+(§14, round 4), and this text has both reviews applied.
+
+Three choices were put to Bart on 2026-11-14. He was away, so the plan
+takes the option below for each. All three are cheap to change until P6b
+lands:
+
+- **What a pure function may do: a strict leaf**, as §9.2 (D12) says. The
+  other option was to let a pure function call back into the guest, as
+  long as it is deterministic. That is more general, but it needs a
+  record-or-run-again mode for each callback level, so that effects nested
+  inside the function still replay.
+- **History in an attach session is on by default**, as it is for launch.
+  A host that cannot afford the log sends `history: false`. Barriers are
+  coalesced (below), so a host whose functions are all unflagged still
+  gets a history, if a short one.
+- **§9.5's two decisions stay at option 1**, as built.
+
+Waiting on Bart: **object ids can wrap** (TODO.md, found in round 4).
+`Heap.next_obj_id` is a `u32` with no exhaustion check, so two live
+objects can share an id after 2^32 allocations. There are three ways to
+fix it:
+
+- widen the id, which costs 8 bytes per header;
+- reuse the ids a collection frees, which stays deterministic;
+- fail the VM when the ids run out.
+
+The id index below stays exact under each of them, because a sweep
+removes the ids it frees.
+
+#### What must replay
+
+A scratch VM has to reach every position the live run passed through, in
+the same state. In an embedded VM, guest code is not the only thing that
+moves the state. The host does too, in three ways: its API calls, its
+host functions, and its wait. Each one is either applied from the log or
+run again:
+
+| What | Live VM, while the session records | Scratch VM |
+|---|---|---|
+| An API call that changes the VM | logged as host operations | the operations performed from the log |
+| An `MH_FN_PURE` function | runs; its API calls are not logged | runs again, on the scratch box |
+| An `MH_FN_EFFECT` function | runs; logged as `host_call`, its API calls, then `host_return` | not called: the records are performed and the recorded outcome returned |
+| A host function with neither flag | a barrier (§6.2), coalesced | the replay stops there (`travel.barrier`) |
+| The wait function (`mh_set_wait_fn`) | as an effect function | as an effect function |
+| System effects (clock, `io`, …) | the effect log, as now | as now |
+
+#### P6b — host function flags
+
+P6b changes no history a user can see. An attach session still keeps
+none until P6c, and in P6b only tests record an embedded run.
+
+- **First, a bug fix: the Rust crate leaks every VM that registered a
+  function** (TODO.md, round 4, C12). `CallbackData` holds a strong
+  `Rc<VmInner>` (`lib.rs` ~1076), and the VM owns the callback, so
+  neither is ever freed. It becomes a `Weak`, as the wait callback's
+  already is. This lands on its own, before the rest of P6b.
+- **The API.** The signature becomes `mh_register_fn(vm, name, flags,
+  cfn, userdata, destroy)`, with `MH_FN_PURE = 1` and `MH_FN_EFFECT = 2`.
+  - 0 means neither flag.
+  - Both flags together, or any other bit, are refused with `MH_ERR_API`.
+  - Nothing is kept for compatibility (global Rule #8).
+  - In Rust it is `Vm::register_fn(name, FnKind, f)`, with
+    `FnKind::{Pure, Effect, Plain}`.
+- **Registrations.** `CHostCtx` becomes a box-owned `Registration` that
+  holds `cfn`, `userdata`, `destroy`, the flags and the name. It has an id
+  made of a slot and a generation, so slots are reused and nothing grows
+  while no session records (S6). `HostBinding` gains the registration id,
+  so capture can read it without the VM core reaching into capi
+  (Rule Z-2, S7).
+- **Keyframes name a registration, not a name (snapshot v27).** Two
+  registrations can share a name: registering a name again replaces the
+  global, and the old Native lives on while anything holds it.
+  - A host Native is encoded as `HeapHostNative { registration, flags }`.
+  - Restore makes it with a constructor of its own, because
+    `Native.createBound` refuses a host template (`function.zig:588`, S7).
+  - Restore resolves the registration through `NativeRegistry.host`, a
+    resolver the session supplies.
+  - Without a resolver (a `.replay` file, the viz), a keyframe that holds
+    a host Native fails with `UnknownNative`, as it does today.
+- **Only a pure function's host side has to outlive its Native** (S6, C13).
+  A scratch VM calls only pure functions again. For an effect or plain
+  one, the flags in the keyframe are enough.
+  - While a session records, the death of a pure registration's Native
+    is noted at its log position, and its destroy callback is deferred.
+  - The callback runs once trimming has dropped every keyframe and record
+    from before that position, or when the session ends.
+  - So what a session keeps alive is bounded by what its history reaches,
+    and the bytes count against the history budget.
+  - Effect and plain registrations are destroyed at their Native's sweep,
+    as today.
+- **The scratch binding** (C11, S7) has its own name copy, and a context
+  that names the registration and the scratch box. Its destroy frees that
+  context and never calls the host's destroy, so `Native.destroy` frees
+  only memory the scratch VM owns (`function.zig:613`).
+- **The scratch box.** A pure callback receives an `mh_vm*` and uses it,
+  for example `mh_string_new` for its result. In a scratch VM that
+  pointer must lead to the scratch VM.
+  - `keyframeser.restoreInto` restores into a `Vm` the caller has placed.
+  - The session builds a scratch `VmBox` around it, with discarding
+    output sinks, clear entry bits, its own park, and its own `leave`
+    that never consults the session's hooks or the live debug handle
+    (S8).
+  - It keeps the restored system-group mask, so `io.lines` and the like
+    still reach the replay boundary instead of raising (`io.zig:235`,
+    C10). Only the real OS resources are left out.
+- **Rust: the handle points at the scratch box for the call** (C2, S9).
+  A borrowed or rebuilt `Vm` is unsound:
+  - `VmInner::drop` frees the VM;
+  - safe code can clone the handle or keep a `Value` past the call;
+  - a fresh `Rc` breaks `Rc::ptr_eq`, the check that a value belongs to
+    this VM.
+
+  So `VmInner.raw` becomes a `Cell`. The trampoline gets the pointer it
+  was called with. When that is not the pointer in `VmInner`, it swaps
+  that pointer in for the length of the call and swaps it back on every
+  exit.
+  - The handle's identity does not change, and there is no allocation.
+  - Values the closure captured resolve through their refs in the scratch
+    box, and those refs existed at the keyframe.
+  - `VmInner` gains a scratch epoch, which a `Value` made during the call
+    records. Using such a value after the call returns `Error::Api`
+    instead of resolving against the wrong box.
+  - The trampoline stops capturing `inner` for anything but the wait
+    function.
+- **The live call.** `cHostCall` dispatches on the registration's flags:
+  - **Pure:** the box is in pure mode for the length of the call (saved
+    and restored, error exits included). The API calls it makes are not
+    logged.
+  - **Effect:** in P6b, a barrier. Replaying it needs the log, which is
+    P6c's.
+  - **The wait function:** also a barrier in P6b (S, minor).
+  - **Neither flag:** a barrier, coalesced (below). Its API calls are not
+    logged, since the barrier drops everything before the next keyframe
+    anyway.
+- **Coalesced barriers** (S3). Today a barrier asks for a keyframe at the
+  next prologue (`markBarrier` sets `next_due = 0`), and nothing limits
+  that. Every existing host function is unflagged, so a host calling one
+  60 times a frame would take up to 60 captures a frame, each
+  proportional to the heap. Instead:
+  - a barrier while one is already pending changes nothing;
+  - a barrier keyframe is taken no sooner than `min_steps` after the
+    previous barrier's;
+  - the first call of each unflagged function in a session prints a
+    console line that names it and says to flag it.
+
+  History then reaches back to the latest barrier keyframe, and capture
+  costs no more than the periodic rate.
+- **A pure function is held to its contract**, live or in a scratch VM,
+  attached or not (C9). A mislabelled function then fails the same way
+  everywhere, not only once a debugger records.
+  - The pure bit sits in `EntryBlock`. `checkFatal` tests the byte under
+    a mask that each entry's class passes at comptime, so an entry still
+    costs one load (S, minor).
+  - **Refused with `MH_ERR_API`** while it runs: every entry that runs
+    guest code (`mh_call`, `mh_run`, `mh_eval`, the task and pending
+    entries), and a metamethod reached from `mh_table_get` or
+    `mh_table_set` (refused on the metamethod path only, through
+    `Vm.guest_calls_refused`). Also refused: `mh_register_fn`,
+    `mh_set_wait_fn` and the `mh_debug_*` entries, which change
+    box-level state a scratch VM does not repeat (S8).
+  - **Reads of box state** a scratch box cannot reproduce (C8):
+    `mh_output` and `mh_warnings` read as empty, `mh_last_error` shows
+    only failures from inside the call (the box's own is saved and put
+    back), and `mh_mem_stats_get` is refused.
+  - **Allowed:** reading values, allocating, setting fields and refs, and
+    `mh_collect`. Each of these is a deterministic function of the
+    arguments and the guest state, which the scratch VM reproduces.
+  - `mahina.h` says that a pure function's calls are all made again in
+    every replay, so it must keep nothing on the host side from one call
+    to the next, and that a replay costs another call each time.
+- **Checking purity** (S8). A function marked pure that reads changing
+  host state (`entity_pos(id)`) makes history silently wrong. With
+  `verifyFrontier` on, each pure call's results are recorded as a
+  digest, and a replay compares them. A mismatch fails the trip and names
+  the function.
+- **Cost with no session: none new.** The registration replaces
+  `CHostCtx` one for one, and an unflagged function is a barrier only
+  while a session records.
+
+P6b's tests:
+
+- The Rust leak: dropping the last `Vm` of a VM with a registered
+  function frees it (a destroy counter).
+- The flags are validated.
+- A keyframe that holds a host Native restores through the resolver, and
+  fails with `UnknownNative` without one. Two registrations of one name
+  restore as two different functions.
+- A scratch box restored from a keyframe calls a pure function again (a
+  counter shows the call), and its result is made in the scratch heap. A
+  plain function in the scratch VM is a barrier.
+- Every refusal inside a pure function, and the reads that come back
+  empty. A table get or set that meets no metamethod succeeds there.
+- A pure registration whose Native was swept keeps its host side until
+  history no longer reaches the sweep. The test drops and sweeps the
+  Native first (C16), then checks that the destroy callback runs after
+  the trim, or at detach.
+- Barrier coalescing: 1,000 plain calls take at most one keyframe per
+  `min_steps`, counted.
+- Rust: a pure closure runs against the scratch box, and a `Value` kept
+  past the call is refused.
+- The purity digest catches a function that reads a counter.
+
+#### P6c — the host log and the synthetic driver
+
+- **The host entry becomes a boundary a keyframe can carry** (C1, S1).
+  Today no keyframe can be taken inside `mh_call`, `mh_eval`, `mh_run` or
+  a task entry: `callValue` and `runPushedFrame` raise
+  `native_reentry_depth` for the whole entry, and both `canSuspendHere`
+  and `encodeSnapshot` refuse when it is not zero
+  (`keyframeser.zig:539`). With only idle keyframes, a long `mh_eval`
+  could not be stepped back through in bounded time, and a host that
+  stays in one entry could never trim its log. So:
+  - **The outermost entry is reified.** An entry that begins with the VM
+    idle and calls a closure records its boundary in `Vm.host_entry`: the
+    callee and arguments (they live in the frame), the entry's
+    `entry_top` and base, the results wanted, the entry's kind (call,
+    run, task, or task tick), and the position of its `call_begin`.
+  - **Capture accepts exactly that one activation.** It requires
+    `native_reentry_depth == 1` with `host_entry` set, and no native
+    activation above it. A native callee, `__call`, and every nested
+    entry inside a callback still cannot be captured.
+  - **What is kept beside the keyframe.** The keyframe carries the
+    boundary descriptor, and the session keeps the open `call_begin`
+    record with it, so trimming the log cannot take them away.
+  - **Vararg entries.** Restore accepts `frames[0].base != 0` for a
+    vararg entry with surplus arguments, which `restoreContext` refuses
+    today (`keyframeser.zig:1033`).
+  - **Resume.** `Vm.resumeHostEntry(descriptor)` sets
+    `native_reentry_depth = 1` and runs the restored stack to the
+    boundary, through the same `execWithEntry` path `runPushedFrame`
+    uses. It never calls `exec`, whose task drain and `closeUncaught` the
+    live entry never ran (S2). It returns the `FrameResult` that
+    `call_end` reads.
+- **What is logged: host operations, not C calls.** A replay can now
+  begin halfway through an `mh_eval`: after the compile, inside the guest
+  call, and before the task tick and the park of the results. A record of
+  the whole C call cannot express that.
+
+  So `capi.zig`'s entries are rebuilt on host operations in a new
+  `src/hostops.zig`. Each operation is one VM-level step. When the box
+  records, the step is logged, and the driver performs the same function
+  when it replays, as `loggedValue` does for effects (§6.1). The C entry
+  only translates outcomes into statuses. The driver calls the operations
+  directly, never through a C entry, so `Error.DebugRewind` passes
+  through as an error instead of reaching `guestFault`'s fatal branch
+  (C3).
+- **Records.**
+  - **An operation that cannot run guest code is one record**, appended
+    after it completes, with its result.
+  - **An operation that can run guest code is a pair** (C4, S4): `*_begin`
+    is appended before it starts, and `*_end`, with the status and the
+    result, after. The records the guest code makes in between, system
+    effects or nested operations, belong to it. This covers calls, table
+    gets and sets, settling pending operations, running tasks, and
+    loading the task library.
+  - **A keyframe's cursor** inside one of these is after its `*_begin`.
+  - **Parks are part of the entry, not the operation** (C5, S5). The
+    idle clear is the record `park_clear`, logged once by the C entry
+    that clears. `mh_collect`, the iterator, `mh_ref_create` and
+    `mh_table_metatable_get` do not clear, as today. An operation parks
+    its own arguments and results the same way in both directions, so
+    parks need no other records.
+
+  | Operation | From | The record holds |
+  |---|---|---|
+  | `park_clear` | an idle entry that clears | nothing |
+  | `intern` | `mh_string_new`, names | bytes; the id checked |
+  | `table_new` | `mh_table_new`, iterators | the id, checked |
+  | `raw_set` | iterator key tables | table, key, value |
+  | `global_get` / `global_set` | the global entries (a get parks, C/S5) | name, value; the result checked |
+  | `index_get` / `index_set` (begin/end) | `mh_table_get` / `mh_table_set` | table, key, value / status, result |
+  | `metatable_get` / `metatable_set` | the metatable entries | table, metatable |
+  | `deflate` | `tableOf` on a grid, only when it deflates one | table |
+  | `iter_next` | `mh_table_iter_next` (it parks) | the two refs, the index |
+  | `ref_create` / `ref_free` | the ref entries | value / ref; the ref checked |
+  | `compile` | `mh_compile`, `mh_eval` | name and source bytes; the chunk index or the failure, checked |
+  | `closure` | running a chunk | chunk index; the id checked |
+  | `task_lib` (begin/end) | the first use of the task library (C7) | nothing; runs `loadTaskLib` both ways |
+  | `call` (begin/end) | entries, ticks, task functions, settling | callee, arguments, results wanted / status, results checked |
+  | `register` | `mh_register_fn` | registration id, flags, name |
+  | `set_wait` | `mh_set_wait_fn` | whether a wait function is set |
+  | `collect` | `mh_collect` | nothing |
+  | `host_call` / `host_return` | an effect function, the wait function | registration, arguments / outcome |
+
+  A C call is logged when it can change the VM: allocate, park, mutate or
+  run guest code. A call that only reads is not logged: the value
+  functions, `mh_value_str`, `mh_ref_get`, and `mh_table_len` when it
+  deflates nothing.
+- **Failures** (C15, S4). Every record carries its status, and a failed
+  operation is replayed and its failure compared. The operation is the
+  same function both ways, so the state a deterministic failure leaves
+  half-done matches as well.
+  - **Allocation failure is not deterministic.** An out-of-memory failure
+    inside a recorded operation, or while appending a record, is treated
+    as a barrier: history restarts at the next keyframe, and the console
+    says so.
+  - **`host_return` records the outcome `cHostCall` settles on.** `Exit`
+    first, then terminate, then the callback's status with its results or
+    its message. A replay raises a failure through the same
+    `raiseLocatedError(msg, 1)`, so its allocations and ids match.
+- **Values in records.** A scalar is written as itself, and a heap value
+  as its object id (`GcHeader.id`).
+  - **Why an id.** Every heap value the host passes in was handed out by
+    the VM, parked, held by a ref, or an argument of the callback it is
+    in, so it exists with the same id in the scratch VM at the same
+    point. S10 suggested encoding where the value is rooted instead (a
+    park slot, a ref slot, an argument index). That needs no index, but
+    it needs a reverse lookup from value to ref slot in the live VM on
+    every recorded operation. An id costs the live VM one header read.
+  - **The scratch box's index.** `restoreSnapshot` hands its id map back
+    to seed the index (today it frees it, S10), which costs about 16
+    bytes per restored object per scratch VM.
+    - A miss walks the sweep list from its head, which is the newest
+      object, back to where the last walk stopped.
+    - A sweep in the scratch VM removes the ids it frees (one test per
+      collection, then a scratch-only loop). The index is never rebuilt
+      from scratch, and a freed object can never be resolved.
+    - An id the index cannot find is a divergence.
+  - **Refs** are encoded by slot and generation. `ref_create` and
+    `ref_free` are operations, and the keyframe carries the ref table and
+    its free list (P1), so the scratch VM hands out the same refs.
+- **One log.** A host record goes into the session's effect log as a new
+  effect kind, whose result is a byte span holding the encoded record.
+  Host records and system effects then sit in one sequence, in the order
+  the begin/end rule above gives. That means one cursor per keyframe, one
+  cut, and one budget (§6.3), and the encoded size counts both. A
+  session's log is never written to a `.replay` file, as is already true
+  of a cut log, and `effectser` refuses the new kind.
+- **Positions** (C6, S2). Today `Position` is the step plus the phase.
+  `History.add` keeps one keyframe per step, and `History.at` and
+  `scanBack` look keyframes up by step. The step does not move while the
+  host works between entries, so idle keyframes, or two entries that
+  raise at the same step, would collide.
+  - A position becomes `(step, cursor, phase)`, where `cursor` is the
+    log's length at that point. It is a total order, and `Position`,
+    keyframes and `Trip.frontier` all use it.
+  - `add` keeps one keyframe per `(step, cursor)`.
+  - `at` and `scanBack` take a position, not a step.
+  - `drive` no longer assumes a keyframe is at a prologue. It runs a
+    keyframe's own prologue check only for a keyframe taken at one.
+- **Keyframes** are taken:
+  - inside an outermost entry, at prologues, as in launch;
+  - while the VM is idle. The first is taken at attach, in the serving
+    poll. Later ones are taken at the start of an entry once one is due,
+    which the log mark (§6.3) sets when the host works between entries
+    with little guest code.
+
+  An embedded VM has no root program: all its code is in `loaded_chunks`,
+  which keyframes carry (L-2). So it restores with a new `Program.none`.
+  Next to each keyframe the session keeps the one piece of box state the
+  VM does not hold: whether a wait function is set.
+- **History starts at an idle point.** An `attach` served while running
+  starts recording at the outermost entry's exit, so a history never
+  begins inside an entry whose `call_begin` it lacks.
+  - `startRecording`'s "the VM must not have run" (`session.zig` ~203,
+    ~395) is rewritten for that (S, minor).
+  - The pins, the random state and the effect cursor are all in the
+    keyframe (P1), so a program that ran before attach restores as it
+    was.
+  - The start of a history whose oldest keyframe is idle is the first
+    prologue after it, which a replay reaches by running forward.
+- **The driver.** A scratch replay is `drive` (`travel.zig`) with a host
+  loop around it:
+  1. Restore the keyframe. If it falls inside an outermost entry,
+     `resumeHostEntry` runs that entry to its boundary.
+  2. Read the next record. A host operation is performed on the scratch
+     box, and its result is checked against the record. Results that went
+     back to the host are checked, not delivered.
+     - A `call_begin` runs guest code, which runs the prologue checks
+       (stops, scans, seeks) as it does now.
+     - Its `call_end` checks the status and the results.
+     - A system effect is consumed only by guest code. If the driver
+       itself reads one, that is a divergence.
+  3. Continue until `Error.DebugRewind` or the frontier.
+
+  Inside a scratch guest call, the three kinds of host function behave
+  differently:
+  - **Effect:** its binding reads the `host_call` and checks the
+    registration and the arguments. It then performs the records up to
+    the matching `host_return`, where a nested `call_begin` runs guest
+    code re-entrantly. Finally it gives the recorded outcome.
+  - **Pure:** `cfn` is called on the scratch box.
+  - **Neither flag:** a barrier.
+
+  The scratch box's wait function does the same with its own `host_call`.
+  Any mismatch ends the trip with "history: the replay diverged from the
+  recording at …" on the console, as other trip failures do.
+- **The frontier** is a stop of the live VM, inside the host's entry.
+  - It is always a prologue or a raise, because an attach session has no
+    end stop.
+  - Run mode hands back there, as §6.4 describes.
+  - A replay that reads past the last record without reaching the
+    frontier has diverged.
+  - A stop inside the nested guest code of a barrier function cannot be
+    stepped back from until the next keyframe. `stepBack` says so, as it
+    does today past a barrier (S, minor).
+- **The adapter.** `attach` takes `history` (true by default, above),
+  `historyBudget`, `stepBackMode` and `verifyFrontier`.
+  - `supportsStepBack` follows `history`.
+  - `stepBack` and `reverseContinue` are served.
+  - `restart` is still refused.
+  - Detaching frees the history, which runs any deferred destroy
+    callbacks.
+- **Cost.**
+  - With history on, an attached session no longer passes through the
+    hostcall assembly path: `jit_suspended` is in `fast_block` (P6a).
+  - The record bit sits in the same `EntryBlock` byte, under the same
+    comptime mask, so an entry with no session recording loads nothing
+    new.
+  - Appending a record does no allocation beyond the log's amortized
+    growth (global Rule #20).
+  - Budgets, measured by P7 (C16):
+    - a fixed-size operation costs at most 50 ns more than in an attached
+      session without history;
+    - payload bytes (sources, strings, arguments) are copied at no less
+      than 1 GB/s;
+    - the bench also covers registration churn and id-index misses after
+      a collection.
+  - A host that calls `mh_eval` every frame keeps every chunk, as doc 59
+    §3.2 specifies, so its keyframes grow with them (S, minor). That is
+    the VM's own growth, which the budget bounds, and P6c does not change
+    it.
+
+P6c's tests:
+
+- **The embedded corpus gate**, the embedded counterpart of
+  `keyframeser_corpus_test.zig`. Every host program of `capi_test.zig`,
+  `capi_task_test.zig` and the hostcall tests is recorded with history.
+  The gate restores at cuts in each of these places, replays to the end,
+  and compares the final snapshot bytes, the park and the ref table
+  (C16):
+  - idle between entries;
+  - inside an outermost entry, with nested guest frames;
+  - in a vararg entry with surplus arguments;
+  - inside a coroutine;
+  - just after the task library has loaded;
+  - after a failed operation;
+  - after an effect function returned.
+- Stepping back across each of these:
+  - an entry's boundary;
+  - a compile;
+  - an effect function with a nested `mh_call`, and a rewind from inside
+    that nested call and from inside a metamethod (C3);
+  - the wait function settling operations;
+  - a ref freed and reused;
+  - a pure call (a counter shows it made again);
+  - a coalesced barrier.
+- A clock read inside a metamethod reached from `mh_table_get` replays in
+  order (C4).
+- A corrupted record, and an id the index cannot find (including one
+  that a scratch collection freed), are reported as divergences, not
+  crashes.
+- History started at attach while idle, at an `attach` served while
+  running, and after the program used `random` and `io` before attach.
+- Two entries in a row that each raise from a native at the same step,
+  stepped back between (S2).
+- Idle keyframes keep a loop of API calls with no guest code under the
+  budget. The test counts history bytes.
+- The adapter's attach tests gain `stepBack` and `reverseContinue`, and
+  the Rust integration test steps back over its transport.
+
+Questions only building can answer:
+
+- **The bytes per operation** on the 60-calls-a-frame host, which is
+  §10's row.
+- **How often the id index misses** when hosts mostly pass back recent
+  values. The bench counts the walks.
+
 ## 10. Budgets (P7, global Rule #20)
 
 `zig build bench-debug` (ReleaseFast) measures these. It is informational
@@ -2225,3 +2725,115 @@ more. All were confirmed against the code and taken in:
 10. **Smaller gaps** (detach at the end of the serving poll, inert `raise`
     and `barrier`, capabilities, `pause` at idle, `stopOnEntry` timing,
     §9.1 contradicting §9.4, Zed's failed connect, test gaps). Taken.
+Round 4, the P6b and P6c plan (§9.6), 2026-11-14. Bart asked for Codex
+and a separate Claude agent. Codex found 3 blockers, 11 majors and 2
+minors. The Claude agent found 3 blockers, 7 majors and 8 minors, most of
+them the same issues reached independently. Every finding was checked
+against the code before it was taken, and §9.6 now has them.
+
+**Codex:**
+
+1. **No keyframe can be taken inside a host entry** (`callValue` and
+   `runPushedFrame` raise `native_reentry_depth`, and
+   `keyframeser.zig:539` refuses). Confirmed. Taken: the outermost entry
+   becomes a boundary a keyframe can carry, with a descriptor and
+   `resumeHostEntry`.
+2. **A borrowed `&Vm` in the Rust trampoline is unsound.** Taken
+   differently: the handle's raw pointer is swapped for the call, and
+   values made during it carry a scratch epoch.
+3. **`guestFault` turns `DebugRewind` into a fatal error.** Taken: the
+   driver calls `hostops` directly, and rewind tests cover a metamethod
+   and a nested call.
+4. **Where records go for operations that run guest code.** Taken:
+   begin/end pairs.
+5. **Clearing the park per operation breaks root lifetimes**
+   (`mh_collect`, `runImage`'s tick). Taken: `park_clear` belongs to the
+   entry.
+6. **Idle keyframes collide with one keyframe per step.** Taken:
+   positions are `(step, cursor, phase)`.
+7. **The task library's lazy load has no operation.** Taken: `task_lib`.
+8. **A pure function can read box state a scratch box does not
+   reproduce.** Taken: those reads come back empty or are refused.
+9. **Pure enforcement was gated on recording.** Taken: it is always on.
+10. **"No system groups" in the scratch box breaks `io`.** Taken: the
+    mask is kept.
+11. **The scratch binding's cleanup and name ownership.** Taken.
+12. **The Rust crate leaks every VM that registered a function.**
+    Confirmed (`lib.rs` ~1076): a pre-existing bug. Taken as P6b's first
+    item, and noted in TODO.md.
+13. **Registrations kept for the whole session escape the budget.**
+    Taken: only pure ones are kept, until the trim passes their death.
+14. **Object ids can wrap.** Confirmed (`gc.zig` ~296): a pre-existing
+    bug. In TODO.md, waiting on Bart (§9.6).
+15. **No failure contract.** Taken: statuses in every record, OOM as a
+    barrier, and `host_return`'s precedence.
+16. **Vague gates and budget.** Taken: a payload throughput budget
+    separate from the per-operation one, named cut categories, and a
+    destroy test that sweeps the Native first.
+
+**The Claude agent:**
+
+1. **No in-entry keyframes.** As Codex 1. Its additions are taken: the
+   descriptor carries the callee and arguments, restore accepts a vararg
+   entry's base, and resume never goes through `exec`.
+2. **Step-keyed positions; two raises at one step; `drive` assumes a
+   prologue.** Taken, as Codex 6, with the two-raises test.
+3. **Barrier storm.** With history on by default and every existing host
+   function unflagged, a host calling one 60 times a frame would take up
+   to 60 heap-sized captures a frame. Taken: barriers are coalesced,
+   barrier keyframes are rate-limited to one per `min_steps`, and a
+   console line names each unflagged function.
+4. **Begin/end pairs, and `Exit` in `host_return`.** Taken, as Codex 4
+   and 15.
+5. **Per-operation park clearing; `mh_global_get` parks.** Taken. The
+   plan's change to make `mh_global_get` stop interning is dropped: it
+   still parks, so it is logged either way.
+6. **Registrations grow without bound, even without a session, and
+   deferred destroys hold host resources.** Taken: registration ids are
+   slot plus generation, and only pure registrations are deferred.
+7. **The scratch binding:** its context leaks, `createBound` refuses
+   host templates, and capture needs the registration id. Taken.
+8. **Refusals the pure contract missed, the scratch box's `leave`, and a
+   check for a function wrongly marked pure.** Taken: `mh_register_fn`,
+   `mh_set_wait_fn` and `mh_debug_*` are refused, the scratch box gets
+   its own `leave`, and a digest is recorded under `verifyFrontier`.
+9. **Rust trampoline.**
+   - Taken: the `Rc` leak, and no allocation per call.
+   - Superseded by Codex 2's swap: building a `Vm` from the pointer, and
+     a no-free `VmInner`.
+   - Answered by the swap: a captured live `Vm` points at the scratch box
+     for the call.
+10. **The id index.**
+    - Taken: seeding needs restore to return its map, the index must
+      survive a collection without rebuilding (a sweep now removes ids),
+      and wrapping (as Codex 14).
+    - Rejected: encoding values by where they are rooted. The live VM
+      would need a reverse lookup from value to ref slot on every
+      operation, while an id costs it one header read. The index cost
+      falls on scratch VMs only.
+
+Minors:
+
+- **Taken:**
+  - the masked `checkFatal`;
+  - the wait function as a barrier in P6b;
+  - `startRecording`'s precondition, with a test of a program that ran
+    before attach;
+  - a stop inside a barrier's nested code;
+  - the stale citation (§9.2's `keyframeser.zig:1213` means
+    `restoreSnapshot`, ~1139, and `NativeRegistry`, ~733).
+- **Recorded, not changed:**
+  - per-frame `mh_eval` growth, which is doc 59 §3.2's design;
+  - the cost of pure calls made again, now in `mahina.h`'s contract.
+- **Taken by the rest of the plan:** the corpus gate needing in-entry
+  keyframes, now that Codex 1 is taken.
+
+Both reviewers found these sound:
+
+- registration ids over names;
+- the host roots in keyframes;
+- walking the newest prefix of the sweep list;
+- one shared log with absolute cursors;
+- loaded-chunk restore;
+- `callHostNative` as the single funnel of host calls;
+- logging VM-level operations rather than C calls.

@@ -24,6 +24,27 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
       it. It must land before the JIT runs in a debug session. Decided by
       Bart, 2026-11-12.
 
+## Bugs found reviewing the doc 86 P6b/P6c plan (noted 2026-11-14)
+
+- [ ] **The Rust crate never frees a VM that registered a function.**
+      `Vm::register_fn` (`embed/rust/mahina/src/lib.rs` ~1076) stores a
+      strong `Rc<VmInner>` in the callback's userdata, which the VM owns.
+      Registering puts the Native in globals, so the userdata lives as long
+      as the VM, the `Rc` never reaches zero, and `VmInner::drop` (and
+      `mh_vm_free`) never run. The wait callback already holds a `Weak`
+      (~1467); the host callbacks need the same. Found by Codex (doc 86
+      §14, round 4, finding 12). Planned as P6b's first item (§9.6).
+- [ ] **Object ids can wrap.** `Heap.next_obj_id` is a `u32` and
+      `Heap.link` (`gc.zig` ~296) adds 1 with no exhaustion check: Safe
+      builds trap after 2^32 allocations, and ReleaseFast wraps, so two
+      live objects can share an id. Keyframes, `print` of a table and
+      doc 86's object-id index all take the id as an identity. A host
+      allocating a million objects a second reaches it in about 70
+      minutes. Needs a decision from Bart (doc 86 §9.6): widen the id
+      (8 more bytes per header), reuse the ids a collection frees
+      (deterministically), or fail the VM at exhaustion. Found by Codex
+      (doc 86 §14, round 4, finding 14).
+
 ## Debug adapter leftovers (doc 86 P3, noted 2026-11-13)
 
 - [ ] **Breakpoints in `require`d modules are matched by exact chunk name.**
