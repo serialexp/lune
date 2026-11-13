@@ -1747,17 +1747,18 @@ pub fn promoteSet(self: *TraceState, edges: []const PromotedEdge, region_key: Re
 /// Doc 52 P1: resident promotion — the shared physical validation of
 /// `promoteSet` with the RESIDENT authorization branch in place of the
 /// activation one. `promotionBelongsToRegion` requires a `region_profit`
-/// accumulator and `accum.frozen`; a dormant region has neither, by design —
-/// residency instead requires the recurrence-eligible class re-checked at the
-/// promotion instant (the streak gate already ran at the caller) plus per-edge
-/// region membership. The region STAYS dormant: it never enters the receipt
-/// maps, and the registry publisher needs no activation.
+/// accumulator and `accum.frozen`; a quiet region has neither, by design.
+/// Residency instead requires an armable, live region that is out of the
+/// receipt maps (`residentAuthorized`), re-checked at the promotion instant
+/// (the streak gate already ran at the caller), plus per-edge region
+/// membership. The region stays out of the maps while the set lives, and the
+/// registry publisher needs no activation.
 pub fn promoteResidentSet(self: *TraceState, edges: []const PromotedEdge, rid: RegionId) !void {
     const key: RegionKey = .{ .region_id = rid, .activation = native_physical.RESIDENT_ACTIVATION };
     // Physical precedence first, exactly as the activation path orders it.
     try self.registry.native_physical.checkPromotable(edges, key);
     const def = self.region_policy.region_defs.getPtr(rid) orelse return error.InvalidPromotionRegion;
-    if (!recurrenceEligible(def)) return error.InvalidPromotionRegion;
+    if (!residentAuthorized(def)) return error.InvalidPromotionRegion;
     for (edges) |edge| {
         if (!self.edgeMemberOfRegion(edge, rid, true)) return error.InvalidPromotionRegion;
     }
@@ -1904,13 +1905,13 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     );
     const threshold = @max(self.config.promote_after, 1);
     if (def.promotion_last_run < threshold) {
-        // Doc 88 Phase 0: the streak reached the threshold only by spanning
-        // activations; nothing publishes until Phase 1's resident sets.
+        // Doc 88 §3.2: the streak reached the threshold only by spanning
+        // activations, so the cycle outlives the call: publish it resident.
         if (def.promotion_streak >= threshold) {
-            self.silent_promotion_spanning_held +|= 1;
-            self.dbg("silent-consider: spanning streak held rid={d} streak={d} in-activation={d}", .{
+            self.dbg("silent-consider: spanning streak rid={d} streak={d} in-activation={d}", .{
                 @intFromEnum(key.region_id), def.promotion_streak, def.promotion_last_run,
             });
+            publishSpanningResident(self, detected, key);
         }
         return;
     }
@@ -2011,6 +2012,57 @@ pub fn resetRecurrenceStreaks(self: *TraceState) void {
 
 fn recurrenceEligible(d: *const RegionDef) bool {
     return d.fallback_owner and d.dormant and d.armable and !d.tombstoned;
+}
+
+/// Who may own a resident set: an armable, live region outside the receipt
+/// maps. Doc 52's dormant fallback regions are born there; doc 88's primary
+/// regions get there through `resident`, set by `publishSpanningResident`.
+/// Either way no activation can credit the set's firings, which is what
+/// makes a set without an activation sound.
+fn residentAuthorized(d: *const RegionDef) bool {
+    return d.armable and !d.tombstoned and (recurrenceEligible(d) or d.resident);
+}
+
+/// Doc 88 §3.2–§3.3: publish `edges`, whose streak spanned activations of
+/// `key`'s region, as a resident set, and quiet the region. The region's
+/// open activation closes (`.resident`, no verdict) and the receipt maps are
+/// rebuilt without it before publication, because a rebuild demotes every
+/// live set. Runs from the post-walk drain tail, where dormant admission
+/// rebuilds too. A failed publication puts the region back in the maps at
+/// the next drain.
+fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: RegionKey) void {
+    const phys = &self.registry.native_physical;
+    if (!phys.residentSlotFree()) {
+        self.silent_rejects.resident_occupied +|= 1;
+        self.dbg("silent-consider: spanning streak held rid={d} (resident slots full)", .{@intFromEnum(key.region_id)});
+        return;
+    }
+    const rid = key.region_id;
+    const def = self.region_policy.region_defs.getPtr(rid) orelse return;
+    if (!def.armable or def.tombstoned or def.dormant) return;
+    def.resident = true;
+    self.closeRegionBecause(key, .resident);
+    self.rebuildRegions();
+    promoteResidentSet(self, edges, rid) catch |err| {
+        switch (err) {
+            error.PromotionRegionIdOwned => self.silent_rejects.region_id_owned +|= 1,
+            error.PromotionResidentOccupied => self.silent_rejects.resident_occupied +|= 1,
+            error.PromotionRegionOwned => self.silent_rejects.region_owned +|= 1,
+            else => self.silent_rejects.no_silent_site +|= 1,
+        }
+        if (self.region_policy.region_defs.getPtr(rid)) |d| {
+            d.resident = false;
+            d.clearPromotionCandidate();
+        }
+        self.pending_region_rebuild = true;
+        self.dbg("silent-consider: resident publication rejected rid={d} ({s})", .{ @intFromEnum(rid), @errorName(err) });
+        return;
+    };
+    self.silent_spanning_residents +|= 1;
+    if (self.region_policy.region_defs.getPtr(rid)) |d| {
+        d.no_candidate_runs = 0;
+        d.clearPromotionCandidate();
+    }
 }
 
 fn recurrenceSigMatches(d: *const RegionDef, entries: []const trace_exec.LedgerEntry) bool {

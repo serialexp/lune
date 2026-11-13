@@ -242,6 +242,9 @@ pub const RegionPolicy = struct {
         // Doc 64 step 4 (1e): the owner loop finished. A short remainder is
         // the region analogue of an exit-side natural stop: neutral.
         if (why == .loop_exit and work < min_useful) return .{ .work = work, .window = .none };
+        // Doc 88 §3.3: going resident ends the region's windows; its last
+        // remainder is no verdict on its yield.
+        if (why == .resident) return .{ .work = work, .window = .none };
         // Doc 55 §2: a remainder is low-yield evidence only for an activation
         // that never filled a window. After at least one full useful window the
         // remainder is the activation's TAIL: fft's middle loop runs 2^k − 1

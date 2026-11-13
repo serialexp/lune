@@ -411,6 +411,11 @@ pub const NativePhysicalRegistry = struct {
         for (self.promoted_sets.items) |*c|
             @memset(c.summary, std.mem.zeroes(nativegen.SilentSummaryCell));
     }
+    /// Whether another resident set may be published (doc 52 invariant 1:
+    /// at most one, until doc 88 Phase 2's cap).
+    pub fn residentSlotFree(self: *const NativePhysicalRegistry) bool {
+        return self.resident_set_count == 0;
+    }
     pub fn takeInvalidation(self: *NativePhysicalRegistry) bool {
         const result = self.provenance_invalidated;
         self.provenance_invalidated = false;

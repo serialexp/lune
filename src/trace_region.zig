@@ -115,6 +115,10 @@ pub const CloseReason = enum {
     activation_drop,
     /// A physical rebuild left the region non-armable.
     non_armable,
+    /// Doc 88 §3.3: the region's cycle went resident, so the region stops
+    /// opening activations. Its last window neither strikes nor recovers:
+    /// residency is the opposite of low yield.
+    resident,
 };
 
 /// A-vii-e.1: one proto's membership bitset for the observer fast path. Bit
@@ -282,6 +286,15 @@ pub const RegionDef = struct {
     /// Measured: spectral-norm minted 2 armable-but-never-promoting regions and
     /// paid +16% wall in per-receipt classify/credit with zero payoff.
     dormant: bool = false,
+    /// Doc 88 §3.3: the region owns a resident set published from a streak
+    /// that spanned its activations. Like `dormant`, it keeps the region out
+    /// of the receipt maps, so it opens no activations and its transitions
+    /// pay no classify/credit walk; the set fires without reporting work to
+    /// anyone (doc 52's drain rules). Set just before the publishing
+    /// rebuild; cleared by the resident-demotion notice
+    /// (`syncNativeInvalidation`), which also requests the rebuild that puts
+    /// the region back in the maps. Not graph state: a rebind keeps it.
+    resident: bool = false,
     /// Saturating count of promotions destroyed by an `.unfreeze` demotion (a
     /// window strike killing a live promotion — "we paid to patch, then
     /// immediately unpatched"). Decremented when a promotion instead survives to

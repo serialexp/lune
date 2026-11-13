@@ -2421,7 +2421,7 @@ fn openFrozenActivation(state: *TraceState, key: RegionKey) !void {
     state.region_policy.setContext(1, key.activation);
 }
 
-test "doc 88 P0: a streak continues into the next activation and holds; the in-activation count still promotes" {
+test "doc 88 P0/P1: a streak continues into the next activation and publishes resident; the region goes quiet until the set demotes" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
@@ -2450,22 +2450,83 @@ test "doc 88 P0: a streak continues into the next activation and holds; the in-a
     try testing.expectEqual(@as(u32, 3), def.promotion_streak);
 
     // The next activation's first observation reaches the threshold only by
-    // spanning both activations: Phase 0 holds it.
+    // spanning both activations: the cycle outlives the call, so it
+    // publishes resident (doc 88 §3.2). The open activation closes with no
+    // verdict and the region leaves the receipt maps (§3.3).
     const key2: RegionKey = .{ .region_id = key1.region_id, .activation = 61 };
     try openFrozenActivation(&state, key2);
     state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
-    try testing.expectEqual(@as(u32, 4), def.promotion_streak);
-    try testing.expectEqual(@as(u32, 1), def.promotion_last_run);
-    try testing.expectEqual(@as(u64, 1), state.silent_promotion_spanning_held);
-    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promoted_sets.items.len);
+    const phys = &state.registry.native_physical;
+    try testing.expectEqual(@as(u64, 1), state.silent_spanning_residents);
+    try testing.expectEqual(@as(usize, 1), phys.promoted_sets.items.len);
+    try testing.expectEqual(@as(usize, 1), phys.resident_set_count);
+    try testing.expect(phys.promoted_sets.items[0].isResident());
+    try testing.expectEqual(key1.region_id, phys.promoted_sets.items[0].region_key.region_id);
+    try testing.expect(state.region_policy.region_profit.get(key2) == null);
+    try testing.expectEqual(@as(u64, 1), state.region_closes.get(.resident));
+    {
+        const d = state.region_policy.region_defs.getPtr(key1.region_id).?;
+        try testing.expect(d.resident);
+        try testing.expectEqual(@as(u8, 0), d.promotion_len);
+    }
+    for (phys.promoted_sets.items[0].edges) |edge| try expectB3Promoted(edge, true);
 
-    // Four observations inside one activation promote activation-scoped, as
-    // before doc 88, and the promotion clears the candidate.
-    for (0..3) |_| state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
-    try testing.expectEqual(@as(u64, 3), state.silent_promotion_spanning_held);
-    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.promoted_sets.items.len);
-    try testing.expect(std.meta.eql(key2, state.registry.native_physical.promoted_sets.items[0].region_key));
-    try testing.expectEqual(@as(u8, 0), state.region_policy.region_defs.getPtr(key1.region_id).?.promotion_len);
+    // The resident set survives native-entry preparation with no activation
+    // open.
+    state.prepareNativeEntry();
+    try testing.expectEqual(@as(usize, 1), phys.promoted_sets.items.len);
+
+    // Any demotion wakes the region: the notice clears `resident` and asks
+    // for the rebuild that puts it back in the receipt maps.
+    state.resetLinksTouching(a);
+    try testing.expectEqual(@as(usize, 0), phys.promoted_sets.items.len);
+    try testing.expectEqual(@as(usize, 0), phys.resident_set_count);
+    try testing.expect(!state.region_policy.region_defs.getPtr(key1.region_id).?.resident);
+    try testing.expect(state.pending_region_rebuild);
+}
+
+test "doc 88 P0: four observations inside one activation still promote activation-scoped" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1883, .code = &code, .name = "d88-inact", .num_registers = 2 };
+    const a = try makeB3LinkTrace(gpa, &state, &proto, 1, 1, 2);
+    const b = try makeB3LinkTrace(gpa, &state, &proto, 2, 2, 1);
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    try testing.expect(try state.armNativeLink(b, 0, a, .link_terminal));
+    const key1: RegionKey = .{ .region_id = @enumFromInt(13), .activation = 90 };
+    try installB3PromotionRegion(&state, key1, &.{ a, b });
+    state.region_policy.setContext(1, key1.activation);
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    // Two observations, then a new activation: the streak continues, and
+    // at the new activation's second observation it reaches the threshold
+    // spanning both, so it goes resident there.
+    for (0..2) |_| state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    state.closeRegion(key1);
+    const key2: RegionKey = .{ .region_id = key1.region_id, .activation = 91 };
+    try openFrozenActivation(&state, key2);
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promoted_sets.items.len);
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.resident_set_count);
+    state.demoteAllSets();
+
+    // A fresh region whose four observations all lie in one activation
+    // promotes activation-scoped, as before doc 88.
+    var code2: [4]Instr = @splat(Instr.op0(.halt));
+    const proto2 = Proto{ .id = 1884, .code = &code2, .name = "d88-inact2", .num_registers = 2 };
+    const c = try makeB3LinkTrace(gpa, &state, &proto2, 3, 1, 2);
+    const d = try makeB3LinkTrace(gpa, &state, &proto2, 4, 2, 1);
+    try testing.expect(try state.armNativeLink(c, 0, d, .link_terminal));
+    try testing.expect(try state.armNativeLink(d, 0, c, .link_terminal));
+    const key3: RegionKey = .{ .region_id = @enumFromInt(14), .activation = 92 };
+    try installB3PromotionRegion(&state, key3, &.{ c, d });
+    state.region_policy.setContext(1, key3.activation);
+    for (0..4) |_| state.considerSilentPromotion(b3FullYieldedLedger(c, d, &buf));
+    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.activation_set_count);
+    try testing.expect(std.meta.eql(key3, state.registry.native_physical.promoted_sets.items[0].region_key));
     state.demoteAllSets();
 }
 

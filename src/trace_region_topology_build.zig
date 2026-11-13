@@ -649,7 +649,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     // 4. Intern + stage (all scratch, fallible). Reserve staged capacity up front so
     // the per-candidate appends are infallible AFTER the ownership-transferring dupes
     // (no half-transferred double-free window).
-    const ActiveRegion = struct { id: RegionId, comp: u32, armable: bool, dormant: bool, member_trace_ids: []u32 };
+    // `quiet`: out of the receipt maps — dormant (doc 47) or resident (doc 88).
+    const ActiveRegion = struct { id: RegionId, comp: u32, armable: bool, quiet: bool, member_trace_ids: []u32 };
     var staged_interns: std.ArrayListUnmanaged(StagedIntern) = .empty;
     errdefer {
         for (staged_interns.items) |s| gpa.free(s.edges);
@@ -738,7 +739,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             const bridge_copy = try cloneRegionBridges(gpa, cand.bridges);
             staged_bridge_updates.appendAssumeCapacity(.{ .id = existing_id, .bridges = bridge_copy });
             const mt_copy = try gpa.dupe(u32, cand.member_trace_ids);
-            active_regions.appendAssumeCapacity(.{ .id = existing_id, .comp = cand.comp, .armable = eff_armable, .dormant = eff_dormant, .member_trace_ids = mt_copy });
+            active_regions.appendAssumeCapacity(.{ .id = existing_id, .comp = cand.comp, .armable = eff_armable, .quiet = eff_dormant or stored.resident, .member_trace_ids = mt_copy });
         } else {
             // First sight: mint an id and stage the intern + def (armable per owner).
             const new_id: RegionId = @enumFromInt(new_id_counter);
@@ -769,7 +770,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 // proves a promotable set (`tryDormantAdmission`).
                 .dormant = cand.fallback_owner,
             } });
-            active_regions.appendAssumeCapacity(.{ .id = new_id, .comp = cand.comp, .armable = first_armable, .dormant = cand.fallback_owner, .member_trace_ids = mt_copy });
+            active_regions.appendAssumeCapacity(.{ .id = new_id, .comp = cand.comp, .armable = first_armable, .quiet = cand.fallback_owner, .member_trace_ids = mt_copy });
             new_id_counter += 1;
         }
     }
@@ -797,8 +798,9 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         // Dormant fallback regions stay OUT of the receipt maps — the whole
         // point of demand admission is that `receiptsInert()` keeps
         // short-circuiting until a ledger proves the region can pay for the
-        // per-receipt accounting this map entry would enable.
-        if (!R.armable or R.dormant) continue;
+        // per-receipt accounting this map entry would enable. A resident
+        // region (doc 88 §3.3) stays out while its set is published.
+        if (!R.armable or R.quiet) continue;
         // `member_trace_ids` is sorted ascending (3b).
         const mi = lowerBound(R.member_trace_ids, e.key.trace_id);
         const is_member = mi < R.member_trace_ids.len and R.member_trace_ids[mi] == e.key.trace_id;
@@ -856,7 +858,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     var in_group: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer in_group.deinit(gpa);
     for (active_regions.items) |a| {
-        if (!a.armable or a.dormant) continue;
+        if (!a.armable or a.quiet) continue;
         for (a.member_trace_ids) |tid| try dst_builder.add(gpa, tid, a.id);
         group.clearRetainingCapacity();
         in_group.clearRetainingCapacity();

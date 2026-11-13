@@ -1421,15 +1421,21 @@ pub fn accountRegionProfit(self: *TraceState, key: ?ExitKey, work: usize, dest: 
 // self-time, and the frozen steady-state body is a handful of adds.
 pub inline fn creditRegionWork(self: *TraceState, key: RegionKey, accum: *RegionAccum, work: usize) void {
     @import("trace_region_policy.zig").RegionPolicy.beginCredit(accum, work);
+    var defs_gen = self.region_policy.region_defs_gen;
     while (self.region_policy.nextCreditWindow(key, accum, self.config.min_useful, self.config.freeze_windows, self.penalty.count() == 0 and self.gate.count() == 0)) |decision| {
         applyWindowDecision(self, key, self.config.min_useful, decision.window);
         if (decision.clear_members) self.clearMemberAnchorState(key.region_id);
         // Invalidation backstop: `applyWindowDecision` above may have
         // tombstoned the region (instability / strike-out), which ran
         // `closeRegion` and removed this activation's accum — `accum` must
-        // not be dereferenced again, so stop the loop.
-        if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
-            if (d.tombstoned) return;
+        // not be dereferenced again, so stop the loop. Tombstoning bumps
+        // `region_defs_gen`, so the def lookup runs only when the defs
+        // changed, not once per window.
+        if (self.region_policy.region_defs_gen != defs_gen) {
+            if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
+                if (d.tombstoned) return;
+            }
+            defs_gen = self.region_policy.region_defs_gen;
         }
     }
 }

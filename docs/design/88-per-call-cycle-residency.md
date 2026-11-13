@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phase 0 landed, Phases 1–4 outstanding
+Status: partial — Phases 0–1 landed, Phases 2–4 outstanding
 Owner: Bart + agents
 Last updated: 2026-11-13
 
@@ -35,12 +35,35 @@ inside them is checked.
   def, ~1 KB with the candidate) became `getPtr` at all 18 sites. Before
   that, the larger def cost nsieve +2.2%, scimark-fft +1.5%,
   scimark-sparse +1.2% and nsieve-bit-fp +1.4%.
+- [x] **Phase 1 — a primary region's set goes resident.** A streak that
+  spans activations publishes a resident set (doc 52's sentinel key) and
+  quiets the region (§3.2, §3.3); demotion of the set wakes it. As built:
+  `RegionDef.resident` keeps the region out of the receipt maps (the
+  topology build's `quiet` filter, shared with dormant fallback regions);
+  `trace_link.zig` `publishSpanningResident` closes the activation with
+  the new `CloseReason.resident` (no window verdict), rebuilds the maps,
+  then publishes. The order matters, since a rebuild demotes every set.
+  The notice drain in `syncNativeInvalidation` clears `resident` and
+  schedules a rebuild. Phase 0's `silent_promotion_spanning_held` became
+  `silent_spanning_residents`; a spanning streak that finds the one
+  resident slot taken counts as `resident_occupied` (Phase 2 lifts the
+  cap). Built alongside: `creditRegionWork` re-reads the def only when
+  `region_defs_gen` moved, instead of a hash lookup per credited window.
+  Tests: `trace_promotion_test.zig` "doc 88 P0/P1" and "doc 88 P0: four
+  observations inside one activation". Measured against HEAD plus string
+  `==` before Phase 0 (instructions, ReleaseFast, Phases 0–1 together):
+  board geomean −0.294%. records_script −8.64% (output unchanged; region 0
+  goes resident, 718,510 silent transitions; region 2 waits on the single
+  slot, resident-occupied 19,955). nsieve −4.36%, sieve_int −4.00%,
+  nsieve-bit −2.20%, repack −1.36%, meta_ops −1.15%, scimark-fft −0.97%,
+  nsieve-bit-fp −0.69%, scimark-sparse −0.66%; most of that comes from the
+  `creditRegionWork` change. meta_fields +2.17% is Phase 0's head-sibling
+  row. io_lines +0.87% is `interp.recordHost` from uncommitted work in
+  the tree that is not part of this change, and proc_capture/proc_pipe
+  are process-spawn rows.
 
 ### Outstanding
 
-- [ ] **Phase 1 — a primary region's set goes resident.** A streak that
-  spans activations publishes a resident set (doc 52's sentinel key) and
-  quiets the region (§3.2, §3.3). Demotion of the set wakes it.
 - [ ] **Phase 2 — more than one resident set.** `RESIDENT_SET_CAP` = 8,
   provenance capacity, the demotion notice as a list (§3.4), disuse
   eviction (§3.6).
