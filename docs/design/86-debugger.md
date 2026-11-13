@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5 landed, P6a in progress; P6b, P6c, P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5 and P6a landed; P6b, P6c, P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-14
 
@@ -175,7 +175,7 @@ everything inside them is checked.
     until the next one; the replay says so on the console.
 - [ ] **P6 — embedded attach** (§9; the plan is §9.4, reviewed by Codex
   and a Sonnet agent, with two decisions open in §9.5).
-  - [ ] **P6a — attach, forward only.** The byte pump and its queue,
+  - [x] **P6a — attach, forward only.** The byte pump and its queue,
     `mh_debug_*`, the TCP helper, DAP `attach`, `MH_TERMINATED`, the
     boundary raise hook, Zed's attach configuration, the Rust `Debugger`.
     - [x] `MH_TERMINATED` and the entries' exit funnel (`leave` in
@@ -199,7 +199,10 @@ everything inside them is checked.
       `embed/rust/mahina/tests/integration.rs` (a breakpoint stop over
       the host's transport, a TCP client told on drop, a drop inside a
       callback), and `a_feeder_crosses_threads`.
-    - [ ] Zed's attach configuration.
+    - [x] Zed's attach configuration (`editors/zed`: `request_kind`,
+      `get_dap_binary` returning the host's connection, the schema's
+      attach branch, `dap_config_to_scenario`, the README); tests:
+      `an_attach_connects_to_the_hosts_port`.
   - [ ] **P6b — host function flags.** Pure, effect or barrier, and the
     session's native registry.
   - [ ] **P6c — the host-transaction log and the synthetic driver.**
@@ -1750,6 +1753,14 @@ all admit attach (C13): the schema gets an attach branch with
 `tcp_connection` is still refused. The README says what a failed connect
 looks like: Zed reports the refused connection, or times out on
 `initialize` when the host is not polling.
+
+**As built** (2026-11-14). `tcp_connection.host` defaults to 127.0.0.1
+(`0x7f000001`, Zed's `Ipv4Addr::to_bits` packing), and its `timeout`
+passes through. The schema is a `oneOf` of a launch branch (unchanged)
+and an attach branch (`request: "attach"` required, `stopOnEntry`). Zed's
+new-session dialog attaches by process, which means nothing here, so
+`dap_config_to_scenario` turns its attach into an attach scenario whose
+`tcp_connection` has no port; starting it says to set one.
 
 #### The TCP helper
 

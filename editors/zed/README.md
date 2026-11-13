@@ -73,7 +73,44 @@ run as `mahina dap`.
 - **`env` and `cwd`** are the adapter process's environment and working
   directory: Zed starts `mahina dap` with them. A `restart` keeps them;
   change either and start a new session.
-- **Attach** (to a VM embedded in a host program) is not supported yet.
+### Attaching to a host program
+
+A program that embeds mahina can listen for a debugger on a local port:
+`mh_debug_attach_tcp` in C, `Debugger::attach_tcp` in Rust (doc 86 §9.4).
+An attach scenario names that port as its `tcp_connection`:
+
+```json
+[
+  {
+    "label": "mahina: attach to the game",
+    "adapter": "mahina",
+    "request": "attach",
+    "tcp_connection": { "port": 4711 },
+    "stopOnEntry": false
+  }
+]
+```
+
+`tcp_connection.host` defaults to 127.0.0.1, where the helper listens.
+No process is started: Zed connects to the host, and the session lasts
+until you disconnect or stop it.
+
+- **The host must poll.** A client's first message is served only by the
+  host's `mh_debug_poll` (`Debugger::poll`), called from its loop. When
+  nothing listens on the port, Zed reports the refused connection. When
+  the host listens but never polls, Zed waits for `initialize` until it
+  times out (`tcp_connection.timeout`, in milliseconds).
+- **Disconnect** lets the host's program go on, undebugged. **Stop**
+  ends the host's current call into mahina, which returns
+  `MH_TERMINATED`; the host and its VM go on.
+- **`stopOnEntry`** stops at the next function entry, whichever of the
+  host's calls runs it. Breakpoints set after the host's code has passed
+  them are missed, as with any attach debugger.
+- **No stepping back.** An attach session keeps no history yet.
+- **Security.** Any local process can connect to the port, as with any
+  localhost debug port. Only a connection that speaks DAP's framing from
+  its first byte is served; anything else (a browser's request) is
+  dropped. A new connection replaces the current one.
 
 ## The grammar pin
 

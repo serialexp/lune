@@ -9,7 +9,8 @@ use zed_extension_api::{
     settings::LspSettings,
     DebugAdapterBinary, DebugConfig, DebugRequest, DebugScenario, DebugTaskDefinition,
     LanguageServerId, Result, StartDebuggingRequestArguments,
-    StartDebuggingRequestArgumentsRequest, TaskTemplate, Worktree,
+    StartDebuggingRequestArgumentsRequest, TaskTemplate, TcpArguments, TcpArgumentsTemplate,
+    Worktree,
 };
 
 /// The debug adapter's and the locator's name (`extension.toml`).
@@ -33,15 +34,40 @@ fn mahina_binary(worktree: &Worktree) -> Result<String> {
     })
 }
 
-/// Launch or attach, from a configuration's `request`. `mahina dap` only
-/// launches (attach is doc 86 P6), and a configuration without `request` is
-/// a launch.
+/// Launch or attach, from a configuration's `request`. A launch runs the
+/// script in `mahina dap`; an attach connects to a host program that
+/// embeds mahina and listens for a debugger (doc 86 §9.4). A configuration
+/// without `request` is a launch.
 fn request_kind(config: &Value) -> Result<StartDebuggingRequestArgumentsRequest> {
     match config.get("request").and_then(Value::as_str) {
         None | Some("launch") => Ok(StartDebuggingRequestArgumentsRequest::Launch),
-        Some("attach") => Err("mahina: attach is not supported yet; use \"request\": \"launch\"".to_string()),
-        Some(other) => Err(format!("mahina: unknown request {other:?}; use \"launch\"")),
+        Some("attach") => Ok(StartDebuggingRequestArgumentsRequest::Attach),
+        Some(other) => Err(format!("mahina: unknown request {other:?}; use \"launch\" or \"attach\"")),
     }
+}
+
+/// 127.0.0.1, as Zed packs an IPv4 address (`Ipv4Addr::to_bits`): where a
+/// host's debug listener binds (`mh_debug_attach_tcp`).
+const LOCALHOST: u32 = 0x7f00_0001;
+
+/// The host's listener, from an attach configuration's `tcp_connection`.
+fn attach_connection(tcp: Option<TcpArgumentsTemplate>) -> Result<TcpArguments> {
+    let missing = "mahina: an attach configuration names the host program's debug port: \
+                   \"tcp_connection\": { \"port\": N }";
+    let tcp = tcp.ok_or_else(|| missing.to_string())?;
+    let port = tcp.port.ok_or_else(|| missing.to_string())?;
+    Ok(TcpArguments { port, host: tcp.host.unwrap_or(LOCALHOST), timeout: tcp.timeout })
+}
+
+/// An attach configuration: the host owns the program, so only
+/// `stopOnEntry` (the next function entry stops) is the debugger's.
+fn attach_config(stop_on_entry: bool) -> Value {
+    let mut config = Map::new();
+    config.insert("request".into(), "attach".into());
+    if stop_on_entry {
+        config.insert("stopOnEntry".into(), true.into());
+    }
+    Value::Object(config)
 }
 
 fn env_object(envs: &[(String, String)]) -> Map<String, Value> {
@@ -123,8 +149,10 @@ impl zed::Extension for MahinaExtension {
             .and_then(|s| s.initialization_options))
     }
 
-    /// `mahina dap` over stdio. The program runs inside the adapter, so the
-    /// configuration's `env` and `cwd` become the adapter process's.
+    /// A launch is `mahina dap` over stdio. The program runs inside the
+    /// adapter, so the configuration's `env` and `cwd` become the adapter
+    /// process's. An attach is a connection to the host program's listener,
+    /// with no process to start.
     fn get_dap_binary(
         &mut self,
         adapter_name: String,
@@ -135,15 +163,27 @@ impl zed::Extension for MahinaExtension {
         if adapter_name != DAP {
             return Err(format!("mahina: no debug adapter named {adapter_name:?}"));
         }
-        if config.tcp_connection.is_some() {
-            return Err("mahina: `mahina dap` speaks over stdio; remove `tcp_connection`".to_string());
-        }
         let parsed: Value = serde_json::from_str(&config.config)
             .map_err(|e| format!("mahina: the debug configuration is not JSON: {e}"))?;
         if !parsed.is_object() {
             return Err("mahina: the debug configuration must be an object".to_string());
         }
         let request = request_kind(&parsed)?;
+        if let StartDebuggingRequestArgumentsRequest::Attach = request {
+            return Ok(DebugAdapterBinary {
+                command: None,
+                arguments: Vec::new(),
+                envs: Vec::new(),
+                cwd: None,
+                connection: Some(attach_connection(config.tcp_connection)?),
+                request_args: StartDebuggingRequestArguments { configuration: config.config, request },
+            });
+        }
+        if config.tcp_connection.is_some() {
+            return Err("mahina: a launch runs `mahina dap` over stdio; remove `tcp_connection`, \
+                        or use \"request\": \"attach\" to connect to a host program"
+                .to_string());
+        }
         let command = match user_provided_debug_adapter_path {
             Some(path) => path,
             None => mahina_binary(worktree)?,
@@ -187,12 +227,20 @@ impl zed::Extension for MahinaExtension {
         request_kind(&config)
     }
 
-    /// The new-session dialog's launch of a program, as a mahina scenario.
+    /// The new-session dialog's launch of a program, or attach, as a mahina
+    /// scenario. An attach is by port, not by process: the scenario's
+    /// `tcp_connection` has none until one is set (`get_dap_binary` says so).
     fn dap_config_to_scenario(&mut self, config: DebugConfig) -> Result<DebugScenario, String> {
         let launch = match config.request {
             DebugRequest::Launch(launch) => launch,
             DebugRequest::Attach(_) => {
-                return Err("mahina: attach is not supported yet; launch the script instead".to_string())
+                return Ok(DebugScenario {
+                    label: config.label,
+                    adapter: config.adapter,
+                    build: None,
+                    config: attach_config(config.stop_on_entry.unwrap_or(false)).to_string(),
+                    tcp_connection: Some(TcpArgumentsTemplate { port: None, host: None, timeout: None }),
+                })
             }
         };
         let body = launch_config(
@@ -257,8 +305,25 @@ mod tests {
         let launch = |v: Value| matches!(request_kind(&v), Ok(StartDebuggingRequestArgumentsRequest::Launch));
         assert!(launch(serde_json::json!({ "program": "a.mah" })));
         assert!(launch(serde_json::json!({ "request": "launch" })));
-        assert!(request_kind(&serde_json::json!({ "request": "attach" })).is_err());
+        assert!(matches!(
+            request_kind(&serde_json::json!({ "request": "attach" })),
+            Ok(StartDebuggingRequestArgumentsRequest::Attach)
+        ));
         assert!(request_kind(&serde_json::json!({ "request": "frobnicate" })).is_err());
+    }
+
+    #[test]
+    fn an_attach_connects_to_the_hosts_port() {
+        let tcp = |port, host| Some(TcpArgumentsTemplate { port, host, timeout: Some(5000) });
+        let c = attach_connection(tcp(Some(4711), None)).unwrap();
+        assert_eq!((c.port, c.host, c.timeout), (4711, u32::from(std::net::Ipv4Addr::LOCALHOST), Some(5000)));
+        let other = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(attach_connection(tcp(Some(1), Some(other))).unwrap().host, other);
+        // No port, or no `tcp_connection` at all, is the configuration's error.
+        assert!(attach_connection(tcp(None, None)).unwrap_err().contains("\"port\""));
+        assert!(attach_connection(None).is_err());
+        assert_eq!(attach_config(true), serde_json::json!({ "request": "attach", "stopOnEntry": true }));
+        assert_eq!(attach_config(false), serde_json::json!({ "request": "attach" }));
     }
 
     #[test]

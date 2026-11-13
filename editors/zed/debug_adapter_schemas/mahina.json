@@ -1,68 +1,89 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "mahina launch configuration",
-  "description": "What `mahina dap` takes in `launch` (doc 86 §8.1). Only launch is supported; attach to an embedded VM comes with doc 86 P6.",
-  "type": "object",
-  "properties": {
-    "request": {
-      "type": "string",
-      "enum": ["launch"],
-      "default": "launch"
-    },
-    "program": {
-      "type": "string",
-      "description": "The script to run, absolute or relative to `cwd`.",
-      "default": "$ZED_FILE"
-    },
-    "args": {
-      "type": "array",
-      "items": { "type": "string" },
-      "description": "The script's arguments (`arg` in the script).",
-      "default": []
-    },
-    "cwd": {
-      "type": "string",
-      "description": "The directory the script runs in, and that a relative `program` is resolved against. Defaults to the worktree root."
-    },
-    "env": {
+  "title": "mahina debug configuration",
+  "description": "A launch runs a script in `mahina dap` (doc 86 §8.1). An attach connects to a host program that embeds mahina and listens for a debugger (doc 86 §9.4); its port is the scenario's `tcp_connection`.",
+  "oneOf": [
+    {
+      "title": "launch",
       "type": "object",
-      "additionalProperties": { "type": "string" },
-      "description": "Environment variables for the script, over Zed's shell environment."
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": ["launch"],
+          "default": "launch"
+        },
+        "program": {
+          "type": "string",
+          "description": "The script to run, absolute or relative to `cwd`.",
+          "default": "$ZED_FILE"
+        },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "The script's arguments (`arg` in the script).",
+          "default": []
+        },
+        "cwd": {
+          "type": "string",
+          "description": "The directory the script runs in, and that a relative `program` is resolved against. Defaults to the worktree root."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Environment variables for the script, over Zed's shell environment."
+        },
+        "stdin": {
+          "type": "string",
+          "description": "A file the script reads as standard input."
+        },
+        "system": {
+          "type": "string",
+          "description": "The host capabilities to enable, as the CLI's `--system` takes them."
+        },
+        "stopOnEntry": {
+          "type": "boolean",
+          "description": "Stop before the first line runs.",
+          "default": false
+        },
+        "history": {
+          "type": "boolean",
+          "description": "Record the run so it can be stepped back through (Step Back, Reverse Continue).",
+          "default": true
+        },
+        "historyBudget": {
+          "type": "string",
+          "description": "Memory for the history: a size such as \"512MB\" or \"1GB\".",
+          "default": "1GB"
+        },
+        "stepBackMode": {
+          "type": "string",
+          "enum": ["over", "in"],
+          "description": "What Step Back goes back to: the previous line in this function (\"over\"), or the previous line run anywhere (\"in\").",
+          "default": "over"
+        },
+        "verifyFrontier": {
+          "type": "boolean",
+          "description": "Check that a replay reaches the live run's exact state at the present (for debugger bug reports; costs two snapshots per return).",
+          "default": false
+        }
+      },
+      "required": ["program"]
     },
-    "stdin": {
-      "type": "string",
-      "description": "A file the script reads as standard input."
-    },
-    "system": {
-      "type": "string",
-      "description": "The host capabilities to enable, as the CLI's `--system` takes them."
-    },
-    "stopOnEntry": {
-      "type": "boolean",
-      "description": "Stop before the first line runs.",
-      "default": false
-    },
-    "history": {
-      "type": "boolean",
-      "description": "Record the run so it can be stepped back through (Step Back, Reverse Continue).",
-      "default": true
-    },
-    "historyBudget": {
-      "type": "string",
-      "description": "Memory for the history: a size such as \"512MB\" or \"1GB\".",
-      "default": "1GB"
-    },
-    "stepBackMode": {
-      "type": "string",
-      "enum": ["over", "in"],
-      "description": "What Step Back goes back to: the previous line in this function (\"over\"), or the previous line run anywhere (\"in\").",
-      "default": "over"
-    },
-    "verifyFrontier": {
-      "type": "boolean",
-      "description": "Check that a replay reaches the live run's exact state at the present (for debugger bug reports; costs two snapshots per return).",
-      "default": false
+    {
+      "title": "attach",
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "string",
+          "const": "attach"
+        },
+        "stopOnEntry": {
+          "type": "boolean",
+          "description": "Stop at the next function entry, whichever of the host's calls runs it.",
+          "default": false
+        }
+      },
+      "required": ["request"]
     }
-  },
-  "required": ["program"]
+  ]
 }
