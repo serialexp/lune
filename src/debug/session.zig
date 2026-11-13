@@ -156,7 +156,7 @@ pub const StepKind = enum { in, over, out };
 
 /// DAP's `granularity`. A statement is a line here.
 pub const Granularity = enum {
-    /// Stop where a line visit begins (`LineVisits`).
+    /// Stop where a line visit begins (`visitStarts`).
     line,
     /// Stop at the next stoppable instruction, under the same rules.
     instruction,
@@ -218,76 +218,29 @@ pub const Location = struct {
     }
 };
 
-/// Doc 86 §5.3: where a *line visit* begins. A stoppable pc starts one
-/// when the previous instruction its activation ran was on another line,
-/// or was a back-edge (at or past this pc, as in `for i = 1, 3 do f(i)
-/// end`, where each pass is a new visit). A breakpoint stops at the start
-/// of a visit to its line, and so will a step.
+/// Doc 86 §5.3: where a *line visit* begins. A pc with a line starts one
+/// when the previous prologue its activation ran was on another line, or
+/// was a back-edge (at or past this pc, as in `for i = 1, 3 do f(i) end`,
+/// where each pass is a new visit), or when the activation has run none.
+/// A breakpoint stops at the start of a visit to its line, and so does a
+/// step.
 ///
-/// Each activation's last observed pc is kept while it is suspended in a
-/// call, so a frame that is returned into (by a call, or by a comparison
-/// metamethod, whose return may jump) is judged by the instruction it
-/// really ran last. The most recent `depth` activations are kept; an
-/// activation that is not found (new, a resumed coroutine, or older than
-/// that) falls back to the static predecessor, as does the first
-/// observation after `reset`.
-///
-/// The test sees only the prologues the check runs at, so `reset` must be
-/// called whenever the check stops running at every prologue (all flags
-/// cleared).
-pub const LineVisits = struct {
-    /// An activation (`CallFrame.call_seq`, plus its proto, which a tail
-    /// call replaces in place) and the pc of its last prologue observed.
-    const Entry = struct { seq: u64, proto: *const Proto, pc: usize };
-    const depth = 32;
+/// `last` is the frame's `CallFrame.visit_pc` before this prologue: the VM
+/// keeps it at every prologue while a session is attached, whether or not
+/// the check runs there, and keyframes carry it. So a frame returned into (by a call, by
+/// a coroutine's resume, or by a comparison metamethod, whose return may
+/// jump) is judged by the prologue it really ran last, in the live VM and
+/// in a VM restored from history alike.
+pub fn visitStarts(proto: *const Proto, last: u32, pc: usize) bool {
+    const line = lineOf(proto, pc);
+    if (line == 0) return false;
+    if (last == interp.CallFrame.no_visit) return true;
+    return pc <= last or lineOf(proto, last) != line;
+}
 
-    entries: [depth]Entry = undefined,
-    len: usize = 0,
-
-    pub fn reset(self: *LineVisits) void {
-        self.len = 0;
-    }
-
-    /// Observe the prologue of `pc` in activation `seq`, and say whether
-    /// it starts a visit to its line.
-    pub fn observe(self: *LineVisits, seq: u64, proto: *const Proto, pc: usize) bool {
-        const line = lineOf(proto, pc);
-        // The activation, if kept: the callees above it have returned.
-        var found: ?usize = null;
-        var i = self.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.entries[i].seq == seq and self.entries[i].proto == proto) {
-                found = i;
-                break;
-            }
-        }
-        const fresh = if (line == 0)
-            false
-        else if (found) |at|
-            pc <= self.entries[at].pc or lineOf(proto, self.entries[at].pc) != line
-        else
-            // Entered the frame (pc 0), or came back to it from a resumed
-            // coroutine's yield or an unobserved stretch: the instruction
-            // before this one is its predecessor.
-            pc == 0 or lineOf(proto, pc - 1) != line;
-        if (found) |at| {
-            self.len = at + 1;
-        } else {
-            if (self.len == depth) {
-                std.mem.copyForwards(Entry, self.entries[0 .. depth - 1], self.entries[1..depth]);
-                self.len = depth - 1;
-            }
-            self.len += 1;
-        }
-        self.entries[self.len - 1] = .{ .seq = seq, .proto = proto, .pc = pc };
-        return fresh;
-    }
-
-    fn lineOf(proto: *const Proto, pc: usize) u32 {
-        return if (pc < proto.spans.len) proto.spans[pc].line else 0;
-    }
-};
+fn lineOf(proto: *const Proto, pc: usize) u32 {
+    return if (pc < proto.spans.len) proto.spans[pc].line else 0;
+}
 
 pub const Session = struct {
     gpa: std.mem.Allocator,
@@ -304,7 +257,6 @@ pub const Session = struct {
     /// included, is appended there (`Vm.appendLoadedChunk`), so a longer
     /// list is the signal that a chunk loaded.
     chunks_seen: usize = 0,
-    visits: LineVisits = .{},
     /// The evaluator's scratch, reset at every evaluation.
     eval_arena: std.heap.ArenaAllocator,
     /// The ids of the breakpoints that stop at this pc.
@@ -524,8 +476,6 @@ pub const Session = struct {
     /// ended the program, which makes no end stop.
     pub fn run(self: *Session, proto: *const Proto) Error!Value {
         try self.addChunk(proto);
-        // Nothing of an earlier run's line visits carries over.
-        self.visits.reset();
         const result = self.vm.run(proto);
         // A terminate the client chose at an error stop (`raise`) that no
         // prologue came to act on: the error ended the run first.
@@ -655,9 +605,9 @@ pub const Session = struct {
         return !proto.system and proto.id != coroutine.native_body_proto_id;
     }
 
-    fn check(ctx: *anyopaque, vm: *Vm, proto: *const Proto, pc: usize) Error!void {
+    fn check(ctx: *anyopaque, vm: *Vm, proto: *const Proto, pc: usize, last: u32) Error!void {
         const self: *Session = @ptrCast(@alignCast(ctx));
-        if (self.trip) |t| if (t.vm != null) return travel.check(self, t, vm, proto, pc);
+        if (self.trip) |t| if (t.vm != null) return travel.check(self, t, vm, proto, pc, last);
         std.debug.assert(vm == self.vm);
         var f = self.hooks.flags.load(.acquire);
         if (f & Flags.raise_seen != 0) {
@@ -677,11 +627,10 @@ pub const Session = struct {
             self.stepping = null;
             return Error.DebugTerminated;
         }
-        defer if (self.hooks.flags.load(.acquire) == 0) self.visits.reset();
         std.debug.assert(vm.depth > 0 and vm.frames[vm.depth - 1].closure.proto == proto);
-        const fresh = self.visits.observe(vm.frames[vm.depth - 1].call_seq, proto, pc);
+        const fresh = visitStarts(proto, last, pc);
         if (!stoppable(proto)) return;
-        if (self.hist) |*h| if (h.due(vm.safepoint_seq)) try self.takeKeyframe(vm, proto);
+        if (self.hist) |*h| if (h.due(vm.safepoint_seq)) try self.takeKeyframe(vm, proto, last);
         var hits: ?[]const u32 = null;
         if (f & Flags.breakpoints != 0) {
             if (self.chunks_seen != vm.loaded_chunks.items.len) try self.syncChunks();
@@ -717,14 +666,14 @@ pub const Session = struct {
     /// Take the periodic keyframe (§6.3) if this prologue can carry one;
     /// else the next prologue is asked again, since `next_event_step` stays
     /// due.
-    fn takeKeyframe(self: *Session, vm: *Vm, proto: *const Proto) Error!void {
+    fn takeKeyframe(self: *Session, vm: *Vm, proto: *const Proto, last: u32) Error!void {
         const h = &self.hist.?;
         if (!vm.canSuspendHere(proto) or vm.pending_error != null) return;
         const was_pending = h.barrier_pending;
         var counts: std.ArrayList(history.HitCount) = .empty;
         defer counts.deinit(self.gpa);
         try self.breakpoints.hitCounts(self.gpa, &counts);
-        h.capture(vm, counts.items) catch |e| switch (e) {
+        h.capture(vm, counts.items, last) catch |e| switch (e) {
             error.CaptureInsideNativeActivation => return,
             error.OutOfMemory => return error.OutOfMemory,
             else => {

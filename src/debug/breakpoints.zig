@@ -12,7 +12,7 @@
 //! code in that chunk, and binds at every pc of that line in every proto
 //! with code there (an outer function and a closure on one line both
 //! stop). Which of those pcs stop is the session's line-visit test
-//! (`session.LineVisits`): a breakpoint stops once per visit to its line,
+//! (`session.visitStarts`): a breakpoint stops once per visit to its line,
 //! so a one-line loop stops on every pass (Bart, 2026-11-11). A breakpoint
 //! whose source has no chunk yet is pending (`verified = false`) until
 //! `addChunk` indexes one with that name.

@@ -122,7 +122,6 @@ pub const Trip = struct {
     /// The scratch VM is unwinding: every check and raise ignores the rest.
     rewinding: bool = false,
     discard: std.Io.Writer.Discarding = .init(&.{}),
-    visits: session_mod.LineVisits = .{},
     /// How many of the scratch VM's loaded chunks the breakpoint table has.
     chunks_seen: usize = 0,
     /// The roots of the scratch VM's chunks in the breakpoint table.
@@ -325,7 +324,6 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
     trip.mode = mode;
     trip.pending = .none;
     trip.rewinding = false;
-    trip.visits.reset();
     const kf = h.keyframes.items[ki];
     const vm = keyframeser.restore(s.gpa, kf.bytes, h.options.program, h.options.natives) catch |e| switch (e) {
         error.OutOfMemory => return Error.OutOfMemory,
@@ -356,8 +354,9 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
     const top_proto = vm.frames[vm.depth - 1].closure.proto;
     const top_pc = vm.frames[vm.depth - 1].pc;
     // The keyframe's own prologue: the check there ran in the live VM after
-    // the capture, and a restored VM resumes past it, so it runs here.
-    check(s, trip, vm, top_proto, top_pc) catch |e| switch (e) {
+    // the capture, and a restored VM resumes past it, so it runs here, with
+    // the frame's last visit from before that prologue.
+    check(s, trip, vm, top_proto, top_pc, kf.last) catch |e| switch (e) {
         Error.DebugRewind => return trip.pending,
         else => return e,
     };
@@ -442,13 +441,13 @@ fn addChunk(s: *Session, trip: *Trip, root: *const Proto) Error!void {
     try trip.roots.append(s.gpa, root);
 }
 
-fn zoomKeyframe(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto) Error!void {
+fn zoomKeyframe(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, last: u32) Error!void {
     if (trip.zoom_i >= trip.zoom_n or vm.safepoint_seq < trip.zoom[trip.zoom_i]) return;
     if (!vm.canSuspendHere(proto) or vm.pending_error != null) return;
     var counts: std.ArrayList(history.HitCount) = .empty;
     defer counts.deinit(s.gpa);
     try s.breakpoints.hitCounts(s.gpa, &counts);
-    s.hist.?.captureZoom(vm, counts.items) catch |e| switch (e) {
+    s.hist.?.captureZoom(vm, counts.items, last) catch |e| switch (e) {
         error.CaptureInsideNativeActivation => return,
         error.OutOfMemory => return error.OutOfMemory,
         // A zoom keyframe is a convenience: skip the rest of them.
@@ -471,7 +470,7 @@ fn rewind(trip: *Trip, p: Pending) Error {
 }
 
 /// The scratch VM's prologue check.
-pub fn check(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, pc: usize) Error!void {
+pub fn check(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, pc: usize, last: u32) Error!void {
     std.debug.assert(vm == trip.vm.?);
     if (trip.rewinding) return Error.DebugRewind;
     var f = s.hooks.flags.load(.acquire);
@@ -486,10 +485,10 @@ pub fn check(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, pc: usize) 
         f = s.hooks.flags.load(.acquire);
     }
     if (f & Flags.terminate != 0) return rewind(trip, .terminate);
-    const fresh = trip.visits.observe(vm.frames[vm.depth - 1].call_seq, proto, pc);
+    const fresh = session_mod.visitStarts(proto, last, pc);
     if (!Session.stoppable(proto)) return;
     const pos: Position = .{ .step = vm.safepoint_seq, .phase = .prologue };
-    try zoomKeyframe(s, trip, vm, proto);
+    try zoomKeyframe(s, trip, vm, proto, last);
     var hits: ?[]const u32 = null;
     if (f & Flags.breakpoints != 0) {
         if (trip.chunks_seen != vm.loaded_chunks.items.len) try syncChunks(s, trip, vm);
@@ -573,7 +572,6 @@ fn stopHere(s: *Session, trip: *Trip, vm: *Vm, st: Stop, at: Location, pos: Posi
     const r = s.driver.stopped(s.driver.ctx, s, stop);
     s.stopped_at = null;
     s.inspector.clear();
-    trip.visits.reset();
     arm(s, trip);
     switch (r) {
         .@"continue" => {},

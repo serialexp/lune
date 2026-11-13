@@ -174,7 +174,14 @@ pub const schema = @import("gen/trace_schema.zig");
 /// program got. It is taken from the logged result, so a recording and its
 /// replay carry the same value, and a restored VM that records again counts
 /// on from it (`Vm.setClockSource`) instead of from a fresh zero.
-pub const snapshot_format_version: u32 = 25;
+///
+/// v26 (doc 86 §5.3): `FrameRef.visit_pc`, the pc of the last prologue the
+/// frame ran under a debug session (`CallFrame.visit_pc`), or `no_visit`.
+/// Where a line visit begins depends on it, so a VM restored for history
+/// stops where the live run did. A VM no session debugs writes `no_visit`
+/// for every frame: the field is stale there (the native inline push does
+/// not write it), and the bytes must not differ between tiers.
+pub const snapshot_format_version: u32 = 26;
 
 /// Map a live `Value` to its wire form. A `heap_ref` becomes a `HeapRef` holding
 /// the referenced object's stable id — **never** a pointer. Scalars carry inline.
@@ -458,6 +465,7 @@ fn captureContext(a: std.mem.Allocator, vm: *const Vm) !schema.ThreadContext {
         .varargs_base = @intCast(f.varargs_base),
         .varargs_count = @intCast(f.varargs_count),
         .ctl = @bitCast(f.ctl),
+        .visit_pc = if (vm.debug != null) f.visit_pc else interp.CallFrame.no_visit,
     };
 
     const open = try a.alloc(schema.OpenUpvalueRef, vm.open_upvalues.items.len);
@@ -688,6 +696,7 @@ pub const RestoreError = error{
     FrameWindowMismatch, // a frame's base != the running sum of prior register windows
     InvalidFrameVarargs, // a frame's vararg cursor is non-canonical or outside its live prefix
     InvalidFrameCtl, // a frame's control byte sets more than a known `protect` tag, or tags the bottom frame
+    InvalidFrameVisit, // a frame's `visit_pc` is neither `no_visit` nor a pc of its proto
     UpvalueNotAnUpvalue, // a closure/open-upvalue id resolves to a non-upvalue
     StackTooLarge, // the snapshot stack exceeds the VM's register window
     TooManyFrames, // the snapshot frame count exceeds max_call_depth
@@ -999,6 +1008,7 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
             (phase_bit != 0 and !finish) or
             (finish and protect_bits != 0) or
             (i == 0 and fr.ctl != 0)) return error.InvalidFrameCtl;
+        if (fr.visit_pc != interp.CallFrame.no_visit and fr.visit_pc >= cl.proto.code.len) return error.InvalidFrameVisit;
         if (finish) {
             const caller = ctx.frames[i - 1];
             const caller_cl = function.Closure.fromHeader(idmap.get(caller.closure_id).?);
@@ -1046,6 +1056,7 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
         ) catch return error.TooManyFrames;
         vm.frames[i].pc = fr.pc;
         vm.frames[i].ctl = ctl;
+        vm.frames[i].visit_pc = fr.visit_pc;
         if (ctl.cont == .finish_op) vm.frames[i - 1].in_flight = true;
         expected_base = @as(usize, fr.base) + cl.proto.num_registers;
     }

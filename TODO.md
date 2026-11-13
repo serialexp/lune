@@ -51,10 +51,12 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
       program that polls `job:poll()` in a tight loop on a large heap takes
       one per poll. Measure it in P7; a rate limit trades it for a longer
       window past the barrier that cannot be reversed into.
-- [ ] **The scratch VM's `fresh` line-visit test is approximate after a
+- [x] **The scratch VM's `fresh` line-visit test is approximate after a
       replay's visit reset** (static-predecessor fallback), so a `stepBack`
-      can differ from the live run's own line visits in rare loops. Find a
-      case, then make it exact.
+      can differ from the live run's own line visits in rare loops. Found
+      (2026-11-13): with keyframes inside a one-line loop, `stepBack`
+      skipped every pass. Fixed by `CallFrame.visit_pc`, which keyframes
+      carry (doc 86 §5.2 follow-up).
 - [ ] **Keyframe cost and the keyframe ratio are unmeasured** (doc 86 Q-B,
       P7): the 15% tier-0 budget is a calculation, not a measurement.
 

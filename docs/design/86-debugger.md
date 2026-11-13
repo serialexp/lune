@@ -141,6 +141,10 @@ everything inside them is checked.
     proto's id + 1, the same in every VM of the session), and `source`
     serves its text. `loadedSources` lists every chunk of guest code the
     live run has loaded (P4 leftovers, 2026-11-13).
+  - [x] Line visits are exact in history: `CallFrame.visit_pc`, carried by
+    keyframes (snapshot v26), replaces `LineVisits` (§5.2 follow-up, P4
+    leftovers, 2026-11-13). Tests: the one-line loop and the coroutine
+    loop in `travel_test.zig`, at every keyframe interval up to 8 and 12.
 
 ### Outstanding
 
@@ -515,6 +519,29 @@ breakpoint binds, the session sends a `breakpoint` event with reason
   resets whenever every flag clears, since after that the check stops
   observing prologues. Stepping (§5.3) uses the same tracker.
 
+  **Follow-up (2026-11-13): the tracker became a field of the frame.**
+  The fallback was wrong after a keyframe restore, not only in rare
+  cases: a scratch VM starts with an empty tracker, so the first prologue
+  of each activation was judged by `pc - 1`. In a one-line loop the pass
+  begins with a back-edge on the same line, so with keyframes inside the
+  loop `stepBack` skipped every pass (from line 3 of
+  `for i = 1, 6 do s = s + i end` it went straight to the first pass).
+  Bart chose a field of the frame (2026-11-13): `CallFrame.visit_pc` is the
+  pc of the last prologue the frame ran while a session is attached. The
+  VM sets it at every prologue under `Vm.debug` (in `.full` dispatch,
+  before the check, which gets the old value as `last`), whether or not
+  the check runs there. Keyframes carry it (snapshot v26, `FrameRef.visit_pc`;
+  `no_visit` for every frame of a VM no session debugs, so the bytes stay
+  tier-identical), and the history keyframe keeps the top frame's value
+  from before its prologue (`Keyframe.last`), since a restore resumes
+  past that prologue and the replay runs its check itself. The test is
+  now a pure function, `session.visitStarts(proto, last, pc)`: no 32-deep
+  table, no fallback, exact across coroutine resumes and across stretches
+  where no check ran. `CallFrame` grew from 80 to 88 bytes. On the
+  call-heavy rows it costs no instructions (recursive-fib, binary-trees,
+  call_small_fn, call_two_shapes, ray: 0.0 to 0.4% fewer at tier 0 and
+  with `--jit-native`, instruction counts, 2026-11-13).
+
 ### 5.3 Stepping
 
 A step starts at a stop. It records the coroutine `C`, frame depth `D`,
@@ -568,7 +595,8 @@ stops. Where it goes past the text above:
   over and step out do not.
 - **"A call has returned into the frame"** is not a visit start of its
   own. A call that returns into `D`'s frame goes on with the visit it was
-  made in, which is what `LineVisits` does for breakpoints. Otherwise,
+  made in, which is what `LineVisits` (now `visitStarts`, §5.2) does for
+  breakpoints. Otherwise,
   step over on `x = f() + g()` would stop on the same line after each call.
 - **Tail calls.** mahina has no tail-call instruction: `return f(x)` is a
   `call` then a `ret`, so the frame at `D` is never replaced in place. The
@@ -1568,7 +1596,8 @@ Decided by Bart and fixed afterwards (2026-11-13):
   judged a frame it re-entered by the static predecessor `pc - 1`, but a
   comparison metamethod returns into a branch that may jump. Bart chose
   an activation stack: `LineVisits` keeps the last pc of the 32 most
-  recent activations (§5.2).
+  recent activations (§5.2). Replaced on 2026-11-13 by the frame's own
+  `visit_pc`, which a keyframe carries (§5.2 follow-up).
 - **A native-bodied raise made no exception stop** (`xpcall(f, error)`,
   `coroutine.resume(coroutine.create(error), x)`, `coroutine.wrap(error)(x)`).
   Bart chose a boundary hook (§5.4, "Raises with no dispatch of their

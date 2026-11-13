@@ -672,8 +672,8 @@ fn expectTwoFrameWindowError(second_base: u32, stack: []const schema.StackValue)
             },
             .stack = stack,
             .frames = &.{
-                .{ .closure_id = 0, .pc = 0, .base = 0, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0 },
-                .{ .closure_id = 1, .pc = 0, .base = second_base, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0 },
+                .{ .closure_id = 0, .pc = 0, .base = 0, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0, .visit_pc = interp.CallFrame.no_visit },
+                .{ .closure_id = 1, .pc = 0, .base = second_base, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0, .visit_pc = interp.CallFrame.no_visit },
             },
             .open_upvalues = &.{},
             .loaded_chunks = &.{},
@@ -734,6 +734,51 @@ test "doc 61 P1: a callee laid above a dynamic argument span round-trips through
     const live = frames[frames.len - 1];
     try testing.expectEqual(@as(u32, 30), live.varargs_count);
     try testing.expectEqual(live.varargs_base + live.varargs_count, live.base);
+    // Doc 86 §5.3: no session debugs this VM, so no frame has a visit.
+    for (frames) |f| try testing.expectEqual(interp.CallFrame.no_visit, f.visit_pc);
+}
+
+test "doc 86: a frame's visit_pc outside its proto is rejected (InvalidFrameVisit)" {
+    const code = [_]bytecode.Instr{bytecode.Instr.opAB(.halt, 0, 0)};
+    const consts = [_]value.Value{};
+    const rootp = Proto{
+        .code = &code,
+        .constants = &consts,
+        .num_registers = 1,
+        .name = "f",
+    };
+    const bad: schema.SnapshotFile = .{
+        .version = snapshot_format_version,
+        .keyframe = .{
+            .globals_id = 9,
+            .string_metatable_id = 0,
+            .file_metatable_id = 0,
+            .io_input_id = 0,
+            .io_output_id = 0,
+            .next_file_id = 3,
+            .next_obj_id = 10,
+            .gc_target = 1024,
+            .objects = &.{
+                .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
+                .{ .id = 0, .obj_type = 2, .body = .{ .HeapClosure = .{ .proto_id = rootp.id, .upvalue_ids = &.{} } } },
+            },
+            .stack = &.{nil_reg},
+            .frames = &.{
+                // One instruction, so pc 1 is past the end.
+                .{ .closure_id = 0, .pc = 0, .base = 0, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0, .visit_pc = 1 },
+            },
+            .open_upvalues = &.{},
+            .loaded_chunks = &.{},
+            .current_id = 0,
+            .main_context = &.{},
+            .task_lib_id = 0,
+            .aio_ops_id = 0,
+            .aio_next_id = 1,
+            .vm_state = keyframeser.fresh_vm_state,
+            .host_roots = keyframeser.no_host_roots,
+        },
+    };
+    try expectRestoreError(bad, .{ .image = &rootp }, error.InvalidFrameVisit);
 }
 
 test "F2c: a frame window that doesn't tile from 0 is rejected (FrameWindowMismatch)" {
@@ -764,8 +809,8 @@ test "F2c: a frame window that doesn't tile from 0 is rejected (FrameWindowMisma
             },
             .stack = &.{ nil_reg, nil_reg, nil_reg },
             .frames = &.{
-                .{ .closure_id = 0, .pc = 0, .base = 1, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0 }, // must be 0
-                .{ .closure_id = 1, .pc = 0, .base = 2, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0 },
+                .{ .closure_id = 0, .pc = 0, .base = 1, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0, .visit_pc = interp.CallFrame.no_visit }, // must be 0
+                .{ .closure_id = 1, .pc = 0, .base = 2, .ret_dest = 0, .ret_count = 0, .varargs_base = 0, .varargs_count = 0, .ctl = 0, .visit_pc = interp.CallFrame.no_visit },
             },
             .open_upvalues = &.{},
             .loaded_chunks = &.{},

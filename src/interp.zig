@@ -664,6 +664,17 @@ pub const CallFrame = struct {
     multret_top: u16 = 0,
     /// Doc 68: kind, continuation and protection.
     ctl: FrameCtl = .{},
+    /// Doc 86 §5.3: the pc of the last prologue this frame ran while a debug
+    /// session was attached, or `no_visit`. Where a line visit begins is
+    /// decided from it (`debug.session.visitStarts`), so it must be exact in
+    /// the live VM and in a VM restored from a keyframe: keyframes carry it.
+    /// Written only in `.full` dispatch under `Vm.debug`, which holds the JIT
+    /// suspended, so the native inline push never needs to: a session
+    /// attaches to an idle VM, and every frame it sees is pushed through the
+    /// struct literal, which sets `no_visit`.
+    visit_pc: u32 = no_visit,
+
+    pub const no_visit: u32 = std.math.maxInt(u32);
 };
 
 /// Doc 54 P0: `CallFrame.code_cache_gen`'s "no cached image" sentinel. All-ones
@@ -857,11 +868,14 @@ pub const DebugHooks = struct {
     flags: std.atomic.Value(u32) = .init(0),
     ctx: *anyopaque,
     /// Runs in an instruction's prologue, after steps (1)–(4), with
-    /// `frame.pc` published as the instruction about to run. It may stop
-    /// the program in place, returning when the client resumes it, or end
-    /// the run with `Error.DebugTerminated`. It never touches the VM heap,
-    /// so neither the collection schedule nor the step count sees it.
-    check: *const fn (ctx: *anyopaque, vm: *Vm, proto: *const Proto, pc: usize) Error!void,
+    /// `frame.pc` published as the instruction about to run. `last` is
+    /// the frame's `visit_pc` before this prologue, which already holds
+    /// `pc`: a keyframe the check captures is the state after the prologue,
+    /// which a restore resumes from (`resumeEntry`). It may stop the program
+    /// in place, returning when the client resumes it, or end the run with
+    /// `Error.DebugTerminated`. It never touches the VM heap, so neither the
+    /// collection schedule nor the step count sees it.
+    check: *const fn (ctx: *anyopaque, vm: *Vm, proto: *const Proto, pc: usize, last: u32) Error!void,
     /// Runs where a catchable error first leaves an instruction or a
     /// native (`catchExec`, `protectedCallSync`), before anything catches
     /// or unwinds it, so the faulting frames are live. `value` is the error
@@ -6098,9 +6112,13 @@ pub const Vm = struct {
         // `.fast` this folds away.
         if (mode == .full) {
             if (self.debug) |d| {
+                // Before the check, which judges this prologue by the one
+                // before it: a keyframe it captures resumes after here.
+                const last = st.frame.visit_pc;
+                st.frame.visit_pc = @intCast(pc);
                 if (self.safepoint_seq >= d.next_event_step or d.flags.load(.monotonic) != 0) {
                     st.frame.pc = pc;
-                    d.check(d.ctx, self, st.proto, pc) catch |e| return parkErr(st, e);
+                    d.check(d.ctx, self, st.proto, pc, last) catch |e| return parkErr(st, e);
                 }
             }
         }

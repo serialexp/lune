@@ -3432,6 +3432,7 @@ export class ThreadContextDecoder extends SeekableBitStreamDecoder {
       frames__iter.varargs_base = this.readUint32("little_endian");
       frames__iter.varargs_count = this.readUint32("little_endian");
       frames__iter.ctl = this.readUint8();
+      frames__iter.visit_pc = this.readUint32("little_endian");
       value.frames.push(frames__iter);
     }
     value.open_upvalues = [];
@@ -3828,6 +3829,7 @@ export class HeapThreadDecoder extends SeekableBitStreamDecoder {
         context__iter_frames__iter.varargs_base = this.readUint32("little_endian");
         context__iter_frames__iter.varargs_count = this.readUint32("little_endian");
         context__iter_frames__iter.ctl = this.readUint8();
+        context__iter_frames__iter.visit_pc = this.readUint32("little_endian");
         context__iter.frames.push(context__iter_frames__iter);
       }
       context__iter.open_upvalues = [];
@@ -4189,7 +4191,7 @@ export class OpenUpvalueRefDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One active call frame, with the execution cursor needed to RESUME it mid-execution (F2c): the executing closure's id, the resumable program counter, the register-window base on the shared stack, the return-wiring (where this frame's results land in its parent, and how many the parent wants), the live vararg cursor, and the frame's control byte (`interp.FrameCtl`: v11 sets only `protect`, the tag of a function a `pcall`/`xpcall` protects, doc 68 §5). Windows stack contiguously: frames[i+1].base == frames[i].base + frames[i].closure.proto.num_registers. A non-empty vararg range lies below its frame base inside the live stack prefix; an empty range is encoded as base/count zero. The bottom (main) frame leaves ret_dest/ret_count unused.
+ * One active call frame, with the execution cursor needed to RESUME it mid-execution (F2c): the executing closure's id, the resumable program counter, the register-window base on the shared stack, the return-wiring (where this frame's results land in its parent, and how many the parent wants), the live vararg cursor, and the frame's control byte (`interp.FrameCtl`: v11 sets only `protect`, the tag of a function a `pcall`/`xpcall` protects, doc 68 §5). Windows stack contiguously: frames[i+1].base == frames[i].base + frames[i].closure.proto.num_registers. A non-empty vararg range lies below its frame base inside the live stack prefix; an empty range is encoded as base/count zero. The bottom (main) frame leaves ret_dest/ret_count unused. `visit_pc` (v26, doc 86 §5.3) is the pc of the last prologue the frame ran while a debug session was attached, or 0xFFFFFFFF when there was none (a frame that has run no prologue, and every frame of a VM no session debugs): it decides where the next line visit begins, so a restored VM judges its first prologue as the original did.
  */
 export interface FrameRefInput {
   /**
@@ -4232,10 +4234,15 @@ export interface FrameRefInput {
    * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
    */
   ctl: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  visit_pc: number;
 }
 
 /**
- * One active call frame, with the execution cursor needed to RESUME it mid-execution (F2c): the executing closure's id, the resumable program counter, the register-window base on the shared stack, the return-wiring (where this frame's results land in its parent, and how many the parent wants), the live vararg cursor, and the frame's control byte (`interp.FrameCtl`: v11 sets only `protect`, the tag of a function a `pcall`/`xpcall` protects, doc 68 §5). Windows stack contiguously: frames[i+1].base == frames[i].base + frames[i].closure.proto.num_registers. A non-empty vararg range lies below its frame base inside the live stack prefix; an empty range is encoded as base/count zero. The bottom (main) frame leaves ret_dest/ret_count unused.
+ * One active call frame, with the execution cursor needed to RESUME it mid-execution (F2c): the executing closure's id, the resumable program counter, the register-window base on the shared stack, the return-wiring (where this frame's results land in its parent, and how many the parent wants), the live vararg cursor, and the frame's control byte (`interp.FrameCtl`: v11 sets only `protect`, the tag of a function a `pcall`/`xpcall` protects, doc 68 §5). Windows stack contiguously: frames[i+1].base == frames[i].base + frames[i].closure.proto.num_registers. A non-empty vararg range lies below its frame base inside the live stack prefix; an empty range is encoded as base/count zero. The bottom (main) frame leaves ret_dest/ret_count unused. `visit_pc` (v26, doc 86 §5.3) is the pc of the last prologue the frame ran while a debug session was attached, or 0xFFFFFFFF when there was none (a frame that has run no prologue, and every frame of a VM no session debugs): it decides where the next line visit begins, so a restored VM judges its first prologue as the original did.
  */
 export interface FrameRefOutput {
   /**
@@ -4278,6 +4285,11 @@ export interface FrameRefOutput {
    * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
    */
   ctl: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  visit_pc: number;
 }
 
 export type FrameRef = FrameRefOutput;
@@ -4301,6 +4313,7 @@ export class FrameRefEncoder extends BitStreamEncoder {
     this.writeUint32(value.varargs_base, "little_endian");
     this.writeUint32(value.varargs_count, "little_endian");
     this.writeUint8(value.ctl);
+    this.writeUint32(value.visit_pc, "little_endian");
     return this.finish();
   }
 
@@ -4309,7 +4322,7 @@ export class FrameRefEncoder extends BitStreamEncoder {
    * Used for from_after_field computed lengths and buffer pre-allocation.
    */
   calculateSize(value: FrameRef): number {
-    return 25; // closure_id + pc + base + ret_dest + ret_count + varargs_base + varargs_count + ctl
+    return 29; // closure_id + pc + base + ret_dest + ret_count + varargs_base + varargs_count + ctl + visit_pc
   }
 }
 
@@ -4330,6 +4343,7 @@ export class FrameRefDecoder extends SeekableBitStreamDecoder {
     value.varargs_base = this.readUint32("little_endian");
     value.varargs_count = this.readUint32("little_endian");
     value.ctl = this.readUint8();
+    value.visit_pc = this.readUint32("little_endian");
     return value;
   }
 }
@@ -4983,6 +4997,7 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
       frames__iter.varargs_base = this.readUint32("little_endian");
       frames__iter.varargs_count = this.readUint32("little_endian");
       frames__iter.ctl = this.readUint8();
+      frames__iter.visit_pc = this.readUint32("little_endian");
       value.frames.push(frames__iter);
     }
     value.open_upvalues = [];
@@ -5080,6 +5095,7 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
         main_context__iter_frames__iter.varargs_base = this.readUint32("little_endian");
         main_context__iter_frames__iter.varargs_count = this.readUint32("little_endian");
         main_context__iter_frames__iter.ctl = this.readUint8();
+        main_context__iter_frames__iter.visit_pc = this.readUint32("little_endian");
         main_context__iter.frames.push(main_context__iter_frames__iter);
       }
       main_context__iter.open_upvalues = [];
@@ -5973,6 +5989,7 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
       keyframe_frames__iter.varargs_base = this.readUint32("little_endian");
       keyframe_frames__iter.varargs_count = this.readUint32("little_endian");
       keyframe_frames__iter.ctl = this.readUint8();
+      keyframe_frames__iter.visit_pc = this.readUint32("little_endian");
       value.keyframe.frames.push(keyframe_frames__iter);
     }
     value.keyframe.open_upvalues = [];
@@ -6070,6 +6087,7 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
         keyframe_main_context__iter_frames__iter.varargs_base = this.readUint32("little_endian");
         keyframe_main_context__iter_frames__iter.varargs_count = this.readUint32("little_endian");
         keyframe_main_context__iter_frames__iter.ctl = this.readUint8();
+        keyframe_main_context__iter_frames__iter.visit_pc = this.readUint32("little_endian");
         keyframe_main_context__iter.frames.push(keyframe_main_context__iter_frames__iter);
       }
       keyframe_main_context__iter.open_upvalues = [];

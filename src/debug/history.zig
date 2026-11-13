@@ -65,6 +65,11 @@ pub const Keyframe = struct {
     /// The log position the keyframe's VM was at: replay from it reads the
     /// log from here, so nothing before the oldest keyframe's is needed.
     cursor: usize = 0,
+    /// The top frame's `visit_pc` before the prologue the keyframe was taken
+    /// in. The snapshot holds the state after that prologue, which a restore
+    /// resumes past, so the replay runs the prologue's check itself and
+    /// judges its line visit by this (doc 86 §5.3).
+    last: u32 = interp.CallFrame.no_visit,
 
     fn cost(self: Keyframe) usize {
         return self.bytes.len + self.hits.len * @sizeOf(HitCount);
@@ -148,8 +153,8 @@ pub const History = struct {
     /// prologue. `hits` is the breakpoints' counts now (copied). Fails with
     /// `error.CaptureInsideNativeActivation` where capture is refused, and
     /// leaves the history as it was.
-    pub fn capture(self: *History, vm: *Vm, hits: []const HitCount) !void {
-        const units = try self.take(vm, hits, false);
+    pub fn capture(self: *History, vm: *Vm, hits: []const HitCount, last: u32) !void {
+        const units = try self.take(vm, hits, last, false);
         self.next_due = vm.safepoint_seq +| @max(self.options.min_steps, self.options.ratio *| units);
         if (self.barrier_pending) self.cutAtNewest();
     }
@@ -172,11 +177,11 @@ pub const History = struct {
 
     /// Take a zoom keyframe of a scratch VM (§6.4): the periodic schedule
     /// is the live run's, and is left alone.
-    pub fn captureZoom(self: *History, vm: *Vm, hits: []const HitCount) !void {
-        _ = try self.take(vm, hits, true);
+    pub fn captureZoom(self: *History, vm: *Vm, hits: []const HitCount, last: u32) !void {
+        _ = try self.take(vm, hits, last, true);
     }
 
-    fn take(self: *History, vm: *Vm, hits: []const HitCount, zoom: bool) !u64 {
+    fn take(self: *History, vm: *Vm, hits: []const HitCount, last: u32, zoom: bool) !u64 {
         const bytes = try keyframeser.encodeSnapshot(self.gpa, vm);
         errdefer self.gpa.free(bytes);
         const units: u64 = @max(1, bytes.len / bytes_per_unit);
@@ -187,6 +192,7 @@ pub const History = struct {
             .zoom = zoom,
             // As `keyframeser.encodeSnapshot` records it.
             .cursor = if (vm.effect_mode == .record) vm.effect_log.len() else vm.effect_cursor,
+            .last = last,
         });
         return units;
     }

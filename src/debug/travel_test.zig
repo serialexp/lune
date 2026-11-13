@@ -375,3 +375,94 @@ test "doc 86 P4: history after a barrier starts at the barrier, and stepBack sto
     // The call ran once: replaying never ran it again.
     try testing.expectEqual(@as(usize, 1), host.proc_calls);
 }
+
+test "doc 86 P4: stepBack through a one-line loop stops at every pass the forward steps stopped at" {
+    const gpa = testing.allocator;
+    const source =
+        \\local s = 0
+        \\for i = 1, 6 do s = s + i end
+        \\return s
+    ;
+    // Every keyframe interval, so a keyframe falls at each place a pass can
+    // start.
+    var min: u64 = 1;
+    while (min <= 8) : (min += 1) {
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var prog = try Program.init(gpa, &vm, source);
+        defer prog.deinit();
+        var plan: [32]Resume = undefined;
+        for (plan[0..7]) |*r| r.* = step_over;
+        for (plan[7..14]) |*r| r.* = back_over;
+        for (plan[14..]) |*r| r.* = .@"continue";
+        var script: Script = .{ .gpa = gpa, .decide = &testutil.followPlan, .plan = &plan };
+        defer script.deinit();
+        var s: Session = undefined;
+        s.attach(gpa, &vm, script.driver(), .{ .stop_on_entry = true, .history = recording(source, min) });
+        defer s.detach();
+        try testing.expectEqual(@as(i64, 21), (try s.run(prog.chunk.proto)).asInt());
+        const items = script.seen.items;
+        errdefer for (items, 0..) |x, i| std.debug.print("min {d} stop {d}: {s} line {d} step {d} history {}\n", .{ min, i, @tagName(x.reason), x.line, x.step, x.history });
+        // Entry, a stop at each of the six passes, line 3; then seven steps
+        // back must stop at the same positions in reverse, then the run
+        // continues to the frontier and the end.
+        try testing.expectEqual(@as(usize, 1 + 7 + 7 + 1), items.len);
+        const fwd = items[0..8];
+        const back = items[8..15];
+        for (back, 0..) |b, k| {
+            const want = fwd[6 - k];
+            try testing.expect(b.history);
+            try testing.expectEqual(want.line, b.line);
+            try testing.expectEqual(want.step, b.step);
+        }
+    }
+}
+
+test "doc 86 P4: reverseContinue in a coroutine's one-line loop stops at the hits the live run made" {
+    const gpa = testing.allocator;
+    const source =
+        \\local co = coroutine.wrap(function()
+        \\    for i = 1, 4 do coroutine.yield(i) end
+        \\end)
+        \\local s = 0
+        \\for k = 1, 4 do s = s + co() end
+        \\return s
+    ;
+    var min: u64 = 1;
+    while (min <= 12) : (min += 1) {
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var prog = try Program.init(gpa, &vm, source);
+        defer prog.deinit();
+        const go_on: Resume = .@"continue";
+        var plan: [16]Resume = undefined;
+        for (&plan) |*r| r.* = go_on;
+        for (plan[3..7]) |*r| r.* = .reverse_continue;
+        var script: Script = .{ .gpa = gpa, .decide = &testutil.followPlan, .plan = &plan };
+        defer script.deinit();
+        var s: Session = undefined;
+        s.attach(gpa, &vm, script.driver(), .{ .history = recording(source, min) });
+        defer s.detach();
+        var out: [1]session_mod.Breakpoint = undefined;
+        try s.setBreakpoints("main", &.{.{ .line = 2 }}, &out);
+        try testing.expectEqual(@as(i64, 10), (try s.run(prog.chunk.proto)).asInt());
+        const items = script.seen.items;
+        errdefer for (items, 0..) |x, i| std.debug.print("min {d} stop {d}: {s} line {d} step {d} history {}\n", .{ min, i, @tagName(x.reason), x.line, x.step, x.history });
+        // A hit at each pass: entering the body and each back-edge. Coming
+        // back from a yield is the same visit. Then three hits back, the
+        // start, the four again and the end.
+        try testing.expectEqual(@as(usize, 4 + 3 + 1 + 4 + 1), items.len);
+        for (items[0..4]) |x| try testing.expect(x.reason == .breakpoint and !x.history and x.line == 2);
+        for (items[4..7], 0..) |x, k| {
+            try testing.expect(x.reason == .breakpoint and x.history);
+            try testing.expectEqual(items[2 - k].step, x.step);
+        }
+        try testing.expectEqual(Reason.entry, items[7].reason);
+        for (items[8..12], 0..) |x, k| {
+            try testing.expectEqual(Reason.breakpoint, x.reason);
+            try testing.expectEqual(items[k].step, x.step);
+        }
+        try testing.expectEqual(Reason.ended, items[12].reason);
+        try testing.expect(!script.consoleHas("differs"));
+    }
+}

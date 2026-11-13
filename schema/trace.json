@@ -273,7 +273,7 @@
     },
 
     "FrameRef": {
-      "description": "One active call frame, with the execution cursor needed to RESUME it mid-execution (F2c): the executing closure's id, the resumable program counter, the register-window base on the shared stack, the return-wiring (where this frame's results land in its parent, and how many the parent wants), the live vararg cursor, and the frame's control byte (`interp.FrameCtl`: v11 sets only `protect`, the tag of a function a `pcall`/`xpcall` protects, doc 68 §5). Windows stack contiguously: frames[i+1].base == frames[i].base + frames[i].closure.proto.num_registers. A non-empty vararg range lies below its frame base inside the live stack prefix; an empty range is encoded as base/count zero. The bottom (main) frame leaves ret_dest/ret_count unused.",
+      "description": "One active call frame, with the execution cursor needed to RESUME it mid-execution (F2c): the executing closure's id, the resumable program counter, the register-window base on the shared stack, the return-wiring (where this frame's results land in its parent, and how many the parent wants), the live vararg cursor, and the frame's control byte (`interp.FrameCtl`: v11 sets only `protect`, the tag of a function a `pcall`/`xpcall` protects, doc 68 §5). Windows stack contiguously: frames[i+1].base == frames[i].base + frames[i].closure.proto.num_registers. A non-empty vararg range lies below its frame base inside the live stack prefix; an empty range is encoded as base/count zero. The bottom (main) frame leaves ret_dest/ret_count unused. `visit_pc` (v26, doc 86 §5.3) is the pc of the last prologue the frame ran while a debug session was attached, or 0xFFFFFFFF when there was none (a frame that has run no prologue, and every frame of a VM no session debugs): it decides where the next line visit begins, so a restored VM judges its first prologue as the original did.",
       "sequence": [
         { "name": "closure_id",   "type": "uint32" },
         { "name": "pc",           "type": "uint32" },
@@ -282,7 +282,8 @@
         { "name": "ret_count",    "type": "uint16" },
         { "name": "varargs_base", "type": "uint32" },
         { "name": "varargs_count","type": "uint32" },
-        { "name": "ctl",          "type": "uint8" }
+        { "name": "ctl",          "type": "uint8" },
+        { "name": "visit_pc",     "type": "uint32" }
       ]
     },
 

@@ -60,7 +60,7 @@
 .set SLICE_LEN, 8
 
 // CallFrame: the frame-array stride and the ten plain fields.
-.set CF_SIZE, 80
+.set CF_SIZE, 88
 .set CF_CLOSURE, 0
 .set CF_CLOSURE_SIZE, 8
 .set CF_CALL_SEQ, 8
@@ -69,9 +69,9 @@
 .set CF_BASE_SIZE, 8
 .set CF_PC, 24
 .set CF_PC_SIZE, 8
-.set CF_RET_DEST, 72
+.set CF_RET_DEST, 76
 .set CF_RET_DEST_SIZE, 2
-.set CF_RET_COUNT, 74
+.set CF_RET_COUNT, 78
 .set CF_RET_COUNT_SIZE, 2
 .set CF_VARARGS_BASE, 32
 .set CF_VARARGS_BASE_SIZE, 8
@@ -79,9 +79,9 @@
 .set CF_VARARGS_COUNT_SIZE, 8
 .set CF_CODE_CACHE_GEN, 64
 .set CF_CODE_CACHE_GEN_SIZE, 8
-.set CF_IN_FLIGHT, 78
+.set CF_IN_FLIGHT, 82
 .set CF_IN_FLIGHT_SIZE, 1
-.set CF_CTL, 79
+.set CF_CTL, 83
 .set CF_CTL_SIZE, 1
 
 // Closure, Proto, and the heap object header's type byte.
