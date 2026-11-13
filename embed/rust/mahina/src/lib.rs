@@ -47,7 +47,7 @@
 //!   land in an uninitialized stack buffer (the C contract defines only the
 //!   reported prefix).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::mem::MaybeUninit;
 use std::os::raw::{c_int, c_void};
@@ -137,16 +137,75 @@ pub fn format(src: &str) -> Result<String> {
 /// traits can name it in their (hidden) methods; it has no public surface.
 #[doc(hidden)]
 pub struct VmInner {
-    raw: *mut sys::mh_vm,
+    /// The box calls go to: the VM's own, or, for the length of a pure host
+    /// function's call in a debugger's replay (doc 86 §9.6), the scratch
+    /// box the replay runs in (`ScratchCall`).
+    raw: Cell<*mut sys::mh_vm>,
+    /// The VM's own box, which this owns.
+    live: *mut sys::mh_vm,
+    /// 0 while calls go to the VM's own box; else the scratch call under
+    /// way. A [`Handle`] made in a scratch call is valid only in it.
+    epoch: Cell<Epoch>,
+    /// The epoch the last scratch call took.
+    epochs: Cell<Epoch>,
+    /// Refs and table iterators of the VM's own box dropped inside a
+    /// scratch call. That box is stopped in the debugger then, and what the
+    /// host does to it is logged, so they are freed at the next idle point
+    /// the debugger sees instead (`free_deferred`).
+    deferred: RefCell<Deferred>,
     /// The wait callback's state (doc 73 §7.5); the VM holds only a raw
     /// pointer to it, so it lives here and drops after `mh_vm_free`.
     wait: RefCell<Option<Box<WaitData>>>,
 }
 
+/// A scratch call's number. 32 bits keep a [`Handle`] at 32 bytes (it sits
+/// beside the cached value's tag), which the callback and iteration paths
+/// measurably need; a VM that replays more than 2^32 pure calls panics
+/// rather than reuse a number.
+type Epoch = u32;
+
+#[derive(Default)]
+struct Deferred {
+    refs: Vec<sys::mh_ref>,
+    iters: Vec<*mut sys::mh_table_iter>,
+}
+
 impl VmInner {
+    fn new(raw: *mut sys::mh_vm) -> VmInner {
+        VmInner {
+            raw: Cell::new(raw),
+            live: raw,
+            epoch: Cell::new(0),
+            epochs: Cell::new(0),
+            deferred: RefCell::new(Deferred::default()),
+            wait: RefCell::new(None),
+        }
+    }
+
+    /// The box calls go to now.
+    #[inline]
+    fn vm(&self) -> *mut sys::mh_vm {
+        self.raw.get()
+    }
+
+    /// Free in the VM's own box what was dropped inside scratch calls. The
+    /// VM must be its own (not in a scratch call).
+    fn free_deferred(&self) {
+        debug_assert_eq!(self.epoch.get(), 0);
+        let d = std::mem::take(&mut *self.deferred.borrow_mut());
+        unsafe {
+            for r in d.refs {
+                let _ = sys::mh_ref_free(self.live, r);
+            }
+            for it in d.iters {
+                let _ = sys::mh_table_iter_free(self.live, it);
+            }
+        }
+    }
+
     fn last_error(&self) -> String {
         unsafe {
-            let s = sys::mh_last_error(self.raw);
+            let s = sys::mh_last_error(self.vm());
             String::from_utf8_lossy(s.as_slice()).into_owned()
         }
     }
@@ -166,7 +225,7 @@ impl VmInner {
             sys::MH_ERR_COMPILE => Error::Compile(self.last_error()),
             sys::MH_ERR_RUNTIME => Error::Runtime(self.last_error()),
             sys::MH_ERR_OOM => Error::Oom,
-            sys::MH_EXIT => Error::Exit(unsafe { sys::mh_exit_status(self.raw) }),
+            sys::MH_EXIT => Error::Exit(unsafe { sys::mh_exit_status(self.vm()) }),
             sys::MH_TERMINATED => Error::Terminated,
             // Doc 73 §7.5: only the `*_step` entries can hand a waiting task back.
             sys::MH_WAITING => Error::Api("the call's task waits on host operations (MH_WAITING); use eval_step/run_step/call_step, or set_wait_fn".into()),
@@ -181,7 +240,7 @@ impl Drop for VmInner {
         // Rc; the VM's own callbacks hold a Weak), so the free cannot be
         // refused for liveness reasons.
         unsafe {
-            let _ = sys::mh_vm_free(self.raw);
+            let _ = sys::mh_vm_free(self.live);
         }
     }
 }
@@ -246,23 +305,58 @@ impl std::ops::BitOr for System {
 /// The raw value is cached at creation instead of being re-read through
 /// `mh_ref_get` on every use: the GC never moves objects and the root keeps
 /// this one alive, so the cached value stays valid for the handle's life.
+///
+/// Doc 86 §9.6: inside a pure host function's call in a debugger's replay,
+/// the VM's calls go to a scratch box. There a handle made before the call
+/// resolves through its ref in the scratch box (its cached value points
+/// into the VM's own heap), and one made during the call is valid only
+/// until the call returns: used afterwards it is [`Error::Api`], and its
+/// drop frees nothing, since the scratch box is gone or about to be.
 pub struct Handle {
     inner: Rc<VmInner>,
     r: sys::mh_ref,
-    raw: sys::mh_value,
+    /// The cached value, held as its tag and payload so the epoch fits in
+    /// the padding between them.
+    payload: u64,
+    tag: u8,
+    /// `VmInner::epoch` when it was made.
+    epoch: Epoch,
 }
+
+const STALE_SCRATCH_VALUE: &str =
+    "a value made inside a pure host function's call in a debugger's replay was used after the call";
 
 impl Handle {
     fn new(inner: &Rc<VmInner>, raw: sys::mh_value) -> Result<Handle> {
         let mut r: sys::mh_ref = 0;
-        let st = unsafe { sys::mh_ref_create(inner.raw, raw, &mut r) };
+        let st = unsafe { sys::mh_ref_create(inner.vm(), raw, &mut r) };
         inner.status(st)?;
-        Ok(Handle { inner: inner.clone(), r, raw })
+        Ok(Handle { inner: inner.clone(), r, payload: raw._payload, tag: raw._tag, epoch: inner.epoch.get() })
     }
 
+    /// The raw value in the box calls go to now.
     #[inline]
-    fn raw(&self) -> sys::mh_value {
-        self.raw
+    fn raw(&self) -> Result<sys::mh_value> {
+        if self.epoch == self.inner.epoch.get() {
+            // Whole words: built byte by byte, the value goes through the
+            // stack and its reload stalls store forwarding on every use.
+            let head = u64::from_ne_bytes([self.tag, 0, 0, 0, 0, 0, 0, 0]);
+            return Ok(unsafe { std::mem::transmute::<[u64; 2], sys::mh_value>([head, self.payload]) });
+        }
+        self.raw_elsewhere()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn raw_elsewhere(&self) -> Result<sys::mh_value> {
+        if self.epoch != 0 {
+            return Err(Error::Api(STALE_SCRATCH_VALUE.into()));
+        }
+        // Made in the VM's own box, used in a scratch call: the scratch box
+        // was restored with the same refs.
+        let mut out = sys::mh_value::zeroed();
+        self.inner.status(unsafe { sys::mh_ref_get(self.inner.vm(), self.r, &mut out) })?;
+        Ok(out)
     }
 
     /// The raw value, after checking it belongs to `inner`'s VM.
@@ -271,20 +365,39 @@ impl Handle {
         if !Rc::ptr_eq(&self.inner, inner) {
             return Err(Error::ForeignVm);
         }
-        Ok(self.raw)
+        self.raw()
     }
 }
 
 impl Clone for Handle {
+    /// A clone is a new ref in the box calls go to now. Panics for a value
+    /// made inside a replayed pure call and cloned after it.
     fn clone(&self) -> Handle {
-        Handle::new(&self.inner, self.raw).expect("cloning a live ref cannot fail")
+        let raw = self.raw().expect(STALE_SCRATCH_VALUE);
+        Handle::new(&self.inner, raw).expect("cloning a live ref cannot fail")
     }
 }
 
 impl Drop for Handle {
+    #[inline]
     fn drop(&mut self) {
-        unsafe {
-            let _ = sys::mh_ref_free(self.inner.raw, self.r);
+        if self.epoch == self.inner.epoch.get() {
+            unsafe {
+                let _ = sys::mh_ref_free(self.inner.vm(), self.r);
+            }
+        } else {
+            self.drop_elsewhere();
+        }
+    }
+}
+
+impl Handle {
+    /// Dropped in another box than it was made in (doc 86 §9.6).
+    #[cold]
+    #[inline(never)]
+    fn drop_elsewhere(&self) {
+        if self.epoch == 0 {
+            self.inner.deferred.borrow_mut().refs.push(self.r);
         }
     }
 }
@@ -295,9 +408,13 @@ impl Drop for Handle {
 pub struct Str(Handle);
 
 impl Str {
+    /// The string's bytes. Panics for a string made inside a pure host
+    /// function's call in a debugger's replay and kept past it, which the
+    /// pure contract forbids ([`FnKind::Pure`]).
     pub fn as_bytes(&self) -> &[u8] {
+        let raw = self.0.raw().expect(STALE_SCRATCH_VALUE);
         let mut s = sys::mh_str::empty();
-        let st = unsafe { sys::mh_value_str(self.0.inner.raw, self.0.raw(), &mut s) };
+        let st = unsafe { sys::mh_value_str(self.0.inner.vm(), raw, &mut s) };
         debug_assert_eq!(st, sys::MH_OK);
         // Sound: the handle roots the string, the GC never moves objects, and
         // the returned lifetime is tied to &self (which keeps the root).
@@ -339,6 +456,12 @@ pub enum FnKind {
     /// runs, running guest code (`eval`, a `Function` call, a metamethod a
     /// table get or set reaches) and registering functions fail with
     /// [`Error::Api`]. Reading values, allocating and setting fields work.
+    ///
+    /// A debugger's replay calls it on a scratch copy of the VM. The `&Vm`
+    /// and the argument values then work on that copy; values captured
+    /// from before the call resolve in it too. A value made during such a
+    /// call must not be kept past it: used afterwards it is
+    /// [`Error::Api`] (and [`Str::as_bytes`] or a clone panics).
     Pure,
     /// It changes or reads the host's world. A replay does not call it; it
     /// returns the outcome the live call had.
@@ -363,7 +486,13 @@ pub struct Opaque(Handle);
 
 /// A mahina value on the Rust side. Scalars are plain; heap values own a GC
 /// root and keep the VM alive.
+///
+/// A word-sized discriminant keeps every field word-aligned, so moving a
+/// `Value` (an iterator's `Option<Result<(Value, Value)>>` above all) is
+/// whole-word copies rather than byte-offset pieces that stall store
+/// forwarding.
 #[derive(Clone)]
+#[repr(u64)]
 pub enum Value {
     Nil,
     Bool(bool),
@@ -505,7 +634,11 @@ impl PartialEq for Value {
             (Value::Str(a), Value::Str(b)) => a == b,
             (a, b) => match (a.handle(), b.handle()) {
                 (Some(ha), Some(hb)) => {
-                    Rc::ptr_eq(&ha.inner, &hb.inner) && ha.raw()._payload == hb.raw()._payload
+                    Rc::ptr_eq(&ha.inner, &hb.inner)
+                        && match (ha.raw(), hb.raw()) {
+                            (Ok(a), Ok(b)) => a._payload == b._payload,
+                            _ => false,
+                        }
                 }
                 _ => false,
             },
@@ -658,7 +791,7 @@ impl IntoValue for Value {
 impl IntoValue for &str {
     fn into_raw(self, inner: &Rc<VmInner>, keep: &mut Keep) -> Result<sys::mh_value> {
         let mut out = sys::mh_value::zeroed();
-        let st = unsafe { sys::mh_string_new(inner.raw, sys::mh_str::from_slice(self.as_bytes()), &mut out) };
+        let st = unsafe { sys::mh_string_new(inner.vm(), sys::mh_str::from_slice(self.as_bytes()), &mut out) };
         inner.status(st)?;
         // Root it now: the next argument's conversion may be another idle
         // entry that clears the park this string sits in.
@@ -833,7 +966,7 @@ impl FromValue for bool {
 impl FromValue for String {
     fn from_raw_value(inner: &Rc<VmInner>, raw: sys::mh_value) -> Result<Self> {
         let mut s = sys::mh_str::empty();
-        if unsafe { sys::mh_value_str(inner.raw, raw, &mut s) } != sys::MH_OK {
+        if unsafe { sys::mh_value_str(inner.vm(), raw, &mut s) } != sys::MH_OK {
             return Err(Error::Type { expected: "string", got: raw_type_name(raw) });
         }
         // SAFETY: the bytes are borrowed from the parked result, valid until
@@ -968,7 +1101,7 @@ fn call_raw<A: IntoArgs, R: FromResults>(inner: &Rc<VmInner>, callee: sys::mh_va
     let mut n: usize = 0;
     let st = unsafe {
         sys::mh_call(
-            inner.raw,
+            inner.vm(),
             callee,
             if a.is_empty() { std::ptr::null() } else { a.as_ptr() },
             a.len(),
@@ -1017,7 +1150,7 @@ impl Vm {
                 _ => Error::Api("mh_vm_new failed".into()),
             });
         }
-        Ok(Vm { inner: Rc::new(VmInner { raw, wait: RefCell::new(None) }) })
+        Ok(Vm { inner: Rc::new(VmInner::new(raw)) })
     }
 
     /// Compile + run `src` (chunk-named `name` in error messages), returning
@@ -1027,7 +1160,7 @@ impl Vm {
         let mut n: usize = 0;
         let st = unsafe {
             sys::mh_eval(
-                self.inner.raw,
+                self.inner.vm(),
                 sys::mh_str::from_slice(src.as_bytes()),
                 sys::mh_str::from_slice(name.as_bytes()),
                 out.as_mut_ptr().cast(),
@@ -1045,7 +1178,7 @@ impl Vm {
         let mut raw: *mut sys::mh_script = std::ptr::null_mut();
         let st = unsafe {
             sys::mh_compile(
-                self.inner.raw,
+                self.inner.vm(),
                 sys::mh_str::from_slice(src.as_bytes()),
                 sys::mh_str::from_slice(name.as_bytes()),
                 &mut raw,
@@ -1065,27 +1198,27 @@ impl Vm {
 
     pub fn global(&self, name: &str) -> Result<Value> {
         let mut out = sys::mh_value::zeroed();
-        let st = unsafe { sys::mh_global_get(self.inner.raw, sys::mh_str::from_slice(name.as_bytes()), &mut out) };
+        let st = unsafe { sys::mh_global_get(self.inner.vm(), sys::mh_str::from_slice(name.as_bytes()), &mut out) };
         self.inner.status(st)?;
         Value::from_raw(&self.inner, out)
     }
 
     pub fn set_global(&self, name: &str, val: impl Into<Value>) -> Result<()> {
         let raw = val.into().to_raw(&self.inner)?;
-        let st = unsafe { sys::mh_global_set(self.inner.raw, sys::mh_str::from_slice(name.as_bytes()), raw) };
+        let st = unsafe { sys::mh_global_set(self.inner.vm(), sys::mh_str::from_slice(name.as_bytes()), raw) };
         self.inner.status(st)
     }
 
     pub fn create_string(&self, s: impl AsRef<[u8]>) -> Result<Value> {
         let mut out = sys::mh_value::zeroed();
-        let st = unsafe { sys::mh_string_new(self.inner.raw, sys::mh_str::from_slice(s.as_ref()), &mut out) };
+        let st = unsafe { sys::mh_string_new(self.inner.vm(), sys::mh_str::from_slice(s.as_ref()), &mut out) };
         self.inner.status(st)?;
         Value::from_raw(&self.inner, out)
     }
 
     pub fn create_table(&self) -> Result<Table> {
         let mut out = sys::mh_value::zeroed();
-        let st = unsafe { sys::mh_table_new(self.inner.raw, &mut out) };
+        let st = unsafe { sys::mh_table_new(self.inner.vm(), &mut out) };
         self.inner.status(st)?;
         match Value::from_raw(&self.inner, out)? {
             Value::Table(t) => Ok(t),
@@ -1109,7 +1242,7 @@ impl Vm {
         });
         let st = unsafe {
             sys::mh_register_fn(
-                self.inner.raw,
+                self.inner.vm(),
                 sys::mh_str::from_slice(name.as_bytes()),
                 kind.flags(),
                 host_trampoline,
@@ -1122,16 +1255,16 @@ impl Vm {
 
     /// Force a full GC cycle.
     pub fn collect(&self) -> Result<()> {
-        let st = unsafe { sys::mh_collect(self.inner.raw) };
+        let st = unsafe { sys::mh_collect(self.inner.vm()) };
         self.inner.status(st)
     }
 
     /// Captured `print`/`io.write` output since the last [`Vm::take_output`].
     pub fn take_output(&self) -> String {
         unsafe {
-            let s = sys::mh_output(self.inner.raw);
+            let s = sys::mh_output(self.inner.vm());
             let out = String::from_utf8_lossy(s.as_slice()).into_owned();
-            sys::mh_output_clear(self.inner.raw);
+            sys::mh_output_clear(self.inner.vm());
             out
         }
     }
@@ -1139,7 +1272,7 @@ impl Vm {
     pub fn mem_stats(&self) -> sys::mh_mem_stats {
         let mut s = sys::mh_mem_stats::default();
         unsafe {
-            let _ = sys::mh_mem_stats_get(self.inner.raw, &mut s);
+            let _ = sys::mh_mem_stats_get(self.inner.vm(), &mut s);
         }
         s
     }
@@ -1168,7 +1301,7 @@ impl Script {
     pub fn run(&self) -> Result<Vec<Value>> {
         let mut out = result_buf();
         let mut n: usize = 0;
-        let st = unsafe { sys::mh_run(self.inner.raw, self.raw, out.as_mut_ptr().cast(), MAX_RESULTS, &mut n) };
+        let st = unsafe { sys::mh_run(self.inner.vm(), self.raw, out.as_mut_ptr().cast(), MAX_RESULTS, &mut n) };
         self.inner.status(st)?;
         let vm = Vm { inner: self.inner.clone() };
         vm.wrap_results(unsafe { written(&out, n) })
@@ -1194,7 +1327,7 @@ impl Table {
         let inner = &self.0.inner;
         let k = key.into().to_raw(inner)?;
         let mut out = sys::mh_value::zeroed();
-        let st = unsafe { sys::mh_table_get(inner.raw, self.0.raw(), k, &mut out) };
+        let st = unsafe { sys::mh_table_get(inner.vm(), self.0.raw()?, k, &mut out) };
         inner.status(st)?;
         Value::from_raw(inner, out)
     }
@@ -1209,7 +1342,7 @@ impl Table {
         let inner = &self.0.inner;
         let k = key.into().to_raw(inner)?;
         let v = val.into().to_raw(inner)?;
-        let st = unsafe { sys::mh_table_set(inner.raw, self.0.raw(), k, v) };
+        let st = unsafe { sys::mh_table_set(inner.vm(), self.0.raw()?, k, v) };
         inner.status(st)
     }
 
@@ -1222,7 +1355,7 @@ impl Table {
     pub fn len(&self) -> Result<i64> {
         let inner = &self.0.inner;
         let mut n: i64 = 0;
-        let st = unsafe { sys::mh_table_len(inner.raw, self.0.raw(), &mut n) };
+        let st = unsafe { sys::mh_table_len(inner.vm(), self.0.raw()?, &mut n) };
         inner.status(st)?;
         Ok(n)
     }
@@ -1234,7 +1367,7 @@ impl Table {
     pub fn metatable(&self) -> Result<Option<Table>> {
         let inner = &self.0.inner;
         let mut out = sys::mh_value::zeroed();
-        let st = unsafe { sys::mh_table_metatable_get(inner.raw, self.0.raw(), &mut out) };
+        let st = unsafe { sys::mh_table_metatable_get(inner.vm(), self.0.raw()?, &mut out) };
         inner.status(st)?;
         match Value::from_raw(inner, out)? {
             Value::Nil => Ok(None),
@@ -1249,7 +1382,7 @@ impl Table {
             Some(t) => t.0.raw_in(inner)?,
             None => unsafe { sys::mh_nil() },
         };
-        let st = unsafe { sys::mh_table_metatable_set(inner.raw, self.0.raw(), raw) };
+        let st = unsafe { sys::mh_table_metatable_set(inner.vm(), self.0.raw()?, raw) };
         inner.status(st)
     }
 
@@ -1258,16 +1391,22 @@ impl Table {
     pub fn iter(&self) -> Result<TableIter> {
         let inner = &self.0.inner;
         let mut raw: *mut sys::mh_table_iter = std::ptr::null_mut();
-        let st = unsafe { sys::mh_table_iter_new(inner.raw, self.0.raw(), &mut raw) };
+        let st = unsafe { sys::mh_table_iter_new(inner.vm(), self.0.raw()?, &mut raw) };
         inner.status(st)?;
-        Ok(TableIter { inner: inner.clone(), raw, done: false })
+        Ok(TableIter { inner: inner.clone(), raw, done: false, epoch: inner.epoch.get() })
     }
 }
 
+/// Like a [`Handle`], an iterator belongs to the box it was made in (doc 86
+/// §9.6): one made inside a pure host function's call in a debugger's
+/// replay ends with the call, and one made before the call cannot be
+/// stepped inside it.
 pub struct TableIter {
     inner: Rc<VmInner>,
     raw: *mut sys::mh_table_iter,
     done: bool,
+    /// `VmInner::epoch` when it was made.
+    epoch: Epoch,
 }
 
 impl Iterator for TableIter {
@@ -1277,10 +1416,13 @@ impl Iterator for TableIter {
         if self.done {
             return None;
         }
+        if self.epoch != self.inner.epoch.get() {
+            return self.stale();
+        }
         let mut k = sys::mh_value::zeroed();
         let mut v = sys::mh_value::zeroed();
         let mut done: c_int = 0;
-        let st = unsafe { sys::mh_table_iter_next(self.inner.raw, self.raw, &mut k, &mut v, &mut done) };
+        let st = unsafe { sys::mh_table_iter_next(self.inner.vm(), self.raw, &mut k, &mut v, &mut done) };
         if let Err(e) = self.inner.status(st) {
             self.done = true;
             return Some(Err(e));
@@ -1296,9 +1438,34 @@ impl Iterator for TableIter {
 
 impl Drop for TableIter {
     fn drop(&mut self) {
-        unsafe {
-            let _ = sys::mh_table_iter_free(self.inner.raw, self.raw);
+        if self.epoch == self.inner.epoch.get() {
+            unsafe {
+                let _ = sys::mh_table_iter_free(self.inner.vm(), self.raw);
+            }
+        } else {
+            self.drop_elsewhere();
         }
+    }
+}
+
+impl TableIter {
+    #[cold]
+    #[inline(never)]
+    fn drop_elsewhere(&self) {
+        if self.epoch == 0 {
+            self.inner.deferred.borrow_mut().iters.push(self.raw);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stale(&mut self) -> Option<Result<(Value, Value)>> {
+        self.done = true;
+        Some(Err(Error::Api(if self.epoch == 0 {
+            "a table iterator made before a pure host function's call in a debugger's replay was stepped inside it".into()
+        } else {
+            STALE_SCRATCH_VALUE.into()
+        })))
     }
 }
 
@@ -1310,7 +1477,7 @@ impl Function {
     /// Call this function — see [`Vm::call`]. Borrows the function; no GC
     /// ref is created for the call.
     pub fn call<A: IntoArgs, R: FromResults>(&self, args: A) -> Result<R> {
-        call_raw(&self.0.inner, self.0.raw, args)
+        call_raw(&self.0.inner, self.0.raw()?, args)
     }
 }
 
@@ -1328,8 +1495,47 @@ struct CallbackData {
     inner: std::rc::Weak<VmInner>,
 }
 
+/// Doc 86 §9.6: a pure host function called again by a debugger's replay
+/// gets the scratch box the replay runs in as its `mh_vm`. For the length
+/// of the call the VM's calls go there, and what is made there carries a
+/// fresh epoch. This is the box and epoch it replaced, which `leave` puts
+/// back once every value the call made is gone.
+#[derive(Clone, Copy)]
+struct ScratchCall {
+    raw: *mut sys::mh_vm,
+    epoch: Epoch,
+}
+
+impl ScratchCall {
+    #[inline]
+    fn enter(inner: &VmInner, vm: *mut sys::mh_vm) -> Option<ScratchCall> {
+        if vm == inner.raw.get() {
+            return None;
+        }
+        Some(ScratchCall::enter_scratch(inner, vm))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_scratch(inner: &VmInner, vm: *mut sys::mh_vm) -> ScratchCall {
+        let saved = ScratchCall { raw: inner.raw.get(), epoch: inner.epoch.get() };
+        let epoch = inner.epochs.get().checked_add(1).expect("a VM replayed more than 2^32 pure host calls");
+        inner.epochs.set(epoch);
+        inner.raw.set(vm);
+        inner.epoch.set(epoch);
+        saved
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leave(self, inner: &VmInner) {
+        inner.raw.set(self.raw);
+        inner.epoch.set(self.epoch);
+    }
+}
+
 unsafe extern "C" fn host_trampoline(
-    _vm: *mut sys::mh_vm,
+    box_: *mut sys::mh_vm,
     userdata: *mut c_void,
     args: *const sys::mh_value,
     nargs: usize,
@@ -1341,8 +1547,26 @@ unsafe extern "C" fn host_trampoline(
     // Only something holding the VM can call into it, so the upgrade
     // succeeds whenever the guest calls this.
     let Some(inner) = data.inner.upgrade() else { return sys::MH_ERR_API };
+    let scratch = ScratchCall::enter(&inner, box_);
     let vm = Vm { inner };
+    let st = run_host(&vm, data, args, nargs, results, max_results, nresults);
+    if let Some(s) = scratch {
+        s.leave(&vm.inner);
+    }
+    st
+}
 
+/// `host_trampoline`'s call; every value it makes is gone when it returns.
+#[inline(always)]
+unsafe fn run_host(
+    vm: &Vm,
+    data: &CallbackData,
+    args: *const sys::mh_value,
+    nargs: usize,
+    results: *mut sys::mh_value,
+    max_results: usize,
+    nresults: *mut usize,
+) -> sys::mh_status {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let raw_args = if nargs == 0 { &[][..] } else { std::slice::from_raw_parts(args, nargs) };
         let mut vals = Vec::with_capacity(nargs);
@@ -1352,11 +1576,11 @@ unsafe extern "C" fn host_trampoline(
                 Err(e) => return Err(e.to_string()),
             }
         }
-        (data.f)(&vm, &vals)
+        (data.f)(vm, &vals)
     }));
 
     let fail = |msg: &str| {
-        sys::mh_error_set(vm.inner.raw, sys::mh_str::from_slice(msg.as_bytes()));
+        sys::mh_error_set(vm.inner.vm(), sys::mh_str::from_slice(msg.as_bytes()));
         sys::MH_ERR_RUNTIME
     };
 
@@ -1445,7 +1669,7 @@ impl Task {
         let inner = &self.0.inner;
         let mut out = result_buf();
         let mut n: usize = 0;
-        let st = unsafe { sys::mh_task_result(inner.raw, self.0.raw, out.as_mut_ptr().cast(), MAX_RESULTS, &mut n) };
+        let st = unsafe { sys::mh_task_result(inner.vm(), self.0.raw()?, out.as_mut_ptr().cast(), MAX_RESULTS, &mut n) };
         match st {
             sys::MH_WAITING => Ok(None),
             _ => {
@@ -1486,8 +1710,8 @@ impl Pending {
         let a = buf.as_slice();
         let st = unsafe {
             sys::mh_pending_settle(
-                inner.raw,
-                self.0.raw,
+                inner.vm(),
+                self.0.raw()?,
                 ok as c_int,
                 if a.is_empty() { std::ptr::null() } else { a.as_ptr() },
                 a.len(),
@@ -1516,7 +1740,7 @@ unsafe extern "C" fn wait_trampoline(_vm: *mut sys::mh_vm, userdata: *mut c_void
     let Some(inner) = inner else { return sys::MH_ERR_API };
     let vm = Vm { inner };
     let fail = |msg: &str| {
-        sys::mh_error_set(vm.inner.raw, sys::mh_str::from_slice(msg.as_bytes()));
+        sys::mh_error_set(vm.inner.vm(), sys::mh_str::from_slice(msg.as_bytes()));
         sys::MH_ERR_RUNTIME
     };
     match catch_unwind(AssertUnwindSafe(|| f(&vm))) {
@@ -1531,7 +1755,7 @@ impl Vm {
     /// library). See [`Pending`].
     pub fn pending(&self) -> Result<Pending> {
         let mut out = sys::mh_value::zeroed();
-        let st = unsafe { sys::mh_pending_new(self.inner.raw, &mut out) };
+        let st = unsafe { sys::mh_pending_new(self.inner.vm(), &mut out) };
         self.inner.status(st)?;
         Ok(Pending(Handle::new(&self.inner, out)?))
     }
@@ -1540,7 +1764,7 @@ impl Vm {
     /// while tasks wait on unsettled operations and there is no wait
     /// function.
     pub fn run_tasks(&self) -> Result<bool> {
-        let st = unsafe { sys::mh_tasks_run(self.inner.raw) };
+        let st = unsafe { sys::mh_tasks_run(self.inner.vm()) };
         match st {
             sys::MH_WAITING => Ok(false),
             _ => self.inner.status(st).map(|()| true),
@@ -1561,7 +1785,7 @@ impl Vm {
     {
         let data = Box::new(WaitData { f: Rc::new(f), inner: Rc::downgrade(&self.inner) });
         let ptr = &*data as *const WaitData as *mut c_void;
-        let st = unsafe { sys::mh_set_wait_fn(self.inner.raw, Some(wait_trampoline), ptr) };
+        let st = unsafe { sys::mh_set_wait_fn(self.inner.vm(), Some(wait_trampoline), ptr) };
         self.inner.status(st)?;
         *self.inner.wait.borrow_mut() = Some(data);
         Ok(())
@@ -1569,7 +1793,7 @@ impl Vm {
 
     /// Remove the wait function: entries run as tasks again.
     pub fn clear_wait_fn(&self) -> Result<()> {
-        let st = unsafe { sys::mh_set_wait_fn(self.inner.raw, None, std::ptr::null_mut()) };
+        let st = unsafe { sys::mh_set_wait_fn(self.inner.vm(), None, std::ptr::null_mut()) };
         self.inner.status(st)?;
         *self.inner.wait.borrow_mut() = None;
         Ok(())
@@ -1582,7 +1806,7 @@ impl Vm {
         let mut n: usize = 0;
         let st = unsafe {
             sys::mh_eval(
-                self.inner.raw,
+                self.inner.vm(),
                 sys::mh_str::from_slice(src.as_bytes()),
                 sys::mh_str::from_slice(name.as_bytes()),
                 out.as_mut_ptr().cast(),
@@ -1610,7 +1834,7 @@ impl Script {
     pub fn run_step(&self) -> Result<Step> {
         let mut out = result_buf();
         let mut n: usize = 0;
-        let st = unsafe { sys::mh_run(self.inner.raw, self.raw, out.as_mut_ptr().cast(), MAX_RESULTS, &mut n) };
+        let st = unsafe { sys::mh_run(self.inner.vm(), self.raw, out.as_mut_ptr().cast(), MAX_RESULTS, &mut n) };
         Vm { inner: self.inner.clone() }.step(st, &out, n)
     }
 }
@@ -1631,8 +1855,8 @@ impl Function {
         let mut n: usize = 0;
         let st = unsafe {
             sys::mh_call(
-                inner.raw,
-                self.0.raw,
+                inner.vm(),
+                self.0.raw()?,
                 if a.is_empty() { std::ptr::null() } else { a.as_ptr() },
                 a.len(),
                 out.as_mut_ptr().cast(),
@@ -1701,7 +1925,7 @@ impl<'vm> Debugger<'vm> {
             source_root: sys::mh_str::from_slice(source_root.as_bytes()),
         };
         let mut raw: *mut sys::mh_debug = std::ptr::null_mut();
-        vm.inner.status(unsafe { sys::mh_debug_attach(vm.inner.raw, &opts, &mut raw) })?;
+        vm.inner.status(unsafe { sys::mh_debug_attach(vm.inner.vm(), &opts, &mut raw) })?;
         Ok(Debugger {
             vm,
             raw,
@@ -1717,7 +1941,7 @@ impl<'vm> Debugger<'vm> {
         let mut raw: *mut sys::mh_debug = std::ptr::null_mut();
         let mut bound: u16 = 0;
         let st = unsafe {
-            sys::mh_debug_attach_tcp(vm.inner.raw, port, sys::mh_str::from_slice(source_root.as_bytes()), &mut bound, &mut raw)
+            sys::mh_debug_attach_tcp(vm.inner.vm(), port, sys::mh_str::from_slice(source_root.as_bytes()), &mut bound, &mut raw)
         };
         vm.inner.status(st)?;
         Ok((Debugger { vm, raw, feed: None, _transport: None }, bound))
@@ -1726,7 +1950,10 @@ impl<'vm> Debugger<'vm> {
     /// Serve what the client sent while the VM was idle. A client's first
     /// message is served only here. Call it from the host's loop.
     pub fn poll(&self) -> Result<()> {
-        self.vm.inner.status(unsafe { sys::mh_debug_poll(self.raw) })
+        self.vm.inner.status(unsafe { sys::mh_debug_poll(self.raw) })?;
+        // The VM is idle: free what a replayed pure call dropped.
+        self.vm.inner.free_deferred();
+        Ok(())
     }
 
     /// A handle for the thread that reads the client's bytes. A TCP
@@ -1748,6 +1975,10 @@ impl Drop for Debugger<'_> {
         // use) ends the session now and frees it at the outermost exit.
         unsafe {
             let _ = sys::mh_debug_detach(self.raw);
+        }
+        // No replay runs once detached.
+        if self.vm.inner.epoch.get() == 0 {
+            self.vm.inner.free_deferred();
         }
     }
 }

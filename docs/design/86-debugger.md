@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5, P6a and P6b landed; P6c mostly landed (Rust, the embedded corpus gate and some §9.6 tests outstanding); P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5, P6a and P6b landed; P6c mostly landed (the embedded corpus gate, some §9.6 tests and a decision on the Rust epoch's cost outstanding); P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-14
 
@@ -326,7 +326,7 @@ everything inside them is checked.
       `capi_debug_test.zig` (stepping back across the host's entries with
       `verifyFrontier`, an attach served while running, random and io used
       before the attach, an attach without history).
-    - [ ] Rust (moved from P6b): `VmInner`'s pointer becomes a `Cell`, and
+    - [x] Rust (moved from P6b): `VmInner`'s pointer becomes a `Cell`, and
       the trampoline swaps in the box it was called with for the length of
       the call. A handle from before the call resolves through its ref in
       the scratch box, not its cached raw value, and is freed in the box it
@@ -334,8 +334,37 @@ everything inside them is checked.
       used afterwards it is `Error::Api`, and its drop frees nothing (the
       scratch box is gone, or is about to be). Test, end to end over an
       attach with history: a pure closure runs against the scratch box, and
-      a `Value` kept past the call is refused.
+      a `Value` kept past the call is refused ("a replay calls a pure
+      closure against the scratch VM" in `tests/integration.rs`; with the
+      swap disabled the replay diverges). As built (`ScratchCall`,
+      `VmInner::live`/`epoch`/`epochs`/`deferred`):
+      - A handle or table iterator from the VM's own box dropped inside a
+        scratch call cannot be freed there (that box is stopped in the
+        debugger). Its ref is queued and freed at the next `Debugger::poll`,
+        or when the `Debugger` drops.
+      - `Str::as_bytes` and `Clone` have no error to return, so on a value
+        kept past its scratch call they panic; the pure contract
+        (`FnKind::Pure`) forbids keeping one.
+      - The epoch is a `u32` beside the cached value's tag, so a `Handle`
+        stays 32 bytes. A VM that replays more than 2^32 pure calls panics
+        rather than reuse an epoch.
+      - `Value` is `#[repr(u64)]`. With the default layout, moving one went
+        through byte-offset pieces that stalled store forwarding; table
+        iteration lost 5% to it.
+      - Cost, `boundary_bench` against the commit before (instructions
+        retired, then wall clock): guest→host callback +0.7% / +6%;
+        host→guest `&[Value]` call +6% / +21%; table get +3% / +15%; table
+        iteration −1.5% / −3%. The checks themselves are a few instructions
+        an operation. The rest moves by ±10% with how LLVM lays out the
+        moves in the caller: three equivalent layouts each traded these
+        lines differently, and none matched the old numbers on all of them.
     - [ ] The embedded corpus gate.
+    - [ ] **Rust per-operation cost of the scratch epoch** (above). Every
+      handle use and drop compares its epoch with the VM's. To make the
+      common path free, capi could do the routing instead: refs made in a
+      scratch box carry a reserved bit, and `mh_ref_free` defers or drops
+      them itself. Measure before building; Bart decides whether the cost
+      above is acceptable.
     - [ ] §9.6 tests not yet written: two entries raising from a native at
       the same step, a ref freed and reused, a coalesced barrier, a vararg
       entry with surplus arguments, a cut inside a coroutine.

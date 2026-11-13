@@ -1,7 +1,9 @@
 //! Integration tests for the safe `mahina` crate (doc 59 E4). These also
 //! exercise `mahina-sys`'s build.rs (`zig build lib`) end to end.
 
-use mahina::{shared, Config, Debugger, Error, Feeder, FnKind, Pending, Step, System, Task, Transport, Value, Vm};
+use mahina::{shared, Config, Debugger, Error, Feeder, FnKind, Pending, Step, System, Table, Task, Transport, Value, Vm};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -699,6 +701,8 @@ struct ScriptedClient {
     pending: Vec<u8>,
     log: Arc<Mutex<Vec<String>>>,
     seq: u32,
+    /// What each stop is answered with, in order; then `continue`.
+    plan: Vec<&'static str>,
 }
 
 impl Transport for ScriptedClient {
@@ -716,7 +720,8 @@ impl Transport for ScriptedClient {
         let text = String::from_utf8_lossy(bytes).into_owned();
         if text.contains("\"event\":\"stopped\"") {
             self.seq += 1;
-            self.pending.extend(dap_frame(self.seq, "continue", "{}"));
+            let command = if self.plan.is_empty() { "continue" } else { self.plan.remove(0) };
+            self.pending.extend(dap_frame(self.seq, command, "{\"threadId\":1}"));
         }
         self.log.lock().unwrap().push(text);
     }
@@ -728,7 +733,7 @@ fn debugger_stops_at_a_breakpoint_over_the_hosts_transport() {
     vm.eval("function work()\n    local a = 1\n    return a + 1\nend\n", "main.mah").unwrap();
     let feeder = Arc::new(Mutex::new(None));
     let log = Arc::new(Mutex::new(Vec::new()));
-    let client = ScriptedClient { feeder: feeder.clone(), pending: Vec::new(), log: log.clone(), seq: 100 };
+    let client = ScriptedClient { feeder: feeder.clone(), pending: Vec::new(), log: log.clone(), seq: 100, plan: Vec::new() };
     let dbg = Debugger::attach(&vm, client, "/src").unwrap();
     let f = dbg.feeder().unwrap();
     *feeder.lock().unwrap() = Some(f.clone());
@@ -759,6 +764,84 @@ fn debugger_stops_at_a_breakpoint_over_the_hosts_transport() {
     // A feeder that outlives its debugger is refused, not dangling.
     assert!(matches!(f.feed(b"x"), Err(Error::Api(_))));
     assert!(matches!(f.close(), Err(Error::Api(_))));
+}
+
+/// Doc 86 §9.6: stepping back makes a replay call a pure function again, on
+/// a scratch copy of the VM. The closure's `&Vm` and arguments work on that
+/// copy, a table captured before the call resolves in it, and a value made
+/// during the replayed call is refused once the call is over.
+#[test]
+fn a_replay_calls_a_pure_closure_against_the_scratch_vm() {
+    let vm = Vm::new().unwrap();
+    let calls = shared(0u32);
+    // Held in shared cells, not captured outright, so the test can break
+    // the VM -> closure -> value cycle at the end.
+    let captured: Rc<RefCell<Option<Table>>> = shared(None);
+    let kept: Rc<RefCell<Option<Value>>> = shared(None);
+    {
+        let (calls, captured, kept) = (calls.clone(), captured.clone(), kept.clone());
+        vm.register_fn("plen", FnKind::Pure, move |_vm, args| {
+            *calls.borrow_mut() += 1;
+            let t = args[0].as_table().map_err(|e| e.to_string())?;
+            let n = t.len().map_err(|e| e.to_string())?;
+            let extra = captured.borrow().as_ref().unwrap().get_str("k").map_err(|e| e.to_string())?;
+            // Against the contract, on purpose: the argument is kept.
+            *kept.borrow_mut() = Some(args[0].clone());
+            Ok(vec![Value::Int(n + extra.as_int().map_err(|e| e.to_string())?)])
+        })
+        .unwrap();
+    }
+    let cap = vm.create_table().unwrap();
+    cap.set_str("k", 100i64).unwrap();
+    *captured.borrow_mut() = Some(cap);
+    vm.eval("function work(t)\n    local n = plen(t)\n    return n + 1\nend\n", "main.mah").unwrap();
+
+    let feeder = Arc::new(Mutex::new(None));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // At the breakpoint (line 3, after the call): back to line 2, before
+    // it; the continue replays the call on the way to the present.
+    let client = ScriptedClient { feeder: feeder.clone(), pending: Vec::new(), log: log.clone(), seq: 100, plan: vec!["stepBack"] };
+    let dbg = Debugger::attach(&vm, client, "/src").unwrap();
+    let f = dbg.feeder().unwrap();
+    *feeder.lock().unwrap() = Some(f.clone());
+    let mut bytes = dap_frame(1, "initialize", "{}");
+    bytes.extend(dap_frame(2, "attach", "{\"verifyFrontier\":true}"));
+    bytes.extend(dap_frame(3, "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3}]}"));
+    bytes.extend(dap_frame(4, "configurationDone", "{}"));
+    f.feed(&bytes).unwrap();
+    dbg.poll().unwrap();
+
+    let t = vm.create_table().unwrap();
+    t.set(1i64, 10i64).unwrap();
+    t.set(2i64, 20i64).unwrap();
+    let work = vm.global("work").unwrap().as_function().unwrap().clone();
+    let r: i64 = work.call(&t).unwrap();
+    assert_eq!(r, 103);
+
+    let joined = log.lock().unwrap().join("\n");
+    assert!(joined.contains("\"command\":\"stepBack\",\"success\":true") || joined.contains("\"success\":true,\"command\":\"stepBack\""), "{joined}");
+    assert!(joined.contains("history: back at the present"), "{joined}");
+    assert!(!joined.contains("differs from the live run"), "{joined}");
+    assert!(!joined.contains("diverged"), "{joined}");
+    assert!(!joined.contains("MH_FN_PURE, but"), "{joined}");
+    // Called live, then again by each replay through it: the step back
+    // scans from the keyframe to the present for the previous line, and
+    // the continue runs forward to the present.
+    assert_eq!(*calls.borrow(), 3);
+    // What the replayed call kept was made in the scratch VM.
+    let stale = kept.borrow_mut().take().unwrap();
+    assert!(matches!(stale.as_table().unwrap().len(), Err(Error::Api(_))));
+    assert!(matches!(work.call::<_, i64>(&stale), Err(Error::Api(_))));
+    drop(stale);
+    // The live value the replayed call let go of is freed at the next poll,
+    // and the VM goes on.
+    dbg.poll().unwrap();
+    assert_eq!(work.call::<_, i64>(&t).unwrap(), 103);
+
+    *feeder.lock().unwrap() = None;
+    drop(dbg);
+    *captured.borrow_mut() = None;
+    *kept.borrow_mut() = None;
 }
 
 fn read_frame(s: &mut std::net::TcpStream) -> Option<String> {
