@@ -160,6 +160,10 @@ pub const effectser = @import("effectser.zig");
 /// The in-memory effect log (`Vm.effect_log`): entries, and the bytes of
 /// `b`-mode read results (doc 65 §4.2).
 pub const effectlog = @import("effectlog.zig");
+/// Doc 86 §9.6: a debug session's host records.
+pub const hostrec = @import("hostrec.zig");
+/// Doc 86 §9.6: what an embedding host does to a VM.
+pub const hostops = @import("hostops.zig");
 
 /// Phase 7 (trace-iteration animation) — execution-log serialization: maps the
 /// IR-interpreter's per-trace execution logs (`execlog.TraceExecLog`) to/from their
@@ -241,6 +245,8 @@ test {
     _ = keyframeser;
     _ = effectser;
     _ = effectlog;
+    _ = hostrec;
+    _ = hostops;
     _ = execlogser;
     _ = coverageser;
 }

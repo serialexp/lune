@@ -41,6 +41,7 @@ const compiler = @import("compiler.zig");
 const io = @import("io.zig");
 const system = @import("system.zig");
 const effectlog = @import("effectlog.zig");
+const hostrec = @import("hostrec.zig");
 const effectser = @import("effectser.zig");
 const bc_names = @import("bc_names.zig");
 const ast = @import("ast.zig");
@@ -14312,6 +14313,20 @@ fn logEffectBytes(self: *Vm, kind: EffectKind, content: []const u8) Error!void {
     try self.effect_log.appendBytes(self.gpa, kind, content);
 }
 
+/// Doc 86 §9.6: append a host record (`hostops.zig`) to the log, encoded in
+/// place in the log's byte buffer, charged against the log as any entry is.
+/// On an error the log is as it was.
+pub fn logHostRecord(self: *Vm, rec: hostrec.Record) LogError!void {
+    std.debug.assert(self.effect_mode == .record);
+    const log = self.effect_log;
+    const start = log.bytes.items.len;
+    errdefer log.bytes.shrinkRetainingCapacity(start);
+    try (hostrec.Writer{ .list = &log.bytes, .gpa = self.gpa }).record(rec);
+    const len = log.bytes.items.len - start;
+    try chargeEffectLog(self, effectlog.entrySize(.{ .bytes = .{ .start = 0, .len = len } }));
+    try log.appendWritten(self.gpa, .host, start, len);
+}
+
 /// An entry's result as the value the recording produced: a string is
 /// interned into this VM now, at its consumption, as the recording interned
 /// it when the host returned it, so a replay allocates what the recording did
@@ -14327,10 +14342,13 @@ fn loggedValue(self: *Vm, r: Effect.Result) Error!Value {
     };
 }
 
+/// What appending to the effect log fails with.
+pub const LogError = error{ OutOfMemory, EffectLogLimit };
+
 /// Refuse an entry of `size` encoded bytes that would take the log past the
 /// cap. The append that follows counts it (`EffectLog.encoded`).
-fn chargeEffectLog(self: *Vm, size: usize) Error!void {
-    if (self.effect_log_limit != 0 and self.effect_log.encoded + size > self.effect_log_limit) return Error.EffectLogLimit;
+fn chargeEffectLog(self: *Vm, size: usize) error{EffectLogLimit}!void {
+    if (self.effect_log_limit != 0 and self.effect_log.encoded + size > self.effect_log_limit) return error.EffectLogLimit;
     if (self.debug) |d| if (self.effect_log.encoded +| size >= d.log_mark) {
         d.next_event_step = 0;
     };

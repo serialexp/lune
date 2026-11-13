@@ -118,6 +118,9 @@ const Shape = enum {
     environ,
     /// A finished program (`proc.run`): a byte record, or a start failure.
     bytes_or_fail,
+    /// Doc 86 §9.6: a host record, which only a debug session's log holds.
+    /// No file carries one, so a decoded one is refused, whatever its result.
+    session_only,
 };
 
 fn resultShapeOf(kind: EffectKind) Shape {
@@ -133,6 +136,7 @@ fn resultShapeOf(kind: EffectKind) Shape {
         .aio_result => .nil_bytes_or_fail,
         .environ => .environ,
         .proc_run => .bytes_or_fail,
+        .host => .session_only,
     };
 }
 
@@ -143,7 +147,7 @@ fn checkResultShape(kind: EffectKind, result: Effect.Result) DecodeError!void {
     const ok = switch (result) {
         .fail => switch (shape) {
             .int_or_fail, .ok_or_fail, .string_or_fail, .read_value, .nil_bytes_or_fail, .bytes_or_fail => true,
-            .int, .number, .string_or_nil, .zone, .environ => false,
+            .int, .number, .string_or_nil, .zone, .environ, .session_only => false,
         },
         .bytes => |span| shape == .read_value or shape == .nil_bytes_or_fail or shape == .environ or shape == .bytes_or_fail or (shape == .zone and span.len >= system.local_zone_fixed_len),
         .string => shape == .string_or_nil or shape == .string_or_fail or shape == .read_value,
@@ -152,7 +156,7 @@ fn checkResultShape(kind: EffectKind, result: Effect.Result) DecodeError!void {
             .number => v.tag == .int or v.tag == .float,
             .string_or_nil, .ok_or_fail, .nil_bytes_or_fail => v.tag == .nil,
             .read_value => v.tag == .nil or v.tag == .int or v.tag == .float,
-            .string_or_fail, .zone, .environ, .bytes_or_fail => false,
+            .string_or_fail, .zone, .environ, .bytes_or_fail, .session_only => false,
         },
     };
     if (!ok) return error.MismatchedEffectResult;
@@ -174,10 +178,14 @@ pub fn encodePrefix(gpa: std.mem.Allocator, log: *const EffectLog, n: usize) ![]
     const a = arena.allocator();
 
     const wire = try a.alloc(schema.Effect, n);
-    for (log.entries.items[0..n], 0..) |e, i| wire[i] = .{
-        .kind = @intFromEnum(e.kind),
-        .result = try toWire(log, e.result),
-    };
+    for (log.entries.items[0..n], 0..) |e, i| {
+        // Doc 86 §9.6: a session's host records never go to a file.
+        if (e.kind == .host) return error.HostRecordInLog;
+        wire[i] = .{
+            .kind = @intFromEnum(e.kind),
+            .result = try toWire(log, e.result),
+        };
+    }
 
     const file: schema.EffectFile = .{ .version = effect_format_version, .effects = wire };
     return file.encode(gpa);
@@ -204,6 +212,9 @@ pub fn decodeInto(log: *EffectLog, gpa: std.mem.Allocator, bytes: []const u8) De
     try log.entries.ensureUnusedCapacity(gpa, file.effects.len);
     for (file.effects) |we| {
         const kind = std.enums.fromInt(EffectKind, we.kind) orelse return error.UnknownEffectKind;
+        // Doc 86 §9.6: a debug session's host records never reach a file
+        // (`encodePrefix` refuses them), so no file names their kind.
+        if (resultShapeOf(kind) == .session_only) return error.UnknownEffectKind;
         const result: Effect.Result = switch (we.result.body) {
             .ConstNil => .{ .value = Value.nil() },
             .ConstBool => |b| .{ .value = Value.boolean(b.v != 0) },
@@ -508,7 +519,8 @@ test "a wrong-version effect file is rejected" {
 
 test "an unknown effect kind is rejected" {
     const gpa = testing.allocator;
-    // 3 and 4 are the retired argc/argv.
+    // 3 and 4 are the retired argc/argv; 22 is `host`, which only a debug
+    // session's log holds.
     for ([_]u8{ 3, 4, 22, 250 }) |kind| {
         const file: schema.EffectFile = .{ .version = effect_format_version, .effects = &.{
             .{ .kind = kind, .result = .{ .tag = 2, .body = .{ .ConstInt = .{ .v = 1 } } } },

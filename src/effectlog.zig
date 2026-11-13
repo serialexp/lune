@@ -185,6 +185,17 @@ pub const EffectLog = struct {
         self.encoded += entrySize(result);
     }
 
+    /// Doc 86 §9.6: append a `bytes` entry whose content the caller has
+    /// already appended to `bytes` (a host record, encoded in place, so
+    /// logging it allocates nothing but the lists' growth): the `n`
+    /// bytes from local offset `start`.
+    pub fn appendWritten(self: *EffectLog, gpa: std.mem.Allocator, kind: EffectKind, start: usize, n: usize) std.mem.Allocator.Error!void {
+        std.debug.assert(start + n == self.bytes.items.len);
+        const result: Effect.Result = .{ .bytes = .{ .start = self.byte_base + start, .len = n } };
+        try self.entries.append(gpa, .{ .kind = kind, .result = result });
+        self.encoded += entrySize(result);
+    }
+
     /// The content of a `string` or `bytes` result.
     pub fn bytesOf(self: *const EffectLog, span: ByteSpan) []const u8 {
         return self.bytes.items[span.start - self.byte_base ..][0..span.len];

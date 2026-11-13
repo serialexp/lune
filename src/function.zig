@@ -511,6 +511,11 @@ pub const EffectKind = enum(u8) {
     proc_run = 20,
     /// Doc 75 §6: `os.getcwd()`. The working directory, or a failure.
     getcwd = 21,
+    /// Doc 86 §9.6: what an embedding host did to the VM, one operation
+    /// (`hostops.zig`), as bytes `hostrec.zig` encodes. Only a debug
+    /// session's log holds these, and it is never written to a file:
+    /// `effectser` refuses the kind both ways.
+    host = 22,
 };
 
 /// Doc 63 §5.9 (Q4): the disturb count at which a native stops being traced.

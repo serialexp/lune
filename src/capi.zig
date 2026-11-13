@@ -59,6 +59,8 @@ const host_system = mahina.host_system;
 const key_order = mahina.key_order;
 const keyframeser = mahina.keyframeser;
 const history = mahina.debug.history;
+const hostops = mahina.hostops;
+const hostrec = mahina.hostrec;
 
 const Pump = mahina.dap.pump.Pump;
 const debug_tcp = @import("debug_tcp.zig");
@@ -313,7 +315,13 @@ const EntryBlock = packed struct(u8) {
     /// Entries of class `.value` may still be called; every other entry
     /// is refused.
     pure: bool = false,
-    _: u4 = 0,
+    /// Doc 86 §9.6: a debug session records what the host does to the VM
+    /// (`setRecording`). Not a refusal: it sends the entry down its
+    /// recorded path (`admit`), which logs the host operations it runs
+    /// (`hostops.zig`). In the same byte as the refusals, so an entry's
+    /// unrecorded fast path still costs one load and one mask.
+    record: bool = false,
+    _: u3 = 0,
 };
 
 /// What an entry does, for `checkFatal`: whether an `MH_FN_PURE` function
@@ -325,12 +333,61 @@ const EntryClass = enum {
     /// Runs guest code, or changes box-level state a replay does not
     /// repeat. Refused inside a pure function.
     other,
+    /// Never refused (a ref, an iterator step, a raw length): only the
+    /// record bit concerns it.
+    always,
 };
 
-/// The `EntryBlock` bits that refuse an entry of `class`.
-fn blockMask(comptime class: EntryClass) u8 {
-    const all: EntryBlock = .{ .fatal = true, .terminate = true, .servicing = true, .pure = class == .other };
+/// The `EntryBlock` bits that refuse an entry of `class`, and, with
+/// `record`, the bit that records it.
+fn blockMask(comptime class: EntryClass, comptime record: bool) u8 {
+    const refuses = class != .always;
+    const all: EntryBlock = .{ .fatal = refuses, .terminate = refuses, .servicing = refuses, .pure = class == .other, .record = record };
     return @bitCast(all);
+}
+
+/// Doc 86 §9.6: how an entry runs (`admit`).
+const Admit = enum {
+    /// Unrecorded: the path every entry had before sessions recorded.
+    plain,
+    /// Its host operations are logged.
+    record,
+    /// Refused: the caller returns `refuseEntry`'s status.
+    refused,
+
+    inline fn mode(comptime self: Admit) hostops.Mode {
+        return switch (self) {
+            .plain => .plain,
+            .record => .record,
+            .refused => unreachable,
+        };
+    }
+};
+
+/// Whether an entry made now is recorded: the session asked for it, the
+/// VM records, and no pure function is running (a replay calls the pure
+/// function again, which repeats what it does).
+inline fn recording(box: *const VmBox) bool {
+    return box.block.record and !box.block.pure and box.vm.effect_mode == .record;
+}
+
+/// `checkFatal` for an entry with a recorded path: one load and one mask
+/// when nothing refuses and nothing records.
+inline fn admit(box: *VmBox, comptime class: EntryClass) Admit {
+    if ((@as(u8, @bitCast(box.block)) & comptime blockMask(class, true)) == 0) return .plain;
+    return admitSlow(box, class);
+}
+
+noinline fn admitSlow(box: *VmBox, comptime class: EntryClass) Admit {
+    if ((@as(u8, @bitCast(box.block)) & comptime blockMask(class, false)) != 0) return .refused;
+    return if (recording(box)) .record else .plain;
+}
+
+/// Doc 86 §9.6: have the session's VM log what its host does
+/// (`hostops.zig`), or stop. The debug session's pump turns it on while it
+/// records; tests call it directly.
+pub fn setRecording(box: *VmBox, on: bool) void {
+    box.block.record = on;
 }
 
 /// The `mh_script` handle: a VM-owned program image (see file header). The
@@ -340,9 +397,12 @@ pub const ScriptBox = struct {
     image: Image,
 };
 
-/// A compiled root proto, and whether its code uses tasks (doc 73 §7.5).
+/// A compiled root proto, its index in `loaded_chunks` (what a recorded
+/// run names it by, doc 86 §9.6), and whether its code uses tasks (doc 73
+/// §7.5).
 const Image = struct {
     proto: *const Proto,
+    chunk: u32,
     uses_tasks: bool,
 };
 
@@ -446,10 +506,7 @@ inline fn vmIdle(box: *const VmBox) bool {
 /// the park iff idle. Callers with heap-value *arguments* must re-park them
 /// (`park`) immediately after this, before anything that can collect.
 fn parkClearIfIdle(box: *VmBox) void {
-    if (vmIdle(box)) {
-        box.vm.parked_inline_len = 0;
-        box.vm.parked_results.clearRetainingCapacity();
-    }
+    if (vmIdle(box)) hostops.clearPark(&box.vm);
 }
 
 /// Root a value in the park. Appending never triggers a collection (the GC
@@ -458,20 +515,109 @@ fn parkClearIfIdle(box: *VmBox) void {
 /// struct take the common 1–3 values of an entry (warm lines — see the
 /// `parked_inline` doc comment); the ArrayList is overflow only.
 fn park(box: *VmBox, v: Value) mh_status {
-    if (!v.isHeap()) return .ok;
-    const vm = &box.vm;
-    if (vm.parked_inline_len < vm.parked_inline.len) {
-        Value.storeWords(&vm.parked_inline[vm.parked_inline_len], v);
-        vm.parked_inline_len += 1;
-        return .ok;
-    }
-    vm.parked_results.append(vm.gpa, v) catch return oom(box);
+    hostops.park(&box.vm, v) catch return oom(box);
     return .ok;
 }
 
 fn oom(box: *VmBox) mh_status {
     setLastError(box, "out of memory");
     return .err_oom;
+}
+
+/// Doc 86 §9.6: a host operation that failed itself (`hostops.OpError`),
+/// as the entry's status. Nothing changed.
+noinline fn opFailed(box: *VmBox, e: hostops.OpError) mh_status {
+    switch (e) {
+        error.OutOfMemory => return oom(box),
+        error.EffectLogLimit => {
+            setLastError(box, "the debug session's effect log is full");
+            return .err_runtime;
+        },
+        // A replay calls the operations itself, never through an entry.
+        error.DebugRewind => {
+            setLastError(box, "a replay's rewind reached a host entry");
+            return .err_api;
+        },
+    }
+}
+
+/// What a guest-running host operation tells the box of a fault, while the
+/// faulting frames are live: `guestFault`'s rendering.
+fn faultSink(box: *VmBox) hostops.FaultSink {
+    return .{ .ctx = box, .fault = &sinkFault };
+}
+
+fn sinkFault(ctx: *anyopaque, vm: *Vm, err: interp.Error) void {
+    const box: *VmBox = @ptrCast(@alignCast(ctx));
+    std.debug.assert(vm == &box.vm);
+    // Not faults: their messages are set when they settle (`settled`).
+    if (err == error.Exit or err == error.DebugTerminated) return;
+    renderFault(box, err);
+}
+
+/// A guest-running host operation's outcome as the entry's status, with
+/// what `guestFault` does to the box for each, then `leave`.
+fn settled(box: *VmBox, out: hostops.Outcome) mh_status {
+    const vm = &box.vm;
+    const st: mh_status = switch (out.status) {
+        .ok => .ok,
+        .raised => .err_runtime,
+        .refused => .err_api,
+        .exit => blk: {
+            setLastErrorFmt(box, "the program called os.exit({d})", .{vm.exit_status});
+            // Nested (inside a callback): the exit goes on outward.
+            box.exit_pending = !vmIdle(box);
+            break :blk .exit;
+        },
+        .terminated => blk: {
+            setLastError(box, "the debugger ended the program");
+            box.block.terminate = true;
+            break :blk .terminated;
+        },
+        .fatal => blk: {
+            box.block.fatal = true;
+            break :blk if (out.err.? == error.OutOfMemory) .err_oom else .err_runtime;
+        },
+        .oom => oom(box),
+        .readonly, .compile_error => unreachable,
+    };
+    return leave(box, st);
+}
+
+/// Call `target(args...)` protected, as an entry does: unrecorded through
+/// `runProtected` (the caller parked `args`), recorded through
+/// `hostops.call`, which parks what it needs itself.
+fn callOp(box: *VmBox, comptime mode: hostops.Mode, target: hostops.Target, args: []const Value, results: []Value, nresults: *usize) mh_status {
+    const vm = &box.vm;
+    if (mode == .plain) {
+        const callee = switch (target) {
+            .value => |v| v,
+            .task => |f| vm.taskFn(f) catch |e| return leave(box, guestFault(box, vm.depth, vm.stack_top, e)),
+        };
+        return runProtected(box, callee, args, results, nresults);
+    }
+    nresults.* = 0;
+    const r = hostops.call(vm, mode, target, args, results, faultSink(box)) catch |e| return opFailed(box, e);
+    const st = settled(box, r.outcome);
+    if (st == .ok) nresults.* = r.produced;
+    return st;
+}
+
+/// `parkClear` for an entry's mode.
+inline fn parkClearOp(box: *VmBox, comptime mode: hostops.Mode) ?mh_status {
+    if (mode == .plain) {
+        parkClearIfIdle(box);
+        return null;
+    }
+    hostops.parkClear(&box.vm, mode) catch |e| return opFailed(box, e);
+    return null;
+}
+
+/// `park` for an entry's mode: a recorded entry parks only inside its
+/// operations, which a replay repeats, so the park stays the live run's.
+inline fn parkOp(box: *VmBox, comptime mode: hostops.Mode, v: Value) mh_status {
+    if (mode != .plain) return .ok;
+    return park(box, v);
 }
 
 /// Handle a fault from guest execution: render the located message while the
@@ -564,7 +710,7 @@ inline fn bumpEpoch(box: *VmBox) void {
 /// the host's outermost entry (doc 86 §9.4).
 /// One load and one mask whatever the class (doc 86 §9.6).
 inline fn checkFatal(box: *VmBox, comptime class: EntryClass) ?mh_status {
-    if ((@as(u8, @bitCast(box.block)) & comptime blockMask(class)) == 0) return null;
+    if ((@as(u8, @bitCast(box.block)) & comptime blockMask(class, false)) == 0) return null;
     return refuseEntry(box);
 }
 
@@ -843,8 +989,11 @@ pub export fn mh_mem_stats_get(vm: ?*VmBox, out: ?*mh_mem_stats) mh_status {
 pub export fn mh_collect(vm: ?*VmBox) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box, .value)) |s| return s;
-    box.vm.collect();
+    switch (admit(box, .value)) {
+        .refused => return refuseEntry(box),
+        .plain => box.vm.collect(),
+        .record => hostops.collect(&box.vm, .record) catch |e| return opFailed(box, e),
+    }
     return .ok;
 }
 
@@ -852,64 +1001,24 @@ pub export fn mh_collect(vm: ?*VmBox) mh_status {
 // compile / run / eval
 // ---------------------------------------------------------------------------
 
-/// Parse + compile into a VM-owned program image (the `load()` recipe:
-/// VM-unique proto ids, VM-lifetime chunk + source ownership). On
-/// `error.Compile` the diagnostics are already rendered into `last_error`.
-fn compileImage(box: *VmBox, src: []const u8, name: []const u8) error{ Compile, OutOfMemory }!Image {
+/// Parse + compile into a VM-owned program image (`hostops.compile`). Null
+/// when it does not compile, with the diagnostics rendered into
+/// `last_error`.
+fn compileImage(box: *VmBox, comptime mode: hostops.Mode, src: []const u8, name: []const u8) error{OutOfMemory}!?Image {
     const vm = &box.vm;
-    const owned = try vm.gpa.allocSentinel(u8, src.len, 0);
-    @memcpy(owned, src);
-
     var diags = diag.Diagnostics.init(vm.gpa);
     defer diags.deinit();
-
-    var tree = parser.parse(vm.gpa, owned, &diags) catch {
+    const c = try hostops.compile(vm, mode, src, name, &diags) orelse {
         setErrorFromDiags(box, &diags);
-        vm.gpa.free(owned);
-        return error.Compile;
+        return null;
     };
-    defer tree.deinit();
-    if (diags.hasErrors()) {
-        setErrorFromDiags(box, &diags);
-        vm.gpa.free(owned);
-        return error.Compile;
-    }
+    return .{ .proto = vm.loaded_chunks.items[c.index].chunk.proto, .chunk = c.index, .uses_tasks = c.uses_tasks };
+}
 
-    var chunk = compiler.compileWithOptions(vm.gpa, vm.heap, owned, tree.root, &diags, .{
-        .known_globals = &interp.builtin_global_names,
-        .id_base = vm.next_proto_id,
-        // Embedder chunks are vararg like `load()`ed ones (top-level `...`).
-        .vararg_root = true,
-        .chunk_name = name,
-    }) catch {
-        setErrorFromDiags(box, &diags);
-        vm.gpa.free(owned);
-        return error.Compile;
-    };
-    if (diags.hasErrors()) {
-        setErrorFromDiags(box, &diags);
-        chunk.deinit();
-        vm.gpa.free(owned);
-        return error.Compile;
-    }
-
-    // Name the top-level proto after the chunk, as `load()` does. Arena-owned,
-    // same as `load()`.
-    chunk.proto.name = chunk.arena.allocator().dupe(u8, name) catch {
-        chunk.deinit();
-        vm.gpa.free(owned);
-        return error.OutOfMemory;
-    };
-
-    // Ownership handoff — append-first, exactly like `load()` (on an append
-    // failure neither is VM-owned yet; after it, both are freed at deinit).
-    vm.appendLoadedChunk(.{ .chunk = chunk, .source = owned }) catch {
-        chunk.deinit();
-        vm.gpa.free(owned);
-        return error.OutOfMemory;
-    };
-    vm.next_proto_id += chunk.proto_count;
-    return .{ .proto = chunk.proto, .uses_tasks = chunk.uses_tasks };
+/// `mh_compile` and `mh_eval`'s compile, after the park clear.
+fn compileEntry(box: *VmBox, comptime mode: hostops.Mode, src: []const u8, name: []const u8) union(enum) { image: Image, status: mh_status } {
+    const image = compileImage(box, mode, src, if (name.len > 0) name else "chunk") catch return .{ .status = oom(box) };
+    return if (image) |img| .{ .image = img } else .{ .status = .err_compile };
 }
 
 fn setErrorFromDiags(box: *VmBox, diags: *const diag.Diagnostics) void {
@@ -930,16 +1039,14 @@ fn setErrorFromDiags(box: *VmBox, diags: *const diag.Diagnostics) void {
 /// no wait callback, so its awaits can hand `MH_WAITING` back. Either way
 /// the ready tasks then run, as the CLI's drain runs them; tasks still
 /// waiting on the host stay for `mh_tasks_run`.
-fn runImage(box: *VmBox, img: Image, results: []Value, nresults: *usize) mh_status {
-    const cl = box.vm.heap.newClosure(img.proto, 0) catch return oom(box);
-    const f = Value.heap(&cl.header);
-    if (img.uses_tasks and box.vm.host_wait == null) return runTask(box, .enter, f, &.{}, results, nresults);
-    const st = runProtected(box, f, &.{}, results, nresults);
-    const lib = box.vm.task_lib orelse return st;
-    if (st != .ok) return st;
+fn runImage(box: *VmBox, comptime mode: hostops.Mode, img: Image, results: []Value, nresults: *usize) mh_status {
+    nresults.* = 0;
+    const f = hostops.closure(&box.vm, mode, img.chunk) catch return oom(box);
+    if (img.uses_tasks and box.vm.host_wait == null) return runTask(box, mode, .enter, f, &.{}, results, nresults);
+    const st = callOp(box, mode, .{ .value = f }, &.{}, results, nresults);
+    if (box.vm.task_lib == null or st != .ok) return st;
     var n: usize = 0;
-    const tick = lib.get(Value.int(@intFromEnum(Vm.TaskFn.tick)));
-    const ts = runProtected(box, tick, &.{}, &.{}, &n);
+    const ts = callOp(box, mode, .{ .task = .tick }, &.{}, &.{}, &n);
     if (ts != .ok) nresults.* = 0;
     return ts;
 }
@@ -966,11 +1073,9 @@ const TaskBuf = struct {
 /// entry's outcome: `MH_OK` and the task's results, `MH_WAITING` and the
 /// task (in `results[0]`) while it waits, `MH_ERR_API` for no task. The
 /// caller has rooted `lead` and `args`.
-fn runTask(box: *VmBox, which: Vm.TaskFn, lead: Value, args: []const Value, results: []Value, nresults: *usize) mh_status {
-    const vm = &box.vm;
+fn runTask(box: *VmBox, comptime mode: hostops.Mode, which: Vm.TaskFn, lead: Value, args: []const Value, results: []Value, nresults: *usize) mh_status {
     nresults.* = 0;
-    if (park(box, lead) != .ok) return .err_oom;
-    const callee = vm.taskFn(which) catch |e| return leave(box, guestFault(box, vm.depth, vm.stack_top, e));
+    if (parkOp(box, mode, lead) != .ok) return .err_oom;
     var in_buf: TaskBuf = .{};
     defer in_buf.deinit(box);
     var out_buf: TaskBuf = .{};
@@ -980,7 +1085,7 @@ fn runTask(box: *VmBox, which: Vm.TaskFn, lead: Value, args: []const Value, resu
     in[0] = lead;
     @memcpy(in[1..], args);
     var got: usize = 0;
-    const st = runProtected(box, callee, in, out, &got);
+    const st = callOp(box, mode, .{ .task = which }, in, out, &got);
     if (st != .ok) return st;
     if (got == 0 or out[0].tag != .boolean) {
         setLastError(box, "not a task");
@@ -996,13 +1101,19 @@ pub export fn mh_compile(vm: ?*VmBox, src: mh_str, name: mh_str, out: ?**ScriptB
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box, .other)) |s| return s;
+    const a = admit(box, .other);
+    if (a == .refused) return refuseEntry(box);
     const src_bytes = strSlice(src) orelse return badStr(box);
     const name_bytes = strSlice(name) orelse return badStr(box);
-    parkClearIfIdle(box);
-    const image = compileImage(box, src_bytes, if (name_bytes.len > 0) name_bytes else "chunk") catch |e| switch (e) {
-        error.Compile => return .err_compile,
-        error.OutOfMemory => return oom(box),
+    const image = switch (a) {
+        .refused => unreachable,
+        inline else => |m| img: {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            switch (compileEntry(box, comptime m.mode(), src_bytes, name_bytes)) {
+                .image => |img| break :img img,
+                .status => |s| return s,
+            }
+        },
     };
     const sb = box.backing.create(ScriptBox) catch return oom(box);
     sb.* = .{ .owner = box, .image = image };
@@ -1023,13 +1134,19 @@ pub export fn mh_run(vm: ?*VmBox, script: ?*ScriptBox, results: ?[*]mh_value, ma
     const sb = script orelse return .err_api;
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box, .other)) |s| return s;
+    const a = admit(box, .other);
+    if (a == .refused) return refuseEntry(box);
     if (sb.owner != box) {
         setLastError(box, "script belongs to a different VM");
         return .err_api;
     }
-    parkClearIfIdle(box);
-    return runImage(box, sb.image, resultsSlice(results, max_results), nres);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            return runImage(box, comptime m.mode(), sb.image, resultsSlice(results, max_results), nres);
+        },
+    }
 }
 
 /// Doc 83 §8.3: the source formatter, no VM needed. `.ok` with the formatted
@@ -1084,15 +1201,21 @@ pub export fn mh_eval(vm: ?*VmBox, src: mh_str, name: mh_str, results: ?[*]mh_va
     bumpEpoch(box);
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box, .other)) |s| return s;
+    const a = admit(box, .other);
+    if (a == .refused) return refuseEntry(box);
     const src_bytes = strSlice(src) orelse return badStr(box);
     const name_bytes = strSlice(name) orelse return badStr(box);
-    parkClearIfIdle(box);
-    const image = compileImage(box, src_bytes, if (name_bytes.len > 0) name_bytes else "chunk") catch |e| switch (e) {
-        error.Compile => return .err_compile,
-        error.OutOfMemory => return oom(box),
-    };
-    return runImage(box, image, resultsSlice(results, max_results), nres);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            const image = switch (compileEntry(box, comptime m.mode(), src_bytes, name_bytes)) {
+                .image => |img| img,
+                .status => |s| return s,
+            };
+            return runImage(box, comptime m.mode(), image, resultsSlice(results, max_results), nres);
+        },
+    }
 }
 
 fn badStr(box: *VmBox) mh_status {
@@ -1124,10 +1247,14 @@ pub export fn mh_call(vm: ?*VmBox, callee: mh_value, args: ?[*]const mh_value, n
     bumpEpoch(box);
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box, .other)) |s| return s;
     // A null buffer already meant "no results" (`resultsSlice`); normalizing
     // here means no inner layer sees a null `results` with a nonzero length.
     const max = if (results == null) 0 else max_results;
+    switch (admit(box, .other)) {
+        .plain => {},
+        .refused => return refuseEntry(box),
+        .record => return hostcallRecorded(box, callee, args, nargs, results, max, nres),
+    }
     // Doc 73 §7.5: once the VM has the task library, a call may run as a task.
     if (box.vm.task_lib != null)
         return @call(.always_tail, hostcallTasks, .{ box, callee, args, nargs, results, max, nres });
@@ -1148,7 +1275,20 @@ fn hostcallTasks(vm: ?*VmBox, callee: mh_value, args: ?[*]const mh_value, nargs:
     parkClearIfIdle(box);
     if (park(box, cv) != .ok) return .err_oom;
     for (cargs) |*a| if (park(box, Value.loadWords(a)) != .ok) return .err_oom;
-    return runTask(box, .call, cv, cargs, resultsSlice(results, max_results), nresults.?);
+    return runTask(box, .plain, .call, cv, cargs, resultsSlice(results, max_results), nresults.?);
+}
+
+/// Doc 86 §9.6: `mh_call` while the session records. Every call goes
+/// through `hostops.call`, which logs it and runs an outermost closure call
+/// as a host entry a keyframe can be taken inside; a VM with the task
+/// library runs it as a task, as `hostcallTasks` does.
+noinline fn hostcallRecorded(box: *VmBox, callee: mh_value, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nres: *usize) mh_status {
+    const cv = fromC(callee) orelse return badValue(box);
+    const cargs = argsSlice(box, args, nargs) orelse return badValue(box);
+    if (parkClearOp(box, .record)) |s| return s;
+    const out = resultsSlice(results, max_results);
+    if (box.vm.task_lib != null and box.vm.host_wait == null) return runTask(box, .record, .call, cv, cargs, out, nres);
+    return callOp(box, .record, .{ .value = cv }, cargs, out, nres);
 }
 
 /// Doc 60 §6.1, for the differential tests: `mh_call` with H1 as its target
@@ -1308,18 +1448,26 @@ fn badValue(box: *VmBox) mh_status {
 
 /// `Vm.host_wait` for a registered `mh_wait_fn`: a failing status raises
 /// as a host function's does (`cHostCall`).
+///
+/// Doc 86 §9.6: while the session records, the call and what it ended with
+/// are logged (`host_call`, `host_return`), and what the host does inside
+/// it is logged between them.
 fn cWait(ctx: *anyopaque, vm: *Vm) anyerror!void {
     const box: *VmBox = @ptrCast(@alignCast(ctx));
     std.debug.assert(vm == &box.vm);
+    const rec = box.live == null and recording(box);
+    if (rec) try hostops.hostCall(vm, hostrec.wait_registration, &.{});
     const st = box.wait_fn.?(box, box.wait_userdata);
-    if (box.exit_pending) return error.Exit;
-    if (box.block.terminate) return error.DebugTerminated;
-    if (st != .ok) {
-        const msg: []const u8 = if (box.host_error.items.len > 0) box.host_error.items else "host wait error";
-        const e = vm.raiseLocatedError(msg, 1);
-        box.host_error.clearRetainingCapacity();
-        return e;
-    }
+    const r: HostResult = if (box.exit_pending)
+        .{ .outcome = .exit }
+    else if (box.block.terminate)
+        .{ .outcome = .terminated }
+    else if (st != .ok)
+        .{ .outcome = .failed }
+    else
+        .{ .outcome = .ok };
+    if (rec) hostops.hostReturn(vm, r.outcome, &.{}, hostMessage(box, r, "host wait error"));
+    _ = try hostResult(box, r, "host wait error");
 }
 
 /// Register (or, with a null `wait_fn`, clear) the host's wait. With one,
@@ -1329,10 +1477,12 @@ pub export fn mh_set_wait_fn(vm: ?*VmBox, wait_fn: ?mh_wait_fn, userdata: ?*anyo
     bumpEpoch(box);
     // Doc 86 §9.6: box-level state a replay does not repeat.
     if (box.block.pure) return refusePure(box);
+    const hw: ?*interp.HostWait = if (wait_fn != null) &box.host_wait else null;
+    if (recording(box)) hostops.setWait(&box.vm, .record, hw) catch |e| return opFailed(box, e);
     box.wait_fn = wait_fn;
     box.wait_userdata = userdata;
     box.host_wait = .{ .ctx = box, .wait = &cWait };
-    box.vm.host_wait = if (wait_fn != null) &box.host_wait else null;
+    box.vm.host_wait = hw;
     return .ok;
 }
 
@@ -1342,12 +1492,15 @@ pub export fn mh_pending_new(vm: ?*VmBox, out: ?*mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box, .other)) |s| return s;
-    parkClearIfIdle(box);
-    const callee = box.vm.taskFn(.pending) catch |e| return leave(box, guestFault(box, box.vm.depth, box.vm.stack_top, e));
     var r: [1]Value = undefined;
     var n: usize = 0;
-    const st = runProtected(box, callee, &.{}, &r, &n);
+    const st = switch (admit(box, .other)) {
+        .refused => return refuseEntry(box),
+        inline else => |m| st: {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            break :st callOp(box, comptime m.mode(), .{ .task = .pending }, &.{}, &r, &n);
+        },
+    };
     if (st != .ok) return st;
     std.debug.assert(n == 1);
     putC(o, r[0]);
@@ -1361,21 +1514,28 @@ pub export fn mh_pending_new(vm: ?*VmBox, out: ?*mh_value) mh_status {
 pub export fn mh_pending_settle(vm: ?*VmBox, op: mh_value, ok: c_int, values: ?[*]const mh_value, n: usize) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box, .other)) |s| return s;
+    const a = admit(box, .other);
+    if (a == .refused) return refuseEntry(box);
     const ov = fromC(op) orelse return badValue(box);
     const vals = argsSlice(box, values, n) orelse return badValue(box);
-    parkClearIfIdle(box);
-    if (park(box, ov) != .ok) return .err_oom;
-    for (vals) |*a| if (park(box, Value.loadWords(a)) != .ok) return .err_oom;
-    const callee = box.vm.taskFn(.settle) catch |e| return leave(box, guestFault(box, box.vm.depth, box.vm.stack_top, e));
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| return pendingSettle(box, comptime m.mode(), ov, ok != 0, vals),
+    }
+}
+
+fn pendingSettle(box: *VmBox, comptime mode: hostops.Mode, ov: Value, ok: bool, vals: []const Value) mh_status {
+    if (parkClearOp(box, mode)) |s| return s;
+    if (parkOp(box, mode, ov) != .ok) return .err_oom;
+    for (vals) |*a| if (parkOp(box, mode, Value.loadWords(a)) != .ok) return .err_oom;
     var in_buf: TaskBuf = .{};
     defer in_buf.deinit(box);
     const in = in_buf.get(box, vals.len + 2) orelse return oom(box);
     in[0] = ov;
-    in[1] = Value.boolean(ok != 0);
+    in[1] = Value.boolean(ok);
     @memcpy(in[2..], vals);
     var none: usize = 0;
-    return runProtected(box, callee, in, &.{}, &none);
+    return callOp(box, mode, .{ .task = .settle }, in, &.{}, &none);
 }
 
 /// Run the ready tasks, waiting on the host (with a wait callback) while
@@ -1384,12 +1544,18 @@ pub export fn mh_pending_settle(vm: ?*VmBox, op: mh_value, ok: c_int, values: ?[
 pub export fn mh_tasks_run(vm: ?*VmBox) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box, .other)) |s| return s;
-    const lib = box.vm.task_lib orelse return .ok;
-    parkClearIfIdle(box);
+    const a = admit(box, .other);
+    if (a == .refused) return refuseEntry(box);
+    if (box.vm.task_lib == null) return .ok;
     var r: [1]Value = undefined;
     var n: usize = 0;
-    const st = runProtected(box, lib.get(Value.int(@intFromEnum(Vm.TaskFn.tick))), &.{}, &r, &n);
+    const st = switch (a) {
+        .refused => unreachable,
+        inline else => |m| st: {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            break :st callOp(box, comptime m.mode(), .{ .task = .tick }, &.{}, &r, &n);
+        },
+    };
     if (st != .ok) return st;
     std.debug.assert(n == 1 and r[0].tag == .boolean);
     return if (r[0].payload.bits != 0) .ok else .waiting;
@@ -1403,14 +1569,20 @@ pub export fn mh_task_result(vm: ?*VmBox, task: mh_value, results: ?[*]mh_value,
     bumpEpoch(box);
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box, .other)) |s| return s;
+    const a = admit(box, .other);
+    if (a == .refused) return refuseEntry(box);
     const tv = fromC(task) orelse return badValue(box);
     if (box.vm.task_lib == null) {
         setLastError(box, "not a task");
         return .err_api;
     }
-    parkClearIfIdle(box);
-    return runTask(box, .result, tv, &.{}, resultsSlice(results, max_results), nres);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            return runTask(box, comptime m.mode(), .result, tv, &.{}, resultsSlice(results, max_results), nres);
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,12 +1669,16 @@ pub export fn mh_value_str(vm: ?*VmBox, v: mh_value, out: ?*mh_str) mh_status {
 pub export fn mh_string_new(vm: ?*VmBox, bytes: mh_str, out: ?*mh_value) mh_status {
     const box = vm orelse return .err_api;
     const o = out orelse return .err_api;
-    if (checkFatal(box, .value)) |s| return s;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
     const b = strSlice(bytes) orelse return badStr(box);
-    parkClearIfIdle(box);
-    const v = box.vm.heap.internValue(b) catch return oom(box);
-    if (park(box, v) != .ok) return .err_oom;
-    putC(o, v);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            putC(o, hostops.intern(&box.vm, comptime m.mode(), b) catch return oom(box));
+        },
+    }
     return .ok;
 }
 
@@ -1514,27 +1690,34 @@ pub export fn mh_global_get(vm: ?*VmBox, name: mh_str, out: ?*mh_value) mh_statu
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box, .value)) |s| return s;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
     const n = strSlice(name) orelse return badStr(box);
-    parkClearIfIdle(box);
-    const key = box.vm.heap.internValue(n) catch return oom(box);
-    const v = box.vm.globals.get(key);
-    if (park(box, v) != .ok) return .err_oom;
-    putC(o, v);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            putC(o, hostops.globalGet(&box.vm, comptime m.mode(), n) catch return oom(box));
+        },
+    }
     return .ok;
 }
 
 pub export fn mh_global_set(vm: ?*VmBox, name: mh_str, val: mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box, .value)) |s| return s;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
     const n = strSlice(name) orelse return badStr(box);
     const v = fromC(val) orelse return badValue(box);
     if (box.vm.globals.isReadonly()) return readonlyRefused(box);
-    parkClearIfIdle(box);
-    if (park(box, v) != .ok) return .err_oom;
-    const key = box.vm.heap.internValue(n) catch return oom(box);
-    box.vm.globals.set(box.vm.gpa, key, v) catch return oom(box);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            hostops.globalSet(&box.vm, comptime m.mode(), n, v) catch return oom(box);
+        },
+    }
     return .ok;
 }
 
@@ -1542,35 +1725,20 @@ pub export fn mh_global_set(vm: ?*VmBox, name: mh_str, val: mh_value) mh_status 
 // refs (generational, doc 59 §3.2)
 // ---------------------------------------------------------------------------
 
-inline fn refPack(idx: u32, gen: u32) u64 {
-    return (@as(u64, gen) << 32) | idx;
-}
-
 pub export fn mh_ref_create(vm: ?*VmBox, v: mh_value, out: ?*u64) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
     const val = fromC(v) orelse return badValue(box);
-    const vmi = &box.vm;
-    if (vmi.host_ref_free_list.pop()) |idx| {
-        const slot = &vmi.host_refs.items[idx];
-        slot.value = val;
-        o.* = refPack(idx, slot.generation);
-        return .ok;
+    switch (admit(box, .always)) {
+        .refused => unreachable,
+        inline else => |m| o.* = hostops.refCreate(&box.vm, comptime m.mode(), val) catch return oom(box),
     }
-    const idx: u32 = @intCast(vmi.host_refs.items.len);
-    vmi.host_refs.append(vmi.gpa, .{ .value = val, .generation = 0 }) catch return oom(box);
-    o.* = refPack(idx, 0);
     return .ok;
 }
 
 fn refSlot(box: *VmBox, ref: u64) ?*Vm.HostRefSlot {
-    const idx: usize = @as(u32, @truncate(ref));
-    const gen: u32 = @truncate(ref >> 32);
-    if (idx >= box.vm.host_refs.items.len) return null;
-    const slot = &box.vm.host_refs.items[idx];
-    if (slot.generation != gen) return null;
-    return slot;
+    return hostops.refSlot(&box.vm, ref);
 }
 
 /// Doc 63 §5.6 exempt: reads a host ref slot.
@@ -1586,10 +1754,16 @@ pub export fn mh_ref_free(vm: ?*VmBox, ref: u64) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const slot = refSlot(box, ref) orelse return staleRef(box);
-    slot.value = Value.nil(); // freed slots hold nil — no stale marks
-    slot.generation +%= 1; // stale refs now miss deterministically
-    const idx: u32 = @truncate(ref);
-    box.vm.host_ref_free_list.append(box.vm.gpa, idx) catch return oom(box);
+    return refFree(box, slot, ref);
+}
+
+/// Free the live ref `ref`, whose slot is `slot`, logged if the session
+/// records.
+inline fn refFree(box: *VmBox, slot: *Vm.HostRefSlot, ref: u64) mh_status {
+    switch (admit(box, .always)) {
+        .refused => unreachable,
+        inline else => |m| hostops.refFree(&box.vm, comptime m.mode(), slot, ref) catch |e| return opFailed(box, e),
+    }
     return .ok;
 }
 
@@ -1731,7 +1905,31 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
 /// Call `h`'s callback with `box` as its `mh_vm`: the registration's own
 /// box, or a scratch box a replay runs in (doc 86 §9.6).
 inline fn callIn(box: *VmBox, h: *Registration, args: []const Value, out: []Value) anyerror!usize {
-    const vm = &box.vm;
+    if (h.kind == .effect and box.live == null and recording(box)) return callEffectRecorded(box, h, args, out);
+    return hostResult(box, runHostFn(box, h, args, out), "host function error");
+}
+
+/// Doc 86 §9.6: an `MH_FN_EFFECT` function's call while the session
+/// records. The call and what it ended with are logged (`host_call`,
+/// `host_return`), and what the host does inside it is logged between them,
+/// so a replay repeats the call's effects without calling it.
+noinline fn callEffectRecorded(box: *VmBox, h: *Registration, args: []const Value, out: []Value) anyerror!usize {
+    const msg = "host function error";
+    try hostops.hostCall(&box.vm, h.id, args);
+    const r = runHostFn(box, h, args, out);
+    hostops.hostReturn(&box.vm, r.outcome, out[0..r.n], hostMessage(box, r, msg));
+    return hostResult(box, r, msg);
+}
+
+/// How a host callback ended, before it is turned into the call's result
+/// or error (`hostResult`).
+const HostResult = struct {
+    outcome: hostrec.HostOutcome,
+    /// The results it wrote, for `.ok`.
+    n: usize = 0,
+};
+
+inline fn runHostFn(box: *VmBox, h: *Registration, args: []const Value, out: []Value) HostResult {
     var nres: usize = 0;
     const st = if (h.kind == .pure) callPure(box, h, args, out, &nres) else h.cfn(
         box,
@@ -1745,22 +1943,39 @@ inline fn callIn(box: *VmBox, h: *Registration, args: []const Value, out: []Valu
     // Doc 65 §7: a nested entry hit `os.exit`; it ends this call's caller too,
     // whatever the callback returned. Not catchable, so it unwinds to the
     // outermost entry, which clears it.
-    if (box.exit_pending) return error.Exit;
+    if (box.exit_pending) return .{ .outcome = .exit };
     // Doc 86 §9.4: likewise a debugger's terminate a nested entry met.
-    if (box.block.terminate) return error.DebugTerminated;
-    if (st != .ok) {
-        const msg: []const u8 = if (box.host_error.items.len > 0) box.host_error.items else "host function error";
-        const e = vm.raiseLocatedError(msg, 1);
-        box.host_error.clearRetainingCapacity();
-        return e;
-    }
+    if (box.block.terminate) return .{ .outcome = .terminated };
+    if (st != .ok) return .{ .outcome = .failed };
     // Validate what the C side wrote before it becomes guest state.
     const n = @min(nres, out.len);
     const raw: [*]const mh_value = @ptrCast(out.ptr);
     for (raw[0..n]) |cv| {
-        if (fromC(cv) == null) return error.TypeError;
+        if (fromC(cv) == null) return .{ .outcome = .bad_result };
     }
-    return n;
+    return .{ .outcome = .ok, .n = n };
+}
+
+/// The message a failed callback raises: the one staged with
+/// `mh_error_set`, else `default`. Empty for any other outcome.
+inline fn hostMessage(box: *const VmBox, r: HostResult, comptime default: []const u8) []const u8 {
+    if (r.outcome != .failed) return "";
+    return if (box.host_error.items.len > 0) box.host_error.items else default;
+}
+
+/// A host callback's outcome as its result count or the error it raises.
+inline fn hostResult(box: *VmBox, r: HostResult, comptime default: []const u8) anyerror!usize {
+    switch (r.outcome) {
+        .ok => return r.n,
+        .exit => return error.Exit,
+        .terminated => return error.DebugTerminated,
+        .bad_result => return error.TypeError,
+        .failed => {
+            const e = box.vm.raiseLocatedError(hostMessage(box, r, default), 1);
+            box.host_error.clearRetainingCapacity();
+            return e;
+        },
+    }
 }
 
 /// Doc 86 §9.6: an `MH_FN_PURE` function's call, held to its contract
@@ -1910,7 +2125,8 @@ pub export fn mh_error_set(vm: ?*VmBox, msg: mh_str) void {
 pub export fn mh_register_fn(vm: ?*VmBox, name: mh_str, flags: u32, cfn: ?mh_host_fn, userdata: ?*anyopaque, destroy: ?mh_host_fn_destroy) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box, .other)) |s| return s;
+    const a = admit(box, .other);
+    if (a == .refused) return refuseEntry(box);
     const f = cfn orelse return .err_api;
     // Doc 86 §9.6: at most one flag, and no unknown bit.
     const kind: function.HostKind = switch (flags) {
@@ -1945,10 +2161,15 @@ pub export fn mh_register_fn(vm: ?*VmBox, name: mh_str, flags: u32, cfn: ?mh_hos
             return .err_api;
         }
     }
-    parkClearIfIdle(box);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| return registerFn(box, comptime m.mode(), n, kind, f, userdata, destroy),
+    }
+}
 
-    const vmi = &box.vm;
-    const gpa = vmi.gpa;
+fn registerFn(box: *VmBox, comptime mode: hostops.Mode, n: []const u8, kind: function.HostKind, f: mh_host_fn, userdata: ?*anyopaque, destroy: ?mh_host_fn_destroy) mh_status {
+    if (parkClearOp(box, mode)) |s| return s;
+    const gpa = box.vm.gpa;
 
     // Until the Native owns the binding, a failure frees what exists so
     // far; the registration is released (its slot freed) without running
@@ -1981,30 +2202,29 @@ pub export fn mh_register_fn(vm: ?*VmBox, name: mh_str, flags: u32, cfn: ?mh_hos
         .registration = reg.id,
         .kind = kind,
     };
-    const native = vmi.heap.newHostNative(binding) catch {
-        gpa.free(name_copy);
-        gpa.destroy(binding);
-        releaseRegistration(reg);
-        return oom(box);
-    };
-    // From here the Native owns the binding and the registration: any
+    // Once the Native exists it owns the binding and the registration: a
     // later failure leaves an unreferenced heap Native whose sweep runs the
     // embedder's destructor — no leak, no double free.
-    reg.user_destroy = destroy;
-
-    if (std.mem.indexOfScalar(u8, n, '.')) |dot| {
-        const mod = n[0..dot];
-        const field = n[dot + 1 ..];
-        const tbl = vmi.getOrCreateModuleTable(mod) catch return oom(box);
-        if (tbl.isReadonly()) return readonlyRefused(box);
-        const fkey = vmi.heap.internValue(field) catch return oom(box);
-        tbl.set(gpa, fkey, Value.heap(&native.header)) catch return oom(box);
-    } else {
-        if (vmi.globals.isReadonly()) return readonlyRefused(box);
-        const key = vmi.heap.internValue(n) catch return oom(box);
-        vmi.globals.set(gpa, key, Value.heap(&native.header)) catch return oom(box);
+    const r = hostops.register(&box.vm, mode, binding, n) catch {
+        reg.user_destroy = destroy;
+        return oom(box);
+    };
+    switch (r) {
+        .no_native => {
+            gpa.free(name_copy);
+            gpa.destroy(binding);
+            releaseRegistration(reg);
+            return oom(box);
+        },
+        .readonly => {
+            reg.user_destroy = destroy;
+            return readonlyRefused(box);
+        },
+        .ok => {
+            reg.user_destroy = destroy;
+            return .ok;
+        },
     }
-    return .ok;
 }
 
 fn nameCollision(box: *VmBox, name: []const u8) mh_status {
@@ -2017,12 +2237,18 @@ fn nameCollision(box: *VmBox, name: []const u8) mh_status {
 // ---------------------------------------------------------------------------
 
 /// Resolve a C value to a `*Table`, deflating a grid first (doc 14's gate:
-/// any bare host access sees real row tables, never `row_view`s).
-fn tableOf(box: *VmBox, v: Value) ?*Table {
+/// any bare host access sees real row tables, never `row_view`s). Null for
+/// a value that is not a table.
+fn tableOf(box: *VmBox, comptime mode: hostops.Mode, v: Value) hostops.OpError!?*Table {
     if (!v.isHeap() or v.heapType() != .table) return null;
     const t = Table.fromHeader(v.asHeap());
-    if (t.array.isGrid()) box.vm.heap.deflateGrid(t) catch return null;
+    try hostops.deflate(&box.vm, mode, t);
     return t;
+}
+
+fn notTable(box: *VmBox) mh_status {
+    setLastError(box, "value is not a table");
+    return .err_api;
 }
 
 /// Doc 63 §5.6 exempt: allocates an empty table (counted by the budget
@@ -2030,12 +2256,13 @@ fn tableOf(box: *VmBox, v: Value) ?*Table {
 pub export fn mh_table_new(vm: ?*VmBox, out: ?*mh_value) mh_status {
     const box = vm orelse return .err_api;
     const o = out orelse return .err_api;
-    if (checkFatal(box, .value)) |s| return s;
-    parkClearIfIdle(box);
-    const t = box.vm.heap.newTable() catch return oom(box);
-    const v = Value.heap(&t.header);
-    if (park(box, v) != .ok) return .err_oom;
-    putC(o, v);
+    switch (admit(box, .value)) {
+        .refused => return refuseEntry(box),
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            putC(o, hostops.tableNew(&box.vm, comptime m.mode()) catch return oom(box));
+        },
+    }
     return .ok;
 }
 
@@ -2043,9 +2270,11 @@ pub export fn mh_table_get(vm: ?*VmBox, tbl: mh_value, key: mh_value, out: ?*mh_
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box, .value)) |s| return s;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
     const tv = fromC(tbl) orelse return badValue(box);
     const kv = fromC(key) orelse return badValue(box);
+    if (a == .record) return tableGetRecorded(box, tv, kv, o);
     parkClearIfIdle(box);
     if (park(box, tv) != .ok) return .err_oom;
     if (park(box, kv) != .ok) return .err_oom;
@@ -2060,13 +2289,27 @@ pub export fn mh_table_get(vm: ?*VmBox, tbl: mh_value, key: mh_value, out: ?*mh_
     return st;
 }
 
+noinline fn tableGetRecorded(box: *VmBox, tv: Value, kv: Value, o: *mh_value) mh_status {
+    if (parkClearOp(box, .record)) |s| return s;
+    const out, const v = hostops.indexGet(&box.vm, .record, tv, kv, faultSink(box)) catch |e| return opFailed(box, e);
+    const st = settled(box, out);
+    if (st == .ok) putC(o, v);
+    return st;
+}
+
 pub export fn mh_table_set(vm: ?*VmBox, tbl: mh_value, key: mh_value, val: mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box, .value)) |s| return s;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
     const tv = fromC(tbl) orelse return badValue(box);
     const kv = fromC(key) orelse return badValue(box);
     const vv = fromC(val) orelse return badValue(box);
+    if (a == .record) {
+        if (parkClearOp(box, .record)) |s| return s;
+        const out = hostops.indexSet(&box.vm, .record, tv, kv, vv, faultSink(box)) catch |e| return opFailed(box, e);
+        return settled(box, out);
+    }
     parkClearIfIdle(box);
     if (park(box, tv) != .ok) return .err_oom;
     if (park(box, kv) != .ok) return .err_oom;
@@ -2083,9 +2326,9 @@ pub export fn mh_table_len(vm: ?*VmBox, tbl: mh_value, out: ?*i64) mh_status {
     bumpEpoch(box);
     const o = out orelse return .err_api;
     const tv = fromC(tbl) orelse return badValue(box);
-    const t = tableOf(box, tv) orelse {
-        setLastError(box, "value is not a table");
-        return .err_api;
+    const t = switch (admit(box, .always)) {
+        .refused => unreachable,
+        inline else => |m| (tableOf(box, comptime m.mode(), tv) catch |e| return opFailed(box, e)) orelse return notTable(box),
     };
     o.* = @intCast(t.length());
     return .ok;
@@ -2096,13 +2339,13 @@ pub export fn mh_table_metatable_get(vm: ?*VmBox, tbl: mh_value, out: ?*mh_value
     bumpEpoch(box);
     const o = out orelse return .err_api;
     const tv = fromC(tbl) orelse return badValue(box);
-    const t = tableOf(box, tv) orelse {
-        setLastError(box, "value is not a table");
-        return .err_api;
-    };
-    const v = if (t.metatable) |mt| Value.heap(&mt.header) else Value.nil();
-    if (park(box, v) != .ok) return .err_oom;
-    putC(o, v);
+    switch (admit(box, .always)) {
+        .refused => unreachable,
+        inline else => |m| {
+            const t = (tableOf(box, comptime m.mode(), tv) catch |e| return opFailed(box, e)) orelse return notTable(box);
+            putC(o, hostops.metatableGet(&box.vm, comptime m.mode(), t) catch return oom(box));
+        },
+    }
     return .ok;
 }
 
@@ -2112,23 +2355,24 @@ pub export fn mh_table_metatable_get(vm: ?*VmBox, tbl: mh_value, out: ?*mh_value
 pub export fn mh_table_metatable_set(vm: ?*VmBox, tbl: mh_value, mt: mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box, .value)) |s| return s;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
     const tv = fromC(tbl) orelse return badValue(box);
     const mv = fromC(mt) orelse return badValue(box);
-    const t = tableOf(box, tv) orelse {
-        setLastError(box, "value is not a table");
-        return .err_api;
-    };
-    if (t.isReadonly()) return readonlyRefused(box);
-    if (mv.isNil()) {
-        t.metatable = null;
-        return .ok;
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| return metatableSet(box, comptime m.mode(), tv, mv),
     }
-    const m = tableOf(box, mv) orelse {
+}
+
+fn metatableSet(box: *VmBox, comptime mode: hostops.Mode, tv: Value, mv: Value) mh_status {
+    const t = (tableOf(box, mode, tv) catch |e| return opFailed(box, e)) orelse return notTable(box);
+    if (t.isReadonly()) return readonlyRefused(box);
+    const m: ?*Table = if (mv.isNil()) null else (tableOf(box, mode, mv) catch |e| return opFailed(box, e)) orelse {
         setLastError(box, "metatable must be a table or nil");
         return .err_api;
     };
-    t.metatable = m;
+    hostops.metatableSet(&box.vm, mode, t, m) catch |e| return opFailed(box, e);
     return .ok;
 }
 
@@ -2140,63 +2384,31 @@ pub export fn mh_table_iter_new(vm: ?*VmBox, tbl: mh_value, out: ?**IterBox) mh_
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box, .value)) |s| return s;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
     const tv = fromC(tbl) orelse return badValue(box);
-    parkClearIfIdle(box);
-    if (park(box, tv) != .ok) return .err_oom;
-    const t = tableOf(box, tv) orelse {
-        setLastError(box, "value is not a table");
-        return .err_api;
-    };
-    const vmi = &box.vm;
-    const gpa = vmi.gpa;
-
-    // Materialize the deterministic key order once: array part ascending
-    // (identity keys `0..asize-1`, skipping nil holes — doc 18 slot0), then
-    // hash keys in canonical `key_order`. Keys land in a guest table rooted
-    // by a host ref, so ONE ref keeps the whole snapshot alive.
-    const kt = vmi.heap.newTable() catch return oom(box);
-    var kt_ref: u64 = 0;
-    if (mh_ref_create(box, toC(Value.heap(&kt.header)), &kt_ref) != .ok) return .err_oom;
-    var count: usize = 0;
-    {
-        var i: usize = 0;
-        const n = t.array.asize;
-        while (i < n) : (i += 1) {
-            const av = t.array.get(i);
-            if (av.isNil()) continue;
-            kt.set(gpa, Value.int(@intCast(count + 1)), Value.int(@intCast(i))) catch return iterOom(box, kt_ref);
-            count += 1;
-        }
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| return iterNew(box, comptime m.mode(), tv, o),
     }
-    {
-        const keys = gpa.alloc(Value, t.hash.count()) catch return iterOom(box, kt_ref);
-        defer gpa.free(keys);
-        var it = t.hash.iterator();
-        var i: usize = 0;
-        while (it.next()) |e| : (i += 1) keys[i] = e.key;
-        std.mem.sort(Value, keys, {}, key_order.less);
-        for (keys) |k| {
-            kt.set(gpa, Value.int(@intCast(count + 1)), k) catch return iterOom(box, kt_ref);
-            count += 1;
-        }
-    }
-    var tbl_ref: u64 = 0;
-    if (mh_ref_create(box, toC(tv), &tbl_ref) != .ok) return iterOom(box, kt_ref);
-
-    const ib = box.backing.create(IterBox) catch {
-        _ = mh_ref_free(box, kt_ref);
-        _ = mh_ref_free(box, tbl_ref);
-        return oom(box);
-    };
-    ib.* = .{ .owner = box, .tbl_ref = tbl_ref, .keys_ref = kt_ref, .len = count };
-    o.* = ib;
-    return .ok;
 }
 
-fn iterOom(box: *VmBox, kt_ref: u64) mh_status {
-    _ = mh_ref_free(box, kt_ref);
-    return oom(box);
+/// Materialize the key order (`hostops.iterNew`), then make the host's
+/// handle for it.
+fn iterNew(box: *VmBox, comptime mode: hostops.Mode, tv: Value, o: **IterBox) mh_status {
+    if (parkClearOp(box, mode)) |s| return s;
+    if (!tv.isHeap() or tv.heapType() != .table) return notTable(box);
+    const t = Table.fromHeader(tv.asHeap());
+    // Box-side, and first: once the refs exist, a failure here would have
+    // to free them again.
+    const ib = box.backing.create(IterBox) catch return oom(box);
+    const it = hostops.iterNew(&box.vm, mode, tv, t) catch {
+        box.backing.destroy(ib);
+        return oom(box);
+    };
+    ib.* = .{ .owner = box, .tbl_ref = it.tbl_ref, .keys_ref = it.keys_ref, .len = it.count };
+    o.* = ib;
+    return .ok;
 }
 
 /// Advance: writes the next live `(key, value)` pair and `*done = 0`, or
@@ -2213,29 +2425,33 @@ pub export fn mh_table_iter_next(vm: ?*VmBox, iter: ?*IterBox, key: ?*mh_value, 
         setLastError(box, "iterator belongs to a different VM");
         return .err_api;
     }
+    switch (admit(box, .always)) {
+        .refused => unreachable,
+        inline else => |m| return iterNext(box, comptime m.mode(), ib, ko, vo, do),
+    }
+}
+
+fn iterNext(box: *VmBox, comptime mode: hostops.Mode, ib: *IterBox, ko: *mh_value, vo: *mh_value, do: *c_int) mh_status {
     const tbl_slot = refSlot(box, ib.tbl_ref) orelse return staleRef(box);
     const keys_slot = refSlot(box, ib.keys_ref) orelse return staleRef(box);
-    const t = tableOf(box, tbl_slot.value) orelse return staleRef(box);
-    const kt = tableOf(box, keys_slot.value) orelse return staleRef(box);
-
-    while (ib.idx < ib.len) {
-        ib.idx += 1;
-        const k = kt.get(Value.int(@intCast(ib.idx)));
-        const v = t.get(k);
-        if (v.isNil()) continue; // deleted since iter_new
-        if (park(box, k) != .ok) return .err_oom;
-        if (park(box, v) != .ok) return .err_oom;
-        putC(ko, k);
-        putC(vo, v);
+    const t = (tableOf(box, mode, tbl_slot.value) catch |e| return opFailed(box, e)) orelse return staleRef(box);
+    const kt = (tableOf(box, mode, keys_slot.value) catch |e| return opFailed(box, e)) orelse return staleRef(box);
+    const refs: hostops.Iter = .{ .tbl_ref = ib.tbl_ref, .keys_ref = ib.keys_ref, .count = ib.len };
+    const pair = hostops.iterNext(&box.vm, mode, refs, t, kt, &ib.idx) catch return oom(box);
+    if (pair) |kv| {
+        putC(ko, kv[0]);
+        putC(vo, kv[1]);
         do.* = 0;
-        return .ok;
+    } else {
+        putC(ko, Value.nil());
+        putC(vo, Value.nil());
+        do.* = 1;
     }
-    putC(ko, Value.nil());
-    putC(vo, Value.nil());
-    do.* = 1;
     return .ok;
 }
 
+/// On a failure (the session could not log a free) the iterator is still
+/// valid, and may be freed again.
 pub export fn mh_table_iter_free(vm: ?*VmBox, iter: ?*IterBox) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
@@ -2244,8 +2460,15 @@ pub export fn mh_table_iter_free(vm: ?*VmBox, iter: ?*IterBox) mh_status {
         setLastError(box, "iterator belongs to a different VM");
         return .err_api;
     }
-    _ = mh_ref_free(box, ib.tbl_ref);
-    _ = mh_ref_free(box, ib.keys_ref);
+    // A ref already freed (by a failed free's first half) is skipped.
+    if (refSlot(box, ib.tbl_ref)) |slot| {
+        const st = refFree(box, slot, ib.tbl_ref);
+        if (st != .ok) return st;
+    }
+    if (refSlot(box, ib.keys_ref)) |slot| {
+        const st = refFree(box, slot, ib.keys_ref);
+        if (st != .ok) return st;
+    }
     box.backing.destroy(ib);
     return .ok;
 }
@@ -2471,6 +2694,7 @@ test {
     _ = @import("capi_pure_test.zig");
     _ = @import("capi_debug_test.zig");
     _ = @import("capi_scratch_test.zig");
+    _ = @import("capi_hostrec_test.zig");
     _ = debug_tcp;
     if (hostcall_asm) _ = @import("asm/offsets_x64.zig");
 }
