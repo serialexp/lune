@@ -16,6 +16,7 @@ const std = @import("std");
 const interp = @import("../interp.zig");
 const keyframeser = @import("../keyframeser.zig");
 const effectlog = @import("../effectlog.zig");
+const hostreplay = @import("../hostreplay.zig");
 
 const Allocator = std.mem.Allocator;
 const Vm = interp.Vm;
@@ -62,6 +63,10 @@ pub const Scratch = struct {
     ctx: *anyopaque,
     restore: *const fn (ctx: *anyopaque, gpa: Allocator, bytes: []const u8, program: keyframeser.Program, natives: keyframeser.NativeRegistry) keyframeser.RestoreError!*Vm,
     drop: *const fn (ctx: *anyopaque, vm: *Vm) void,
+    /// The host side of scratch VM `vm`, through which a replay performs
+    /// the host's records (`hostreplay.zig`). Null for a host that logs
+    /// none.
+    host: ?*const fn (ctx: *anyopaque, vm: *Vm) hostreplay.Host = null,
 };
 
 /// Where the run is, as history orders it (doc 86 §9.6): the step, then the

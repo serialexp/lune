@@ -61,6 +61,7 @@ const keyframeser = mahina.keyframeser;
 const history = mahina.debug.history;
 const hostops = mahina.hostops;
 const hostrec = mahina.hostrec;
+const hostreplay = mahina.hostreplay;
 
 const Pump = mahina.dap.pump.Pump;
 const debug_tcp = @import("debug_tcp.zig");
@@ -392,6 +393,9 @@ noinline fn admitSlow(box: *VmBox, comptime class: EntryClass) Admit {
 /// records; tests call it directly.
 pub fn setRecording(box: *VmBox, on: bool) void {
     box.block.record = on;
+    // Its effect functions and wait are logged too (`callEffectRecorded`,
+    // `cWait`), so they are no history barrier.
+    box.vm.host_flags.logged = on;
 }
 
 /// The `mh_script` handle: a VM-owned program image (see file header). The
@@ -1984,21 +1988,21 @@ inline fn hostResult(box: *VmBox, r: HostResult, comptime default: []const u8) a
 
 /// Doc 86 §9.6: an `MH_FN_PURE` function's call, held to its contract
 /// whether or not a debugger records: the box is in pure mode (only
-/// `.value` entries), guest code cannot run (`Vm.guest_calls_refused`),
+/// `.value` entries), guest code cannot run (`Vm.host_flags.guest_calls_refused`),
 /// and `mh_last_error` shows only the failures of the call's own API
 /// calls, the box's own message being put back afterwards. A pure
 /// function cannot run guest code, so it never nests; the saves are for
 /// the shape of the code, not for a case that occurs.
 noinline fn callPure(box: *VmBox, h: *Registration, args: []const Value, out: []Value, nres: *usize) mh_status {
     const was_pure = box.block.pure;
-    const was_refused = box.vm.guest_calls_refused;
+    const was_refused = box.vm.host_flags.guest_calls_refused;
     const outer_error = box.last_error;
     box.last_error = .empty;
     box.block.pure = true;
-    box.vm.guest_calls_refused = true;
+    box.vm.host_flags.guest_calls_refused = true;
     defer {
         box.block.pure = was_pure;
-        box.vm.guest_calls_refused = was_refused;
+        box.vm.host_flags.guest_calls_refused = was_refused;
         box.last_error.deinit(box.backing);
         box.last_error = outer_error;
     }
@@ -2021,7 +2025,7 @@ noinline fn callPure(box: *VmBox, h: *Registration, args: []const Value, out: []
 /// keyframe is restored into a scratch box of its own, whose host natives
 /// call `box`'s registrations with the scratch box as their `mh_vm`.
 pub fn scratchFor(box: *VmBox) history.Scratch {
-    return .{ .ctx = box, .restore = &scratchRestore, .drop = &scratchDrop };
+    return .{ .ctx = box, .restore = &scratchRestore, .drop = &scratchDrop, .host = &scratchHostFor };
 }
 
 fn scratchRestore(ctx: *anyopaque, gpa: std.mem.Allocator, bytes: []const u8, program: keyframeser.Program, natives: keyframeser.NativeRegistry) keyframeser.RestoreError!*Vm {
@@ -2047,6 +2051,11 @@ fn scratchRestore(ctx: *anyopaque, gpa: std.mem.Allocator, bytes: []const u8, pr
     sb.err_sink = io.Writer.Allocating.init(sb.tracking.allocator());
     sb.vm.out = &sb.out_sink.writer;
     sb.vm.err = &sb.err_sink.writer;
+    // Doc 86 §9.6: the live box's effect functions and wait are replayed
+    // from the log when it logs them; the wait a `set_wait` record or the
+    // keyframe installs is this box's own.
+    sb.vm.host_flags.logged = live.vm.host_flags.logged;
+    sb.host_wait = .{ .ctx = sb, .wait = &scratchWait };
     return &sb.vm;
 }
 
@@ -2071,8 +2080,11 @@ fn scratchDrop(_: *anyopaque, vm: *Vm) void {
 const ScratchHost = struct {
     /// Set for a pure registration only, the one kind a replay calls (the
     /// live run retains it while history reaches its Native). A replay
-    /// stops at any other kind before calling it (`Vm.callHostNative`).
+    /// performs an effect one's records (`scratchEffect`), and stops at a
+    /// plain one before calling it (`Vm.callHostNative`).
     reg: ?*Registration,
+    registration: u64,
+    kind: function.HostKind,
     box: *VmBox,
     gpa: std.mem.Allocator,
 };
@@ -2088,7 +2100,7 @@ fn scratchBind(ctx: *anyopaque, gpa: std.mem.Allocator, registration: u64, kind:
     if (kind == .pure and reg == null) return null;
     const sh = try gpa.create(ScratchHost);
     errdefer gpa.destroy(sh);
-    sh.* = .{ .reg = if (kind == .pure) reg else null, .box = sb, .gpa = gpa };
+    sh.* = .{ .reg = if (kind == .pure) reg else null, .registration = registration, .kind = kind, .box = sb, .gpa = gpa };
     // The name is seen only when the native is called (an argument error,
     // a traceback row), which a replay does only for a pure one.
     const name = try gpa.dupe(u8, if (reg) |r| r.name else "(released host function)");
@@ -2108,9 +2120,73 @@ fn scratchBind(ctx: *anyopaque, gpa: std.mem.Allocator, registration: u64, kind:
 fn scratchHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const sh: *ScratchHost = @ptrCast(@alignCast(ctx.?));
     std.debug.assert(@as(*Vm, @ptrCast(@alignCast(vm_opaque))) == &sh.box.vm);
-    const h = sh.reg.?;
-    std.debug.assert(h.kind == .pure);
-    return callIn(sh.box, h, args, out);
+    switch (sh.kind) {
+        .pure => {
+            const h = sh.reg.?;
+            std.debug.assert(h.kind == .pure);
+            return callIn(sh.box, h, args, out);
+        },
+        .effect => return scratchEffect(sh.box, sh.registration, args, out),
+        // Reached only with no session to stop the replay before the call.
+        .plain => return divergedIn(&sh.box.vm, "the guest called a host function that cannot be replayed (neither MH_FN_PURE nor MH_FN_EFFECT)"),
+    }
+}
+
+/// Doc 86 §9.6: the guest called an `MH_FN_EFFECT` function in a replay.
+/// It is not called: what the host did inside the live call is performed
+/// from the log, and the call returns what the live one returned.
+fn scratchEffect(sb: *VmBox, registration: u64, args: []const Value, out: []Value) anyerror!usize {
+    const vm = &sb.vm;
+    return switch (try hostreplay.hostCall(vm, scratchHost(sb), registration, args, out)) {
+        .diverged => |what| divergedIn(vm, what),
+        .returned => |r| replayedResult(vm, r.outcome, r.n, r.message),
+    };
+}
+
+/// `Vm.host_wait` of a scratch box: the live wait's call, replayed as an
+/// effect function's is.
+fn scratchWait(ctx: *anyopaque, vm: *Vm) anyerror!void {
+    const sb: *VmBox = @ptrCast(@alignCast(ctx));
+    std.debug.assert(vm == &sb.vm);
+    _ = switch (try hostreplay.hostCall(vm, scratchHost(sb), hostrec.wait_registration, &.{}, &.{})) {
+        .diverged => |what| return divergedIn(vm, what),
+        .returned => |r| try replayedResult(vm, r.outcome, r.n, r.message),
+    };
+}
+
+/// A replayed host call's outcome as its result count or the error it
+/// raises, as `hostResult` turned the live one's.
+fn replayedResult(vm: *Vm, outcome: hostrec.HostOutcome, n: usize, message: []const u8) anyerror!usize {
+    return switch (outcome) {
+        .ok => n,
+        .exit => error.Exit,
+        .terminated => error.DebugTerminated,
+        .bad_result => error.TypeError,
+        .failed => vm.raiseLocatedError(message, 1),
+    };
+}
+
+/// A replay inside guest code met a record it could not follow: the
+/// session ends the replay (`DebugHooks.diverged`); with none, it fails
+/// as a replay that met another effect does.
+fn divergedIn(vm: *Vm, what: []const u8) anyerror {
+    if (vm.debug) |d| if (d.diverged) |f| return f(d.ctx, vm, what);
+    return error.EffectKindMismatch;
+}
+
+/// What a replay needs of a scratch box (`hostreplay.Host`).
+fn scratchHost(sb: *VmBox) hostreplay.Host {
+    return .{ .ctx = sb, .bind = &scratchBind, .wait = &scratchWaitOf };
+}
+
+fn scratchWaitOf(ctx: *anyopaque) *interp.HostWait {
+    const sb: *VmBox = @ptrCast(@alignCast(ctx));
+    return &sb.host_wait;
+}
+
+/// `history.Scratch.host`: the host side of scratch VM `vm`.
+fn scratchHostFor(_: *anyopaque, vm: *Vm) hostreplay.Host {
+    return scratchHost(@fieldParentPtr("vm", vm));
 }
 
 fn scratchHostDestroy(ctx: ?*anyopaque) void {
@@ -2703,6 +2779,7 @@ test {
     _ = @import("capi_debug_test.zig");
     _ = @import("capi_scratch_test.zig");
     _ = @import("capi_hostrec_test.zig");
+    _ = @import("capi_hostreplay_test.zig");
     _ = debug_tcp;
     if (hostcall_asm) _ = @import("asm/offsets_x64.zig");
 }

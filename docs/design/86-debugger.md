@@ -236,7 +236,7 @@ everything inside them is checked.
       be registered; an effect or plain one may be gone, since a replay
       never calls it. The binding's destroy frees only its own context.
     - [x] The pure contract, enforced always (`EntryBlock.pure`,
-      `checkFatal`'s entry class, `callPure`, `Vm.guest_calls_refused`
+      `checkFatal`'s entry class, `callPure`, `Vm.host_flags.guest_calls_refused`
       and `Error.GuestCallRefused`). As built, `mh_debug_feed` and
       `mh_debug_close` stay allowed inside a pure function: a feeder may
       call them from another thread, and they touch only the pump's
@@ -2155,7 +2155,7 @@ none until P6c, and in P6b only tests record an embedded run.
     guest code (`mh_call`, `mh_run`, `mh_eval`, the task and pending
     entries), and a metamethod reached from `mh_table_get` or
     `mh_table_set` (refused on the metamethod path only, through
-    `Vm.guest_calls_refused`). Also refused: `mh_register_fn`,
+    `Vm.host_flags.guest_calls_refused`). Also refused: `mh_register_fn`,
     `mh_set_wait_fn` and the `mh_debug_*` entries, which change
     box-level state a scratch VM does not repeat (S8).
   - **Reads of box state** a scratch box cannot reproduce (C8):

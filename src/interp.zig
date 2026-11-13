@@ -166,7 +166,7 @@ pub const Error = error{
     /// which ends the scratch VM's `exec`; nothing resumes it.
     DebugRewind,
     /// Doc 86 §9.6: a call into guest code (a metamethod an embedder's
-    /// table get or set reached) while `Vm.guest_calls_refused` holds, that
+    /// table get or set reached) while `Vm.host_flags.guest_calls_refused` holds, that
     /// is, inside an `MH_FN_PURE` host function, which must be a leaf. It is
     /// raised before any frame is pushed and only ever reaches the C API
     /// entry the host function called, which returns `MH_ERR_API`; no guest
@@ -964,6 +964,11 @@ pub const DebugHooks = struct {
     /// error ends the call there: a replay whose call returned other than
     /// the live run's did.
     host_returned: ?*const fn (ctx: *anyopaque, vm: *Vm, binding: *const function.HostBinding, results: []const Value) Error!void = null,
+    /// A replay of an embedded VM's host records found the scratch VM doing
+    /// something else than the record says (doc 86 §9.6, `hostreplay.zig`),
+    /// inside guest code: `what` says what. The error it returns ends the
+    /// call (a replay's rewind).
+    diverged: ?*const fn (ctx: *anyopaque, vm: *Vm, what: []const u8) Error = null,
 
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
@@ -1072,6 +1077,21 @@ const MetamethodNames = struct {
     close: Value = Value.nil(),
 };
 
+/// Doc 86 §9.6: what an embedding host's calls into the VM may do. A
+/// packed byte in `Vm.host_flags`: a flag added here never reorders the
+/// Vm (its hot fields' offsets are pinned in `asm/offsets_x64.inc`).
+pub const HostFlags = packed struct(u8) {
+    /// The host logs what its `MH_FN_EFFECT` functions and its wait do (a
+    /// recording C API box, `capi.setRecording`), so under a debug session
+    /// neither is a history barrier: a replay performs the host's records
+    /// instead of calling them. A scratch VM has it as its live VM has.
+    logged: bool = false,
+    /// Set while an `MH_FN_PURE` host function runs. Any call into guest
+    /// code (`callValue`) then fails with `GuestCallRefused`.
+    guest_calls_refused: bool = false,
+    _pad: u6 = 0,
+};
+
 pub const Vm = struct {
     gpa: std.mem.Allocator,
     /// The object heap (strings, tables, closures, …). Owns every heap value a
@@ -1171,9 +1191,9 @@ pub const Vm = struct {
     /// history runs (`runHostEntry`, `resumeHostEntry`). Its own reentry is
     /// the one a keyframe may be taken inside (`canCaptureHere`).
     host_entry: ?HostEntry = null,
-    /// Doc 86 §9.6: set while an `MH_FN_PURE` host function runs. Any call
-    /// into guest code (`callValue`) then fails with `GuestCallRefused`.
-    guest_calls_refused: bool = false,
+    /// Doc 86 §9.6: what the embedding host's calls may do (`HostFlags`).
+    /// One byte, so the flags never move the Vm's hot fields.
+    host_flags: HostFlags = .{},
     /// The native `callValue` is running (`callNativeUnparked`), and the
     /// depth it runs at. A native called by a native has no Lua call site:
     /// while no frame has been pushed above it, error levels and
@@ -4084,7 +4104,8 @@ pub const Vm = struct {
     noinline fn callHostDebugged(self: *Vm, nat: *function.Native, args: []const Value, buf: []Value) Error![]const Value {
         const hb = nat.host.?;
         const d = self.debug.?;
-        const unrecorded = if (hb.kind == .pure) false else if (d.host_barrier) |f| try f(d.ctx, self, hb) else false;
+        const replayable = hb.kind == .pure or (hb.kind == .effect and self.host_flags.logged);
+        const unrecorded = if (replayable) false else if (d.host_barrier) |f| try f(d.ctx, self, hb) else false;
         const mode = self.effect_mode;
         if (unrecorded) self.effect_mode = .off;
         defer self.effect_mode = mode;
@@ -4184,7 +4205,7 @@ pub const Vm = struct {
         std.debug.assert(!self.reg_top_pending);
         if (self.final_cut != null) self.retireFinalCut(); // doc 21: host reentry reuses the stack
         if (self.native_reentry_depth >= max_native_reentry) return Error.StackOverflow;
-        if (self.guest_calls_refused) return Error.GuestCallRefused;
+        if (self.host_flags.guest_calls_refused) return Error.GuestCallRefused;
         self.native_reentry_depth += 1;
         defer self.native_reentry_depth -= 1;
         // Doc 63 §5.6: re-entry, including metamethod dispatch (`indexGet`'s
@@ -14838,9 +14859,10 @@ fn nativeHostWait(ctx: *anyopaque, args: []const Value) anyerror!Value {
         return Value.boolean(true);
     }
     const hw = vm.host_wait orelse return Value.boolean(false);
-    // Doc 86 §9.6: a replay cannot call the host's wait again; under a
-    // debug session that records, it is a barrier (P6c logs it instead).
-    if (vm.debug) |d| if (d.host_barrier) |f| {
+    // Doc 86 §9.6: a replay cannot call the host's wait again. A host that
+    // logs it (`host_flags.logged`) lets a replay perform its records instead;
+    // otherwise, under a debug session that records, it is a barrier.
+    if (!vm.host_flags.logged) if (vm.debug) |d| if (d.host_barrier) |f| {
         if (try f(d.ctx, vm, null)) {
             const mode = vm.effect_mode;
             vm.effect_mode = .off;

@@ -856,7 +856,7 @@ fn findProto(root: *const Proto, id: u32) ?*const Proto {
 /// chunk's tree (L-2). The id space is disjoint by construction (`load` offsets
 /// each loaded tree's ids by the running `next_proto_id`), so a `proto_id` matches
 /// exactly one proto. Static protos are checked first (the common case).
-fn resolveProto(root: *const Proto, vm: *Vm, id: u32) std.mem.Allocator.Error!?*const Proto {
+fn resolveProto(root: ?*const Proto, vm: *Vm, id: u32) std.mem.Allocator.Error!?*const Proto {
     // Doc 73: the frame a native-body coroutine runs its native from.
     if (id == coroutine.native_body_proto_id) return vm.nativeBodyProto() catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
@@ -864,20 +864,22 @@ fn resolveProto(root: *const Proto, vm: *Vm, id: u32) std.mem.Allocator.Error!?*
     };
     // Doc 68 §5.1: a resumable native's activation.
     if (native_act.kindOfId(id)) |kind| return native_act.protoOf(kind);
-    if (findProto(root, id)) |p| return p;
+    if (root) |r| if (findProto(r, id)) |p| return p;
     for (vm.loaded_chunks.items) |lc| if (findProto(lc.chunk.proto, id)) |p| return p;
     return null;
 }
 
 /// The root program's proto tree in `vm`: a source recompiled into it
-/// (`Vm.root_chunk`), or a constant-free image borrowed as is.
-fn recompileRoot(vm: *Vm, program: Program) RestoreError!*const Proto {
+/// (`Vm.root_chunk`), or a constant-free image borrowed as is; none for
+/// `Program.none`.
+fn recompileRoot(vm: *Vm, program: Program) RestoreError!?*const Proto {
     const src = switch (program) {
         .image => |p| {
             if (hasHeapConstants(p)) return error.ImageHasHeapConstants;
             return p;
         },
         .source => |s| s,
+        .none => return null,
     };
     const owned = try vm.gpa.dupeSentinel(u8, src.text, 0);
     var diags = diag.Diagnostics.init(vm.gpa);
@@ -917,8 +919,9 @@ fn hasHeapConstants(p: *const Proto) bool {
 /// and renames the root proto so post-restore faults match the live VM. A source
 /// that fails to recompile means a corrupt/incompatible snapshot. Ownership of the
 /// dup'd source mirrors `stdlib/load.zig`: exactly one freer on every path.
-fn recompileLoadedChunks(vm: *Vm, root: *const Proto, loaded: []const schema.LoadedChunk) RestoreError!void {
-    vm.seedProtoIds(root); // ids [0, countProtos(root)) belong to the static tree
+fn recompileLoadedChunks(vm: *Vm, root: ?*const Proto, loaded: []const schema.LoadedChunk) RestoreError!void {
+    // Ids [0, countProtos(root)) belong to the static tree, if there is one.
+    if (root) |r| vm.seedProtoIds(r);
     for (loaded) |lc| {
         const owned = try vm.gpa.dupeSentinel(u8, lc.source, 0);
 
@@ -1160,6 +1163,9 @@ pub const Program = union(enum) {
     /// constants (a hand-built structural test proto) is accepted, since a
     /// borrowed literal would live in another heap.
     image: *const Proto,
+    /// No root program: an embedded VM (doc 86 §9.6), whose code is all in
+    /// `loaded_chunks`, which the keyframe carries.
+    none,
 
     pub const Source = struct {
         text: []const u8,

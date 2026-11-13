@@ -166,6 +166,8 @@ pub const hostrec = @import("hostrec.zig");
 pub const hostops = @import("hostops.zig");
 /// Doc 86 §9.6: a scratch VM's object-id index.
 pub const idindex = @import("idindex.zig");
+/// Doc 86 §9.6: performing host records on a scratch VM.
+pub const hostreplay = @import("hostreplay.zig");
 
 /// Phase 7 (trace-iteration animation) — execution-log serialization: maps the
 /// IR-interpreter's per-trace execution logs (`execlog.TraceExecLog`) to/from their
@@ -250,6 +252,7 @@ test {
     _ = hostrec;
     _ = hostops;
     _ = idindex;
+    _ = hostreplay;
     _ = execlogser;
     _ = coverageser;
 }
