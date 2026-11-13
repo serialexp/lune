@@ -177,8 +177,9 @@ impl VmInner {
 
 impl Drop for VmInner {
     fn drop(&mut self) {
-        // Refcounting guarantees no Value/Script/callback is alive (they all
-        // hold an Rc), so the free cannot be refused for liveness reasons.
+        // Refcounting guarantees no Value or Script is alive (they hold an
+        // Rc; the VM's own callbacks hold a Weak), so the free cannot be
+        // refused for liveness reasons.
         unsafe {
             let _ = sys::mh_vm_free(self.raw);
         }
@@ -1075,7 +1076,7 @@ impl Vm {
     {
         let data = Box::new(CallbackData {
             f: Box::new(f),
-            inner: self.inner.clone(),
+            inner: Rc::downgrade(&self.inner),
         });
         let st = unsafe {
             sys::mh_register_fn(
@@ -1289,9 +1290,12 @@ impl Function {
 
 type HostClosure = Box<dyn Fn(&Vm, &[Value]) -> std::result::Result<Vec<Value>, String>>;
 
+/// A host function and the VM it belongs to. The VM owns this (the
+/// Native's userdata), so it holds the VM weakly: a strong `Rc` would keep
+/// the VM alive for as long as the VM keeps the Native, which is forever.
 struct CallbackData {
     f: HostClosure,
-    inner: Rc<VmInner>,
+    inner: std::rc::Weak<VmInner>,
 }
 
 unsafe extern "C" fn host_trampoline(
@@ -1304,7 +1308,10 @@ unsafe extern "C" fn host_trampoline(
     nresults: *mut usize,
 ) -> sys::mh_status {
     let data = &*(userdata as *const CallbackData);
-    let vm = Vm { inner: data.inner.clone() };
+    // Only something holding the VM can call into it, so the upgrade
+    // succeeds whenever the guest calls this.
+    let Some(inner) = data.inner.upgrade() else { return sys::MH_ERR_API };
+    let vm = Vm { inner };
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let raw_args = if nargs == 0 { &[][..] } else { std::slice::from_raw_parts(args, nargs) };

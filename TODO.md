@@ -26,14 +26,6 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 ## Bugs found reviewing the doc 86 P6b/P6c plan (noted 2026-11-14)
 
-- [ ] **The Rust crate never frees a VM that registered a function.**
-      `Vm::register_fn` (`embed/rust/mahina/src/lib.rs` ~1076) stores a
-      strong `Rc<VmInner>` in the callback's userdata, which the VM owns.
-      Registering puts the Native in globals, so the userdata lives as long
-      as the VM, the `Rc` never reaches zero, and `VmInner::drop` (and
-      `mh_vm_free`) never run. The wait callback already holds a `Weak`
-      (~1467); the host callbacks need the same. Found by Codex (doc 86
-      §14, round 4, finding 12). Planned as P6b's first item (§9.6).
 - [ ] **Object ids can wrap.** `Heap.next_obj_id` is a `u32` and
       `Heap.link` (`gc.zig` ~296) adds 1 with no exhaustion check: Safe
       builds trap after 2^32 allocations, and ReleaseFast wraps, so two

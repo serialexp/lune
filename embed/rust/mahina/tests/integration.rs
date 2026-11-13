@@ -14,6 +14,33 @@ fn eval_scalars() {
     assert!(vm.eval("return", "t").unwrap().is_empty());
 }
 
+/// Counts its drops: a closure that owns one shows when the VM released it.
+struct DropGuard(std::rc::Rc<std::cell::Cell<u32>>);
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+#[test]
+fn dropping_the_last_vm_frees_a_vm_that_registered_a_function() {
+    let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+    {
+        let vm = Vm::new().unwrap();
+        let guard = DropGuard(drops.clone());
+        vm.register_fn("probe", move |_vm, _args| {
+            let _ = &guard;
+            Ok(vec![])
+        })
+        .unwrap();
+        vm.eval("probe()", "t").unwrap();
+        assert_eq!(drops.get(), 0);
+    }
+    // `mh_vm_free` sweeps the Native, whose destroy drops the closure.
+    assert_eq!(drops.get(), 1);
+}
+
 #[test]
 fn format_normalizes_source_and_reports_syntax_errors() {
     assert_eq!(mahina::format("local x=1;").unwrap(), "local x = 1\n");
