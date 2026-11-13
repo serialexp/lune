@@ -1,8 +1,8 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–4 landed; Q5 (the cap cliff) and two follow-ups outstanding
+Status: partial — Phases 0–5 landed; Phase 6 (§7.3, Q5's answer) and two follow-ups outstanding
 Owner: Bart + agents
-Last updated: 2026-11-13
+Last updated: 2026-11-14
 
 ## Implementation status
 
@@ -105,14 +105,33 @@ inside them is checked.
   Adversarial rows added as `bench/resident_tenancy.lua`
   (`resident_many`, `resident_phase`, `resident_alternate`, hashgate
   digests for all three modes).
+- [x] **Q5 — the cliff past `RESIDENT_SET_CAP`.** Settled 2026-11-13 as
+  option (d), no fixed cap (§6 Q5, §7). Bart asked for second opinions:
+  Codex recommended (d) (Antigravity's quota was exhausted), and the
+  code confirmed its finding that the drain scans every published edge.
+- [x] **Phase 5 — the drain walks what fired.** §7.2, built as its "As
+  built" paragraph describes: metadata carries its set's index, the
+  epilogue links each edge into a per-call touched chain at its first
+  firing, the drain dedupes the chain to sets and visits only those, and
+  return evidence is a per-drain stamp on the parent trace. Cap still 8.
+  `--jit-debug` logs byte-identical with the old drain on all 69 board
+  rows. Measured against HEAD plus string `==` (instructions,
+  ReleaseFast): board geomean −0.089%; `resident_many` K = 1, 2, 4, 8 at
+  5.85, 5.80, 5.79, 5.78 G (5.75, 5.83, 6.06, 6.54 G before), K = 9
+  −7.34%, K = 12 −3.31%; resident_phase −10.97%, resident_many (K = 12)
+  −3.22%. Rows that fire promoted edges pay the one compare and branch per
+  firing §7.2 budgets: scimark-sparse +0.96%, scimark-fft +0.79%,
+  resident_alternate +1.29%, nsieve +0.48%, ray +0.46% (callgrind on fft:
+  the whole delta is native paths gaining 2 or 4 instructions; cycles
+  within noise). K = 1 is +1.67%: that compare (46 firings a call) and a
+  4-entry chain walk.
 
 ### Outstanding
 
-- [ ] **Q5 — the cliff past `RESIDENT_SET_CAP`.** With more per-call
-  cycles than slots, every held cycle runs at the pre-doc-88 per-call
-  cost, about 3–4× tier 0 (§5 "Results", (a)). Never worse than before
-  doc 88, but a program with 16 such cycles runs 2.4× slower than tier 0.
-  Options are in §6 Q5; Bart's call.
+- [ ] **Phase 6 — no fixed cap.** §7.3: admission without a slot count,
+  provenance verdict storage owned by `TraceState` and reserved at
+  publication, the notice list growable. Gate: `resident_many` flat from
+  K = 1 to K = 256.
 - [ ] **scimark-fft's second region and nsieve-bit-fp never span.** fft
   still runs 1,008 activation-scoped promotions and 1,007 demotions in a
   region that does not go resident; nsieve-bit-fp runs 2,452 of each and
@@ -528,7 +547,115 @@ kept as they were put.
    the sets a call actually touches, which removes the cliff at the cost
    of reworking the provenance sizing argument.
 
-## 7. References
+## 7. Past the cap (Phases 5–6)
+
+### 7.1 What the cap was really bounding
+
+§5 (a) shows the cliff, but the same table shows a second cost: at equal
+work `resident_many` goes from 5.75 G (K = 1) to 6.54 G (K = 8), +14%,
+with no held streak at all. `driveSilentBurst` is O(E + H·E) in the
+published edges E, not in what fired: `silentCellOwner` scans every
+metadata cell of every set to resolve each endpoint, the expansion and
+the totals walk every set and cell, `silentSiblingEvidence` scans every
+edge again for each fired sibling edge H, and `clearSilentSummaries`
+zeroes every summary. `prepareNativeEntry` walks every set on every
+native entry while an activation set is live. A resident set that does
+not fire still taxes every burst. A larger cap would move the cliff and
+raise that tax; replacement by heat would churn on round-robin. The
+coupling of per-call cost to global residency is the flaw, so the fix is
+a drain whose cost is in what fired (§6 Q5 (d)).
+
+### 7.2 Phase 5 — the drain walks what fired
+
+- **Metadata names its set.** `SilentExitMetadata` gains `set_id` and
+  `phase` (runtime-only; native never reads them) and `touched_next`
+  (native-written). A set's metadata slice is heap-owned and stable for
+  the set's life; set ids are never reused.
+- **Set id → index.** `NativePhysicalRegistry` keeps a map from set id
+  to its index in `promoted_sets`, maintained at the one append
+  (publication) and the one `swapRemove` (`demoteSetReason`). Owner
+  lookup, `demoteSetsTouching` and the pending-demotion drain resolve
+  through it instead of scanning.
+- **The touched chain.** `NativeResult` gains `silent_touched`, zeroed at
+  call entry with the other silent fields. The epilogue, when a cell's
+  `firings` becomes 1, pushes the metadata: `md.touched_next =
+  result.silent_touched; result.silent_touched = md`. One compare and
+  branch per firing; the push runs once per edge per call.
+- **The drain.** `driveSilentBurst` copies the chain into reusable
+  scratch, sorts it by `(set index, phase)` — storage order, so every
+  counter, credit and staged verdict comes out in the same order as
+  today — and runs the totals, the expansion and the per-set work over
+  it. Per-set aggregates are summed per run of equal set index.
+  Return evidence (`silentSiblingEvidence`) becomes one lookup into a
+  `(parent id, max last ordinal)` table built by a second sort of the
+  touched cells; only touched cells have a nonzero ordinal, so this is
+  exactly the old scan's answer. Clearing zeroes the touched cells and
+  unlinks the chain. The storage-consistency check covers touched sets.
+- **The entry sweep.** `prepareNativeEntry` walks a list of the live
+  activation sets' ids (at most a handful; the sweep keeps it at one at
+  native-call time) instead of every set.
+
+Cost after Phase 5: a burst is O(F log F + L) for F fired edges and L
+suffix rows, independent of idle residents; native entry is O(live
+activation sets). The F bound is `min(published edges, silent budget)`.
+
+Gate: since order is preserved, `--jit-debug` logs must be
+byte-identical with the Phase 4 binary on all board rows, and output
+digests unchanged. `resident_many` at K = 1..8 should flatten.
+
+**As built.** The plan above, built first, met the gate's order but not
+its cost: at K = 1 it was +6.6% against Phase 4, with `std.mem.sort`, the
+id-map lookup per chain entry and the per-parent sort as the extra work
+(callgrind, x86_64_v3 builds). Three changes took it out:
+
+- The metadata carries its set's **index** (`set_index`), not its id;
+  `demoteSetReason` rewrites the moved set's indices after its
+  `swapRemove`. Owner lookup checks the index is in range and that the
+  address is that set's own cell, so no map lookup runs in a drain. The id
+  → index map stays for `drainBarrierSlow`, `demoteSetsTouching` and the
+  entry sweep.
+- The drain works per **set**, not per edge. `collectTouched` dedupes the
+  chain to set indices with a per-set `drain_stamp`, and orders them by
+  index (one set needs no sort). The totals, the expansion and the clear
+  then scan each touched set's cells, skipping cells that did not fire,
+  just as the old drain did for every set. A cycle entered mid-ring
+  links its edges in rotated order, so sorting edges cost a sort every
+  burst. The check that every chain entry was a fired cell is a count:
+  fired cells across the touched sets must equal the chain length.
+- Return evidence is a **stamp on the parent trace**
+  (`TraceRecord.silent_latest_out`/`silent_latest_seq`), folded over the
+  fired cells and valid only for the current drain's sequence number, so
+  it is never cleared. That replaces the `(parent id, max ordinal)` table
+  and its sort.
+
+A burst is O(Σ touched sets' sizes + L), with no work for a set none of
+whose edges fired. The native side is as planned: one compare and branch
+per firing.
+
+### 7.3 Phase 6 — no fixed cap
+
+- Admission drops `residentSlotFree`/the cap test in `checkPromotable`;
+  `resident_occupied` goes away with it.
+- Provenance storage: `NativeCallProvenance.verdicts` (a stack array of
+  `PROVENANCE_VERDICT_CAP`) and `TraceState.silent_provenance` (inline)
+  move to `TraceState`-owned buffers. Per native call the merged verdicts
+  are at most H + (L − 1) ≤ F + 31, so a capacity of (published edges +
+  `LEDGER_CAP`) suffices; it is reserved at publication (a safe point,
+  where OOM fails the promotion closed), never during a call or a drain.
+  Capture and settle never overlap (settlement precedes the next native
+  entry; `drainBarrier` panics inside a replay walk), so one buffer
+  serves every origin.
+- The resident demotion notice list becomes a growable list reserved at
+  publication; the wake is idempotent, so the drain tolerates duplicates
+  and the dedupe scan goes.
+- Known O(R²) left, at publication only: each resident publication
+  rebuilds the topology, which re-proves every resident set (§3.4 "As
+  built"). Bounded by the number of publications, never per call;
+  measured by `resident_many` at K = 256.
+- Disuse eviction stays (Bart's Q3). Without a cap it no longer frees
+  slots; it reclaims a dead phase's sets and their region's quiet.
+
+## 8. References
 
 - `docs/design/52-recurrence-resident-promotion.md`: resident sets, the
   sentinel key, mixed support, the drain rules, the demotion notice.

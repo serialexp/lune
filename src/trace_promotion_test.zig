@@ -915,6 +915,7 @@ test "B-3b.4 region bridge promotes with frozen structural resume and rebuild de
         .cur_zero_run = oracle_accum.barren_run,
         .silent_cum = 3,
         .silent_last_cell = @intFromPtr(&set.metadata[link_phase]),
+        .silent_touched = touchFired(&state),
     }, &proto, &silent_completed, &silent_resume, &silent_hops, 8, .continuation_call, true, null);
     const silent_accum = state.region_policy.region_profit.get(key).?;
     try testing.expectEqual(oracle_bridge_hits, bridge.hit_count);
@@ -1505,6 +1506,7 @@ test "B-3b silent ordinary guard preserves M1 ramp deopt and prologue contracts"
         .silent_cell = @intFromPtr(&set.metadata[source_phase]),
         .silent_cum = 9,
         .silent_last_cell = @intFromPtr(&set.metadata[source_phase]),
+        .silent_touched = touchFired(&state),
     };
     const ramp_hits_before = ramp.hit_count;
     completed = 0;
@@ -1560,6 +1562,7 @@ test "B-3b silent ordinary guard preserves M1 ramp deopt and prologue contracts"
         .silent_cell = @intFromPtr(&set.metadata[source_phase]),
         .silent_cum = 9,
         .silent_last_cell = @intFromPtr(&set.metadata[source_phase]),
+        .silent_touched = touchFired(&state),
     };
     const prime_follows_before = state.prime_side_chain_follows;
     completed = 0;
@@ -2165,6 +2168,7 @@ test "B-3b.3 promoted native cycle drains exact accounting and off-cycle suffix"
         .cur_zero_run = 1,
         .silent_cum = 7,
         .silent_last_cell = @intFromPtr(&set.metadata[cont_phase]),
+        .silent_touched = touchFired(&state),
     };
     var suffix_completed: usize = 0;
     var suffix_resume: u32 = 0;
@@ -2216,6 +2220,7 @@ test "B-3b.3 promoted native cycle drains exact accounting and off-cycle suffix"
         .cur_zero_run = state.region_policy.region_profit.get(key).?.barren_run,
         .silent_cum = 7,
         .silent_last_cell = @intFromPtr(&set.metadata[cont_phase]),
+        .silent_touched = touchFired(&state),
     };
     suffix_completed = 0;
     suffix_resume = 0;
@@ -2324,6 +2329,7 @@ test "B-3d.2 repeated-parent set promotes, zero-evidence edges included, and an 
         .cur_zero_run = 3,
         .silent_cum = 6,
         .silent_last_cell = @intFromPtr(&set.metadata[p5_phase]),
+        .silent_touched = touchFired(&state),
     }, .continuation_call, &proto, &completed, &resume_pc_value, &hops, 8, true, null) orelse
         return error.TestUnexpectedResult;
     const result = switch (dir) {
@@ -2453,6 +2459,22 @@ test "doc 88 P3: with every resident slot taken, a parked proof re-promotes acti
 // ── Doc 88 Phase 0: one promotion candidate per region ───────────────────────
 
 /// Open a frozen activation of an installed region and make it the context.
+/// Doc 88 §7.2: the touched chain the silent epilogues write for a
+/// fabricated summary image — every cell with a firing, linked through its
+/// metadata. A test that hand-writes summary cells passes the head as
+/// `ExecResult.silent_touched`.
+fn touchFired(state: *TraceState) u64 {
+    var head: u64 = 0;
+    for (state.registry.native_physical.promoted_sets.items) |*set| {
+        for (set.summary, set.metadata) |cell, *md| {
+            if (cell.firings == 0) continue;
+            md.touched_next = head;
+            head = @intFromPtr(md);
+        }
+    }
+    return head;
+}
+
 fn openFrozenActivation(state: *TraceState, key: RegionKey) !void {
     try state.region_policy.region_profit.put(state.gpa, key, .{
         .root_frame_depth = 1,
@@ -3589,6 +3611,7 @@ test "doc 52 P1: resident slot accounting; per-RegionId dual-key backstop; mixed
         .cur_zero_run = 3,
         .silent_cum = 0,
         .silent_last_cell = @intFromPtr(&act_set.metadata[act_set.metadata.len - 1]),
+        .silent_touched = touchFired(&state),
     }, &proto, &completed, &resume_pc_value, &hops, 8, .continuation_call, true, null);
     switch (dir) {
         .return_result => {},

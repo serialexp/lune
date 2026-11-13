@@ -181,6 +181,9 @@ pub const PromotedSet = struct {
     /// Doc 88 §3.6: the registry's `disuse_clock` at the set's last firing
     /// (or its publication). Read only for resident sets.
     last_fired_clock: u64 = 0,
+    /// Doc 88 §7.2: the registry's `drain_seq` of the last drain whose
+    /// touched chain named this set — dedupes the chain's edges to sets.
+    drain_stamp: u64 = 0,
 
     /// Doc 52 P1: region-lifetime resident set (dormant region, no
     /// activation). Exempt from the activation sweep, the frozen-accumulator
@@ -205,6 +208,35 @@ pub const ParkedProof = struct {
     region_id: RegionId,
     edges: []PromotedEdge,
 };
+/// Doc 88 §7.2: what the touched chain of one native call names — the
+/// sets with at least one edge that fired, as indices into `promoted_sets`
+/// in storage order (the order the drain used to visit every set, so
+/// walking them changes no counter, credit or staged verdict), and how many
+/// edges the chain linked (one per fired edge; the drain checks it against
+/// the cells it finds fired).
+pub const TouchedSets = struct {
+    sets: []const u32,
+    edges: usize,
+};
+/// Doc 88 §7.2: fold one fired edge into its parent's
+/// `silent_latest_out` for drain `seq` — the latest ordinal of any edge that
+/// fired out of that trace in the call being drained (`silentSiblingEvidence`'s
+/// return evidence). A stamp from an earlier drain is stale, never cleared:
+/// the first fold of a drain overwrites it.
+pub fn noteFiringOutOfParent(edge: PromotedEdge, cell: nativegen.SilentSummaryCell, seq: u64) void {
+    const p = edge.parent;
+    if (p.silent_latest_seq != seq) {
+        p.silent_latest_seq = seq;
+        p.silent_latest_out = cell.last_ordinal;
+    } else {
+        p.silent_latest_out = @max(p.silent_latest_out, cell.last_ordinal);
+    }
+}
+/// The latest ordinal of any edge that fired out of `parent` in drain `seq`,
+/// or 0 (ordinals are one-based) when none did.
+pub fn latestFiringOutOf(parent: *const Trace, seq: u64) u64 {
+    return if (parent.silent_latest_seq == seq) parent.silent_latest_out else 0;
+}
 /// A deferred link teardown, ordered: a global one swallows a targeted one.
 /// One field, so `drainBarrier`'s inline gate and the quiet head path test
 /// "anything pending" with a single load.
@@ -322,6 +354,23 @@ pub const NativePhysicalRegistry = struct {
     /// keyed by `(trace, cell)` since doc 56 Phase 6 (`PromotedEdge.cell`);
     /// ids, rather than list indices, remain stable across swap-removal.
     promoted_cell_owners: std.AutoHashMapUnmanaged(CellKey, u32) = .empty,
+    /// Doc 88 §7.2: live set id → its index in `promoted_sets`, maintained at
+    /// the one append (`promoteSet`) and the one removal (`demoteSetReason`),
+    /// so a metadata cell, a cell owner or a queued demotion resolves to its
+    /// set without a scan.
+    set_index_by_id: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Doc 88 §7.2: ids of the live activation-scoped sets, the only sets
+    /// the native-entry sweep can demote (a handful at most; the sweep keeps
+    /// it at one at native-call time).
+    activation_set_ids: std.ArrayListUnmanaged(u32) = .empty,
+    /// Doc 88 §7.2: edges across every live set. A native call fires at most
+    /// this many distinct edges, so it sizes the drain's scratch.
+    published_edge_count: usize = 0,
+    /// Doc 88 §7.2: the drain's scratch — the call's touched sets —
+    /// reserved at publication to the live set count, so a drain never
+    /// allocates; `drain_seq` numbers the drains for `PromotedSet.drain_stamp`.
+    touched_scratch: std.ArrayListUnmanaged(u32) = .empty,
+    drain_seq: u64 = 0,
     next_promoted_set_id: u32 = 1,
     /// Doc 88 §3.1: candidate streaks live per region on `RegionDef`, and
     /// count only observations made under one value of this epoch. Every
@@ -426,13 +475,95 @@ pub const NativePhysicalRegistry = struct {
     pub fn cellIsPromoted(self: *const NativePhysicalRegistry, trace_id: u32, cell: u32) bool {
         return self.promoted_cell_owners.contains(.{ .trace_id = trace_id, .cell = cell });
     }
-    /// Clear every live set's per-call summary mailbox. Native epilogues only
-    /// add; the burst driver calls this once after consuming the complete
-    /// image — every live set, not just the entry one, or a second live set
-    /// that fused into the call would re-apply its work on its own next drain.
-    pub fn clearSilentSummaries(self: *NativePhysicalRegistry) void {
-        for (self.promoted_sets.items) |*c|
-            @memset(c.summary, std.mem.zeroes(nativegen.SilentSummaryCell));
+    /// Doc 88 §7.2: the live set with this id, by index.
+    pub fn setIndex(self: *const NativePhysicalRegistry, id: u32) ?usize {
+        return if (self.set_index_by_id.get(id)) |idx| idx else null;
+    }
+    /// Doc 88 §7.2: resolve a metadata address to its live set's index,
+    /// or null unless the address is exactly that set's cell for its phase.
+    pub fn metadataSetIndex(self: *const NativePhysicalRegistry, md: *const nativegen.SilentExitMetadata) ?usize {
+        const idx: usize = md.set_index;
+        if (idx >= self.promoted_sets.items.len) return null;
+        const set = &self.promoted_sets.items[idx];
+        if (md.phase >= set.metadata.len or &set.metadata[md.phase] != md) return null;
+        return idx;
+    }
+    /// Doc 88 §7.2: the sets named by the call whose touched chain starts
+    /// at `head` (`ExecResult.silent_touched`). Each chain entry is resolved
+    /// to its live set and checked to be that set's own cell; the entries
+    /// are deduped to sets by `drain_stamp` and the sets sorted into storage
+    /// order (usually there is one, and nothing to sort). Unlinks the chain
+    /// as it goes. The chain is native-written, so every inconsistency fails
+    /// closed; a chain longer than the published edge count (a cycle) cannot
+    /// loop forever.
+    pub fn collectTouched(self: *NativePhysicalRegistry, head: u64) TouchedSets {
+        self.touched_scratch.clearRetainingCapacity();
+        self.drain_seq += 1;
+        var edges: usize = 0;
+        var sorted = true;
+        var addr = head;
+        while (addr != 0) {
+            const md: *nativegen.SilentExitMetadata = @ptrFromInt(addr);
+            const idx = self.metadataSetIndex(md) orelse
+                @panic("silent touched chain: metadata is not a live set's cell");
+            if (edges == self.published_edge_count)
+                @panic("silent touched chain: more edges than are published");
+            edges += 1;
+            const set = &self.promoted_sets.items[idx];
+            if (set.drain_stamp != self.drain_seq) {
+                set.drain_stamp = self.drain_seq;
+                const items = self.touched_scratch.items;
+                // The chain is newest first, so storage order is descending.
+                if (items.len != 0 and items[items.len - 1] < idx) sorted = false;
+                self.touched_scratch.appendAssumeCapacity(@intCast(idx));
+            }
+            addr = md.touched_next;
+            md.touched_next = 0;
+        }
+        const sets = self.touched_scratch.items;
+        if (sets.len < 2) {
+            // Nothing to order.
+        } else if (sorted) {
+            std.mem.reverse(u32, sets);
+        } else {
+            std.sort.pdq(u32, sets, {}, std.sort.asc(u32));
+        }
+        return .{ .sets = sets, .edges = edges };
+    }
+    /// Doc 88 §7.2: stamp the parent of every edge that fired in a touched
+    /// set with the latest firing out of it in this drain
+    /// (`TraceRecord.silent_latest_out`, read by `latestFiringOutOfParent`).
+    /// Only a fired edge has a nonzero ordinal, so this is the same answer a
+    /// scan over every live cell gives.
+    pub fn stampLatestFiringsOutOfParents(self: *NativePhysicalRegistry, sets: []const u32) void {
+        for (sets) |si| {
+            const set = &self.promoted_sets.items[si];
+            for (set.edges, set.summary) |edge, cell| {
+                if (cell.firings != 0) noteFiringOutOfParent(edge, cell, self.drain_seq);
+            }
+        }
+    }
+    /// The latest firing out of `parent` in the current drain, once
+    /// `stampLatestFiringsOutOfParents` has run.
+    pub fn latestFiringOutOfParent(self: *const NativePhysicalRegistry, parent: *const Trace) u64 {
+        return latestFiringOutOf(parent, self.drain_seq);
+    }
+    /// Clear the per-call summary mailbox of every touched set. Native
+    /// epilogues only add; the burst driver calls this once after consuming
+    /// the complete image. A set no edge of which fired has all-zero cells
+    /// already (checked in safety builds).
+    pub fn clearTouchedSummaries(self: *NativePhysicalRegistry, sets: []const u32) void {
+        for (sets) |si| {
+            @memset(self.promoted_sets.items[si].summary, std.mem.zeroes(nativegen.SilentSummaryCell));
+        }
+        if (std.debug.runtime_safety) {
+            for (self.promoted_sets.items) |*c| {
+                for (c.summary, c.metadata) |cell, md| {
+                    std.debug.assert(cell.firings == 0 and cell.last_ordinal == 0);
+                    std.debug.assert(md.touched_next == 0);
+                }
+            }
+        }
     }
     /// Whether another resident set may be published (doc 88 §3.4:
     /// `RESIDENT_SET_CAP` live at once).
@@ -666,6 +797,20 @@ pub const NativePhysicalRegistry = struct {
         self.gpa.free(set.summary);
         self.gpa.free(set.metadata);
         _ = self.promoted_sets.swapRemove(idx);
+        // Doc 88 §7.2: the id → index map and the moved set's metadata
+        // follow the swap.
+        if (!self.set_index_by_id.remove(set.id)) @panic("demoteSet: set id not indexed");
+        if (idx < self.promoted_sets.items.len) {
+            const moved = &self.promoted_sets.items[idx];
+            self.set_index_by_id.getPtr(moved.id).?.* = @intCast(idx);
+            for (moved.metadata) |*md| md.set_index = @intCast(idx);
+        }
+        self.published_edge_count -= set.edges.len;
+        if (!isResidentKey(set.region_key)) {
+            const pos = std.mem.indexOfScalar(u32, self.activation_set_ids.items, set.id) orelse
+                @panic("demoteSet: activation set id not listed");
+            _ = self.activation_set_ids.swapRemove(pos);
+        }
         // Doc 52 P1: physical removal — decrement the keying count and, for a
         // resident set, record the notice so the coordinator re-earns the
         // recurrence proof (any demotion reason; the post-demotion world is a
@@ -700,13 +845,8 @@ pub const NativePhysicalRegistry = struct {
     /// `cell` is the physical slot (`PromotedEdge.cell`).
     pub fn demoteSetsTouching(self: *NativePhysicalRegistry, parent: *Trace, cell: u32) void {
         const id = self.promoted_cell_owners.get(.{ .trace_id = parent.id, .cell = cell }) orelse return;
-        for (self.promoted_sets.items, 0..) |set, i| {
-            if (set.id == id) {
-                self.demoteSetReason(i, .slot_mutation);
-                return;
-            }
-        }
-        @panic("demoteSetsTouching: owner names no live set");
+        const i = self.setIndex(id) orelse @panic("demoteSetsTouching: owner names no live set");
+        self.demoteSetReason(i, .slot_mutation);
     }
     pub fn demoteSetsTouchingTrace(self: *NativePhysicalRegistry, trace: *Trace) void {
         self.invalidatePromotionEvidence();
@@ -1083,10 +1223,16 @@ pub const NativePhysicalRegistry = struct {
                 // Doc 52 P1: residency is decided at promotion time, per set —
                 // resident edges neither advance nor reset the barren run.
                 .barren_exempt = @intFromBool(isResidentKey(region_key)),
+                // The index `appendAssumeCapacity` below gives the set.
+                .set_index = @intCast(self.promoted_sets.items.len),
+                .phase = @intCast(i),
             };
         }
 
         try self.promoted_sets.ensureUnusedCapacity(self.gpa, 1);
+        try self.set_index_by_id.ensureUnusedCapacity(self.gpa, 1);
+        if (!isResidentKey(region_key)) try self.activation_set_ids.ensureUnusedCapacity(self.gpa, 1);
+        try self.touched_scratch.ensureTotalCapacity(self.gpa, self.promoted_sets.items.len + 1);
         try self.promoted_cell_owners.ensureUnusedCapacity(self.gpa, @intCast(edges.len));
         // At most one queued id per live set. Reserve against the registry
         // size (not the pending list's current length, normally zero), so a
@@ -1111,6 +1257,9 @@ pub const NativePhysicalRegistry = struct {
             .{ .trace_id = edge.parent.id, .cell = edge.cell },
             id,
         );
+        self.set_index_by_id.putAssumeCapacityNoClobber(id, @intCast(self.promoted_sets.items.len - 1));
+        self.published_edge_count += owned_edges.len;
+        if (!isResidentKey(region_key)) self.activation_set_ids.appendAssumeCapacity(id);
         // Doc 52 P1: physical publication — the set is live as of the cell
         // writes above, so the keying count moves here (and only here).
         if (isResidentKey(region_key)) {
@@ -1324,12 +1473,7 @@ pub const NativePhysicalRegistry = struct {
     noinline fn drainBarrierSlow(self: *NativePhysicalRegistry, arena: *nativegen.McodeArena) bool {
         while (self.pending_demote.items.len > 0) {
             const pending = self.pending_demote.pop().?;
-            for (self.promoted_sets.items, 0..) |set, i| {
-                if (set.id == pending.id) {
-                    self.demoteSetReason(i, pending.reason);
-                    break;
-                }
-            }
+            if (self.setIndex(pending.id)) |i| self.demoteSetReason(i, pending.reason);
         }
         switch (self.pending_teardown) {
             .none => return false,
@@ -1348,6 +1492,9 @@ pub const NativePhysicalRegistry = struct {
         self.parked_proofs.deinit(self.gpa);
         self.promoted_cell_owners.deinit(self.gpa);
         self.promoted_sets.deinit(self.gpa);
+        self.set_index_by_id.deinit(self.gpa);
+        self.activation_set_ids.deinit(self.gpa);
+        self.touched_scratch.deinit(self.gpa);
     }
 };
 

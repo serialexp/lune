@@ -22,6 +22,7 @@ const irinterp = @import("irinterp.zig");
 const trace_exec = @import("trace_exec.zig");
 const jitdbg = @import("jitdbg.zig");
 const function = @import("function.zig");
+const native_physical = @import("trace_native_registry.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
 
@@ -913,16 +914,13 @@ pub const SilentCellOwner = struct { set: *const PromotedSet, phase: usize };
 /// and this resolver turns those measurements back into edges.
 pub fn silentCellOwner(self: *TraceState, cell_addr: u64) ?SilentCellOwner {
     if (cell_addr == 0) return null;
-    var found: ?SilentCellOwner = null;
-    for (self.registry.native_physical.promotedSets()) |*set| {
-        for (set.metadata, 0..) |*metadata, phase| {
-            if (@intFromPtr(metadata) != cell_addr) continue;
-            if (found != null)
-                @panic("driveSilentBurst: silent metadata cell is ambiguous");
-            found = .{ .set = set, .phase = phase };
-        }
-    }
-    return found;
+    // Doc 88 §7.2: the metadata names its set's index and its phase; prove
+    // the address is that set's own cell, instead of scanning every
+    // published edge.
+    const md: *const nativegen.SilentExitMetadata = @ptrFromInt(cell_addr);
+    const phys = &self.registry.native_physical;
+    const idx = phys.metadataSetIndex(md) orelse return null;
+    return .{ .set = &phys.promotedSets()[idx], .phase = md.phase };
 }
 
 pub const SilentSiblingEvidence = struct {
@@ -940,6 +938,12 @@ pub const SilentSiblingEvidence = struct {
 /// productive on the strength of progress that happened before its final,
 /// barren firing — under-reporting strikes and letting an unproductive handoff
 /// escape demotion.
+///
+/// Doc 88 §7.2: `latest_out_of_parent` is the latest ordinal of any edge
+/// that fired out of `parent_id` in this call (the parent's drain stamp,
+/// `latestFiringOutOfParent`).
+/// Only a fired edge has a nonzero ordinal, so it is exactly what the scan
+/// over every live cell found.
 ///
 /// B-3d (doc 17 §B3.16 D3, §B3.17 R3/R4): `returned_to_parent` is MEASURED, not
 /// reconstructed from a ring return distance. Ordinals are call-global and
@@ -962,21 +966,14 @@ pub fn silentSiblingEvidence(
     cell: nativegen.SilentSummaryCell,
     followed: u64,
     last_productive_ordinal: u64,
+    latest_out_of_parent: u64,
     parent_id: u32,
     suffix_rows: []const trace_exec.LedgerEntry,
 ) SilentSiblingEvidence {
+    _ = self;
     if (cell.last_ordinal == 0)
         @panic("driveSilentBurst: fired edge has no firing ordinal");
-    var returned = false;
-    for (self.registry.native_physical.promotedSets()) |*c| {
-        for (c.edges, c.summary) |other_edge, other_cell| {
-            if (other_edge.parent.id == parent_id and
-                other_cell.last_ordinal > cell.last_ordinal)
-            {
-                returned = true;
-            }
-        }
-    }
+    var returned = latest_out_of_parent > cell.last_ordinal;
     if (!returned) {
         for (suffix_rows) |row| {
             if (row.id == parent_id) {
@@ -1052,7 +1049,12 @@ pub fn driveSilentBurst(
         @panic("driveSilentBurst: silent terminal cell has no live promotion");
     const last_set = last_owner.set;
     const last_phase = last_owner.phase;
-    for (self.registry.native_physical.promotedSets()) |*c| {
+    // Doc 88 §7.2: everything below visits the sets the touched chain names,
+    // in storage order — never a set none of whose edges fired.
+    const phys = &self.registry.native_physical;
+    const touched = phys.collectTouched(result.silent_touched);
+    for (touched.sets) |si| {
+        const c = &phys.promotedSets()[si];
         if (c.edges.len == 0 or c.edges.len != c.summary.len or
             c.edges.len != c.metadata.len)
             @panic("driveSilentBurst: promoted set storage is inconsistent");
@@ -1068,12 +1070,28 @@ pub fn driveSilentBurst(
     // "did anything make progress at or after this firing" stays one comparison.
     var last_productive_ordinal: u64 = 0;
     var total_firings: u64 = 0;
-    for (self.registry.native_physical.promotedSets()) |*c| {
-        for (c.summary) |cell| {
+    var sibling_fired = false;
+    var fired_edges: usize = 0;
+    for (touched.sets) |si| {
+        const c = &phys.promotedSets()[si];
+        for (c.summary, c.edges) |cell, edge| {
             last_productive_ordinal = @max(last_productive_ordinal, cell.last_productive_ordinal);
             total_firings +|= cell.firings;
+            if (cell.firings == 0) continue;
+            fired_edges += 1;
+            if (edge.arm_kind == .sibling_handoff) sibling_fired = true;
         }
     }
+    // The chain links each edge at its first firing, exactly once.
+    if (fired_edges != touched.edges)
+        std.debug.panic(
+            "driveSilentBurst: {d} fired edges disagree with {d} touched-chain entries",
+            .{ fired_edges, touched.edges },
+        );
+    // Return evidence for the sibling verdicts: the latest firing out of
+    // each parent, stamped on the parent trace for this drain (only when
+    // needed).
+    if (sibling_fired) phys.stampLatestFiringsOutOfParents(touched.sets);
     // Every silent transition is owned by exactly one cell. Disagreement means
     // the epilogue ABI and this expansion have diverged — fail closed rather
     // than charge a real transition to the wrong edge.
@@ -1104,17 +1122,19 @@ pub fn driveSilentBurst(
     // sums) or measurement-carried (per-cell ordinals; one most-recent-firing
     // verdict per edge). Do not add order-sensitive derivation here — anything
     // that needs sequence must be measured into the cells by the epilogues.
-    for (self.registry.native_physical.promotedSets(), 0..) |*c, set_idx| {
+    // Doc 88 §7.2: the touched sets are in that same storage order, and a
+    // set none of whose edges fired is not among them.
+    for (touched.sets) |si| {
+        const set_idx: usize = si;
+        const c = &phys.promotedSets()[set_idx];
         var region_work: u64 = 0;
         var set_firings: u64 = 0;
-        var fired = false;
         for (c.edges, 0..) |edge, phase| {
             const cell = c.summary[phase];
             // An edge that never fired owes nothing: no work, no counters, and
             // (unlike the pre-round-6 form) no `accountLedgerRowsBulk` receipt
             // charging coverage to a trace that did not run in this call.
             if (cell.firings == 0) continue;
-            fired = true;
             const fires = cell.firings;
             set_firings +|= fires;
             // A rowless budget/barren return suppresses the final edge's jump to
@@ -1170,6 +1190,7 @@ pub fn driveSilentBurst(
                         cell,
                         followed,
                         last_productive_ordinal,
+                        phys.latestFiringOutOfParent(edge.parent),
                         edge.parent.id,
                         self.ledger_scratch[0..result.ledger_len],
                     );
@@ -1184,7 +1205,6 @@ pub fn driveSilentBurst(
                 .region_bridge => self.native_region_bridge_fused +|= followed,
             }
         }
-        if (!fired) continue;
         // Doc 52 P1 credit split — BOTH keyings, per fired set: every
         // suppressed silent transition is work the region machinery actually
         // delivered (a runtime round-trip avoided); lifetime payoff ledger
@@ -1202,7 +1222,7 @@ pub fn driveSilentBurst(
         // demotion funnels' job, not economics'. Doc 88 §3.6: the firing
         // keeps it clear of disuse eviction.
         if (c.isResident()) {
-            self.registry.native_physical.noteResidentFired(set_idx);
+            phys.noteResidentFired(set_idx);
             continue;
         }
         // Only a cycle that actually fired must be — and is — provably part of
@@ -1275,10 +1295,11 @@ pub fn driveSilentBurst(
         @panic("driveSilentBurst: terminal cell does not own the final ordinal");
 
     // Summary cells are a per-call mailbox. Native only adds; the driver
-    // clears after consuming the complete image. EVERY live set is cleared,
-    // not just the entry one — a second live set that fused into this call
-    // would otherwise re-apply its work on its own next drain.
-    self.registry.native_physical.clearSilentSummaries();
+    // clears after consuming the complete image. Every touched set is
+    // cleared, not just the entry one — a second live set that fused into
+    // this call would otherwise re-apply its work on its own next drain. A
+    // set none of whose edges fired is all-zero already (doc 88 §7.2).
+    phys.clearTouchedSummaries(touched.sets);
     self.silent_bursts_drained +|= 1;
     self.silent_transitions_total +|= result.silent_transitions;
     self.silent_hops_total +|= result.silent_transitions;

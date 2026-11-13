@@ -183,6 +183,9 @@ pub const ExecResult = struct {
     /// Round-6 exactness: the terminal edge is measured, never reconstructed from
     /// the transition count (see `TraceState.silentCellOwner`).
     silent_last_cell: u64 = 0,
+    /// Doc 88 §7.2: head of the call's touched chain (the metadata of every
+    /// promoted edge that fired, linked through `touched_next`).
+    silent_touched: u64 = 0,
     /// Doc 44 D11 / doc 54: how many REAL VM frames the native run pushed via
     /// the inline self-call push sequence, plus one credit per borrowed pop
     /// (see `popped_frames`). Nonzero breaks the old

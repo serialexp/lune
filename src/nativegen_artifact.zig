@@ -216,6 +216,13 @@ pub const NativeResult = extern struct {
     /// requires an empty ledger and no silent transition. Appended at the
     /// ABI tail (frozen-offset rule); scratch (not marshaled).
     exit_side_ok: u8,
+    /// Doc 88 §7.2: head of this call's touched chain — the
+    /// `*SilentExitMetadata` of every promoted edge that fired, linked
+    /// through `touched_next` by the silent epilogue at each edge's first
+    /// firing. The drain walks it instead of every published edge. Appended
+    /// at the ABI tail (frozen-offset rule); zero-init, marshaled into
+    /// `ExecResult.silent_touched`.
+    silent_touched: u64,
 };
 
 /// Host-staged bounds/state for a native call that may enter a promoted silent
@@ -272,6 +279,8 @@ comptime {
     std.debug.assert(@offsetOf(NativeResult, "sibling_hop_taken") == @offsetOf(NativeResult, "frame_motion_taken") + @sizeOf(u8));
     // Doc 56 Phase 4: the exit-side gate byte, same append-only rule.
     std.debug.assert(@offsetOf(NativeResult, "exit_side_ok") == @offsetOf(NativeResult, "sibling_hop_taken") + @sizeOf(u8));
+    // Doc 88 §7.2: the touched-chain head, same append-only rule.
+    std.debug.assert(@offsetOf(NativeResult, "silent_touched") == std.mem.alignForward(usize, @offsetOf(NativeResult, "exit_side_ok") + @sizeOf(u8), @alignOf(u64)));
 }
 
 /// Doc 54 P2: one per-slot hit-counter record — page-owned storage
@@ -363,7 +372,24 @@ pub const SilentExitMetadata = extern struct {
     /// and are provably harmless: every staged `cur_zero_run` is < the barren
     /// budget, and only an activation-edge increment can reach the bound.
     barren_exempt: u64,
+    /// Doc 88 §7.2: the next metadata in this call's touched chain
+    /// (`NativeResult.silent_touched`), written by the epilogue at the
+    /// edge's first firing and zeroed by the drain that walks it.
+    touched_next: u64 = 0,
+    /// Doc 88 §7.2: the owning promoted set's index in `promoted_sets` and
+    /// this edge's phase in it. Runtime-only (native never reads them): the
+    /// drain resolves a metadata address to its set by index, proven by the
+    /// set's own cell address, instead of scanning every set. The registry
+    /// rewrites the index when a demotion's swap-remove moves the set.
+    set_index: u32 = 0,
+    phase: u32 = 0,
 };
+
+comptime {
+    // The epilogue addresses `touched_next` by offset; the fields before it
+    // are the frozen B-3a transport.
+    std.debug.assert(@offsetOf(SilentExitMetadata, "touched_next") == 5 * @sizeOf(u64));
+}
 
 /// `exit_side` (doc 56 Phase 6): the silent switch of an exit adapter. Its
 /// site lives on the adapter's own page (`ExitAdapter.site`), and its data
@@ -822,6 +848,7 @@ pub const CompiledTrace = struct {
         result.cur_zero_run = silent.cur_zero_run;
         result.silent_cum = 0;
         result.silent_last_cell = 0;
+        result.silent_touched = 0;
         result.pushed_frames = 0;
         result.popped_frames = 0;
         result.snapshot_id = 0;
@@ -978,6 +1005,7 @@ pub const CompiledTrace = struct {
             .cur_zero_run = result.cur_zero_run,
             .silent_cum = result.silent_cum,
             .silent_last_cell = result.silent_last_cell,
+            .silent_touched = result.silent_touched,
             .pushed_frames = result.pushed_frames,
             .popped_frames = result.popped_frames,
             .snapshot_id = result.snapshot_id,

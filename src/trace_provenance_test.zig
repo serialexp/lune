@@ -15,6 +15,7 @@ const io = @import("io.zig");
 const tropt = @import("tropt.zig");
 const execlog = @import("execlog.zig");
 const nativegen = @import("nativegen.zig");
+const native_physical = @import("trace_native_registry.zig");
 const irinterp = @import("irinterp.zig");
 const trace_exec = @import("trace_exec.zig");
 const jitdbg = @import("jitdbg.zig");
@@ -621,6 +622,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
         },
         1, // followed
         1, // call-global last productive ordinal
+        2, // the latest firing out of P is this edge's own
         parent.id,
         &.{}, // no reporting suffix
     );
@@ -672,33 +674,40 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     // epilogues would have written for a repeated-parent set: P→C fired at
     // ordinal 1, P.exit1→X fired at ordinal 3 — that later firing out of P IS
     // the arrival evidence the ring's return distance used to reconstruct.
-    var fab_edges = [_]PromotedEdge{
+    const fab_edges = [_]PromotedEdge{
         silent_edge,
         .{ .parent = &parent, .exit = 1, .kind = .deopt, .child = &x, .arm_kind = .ordinary_guard, .resume_pc = x.code.anchor.pc, .cell = 1 },
     };
-    var fab_summary = [_]nativegen.SilentSummaryCell{
+    const fab_summary = [_]nativegen.SilentSummaryCell{
         .{ .region_work = 0, .selection_work = 0, .qualifying_rows = 0, .productive_firings = 0, .last_local = 0, .last_productive_ordinal = 0, .firings = 1, .last_ordinal = 1 },
         .{ .region_work = 0, .selection_work = 0, .qualifying_rows = 0, .productive_firings = 0, .last_local = 0, .last_productive_ordinal = 0, .firings = 1, .last_ordinal = 3 },
     };
-    var fab_metadata: [2]nativegen.SilentExitMetadata = undefined;
-    try state.registry.native_physical.promoted_sets.append(gpa, .{
-        .edges = &fab_edges,
-        .summary = &fab_summary,
-        .metadata = &fab_metadata,
-        .region_key = .{ .region_id = @enumFromInt(0), .activation = 0 },
-        .id = 999,
-    });
+    // Doc 88 §7.2: the drain folds every fired cell into its parent's stamp
+    // for the drain — the same answer the scan over every live cell gave. A
+    // trace no fired edge leaves reads 0, and so does a stamp from an
+    // earlier drain.
+    const fab_seq: u64 = 7;
+    for (fab_edges, fab_summary) |e, cell| native_physical.noteFiringOutOfParent(e, cell, fab_seq);
+    const latest_out_of_p = native_physical.latestFiringOutOf(&parent, fab_seq);
+    try testing.expectEqual(@as(u64, 3), latest_out_of_p);
+    try testing.expectEqual(@as(u64, 0), native_physical.latestFiringOutOf(&x, fab_seq));
+    try testing.expectEqual(@as(u64, 0), native_physical.latestFiringOutOf(&parent, fab_seq + 1));
+    // The next drain's first fold overwrites the stale stamp.
+    native_physical.noteFiringOutOfParent(fab_edges[0], fab_summary[0], fab_seq + 1);
+    try testing.expectEqual(@as(u64, 1), native_physical.latestFiringOutOf(&parent, fab_seq + 1));
+    defer parent.silent_latest_seq = 0;
     const repeated_evidence = state.silentSiblingEvidence(
         fab_summary[0],
         1, // followed
         0, // no productive transition anywhere in the call
+        latest_out_of_p,
         parent.id,
         &.{},
     );
     try testing.expect(repeated_evidence.returned_to_parent);
     // Self-semantics (R3): the firing under judgment is never its own return
     // evidence — the LATEST firing out of P (ordinal 3) has no later arrival.
-    const latest_evidence = state.silentSiblingEvidence(fab_summary[1], 1, 0, parent.id, &.{});
+    const latest_evidence = state.silentSiblingEvidence(fab_summary[1], 1, 0, latest_out_of_p, parent.id, &.{});
     try testing.expect(!latest_evidence.returned_to_parent);
     // Suffix disjunct + R4 arrival ownership: a suffix row owned by P counts as
     // a return, and a `.prologue_fail` row's owner is `row.id` — the trace whose
@@ -706,9 +715,8 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     const suffix_arrival = [_]trace_exec.LedgerEntry{
         .{ .cum = 0, .id = parent.id, .exit = 0, .reason = .normal, .kind = .prologue_fail, .outcome = .normal },
     };
-    const suffix_evidence = state.silentSiblingEvidence(fab_summary[1], 1, 0, parent.id, &suffix_arrival);
+    const suffix_evidence = state.silentSiblingEvidence(fab_summary[1], 1, 0, latest_out_of_p, parent.id, &suffix_arrival);
     try testing.expect(suffix_evidence.returned_to_parent);
-    _ = state.registry.native_physical.promoted_sets.pop();
     state.provenance_edges.items[0].strikes = 0;
     state.stageSilentSiblingProvenance(
         silent_edge,

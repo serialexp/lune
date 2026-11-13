@@ -97,6 +97,15 @@ pub const TraceRecord = struct {
     bridge_decline_gen: u32 = 0,
     /// `region_context.call_seq` the memo was stamped under.
     bridge_decline_seq: u64 = 0,
+    /// Doc 88 §7.2: drain scratch — the latest silent-transition ordinal of
+    /// any promoted edge that fired out of this trace in the native call
+    /// being drained (`silentSiblingEvidence`'s return evidence), valid only
+    /// while `silent_latest_seq` equals the registry's `drain_seq`; a stamp
+    /// from an earlier drain reads as 0 and is never cleared
+    /// (`native_physical.noteFiringOutOfParent`). Runtime-only — not
+    /// serialized.
+    silent_latest_out: u64 = 0,
+    silent_latest_seq: u64 = 0,
 
     /// The registry's per-anchor list (`TraceRegistry.by_anchor`): the
     /// neighbouring published traces at this record's anchor, in cache order.

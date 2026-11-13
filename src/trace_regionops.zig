@@ -452,15 +452,19 @@ pub inline fn prepareNativeEntry(self: *TraceState) void {
     // construction), so with only resident sets live there is nothing to
     // sweep and activation resolution is skipped entirely — the count cache
     // keeps this the same one-branch fast path.
-    if (self.registry.native_physical.activation_set_count == 0) return;
+    const phys = &self.registry.native_physical;
+    if (phys.activation_set_count == 0) return;
     const active = if (self.region_policy.regionContext()) |ctx| self.activeRegionFor(ctx.call_seq) else null;
-    var i = self.registry.native_physical.promotedSets().len;
+    // Doc 88 §7.2: only activation sets, never the residents. Backwards: a
+    // demotion swap-removes its id, moving an already-visited one into `i`.
+    var i = phys.activation_set_ids.items.len;
     while (i > 0) {
         i -= 1;
-        const set = &self.registry.native_physical.promotedSets()[i];
-        if (set.isResident()) continue;
+        const idx = phys.setIndex(phys.activation_set_ids.items[i]) orelse
+            @panic("prepareNativeEntry: activation set id not indexed");
+        const set = &phys.promotedSets()[idx];
         if (active == null or !std.meta.eql(set.region_key, active.?))
-            self.demoteSetReason(i, .activation);
+            self.demoteSetReason(idx, .activation);
     }
 }
 

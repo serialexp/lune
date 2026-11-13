@@ -1574,6 +1574,16 @@ pub fn emitSilentEpilogue(a: *x64.Assembler, kind: SilentSiteKind, metadata_cell
     // r9 = this firing's one-based silent-transition ordinal (the counter at
     // `silent_transitions` is bumped at the tail, after the kind switch).
     try a.incMemQword(.rcx, @offsetOf(SilentSummaryCell, "firings"));
+    // Doc 88 §7.2: the edge's first firing in this call links its metadata
+    // into the touched chain, so the drain visits only the edges that fired.
+    // rax = metadata, rcx = its summary cell; r9 is reloaded just below.
+    const touched_done = try a.label();
+    try a.cmpQwordMemImm8(.rcx, @offsetOf(SilentSummaryCell, "firings"), 1);
+    try a.jcc(.ne, touched_done);
+    try a.movRegMem(.r9, .rdx, @offsetOf(NativeResult, "silent_touched"));
+    try a.movMemReg(.rax, @offsetOf(SilentExitMetadata, "touched_next"), .r9);
+    try a.movMemReg(.rdx, @offsetOf(NativeResult, "silent_touched"), .rax);
+    a.bind(touched_done);
     try a.movRegMem(.r9, .rdx, @offsetOf(NativeResult, "silent_transitions"));
     try a.incReg(.r9);
     try a.movMemReg(.rcx, @offsetOf(SilentSummaryCell, "last_ordinal"), .r9);
