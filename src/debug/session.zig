@@ -75,17 +75,31 @@ pub const Reason = enum {
     ended,
 };
 
-/// A point in the run (§6.1): the step, and where in it. Positions order
-/// by step, then phase.
+/// A point in the run (§6.1, §9.6): the step, the effect log's length
+/// there (`history.Mark`), and where in the step. Positions order by step,
+/// then cursor, then phase: the step stands still while the host works
+/// between entries, or while two entries in a row raise from natives, and
+/// the cursor tells those points apart.
 pub const Position = struct {
     step: u64,
+    cursor: usize,
     phase: Phase,
 
     pub const Phase = enum { prologue, raise, ended };
 
+    pub fn at(m: history.Mark, phase: Phase) Position {
+        return .{ .step = m.step, .cursor = m.cursor, .phase = phase };
+    }
+
+    pub fn mark(self: Position) history.Mark {
+        return .{ .step = self.step, .cursor = self.cursor };
+    }
+
     pub fn order(a: Position, b: Position) std.math.Order {
-        if (a.step != b.step) return std.math.order(a.step, b.step);
-        return std.math.order(@intFromEnum(a.phase), @intFromEnum(b.phase));
+        return switch (a.mark().order(b.mark())) {
+            .eq => std.math.order(@intFromEnum(a.phase), @intFromEnum(b.phase)),
+            else => |o| o,
+        };
     }
 };
 
@@ -763,7 +777,7 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         if (self.trip) |t| if (t.vm == vm) return false;
         const h = if (self.hist) |*h| h else return false;
-        return h.retain(vm.safepoint_seq, res);
+        return h.retain(history.Mark.of(vm), res);
     }
 
     /// `DebugHooks.host_returned` (doc 86 §9.6): with `verify_frontier` on,
@@ -774,8 +788,9 @@ pub const Session = struct {
         const h = if (self.hist) |*h| h else return;
         if (!h.options.verify_frontier) return;
         const digest = history.purityDigest(results);
-        if (self.trip) |t| if (t.vm == vm) return travel.checkPure(self, t, b, vm.safepoint_seq, digest);
-        try h.notePure(vm.safepoint_seq, digest);
+        const here = history.Mark.of(vm);
+        if (self.trip) |t| if (t.vm == vm) return travel.checkPure(self, t, b, here, digest);
+        try h.notePure(here, digest);
     }
 
     fn warnUnflagged(self: *Session, b: *const function.HostBinding) Error!void {

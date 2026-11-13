@@ -155,7 +155,7 @@ pub fn go(s: *Session, first: Resume, live: Stop, at: ?Location) Error!Outcome {
         .gpa = s.gpa,
         .arena = .init(s.gpa),
         .raise_arena = .init(s.gpa),
-        .frontier = .{ .step = vm.safepoint_seq, .phase = if (live.reason == .ended) .ended else if (live.reason == .exception) .raise else .prologue },
+        .frontier = .at(history.Mark.of(vm), if (live.reason == .ended) .ended else if (live.reason == .exception) .raise else .prologue),
         .frontier_stop = undefined,
         .here = undefined,
         .saved = .{ .raise_seen = s.hooks.raise_seen, .raises = s.hooks.raises },
@@ -195,7 +195,7 @@ pub fn go(s: *Session, first: Resume, live: Stop, at: ?Location) Error!Outcome {
         const target: Seek = switch (found) {
             .seek => |t| t,
             // Nothing earlier: the start of history.
-            .none => .{ .target = .{ .step = s.hist.?.startStep().?, .phase = .prologue }, .reason = .entry, .description = startText(s) },
+            .none => .{ .target = .at(s.hist.?.start().?, .prologue), .reason = .entry, .description = startText(s) },
             .cut => switch (trip.pending) {
                 .terminate => return .{ .resumed = .terminate },
                 else => return failedOutcome(s, &trip),
@@ -296,14 +296,14 @@ fn scanBack(s: *Session, trip: *Trip, first: Scan) Error!Found {
     const h = &s.hist.?;
     var scan = first;
     while (true) {
-        var ki = h.at(scan.until.step) orelse return .none;
+        var ki = h.at(scan.until.mark()) orelse return .none;
         // The keyframe is the prologue at `until`: nothing lies between.
-        if (h.keyframes.items[ki].step == scan.until.step and scan.until.phase == .prologue) {
+        if (h.keyframes.items[ki].mark().order(scan.until.mark()) == .eq and scan.until.phase == .prologue) {
             if (ki == 0) return .none;
             ki -= 1;
         }
         scan.last = null;
-        const kstep = h.keyframes.items[ki].step;
+        const kmark = h.keyframes.items[ki].mark();
         const p = try drive(s, trip, ki, .{ .scan = scan });
         switch (p) {
             .scanned => {},
@@ -315,14 +315,14 @@ fn scanBack(s: *Session, trip: *Trip, first: Scan) Error!Found {
         }
         if (trip.mode.scan.last) |c| return .{ .seek = .{ .target = c.pos, .reason = c.reason } };
         if (ki == 0) return .none;
-        scan.until = .{ .step = kstep, .phase = .prologue };
+        scan.until = .at(kmark, .prologue);
     }
 }
 
 /// Replay to `target` and serve the client there.
 fn seek(s: *Session, trip: *Trip, target: Seek) Error!Pending {
     const h = &s.hist.?;
-    const ki = h.at(target.target.step) orelse return .{ .failed = "history: there is no saved state to go back to" };
+    const ki = h.at(target.target.mark()) orelse return .{ .failed = "history: there is no saved state to go back to" };
     return drive(s, trip, ki, .{ .seek = target });
 }
 
@@ -346,7 +346,7 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
     };
     trip.vm = vm;
     h.holdLog(kf);
-    trip.pure_next = h.pureFrom(kf.step);
+    trip.pure_next = h.pureFrom(kf.mark());
     defer {
         dropScratch(s, trip);
         h.releaseLog();
@@ -483,14 +483,15 @@ fn zoomKeyframe(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, last: u3
 /// A scratch VM reached an unrecordable call: history ends here, for what
 /// this replay was going to (§6.2).
 /// The scratch VM's call of pure host function `b` returned results of
-/// `digest` at `step` (doc 86 §9.6, `verify_frontier`): it must be the live
+/// `digest` at `here` (doc 86 §9.6, `verify_frontier`): it must be the live
 /// run's next call, and have returned the same. A function marked
 /// `MH_FN_PURE` that reads changing host state fails here, by name, before
 /// the replay shows the client a history that never happened.
-pub fn checkPure(s: *Session, trip: *Trip, b: *const function.HostBinding, step: u64, digest: u64) Error!void {
+pub fn checkPure(s: *Session, trip: *Trip, b: *const function.HostBinding, here: history.Mark, digest: u64) Error!void {
+    const step = here.step;
     const want = s.hist.?.pureAt(trip.pure_next);
     trip.pure_next += 1;
-    if (want) |w| if (w.step == step and w.digest == digest) return;
+    if (want) |w| if (w.at.order(here) == .eq and w.digest == digest) return;
     const text = try std.fmt.allocPrint(trip.arena.allocator(), "history: the host function '{s}' is marked MH_FN_PURE, but called again in a replay it returned something else than in the live run (step {d}); it must not read host state that changes. The replay stops here", .{ b.name, step });
     return rewind(trip, .{ .failed = text });
 }
@@ -523,7 +524,7 @@ pub fn check(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, pc: usize, 
     if (f & Flags.terminate != 0) return rewind(trip, .terminate);
     const fresh = session_mod.visitStarts(proto, last, pc);
     if (!Session.stoppable(proto)) return;
-    const pos: Position = .{ .step = vm.safepoint_seq, .phase = .prologue };
+    const pos: Position = .at(history.Mark.of(vm), .prologue);
     try zoomKeyframe(s, trip, vm, proto, last);
     var hits: ?[]const u32 = null;
     if (f & Flags.breakpoints != 0) {
@@ -627,7 +628,7 @@ fn stopHere(s: *Session, trip: *Trip, vm: *Vm, st: Stop, at: Location, pos: Posi
 pub fn raise(s: *Session, trip: *Trip, vm: *Vm, err: Error, value: ?Value) void {
     std.debug.assert(vm == trip.vm.?);
     if (trip.rewinding) return;
-    const pos: Position = .{ .step = vm.safepoint_seq, .phase = .raise };
+    const pos: Position = .at(history.Mark.of(vm), .raise);
     // The hook cannot unwind: the rewind is carried out at the next
     // prologue, or when the scratch VM's `exec` fails.
     switch (trip.mode) {

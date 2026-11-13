@@ -64,18 +64,51 @@ pub const Scratch = struct {
     drop: *const fn (ctx: *anyopaque, vm: *Vm) void,
 };
 
-/// A host resource the live run released at `step` that a replay may
-/// still use (`interp.DebugHooks.retain`).
-const Retained = struct {
+/// Where the run is, as history orders it (doc 86 §9.6): the step, then the
+/// effect log's length there. The step stands still while the host works
+/// between entries, and while a native raises; the log does not. Both only
+/// grow, so the pair orders points in the run as they happened, and a
+/// replay reaches the same pair at the same point (its log cursor is where
+/// the live run's log had grown to).
+pub const Mark = struct {
     step: u64,
+    cursor: usize,
+
+    /// After every point a run reaches.
+    pub const end: Mark = .{ .step = std.math.maxInt(u64), .cursor = std.math.maxInt(usize) };
+
+    /// Where `vm` is now, live (recording) or replaying, as
+    /// `keyframeser.encodeSnapshot` records its cursor.
+    pub fn of(vm: *const Vm) Mark {
+        return .{ .step = vm.safepoint_seq, .cursor = if (vm.effect_mode == .record) vm.effect_log.len() else vm.effect_cursor };
+    }
+
+    pub fn order(a: Mark, b: Mark) std.math.Order {
+        if (a.step != b.step) return std.math.order(a.step, b.step);
+        return std.math.order(a.cursor, b.cursor);
+    }
+
+    pub fn lt(a: Mark, b: Mark) bool {
+        return a.order(b) == .lt;
+    }
+
+    pub fn min(a: Mark, b: Mark) Mark {
+        return if (a.lt(b)) a else b;
+    }
+};
+
+/// A host resource the live run released at `at` that a replay may still
+/// use (`interp.DebugHooks.retain`).
+const Retained = struct {
+    at: Mark,
     res: interp.Retained,
 };
 
 /// One `MH_FN_PURE` call of the live run, while `Options.verify_frontier`
-/// is on: the step it was made in, and a digest of its results
+/// is on: where it was made, and a digest of its results
 /// (`purityDigest`). A replay's call of it must match (doc 86 §9.6).
 pub const PureCall = struct {
-    step: u64,
+    at: Mark,
     digest: u64,
 };
 
@@ -112,6 +145,7 @@ pub const HitCount = @import("breakpoints.zig").HitCount;
 
 pub const Keyframe = struct {
     /// `safepoint_seq` at the keyframe: the prologue it was taken in.
+    /// With `cursor`, its place in the run (`mark`).
     step: u64,
     /// Owned.
     bytes: []u8,
@@ -128,6 +162,10 @@ pub const Keyframe = struct {
     /// judges its line visit by this (doc 86 §5.3).
     last: u32 = interp.CallFrame.no_visit,
 
+    pub fn mark(self: Keyframe) Mark {
+        return .{ .step = self.step, .cursor = self.cursor };
+    }
+
     fn cost(self: Keyframe) usize {
         return self.bytes.len + self.hits.len * @sizeOf(HitCount);
     }
@@ -139,7 +177,7 @@ pub const History = struct {
     /// The effect log the live VM records into and every scratch VM
     /// replays from (`Vm.shareEffectLog`).
     log: effectlog.EffectLog = .{},
-    /// Oldest first, by step.
+    /// Oldest first, by `Keyframe.mark`.
     keyframes: std.ArrayList(Keyframe) = .empty,
     /// The step the next periodic keyframe is due at.
     next_due: u64 = 0,
@@ -152,9 +190,10 @@ pub const History = struct {
     /// ones were dropped to stay in the budget, or a barrier cut history
     /// (§6.2, §6.3).
     trimmed: bool = false,
-    /// The earliest log position a running scratch VM still reads, while
-    /// one runs.
-    hold: usize = std.math.maxInt(usize),
+    /// Where the keyframe a running scratch VM was restored from is, while
+    /// one runs: the log from its cursor on, and what was retained after
+    /// it, stay.
+    hold: Mark = .end,
     /// A call that cannot be recorded ran live (§6.2): history starts afresh
     /// at the next keyframe, and until then reaches no further than the call.
     barrier_pending: bool = false,
@@ -168,12 +207,8 @@ pub const History = struct {
     /// Live keyframes taken (zoom ones not counted): what the coalescing
     /// is measured by.
     taken: u64 = 0,
-    /// The step of the keyframe a running scratch VM was restored from,
-    /// while one runs: what it holds stays (`hold` for the log).
-    hold_step: u64 = std.math.maxInt(u64),
-    /// Host resources kept for replays, in step order (doc 86 §9.6). One
-    /// goes once no keyframe and no running scratch VM is from before its
-    /// step.
+    /// Host resources kept for replays, in run order (doc 86 §9.6). One
+    /// goes once no keyframe and no running scratch VM is from before it.
     retained: std.ArrayList(Retained) = .empty,
     /// What `retained` costs, counted in `resident`.
     retained_bytes: usize = 0,
@@ -211,21 +246,21 @@ pub const History = struct {
         self.pure_calls.deinit(self.gpa);
     }
 
-    /// The live run made a pure call at `step` (`verify_frontier` only).
-    pub fn notePure(self: *History, step: u64, digest: u64) Allocator.Error!void {
-        try self.pure_calls.append(self.gpa, .{ .step = step, .digest = digest });
+    /// The live run made a pure call at `where` (`verify_frontier` only).
+    pub fn notePure(self: *History, where: Mark, digest: u64) Allocator.Error!void {
+        try self.pure_calls.append(self.gpa, .{ .at = where, .digest = digest });
     }
 
     /// The absolute index of the first pure call a replay from a keyframe
-    /// at `step` makes: the keyframe was taken in the prologue of `step`,
-    /// before any call made in it.
-    pub fn pureFrom(self: *const History, step: u64) u64 {
+    /// at `from` makes. A call at the keyframe's own mark was made after it:
+    /// the keyframe was taken before anything else happened there.
+    pub fn pureFrom(self: *const History, from: Mark) u64 {
         const items = self.pure_calls.items;
         var lo: usize = 0;
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid].step < step) lo = mid + 1 else hi = mid;
+            if (items[mid].at.lt(from)) lo = mid + 1 else hi = mid;
         }
         return self.pure_dropped + lo;
     }
@@ -241,35 +276,36 @@ pub const History = struct {
 
     /// Drop the pure calls no replay can make any more: those before
     /// `limit` (`releaseRetained`'s).
-    fn dropPureCalls(self: *History, limit: u64) void {
+    fn dropPureCalls(self: *History, limit: Mark) void {
         var n: usize = 0;
-        while (n < self.pure_calls.items.len and self.pure_calls.items[n].step < limit) n += 1;
+        while (n < self.pure_calls.items.len and self.pure_calls.items[n].at.lt(limit)) n += 1;
         if (n == 0) return;
         self.pure_calls.replaceRangeAssumeCapacity(0, n, &.{});
         self.pure_dropped += n;
     }
 
-    /// Keep `res`, which the live run released at `step`, for as long as a
-    /// replay can reach back before `step`. False when it cannot be kept
-    /// (out of memory): the caller releases it, and a replay from before
-    /// `step` then fails to restore instead of reading freed memory.
-    pub fn retain(self: *History, step: u64, res: interp.Retained) bool {
+    /// Keep `res`, which the live run released at `where`, for as long as
+    /// a replay can reach back before it. False when it cannot be kept (out
+    /// of memory): the caller releases it, and a replay from before `where`
+    /// then fails to restore instead of reading freed memory.
+    pub fn retain(self: *History, where: Mark, res: interp.Retained) bool {
         if (self.keyframes.items.len == 0) return false;
-        std.debug.assert(self.retained.items.len == 0 or self.retained.items[self.retained.items.len - 1].step <= step);
-        self.retained.append(self.gpa, .{ .step = step, .res = res }) catch return false;
+        std.debug.assert(self.retained.items.len == 0 or !where.lt(self.retained.items[self.retained.items.len - 1].at));
+        self.retained.append(self.gpa, .{ .at = where, .res = res }) catch return false;
         self.retained_bytes += res.bytes;
         return true;
     }
 
     /// Release what no replay can reach any more: the resources released
-    /// before the oldest keyframe's step and before a running scratch VM's.
-    /// A keyframe at the step itself may still hold the resource (taken in
-    /// the prologue, before the sweep that released it).
+    /// before the oldest keyframe and before a running scratch VM's. A
+    /// keyframe at the same mark may still hold the resource (taken in the
+    /// prologue, before the sweep that released it).
     fn releaseRetained(self: *History) void {
-        const limit = @min(if (self.keyframes.items.len == 0) std.math.maxInt(u64) else self.keyframes.items[0].step, self.hold_step);
+        const oldest: Mark = if (self.keyframes.items.len == 0) .end else self.keyframes.items[0].mark();
+        const limit = oldest.min(self.hold);
         self.dropPureCalls(limit);
         var n: usize = 0;
-        while (n < self.retained.items.len and self.retained.items[n].step < limit) n += 1;
+        while (n < self.retained.items.len and self.retained.items[n].at.lt(limit)) n += 1;
         if (n == 0) return;
         for (self.retained.items[0..n]) |r| {
             self.retained_bytes -= r.res.bytes;
@@ -294,10 +330,10 @@ pub const History = struct {
         return self.keyframe_bytes + self.logBytes() + self.retained_bytes + self.pure_calls.capacity * @sizeOf(PureCall);
     }
 
-    /// The step history starts at: the oldest keyframe's, or null while
-    /// there is none.
-    pub fn startStep(self: *const History) ?u64 {
-        return if (self.keyframes.items.len == 0) null else self.keyframes.items[0].step;
+    /// Where history starts: the oldest keyframe, or null while there is
+    /// none.
+    pub fn start(self: *const History) ?Mark {
+        return if (self.keyframes.items.len == 0) null else self.keyframes.items[0].mark();
     }
 
     /// Whether a keyframe is due at `step`: the periodic one, or an early
@@ -306,14 +342,14 @@ pub const History = struct {
         return step >= self.next_due or self.log.encoded >= self.log_mark;
     }
 
-    /// The newest keyframe at or before `step`, as an index.
-    pub fn at(self: *const History, step: u64) ?usize {
+    /// The newest keyframe at or before `m`, as an index.
+    pub fn at(self: *const History, m: Mark) ?usize {
         const items = self.keyframes.items;
         var lo: usize = 0;
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid].step <= step) lo = mid + 1 else hi = mid;
+            if (!m.lt(items[mid].mark())) lo = mid + 1 else hi = mid;
         }
         return if (lo == 0) null else lo - 1;
     }
@@ -367,6 +403,7 @@ pub const History = struct {
 
     fn take(self: *History, vm: *Vm, hits: []const HitCount, last: u32, zoom: bool) !u64 {
         const bytes = try keyframeser.encodeSnapshot(self.gpa, vm);
+        const here = Mark.of(vm);
         if (!zoom) self.taken += 1;
         const units: u64 = @max(1, bytes.len / bytes_per_unit);
         const hits_copy = self.gpa.dupe(HitCount, hits) catch |e| {
@@ -375,26 +412,26 @@ pub const History = struct {
         };
         // `add` owns both from here, failing or not.
         try self.add(.{
-            .step = vm.safepoint_seq,
+            .step = here.step,
             .bytes = bytes,
             .hits = hits_copy,
             .zoom = zoom,
-            // As `keyframeser.encodeSnapshot` records it.
-            .cursor = if (vm.effect_mode == .record) vm.effect_log.len() else vm.effect_cursor,
+            .cursor = here.cursor,
             .last = last,
         });
         return units;
     }
 
-    /// Add `k`, owned from here on, in step order, then thin to the budget.
-    /// A keyframe larger than the whole budget replaces every other one:
-    /// history then starts at it (§6.3).
+    /// Add `k`, owned from here on, in run order (`Keyframe.mark`), then
+    /// thin to the budget. A keyframe larger than the whole budget replaces
+    /// every other one: history then starts at it (§6.3).
     pub fn add(self: *History, k: Keyframe) !void {
         errdefer self.free(k);
+        const m = k.mark();
         var at_ix = self.keyframes.items.len;
-        while (at_ix > 0 and self.keyframes.items[at_ix - 1].step > k.step) at_ix -= 1;
-        if (at_ix > 0 and self.keyframes.items[at_ix - 1].step == k.step) {
-            // One keyframe per step: the first stands.
+        while (at_ix > 0 and m.lt(self.keyframes.items[at_ix - 1].mark())) at_ix -= 1;
+        if (at_ix > 0 and self.keyframes.items[at_ix - 1].mark().order(m) == .eq) {
+            // One keyframe per mark: the first stands.
             self.free(k);
             return;
         }
@@ -402,7 +439,7 @@ pub const History = struct {
         self.keyframe_bytes += k.cost();
         if (k.cost() > self.options.budget) {
             while (self.keyframes.items.len > 1) {
-                const drop_ix: usize = if (self.keyframes.items[0].step == k.step) 1 else 0;
+                const drop_ix: usize = if (self.keyframes.items[0].mark().order(m) == .eq) 1 else 0;
                 self.drop(drop_ix);
             }
             self.trimLog();
@@ -434,23 +471,21 @@ pub const History = struct {
     /// It also releases the retained resources nothing reaches any more.
     pub fn trimLog(self: *History) void {
         if (self.keyframes.items.len == 0) return;
-        const upto = @min(self.keyframes.items[0].cursor, self.hold, self.log.len());
+        const upto = @min(self.keyframes.items[0].cursor, self.hold.cursor, self.log.len());
         if (upto > self.log.base) self.log.dropBefore(self.gpa, upto);
         self.releaseRetained();
     }
 
     /// A scratch VM restored from keyframe `kf` is about to run: it reads
     /// the log from the keyframe's cursor on, and may use what was retained
-    /// after its step.
+    /// after it.
     pub fn holdLog(self: *History, kf: Keyframe) void {
-        self.hold = kf.cursor;
-        self.hold_step = kf.step;
+        self.hold = kf.mark();
     }
 
     /// The scratch VM is gone: the log may be cut again.
     pub fn releaseLog(self: *History) void {
-        self.hold = std.math.maxInt(usize);
-        self.hold_step = std.math.maxInt(u64);
+        self.hold = .end;
         self.trimLog();
     }
 

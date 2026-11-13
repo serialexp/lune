@@ -19,6 +19,11 @@ fn keyframe(gpa: std.mem.Allocator, step: u64, size: usize) !history.Keyframe {
     return .{ .step = step, .bytes = try gpa.alloc(u8, size), .hits = try gpa.alloc(history.HitCount, 0) };
 }
 
+/// The mark at `step` with the log at `cursor`.
+fn mk(step: u64, cursor: usize) history.Mark {
+    return .{ .step = step, .cursor = cursor };
+}
+
 test "doc 86 P4: keyframes stay in step order, one per step, and are found by step" {
     const gpa = testing.allocator;
     var h = History.init(gpa, .{ .program = keyframeser.Program.of("") });
@@ -28,12 +33,40 @@ test "doc 86 P4: keyframes stay in step order, one per step, and are found by st
     try testing.expectEqual(@as(u64, 10), h.keyframes.items[0].step);
     try testing.expectEqual(@as(u64, 20), h.keyframes.items[1].step);
     try testing.expectEqual(@as(u64, 30), h.keyframes.items[2].step);
-    try testing.expectEqual(@as(?u64, 10), h.startStep());
-    try testing.expectEqual(@as(?usize, null), h.at(9));
-    try testing.expectEqual(@as(?usize, 0), h.at(10));
-    try testing.expectEqual(@as(?usize, 0), h.at(19));
-    try testing.expectEqual(@as(?usize, 1), h.at(20));
-    try testing.expectEqual(@as(?usize, 2), h.at(1000));
+    try testing.expectEqual(@as(?history.Mark, mk(10, 0)), h.start());
+    try testing.expectEqual(@as(?usize, null), h.at(mk(9, 0)));
+    try testing.expectEqual(@as(?usize, 0), h.at(mk(10, 0)));
+    try testing.expectEqual(@as(?usize, 0), h.at(mk(19, 0)));
+    try testing.expectEqual(@as(?usize, 1), h.at(mk(20, 0)));
+    try testing.expectEqual(@as(?usize, 2), h.at(mk(1000, 0)));
+}
+
+test "doc 86 §9.6: keyframes at one step are kept apart by the log's length, in run order" {
+    // The step stands still while the host works between entries, so an
+    // embedded VM takes keyframes at one step with the log grown between
+    // them: one per (step, cursor), found by both.
+    const gpa = testing.allocator;
+    var h = History.init(gpa, .{ .program = keyframeser.Program.of("") });
+    defer h.deinit();
+    for ([_]history.Mark{ mk(10, 5), mk(10, 2), mk(12, 0), mk(10, 2), mk(10, 9) }) |m| {
+        var k = try keyframe(gpa, m.step, 8);
+        k.cursor = m.cursor;
+        try h.add(k);
+    }
+    const want = [_]history.Mark{ mk(10, 2), mk(10, 5), mk(10, 9), mk(12, 0) };
+    try testing.expectEqual(want.len, h.keyframes.items.len);
+    for (want, h.keyframes.items) |w, k| try testing.expectEqual(w, k.mark());
+    try testing.expectEqual(@as(?usize, null), h.at(mk(10, 1)));
+    try testing.expectEqual(@as(?usize, 0), h.at(mk(10, 4)));
+    try testing.expectEqual(@as(?usize, 1), h.at(mk(10, 5)));
+    try testing.expectEqual(@as(?usize, 2), h.at(mk(11, 0)));
+    try testing.expectEqual(@as(?usize, 3), h.at(mk(12, 0)));
+
+    // Positions order the same way, with the phase last.
+    const P = session_mod.Position;
+    try testing.expectEqual(std.math.Order.lt, P.at(mk(10, 2), .raise).order(P.at(mk(10, 5), .prologue)));
+    try testing.expectEqual(std.math.Order.lt, P.at(mk(10, 5), .prologue).order(P.at(mk(10, 5), .raise)));
+    try testing.expectEqual(std.math.Order.gt, P.at(mk(11, 0), .prologue).order(P.at(mk(10, 9), .ended)));
 }
 
 test "doc 86 P4: over the budget the oldest and newest stay and older ones thin at growing gaps" {
@@ -80,7 +113,7 @@ test "doc 86 P4: a keyframe larger than the budget replaces every other one" {
     try h.add(try keyframe(gpa, 20, 1000));
     try testing.expectEqual(@as(usize, 1), h.keyframes.items.len);
     try testing.expectEqual(@as(u64, 20), h.keyframes.items[0].step);
-    try testing.expectEqual(@as(?u64, 20), h.startStep());
+    try testing.expectEqual(@as(?history.Mark, mk(20, 0)), h.start());
 }
 
 const loop_source =
