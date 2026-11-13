@@ -1427,6 +1427,7 @@ pub const Keyframe = struct {
     aio_next_id: u64,
     vm_state: VmState,
     host_roots: HostRoots,
+    host_entry: []const HostEntry,
 
     pub fn encode(self: Keyframe, allocator: std.mem.Allocator) binschema.Error![]u8 {
         var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
@@ -1476,6 +1477,10 @@ pub const Keyframe = struct {
         try enc.writeUint64(self.aio_next_id, .little_endian);
         try self.vm_state.encodeInto(enc, ctx);
         try self.host_roots.encodeInto(enc, ctx);
+        try enc.writeUint8(@intCast(self.host_entry.len));
+        for (self.host_entry) |_item_6| {
+            try _item_6.encodeInto(enc, ctx);
+        }
     }
 
     pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!Keyframe {
@@ -1493,54 +1498,101 @@ pub const Keyframe = struct {
         result.next_file_id = try dec.readUint32(.little_endian);
         result.next_obj_id = try dec.readUint32(.little_endian);
         result.gc_target = try dec.readUint64(.little_endian);
-        const _len_9 = try dec.readUint32(.little_endian);
-        const _buf_10 = try allocator.alloc(HeapObject, @as(usize, _len_9));
-        errdefer allocator.free(_buf_10);
-        for (0.._buf_10.len) |_i_7| {
-            _buf_10[_i_7] = try HeapObject.decodeWith(allocator, dec, root);
+        const _len_10 = try dec.readUint32(.little_endian);
+        const _buf_11 = try allocator.alloc(HeapObject, @as(usize, _len_10));
+        errdefer allocator.free(_buf_11);
+        for (0.._buf_11.len) |_i_8| {
+            _buf_11[_i_8] = try HeapObject.decodeWith(allocator, dec, root);
         }
-        result.objects = _buf_10;
-        const _len_14 = try dec.readUint32(.little_endian);
-        const _buf_15 = try allocator.alloc(StackValue, @as(usize, _len_14));
-        errdefer allocator.free(_buf_15);
-        for (0.._buf_15.len) |_i_12| {
-            _buf_15[_i_12] = try StackValue.decodeWith(allocator, dec, root);
+        result.objects = _buf_11;
+        const _len_15 = try dec.readUint32(.little_endian);
+        const _buf_16 = try allocator.alloc(StackValue, @as(usize, _len_15));
+        errdefer allocator.free(_buf_16);
+        for (0.._buf_16.len) |_i_13| {
+            _buf_16[_i_13] = try StackValue.decodeWith(allocator, dec, root);
         }
-        result.stack = _buf_15;
-        const _len_19 = try dec.readUint16(.little_endian);
-        const _buf_20 = try allocator.alloc(FrameRef, @as(usize, _len_19));
-        errdefer allocator.free(_buf_20);
-        for (0.._buf_20.len) |_i_17| {
-            _buf_20[_i_17] = try FrameRef.decodeWith(allocator, dec, root);
+        result.stack = _buf_16;
+        const _len_20 = try dec.readUint16(.little_endian);
+        const _buf_21 = try allocator.alloc(FrameRef, @as(usize, _len_20));
+        errdefer allocator.free(_buf_21);
+        for (0.._buf_21.len) |_i_18| {
+            _buf_21[_i_18] = try FrameRef.decodeWith(allocator, dec, root);
         }
-        result.frames = _buf_20;
-        const _len_24 = try dec.readUint16(.little_endian);
-        const _buf_25 = try allocator.alloc(OpenUpvalueRef, @as(usize, _len_24));
-        errdefer allocator.free(_buf_25);
-        for (0.._buf_25.len) |_i_22| {
-            _buf_25[_i_22] = try OpenUpvalueRef.decodeWith(allocator, dec, root);
+        result.frames = _buf_21;
+        const _len_25 = try dec.readUint16(.little_endian);
+        const _buf_26 = try allocator.alloc(OpenUpvalueRef, @as(usize, _len_25));
+        errdefer allocator.free(_buf_26);
+        for (0.._buf_26.len) |_i_23| {
+            _buf_26[_i_23] = try OpenUpvalueRef.decodeWith(allocator, dec, root);
         }
-        result.open_upvalues = _buf_25;
-        const _len_29 = try dec.readUint32(.little_endian);
-        const _buf_30 = try allocator.alloc(LoadedChunk, @as(usize, _len_29));
-        errdefer allocator.free(_buf_30);
-        for (0.._buf_30.len) |_i_27| {
-            _buf_30[_i_27] = try LoadedChunk.decodeWith(allocator, dec, root);
+        result.open_upvalues = _buf_26;
+        const _len_30 = try dec.readUint32(.little_endian);
+        const _buf_31 = try allocator.alloc(LoadedChunk, @as(usize, _len_30));
+        errdefer allocator.free(_buf_31);
+        for (0.._buf_31.len) |_i_28| {
+            _buf_31[_i_28] = try LoadedChunk.decodeWith(allocator, dec, root);
         }
-        result.loaded_chunks = _buf_30;
+        result.loaded_chunks = _buf_31;
         result.current_id = try dec.readUint32(.little_endian);
-        const _len_34 = try dec.readUint8();
-        const _buf_35 = try allocator.alloc(ThreadContext, @as(usize, _len_34));
-        errdefer allocator.free(_buf_35);
-        for (0.._buf_35.len) |_i_32| {
-            _buf_35[_i_32] = try ThreadContext.decodeWith(allocator, dec, root);
+        const _len_35 = try dec.readUint8();
+        const _buf_36 = try allocator.alloc(ThreadContext, @as(usize, _len_35));
+        errdefer allocator.free(_buf_36);
+        for (0.._buf_36.len) |_i_33| {
+            _buf_36[_i_33] = try ThreadContext.decodeWith(allocator, dec, root);
         }
-        result.main_context = _buf_35;
+        result.main_context = _buf_36;
         result.task_lib_id = try dec.readUint32(.little_endian);
         result.aio_ops_id = try dec.readUint32(.little_endian);
         result.aio_next_id = try dec.readUint64(.little_endian);
         result.vm_state = try VmState.decodeWith(allocator, dec, root);
         result.host_roots = try HostRoots.decodeWith(allocator, dec, root);
+        const _len_40 = try dec.readUint8();
+        const _buf_41 = try allocator.alloc(HostEntry, @as(usize, _len_40));
+        errdefer allocator.free(_buf_41);
+        for (0.._buf_41.len) |_i_38| {
+            _buf_41[_i_38] = try HostEntry.decodeWith(allocator, dec, root);
+        }
+        result.host_entry = _buf_41;
+        return result;
+    }
+};
+
+pub const HostEntry = struct {
+    entry_top: u32,
+    base: u32,
+    want: u64,
+    begin: u64,
+
+    pub fn encode(self: HostEntry, allocator: std.mem.Allocator) binschema.Error![]u8 {
+        var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
+        errdefer enc.deinit();
+        var ctx = binschema.EncodeContext.init(allocator);
+        defer ctx.deinit();
+        try self.encodeInto(&enc, &ctx);
+        return enc.finish();
+    }
+
+    pub fn encodeInto(self: HostEntry, enc: *binschema.BitStreamEncoder, ctx: *binschema.EncodeContext) binschema.Error!void {
+        _ = ctx;
+        try enc.writeUint32(self.entry_top, .little_endian);
+        try enc.writeUint32(self.base, .little_endian);
+        try enc.writeUint64(self.want, .little_endian);
+        try enc.writeUint64(self.begin, .little_endian);
+    }
+
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!HostEntry {
+        var dec = binschema.BitStreamDecoder.init(bytes, .lsb_first);
+        return decodeWith(allocator, &dec, null);
+    }
+
+    pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!HostEntry {
+        _ = allocator;
+        _ = root;
+        var result: HostEntry = undefined;
+        result.entry_top = try dec.readUint32(.little_endian);
+        result.base = try dec.readUint32(.little_endian);
+        result.want = try dec.readUint64(.little_endian);
+        result.begin = try dec.readUint64(.little_endian);
         return result;
     }
 };

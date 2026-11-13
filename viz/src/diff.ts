@@ -178,6 +178,9 @@ export function keyframeSansArg(bytes: Uint8Array): string {
       free: kf.host_roots.free,
       parked: kf.host_roots.parked.map(canonSv),
     },
+    // Doc 86 §9.6 (v28): the host entry the run was inside, if any. Its
+    // fields are stack positions and counters, already canonical.
+    host_entry: kf.host_entry.map((e: any) => ({ entry_top: e.entry_top, base: e.base, want: e.want.toString(), begin: e.begin.toString() })),
   };
 
   const objects: any[] = [];

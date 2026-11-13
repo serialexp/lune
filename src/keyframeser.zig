@@ -186,7 +186,13 @@ pub const schema = @import("gen/trace_schema.zig");
 /// host registered, named by its registration and carrying its `MH_FN_*`
 /// flags. Two registrations can share a name, so the name cannot identify
 /// one. Restore binds it through `NativeRegistry.host`.
-pub const snapshot_format_version: u32 = 27;
+///
+/// v28 (doc 86 §9.6): `Keyframe.host_entry`, the outermost entry of an
+/// embedding host the capture was taken inside, if any. Its own reentry is
+/// the one a capture accepts; a restored VM runs it to its boundary
+/// (`Vm.resumeHostEntry`). The main stack's bottom frame then sits at the
+/// entry's base, above the entry's arguments for a vararg callee.
+pub const snapshot_format_version: u32 = 28;
 
 /// `HeapObject.obj_type` of a `HeapHostNative`. Every other value mirrors
 /// `object.ObjectType`; a host native's ObjectType is `native`, but its body
@@ -553,8 +559,11 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
     // a metamethod's `.finish_op` frame (doc 68 P2), whose instruction the
     // frame's return finishes from the canonical code. That keeps `in_flight`
     // out of the format: restore re-derives it from the frame above. A real
-    // error, not an assert: release builds refuse it.
-    if (vm.native_reentry_depth != 0) return error.CaptureInsideNativeActivation;
+    // error, not an assert: release builds refuse it. The one activation a
+    // capture accepts is the outermost host entry's own (doc 86 §9.6), which
+    // the keyframe carries (`host_entry`), so a restore can run it to its
+    // boundary.
+    if (vm.native_reentry_depth != @intFromBool(vm.host_entry != null)) return error.CaptureInsideNativeActivation;
     for (vm.frames[0..vm.depth], 0..) |*fr, i| {
         if (fr.in_flight and !(i + 1 < vm.depth and vm.frames[i + 1].ctl.cont == .finish_op))
             return error.CaptureInsideNativeActivation;
@@ -606,6 +615,8 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
     // Doc 86 §6.1: the PRNG's state, empty until the first `random()`.
     const rng: []const u64 = if (vm.rng) |*r| &r.s else &.{};
     const host_roots = try captureHostRoots(a, vm);
+    var host_entry: [1]schema.HostEntry = undefined;
+    if (vm.host_entry) |*e| host_entry = schemaHostEntry(e);
 
     const file: schema.SnapshotFile = .{
         .version = snapshot_format_version,
@@ -658,9 +669,15 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
                 .clock_last_ns = vm.clock_last_ns,
             },
             .host_roots = host_roots,
+            .host_entry = host_entry[0..@intFromBool(vm.host_entry != null)],
         },
     };
     return file.encode(gpa);
+}
+
+/// Doc 86 §9.6: a host entry as the schema carries it.
+fn schemaHostEntry(e: *const interp.HostEntry) [1]schema.HostEntry {
+    return .{.{ .entry_top = @intCast(e.entry_top), .base = @intCast(e.base), .want = e.want, .begin = e.begin }};
 }
 
 /// Doc 86 §6.1: the values an embedding host holds (`Vm.host_refs`, its
@@ -730,6 +747,7 @@ pub const RestoreError = error{
     InvalidThread, // a coroutine record no capture writes: an unknown kind or status, a stack that doesn't match the status, a running coroutine or a resumer (v13 captures only with none running), a second main thread, a non-function body
     UpvalueOpenTwice, // an open upvalue cell appears in two open lists
     InvalidHostRoots, // a host-ref free list naming a slot past the table, twice, or one that still holds a value
+    InvalidHostEntry, // a v28 host entry no capture writes: more than one, or one whose window is not the main stack's bottom frame laid out from its entry top
     InvalidVmState, // a v22 envelope field no capture writes: an rng that is not 0 or 4 words (or all zero), a flag byte past 1, an unknown io_errors mode or group bit
 } || std.mem.Allocator.Error || SchemaDecodeError // + the codec's own decode errors
 || table.Table.Error; // a corrupt snapshot could carry a nil/NaN table key
@@ -1009,8 +1027,9 @@ fn checkResumerChain(kf: schema.Keyframe, current: ?*Thread) RestoreError!void {
 /// live call path, its open upvalues (whose `owner` becomes `owner`), then
 /// check its tombstones against the keep set the restored state derives.
 /// `owner` is null for the running (main) stack, which alone may hold a
-/// final cut.
-fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner: ?*Thread) RestoreError!void {
+/// final cut. `root_base` is where the bottom frame's window must begin: 0,
+/// or a host entry's base (doc 86 §9.6) for the main stack.
+fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner: ?*Thread, root_base: usize) RestoreError!void {
     if (ctx.stack.len > vm.regCapacity()) return error.StackTooLarge;
     for (ctx.stack, 0..) |sv, i| vm.regSet(i, try fromStackValue(sv, idmap));
     vm.stack_top = ctx.stack.len;
@@ -1062,7 +1081,7 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
         // varargs, sits right above them (`Vm.bindAndPushClosure`).
         const above_args = owner != null and fr.varargs_count != 0 and
             @as(u64, fr.varargs_base) + fr.varargs_count == fr.base;
-        if (i == 0 and fr.base != 0 and !above_args) return error.FrameWindowMismatch;
+        if (i == 0 and fr.base != root_base and !above_args) return error.FrameWindowMismatch;
         if (fr.base < expected_base) return error.FrameWindowMismatch;
         if (@as(usize, fr.base) + cl.proto.num_registers > ctx.stack.len) return error.FrameWindowMismatch;
         if (fr.varargs_count == 0) {
@@ -1558,17 +1577,20 @@ pub fn restoreSnapshotInto(
     };
     try checkResumerChain(kf, current);
     const running_ctx: schema.ThreadContext = .{ .stack = kf.stack, .frames = kf.frames, .open_upvalues = kf.open_upvalues };
+    if (current != null and (kf.main_context.len != 1 or kf.main_context[0].frames.len == 0)) return error.InvalidThread;
+    if (current == null and kf.main_context.len != 0) return error.InvalidThread;
+    // The main stack is the running one, or with a coroutine running, the
+    // one stopped at the resume that began the chain.
+    const entry = try hostEntryOf(kf, if (current != null) kf.main_context[0] else running_ctx, &idmap);
+    const root_base: usize = if (entry) |e| e.base else 0;
     if (current) |t| {
-        // The main stack is stopped at the resume that began the chain.
-        if (kf.main_context.len != 1 or kf.main_context[0].frames.len == 0) return error.InvalidThread;
-        try restoreContext(vm, kf.main_context[0], &idmap, null);
+        try restoreContext(vm, kf.main_context[0], &idmap, null, root_base);
         coroutine.save(vm, &vm.main_saved);
         coroutine.load(vm, &t.saved);
         vm.current = t;
-        try restoreContext(vm, running_ctx, &idmap, t);
+        try restoreContext(vm, running_ctx, &idmap, t, 0);
     } else {
-        if (kf.main_context.len != 0) return error.InvalidThread;
-        try restoreContext(vm, running_ctx, &idmap, null);
+        try restoreContext(vm, running_ctx, &idmap, null, root_base);
     }
 
     // Doc 73: each other coroutine's stack, rebuilt like the running one
@@ -1589,7 +1611,7 @@ pub fn restoreSnapshotInto(
             coroutine.save(vm, &t.saved);
             coroutine.load(vm, &running_saved);
         }
-        try restoreContext(vm, ht.context[0], &idmap, t);
+        try restoreContext(vm, ht.context[0], &idmap, t, 0);
         // A suspended coroutine has its body frame, or hasn't started.
         if (ht.context[0].frames.len == 0 and ht.context[0].stack.len != 0) return error.InvalidThread;
     }
@@ -1654,6 +1676,59 @@ pub fn restoreSnapshotInto(
 
     try restoreVmState(vm, kf.vm_state);
     try restoreHostRoots(vm, kf.host_roots, &idmap);
+    if (entry) |e| enterRestoredHostEntry(vm, kf, &idmap, e);
+}
+
+/// Doc 86 §9.6: the host entry a keyframe was taken inside, checked against
+/// the main stack `main` it ran on: its bottom frame's window is the
+/// entry's, laid out from the entry's top as `Vm.bindAndPushClosure` lays
+/// it out (at the top, or above the arguments for a vararg callee given
+/// surplus ones).
+fn hostEntryOf(kf: schema.Keyframe, main: schema.ThreadContext, idmap: *const IdMap) RestoreError!?interp.HostEntry {
+    if (kf.host_entry.len == 0) return null;
+    if (kf.host_entry.len != 1 or main.frames.len == 0) return error.InvalidHostEntry;
+    const se = kf.host_entry[0];
+    const bottom = main.frames[0];
+    if (bottom.base != se.base or se.entry_top > se.base) return error.InvalidHostEntry;
+    if (bottom.varargs_count == 0) {
+        if (se.base != se.entry_top) return error.InvalidHostEntry;
+    } else {
+        const fh = idmap.get(bottom.closure_id) orelse return error.UnresolvedHeapRef;
+        if (fh.type != .function) return error.FrameNotAClosure;
+        const np = function.Closure.fromHeader(fh).proto.num_params;
+        if (@as(u64, se.entry_top) + np != bottom.varargs_base or @as(u64, bottom.varargs_base) + bottom.varargs_count != se.base)
+            return error.InvalidHostEntry;
+    }
+    return .{
+        .entry_top = se.entry_top,
+        .base = se.base,
+        .want = std.math.cast(usize, se.want) orelse return error.InvalidHostEntry,
+        .begin = std.math.cast(usize, se.begin) orelse return error.InvalidHostEntry,
+    };
+}
+
+/// Doc 86 §9.6: the restored VM is inside host entry `e`, and counts the
+/// entry's reentry as the live one did (`resumeHostEntry` runs on under
+/// it). Every coroutine running or `normal` then was resumed inside the
+/// entry, past that reentry, which `Vm.canYield` and
+/// `coroutine.isyieldable` compare against.
+fn enterRestoredHostEntry(vm: *Vm, kf: schema.Keyframe, idmap: *const IdMap, e: interp.HostEntry) void {
+    vm.host_entry = e;
+    vm.native_reentry_depth = 1;
+    for (kf.objects) |o| {
+        switch (o.body) {
+            .HeapThread => {},
+            else => continue,
+        }
+        const t = Thread.fromHeader(idmap.get(o.id).?);
+        switch (t.status) {
+            .running, .normal => {
+                t.reentry_base = 1;
+                t.reentry_at_resume = 1;
+            },
+            else => {},
+        }
+    }
 }
 
 /// Doc 86 §6.1: the embedding host's roots. A freed slot holds nil, which
@@ -1752,6 +1827,7 @@ test {
     _ = @import("keyframeser_capture_test.zig");
     _ = @import("keyframeser_restore_test.zig");
     _ = @import("keyframeser_resume_test.zig");
+    _ = @import("keyframeser_hostentry_test.zig");
     _ = @import("keyframeser_replay_test.zig");
     _ = @import("keyframeser_unicode_test.zig");
     _ = @import("keyframeser_corpus_test.zig");

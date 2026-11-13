@@ -79,6 +79,7 @@ class Kf {
           clock_last_ns: 0n,
         },
         host_roots: { refs: [], free: [], parked: [] },
+        host_entry: [],
       },
     });
   }

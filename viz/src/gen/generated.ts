@@ -4544,7 +4544,7 @@ export class LoadedChunkDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds.
+ * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds. Doc 86 §9.6 (v28): `host_entry` holds one HostEntry when the capture was taken inside the outermost entry of an embedding host (a call into the guest that began with the VM idle), and is empty otherwise.
  */
 export interface KeyframeInput {
   /**
@@ -4675,10 +4675,20 @@ export interface KeyframeInput {
    * Doc 86 §6.1 (v23): the values an embedding host holds across the C boundary, which root objects as the guest's references do: `refs` is the `mh_ref` table by slot, `free` its free slots in reuse order (the last is reused first), and `parked` the C-boundary park (doc 59 §3.3), inline slots first. A heap value is carried as its object's id, so a restored VM roots the same objects and collects what the original did.
    */
   host_roots: HostRootsInput;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  host_entry: HostEntryInput[];
 }
 
 /**
- * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds.
+ * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds. Doc 86 §9.6 (v28): `host_entry` holds one HostEntry when the capture was taken inside the outermost entry of an embedding host (a call into the guest that began with the VM idle), and is empty otherwise.
  */
 export interface KeyframeOutput {
   /**
@@ -4809,6 +4819,16 @@ export interface KeyframeOutput {
    * Doc 86 §6.1 (v23): the values an embedding host holds across the C boundary, which root objects as the guest's references do: `refs` is the `mh_ref` table by slot, `free` its free slots in reuse order (the last is reused first), and `parked` the C-boundary park (doc 59 §3.3), inline slots first. A heap value is carried as its object's id, so a restored VM roots the same objects and collects what the original did.
    */
   host_roots: HostRootsOutput;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  host_entry: HostEntryOutput[];
 }
 
 export type Keyframe = KeyframeOutput;
@@ -4900,6 +4920,15 @@ export class KeyframeEncoder extends BitStreamEncoder {
     for (const byte of encoded_host_roots) {
       this.writeUint8(byte);
     }
+    this.writeUint8(value.host_entry.length);
+    for (let value_host_entry__iter_index = 0; value_host_entry__iter_index < value.host_entry.length; value_host_entry__iter_index++) {
+      const value_host_entry__iter = value.host_entry[value_host_entry__iter_index];
+      const encoder_value_host_entry__iter = new HostEntryEncoder();
+      const encoded_value_host_entry__iter = encoder_value_host_entry__iter.encode(value_host_entry__iter);
+      for (const byte of encoded_value_host_entry__iter) {
+        this.writeUint8(byte);
+      }
+    }
     return this.finish();
   }
 
@@ -4952,6 +4981,12 @@ export class KeyframeEncoder extends BitStreamEncoder {
     // host_roots: custom type (HostRoots)
     const host_roots_encoder = new HostRootsEncoder();
     size += host_roots_encoder.calculateSize(value.host_roots);
+    // host_entry: array (kind: length_prefixed)
+    for (const item of value.host_entry) {
+      const host_entry_itemEncoder = new HostEntryEncoder();
+      size += host_entry_itemEncoder.calculateSize(item);
+    }
+    size += 1; // length prefix (uint8)
     return size;
   }
 }
@@ -5320,6 +5355,115 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
       }
       value.host_roots.parked.push(host_roots_parked__iter);
     }
+    value.host_entry = [];
+    const host_entry_length = this.readUint8();
+    for (let i = 0; i < host_entry_length; i++) {
+      let host_entry__iter: any;
+      host_entry__iter = {};
+      host_entry__iter.entry_top = this.readUint32("little_endian");
+      host_entry__iter.base = this.readUint32("little_endian");
+      host_entry__iter.want = this.readUint64("little_endian");
+      host_entry__iter.begin = this.readUint64("little_endian");
+      value.host_entry.push(host_entry__iter);
+    }
+    return value;
+  }
+}
+
+/**
+ * Doc 86 §9.6 (v28): the outermost host entry a keyframe was taken inside, so a restored VM runs that entry to its boundary (`Vm.resumeHostEntry`) as the live one did. `entry_top` is the stack top before the entry laid out its arguments, `base` the callee's window (above the arguments when a vararg callee got surplus ones), `want` the results the host asked for, and `begin` the effect log's length when the entry began, where its `call_begin` record sits.
+ */
+export interface HostEntryInput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  entry_top: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  base: number;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  want: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  begin: bigint;
+}
+
+/**
+ * Doc 86 §9.6 (v28): the outermost host entry a keyframe was taken inside, so a restored VM runs that entry to its boundary (`Vm.resumeHostEntry`) as the live one did. `entry_top` is the stack top before the entry laid out its arguments, `base` the callee's window (above the arguments when a vararg callee got surplus ones), `want` the results the host asked for, and `begin` the effect log's length when the entry began, where its `call_begin` record sits.
+ */
+export interface HostEntryOutput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  entry_top: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  base: number;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  want: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  begin: bigint;
+}
+
+export type HostEntry = HostEntryOutput;
+
+export class HostEntryEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: HostEntryInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint32(value.entry_top, "little_endian");
+    this.writeUint32(value.base, "little_endian");
+    this.writeUint64(value.want, "little_endian");
+    this.writeUint64(value.begin, "little_endian");
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a HostEntry value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: HostEntry): number {
+    return 24; // entry_top + base + want + begin
+  }
+}
+
+export class HostEntryDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): HostEntryOutput {
+    const value: any = {};
+
+    value.entry_top = this.readUint32("little_endian");
+    value.base = this.readUint32("little_endian");
+    value.want = this.readUint64("little_endian");
+    value.begin = this.readUint64("little_endian");
     return value;
   }
 }
@@ -5896,7 +6040,7 @@ export interface SnapshotFileInput {
    */
   version: number;
   /**
-   * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds.
+   * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds. Doc 86 §9.6 (v28): `host_entry` holds one HostEntry when the capture was taken inside the outermost entry of an embedding host (a call into the guest that began with the VM idle), and is empty otherwise.
    */
   keyframe: KeyframeInput;
 }
@@ -5911,7 +6055,7 @@ export interface SnapshotFileOutput {
    */
   version: number;
   /**
-   * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds.
+   * A whole-VM state snapshot at one moment (docs/design/04-snapshot-replay-schema.md). The heap is a flat array of EVERY unswept object, in ascending id order (doc 61 Phase K: garbage included, so a restored VM gets the same intern hits and collection points); roots are the globals table id, the shared string-metatable id (1-based optional id: header.id + 1, or 0 = none), the file metatable and the default input and output handles (doc 65; the same 1-based optional ids), the live register window (a slot dead at capture is a DeadSlot tombstone), the active frame closures, and the open upvalues. `gc_target` is the heap's collection target in pacing units (one per object, plus doc 73's charge for every coroutine stack held); restore derives the live-object threshold from it and the restored stacks' charge. F2a captures the final state (empty stack/frames/open_upvalues); F2b adds mid-execution capture. `next_file_id` is the next file handle id to hand out (doc 65 §4.1), a deterministic counter like `next_obj_id`. `next_obj_id` is the heap's monotonic allocation counter (the next `GcHeader.id` to hand out): serialized so restore reproduces the id timeline EXACTLY even when objects were allocated and swept before the cut (a swept object bumped the counter but leaves no entry in `objects`, so reconstructing the counter as max(id)+1 would drift it low and diverge subsequent ids — which are observable via table/pairs ordering). `loaded_chunks` (L-2) carries every runtime-`load`ed chunk's source + name in load order: restore RE-COMPILES each (compile is deterministic) to regenerate identical protos/ids, so a live `load` closure survives snapshot→restore without serializing bytecode. Doc 73: `stack`/`frames`/`open_upvalues` are the RUNNING stack's; `current_id` names the coroutine running it as a 1-based optional id (0 = the main program), and then `main_context` (one entry) holds the main stack, stopped at the resume that started the chain. Doc 73 §7: `task_lib_id` is the task library's function table (1-based optional id; 0 = the program never used async code); its chunk is one of `loaded_chunks`. Doc 73 §7.6: `aio_ops_id` is the table of `aio` operations in flight, by operation id (1-based optional id; 0 = none started yet), and `aio_next_id` the next operation id, a deterministic counter like `next_file_id`. Doc 86 §6.1 (v22): `vm_state` is the VM state outside the heap that feeds observable behaviour; (v23) `host_roots` the values an embedding host holds. Doc 86 §9.6 (v28): `host_entry` holds one HostEntry when the capture was taken inside the outermost entry of an embedding host (a call into the guest that began with the VM idle), and is empty otherwise.
    */
   keyframe: KeyframeOutput;
 }
@@ -6317,6 +6461,17 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${keyframe_host_roots_parked__iter.tag}`);
       }
       value.keyframe.host_roots.parked.push(keyframe_host_roots_parked__iter);
+    }
+    value.keyframe.host_entry = [];
+    const keyframe_host_entry_length = this.readUint8();
+    for (let i = 0; i < keyframe_host_entry_length; i++) {
+      let keyframe_host_entry__iter: any;
+      keyframe_host_entry__iter = {};
+      keyframe_host_entry__iter.entry_top = this.readUint32("little_endian");
+      keyframe_host_entry__iter.base = this.readUint32("little_endian");
+      keyframe_host_entry__iter.want = this.readUint64("little_endian");
+      keyframe_host_entry__iter.begin = this.readUint64("little_endian");
+      value.keyframe.host_entry.push(keyframe_host_entry__iter);
     }
     return value;
   }

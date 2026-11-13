@@ -684,6 +684,7 @@ fn expectTwoFrameWindowError(second_base: u32, stack: []const schema.StackValue)
             .aio_next_id = 1,
             .vm_state = keyframeser.fresh_vm_state,
             .host_roots = keyframeser.no_host_roots,
+            .host_entry = &.{},
         },
     };
     try expectRestoreError(bad, .{ .image = &rootp }, error.FrameWindowMismatch);
@@ -776,6 +777,7 @@ test "doc 86: a frame's visit_pc outside its proto is rejected (InvalidFrameVisi
             .aio_next_id = 1,
             .vm_state = keyframeser.fresh_vm_state,
             .host_roots = keyframeser.no_host_roots,
+            .host_entry = &.{},
         },
     };
     try expectRestoreError(bad, .{ .image = &rootp }, error.InvalidFrameVisit);
@@ -821,6 +823,7 @@ test "F2c: a frame window that doesn't tile from 0 is rejected (FrameWindowMisma
             .aio_next_id = 1,
             .vm_state = keyframeser.fresh_vm_state,
             .host_roots = keyframeser.no_host_roots,
+            .host_entry = &.{},
         },
     };
     try expectRestoreError(bad, .{ .image = &rootp }, error.FrameWindowMismatch);

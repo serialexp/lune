@@ -864,6 +864,25 @@ pub const Barrier = struct {
     }
 };
 
+/// Doc 86 §9.6: the outermost host entry running (`Vm.host_entry`): a call
+/// an embedding host made into a closure while the VM was idle. A keyframe
+/// can be taken inside it (`Vm.canCaptureHere`) and carries it, so a
+/// restored VM runs the entry to its boundary (`Vm.resumeHostEntry`) as the
+/// live one did. The callee and its arguments are in the entry's frame.
+pub const HostEntry = struct {
+    /// `stack_top` before the entry laid out its arguments: where the host
+    /// gets the stack back.
+    entry_top: usize,
+    /// The callee's window, above the arguments when a vararg callee got
+    /// surplus ones (`bindAndPushClosure`).
+    base: usize,
+    /// The results the host asked for.
+    want: usize,
+    /// The effect log's length when the entry began: where its `call_begin`
+    /// record sits.
+    begin: usize,
+};
+
 /// A host resource the live VM no longer holds and a replay may still use
 /// (`DebugHooks.retain`).
 pub const Retained = struct {
@@ -1147,6 +1166,10 @@ pub const Vm = struct {
     /// `max_native_reentry` to keep a `pcall`/comparator chain from overflowing the
     /// Zig host stack. Incremented around each nested `execWith`, restored after.
     native_reentry_depth: u16 = 0,
+    /// Doc 86 §9.6: the outermost host entry, while one recorded for
+    /// history runs (`runHostEntry`, `resumeHostEntry`). Its own reentry is
+    /// the one a keyframe may be taken inside (`canCaptureHere`).
+    host_entry: ?HostEntry = null,
     /// Doc 86 §9.6: set while an `MH_FN_PURE` host function runs. Any call
     /// into guest code (`callValue`) then fails with `GuestCallRefused`.
     guest_calls_refused: bool = false,
@@ -3857,6 +3880,42 @@ pub const Vm = struct {
         };
     }
 
+    /// Doc 86 §9.6: `runPushedFrame` for an outermost entry a debug session
+    /// records, which `entry` describes: a keyframe can be taken inside it
+    /// while it runs. The VM was idle when the host pushed the frame. As in
+    /// `runPushedFrame`, an error leaves the frames for the caller's fault
+    /// handling, and success leaves `stack_top` over the results.
+    pub fn runHostEntry(self: *Vm, entry: HostEntry) Error!FrameResult {
+        std.debug.assert(self.depth == 1 and self.native_reentry_depth == 0 and self.host_entry == null and self.current == null);
+        std.debug.assert(self.frames[0].base == entry.base);
+        self.host_entry = entry;
+        defer self.host_entry = null;
+        return self.runPushedFrame(0, entry.base);
+    }
+
+    /// Doc 86 §9.6: run a VM restored from a keyframe taken inside a host
+    /// entry (`host_entry`) to the entry's boundary, as the live entry ran
+    /// it: under the entry's reentry, which the restore counted, and the
+    /// bounded dispatch of the main stack. Never through `exec`, whose task
+    /// drain and closing of an uncaught error the live entry did not run.
+    /// Returns what `runHostEntry` did; the entry is left either way, as
+    /// the live one is.
+    pub fn resumeHostEntry(self: *Vm) Error!FrameResult {
+        std.debug.assert(self.host_entry != null and self.native_reentry_depth == 1);
+        defer {
+            self.host_entry = null;
+            self.native_reentry_depth = 0;
+        }
+        if (self.final_cut != null) self.retireFinalCut();
+        // Doc 63 §5.6: as `execWithEntry` moves it for the live entry.
+        self.heap.bumpHostEpoch();
+        return switch (try self.execWith(1, null)) {
+            .finished => |fr| fr,
+            // The raised reentry defers a due suspend (doc 68 §8).
+            .suspended => unreachable,
+        };
+    }
+
     /// Call a mahina callable from native (host) code, run it to completion, write up
     /// to `results_out.len` results into `results_out`, and return the count
     /// actually written. `callee` must be a closure or native `Value` (else
@@ -5001,6 +5060,9 @@ pub const Vm = struct {
         // stale storage afterwards.
         // The root frame is the main stack's, which a stop inside a
         // coroutine (doc 73) left saved.
+        // A VM restored inside a host entry resumes through
+        // `resumeHostEntry`, never here (doc 86 §9.6).
+        std.debug.assert(self.host_entry == null);
         const main_depth = if (self.current == null) self.depth else self.main_saved.depth;
         const main_frames = if (self.current == null) self.frames else self.main_saved.frames;
         const root_base_ok = main_depth >= 1 and main_frames[0].base == 0;
@@ -5696,6 +5758,14 @@ pub const Vm = struct {
     /// exactly the ones a replay stops at.
     pub inline fn canSuspendHere(self: *const Vm, proto: *const Proto) bool {
         return self.native_reentry_depth == 0 and !self.reg_top_pending and proto.id != coroutine.native_body_proto_id and !proto.system;
+    }
+
+    /// Doc 86 §9.6: a keyframe can be taken here. Where a suspend can, and
+    /// also inside the outermost host entry (`host_entry`), whose own
+    /// reentry a keyframe carries, as long as nothing native runs above it.
+    /// A suspend cannot: the entry's Zig frame would have no resume cursor.
+    pub inline fn canCaptureHere(self: *const Vm, proto: *const Proto) bool {
+        return self.native_reentry_depth == @intFromBool(self.host_entry != null) and !self.reg_top_pending and proto.id != coroutine.native_body_proto_id and !proto.system;
     }
 
     /// Arm (or, with null, disarm) the mid-execution suspend trigger.
