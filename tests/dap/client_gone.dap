@@ -1,0 +1,9 @@
+# The client goes away while the program runs a loop that never prints or
+# stops: the adapter still sees the end of its input, ends the program and
+# exits.
+> initialize {}
+< event initialized
+> launch {"program":"$DIR/client_gone.mah","history":false}
+< response launch
+> configurationDone {}
+< response configurationDone

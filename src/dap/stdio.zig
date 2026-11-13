@@ -158,10 +158,14 @@ const Shared = struct {
         return true;
     }
 
+    /// Reader side: the client is gone. A running program is woken as for
+    /// a message, so it comes to see the end of input even when it neither
+    /// prints nor stops.
     fn closeInput(self: *Shared) void {
         self.lock();
         defer self.unlock();
         self.input_closed = true;
+        if (self.session) |s| s.notifyRequests();
         self.ready.signal(self.io);
     }
 

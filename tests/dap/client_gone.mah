@@ -1,0 +1,5 @@
+-- Runs until something ends it: it never prints, stops or returns.
+local n = 0
+while true do
+    n = n + 1
+end

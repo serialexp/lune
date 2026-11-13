@@ -1,0 +1,7 @@
+{"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsEvaluateForHovers":true,"supportsSteppingGranularity":true,"supportsTerminateRequest":true,"supportsExceptionInfoRequest":true,"supportsStepBack":true,"supportsLoadedSourcesRequest":true,"supportsRestartRequest":true,"exceptionBreakpointFilters":[{"filter":"uncaught","label":"Uncaught errors","default":true},{"filter":"caught","label":"Errors caught by pcall, xpcall or a coroutine resume","default":false}]}}
+{"type":"event","event":"initialized"}
+{"type":"response","request_seq":2,"success":true,"command":"launch"}
+{"type":"response","request_seq":3,"success":true,"command":"configurationDone"}
+{"type":"event","event":"exited","body":{"exitCode":0}}
+{"type":"event","event":"terminated"}
+exit 0
