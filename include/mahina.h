@@ -39,9 +39,13 @@
  * like an error, the VM is restored and reusable, and mh_exit_status gives
  * the status. Inside a host callback, a nested call that returns MH_EXIT
  * ends the callback's own caller too: once the callback returns, whatever
- * it returns, the exit continues outward to the outermost entry. A rare
- * non-catchable fault (out of memory inside the VM) poisons the VM: every
- * later guest-running call returns MH_ERR_API; free it.
+ * it returns, the exit continues outward to the outermost entry.
+ * MH_TERMINATED is not a fault either: a debugger client ended the program
+ * (doc 86 §9.4). It unwinds to the outermost entry the same way, and every
+ * call made before that entry returns gets MH_TERMINATED at once; the VM is
+ * then restored and reusable. A rare non-catchable fault (out of memory
+ * inside the VM) poisons the VM: every later guest-running call returns
+ * MH_ERR_API; free it.
  *
  * SAFETY: like the Lua C API, this boundary is unsafe-by-construction —
  * tag bytes are validated, but a forged heap pointer in an mh_value is
@@ -66,8 +70,10 @@ typedef enum mh_status {
     MH_ERR_OOM = 3,     /* allocation failure                              */
     MH_ERR_API = 4,     /* misuse: bad value/ref/handle, collision, fatal  */
     MH_EXIT = 5,        /* the guest called os.exit; see mh_exit_status    */
-    MH_WAITING = 6      /* the entry's task waits on host operations; see
+    MH_WAITING = 6,     /* the entry's task waits on host operations; see
                            TASKS below. Not a fault. */
+    MH_TERMINATED = 7   /* a debugger client ended the program; see ERRORS.
+                           Not a fault. */
 } mh_status;
 
 /* The public value type. Stable; deliberately decoupled from the VM's

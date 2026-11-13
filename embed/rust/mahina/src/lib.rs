@@ -74,6 +74,9 @@ pub enum Error {
     /// The guest called `os.exit` with this status (needs `System::ENV`).
     /// Not a fault: the VM is restored and reusable.
     Exit(i32),
+    /// A debugger client ended the program (doc 86 §9.4). Not a fault: the
+    /// outermost call unwound, and the VM is restored and reusable.
+    Terminated,
     /// Allocation failure.
     Oom,
     /// API misuse (stale ref, wrong type, name collision, fatal VM, …).
@@ -90,6 +93,7 @@ impl fmt::Display for Error {
             Error::Compile(m) => write!(f, "compile error: {m}"),
             Error::Runtime(m) => write!(f, "runtime error: {m}"),
             Error::Exit(code) => write!(f, "the program called os.exit({code})"),
+            Error::Terminated => write!(f, "the debugger ended the program"),
             Error::Oom => write!(f, "out of memory"),
             Error::Api(m) => write!(f, "API error: {m}"),
             Error::ForeignVm => write!(f, "value belongs to a different VM"),
@@ -162,6 +166,7 @@ impl VmInner {
             sys::MH_ERR_RUNTIME => Error::Runtime(self.last_error()),
             sys::MH_ERR_OOM => Error::Oom,
             sys::MH_EXIT => Error::Exit(unsafe { sys::mh_exit_status(self.raw) }),
+            sys::MH_TERMINATED => Error::Terminated,
             // Doc 73 §7.5: only the `*_step` entries can hand a waiting task back.
             sys::MH_WAITING => Error::Api("the call's task waits on host operations (MH_WAITING); use eval_step/run_step/call_step, or set_wait_fn".into()),
             _ => Error::Api(self.last_error()),

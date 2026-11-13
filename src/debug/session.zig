@@ -40,7 +40,7 @@ pub const Flags = struct {
     /// stop).
     pub const pause: u32 = 1 << 0;
     /// End the program at the next prologue (`terminate`, `disconnect`).
-    pub const terminate: u32 = 1 << 1;
+    pub const terminate: u32 = interp.DebugHooks.flag_terminate;
     /// The transport holds requests that arrived while the program ran.
     pub const requests: u32 = 1 << 2;
     /// Some breakpoint is set, bound or pending: test every prologue's pc,

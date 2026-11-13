@@ -21,6 +21,7 @@ pub const MH_ERR_OOM: mh_status = 3;
 pub const MH_ERR_API: mh_status = 4;
 pub const MH_EXIT: mh_status = 5;
 pub const MH_WAITING: mh_status = 6;
+pub const MH_TERMINATED: mh_status = 7;
 
 pub type mh_type = c_int;
 pub const MH_NIL: mh_type = 0;

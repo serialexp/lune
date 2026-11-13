@@ -915,6 +915,20 @@ pub const DebugHooks = struct {
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
     pub const flag_raise_seen: u32 = 1 << 5;
+    /// The `flags` bit a client's terminate sets: the next prologue ends the
+    /// run. An embedding host's entry also reads it on the way out (doc 86
+    /// §9.4), since a terminate chosen at an error stop may meet no
+    /// prologue before the entry returns.
+    pub const flag_terminate: u32 = 1 << 1;
+
+    pub fn terminateRequested(self: *const DebugHooks) bool {
+        return self.flags.load(.acquire) & flag_terminate != 0;
+    }
+
+    /// The terminate is spent: the run it ended has unwound to its host.
+    pub fn clearTerminate(self: *DebugHooks) void {
+        _ = self.flags.fetchAnd(~flag_terminate, .acq_rel);
+    }
 
     /// A catchable error `err` is leaving an instruction or a native.
     pub fn onRaise(self: *DebugHooks, vm: *Vm, err: Error, raised: ?Value) void {

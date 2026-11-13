@@ -160,6 +160,9 @@ pub const mh_status = enum(c_int) {
     /// Doc 73 §7.5: the entry's task waits on the host's operations, and the
     /// host registered no wait callback; not a fault.
     waiting = 6,
+    /// Doc 86 §9.4: a debugger client ended the program. The outermost entry
+    /// unwound, and the VM is restored and reusable; not a fault.
+    terminated = 7,
 };
 
 /// The public value *type* — a stable wire enum, deliberately decoupled from
@@ -270,6 +273,11 @@ pub const VmBox = struct {
     /// Doc 65 §7: a nested entry (inside a host callback) returned `MH_EXIT`;
     /// when the callback returns, the exit continues outward (`cHostCall`).
     exit_pending: bool = false,
+    /// Doc 86 §9.4: a debugger client ended the program, and the outermost
+    /// entry has not returned yet. Every entry until then returns
+    /// `MH_TERMINATED`, and a callback's return raises it again
+    /// (`cHostCall`, `cWait`), whatever the callback returned.
+    terminate_pending: bool = false,
     /// The real OS behind the enabled `mh_config.system` groups (doc 65 §5.2).
     real_sys: host_system.RealSystem = undefined,
     /// Doc 73 §7.5: `mh_set_wait_fn`'s callback; `vm.host_wait` reaches it
@@ -446,6 +454,16 @@ fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, err: interp.Error
         box.exit_pending = entry_depth > 0 or vm.native_reentry_depth > 0;
         return .exit;
     }
+    if (err == error.DebugTerminated) {
+        // Doc 86 §9.4: not a fault. The boundary is restored as for a
+        // catchable one, and `leave` decides whether this entry is the
+        // outermost, which spends the terminate.
+        setLastError(box, "the debugger ended the program");
+        vm.pending_error = null;
+        vm.unwindTo(entry_depth, entry_top);
+        box.terminate_pending = true;
+        return .terminated;
+    }
     renderFault(box, err);
     if (!interp.catchable(err)) {
         box.fatal = true;
@@ -486,13 +504,43 @@ inline fn bumpEpoch(box: *VmBox) void {
     box.vm.heap.bumpHostEpoch();
 }
 
-/// Refuse entry when a prior non-catchable fault poisoned the VM.
+/// Refuse entry when a prior non-catchable fault poisoned the VM, or while a
+/// debugger's terminate unwinds to the host's outermost entry (doc 86 §9.4).
 fn checkFatal(box: *VmBox) ?mh_status {
     if (box.fatal) {
         setLastError(box, "VM is in a fatal state (prior non-catchable error)");
         return .err_api;
     }
+    if (box.terminate_pending) {
+        setLastError(box, "the debugger ended the program");
+        return .terminated;
+    }
     return null;
+}
+
+/// Doc 86 §9.4: every entry that runs guest code leaves through here, with
+/// the status it would return. Without a debug session that is all; the
+/// session's work is out of line.
+inline fn leave(box: *VmBox, st: mh_status) mh_status {
+    if (box.vm.debug == null) return st;
+    return leaveDebugged(box, st);
+}
+
+/// A terminate the client chose may have set only a flag (at an error stop,
+/// say) that no prologue came to read before the entry returned: the entry
+/// is ended all the same. The outermost entry, the one that began with the
+/// VM idle (`vmIdle` holds again once it has unwound), spends the
+/// terminate; a nested one leaves it pending for its callback's caller.
+noinline fn leaveDebugged(box: *VmBox, st: mh_status) mh_status {
+    const hooks = box.vm.debug.?;
+    if (hooks.terminateRequested()) box.terminate_pending = true;
+    if (!box.terminate_pending) return st;
+    setLastError(box, "the debugger ended the program");
+    if (vmIdle(box)) {
+        box.terminate_pending = false;
+        hooks.clearTerminate();
+    }
+    return .terminated;
 }
 
 /// Run `callee(args...)` protected, writing into `results` (pre-nil-filled
@@ -508,13 +556,14 @@ inline fn runProtected(box: *VmBox, callee: Value, args: []const Value, results:
     // every call (17+ instructions even for a 1-slot buffer).
     const entry_depth = vm.depth;
     const entry_top = vm.stack_top;
-    const produced = vm.callValue(callee, args, results) catch |e| return guestFault(box, entry_depth, entry_top, e);
+    const produced = vm.callValue(callee, args, results) catch |e| return leave(box, guestFault(box, entry_depth, entry_top, e));
     std.debug.assert(vm.pending_error == null);
     for (results[0..produced]) |*r| {
-        if (park(box, Value.loadWords(r)) != .ok) return .err_oom;
+        if (park(box, Value.loadWords(r)) != .ok) return leave(box, .err_oom);
     }
-    nresults.* = produced;
-    return .ok;
+    const st = leave(box, .ok);
+    if (st == .ok) nresults.* = produced;
+    return st;
 }
 
 // ---------------------------------------------------------------------------
@@ -803,7 +852,7 @@ fn runTask(box: *VmBox, which: Vm.TaskFn, lead: Value, args: []const Value, resu
     const vm = &box.vm;
     nresults.* = 0;
     if (park(box, lead) != .ok) return .err_oom;
-    const callee = vm.taskFn(which) catch |e| return guestFault(box, vm.depth, vm.stack_top, e);
+    const callee = vm.taskFn(which) catch |e| return leave(box, guestFault(box, vm.depth, vm.stack_top, e));
     var in_buf: TaskBuf = .{};
     defer in_buf.deinit(box);
     var out_buf: TaskBuf = .{};
@@ -1034,8 +1083,8 @@ inline fn callClosure(box: *VmBox, cl: *const function.Closure, args: []const Va
     const vm = &box.vm;
     const entry_depth = vm.depth;
     const entry_top = vm.stack_top;
-    const base = vm.pushHostCall(cl, args) catch |e| return guestFault(box, entry_depth, entry_top, e);
-    const fr = vm.runPushedFrame(entry_depth, base) catch |e| return guestFault(box, entry_depth, entry_top, e);
+    const base = vm.pushHostCall(cl, args) catch |e| return leave(box, guestFault(box, entry_depth, entry_top, e));
+    const fr = vm.runPushedFrame(entry_depth, base) catch |e| return leave(box, guestFault(box, entry_depth, entry_top, e));
     std.debug.assert(vm.pending_error == null);
     // The boundary frame is popped but `stack_top` still covers its window,
     // so the result registers are live and rooted: copy out, then shrink.
@@ -1058,6 +1107,7 @@ inline fn callClosure(box: *VmBox, cl: *const function.Closure, args: []const Va
         }
     }
     vm.stack_top = entry_top;
+    status = leave(box, status);
     if (status != .ok) return status;
     nres.* = produced;
     return .ok;
@@ -1078,7 +1128,7 @@ fn hostcallChain(box: *VmBox, base: usize, entry_top: usize, entry_depth: u32) c
     if (builtin.is_test) hostcall_counts.chain += 1;
     std.debug.assert(!vm.reg_top_pending);
     const fr = vm.runPushedFrame(entry_depth, base) catch |e|
-        return .{ .status = @intCast(@intFromEnum(guestFault(box, entry_depth, entry_top, e))), .frame_result = 0 };
+        return .{ .status = @intCast(@intFromEnum(leave(box, guestFault(box, entry_depth, entry_top, e)))), .frame_result = 0 };
     std.debug.assert(vm.pending_error == null);
     return .{ .status = @intFromEnum(mh_status.ok), .frame_result = @bitCast(fr) };
 }
@@ -1145,6 +1195,7 @@ fn cWait(ctx: *anyopaque, vm: *Vm) anyerror!void {
     std.debug.assert(vm == &box.vm);
     const st = box.wait_fn.?(box, box.wait_userdata);
     if (box.exit_pending) return error.Exit;
+    if (box.terminate_pending) return error.DebugTerminated;
     if (st != .ok) {
         const msg: []const u8 = if (box.host_error.items.len > 0) box.host_error.items else "host wait error";
         const e = vm.raiseLocatedError(msg, 1);
@@ -1173,7 +1224,7 @@ pub export fn mh_pending_new(vm: ?*VmBox, out: ?*mh_value) mh_status {
     const o = out orelse return .err_api;
     if (checkFatal(box)) |s| return s;
     parkClearIfIdle(box);
-    const callee = box.vm.taskFn(.pending) catch |e| return guestFault(box, box.vm.depth, box.vm.stack_top, e);
+    const callee = box.vm.taskFn(.pending) catch |e| return leave(box, guestFault(box, box.vm.depth, box.vm.stack_top, e));
     var r: [1]Value = undefined;
     var n: usize = 0;
     const st = runProtected(box, callee, &.{}, &r, &n);
@@ -1196,7 +1247,7 @@ pub export fn mh_pending_settle(vm: ?*VmBox, op: mh_value, ok: c_int, values: ?[
     parkClearIfIdle(box);
     if (park(box, ov) != .ok) return .err_oom;
     for (vals) |*a| if (park(box, Value.loadWords(a)) != .ok) return .err_oom;
-    const callee = box.vm.taskFn(.settle) catch |e| return guestFault(box, box.vm.depth, box.vm.stack_top, e);
+    const callee = box.vm.taskFn(.settle) catch |e| return leave(box, guestFault(box, box.vm.depth, box.vm.stack_top, e));
     var in_buf: TaskBuf = .{};
     defer in_buf.deinit(box);
     const in = in_buf.get(box, vals.len + 2) orelse return oom(box);
@@ -1471,6 +1522,8 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
     // whatever the callback returned. Not catchable, so it unwinds to the
     // outermost entry, which clears it.
     if (h.box.exit_pending) return error.Exit;
+    // Doc 86 §9.4: likewise a debugger's terminate a nested entry met.
+    if (h.box.terminate_pending) return error.DebugTerminated;
     if (st != .ok) {
         const msg: []const u8 = if (h.box.host_error.items.len > 0) h.box.host_error.items else "host function error";
         const e = vm.raiseLocatedError(msg, 1);
@@ -1626,10 +1679,11 @@ pub export fn mh_table_get(vm: ?*VmBox, tbl: mh_value, key: mh_value, out: ?*mh_
     // protected entry.
     const ed = box.vm.depth;
     const et = box.vm.stack_top;
-    const v = box.vm.indexGet(tv, kv) catch |e| return guestFault(box, ed, et, e);
-    if (park(box, v) != .ok) return .err_oom;
-    putC(o, v);
-    return .ok;
+    const v = box.vm.indexGet(tv, kv) catch |e| return leave(box, guestFault(box, ed, et, e));
+    if (park(box, v) != .ok) return leave(box, .err_oom);
+    const st = leave(box, .ok);
+    if (st == .ok) putC(o, v);
+    return st;
 }
 
 pub export fn mh_table_set(vm: ?*VmBox, tbl: mh_value, key: mh_value, val: mh_value) mh_status {
@@ -1645,8 +1699,8 @@ pub export fn mh_table_set(vm: ?*VmBox, tbl: mh_value, key: mh_value, val: mh_va
     if (park(box, vv) != .ok) return .err_oom;
     const ed = box.vm.depth;
     const et = box.vm.stack_top;
-    box.vm.indexSet(tv, kv, vv) catch |e| return guestFault(box, ed, et, e);
-    return .ok;
+    box.vm.indexSet(tv, kv, vv) catch |e| return leave(box, guestFault(box, ed, et, e));
+    return leave(box, .ok);
 }
 
 /// Raw length (the `#` border for tables). No `__len` dispatch in v1.
@@ -1829,5 +1883,6 @@ test {
     _ = @import("capi_suspend_test.zig");
     _ = @import("capi_hosttrace_test.zig");
     _ = @import("capi_task_test.zig");
+    _ = @import("capi_debug_test.zig");
     if (hostcall_asm) _ = @import("asm/offsets_x64.zig");
 }
