@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–3 landed, Phase 4 outstanding
+Status: partial — Phases 0–4 landed; Q5 (the cap cliff) and two follow-ups outstanding
 Owner: Bart + agents
 Last updated: 2026-11-13
 
@@ -96,12 +96,29 @@ inside them is checked.
   resident) is unchanged. Both are for Phase 4. Every other row is under
   0.3%; proc_pipe's +1.03% is process-spawn noise (±3% between runs of
   the same binary).
+- [x] **Phase 4 — measurement.** §5 "Results". Board against the
+  pre-Phase-0 base (instructions, ReleaseFast, both with string `==`):
+  geomean −1.247% over the 66 existing rows, nothing up by more than 0.3%
+  except meta_fields +2.20% (Phase 0's head-sibling row) and io_lines
+  +0.87% (the other agent's `recordHost`). records_script −19.37%,
+  `count:5` 41.2 cycles a traced iteration (237 before; tier 0 ~122).
+  Adversarial rows added as `bench/resident_tenancy.lua`
+  (`resident_many`, `resident_phase`, `resident_alternate`, hashgate
+  digests for all three modes).
 
 ### Outstanding
 
-- [ ] **Phase 4 — measurement.** records_script, nsieve-bit-fp, the
-  scimark rows and grid_matmul before/after, and the adversarial benches
-  (§5); string `==` (TODO.md) lands on top.
+- [ ] **Q5 — the cliff past `RESIDENT_SET_CAP`.** With more per-call
+  cycles than slots, every held cycle runs at the pre-doc-88 per-call
+  cost, about 3–4× tier 0 (§5 "Results", (a)). Never worse than before
+  doc 88, but a program with 16 such cycles runs 2.4× slower than tier 0.
+  Options are in §6 Q5; Bart's call.
+- [ ] **scimark-fft's second region and nsieve-bit-fp never span.** fft
+  still runs 1,008 activation-scoped promotions and 1,007 demotions in a
+  region that does not go resident; nsieve-bit-fp runs 2,452 of each and
+  publishes nothing. Find out why neither streak spans activations.
+- [ ] **String `==` lands on top** (TODO.md, CURRENT_TASK doc 87 entry):
+  re-measure against HEAD without it, then commit.
 
 ## 1. Why this exists
 
@@ -420,6 +437,63 @@ existing OOM caveat.
   parity, not faster. The hop itself (exit-side child, seed prologue)
   is a separate item.
 
+**Results (Phase 4, 2026-11-13).** Instructions (`instructions:u`,
+ReleaseFast, `--trace --jit-native`). Base = the commit before Phase 0
+plus string `==`; candidate = Phase 3 (f1cf62c) plus string `==`.
+
+| row | base | Phase 3 | Δ |
+|---|---:|---:|---:|
+| records_script | 9,659 M | 7,789 M | −19.37% |
+| scimark-sparse | 2,264 M | 1,900 M | −16.08% |
+| scimark-lu | 1,823 M | 1,540 M | −15.55% |
+| scimark-fft | 1,537 M | 1,377 M | −10.39% |
+| scimark-sor | 872 M | 829 M | −4.96% |
+| nsieve | 287 M | 275 M | −4.35% |
+| sieve_int | 125 M | 120 M | −3.99% |
+| nsieve-bit | 179 M | 175 M | −2.20% |
+| grid_matmul | 472 M | 464 M | −1.69% |
+| grid_matmul_f64 | 511 M | 503 M | −1.56% |
+| nsieve-bit-fp | 2,845 M | 2,829 M | −0.57% |
+| meta_fields | 1,327 M | 1,356 M | +2.20% |
+| board geomean (66 rows) | | | −1.247% |
+
+The prediction above was too pessimistic. With the seam gone,
+records_script's `count:5` runs 41.2 cycles a traced iteration
+(`--jit-stats`), so it is about 3× faster than tier 0, not at parity.
+
+Adversarial rows (`bench/resident_tenancy.lua`):
+
+- **(a) more cycles than slots** (`many`, 480k calls of a 48-iteration
+  branchy loop spread over K distinct protos; base / Phase 3 / tier 0):
+
+  | K | base | Phase 3 | tier 0 |
+  |---:|---:|---:|---:|
+  | 1 | 26.1 G | 5.75 G | 8.69 G |
+  | 4 | 28.3 G | 6.05 G | 8.62 G |
+  | 8 | 30.7 G | 6.54 G | 8.61 G |
+  | 9 | 31.4 G | 9.19 G | 8.61 G |
+  | 12 | 34.3 G | 15.2 G | 8.61 G |
+  | 16 | 36.4 G | 20.5 G | 8.61 G |
+
+  No churn: at K = 12, 8 sets publish, none demote, and the other four
+  streaks are held 159,878 times (`resident_occupied`). But a held cycle
+  runs at the pre-doc-88 per-call cost (the base column, 3–4× tier 0), so
+  past the cap the row degrades linearly toward the base. That is Q5.
+- **(b) tenancy turnover** (`phase`: eight cycles fill the slots, then
+  eight different ones run and the first eight never run again): the
+  first eight sets are evicted by disuse (8 `disuse` demotions), all 16
+  end up resident, and the held streaks during the changeover (2,004)
+  are the same at 2,000 and 60,000 rounds, so the turnover cost is
+  bounded. 60,000 rounds: 13.4 G against tier 0's 17.2 G. A phase
+  that drains no dispatcher ledgers never ticks the disuse clock, so a
+  stale set stays published through it; it costs nothing measurable,
+  because nothing consults it.
+- **(c) alternating shape** (`alternate`): both branch patterns are
+  edges of one armed sibling cycle, so one 4-edge set publishes once
+  (streak 4, 2 of it in-activation) and never demotes. 295 M against
+  the base's 1,304 M (−77%). The row pins "no churn", not "no
+  promotion".
+
 ## 6. Open questions for review
 
 All four answered by Bart on 2026-11-13 (checklist above): (a) for Q1,
@@ -439,6 +513,20 @@ kept as they were put.
    time. A random branch can leave one edge out of one full ledger and
    reset the streak; a growing union (reset only on a non-member row)
    would not. Exact identity until a workload shows it.
+5. **Q5 — past the cap (open, 2026-11-13).** §5 (a): a held per-call
+   cycle pays the pre-doc-88 cost. What the cap bounds today: the
+   per-native-call provenance array on the stack
+   (`(cap + 1) × PROMOTED_SET_CAP + LEDGER_CAP` verdicts), the inline
+   `silent_provenance` array in `TraceState`, the notice list, and the
+   per-burst scan over live sets in `driveSilentBurst`. Options:
+   (a) keep 8 and accept the cliff (no worse than before doc 88);
+   (b) raise the cap (16: 304 verdicts) — moves the cliff, costs stack
+   and burst-scan width; (c) replacement by heat with hysteresis — a
+   held streak displaces the resident set that fired least over the last
+   disuse window, but round-robin K > cap would churn without a margin;
+   (d) no fixed cap — growable registry and a provenance array sized by
+   the sets a call actually touches, which removes the cliff at the cost
+   of reworking the provenance sizing argument.
 
 ## 7. References
 
