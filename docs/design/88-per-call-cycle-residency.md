@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–6 and the per-region evidence reset landed; the O(R) rebuild per publication and two follow-ups outstanding
+Status: partial — Phases 0–6, the per-region evidence reset and episode evidence landed; the O(R) rebuild per publication, nsieve-bit-fp's pc 35 recording and string `==` outstanding
 Owner: Bart + agents
 Last updated: 2026-11-14
 
@@ -170,18 +170,49 @@ inside them is checked.
   9 −1.24%, 12 −1.84%, 16 −2.59%, 32 −6.52%, 64 −16.49%, 128 −36.43%,
   256 −62.17%. Per call 12.6k instructions at K = 8, 13.3k at 32, 16.2k
   at 128, 20.3k at 256, all under tier 0's 17.9k except K = 256.
+- [x] **scimark-fft's second region and nsieve-bit-fp now span.** §3.1
+  "As built (follow-up 2)". Two causes, both general: the evidence's
+  "activation" was the call (`call_seq`), so a region closed and reopened
+  inside one call (nsieve-bit-fp's inner loop, once per prime, 2,450
+  closes under one activation id) never spanned; and a successful
+  activation-scoped promotion cleared the candidate, so only fallback
+  regions (parked proofs) could carry a set across a close. Evidence now
+  counts region episodes (`RegionDef.episode`, moved at every close), the
+  candidate survives a promotion, and a full ledger while the episode's
+  own set is live leaves the candidate alone (the detector cannot see
+  promoted edges). Test: `trace_promotion_test.zig` "doc 88 §3.1: a region
+  closed and reopened inside one call spans episodes ...". fft: 15
+  promotions and 13 demotions (1,008 / 1,007 before), 4 spanning and 2
+  parked residents. nsieve-bit-fp: 14 promotions (2,452), 3 spanning
+  residents. Measured against 73aabe0 (instructions, ReleaseFast): board
+  geomean −0.198%, scimark-fft −15.15%, nsieve −1.00%, nsieve-bit −0.79%,
+  nsieve-bit-fp +4.18% (cycles +1.3%, median of 15 interleaved runs; next
+  bullet), every row's output identical. Two tests that pinned incidental
+  counts were widened: "frame motion: recursion between the rounds ..."
+  accepts either resident path, and "doc 56 Phase 3: a wanted exit binds
+  ..." asks for one chain bind, not two (a mutation that drops the bind
+  still fails it, on the give-up equality).
 
 ### Outstanding
+
+- [ ] **nsieve-bit-fp's `while kidx >= cm` trace forms only by luck.**
+  The loop at pc 35 usually runs zero or one iterations, so a recording
+  started at its header leaves the loop and aborts (`lleave`). Before
+  episode evidence, the sixth attempt happened late enough in the run
+  that the loop iterated during recording and trace 7 committed. With the
+  inner loop resident, the dispatcher ticks faster relative to program
+  progress, the six strikes land earlier, the sixth pushes the retry to
+  tick 8,390, and the trace never forms (traces 7, 8 and 12 of the base
+  run are missing; deopt rows 52k → 178k). That accounts for the row's
+  +4.18%. Whether a low-trip loop gets a trace must not depend on when its
+  attempts land: find how LuaJIT covers this shape (a side trace from
+  the parent's exit through the body, not a loop root) and do that.
 
 - [ ] **The rebuild per resident publication is O(R).** With the epoch
   fixed, `trace_region_topology_build.build`, `topologyView` and their
   allocations are about 30% of K = 256 (about 24 M instructions a
   publication over 768 traces). It is bounded by publications, as §7.3
   accepts, but grows with the trace count.
-- [ ] **scimark-fft's second region and nsieve-bit-fp never span.** fft
-  still runs 1,008 activation-scoped promotions and 1,007 demotions in a
-  region that does not go resident; nsieve-bit-fp runs 2,452 of each and
-  publishes nothing. Find out why neither streak spans activations.
 - [ ] **String `==` lands on top** (TODO.md, CURRENT_TASK doc 87 entry):
   re-measure against HEAD without it, then commit.
 
@@ -374,6 +405,24 @@ the old rule each resident publication, which rebuilds, restarted every
 other region's streak, so time to residency was quadratic in the number
 of regions (§7.3 "As built", last bullet; measured in Implementation
 status).
+
+**As built (follow-up 2, 2026-11-14): evidence spans episodes, not calls.**
+Item 1's "activation" was the activation key's `call_seq`. A close demotes
+a region's activation set whether or not the call goes on, so a loop that
+exits and is entered again inside one call (once per outer iteration) is
+the per-call shape again, but its observations all carried one activation
+id and never spanned. `RegionDef.episode` moves at every close
+(`closeRegionBecause`), and the candidate records the episode instead of
+the call. Two smaller changes follow from it. A successful
+activation-scoped promotion keeps the candidate: a lifecycle close
+leaves the epoch alone, so the next episode's first matching full-cap
+ledger spans and publishes resident, while a negative demotion still
+bumps the epoch and restarts the streak. And a full-cap ledger that
+arrives while the episode's own set is live (`keyOwnsSet`) is skipped:
+the detector cannot see promoted edges, so it would have read as "no
+promotable set" and cleared the candidate. With this, primary regions
+carry a set across a close the way fallback regions do through parked
+proofs.
 
 ### 3.2 Publication as resident (Phase 1)
 

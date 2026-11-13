@@ -585,6 +585,18 @@ pub const NativePhysicalRegistry = struct {
     pub fn regionHasResidentSet(self: *const NativePhysicalRegistry, rid: RegionId) bool {
         return self.resident_set_by_region.contains(rid);
     }
+    /// Whether a live activation set is published under exactly `key` (an
+    /// activation key: a resident set's key is the sentinel, never a live
+    /// activation's). Walks the activation sets only, so the resident sets
+    /// cost nothing; asked once per frozen full-cap ledger.
+    pub fn keyOwnsSet(self: *const NativePhysicalRegistry, key: RegionKey) bool {
+        std.debug.assert(!isResidentKey(key));
+        for (self.activation_set_ids.items) |id| {
+            const idx = self.setIndex(id) orelse @panic("keyOwnsSet: activation set id has no live set");
+            if (std.meta.eql(self.promoted_sets.items[idx].region_key, key)) return true;
+        }
+        return false;
+    }
     /// Whether a resident-demotion notice is waiting for the coordinator.
     /// An overflow implies a full list, never an empty one: the list is
     /// reserved before any resident set can demote.

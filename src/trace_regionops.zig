@@ -388,6 +388,9 @@ pub fn closeRegionBecause(self: *TraceState, key: RegionKey, why: CloseReason) v
     std.debug.assert(!self.suspended());
     const close = self.region_policy.beginClose(key, self.config.min_useful, why) orelse return;
     self.region_closes.getPtr(why).* +|= 1;
+    // Doc 88 §3.1: every close ends the region's episode, so promotion
+    // evidence on either side of it spans episodes.
+    if (self.region_policy.region_defs.getPtr(key.region_id)) |d| d.episode +%= 1;
     self.dbg("region: close rid={d} activation={d} work={d} why={t}", .{ @intFromEnum(key.region_id), key.activation, close.work, why });
     applyWindowDecision(self, key, close.work, close.window);
     const survived = self.demotePromotionsForRegion(key);

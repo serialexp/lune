@@ -1997,13 +1997,17 @@ test "doc 56 Phase 3: a wanted exit binds to a continuation whose .link runs sil
     // run (98k burst ends on nsieve-bit-fp at the bench size). An attached
     // exit that keeps missing gives up through its own counter
     // (`exit_side_miss_giveups`), so every give-up here must be one of those.
+    // Dropping the fact fails the give-up equality before the bind count
+    // (checked by mutation); how many exits are wanted at all moves with
+    // residency (doc 88: one fewer once the inner loop goes resident across
+    // its episodes), so the count only asks for a chain bind.
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             if (mode != .record_execute_native or vm.heap.gc_stress) return;
             const ts = &vm.trace;
             try testing.expect(ts.registry.native_physical.silent_promotions > 0);
             try testing.expectEqual(ts.exit_side_miss_giveups, ts.exit_side_giveups);
-            try testing.expect(ts.exit_side_chain_binds >= 2);
+            try testing.expect(ts.exit_side_chain_binds >= 1);
         }
     };
     try expectProgramTuned(nsieve_bit_fp_src, "669\n", .{

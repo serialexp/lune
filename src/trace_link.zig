@@ -1902,6 +1902,14 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
         self.dbg("silent-consider: accumulator not frozen rid={d}", .{@intFromEnum(key.region_id)});
         return;
     }
+    // Doc 88 §3.1: this episode already promoted its set. The detector
+    // skips promoted edges, so the ledger (filled by rows outside the set)
+    // says nothing about the region's candidate, which carries the set
+    // across the close.
+    if (self.registry.native_physical.keyOwnsSet(key)) {
+        self.dbg("silent-consider: episode owns its set rid={d}", .{@intFromEnum(key.region_id)});
+        return;
+    }
     // Parked-proof reuse (codex C′): a clean `.region_close` parked this
     // region's last proven physical set. Re-promotion still goes through the
     // FULL fail-closed `promoteSet` validation (physical exit ownership, link
@@ -1963,15 +1971,30 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     self.silent_promotion_candidates +|= 1;
     const def = self.region_policy.region_defs.getPtr(key.region_id) orelse return;
     var sig_buf: [PROMOTED_SET_CAP]trace_region.PromotionSigEdge = undefined;
-    _ = def.observePromotionCandidate(
-        promotionSignature(detected, &sig_buf),
-        key.activation,
-        self.registry.native_physical.promotion_evidence_epoch,
-    );
+    const sig = promotionSignature(detected, &sig_buf);
+    const epoch = self.registry.native_physical.promotion_evidence_epoch;
+    // Probe: why a streak restarts (no prior candidate, an evidence-epoch
+    // bump, or a different set), so a streak that never spans activations
+    // can be read off the log.
+    const restart: []const u8 = if (comptime !jitdbg.enabled)
+        ""
+    else if (def.promotion_len == 0)
+        "none"
+    else if (def.promotion_epoch != epoch)
+        "epoch"
+    else if (!trace_region.PromotionSigEdge.sameSet(def.promotion_sig[0..def.promotion_len], sig))
+        "set"
+    else
+        "-";
+    _ = def.observePromotionCandidate(sig, def.episode, epoch);
+    self.dbg("silent-observe: rid={d} episode={d} len={d} streak={d} run={d} restart={s}", .{
+        @intFromEnum(key.region_id), def.episode, sig.len, def.promotion_streak, def.promotion_last_run, restart,
+    });
     const threshold = @max(self.config.promote_after, 1);
     if (def.promotion_last_run < threshold) {
         // Doc 88 §3.2: the streak reached the threshold only by spanning
-        // activations, so the cycle outlives the call: publish it resident.
+        // episodes, so the cycle outlives the region's close: publish it
+        // resident.
         if (def.promotion_streak >= threshold) {
             self.dbg("silent-consider: spanning streak rid={d} streak={d} in-activation={d}", .{
                 @intFromEnum(key.region_id), def.promotion_streak, def.promotion_last_run,
@@ -1998,10 +2021,12 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     // the receipt tax" — repayment is measured in suppressed transitions
     // credited at burst drain (grid_matmul promotes 200+ times while staying
     // net-negative).
-    if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
-        d.no_candidate_runs = 0;
-        d.clearPromotionCandidate();
-    }
+    //
+    // Doc 88 §3.1: the candidate stays. A lifecycle close demotes the set
+    // and leaves the epoch alone, so the next episode's first matching
+    // full-cap ledger spans episodes and publishes resident; a negative
+    // demotion bumps the epoch and restarts the streak instead.
+    if (self.region_policy.region_defs.getPtr(key.region_id)) |d| d.no_candidate_runs = 0;
 }
 
 /// Demand-driven admission of dormant fallback regions (doc 47 Increment B

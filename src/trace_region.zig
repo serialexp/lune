@@ -384,14 +384,21 @@ pub const RegionDef = struct {
     /// Identical observations in a row (saturating, so a streak held at
     /// the threshold stays there).
     promotion_streak: u32 = 0,
-    /// The activation of the latest observation, and how many of the
-    /// streak's observations lie in it. `promotion_last_run == streak` ⇒ the
-    /// streak lies in one activation; smaller ⇒ it spans activations (doc 88
-    /// §3.1 item 4). The in-activation count is what activation-scoped
-    /// promotion needs, so an earlier activation's partial streak never
-    /// delays it.
-    promotion_last_activation: u64 = 0,
+    /// The episode (`episode`) of the latest observation, and how many of
+    /// the streak's observations lie in it. `promotion_last_run == streak` ⇒
+    /// the streak lies in one episode; smaller ⇒ it spans episodes (doc 88
+    /// §3.1 item 4). The in-episode count is what activation-scoped
+    /// promotion needs, so an earlier episode's partial streak never delays
+    /// it.
+    promotion_last_episode: u64 = 0,
     promotion_last_run: u32 = 0,
+    /// Doc 88 §3.1: the region's episode, one per open-to-close span of an
+    /// activation; `closeRegionBecause` moves it. Promotion evidence spans
+    /// episodes, not calls: a close demotes the region's activation set
+    /// whether the call goes on or not, so a loop that exits and is entered
+    /// again inside one call (once per outer iteration) is the same shape as
+    /// a loop entered once per call.
+    episode: u64 = 0,
     /// The registry's evidence epoch at the latest observation. A slot
     /// mutation or a negative demotion anywhere bumps the epoch, and the next
     /// observation starts a new streak. A change to this region's own
@@ -399,16 +406,16 @@ pub const RegionDef = struct {
     promotion_epoch: u64 = 0,
 
     /// Record one detected promotable set. Returns the streak.
-    pub fn observePromotionCandidate(self: *RegionDef, sig: []const PromotionSigEdge, activation: u64, epoch: u64) u32 {
+    pub fn observePromotionCandidate(self: *RegionDef, sig: []const PromotionSigEdge, episode: u64, epoch: u64) u32 {
         std.debug.assert(sig.len <= PROMOTION_SIG_CAP);
         if (self.promotion_len != 0 and self.promotion_epoch == epoch and
             PromotionSigEdge.sameSet(self.promotion_sig[0..self.promotion_len], sig))
         {
             self.promotion_streak +|= 1;
-            if (self.promotion_last_activation == activation) {
+            if (self.promotion_last_episode == episode) {
                 self.promotion_last_run +|= 1;
             } else {
-                self.promotion_last_activation = activation;
+                self.promotion_last_episode = episode;
                 self.promotion_last_run = 1;
             }
             return self.promotion_streak;
@@ -416,7 +423,7 @@ pub const RegionDef = struct {
         @memcpy(self.promotion_sig[0..sig.len], sig);
         self.promotion_len = @intCast(sig.len);
         self.promotion_streak = 1;
-        self.promotion_last_activation = activation;
+        self.promotion_last_episode = episode;
         self.promotion_last_run = 1;
         self.promotion_epoch = epoch;
         return 1;

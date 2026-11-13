@@ -2596,6 +2596,54 @@ test "doc 88 P0: four observations inside one activation still promote activatio
     state.demoteAllSets();
 }
 
+test "doc 88 §3.1: a region closed and reopened inside one call spans episodes; an in-episode promotion carries its candidate across the close" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1885, .code = &code, .name = "d88-episode", .num_registers = 2 };
+    const a = try makeB3LinkTrace(gpa, &state, &proto, 1, 1, 2);
+    const b = try makeB3LinkTrace(gpa, &state, &proto, 2, 2, 1);
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    try testing.expect(try state.armNativeLink(b, 0, a, .link_terminal));
+    // A primary region: nothing parks, so only the candidate carries over.
+    // Every episode below lies in ONE call (one activation key), as a loop
+    // that exits and is entered again once per outer iteration.
+    const key: RegionKey = .{ .region_id = @enumFromInt(15), .activation = 93 };
+    try installB3PromotionRegion(&state, key, &.{ a, b });
+    state.region_policy.setContext(1, key.activation);
+    const phys = &state.registry.native_physical;
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+
+    // Four observations in the first episode promote activation-scoped. A
+    // fifth full ledger in the same episode, while that set is live, leaves
+    // the candidate alone (the detector cannot see promoted edges).
+    for (0..5) |_| state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(usize, 1), phys.activation_set_count);
+    try testing.expectEqual(@as(u64, 0), state.silent_rejects.region_owned);
+    const def = state.region_policy.region_defs.getPtr(key.region_id).?;
+    try testing.expectEqual(@as(u32, 4), def.promotion_streak);
+    const episode = def.episode;
+
+    // The loop exits: the close demotes the set, moves the episode and
+    // keeps the candidate.
+    state.closeRegionBecause(key, .loop_exit);
+    try testing.expectEqual(@as(usize, 0), phys.promoted_sets.items.len);
+    try testing.expectEqual(episode + 1, state.region_policy.region_defs.getPtr(key.region_id).?.episode);
+    try testing.expectEqual(@as(u32, 4), state.region_policy.region_defs.getPtr(key.region_id).?.promotion_streak);
+
+    // Re-entered under the same call: its first full-cap ledger spans
+    // episodes, so the set outlives the close and publishes resident.
+    try openFrozenActivation(&state, key);
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(u64, 1), state.silent_spanning_residents);
+    try testing.expectEqual(@as(usize, 1), phys.resident_set_count);
+    try testing.expectEqual(@as(usize, 0), phys.activation_set_count);
+    try testing.expect(phys.regionHasResidentSet(key.region_id));
+    state.demoteAllSets();
+}
+
 /// A two-trace link cycle for a doc 88 region test.
 const D88Cycle = struct { a: *Trace, b: *Trace, rid: trace.RegionId };
 
