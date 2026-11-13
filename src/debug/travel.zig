@@ -25,6 +25,7 @@ const interp = @import("../interp.zig");
 const bytecode = @import("../bytecode.zig");
 const coroutine = @import("../coroutine.zig");
 const keyframeser = @import("../keyframeser.zig");
+const function = @import("../function.zig");
 const history = @import("history.zig");
 const session_mod = @import("session.zig");
 
@@ -132,6 +133,9 @@ pub const Trip = struct {
     zoom: [3]u64 = .{ 0, 0, 0 },
     zoom_n: usize = 0,
     zoom_i: usize = 0,
+    /// The absolute index (`History.pureAt`) of the live run's pure call
+    /// the scratch VM's next one must match, while `verify_frontier` is on.
+    pure_next: u64 = 0,
     saved: Saved,
 
     fn deinit(self: *Trip) void {
@@ -244,10 +248,15 @@ fn finish(s: *Session, trip: *Trip) void {
     console(s, "history: back at step {d}", .{trip.frontier.step});
 }
 
+/// A message for the client's console. One too long for the stack buffer
+/// is allocated, never dropped: a failure's text (a replay that differed, a
+/// function named) is often the longest message there is.
 fn console(s: *Session, comptime fmt: []const u8, args: anytype) void {
     const f = s.driver.console orelse return;
-    var buf: [200]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    var buf: [256]u8 = undefined;
+    if (std.fmt.bufPrint(&buf, fmt, args)) |text| return f(s.driver.ctx, s, text) else |_| {}
+    const text = std.fmt.allocPrint(s.gpa, fmt, args) catch return f(s.driver.ctx, s, "history: a message could not be shown (out of memory)");
+    defer s.gpa.free(text);
     f(s.driver.ctx, s, text);
 }
 
@@ -337,6 +346,7 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
     };
     trip.vm = vm;
     h.holdLog(kf);
+    trip.pure_next = h.pureFrom(kf.step);
     defer {
         dropScratch(s, trip);
         h.releaseLog();
@@ -472,6 +482,19 @@ fn zoomKeyframe(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, last: u3
 
 /// A scratch VM reached an unrecordable call: history ends here, for what
 /// this replay was going to (§6.2).
+/// The scratch VM's call of pure host function `b` returned results of
+/// `digest` at `step` (doc 86 §9.6, `verify_frontier`): it must be the live
+/// run's next call, and have returned the same. A function marked
+/// `MH_FN_PURE` that reads changing host state fails here, by name, before
+/// the replay shows the client a history that never happened.
+pub fn checkPure(s: *Session, trip: *Trip, b: *const function.HostBinding, step: u64, digest: u64) Error!void {
+    const want = s.hist.?.pureAt(trip.pure_next);
+    trip.pure_next += 1;
+    if (want) |w| if (w.step == step and w.digest == digest) return;
+    const text = try std.fmt.allocPrint(trip.arena.allocator(), "history: the host function '{s}' is marked MH_FN_PURE, but called again in a replay it returned something else than in the live run (step {d}); it must not read host state that changes. The replay stops here", .{ b.name, step });
+    return rewind(trip, .{ .failed = text });
+}
+
 pub fn barrier(trip: *Trip) Error {
     return rewind(trip, .{ .failed = "history: the replay reached a call that cannot be replayed (a barrier); the program is past it" });
 }

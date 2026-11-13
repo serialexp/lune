@@ -19,6 +19,7 @@ const effectlog = @import("../effectlog.zig");
 
 const Allocator = std.mem.Allocator;
 const Vm = interp.Vm;
+const Value = @import("../value.zig").Value;
 
 /// What the host chooses for a session's history.
 pub const Options = struct {
@@ -69,6 +70,36 @@ const Retained = struct {
     step: u64,
     res: interp.Retained,
 };
+
+/// One `MH_FN_PURE` call of the live run, while `Options.verify_frontier`
+/// is on: the step it was made in, and a digest of its results
+/// (`purityDigest`). A replay's call of it must match (doc 86 §9.6).
+pub const PureCall = struct {
+    step: u64,
+    digest: u64,
+};
+
+/// A digest of a host function's results that a replay reproduces: a
+/// string by its bytes, any other heap object by its id (deterministic, as
+/// a restore keeps it), a scalar by its tag and bits. A string's id alone
+/// would not do: interning different bytes takes the same next id.
+pub fn purityDigest(results: []const Value) u64 {
+    const string = @import("../string.zig");
+    var hasher = std.hash.Wyhash.init(0x9e37_79b9_7f4a_7c15);
+    for (results) |v| {
+        hasher.update(&.{@intFromEnum(v.tag)});
+        if (v.isHeap()) {
+            const header = v.asHeap();
+            hasher.update(&.{@intFromEnum(header.type)});
+            if (v.heapType() == .string) {
+                const b = string.String.fromHeader(header).bytes();
+                hasher.update(std.mem.asBytes(&b.len));
+                hasher.update(b);
+            } else hasher.update(std.mem.asBytes(&header.id));
+        } else hasher.update(std.mem.asBytes(&v.payload.bits));
+    }
+    return hasher.final();
+}
 
 pub const default_budget: usize = 1 << 30;
 
@@ -146,6 +177,11 @@ pub const History = struct {
     retained: std.ArrayList(Retained) = .empty,
     /// What `retained` costs, counted in `resident`.
     retained_bytes: usize = 0,
+    /// The live run's pure calls, in order, while `verify_frontier` is on
+    /// (doc 86 §9.6). Those before the oldest keyframe are dropped, so an
+    /// index into it is kept absolute: `pure_dropped` plus the position.
+    pure_calls: std.ArrayList(PureCall) = .empty,
+    pure_dropped: u64 = 0,
 
     pub fn init(gpa: Allocator, options: Options) History {
         var h: History = .{ .gpa = gpa, .options = options, .next_due = 0 };
@@ -172,6 +208,45 @@ pub const History = struct {
         self.log.deinit(self.gpa);
         for (self.retained.items) |r| r.res.release(r.res.ctx);
         self.retained.deinit(self.gpa);
+        self.pure_calls.deinit(self.gpa);
+    }
+
+    /// The live run made a pure call at `step` (`verify_frontier` only).
+    pub fn notePure(self: *History, step: u64, digest: u64) Allocator.Error!void {
+        try self.pure_calls.append(self.gpa, .{ .step = step, .digest = digest });
+    }
+
+    /// The absolute index of the first pure call a replay from a keyframe
+    /// at `step` makes: the keyframe was taken in the prologue of `step`,
+    /// before any call made in it.
+    pub fn pureFrom(self: *const History, step: u64) u64 {
+        const items = self.pure_calls.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].step < step) lo = mid + 1 else hi = mid;
+        }
+        return self.pure_dropped + lo;
+    }
+
+    /// The pure call at absolute index `i`, if the live run made it and it
+    /// has not been dropped.
+    pub fn pureAt(self: *const History, i: u64) ?PureCall {
+        if (i < self.pure_dropped) return null;
+        const local = i - self.pure_dropped;
+        if (local >= self.pure_calls.items.len) return null;
+        return self.pure_calls.items[@intCast(local)];
+    }
+
+    /// Drop the pure calls no replay can make any more: those before
+    /// `limit` (`releaseRetained`'s).
+    fn dropPureCalls(self: *History, limit: u64) void {
+        var n: usize = 0;
+        while (n < self.pure_calls.items.len and self.pure_calls.items[n].step < limit) n += 1;
+        if (n == 0) return;
+        self.pure_calls.replaceRangeAssumeCapacity(0, n, &.{});
+        self.pure_dropped += n;
     }
 
     /// Keep `res`, which the live run released at `step`, for as long as a
@@ -192,6 +267,7 @@ pub const History = struct {
     /// the prologue, before the sweep that released it).
     fn releaseRetained(self: *History) void {
         const limit = @min(if (self.keyframes.items.len == 0) std.math.maxInt(u64) else self.keyframes.items[0].step, self.hold_step);
+        self.dropPureCalls(limit);
         var n: usize = 0;
         while (n < self.retained.items.len and self.retained.items[n].step < limit) n += 1;
         if (n == 0) return;
@@ -215,7 +291,7 @@ pub const History = struct {
 
     /// The budget's resident side (§6.3): keyframes and log.
     pub fn resident(self: *const History) usize {
-        return self.keyframe_bytes + self.logBytes() + self.retained_bytes;
+        return self.keyframe_bytes + self.logBytes() + self.retained_bytes + self.pure_calls.capacity * @sizeOf(PureCall);
     }
 
     /// The step history starts at: the oldest keyframe's, or null while

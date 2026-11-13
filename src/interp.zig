@@ -940,6 +940,10 @@ pub const DebugHooks = struct {
     /// its history no longer reaches back to now. False: the caller
     /// releases it now. Runs in a sweep, so it never touches the VM heap.
     retain: ?*const fn (ctx: *anyopaque, vm: *Vm, res: Retained) bool = null,
+    /// An `MH_FN_PURE` host function returned `results` (doc 86 §9.6). An
+    /// error ends the call there: a replay whose call returned other than
+    /// the live run's did.
+    host_returned: ?*const fn (ctx: *anyopaque, vm: *Vm, binding: *const function.HostBinding, results: []const Value) Error!void = null,
 
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
@@ -3994,9 +3998,10 @@ pub const Vm = struct {
             std.debug.assert(!self.trace.isRecording());
         } else {
             // Doc 86 §9.6: under a debug session a call a replay cannot
-            // repeat is a barrier. (A session holds the JIT suspended, so
-            // a traced call never meets one.)
-            if (self.debug != null and hb.kind != .pure) return self.callHostBarrier(nat, args, buf);
+            // repeat is a barrier, and a pure call's results are checked.
+            // (A session holds the JIT suspended, so a traced call never
+            // meets one.)
+            if (self.debug != null) return self.callHostDebugged(nat, args, buf);
             if (self.trace.isRecording()) return self.callHostRecording(nat, args, buf);
         }
         // Doc 63 §5.9: a call during which the epoch moved disturbs. Counted
@@ -4010,14 +4015,16 @@ pub const Vm = struct {
     }
 
 
-    /// `callHostNative`'s call of a host function a replay cannot repeat,
-    /// under a debug session (doc 86 §9.6): the session is told first, and
+    /// `callHostNative`'s call under a debug session (doc 86 §9.6). Of a
+    /// host function a replay cannot repeat, the session is told first, and
     /// if it lets the call run, the call runs with the effect log off, as
-    /// an unrecordable native does (`beginBarrier`).
-    noinline fn callHostBarrier(self: *Vm, nat: *function.Native, args: []const Value, buf: []Value) Error![]const Value {
+    /// an unrecordable native does (`beginBarrier`). A pure function's
+    /// results go to the session, which checks a replay's against the live
+    /// run's.
+    noinline fn callHostDebugged(self: *Vm, nat: *function.Native, args: []const Value, buf: []Value) Error![]const Value {
         const hb = nat.host.?;
         const d = self.debug.?;
-        const unrecorded = if (d.host_barrier) |f| try f(d.ctx, self, hb) else false;
+        const unrecorded = if (hb.kind == .pure) false else if (d.host_barrier) |f| try f(d.ctx, self, hb) else false;
         const mode = self.effect_mode;
         if (unrecorded) self.effect_mode = .off;
         defer self.effect_mode = mode;
@@ -4026,7 +4033,9 @@ pub const Vm = struct {
             nat.disturbs +|= 1;
         };
         const produced = hb.call(hb.ctx, @ptrCast(self), args, buf) catch |e| return narrowError(e);
-        return buf[0..@min(produced, buf.len)];
+        const results = buf[0..@min(produced, buf.len)];
+        if (hb.kind == .pure) if (d.host_returned) |f| try f(d.ctx, self, hb, results);
+        return results;
     }
 
     /// `callHostNative`'s call while a recording is active: the same call and

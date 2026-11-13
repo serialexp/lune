@@ -304,3 +304,43 @@ test "doc 86 §9.6: a swept pure registration is released once history is cut pa
     try testing.expectEqual(@as(usize, 0), sess.hist.?.retained_bytes);
     try testing.expectEqual(@as(usize, 1), tmp.destroyed);
 }
+
+/// `ticks()`: how many times it was called, anywhere. Marked pure, which it
+/// is not: it reads host state that changes.
+fn ticksFn(vm: ?*capi.VmBox, userdata: ?*anyopaque, _: ?[*]const mh_value, _: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) Status {
+    const c: *Calls = @ptrCast(@alignCast(userdata.?));
+    c.count(vm.?);
+    if (max_results < 1) return .err_runtime;
+    results.?[0] = capi.mh_int(@intCast(c.in_live + c.in_scratch));
+    nresults.* = 1;
+    return .ok;
+}
+
+test "doc 86 §9.6: with verify_frontier, a replay names a pure function that returned something else than in the live run" {
+    const gpa = testing.allocator;
+    const box = try capi.createVm(gpa, .{});
+    defer std.debug.assert(capi.mh_vm_free(box) == .ok);
+    var ticks: Calls = .{ .live = box };
+    try register(box, "ticks", capi.MH_FN_PURE, &ticksFn, &ticks);
+    const source =
+        \\local t = 0
+        \\for i = 1, 5 do
+        \\    t = t + ticks()
+        \\end
+        \\return t
+    ;
+    var prog = try Program.init(gpa, &box.vm, source);
+    defer prog.deinit();
+    var script: Script = .{ .plan = &.{ .@"continue", .@"continue", .reverse_continue } };
+    defer script.console.deinit(gpa);
+    var sess: Session = undefined;
+    sess.attach(gpa, &box.vm, script.driver(), .{ .history = recording(box, source, 100_000) });
+    defer sess.detach();
+    try breakAt(&sess, 3);
+    _ = try sess.run(prog.chunk.proto);
+
+    try testing.expectEqual(@as(usize, 5), ticks.in_live);
+    try testing.expect(ticks.in_scratch > 0);
+    errdefer std.debug.print("console: {s}\n", .{script.console.items});
+    try testing.expect(script.has("the host function 'ticks' is marked MH_FN_PURE, but called again in a replay it returned something else"));
+}

@@ -328,6 +328,7 @@ pub const Session = struct {
                 .barrier = &barrier,
                 .host_barrier = &hostBarrier,
                 .retain = &retainHost,
+                .host_returned = &hostReturned,
             },
             .entry_pending = opts.stop_on_entry,
             .breakpoints = .init(gpa),
@@ -763,6 +764,18 @@ pub const Session = struct {
         if (self.trip) |t| if (t.vm == vm) return false;
         const h = if (self.hist) |*h| h else return false;
         return h.retain(vm.safepoint_seq, res);
+    }
+
+    /// `DebugHooks.host_returned` (doc 86 §9.6): with `verify_frontier` on,
+    /// the live run's pure calls are noted, and a replay's are checked
+    /// against them (`travel.checkPure`).
+    fn hostReturned(ctx: *anyopaque, vm: *Vm, b: *const function.HostBinding, results: []const Value) Error!void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const h = if (self.hist) |*h| h else return;
+        if (!h.options.verify_frontier) return;
+        const digest = history.purityDigest(results);
+        if (self.trip) |t| if (t.vm == vm) return travel.checkPure(self, t, b, vm.safepoint_seq, digest);
+        try h.notePure(vm.safepoint_seq, digest);
     }
 
     fn warnUnflagged(self: *Session, b: *const function.HostBinding) Error!void {

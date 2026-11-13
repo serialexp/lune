@@ -264,7 +264,17 @@ everything inside them is checked.
     - [x] Pure calls are made again in a replay; a replay that reaches a
       plain function stops there without calling it. Tests: the first two
       tests of `capi_scratch_test.zig`.
-    - [ ] The purity digest under `verifyFrontier`.
+    - [x] The purity digest under `verify_frontier`. Every pure call goes
+      through `Vm.callHostDebugged` under a session, which hands its results
+      to `DebugHooks.host_returned`. The live run notes `(step, digest)`
+      (`History.notePure`, `purityDigest`: a string's bytes, another heap
+      object's id, a scalar's bits). A replay's call must match the next
+      one (`travel.checkPure`, from `History.pureFrom` at the keyframe's
+      step); one that does not fails the trip and names the function. The
+      notes before the oldest keyframe are dropped with it. Building it
+      found that travel's console dropped any message over 200 bytes; it
+      now allocates instead. Test: "with verify_frontier, a replay names a
+      pure function" in `capi_scratch_test.zig`.
   - [ ] **P6c — the host log and the synthetic driver** (planned in
     §9.6). History and reverse stepping in an attach session.
     - [ ] The outermost host entry as a boundary a keyframe can carry
