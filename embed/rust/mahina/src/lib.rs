@@ -335,7 +335,10 @@ pub struct Function(Handle);
 pub enum FnKind {
     /// Its results depend only on its arguments and the guest state. A
     /// replay calls it again, every time, so it must keep nothing on the
-    /// host side from one call to the next.
+    /// host side from one call to the next. It must be a leaf: while it
+    /// runs, running guest code (`eval`, a `Function` call, a metamethod a
+    /// table get or set reaches) and registering functions fail with
+    /// [`Error::Api`]. Reading values, allocating and setting fields work.
     Pure,
     /// It changes or reads the host's world. A replay does not call it; it
     /// returns the outcome the live call had.

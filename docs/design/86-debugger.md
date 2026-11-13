@@ -225,6 +225,13 @@ everything inside them is checked.
       for an unknown registration; two registrations of one name restore
       as two).
     - [ ] The session's host resolver, and the scratch binding.
+    - [x] The pure contract, enforced always (`EntryBlock.pure`,
+      `checkFatal`'s entry class, `callPure`, `Vm.guest_calls_refused`
+      and `Error.GuestCallRefused`). As built, `mh_debug_feed` and
+      `mh_debug_close` stay allowed inside a pure function: a feeder may
+      call them from another thread, and they touch only the pump's
+      queue. Tests: `capi_pure_test.zig`, and Rust's
+      `a_pure_function_cannot_run_guest_code`.
     - [ ] `restoreInto` and the scratch box. In Rust, the handle's pointer
       is swapped to the scratch box for the call, with a scratch epoch.
     - [ ] Pure calls are made again; effect, wait and plain functions are

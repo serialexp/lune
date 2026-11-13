@@ -279,7 +279,19 @@ mh_status mh_ref_free(mh_vm *vm, mh_ref ref);
  * back over its calls (doc 86 §9.6). At most one flag; 0 is neither:
  *   MH_FN_PURE    its results depend only on its arguments and the guest
  *                 state. A replay calls it again, every time, so it must
- *                 keep nothing on the host side from one call to the next.
+ *                 keep nothing on the host side from one call to the next,
+ *                 and each replay costs another call. It must be a leaf,
+ *                 and this is enforced whether or not a debugger is
+ *                 attached: while it runs, MH_ERR_API refuses mh_call,
+ *                 mh_eval, mh_compile, mh_run, the task and pending
+ *                 entries, mh_register_fn, mh_set_wait_fn,
+ *                 mh_mem_stats_get, mh_debug_attach, mh_debug_poll and
+ *                 mh_debug_detach, and an mh_table_get or mh_table_set
+ *                 that reaches a metamethod function. mh_output and
+ *                 mh_warnings read as empty there (their clears do
+ *                 nothing), and mh_last_error shows only the call's own
+ *                 failures. Reading values, allocating, setting fields and
+ *                 refs, iterating and mh_collect are allowed.
  *   MH_FN_EFFECT  it changes or reads the host's world. A replay does not
  *                 call it; it returns the outcome the live call had.
  *   0             neither: a replay cannot go back past a call of it. */

@@ -164,6 +164,13 @@ pub const Error = error{
     /// back, or forward to the frontier). An unwind no `pcall` may stop,
     /// which ends the scratch VM's `exec`; nothing resumes it.
     DebugRewind,
+    /// Doc 86 §9.6: a call into guest code (a metamethod an embedder's
+    /// table get or set reached) while `Vm.guest_calls_refused` holds, that
+    /// is, inside an `MH_FN_PURE` host function, which must be a leaf. It is
+    /// raised before any frame is pushed and only ever reaches the C API
+    /// entry the host function called, which returns `MH_ERR_API`; no guest
+    /// frame lies between, so no `pcall` could see it.
+    GuestCallRefused,
 };
 
 /// Fixed VM register/call stack: every frame's register window is a slice of
@@ -1114,6 +1121,9 @@ pub const Vm = struct {
     /// `max_native_reentry` to keep a `pcall`/comparator chain from overflowing the
     /// Zig host stack. Incremented around each nested `execWith`, restored after.
     native_reentry_depth: u16 = 0,
+    /// Doc 86 §9.6: set while an `MH_FN_PURE` host function runs. Any call
+    /// into guest code (`callValue`) then fails with `GuestCallRefused`.
+    guest_calls_refused: bool = false,
     /// The native `callValue` is running (`callNativeUnparked`), and the
     /// depth it runs at. A native called by a native has no Lua call site:
     /// while no frame has been pushed above it, error levels and
@@ -3162,6 +3172,10 @@ pub const Vm = struct {
             .message = try arena.dupe(u8, "the debugger moved the program back"),
             .self_located = true,
         };
+        if (err == Error.GuestCallRefused) return .{
+            .message = try arena.dupe(u8, "an MH_FN_PURE host function cannot run guest code (a metamethod was reached)"),
+            .self_located = true,
+        };
         if (err == Error.Interrupted) return .{
             .message = try arena.dupe(u8, "interrupted"),
             .self_located = true,
@@ -4054,6 +4068,7 @@ pub const Vm = struct {
         std.debug.assert(!self.reg_top_pending);
         if (self.final_cut != null) self.retireFinalCut(); // doc 21: host reentry reuses the stack
         if (self.native_reentry_depth >= max_native_reentry) return Error.StackOverflow;
+        if (self.guest_calls_refused) return Error.GuestCallRefused;
         self.native_reentry_depth += 1;
         defer self.native_reentry_depth -= 1;
         // Doc 63 §5.6: re-entry, including metamethod dispatch (`indexGet`'s
@@ -14004,6 +14019,7 @@ pub fn narrowError(e: anyerror) Error {
         error.Interrupted => Error.Interrupted,
         error.DebugTerminated => Error.DebugTerminated,
         error.DebugRewind => Error.DebugRewind,
+        error.GuestCallRefused => Error.GuestCallRefused,
         else => Error.HostError,
     };
 }
@@ -14042,6 +14058,7 @@ pub fn catchable(e: Error) bool {
         Error.Interrupted,
         Error.DebugTerminated,
         Error.DebugRewind,
+        Error.GuestCallRefused,
         // A top-level `run`/`start` contract violation — it can never surface inside
         // a `pcall`/`xpcall` (those don't re-enter top-level), so it is unreachable
         // here; classified not-catchable for completeness (doc 17, H-3 / 9-A(ii)).

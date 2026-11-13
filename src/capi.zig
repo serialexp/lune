@@ -302,8 +302,29 @@ const EntryBlock = packed struct(u8) {
     /// Doc 86 §9.4: the debugger is in the host's `wait` or `write`, where
     /// only `mh_debug_feed` and `mh_debug_close` may be called.
     servicing: bool = false,
-    _: u5 = 0,
+    /// Doc 86 §9.6: an `MH_FN_PURE` host function is running (`cHostCall`).
+    /// Entries of class `.value` may still be called; every other entry
+    /// is refused.
+    pure: bool = false,
+    _: u4 = 0,
 };
+
+/// What an entry does, for `checkFatal`: whether an `MH_FN_PURE` function
+/// may call it (doc 86 §9.6).
+const EntryClass = enum {
+    /// Reads values, allocates, sets fields and refs, collects: a function
+    /// of its arguments and the guest state, which a replay reproduces.
+    value,
+    /// Runs guest code, or changes box-level state a replay does not
+    /// repeat. Refused inside a pure function.
+    other,
+};
+
+/// The `EntryBlock` bits that refuse an entry of `class`.
+fn blockMask(comptime class: EntryClass) u8 {
+    const all: EntryBlock = .{ .fatal = true, .terminate = true, .servicing = true, .pure = class == .other };
+    return @bitCast(all);
+}
 
 /// The `mh_script` handle: a VM-owned program image (see file header). The
 /// box is just `{owner, root proto}` — freeing it frees nothing of the image.
@@ -472,6 +493,15 @@ fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, err: interp.Error
         box.exit_pending = entry_depth > 0 or vm.native_reentry_depth > 0;
         return .exit;
     }
+    if (err == error.GuestCallRefused) {
+        // Doc 86 §9.6: a pure function's table get or set reached a
+        // metamethod. Refused before any frame was pushed, so there is
+        // nothing to unwind past the entry's own boundary.
+        renderFault(box, err);
+        vm.pending_error = null;
+        vm.unwindTo(entry_depth, entry_top);
+        return .err_api;
+    }
     if (err == error.DebugTerminated) {
         // Doc 86 §9.4: not a fault. The boundary is restored as for a
         // catchable one, and `leave` decides whether this entry is the
@@ -525,8 +555,9 @@ inline fn bumpEpoch(box: *VmBox) void {
 /// Refuse entry when a prior non-catchable fault poisoned the VM, while the
 /// debugger waits on its client, or while a debugger's terminate unwinds to
 /// the host's outermost entry (doc 86 §9.4).
-inline fn checkFatal(box: *VmBox) ?mh_status {
-    if (@as(u8, @bitCast(box.block)) == 0) return null;
+/// One load and one mask whatever the class (doc 86 §9.6).
+inline fn checkFatal(box: *VmBox, comptime class: EntryClass) ?mh_status {
+    if ((@as(u8, @bitCast(box.block)) & comptime blockMask(class)) == 0) return null;
     return refuseEntry(box);
 }
 
@@ -539,9 +570,16 @@ noinline fn refuseEntry(box: *VmBox) mh_status {
         setLastError(box, "the debugger is waiting on its client: only mh_debug_feed and mh_debug_close may be called");
         return .err_api;
     }
+    if (box.block.pure) return refusePure(box);
     std.debug.assert(box.block.terminate);
     setLastError(box, "the debugger ended the program");
     return .terminated;
+}
+
+/// Doc 86 §9.6: an entry an `MH_FN_PURE` function may not call.
+noinline fn refusePure(box: *VmBox) mh_status {
+    setLastError(box, "not allowed inside an MH_FN_PURE host function");
+    return .err_api;
 }
 
 /// Doc 86 §9.4: every entry that runs guest code leaves through here, with
@@ -746,29 +784,41 @@ pub export fn mh_exit_status(vm: ?*VmBox) c_int {
     return box.vm.exit_status;
 }
 
+// Doc 86 §9.6: inside an `MH_FN_PURE` function the output and warnings
+// read as empty and their clears do nothing. A replay's box has its own
+// sinks, so what the live box holds is not something a pure function may
+// depend on or change.
+
 pub export fn mh_output(vm: ?*VmBox) mh_str {
     const box = vm orelse return .{};
+    if (box.block.pure) return .{};
     return asStr(box.out_sink.written());
 }
 
 pub export fn mh_output_clear(vm: ?*VmBox) void {
     const box = vm orelse return;
+    if (box.block.pure) return;
     box.out_sink.clearRetainingCapacity();
 }
 
 pub export fn mh_warnings(vm: ?*VmBox) mh_str {
     const box = vm orelse return .{};
+    if (box.block.pure) return .{};
     return asStr(box.err_sink.written());
 }
 
 pub export fn mh_warnings_clear(vm: ?*VmBox) void {
     const box = vm orelse return;
+    if (box.block.pure) return;
     box.err_sink.clearRetainingCapacity();
 }
 
+/// Refused inside an `MH_FN_PURE` function (doc 86 §9.6): the box's
+/// allocation counters are not a function of the guest state.
 pub export fn mh_mem_stats_get(vm: ?*VmBox, out: ?*mh_mem_stats) mh_status {
     const box = vm orelse return .err_api;
     const o = out orelse return .err_api;
+    if (box.block.pure) return refusePure(box);
     o.* = .{
         .live_bytes = box.tracking.stats.live_bytes,
         .peak_bytes = box.tracking.stats.peak_bytes,
@@ -783,7 +833,7 @@ pub export fn mh_mem_stats_get(vm: ?*VmBox, out: ?*mh_mem_stats) mh_status {
 pub export fn mh_collect(vm: ?*VmBox) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     box.vm.collect();
     return .ok;
 }
@@ -936,7 +986,7 @@ pub export fn mh_compile(vm: ?*VmBox, src: mh_str, name: mh_str, out: ?**ScriptB
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const src_bytes = strSlice(src) orelse return badStr(box);
     const name_bytes = strSlice(name) orelse return badStr(box);
     parkClearIfIdle(box);
@@ -963,7 +1013,7 @@ pub export fn mh_run(vm: ?*VmBox, script: ?*ScriptBox, results: ?[*]mh_value, ma
     const sb = script orelse return .err_api;
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     if (sb.owner != box) {
         setLastError(box, "script belongs to a different VM");
         return .err_api;
@@ -1024,7 +1074,7 @@ pub export fn mh_eval(vm: ?*VmBox, src: mh_str, name: mh_str, results: ?[*]mh_va
     bumpEpoch(box);
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const src_bytes = strSlice(src) orelse return badStr(box);
     const name_bytes = strSlice(name) orelse return badStr(box);
     parkClearIfIdle(box);
@@ -1064,7 +1114,7 @@ pub export fn mh_call(vm: ?*VmBox, callee: mh_value, args: ?[*]const mh_value, n
     bumpEpoch(box);
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     // A null buffer already meant "no results" (`resultsSlice`); normalizing
     // here means no inner layer sees a null `results` with a nonzero length.
     const max = if (results == null) 0 else max_results;
@@ -1100,7 +1150,7 @@ pub fn mhCallViaH1(vm: ?*VmBox, callee: mh_value, args: ?[*]const mh_value, narg
     bumpEpoch(box);
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const max = if (results == null) 0 else max_results;
     if (box.vm.task_lib != null) return hostcallTasks(box, callee, args, nargs, results, max, nres);
     return hostcallSlow(box, callee, args, nargs, results, max, nres);
@@ -1212,7 +1262,7 @@ pub fn hostcallReference(vm: ?*VmBox, callee: mh_value, args: ?[*]const mh_value
     bumpEpoch(box); // the boundary bump `mh_call` carries (doc 63 §5.6)
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const cv = fromC(callee) orelse return badValue(box);
     const cargs = argsSlice(box, args, nargs) orelse return badValue(box);
     // Doc 59 §3.3: clear-then-re-park — the incoming values may live only in
@@ -1267,6 +1317,8 @@ fn cWait(ctx: *anyopaque, vm: *Vm) anyerror!void {
 pub export fn mh_set_wait_fn(vm: ?*VmBox, wait_fn: ?mh_wait_fn, userdata: ?*anyopaque) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
+    // Doc 86 §9.6: box-level state a replay does not repeat.
+    if (box.block.pure) return refusePure(box);
     box.wait_fn = wait_fn;
     box.wait_userdata = userdata;
     box.host_wait = .{ .ctx = box, .wait = &cWait };
@@ -1280,7 +1332,7 @@ pub export fn mh_pending_new(vm: ?*VmBox, out: ?*mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     parkClearIfIdle(box);
     const callee = box.vm.taskFn(.pending) catch |e| return leave(box, guestFault(box, box.vm.depth, box.vm.stack_top, e));
     var r: [1]Value = undefined;
@@ -1299,7 +1351,7 @@ pub export fn mh_pending_new(vm: ?*VmBox, out: ?*mh_value) mh_status {
 pub export fn mh_pending_settle(vm: ?*VmBox, op: mh_value, ok: c_int, values: ?[*]const mh_value, n: usize) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const ov = fromC(op) orelse return badValue(box);
     const vals = argsSlice(box, values, n) orelse return badValue(box);
     parkClearIfIdle(box);
@@ -1322,7 +1374,7 @@ pub export fn mh_pending_settle(vm: ?*VmBox, op: mh_value, ok: c_int, values: ?[
 pub export fn mh_tasks_run(vm: ?*VmBox) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const lib = box.vm.task_lib orelse return .ok;
     parkClearIfIdle(box);
     var r: [1]Value = undefined;
@@ -1341,7 +1393,7 @@ pub export fn mh_task_result(vm: ?*VmBox, task: mh_value, results: ?[*]mh_value,
     bumpEpoch(box);
     const nres = nresults orelse return .err_api;
     nres.* = 0;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const tv = fromC(task) orelse return badValue(box);
     if (box.vm.task_lib == null) {
         setLastError(box, "not a task");
@@ -1435,7 +1487,7 @@ pub export fn mh_value_str(vm: ?*VmBox, v: mh_value, out: ?*mh_str) mh_status {
 pub export fn mh_string_new(vm: ?*VmBox, bytes: mh_str, out: ?*mh_value) mh_status {
     const box = vm orelse return .err_api;
     const o = out orelse return .err_api;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     const b = strSlice(bytes) orelse return badStr(box);
     parkClearIfIdle(box);
     const v = box.vm.heap.internValue(b) catch return oom(box);
@@ -1452,7 +1504,7 @@ pub export fn mh_global_get(vm: ?*VmBox, name: mh_str, out: ?*mh_value) mh_statu
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     const n = strSlice(name) orelse return badStr(box);
     parkClearIfIdle(box);
     const key = box.vm.heap.internValue(n) catch return oom(box);
@@ -1465,7 +1517,7 @@ pub export fn mh_global_get(vm: ?*VmBox, name: mh_str, out: ?*mh_value) mh_statu
 pub export fn mh_global_set(vm: ?*VmBox, name: mh_str, val: mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     const n = strSlice(name) orelse return badStr(box);
     const v = fromC(val) orelse return badValue(box);
     if (box.vm.globals.isReadonly()) return readonlyRefused(box);
@@ -1652,7 +1704,7 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
     const vm: *Vm = @ptrCast(@alignCast(vm_opaque));
     std.debug.assert(vm == &h.box.vm);
     var nres: usize = 0;
-    const st = h.cfn(
+    const st = if (h.kind == .pure) callPure(h, args, out, &nres) else h.cfn(
         h.box,
         h.userdata,
         if (args.len > 0) @ptrCast(args.ptr) else null,
@@ -1682,6 +1734,38 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
     return n;
 }
 
+/// Doc 86 §9.6: an `MH_FN_PURE` function's call, held to its contract
+/// whether or not a debugger records: the box is in pure mode (only
+/// `.value` entries), guest code cannot run (`Vm.guest_calls_refused`),
+/// and `mh_last_error` shows only the failures of the call's own API
+/// calls, the box's own message being put back afterwards. A pure
+/// function cannot run guest code, so it never nests; the saves are for
+/// the shape of the code, not for a case that occurs.
+noinline fn callPure(h: *Registration, args: []const Value, out: []Value, nres: *usize) mh_status {
+    const box = h.box;
+    const was_pure = box.block.pure;
+    const was_refused = box.vm.guest_calls_refused;
+    const outer_error = box.last_error;
+    box.last_error = .empty;
+    box.block.pure = true;
+    box.vm.guest_calls_refused = true;
+    defer {
+        box.block.pure = was_pure;
+        box.vm.guest_calls_refused = was_refused;
+        box.last_error.deinit(box.backing);
+        box.last_error = outer_error;
+    }
+    return h.cfn(
+        box,
+        h.userdata,
+        if (args.len > 0) @ptrCast(args.ptr) else null,
+        args.len,
+        if (out.len > 0) @ptrCast(out.ptr) else null,
+        out.len,
+        nres,
+    );
+}
+
 /// Stage the message for the next failing return from a host callback.
 ///
 /// Doc 63 §5.6 exempt: stages text in the box's `host_error` buffer (the
@@ -1697,7 +1781,7 @@ pub export fn mh_error_set(vm: ?*VmBox, msg: mh_str) void {
 pub export fn mh_register_fn(vm: ?*VmBox, name: mh_str, flags: u32, cfn: ?mh_host_fn, userdata: ?*anyopaque, destroy: ?mh_host_fn_destroy) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .other)) |s| return s;
     const f = cfn orelse return .err_api;
     // Doc 86 §9.6: at most one flag, and no unknown bit.
     const kind: function.HostKind = switch (flags) {
@@ -1817,7 +1901,7 @@ fn tableOf(box: *VmBox, v: Value) ?*Table {
 pub export fn mh_table_new(vm: ?*VmBox, out: ?*mh_value) mh_status {
     const box = vm orelse return .err_api;
     const o = out orelse return .err_api;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     parkClearIfIdle(box);
     const t = box.vm.heap.newTable() catch return oom(box);
     const v = Value.heap(&t.header);
@@ -1830,7 +1914,7 @@ pub export fn mh_table_get(vm: ?*VmBox, tbl: mh_value, key: mh_value, out: ?*mh_
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     const tv = fromC(tbl) orelse return badValue(box);
     const kv = fromC(key) orelse return badValue(box);
     parkClearIfIdle(box);
@@ -1850,7 +1934,7 @@ pub export fn mh_table_get(vm: ?*VmBox, tbl: mh_value, key: mh_value, out: ?*mh_
 pub export fn mh_table_set(vm: ?*VmBox, tbl: mh_value, key: mh_value, val: mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     const tv = fromC(tbl) orelse return badValue(box);
     const kv = fromC(key) orelse return badValue(box);
     const vv = fromC(val) orelse return badValue(box);
@@ -1899,7 +1983,7 @@ pub export fn mh_table_metatable_get(vm: ?*VmBox, tbl: mh_value, out: ?*mh_value
 pub export fn mh_table_metatable_set(vm: ?*VmBox, tbl: mh_value, mt: mh_value) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     const tv = fromC(tbl) orelse return badValue(box);
     const mv = fromC(mt) orelse return badValue(box);
     const t = tableOf(box, tv) orelse {
@@ -1927,7 +2011,7 @@ pub export fn mh_table_iter_new(vm: ?*VmBox, tbl: mh_value, out: ?**IterBox) mh_
     const box = vm orelse return .err_api;
     bumpEpoch(box);
     const o = out orelse return .err_api;
-    if (checkFatal(box)) |s| return s;
+    if (checkFatal(box, .value)) |s| return s;
     const tv = fromC(tbl) orelse return badValue(box);
     parkClearIfIdle(box);
     if (park(box, tv) != .ok) return .err_oom;
@@ -2089,7 +2173,7 @@ pub const DebugHandle = struct {
 pub export fn mh_debug_attach(vm: ?*VmBox, opts: ?*const mh_debug_opts, out: ?*?*DebugHandle) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |st| return st;
+    if (checkFatal(box, .other)) |st| return st;
     const o = opts orelse {
         setLastError(box, "mh_debug_attach needs options");
         return .err_api;
@@ -2147,7 +2231,7 @@ fn freeDebugHandle(h: *DebugHandle) void {
 pub export fn mh_debug_attach_tcp(vm: ?*VmBox, port: u16, source_root: mh_str, bound: ?*u16, out: ?*?*DebugHandle) mh_status {
     const box = vm orelse return .err_api;
     bumpEpoch(box);
-    if (checkFatal(box)) |st| return st;
+    if (checkFatal(box, .other)) |st| return st;
     const dst = out orelse {
         setLastError(box, "mh_debug_attach_tcp needs somewhere to put the handle");
         return .err_api;
@@ -2212,7 +2296,7 @@ pub export fn mh_debug_poll(d: ?*DebugHandle) mh_status {
     const h = d orelse return .err_api;
     const box = h.box;
     bumpEpoch(box);
-    if (checkFatal(box)) |st| return st;
+    if (checkFatal(box, .other)) |st| return st;
     if (!vmIdle(box)) {
         setLastError(box, "mh_debug_poll while the VM is executing");
         return .err_api;
@@ -2231,6 +2315,8 @@ pub export fn mh_debug_detach(d: ?*DebugHandle) mh_status {
     const h = d orelse return .err_api;
     const box = h.box;
     bumpEpoch(box);
+    // Doc 86 §9.6: box-level state a replay does not repeat.
+    if (box.block.pure) return refusePure(box);
     if (h.detach_pending) return .ok;
     if (!h.pump.attached() or (vmIdle(box) and !box.block.servicing)) {
         box.debug_handle = null;
@@ -2253,6 +2339,7 @@ test {
     _ = @import("capi_suspend_test.zig");
     _ = @import("capi_hosttrace_test.zig");
     _ = @import("capi_task_test.zig");
+    _ = @import("capi_pure_test.zig");
     _ = @import("capi_debug_test.zig");
     _ = debug_tcp;
     if (hostcall_asm) _ = @import("asm/offsets_x64.zig");

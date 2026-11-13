@@ -291,6 +291,32 @@ fn register_fn_called_as_a_statement() {
     assert_eq!(*count.borrow(), 3);
 }
 
+/// Doc 86 §9.6: a pure function is a leaf. Running guest code from it is
+/// refused with `Error::Api`; allocating and returning values works.
+#[test]
+fn a_pure_function_cannot_run_guest_code() {
+    let vm = Vm::new().unwrap();
+    let refused = shared(None);
+    let r = refused.clone();
+    vm.register_fn("pure_double", FnKind::Pure, move |vm, args| {
+        *r.borrow_mut() = Some(vm.eval("return 1", "inner"));
+        let n = args[0].as_int().map_err(|e| e.to_string())?;
+        Ok(vec![Value::Int(n * 2)])
+    })
+    .unwrap();
+    assert_eq!(vm.eval("return pure_double(21)", "t").unwrap()[0], Value::Int(42));
+    match refused.borrow_mut().take() {
+        Some(Err(Error::Api(m))) => assert!(m.contains("MH_FN_PURE"), "{m}"),
+        other => panic!("expected Error::Api, got {other:?}"),
+    }
+    // A plain function may.
+    vm.register_fn("plain_eval", FnKind::Plain, |vm, _args| {
+        vm.eval("return 5", "inner").map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert_eq!(vm.eval("return plain_eval()", "t").unwrap()[0], Value::Int(5));
+}
+
 #[test]
 fn register_fn_module_field() {
     let vm = Vm::new().unwrap();
