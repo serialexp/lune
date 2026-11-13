@@ -173,8 +173,8 @@ everything inside them is checked.
   - A stop past a barrier that cannot take a keyframe (inside a native
     activation, or at the end of the program) cannot be reversed from
     until the next one; the replay says so on the console.
-- [ ] **P6 — embedded attach** (§9; the plan is §9.4, reviewed once,
-  with two decisions open in §9.5).
+- [ ] **P6 — embedded attach** (§9; the plan is §9.4, reviewed by Codex
+  and a Sonnet agent, with two decisions open in §9.5).
   - [ ] **P6a — attach, forward only.** The byte pump and its queue,
     `mh_debug_*`, the TCP helper, DAP `attach`, `MH_TERMINATED`, the
     boundary raise hook, Zed's attach configuration, the Rust `Debugger`.
@@ -1428,6 +1428,10 @@ crate wraps the same calls.
 History starts at attach, with a keyframe taken at the first capturable
 position.
 
+The sketch above is the original design. §9.4 replaces its API: no
+`drain`, a `wait` with no timeout, `close` and `poll`, a separate TCP
+constructor, and no history in an attach session until P6c.
+
 ### 9.2 Host functions (D12)
 
 `mh_register_fn` gains a flags argument:
@@ -1501,194 +1505,288 @@ P6 lands in three slices, each a part of the design above:
 - **P6c — the host-transaction log and the synthetic driver** (§9.3), so
   an attach session records and goes back.
 
+The review findings each part answers are cited as C*n* (Codex) and S*n*
+(Sonnet), numbered as in §14's round 3.
+
 #### The pump
-
-§9.1's sketch changes in four places:
-
-- `mh_debug_drain` is dropped. `opts->write` is required and is the one
-  path out: the core calls it on the VM's thread whenever it has bytes for
-  the client, running or stopped. A second path that only works while the
-  VM runs would add surface without adding a case.
-- `opts->wait(userdata)` takes no timeout. It blocks until it has fed
-  bytes or closed the input, and returns nonzero when the client is gone.
-  Nothing in a stop needs waking on a clock.
-- `mh_debug_close(d)` says the client is gone. Like `feed` it may be
-  called from any thread, so a transport can report a disconnect while
-  guest code runs (review round 3, finding 5).
-- `mh_debug_poll(d)` serves what was fed while the VM is idle (no guest
-  frames, no API entry running). `feed` only queues. While a session is
-  attached and guest code runs, queued requests are also taken at the next
-  prologue, as in `mahina dap`.
 
 ```c
 typedef struct mh_debug_opts {
-    int (*wait)(void *userdata);                                  /* NULL with the TCP helper */
-    void (*write)(void *userdata, const uint8_t *bytes, size_t len);
+    int (*wait)(void *userdata);   /* required: block until fed or closed; nonzero = gone */
+    void (*write)(void *userdata, const uint8_t *bytes, size_t len); /* required */
     void *userdata;
-    mh_str source_root;    /* relative chunk names resolve against it (§8.3) */
+    mh_str source_root;            /* relative chunk names resolve against it (§8.3) */
 } mh_debug_opts;
 mh_status mh_debug_attach(mh_vm *vm, const mh_debug_opts *opts, mh_debug **out);
+mh_status mh_debug_attach_tcp(mh_vm *vm, uint16_t port, mh_str source_root,
+                              uint16_t *bound, mh_debug **out);
 mh_status mh_debug_feed(mh_debug *d, const uint8_t *bytes, size_t len); /* any thread */
 mh_status mh_debug_close(mh_debug *d);                                  /* any thread */
 mh_status mh_debug_poll(mh_debug *d);                                   /* VM thread, VM idle */
 mh_status mh_debug_detach(mh_debug *d);                                 /* VM thread, VM idle */
-mh_status mh_debug_serve_tcp(mh_debug *d, uint16_t port, uint16_t *bound);
 ```
 
-**The first client is served at a poll** (finding 1). Before a client's
-first message is served there is no session, so nothing in the VM looks
-for it: the JIT runs, and the hostcall fast path admits calls by
-`fast_block` alone. The first message is therefore served only by
-`mh_debug_poll` (or `mh_debug_detach`, which drops it). A host that wants
-to be debuggable polls from its loop; one that polls once a frame answers
-a new client within a frame. A test connects while a warmed native loop
-runs and checks that the client is answered at the next poll, not before.
+What changed from §9.1, and why:
 
-**The queue** (findings 7, 11). The inbound queue has its own lock and
-takes its memory from the backing allocator, never the VM's tracking
-allocator, which is not thread-safe. It is bounded (16 MB by default):
-`feed` past the bound takes no bytes and returns `MH_ERR_API` with "the
-debug queue is full", and never blocks, because `feed` may run on the VM's
-own thread inside `wait`. No lock is held across `wait` or `write`. The
-session pointer is published, notified and withdrawn under the queue's
-lock, as `stdio.zig` does, so a feeding thread never wakes a session
-that has gone. `write` is synchronous; a slow client slows the VM's
-thread, as with `mahina dap`.
+- **No `drain`.** `write` is the one path out. The core calls it on the
+  VM's thread whenever it has bytes for the client, running or stopped. A
+  second path that only works while the VM runs adds surface and no case.
+- **`wait(userdata)` takes no timeout.** It blocks until it has fed bytes
+  or closed the input, and returns nonzero when the client is gone.
+  Nothing in a stop needs waking on a clock. A `close` from another
+  thread does not wake the host's `wait`; the host wakes its own.
+- **`close` ends a connection** (C5, S1). It may be called from any
+  thread. Queued messages of that connection are dropped, the frame reader
+  is reset, and the next `feed` starts a new connection. So no byte of an
+  old client reaches the next one.
+- **`poll` serves what was fed while the VM is idle** (no guest frames, no
+  API entry running). `feed` only queues. While a session is attached and
+  guest code runs, queued requests are also taken at the next prologue,
+  as in `mahina dap`. `poll` returns `MH_OK`. On a VM that is not idle it
+  returns `MH_ERR_API` and changes nothing, and so does `detach`.
+- **The TCP helper is its own constructor** (S7), with its own `wait` and
+  `write`. There is no order of calls to get wrong, and an attach with a
+  null `wait` or `write` is refused (`MH_ERR_API`).
+- **A second handle on one VM is refused** (`MH_ERR_API`, S7).
 
-**Callbacks** (finding 6). While the core runs `wait` or `write`, the
-only calls the host may make are `mh_debug_feed` and `mh_debug_close`.
-Every other `mh_*` call on that VM or handle returns `MH_ERR_API`, which a
-`servicing` flag on the handle enforces.
+**The first client is served at a poll** (C1). Before a client's first
+message is served there is no session, so nothing in the VM looks for it:
+the JIT runs, and the hostcall fast path admits calls by `fast_block`
+alone. The first message is therefore served only by `poll` (or dropped by
+`detach`). A host that wants to be debuggable polls from its loop.
 
-**Lifetime** (finding 6). `mh_vm_free` refuses (`MH_ERR_API`) while a
-debug handle is attached. `mh_debug_detach` ends the session if one is
-attached (the client is sent `terminated`), stops and joins the TCP
-helper's thread, and frees the handle. A `feed` racing the detach is the
-host's to prevent in C; the Rust wrapper prevents it (below).
+A host that runs its whole application inside one `mh_call` never polls
+and cannot be attached to (S9). That is a limit of P6a, recorded in §9.5:
+lifting it needs a way to start a session from inside a callback, under
+protected calls the session never saw.
+
+**The queue** (C7, C11, S7). The inbound queue has its own lock and
+takes its memory from the box's backing allocator, never the VM's
+tracking allocator, which is not thread-safe. It is bounded (16 MB by
+default):
+
+- `feed` past the bound takes no bytes and returns `MH_ERR_API` with "the
+  debug queue is full". It never blocks, because it may run on the VM's
+  own thread inside `wait`.
+- The TCP helper's reader is not on the VM's thread, so it waits for
+  room instead.
+- No lock is held across `wait` or `write`.
+- The session pointer is published, notified and withdrawn under the
+  queue's lock, as in `stdio.zig`, so a feeding thread never wakes a
+  session that has gone.
+- `write` is synchronous, so a slow client slows the VM's thread, as with
+  `mahina dap`.
+
+**Callbacks** (C6, S5). While the core runs `wait` or `write`, the host
+may call only `feed` and `close`. A `servicing` flag on the box refuses
+everything else that runs guest code or changes the VM. It is folded into
+the existing fatal check (`checkFatal` becomes one load of a state byte),
+so it adds no load to any entry.
+
+**Allocation.** The handle, the adapter and the session all allocate from
+the box's backing allocator (S8). `mh_mem_stats` keeps measuring the VM
+alone, and nothing races the tracking allocator.
+
+**The epoch** (doc 63 §5.6, S6). `poll` and `detach` change the VM's
+suspend depth, `fast_block`, `vm.debug` and its writers, so both bump
+`host_epoch`. `feed` and `close` touch nothing of the VM, since they run
+on any thread. They join the exempt list, and `capi_epoch_test.zig`
+checks them.
+
+**Lifetime** (C6, S7). `mh_vm_free` refuses (`MH_ERR_API`) while a debug
+handle is attached. `detach` ends the session if one is attached (the
+client is sent `terminated`), stops and joins the TCP helper's thread, and
+frees the handle. A `feed` racing the detach is the host's to prevent in
+C; the Rust wrapper prevents it (below).
 
 #### A client is a session
 
-`mh_debug_attach` makes the handle and nothing else: the VM runs as it
-did, with the JIT. When a poll serves a client's first message, the
-handle makes an adapter, which attaches a session to the VM (the JIT is
-held off from then on). Since polls run only while the VM is idle, a
-session never attaches under an enclosing protected call (finding 2).
+`mh_debug_attach` makes the handle and nothing else, and the VM runs as it
+did, with the JIT. A poll that serves a client's first message makes an
+adapter, which attaches a session to the VM; the JIT is held off from
+then on. Since polls run only while the VM is idle, a session never
+attaches under an enclosing protected call (C2).
 
-**Detach is deferred to idle** (finding 2). A session cannot be detached
-from inside its own check or stop, whose callers go on using it, nor
-while a protected call it bracketed is still on the stack. So a
-`disconnect`, or a client that goes away, makes the session *inert*: the
-stop being served returns, the flags clear, breakpoints and stops are
-off, and the remaining `protect_leave` calls still pop its stack. The next
-poll (or `mh_debug_detach`) finds the VM idle and detaches it, and the JIT
-runs again. A new client's messages wait in the queue until then.
+**Ending a session** (C2, S3, S10). A `disconnect`, a `close`, or `wait`
+reporting the client gone makes the session *inert*:
 
-**Output** (finding 8). An attach session leaves the VM's writers to the
+- the stop being served returns, as a `continue`;
+- the flags clear;
+- breakpoints, exception stops and stepping are off;
+- `raise` and `barrier` do nothing;
+- `protect_leave` still pops the session's stack.
+
+In attach mode, end of input and `disconnect` never terminate the program,
+unlike `mahina dap`, where both do (`adapter.zig`'s `onRequests`,
+`onStopped` and `end`). Only `terminate` does.
+
+An inert session is detached at the end of the poll that made it inert,
+once the adapter's stack has unwound. If it went inert while guest code
+ran, it is detached by the next poll, or by the outermost entry's exit
+(below). Either way the VM is idle, so nothing still uses the session,
+and the JIT runs again. A new client's messages wait in the queue until
+then.
+
+**Output** (C8, S8). An attach session leaves the VM's writers to the
 host: `mh_output` and `mh_warnings` capture as before. The adapter tees
-them: each write goes to the host's writer and also out as an `output`
-event. Detach puts the host's writers back as they were.
+them: each write goes to the host's writer and out as an `output` event,
+coalesced as in `mahina dap`. Pending output is flushed at every stop,
+at every poll and at the outermost entry's exit, so the tail of a `print`
+never waits for the next entry. Detach puts the host's writers back.
 
-**Requests** (finding 9). `initialize` is served at a poll. After it,
-`attach` and `configurationDone` are served in any context, running too,
-because the host may call into guest code between them. The host does not
-wait for `configurationDone`: breakpoints set after the host's code has
-passed them are missed, as with any attach debugger. `attach` takes
-`stopOnEntry`, applied at `configurationDone` (a stop at the next
-prologue). Capabilities follow the mode: an attach session advertises no
-step back (until P6c) and no restart. There is no `launch` or end stop,
-because the host owns the program and it never ends. Chunks the host
-compiles (`mh_compile`, `mh_eval`) are bound as `require`d ones are, and
-their sources come from `vm.loaded_chunks`.
+**Requests** (C9, S3, S10). The adapter gets a non-blocking `pollOnce`
+beside `serve`, and an attach mode:
 
+- `initialize` is served at a poll.
+- `attach` and `configurationDone` are served in any context, running
+  too, because the host may call into guest code between them. The host
+  does not wait for `configurationDone`, so breakpoints set after the
+  host's code has passed them are missed, as with any attach debugger.
+- `attach` takes `stopOnEntry`, applied at `configurationDone`: the next
+  prologue stops, whichever entry of the host's runs it. That is intended.
+- `pause` at a poll arms the pause flag, so the next entry stops at its
+  first prologue.
+- Capabilities follow the mode. An attach session advertises no step back
+  (until P6c) and no restart, and refuses `stepBack`, `reverseContinue`,
+  `launch` and `restart` with a message.
+- There is no end stop, because the host owns the program and it never
+  ends.
+- Chunks the host compiles (`mh_compile`, `mh_eval`) are bound as
+  `require`d ones are, and their sources come from `vm.loaded_chunks`.
 - `disconnect` makes the session inert and lets the host go on, stopped
-  or not (`terminateDebuggee` is ignored).
-- `terminate` ends the current outermost API entry (below), and the
-  session.
+  or not (`terminateDebuggee` is ignored). `terminate` ends the current
+  outermost entry (below), and the session.
 
 #### Terminate
 
-`MH_TERMINATED` is a new status. When a client terminates:
+`MH_TERMINATED = 7` is a new status (`mahina.h`, the Rust `Error`).
 
-- The outermost entry is found by a counter of the API entries running on
-  the box (`VmBox.entries`), not by frame depth (finding 3): a host can
-  call a registered native directly, whose callback calls guest code, and
-  that nested entry has guest depth zero.
-- The terminate is pending on the box until the outermost entry returns.
-  A nested entry returns `MH_TERMINATED`; when its callback returns,
-  whatever it returns, `cHostCall` raises the terminate again, and so does
-  `cWait`. It survives the session becoming inert.
-- Every entry checks the pending terminate on its way out, success or
-  error (finding 4), because a terminate chosen at an exception stop only
-  sets a flag that no later prologue may come to read. That covers
-  `runProtected`, the closure fast path, the hostcall chain and the
-  metamethod entries (`mh_table_get`/`set`). The hostcall assembly fast
-  path is off while a session is attached (`jit_suspended` is in
-  `fast_block`), and while a terminate is pending.
-- The outermost entry unwinds as for a catchable fault, so the VM is
-  restored and reusable, and returns `MH_TERMINATED`. Outside any entry
-  there is nothing to end, and only the session ends.
+- **The outermost entry** is the one that began with the VM idle. One
+  nested in a callback begins with guest frames below it, or with a
+  native re-entry running, since `callValue` counts a native the host
+  called directly. `guestFault` already decides an `os.exit`'s nesting
+  this way (ea38254, which fixed the depth-only test C3 and S4 found), so
+  no entry counter is needed.
+- **Pending.** The terminate is pending on the box until the outermost
+  entry ends. A nested entry returns `MH_TERMINATED`. When its callback
+  returns, whatever it returns, `cHostCall` raises the terminate again,
+  and so does `cWait`. An entry that begins while it is pending (a
+  callback that swallowed the status and calls again) returns
+  `MH_TERMINATED` at once, without running anything (S4). It outlives the
+  session.
+- **One exit funnel** (C4, S4). A terminate chosen at an exception stop
+  only sets a flag, which no later prologue may come to read. So every
+  entry checks it on its way out, success or error, through one funnel
+  that also flushes output and detaches an inert session. The success
+  returns that go through it are `runProtected`, `callClosure`,
+  `hostcallChain`, `runTask` and both phases of `runImage`.
+- **Not fatal.** `guestFault` gives `DebugTerminated` its own arm ahead of
+  the non-catchable one, so the VM is not poisoned. The outermost entry
+  unwinds as for a catchable fault, the VM is restored and reusable, and
+  it returns `MH_TERMINATED`. `mahina.h`'s ERRORS paragraph says so.
+- **The fast path.** The hostcall assembly path is off while a session is
+  attached, since `jit_suspended` is in `fast_block`. An entry beginning
+  with a terminate pending goes through H1, which refuses it.
+- Outside any entry there is nothing to end, and only the session ends.
 
-This replaces `DebugTerminated` poisoning the VM (§14's P6 note).
+Tests: terminate at a prologue, at an exception stop, in a nested entry
+whose callback ignores the status, in a coroutine, and in a task.
 
 #### The boundary raise hook
 
 §14 leaves "`runProtected` natives have no boundary raise hook" to P6
-(finding 10). An entry that calls a native which fails reports it through
+(C10). An entry that calls a native which fails reports the error through
 `DebugHooks.onRaise` before `guestFault` unwinds it, as the VM's own
-native boundary does. A stop needs a frame of the program's: with no
-guest frame on the stack (the host called a failing native directly)
-there is none, so no stop is made and the host gets the error as before.
+native boundary does. A stop needs a frame of the program's. With no guest
+frame on the stack (the host called a failing native directly) there is
+none, so no stop is made and the host gets the error as before.
 
 #### Zed
 
 An attach configuration (`"request": "attach"`) names `tcp_connection`
 (the host's port), and `get_dap_binary` returns that connection and no
 command. `request_kind`, `dap_config_to_scenario` and the adapter schema
-all admit attach (finding 13): the schema gets an attach branch with
+all admit attach (C13): the schema gets an attach branch with
 `stopOnEntry` and no `program`. A launch configuration with
-`tcp_connection` is still refused.
+`tcp_connection` is still refused. The README says what a failed connect
+looks like: Zed reports the refused connection, or times out on
+`initialize` when the host is not polling.
 
 #### The TCP helper
 
-It binds 127.0.0.1 only and serves one client at a time. Port 0 asks the
-OS for one, returned in `*bound`. Its thread reads and feeds; the VM's
-thread writes, through the helper's own `write`, and waits on the helper's
-queue through its own `wait`. A client that disconnects is `close`d, and
-the next one is accepted once the session has detached. It lives in
-`src/debug_tcp.zig`, the library's one user of `std.Io.net` (Rule Z-2),
-with its own `Io.Threaded`. It is not built for wasm.
+- **Address.** It binds 127.0.0.1 only. Port 0 asks the OS for one,
+  returned in `*bound`.
+- **Threads.** Its thread accepts, reads and feeds. The VM's thread
+  writes and waits through the helper's own `write` and `wait`.
+- **Newest client wins** (S1). A new connection closes the current one
+  (`close`), so a restarted editor whose old socket never saw a FIN still
+  gets in.
+- **Strict framing** (S2). A connection must begin with
+  `Content-Length:`, and a header block may hold `Content-Length` only.
+  Anything else, such as a browser's `POST / HTTP/1.1`, drops the
+  connection before a byte is fed. Any local process can still connect,
+  as with any localhost debug port; the README says so.
+- **Where it lives.** `src/debug_tcp.zig` is the library's one user of
+  `std.Io.net` (Rule Z-2), with its own `Io.Threaded`. It is not built for
+  wasm.
 
 #### Rust
 
-`mahina::Debugger` borrows the `Vm` (finding 12), so the VM cannot be
-dropped while a debugger is attached; dropping it detaches. Its `feeder()`
-is a `Send` handle for another thread, sharing an `Arc` with the debugger:
-detaching takes the feeder's lock and marks it dead, so a late `feed`
-returns an error instead of touching a freed handle. `MH_TERMINATED` maps
-to `Error::Terminated`. `serve_tcp` returns the bound port.
+- **Ownership** (C12). `mahina::Debugger` borrows the `Vm`, so the VM
+  cannot be dropped while a debugger is attached.
+- **Drop** (S7). Dropping the debugger detaches. If the VM is not idle
+  (dropped inside a callback), it still stops the TCP thread and marks the
+  handle for detach at the next idle entry exit, so nothing leaks or
+  dangles.
+- **Feeder.** `feeder()` is a `Send` handle for another thread, sharing
+  an `Arc` with the debugger. Detaching takes the feeder's lock and marks
+  it dead, so a late `feed` returns an error instead of touching a freed
+  handle.
+- **API.** `MH_TERMINATED` maps to `Error::Terminated`, and `attach_tcp`
+  returns the bound port.
 
 #### Tests and budget
 
-- `adapter_test.zig`: attach mode with a scripted host, covering
-  `initialize` at idle, `attach` and `configurationDone` while running,
-  `stopOnEntry`, disconnect while stopped, and the capabilities.
-- `capi_debug_test.zig`:
-  - a stop inside `mh_call` served through `wait`;
-  - a stop inside a nested `mh_call` inside a callback, then disconnect;
-  - terminate at a prologue, at an exception stop, and in a nested entry
-    whose callback ignores the status;
-  - the first client during a warmed loop;
-  - a full queue;
-  - `mh_vm_free` refused while attached;
-  - output teed and restored;
-  - a reconnect;
-  - the boundary raise hook.
-- A loopback test of the TCP helper.
-- The C smoke test and the Rust integration test for the wrapper.
-- Budget: with a handle attached and no client, an API entry costs
-  nothing more (no session, no flag check). With a client, the session's
-  costs are §10's. Feeding and serving 10k small requests is linear in
-  their bytes; a test counts the queue's allocations.
+`adapter_test.zig`, in attach mode with a scripted host:
+
+- `initialize` at a poll;
+- `attach` and `configurationDone` while running;
+- `stopOnEntry`;
+- disconnect while stopped, and end of input, neither of which
+  terminates;
+- the capabilities, and the refused history requests.
+
+`capi_debug_test.zig`:
+
+- a stop inside `mh_call` served through `wait`;
+- a stop inside a nested `mh_call` inside a callback, then disconnect;
+- terminate at a prologue, at an exception stop, in a nested entry whose
+  callback ignores the status, in a coroutine and in a task;
+- an entry begun while a terminate is pending;
+- the first client during a warmed loop, served at the next poll;
+- a second client while a session is inert;
+- `close` before the first poll;
+- `feed` after `close`, which starts a clean connection;
+- a full queue;
+- `mh_vm_free` and a second attach refused;
+- output teed, flushed at the entry's exit, and restored;
+- the boundary raise hook;
+- `poll` and `detach` on a busy VM refused.
+
+Other tests:
+
+- a loopback test of the TCP helper: a client, the newest-wins
+  reconnect, and an HTTP request dropped;
+- the C smoke test and the Rust integration test for the wrapper.
+
+Budget, asserted as counts (Rule #22):
+
+- With a handle attached and no client, an API entry does no more work.
+  `checkFatal`'s one load already covers `servicing`; a test counts
+  `hostcall_counts` to show the fast path is still taken.
+- Serving 10k small requests allocates a bounded number of times per
+  request; a test counts the queue's allocations.
+- With a client, the session's costs are §10's.
 
 ### 9.5 Decisions waiting on Bart
 
@@ -1701,7 +1799,10 @@ both are cheap to change until P6a is reviewed.
   `terminate`, only `disconnect`.
 - **When an idle host answers.** (1) `mh_debug_poll`, called from the
   host's loop, plus the next prologue; (2) every capi entry checks a flag
-  and serves first, with no poll call; (3) both.
+  and serves first, with no poll call; (3) both. None of the three lets a
+  host that runs its whole application in one `mh_call` be attached to
+  (S9). That needs a session started from inside a callback, a follow-up
+  if such a host turns up.
 
 ## 10. Budgets (P7, global Rule #20)
 
@@ -1970,10 +2071,10 @@ coroutine `visit_pc` capture and restore, scratch output suppression, the
 replay's refusal at barriers, and restart's release, adopt and renew
 lifetimes.
 
-Round 3, the P6 plan (§9.4), 2026-11-13. Codex only: Antigravity's quota
-was still exhausted (about 116 hours left). Whether one review is enough
-for this plan is Bart's call (§9.5). Codex found 13 issues. All were
-confirmed against the code, and §9.4 takes each in:
+Round 3, the P6 plan (§9.4), 2026-11-13. Antigravity's quota was still
+exhausted (about 116 hours left), and Bart chose one review plus a Sonnet
+agent's. Codex found 13 issues. All were confirmed against the code, and
+§9.4 takes each in:
 
 1. **No path for the first client while the VM runs.** Taken: the first
    message is served at a poll, and a test pins it.
@@ -2002,3 +2103,34 @@ confirmed against the code, and §9.4 takes each in:
 12. **Rust ownership.** Taken: `Debugger` borrows the `Vm`, and a `Send`
     feeder shares an `Arc`.
 13. **Zed's request gates and schema.** Taken.
+
+Bart then asked for a second review by a Sonnet agent, which found 10
+more. All were confirmed against the code and taken in:
+
+1. **Bytes of an old client could reach the next one**, and a half-open
+   old client blocked new ones. Taken: `close` drops the connection's
+   queue and frame state, and the TCP helper lets the newest client win.
+2. **A browser's request could frame as DAP** on the TCP port. Taken:
+   strict framing.
+3. **End of input and `disconnect` terminate the program in today's
+   adapter**, against the inert scheme; `serve` cannot be a poll, and
+   there is no `attach` command. Taken: attach mode, `pollOnce`.
+4. **Entries begun while a terminate is pending, the full list of success
+   returns, the fatal carve-out, the new status, and the same depth-only
+   flaw in `os.exit`.** Taken; the `os.exit` bug was fixed at once
+   (ea38254, with a test that fails without it). Codex's finding 3 had
+   proposed an entry counter; the idle test that fix uses is enough.
+5. **`servicing` against the entry budget.** Taken: folded into the fatal
+   check's one load.
+6. **The doc 63 epoch rule.** Taken.
+7. **Undefined pump results** (`poll` and `detach` on a busy VM, a second
+   attach, a null `wait`, the TCP call order, a full queue under the TCP
+   reader, Rust drop). Taken.
+8. **Output stranded after the last instruction, and allocation from the
+   VM's allocator.** Taken: flush at poll and at the entry's exit, and the
+   backing allocator.
+9. **A host in one long `mh_call` cannot be attached to.** Recorded as a
+   limit of P6a (§9.4, §9.5).
+10. **Smaller gaps** (detach at the end of the serving poll, inert `raise`
+    and `barrier`, capabilities, `pause` at idle, `stopOnEntry` timing,
+    §9.1 contradicting §9.4, Zed's failed connect, test gaps). Taken.
