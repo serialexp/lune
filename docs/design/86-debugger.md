@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5, P6a and P6b landed; P6c planned (§9.6); P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5, P6a and P6b landed; P6c mostly landed (Rust, the embedded corpus gate and some §9.6 tests outstanding); P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-14
 
@@ -283,18 +283,49 @@ everything inside them is checked.
       pure function" in `capi_scratch_test.zig`.
   - [ ] **P6c — the host log and the synthetic driver** (planned in
     §9.6). History and reverse stepping in an attach session.
-    - [ ] The outermost host entry as a boundary a keyframe can carry
-      (`Vm.host_entry`, the descriptor, `resumeHostEntry`).
-    - [ ] `src/hostops.zig`: the entries rebuilt on host operations, which
+    - [x] The outermost host entry as a boundary a keyframe can carry
+      (`Vm.host_entry`, the descriptor, `resumeHostEntry`): snapshot v28,
+      `Vm.runHostEntry`/`resumeHostEntry`/`canCaptureHere`
+      (`keyframeser_hostentry_test.zig`).
+    - [x] `src/hostops.zig`: the entries rebuilt on host operations, which
       are logged in the session's effect log (begin/end pairs around guest
-      code, `park_clear` per entry, statuses in every record).
-    - [ ] Values by object id, and the scratch id index (seeded by
-      restore, kept exact by the sweep).
-    - [ ] Positions as `(step, cursor, phase)`; idle keyframes,
-      `Program.none`, and the box state kept next to each keyframe.
-    - [ ] The driver: performing operations, effect and wait replay, and
-      divergence.
-    - [ ] The adapter: history in attach, on by default.
+      code, `park_clear` per entry, statuses in every record). The codec
+      is `src/hostrec.zig`, behind `EntryBlock.record`
+      (`capi.setRecording`); tests `capi_hostrec_test.zig`. As built, three
+      records differ from the table above: a task function is a call
+      target (`Target.task`), so there is no `task_lib` record; `iter_new`
+      is one record, not `table_new` + raw sets + `ref_create`; and
+      `iter_new` deflates inside its own record.
+    - [x] Values by object id, and the scratch id index (seeded by
+      restore, kept exact by the sweep): `src/idindex.zig`,
+      `keyframeser.restoreIntoIndexed`, `Heap.sweepWith(indexed)`.
+    - [x] Positions as `(step, cursor)` (`history.Mark`); idle keyframes
+      (`Session.idleKeyframe` at attach, `DebugHooks.idle` from
+      `hostops.parkClear` when one is due), `keyframeser.Program.none`,
+      and the box state kept next to each keyframe (`Keyframe.host_wait`).
+      As built, the phase is not a third coordinate: a keyframe's kind is
+      read from the restored VM (idle at depth 0, inside an entry when
+      `host_entry` is set). Effect functions and the wait being logged is
+      `Vm.host_flags.logged`, one packed byte with
+      `guest_calls_refused`: a separate `bool` reordered the whole `Vm`
+      and cost the embed bench's `table_set` about 10%.
+    - [x] The driver: performing operations, effect and wait replay, and
+      divergence (`src/hostreplay.zig`, `travel.driveHost`; tests
+      `capi_hostreplay_test.zig`, `capi_history_test.zig`). The log mark
+      counts the log's memory (`EffectLog.held`), §6.3's follow-up.
+    - [x] The adapter: history in attach, on by default. The host offers
+      it through `adapter.Recorder` (`Host.recorder`, which the pump
+      passes on from `capi`'s debug handle): `attach` takes `history`,
+      `historyBudget`, `stepBackMode` and `verifyFrontier`;
+      `supportsStepBack` follows the recorder. An idle `attach` starts
+      recording with an idle keyframe at once; one served while the host's
+      call runs starts it at the outermost entry's exit (`Adapter.atIdle`,
+      from `Pump.idle`), and a reverse request before then says so.
+      Detaching turns the box's recording off and frees the history
+      (`Session.stopRecording`). Tests: "doc 86 P6c" in
+      `capi_debug_test.zig` (stepping back across the host's entries with
+      `verifyFrontier`, an attach served while running, random and io used
+      before the attach, an attach without history).
     - [ ] Rust (moved from P6b): `VmInner`'s pointer becomes a `Cell`, and
       the trampoline swaps in the box it was called with for the length of
       the call. A handle from before the call resolves through its ref in
@@ -305,6 +336,9 @@ everything inside them is checked.
       attach with history: a pure closure runs against the scratch box, and
       a `Value` kept past the call is refused.
     - [ ] The embedded corpus gate.
+    - [ ] §9.6 tests not yet written: two entries raising from a native at
+      the same step, a ref freed and reused, a coalesced barrier, a vararg
+      entry with surplus arguments, a cut inside a coroutine.
 - [ ] **P7 — performance budgets** (§10). `zig build bench-debug` measures
   at the sizes in §10.
 - [ ] **Q-B — the keyframe interval ratio** (§6.3). Measure tier-0 `.full`

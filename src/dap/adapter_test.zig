@@ -1166,7 +1166,7 @@ test "doc 86 P6a: attach mode: initialize at a poll, attach and configurationDon
     defer stopped.deinit();
     try testing.expectEqualStrings("entry", field(stopped.value, &.{ "body", "reason" }).string);
     try testing.expectEqual(@as(i64, 1), try topLine(&script));
-    try testing.expect(script.failed("stepBack: an attach session keeps no history"));
+    try testing.expect(script.failed("stepBack: this host cannot record, so the session keeps no history"));
     const t = try script.trace(testing.allocator);
     defer testing.allocator.free(t);
     try testing.expectEqualStrings(
@@ -1250,7 +1250,7 @@ test "doc 86 P6a: attach mode: output goes to the host's writer and to the clien
     // The host sees it at once; the client when the host's call returns.
     try testing.expectEqualStrings("hi\nthere", h.captured.writer.buffered());
     try testing.expectEqual(@as(usize, 0), script.count("evt:output"));
-    h.adapter.flush();
+    h.adapter.atIdle();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("hi\nthere", try script.output(arena.allocator(), "stdout"));

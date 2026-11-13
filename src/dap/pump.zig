@@ -87,6 +87,9 @@ pub const Pump = struct {
     starved: bool = false,
     /// Set once, before any thread feeds (`debug_tcp`).
     room: ?RoomHook = null,
+    /// How the host records, for a session's history (doc 86 §9.6). Set
+    /// once, before the first poll; null keeps no history.
+    recorder: ?adapter_mod.Recorder = null,
     /// Bodies `feed` queued, for the allocation budget's test (doc 86 §9.4).
     bodies_queued: u64 = 0,
 
@@ -241,10 +244,11 @@ pub const Pump = struct {
     }
 
     /// The VM's thread: the host's outermost call returned, so the VM is
-    /// idle. Pending output goes out, and an inert session is detached.
+    /// idle. Pending output goes out, a history asked for while the VM ran
+    /// starts, and an inert session is detached.
     pub fn idle(self: *Pump) void {
         const a = self.adapter orelse return;
-        if (a.inert()) self.endSession() else a.flush();
+        if (a.inert()) self.endSession() else a.atIdle();
     }
 
     /// The VM's thread, VM idle: end the session, if there is one. A client
@@ -278,7 +282,7 @@ pub const Pump = struct {
     // ---- the adapter's host ----------------------------------------------
 
     fn host(self: *Pump) adapter_mod.Host {
-        return .{ .ctx = self, .recv = recv, .send = send, .watch = watch, .now_ns = nowNs };
+        return .{ .ctx = self, .recv = recv, .send = send, .watch = watch, .now_ns = nowNs, .recorder = self.recorder };
     }
 
     fn recv(ctx: *anyopaque, _: Allocator, block: bool) adapter_mod.Recv {

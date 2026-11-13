@@ -2651,7 +2651,14 @@ fn newDebugHandle(box: *VmBox, wait: mh_debug_wait_fn, write: mh_debug_write_fn,
         box.backing.destroy(h);
         return null;
     };
+    // Doc 86 §9.6: a session keeps history by having the box log its host
+    // operations, replayed in scratch boxes of this one.
+    h.pump.recorder = .{ .ctx = box, .record = &debugRecord, .scratch = scratchFor(box) };
     return h;
+}
+
+fn debugRecord(ctx: *anyopaque, on: bool) void {
+    setRecording(@ptrCast(@alignCast(ctx)), on);
 }
 
 fn freeDebugHandle(h: *DebugHandle) void {

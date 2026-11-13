@@ -400,23 +400,33 @@ pub const Session = struct {
         std.debug.assert(self.vm.debug == &self.hooks);
         self.vm.debug = null;
         self.vm.trace.lowerSuspend();
-        if (self.hist) |*h| {
-            // The VM gets a log of its own back before the session's goes.
-            // Failing to allocate one leaves it sharing a log that is freed,
-            // so it must not run again.
-            self.vm.unshareEffectLog() catch @panic("out of memory detaching a recording session");
-            self.vm.effect_mode = self.saved_effects.mode;
-            self.vm.effect_log_limit = self.saved_effects.limit;
-            h.deinit();
-            self.hist = null;
-        }
+        if (self.hist != null) self.stopRecording();
+    }
+
+    /// Stop recording and free the history (`startRecording`'s undo). The
+    /// VM must be idle, and not in history.
+    pub fn stopRecording(self: *Session) void {
+        std.debug.assert(self.trip == null);
+        const h = &self.hist.?;
+        // The VM gets a log of its own back before the session's goes.
+        // Failing to allocate one leaves it sharing a log that is freed,
+        // so it must not run again.
+        self.vm.unshareEffectLog() catch @panic("out of memory detaching a recording session");
+        self.vm.effect_mode = self.saved_effects.mode;
+        self.vm.effect_log_limit = self.saved_effects.limit;
+        h.deinit();
+        self.hist = null;
+        self.hooks.next_event_step = std.math.maxInt(u64);
+        self.hooks.log_mark = std.math.maxInt(usize);
     }
 
     /// Begin recording the run (§6): every effect goes into the session's
     /// log, with no cap, since the history budget takes the cap's place
     /// (§6.2). For a host that learns the program after `attach` (the
-    /// adapter at `launch`). The VM must not have run yet, and the session
-    /// must not already record.
+    /// adapter at `launch`), or that attaches to a VM that has run (doc 86
+    /// §9.6: an embedded VM, whose history then starts at an idle keyframe,
+    /// `idleKeyframe`). The VM must be idle and the session must not
+    /// already record.
     pub fn startRecording(self: *Session, opts: history.Options) void {
         std.debug.assert(self.hist == null);
         self.hist = .init(self.gpa, opts);

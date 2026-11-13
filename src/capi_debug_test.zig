@@ -331,8 +331,14 @@ const Client = struct {
     waits: usize = 0,
     /// Run inside `wait` before it feeds (a test's own move).
     on_wait: ?*const fn (*Client) void = null,
+    /// `planClient`: what to send after each stop's stack trace, in order
+    /// (then `continue`), and the top line of each stop.
+    plan: []const []const u8 = &.{},
+    state: usize = 0,
+    lines: std.ArrayList(i64) = .empty,
 
     fn deinit(self: *Client) void {
+        self.lines.deinit(self.gpa);
         for (self.names.items) |n| self.gpa.free(n);
         self.names.deinit(self.gpa);
         for (self.bodies.items) |b| self.gpa.free(b);
@@ -412,8 +418,34 @@ const Client = struct {
         return text.items;
     }
 
+    /// Whether a failed response carried `text` in its message.
+    fn failed(self: *const Client, text: []const u8) bool {
+        for (self.bodies.items) |b| {
+            if (std.mem.indexOf(u8, b, "\"success\":false") != null and std.mem.indexOf(u8, b, text) != null) return true;
+        }
+        return false;
+    }
+
     fn quiet(_: *Client, _: []const u8, _: Json) anyerror!void {}
 };
+
+/// At each stop: a stack trace, then the next request of `plan` (then
+/// `continue`). A reverse request that is refused leaves the program
+/// stopped, so it is followed by a `continue`.
+fn planClient(c: *Client, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        try c.queue("stackTrace", "{\"threadId\":1,\"levels\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        const top = msg.object.get("body").?.object.get("stackFrames").?.array.items[0].object;
+        try c.lines.append(c.gpa, top.get("line").?.integer);
+        if (c.state < c.plan.len) {
+            try c.queue(c.plan[c.state], "{\"threadId\":1}");
+            c.state += 1;
+        } else try c.queue("continue", "{}");
+    } else if ((std.mem.eql(u8, label, "res:stepBack") or std.mem.eql(u8, label, "res:reverseContinue")) and !msg.object.get("success").?.bool) {
+        try c.queue("continue", "{}");
+    }
+}
 
 /// A VM with a debug handle and no session yet.
 const Attached = struct {
@@ -459,8 +491,13 @@ const Attached = struct {
     /// initialize, attach, then `extra`, then configurationDone, served at
     /// a poll.
     fn connect(self: *Attached, extra: []const [2][]const u8) !void {
+        return self.connectWith("{}", extra);
+    }
+
+    /// `connect`, with `attach_args` as the attach request's arguments.
+    fn connectWith(self: *Attached, attach_args: []const u8, extra: []const [2][]const u8) !void {
         try self.client.queue("initialize", "{}");
-        try self.client.queue("attach", "{}");
+        try self.client.queue("attach", attach_args);
         for (extra) |e| try self.client.queue(e[0], e[1]);
         try self.client.queue("configurationDone", "{}");
         try self.client.send();
@@ -508,6 +545,129 @@ test "doc 86 P6a: a stop inside mh_call is served through the host's wait" {
     try testing.expectEqualStrings("worked\n", try t.client.output(a));
     const out = capi.mh_output(t.box);
     try testing.expectEqualStrings("worked\n", out.ptr.?[0..out.len]);
+}
+
+// ---- history in an attach session (doc 86 §9.6, P6c) ------------------
+
+/// The `supportsStepBack` of the `initialize` response.
+fn stepBackOffered(c: *const Client) !bool {
+    for (c.names.items, c.bodies.items) |n, b| {
+        if (!std.mem.eql(u8, n, "res:initialize")) continue;
+        const v = try std.json.parseFromSlice(Json, testing.allocator, b, .{});
+        defer v.deinit();
+        return v.value.object.get("body").?.object.get("supportsStepBack").?.bool;
+    }
+    return error.NoInitialize;
+}
+
+test "doc 86 P6c: an attach session keeps history from the attach, and steps back across the host's entries" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.react = planClient;
+    // Stop 1, in the first call: on. Stop 2, the second call's first line:
+    // back twice, into the first call, then forward to the present.
+    t.client.plan = &.{ "continue", "stepBack", "stepBack", "continue" };
+    _ = try t.eval(main_src, "main.mah");
+    try t.connectWith("{\"verifyFrontier\":true}", &.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":2}]}" }});
+    try testing.expect(try stepBackOffered(&t.client));
+    try testing.expect(t.box.vm.host_flags.logged);
+    try expectInt(try t.call("work"), 2);
+    try expectInt(try t.call("work"), 2);
+    try testing.expectEqualSlices(i64, &.{ 2, 2, 4, 3, 2 }, t.client.lines.items);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try t.client.output(a);
+    try testing.expect(std.mem.indexOf(u8, out, "history: the program is at an earlier point") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "history: back at the present") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "differs from the live run") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "diverged") == null);
+    // The program printed once per call, though the past was replayed.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "worked\n"));
+    const host_out = capi.mh_output(t.box);
+    try testing.expectEqualStrings("worked\nworked\n", host_out.ptr.?[0..host_out.len]);
+    // Detaching frees the history, and the box no longer records.
+    try testing.expectEqual(Status.ok, capi.mh_debug_detach(t.client.handle));
+    t.client.handle = null;
+    try testing.expect(!t.box.vm.host_flags.logged);
+    try testing.expect(t.box.vm.effect_mode != .record);
+    try expectInt(try t.call("work"), 2);
+}
+
+test "doc 86 P6c: an attach served while the host's call runs starts history once the call returns" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.react = planClient;
+    // Call 1 stops on entry (line 2): no history yet. Then at the
+    // breakpoint (line 4). Call 2 at the breakpoint: back one line, then
+    // forward to the present.
+    t.client.plan = &.{ "stepBack", "continue", "stepBack", "continue" };
+    _ = try t.eval(main_src, "main.mah");
+    try t.client.queue("initialize", "{}");
+    try t.client.send();
+    try t.poll();
+    try t.client.queue("attach", "{\"stopOnEntry\":true}");
+    try t.client.queue("setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":4}]}");
+    try t.client.queue("configurationDone", "{}");
+    try t.client.send();
+    try expectInt(try t.call("work"), 2);
+    try testing.expect(t.client.failed("history starts once the host's call returns"));
+    try testing.expect(t.box.vm.host_flags.logged);
+    try expectInt(try t.call("work"), 2);
+    try testing.expectEqualSlices(i64, &.{ 2, 4, 4, 3, 4 }, t.client.lines.items);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const out = try t.client.output(arena.allocator());
+    try testing.expect(std.mem.indexOf(u8, out, "history: back at the present") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "worked\n"));
+}
+
+const roll_src =
+    \\function roll()
+    \\    local r = math.random(1000)
+    \\    io.write("rolled ", r, "\n")
+    \\    return r
+    \\end
+;
+
+test "doc 86 P6c: a program that used random and io before the attach restores as it was" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.react = planClient;
+    t.client.plan = &.{ "stepBack", "continue" };
+    _ = try t.eval("pre = math.random(1000) io.write(\"before\\n\")", "pre.mah");
+    _ = try t.eval(roll_src, "main.mah");
+    try t.connectWith("{\"verifyFrontier\":true}", &.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3}]}" }});
+    const v = try t.call("roll");
+    try testing.expectEqualSlices(i64, &.{ 3, 2, 3 }, t.client.lines.items);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const out = try t.client.output(arena.allocator());
+    try testing.expect(std.mem.indexOf(u8, out, "differs from the live run") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "diverged") == null);
+    // Printed once, with the value the call returned.
+    var buf: [32]u8 = undefined;
+    var n: i64 = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_value_int(v, &n));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, try std.fmt.bufPrint(&buf, "rolled {d}\n", .{n})));
+}
+
+test "doc 86 P6c: an attach without history refuses the reverse requests" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.react = planClient;
+    t.client.plan = &.{ "stepBack", "reverseContinue" };
+    _ = try t.eval(main_src, "main.mah");
+    try t.connectWith("{\"history\":false}", &.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3},{\"line\":4}]}" }});
+    try testing.expect(!t.box.vm.host_flags.logged);
+    try expectInt(try t.call("work"), 2);
+    try testing.expectEqualSlices(i64, &.{ 3, 4 }, t.client.lines.items);
+    try testing.expect(t.client.failed("\"command\":\"stepBack\",\"message\":\"the session was attached without history\""));
+    try testing.expect(t.client.failed("\"command\":\"reverseContinue\",\"message\":\"the session was attached without history\""));
 }
 
 fn disconnectAtStop(c: *Client, label: []const u8, _: Json) anyerror!void {
@@ -608,8 +768,13 @@ test "doc 86 P6a: a detach inside a callback ends the session now and frees the 
     const writes = t.client.names.items.len;
     _ = try t.call("outer");
     // The breakpoint in `work` did not stop: the session had ended, and the
-    // client heard nothing more through the host's callbacks.
-    try testing.expectEqual(writes, t.client.names.items.len);
+    // client heard nothing more through the host's callbacks. Before it
+    // ended, the session (which records, by default) said once that
+    // `detach_me` is neither pure nor an effect (doc 86 §9.6).
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("evt:output evt:output", try std.mem.join(arena.allocator(), " ", t.client.names.items[writes..]));
+    try testing.expect(std.mem.indexOf(u8, try t.client.output(arena.allocator()), "'detach_me' is neither MH_FN_PURE nor MH_FN_EFFECT") != null);
     try testing.expectEqual(@as(usize, 0), t.client.count("evt:stopped"));
     try testing.expectEqual(@as(?*capi.DebugHandle, null), t.box.debug_handle);
     try testing.expect(t.box.vm.debug == null);

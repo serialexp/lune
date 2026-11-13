@@ -107,6 +107,17 @@ pub fn parseBytes(text: []const u8) ?usize {
     return std.math.shlExact(usize, n, shift) catch null;
 }
 
+/// Doc 86 §9.6: an embedding host that can log what it does to its VM, so
+/// an attach session keeps history.
+pub const Recorder = struct {
+    ctx: *anyopaque,
+    /// Log the host's operations on the VM, or stop. Called with the VM
+    /// idle.
+    record: *const fn (ctx: *anyopaque, on: bool) void,
+    /// The maker of the VMs a replay restores keyframes into.
+    scratch: debug.history.Scratch,
+};
+
 pub const Host = struct {
     ctx: *anyopaque,
     /// The next message from the client; `block` waits for one.
@@ -138,6 +149,9 @@ pub const Host = struct {
     /// against it, so its breakpoints and frames use the path a client
     /// sends. Null, or a null answer, leaves such names as they are.
     cwd: ?*const fn (ctx: *anyopaque, gpa: Allocator) ?[]u8 = null,
+    /// Attach mode: how the host records, or null when it cannot, and an
+    /// attach session then keeps no history.
+    recorder: ?Recorder = null,
 };
 
 const Context = enum { idle, running, stopped };
@@ -313,6 +327,10 @@ pub const Adapter = struct {
     /// The `attach` request asked to stop at the first prologue after
     /// `configurationDone`.
     attach_stop_on_entry: bool = false,
+    /// An `attach` served while the program ran asked for history, which
+    /// starts once the host's VM is idle again (`atIdle`, `pollOnce`), so
+    /// a history never begins inside an entry whose start it lacks.
+    pending_history: ?debug.history.Options = null,
 
     /// Build the adapter in place (the session points back at it, so it must
     /// not move) and attach to `vm`, which must be idle.
@@ -364,6 +382,8 @@ pub const Adapter = struct {
         if (self.mode == .attach) {
             self.endSession();
             self.host.watch(self.host.ctx, null);
+            // The host stops logging before the history it logs into goes.
+            if (self.recording) self.host.recorder.?.record(self.host.recorder.?.ctx, false);
         }
         self.vm.out = self.out.downstream;
         self.vm.err = self.err.downstream;
@@ -408,6 +428,7 @@ pub const Adapter = struct {
     /// the host's VM is idle; then send the output still pending.
     pub fn pollOnce(self: *Adapter) void {
         std.debug.assert(self.mode == .attach);
+        self.startPendingHistory();
         while (!self.done) {
             switch (self.host.recv(self.host.ctx, self.gpa, false)) {
                 .body => |b| {
@@ -428,11 +449,36 @@ pub const Adapter = struct {
         return self.done;
     }
 
-    /// Send the output still pending (attach mode: when the host's
-    /// outermost call returns, so a `print`'s tail does not wait for the
-    /// next one).
-    pub fn flush(self: *Adapter) void {
+    /// Attach mode: the host's outermost call returned, so its VM is idle.
+    /// A history an `attach` asked for while the program ran starts here,
+    /// and the output still pending goes out, so a `print`'s tail does not
+    /// wait for the next call.
+    pub fn atIdle(self: *Adapter) void {
+        self.startPendingHistory();
         self.flushOutput();
+    }
+
+    fn startPendingHistory(self: *Adapter) void {
+        const opts = self.pending_history orelse return;
+        self.pending_history = null;
+        if (self.done) return;
+        self.startHistory(opts) catch
+            self.emitText("console", "history: out of memory starting the history; this session keeps none\n");
+    }
+
+    /// Attach mode, the VM idle (doc 86 §9.6): record from here on, with a
+    /// keyframe of the VM as it is now, the history's start. On failure
+    /// nothing records.
+    fn startHistory(self: *Adapter, opts: debug.history.Options) Allocator.Error!void {
+        const r = self.host.recorder.?;
+        self.session.startRecording(opts);
+        r.record(r.ctx, true);
+        self.session.idleKeyframe() catch |e| {
+            r.record(r.ctx, false);
+            self.session.stopRecording();
+            return e;
+        };
+        self.recording = true;
     }
 
     /// Attach mode: the client is gone or done, and the host's code goes on
@@ -781,7 +827,7 @@ pub const Adapter = struct {
         switch (cmd) {
             .initialize => try self.initialize(req),
             .launch => try self.launch(req, ctx),
-            .attach => try self.attach(req),
+            .attach => try self.attach(req, ctx),
             .configurationDone => {
                 self.configured = true;
                 // Doc 86 §9.4: whichever of the host's calls runs the next
@@ -822,24 +868,46 @@ pub const Adapter = struct {
         const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch Args{};
         self.lines_from_1 = args.linesStartAt1;
         self.columns_from_1 = args.columnsStartAt1;
-        // An attach session keeps no history (doc 86 §9.4, until P6c) and
-        // cannot restart the host's program.
+        // An attach session keeps history when its host can record (doc 86
+        // §9.6), and cannot restart the host's program.
         try self.respond(req, types.Capabilities{
-            .supportsStepBack = self.mode == .launch,
+            .supportsStepBack = self.mode == .launch or self.host.recorder != null,
             .supportsRestartRequest = self.mode == .launch and self.host.renew != null,
         });
         self.event("initialized", {});
     }
 
-    /// `attach` (doc 86 §9.4): join the host's program where it is. Only its
-    /// `stopOnEntry` is read, and acted on at `configurationDone`.
-    fn attach(self: *Adapter, req: wire.Request) Allocator.Error!void {
+    /// `attach` (doc 86 §9.4): join the host's program where it is.
+    /// `stopOnEntry` is acted on at `configurationDone`. History (§9.6), on
+    /// by default when the host can record, starts now if the VM is idle,
+    /// else once the host's call returns.
+    fn attach(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!void {
         if (self.mode != .attach) return self.fail(req, "attach: this adapter launches its program; use launch");
         if (self.attached) return self.fail(req, "attach: already attached");
-        const Args = struct { stopOnEntry: bool = false };
+        const Args = struct {
+            stopOnEntry: bool = false,
+            history: bool = true,
+            historyBudget: ?[]const u8 = null,
+            stepBackMode: ?[]const u8 = null,
+            verifyFrontier: bool = false,
+        };
         const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch return self.fail(req, "attach: the arguments are malformed");
+        const budget = if (args.historyBudget) |b|
+            parseBytes(b) orelse return self.fail(req, "attach: `historyBudget` is not a size such as \"1GB\"")
+        else
+            debug.history.default_budget;
+        if (args.history) if (self.host.recorder) |r| {
+            const opts: debug.history.Options = .{
+                .program = .none,
+                .budget = budget,
+                .verify_frontier = args.verifyFrontier,
+                .scratch = r.scratch,
+            };
+            if (ctx == .idle) try self.startHistory(opts) else self.pending_history = opts;
+        };
         self.attached = true;
         self.attach_stop_on_entry = args.stopOnEntry;
+        self.step_back_in = if (args.stepBackMode) |m| std.mem.eql(u8, m, "in") else false;
         try self.respond(req, {});
     }
 
@@ -1130,7 +1198,12 @@ pub const Adapter = struct {
     fn reverse(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {
         if (!self.recording) {
             try self.fail(req, if (self.mode == .attach)
-                "an attach session keeps no history"
+                (if (self.pending_history != null)
+                    "history starts once the host's call returns"
+                else if (self.host.recorder == null)
+                    "this host cannot record, so the session keeps no history"
+                else
+                    "the session was attached without history")
             else
                 "the program was launched without history");
             return null;
