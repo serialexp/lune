@@ -58,6 +58,8 @@ const system = mahina.system;
 const host_system = mahina.host_system;
 const key_order = mahina.key_order;
 
+const Pump = mahina.dap.pump.Pump;
+
 const Value = mahina.Value;
 const Vm = interp.Vm;
 const Table = table.Table;
@@ -267,17 +269,14 @@ pub const VmBox = struct {
     last_error: std.ArrayList(u8) = .empty,
     /// Message staged by `mh_error_set` for the next failing host callback.
     host_error: std.ArrayList(u8) = .empty,
-    /// A non-catchable fault (OOM, replay integrity) poisoned the VM: no more
-    /// guest-running entries (doc 59 §3.6).
-    fatal: bool = false,
+    /// Why entries are refused, if they are: one byte, so `checkFatal` is
+    /// one load.
+    block: EntryBlock = .{},
     /// Doc 65 §7: a nested entry (inside a host callback) returned `MH_EXIT`;
     /// when the callback returns, the exit continues outward (`cHostCall`).
     exit_pending: bool = false,
-    /// Doc 86 §9.4: a debugger client ended the program, and the outermost
-    /// entry has not returned yet. Every entry until then returns
-    /// `MH_TERMINATED`, and a callback's return raises it again
-    /// (`cHostCall`, `cWait`), whatever the callback returned.
-    terminate_pending: bool = false,
+    /// Doc 86 §9.4: the `mh_debug` handle attached to this VM, if any.
+    debug_handle: ?*DebugHandle = null,
     /// The real OS behind the enabled `mh_config.system` groups (doc 65 §5.2).
     real_sys: host_system.RealSystem = undefined,
     /// Doc 73 §7.5: `mh_set_wait_fn`'s callback; `vm.host_wait` reaches it
@@ -285,6 +284,22 @@ pub const VmBox = struct {
     wait_fn: ?mh_wait_fn = null,
     wait_userdata: ?*anyopaque = null,
     host_wait: interp.HostWait = undefined,
+};
+
+/// What refuses an entry (`checkFatal`).
+const EntryBlock = packed struct(u8) {
+    /// A non-catchable fault (OOM, replay integrity) poisoned the VM: no
+    /// more guest-running entries (doc 59 §3.6).
+    fatal: bool = false,
+    /// Doc 86 §9.4: a debugger client ended the program, and the outermost
+    /// entry has not returned yet. Every entry until then returns
+    /// `MH_TERMINATED`, and a callback's return raises it again
+    /// (`cHostCall`, `cWait`), whatever the callback returned.
+    terminate: bool = false,
+    /// Doc 86 §9.4: the debugger is in the host's `wait` or `write`, where
+    /// only `mh_debug_feed` and `mh_debug_close` may be called.
+    servicing: bool = false,
+    _: u5 = 0,
 };
 
 /// The `mh_script` handle: a VM-owned program image (see file header). The
@@ -461,12 +476,12 @@ fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, err: interp.Error
         setLastError(box, "the debugger ended the program");
         vm.pending_error = null;
         vm.unwindTo(entry_depth, entry_top);
-        box.terminate_pending = true;
+        box.block.terminate = true;
         return .terminated;
     }
     renderFault(box, err);
     if (!interp.catchable(err)) {
-        box.fatal = true;
+        box.block.fatal = true;
         return if (err == error.OutOfMemory) .err_oom else .err_runtime;
     }
     vm.pending_error = null;
@@ -504,18 +519,26 @@ inline fn bumpEpoch(box: *VmBox) void {
     box.vm.heap.bumpHostEpoch();
 }
 
-/// Refuse entry when a prior non-catchable fault poisoned the VM, or while a
-/// debugger's terminate unwinds to the host's outermost entry (doc 86 §9.4).
-fn checkFatal(box: *VmBox) ?mh_status {
-    if (box.fatal) {
+/// Refuse entry when a prior non-catchable fault poisoned the VM, while the
+/// debugger waits on its client, or while a debugger's terminate unwinds to
+/// the host's outermost entry (doc 86 §9.4).
+inline fn checkFatal(box: *VmBox) ?mh_status {
+    if (@as(u8, @bitCast(box.block)) == 0) return null;
+    return refuseEntry(box);
+}
+
+noinline fn refuseEntry(box: *VmBox) mh_status {
+    if (box.block.fatal) {
         setLastError(box, "VM is in a fatal state (prior non-catchable error)");
         return .err_api;
     }
-    if (box.terminate_pending) {
-        setLastError(box, "the debugger ended the program");
-        return .terminated;
+    if (box.block.servicing) {
+        setLastError(box, "the debugger is waiting on its client: only mh_debug_feed and mh_debug_close may be called");
+        return .err_api;
     }
-    return null;
+    std.debug.assert(box.block.terminate);
+    setLastError(box, "the debugger ended the program");
+    return .terminated;
 }
 
 /// Doc 86 §9.4: every entry that runs guest code leaves through here, with
@@ -531,16 +554,23 @@ inline fn leave(box: *VmBox, st: mh_status) mh_status {
 /// is ended all the same. The outermost entry, the one that began with the
 /// VM idle (`vmIdle` holds again once it has unwound), spends the
 /// terminate; a nested one leaves it pending for its callback's caller.
+/// The outermost entry also sends the session's pending output, and
+/// detaches a session its client left (`Pump.idle`).
 noinline fn leaveDebugged(box: *VmBox, st: mh_status) mh_status {
     const hooks = box.vm.debug.?;
-    if (hooks.terminateRequested()) box.terminate_pending = true;
-    if (!box.terminate_pending) return st;
-    setLastError(box, "the debugger ended the program");
-    if (vmIdle(box)) {
-        box.terminate_pending = false;
-        hooks.clearTerminate();
+    const idle = vmIdle(box);
+    if (hooks.terminateRequested()) box.block.terminate = true;
+    var out = st;
+    if (box.block.terminate) {
+        setLastError(box, "the debugger ended the program");
+        if (idle) {
+            box.block.terminate = false;
+            hooks.clearTerminate();
+        }
+        out = .terminated;
     }
-    return .terminated;
+    if (idle) if (box.debug_handle) |h| h.pump.idle();
+    return out;
 }
 
 /// `runProtected`'s error path. Doc 86 §9.4: a native the entry called
@@ -680,6 +710,10 @@ pub export fn mh_vm_free(vm: ?*VmBox) mh_status {
     // under the running guest — a checked API error (doc 59 §3.2).
     if (!vmIdle(box)) {
         setLastError(box, "mh_vm_free while the VM is executing");
+        return .err_api;
+    }
+    if (box.debug_handle != null) {
+        setLastError(box, "mh_vm_free while a debugger is attached (mh_debug_detach first)");
         return .err_api;
     }
     destroyVm(box);
@@ -1075,7 +1109,7 @@ fn hostcallSlow(vm: ?*VmBox, callee: mh_value, args: ?[*]const mh_value, nargs: 
     if (builtin.is_test) hostcall_counts.slow += 1;
     // Doc 60 §5.4 check site 3: every H1 entry, whatever routed it here.
     if (std.debug.runtime_safety) std.debug.assert(box.vm.trace.fast_block == box.vm.fastBlockReference());
-    std.debug.assert(nres.* == 0 and !box.fatal and (max_results == 0 or results != null));
+    std.debug.assert(nres.* == 0 and !box.block.fatal and (max_results == 0 or results != null));
     const cv = fromC(callee) orelse return badValue(box);
     const cargs = argsSlice(box, args, nargs) orelse return badValue(box);
     // Doc 59 §3.3: clear-then-re-park — the incoming values may live only in
@@ -1209,7 +1243,7 @@ fn cWait(ctx: *anyopaque, vm: *Vm) anyerror!void {
     std.debug.assert(vm == &box.vm);
     const st = box.wait_fn.?(box, box.wait_userdata);
     if (box.exit_pending) return error.Exit;
-    if (box.terminate_pending) return error.DebugTerminated;
+    if (box.block.terminate) return error.DebugTerminated;
     if (st != .ok) {
         const msg: []const u8 = if (box.host_error.items.len > 0) box.host_error.items else "host wait error";
         const e = vm.raiseLocatedError(msg, 1);
@@ -1537,7 +1571,7 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
     // outermost entry, which clears it.
     if (h.box.exit_pending) return error.Exit;
     // Doc 86 §9.4: likewise a debugger's terminate a nested entry met.
-    if (h.box.terminate_pending) return error.DebugTerminated;
+    if (h.box.block.terminate) return error.DebugTerminated;
     if (st != .ok) {
         const msg: []const u8 = if (h.box.host_error.items.len > 0) h.box.host_error.items else "host function error";
         const e = vm.raiseLocatedError(msg, 1);
@@ -1887,6 +1921,142 @@ pub export fn mh_table_iter_free(vm: ?*VmBox, iter: ?*IterBox) mh_status {
     _ = mh_ref_free(box, ib.tbl_ref);
     _ = mh_ref_free(box, ib.keys_ref);
     box.backing.destroy(ib);
+    return .ok;
+}
+
+// ---------------------------------------------------------------------------
+// Debugging (doc 86 §9.4)
+// ---------------------------------------------------------------------------
+
+pub const mh_debug_wait_fn = *const fn (userdata: ?*anyopaque) callconv(.c) c_int;
+pub const mh_debug_write_fn = *const fn (userdata: ?*anyopaque, bytes: ?[*]const u8, len: usize) callconv(.c) void;
+
+pub const mh_debug_opts = extern struct {
+    wait: ?mh_debug_wait_fn = null,
+    write: ?mh_debug_write_fn = null,
+    userdata: ?*anyopaque = null,
+    source_root: mh_str = .{},
+};
+
+/// The `mh_debug` handle: the pump, and the host's transport. The box's
+/// backing allocator owns it (doc 86 §9.4: never the VM's tracking one,
+/// which is not thread-safe, and `feed` allocates from any thread).
+pub const DebugHandle = struct {
+    box: *VmBox,
+    pump: Pump,
+    wait: mh_debug_wait_fn,
+    write: mh_debug_write_fn,
+    userdata: ?*anyopaque,
+
+    /// The host's `wait`, with every entry but feed and close refused.
+    fn waitFn(ctx: *anyopaque) bool {
+        const h: *DebugHandle = @ptrCast(@alignCast(ctx));
+        h.box.block.servicing = true;
+        defer h.box.block.servicing = false;
+        return h.wait(h.userdata) != 0;
+    }
+
+    fn writeFn(ctx: *anyopaque, bytes: []const u8) void {
+        const h: *DebugHandle = @ptrCast(@alignCast(ctx));
+        h.box.block.servicing = true;
+        defer h.box.block.servicing = false;
+        h.write(h.userdata, bytes.ptr, bytes.len);
+    }
+};
+
+pub export fn mh_debug_attach(vm: ?*VmBox, opts: ?*const mh_debug_opts, out: ?*?*DebugHandle) mh_status {
+    const box = vm orelse return .err_api;
+    bumpEpoch(box);
+    if (checkFatal(box)) |st| return st;
+    const o = opts orelse {
+        setLastError(box, "mh_debug_attach needs options");
+        return .err_api;
+    };
+    const dst = out orelse {
+        setLastError(box, "mh_debug_attach needs somewhere to put the handle");
+        return .err_api;
+    };
+    const wait = o.wait orelse {
+        setLastError(box, "mh_debug_attach needs a wait callback");
+        return .err_api;
+    };
+    const write = o.write orelse {
+        setLastError(box, "mh_debug_attach needs a write callback");
+        return .err_api;
+    };
+    if (box.debug_handle != null) {
+        setLastError(box, "a debugger is already attached to this VM");
+        return .err_api;
+    }
+    const root = strSlice(o.source_root) orelse {
+        setLastError(box, "mh_debug_attach: the source root is not a valid string");
+        return .err_api;
+    };
+    const h = box.backing.create(DebugHandle) catch return oom(box);
+    h.* = .{ .box = box, .pump = undefined, .wait = wait, .write = write, .userdata = o.userdata };
+    h.pump = Pump.init(box.backing, &box.vm, .{
+        .ctx = h,
+        .wait = DebugHandle.waitFn,
+        .write = DebugHandle.writeFn,
+    }, if (root.len == 0) null else root) catch {
+        box.backing.destroy(h);
+        return oom(box);
+    };
+    box.debug_handle = h;
+    dst.* = h;
+    return .ok;
+}
+
+// Doc 63 §5.6 exempt (`mh_debug_feed`, `mh_debug_close`): they run on any
+// thread and touch only the handle's queue, never the VM. They set no last
+// error, which is the VM thread's.
+
+pub export fn mh_debug_feed(d: ?*DebugHandle, bytes: ?[*]const u8, len: usize) mh_status {
+    const h = d orelse return .err_api;
+    if (len == 0) return .ok;
+    const b = bytes orelse return .err_api;
+    h.pump.feed(b[0..len]) catch |e| return switch (e) {
+        error.QueueFull => .err_api,
+        error.OutOfMemory => .err_oom,
+    };
+    return .ok;
+}
+
+pub export fn mh_debug_close(d: ?*DebugHandle) mh_status {
+    const h = d orelse return .err_api;
+    h.pump.close();
+    return .ok;
+}
+
+pub export fn mh_debug_poll(d: ?*DebugHandle) mh_status {
+    const h = d orelse return .err_api;
+    const box = h.box;
+    bumpEpoch(box);
+    if (checkFatal(box)) |st| return st;
+    if (!vmIdle(box)) {
+        setLastError(box, "mh_debug_poll while the VM is executing");
+        return .err_api;
+    }
+    h.pump.poll() catch return oom(box);
+    return .ok;
+}
+
+pub export fn mh_debug_detach(d: ?*DebugHandle) mh_status {
+    const h = d orelse return .err_api;
+    const box = h.box;
+    bumpEpoch(box);
+    if (box.block.servicing) {
+        setLastError(box, "the debugger is waiting on its client: only mh_debug_feed and mh_debug_close may be called");
+        return .err_api;
+    }
+    if (!vmIdle(box)) {
+        setLastError(box, "mh_debug_detach while the VM is executing");
+        return .err_api;
+    }
+    h.pump.detach();
+    h.pump.deinit();
+    box.debug_handle = null;
+    box.backing.destroy(h);
     return .ok;
 }
 

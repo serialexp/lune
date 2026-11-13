@@ -186,7 +186,10 @@ everything inside them is checked.
     - [x] The adapter's attach mode (`Adapter.initAttach`, `pollOnce`,
       `Session.quiesce`, the output tee); tests: the "attach mode" tests
       of `adapter_test.zig`.
-    - [ ] The pump, `mh_debug_*` and the header's DEBUGGING section.
+    - [x] The pump (`src/dap/pump.zig`), `mh_debug_*` and the header's
+      debugging section, with the raw declarations in `mahina-sys`;
+      tests: the pump tests of `capi_debug_test.zig`, the debug epoch
+      test, and the C smoke test's initialize round trip.
     - [ ] The TCP helper (`src/debug_tcp.zig`).
     - [ ] The Rust `Debugger` and its feeder.
     - [ ] Zed's attach configuration.
@@ -1610,6 +1613,12 @@ handle is attached. `detach` ends the session if one is attached (the
 client is sent `terminated`), stops and joins the TCP helper's thread, and
 frees the handle. A `feed` racing the detach is the host's to prevent in
 C; the Rust wrapper prevents it (below).
+
+**As built** (2026-11-14). `feed` past the bound returns `MH_ERR_API`
+but sets no last error: `mh_last_error` belongs to the VM's thread, and
+`feed` may run on any other. `checkFatal` reads one `EntryBlock` byte
+(`fatal`, `terminate`, `servicing`). The VM's writers are restored by the
+adapter's `deinit`, which every way a session ends goes through.
 
 #### A client is a session
 

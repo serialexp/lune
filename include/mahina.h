@@ -15,7 +15,9 @@
  *   mh_vm_free(vm);
  *
  * THREADING: a VM is single-threaded — one thread at a time, no internal
- * locking. Use one VM per thread (isolate model).
+ * locking. Use one VM per thread (isolate model). The one exception is a
+ * debug handle's mh_debug_feed and mh_debug_close (DEBUGGING below), which
+ * any thread may call.
  *
  * VALUE LIFETIME (the one rule to internalize): an mh_value with a heap type
  * (string/table/function) is BORROWED. It stays valid:
@@ -302,6 +304,62 @@ mh_status mh_table_metatable_set(mh_vm *vm, mh_value tbl, mh_value mt);   /* nil
 mh_status mh_table_iter_new(mh_vm *vm, mh_value tbl, mh_table_iter **out);
 mh_status mh_table_iter_next(mh_vm *vm, mh_table_iter *iter, mh_value *key, mh_value *val, int *done);
 mh_status mh_table_iter_free(mh_vm *vm, mh_table_iter *iter);
+
+/* ---- debugging (doc 86 §9.4) ---------------------------------------------
+ * A debugger client (Zed, any DAP client) attaches to the running host.
+ * mh_debug_attach makes a handle and nothing else: the VM runs as before.
+ * The host carries the client's bytes: mh_debug_feed takes them as they
+ * arrive, on any thread, however they are split; the core sends its own
+ * through the write callback, one framed DAP message at a time, on the
+ * VM's thread.
+ *
+ * Requests are served while guest code runs (at its next function entry)
+ * and, while the VM is idle, by mh_debug_poll: call it from the host's
+ * loop. A client's first message is served only by a poll, which starts
+ * the session; until then nothing in the VM looks for the client, and the
+ * JIT runs. While the program is stopped (a breakpoint, a step, a pause)
+ * the core serves the client from inside the call the host is making, and
+ * calls wait when it has nothing to serve: wait blocks until bytes were
+ * fed or the connection closed, and returns nonzero when the client is
+ * gone. Inside wait and write only mh_debug_feed and mh_debug_close may be
+ * called; any other entry returns MH_ERR_API.
+ *
+ * mh_debug_close ends a connection: what it fed and the core has not
+ * served is dropped, and the next feed starts a new one. A client that
+ * disconnects, closes or is gone leaves its session, and the host's code
+ * goes on undebugged; the session is let go once the VM is idle (at a poll,
+ * or when the host's outermost call returns), and the next client starts a
+ * new one. Only a client's terminate ends anything: the host's current
+ * outermost call, which returns MH_TERMINATED (ERRORS above).
+ *
+ * The session holds no history: an attach client cannot step back. Chunks
+ * the host compiles are named as their mh_str name says; relative names
+ * resolve against source_root, so give it the directory a client's paths
+ * are relative to.
+ *
+ * mh_debug_feed returns MH_ERR_API without taking any bytes when they would
+ * put more than 16MB in the queue, and sets no last error (it may run on
+ * any thread). mh_debug_poll and mh_debug_detach return MH_ERR_API while
+ * the VM is executing (inside a host callback). mh_debug_detach ends the
+ * session, telling a connected client, and frees the handle; mh_vm_free
+ * returns MH_ERR_API while a handle is attached. One handle per VM. */
+
+typedef struct mh_debug mh_debug;
+typedef int (*mh_debug_wait_fn)(void *userdata);
+typedef void (*mh_debug_write_fn)(void *userdata, const uint8_t *bytes, size_t len);
+
+typedef struct mh_debug_opts {
+    mh_debug_wait_fn wait;    /* required */
+    mh_debug_write_fn write;  /* required */
+    void *userdata;
+    mh_str source_root;       /* empty: names stay as they are */
+} mh_debug_opts;
+
+mh_status mh_debug_attach(mh_vm *vm, const mh_debug_opts *opts, mh_debug **out);
+mh_status mh_debug_feed(mh_debug *d, const uint8_t *bytes, size_t len); /* any thread */
+mh_status mh_debug_close(mh_debug *d);                                  /* any thread */
+mh_status mh_debug_poll(mh_debug *d);                                   /* VM thread, VM idle */
+mh_status mh_debug_detach(mh_debug *d);                                 /* VM thread, VM idle */
 
 #ifdef __cplusplus
 }

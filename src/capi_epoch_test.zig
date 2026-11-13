@@ -174,6 +174,35 @@ test "doc 63 epoch: every non-exempt C API entry bumps at its boundary" {
     try expectDelta(box, "mh_register_fn (ok)", b, 1);
 }
 
+fn debugWait(_: ?*anyopaque) callconv(.c) c_int {
+    return 1;
+}
+
+fn debugWrite(_: ?*anyopaque, _: ?[*]const u8, _: usize) callconv(.c) void {}
+
+test "doc 86 P6a epoch: the debug entries bump, except feed and close, which run on any thread" {
+    const box = try newVm();
+    defer freeVm(box);
+    var b: u64 = undefined;
+    var h: ?*capi.DebugHandle = null;
+    b = epoch(box);
+    try testing.expectEqual(Status.err_api, capi.mh_debug_attach(box, null, &h));
+    try expectDelta(box, "mh_debug_attach", b, 1);
+    const opts: capi.mh_debug_opts = .{ .wait = &debugWait, .write = &debugWrite };
+    try testing.expectEqual(Status.ok, capi.mh_debug_attach(box, &opts, &h));
+    b = epoch(box);
+    const bytes = "Content-Length: 2\r\n\r\n{}";
+    try testing.expectEqual(Status.ok, capi.mh_debug_feed(h, bytes.ptr, bytes.len));
+    try testing.expectEqual(Status.ok, capi.mh_debug_close(h));
+    try expectDelta(box, "mh_debug_feed, mh_debug_close", b, 0);
+    b = epoch(box);
+    try testing.expectEqual(Status.ok, capi.mh_debug_poll(h));
+    try expectDelta(box, "mh_debug_poll", b, 1);
+    b = epoch(box);
+    try testing.expectEqual(Status.ok, capi.mh_debug_detach(h));
+    try expectDelta(box, "mh_debug_detach", b, 1);
+}
+
 test "doc 63 epoch: the exempt C API entries leave it alone" {
     const box = try newVm();
     defer freeVm(box);

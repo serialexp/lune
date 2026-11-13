@@ -286,7 +286,7 @@ fn snap(gpa: std.mem.Allocator, box: *capi.VmBox, status: Status, results: []con
 
     try d.p("status={s} nres={x}\nresults: ", .{ @tagName(status), nres });
     for (results[0..@min(nres, results.len)]) |*r| try d.val(asValue(r));
-    try d.p("\nlast_error={s}\nfatal={}\n", .{ lastError(box), box.fatal });
+    try d.p("\nlast_error={s}\nfatal={}\n", .{ lastError(box), box.block.fatal });
     try d.p("depth={d} stack_top={d} reentry={d} reg_top_pending={}\nregs: ", .{ vm.depth, vm.stack_top, vm.native_reentry_depth, vm.reg_top_pending });
     for (0..vm.stack_top) |i| try d.val(vm.regGet(i));
     try d.p("\ncall_seq={d} safepoint_seq={d} committed_effects={d} effect_cursor={d}\n", .{ vm.next_call_seq, vm.safepoint_seq, vm.committed_effect_seq, vm.effect_cursor });
@@ -1474,7 +1474,7 @@ test "hostcall diff: a replay that runs out of log fails identically" {
         // A replay-integrity error is fatal (doc 59 §3.5); the snapshot has
         // already compared the rest of the state.
         try testing.expectEqual(Status.err_runtime, rp.last_status);
-        for (rp.box) |b| try testing.expect(b.fatal);
+        for (rp.box) |b| try testing.expect(b.block.fatal);
     };
 }
 

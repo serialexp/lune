@@ -120,6 +120,10 @@ pub struct mh_script {
 pub struct mh_table_iter {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct mh_debug {
+    _private: [u8; 0],
+}
 
 pub type mh_ref = u64;
 
@@ -136,6 +140,21 @@ pub type mh_host_fn = unsafe extern "C" fn(
 pub type mh_host_fn_destroy = unsafe extern "C" fn(userdata: *mut c_void);
 
 pub type mh_wait_fn = unsafe extern "C" fn(vm: *mut mh_vm, userdata: *mut c_void) -> mh_status;
+
+/// Doc 86 §9.4: block until bytes were fed or the connection closed;
+/// nonzero when the client is gone.
+pub type mh_debug_wait_fn = unsafe extern "C" fn(userdata: *mut c_void) -> c_int;
+/// One framed DAP message for the client.
+pub type mh_debug_write_fn = unsafe extern "C" fn(userdata: *mut c_void, bytes: *const u8, len: usize);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mh_debug_opts {
+    pub wait: Option<mh_debug_wait_fn>,
+    pub write: Option<mh_debug_write_fn>,
+    pub userdata: *mut c_void,
+    pub source_root: mh_str,
+}
 
 // ---- functions --------------------------------------------------------------
 
@@ -246,6 +265,15 @@ extern "C" {
         done: *mut c_int,
     ) -> mh_status;
     pub fn mh_table_iter_free(vm: *mut mh_vm, iter: *mut mh_table_iter) -> mh_status;
+
+    // Doc 86 §9.4. `mh_debug_feed` and `mh_debug_close` may run on any
+    // thread; the rest on the VM's, and poll and detach only while it is
+    // idle.
+    pub fn mh_debug_attach(vm: *mut mh_vm, opts: *const mh_debug_opts, out: *mut *mut mh_debug) -> mh_status;
+    pub fn mh_debug_feed(d: *mut mh_debug, bytes: *const u8, len: usize) -> mh_status;
+    pub fn mh_debug_close(d: *mut mh_debug) -> mh_status;
+    pub fn mh_debug_poll(d: *mut mh_debug) -> mh_status;
+    pub fn mh_debug_detach(d: *mut mh_debug) -> mh_status;
 }
 
 // ---- layout tests ------------------------------------------------------------
@@ -261,6 +289,8 @@ mod tests {
         assert_eq!(align_of::<mh_value>(), 8);
         assert_eq!(offset_of!(mh_value, _payload), 8);
         assert_eq!(size_of::<mh_str>(), 2 * size_of::<usize>());
+        assert_eq!(size_of::<mh_debug_opts>(), 5 * size_of::<usize>());
+        assert_eq!(offset_of!(mh_debug_opts, source_root), 3 * size_of::<usize>());
     }
 
     #[test]

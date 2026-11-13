@@ -98,7 +98,7 @@ const Fixture = struct {
     /// Nothing of the terminate is left: not on the box, not in the
     /// session's flags.
     fn expectSpent(self: *Fixture) !void {
-        try testing.expect(!self.box.terminate_pending);
+        try testing.expect(!self.box.block.terminate);
         try testing.expect(!self.box.vm.debug.?.terminateRequested());
     }
 };
@@ -128,7 +128,7 @@ test "doc 86 P6a: a terminate at a breakpoint ends the host's call with MH_TERMI
     try testing.expectEqual(@as(usize, 1), f.script.stops);
     try testing.expectEqual(@as(u32, 3), f.script.lines[0]);
     try f.expectSpent();
-    try testing.expect(!f.box.fatal);
+    try testing.expect(!f.box.block.fatal);
     try testing.expectEqual(@as(u32, 0), f.box.vm.depth);
     // The terminate is spent: the next call stops again, and goes on.
     try testing.expectEqual(Status.ok, capi.mh_call(f.box, work, null, 0, &r, 1, &n));
@@ -166,7 +166,7 @@ test "doc 86 P6a: a terminate at an error stop ends the call, though only a flag
     try testing.expectEqual(@as(usize, 2), f.script.stops);
     try testing.expectEqual(@as(usize, 0), n);
     try f.expectSpent();
-    try testing.expect(!f.box.fatal);
+    try testing.expect(!f.box.block.fatal);
     try expectInt(try f.eval("return 5", "q"), 5);
 }
 
@@ -309,4 +309,402 @@ test "doc 86 P6a: a native the host calls reports its error to the session, and 
     try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, try f.global("error"), (&msg)[0..1], 1, null, 0, &n));
     try testing.expectEqualStrings("bare", lastError(f.box));
     try testing.expectEqual(@as(usize, 1), f.script.stops);
+}
+
+// ---- the pump: a client through `mh_debug_*` --------------------------------
+
+const Json = std.json.Value;
+
+/// A DAP client behind the host's transport. `write` collects what the
+/// adapter sends and reacts by queueing requests; `wait` feeds them, as a
+/// host's reader would, or reports the client gone when it has none.
+const Client = struct {
+    gpa: std.mem.Allocator = testing.allocator,
+    handle: ?*capi.DebugHandle = null,
+    /// `res:command` or `evt:name` of each message, in order.
+    names: std.ArrayList([]u8) = .empty,
+    bodies: std.ArrayList([]u8) = .empty,
+    /// Framed requests `wait` feeds next.
+    pending: std.ArrayList(u8) = .empty,
+    seq: i64 = 0,
+    react: *const fn (*Client, []const u8, Json) anyerror!void = quiet,
+    waits: usize = 0,
+    /// Run inside `wait` before it feeds (a test's own move).
+    on_wait: ?*const fn (*Client) void = null,
+
+    fn deinit(self: *Client) void {
+        for (self.names.items) |n| self.gpa.free(n);
+        self.names.deinit(self.gpa);
+        for (self.bodies.items) |b| self.gpa.free(b);
+        self.bodies.deinit(self.gpa);
+        self.pending.deinit(self.gpa);
+    }
+
+    fn opts(self: *Client, root: []const u8) capi.mh_debug_opts {
+        return .{ .wait = &waitC, .write = &writeC, .userdata = self, .source_root = s(root) };
+    }
+
+    /// Frame a request into `pending`.
+    fn queue(self: *Client, command: []const u8, args: []const u8) !void {
+        self.seq += 1;
+        var buf: [1024]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"seq\":{d},\"type\":\"request\",\"command\":\"{s}\",\"arguments\":{s}}}", .{ self.seq, command, args });
+        var hdr: [64]u8 = undefined;
+        try self.pending.appendSlice(self.gpa, try std.fmt.bufPrint(&hdr, "Content-Length: {d}\r\n\r\n", .{body.len}));
+        try self.pending.appendSlice(self.gpa, body);
+    }
+
+    /// Feed what is queued now, from the test (the host's reader thread).
+    fn send(self: *Client) !void {
+        try testing.expectEqual(Status.ok, capi.mh_debug_feed(self.handle, self.pending.items.ptr, self.pending.items.len));
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn waitC(userdata: ?*anyopaque) callconv(.c) c_int {
+        const self: *Client = @ptrCast(@alignCast(userdata.?));
+        self.waits += 1;
+        if (self.on_wait) |f| f(self);
+        if (self.pending.items.len == 0) return 1;
+        self.send() catch return 1;
+        return 0;
+    }
+
+    fn writeC(userdata: ?*anyopaque, bytes: ?[*]const u8, len: usize) callconv(.c) void {
+        const self: *Client = @ptrCast(@alignCast(userdata.?));
+        self.take(bytes.?[0..len]) catch |e| std.debug.panic("client: {s}", .{@errorName(e)});
+    }
+
+    fn take(self: *Client, frame: []const u8) !void {
+        const at = std.mem.indexOf(u8, frame, "\r\n\r\n") orelse return error.Unframed;
+        const body = try self.gpa.dupe(u8, frame[at + 4 ..]);
+        try self.bodies.append(self.gpa, body);
+        var parsed = try std.json.parseFromSlice(Json, self.gpa, body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const kind = obj.get("type").?.string;
+        const is_event = std.mem.eql(u8, kind, "event");
+        const name = if (is_event) obj.get("event").?.string else obj.get("command").?.string;
+        const label = try std.fmt.allocPrint(self.gpa, "{s}:{s}", .{ if (is_event) "evt" else "res", name });
+        try self.names.append(self.gpa, label);
+        try self.react(self, label, parsed.value);
+    }
+
+    fn count(self: *const Client, label: []const u8) usize {
+        var n: usize = 0;
+        for (self.names.items) |x| {
+            if (std.mem.eql(u8, x, label)) n += 1;
+        }
+        return n;
+    }
+
+    fn trace(self: *const Client, a: std.mem.Allocator) ![]u8 {
+        return std.mem.join(a, " ", self.names.items);
+    }
+
+    /// The text of every `output` event, joined.
+    fn output(self: *const Client, a: std.mem.Allocator) ![]u8 {
+        var text: std.ArrayList(u8) = .empty;
+        for (self.names.items, self.bodies.items) |n, b| {
+            if (!std.mem.eql(u8, n, "evt:output")) continue;
+            const o = try std.json.parseFromSliceLeaky(Json, a, b, .{});
+            try text.appendSlice(a, o.object.get("body").?.object.get("output").?.string);
+        }
+        return text.items;
+    }
+
+    fn quiet(_: *Client, _: []const u8, _: Json) anyerror!void {}
+};
+
+/// A VM with a debug handle and no session yet.
+const Attached = struct {
+    box: *capi.VmBox,
+    client: Client = .{},
+
+    fn init(self: *Attached) !void {
+        self.* = .{ .box = try capi.createVm(testing.allocator, .{}) };
+        var o = self.client.opts("/src");
+        try testing.expectEqual(Status.ok, capi.mh_debug_attach(self.box, &o, &self.client.handle));
+    }
+
+    fn deinit(self: *Attached) void {
+        if (self.client.handle) |h| std.debug.assert(capi.mh_debug_detach(h) == .ok);
+        std.debug.assert(capi.mh_vm_free(self.box) == .ok);
+        self.client.deinit();
+    }
+
+    fn eval(self: *Attached, src: []const u8, name: []const u8) !mh_value {
+        var r: [1]mh_value = undefined;
+        var n: usize = 0;
+        const st = capi.mh_eval(self.box, s(src), s(name), &r, 1, &n);
+        if (st != .ok) std.debug.print("eval: {s} ({s})\n", .{ @tagName(st), lastError(self.box) });
+        try testing.expectEqual(Status.ok, st);
+        return if (n == 0) capi.mh_nil() else r[0];
+    }
+
+    fn call(self: *Attached, name: []const u8) !mh_value {
+        var f: mh_value = undefined;
+        try testing.expectEqual(Status.ok, capi.mh_global_get(self.box, s(name), &f));
+        var r: [1]mh_value = undefined;
+        var n: usize = 0;
+        const st = capi.mh_call(self.box, f, null, 0, &r, 1, &n);
+        if (st != .ok) std.debug.print("call: {s} ({s})\n", .{ @tagName(st), lastError(self.box) });
+        try testing.expectEqual(Status.ok, st);
+        return if (n == 0) capi.mh_nil() else r[0];
+    }
+
+    fn poll(self: *Attached) !void {
+        try testing.expectEqual(Status.ok, capi.mh_debug_poll(self.client.handle));
+    }
+
+    /// initialize, attach, then `extra`, then configurationDone, served at
+    /// a poll.
+    fn connect(self: *Attached, extra: []const [2][]const u8) !void {
+        try self.client.queue("initialize", "{}");
+        try self.client.queue("attach", "{}");
+        for (extra) |e| try self.client.queue(e[0], e[1]);
+        try self.client.queue("configurationDone", "{}");
+        try self.client.send();
+        try self.poll();
+    }
+};
+
+fn stackThenContinue(c: *Client, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        try c.queue("stackTrace", "{\"threadId\":1}");
+        try c.queue("continue", "{}");
+    }
+}
+
+const main_src =
+    \\function work()
+    \\    local a = 1
+    \\    print("worked")
+    \\    return a + 1
+    \\end
+;
+
+test "doc 86 P6a: a stop inside mh_call is served through the host's wait" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.react = stackThenContinue;
+    _ = try t.eval(main_src, "main.mah");
+    try t.connect(&.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3}]}" }});
+    try expectInt(try t.call("work"), 2);
+    try testing.expect(t.client.waits >= 1);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(
+        "res:initialize evt:initialized res:attach res:setBreakpoints res:configurationDone " ++
+            "evt:stopped res:stackTrace res:continue evt:output",
+        try t.client.trace(a),
+    );
+    // The breakpoint was verified under the client's path for the chunk.
+    const bp = try std.json.parseFromSliceLeaky(Json, a, t.client.bodies.items[3], .{});
+    try testing.expect(bp.object.get("body").?.object.get("breakpoints").?.array.items[0].object.get("verified").?.bool);
+    // The host captured the output, and the client got it when the host's
+    // call returned.
+    try testing.expectEqualStrings("worked\n", try t.client.output(a));
+    const out = capi.mh_output(t.box);
+    try testing.expectEqualStrings("worked\n", out.ptr.?[0..out.len]);
+}
+
+fn disconnectAtStop(c: *Client, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) try c.queue("disconnect", "{}");
+}
+
+fn callWork(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) Status {
+    _ = .{ userdata, args, nargs };
+    var f: mh_value = undefined;
+    if (capi.mh_global_get(vm, s("work"), &f) != .ok) return .err_api;
+    // Busy: neither a poll nor a detach may run inside a callback.
+    const h = (vm.?).debug_handle.?;
+    if (capi.mh_debug_poll(h) != .err_api or capi.mh_debug_detach(h) != .err_api) return .err_api;
+    return capi.mh_call(vm, f, null, 0, results, max_results, nresults);
+}
+
+test "doc 86 P6a: a stop in a nested mh_call, then disconnect: the host goes on and the session is detached on the way out" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.react = disconnectAtStop;
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("callwork"), &callWork, null, null));
+    _ = try t.eval(main_src, "main.mah");
+    _ = try t.eval("function outer() return callwork() end", "outer.mah");
+    try t.connect(&.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":2}]}" }});
+    try testing.expect(t.box.vm.debug != null);
+    try expectInt(try t.call("outer"), 2);
+    try testing.expectEqual(@as(usize, 1), t.client.count("evt:stopped"));
+    try testing.expectEqual(@as(usize, 1), t.client.count("res:disconnect"));
+    // Inert, then detached at the outermost entry's exit: the JIT runs
+    // again, and the breakpoint stops nothing.
+    try testing.expect(t.box.vm.debug == null);
+    try testing.expect(!t.client.handle.?.pump.attached());
+    try expectInt(try t.call("outer"), 2);
+    try testing.expectEqual(@as(usize, 1), t.client.count("evt:stopped"));
+    try testing.expectEqual(@as(usize, 0), t.client.count("evt:terminated"));
+}
+
+test "doc 86 P6a: a handle with no client costs nothing; the first client is served at the next poll" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try t.eval("function step(x) return x + 1 end", "loop.mah");
+    var f: mh_value = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_global_get(t.box, s("step"), &f));
+    var r: [1]mh_value = undefined;
+    var n: usize = 0;
+    const chain_before = if (capi.hostcall_asm) capi.hostcall_counts.chain else 0;
+    for (0..2000) |i| {
+        const arg = capi.mh_int(@intCast(i));
+        try testing.expectEqual(Status.ok, capi.mh_call(t.box, f, (&arg)[0..1], 1, &r, 1, &n));
+    }
+    // The hand-written entry took every call: nothing of the handle is
+    // in its way.
+    if (capi.hostcall_asm) try testing.expectEqual(chain_before + 2000, capi.hostcall_counts.chain);
+    // Fed while the host runs: queued, and nothing looks at it yet.
+    try t.client.queue("initialize", "{}");
+    try t.client.send();
+    const arg = capi.mh_int(1);
+    try testing.expectEqual(Status.ok, capi.mh_call(t.box, f, (&arg)[0..1], 1, &r, 1, &n));
+    try testing.expect(t.box.vm.debug == null);
+    try testing.expectEqual(@as(usize, 0), t.client.names.items.len);
+    try t.poll();
+    try testing.expect(t.box.vm.debug != null);
+    try testing.expectEqual(@as(usize, 1), t.client.count("res:initialize"));
+}
+
+/// At its first wait the client closes its connection, and a new client
+/// sends its `initialize`.
+fn reconnectInWait(c: *Client) void {
+    std.debug.assert(capi.mh_debug_close(c.handle) == .ok);
+    c.pending.clearRetainingCapacity();
+    c.queue("initialize", "{}") catch unreachable;
+    c.on_wait = null;
+}
+
+test "doc 86 P6a: a client that reconnects while its session is stopped gets a session of its own once the host is idle" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try t.eval(main_src, "main.mah");
+    try t.connect(&.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":2}]}" }});
+    t.client.on_wait = reconnectInWait;
+    // The old session reads end of input at its stop and goes inert; the
+    // new client's message waits for a poll.
+    try expectInt(try t.call("work"), 2);
+    try testing.expectEqual(@as(usize, 1), t.client.count("res:initialize"));
+    try testing.expect(t.box.vm.debug == null);
+    try t.poll();
+    try testing.expectEqual(@as(usize, 2), t.client.count("res:initialize"));
+    try testing.expect(t.box.vm.debug != null);
+}
+
+test "doc 86 P6a: close drops what a connection left, and the next feed starts clean" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    // Close before the first poll: nothing is served.
+    try t.client.queue("initialize", "{}");
+    try t.client.send();
+    try testing.expectEqual(Status.ok, capi.mh_debug_close(t.client.handle));
+    try t.poll();
+    try testing.expect(t.box.vm.debug == null);
+    try testing.expectEqual(@as(usize, 0), t.client.names.items.len);
+    // Half a frame, then close: none of it reaches the next client.
+    const partial = "Content-Length: 40\r\n\r\n{\"seq\":1,";
+    try testing.expectEqual(Status.ok, capi.mh_debug_feed(t.client.handle, partial.ptr, partial.len));
+    try testing.expectEqual(Status.ok, capi.mh_debug_close(t.client.handle));
+    try t.client.queue("initialize", "{}");
+    try t.client.send();
+    try t.poll();
+    try testing.expectEqual(@as(usize, 1), t.client.count("res:initialize"));
+    try testing.expectEqual(@as(usize, 2), t.client.names.items.len);
+}
+
+test "doc 86 P6a: a full queue takes nothing; a second attach and mh_vm_free are refused" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.handle.?.pump.max_queue_bytes = 64;
+    try t.client.queue("initialize", "{}");
+    try t.client.queue("attach", "{}");
+    try testing.expectEqual(Status.err_api, capi.mh_debug_feed(t.client.handle, t.client.pending.items.ptr, t.client.pending.items.len));
+    try t.poll();
+    try testing.expect(t.box.vm.debug == null);
+    var other: Client = .{};
+    defer other.deinit();
+    var o = other.opts("");
+    var h2: ?*capi.DebugHandle = null;
+    try testing.expectEqual(Status.err_api, capi.mh_debug_attach(t.box, &o, &h2));
+    var bad = t.client.opts("");
+    bad.wait = null;
+    try testing.expectEqual(Status.err_api, capi.mh_debug_attach(t.box, &bad, &h2));
+    try testing.expectEqual(Status.err_api, capi.mh_vm_free(t.box));
+}
+
+fn callInWrite(c: *Client, label: []const u8, _: Json) anyerror!void {
+    _ = label;
+    // Inside the host's write only feed and close may be called.
+    const box = c.handle.?.box;
+    var r: [1]mh_value = undefined;
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_api, capi.mh_eval(box, s("return 1"), s("x"), &r, 1, &n));
+    try testing.expectEqual(Status.ok, capi.mh_debug_feed(c.handle, null, 0));
+}
+
+test "doc 86 P6a: inside the host's write, entries are refused" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    t.client.react = callInWrite;
+    try t.client.queue("initialize", "{}");
+    try t.client.send();
+    try t.poll();
+    try testing.expectEqual(@as(usize, 2), t.client.names.items.len);
+    try testing.expect(!t.box.block.servicing);
+}
+
+test "doc 86 P6a: detach puts the host's writers back and tells the client" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.connect(&.{});
+    try testing.expect(t.box.vm.out != &t.box.out_sink.writer);
+    try testing.expectEqual(Status.ok, capi.mh_debug_detach(t.client.handle));
+    t.client.handle = null;
+    try testing.expect(t.box.vm.out == &t.box.out_sink.writer);
+    try testing.expect(t.box.vm.err == &t.box.err_sink.writer);
+    try testing.expect(t.box.vm.debug == null);
+    try testing.expectEqualStrings("evt:terminated", t.client.names.items[t.client.names.items.len - 1]);
+}
+
+test "doc 86 P6a: feeding and serving many small requests allocates a bounded number of times each" {
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const box = try capi.createVm(counting.allocator(), .{});
+    var client: Client = .{};
+    defer client.deinit();
+    var o = client.opts("");
+    try testing.expectEqual(Status.ok, capi.mh_debug_attach(box, &o, &client.handle));
+    try client.queue("initialize", "{}");
+    try client.queue("attach", "{}");
+    try client.send();
+    try testing.expectEqual(Status.ok, capi.mh_debug_poll(client.handle));
+
+    const requests = 10_000;
+    const before = counting.allocations;
+    for (0..requests) |_| try client.queue("threads", "{}");
+    try client.send();
+    const fed = counting.allocations - before;
+    // One body each, and the queue's growth.
+    try testing.expect(fed <= requests + 64);
+    const before_serve = counting.allocations;
+    try testing.expectEqual(Status.ok, capi.mh_debug_poll(client.handle));
+    const served = counting.allocations - before_serve;
+    try testing.expectEqual(@as(usize, requests), client.count("res:threads"));
+    try testing.expect(served <= 4 * requests);
+
+    try testing.expectEqual(Status.ok, capi.mh_debug_detach(client.handle));
+    try testing.expectEqual(Status.ok, capi.mh_vm_free(box));
 }

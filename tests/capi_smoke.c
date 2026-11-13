@@ -55,6 +55,22 @@ static mh_status host_start_op(mh_vm *vm, void *userdata, const mh_value *args,
     return MH_OK;
 }
 
+/* Doc 86 §9.4: what the debugger sent the client. */
+static char dbg_out[4096];
+static size_t dbg_len = 0;
+
+static int dbg_wait(void *userdata) {
+    (void)userdata;
+    return 1; /* the client is gone */
+}
+
+static void dbg_write(void *userdata, const uint8_t *bytes, size_t len) {
+    (void)userdata;
+    if (dbg_len + len > sizeof dbg_out) return;
+    memcpy(dbg_out + dbg_len, bytes, len);
+    dbg_len += len;
+}
+
 int main(void) {
     mh_vm *vm = NULL;
     mh_value out[2];
@@ -154,6 +170,20 @@ int main(void) {
     assert(mh_task_result(vm, task, out, 1, &n) == MH_OK);
     assert(n == 1 && mh_value_int(out[0], &x) == MH_OK && x == 42);
     assert(mh_ref_free(vm, task_ref) == MH_OK && mh_ref_free(vm, op_ref) == MH_OK);
+
+    /* debugging: a client's initialize, served at a poll */
+    mh_debug_opts dopts = {dbg_wait, dbg_write, NULL, MH_STR("/src")};
+    mh_debug *dbg = NULL;
+    assert(mh_debug_attach(vm, &dopts, &dbg) == MH_OK);
+    static const char init_req[] = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}";
+    char frame[160];
+    int flen = snprintf(frame, sizeof frame, "Content-Length: %zu\r\n\r\n%s", strlen(init_req), init_req);
+    assert(flen > 0 && (size_t)flen < sizeof frame);
+    assert(mh_debug_feed(dbg, (const uint8_t *)frame, (size_t)flen) == MH_OK);
+    assert(mh_debug_poll(dbg) == MH_OK);
+    assert(memmem(dbg_out, dbg_len, "\"command\":\"initialize\"", 22) != NULL);
+    assert(mh_vm_free(vm) == MH_ERR_API); /* a handle is attached */
+    assert(mh_debug_detach(dbg) == MH_OK);
 
     assert(mh_vm_free(vm) == MH_OK);
     printf("capi smoke: OK\n");
