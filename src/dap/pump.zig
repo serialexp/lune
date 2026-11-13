@@ -49,6 +49,14 @@ pub const Transport = struct {
     write: *const fn (ctx: *anyopaque, bytes: []const u8) void,
 };
 
+/// Told, on the VM's thread with no lock held, that a pop made room after a
+/// `feed` the bound refused: a reader waiting for room tries again. A close
+/// does not call it: what a closed connection waits to feed is not wanted.
+pub const RoomHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque) void,
+};
+
 pub const FeedError = error{
     /// Taking the bytes would put more than `max_queue_bytes` in the
     /// queue; none were taken.
@@ -75,6 +83,12 @@ pub const Pump = struct {
     gen: u64 = 0,
     /// The session `feed` and `close` wake (`Host.watch`).
     watched: ?*Session = null,
+    /// A `feed` was refused for want of room since the last pop or close.
+    starved: bool = false,
+    /// Set once, before any thread feeds (`debug_tcp`).
+    room: ?RoomHook = null,
+    /// Bodies `feed` queued, for the allocation budget's test (doc 86 §9.4).
+    bodies_queued: u64 = 0,
 
     // ---- the VM's thread -------------------------------------------------
     adapter: ?*Adapter = null,
@@ -83,8 +97,6 @@ pub const Pump = struct {
     /// One outgoing frame's scratch.
     out_frame: std.ArrayList(u8) = .empty,
     max_queue_bytes: usize = default_max_queue_bytes,
-    /// Bodies `feed` queued, for the allocation budget's test (doc 86 §9.4).
-    bodies_queued: u64 = 0,
 
     pub const default_max_queue_bytes: usize = 16 * 1024 * 1024;
 
@@ -124,7 +136,10 @@ pub const Pump = struct {
         self.lock();
         defer self.unlock();
         const held = self.frames.buf.items.len - self.frames.start;
-        if (self.queued_bytes + held + bytes.len > self.max_queue_bytes) return error.QueueFull;
+        if (self.queued_bytes + held + bytes.len > self.max_queue_bytes) {
+            self.starved = true;
+            return error.QueueFull;
+        }
         try self.frames.feed(bytes);
         var queued = false;
         while (true) {
@@ -153,11 +168,29 @@ pub const Pump = struct {
         self.closeLocked();
     }
 
+    /// Any thread: whether a frame of `len` bytes could ever be queued.
+    pub fn fits(self: *Pump, len: usize) bool {
+        self.lock();
+        defer self.unlock();
+        return len <= self.max_queue_bytes;
+    }
+
+    fn takeStarvedLocked(self: *Pump) bool {
+        const s = self.starved;
+        self.starved = false;
+        return s;
+    }
+
+    fn roomFreed(self: *Pump) void {
+        if (self.room) |h| h.f(h.ctx);
+    }
+
     fn closeLocked(self: *Pump) void {
         self.dropQueued();
         self.frames.deinit();
         self.frames = .init(self.gpa);
         self.gen +%= 1;
+        self.starved = false;
         // A running session comes to see its end of input.
         if (self.watched) |s| s.notifyRequests();
     }
@@ -181,7 +214,14 @@ pub const Pump = struct {
         return b;
     }
 
-    fn hasQueued(self: *Pump) bool {
+    /// Any thread: how many bodies `feed` has queued, ever.
+    pub fn fedTotal(self: *Pump) u64 {
+        self.lock();
+        defer self.unlock();
+        return self.bodies_queued;
+    }
+
+    pub fn hasQueued(self: *Pump) bool {
         self.lock();
         defer self.unlock();
         return self.head < self.queue.items.len;
@@ -250,7 +290,9 @@ pub const Pump = struct {
                 return .eof;
             }
             if (self.popLocked()) |b| {
+                const wake = self.takeStarvedLocked();
                 self.unlock();
+                if (wake) self.roomFreed();
                 return .{ .body = b };
             }
             if (!block) {

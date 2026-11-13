@@ -339,10 +339,28 @@ mh_status mh_table_iter_free(mh_vm *vm, mh_table_iter *iter);
  *
  * mh_debug_feed returns MH_ERR_API without taking any bytes when they would
  * put more than 16MB in the queue, and sets no last error (it may run on
- * any thread). mh_debug_poll and mh_debug_detach return MH_ERR_API while
- * the VM is executing (inside a host callback). mh_debug_detach ends the
- * session, telling a connected client, and frees the handle; mh_vm_free
- * returns MH_ERR_API while a handle is attached. One handle per VM. */
+ * any thread). mh_debug_poll returns MH_ERR_API while the VM is executing
+ * (inside a host callback). mh_debug_detach ends the session and frees the
+ * handle; on an idle VM a connected client is told. Called while the
+ * session is in use (inside a host callback, or inside wait or write) it
+ * ends the session as if the client had gone, and the handle is freed when
+ * the host's outermost call returns. Either way the handle must not be
+ * used again, and wait and write are not called again, once it returns.
+ * mh_vm_free returns MH_ERR_API while a handle is attached. One handle per
+ * VM.
+ *
+ * mh_debug_attach_tcp is the same handle with the transport built in: a
+ * listener on 127.0.0.1:port (0 lets the OS pick; *bound gets the port, if
+ * bound is not NULL) whose own threads accept and feed, so the host only
+ * polls. The newest connection wins: a client connecting ends the current
+ * one. A connection must speak DAP's framing from its first byte, one
+ * Content-Length header per message and nothing else, or it is dropped
+ * before any of it is fed. Any local process can connect, as with any
+ * localhost debug port. The listening socket is opened with SO_REUSEADDR
+ * (and SO_REUSEPORT where there is one), so a restarted host can bind its
+ * port again at once; it returns MH_ERR_API when the port is taken.
+ * mh_debug_detach stops and joins the helper's threads. mh_debug_feed and
+ * mh_debug_close return MH_ERR_API on a TCP handle. */
 
 typedef struct mh_debug mh_debug;
 typedef int (*mh_debug_wait_fn)(void *userdata);
@@ -356,6 +374,8 @@ typedef struct mh_debug_opts {
 } mh_debug_opts;
 
 mh_status mh_debug_attach(mh_vm *vm, const mh_debug_opts *opts, mh_debug **out);
+mh_status mh_debug_attach_tcp(mh_vm *vm, uint16_t port, mh_str source_root,
+                              uint16_t *bound, mh_debug **out);
 mh_status mh_debug_feed(mh_debug *d, const uint8_t *bytes, size_t len); /* any thread */
 mh_status mh_debug_close(mh_debug *d);                                  /* any thread */
 mh_status mh_debug_poll(mh_debug *d);                                   /* VM thread, VM idle */

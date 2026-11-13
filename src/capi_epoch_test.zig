@@ -201,6 +201,9 @@ test "doc 86 P6a epoch: the debug entries bump, except feed and close, which run
     b = epoch(box);
     try testing.expectEqual(Status.ok, capi.mh_debug_detach(h));
     try expectDelta(box, "mh_debug_detach", b, 1);
+    b = epoch(box);
+    try testing.expectEqual(Status.err_api, capi.mh_debug_attach_tcp(box, 0, .{}, null, null));
+    try expectDelta(box, "mh_debug_attach_tcp", b, 1);
 }
 
 test "doc 63 epoch: the exempt C API entries leave it alone" {

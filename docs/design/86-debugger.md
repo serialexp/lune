@@ -1,8 +1,8 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5 landed; P6, P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5 landed, P6a in progress; P6b, P6c, P7 and the P4 leftovers outstanding
 Owner: Bart
-Last updated: 2026-11-13
+Last updated: 2026-11-14
 
 ## Implementation status
 
@@ -190,7 +190,10 @@ everything inside them is checked.
       debugging section, with the raw declarations in `mahina-sys`;
       tests: the pump tests of `capi_debug_test.zig`, the debug epoch
       test, and the C smoke test's initialize round trip.
-    - [ ] The TCP helper (`src/debug_tcp.zig`).
+    - [x] The TCP helper (`src/debug_tcp.zig`, `mh_debug_attach_tcp`);
+      tests: the "tcp" tests of `capi_debug_test.zig` (a client, the
+      newest-wins reconnect, five framings dropped, a reader waiting for
+      room), and the C smoke test.
     - [ ] The Rust `Debugger` and its feeder.
     - [ ] Zed's attach configuration.
   - [ ] **P6b — host function flags.** Pure, effect or barrier, and the
@@ -1620,6 +1623,17 @@ but sets no last error: `mh_last_error` belongs to the VM's thread, and
 (`fatal`, `terminate`, `servicing`). The VM's writers are restored by the
 adapter's `deinit`, which every way a session ends goes through.
 
+`detach` on a busy VM no longer refuses (2026-11-14, built for the Rust
+`Drop` below, which has no other way not to leak). With no session
+attached, nothing in the VM refers to the handle, so it is freed at once.
+With a session in use (inside a callback, or inside the host's own `wait`
+or `write`), the session cannot be torn down under its own frames. It
+ends as if its client had gone: the TCP helper is stopped, the connection
+closed, and `wait` and `write` are never called again. The outermost
+entry's exit (`leaveDebugged`, which runs because a session is attached)
+then frees the handle. A client is told `terminated` only by a detach on
+an idle VM.
+
 #### A client is a session
 
 `mh_debug_attach` makes the handle and nothing else, and the VM runs as it
@@ -1750,6 +1764,37 @@ looks like: Zed reports the refused connection, or times out on
 - **Where it lives.** `src/debug_tcp.zig` is the library's one user of
   `std.Io.net` (Rule Z-2), with its own `Io.Threaded`. It is not built for
   wasm.
+
+**As built** (2026-11-14). Five points differ from the plan above:
+
+- **No `Io.Threaded` of its own.** `Io.Threaded.init` installs SIGIO and
+  SIGPIPE handlers for the whole process, which a library has no business
+  doing in its host's. Every net call goes through `io.hostIo()`, the
+  process's single-threaded `Io`. Blocking syscalls work from any thread,
+  and sends pass `MSG_NOSIGNAL`, so a closed socket raises no SIGPIPE.
+  Nothing is cancelled through `Io`. A blocked read is woken by shutting
+  its socket down, and a blocked `accept` by a connection to the listener
+  (or, failing that, shutting the listener down, which wakes it on Linux).
+- **Two threads.** One accepts. Each connection gets a reader that frames
+  and feeds; the acceptor joins the old reader before starting the next.
+  Connections are refcounted (the slot, the reader, a write in flight), so
+  the VM's thread never writes to a socket handle that was closed and
+  reused.
+- **Waiting for room.** The pump gained a `RoomHook`. A `feed` refused for
+  want of room marks the pump starved, and the next pop calls the hook,
+  with no lock held. A close calls nothing: what a closed connection
+  waits to feed is not wanted, and the helper wakes its own reader when
+  it ends a connection. Feeds happen under the helper's lock (taken before
+  the pump's), so a superseded connection can never feed into its
+  successor's. A frame the bound could never hold drops the connection.
+- **The handle refuses `feed` and `close`.** On a TCP handle the helper
+  is the only feeder, so both return `MH_ERR_API`.
+- **`SO_REUSEADDR`.** Without it, a fixed port stays in TIME_WAIT for
+  about a minute after every connection the helper closes, so a host
+  restarted right after a session could not bind its port. std's
+  `reuse_address` also sets `SO_REUSEPORT` where there is one, which lets
+  a second process of the same user bind the same port. This follows
+  `viz_server.zig`; `mahina.h` says so.
 
 #### Rust
 

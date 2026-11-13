@@ -270,6 +270,7 @@ extern "C" {
     // thread; the rest on the VM's, and poll and detach only while it is
     // idle.
     pub fn mh_debug_attach(vm: *mut mh_vm, opts: *const mh_debug_opts, out: *mut *mut mh_debug) -> mh_status;
+    pub fn mh_debug_attach_tcp(vm: *mut mh_vm, port: u16, source_root: mh_str, bound: *mut u16, out: *mut *mut mh_debug) -> mh_status;
     pub fn mh_debug_feed(d: *mut mh_debug, bytes: *const u8, len: usize) -> mh_status;
     pub fn mh_debug_close(d: *mut mh_debug) -> mh_status;
     pub fn mh_debug_poll(d: *mut mh_debug) -> mh_status;

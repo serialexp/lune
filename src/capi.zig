@@ -59,6 +59,7 @@ const host_system = mahina.host_system;
 const key_order = mahina.key_order;
 
 const Pump = mahina.dap.pump.Pump;
+const debug_tcp = @import("debug_tcp.zig");
 
 const Value = mahina.Value;
 const Vm = interp.Vm;
@@ -569,7 +570,12 @@ noinline fn leaveDebugged(box: *VmBox, st: mh_status) mh_status {
         }
         out = .terminated;
     }
-    if (idle) if (box.debug_handle) |h| h.pump.idle();
+    if (idle) if (box.debug_handle) |h| {
+        if (h.detach_pending) {
+            box.debug_handle = null;
+            freeDebugHandle(h);
+        } else h.pump.idle();
+    };
     return out;
 }
 
@@ -1947,10 +1953,18 @@ pub const DebugHandle = struct {
     wait: mh_debug_wait_fn,
     write: mh_debug_write_fn,
     userdata: ?*anyopaque,
+    /// `mh_debug_attach_tcp`'s helper, whose callbacks `wait` and `write`
+    /// are.
+    tcp: ?*debug_tcp.Server = null,
+    /// Detached while its session was in use (`mh_debug_detach` on a busy
+    /// VM): the session has ended, the host's callbacks are never called
+    /// again, and the outermost entry's exit frees the handle.
+    detach_pending: bool = false,
 
     /// The host's `wait`, with every entry but feed and close refused.
     fn waitFn(ctx: *anyopaque) bool {
         const h: *DebugHandle = @ptrCast(@alignCast(ctx));
+        if (h.detach_pending) return true;
         h.box.block.servicing = true;
         defer h.box.block.servicing = false;
         return h.wait(h.userdata) != 0;
@@ -1958,6 +1972,7 @@ pub const DebugHandle = struct {
 
     fn writeFn(ctx: *anyopaque, bytes: []const u8) void {
         const h: *DebugHandle = @ptrCast(@alignCast(ctx));
+        if (h.detach_pending) return;
         h.box.block.servicing = true;
         defer h.box.block.servicing = false;
         h.write(h.userdata, bytes.ptr, bytes.len);
@@ -1992,17 +2007,72 @@ pub export fn mh_debug_attach(vm: ?*VmBox, opts: ?*const mh_debug_opts, out: ?*?
         setLastError(box, "mh_debug_attach: the source root is not a valid string");
         return .err_api;
     };
-    const h = box.backing.create(DebugHandle) catch return oom(box);
-    h.* = .{ .box = box, .pump = undefined, .wait = wait, .write = write, .userdata = o.userdata };
+    const h = newDebugHandle(box, wait, write, o.userdata, root) orelse return oom(box);
+    box.debug_handle = h;
+    dst.* = h;
+    return .ok;
+}
+
+fn newDebugHandle(box: *VmBox, wait: mh_debug_wait_fn, write: mh_debug_write_fn, userdata: ?*anyopaque, root: []const u8) ?*DebugHandle {
+    const h = box.backing.create(DebugHandle) catch return null;
+    h.* = .{ .box = box, .pump = undefined, .wait = wait, .write = write, .userdata = userdata };
     h.pump = Pump.init(box.backing, &box.vm, .{
         .ctx = h,
         .wait = DebugHandle.waitFn,
         .write = DebugHandle.writeFn,
     }, if (root.len == 0) null else root) catch {
         box.backing.destroy(h);
-        return oom(box);
+        return null;
     };
+    return h;
+}
+
+fn freeDebugHandle(h: *DebugHandle) void {
+    h.pump.detach();
+    if (h.tcp) |s| s.stop();
+    h.pump.deinit();
+    h.box.backing.destroy(h);
+}
+
+/// Doc 86 §9.4: a handle whose client connects to 127.0.0.1:`port` (0: the
+/// OS picks one, returned in `*bound`). The helper's own threads accept and
+/// feed; the host only polls.
+pub export fn mh_debug_attach_tcp(vm: ?*VmBox, port: u16, source_root: mh_str, bound: ?*u16, out: ?*?*DebugHandle) mh_status {
+    const box = vm orelse return .err_api;
+    bumpEpoch(box);
+    if (checkFatal(box)) |st| return st;
+    const dst = out orelse {
+        setLastError(box, "mh_debug_attach_tcp needs somewhere to put the handle");
+        return .err_api;
+    };
+    if (box.debug_handle != null) {
+        setLastError(box, "a debugger is already attached to this VM");
+        return .err_api;
+    }
+    const root = strSlice(source_root) orelse {
+        setLastError(box, "mh_debug_attach_tcp: the source root is not a valid string");
+        return .err_api;
+    };
+    const h = newDebugHandle(box, debug_tcp.Server.waitC, debug_tcp.Server.writeC, null, root) orelse return oom(box);
+    const s = debug_tcp.Server.start(box.backing, &h.pump, port) catch |e| {
+        h.pump.deinit();
+        box.backing.destroy(h);
+        return switch (e) {
+            error.OutOfMemory => oom(box),
+            error.AddressInUse => blk: {
+                setLastError(box, "mh_debug_attach_tcp: the port is in use");
+                break :blk .err_api;
+            },
+            else => blk: {
+                setLastError(box, @errorName(e));
+                break :blk .err_api;
+            },
+        };
+    };
+    h.tcp = s;
+    h.userdata = s;
     box.debug_handle = h;
+    if (bound) |b| b.* = s.port;
     dst.* = h;
     return .ok;
 }
@@ -2013,6 +2083,8 @@ pub export fn mh_debug_attach(vm: ?*VmBox, opts: ?*const mh_debug_opts, out: ?*?
 
 pub export fn mh_debug_feed(d: ?*DebugHandle, bytes: ?[*]const u8, len: usize) mh_status {
     const h = d orelse return .err_api;
+    // A TCP handle's helper is its only feeder (one connection's bytes).
+    if (h.tcp != null) return .err_api;
     if (len == 0) return .ok;
     const b = bytes orelse return .err_api;
     h.pump.feed(b[0..len]) catch |e| return switch (e) {
@@ -2024,6 +2096,7 @@ pub export fn mh_debug_feed(d: ?*DebugHandle, bytes: ?[*]const u8, len: usize) m
 
 pub export fn mh_debug_close(d: ?*DebugHandle) mh_status {
     const h = d orelse return .err_api;
+    if (h.tcp != null) return .err_api;
     h.pump.close();
     return .ok;
 }
@@ -2041,22 +2114,28 @@ pub export fn mh_debug_poll(d: ?*DebugHandle) mh_status {
     return .ok;
 }
 
+/// Doc 86 §9.4. On an idle VM, or with no session attached, the handle is
+/// freed now. A session in use (the VM busy in a callback, or the host
+/// inside its own `wait` or `write`) cannot be torn down under its own
+/// frames: it ends now, as if its client had gone, and the outermost
+/// entry's exit (`leaveDebugged`) frees the handle. Either way the host's
+/// callbacks are not called again once this returns.
 pub export fn mh_debug_detach(d: ?*DebugHandle) mh_status {
     const h = d orelse return .err_api;
     const box = h.box;
     bumpEpoch(box);
-    if (box.block.servicing) {
-        setLastError(box, "the debugger is waiting on its client: only mh_debug_feed and mh_debug_close may be called");
-        return .err_api;
+    if (h.detach_pending) return .ok;
+    if (!h.pump.attached() or (vmIdle(box) and !box.block.servicing)) {
+        box.debug_handle = null;
+        freeDebugHandle(h);
+        return .ok;
     }
-    if (!vmIdle(box)) {
-        setLastError(box, "mh_debug_detach while the VM is executing");
-        return .err_api;
+    h.detach_pending = true;
+    if (h.tcp) |s| {
+        s.stop();
+        h.tcp = null;
     }
-    h.pump.detach();
-    h.pump.deinit();
-    box.debug_handle = null;
-    box.backing.destroy(h);
+    h.pump.close();
     return .ok;
 }
 
@@ -2068,5 +2147,6 @@ test {
     _ = @import("capi_hosttrace_test.zig");
     _ = @import("capi_task_test.zig");
     _ = @import("capi_debug_test.zig");
+    _ = debug_tcp;
     if (hostcall_asm) _ = @import("asm/offsets_x64.zig");
 }

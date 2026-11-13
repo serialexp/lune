@@ -518,9 +518,9 @@ fn callWork(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, n
     _ = .{ userdata, args, nargs };
     var f: mh_value = undefined;
     if (capi.mh_global_get(vm, s("work"), &f) != .ok) return .err_api;
-    // Busy: neither a poll nor a detach may run inside a callback.
+    // Busy: no poll may run inside a callback.
     const h = (vm.?).debug_handle.?;
-    if (capi.mh_debug_poll(h) != .err_api or capi.mh_debug_detach(h) != .err_api) return .err_api;
+    if (capi.mh_debug_poll(h) != .err_api) return .err_api;
     return capi.mh_call(vm, f, null, 0, results, max_results, nresults);
 }
 
@@ -577,6 +577,66 @@ test "doc 86 P6a: a handle with no client costs nothing; the first client is ser
 
 /// At its first wait the client closes its connection, and a new client
 /// sends its `initialize`.
+/// Detach from inside a callback: the session in use ends now, and the
+/// handle stays (pending) until the outermost entry returns.
+fn detachInCallback(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) Status {
+    _ = .{ args, nargs, results, max_results };
+    nresults.* = 0;
+    const client: *Client = @ptrCast(@alignCast(userdata.?));
+    const box = vm.?;
+    const h = box.debug_handle.?;
+    if (capi.mh_debug_detach(h) != .ok) return .err_api;
+    client.handle = null;
+    // Not freed yet: the session's frames may still be below this one.
+    if (box.debug_handle != h or !h.detach_pending) return .err_api;
+    // The host's code goes on, and calls into guest code again.
+    var f: mh_value = undefined;
+    if (capi.mh_global_get(vm, s("work"), &f) != .ok) return .err_api;
+    var r: [1]mh_value = undefined;
+    var n: usize = 0;
+    return capi.mh_call(vm, f, null, 0, &r, 1, &n);
+}
+
+test "doc 86 P6a: a detach inside a callback ends the session now and frees the handle when the host's call returns" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try t.eval(main_src, "main.mah");
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("detach_me"), &detachInCallback, &t.client, null));
+    _ = try t.eval("function outer() detach_me() end", "outer.mah");
+    try t.connect(&.{.{ "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3}]}" }});
+    const writes = t.client.names.items.len;
+    _ = try t.call("outer");
+    // The breakpoint in `work` did not stop: the session had ended, and the
+    // client heard nothing more through the host's callbacks.
+    try testing.expectEqual(writes, t.client.names.items.len);
+    try testing.expectEqual(@as(usize, 0), t.client.count("evt:stopped"));
+    try testing.expectEqual(@as(?*capi.DebugHandle, null), t.box.debug_handle);
+    try testing.expect(t.box.vm.debug == null);
+    // A new handle can be attached.
+    var o = t.client.opts("/src");
+    try testing.expectEqual(Status.ok, capi.mh_debug_attach(t.box, &o, &t.client.handle));
+}
+
+fn detachNoSession(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) Status {
+    _ = .{ args, nargs, results, max_results };
+    nresults.* = 0;
+    const client: *Client = @ptrCast(@alignCast(userdata.?));
+    if (capi.mh_debug_detach(vm.?.debug_handle.?) != .ok) return .err_api;
+    client.handle = null;
+    // With no session nothing in the VM refers to the handle: freed now.
+    return if (vm.?.debug_handle == null) .ok else .err_api;
+}
+
+test "doc 86 P6a: a detach inside a callback with no session frees the handle at once" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("detach_me"), &detachNoSession, &t.client, null));
+    _ = try t.eval("detach_me()", "main.mah");
+    try testing.expectEqual(@as(?*capi.DebugHandle, null), t.box.debug_handle);
+}
+
 fn reconnectInWait(c: *Client) void {
     std.debug.assert(capi.mh_debug_close(c.handle) == .ok);
     c.pending.clearRetainingCapacity();
@@ -707,4 +767,239 @@ test "doc 86 P6a: feeding and serving many small requests allocates a bounded nu
 
     try testing.expectEqual(Status.ok, capi.mh_debug_detach(client.handle));
     try testing.expectEqual(Status.ok, capi.mh_vm_free(box));
+}
+
+// ---- the TCP helper (doc 86 §9.4) -------------------------------------------
+
+const net = std.Io.net;
+const debug_tcp = @import("debug_tcp.zig");
+
+/// A DAP client on a real loopback connection.
+const TcpClient = struct {
+    stream: net.Stream,
+    rbuf: [8192]u8,
+    reader: net.Stream.Reader,
+
+    fn io() std.Io {
+        return mahina.io.hostIo();
+    }
+
+    fn open(self: *TcpClient, port: u16) !void {
+        const addr: net.IpAddress = .{ .ip4 = .loopback(port) };
+        self.stream = try addr.connect(io(), .{ .mode = .stream });
+        self.reader = self.stream.reader(io(), &self.rbuf);
+    }
+
+    fn close(self: *TcpClient) void {
+        self.stream.close(io());
+    }
+
+    fn writeAll(self: *TcpClient, bytes: []const u8) !void {
+        var wb: [512]u8 = undefined;
+        var w = self.stream.writer(io(), &wb);
+        try w.interface.writeAll(bytes);
+        try w.interface.flush();
+    }
+
+    fn request(self: *TcpClient, seq: u32, command: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"seq\":{d},\"type\":\"request\",\"command\":\"{s}\",\"arguments\":{{}}}}", .{ seq, command });
+        var frame: [320]u8 = undefined;
+        try self.writeAll(try std.fmt.bufPrint(&frame, "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    }
+
+    /// The next message's body, or null once the helper dropped the
+    /// connection (its FIN, or a reset when it left bytes unread).
+    fn next(self: *TcpClient, a: std.mem.Allocator) !?[]u8 {
+        const r = &self.reader.interface;
+        const line = r.takeDelimiterInclusive('\n') catch return null;
+        const prefix = "Content-Length: ";
+        try testing.expect(std.mem.startsWith(u8, line, prefix));
+        const n = try std.fmt.parseInt(usize, std.mem.trimEnd(u8, line[prefix.len..], "\r\n"), 10);
+        const blank = r.takeDelimiterInclusive('\n') catch return null;
+        try testing.expectEqualStrings("\r\n", blank);
+        const body = try a.alloc(u8, n);
+        r.readSliceAll(body) catch return null;
+        return body;
+    }
+
+    /// The next message's `res:command` / `evt:name`, or null at the end.
+    fn nextLabel(self: *TcpClient, a: std.mem.Allocator) !?[]u8 {
+        const body = try self.next(a) orelse return null;
+        const v = try std.json.parseFromSliceLeaky(Json, a, body, .{});
+        const kind = v.object.get("type").?.string;
+        if (std.mem.eql(u8, kind, "event")) return try std.fmt.allocPrint(a, "evt:{s}", .{v.object.get("event").?.string});
+        return try std.fmt.allocPrint(a, "res:{s}", .{v.object.get("command").?.string});
+    }
+};
+
+/// A VM with a TCP debug handle.
+const TcpAttached = struct {
+    box: *capi.VmBox,
+    handle: ?*capi.DebugHandle = null,
+    port: u16 = 0,
+
+    fn init(self: *TcpAttached) !void {
+        self.* = .{ .box = try capi.createVm(testing.allocator, .{}) };
+        try testing.expectEqual(Status.ok, capi.mh_debug_attach_tcp(self.box, 0, s("/src"), &self.port, &self.handle));
+        try testing.expect(self.port != 0);
+    }
+
+    fn deinit(self: *TcpAttached) void {
+        if (self.handle) |h| std.debug.assert(capi.mh_debug_detach(h) == .ok);
+        std.debug.assert(capi.mh_vm_free(self.box) == .ok);
+    }
+
+    fn server(self: *TcpAttached) *debug_tcp.Server {
+        return self.handle.?.tcp.?;
+    }
+
+    /// Block, as a stopped session would, until the helper has fed a
+    /// frame that waits to be served.
+    fn waitFed(self: *TcpAttached) void {
+        const h = self.handle.?;
+        while (!h.pump.hasQueued()) _ = debug_tcp.Server.waitC(self.server());
+    }
+
+    fn poll(self: *TcpAttached) !void {
+        try testing.expectEqual(Status.ok, capi.mh_debug_poll(self.handle));
+    }
+};
+
+test "doc 86 P6a tcp: a client is served at a poll, and detach tells it and lets it go" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: TcpAttached = undefined;
+    try t.init();
+    var detached = false;
+    defer if (!detached) t.deinit();
+
+    var c: TcpClient = undefined;
+    try c.open(t.port);
+    defer c.close();
+    try c.request(1, "initialize");
+    t.waitFed();
+    try t.poll();
+    try testing.expectEqualStrings("res:initialize", (try c.nextLabel(a)).?);
+    try testing.expectEqualStrings("evt:initialized", (try c.nextLabel(a)).?);
+    try testing.expect(t.handle.?.pump.attached());
+
+    // The helper is the handle's only feeder.
+    try testing.expectEqual(Status.err_api, capi.mh_debug_feed(t.handle, "x", 1));
+    try testing.expectEqual(Status.err_api, capi.mh_debug_close(t.handle));
+    // One handle per VM, TCP or not.
+    var other: ?*capi.DebugHandle = null;
+    try testing.expectEqual(Status.err_api, capi.mh_debug_attach_tcp(t.box, 0, .{}, null, &other));
+    try testing.expectEqual(Status.err_api, capi.mh_vm_free(t.box));
+
+    try testing.expectEqual(Status.ok, capi.mh_debug_detach(t.handle));
+    t.handle = null;
+    try testing.expectEqualStrings("evt:terminated", (try c.nextLabel(a)).?);
+    try testing.expectEqual(@as(?[]u8, null), try c.next(a));
+    t.deinit();
+    detached = true;
+}
+
+test "doc 86 P6a tcp: the newest client wins, and the old one hears nothing of it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: TcpAttached = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var old: TcpClient = undefined;
+    try old.open(t.port);
+    defer old.close();
+    try old.request(1, "initialize");
+    t.waitFed();
+    try t.poll();
+    try testing.expectEqualStrings("res:initialize", (try old.nextLabel(a)).?);
+    try testing.expectEqualStrings("evt:initialized", (try old.nextLabel(a)).?);
+
+    // A restarted editor connects while the old socket is still open.
+    var new: TcpClient = undefined;
+    try new.open(t.port);
+    defer new.close();
+    try new.request(1, "initialize");
+    // The old connection is ended, and its session's `terminated` reaches
+    // no one: the old client sees only the end.
+    try testing.expectEqual(@as(?[]u8, null), try old.next(a));
+    t.waitFed();
+    // The first poll lets the old session go; the next serves the new one.
+    try t.poll();
+    try t.poll();
+    try testing.expectEqualStrings("res:initialize", (try new.nextLabel(a)).?);
+    try testing.expectEqualStrings("evt:initialized", (try new.nextLabel(a)).?);
+}
+
+test "doc 86 P6a tcp: a connection that is not DAP framing is dropped before a byte is fed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: TcpAttached = undefined;
+    try t.init();
+    defer t.deinit();
+    const pump = &t.handle.?.pump;
+
+    const bad = [_][]const u8{
+        // A browser's request, even one carrying a Content-Length.
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+        // Any second header.
+        "Content-Length: 2\r\nContent-Type: application/json\r\n\r\n{}",
+        // A bare LF line ending.
+        "Content-Length: 2\n\n{}",
+        // A header block with no length.
+        "\r\n{}",
+        // A frame the queue could never hold.
+        "Content-Length: 99999999\r\n\r\n{}",
+    };
+    for (bad) |bytes| {
+        var c: TcpClient = undefined;
+        try c.open(t.port);
+        defer c.close();
+        try c.writeAll(bytes);
+        try testing.expectEqual(@as(?[]u8, null), try c.next(a));
+    }
+    try t.poll();
+    try testing.expectEqual(@as(u64, 0), pump.fedTotal());
+    try testing.expect(!pump.attached());
+}
+
+test "doc 86 P6a tcp: a reader the full queue refuses waits for room, and every frame is served" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: TcpAttached = undefined;
+    try t.init();
+    defer t.deinit();
+    const pump = &t.handle.?.pump;
+    // Room for one queued request at a time (each frame is about 85 bytes).
+    pump.max_queue_bytes = 100;
+
+    var c: TcpClient = undefined;
+    try c.open(t.port);
+    defer c.close();
+    var frames: std.ArrayList(u8) = .empty;
+    defer frames.deinit(testing.allocator);
+    // All three in one write: the reader has the second while the first is
+    // still queued.
+    for ([_][]const u8{ "initialize", "threads", "threads" }, 1..) |command, seq| {
+        var buf: [256]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"seq\":{d},\"type\":\"request\",\"command\":\"{s}\",\"arguments\":{{}}}}", .{ seq, command });
+        var hdr: [64]u8 = undefined;
+        try frames.appendSlice(testing.allocator, try std.fmt.bufPrint(&hdr, "Content-Length: {d}\r\n\r\n", .{body.len}));
+        try frames.appendSlice(testing.allocator, body);
+    }
+    try c.writeAll(frames.items);
+    while (pump.fedTotal() < 3 or pump.hasQueued()) {
+        if (pump.hasQueued()) try t.poll() else _ = debug_tcp.Server.waitC(t.server());
+    }
+    var responses: usize = 0;
+    while (responses < 3) {
+        const label = (try c.nextLabel(a)) orelse return error.TestUnexpectedResult;
+        if (std.mem.startsWith(u8, label, "res:")) responses += 1;
+    }
+    try testing.expect(t.server().rooms >= 1);
 }

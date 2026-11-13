@@ -185,6 +185,14 @@ int main(void) {
     assert(mh_vm_free(vm) == MH_ERR_API); /* a handle is attached */
     assert(mh_debug_detach(dbg) == MH_OK);
 
+    /* the TCP helper: a port of the OS's choosing, the helper's own feeder */
+    uint16_t dport = 0;
+    assert(mh_debug_attach_tcp(vm, 0, MH_STR("/src"), &dport, &dbg) == MH_OK);
+    assert(dport != 0);
+    assert(mh_debug_feed(dbg, (const uint8_t *)frame, (size_t)flen) == MH_ERR_API);
+    assert(mh_debug_poll(dbg) == MH_OK);
+    assert(mh_debug_detach(dbg) == MH_OK);
+
     assert(mh_vm_free(vm) == MH_OK);
     printf("capi smoke: OK\n");
     return 0;
