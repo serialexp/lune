@@ -918,6 +918,13 @@ pub const DebugHooks = struct {
     /// history barrier. An error refuses the call, as a plain recording
     /// does. Null refuses it too.
     barrier: ?*const fn (ctx: *anyopaque, vm: *Vm) Error!void = null,
+    /// A host function a replay cannot call again (doc 86 §9.6: one not
+    /// `MH_FN_PURE`; `binding` null for the embedder's wait function) is
+    /// about to run. True: it runs live and unrecorded, a history barrier
+    /// (the session records). False: it runs as it would undebugged (the
+    /// session keeps no history). An error refuses the call (a replay
+    /// reaching it). Null lets every call run as undebugged.
+    host_barrier: ?*const fn (ctx: *anyopaque, vm: *Vm, binding: ?*const function.HostBinding) Error!bool = null,
 
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
@@ -3970,7 +3977,13 @@ pub const Vm = struct {
         // inline, the pair cost 20 instructions per pure call (§5.10.5).
         if (traced) {
             std.debug.assert(!self.trace.isRecording());
-        } else if (self.trace.isRecording()) return self.callHostRecording(nat, args, buf);
+        } else {
+            // Doc 86 §9.6: under a debug session a call a replay cannot
+            // repeat is a barrier. (A session holds the JIT suspended, so
+            // a traced call never meets one.)
+            if (self.debug != null and hb.kind != .pure) return self.callHostBarrier(nat, args, buf);
+            if (self.trace.isRecording()) return self.callHostRecording(nat, args, buf);
+        }
         // Doc 63 §5.9: a call during which the epoch moved disturbs. Counted
         // in a `defer` so a failing call counts the same as a successful one.
         const epoch = self.heap.host_epoch;
@@ -3981,6 +3994,25 @@ pub const Vm = struct {
         return buf[0..@min(produced, n)];
     }
 
+
+    /// `callHostNative`'s call of a host function a replay cannot repeat,
+    /// under a debug session (doc 86 §9.6): the session is told first, and
+    /// if it lets the call run, the call runs with the effect log off, as
+    /// an unrecordable native does (`beginBarrier`).
+    noinline fn callHostBarrier(self: *Vm, nat: *function.Native, args: []const Value, buf: []Value) Error![]const Value {
+        const hb = nat.host.?;
+        const d = self.debug.?;
+        const unrecorded = if (d.host_barrier) |f| try f(d.ctx, self, hb) else false;
+        const mode = self.effect_mode;
+        if (unrecorded) self.effect_mode = .off;
+        defer self.effect_mode = mode;
+        const epoch = self.heap.host_epoch;
+        defer if (self.heap.host_epoch != epoch) {
+            nat.disturbs +|= 1;
+        };
+        const produced = hb.call(hb.ctx, @ptrCast(self), args, buf) catch |e| return narrowError(e);
+        return buf[0..@min(produced, buf.len)];
+    }
 
     /// `callHostNative`'s call while a recording is active: the same call and
     /// disturbance count, with the JIT suspended around it (§5.9). `buf` is
@@ -14694,6 +14726,17 @@ fn nativeHostWait(ctx: *anyopaque, args: []const Value) anyerror!Value {
         return Value.boolean(true);
     }
     const hw = vm.host_wait orelse return Value.boolean(false);
+    // Doc 86 §9.6: a replay cannot call the host's wait again; under a
+    // debug session that records, it is a barrier (P6c logs it instead).
+    if (vm.debug) |d| if (d.host_barrier) |f| {
+        if (try f(d.ctx, vm, null)) {
+            const mode = vm.effect_mode;
+            vm.effect_mode = .off;
+            defer vm.effect_mode = mode;
+            try hw.wait(hw.ctx, vm);
+            return Value.boolean(true);
+        }
+    };
     try hw.wait(hw.ctx, vm);
     return Value.boolean(true);
 }

@@ -108,6 +108,14 @@ pub const History = struct {
     barrier_pending: bool = false,
     /// History starts where a barrier cut it, not where the program did.
     barrier: bool = false,
+    /// The step of the keyframe the last barrier cut history at. A barrier
+    /// keyframe is taken no sooner than `Options.min_steps` after it, so a
+    /// host calling an unflagged function every frame costs no more
+    /// captures than the periodic rate (doc 86 §9.6).
+    last_cut: ?u64 = null,
+    /// Live keyframes taken (zoom ones not counted): what the coalescing
+    /// is measured by.
+    taken: u64 = 0,
 
     pub fn init(gpa: Allocator, options: Options) History {
         var h: History = .{ .gpa = gpa, .options = options, .next_due = 0 };
@@ -186,11 +194,15 @@ pub const History = struct {
     }
 
     /// An unrecordable call ran (§6.2): the next live keyframe becomes the
-    /// start of history, and the one due now is taken at the next
-    /// prologue that can carry one.
+    /// start of history. It is taken at the next prologue that can carry
+    /// one, but no sooner than `min_steps` after the previous barrier's
+    /// keyframe, and a barrier while one is already pending changes nothing
+    /// (doc 86 §9.6: barriers are coalesced).
     pub fn markBarrier(self: *History) void {
+        if (self.barrier_pending) return;
         self.barrier_pending = true;
-        self.next_due = 0;
+        const floor: u64 = if (self.last_cut) |s| s +| self.options.min_steps else 0;
+        self.next_due = @min(self.next_due, floor);
     }
 
     /// Every keyframe before the newest goes, and the log before it: the
@@ -208,6 +220,7 @@ pub const History = struct {
         self.trimLog();
         self.barrier_pending = false;
         self.barrier = true;
+        self.last_cut = self.keyframes.items[0].step;
     }
 
     /// Take a zoom keyframe of a scratch VM (§6.4): the periodic schedule
@@ -218,6 +231,7 @@ pub const History = struct {
 
     fn take(self: *History, vm: *Vm, hits: []const HitCount, last: u32, zoom: bool) !u64 {
         const bytes = try keyframeser.encodeSnapshot(self.gpa, vm);
+        if (!zoom) self.taken += 1;
         const units: u64 = @max(1, bytes.len / bytes_per_unit);
         const hits_copy = self.gpa.dupe(HitCount, hits) catch |e| {
             self.gpa.free(bytes);

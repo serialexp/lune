@@ -413,3 +413,138 @@ test "doc 86 P4: a log that grows its share of the budget brings the next keyfra
         try testing.expect(k.cursor > prev.cursor);
     }
 }
+
+test "doc 86 §9.6: barriers coalesce: one pending changes nothing, and none is due sooner than min_steps after the last cut" {
+    const gpa = testing.allocator;
+    var h = History.init(gpa, recording("return 1", 100));
+    defer h.deinit();
+    // No cut yet: the barrier keyframe is due now.
+    h.next_due = 10_000;
+    h.markBarrier();
+    try testing.expect(h.barrier_pending);
+    try testing.expectEqual(@as(u64, 0), h.next_due);
+    // A second barrier while the first is pending changes nothing.
+    h.next_due = 7_000;
+    h.markBarrier();
+    try testing.expectEqual(@as(u64, 7_000), h.next_due);
+    // After a cut at step 500, the next barrier keyframe waits for 600.
+    h.barrier_pending = false;
+    h.last_cut = 500;
+    h.next_due = 10_000;
+    h.markBarrier();
+    try testing.expectEqual(@as(u64, 600), h.next_due);
+    // A periodic keyframe due sooner than that stays as it was.
+    h.barrier_pending = false;
+    h.next_due = 550;
+    h.markBarrier();
+    try testing.expectEqual(@as(u64, 550), h.next_due);
+}
+
+const HostFns = struct {
+    var calls: usize = 0;
+
+    fn identity(_: ?*anyopaque, _: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
+        calls += 1;
+        if (out.len == 0) return 0;
+        out[0] = args[0];
+        return 1;
+    }
+
+    fn install(vm: *Vm, name: []const u8, registration: u64, kind: function.HostKind) !void {
+        const g = vm.heap.gpa;
+        const binding = try g.create(function.HostBinding);
+        errdefer g.destroy(binding);
+        binding.* = .{ .call = &identity, .name = try g.dupe(u8, name), .registration = registration, .kind = kind };
+        errdefer g.free(binding.name);
+        const n = try vm.heap.newHostNative(binding);
+        try vm.globals.set(g, try vm.heap.internValue(name), Value.heap(&n.header));
+    }
+};
+
+const function = @import("../function.zig");
+const Value = @import("../value.zig").Value;
+
+/// Run `source`, which calls `h`, under a recording session with
+/// keyframes every `min_steps` steps; `h` is a host function of `kind`.
+fn hostRun(gpa: std.mem.Allocator, source: [:0]const u8, kind: function.HostKind, min_steps: u64, history_on: bool, check: *const fn (s: *Session, vm: *Vm, script: *Script) anyerror!void) !void {
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    try HostFns.install(&vm, "h", 1, kind);
+    HostFns.calls = 0;
+    var prog = try Program.init(gpa, &vm, source);
+    defer prog.deinit();
+    var script: Script = .{ .gpa = gpa, .decide = &testutil.alwaysContinue };
+    defer script.deinit();
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{ .history = if (history_on) recording(source, min_steps) else null });
+    defer s.detach();
+    _ = try s.run(prog.chunk.proto);
+    try check(&s, &vm, &script);
+}
+
+const thousand_calls: [:0]const u8 =
+    \\local n = 0
+    \\for i = 1, 1000 do n = n + h(i) end
+    \\return n
+;
+
+fn consoleCount(script: *const Script, needle: []const u8) usize {
+    var n: usize = 0;
+    for (script.console_lines.items) |l| {
+        if (std.mem.indexOf(u8, l, needle) != null) n += 1;
+    }
+    return n;
+}
+
+test "doc 86 §9.6: an unflagged host function is a barrier, coalesced to one keyframe per min_steps, and the console names it once" {
+    const Check = struct {
+        fn run(s: *Session, vm: *Vm, script: *Script) anyerror!void {
+            try testing.expectEqual(@as(usize, 1000), HostFns.calls);
+            const h = &s.hist.?;
+            try testing.expect(h.barrier);
+            // Every call is a barrier; without coalescing each would take a
+            // keyframe. With it, captures stay at the periodic rate.
+            const steps = vm.safepoint_seq;
+            try testing.expect(steps > 2000);
+            try testing.expect(h.taken <= steps / 50 + 2);
+            try testing.expectEqual(@as(usize, 1), consoleCount(script, "host function 'h'"));
+        }
+    };
+    try hostRun(testing.allocator, thousand_calls, .plain, 50, true, &Check.run);
+}
+
+test "doc 86 §9.6: an effect host function is a barrier in P6b, but not one to flag" {
+    const Check = struct {
+        fn run(s: *Session, _: *Vm, script: *Script) anyerror!void {
+            try testing.expectEqual(@as(usize, 1000), HostFns.calls);
+            try testing.expect(s.hist.?.barrier);
+            try testing.expectEqual(@as(usize, 0), consoleCount(script, "host function 'h'"));
+        }
+    };
+    try hostRun(testing.allocator, thousand_calls, .effect, 50, true, &Check.run);
+}
+
+test "doc 86 §9.6: a pure host function is no barrier" {
+    const Check = struct {
+        fn run(s: *Session, _: *Vm, script: *Script) anyerror!void {
+            try testing.expectEqual(@as(usize, 1000), HostFns.calls);
+            const h = &s.hist.?;
+            try testing.expect(!h.barrier and !h.barrier_pending);
+            // History was never cut back to a barrier.
+            try testing.expect(h.last_cut == null);
+            try testing.expectEqual(@as(usize, 0), consoleCount(script, "host function"));
+        }
+    };
+    try hostRun(testing.allocator, thousand_calls, .pure, 50, true, &Check.run);
+}
+
+test "doc 86 §9.6: without history an unflagged host function runs as undebugged" {
+    const Check = struct {
+        fn run(s: *Session, _: *Vm, script: *Script) anyerror!void {
+            try testing.expectEqual(@as(usize, 1000), HostFns.calls);
+            try testing.expect(s.hist == null);
+            try testing.expectEqual(@as(usize, 0), consoleCount(script, "host function"));
+        }
+    };
+    try hostRun(testing.allocator, thousand_calls, .plain, 50, false, &Check.run);
+}

@@ -234,9 +234,19 @@ everything inside them is checked.
       `a_pure_function_cannot_run_guest_code`.
     - [ ] `restoreInto` and the scratch box. In Rust, the handle's pointer
       is swapped to the scratch box for the call, with a scratch epoch.
-    - [ ] Pure calls are made again; effect, wait and plain functions are
-      barriers, coalesced; the pure contract is enforced always; the
-      purity digest under `verifyFrontier`.
+    - [x] Effect, wait and plain functions are barriers while a session
+      records; a pure one is not. They go through one funnel,
+      `Vm.callHostNative` → `callHostBarrier` → `DebugHooks.host_barrier`,
+      so every host binding gets the barrier, not only the C adapter's.
+      Barriers coalesce (`History.markBarrier`): a second one while one is
+      pending changes nothing, and none is due sooner than `min_steps`
+      after the last cut (`History.last_cut`). A plain function's first
+      call puts one console line naming it, once per registration. Without
+      history the call runs as it would undebugged. Tests: "doc 86 §9.6"
+      in `debug/history_test.zig` (1,000 plain calls take keyframes at the
+      periodic rate, not one per call).
+    - [ ] Pure calls are made again in a replay (needs the session's
+      resolver above), and the purity digest under `verifyFrontier`.
   - [ ] **P6c — the host log and the synthetic driver** (planned in
     §9.6). History and reverse stepping in an attach session.
     - [ ] The outermost host entry as a boundary a keyframe can carry

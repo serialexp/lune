@@ -26,6 +26,7 @@ const breakpoints = @import("breakpoints.zig");
 const eval = @import("eval.zig");
 const inspect = @import("inspect.zig");
 const history = @import("history.zig");
+const function = @import("../function.zig");
 const travel = @import("travel.zig");
 
 const Vm = interp.Vm;
@@ -284,6 +285,9 @@ pub const Session = struct {
     /// The VM's effect mode and log limit before `attach`, which `detach`
     /// puts back.
     saved_effects: struct { mode: interp.EffectMode, limit: usize } = undefined,
+    /// The registrations of the unflagged host functions the console has
+    /// been told about (doc 86 §9.6): once each per session.
+    warned: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     /// A protected call made in Zig: on coroutine `co` (a header id, 0 for
     /// the main stack), entered at frame depth `depth`.
@@ -322,6 +326,7 @@ pub const Session = struct {
                 .protect_enter = &protectEnter,
                 .protect_leave = &protectLeave,
                 .barrier = &barrier,
+                .host_barrier = &hostBarrier,
             },
             .entry_pending = opts.stop_on_entry,
             .breakpoints = .init(gpa),
@@ -423,6 +428,7 @@ pub const Session = struct {
         self.protects.deinit(self.gpa);
         self.stop_arena.deinit();
         self.inspector.deinit();
+        self.warned.deinit(self.gpa);
     }
 
     /// Doc 86 §9.4: the client is gone, but the VM may be inside a host's
@@ -731,6 +737,30 @@ pub const Session = struct {
         const h = if (self.hist) |*h| h else return Error.ProcNotRecordable;
         h.markBarrier();
         self.armHistory();
+    }
+
+    /// `DebugHooks.host_barrier` (doc 86 §9.6): a host function a replay
+    /// cannot call again is about to run, `binding` null for the host's
+    /// wait function. While the session records it is a barrier, as an
+    /// unrecordable native is. The first call of each unflagged function
+    /// tells the console to flag it.
+    fn hostBarrier(ctx: *anyopaque, vm: *Vm, binding: ?*const function.HostBinding) Error!bool {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.trip) |t| if (t.vm == vm) return travel.barrier(t);
+        const h = if (self.hist) |*h| h else return false;
+        h.markBarrier();
+        self.armHistory();
+        if (binding) |b| if (b.kind == .plain) try self.warnUnflagged(b);
+        return true;
+    }
+
+    fn warnUnflagged(self: *Session, b: *const function.HostBinding) Error!void {
+        const gop = try self.warned.getOrPut(self.gpa, b.registration);
+        if (gop.found_existing) return;
+        const f = self.driver.console orelse return;
+        var buf: [320]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "history: host function '{s}' is neither MH_FN_PURE nor MH_FN_EFFECT, so history cannot reach back past a call of it; flag it to keep history across its calls", .{b.name}) catch "history: a host function without MH_FN_PURE or MH_FN_EFFECT ran; flag it to keep history across its calls";
+        f(self.driver.ctx, self, text);
     }
 
     /// Take the periodic keyframe (§6.3) if this prologue can carry one;
