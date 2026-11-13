@@ -267,3 +267,46 @@ test "doc 86 P6a: a terminate in a chunk that runs as a task" {
     try testing.expectEqual(Status.ok, capi.mh_eval(f.box, s(src), s("t"), &r, 1, &n));
     try expectInt(r[0], 2);
 }
+
+/// `swallow()`: calls the `error` builtin through `mh_call` itself, keeps
+/// the status, and returns OK, so no error leaves the native.
+const Swallowed = struct { status: Status = .ok };
+
+fn hostSwallowError(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) Status {
+    _ = .{ args, nargs, results, max_results };
+    const sw: *Swallowed = @ptrCast(@alignCast(userdata.?));
+    var err_fn: mh_value = undefined;
+    if (capi.mh_global_get(vm, s("error"), &err_fn) != .ok) return .err_api;
+    var msg: mh_value = undefined;
+    if (capi.mh_string_new(vm, s("boom"), &msg) != .ok) return .err_api;
+    var n: usize = 0;
+    sw.status = capi.mh_call(vm, err_fn, (&msg)[0..1], 1, null, 0, &n);
+    nresults.* = 0;
+    return .ok;
+}
+
+test "doc 86 P6a: a native the host calls reports its error to the session, and stops only with a frame of the program's" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var sw: Swallowed = .{};
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("swallow"), &hostSwallowError, &sw, null));
+    f.session.setExceptionFilters(.{ .uncaught = true, .caught = true });
+
+    // Inside a callback of guest code's: the error never leaves the host
+    // fn, yet it was raised, and the stop is at the guest call.
+    _ = try f.eval("local x = 1\nswallow()\nreturn x", "g");
+    try testing.expectEqual(Status.err_runtime, sw.status);
+    try testing.expectEqual(@as(usize, 1), f.script.stops);
+    try testing.expectEqual(session_mod.Reason.exception, f.script.reasons[0]);
+    try testing.expectEqual(@as(u32, 2), f.script.lines[0]);
+
+    // The host calls the builtin itself: no frame of the program's, so no
+    // stop, and the host gets the error as ever.
+    var msg: mh_value = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_string_new(f.box, s("bare"), &msg));
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, try f.global("error"), (&msg)[0..1], 1, null, 0, &n));
+    try testing.expectEqualStrings("bare", lastError(f.box));
+    try testing.expectEqual(@as(usize, 1), f.script.stops);
+}

@@ -543,6 +543,19 @@ noinline fn leaveDebugged(box: *VmBox, st: mh_status) mh_status {
     return .terminated;
 }
 
+/// `runProtected`'s error path. Doc 86 §9.4: a native the entry called
+/// raised `e` out of itself, past no dispatch, so the session hears of it
+/// here, before `guestFault` unwinds the frames a stop would show, as the
+/// VM's own native boundary reports one (`catchExec`). An error from a
+/// closure, or one guest code raised inside the native, was reported where
+/// it was raised (`onNativeRaise` tells by `raises`). With no frame of the
+/// program's on the stack the session makes no stop.
+noinline fn entryFault(box: *VmBox, callee: Value, raises_before: u64, entry_depth: u32, entry_top: usize, e: interp.Error) mh_status {
+    const vm = &box.vm;
+    if (vm.debug) |d| d.onNativeRaise(vm, callee, raises_before, e, vm.pending_error);
+    return leave(box, guestFault(box, entry_depth, entry_top, e));
+}
+
 /// Run `callee(args...)` protected, writing into `results` (pre-nil-filled
 /// here). On success parks every heap result and returns the produced count
 /// via `nresults`. `inline`: two callers, and as a separate function it was
@@ -556,7 +569,8 @@ inline fn runProtected(box: *VmBox, callee: Value, args: []const Value, results:
     // every call (17+ instructions even for a 1-slot buffer).
     const entry_depth = vm.depth;
     const entry_top = vm.stack_top;
-    const produced = vm.callValue(callee, args, results) catch |e| return leave(box, guestFault(box, entry_depth, entry_top, e));
+    const raises_before = if (vm.debug) |d| d.raises else 0;
+    const produced = vm.callValue(callee, args, results) catch |e| return entryFault(box, callee, raises_before, entry_depth, entry_top, e);
     std.debug.assert(vm.pending_error == null);
     for (results[0..produced]) |*r| {
         if (park(box, Value.loadWords(r)) != .ok) return leave(box, .err_oom);
