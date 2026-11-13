@@ -216,15 +216,24 @@ everything inside them is checked.
       ids, and `HostBinding` carries the id and the kind
       (`function.HostKind`). Tests: the flags and registration-id tests
       of `capi_test.zig`.
-    - [ ] A pure registration's host side kept until history no longer
-      reaches its Native's death.
+    - [x] A pure registration's host side kept until history no longer
+      reaches its Native's death. `cHostDestroy` offers it to the session
+      (`DebugHooks.retain`, `interp.Retained`), and `History.retain` keeps
+      it with the step it died at. `releaseRetained` (run by `trimLog`)
+      lets it go once the oldest keyframe and any running scratch VM
+      (`hold_step`) are past that step, or at detach. Its bytes count in
+      `resident`. Tests: the two "swept pure registration" tests in
+      `capi_scratch_test.zig`.
     - [x] Snapshot v27 `HeapHostNative { registration, flags }` (obj_type
       10), restored through `NativeRegistry.host` (`HostResolver`) with
       `Native.createHost`. Test: "doc 86 v27" in
       `keyframeser_restore_test.zig` (UnknownNative without a resolver or
       for an unknown registration; two registrations of one name restore
       as two).
-    - [ ] The session's host resolver, and the scratch binding.
+    - [x] The session's host resolver, and the scratch binding
+      (`capi.scratchBind`, `ScratchHost`). A pure registration must still
+      be registered; an effect or plain one may be gone, since a replay
+      never calls it. The binding's destroy frees only its own context.
     - [x] The pure contract, enforced always (`EntryBlock.pure`,
       `checkFatal`'s entry class, `callPure`, `Vm.guest_calls_refused`
       and `Error.GuestCallRefused`). As built, `mh_debug_feed` and
@@ -232,8 +241,15 @@ everything inside them is checked.
       call them from another thread, and they touch only the pump's
       queue. Tests: `capi_pure_test.zig`, and Rust's
       `a_pure_function_cannot_run_guest_code`.
-    - [ ] `restoreInto` and the scratch box. In Rust, the handle's pointer
-      is swapped to the scratch box for the call, with a scratch epoch.
+    - [x] `keyframeser.restoreInto` / `restoreSnapshotInto`, and the
+      scratch box (`capi.scratchFor`, given to the history as
+      `Options.scratch`). Travel restores and drops its scratch VMs through
+      it. A scratch box's `live` names the live box; its `leave` returns
+      the status unchanged, and pure calls go through the same `callIn` as
+      live ones, with the scratch box as `mh_vm`. Test: "a replay calls a
+      pure function again" in `capi_scratch_test.zig`.
+    - [ ] Rust: the handle's pointer is swapped to the scratch box for the
+      call, with a scratch epoch.
     - [x] Effect, wait and plain functions are barriers while a session
       records; a pure one is not. They go through one funnel,
       `Vm.callHostNative` → `callHostBarrier` → `DebugHooks.host_barrier`,
@@ -245,8 +261,10 @@ everything inside them is checked.
       history the call runs as it would undebugged. Tests: "doc 86 §9.6"
       in `debug/history_test.zig` (1,000 plain calls take keyframes at the
       periodic rate, not one per call).
-    - [ ] Pure calls are made again in a replay (needs the session's
-      resolver above), and the purity digest under `verifyFrontier`.
+    - [x] Pure calls are made again in a replay; a replay that reaches a
+      plain function stops there without calling it. Tests: the first two
+      tests of `capi_scratch_test.zig`.
+    - [ ] The purity digest under `verifyFrontier`.
   - [ ] **P6c — the host log and the synthetic driver** (planned in
     §9.6). History and reverse stepping in an attach session.
     - [ ] The outermost host entry as a boundary a keyframe can carry

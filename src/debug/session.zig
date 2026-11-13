@@ -327,6 +327,7 @@ pub const Session = struct {
                 .protect_leave = &protectLeave,
                 .barrier = &barrier,
                 .host_barrier = &hostBarrier,
+                .retain = &retainHost,
             },
             .entry_pending = opts.stop_on_entry,
             .breakpoints = .init(gpa),
@@ -752,6 +753,16 @@ pub const Session = struct {
         self.armHistory();
         if (binding) |b| if (b.kind == .plain) try self.warnUnflagged(b);
         return true;
+    }
+
+    /// `DebugHooks.retain` (doc 86 §9.6): the live VM is releasing a host
+    /// resource a replay may still use. The history keeps it while it
+    /// reaches back before now; a scratch VM's own resources go at once.
+    fn retainHost(ctx: *anyopaque, vm: *Vm, res: interp.Retained) bool {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.trip) |t| if (t.vm == vm) return false;
+        const h = if (self.hist) |*h| h else return false;
+        return h.retain(vm.safepoint_seq, res);
     }
 
     fn warnUnflagged(self: *Session, b: *const function.HostBinding) Error!void {

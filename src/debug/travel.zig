@@ -327,12 +327,16 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
     trip.pending = .none;
     trip.rewinding = false;
     const kf = h.keyframes.items[ki];
-    const vm = keyframeser.restore(s.gpa, kf.bytes, h.options.program, h.options.natives) catch |e| switch (e) {
+    const restored = if (h.options.scratch) |sc|
+        sc.restore(sc.ctx, s.gpa, kf.bytes, h.options.program, h.options.natives)
+    else
+        keyframeser.restore(s.gpa, kf.bytes, h.options.program, h.options.natives);
+    const vm = restored catch |e| switch (e) {
         error.OutOfMemory => return Error.OutOfMemory,
         else => return .{ .failed = try std.fmt.allocPrint(trip.arena.allocator(), "history: restoring the state at step {d} failed: {s}", .{ kf.step, @errorName(e) }) },
     };
     trip.vm = vm;
-    h.holdLog(kf.cursor);
+    h.holdLog(kf);
     defer {
         dropScratch(s, trip);
         h.releaseLog();
@@ -394,6 +398,7 @@ fn dropScratch(s: *Session, trip: *Trip) void {
     s.inspector.clear();
     s.stopped_at = null;
     trip.vm = null;
+    if (s.hist.?.options.scratch) |sc| return sc.drop(sc.ctx, vm);
     vm.deinit();
     s.gpa.destroy(vm);
 }

@@ -57,6 +57,8 @@ const io = mahina.io;
 const system = mahina.system;
 const host_system = mahina.host_system;
 const key_order = mahina.key_order;
+const keyframeser = mahina.keyframeser;
+const history = mahina.debug.history;
 
 const Pump = mahina.dap.pump.Pump;
 const debug_tcp = @import("debug_tcp.zig");
@@ -287,6 +289,11 @@ pub const VmBox = struct {
     host_wait: interp.HostWait = undefined,
     /// Doc 86 §9.6: what `mh_register_fn` registered, by id.
     registrations: Registrations = .{},
+    /// Doc 86 §9.6: set on a scratch box, the box a replay restores a
+    /// keyframe into (`scratchFor`): the live box whose registrations its
+    /// host natives are bound to. A scratch box's entries never consult
+    /// the session or the live debug handle on the way out.
+    live: ?*VmBox = null,
 };
 
 /// What refuses an entry (`checkFatal`).
@@ -598,6 +605,9 @@ inline fn leave(box: *VmBox, st: mh_status) mh_status {
 /// The outermost entry also sends the session's pending output, and
 /// detaches a session its client left (`Pump.idle`).
 noinline fn leaveDebugged(box: *VmBox, st: mh_status) mh_status {
+    // A scratch box's VM carries the session's hooks, but a replay's
+    // entries end nothing and send nothing (doc 86 §9.6).
+    if (box.live != null) return st;
     const hooks = box.vm.debug.?;
     const idle = vmIdle(box);
     if (hooks.terminateRequested()) box.block.terminate = true;
@@ -1692,8 +1702,21 @@ fn releaseRegistration(reg: *Registration) void {
 /// `HostBinding.destroy`: runs at GC time when the guest drops the last
 /// reference to the Native (or at VM teardown), and releases the
 /// registration.
+///
+/// Doc 86 §9.6: a replay calls a pure function again, so while a session
+/// records, a pure registration outlives its Native until the session's
+/// history no longer reaches back to the sweep (`DebugHooks.retain`).
 fn cHostDestroy(ctx: ?*anyopaque) void {
-    releaseRegistration(@ptrCast(@alignCast(ctx.?)));
+    const reg: *Registration = @ptrCast(@alignCast(ctx.?));
+    if (reg.kind == .pure) if (reg.box.vm.debug) |d| if (d.retain) |retain| {
+        const res: interp.Retained = .{ .ctx = reg, .release = &releaseRetained, .bytes = @sizeOf(Registration) + reg.name.len };
+        if (retain(d.ctx, &reg.box.vm, res)) return;
+    };
+    releaseRegistration(reg);
+}
+
+fn releaseRetained(ctx: *anyopaque) void {
+    releaseRegistration(@ptrCast(@alignCast(ctx)));
 }
 
 /// `HostBinding.call`: the generic→C adaptation. A non-OK status raises a
@@ -1701,11 +1724,17 @@ fn cHostDestroy(ctx: ?*anyopaque) void {
 /// observes the embedder's text, not a generic HostError — doc 59 §3.5).
 fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const h: *Registration = @ptrCast(@alignCast(ctx.?));
-    const vm: *Vm = @ptrCast(@alignCast(vm_opaque));
-    std.debug.assert(vm == &h.box.vm);
+    std.debug.assert(@as(*Vm, @ptrCast(@alignCast(vm_opaque))) == &h.box.vm);
+    return callIn(h.box, h, args, out);
+}
+
+/// Call `h`'s callback with `box` as its `mh_vm`: the registration's own
+/// box, or a scratch box a replay runs in (doc 86 §9.6).
+inline fn callIn(box: *VmBox, h: *Registration, args: []const Value, out: []Value) anyerror!usize {
+    const vm = &box.vm;
     var nres: usize = 0;
-    const st = if (h.kind == .pure) callPure(h, args, out, &nres) else h.cfn(
-        h.box,
+    const st = if (h.kind == .pure) callPure(box, h, args, out, &nres) else h.cfn(
+        box,
         h.userdata,
         if (args.len > 0) @ptrCast(args.ptr) else null,
         args.len,
@@ -1716,13 +1745,13 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
     // Doc 65 §7: a nested entry hit `os.exit`; it ends this call's caller too,
     // whatever the callback returned. Not catchable, so it unwinds to the
     // outermost entry, which clears it.
-    if (h.box.exit_pending) return error.Exit;
+    if (box.exit_pending) return error.Exit;
     // Doc 86 §9.4: likewise a debugger's terminate a nested entry met.
-    if (h.box.block.terminate) return error.DebugTerminated;
+    if (box.block.terminate) return error.DebugTerminated;
     if (st != .ok) {
-        const msg: []const u8 = if (h.box.host_error.items.len > 0) h.box.host_error.items else "host function error";
+        const msg: []const u8 = if (box.host_error.items.len > 0) box.host_error.items else "host function error";
         const e = vm.raiseLocatedError(msg, 1);
-        h.box.host_error.clearRetainingCapacity();
+        box.host_error.clearRetainingCapacity();
         return e;
     }
     // Validate what the C side wrote before it becomes guest state.
@@ -1741,8 +1770,7 @@ fn cHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: 
 /// calls, the box's own message being put back afterwards. A pure
 /// function cannot run guest code, so it never nests; the saves are for
 /// the shape of the code, not for a case that occurs.
-noinline fn callPure(h: *Registration, args: []const Value, out: []Value, nres: *usize) mh_status {
-    const box = h.box;
+noinline fn callPure(box: *VmBox, h: *Registration, args: []const Value, out: []Value, nres: *usize) mh_status {
     const was_pure = box.block.pure;
     const was_refused = box.vm.guest_calls_refused;
     const outer_error = box.last_error;
@@ -1764,6 +1792,107 @@ noinline fn callPure(h: *Registration, args: []const Value, out: []Value, nres: 
         out.len,
         nres,
     );
+}
+
+// ---------------------------------------------------------------------------
+// scratch boxes (doc 86 §9.6)
+// ---------------------------------------------------------------------------
+
+/// The history's maker of scratch VMs for the session recording `box`: each
+/// keyframe is restored into a scratch box of its own, whose host natives
+/// call `box`'s registrations with the scratch box as their `mh_vm`.
+pub fn scratchFor(box: *VmBox) history.Scratch {
+    return .{ .ctx = box, .restore = &scratchRestore, .drop = &scratchDrop };
+}
+
+fn scratchRestore(ctx: *anyopaque, gpa: std.mem.Allocator, bytes: []const u8, program: keyframeser.Program, natives: keyframeser.NativeRegistry) keyframeser.RestoreError!*Vm {
+    const live: *VmBox = @ptrCast(@alignCast(ctx));
+    const sb = try gpa.create(VmBox);
+    errdefer gpa.destroy(sb);
+    // No real OS behind it (`real_sys` stays unset): a replay's system
+    // effects come from the log.
+    sb.* = .{
+        .backing = gpa,
+        .tracking = mem.TrackingAllocator.init(gpa),
+        .vm = undefined,
+        .out_sink = undefined,
+        .err_sink = undefined,
+        .live = live,
+    };
+    var with_host = natives;
+    with_host.host = .{ .ctx = sb, .bind = &scratchBind };
+    try keyframeser.restoreInto(&sb.vm, sb.tracking.allocator(), bytes, program, with_host);
+    sb.out_sink = io.Writer.Allocating.init(sb.tracking.allocator());
+    sb.err_sink = io.Writer.Allocating.init(sb.tracking.allocator());
+    sb.vm.out = &sb.out_sink.writer;
+    sb.vm.err = &sb.err_sink.writer;
+    return &sb.vm;
+}
+
+fn scratchDrop(_: *anyopaque, vm: *Vm) void {
+    const sb: *VmBox = @fieldParentPtr("vm", vm);
+    std.debug.assert(sb.live != null);
+    const gpa = sb.backing;
+    sb.vm.deinit();
+    sb.registrations.deinit(gpa);
+    sb.out_sink.deinit();
+    sb.err_sink.deinit();
+    sb.last_error.deinit(gpa);
+    sb.host_error.deinit(gpa);
+    gpa.destroy(sb);
+}
+
+/// A scratch box's binding of one of the live box's registrations. Its
+/// destroy frees only this context, never the host's userdata: the live
+/// registration still owns that.
+const ScratchHost = struct {
+    /// Set for a pure registration only, the one kind a replay calls (the
+    /// live run retains it while history reaches its Native). A replay
+    /// stops at any other kind before calling it (`Vm.callHostNative`).
+    reg: ?*Registration,
+    box: *VmBox,
+    gpa: std.mem.Allocator,
+};
+
+/// `NativeRegistry.host` for a scratch box. A pure registration must still
+/// be there; an effect or plain one may have been released, since only its
+/// kind matters to a replay. Null (the restore fails with `UnknownNative`)
+/// for a registration of another kind, or a pure one that was released.
+fn scratchBind(ctx: *anyopaque, gpa: std.mem.Allocator, registration: u64, kind: function.HostKind) std.mem.Allocator.Error!?*function.HostBinding {
+    const sb: *VmBox = @ptrCast(@alignCast(ctx));
+    const reg = sb.live.?.registrations.get(registration);
+    if (reg) |r| if (r.kind != kind) return null;
+    if (kind == .pure and reg == null) return null;
+    const sh = try gpa.create(ScratchHost);
+    errdefer gpa.destroy(sh);
+    sh.* = .{ .reg = if (kind == .pure) reg else null, .box = sb, .gpa = gpa };
+    // The name is seen only when the native is called (an argument error,
+    // a traceback row), which a replay does only for a pure one.
+    const name = try gpa.dupe(u8, if (reg) |r| r.name else "(released host function)");
+    errdefer gpa.free(name);
+    const b = try gpa.create(function.HostBinding);
+    b.* = .{
+        .call = &scratchHostCall,
+        .ctx = sh,
+        .destroy = &scratchHostDestroy,
+        .name = name,
+        .registration = registration,
+        .kind = kind,
+    };
+    return b;
+}
+
+fn scratchHostCall(ctx: ?*anyopaque, vm_opaque: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
+    const sh: *ScratchHost = @ptrCast(@alignCast(ctx.?));
+    std.debug.assert(@as(*Vm, @ptrCast(@alignCast(vm_opaque))) == &sh.box.vm);
+    const h = sh.reg.?;
+    std.debug.assert(h.kind == .pure);
+    return callIn(sh.box, h, args, out);
+}
+
+fn scratchHostDestroy(ctx: ?*anyopaque) void {
+    const sh: *ScratchHost = @ptrCast(@alignCast(ctx.?));
+    sh.gpa.destroy(sh);
 }
 
 /// Stage the message for the next failing return from a host callback.
@@ -2341,6 +2470,7 @@ test {
     _ = @import("capi_task_test.zig");
     _ = @import("capi_pure_test.zig");
     _ = @import("capi_debug_test.zig");
+    _ = @import("capi_scratch_test.zig");
     _ = debug_tcp;
     if (hostcall_asm) _ = @import("asm/offsets_x64.zig");
 }

@@ -47,6 +47,27 @@ pub const Options = struct {
     /// on the console. Costs two snapshots per hand-off; for tests and bug
     /// reports.
     verify_frontier: bool = false,
+    /// Makes and frees the VMs a replay runs in when the live VM is not a
+    /// plain one. Null: `keyframeser.restore`, into a VM of the history's
+    /// own.
+    scratch: ?Scratch = null,
+};
+
+/// The host's maker of scratch VMs (doc 86 §9.6): a C API VM lives in a
+/// box whose host functions a replay calls with that box, so its scratch
+/// VMs live in scratch boxes. `restore` binds the keyframe's host natives
+/// itself (`NativeRegistry.host`); `drop` frees what `restore` made.
+pub const Scratch = struct {
+    ctx: *anyopaque,
+    restore: *const fn (ctx: *anyopaque, gpa: Allocator, bytes: []const u8, program: keyframeser.Program, natives: keyframeser.NativeRegistry) keyframeser.RestoreError!*Vm,
+    drop: *const fn (ctx: *anyopaque, vm: *Vm) void,
+};
+
+/// A host resource the live run released at `step` that a replay may
+/// still use (`interp.DebugHooks.retain`).
+const Retained = struct {
+    step: u64,
+    res: interp.Retained,
 };
 
 pub const default_budget: usize = 1 << 30;
@@ -116,6 +137,15 @@ pub const History = struct {
     /// Live keyframes taken (zoom ones not counted): what the coalescing
     /// is measured by.
     taken: u64 = 0,
+    /// The step of the keyframe a running scratch VM was restored from,
+    /// while one runs: what it holds stays (`hold` for the log).
+    hold_step: u64 = std.math.maxInt(u64),
+    /// Host resources kept for replays, in step order (doc 86 §9.6). One
+    /// goes once no keyframe and no running scratch VM is from before its
+    /// step.
+    retained: std.ArrayList(Retained) = .empty,
+    /// What `retained` costs, counted in `resident`.
+    retained_bytes: usize = 0,
 
     pub fn init(gpa: Allocator, options: Options) History {
         var h: History = .{ .gpa = gpa, .options = options, .next_due = 0 };
@@ -140,6 +170,36 @@ pub const History = struct {
         for (self.keyframes.items) |k| self.free(k);
         self.keyframes.deinit(self.gpa);
         self.log.deinit(self.gpa);
+        for (self.retained.items) |r| r.res.release(r.res.ctx);
+        self.retained.deinit(self.gpa);
+    }
+
+    /// Keep `res`, which the live run released at `step`, for as long as a
+    /// replay can reach back before `step`. False when it cannot be kept
+    /// (out of memory): the caller releases it, and a replay from before
+    /// `step` then fails to restore instead of reading freed memory.
+    pub fn retain(self: *History, step: u64, res: interp.Retained) bool {
+        if (self.keyframes.items.len == 0) return false;
+        std.debug.assert(self.retained.items.len == 0 or self.retained.items[self.retained.items.len - 1].step <= step);
+        self.retained.append(self.gpa, .{ .step = step, .res = res }) catch return false;
+        self.retained_bytes += res.bytes;
+        return true;
+    }
+
+    /// Release what no replay can reach any more: the resources released
+    /// before the oldest keyframe's step and before a running scratch VM's.
+    /// A keyframe at the step itself may still hold the resource (taken in
+    /// the prologue, before the sweep that released it).
+    fn releaseRetained(self: *History) void {
+        const limit = @min(if (self.keyframes.items.len == 0) std.math.maxInt(u64) else self.keyframes.items[0].step, self.hold_step);
+        var n: usize = 0;
+        while (n < self.retained.items.len and self.retained.items[n].step < limit) n += 1;
+        if (n == 0) return;
+        for (self.retained.items[0..n]) |r| {
+            self.retained_bytes -= r.res.bytes;
+            r.res.release(r.res.ctx);
+        }
+        self.retained.replaceRangeAssumeCapacity(0, n, &.{});
     }
 
     fn free(self: *History, k: Keyframe) void {
@@ -155,7 +215,7 @@ pub const History = struct {
 
     /// The budget's resident side (§6.3): keyframes and log.
     pub fn resident(self: *const History) usize {
-        return self.keyframe_bytes + self.logBytes();
+        return self.keyframe_bytes + self.logBytes() + self.retained_bytes;
     }
 
     /// The step history starts at: the oldest keyframe's, or null while
@@ -295,20 +355,26 @@ pub const History = struct {
 
     /// Cut the log before the oldest keyframe's position, which nothing
     /// reads any more (§6.3), unless a running scratch VM still does.
+    /// It also releases the retained resources nothing reaches any more.
     pub fn trimLog(self: *History) void {
         if (self.keyframes.items.len == 0) return;
         const upto = @min(self.keyframes.items[0].cursor, self.hold, self.log.len());
         if (upto > self.log.base) self.log.dropBefore(self.gpa, upto);
+        self.releaseRetained();
     }
 
-    /// A scratch VM that reads the log from `cursor` on is about to run.
-    pub fn holdLog(self: *History, cursor: usize) void {
-        self.hold = cursor;
+    /// A scratch VM restored from keyframe `kf` is about to run: it reads
+    /// the log from the keyframe's cursor on, and may use what was retained
+    /// after its step.
+    pub fn holdLog(self: *History, kf: Keyframe) void {
+        self.hold = kf.cursor;
+        self.hold_step = kf.step;
     }
 
     /// The scratch VM is gone: the log may be cut again.
     pub fn releaseLog(self: *History) void {
         self.hold = std.math.maxInt(usize);
+        self.hold_step = std.math.maxInt(u64);
         self.trimLog();
     }
 

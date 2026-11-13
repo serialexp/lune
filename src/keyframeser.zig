@@ -1164,21 +1164,52 @@ pub fn restore(
     return restoreSnapshot(gpa, snapshot, program, natives);
 }
 
-/// Rebuild a live VM from a decoded keyframe. `program` is recompiled into
-/// the VM (`Vm.root_chunk`) and resolves `HeapClosure.proto_id`; `natives`
-/// rebinds serialized natives by name. The returned VM is owned by the caller
-/// (`vm.deinit()` then `gpa.destroy(vm)`); on any error nothing is leaked.
+/// Decode `bytes` and restore them into `vm`, which the caller has placed
+/// (see `restoreSnapshotInto`).
+pub fn restoreInto(
+    vm: *Vm,
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    program: Program,
+    natives: NativeRegistry,
+) RestoreError!void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const snapshot = try schema.SnapshotFile.decode(arena.allocator(), bytes);
+    return restoreSnapshotInto(vm, gpa, snapshot, program, natives);
+}
+
+/// Rebuild a live VM from a decoded keyframe (see `restoreSnapshotInto`).
+/// The returned VM is owned by the caller (`vm.deinit()` then
+/// `gpa.destroy(vm)`); on any error nothing is leaked.
 pub fn restoreSnapshot(
     gpa: std.mem.Allocator,
     snapshot: schema.SnapshotFile,
     program: Program,
     natives: NativeRegistry,
 ) RestoreError!*Vm {
+    const vm = try gpa.create(Vm);
+    errdefer gpa.destroy(vm);
+    try restoreSnapshotInto(vm, gpa, snapshot, program, natives);
+    return vm;
+}
+
+/// Rebuild a live VM from a decoded keyframe, into `vm`, which the caller
+/// has placed: a C API scratch box holds its VM by value (doc 86 §9.6).
+/// `program` is recompiled into the VM (`Vm.root_chunk`) and resolves
+/// `HeapClosure.proto_id`; `natives` rebinds serialized natives by name.
+/// On success the caller owns `vm.*` (`vm.deinit()`); on any error `vm.*`
+/// is undefined and nothing is leaked.
+pub fn restoreSnapshotInto(
+    vm: *Vm,
+    gpa: std.mem.Allocator,
+    snapshot: schema.SnapshotFile,
+    program: Program,
+    natives: NativeRegistry,
+) RestoreError!void {
     if (snapshot.version != snapshot_format_version) return error.UnsupportedVersion;
     const kf = snapshot.keyframe;
 
-    const vm = try gpa.create(Vm);
-    errdefer gpa.destroy(vm);
     vm.* = try Vm.initBare(gpa);
     errdefer vm.deinit();
     // A-iv transient JIT-tiering state is deliberately outside schema v5. A
@@ -1623,8 +1654,6 @@ pub fn restoreSnapshot(
 
     try restoreVmState(vm, kf.vm_state);
     try restoreHostRoots(vm, kf.host_roots, &idmap);
-
-    return vm;
 }
 
 /// Doc 86 §6.1: the embedding host's roots. A freed slot holds nil, which

@@ -864,6 +864,15 @@ pub const Barrier = struct {
     }
 };
 
+/// A host resource the live VM no longer holds and a replay may still use
+/// (`DebugHooks.retain`).
+pub const Retained = struct {
+    ctx: *anyopaque,
+    release: *const fn (ctx: *anyopaque) void,
+    /// What keeping it costs, for the history's budget.
+    bytes: usize,
+};
+
 pub const DebugHooks = struct {
     /// The step at or after which the next prologue calls `check` whatever
     /// `flags` says: a keyframe falling due, a replay's target step. Max
@@ -925,6 +934,12 @@ pub const DebugHooks = struct {
     /// session keeps no history). An error refuses the call (a replay
     /// reaching it). Null lets every call run as undebugged.
     host_barrier: ?*const fn (ctx: *anyopaque, vm: *Vm, binding: ?*const function.HostBinding) Error!bool = null,
+    /// The live VM is releasing a host resource a replay may still need
+    /// (doc 86 §9.6: the host side of an `MH_FN_PURE` registration whose
+    /// Native was swept). True: the session took it, and releases it once
+    /// its history no longer reaches back to now. False: the caller
+    /// releases it now. Runs in a sweep, so it never touches the VM heap.
+    retain: ?*const fn (ctx: *anyopaque, vm: *Vm, res: Retained) bool = null,
 
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
