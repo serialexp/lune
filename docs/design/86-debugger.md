@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5 and P6a landed; P6b and P6c planned (§9.6); P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5, P6a and P6b landed; P6c planned (§9.6); P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-14
 
@@ -206,7 +206,8 @@ everything inside them is checked.
       `get_dap_binary` returning the host's connection, the schema's
       attach branch, `dap_config_to_scenario`, the README); tests:
       `an_attach_connects_to_the_hosts_port`.
-  - [ ] **P6b — host function flags** (planned in §9.6, reviewed in round 4).
+  - [x] **P6b — host function flags** (planned in §9.6, reviewed in round 4;
+    landed 2026-11-14, its Rust item moved to P6c).
     - [x] First: the Rust crate's leak of every VM that registered a
       function (`Weak` in `CallbackData`, 0bef94b). Test:
       `dropping_the_last_vm_frees_a_vm_that_registered_a_function`.
@@ -248,8 +249,13 @@ everything inside them is checked.
       the status unchanged, and pure calls go through the same `callIn` as
       live ones, with the scratch box as `mh_vm`. Test: "a replay calls a
       pure function again" in `capi_scratch_test.zig`.
-    - [ ] Rust: the handle's pointer is swapped to the scratch box for the
-      call, with a scratch epoch.
+    - [x] Rust: moved to P6c (2026-11-14, below). Only a recording
+      session makes a scratch box, and until P6c an attach session keeps
+      no history, so in P6b no Rust host can reach one. Built now, it would
+      ship without an end-to-end test. Building it found a further case
+      the plan did not name: `Handle` caches its raw `mh_value`, a pointer
+      into the live heap, so in a scratch call a handle must resolve
+      through its ref in the scratch box (`mh_ref_get`), not the cache.
     - [x] Effect, wait and plain functions are barriers while a session
       records; a pure one is not. They go through one funnel,
       `Vm.callHostNative` → `callHostBarrier` → `DebugHooks.host_barrier`,
@@ -289,6 +295,15 @@ everything inside them is checked.
     - [ ] The driver: performing operations, effect and wait replay, and
       divergence.
     - [ ] The adapter: history in attach, on by default.
+    - [ ] Rust (moved from P6b): `VmInner`'s pointer becomes a `Cell`, and
+      the trampoline swaps in the box it was called with for the length of
+      the call. A handle from before the call resolves through its ref in
+      the scratch box, not its cached raw value, and is freed in the box it
+      was made in. A handle made during the call records the scratch epoch:
+      used afterwards it is `Error::Api`, and its drop frees nothing (the
+      scratch box is gone, or is about to be). Test, end to end over an
+      attach with history: a pure closure runs against the scratch box, and
+      a `Value` kept past the call is refused.
     - [ ] The embedded corpus gate.
 - [ ] **P7 — performance budgets** (§10). `zig build bench-debug` measures
   at the sizes in §10.
