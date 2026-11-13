@@ -1,7 +1,8 @@
 //! Integration tests for the safe `mahina` crate (doc 59 E4). These also
 //! exercise `mahina-sys`'s build.rs (`zig build lib`) end to end.
 
-use mahina::{shared, Config, Error, Pending, Step, System, Task, Value, Vm};
+use mahina::{shared, Config, Debugger, Error, Feeder, Pending, Step, System, Task, Transport, Value, Vm};
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn eval_scalars() {
@@ -629,4 +630,144 @@ fn env_group_installs_os_environ_getenv_and_setenv_only_when_enabled() {
     // Removing it with nil removes it from both views.
     let out = vm.eval("os.setenv('MAHINA_EMBED_ENV_TEST', nil) return os.getenv('MAHINA_EMBED_ENV_TEST'), os.environ().MAHINA_EMBED_ENV_TEST", "t").unwrap();
     assert_eq!(out, vec![Value::Nil, Value::Nil]);
+}
+// ---- the debugger (doc 86 §9.4) ---------------------------------------------
+
+fn dap_frame(seq: u32, command: &str, args: &str) -> Vec<u8> {
+    let body = format!("{{\"seq\":{seq},\"type\":\"request\",\"command\":\"{command}\",\"arguments\":{args}}}");
+    format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+/// A client behind the host's own transport: what the adapter writes is
+/// logged, a `stopped` event queues a `continue`, and `wait` feeds what is
+/// queued, or says the client is gone.
+struct ScriptedClient {
+    feeder: Arc<Mutex<Option<Feeder>>>,
+    pending: Vec<u8>,
+    log: Arc<Mutex<Vec<String>>>,
+    seq: u32,
+}
+
+impl Transport for ScriptedClient {
+    fn wait(&mut self) -> bool {
+        if self.pending.is_empty() {
+            return true;
+        }
+        let f = self.feeder.lock().unwrap();
+        f.as_ref().unwrap().feed(&self.pending).unwrap();
+        self.pending.clear();
+        false
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if text.contains("\"event\":\"stopped\"") {
+            self.seq += 1;
+            self.pending.extend(dap_frame(self.seq, "continue", "{}"));
+        }
+        self.log.lock().unwrap().push(text);
+    }
+}
+
+#[test]
+fn debugger_stops_at_a_breakpoint_over_the_hosts_transport() {
+    let vm = Vm::new().unwrap();
+    vm.eval("function work()\n    local a = 1\n    return a + 1\nend\n", "main.mah").unwrap();
+    let feeder = Arc::new(Mutex::new(None));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let client = ScriptedClient { feeder: feeder.clone(), pending: Vec::new(), log: log.clone(), seq: 100 };
+    let dbg = Debugger::attach(&vm, client, "/src").unwrap();
+    let f = dbg.feeder().unwrap();
+    *feeder.lock().unwrap() = Some(f.clone());
+
+    // The client's reader is another thread.
+    let reader = f.clone();
+    std::thread::spawn(move || {
+        let mut bytes = dap_frame(1, "initialize", "{}");
+        bytes.extend(dap_frame(2, "attach", "{}"));
+        bytes.extend(dap_frame(3, "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3}]}"));
+        bytes.extend(dap_frame(4, "configurationDone", "{}"));
+        reader.feed(&bytes).unwrap();
+    })
+    .join()
+    .unwrap();
+    dbg.poll().unwrap();
+
+    let work = vm.global("work").unwrap().as_function().unwrap().clone();
+    let r: i64 = work.call(()).unwrap();
+    assert_eq!(r, 2);
+    let joined = log.lock().unwrap().join("\n");
+    assert!(joined.contains("\"event\":\"stopped\""), "{joined}");
+    assert!(joined.contains("\"command\":\"continue\""), "{joined}");
+
+    *feeder.lock().unwrap() = None;
+    drop(dbg);
+    assert!(log.lock().unwrap().last().unwrap().contains("\"event\":\"terminated\""));
+    // A feeder that outlives its debugger is refused, not dangling.
+    assert!(matches!(f.feed(b"x"), Err(Error::Api(_))));
+    assert!(matches!(f.close(), Err(Error::Api(_))));
+}
+
+fn read_frame(s: &mut std::net::TcpStream) -> Option<String> {
+    use std::io::Read;
+    let mut header = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header.ends_with(b"\r\n\r\n") {
+        match s.read(&mut byte) {
+            Ok(1) => header.push(byte[0]),
+            _ => return None,
+        }
+    }
+    let text = String::from_utf8(header).unwrap();
+    let n: usize = text.trim_start_matches("Content-Length: ").trim_end().parse().unwrap();
+    let mut body = vec![0u8; n];
+    s.read_exact(&mut body).ok()?;
+    Some(String::from_utf8(body).unwrap())
+}
+
+#[test]
+fn debugger_over_tcp_serves_a_client_and_tells_it_on_drop() {
+    use std::io::Write;
+    let vm = Vm::new().unwrap();
+    let (dbg, port) = Debugger::attach_tcp(&vm, 0, "/src").unwrap();
+    assert_ne!(port, 0);
+    assert!(matches!(dbg.feeder(), Err(Error::Api(_))));
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(&dap_frame(1, "initialize", "{}")).unwrap();
+    // The helper's reader feeds on its own thread; the host polls from its
+    // loop, here until the response is there.
+    s.set_nonblocking(true).unwrap();
+    let mut peek = [0u8; 1];
+    let mut tries = 0;
+    loop {
+        dbg.poll().unwrap();
+        match s.peek(&mut peek) {
+            Ok(n) if n > 0 => break,
+            _ => {}
+        }
+        tries += 1;
+        assert!(tries < 10_000, "no response from the debugger");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    s.set_nonblocking(false).unwrap();
+    assert!(read_frame(&mut s).unwrap().contains("\"command\":\"initialize\""));
+    assert!(read_frame(&mut s).unwrap().contains("\"event\":\"initialized\""));
+    drop(dbg);
+    assert!(read_frame(&mut s).unwrap().contains("\"event\":\"terminated\""));
+    assert!(read_frame(&mut s).is_none());
+}
+
+#[test]
+fn a_debugger_dropped_inside_a_callback_is_detached() {
+    let vm = Vm::new().unwrap();
+    vm.register_fn("attach_and_drop", |vm, _| {
+        let (dbg, _) = Debugger::attach_tcp(vm, 0, "").map_err(|e| e.to_string())?;
+        drop(dbg);
+        Ok(vec![])
+    })
+    .unwrap();
+    vm.eval("attach_and_drop()", "main.mah").unwrap();
+    // The handle is gone: a new debugger attaches, and the VM drops.
+    let (dbg, _) = Debugger::attach_tcp(&vm, 0, "").unwrap();
+    drop(dbg);
 }

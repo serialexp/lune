@@ -53,6 +53,7 @@ use std::mem::MaybeUninit;
 use std::os::raw::{c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use mahina_sys as sys;
 
@@ -1607,6 +1608,166 @@ impl Function {
 }
 
 // ---------------------------------------------------------------------------
+// debugging (doc 86 §9.4)
+// ---------------------------------------------------------------------------
+
+/// The host's side of a debug client's connection, for
+/// [`Debugger::attach`]. Both methods run on the VM's thread, while the
+/// program is stopped or a message goes out; the client's bytes come in
+/// through a [`Feeder`], on any thread.
+pub trait Transport: 'static {
+    /// Block until bytes were fed or the connection closed. `true` when the
+    /// client is gone.
+    fn wait(&mut self) -> bool;
+    /// Bytes for the client: one framed DAP message.
+    fn write(&mut self, bytes: &[u8]);
+}
+
+/// The handle a [`Feeder`] feeds, or null once the debugger is detached.
+struct FeedSlot(*mut sys::mh_debug);
+
+// SAFETY: `mh_debug_feed` and `mh_debug_close` may run on any thread (doc
+// 86 §9.4), and the slot is only read under its mutex, which the detach
+// takes before the handle goes.
+unsafe impl Send for FeedSlot {}
+
+/// A debug client attached to a [`Vm`] (doc 86 §9.4). It borrows the VM,
+/// so the VM outlives it. Serve the client's first message, and anything it
+/// sends while the program is idle, with [`Debugger::poll`]; while guest
+/// code runs and while it is stopped, requests are served from inside the
+/// call the host is making.
+///
+/// Dropping it detaches. Dropped inside a host callback while its session
+/// is in use, the session ends at once (as if the client had gone) and the
+/// handle is freed when the host's outermost call returns. Either way the
+/// transport is never called again and every [`Feeder`] reports
+/// [`Error::Api`].
+pub struct Debugger<'vm> {
+    vm: &'vm Vm,
+    raw: *mut sys::mh_debug,
+    feed: Option<Arc<Mutex<FeedSlot>>>,
+    /// Owned here, pointed to by the handle's userdata; dropped after the
+    /// detach, which promises no further call.
+    _transport: Option<Box<Box<dyn Transport>>>,
+}
+
+impl<'vm> Debugger<'vm> {
+    /// Attach over the host's own transport. Bytes from the client go in
+    /// through [`Debugger::feeder`]. `source_root` is the directory a
+    /// client's paths are relative to (chunk names resolve against it).
+    pub fn attach<T: Transport>(vm: &'vm Vm, transport: T, source_root: &str) -> Result<Debugger<'vm>> {
+        let mut boxed: Box<Box<dyn Transport>> = Box::new(Box::new(transport));
+        let opts = sys::mh_debug_opts {
+            wait: Some(debug_wait_trampoline),
+            write: Some(debug_write_trampoline),
+            userdata: (&mut *boxed as *mut Box<dyn Transport>).cast(),
+            source_root: sys::mh_str::from_slice(source_root.as_bytes()),
+        };
+        let mut raw: *mut sys::mh_debug = std::ptr::null_mut();
+        vm.inner.status(unsafe { sys::mh_debug_attach(vm.inner.raw, &opts, &mut raw) })?;
+        Ok(Debugger {
+            vm,
+            raw,
+            feed: Some(Arc::new(Mutex::new(FeedSlot(raw)))),
+            _transport: Some(boxed),
+        })
+    }
+
+    /// Attach with the built-in transport: a listener on 127.0.0.1:`port`
+    /// (0 lets the OS pick), whose own threads accept and feed. Returns the
+    /// bound port. The newest connection wins.
+    pub fn attach_tcp(vm: &'vm Vm, port: u16, source_root: &str) -> Result<(Debugger<'vm>, u16)> {
+        let mut raw: *mut sys::mh_debug = std::ptr::null_mut();
+        let mut bound: u16 = 0;
+        let st = unsafe {
+            sys::mh_debug_attach_tcp(vm.inner.raw, port, sys::mh_str::from_slice(source_root.as_bytes()), &mut bound, &mut raw)
+        };
+        vm.inner.status(st)?;
+        Ok((Debugger { vm, raw, feed: None, _transport: None }, bound))
+    }
+
+    /// Serve what the client sent while the VM was idle. A client's first
+    /// message is served only here. Call it from the host's loop.
+    pub fn poll(&self) -> Result<()> {
+        self.vm.inner.status(unsafe { sys::mh_debug_poll(self.raw) })
+    }
+
+    /// A handle for the thread that reads the client's bytes. A TCP
+    /// debugger feeds itself and has none.
+    pub fn feeder(&self) -> Result<Feeder> {
+        match &self.feed {
+            Some(slot) => Ok(Feeder { slot: slot.clone() }),
+            None => Err(Error::Api("a TCP debugger feeds itself".into())),
+        }
+    }
+}
+
+impl Drop for Debugger<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.feed {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).0 = std::ptr::null_mut();
+        }
+        // Frees the handle now, or (inside a callback, with the session in
+        // use) ends the session now and frees it at the outermost exit.
+        unsafe {
+            let _ = sys::mh_debug_detach(self.raw);
+        }
+    }
+}
+
+/// Feeds a [`Debugger`] the client's bytes, from any thread. Cheap to
+/// clone. Once the debugger is gone every call returns [`Error::Api`].
+#[derive(Clone)]
+pub struct Feeder {
+    slot: Arc<Mutex<FeedSlot>>,
+}
+
+impl Feeder {
+    /// Bytes of the client's stream, however they are split. Never blocks:
+    /// [`Error::Api`] when the queue (16MB) has no room for them, and none
+    /// were taken.
+    pub fn feed(&self, bytes: &[u8]) -> Result<()> {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.0.is_null() {
+            return Err(Error::Api("the debugger is detached".into()));
+        }
+        match unsafe { sys::mh_debug_feed(slot.0, bytes.as_ptr(), bytes.len()) } {
+            sys::MH_OK => Ok(()),
+            sys::MH_ERR_OOM => Err(Error::Oom),
+            _ => Err(Error::Api("the debug queue is full".into())),
+        }
+    }
+
+    /// The connection ended: what it sent and was not served is dropped,
+    /// and the next feed starts a new one.
+    pub fn close(&self) -> Result<()> {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.0.is_null() {
+            return Err(Error::Api("the debugger is detached".into()));
+        }
+        unsafe {
+            let _ = sys::mh_debug_close(slot.0);
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn debug_wait_trampoline(userdata: *mut c_void) -> c_int {
+    let t = &mut *(userdata as *mut Box<dyn Transport>);
+    // A panic is a client gone: it never unwinds into the VM.
+    match catch_unwind(AssertUnwindSafe(|| t.wait())) {
+        Ok(gone) => gone as c_int,
+        Err(_) => 1,
+    }
+}
+
+unsafe extern "C" fn debug_write_trampoline(userdata: *mut c_void, bytes: *const u8, len: usize) {
+    let t = &mut *(userdata as *mut Box<dyn Transport>);
+    let bytes = if len == 0 { &[][..] } else { std::slice::from_raw_parts(bytes, len) };
+    let _ = catch_unwind(AssertUnwindSafe(|| t.write(bytes)));
+}
+
+// ---------------------------------------------------------------------------
 // helpers for stateful callbacks
 // ---------------------------------------------------------------------------
 
@@ -1627,5 +1788,13 @@ mod tests {
         // intent; if someone adds an unsafe Send impl, review it hard.
         fn assert_not_impl<T: ?Sized>() {}
         assert_not_impl::<Vm>();
+    }
+
+    #[test]
+    fn a_feeder_crosses_threads() {
+        // Doc 86 §9.4: the client's reader is another thread. A `Debugger`
+        // borrows its `Vm` and stays on the VM's thread with it.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Feeder>();
     }
 }

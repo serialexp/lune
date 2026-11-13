@@ -194,7 +194,11 @@ everything inside them is checked.
       tests: the "tcp" tests of `capi_debug_test.zig` (a client, the
       newest-wins reconnect, five framings dropped, a reader waiting for
       room), and the C smoke test.
-    - [ ] The Rust `Debugger` and its feeder.
+    - [x] The Rust `Debugger` and its feeder (`mahina::Debugger`,
+      `Feeder`, `Transport`); tests: the debugger tests of
+      `embed/rust/mahina/tests/integration.rs` (a breakpoint stop over
+      the host's transport, a TCP client told on drop, a drop inside a
+      callback), and `a_feeder_crosses_threads`.
     - [ ] Zed's attach configuration.
   - [ ] **P6b — host function flags.** Pure, effect or barrier, and the
     session's native registry.
@@ -1810,6 +1814,16 @@ looks like: Zed reports the refused connection, or times out on
   handle.
 - **API.** `MH_TERMINATED` maps to `Error::Terminated`, and `attach_tcp`
   returns the bound port.
+
+**As built** (2026-11-14). `Debugger::attach(vm, transport, root)` takes
+a `Transport` (`wait`, `write`), and `Debugger::attach_tcp(vm, port,
+root)` returns `(Debugger, u16)`. A TCP debugger has no feeder:
+`feeder()` returns `Error::Api`. A panic in the transport is contained at
+the boundary: in `wait` it counts as the client gone, in `write` the
+bytes are lost. `Drop` takes the feeder's lock to mark it dead, then
+calls `mh_debug_detach`, which defers on its own when the VM is busy
+(§9.4's pump, "As built"), so the wrapper keeps no list of handles to
+retry.
 
 #### Tests and budget
 
