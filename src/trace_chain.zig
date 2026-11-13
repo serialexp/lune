@@ -914,7 +914,7 @@ pub fn silentCellOwner(self: *TraceState, cell_addr: u64) ?SilentCellOwner {
     // Doc 88 §7.2: the metadata names its set's index and its phase; prove
     // the address is that set's own cell, instead of scanning every
     // published edge.
-    const md: *const nativegen.SilentExitMetadata = @ptrFromInt(cell_addr);
+    const md: *const nativegen.SilentExitMetadata = @ptrFromInt(@as(usize, @intCast(cell_addr)));
     const phys = &self.registry.native_physical;
     const idx = phys.metadataSetIndex(md) orelse return null;
     return .{ .set = &phys.promotedSets()[idx], .phase = md.phase };

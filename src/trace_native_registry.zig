@@ -514,7 +514,7 @@ pub const NativePhysicalRegistry = struct {
         var sorted = true;
         var addr = head;
         while (addr != 0) {
-            const md: *nativegen.SilentExitMetadata = @ptrFromInt(addr);
+            const md: *nativegen.SilentExitMetadata = @ptrFromInt(@as(usize, @intCast(addr)));
             const idx = self.metadataSetIndex(md) orelse
                 @panic("silent touched chain: metadata is not a live set's cell");
             if (edges == self.published_edge_count)

@@ -387,8 +387,11 @@ pub const SilentExitMetadata = extern struct {
 
 comptime {
     // The epilogue addresses `touched_next` by offset; the fields before it
-    // are the frozen B-3a transport.
-    std.debug.assert(@offsetOf(SilentExitMetadata, "touched_next") == 5 * @sizeOf(u64));
+    // are the frozen B-3a transport. Two of them are pointers, so the pin
+    // holds where native code reads the struct (64-bit targets); a 32-bit
+    // build (wasm) never runs native code.
+    if (@sizeOf(usize) == 8)
+        std.debug.assert(@offsetOf(SilentExitMetadata, "touched_next") == 5 * @sizeOf(u64));
 }
 
 /// `exit_side` (doc 56 Phase 6): the silent switch of an exit adapter. Its
