@@ -720,7 +720,7 @@ fn expectLinearTeardown(n: usize) !void {
         cyc.* = try promoteB3Cycle(&state, proto, @intCast(1 + 3 * i), key);
         made += 1;
         state.registry.native_physical.parkPromotionProof(key.region_id, cyc.edges);
-        try state.provenance_edges.append(gpa, .{ .parent_id = cyc.guard.id, .exit_instr = 5, .child_id = cyc.done.id });
+        try state.addProvenanceEdge(.{ .parent_id = cyc.guard.id, .exit_instr = 5, .child_id = cyc.done.id });
     }
     const np = &state.registry.native_physical;
     try testing.expectEqual(n, np.promoted_sets.items.len);
@@ -2413,20 +2413,20 @@ test "C' parked proof: clean region_close parks; next activation publishes it re
     state.demoteAllSets();
 }
 
-test "doc 88 P3: with every resident slot taken, a parked proof re-promotes activation-scoped as before" {
+test "doc 88 P6: with more resident sets live than the old cap of eight, a parked proof still publishes resident" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
     defer state.deinit();
-    const cap = TraceState.RESIDENT_SET_CAP;
+    const others = 9;
     var code: [4]Instr = @splat(Instr.op0(.halt));
-    var protos: [cap]Proto = undefined;
+    var protos: [others]Proto = undefined;
     for (&protos, 0..) |*p, i| {
         p.* = .{ .id = @intCast(1940 + i), .code = &code, .name = "d88-p3-fill", .num_registers = 2 };
         try d88Span(&state, try d88Cycle(&state, p, @intCast(400 + 2 * i), 70 + i), 5000 + 10 * i);
     }
     const phys = &state.registry.native_physical;
-    try testing.expectEqual(cap, phys.resident_set_count);
+    try testing.expectEqual(@as(usize, others), phys.resident_set_count);
 
     const proto = Proto{ .id = 1960, .code = &code, .name = "d88-p3-parked", .num_registers = 2 };
     const c = try d88Cycle(&state, &proto, 480, 90);
@@ -2448,11 +2448,12 @@ test "doc 88 P3: with every resident slot taken, a parked proof re-promotes acti
     try openFrozenActivation(&state, key2);
     var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
     state.considerSilentPromotion(b3FullYieldedLedger(c.a, c.b, &buf));
-    try testing.expectEqual(@as(u64, 1), state.silent_parked_reuses);
-    try testing.expectEqual(@as(u64, 0), state.silent_parked_residents);
-    try testing.expectEqual(cap, phys.resident_set_count);
-    try testing.expectEqual(@as(usize, 1), phys.activation_set_count);
-    try testing.expect(!state.region_policy.region_defs.getPtr(c.rid).?.resident);
+    try testing.expectEqual(@as(u64, 0), state.silent_parked_reuses);
+    try testing.expectEqual(@as(u64, 1), state.silent_parked_residents);
+    try testing.expectEqual(@as(usize, others + 1), phys.resident_set_count);
+    try testing.expectEqual(@as(usize, 0), phys.activation_set_count);
+    try testing.expect(state.region_policy.region_defs.getPtr(c.rid).?.resident);
+    try testing.expect(phys.regionHasResidentSet(c.rid));
     state.demoteAllSets();
 }
 
@@ -2623,15 +2624,16 @@ fn d88Span(state: *TraceState, c: D88Cycle, activation: u64) !void {
     state.considerSilentPromotion(b3FullYieldedLedger(c.a, c.b, &buf));
 }
 
-test "doc 88 P2: resident sets up to the cap survive each other's rebuilds; the next region holds until a slot frees" {
+test "doc 88 P2/P6: resident sets survive each other's rebuilds, with no cap on how many" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
     defer state.deinit();
-    const cap = TraceState.RESIDENT_SET_CAP;
+    // More than the eight Phase 2 allowed.
+    const n = 12;
     var code: [4]Instr = @splat(Instr.op0(.halt));
-    var protos: [cap + 1]Proto = undefined;
-    var cycles: [cap + 1]D88Cycle = undefined;
+    var protos: [n]Proto = undefined;
+    var cycles: [n]D88Cycle = undefined;
     for (&protos, &cycles, 0..) |*p, *c, i| {
         p.* = .{ .id = @intCast(1900 + i), .code = &code, .name = "d88-cap", .num_registers = 2 };
         c.* = try d88Cycle(&state, p, @intCast(100 + 2 * i), 30 + i);
@@ -2639,30 +2641,23 @@ test "doc 88 P2: resident sets up to the cap survive each other's rebuilds; the 
     const phys = &state.registry.native_physical;
     // Each publication rebuilds the receipt maps. The sets already resident
     // are re-proved, not demoted, so the count only grows.
-    for (cycles[0..cap], 0..) |c, i| {
+    for (&cycles, 0..) |c, i| {
         try d88Span(&state, c, 1000 + 10 * i);
         try testing.expectEqual(i + 1, phys.resident_set_count);
         try testing.expect(state.region_policy.region_defs.getPtr(c.rid).?.resident);
+        try testing.expect(phys.regionHasResidentSet(c.rid));
     }
-    try testing.expectEqual(@as(u64, cap), state.silent_spanning_residents);
+    try testing.expectEqual(@as(u64, n), state.silent_spanning_residents);
     try testing.expectEqual(@as(u64, 0), phys.silent_demotion_reasons.trace_invalidation);
-
-    // The ninth region's spanning streak holds while every slot is taken.
-    const extra = cycles[cap];
-    const rejects_before = state.silent_rejects.resident_occupied;
-    try d88Span(&state, extra, 2000);
-    try testing.expectEqual(cap, phys.resident_set_count);
-    try testing.expect(state.silent_rejects.resident_occupied > rejects_before);
-    try testing.expect(!state.region_policy.region_defs.getPtr(extra.rid).?.resident);
 
     // An explicit rebuild keeps every resident set.
     state.rebuildRegions();
-    try testing.expectEqual(cap, phys.resident_set_count);
+    try testing.expectEqual(@as(usize, n), phys.resident_set_count);
 
     // Invalidating one resident region demotes only its set (it fails the
     // resident proof); the others survive, and the notice wakes the region.
     state.invalidateRegion(cycles[2].rid);
-    try testing.expectEqual(cap - 1, phys.resident_set_count);
+    try testing.expectEqual(@as(usize, n - 1), phys.resident_set_count);
     try testing.expect(!phys.regionHasResidentSet(cycles[2].rid));
     try testing.expect(phys.regionHasResidentSet(cycles[3].rid));
     try testing.expect(!state.region_policy.region_defs.getPtr(cycles[2].rid).?.resident);
@@ -2671,13 +2666,9 @@ test "doc 88 P2: resident sets up to the cap survive each other's rebuilds; the 
     // revalidation.
     state.region_policy.region_defs.getPtr(cycles[4].rid).?.topology = .vanished;
     state.revalidateResidentSets();
-    try testing.expectEqual(cap - 2, phys.resident_set_count);
+    try testing.expectEqual(@as(usize, n - 2), phys.resident_set_count);
     try testing.expect(!phys.regionHasResidentSet(cycles[4].rid));
-
-    // A freed slot takes the waiting region at its next spanning streak.
-    try d88Span(&state, extra, 2100);
-    try testing.expectEqual(cap - 1, phys.resident_set_count);
-    try testing.expect(phys.regionHasResidentSet(extra.rid));
+    try testing.expect(phys.regionHasResidentSet(cycles[n - 1].rid));
     state.demoteAllSets();
     try testing.expectEqual(@as(usize, 0), phys.resident_set_count);
 }
@@ -2765,8 +2756,9 @@ test "doc 88 P2: an overflowing demotion notice wakes every resident region whos
     // of notices for regions that do not exist.
     try installB3PromotionRegion(&state, .{ .region_id = gone.rid, .activation = 4100 }, &.{ gone.a, gone.b });
     state.region_policy.region_defs.getPtr(gone.rid).?.resident = true;
-    for (&phys.resident_demotion_notices, 0..) |*n, i| n.* = @enumFromInt(900 + i);
-    phys.resident_demotion_notice_len = TraceState.RESIDENT_SET_CAP;
+    try phys.resident_demotion_notices.ensureTotalCapacity(gpa, 4);
+    while (phys.resident_demotion_notices.items.len < phys.resident_demotion_notices.capacity)
+        phys.resident_demotion_notices.appendAssumeCapacity(@enumFromInt(900 + phys.resident_demotion_notices.items.len));
     phys.resident_demotion_overflow = true;
     state.pending_region_rebuild = false;
     state.syncNativeInvalidation();
@@ -3421,7 +3413,7 @@ test "doc 52 P0: recurrence owner resolution and cheap match pick the minimum Re
     }
 }
 
-test "doc 52 P1: threshold promotes a RESIDENT set — dormant region, exempt metadata, occupied hold, demotion notice" {
+test "doc 52 P1: threshold promotes a RESIDENT set — dormant region, exempt metadata, owned hold, demotion notice" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
@@ -3492,7 +3484,7 @@ test "doc 52 P1: threshold promotes a RESIDENT set — dormant region, exempt me
     // counter.
     state.considerSilentPromotion(&burst);
     try testing.expectEqual(@as(usize, 1), state.registry.native_physical.promotedSets().len);
-    try testing.expectEqual(@as(u64, 1), state.silent_rejects.resident_occupied);
+    try testing.expectEqual(@as(u64, 1), state.silent_rejects.region_owned);
     try testing.expectEqual(@as(u8, 5), state.region_policy.region_defs.get(key.region_id).?.recurrence_streak);
 
     // Any demotion funnel resets the proof through the notice channel: a
@@ -3570,8 +3562,7 @@ test "doc 52 P1: resident slot accounting; per-RegionId dual-key backstop; mixed
 
     // Per-RegionId dual-key backstop: an ACTIVATION key for resident-owned
     // rid 3 is rejected across keyings. A RESIDENT key for a third region
-    // passes the slot check (doc 88 §3.4: `RESIDENT_SET_CAP` slots; the cap
-    // has its own test) and stops at exit ownership.
+    // stops at exit ownership (doc 88 §7.3: there is no cap on resident sets).
     try testing.expectError(error.PromotionRegionIdOwned, state.registry.native_physical.checkPromotable(
         edges9,
         .{ .region_id = key3.region_id, .activation = 42 },

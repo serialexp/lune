@@ -59,7 +59,6 @@ const cloneRegionBridges = trace_mod.cloneRegionBridges;
 const RegionSetBuilder = trace_mod.RegionSetBuilder;
 const programPointLess = trace_mod.programPointLess;
 const programPointsEqual = trace_mod.programPointsEqual;
-const PROVENANCE_VERDICT_CAP = trace_mod.TraceState.PROVENANCE_VERDICT_CAP;
 const PromotedEdge = trace_mod.PromotedEdge;
 const ObserverSpan = trace_mod.ObserverSpan;
 const RegionClassifier = trace_mod.RegionClassifier;
@@ -1026,8 +1025,34 @@ noinline fn drainProvenanceArmsScan(self: *TraceState) void {
     self.provenance_drain_episode = self.liveEpisodeProto();
 }
 
+/// Doc 88 §7.3: size the provenance buffers for `extra_edges` more promoted
+/// edges than are published now. A native call's verdicts are at most one
+/// staged per promoted edge plus the reporting suffix's L − 1 (each needs a
+/// following row), so (published edges + `LEDGER_CAP`) suffices for both
+/// buffers. Runs at publication and at a provenance-edge insert — safe
+/// points where OOM fails closed — never during a call or a drain; the
+/// buffers keep their contents, though no capture is waiting at either.
+pub fn ensureProvenanceCapacity(self: *TraceState, extra_edges: usize) !void {
+    if (std.debug.runtime_safety) std.debug.assert(!self.provenance_window_open);
+    const need = self.registry.native_physical.published_edge_count + extra_edges + trace_exec.LEDGER_CAP;
+    try self.silent_provenance.ensureTotalCapacity(self.gpa, need);
+    if (self.provenance_verdicts.len < need) {
+        // Grow geometrically so a run of publications reallocates O(log n)
+        // times.
+        const cap = @max(need, self.provenance_verdicts.len * 2);
+        self.provenance_verdicts = try self.gpa.realloc(self.provenance_verdicts, cap);
+    }
+}
+
+/// Record a hotexit-provenance relation. The only insert path: a verdict
+/// needs an edge, so reserving here covers every ordinary capture.
+pub fn addProvenanceEdge(self: *TraceState, edge: ProvenanceEdge) !void {
+    try self.ensureProvenanceCapacity(0);
+    try self.provenance_edges.append(self.gpa, edge);
+}
+
 /// Capture complete-ledger verdicts before replay can defer/disarm the
-/// physical registry. The CAP-sized output is fixed storage: no allocation.
+/// physical registry. `out` is reserved storage: no allocation.
 pub fn captureProvenanceVerdicts(
     self: *const TraceState,
     entries: []const trace_exec.LedgerEntry,
@@ -1179,16 +1204,15 @@ pub fn stageSilentSiblingProvenance(
     for (self.provenance_edges.items) |prov| {
         if (prov.parent_id != edge.parent.id or prov.exit_instr != edge.exit or
             prov.child_id != edge.child.id) continue;
-        if (self.silent_provenance_len == self.silent_provenance.len)
+        if (self.silent_provenance.items.len == self.silent_provenance.capacity)
             @panic("stageSilentSiblingProvenance: evidence capacity exceeded");
-        self.silent_provenance[self.silent_provenance_len] = .{
+        self.silent_provenance.appendAssumeCapacity(.{
             .parent_id = prov.parent_id,
             .exit_instr = prov.exit_instr,
             .child_id = prov.child_id,
             .saw_productive = productive,
             .saw_return_without_progress = returned_to_parent and !productive,
-        };
-        self.silent_provenance_len += 1;
+        });
         return;
     }
 }
@@ -1207,14 +1231,16 @@ pub fn stageSilentSuffixProvenance(
         if (e.kind.commitsGuestWork()) break true;
     } else false;
     if (entries[entries.len - 1].cum > initial_cum or suffix_commits) {
-        for (self.silent_provenance[0..self.silent_provenance_len]) |*evidence|
+        for (self.silent_provenance.items) |*evidence|
             evidence.saw_productive = true;
     }
-    var suffix: [PROVENANCE_VERDICT_CAP]ProvenanceVerdict = undefined;
+    // An ordinary capture over at most `LEDGER_CAP` rows yields at most
+    // `LEDGER_CAP - 1` verdicts.
+    var suffix: [trace_exec.LEDGER_CAP]ProvenanceVerdict = undefined;
     const suffix_len = self.captureProvenanceVerdicts(entries, initial_cum, &suffix);
     for (suffix[0..suffix_len]) |verdict| {
         var found = false;
-        for (self.silent_provenance[0..self.silent_provenance_len]) |*evidence| {
+        for (self.silent_provenance.items) |*evidence| {
             if (evidence.parent_id != verdict.parent_id or evidence.exit_instr != verdict.exit_instr or
                 evidence.child_id != verdict.child_id) continue;
             found = true;
@@ -1222,16 +1248,15 @@ pub fn stageSilentSuffixProvenance(
             break;
         }
         if (!found) {
-            if (self.silent_provenance_len == self.silent_provenance.len)
+            if (self.silent_provenance.items.len == self.silent_provenance.capacity)
                 @panic("stageSilentSuffixProvenance: evidence capacity exceeded");
-            self.silent_provenance[self.silent_provenance_len] = .{
+            self.silent_provenance.appendAssumeCapacity(.{
                 .parent_id = verdict.parent_id,
                 .exit_instr = verdict.exit_instr,
                 .child_id = verdict.child_id,
                 .saw_productive = verdict.action == .reset,
                 .saw_return_without_progress = verdict.action == .strike,
-            };
-            self.silent_provenance_len += 1;
+            });
         }
     }
 }

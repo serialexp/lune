@@ -1307,18 +1307,6 @@ pub fn compositeContinueProof(t: *const Trace, composite_ei: u32, flp: u32) bool
 }
 
 pub const PROMOTED_SET_CAP: usize = 16;
-pub const RESIDENT_SET_CAP = native_physical.RESIDENT_SET_CAP;
-// Doc 52 P1 (mixed support), widened by doc 88 §3.4: at most
-// `RESIDENT_SET_CAP + 1` sets are live at any native call — ≤1
-// activation-scoped (the entry sweep enforces it) + ≤`RESIDENT_SET_CAP`
-// resident (`checkPromotable`) — so up to (8 + 1) × 16 promoted phases can
-// contribute prefix relations. A 32-row reporting suffix can evidence at most
-// 31 distinct parent→child relations (each needs a following row), so the
-// merged maximum is 175. Allocate 176 by the natural component sum and keep
-// every overflow path release-panicking — the cap is an invariant, not a
-// truncation. The arrays are `undefined`-initialized with an explicit length
-// (`NativeCallProvenance`), so the size costs stack, not a write per walk.
-pub const PROVENANCE_VERDICT_CAP: usize = (RESIDENT_SET_CAP + 1) * PROMOTED_SET_CAP + trace_exec.LEDGER_CAP;
 
 pub const silentSiteAt = native_physical.silentSiteAt;
 
@@ -1737,6 +1725,7 @@ pub fn promoteSet(self: *TraceState, edges: []const PromotedEdge, region_key: Re
             return error.InvalidPromotionSet;
     }
 
+    try self.ensureProvenanceCapacity(edges.len);
     try self.registry.native_physical.promoteSet(edges, region_key, self.config.min_useful);
     if (comptime jitdbg.enabled) {
         if (self.config.debug_log) {
@@ -1776,6 +1765,7 @@ pub fn promoteResidentSet(self: *TraceState, edges: []const PromotedEdge, rid: R
     // Physical precedence first, exactly as the activation path orders it.
     try self.registry.native_physical.checkPromotable(edges, key);
     try residentProof(self, edges, rid, null);
+    try self.ensureProvenanceCapacity(edges.len);
     try self.registry.native_physical.promoteSet(edges, key, self.config.min_useful);
     if (comptime jitdbg.enabled) {
         if (self.config.debug_log) {
@@ -2098,8 +2088,8 @@ fn residentAuthorized(d: *const RegionDef) bool {
 }
 
 const SpanningOutcome = enum {
-    /// Nothing changed: every slot is taken, or the region cannot own a
-    /// resident set. The activation is still open.
+    /// Nothing changed: the region cannot own a resident set. The activation
+    /// is still open.
     held,
     published,
     /// The activation closed and the region was set to wake at the next
@@ -2115,12 +2105,6 @@ const SpanningOutcome = enum {
 /// post-walk drain tail, where dormant admission rebuilds too. A rejected
 /// publication puts the region back in the maps at the next drain.
 fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: RegionKey) SpanningOutcome {
-    const phys = &self.registry.native_physical;
-    if (!phys.residentSlotFree()) {
-        self.silent_rejects.resident_occupied +|= 1;
-        self.dbg("silent-consider: spanning streak held rid={d} (resident slots full)", .{@intFromEnum(key.region_id)});
-        return .held;
-    }
     const rid = key.region_id;
     const def = self.region_policy.region_defs.getPtr(rid) orelse return .held;
     if (!def.armable or def.tombstoned or def.dormant) return .held;
@@ -2130,7 +2114,6 @@ fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: 
     promoteResidentSet(self, edges, rid) catch |err| {
         switch (err) {
             error.PromotionRegionIdOwned => self.silent_rejects.region_id_owned +|= 1,
-            error.PromotionResidentOccupied => self.silent_rejects.resident_occupied +|= 1,
             error.PromotionRegionOwned => self.silent_rejects.region_owned +|= 1,
             else => self.silent_rejects.no_silent_site +|= 1,
         }
@@ -2228,17 +2211,14 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
             self.dbg("recurrence: probe-cap rid={d}", .{@intFromEnum(rid)});
             return;
         }
-        // Invariant 1 (doc 88 §3.4: `RESIDENT_SET_CAP` slots). Do NOTHING
-        // expensive while every slot is occupied — the saturating streak
-        // holds, and the first qualifying drain after an occupant demotes
-        // runs exactly one detector pass. (A live ACTIVATION set does not
-        // block — mixed support.)
-        // A region that already owns its resident set holds the same way.
-        if (!self.registry.native_physical.residentSlotFree() or
-            self.registry.native_physical.regionHasResidentSet(rid))
-        {
-            self.silent_rejects.resident_occupied +|= 1;
-            self.dbg("recurrence: threshold rid={d} held (resident slots full or owned)", .{@intFromEnum(rid)});
+        // A region that already owns its resident set does NOTHING
+        // expensive: the saturating streak holds, and the first qualifying
+        // drain after the set demotes runs exactly one detector pass. (A
+        // live ACTIVATION set does not block — mixed support.) Doc 88 §7.3:
+        // there is no cap on resident sets, so no other region holds this.
+        if (self.registry.native_physical.regionHasResidentSet(rid)) {
+            self.silent_rejects.region_owned +|= 1;
+            self.dbg("recurrence: threshold rid={d} held (resident set owned)", .{@intFromEnum(rid)});
             return;
         }
         // Threshold probe: charged win-or-lose, same rule as owner resolution
@@ -2270,7 +2250,6 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
         promoteResidentSet(self, edges, rid) catch |err| {
             switch (err) {
                 error.PromotionRegionIdOwned => self.silent_rejects.region_id_owned +|= 1,
-                error.PromotionResidentOccupied => self.silent_rejects.resident_occupied +|= 1,
                 error.PromotionRegionOwned => self.silent_rejects.region_owned +|= 1,
                 else => self.silent_rejects.no_silent_site +|= 1,
             }

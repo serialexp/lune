@@ -6,14 +6,15 @@
 -- streak spans calls. These modes push on the edges of that:
 --
 --   many K     — K distinct per-call cycles (one `load`ed proto each) called
---                round-robin. With K above RESIDENT_SET_CAP (8) the extra
---                streaks are held: they must cost a bounded probe, never
+--                round-robin. There is no cap on resident sets (doc 88 §7.3):
+--                every one goes resident, and a burst pays only for the sets
+--                it fired, so the cost per call must stay flat in K. No
 --                promote/demote churn.
---   phase      — eight per-call cycles fill every resident slot, then the
---                program moves on to eight different ones and never calls
---                the first eight again. Until disuse eviction frees their
---                slots the new streaks are held; afterwards they must go
---                resident, so the second phase runs at the first one's speed.
+--   phase      — eight per-call cycles go resident, then the program moves
+--                on to eight different ones and never calls the first eight
+--                again. The new ones go resident too, so the second phase
+--                runs at the first one's speed; disuse eviction later
+--                reclaims the first phase's sets.
 --   alternate  — one function whose branch pattern alternates between
 --                calls (residues 0 <-> 1, then 0 <-> 2). Both patterns are
 --                edges of the same armed sibling cycle, so one set covers

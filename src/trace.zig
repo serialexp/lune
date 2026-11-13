@@ -835,10 +835,6 @@ const PromotionRejects = struct {
     /// sentinel/real dual-key backstop. Near-impossible in practice (resident
     /// regions are dormant and never open activations); fail-closed.
     region_id_owned: u64 = 0,
-    /// Doc 52 P1 invariant 1: resident promotion refused because the single
-    /// global resident slot is occupied by another region's set. The streak
-    /// holds saturating until the occupant demotes.
-    resident_occupied: u64 = 0,
 };
 
 const PromotionDemotions = struct {
@@ -1490,8 +1486,17 @@ pub const TraceState = struct {
     silent_hops_total: u64 = 0,
     /// One-call staging for sibling provenance. Silent prefix evidence is
     /// merged with the reporting suffix before one final verdict is applied.
-    silent_provenance: [PROVENANCE_VERDICT_CAP]SilentProvenanceEvidence = undefined,
-    silent_provenance_len: usize = 0,
+    /// Doc 88 §7.3: capacity is reserved by `ensureProvenanceCapacity` at
+    /// every publication and provenance-edge insert, never during a call.
+    silent_provenance: std.ArrayListUnmanaged(SilentProvenanceEvidence) = .empty,
+    /// Doc 88 §7.3: the one native call's captured verdicts, between its
+    /// capture and its settlement (`NativeCallProvenance.len` of them).
+    /// Windows never nest, so one buffer serves every origin. Same
+    /// reservation as `silent_provenance`.
+    provenance_verdicts: []ProvenanceVerdict = &.{},
+    /// Safety builds only: a capture is waiting for its settlement. Capture
+    /// and reservation check it is clear.
+    provenance_window_open: bool = false,
     /// A-viii (doc 17 §A8 step 8): the high-water mark of `armed_links.len` — the
     /// most handoff edges ever armed SIMULTANEOUSLY. The per-kind arm counters are
     /// lifetime totals, so they cannot distinguish "the three edges of the outer
@@ -2297,7 +2302,7 @@ pub const TraceState = struct {
                 self.region_policy.arrival_entry_regions.count(),
                 self.region_policy.region_defs.count(),
             });
-            jitdbg.log("  silent rejects: bridge={d} region={d} open={d} child-mismatch={d} no-silent-site={d} cap={d} region-owned={d} rid-owned={d} resident-occupied={d}", .{
+            jitdbg.log("  silent rejects: bridge={d} region={d} open={d} child-mismatch={d} no-silent-site={d} cap={d} region-owned={d} rid-owned={d}", .{
                 self.silent_rejects.bridge_member,
                 self.silent_rejects.region_mismatch,
                 self.silent_rejects.open_chain,
@@ -2306,7 +2311,6 @@ pub const TraceState = struct {
                 self.silent_rejects.cap,
                 self.silent_rejects.region_owned,
                 self.silent_rejects.region_id_owned,
-                self.silent_rejects.resident_occupied,
             });
             jitdbg.log("  silent demotions: activation={d} region-close={d} slot={d} trace={d} teardown={d} unfreeze={d} growth={d} disuse={d}", .{
                 self.registry.native_physical.silent_demotion_reasons.activation,
@@ -2382,9 +2386,7 @@ pub const TraceState = struct {
         // longer exists is dropped.
         const phys = &self.registry.native_physical;
         if (!phys.residentDemotionNoticePending()) return;
-        var notices: [native_physical.RESIDENT_SET_CAP]RegionId = undefined;
-        var len: usize = 0;
-        if (phys.takeResidentDemotionNotices(&notices, &len)) {
+        if (phys.resident_demotion_overflow) {
             // Overflow: wake every resident def whose set is gone.
             var it = self.region_policy.region_defs.iterator();
             while (it.next()) |entry| {
@@ -2392,9 +2394,11 @@ pub const TraceState = struct {
                     self.wakeDemotedResident(entry.value_ptr);
             }
         }
-        for (notices[0..len]) |rid| {
+        // The wake touches only region defs, never the list.
+        for (phys.residentDemotionNotices()) |rid| {
             if (self.region_policy.region_defs.getPtr(rid)) |d| self.wakeDemotedResident(d);
         }
+        phys.clearResidentDemotionNotices();
     }
 
     /// The coordinator half of a resident demotion: zero the recurrence
@@ -2442,6 +2446,8 @@ pub const TraceState = struct {
         self.abort_log.deinit(self.gpa);
         if (self.exec_recorder) |*r| r.deinit();
         self.provenance_edges.deinit(self.gpa);
+        self.silent_provenance.deinit(self.gpa);
+        self.gpa.free(self.provenance_verdicts);
         self.exit_side_waiting.deinit(self.gpa);
 
         self.coverage.deinit(self.gpa);
@@ -3133,6 +3139,8 @@ pub const TraceState = struct {
     pub const applyProvenanceVerdicts = trace_regionops_mod.applyProvenanceVerdicts;
     pub const stageSilentSiblingProvenance = trace_regionops_mod.stageSilentSiblingProvenance;
     pub const stageSilentSuffixProvenance = trace_regionops_mod.stageSilentSuffixProvenance;
+    pub const ensureProvenanceCapacity = trace_regionops_mod.ensureProvenanceCapacity;
+    pub const addProvenanceEdge = trace_regionops_mod.addProvenanceEdge;
     pub const applyPendingDisarms = trace_regionops_mod.applyPendingDisarms;
     pub const chooseSource = trace_regionops_mod.chooseSource;
     pub const applyDestination = trace_regionops_mod.applyDestination;
@@ -3303,8 +3311,6 @@ pub const TraceState = struct {
     // keep every `self.X(...)` / `TraceState.X` spelling working; all pub so
     // sibling split files can call them through `self.` too.
     pub const PROMOTED_SET_CAP = trace_link_mod.PROMOTED_SET_CAP;
-    pub const RESIDENT_SET_CAP = trace_link_mod.RESIDENT_SET_CAP;
-    pub const PROVENANCE_VERDICT_CAP = trace_link_mod.PROVENANCE_VERDICT_CAP;
     pub const silentSiteAt = trace_link_mod.silentSiteAt;
     pub const validateRegionBridgeReceipt = trace_link_mod.validateRegionBridgeReceipt;
     pub const promotedEdgeFromLink = trace_link_mod.promotedEdgeFromLink;
@@ -4537,7 +4543,7 @@ pub const TraceState = struct {
         if (parent.code.anchor.proto == child.code.anchor.proto and parent.code.anchor.pc == child.code.anchor.pc and
             src.exit_instr < parent.code.instrs.len)
         {
-            self.provenance_edges.append(self.gpa, .{
+            self.addProvenanceEdge(.{
                 .parent_id = parent.id,
                 .exit_instr = src.exit_instr,
                 .child_id = child.id,

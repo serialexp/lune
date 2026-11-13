@@ -278,8 +278,8 @@ test "phase Q: a collection retires exactly the traces naming a dying constant, 
     try vm.trace.counters.put(gpa, a1, 99);
 
     // Logical state sourced from the traces.
-    try vm.trace.provenance_edges.append(gpa, .{ .parent_id = id1, .exit_instr = 0, .child_id = id3 });
-    try vm.trace.provenance_edges.append(gpa, .{ .parent_id = id3, .exit_instr = 0, .child_id = id4 });
+    try vm.trace.addProvenanceEdge(.{ .parent_id = id1, .exit_instr = 0, .child_id = id3 });
+    try vm.trace.addProvenanceEdge(.{ .parent_id = id3, .exit_instr = 0, .child_id = id4 });
     vm.trace.wants_side_trace = a0;
     vm.trace.side_want_src = .{ .trace_id = id1, .exit_instr = 0 };
     vm.trace.setPendingExitAnchor(a1);

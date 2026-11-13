@@ -10,10 +10,6 @@ const RetireWork = @import("trace_types.zig").RetireWork;
 const RegionId = @import("trace_region.zig").RegionId;
 const RegionKey = @import("trace_region.zig").RegionKey;
 pub const PROMOTED_SET_CAP: usize = 16;
-/// Doc 88 §3.4 (Q2, Bart 2026-11-13): live resident sets at once. Each one
-/// adds `PROMOTED_SET_CAP` verdicts to a native call's provenance bound
-/// (`PROVENANCE_VERDICT_CAP`).
-pub const RESIDENT_SET_CAP: usize = 8;
 pub const ArmKind = enum {
     /// `.link`-terminal handoff (2.3b-1). The terminal is a `.link` op, never a guard.
     link_terminal,
@@ -402,14 +398,19 @@ pub const NativePhysicalRegistry = struct {
     /// `RegionDef` access, and a demoted resident set's recurrence proof must
     /// be re-earned against the post-demotion world — the coordinator drains
     /// these in `syncNativeInvalidation`, zeroes each def's streak/signature
-    /// and wakes the region (doc 88 §3.3). Doc 88 §3.4: one entry per
-    /// resident slot. Every resident publication drains first, so a full list
+    /// and wakes the region (doc 88 §3.3). Doc 88 §7.3: reserved at each
+    /// resident publication to one entry per live resident set, so a
+    /// demotion never allocates. The wake is idempotent, so a region may be
+    /// listed twice. Every resident publication drains first, so a full list
     /// needs more removals between two drains than there are live sets; if
     /// it happens anyway, `resident_demotion_overflow` makes the drain visit
     /// every resident def instead.
-    resident_demotion_notices: [RESIDENT_SET_CAP]RegionId = undefined,
-    resident_demotion_notice_len: usize = 0,
+    resident_demotion_notices: std.ArrayListUnmanaged(RegionId) = .empty,
     resident_demotion_overflow: bool = false,
+    /// Doc 88 §7.3: the live resident set of each region that owns one (by
+    /// set id), so "does this region own a resident set" is a lookup with any
+    /// number of them. Reserved at publication; removal never allocates.
+    resident_set_by_region: std.AutoHashMapUnmanaged(RegionId, u32) = .empty,
     /// Doc 88 §3.6: dispatcher ledgers observed since init, the clock
     /// resident disuse is measured on (deterministic: one tick per drained
     /// dispatcher ledger). `disuse_next_check` is the earliest clock at which
@@ -565,51 +566,38 @@ pub const NativePhysicalRegistry = struct {
             }
         }
     }
-    /// Whether another resident set may be published (doc 88 §3.4:
-    /// `RESIDENT_SET_CAP` live at once).
-    pub fn residentSlotFree(self: *const NativePhysicalRegistry) bool {
-        return self.resident_set_count < RESIDENT_SET_CAP;
-    }
     pub fn takeInvalidation(self: *NativePhysicalRegistry) bool {
         const result = self.provenance_invalidated;
         self.provenance_invalidated = false;
         return result;
     }
-    /// Whether `rid` owns a live resident set (at most `RESIDENT_SET_CAP`
-    /// of the at most `RESIDENT_SET_CAP + 1` live sets are resident).
+    /// Whether `rid` owns a live resident set.
     pub fn regionHasResidentSet(self: *const NativePhysicalRegistry, rid: RegionId) bool {
-        if (self.resident_set_count == 0) return false;
-        for (self.promoted_sets.items) |*s| {
-            if (s.isResident() and s.region_key.region_id == rid) return true;
-        }
-        return false;
+        return self.resident_set_by_region.contains(rid);
     }
     /// Whether a resident-demotion notice is waiting for the coordinator.
+    /// An overflow implies a full list, never an empty one: the list is
+    /// reserved before any resident set can demote.
     pub fn residentDemotionNoticePending(self: *const NativePhysicalRegistry) bool {
-        return self.resident_demotion_notice_len != 0;
+        if (std.debug.runtime_safety)
+            std.debug.assert(!self.resident_demotion_overflow or self.resident_demotion_notices.items.len != 0);
+        return self.resident_demotion_notices.items.len != 0;
     }
-    /// Doc 52 P1: drain the resident-demotion notices (see field doc). Take
-    /// semantics: `out` receives the region ids, and the return value says
-    /// whether the list overflowed (the coordinator then visits every
-    /// resident def).
-    pub fn takeResidentDemotionNotices(self: *NativePhysicalRegistry, out: *[RESIDENT_SET_CAP]RegionId, len: *usize) bool {
-        len.* = self.resident_demotion_notice_len;
-        @memcpy(out[0..len.*], self.resident_demotion_notices[0..len.*]);
-        const overflow = self.resident_demotion_overflow;
-        self.resident_demotion_notice_len = 0;
+    /// Doc 52 P1: the waiting resident-demotion notices (see field doc). The
+    /// coordinator reads them, then `clearResidentDemotionNotices`.
+    pub fn residentDemotionNotices(self: *const NativePhysicalRegistry) []const RegionId {
+        return self.resident_demotion_notices.items;
+    }
+    pub fn clearResidentDemotionNotices(self: *NativePhysicalRegistry) void {
+        self.resident_demotion_notices.clearRetainingCapacity();
         self.resident_demotion_overflow = false;
-        return overflow;
     }
     fn noteResidentDemotion(self: *NativePhysicalRegistry, rid: RegionId) void {
-        for (self.resident_demotion_notices[0..self.resident_demotion_notice_len]) |n| {
-            if (n == rid) return;
-        }
-        if (self.resident_demotion_notice_len == RESIDENT_SET_CAP) {
+        if (self.resident_demotion_notices.items.len == self.resident_demotion_notices.capacity) {
             self.resident_demotion_overflow = true;
             return;
         }
-        self.resident_demotion_notices[self.resident_demotion_notice_len] = rid;
-        self.resident_demotion_notice_len += 1;
+        self.resident_demotion_notices.appendAssumeCapacity(rid);
     }
     /// Doc 88 §3.6: the resident set at `idx` fired in the native call being
     /// drained.
@@ -817,6 +805,8 @@ pub const NativePhysicalRegistry = struct {
         // different promotion target).
         if (isResidentKey(set.region_key)) {
             self.resident_set_count -= 1;
+            if (!self.resident_set_by_region.remove(set.region_key.region_id))
+                @panic("demoteSet: resident set not indexed by region");
             self.noteResidentDemotion(set.region_key.region_id);
         } else {
             self.activation_set_count -= 1;
@@ -1152,18 +1142,13 @@ pub const NativePhysicalRegistry = struct {
     /// B-3d (§B3.17 R1): ONE live set per region key, enforced — not assumed.
     /// The reachable race this closes: a growth demote queued mid-walk has not
     /// applied yet when a promotion-eligible candidate arrives; accepting the
-    /// second set would put two overlapping promotions on one region and break
-    /// the PROVENANCE_VERDICT_CAP sizing argument. The reject resets the
+    /// second set would put two overlapping promotions on one region and
+    /// share its exits between them. The reject resets the
     /// candidate streak (caller), costing one extra 4-window round —
     /// deterministic and accepted (§B3.18 R7 churn note).
     pub fn checkPromotable(self: *const NativePhysicalRegistry, edges: []const PromotedEdge, region_key: RegionKey) !void {
         if (edges.len == 0 or edges.len > PROMOTED_SET_CAP) return error.InvalidPromotionSet;
         if (self.next_promoted_set_id == std.math.maxInt(u32)) return error.PromotionIdExhausted;
-        // Doc 52 P1 invariant 1, widened by doc 88 §3.4: at most
-        // `RESIDENT_SET_CAP` live resident sets. Another region's streak
-        // holds, saturating, until an occupant demotes.
-        if (isResidentKey(region_key) and self.resident_set_count >= RESIDENT_SET_CAP)
-            return error.PromotionResidentOccupied;
         for (self.promoted_sets.items) |s| {
             if (std.meta.eql(s.region_key, region_key)) return error.PromotionRegionOwned;
             // Doc 52 P1 invariant 3: per-RegionId uniqueness ACROSS keyings —
@@ -1238,6 +1223,12 @@ pub const NativePhysicalRegistry = struct {
         // size (not the pending list's current length, normally zero), so a
         // global sweep during replay can queue every set without allocation.
         try self.pending_demote.ensureTotalCapacity(self.gpa, self.promoted_sets.items.len + 1);
+        if (isResidentKey(region_key)) {
+            // Doc 88 §7.3: one notice per live resident set, and the region's
+            // entry in the resident index.
+            try self.resident_demotion_notices.ensureTotalCapacity(self.gpa, self.resident_set_count + 1);
+            try self.resident_set_by_region.ensureUnusedCapacity(self.gpa, 1);
+        }
 
         // Publication (doc 55 §2d): initialized metadata first, then the pointer
         // cells — each cell write switches its exit's compiled silent check on.
@@ -1264,6 +1255,8 @@ pub const NativePhysicalRegistry = struct {
         // writes above, so the keying count moves here (and only here).
         if (isResidentKey(region_key)) {
             self.resident_set_count += 1;
+            // `checkPromotable` proved no live set has this region id.
+            self.resident_set_by_region.putAssumeCapacityNoClobber(region_key.region_id, id);
             // Doc 88 §3.6: publication counts as a firing; the next tick's
             // sweep schedules the set's deadline.
             self.promoted_sets.items[self.promoted_sets.items.len - 1].last_fired_clock = self.disuse_clock;
@@ -1495,6 +1488,8 @@ pub const NativePhysicalRegistry = struct {
         self.set_index_by_id.deinit(self.gpa);
         self.activation_set_ids.deinit(self.gpa);
         self.touched_scratch.deinit(self.gpa);
+        self.resident_demotion_notices.deinit(self.gpa);
+        self.resident_set_by_region.deinit(self.gpa);
     }
 };
 

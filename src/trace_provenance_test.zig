@@ -52,15 +52,15 @@ test "B-2a provenance edge storage retires endpoints, condemns parents, and clea
     defer state.deinit();
     defer state.registry.detachAll(); // stack-backed traces
 
-    try state.provenance_edges.append(gpa, .{ .parent_id = 1, .exit_instr = 10, .child_id = 2 });
-    try state.provenance_edges.append(gpa, .{ .parent_id = 3, .exit_instr = 11, .child_id = 1, .strikes = 2 });
-    try state.provenance_edges.append(gpa, .{ .parent_id = 4, .exit_instr = 12, .child_id = 5 });
+    try state.addProvenanceEdge(.{ .parent_id = 1, .exit_instr = 10, .child_id = 2 });
+    try state.addProvenanceEdge(.{ .parent_id = 3, .exit_instr = 11, .child_id = 1, .strikes = 2 });
+    try state.addProvenanceEdge(.{ .parent_id = 4, .exit_instr = 12, .child_id = 5 });
 
     state.retireProvenanceEdgesTouching(1);
     try testing.expectEqual(@as(usize, 1), state.provenance_edges.items.len);
     try testing.expectEqual(@as(u32, 4), state.provenance_edges.items[0].parent_id);
 
-    try state.provenance_edges.append(gpa, .{ .parent_id = 6, .exit_instr = 13, .child_id = 5 });
+    try state.addProvenanceEdge(.{ .parent_id = 6, .exit_instr = 13, .child_id = 5 });
     state.retireProvenanceEdgesTouching(5);
     try testing.expectEqual(@as(usize, 0), state.provenance_edges.items.len);
 
@@ -87,8 +87,8 @@ test "B-2a provenance edge storage retires endpoints, condemns parents, and clea
     };
     try state.registry.attach(&condemned_parent);
     try state.registry.attach(&surviving_parent);
-    try state.provenance_edges.append(gpa, .{ .parent_id = 7, .exit_instr = 14, .child_id = 8 });
-    try state.provenance_edges.append(gpa, .{ .parent_id = 9, .exit_instr = 15, .child_id = 10 });
+    try state.addProvenanceEdge(.{ .parent_id = 7, .exit_instr = 14, .child_id = 8 });
+    try state.addProvenanceEdge(.{ .parent_id = 9, .exit_instr = 15, .child_id = 10 });
 
     state.condemnProvenanceEdgesAt(condemned_parent.code.anchor);
     try testing.expectEqual(@as(usize, 1), state.provenance_edges.items.len);
@@ -247,8 +247,8 @@ test "B-2b provenance drain arms compiled children, deletes unsupported edges, p
     try state.registry.attach(&parent);
     try state.registry.attach(&child);
     try state.registry.attach(&child_bad);
-    try state.provenance_edges.append(gpa, .{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id });
-    try state.provenance_edges.append(gpa, .{ .parent_id = parent.id, .exit_instr = 0, .child_id = child_bad.id });
+    try state.addProvenanceEdge(.{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id });
+    try state.addProvenanceEdge(.{ .parent_id = parent.id, .exit_instr = 0, .child_id = child_bad.id });
     state.provenance_arms_pending = true; // finishSideTraceProvenance sets this on append
 
     state.drainProvenanceArms(false);
@@ -268,7 +268,7 @@ test "B-2b provenance drain arms compiled children, deletes unsupported edges, p
     try testing.expectEqual(std.math.maxInt(u32), parent.sibling_watch_exit);
     try testing.expectEqual(@as(u64, 1), state.sibling_handoff_arms);
 
-    try state.provenance_edges.append(gpa, .{ .parent_id = parent.id, .exit_instr = 0, .child_id = 9999 });
+    try state.addProvenanceEdge(.{ .parent_id = parent.id, .exit_instr = 0, .child_id = 9999 });
     state.provenance_arms_pending = true;
     state.drainProvenanceArms(true);
     try testing.expectEqual(@as(usize, 1), state.provenance_edges.items.len);
@@ -332,8 +332,8 @@ test "provenance drain (task #28): a precise endpoint deletes the edge permanent
     try state.registry.attach(&ordinary_child);
     try state.registry.attach(&ordinary_parent);
     try state.registry.attach(&precise_child);
-    try state.provenance_edges.append(gpa, .{ .parent_id = precise_parent.id, .exit_instr = 0, .child_id = ordinary_child.id });
-    try state.provenance_edges.append(gpa, .{ .parent_id = ordinary_parent.id, .exit_instr = 0, .child_id = precise_child.id });
+    try state.addProvenanceEdge(.{ .parent_id = precise_parent.id, .exit_instr = 0, .child_id = ordinary_child.id });
+    try state.addProvenanceEdge(.{ .parent_id = ordinary_parent.id, .exit_instr = 0, .child_id = precise_child.id });
     state.provenance_arms_pending = true; // finishSideTraceProvenance sets this on append
 
     // ONE safe drain: both edges deleted (not deferred), both pending flags
@@ -382,8 +382,8 @@ test "B-2b region low-yield condemnation deletes only the owner provenance" {
     };
     try state.registry.attach(&p1);
     try state.registry.attach(&p2);
-    try state.provenance_edges.append(gpa, .{ .parent_id = p1.id, .exit_instr = 0, .child_id = 91 });
-    try state.provenance_edges.append(gpa, .{ .parent_id = p2.id, .exit_instr = 0, .child_id = 92 });
+    try state.addProvenanceEdge(.{ .parent_id = p1.id, .exit_instr = 0, .child_id = 91 });
+    try state.addProvenanceEdge(.{ .parent_id = p2.id, .exit_instr = 0, .child_id = 92 });
 
     const rid: RegionId = @enumFromInt(700);
     try state.region_policy.region_defs.put(gpa, rid, .{
@@ -440,7 +440,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     };
     try state.registry.attach(&parent);
     try state.registry.attach(&child);
-    try state.provenance_edges.append(gpa, .{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id, .strikes = 1 });
+    try state.addProvenanceEdge(.{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id, .strikes = 1 });
     try testing.expect(state.publishSiblingArm(&parent, 0, &child));
     try testing.expect(state.publishSiblingArm(&child, 0, &parent));
     var regs_buf = [_]Value{Value.int(0)};
@@ -570,21 +570,19 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     state.provenance_edges.items[0].strikes = 2;
     state.stageSilentSiblingProvenance(silent_edge, 1, false, false);
     state.ledger_scratch[0] = incomplete[1];
-    var merged: [TraceState.PROVENANCE_VERDICT_CAP]ProvenanceVerdict = undefined;
-    // Doc 52 P1 (mixed support), doc 88 §3.4: ≤1 activation set plus
-    // ≤RESIDENT_SET_CAP resident sets bound the prefix contribution at
-    // (RESIDENT_SET_CAP + 1) × PROMOTED_SET_CAP.
-    try testing.expectEqual(
-        (TraceState.RESIDENT_SET_CAP + 1) * TraceState.PROMOTED_SET_CAP + trace_exec.LEDGER_CAP,
-        state.silent_provenance.len,
-    );
+    // Doc 88 §7.3: one staged entry per published edge plus the reporting
+    // suffix's L − 1 bound both buffers, reserved ahead of any call.
+    const need = state.registry.native_physical.published_edge_count + trace_exec.LEDGER_CAP;
+    try testing.expect(state.silent_provenance.capacity >= need);
+    try testing.expect(state.provenance_verdicts.len >= need);
+    const merged = state.provenance_verdicts;
     var merged_len = state.captureSilentSuffixProvenance(.{
         .completed = 0,
         .exit_instr = 0,
         .silent_active = 1,
         .ledger_len = 1,
         .silent_cum = 0,
-    }, &merged);
+    }, merged);
     state.applyProvenanceVerdicts(merged[0..merged_len]);
     try testing.expectEqual(reporting_incomplete_strikes, state.provenance_edges.items[0].strikes);
 
@@ -634,7 +632,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
         earlier_evidence.productive,
         earlier_evidence.returned_to_parent,
     );
-    merged_len = state.captureSilentSuffixProvenance(.{ .completed = 1, .exit_instr = 0, .silent_active = 1 }, &merged);
+    merged_len = state.captureSilentSuffixProvenance(.{ .completed = 1, .exit_instr = 0, .silent_active = 1 }, merged);
     state.applyProvenanceVerdicts(merged[0..merged_len]);
     try testing.expectEqual(earlier_reporting_strikes, state.provenance_edges.items[0].strikes);
 
@@ -726,7 +724,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     );
     merged_len = state.captureSilentSuffixProvenance(
         .{ .completed = 0, .exit_instr = 0, .silent_active = 1 },
-        &merged,
+        merged,
     );
     state.applyProvenanceVerdicts(merged[0..merged_len]);
     try testing.expectEqual(repeated_reporting_strikes, state.provenance_edges.items[0].strikes);
@@ -734,7 +732,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     // (ii) Budget truncation before returning to P is likewise neutral.
     state.provenance_edges.items[0].strikes = 2;
     state.stageSilentSiblingProvenance(silent_edge, 1, false, false);
-    merged_len = state.captureSilentSuffixProvenance(.{ .completed = 0, .exit_instr = 0, .silent_active = 1 }, &merged);
+    merged_len = state.captureSilentSuffixProvenance(.{ .completed = 0, .exit_instr = 0, .silent_active = 1 }, merged);
     state.applyProvenanceVerdicts(merged[0..merged_len]);
     try testing.expectEqual(reporting_incomplete_strikes, state.provenance_edges.items[0].strikes);
 
@@ -750,7 +748,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     const reporting_zero_strikes = state.provenance_edges.items[0].strikes;
     state.provenance_edges.items[0].strikes = 0;
     state.stageSilentSiblingProvenance(silent_edge, 1, false, true);
-    merged_len = state.captureSilentSuffixProvenance(.{ .completed = 0, .exit_instr = 0, .silent_active = 1 }, &merged);
+    merged_len = state.captureSilentSuffixProvenance(.{ .completed = 0, .exit_instr = 0, .silent_active = 1 }, merged);
     state.applyProvenanceVerdicts(merged[0..merged_len]);
     try testing.expectEqual(reporting_zero_strikes, state.provenance_edges.items[0].strikes);
 
@@ -774,7 +772,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
         .silent_active = 1,
         .ledger_len = suffix_zero_cycle.len,
         .silent_cum = 1,
-    }, &merged);
+    }, merged);
     state.applyProvenanceVerdicts(merged[0..merged_len]);
     try testing.expectEqual(reporting_productive_strikes, state.provenance_edges.items[0].strikes);
     state.provenance_edges.items[0].strikes = 0;
@@ -795,7 +793,7 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
         .silent_active = 1,
         .ledger_len = committing_suffix.len,
         .silent_cum = 1,
-    }, &merged);
+    }, merged);
     state.applyProvenanceVerdicts(merged[0..merged_len]);
     try testing.expectEqual(@as(u8, 0), state.provenance_edges.items[0].strikes); // reset, not retired
     try testing.expectEqual(@as(usize, 1), state.provenance_edges.items.len);
@@ -848,7 +846,7 @@ test "B-2b local-positive provenance handoff replays child-only cursor and charg
     }, .id = 112, .native = .{ .compiled = .{ .page = undefined, .gpa = gpa, .ordinary_entry = 0xB112 } } };
     try state.registry.attach(&parent);
     try state.registry.attach(&child);
-    try state.provenance_edges.append(gpa, .{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id });
+    try state.addProvenanceEdge(.{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id });
     try testing.expect(state.publishSiblingArm(&parent, 0, &child));
     var regs_buf = [_]Value{Value.int(0)};
     var regs = TestRegs{ .regs = &regs_buf };
@@ -1423,7 +1421,7 @@ test "B-2b: a seeded child needing another episode defers WITHOUT latching the d
     child.code.inputs = @constCast(&[_]trace.InputSeed{undefined});
     try state.registry.attach(&parent);
     try state.registry.attach(&child);
-    try state.provenance_edges.append(gpa, .{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id });
+    try state.addProvenanceEdge(.{ .parent_id = parent.id, .exit_instr = 0, .child_id = child.id });
 
     // Live episode = proto_a, so the child's proto_b page is not enterable.
     const seed_ctx = try gpa.create(trace.NativeSeedCtx);
@@ -1495,11 +1493,10 @@ test "settlement: each deferred state ends the idle settlement, and the settleme
     try testing.expect(!phys.provenance_invalidated);
     try testing.expect(state.provenance_arms_pending);
     state.provenance_arms_pending = false;
-    phys.resident_demotion_notices[0] = @enumFromInt(7);
-    phys.resident_demotion_notice_len = 1;
+    try phys.resident_demotion_notices.append(gpa, @enumFromInt(7));
     try testing.expect(!state.settlementHeadIdle());
     state.settleNativeCallProvenance(&empty, true);
-    try testing.expectEqual(@as(usize, 0), phys.resident_demotion_notice_len);
+    try testing.expectEqual(@as(usize, 0), phys.resident_demotion_notices.items.len);
 
     // `drainBarrier` owns a deferred teardown.
     phys.pending_teardown = .all;

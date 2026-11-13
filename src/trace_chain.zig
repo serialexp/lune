@@ -58,7 +58,6 @@ const ExitMaterialization = trace_mod.ExitMaterialization;
 const RegionDestination = trace_mod.RegionDestination;
 // pub'd in trace.zig for trace_link.zig (file-split pass):
 const isInnerLoopRoot = TraceState.isInnerLoopRoot;
-const PROVENANCE_VERDICT_CAP = trace_mod.TraceState.PROVENANCE_VERDICT_CAP;
 
 /// Doc 22 §B.3 (Phase B-iii): seed a tier-1a chain successor's inputs
 /// through the episode ctx before `irinterp.execute`. Returns true when the
@@ -480,8 +479,7 @@ pub fn driveChain(
             // The ≤2 scalar compatibility seam is still a complete native
             // call. Capture its ordinary ledger before any steering and settle
             // before `runLinkedBurst` can re-enter native code.
-            var provenance: NativeCallProvenance = undefined;
-            provenance.len = 0;
+            var provenance: NativeCallProvenance = .{};
             self.captureNativeCallProvenance(
                 .drive_chain_seed,
                 sresult,
@@ -686,8 +684,7 @@ pub fn driveSeedSilentResult(
         safe_to_arm,
         regs,
     ) orelse return null;
-    var provenance: NativeCallProvenance = undefined;
-    provenance.len = 0;
+    var provenance: NativeCallProvenance = .{};
     self.captureNativeCallProvenance(
         .drive_chain_seed,
         result,
@@ -1064,7 +1061,7 @@ pub fn driveSilentBurst(
     const last_edge_local = last_set.summary[last_phase].last_local;
     if (last_edge_local > std.math.maxInt(usize))
         @panic("driveSilentBurst: last edge local exceeds usize");
-    self.silent_provenance_len = 0;
+    self.silent_provenance.clearRetainingCapacity();
 
     // The ordinal space is call-global and monotonic across every live cycle, so
     // "did anything make progress at or after this firing" stays one comparison.
@@ -1404,7 +1401,7 @@ pub fn captureSilentSuffixProvenance(
     if (result.silent_cum > std.math.maxInt(usize))
         @panic("silent suffix provenance: cumulative count exceeds usize");
     var n: usize = 0;
-    for (self.silent_provenance[0..self.silent_provenance_len]) |prefix| {
+    for (self.silent_provenance.items) |prefix| {
         const action: ?ProvenanceAction = if (prefix.saw_productive)
             .reset
         else if (prefix.saw_return_without_progress)
@@ -1423,22 +1420,17 @@ pub fn captureSilentSuffixProvenance(
             n += 1;
         }
     }
-    self.silent_provenance_len = 0;
+    self.silent_provenance.clearRetainingCapacity();
     return n;
 }
 
+/// One native call's captured verdicts: the first `len` of
+/// `TraceState.provenance_verdicts` (doc 88 §7.3), valid until the call's
+/// settlement. The storage is reserved at publication, so the handle is a
+/// count. (It held an inline verdict array before, whose size made `.{}` a
+/// per-walk memset; a count has no such trap.)
 pub const NativeCallProvenance = struct {
-    // NO field defaults, deliberately: `= .{}` on this struct is a trap. Once
-    // @sizeOf crossed 1 KiB (PROVENANCE_VERDICT_CAP 48 → 64, doc 52 P1) the
-    // aggregate init stopped eliding the `undefined` array and lowered to a
-    // full 1032-byte memset — one per dispatcher-ledger walk on the hot
-    // seam (~1M/run on scimark-fft: +26% wall; ~500k on nbody: +7%). Callers
-    // must init as `var p: NativeCallProvenance = undefined; p.len = 0;` —
-    // only `verdicts[0..len]` is ever read, so `len = 0` is the entire
-    // meaningful state. Same family as the by-value-return memcpy documented
-    // on captureNativeCallProvenance below.
-    verdicts: [PROVENANCE_VERDICT_CAP]ProvenanceVerdict,
-    len: usize,
+    len: usize = 0,
 };
 
 pub const NativeCallOrigin = enum {
@@ -1453,12 +1445,8 @@ pub const NativeCallOrigin = enum {
 /// for a silent call it runs after `driveSilentBurst` has staged the prefix
 /// and suffix evidence. The matching settle runs exactly once after deferred
 /// disarms and before any replay directive can re-enter native code.
-/// Fills CALLER-OWNED storage rather than returning the aggregate by value.
-/// `verdicts` is capacity-sized, so an aggregate return lowers to a full
-/// memcpy of the array on every native entry — including the overwhelmingly
-/// common case that captures nothing. Measured on scimark-lu at this
-/// revision: `memcpyFast` was 4.04% of the run, 3.94% of it reached through
-/// this function. The out-param is the whole fix; the body is unchanged.
+/// The verdicts land in `TraceState.provenance_verdicts`; `captured` takes
+/// their count.
 ///
 /// Inline, with the ordinary capture's two preconditions tested here
 /// (`captureProvenanceVerdicts` returns 0 without them): a native call in a
@@ -1474,12 +1462,18 @@ pub inline fn captureNativeCallProvenance(
     // Required at each call site so origin coverage cannot hide. Only the
     // dispatcher's direct entry runs with `exit_side_ok = 1`.
     if (origin != .dispatcher_root) noteExitSideBurstSkip(self, entries);
+    if (std.debug.runtime_safety) {
+        // Capture and settle never nest: settlement precedes the next native
+        // entry, and replay never enters native code.
+        std.debug.assert(!self.provenance_window_open);
+        self.provenance_window_open = true;
+    }
     captured.len = if (result.silent_active != 0)
-        self.captureSilentSuffixProvenance(result, &captured.verdicts)
+        self.captureSilentSuffixProvenance(result, self.provenance_verdicts)
     else if (self.nativeCallCapturesNothing())
         0
     else
-        self.captureProvenanceVerdicts(entries, 0, &captured.verdicts);
+        self.captureProvenanceVerdicts(entries, 0, self.provenance_verdicts);
 }
 
 /// Whether an ordinary (never silent) native call captures no provenance
@@ -1521,6 +1515,7 @@ pub inline fn settleNativeCallProvenance(
 ) void {
     if (captured.len != 0 or !self.settlementHeadIdle())
         return settleNativeCallProvenanceFull(self, captured, safe_to_arm);
+    if (std.debug.runtime_safety) self.provenance_window_open = false;
     // Steps 1 to 4 below change nothing. The arm drain gates itself inline;
     // it can ask for a region rebuild, so that test follows it, as in the
     // full funnel.
@@ -1538,7 +1533,7 @@ pub inline fn settlementHeadIdle(self: *const TraceState) bool {
     return phys.debug_log == self.config.debug_log and
         phys.replay_walk_depth == 0 and
         phys.pending_demote.items.len == 0 and phys.pending_teardown == .none and
-        !phys.provenance_invalidated and phys.resident_demotion_notice_len == 0 and
+        !phys.provenance_invalidated and !phys.residentDemotionNoticePending() and
         // `drainPendingExitSideDisarm`.
         self.pending_exit_side_disarm == null and
         // `drainPendingBridgeArm`. (`applyProvenanceVerdicts` is the
@@ -1553,7 +1548,8 @@ noinline fn settleNativeCallProvenanceFull(
 ) void {
     self.applyPendingDisarms();
     self.drainPendingExitSideDisarm();
-    self.applyProvenanceVerdicts(captured.verdicts[0..captured.len]);
+    self.applyProvenanceVerdicts(self.provenance_verdicts[0..captured.len]);
+    if (std.debug.runtime_safety) self.provenance_window_open = false;
     self.drainPendingBridgeArm(safe_to_arm);
     self.drainProvenanceArms(safe_to_arm);
     // Doc 47 Increment B follow-up: apply any deferred region-maps rebuild
@@ -2965,8 +2961,7 @@ pub fn driveBurstCore(
                     regs,
                 );
                 const call_a_entries = self.ledger_scratch[0..iresult.ledger_len];
-                var provenance: NativeCallProvenance = undefined;
-                provenance.len = 0;
+                var provenance: NativeCallProvenance = .{};
                 self.captureNativeCallProvenance(.inner_call, iresult, call_a_entries, &provenance);
                 if (silent_directive) |call_a_directive| {
                     self.settleNativeCallProvenance(&provenance, safe_to_arm);
@@ -3241,8 +3236,7 @@ pub fn driveBurstCore(
                 const entries = self.ledger_scratch[0..cresult.ledger_len];
                 // Ordinary capture happens before replay; silent capture happens
                 // after the drain has staged its prefix/suffix evidence.
-                var provenance: NativeCallProvenance = undefined;
-                provenance.len = 0;
+                var provenance: NativeCallProvenance = .{};
                 self.captureNativeCallProvenance(.continuation_call, cresult, entries, &provenance);
                 const call_b_directive = silent_directive orelse self.replayLedger(
                     entries,
@@ -3457,8 +3451,7 @@ pub fn driveDispatcherLedger(
     // B-2b: capture registry-recognized edge service over the COMPLETE ledger
     // before replay can request a deferred physical disarm. Apply only after
     // replay returns, per §B.6.
-    var provenance: NativeCallProvenance = undefined;
-    provenance.len = 0;
+    var provenance: NativeCallProvenance = .{};
     self.captureNativeCallProvenance(.dispatcher_root, .{
         .completed = entries[entries.len - 1].cum,
         .exit_instr = entries[entries.len - 1].exit,
@@ -3576,8 +3569,7 @@ pub inline fn driveDispatcherSilentResult(
         // its ≤2 scalar seam — and left THIS origin, the one it names, with no
         // settle at all.)
         if (result.ledger_len <= 1) {
-            var provenance: NativeCallProvenance = undefined;
-            provenance.len = 0;
+            var provenance: NativeCallProvenance = .{};
             self.captureNativeCallProvenance(
                 .dispatcher_root,
                 result,
@@ -3627,8 +3619,7 @@ noinline fn driveDispatcherSilentBurst(
         regs,
         // The drain declines only a result that was never silent.
     ) orelse unreachable;
-    var provenance: NativeCallProvenance = undefined;
-    provenance.len = 0;
+    var provenance: NativeCallProvenance = .{};
     self.captureNativeCallProvenance(
         .dispatcher_root,
         result,
@@ -3721,8 +3712,7 @@ pub fn driveSeedLedger(
         seed.code.anchor.pc;
     var resume_pc: u32 = seed_inner_pc;
     var hops: usize = 0;
-    var provenance: NativeCallProvenance = undefined;
-    provenance.len = 0;
+    var provenance: NativeCallProvenance = .{};
     self.captureNativeCallProvenance(.drive_chain_seed, .{
         .completed = entries[entries.len - 1].cum,
         .exit_instr = entries[entries.len - 1].exit,

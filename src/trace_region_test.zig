@@ -1445,8 +1445,8 @@ test "A-ii.4 sibling boundary edge: only the physical MEMBER's exits are credite
     // lands in the sibling that hands off to the back-edge's realizer). A
     // cross-anchor link (X@40 → A@2) never joins.
     const points_before = def.member_points.len;
-    try state.provenance_edges.append(gpa, .{ .parent_id = 3, .exit_instr = 0, .child_id = 1 });
-    try state.provenance_edges.append(gpa, .{ .parent_id = 5, .exit_instr = 0, .child_id = 1 });
+    try state.addProvenanceEdge(.{ .parent_id = 3, .exit_instr = 0, .child_id = 1 });
+    try state.addProvenanceEdge(.{ .parent_id = 5, .exit_instr = 0, .child_id = 1 });
     state.rebuildRegions();
     try testing.expect(state.region_policy.arrival_entry_regions.get(1) != null); // members arrive too
     try testing.expect(state.region_policy.arrival_entry_regions.get(2) != null);

@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–5 landed; Phase 6 (§7.3, Q5's answer) and two follow-ups outstanding
+Status: partial — Phases 0–6 landed; time to residency at large K (§7.3 "As built") and two follow-ups outstanding
 Owner: Bart + agents
 Last updated: 2026-11-14
 
@@ -14,7 +14,8 @@ inside them is checked.
 
 - [x] **Q1 — what a quiet region still counts.** Bart 2026-11-13: no
   activations while resident (§3.3 as written).
-- [x] **Q2 — `RESIDENT_SET_CAP`.** Bart 2026-11-13: 8.
+- [x] **Q2 — `RESIDENT_SET_CAP`.** Bart 2026-11-13: 8. Superseded by
+  Q5 (d): Phase 6 removed the cap.
 - [x] **Q3 — disuse eviction.** Bart 2026-11-13: build it with Phase 2.
 - [x] **Q4 — candidate identity.** Bart 2026-11-13: exact identity.
 - [x] **Phase 0 — evidence across activations.** The candidate lives on
@@ -125,13 +126,39 @@ inside them is checked.
   the whole delta is native paths gaining 2 or 4 instructions; cycles
   within noise). K = 1 is +1.67%: that compare (46 firings a call) and a
   4-entry chain walk.
+- [x] **Phase 6 — no fixed cap.** §7.3, built as its "As built"
+  paragraph describes: `RESIDENT_SET_CAP`, `PROVENANCE_VERDICT_CAP` and
+  `resident_occupied` are gone; the provenance buffers are
+  `TraceState`-owned and reserved by `ensureProvenanceCapacity`; the
+  notice list is growable; a region → resident set index answers
+  `regionHasResidentSet`. Tests: `trace_promotion_test.zig` "doc 88 P2/P6"
+  (12 resident sets) and "doc 88 P6" (a parked proof publishes resident
+  with 9 others live). `--jit-debug` logs identical with Phase 5 on 67 of
+  69 board rows once the removed counter and code addresses are filtered
+  out; the two resident rows differ by design. Measured against Phase 5
+  (instructions, ReleaseFast): board geomean −1.383%, resident_many
+  (K = 12) −58.62%, resident_phase −4.67%, nothing up. `resident_many`
+  K = 1..8 −0.07%; K = 9 −30.7%, 16 −69.2%, 32 −81.0%, 64 −86.5%,
+  128 −88.5%, 256 −86.9%. Not flat yet: per call 12.7k instructions at
+  K = 8, 14.2k at 32, 25.5k at 128, 53.5k at 256 (tier 0: 17.9k at every
+  K). The next bullet is why.
 
 ### Outstanding
 
-- [ ] **Phase 6 — no fixed cap.** §7.3: admission without a slot count,
-  provenance verdict storage owned by `TraceState` and reserved at
-  publication, the notice list growable. Gate: `resident_many` flat from
-  K = 1 to K = 256.
+- [ ] **Time to residency grows with K.** §7.3 "As built". Every
+  topology rebuild bumps the global `promotion_evidence_epoch`, and every
+  resident publication rebuilds, so each publication restarts every other
+  region's streak and regions go resident one at a time (candidates 1,635
+  at K = 32, 99,199 at K = 256, about 1.5 K²). With that bump skipped on
+  the rebuild path, K = 256 falls from 54.8 G to 20.7 G instructions
+  (20.2k a call). A region id is interned by its edge set, so a rebuild
+  never changes a live region's membership; per-region resets already
+  cover the state a rebuild can change.
+- [ ] **The rebuild per resident publication is O(R).** With the epoch
+  fixed, `trace_region_topology_build.build`, `topologyView` and their
+  allocations are about 30% of K = 256 (about 24 M instructions a
+  publication over 768 traces). It is bounded by publications, as §7.3
+  accepts, but grows with the trace count.
 - [ ] **scimark-fft's second region and nsieve-bit-fp never span.** fft
   still runs 1,008 activation-scoped promotions and 1,007 demotions in a
   region that does not go resident; nsieve-bit-fp runs 2,452 of each and
@@ -361,6 +388,8 @@ one of them. `RESIDENT_SET_CAP` (Q2) replaces "at most one":
   region ids.
 - A region whose streak reaches the threshold while the cap is full holds
   its streak saturated, as doc 52 does with one slot.
+
+(Phase 6, §7.3, later removed the cap, the formula and the fixed list.)
 
 **As built.** Three things the plan above did not foresee:
 
@@ -654,6 +683,30 @@ per firing.
   measured by `resident_many` at K = 256.
 - Disuse eviction stays (Bart's Q3). Without a cap it no longer frees
   slots; it reclaims a dead phase's sets and their region's quiet.
+
+**As built.** As planned, with four details:
+
+- `ensureProvenanceCapacity(extra_edges)` reserves both buffers to
+  published edges + `extra_edges` + `LEDGER_CAP`. Two callers:
+  `promoteSet`/`promoteResidentSet` before the registry publishes, and
+  `addProvenanceEdge`, now the only way a provenance edge is added (an
+  ordinary capture needs an edge, so that covers the L − 1 bound).
+  `NativeCallProvenance` is a count. The verdicts sit in
+  `TraceState.provenance_verdicts`, and a safety-build flag checks that
+  capture and settle never nest. The reporting suffix in
+  `stageSilentSuffixProvenance` keeps a `[LEDGER_CAP]` stack array: an
+  ordinary capture over at most L rows yields at most L − 1 verdicts.
+- The recurrence path's "this region already owns its resident set" hold
+  counts as `region_owned`, and `regionHasResidentSet` is a lookup in
+  `resident_set_by_region`, maintained at publication and demotion. It
+  used to scan every set.
+- The notice list is reserved at each resident publication to one entry
+  per live resident set and drops its dedupe scan. `syncNativeInvalidation`
+  wakes from the list in place, then clears it.
+- `resident_many` at K = 256 found the cost that was hidden behind the
+  cap: time to residency is quadratic in K, because each publication's
+  rebuild bumps the global evidence epoch (Outstanding). The rebuild
+  itself is the O(R²) this section accepts.
 
 ## 8. References
 
