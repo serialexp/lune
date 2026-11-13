@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–2 landed, Phases 3–4 outstanding
+Status: partial — Phases 0–3 landed, Phase 4 outstanding
 Owner: Bart + agents
 Last updated: 2026-11-13
 
@@ -76,11 +76,29 @@ inside them is checked.
   unchanged). Every other row is as after Phase 1. Across the board only
   records_script publishes resident sets, and disuse never fires at the
   default 4096 ledgers.
+- [x] **Phase 3 — fallback regions take the same path.** A parked proof
+  taken by a new activation publishes resident through
+  `publishSpanningResident` when a slot is free (§3.5 "As built"); with
+  every slot taken it re-promotes activation-scoped as before. Counter
+  `silent_parked_residents` (a subset of `silent_spanning_residents`).
+  Tests: `trace_promotion_test.zig` "C' parked proof" (now expects
+  residency) and "doc 88 P3: with every resident slot taken"; the
+  assertions in `interp_native_test.zig` "frame motion: recursion between
+  the rounds" and `interp_exit_side_test.zig` "doc 58 §4.8" moved from
+  "region still in the receipt maps" / parked reuses to residency.
+  Measured against Phase 2 (instructions, ReleaseFast): board geomean
+  −0.770%. scimark-lu −15.56%, scimark-sparse −15.53%, scimark-fft −9.55%,
+  scimark-sor −4.93%, grid_matmul −1.63%, grid_matmul_f64 −1.51%. Parked
+  reuses drop to 0 on all of them. lu, sor and sparse each publish one
+  resident set and keep 2 demotions; grid_matmul publishes 2. fft
+  publishes 2 but still runs 1,008 activation-scoped promotions and 1,007
+  demotions in another region, and nsieve-bit-fp (2,452 of each, no
+  resident) is unchanged. Both are for Phase 4. Every other row is under
+  0.3%; proc_pipe's +1.03% is process-spawn noise (±3% between runs of
+  the same binary).
 
 ### Outstanding
 
-- [ ] **Phase 3 — fallback regions take the same path.** Parked-proof
-  re-promotion per activation replaced by residency (§3.5).
 - [ ] **Phase 4 — measurement.** records_script, nsieve-bit-fp, the
   scimark rows and grid_matmul before/after, and the adversarial benches
   (§5); string `==` (TODO.md) lands on top.
@@ -342,6 +360,19 @@ activation (the scimark rows, grid_matmul) satisfies §3.2's spanning
 condition by its second activation; it publishes resident and stops the
 per-activation promote/demote. The parked-proof path stays for regions
 that never get there. Doc 52's recurrence path is unchanged.
+
+**As built (Phase 3).** The hook is the parked-proof branch of
+`considerSilentPromotion`. A taken proof promoted in an earlier
+activation of the same region, and the current full-cap ledger is this
+activation's pressure, which together are §3.2's spanning condition. So
+the branch first offers the proof to `publishSpanningResident`, which now
+returns `held` / `published` / `rejected`. `published` counts
+`silent_parked_residents`. `rejected` (`promoteResidentSet` failed after the
+activation had already closed for publication) returns without a
+promotion: there is no activation left to promote into, and the region
+returns to the maps at the next drain. `held` (no free
+slot, or the region already owns a resident set) falls through to the
+activation-scoped parked reuse.
 
 ### 3.6 Tenancy
 

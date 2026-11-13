@@ -1924,6 +1924,18 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     // resumes below.
     if (self.registry.native_physical.takeParkedProof(key.region_id)) |parked| {
         defer self.gpa.free(parked);
+        // Doc 88 §3.5: the proof promoted in an earlier activation and the
+        // ledger above shows pressure in this one, so the cycle outlives the
+        // call: publish it resident and stop the per-activation
+        // promote/demote. With every slot taken, reuse it here as before.
+        switch (publishSpanningResident(self, parked, key)) {
+            .published => {
+                self.silent_parked_residents +|= 1;
+                return;
+            },
+            .rejected => return,
+            .held => {},
+        }
         if (self.promoteSet(parked, key)) |_| {
             self.silent_parked_reuses +|= 1;
             self.dbg("silent-promote: parked reuse rid={d} len={d}", .{ @intFromEnum(key.region_id), parked.len });
@@ -1973,7 +1985,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
             self.dbg("silent-consider: spanning streak rid={d} streak={d} in-activation={d}", .{
                 @intFromEnum(key.region_id), def.promotion_streak, def.promotion_last_run,
             });
-            publishSpanningResident(self, detected, key);
+            _ = publishSpanningResident(self, detected, key);
         }
         return;
     }
@@ -2085,23 +2097,33 @@ fn residentAuthorized(d: *const RegionDef) bool {
     return d.armable and !d.tombstoned and d.topology != .vanished and (recurrenceEligible(d) or d.resident);
 }
 
+const SpanningOutcome = enum {
+    /// Nothing changed: every slot is taken, or the region cannot own a
+    /// resident set. The activation is still open.
+    held,
+    published,
+    /// The activation closed and the region was set to wake at the next
+    /// drain; the edges did not publish.
+    rejected,
+};
+
 /// Doc 88 §3.2–§3.3: publish `edges`, whose streak spanned activations of
 /// `key`'s region, as a resident set, and quiet the region. The region's
 /// open activation closes (`.resident`, no verdict) and the receipt maps are
-/// rebuilt without it before publication, because a rebuild demotes every
-/// live set. Runs from the post-walk drain tail, where dormant admission
-/// rebuilds too. A failed publication puts the region back in the maps at
-/// the next drain.
-fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: RegionKey) void {
+/// rebuilt without it before publication, since the rebuild demotes every
+/// activation set (resident sets are re-proved, §3.4). Runs from the
+/// post-walk drain tail, where dormant admission rebuilds too. A rejected
+/// publication puts the region back in the maps at the next drain.
+fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: RegionKey) SpanningOutcome {
     const phys = &self.registry.native_physical;
     if (!phys.residentSlotFree()) {
         self.silent_rejects.resident_occupied +|= 1;
         self.dbg("silent-consider: spanning streak held rid={d} (resident slots full)", .{@intFromEnum(key.region_id)});
-        return;
+        return .held;
     }
     const rid = key.region_id;
-    const def = self.region_policy.region_defs.getPtr(rid) orelse return;
-    if (!def.armable or def.tombstoned or def.dormant) return;
+    const def = self.region_policy.region_defs.getPtr(rid) orelse return .held;
+    if (!def.armable or def.tombstoned or def.dormant) return .held;
     def.resident = true;
     self.closeRegionBecause(key, .resident);
     self.rebuildRegions();
@@ -2118,13 +2140,14 @@ fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: 
         }
         self.pending_region_rebuild = true;
         self.dbg("silent-consider: resident publication rejected rid={d} ({s})", .{ @intFromEnum(rid), @errorName(err) });
-        return;
+        return .rejected;
     };
     self.silent_spanning_residents +|= 1;
     if (self.region_policy.region_defs.getPtr(rid)) |d| {
         d.no_candidate_runs = 0;
         d.clearPromotionCandidate();
     }
+    return .published;
 }
 
 fn recurrenceSigMatches(d: *const RegionDef, entries: []const trace_exec.LedgerEntry) bool {

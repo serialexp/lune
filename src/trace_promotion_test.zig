@@ -2351,7 +2351,7 @@ fn b3FullYieldedLedger(a: *Trace, b: *Trace, buf: *[trace_exec.LEDGER_CAP]trace_
     return buf;
 }
 
-test "C' parked proof: clean region_close parks; next activation re-promotes without detection or streak" {
+test "C' parked proof: clean region_close parks; next activation publishes it resident without detection or streak (doc 88 P3)" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
@@ -2383,27 +2383,70 @@ test "C' parked proof: clean region_close parks; next activation re-promotes wit
     for (edges) |edge| try expectB3Promoted(edge, false);
 
     // A NEW activation of the same region: one full-cap yielded ledger with a
-    // frozen accumulator re-promotes from the parked proof — no
-    // `detectPromotableSet` candidacy (candidates counter stays 0), no
-    // `promote_after` streak.
+    // frozen accumulator takes the parked proof — no `detectPromotableSet`
+    // candidacy (candidates counter stays 0), no `promote_after` streak. The
+    // proof promoted in the earlier activation and the ledger shows pressure
+    // in this one, so the set publishes resident and the region goes quiet
+    // (doc 88 §3.5).
     const key2: RegionKey = .{ .region_id = key1.region_id, .activation = 41 };
-    try state.region_policy.region_profit.put(gpa, key2, .{
-        .root_frame_depth = 1,
-        .root_call_seq = key2.activation,
-        .useful_window_seen = true,
-        .useful_streak = state.config.freeze_windows,
-        .frozen = true,
-    });
-    state.region_policy.setContext(1, key2.activation);
+    try openFrozenActivation(&state, key2);
     var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
     state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
-    try testing.expectEqual(@as(u64, 1), state.silent_parked_reuses);
+    const phys = &state.registry.native_physical;
+    try testing.expectEqual(@as(u64, 1), state.silent_parked_residents);
+    try testing.expectEqual(@as(u64, 0), state.silent_parked_reuses);
     try testing.expectEqual(@as(u64, 0), state.silent_promotion_candidates);
-    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.promoted_sets.items.len);
-    try testing.expect(std.meta.eql(key2, state.registry.native_physical.promoted_sets.items[0].region_key));
-    // Take semantics: the proof was consumed by the reuse.
-    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.parked_proofs.items.len);
+    try testing.expectEqual(@as(usize, 1), phys.resident_set_count);
+    try testing.expect(phys.promoted_sets.items[0].isResident());
+    try testing.expectEqual(key1.region_id, phys.promoted_sets.items[0].region_key.region_id);
+    try testing.expect(state.region_policy.region_defs.getPtr(key1.region_id).?.resident);
+    try testing.expect(state.region_policy.region_profit.get(key2) == null);
+    // Take semantics: the proof was consumed.
+    try testing.expectEqual(@as(usize, 0), phys.parked_proofs.items.len);
     for (edges) |edge| try expectB3Promoted(edge, true);
+    state.demoteAllSets();
+}
+
+test "doc 88 P3: with every resident slot taken, a parked proof re-promotes activation-scoped as before" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    const cap = TraceState.RESIDENT_SET_CAP;
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    var protos: [cap]Proto = undefined;
+    for (&protos, 0..) |*p, i| {
+        p.* = .{ .id = @intCast(1940 + i), .code = &code, .name = "d88-p3-fill", .num_registers = 2 };
+        try d88Span(&state, try d88Cycle(&state, p, @intCast(400 + 2 * i), 70 + i), 5000 + 10 * i);
+    }
+    const phys = &state.registry.native_physical;
+    try testing.expectEqual(cap, phys.resident_set_count);
+
+    const proto = Proto{ .id = 1960, .code = &code, .name = "d88-p3-parked", .num_registers = 2 };
+    const c = try d88Cycle(&state, &proto, 480, 90);
+    const observed = [_]trace_exec.LedgerEntry{
+        b3ObservedRow(c.a, 0, .link_terminal),
+        b3ObservedRow(c.b, 0, .link_terminal),
+        b3ObservedRow(c.a, 0, .link_terminal),
+    };
+    const key1: RegionKey = .{ .region_id = c.rid, .activation = 6000 };
+    try installB3PromotionRegion(&state, key1, &.{ c.a, c.b });
+    state.region_policy.region_defs.getPtr(key1.region_id).?.fallback_owner = true;
+    const edges = state.detectPromotableSet(&observed, key1).?;
+    defer gpa.free(edges);
+    try state.promoteSet(edges, key1);
+    state.closeRegion(key1);
+    try testing.expectEqual(@as(usize, 1), phys.parked_proofs.items.len);
+
+    const key2: RegionKey = .{ .region_id = c.rid, .activation = 6001 };
+    try openFrozenActivation(&state, key2);
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    state.considerSilentPromotion(b3FullYieldedLedger(c.a, c.b, &buf));
+    try testing.expectEqual(@as(u64, 1), state.silent_parked_reuses);
+    try testing.expectEqual(@as(u64, 0), state.silent_parked_residents);
+    try testing.expectEqual(cap, phys.resident_set_count);
+    try testing.expectEqual(@as(usize, 1), phys.activation_set_count);
+    try testing.expect(!state.region_policy.region_defs.getPtr(c.rid).?.resident);
     state.demoteAllSets();
 }
 

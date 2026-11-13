@@ -2959,7 +2959,10 @@ test "frame motion: a recursion's ret_close runs its closes on trace and pops na
 test "frame motion: recursion between the rounds of a nest that reopens its region each round" {
     // The same premise, alternating: the region opens for each round's nest
     // and closes when that nest ends, and the recursion after it runs with
-    // the region admitted and no activation open.
+    // the region admitted and no activation open. Once its cycle's proof is
+    // parked and a later round shows pressure again, the set publishes
+    // resident and the region leaves the receipt maps (doc 88 §3.5) — the
+    // recursion must keep frame motion in both states.
     if (comptime !@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
     var vm = try Vm.init(testing.allocator);
     defer vm.deinit();
@@ -2978,7 +2981,8 @@ test "frame motion: recursion between the rounds of a nest that reopens its regi
     , &sink);
     defer chunk.deinit();
     try testing.expectEqualStrings("39190\n", sink.buffered());
-    try testing.expect(!vm.trace.region_policy.receiptsInert());
+    try testing.expect(vm.trace.silent_parked_residents >= 1);
+    try testing.expect(vm.trace.registry.native_physical.resident_set_count >= 1);
     try testing.expect(vm.trace.self_call_pushes >= 100);
     try testing.expect(vm.trace.self_ret_pops >= 100);
 }

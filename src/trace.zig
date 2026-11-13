@@ -1473,6 +1473,9 @@ pub const TraceState = struct {
     /// Doc 88 §3.2: resident sets published from a streak that spanned
     /// activations of a region (`publishSpanningResident`).
     silent_spanning_residents: u64 = 0,
+    /// Doc 88 §3.5: of those, publications from a fallback region's parked
+    /// proof.
+    silent_parked_residents: u64 = 0,
     /// Promotions that reused a parked proof (codex C′) instead of re-earning
     /// the `promote_after` observation streak — the "activation churn skipped"
     /// counter for repeated activations of the same fallback region.
@@ -2276,8 +2279,9 @@ pub const TraceState = struct {
             jitdbg.log("  B-3 seam rows: bridge-free-closed={d} rest={d} total={d}", .{
                 self.dbg_promotable_cycle_rows, self.dbg_other_replay_rows, replay_total,
             });
-            jitdbg.log("  silent: candidates={d} spanning-residents={d} promotions={d} parked-reuses={d} demotions={d} bursts={d} transitions={d} hops={d} budget={d} barren={d} suffix={d}", .{
+            jitdbg.log("  silent: candidates={d} spanning-residents={d} parked-residents={d} promotions={d} parked-reuses={d} demotions={d} bursts={d} transitions={d} hops={d} budget={d} barren={d} suffix={d}", .{
                 self.silent_promotion_candidates,               self.silent_spanning_residents,
+                self.silent_parked_residents,
                 self.registry.native_physical.silent_promotions,
                 self.silent_parked_reuses,
                 self.registry.native_physical.silent_demotions, self.silent_bursts_drained,

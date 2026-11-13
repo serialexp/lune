@@ -1805,7 +1805,10 @@ test "doc 58 §4.8: fft_transform's multi-root repeat cycle elects its first loo
             }
             try testing.expect(found);
             try testing.expect(ts.registry.native_physical.silent_promotions > 0);
-            try testing.expect(ts.silent_parked_reuses > 0);
+            // The parked proof comes back resident (doc 88 §3.5), not as an
+            // activation-scoped reuse.
+            try testing.expect(ts.silent_parked_residents > 0);
+            try testing.expect(ts.registry.native_physical.resident_set_count > 0);
         }
     };
     try expectProgramTuned(fft_transform_src, "0.2500000000000003\t0.5998951286759093\n", .{
