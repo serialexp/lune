@@ -595,6 +595,10 @@ pub const TraceConfig = struct {
     /// from `region_admission_probe_cap`: short bursts must never exhaust
     /// the full-cap dormant-admission budget.
     recurrence_probe_cap: u8 = 64,
+    /// Doc 88 §3.6: a resident set that fires in none of this many
+    /// consecutive dispatcher ledgers is demoted (disuse eviction), which
+    /// frees its slot and wakes its region.
+    resident_disuse_ledgers: u32 = 4096,
     /// Net-profitability minimum sample: priced receipts a fallback region
     /// may accumulate before the credit/debit balance is enforced. Below
     /// this, no verdict — admission evidence plus the other triggers
@@ -2300,7 +2304,7 @@ pub const TraceState = struct {
                 self.silent_rejects.region_id_owned,
                 self.silent_rejects.resident_occupied,
             });
-            jitdbg.log("  silent demotions: activation={d} region-close={d} slot={d} trace={d} teardown={d} unfreeze={d} growth={d}", .{
+            jitdbg.log("  silent demotions: activation={d} region-close={d} slot={d} trace={d} teardown={d} unfreeze={d} growth={d} disuse={d}", .{
                 self.registry.native_physical.silent_demotion_reasons.activation,
                 self.registry.native_physical.silent_demotion_reasons.region_close,
                 self.registry.native_physical.silent_demotion_reasons.slot_mutation,
@@ -2308,6 +2312,7 @@ pub const TraceState = struct {
                 self.registry.native_physical.silent_demotion_reasons.teardown,
                 self.registry.native_physical.silent_demotion_reasons.unfreeze,
                 self.registry.native_physical.silent_demotion_reasons.membership_growth,
+                self.registry.native_physical.silent_demotion_reasons.disuse,
             });
             for (self.dbg_burst_len_hist, 0..) |c, len| {
                 if (c != 0) jitdbg.log("  burst-len {d}: {d}", .{ len, c });
@@ -2371,22 +2376,39 @@ pub const TraceState = struct {
         // ones applied in drainBarrier) records the notice; this drain zeroes
         // the named def's streak AND signature. A notice for a def that no
         // longer exists is dropped.
-        if (self.registry.native_physical.takeResidentDemotionNotice()) |rid| {
-            if (self.region_policy.region_defs.getPtr(rid)) |d| {
-                d.recurrence_streak = 0;
-                d.recurrence_len = 0;
-                // Doc 88 §3.3: a demoted resident region wakes. It re-enters
-                // the receipt maps at the next drain tail's rebuild (this
-                // runs mid-walk too, where a map swap is not safe) and earns
-                // its evidence again.
-                d.clearPromotionCandidate();
-                if (d.resident) {
-                    d.resident = false;
-                    self.pending_region_rebuild = true;
-                }
+        const phys = &self.registry.native_physical;
+        if (!phys.residentDemotionNoticePending()) return;
+        var notices: [native_physical.RESIDENT_SET_CAP]RegionId = undefined;
+        var len: usize = 0;
+        if (phys.takeResidentDemotionNotices(&notices, &len)) {
+            // Overflow: wake every resident def whose set is gone.
+            var it = self.region_policy.region_defs.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.resident and !phys.regionHasResidentSet(entry.key_ptr.*))
+                    self.wakeDemotedResident(entry.value_ptr);
             }
         }
+        for (notices[0..len]) |rid| {
+            if (self.region_policy.region_defs.getPtr(rid)) |d| self.wakeDemotedResident(d);
+        }
     }
+
+    /// The coordinator half of a resident demotion: zero the recurrence
+    /// proof and the candidate, and wake a doc 88 resident region. It
+    /// re-enters the receipt maps at the next drain tail's rebuild (this runs
+    /// mid-walk too, where a map swap is not safe) and earns its evidence
+    /// again.
+    fn wakeDemotedResident(self: *TraceState, d: *trace_region.RegionDef) void {
+        d.recurrence_streak = 0;
+        d.recurrence_len = 0;
+        d.clearPromotionCandidate();
+        if (d.resident) {
+            d.resident = false;
+            self.pending_region_rebuild = true;
+        }
+    }
+
+
 
     pub fn deinit(self: *TraceState) void {
         self.dbgDumpBurstStats(); // jitdbg-only burst-terminal telemetry (Part B)
@@ -3277,6 +3299,7 @@ pub const TraceState = struct {
     // keep every `self.X(...)` / `TraceState.X` spelling working; all pub so
     // sibling split files can call them through `self.` too.
     pub const PROMOTED_SET_CAP = trace_link_mod.PROMOTED_SET_CAP;
+    pub const RESIDENT_SET_CAP = trace_link_mod.RESIDENT_SET_CAP;
     pub const PROVENANCE_VERDICT_CAP = trace_link_mod.PROVENANCE_VERDICT_CAP;
     pub const silentSiteAt = trace_link_mod.silentSiteAt;
     pub const validateRegionBridgeReceipt = trace_link_mod.validateRegionBridgeReceipt;
@@ -3299,6 +3322,8 @@ pub const TraceState = struct {
     pub const demoteSetsTouchingTrace = trace_link_mod.demoteSetsTouchingTrace;
     pub const demoteAllSets = trace_link_mod.demoteAllSets;
     pub const demoteSetsForRegionDefsMutation = trace_link_mod.demoteSetsForRegionDefsMutation;
+    pub const demoteActivationSetsForRegionDefsMutation = trace_link_mod.demoteActivationSetsForRegionDefsMutation;
+    pub const revalidateResidentSets = trace_link_mod.revalidateResidentSets;
     pub const SlotMutationReason = trace_link_mod.SlotMutationReason;
     pub const PreparedSlotMutation = trace_link_mod.PreparedSlotMutation;
     pub const prepareSlotMutation = trace_link_mod.prepareSlotMutation;

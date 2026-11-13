@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–1 landed, Phases 2–4 outstanding
+Status: partial — Phases 0–2 landed, Phases 3–4 outstanding
 Owner: Bart + agents
 Last updated: 2026-11-13
 
@@ -61,12 +61,24 @@ inside them is checked.
   row. io_lines +0.87% is `interp.recordHost` from uncommitted work in
   the tree that is not part of this change, and proc_capture/proc_pipe
   are process-spawn rows.
+- [x] **Phase 2 — more than one resident set.** `RESIDENT_SET_CAP` = 8,
+  `PROVENANCE_VERDICT_CAP` = 9 × 16 + 32 = 176, the demotion notice as a
+  list with an overflow fallback (§3.4), disuse eviction (§3.6). Extended
+  beyond the original plan: a topology rebuild or region invalidation no
+  longer demotes resident sets wholesale. It re-proves each one against
+  the new definitions instead (§3.4 "As built"); without that, every
+  publication's rebuild evicted the sets already resident. Tests:
+  `trace_promotion_test.zig` "doc 88 P2" ×4, the `.vanished` check in
+  `trace_region_test.zig` "A-ii.4 discovery". Measured against the same
+  base (instructions, ReleaseFast, Phases 0–2): board geomean −0.516%,
+  records_script −19.37% (two regions resident at once, 0 demotions,
+  1,698,486 silent transitions against Phase 1's 718,510; output
+  unchanged). Every other row is as after Phase 1. Across the board only
+  records_script publishes resident sets, and disuse never fires at the
+  default 4096 ledgers.
 
 ### Outstanding
 
-- [ ] **Phase 2 — more than one resident set.** `RESIDENT_SET_CAP` = 8,
-  provenance capacity, the demotion notice as a list (§3.4), disuse
-  eviction (§3.6).
 - [ ] **Phase 3 — fallback regions take the same path.** Parked-proof
   re-promotion per activation replaced by residency (§3.5).
 - [ ] **Phase 4 — measurement.** records_script, nsieve-bit-fp, the
@@ -296,6 +308,33 @@ one of them. `RESIDENT_SET_CAP` (Q2) replaces "at most one":
 - A region whose streak reaches the threshold while the cap is full holds
   its streak saturated, as doc 52 does with one slot.
 
+**As built.** Three things the plan above did not foresee:
+
+- Every region-defs mutation used to demote every promoted set
+  (`demoteSetsForRegionDefsMutation`: "no promoted set may survive the gen
+  bump"). Resident publication rebuilds the receipt maps (§3.2), so a second
+  resident region's publication demoted the first, and the two traded the
+  slot forever. A rebuild and a region invalidation now demote only the
+  activation sets (`demoteActivationSetsForRegionDefsMutation`); resident
+  sets stay published and `revalidateResidentSets` re-proves each against
+  the definitions as they then stand, through the same `residentProof` that
+  publication uses. A set whose region is tombstoned, no longer armable,
+  out of the graph, or whose edges are no longer members or no longer match
+  their links demotes, and its notice wakes the region. An activation set
+  holds a frozen accumulator that the mutation invalidates; a resident set
+  holds none, so re-proof covers its whole claim.
+- Two parts of the re-proof differ from first publication. The edge's
+  silent data cell must hold the set's own metadata address, not 0. And a
+  seeded child whose episode is not live at the drain (`.no_episode`)
+  passes, because that answer is about the frame, not the page, and a
+  resident set runs across frames by design (its prologue re-seeds on
+  entry). Only the structural answers demote. records_script's two resident
+  regions had demoted each other 5,706 times on `.no_episode` alone.
+- A region whose cycle leaves the graph keeps its def and id (it merged
+  into a larger cycle, interned under a new id). `RegionDef.topology`
+  (`publishTopology` marks it `.vanished`) makes re-proof fail there, so
+  the stale set's cells do not block the region that replaced it.
+
 ### 3.5 Fallback regions (Phase 3)
 
 A fallback region that re-promotes from a parked proof at every
@@ -311,6 +350,17 @@ several resident sets and primary regions this matters more: a phase that
 ends leaves its sets published and its regions quiet. Doc 52's named
 contingency, disuse eviction (a per-set count of observed dispatcher
 ledgers in which the set fired nothing, demoting at a threshold), is Q3.
+
+**As built (Phase 2).** The clock is `disuse_clock`, one tick per drained
+dispatcher ledger (`driveDispatcherLedger`'s drain tail, next to
+`considerSilentPromotion`), so it is a pure function of the receipt stream.
+A resident set stamps the clock when it fires (`driveSilentBurst`) and when
+it is published. `disuse_next_check` holds the earliest deadline, so the
+common tick is an add and a compare. The sweep demotes any resident set
+whose last firing is `config.resident_disuse_ledgers` (4096) or more ticks
+old, with the new `DemotionReason.disuse`. That reason, like a lifecycle
+close, does not invalidate other regions' promotion evidence. The notice
+wakes the region.
 
 ## 4. Determinism
 

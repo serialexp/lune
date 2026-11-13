@@ -224,6 +224,9 @@ pub const RegionBridgeDef = struct {
     invariant_slots: []u16,
 };
 
+/// Whether a region is in the latest published topology (`RegionDef.topology`).
+pub const TopologyPresence = enum(u8) { unpublished, live, vanished };
+
 /// A discovered region definition (doc 17 §A3.1 / §A3.5). Proto/VM-lifetime: kept in
 /// `region_defs`, NEVER retirement-cleaned, cleared only on `clearCache`. Owns its
 /// `members`/`member_points`/`bridges` slices.
@@ -295,6 +298,13 @@ pub const RegionDef = struct {
     /// (`syncNativeInvalidation`), which also requests the rebuild that puts
     /// the region back in the maps. Not graph state: a rebind keeps it.
     resident: bool = false,
+    /// Doc 88 §3.4: whether the latest published topology contains this
+    /// region. A def whose cycle disappears from the graph (it merged into a
+    /// larger cycle, which interns under a new id) keeps its id and fields
+    /// but goes `.vanished`; a resident set fails revalidation on it, so its
+    /// cells do not block the region that replaced it. A def no topology
+    /// has published yet (a test fixture) is `.unpublished`.
+    topology: TopologyPresence = .unpublished,
     /// Saturating count of promotions destroyed by an `.unfreeze` demotion (a
     /// window strike killing a live promotion — "we paid to patch, then
     /// immediately unpatched"). Decremented when a promotion instead survives to

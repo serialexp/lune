@@ -570,10 +570,11 @@ test "B-2b complete-ledger cycle strikes retire at three, while prologue-fail is
     state.stageSilentSiblingProvenance(silent_edge, 1, false, false);
     state.ledger_scratch[0] = incomplete[1];
     var merged: [TraceState.PROVENANCE_VERDICT_CAP]ProvenanceVerdict = undefined;
-    // Doc 52 P1 (mixed support): two live sets — ≤1 activation + ≤1 resident —
-    // bound the prefix contribution at 2 × PROMOTED_SET_CAP.
+    // Doc 52 P1 (mixed support), doc 88 §3.4: ≤1 activation set plus
+    // ≤RESIDENT_SET_CAP resident sets bound the prefix contribution at
+    // (RESIDENT_SET_CAP + 1) × PROMOTED_SET_CAP.
     try testing.expectEqual(
-        2 * TraceState.PROMOTED_SET_CAP + trace_exec.LEDGER_CAP,
+        (TraceState.RESIDENT_SET_CAP + 1) * TraceState.PROMOTED_SET_CAP + trace_exec.LEDGER_CAP,
         state.silent_provenance.len,
     );
     var merged_len = state.captureSilentSuffixProvenance(.{
@@ -1486,10 +1487,11 @@ test "settlement: each deferred state ends the idle settlement, and the settleme
     try testing.expect(!phys.provenance_invalidated);
     try testing.expect(state.provenance_arms_pending);
     state.provenance_arms_pending = false;
-    phys.resident_demotion_notice = @enumFromInt(7);
+    phys.resident_demotion_notices[0] = @enumFromInt(7);
+    phys.resident_demotion_notice_len = 1;
     try testing.expect(!state.settlementHeadIdle());
     state.settleNativeCallProvenance(&empty, true);
-    try testing.expect(phys.resident_demotion_notice == null);
+    try testing.expectEqual(@as(usize, 0), phys.resident_demotion_notice_len);
 
     // `drainBarrier` owns a deferred teardown.
     phys.pending_teardown = .all;

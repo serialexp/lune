@@ -332,6 +332,14 @@ test "A-ii.4 discovery: skip→ramp→inner→cont→skip cycle — owner==skip@
     // dest_entry: the four cycle members are entries; the external trace is not.
     try testing.expect(state.region_policy.dest_entry_regions.get(1) != null);
     try testing.expect(state.region_policy.dest_entry_regions.get(5) == null);
+
+    // Doc 88 §3.4: the published region is live. Once a member leaves the
+    // graph the cycle is gone; the def keeps its id and goes `.vanished`.
+    try testing.expect(def.topology == .live);
+    try testing.expect(state.registry.detach(&inner));
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+    try testing.expect(state.region_policy.region_defs.get(rid).?.topology == .vanished);
 }
 
 test "A-vii-d.0 armability recovery: first-sight unarmable arms on the rebind that brings the entry edge; tombstone is sticky" {

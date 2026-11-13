@@ -1104,7 +1104,7 @@ pub fn driveSilentBurst(
     // sums) or measurement-carried (per-cell ordinals; one most-recent-firing
     // verdict per edge). Do not add order-sensitive derivation here — anything
     // that needs sequence must be measured into the cells by the epilogues.
-    for (self.registry.native_physical.promotedSets()) |*c| {
+    for (self.registry.native_physical.promotedSets(), 0..) |*c, set_idx| {
         var region_work: u64 = 0;
         var set_firings: u64 = 0;
         var fired = false;
@@ -1199,8 +1199,12 @@ pub fn driveSilentBurst(
         // proof, no accumulator, no window credit. Its payoff is the
         // transitions_credit above; `receipts_debit` stays genuinely ~0 (the
         // region is dormant, out of the receipt maps) — staleness is the
-        // demotion funnels' job, not economics'.
-        if (c.isResident()) continue;
+        // demotion funnels' job, not economics'. Doc 88 §3.6: the firing
+        // keeps it clear of disuse eviction.
+        if (c.isResident()) {
+            self.registry.native_physical.noteResidentFired(set_idx);
+            continue;
+        }
         // Only a cycle that actually fired must be — and is — provably part of
         // the live activation it credits.
         if (active == null)
@@ -1513,7 +1517,7 @@ pub inline fn settlementHeadIdle(self: *const TraceState) bool {
     return phys.debug_log == self.config.debug_log and
         phys.replay_walk_depth == 0 and
         phys.pending_demote.items.len == 0 and phys.pending_teardown == .none and
-        !phys.provenance_invalidated and phys.resident_demotion_notice == null and
+        !phys.provenance_invalidated and phys.resident_demotion_notice_len == 0 and
         // `drainPendingExitSideDisarm`.
         self.pending_exit_side_disarm == null and
         // `drainPendingBridgeArm`. (`applyProvenanceVerdicts` is the
@@ -3444,6 +3448,8 @@ pub fn driveDispatcherLedger(
     // BEFORE acting on the directive (review blocker 5).
     self.settleNativeCallProvenance(&provenance, safe_to_arm);
     self.considerSilentPromotion(entries);
+    // Doc 88 §3.6: one observed dispatcher ledger on the disuse clock.
+    self.registry.native_physical.tickResidentDisuse(self.config.resident_disuse_ledgers);
     switch (dispatcher_directive) {
         // M1 sub-case (a): the replayed ramp reached `.link`. `replayLedger` has
         // already charged both counters this burst owns — `native_link_exits` (its

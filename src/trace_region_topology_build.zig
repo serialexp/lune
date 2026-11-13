@@ -769,6 +769,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 // stay out of the receipt maps until a full-cap yielded ledger
                 // proves a promotable set (`tryDormantAdmission`).
                 .dormant = cand.fallback_owner,
+                .topology = .live,
             } });
             active_regions.appendAssumeCapacity(.{ .id = new_id, .comp = cand.comp, .armable = first_armable, .quiet = cand.fallback_owner, .member_trace_ids = mt_copy });
             new_id_counter += 1;

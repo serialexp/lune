@@ -524,7 +524,12 @@ pub fn invalidateRegion(self: *TraceState, id: RegionId) void {
     // The def's candidate is cleared with its recurrence fields
     // (`RegionPolicy.invalidateRegion`).
     self.syncNativeInvalidation();
-    if (self.region_policy.invalidateRegion(id)) self.demoteSetsForRegionDefsMutation();
+    if (self.region_policy.invalidateRegion(id)) {
+        // Doc 88 §3.4: resident sets of other regions survive; the
+        // invalidated region's own fails `residentAuthorized`.
+        self.demoteActivationSetsForRegionDefsMutation();
+        self.revalidateResidentSets();
+    }
     while (self.region_policy.nextInvalidated(id)) |key| closeRegionBecause(self, key, .invalidated);
     // Doc 64 §15 (1d): the tombstoned def keeps its member points, so this
     // still names exactly the region's own links.
@@ -1794,6 +1799,9 @@ pub fn rebuildRegions(self: *TraceState) void {
         // link's provenance is now unvalidatable. Disarm them all.
         self.disarmStaleRegionBridgeLinks(&.{});
     };
+    // Doc 88 §3.4: the rebuild kept resident sets published; re-prove them
+    // against whatever definitions it left, on every outcome.
+    self.revalidateResidentSets();
 }
 
 pub fn rebuildRegionsFallible(self: *TraceState) !void {
@@ -1815,8 +1823,9 @@ pub fn rebuildRegionsFallible(self: *TraceState) !void {
     };
     defer staged.deinit(self.gpa);
     try self.region_policy.reserveTopology(self.gpa, &staged);
-    // Demotion sees OLD definitions; everything after reservation is infallible.
-    self.demoteSetsForRegionDefsMutation();
+    // Demotion sees OLD definitions; everything after reservation is
+    // infallible. Resident sets stay for `rebuildRegions`' revalidation.
+    self.demoteActivationSetsForRegionDefsMutation();
     for (staged.staged_defs.items) |s| {
         self.dbg("region: mint id={d} kind={s} members={d} armable={} owner pc={d}", .{
             @intFromEnum(s.id), @tagName(s.def.classifier.kind), s.def.classifier.member_count, s.def.armable, s.def.owner.pc,

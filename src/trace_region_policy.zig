@@ -434,6 +434,13 @@ pub const RegionPolicy = struct {
 
     /// Coordinator must demote physical sets BEFORE this infallible ownership transfer.
     pub fn publishTopology(self: *RegionPolicy, gpa: std.mem.Allocator, staged: *topology.Rebuild) void {
+        // Doc 88 §3.4: every region this topology does not rebind or mint
+        // has vanished from the graph; the rebind loop below marks the
+        // survivors live again, and new defs mint live.
+        var defs_it = self.region_defs.valueIterator();
+        while (defs_it.next()) |d| {
+            if (d.topology == .live) d.topology = .vanished;
+        }
         for (staged.staged_interns.items) |s| self.region_intern.internAssumeCapacity(s.edges, s.id);
         staged.staged_interns.clearRetainingCapacity();
         for (staged.staged_defs.items) |s| self.region_defs.putAssumeCapacity(s.id, s.def);
@@ -451,6 +458,7 @@ pub const RegionPolicy = struct {
         }
         for (staged.staged_armable_updates.items) |u| {
             if (self.region_defs.getPtr(u.id)) |d| {
+                d.topology = .live;
                 d.armable = u.armable;
                 d.fallback_owner = u.fallback_owner;
                 d.dormant = u.dormant;

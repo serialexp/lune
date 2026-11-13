@@ -10,6 +10,10 @@ const RetireWork = @import("trace_types.zig").RetireWork;
 const RegionId = @import("trace_region.zig").RegionId;
 const RegionKey = @import("trace_region.zig").RegionKey;
 pub const PROMOTED_SET_CAP: usize = 16;
+/// Doc 88 §3.4 (Q2, Bart 2026-11-13): live resident sets at once. Each one
+/// adds `PROMOTED_SET_CAP` verdicts to a native call's provenance bound
+/// (`PROVENANCE_VERDICT_CAP`).
+pub const RESIDENT_SET_CAP: usize = 8;
 pub const ArmKind = enum {
     /// `.link`-terminal handoff (2.3b-1). The terminal is a `.link` op, never a guard.
     link_terminal,
@@ -174,6 +178,9 @@ pub const PromotedSet = struct {
     metadata: []nativegen.SilentExitMetadata,
     region_key: RegionKey,
     id: u32,
+    /// Doc 88 §3.6: the registry's `disuse_clock` at the set's last firing
+    /// (or its publication). Read only for resident sets.
+    last_fired_clock: u64 = 0,
 
     /// Doc 52 P1: region-lifetime resident set (dormant region, no
     /// activation). Exempt from the activation sweep, the frozen-accumulator
@@ -208,7 +215,7 @@ pub const PendingTeardown = enum(u8) {
     /// `disarmAllLinks`.
     all,
 };
-pub const DemotionReason = enum { activation, region_close, slot_mutation, trace_invalidation, teardown, unfreeze, membership_growth };
+pub const DemotionReason = enum { activation, region_close, slot_mutation, trace_invalidation, teardown, unfreeze, membership_growth, disuse };
 pub const PendingDemotion = struct { id: u32, reason: DemotionReason };
 pub const SlotMutationReason = enum { arm, rearm, retire, disarm_all, disarm_one };
 pub const PreparedSlotMutation = struct { compiled: *nativegen.CompiledTrace, exit: u32 };
@@ -288,6 +295,9 @@ const PromotionDemotions = struct {
     /// a live set — the set no longer covers the region's armed-edge population,
     /// so it demotes and candidacy regrows with the region-total candidate.
     membership_growth: u64 = 0,
+    /// Doc 88 §3.6: a resident set fired in none of the last
+    /// `resident_disuse_ledgers` dispatcher ledgers.
+    disuse: u64 = 0,
 };
 
 pub const NativePhysicalRegistry = struct {
@@ -339,12 +349,25 @@ pub const NativePhysicalRegistry = struct {
     /// staging/sweep fast paths must agree with the published reality.
     activation_set_count: usize = 0,
     resident_set_count: usize = 0,
-    /// Doc 52 P1: resident-demotion notice. The demotion owner has no
+    /// Doc 52 P1: resident-demotion notices. The demotion owner has no
     /// `RegionDef` access, and a demoted resident set's recurrence proof must
     /// be re-earned against the post-demotion world — the coordinator drains
-    /// this in `syncNativeInvalidation` and zeroes that def's streak/signature.
-    /// A single slot suffices: at most one resident set is live (invariant 1).
-    resident_demotion_notice: ?RegionId = null,
+    /// these in `syncNativeInvalidation`, zeroes each def's streak/signature
+    /// and wakes the region (doc 88 §3.3). Doc 88 §3.4: one entry per
+    /// resident slot. Every resident publication drains first, so a full list
+    /// needs more removals between two drains than there are live sets; if
+    /// it happens anyway, `resident_demotion_overflow` makes the drain visit
+    /// every resident def instead.
+    resident_demotion_notices: [RESIDENT_SET_CAP]RegionId = undefined,
+    resident_demotion_notice_len: usize = 0,
+    resident_demotion_overflow: bool = false,
+    /// Doc 88 §3.6: dispatcher ledgers observed since init, the clock
+    /// resident disuse is measured on (deterministic: one tick per drained
+    /// dispatcher ledger). `disuse_next_check` is the earliest clock at which
+    /// a live resident set can have gone unused for the threshold; the sweep
+    /// runs only then.
+    disuse_clock: u64 = 0,
+    disuse_next_check: u64 = std.math.maxInt(u64),
     silent_promotions: u64 = 0,
     proven_dry_run: ProvenDryRun = .{},
     silent_demotions: u64 = 0,
@@ -411,22 +434,82 @@ pub const NativePhysicalRegistry = struct {
         for (self.promoted_sets.items) |*c|
             @memset(c.summary, std.mem.zeroes(nativegen.SilentSummaryCell));
     }
-    /// Whether another resident set may be published (doc 52 invariant 1:
-    /// at most one, until doc 88 Phase 2's cap).
+    /// Whether another resident set may be published (doc 88 §3.4:
+    /// `RESIDENT_SET_CAP` live at once).
     pub fn residentSlotFree(self: *const NativePhysicalRegistry) bool {
-        return self.resident_set_count == 0;
+        return self.resident_set_count < RESIDENT_SET_CAP;
     }
     pub fn takeInvalidation(self: *NativePhysicalRegistry) bool {
         const result = self.provenance_invalidated;
         self.provenance_invalidated = false;
         return result;
     }
-    /// Doc 52 P1: drain the resident-demotion notice (see field doc). Take
-    /// semantics; the coordinator zeroes the named def's recurrence proof.
-    pub fn takeResidentDemotionNotice(self: *NativePhysicalRegistry) ?RegionId {
-        const notice = self.resident_demotion_notice;
-        self.resident_demotion_notice = null;
-        return notice;
+    /// Whether `rid` owns a live resident set (at most `RESIDENT_SET_CAP`
+    /// of the at most `RESIDENT_SET_CAP + 1` live sets are resident).
+    pub fn regionHasResidentSet(self: *const NativePhysicalRegistry, rid: RegionId) bool {
+        if (self.resident_set_count == 0) return false;
+        for (self.promoted_sets.items) |*s| {
+            if (s.isResident() and s.region_key.region_id == rid) return true;
+        }
+        return false;
+    }
+    /// Whether a resident-demotion notice is waiting for the coordinator.
+    pub fn residentDemotionNoticePending(self: *const NativePhysicalRegistry) bool {
+        return self.resident_demotion_notice_len != 0;
+    }
+    /// Doc 52 P1: drain the resident-demotion notices (see field doc). Take
+    /// semantics: `out` receives the region ids, and the return value says
+    /// whether the list overflowed (the coordinator then visits every
+    /// resident def).
+    pub fn takeResidentDemotionNotices(self: *NativePhysicalRegistry, out: *[RESIDENT_SET_CAP]RegionId, len: *usize) bool {
+        len.* = self.resident_demotion_notice_len;
+        @memcpy(out[0..len.*], self.resident_demotion_notices[0..len.*]);
+        const overflow = self.resident_demotion_overflow;
+        self.resident_demotion_notice_len = 0;
+        self.resident_demotion_overflow = false;
+        return overflow;
+    }
+    fn noteResidentDemotion(self: *NativePhysicalRegistry, rid: RegionId) void {
+        for (self.resident_demotion_notices[0..self.resident_demotion_notice_len]) |n| {
+            if (n == rid) return;
+        }
+        if (self.resident_demotion_notice_len == RESIDENT_SET_CAP) {
+            self.resident_demotion_overflow = true;
+            return;
+        }
+        self.resident_demotion_notices[self.resident_demotion_notice_len] = rid;
+        self.resident_demotion_notice_len += 1;
+    }
+    /// Doc 88 §3.6: the resident set at `idx` fired in the native call being
+    /// drained.
+    pub fn noteResidentFired(self: *NativePhysicalRegistry, idx: usize) void {
+        self.promoted_sets.items[idx].last_fired_clock = self.disuse_clock;
+    }
+    /// Doc 88 §3.6: one drained dispatcher ledger. Demotes every resident
+    /// set that fired in none of the last `threshold` ledgers. Runs at a
+    /// mutation safe point (the drain tail). The common path is an add and a
+    /// compare; the sweep runs once per `disuse_next_check`.
+    pub fn tickResidentDisuse(self: *NativePhysicalRegistry, threshold: u64) void {
+        self.disuse_clock += 1;
+        if (self.disuse_clock < self.disuse_next_check) return;
+        self.sweepResidentDisuse(threshold);
+    }
+    noinline fn sweepResidentDisuse(self: *NativePhysicalRegistry, threshold: u64) void {
+        std.debug.assert(self.replay_walk_depth == 0);
+        var next: u64 = std.math.maxInt(u64);
+        var i = self.promoted_sets.items.len;
+        while (i > 0) {
+            i -= 1;
+            const set = &self.promoted_sets.items[i];
+            if (!set.isResident()) continue;
+            const deadline = set.last_fired_clock +| threshold;
+            if (self.disuse_clock >= deadline) {
+                self.demoteSetReason(i, .disuse);
+            } else {
+                next = @min(next, deadline);
+            }
+        }
+        self.disuse_next_check = next;
     }
     /// Doc 55 §2d: the edge's compiled silent switch. The edge must name a live
     /// compiled parent whose exit carries a silent check of the edge's kind that
@@ -589,7 +672,7 @@ pub const NativePhysicalRegistry = struct {
         // different promotion target).
         if (isResidentKey(set.region_key)) {
             self.resident_set_count -= 1;
-            self.resident_demotion_notice = set.region_key.region_id;
+            self.noteResidentDemotion(set.region_key.region_id);
         } else {
             self.activation_set_count -= 1;
         }
@@ -603,12 +686,14 @@ pub const NativePhysicalRegistry = struct {
             .teardown => self.silent_demotion_reasons.teardown +|= 1,
             .unfreeze => self.silent_demotion_reasons.unfreeze +|= 1,
             .membership_growth => self.silent_demotion_reasons.membership_growth +|= 1,
+            .disuse => self.silent_demotion_reasons.disuse +|= 1,
         }
         // Doc 88 §3.1: a lifecycle demotion (the activation or region ended)
         // says nothing against the relation, so it keeps the streaks a later
         // activation continues; every other reason is negative evidence.
+        // Disuse (§3.6) is a phase ending, also nothing against the relation.
         switch (reason) {
-            .activation, .region_close => {},
+            .activation, .region_close, .disuse => {},
             else => self.invalidatePromotionEvidence(),
         }
     }
@@ -666,6 +751,15 @@ pub const NativePhysicalRegistry = struct {
         }
     }
     pub fn demoteSetsForRegionDefsMutation(self: *NativePhysicalRegistry) void {
+        self.demoteSetsForRegionDefsMutationKeeping(false);
+    }
+    /// Doc 88 §3.4: as `demoteSetsForRegionDefsMutation`, but resident sets
+    /// stay published. The coordinator must revalidate them against the new
+    /// definitions (`revalidateResidentSets`) before any native code runs.
+    pub fn demoteActivationSetsForRegionDefsMutation(self: *NativePhysicalRegistry) void {
+        self.demoteSetsForRegionDefsMutationKeeping(true);
+    }
+    fn demoteSetsForRegionDefsMutationKeeping(self: *NativePhysicalRegistry, keep_residents: bool) void {
         // Region membership is part of every parked proof too.
         self.dropAllParkedProofs();
         self.invalidatePromotionEvidence();
@@ -674,7 +768,12 @@ pub const NativePhysicalRegistry = struct {
             i -= 1;
             // Region membership is part of every promotion proof, and a bridge
             // additionally freezes its exact structural edge. Any defs mutation
-            // invalidates both facts, so no promoted set may survive the gen bump.
+            // invalidates both facts, so no activation set may survive the gen
+            // bump. A resident set's proof holds no accumulator; its
+            // membership and links are re-proved against the new definitions
+            // instead (doc 88 §3.4), so a second resident region's
+            // publication does not evict the first.
+            if (keep_residents and self.promoted_sets.items[i].isResident()) continue;
             self.demoteSetReason(i, .trace_invalidation);
         }
     }
@@ -920,10 +1019,10 @@ pub const NativePhysicalRegistry = struct {
     pub fn checkPromotable(self: *const NativePhysicalRegistry, edges: []const PromotedEdge, region_key: RegionKey) !void {
         if (edges.len == 0 or edges.len > PROMOTED_SET_CAP) return error.InvalidPromotionSet;
         if (self.next_promoted_set_id == std.math.maxInt(u32)) return error.PromotionIdExhausted;
-        // Doc 52 P1 invariant 1: at most one live resident set globally. A
-        // second region's recurrence streak holds — saturating — until the
-        // occupant demotes.
-        if (isResidentKey(region_key) and self.resident_set_count != 0)
+        // Doc 52 P1 invariant 1, widened by doc 88 §3.4: at most
+        // `RESIDENT_SET_CAP` live resident sets. Another region's streak
+        // holds, saturating, until an occupant demotes.
+        if (isResidentKey(region_key) and self.resident_set_count >= RESIDENT_SET_CAP)
             return error.PromotionResidentOccupied;
         for (self.promoted_sets.items) |s| {
             if (std.meta.eql(s.region_key, region_key)) return error.PromotionRegionOwned;
@@ -1014,10 +1113,15 @@ pub const NativePhysicalRegistry = struct {
         );
         // Doc 52 P1: physical publication — the set is live as of the cell
         // writes above, so the keying count moves here (and only here).
-        if (isResidentKey(region_key))
-            self.resident_set_count += 1
-        else
+        if (isResidentKey(region_key)) {
+            self.resident_set_count += 1;
+            // Doc 88 §3.6: publication counts as a firing; the next tick's
+            // sweep schedules the set's deadline.
+            self.promoted_sets.items[self.promoted_sets.items.len - 1].last_fired_clock = self.disuse_clock;
+            self.disuse_next_check = @min(self.disuse_next_check, self.disuse_clock +| 1);
+        } else {
             self.activation_set_count += 1;
+        }
         self.assertSetCountsConsistent();
         self.silent_promotions +|= 1;
     }

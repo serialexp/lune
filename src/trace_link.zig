@@ -1307,14 +1307,18 @@ pub fn compositeContinueProof(t: *const Trace, composite_ei: u32, flp: u32) bool
 }
 
 pub const PROMOTED_SET_CAP: usize = 16;
-// Doc 52 P1 (mixed support): at most TWO sets are live at any native call —
-// ≤1 activation-scoped (the entry sweep enforces it) + ≤1 resident (registry
-// invariant 1) — so up to 2 × 16 promoted phases can contribute prefix
-// relations. A 32-row reporting suffix can evidence at most 31 distinct
-// parent→child relations (each needs a following row), so the merged maximum
-// is 63. Allocate 64 by the natural component sum and keep every overflow
-// path release-panicking — the cap is an invariant, not a truncation.
-pub const PROVENANCE_VERDICT_CAP: usize = 2 * PROMOTED_SET_CAP + trace_exec.LEDGER_CAP;
+pub const RESIDENT_SET_CAP = native_physical.RESIDENT_SET_CAP;
+// Doc 52 P1 (mixed support), widened by doc 88 §3.4: at most
+// `RESIDENT_SET_CAP + 1` sets are live at any native call — ≤1
+// activation-scoped (the entry sweep enforces it) + ≤`RESIDENT_SET_CAP`
+// resident (`checkPromotable`) — so up to (8 + 1) × 16 promoted phases can
+// contribute prefix relations. A 32-row reporting suffix can evidence at most
+// 31 distinct parent→child relations (each needs a following row), so the
+// merged maximum is 175. Allocate 176 by the natural component sum and keep
+// every overflow path release-panicking — the cap is an invariant, not a
+// truncation. The arrays are `undefined`-initialized with an explicit length
+// (`NativeCallProvenance`), so the size costs stack, not a write per walk.
+pub const PROVENANCE_VERDICT_CAP: usize = (RESIDENT_SET_CAP + 1) * PROMOTED_SET_CAP + trace_exec.LEDGER_CAP;
 
 pub const silentSiteAt = native_physical.silentSiteAt;
 
@@ -1388,6 +1392,13 @@ pub fn validateRegionBridgeReceipt(self: *TraceState, owner: *Trace, exit: u32, 
 /// Re-check the activation-local static shapes in release mode. The arm path
 /// proved these once; promotion deliberately does not trust historical proof.
 pub fn promotedEdgeFromLink(self: *TraceState, link: NativeLink) ?PromotedEdge {
+    return promotedEdgeFromLinkHeld(self, link, 0);
+}
+
+/// `promotedEdgeFromLink` for an edge a live set already publishes: the
+/// exit's silent data cell must hold `held` (that set's metadata address for
+/// the edge) rather than 0. Doc 88 §3.4 revalidation.
+fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize) ?PromotedEdge {
     const kind = silentKindForArm(link.kind) orelse return null;
     const compiled = switch (link.parent.native) {
         .compiled => |*c| c,
@@ -1399,7 +1410,7 @@ pub fn promotedEdgeFromLink(self: *TraceState, link: NativeLink) ?PromotedEdge {
     // that tests it — the exit adapter's for `.exit_side`.
     const cell = native_physical.promotedCell(compiled, link.kind, link.slot_index) orelse return null;
     const resolved = native_physical.resolveSilentSite(compiled, kind, link.slot_index) orelse return null;
-    if (resolved.site.metadata_cell.* != 0) return null;
+    if (resolved.site.metadata_cell.* != held) return null;
     // An exit-side edge exists only while its adapter is published: an
     // unpublished exit never reaches the adapter's silent check.
     if (link.kind == .exit_side and !compiled.exitSidePublished(link.slot_index)) return null;
@@ -1413,10 +1424,17 @@ pub fn promotedEdgeFromLink(self: *TraceState, link: NativeLink) ?PromotedEdge {
     // is fresh (the frozen cycle re-seeds on every entry via the §B.4
     // prologue, and the ctx is re-stamped at each frame's
     // `prepareNativeEpisode`). Entry kind mirrors the target switch below.
-    if (!self.stubEnterable(link.child, switch (link.kind) {
+    //
+    // Doc 88 §3.4: re-proving a set that is already published (`held != 0`)
+    // accepts `.no_episode`. That answer is about the episode live at the
+    // drain, not the page, and a published resident set already runs across
+    // frames (its prologue re-seeds on entry); only the structural answers
+    // demote it.
+    const enterability = self.stubEnterability(link.child, switch (link.kind) {
         .link_terminal => .linked,
         .ordinary_guard, .loop_done_linked, .sibling_handoff, .region_bridge, .ret_cont, .call_head, .exit_side => .ordinary,
-    }, link.child.code.anchor.proto)) return null;
+    }, link.child.code.anchor.proto);
+    if (enterability != .ok and !(held != 0 and enterability == .no_episode)) return null;
     const target = switch (link.kind) {
         .link_terminal => child_compiled.linked_entry orelse return null,
         .ordinary_guard, .loop_done_linked, .sibling_handoff, .ret_cont, .call_head, .exit_side => child_compiled.ordinary_entry orelse return null,
@@ -1757,23 +1775,7 @@ pub fn promoteResidentSet(self: *TraceState, edges: []const PromotedEdge, rid: R
     const key: RegionKey = .{ .region_id = rid, .activation = native_physical.RESIDENT_ACTIVATION };
     // Physical precedence first, exactly as the activation path orders it.
     try self.registry.native_physical.checkPromotable(edges, key);
-    const def = self.region_policy.region_defs.getPtr(rid) orelse return error.InvalidPromotionRegion;
-    if (!residentAuthorized(def)) return error.InvalidPromotionRegion;
-    for (edges) |edge| {
-        if (!self.edgeMemberOfRegion(edge, rid, true)) return error.InvalidPromotionRegion;
-    }
-    // Link/slot/silent-site identity — shared with the activation path.
-    for (edges) |edge| {
-        const validated = self.promotedEdgeFromLink(.{
-            .parent = edge.parent,
-            .slot_index = edge.exit,
-            .child = edge.child,
-            .kind = edge.arm_kind,
-        }) orelse return error.InvalidPromotionSet;
-        if (validated.kind != edge.kind or validated.resume_pc != edge.resume_pc or
-            validated.cell != edge.cell)
-            return error.InvalidPromotionSet;
-    }
+    try residentProof(self, edges, rid, null);
     try self.registry.native_physical.promoteSet(edges, key, self.config.min_useful);
     if (comptime jitdbg.enabled) {
         if (self.config.debug_log) {
@@ -1782,6 +1784,66 @@ pub fn promoteResidentSet(self: *TraceState, edges: []const PromotedEdge, rid: R
             });
         }
     }
+}
+
+/// The resident authorization and per-edge proof shared by publication and
+/// revalidation: an authorized region (`residentAuthorized`), every edge a
+/// member of it, and link/slot/silent-site identity as the activation path
+/// checks it. `held` is the live set's metadata when re-proving a published
+/// set (each edge's data cell then holds its metadata address, not 0).
+fn residentProof(self: *TraceState, edges: []const PromotedEdge, rid: RegionId, held: ?[]const nativegen.SilentExitMetadata) !void {
+    const def = self.region_policy.region_defs.getPtr(rid) orelse return error.InvalidPromotionRegion;
+    if (!residentAuthorized(def)) {
+        self.dbg("silent-resident: rid={d} unauthorized armable={} tombstoned={} topology={t} resident={} eligible={}", .{
+            @intFromEnum(rid), def.armable, def.tombstoned, def.topology, def.resident, recurrenceEligible(def),
+        });
+        return error.InvalidPromotionRegion;
+    }
+    for (edges) |edge| {
+        if (!self.edgeMemberOfRegion(edge, rid, true)) {
+            self.dbg("silent-resident: rid={d} edge t={d} ei={d} is not a member", .{ @intFromEnum(rid), edge.parent.id, edge.exit });
+            return error.InvalidPromotionRegion;
+        }
+    }
+    for (edges, 0..) |edge, phase| {
+        const validated = promotedEdgeFromLinkHeld(self, .{
+            .parent = edge.parent,
+            .slot_index = edge.exit,
+            .child = edge.child,
+            .kind = edge.arm_kind,
+        }, if (held) |m| @intFromPtr(&m[phase]) else 0) orelse return error.InvalidPromotionSet;
+        if (validated.kind != edge.kind or validated.resume_pc != edge.resume_pc or
+            validated.cell != edge.cell)
+            return error.InvalidPromotionSet;
+    }
+}
+
+/// Doc 88 §3.4: a region-defs mutation (topology rebuild, region
+/// invalidation) demotes every activation set but keeps resident sets
+/// published; this re-proves each one against the definitions as they now
+/// stand and demotes the ones that no longer hold. Must run after the
+/// mutation and before native code runs again.
+pub fn revalidateResidentSets(self: *TraceState) void {
+    defer self.syncNativeInvalidation();
+    const phys = &self.registry.native_physical;
+    if (phys.resident_set_count == 0) return;
+    var i = phys.promoted_sets.items.len;
+    while (i > 0) {
+        i -= 1;
+        const set = phys.promoted_sets.items[i];
+        if (!set.isResident()) continue;
+        if (residentProof(self, set.edges, set.region_key.region_id, set.metadata)) |_| {} else |err| {
+            self.dbg("silent-resident: revalidation demotes rid={d} ({s})", .{ @intFromEnum(set.region_key.region_id), @errorName(err) });
+            phys.demoteSetReason(i, .trace_invalidation);
+        }
+    }
+}
+
+/// The region-defs mutation funnel that keeps resident sets for
+/// `revalidateResidentSets` (doc 88 §3.4).
+pub fn demoteActivationSetsForRegionDefsMutation(self: *TraceState) void {
+    defer self.syncNativeInvalidation();
+    self.registry.native_physical.demoteActivationSetsForRegionDefsMutation();
 }
 
 comptime {
@@ -2020,7 +2082,7 @@ fn recurrenceEligible(d: *const RegionDef) bool {
 /// Either way no activation can credit the set's firings, which is what
 /// makes a set without an activation sound.
 fn residentAuthorized(d: *const RegionDef) bool {
-    return d.armable and !d.tombstoned and (recurrenceEligible(d) or d.resident);
+    return d.armable and !d.tombstoned and d.topology != .vanished and (recurrenceEligible(d) or d.resident);
 }
 
 /// Doc 88 §3.2–§3.3: publish `edges`, whose streak spanned activations of
@@ -2143,14 +2205,17 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
             self.dbg("recurrence: probe-cap rid={d}", .{@intFromEnum(rid)});
             return;
         }
-        // Invariant 1: one live resident set globally. Do NOTHING expensive
-        // while the slot is occupied — the saturating streak holds, and the
-        // first qualifying drain after the occupant demotes runs exactly one
-        // detector pass. (A live ACTIVATION set does not block — mixed
-        // support.)
-        if (self.registry.native_physical.resident_set_count != 0) {
+        // Invariant 1 (doc 88 §3.4: `RESIDENT_SET_CAP` slots). Do NOTHING
+        // expensive while every slot is occupied — the saturating streak
+        // holds, and the first qualifying drain after an occupant demotes
+        // runs exactly one detector pass. (A live ACTIVATION set does not
+        // block — mixed support.)
+        // A region that already owns its resident set holds the same way.
+        if (!self.registry.native_physical.residentSlotFree() or
+            self.registry.native_physical.regionHasResidentSet(rid))
+        {
             self.silent_rejects.resident_occupied +|= 1;
-            self.dbg("recurrence: threshold rid={d} held (resident slot occupied)", .{@intFromEnum(rid)});
+            self.dbg("recurrence: threshold rid={d} held (resident slots full or owned)", .{@intFromEnum(rid)});
             return;
         }
         // Threshold probe: charged win-or-lose, same rule as owner resolution
