@@ -336,6 +336,26 @@ test "mh_call: guest fault during call restores the boundary" {
     try expectInt(v, 5);
 }
 
+test "mh_call: a builtin the host calls directly reports the value it raised" {
+    const box = try newVm();
+    defer freeVm(box);
+    var results: [1]mh_value = undefined;
+    var n: usize = 0;
+    var err_fn: mh_value = undefined;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_global_get(box, s("error"), &err_fn));
+    var msg: mh_value = undefined;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_string_new(box, s("bare-boom"), &msg));
+    // No frame is on the stack: the message is the value, with no location.
+    try testing.expectEqual(capi.mh_status.err_runtime, capi.mh_call(box, err_fn, (&msg)[0..1], 1, &results, 1, &n));
+    try testing.expectEqualStrings("bare-boom", lastError(box));
+    var assert_fn: mh_value = undefined;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_global_get(box, s("assert"), &assert_fn));
+    const args = [_]mh_value{ capi.mh_bool(0), msg };
+    try testing.expectEqual(capi.mh_status.err_runtime, capi.mh_call(box, assert_fn, &args, 2, &results, 1, &n));
+    try testing.expectEqualStrings("bare-boom", lastError(box));
+    try expectInt(try evalOne(box, "return 5"), 5);
+}
+
 // --- host functions --------------------------------------------------------
 
 const AddCtx = struct {

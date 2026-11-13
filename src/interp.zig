@@ -3173,13 +3173,11 @@ pub const Vm = struct {
             .message = try std.fmt.allocPrint(arena, "the program called os.exit({d})", .{self.exit_status}),
             .self_located = true,
         };
-        // No frame (e.g. main chunk too big for the stack) → just the error name.
-        if (self.depth == 0) return .{ .message = try arena.dupe(u8, @errorName(err)) };
-
         // A raised Lua value (`error`/`assert`/`badArg`): the value *is* the
         // message, already self-located, so the reporter must not append a second
         // location. The leaf frame is the raiser's caller — `callSiteAt(1)` gives
-        // its line for the traceback header.
+        // its line for the traceback header. With no frame (an embedder called
+        // `error` itself) the value is all there is: no line, no frames.
         if (err == Error.LuaError) {
             const message = if (self.pending_error) |ev|
                 try self.renderUncaughtError(ev, arena)
@@ -3197,6 +3195,8 @@ pub const Vm = struct {
                 .self_located = true,
             };
         }
+        // No frame (e.g. main chunk too big for the stack) → just the error name.
+        if (self.depth == 0) return .{ .message = try arena.dupe(u8, @errorName(err)) };
 
         const frame = &self.frames[self.depth - 1];
         const proto = frame.closure.proto;
