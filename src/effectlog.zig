@@ -124,8 +124,10 @@ pub const EffectLog = struct {
 
     /// Drop every entry before position `upto`, and the bytes only they
     /// point into. Positions and spans of what is left do not change.
-    /// Moves what remains to the front, so callers cut in large pieces.
-    pub fn dropBefore(self: *EffectLog, upto: usize) void {
+    /// Moves what remains to the front, so callers cut in large pieces. A
+    /// list left under a quarter full gives the rest of its memory back, so
+    /// a cut log does not keep its high-water mark (doc 86 §6.3).
+    pub fn dropBefore(self: *EffectLog, gpa: std.mem.Allocator, upto: usize) void {
         std.debug.assert(upto >= self.base and upto <= self.len());
         const k = upto - self.base;
         if (k == 0) return;
@@ -143,6 +145,8 @@ pub const EffectLog = struct {
         };
         self.entries.replaceRangeAssumeCapacity(0, k, &.{});
         self.bytes.replaceRangeAssumeCapacity(0, cut, &.{});
+        if (self.entries.items.len < self.entries.capacity / 4) self.entries.shrinkAndFree(gpa, self.entries.items.len);
+        if (self.bytes.items.len < self.bytes.capacity / 4) self.bytes.shrinkAndFree(gpa, self.bytes.items.len);
         self.base = upto;
         self.byte_base += cut;
         self.encoded -= dropped;
@@ -212,7 +216,7 @@ test "EffectLog.dropBefore keeps positions and spans of what is left" {
     try log.appendString(testing.allocator, .getenv, "xyz");
     const total = log.encoded;
 
-    log.dropBefore(2);
+    log.dropBefore(testing.allocator, 2);
     try testing.expectEqual(@as(usize, 5), log.len());
     try testing.expectEqual(@as(usize, 3), log.entries.items.len);
     try testing.expectEqual(@as(i64, 2), log.at(2).result.value.asInt());
@@ -227,11 +231,14 @@ test "EffectLog.dropBefore keeps positions and spans of what is left" {
     try testing.expectEqualStrings("q", log.bytesOf(log.at(5).result.bytes));
 
     // Dropping what holds no bytes, then everything.
-    log.dropBefore(3);
+    log.dropBefore(testing.allocator, 3);
     try testing.expectEqualStrings("de", log.bytesOf(log.at(3).result.bytes));
-    log.dropBefore(6);
+    log.dropBefore(testing.allocator, 6);
     try testing.expectEqual(@as(usize, 0), log.entries.items.len);
     try testing.expectEqual(@as(usize, 0), log.bytes.items.len);
+    // Nothing left, so nothing kept.
+    try testing.expectEqual(@as(usize, 0), log.entries.capacity);
+    try testing.expectEqual(@as(usize, 0), log.bytes.capacity);
     try testing.expectEqual(@as(usize, 6), log.len());
     try testing.expectEqual(file_header_size, log.encoded);
     try log.appendBytes(testing.allocator, .file_read_op, "z");

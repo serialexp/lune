@@ -361,3 +361,55 @@ test "doc 86 P4: an unrecordable call is a barrier, and history starts again aft
     }
     try testing.expectEqual(@as(usize, 1), host.proc_calls);
 }
+
+test "doc 86 P4: a keyframe that cannot be stored is freed once, at every failing allocation" {
+    var vm = try Vm.init(testing.allocator);
+    defer vm.deinit();
+    const hits = [_]history.HitCount{.{ .id = 1, .hits = 2 }};
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var h = History.init(failing.allocator(), .{ .program = keyframeser.Program.of("") });
+        defer h.deinit();
+        var stored: usize = 0;
+        for ([_]u64{ 1, 2, 3 }) |step| {
+            vm.safepoint_seq = step;
+            h.capture(&vm, &hits, interp.CallFrame.no_visit) catch |e| {
+                try testing.expectEqual(error.OutOfMemory, e);
+                break;
+            };
+            stored += 1;
+        }
+        vm.safepoint_seq = 0;
+        try testing.expectEqual(stored, h.keyframes.items.len);
+        if (stored == 3) break;
+    }
+    try testing.expect(fail_index > 3);
+}
+
+test "doc 86 P4: a log that grows its share of the budget brings the next keyframe forward" {
+    const gpa = testing.allocator;
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var clock: CounterClock = .{};
+    try clock.install(&vm);
+    var prog = try Program.init(gpa, &vm, clock_source);
+    defer prog.deinit();
+    var script: Script = .{ .gpa = gpa, .decide = &testutil.alwaysContinue };
+    defer script.deinit();
+    // No periodic keyframe after the first: only the log's growth asks.
+    var opts = recording(clock_source, std.math.maxInt(u32));
+    opts.log_share = opts.budget / 1024;
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{ .history = opts });
+    defer s.detach();
+    _ = try s.run(prog.chunk.proto);
+    const h = &s.hist.?;
+    // 600 clock readings, a keyframe for about every 1 KB of them.
+    try testing.expect(h.keyframes.items.len >= 3);
+    try testing.expect(h.log.encoded > 3 * 1024);
+    // Each early keyframe came no later than the log passing its mark.
+    for (h.keyframes.items[1..], h.keyframes.items[0 .. h.keyframes.items.len - 1]) |k, prev| {
+        try testing.expect(k.cursor > prev.cursor);
+    }
+}

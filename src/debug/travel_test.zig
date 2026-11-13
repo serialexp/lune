@@ -300,6 +300,38 @@ test "doc 86 P4: from the end after an uncaught error, back and forward return t
     var prog = try Program.init(gpa, &vm, source);
     defer prog.deinit();
     const go_on: Resume = .@"continue";
+    // On from the exception stop to the end, back from the end twice, then
+    // forward: the raise again (in history), then the end.
+    const plan = [_]Resume{ go_on, back_over, back_over, go_on, go_on };
+    var script: Script = .{ .gpa = gpa, .decide = &testutil.followPlanFromEnd, .plan = &plan };
+    defer script.deinit();
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{ .history = recording(source, 2) });
+    defer s.detach();
+    try testing.expectError(interp.Error.TypeError, s.run(prog.chunk.proto));
+
+    const items = script.seen.items;
+    try testing.expectEqual(@as(usize, 6), items.len);
+    try testing.expectEqual(Reason.exception, items[0].reason);
+    try testing.expect(!items[0].history);
+    try testing.expectEqual(Reason.ended, items[1].reason);
+    try testing.expect(!items[1].history);
+    try testing.expect(items[2].history and items[3].history);
+    try testing.expectEqual(Reason.exception, items[4].reason);
+    try testing.expect(items[4].history);
+    try testing.expectEqual(Reason.ended, items[5].reason);
+    try testing.expect(!items[5].history);
+}
+
+test "doc 86 P4: from the exception stop after an uncaught error, back and forward return to it" {
+    // (verify_frontier is on: the replay must equal the live run at the raise.)
+    const gpa = testing.allocator;
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    const source = "local t = nil\nlocal x = 1\nreturn t.field + x\n";
+    var prog = try Program.init(gpa, &vm, source);
+    defer prog.deinit();
+    const go_on: Resume = .@"continue";
     const plan = [_]Resume{ back_over, back_over, go_on, go_on };
     var script: Script = .{ .gpa = gpa, .decide = &testutil.followPlan, .plan = &plan };
     defer script.deinit();
@@ -465,4 +497,48 @@ test "doc 86 P4: reverseContinue in a coroutine's one-line loop stops at the hit
         try testing.expectEqual(Reason.ended, items[12].reason);
         try testing.expect(!script.consoleHas("differs"));
     }
+}
+
+/// From the end with no breakpoint: back three lines, then set the first
+/// breakpoint while in history and continue.
+fn firstBreakpointInHistory(self: *Script, s: *Session, _: Stop) Resume {
+    defer self.n += 1;
+    switch (self.n) {
+        0, 1, 2 => return back_over,
+        3 => {
+            var out: [1]session_mod.Breakpoint = undefined;
+            s.setBreakpoints("main", &.{.{ .line = 5 }}, &out) catch @panic("setBreakpoints");
+            return .@"continue";
+        },
+        else => return .@"continue",
+    }
+}
+
+test "doc 86 P4: the first breakpoint, set while in history, stops the replay" {
+    const gpa = testing.allocator;
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    const source =
+        \\local a = 1
+        \\local b = 2
+        \\local c = 3
+        \\local d = 4
+        \\return a + b + c + d
+    ;
+    var prog = try Program.init(gpa, &vm, source);
+    defer prog.deinit();
+    var script: Script = .{ .gpa = gpa, .decide = &firstBreakpointInHistory };
+    defer script.deinit();
+    var s: Session = undefined;
+    s.attach(gpa, &vm, script.driver(), .{ .history = recording(source, 2) });
+    defer s.detach();
+    try testing.expectEqual(@as(i64, 10), (try s.run(prog.chunk.proto)).asInt());
+    const items = script.seen.items;
+    // The end, three steps back, the breakpoint on line 5, the end again.
+    try testing.expectEqual(@as(usize, 6), items.len);
+    try testing.expect(items[3].history and items[3].line < 5);
+    try testing.expectEqual(Reason.breakpoint, items[4].reason);
+    try testing.expect(items[4].history);
+    try testing.expectEqual(@as(u32, 5), items[4].line);
+    try testing.expectEqual(Reason.ended, items[5].reason);
 }

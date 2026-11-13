@@ -933,6 +933,23 @@ of history. A single keyframe larger than the budget replaces all the
 others, so history then starts at the newest keyframe. That is reported
 too.
 
+Follow-up (P4 review, 2026-11-13). Two gaps in the above, both found by
+Codex:
+
+- **The log can outgrow the budget between keyframes.** The budget was
+  checked only when a keyframe was added, so a run that recorded a large
+  read and then ended kept all of it. Bart chose an early keyframe: once
+  the log grows `budget / log_share` encoded bytes (`log_share` 4) past
+  the newest keyframe, the next capturable prologue takes one, and the
+  thinning above can then drop the log before it. Recording past the mark
+  drops `DebugHooks.next_event_step` to 0 (`chargeEffectLog`); the
+  undebugged VM pays one null check per logged effect. A single entry
+  larger than the budget still exceeds it until that keyframe.
+- **The log is counted by what it holds allocated**, not by its length,
+  since a cut used to leave the lists at their high-water mark (Bart's
+  choice). `EffectLog.dropBefore` gives memory back when a list is left
+  under a quarter full.
+
 ### 6.4 Re-execution and the frontier
 
 To reach position t, which is earlier than the current position:
@@ -1634,3 +1651,42 @@ pairing, the resume-versus-wrap `raiseCaught` walk, frame stability across a
 stop, ordinary array and hash paging, attach/detach, prologue ordering,
 coroutine liveness while stepping, or tail calls. The snapshot-equivalence
 tests do not force a collection.
+
+Round 2, P4 code, 2026-11-13. Codex only: Antigravity's quota was
+exhausted for the next five days, and Bart chose to go on with one
+review. Codex reviewed `920b842..09237c3` and found eight issues; all
+eight were confirmed against the code and fixed, each with a regression
+test that fails without the fix where one could be written.
+
+1. **A keyframe insert that failed freed its bytes twice** (`History.take`
+   and `add` both cleaned up). Fixed: `add` owns them from the call on.
+   Test: every failing allocation of three captures.
+2. **A scratch chunk could be in the breakpoint table but not in the
+   trip's roots** after an allocation failure, so the table kept pointing
+   into a freed VM. Fixed: the root is tracked before the table takes it.
+3. **The first breakpoint set while in history did not stop the replay**:
+   with none at the restore, the scratch VM's root chunk was never
+   indexed. Fixed (`Trip.indexed`). Test: back from the end, set a
+   breakpoint, continue.
+4. **`restart` then `terminate` while running left the restart
+   unanswered and sent no `exited`/`terminated`.** Bart chose that the end
+   wins: the restart fails with "the session ended before the restart".
+   Test in `adapter_test.zig`.
+5. **The log could outgrow the budget between keyframes.** Fixed by an
+   early keyframe (§6.3 follow-up). Test: with no periodic keyframe due,
+   the log's growth alone takes them.
+6. **A cut log kept its allocated capacity, which the budget did not
+   count.** Fixed (§6.3 follow-up); `effectlog.zig`'s test checks the
+   capacity goes.
+7. **A barrier's cut moved the log once per dropped keyframe**, O(K × L).
+   Fixed: the keyframes go together and the log is cut once. The same
+   holds for an oversize keyframe and for thinning.
+8. **`verifyFrontier` skipped the raise and end hand-offs, and the "from
+   the end after an uncaught error" test started at the exception stop.**
+   Fixed: both hand-offs verify, the test now starts from the end, and the
+   old plan is kept as its own test of reversing from the exception stop.
+
+Nothing found by Codex in: restored-keyframe prologue accounting,
+coroutine `visit_pc` capture and restore, scratch output suppression, the
+replay's refusal at barriers, and restart's release, adopt and renew
+lifetimes.

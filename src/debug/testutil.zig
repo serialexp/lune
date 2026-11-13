@@ -155,6 +155,14 @@ pub fn alwaysContinue(_: *Script, _: *Session, _: Stop) Resume {
     return .@"continue";
 }
 
+/// Answer each stop, the end stop too, with the next entry of
+/// `Script.plan`.
+pub fn followPlanFromEnd(self: *Script, _: *Session, _: Stop) Resume {
+    if (self.n >= self.plan.len) return .@"continue";
+    defer self.n += 1;
+    return self.plan[self.n];
+}
+
 /// Answer each stop with the next entry of `Script.plan`.
 pub fn followPlan(self: *Script, _: *Session, stop: Stop) Resume {
     if (stop.reason == .ended or self.n >= self.plan.len) return .@"continue";

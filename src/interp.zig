@@ -862,6 +862,10 @@ pub const DebugHooks = struct {
     /// `flags` says: a keyframe falling due, a replay's target step. Max
     /// for none.
     next_event_step: u64 = std.math.maxInt(u64),
+    /// Recording past this encoded log size makes the next prologue call
+    /// `check` (`next_event_step` drops to 0): the session's history takes a
+    /// keyframe early so the log before it can be cut. Max for none.
+    log_mark: usize = std.math.maxInt(usize),
     /// The session's event bits (`debug.session.Flags`). The session sets
     /// them, and so may a transport thread while the program runs; while
     /// any is set, every prologue calls `check`.
@@ -14170,6 +14174,9 @@ fn loggedValue(self: *Vm, r: Effect.Result) Error!Value {
 /// cap. The append that follows counts it (`EffectLog.encoded`).
 fn chargeEffectLog(self: *Vm, size: usize) Error!void {
     if (self.effect_log_limit != 0 and self.effect_log.encoded + size > self.effect_log_limit) return Error.EffectLogLimit;
+    if (self.debug) |d| if (self.effect_log.encoded +| size >= d.log_mark) {
+        d.next_event_step = 0;
+    };
 }
 
 /// Consume the next logged effect in call order (replay mode), checking the run

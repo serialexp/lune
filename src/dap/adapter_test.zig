@@ -1015,3 +1015,27 @@ test "doc 86 P4: a restart before the launch is refused; one that cannot start t
         try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
     }
 }
+
+/// Restart and then terminate, both while the program runs.
+fn restartThenTerminateClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "res:configurationDone")) {
+        try s.push("restart", "{}");
+        try s.push("terminate", "{}");
+        s.wake();
+    }
+}
+
+test "doc 86 P4: a terminate after a pending restart wins, and the restart is answered" {
+    var script: Script = .{ .gpa = testing.allocator, .react = restartThenTerminateClient, .source = loop_source };
+    defer script.deinit();
+    _ = try drive(&script, &open_run);
+    try testing.expectEqual(@as(usize, 0), script.renews);
+    try testing.expectEqual(@as(usize, 1), script.failures.items.len);
+    try testing.expectEqualStrings("restart: restart: the session ended before the restart", script.failures.items[0]);
+    const t = try script.trace(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(
+        "res:initialize evt:initialized res:launch res:configurationDone res:restart res:terminate evt:exited evt:terminated",
+        t,
+    );
+}

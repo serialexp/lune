@@ -37,6 +37,11 @@ pub const Options = struct {
     ratio: u64 = 32,
     /// A replay longer than this takes keyframes on the way (§6.4).
     zoom_steps: u64 = 20_000,
+    /// The log may grow by `budget / log_share` encoded bytes past the
+    /// newest keyframe before the next keyframe is taken early, so the log
+    /// before it can go and the budget holds between periodic keyframes
+    /// (§6.3).
+    log_share: usize = 4,
     /// At the frontier, compare the scratch VM's state with the live VM's
     /// (§6.4): a difference means the replay is not exact, and is reported
     /// on the console. Costs two snapshots per hand-off; for tests and bug
@@ -86,6 +91,9 @@ pub const History = struct {
     keyframes: std.ArrayList(Keyframe) = .empty,
     /// The step the next periodic keyframe is due at.
     next_due: u64 = 0,
+    /// The log's encoded size at which the next keyframe is due whatever
+    /// the step (`Options.log_share`).
+    log_mark: usize = std.math.maxInt(usize),
     /// Resident bytes of `keyframes`.
     keyframe_bytes: usize = 0,
     /// The oldest keyframe is no longer the start of the program: older
@@ -102,7 +110,22 @@ pub const History = struct {
     barrier: bool = false,
 
     pub fn init(gpa: Allocator, options: Options) History {
-        return .{ .gpa = gpa, .options = options, .next_due = 0 };
+        var h: History = .{ .gpa = gpa, .options = options, .next_due = 0 };
+        h.markLog();
+        return h;
+    }
+
+    /// The log may grow its share of the budget from here before the next
+    /// keyframe falls due.
+    fn markLog(self: *History) void {
+        self.log_mark = self.log.encoded +| self.options.budget / @max(1, self.options.log_share);
+    }
+
+    /// No keyframe could be taken now: the next is asked for at `step`, or
+    /// once the log grows its share again.
+    pub fn postpone(self: *History, step: u64) void {
+        self.next_due = step;
+        self.markLog();
     }
 
     pub fn deinit(self: *History) void {
@@ -116,9 +139,10 @@ pub const History = struct {
         self.gpa.free(k.hits);
     }
 
-    /// What the log occupies in memory.
+    /// What the log occupies in memory: what its lists hold allocated, not
+    /// only what they use.
     pub fn logBytes(self: *const History) usize {
-        return self.log.entries.items.len * @sizeOf(effectlog.Effect) + self.log.bytes.items.len;
+        return self.log.entries.capacity * @sizeOf(effectlog.Effect) + self.log.bytes.capacity;
     }
 
     /// The budget's resident side (§6.3): keyframes and log.
@@ -132,9 +156,10 @@ pub const History = struct {
         return if (self.keyframes.items.len == 0) null else self.keyframes.items[0].step;
     }
 
-    /// Whether a periodic keyframe is due at `step`.
+    /// Whether a keyframe is due at `step`: the periodic one, or an early
+    /// one because the log has grown its share of the budget.
     pub fn due(self: *const History, step: u64) bool {
-        return step >= self.next_due;
+        return step >= self.next_due or self.log.encoded >= self.log_mark;
     }
 
     /// The newest keyframe at or before `step`, as an index.
@@ -157,6 +182,7 @@ pub const History = struct {
         const units = try self.take(vm, hits, last, false);
         self.next_due = vm.safepoint_seq +| @max(self.options.min_steps, self.options.ratio *| units);
         if (self.barrier_pending) self.cutAtNewest();
+        self.markLog();
     }
 
     /// An unrecordable call ran (§6.2): the next live keyframe becomes the
@@ -170,7 +196,16 @@ pub const History = struct {
     /// Every keyframe before the newest goes, and the log before it: the
     /// replay from an older one would run the barrier's call again.
     fn cutAtNewest(self: *History) void {
-        while (self.keyframes.items.len > 1) self.drop(0);
+        // Removed together, then one cut of the log: one at a time would
+        // move what is left of the log once per keyframe.
+        const n = self.keyframes.items.len - 1;
+        for (self.keyframes.items[0..n]) |k| {
+            self.keyframe_bytes -= k.cost();
+            self.free(k);
+        }
+        self.keyframes.replaceRangeAssumeCapacity(0, n, &.{});
+        if (n > 0) self.trimmed = true;
+        self.trimLog();
         self.barrier_pending = false;
         self.barrier = true;
     }
@@ -183,12 +218,16 @@ pub const History = struct {
 
     fn take(self: *History, vm: *Vm, hits: []const HitCount, last: u32, zoom: bool) !u64 {
         const bytes = try keyframeser.encodeSnapshot(self.gpa, vm);
-        errdefer self.gpa.free(bytes);
         const units: u64 = @max(1, bytes.len / bytes_per_unit);
+        const hits_copy = self.gpa.dupe(HitCount, hits) catch |e| {
+            self.gpa.free(bytes);
+            return e;
+        };
+        // `add` owns both from here, failing or not.
         try self.add(.{
             .step = vm.safepoint_seq,
             .bytes = bytes,
-            .hits = try self.gpa.dupe(HitCount, hits),
+            .hits = hits_copy,
             .zoom = zoom,
             // As `keyframeser.encodeSnapshot` records it.
             .cursor = if (vm.effect_mode == .record) vm.effect_log.len() else vm.effect_cursor,
@@ -216,6 +255,7 @@ pub const History = struct {
                 const drop_ix: usize = if (self.keyframes.items[0].step == k.step) 1 else 0;
                 self.drop(drop_ix);
             }
+            self.trimLog();
             return;
         }
         self.thin();
@@ -229,14 +269,14 @@ pub const History = struct {
         return (gap << 32) / age;
     }
 
+    /// Drop one keyframe. Dropping the oldest leaves the log before the new
+    /// oldest unread; the caller cuts it (`trimLog`) once it is done
+    /// dropping.
     fn drop(self: *History, ix: usize) void {
         const k = self.keyframes.orderedRemove(ix);
         self.keyframe_bytes -= k.cost();
         self.free(k);
-        if (ix == 0) {
-            self.trimmed = true;
-            self.trimLog();
-        }
+        if (ix == 0) self.trimmed = true;
     }
 
     /// Cut the log before the oldest keyframe's position, which nothing
@@ -244,7 +284,7 @@ pub const History = struct {
     pub fn trimLog(self: *History) void {
         if (self.keyframes.items.len == 0) return;
         const upto = @min(self.keyframes.items[0].cursor, self.hold, self.log.len());
-        if (upto > self.log.base) self.log.dropBefore(upto);
+        if (upto > self.log.base) self.log.dropBefore(self.gpa, upto);
     }
 
     /// A scratch VM that reads the log from `cursor` on is about to run.
@@ -269,6 +309,7 @@ pub const History = struct {
             const items = self.keyframes.items;
             if (items.len == 2) {
                 self.drop(0);
+                self.trimLog();
                 break;
             }
             const newest = items[items.len - 1].step;

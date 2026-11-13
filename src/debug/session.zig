@@ -347,6 +347,7 @@ pub const Session = struct {
         std.debug.assert(self.protects.items.len == 0);
         self.endOfRun();
         self.hooks.next_event_step = std.math.maxInt(u64);
+        self.hooks.log_mark = std.math.maxInt(usize);
     }
 
     /// Debug `vm`, the host's rebuilt VM, after `release`. Like `attach`,
@@ -392,7 +393,15 @@ pub const Session = struct {
         self.vm.shareEffectLog(&self.hist.?.log);
         self.vm.effect_mode = .record;
         self.vm.effect_log_limit = 0;
-        self.hooks.next_event_step = self.hist.?.next_due;
+        self.armHistory();
+    }
+
+    /// Ask the live VM for the next keyframe: at its step, or as soon as
+    /// the log has grown its share of the budget (§6.3).
+    pub fn armHistory(self: *Session) void {
+        const h = &self.hist.?;
+        self.hooks.next_event_step = h.next_due;
+        self.hooks.log_mark = h.log_mark;
     }
 
     /// Detach from the VM, which then runs undebugged again. Not while the
@@ -699,7 +708,7 @@ pub const Session = struct {
         if (self.trip) |t| if (t.vm == vm) return travel.barrier(t);
         const h = if (self.hist) |*h| h else return Error.ProcNotRecordable;
         h.markBarrier();
-        self.hooks.next_event_step = h.next_due;
+        self.armHistory();
     }
 
     /// Take the periodic keyframe (§6.3) if this prologue can carry one;
@@ -717,13 +726,13 @@ pub const Session = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 // Not worth ending the program for: try again later.
-                h.next_due = vm.safepoint_seq +| h.options.min_steps;
+                h.postpone(vm.safepoint_seq +| h.options.min_steps);
                 var buf: [160]u8 = undefined;
                 const text = std.fmt.bufPrint(&buf, "history: no keyframe at step {d}: {s}", .{ vm.safepoint_seq, @errorName(e) }) catch "history: a keyframe could not be taken";
                 if (self.driver.console) |f| f(self.driver.ctx, self, text);
             },
         };
-        self.hooks.next_event_step = h.next_due;
+        self.armHistory();
         if (was_pending and !h.barrier_pending) {
             var buf: [200]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "history: a call that cannot be recorded ran; history now starts at step {d}", .{vm.safepoint_seq}) catch "history: a call that cannot be recorded ran; history now starts after it";

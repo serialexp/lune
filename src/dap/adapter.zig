@@ -362,6 +362,13 @@ pub const Adapter = struct {
     /// edits since the launch take effect), and the run starts over with
     /// empty history and the same breakpoints. On failure the request
     /// fails and the session ends.
+    /// Forget the pending restart: the session ends instead.
+    fn dropRestart(self: *Adapter) void {
+        const p = self.pending_restart orelse return;
+        if (p.args) |b| self.gpa.free(b);
+        self.pending_restart = null;
+    }
+
     fn relaunch(self: *Adapter) void {
         const pending = self.pending_restart.?;
         self.pending_restart = null;
@@ -492,6 +499,7 @@ pub const Adapter = struct {
                 .empty => {},
                 .eof => {
                     self.done = true;
+                    self.dropRestart();
                     return .terminate;
                 },
             }
@@ -510,6 +518,7 @@ pub const Adapter = struct {
                 .empty => return,
                 .eof => {
                     self.done = true;
+                    self.dropRestart();
                     s.requestTerminate();
                     return;
                 },
@@ -698,8 +707,16 @@ pub const Adapter = struct {
             try self.fail(req, "restart: this host cannot restart the program");
             return null;
         }
-        if (!self.launched or self.pending_restart != null) {
+        if (!self.launched) {
             try self.fail(req, "restart: the program was not launched");
+            return null;
+        }
+        if (self.pending_restart != null) {
+            try self.fail(req, "restart: a restart is already under way");
+            return null;
+        }
+        if (self.done) {
+            try self.fail(req, "restart: the session is ending");
             return null;
         }
         if (ctx == .idle and !self.ran) {
@@ -799,6 +816,11 @@ pub const Adapter = struct {
 
     /// `disconnect` and `terminate`: end the program, however it is held.
     fn end(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!?Resume {
+        // An end wins over a restart still waiting for the run to unwind.
+        if (self.pending_restart) |p| {
+            self.dropRestart();
+            try self.fail(.{ .seq = p.seq, .command = "restart", .arguments = null }, "restart: the session ended before the restart");
+        }
         try self.respond(req, {});
         self.done = true;
         switch (ctx) {

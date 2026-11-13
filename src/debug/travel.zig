@@ -124,6 +124,8 @@ pub const Trip = struct {
     discard: std.Io.Writer.Discarding = .init(&.{}),
     /// How many of the scratch VM's loaded chunks the breakpoint table has.
     chunks_seen: usize = 0,
+    /// The scratch VM's root chunk is in the breakpoint table too.
+    indexed: bool = false,
     /// The roots of the scratch VM's chunks in the breakpoint table.
     roots: std.ArrayList(*const Proto) = .empty,
     /// Where a zoom keyframe is due (§6.4), next first.
@@ -236,7 +238,7 @@ fn finish(s: *Session, trip: *Trip) void {
     s.hooks.raise_seen = trip.saved.raise_seen;
     s.hooks.raises = trip.saved.raises;
     _ = s.hooks.flags.fetchAnd(~Flags.scan, .acq_rel);
-    s.hooks.next_event_step = s.hist.?.next_due;
+    s.armHistory();
     s.trip = null;
     s.inspector.clear();
     console(s, "history: back at step {d}", .{trip.frontier.step});
@@ -344,6 +346,7 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
     vm.trace.raiseSuspend();
     s.breakpoints.setHitCounts(kf.hits);
     trip.chunks_seen = 0;
+    trip.indexed = false;
     if (!s.breakpoints.isEmpty()) try syncChunks(s, trip, vm);
     planZoom(trip, kf.step, h.options.zoom_steps);
     switch (mode) {
@@ -372,9 +375,11 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
 
 /// The replay ran to the end of the program.
 fn ended(s: *Session, trip: *Trip) Error!Pending {
-    _ = s;
     switch (trip.mode) {
-        .run => if (trip.frontier.phase == .ended) return .{ .arrived = trip.frontier_stop },
+        .run => if (trip.frontier.phase == .ended) {
+            if (s.hist.?.options.verify_frontier) verifyFrontier(s, trip);
+            return .{ .arrived = trip.frontier_stop };
+        },
         .scan => |sc| if (sc.until.phase == .ended) return .scanned,
         .seek => {},
     }
@@ -427,6 +432,7 @@ fn arm(s: *Session, trip: *Trip) void {
 /// the breakpoint table (the live VM's protos are other objects).
 fn syncChunks(s: *Session, trip: *Trip, vm: *Vm) Error!void {
     if (vm.root_chunk) |rc| try addChunk(s, trip, rc.chunk.proto);
+    trip.indexed = true;
     const loaded = vm.loaded_chunks.items;
     while (trip.chunks_seen < loaded.len) {
         const root = loaded[trip.chunks_seen].chunk.proto;
@@ -436,9 +442,11 @@ fn syncChunks(s: *Session, trip: *Trip, vm: *Vm) Error!void {
 }
 
 fn addChunk(s: *Session, trip: *Trip, root: *const Proto) Error!void {
-    if (s.breakpoints.hasChunk(root)) return;
-    try s.breakpoints.addChunk(root, null);
+    if (root.system or s.breakpoints.hasChunk(root)) return;
+    // Tracked first: the table may keep the chunk even when `addChunk`
+    // fails, and `dropScratch` must still take it out.
     try trip.roots.append(s.gpa, root);
+    try s.breakpoints.addChunk(root, null);
 }
 
 fn zoomKeyframe(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, last: u32) Error!void {
@@ -491,7 +499,9 @@ pub fn check(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, pc: usize, 
     try zoomKeyframe(s, trip, vm, proto, last);
     var hits: ?[]const u32 = null;
     if (f & Flags.breakpoints != 0) {
-        if (trip.chunks_seen != vm.loaded_chunks.items.len) try syncChunks(s, trip, vm);
+        // Also after a first breakpoint set while stopped here: the scratch
+        // VM was restored with none, so nothing of it is indexed yet.
+        if (!trip.indexed or trip.chunks_seen != vm.loaded_chunks.items.len) try syncChunks(s, trip, vm);
         if (fresh) if (try s.breakpoints.at(proto, pc)) |ids| {
             hits = try s.admit(ids);
         };
@@ -614,12 +624,14 @@ pub fn raise(s: *Session, trip: *Trip, vm: *Vm, err: Error, value: ?Value) void 
             _ = trip.raise_arena.reset(.retain_capacity);
             const site = s.raiseSite(vm, trip.raise_arena.allocator(), err, value) orelse {
                 if (pos.order(trip.frontier) == .eq) {
+                    if (s.hist.?.options.verify_frontier) verifyFrontier(s, trip);
                     trip.pending = .{ .arrived = null };
                     trip.rewinding = true;
                 }
                 return;
             };
             if (pos.order(trip.frontier) == .eq) {
+                if (s.hist.?.options.verify_frontier) verifyFrontier(s, trip);
                 trip.pending = .{ .arrived = trip.frontier_stop };
                 trip.rewinding = true;
                 return;
