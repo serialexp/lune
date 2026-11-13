@@ -898,9 +898,10 @@ pub const DebugHooks = struct {
     /// `flags` says: a keyframe falling due, a replay's target step. Max
     /// for none.
     next_event_step: u64 = std.math.maxInt(u64),
-    /// Recording past this encoded log size makes the next prologue call
-    /// `check` (`next_event_step` drops to 0): the session's history takes a
-    /// keyframe early so the log before it can be cut. Max for none.
+    /// Recording past this much log memory (`EffectLog.held`) makes the
+    /// next prologue call `check` (`next_event_step` drops to 0): the
+    /// session's history takes a keyframe early so the log before it can be
+    /// cut. Max for none.
     log_mark: usize = std.math.maxInt(usize),
     /// The session's event bits (`debug.session.Flags`). The session sets
     /// them, and so may a transport thread while the program runs; while
@@ -969,6 +970,11 @@ pub const DebugHooks = struct {
     /// inside guest code: `what` says what. The error it returns ends the
     /// call (a replay's rewind).
     diverged: ?*const fn (ctx: *anyopaque, vm: *Vm, what: []const u8) Error = null,
+    /// An embedded VM is idle at the start of a recorded host entry (doc 86
+    /// §9.6, `hostops.parkClear`), before the entry logs anything: a
+    /// keyframe can be taken here, which a replay resumes at the entry's
+    /// first record.
+    idle: ?*const fn (ctx: *anyopaque, vm: *Vm) std.mem.Allocator.Error!void = null,
 
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
@@ -14367,10 +14373,13 @@ fn loggedValue(self: *Vm, r: Effect.Result) Error!Value {
 pub const LogError = error{ OutOfMemory, EffectLogLimit };
 
 /// Refuse an entry of `size` encoded bytes that would take the log past the
-/// cap. The append that follows counts it (`EffectLog.encoded`).
+/// cap. The append that follows counts it (`EffectLog.encoded`). A debug
+/// session's keyframe falls due once the log holds its share of the
+/// history budget in memory (`EffectLog.held`, which the entry grows by at
+/// least `size`).
 fn chargeEffectLog(self: *Vm, size: usize) error{EffectLogLimit}!void {
     if (self.effect_log_limit != 0 and self.effect_log.encoded + size > self.effect_log_limit) return error.EffectLogLimit;
-    if (self.debug) |d| if (self.effect_log.encoded +| size >= d.log_mark) {
+    if (self.debug) |d| if (self.effect_log.held() +| size >= d.log_mark) {
         d.next_event_step = 0;
     };
 }

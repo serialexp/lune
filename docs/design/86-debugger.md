@@ -1080,6 +1080,20 @@ Codex:
   choice). `EffectLog.dropBefore` gives memory back when a list is left
   under a quarter full.
 
+Follow-up (P6c, 2026-11-14). The early keyframe's mark now counts the
+log's memory (`EffectLog.held`: each entry's `Effect` plus its content),
+not its encoded size. The budget it serves is memory, and a small host
+record (§9.6) takes about four times its encoded size in memory, so an
+encoded mark let a host's log of API calls reach the whole budget before
+its keyframe. One gap remains, for Bart to decide: thinning runs only when
+a keyframe is added, and between two keyframes one growth step of the log
+lists (1.5×, counted by capacity as above) can overshoot the budget by up
+to half the log. A loop of 40 000 host calls under a 1 MB budget peaked at
+1.53 MB (`capi_history_test.zig`). The options put to him: a segmented
+log (fixed-size chunks, so the overshoot is at most a chunk and a cut
+moves nothing), thinning with headroom for the growth, or a documented
+peak of the budget plus one growth step.
+
 ### 6.4 Re-execution and the frontier
 
 To reach position t, which is earlier than the current position:

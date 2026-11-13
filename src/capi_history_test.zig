@@ -1,0 +1,447 @@
+//! Doc 86 §9.6 (P6c): stepping back through an embedded VM's history. A
+//! session records a box its host drives through the C API, entry by
+//! entry; a replay restores a keyframe (idle between entries, or inside
+//! one) into a scratch box and performs the host's records from there
+//! (`hostreplay.zig`, `debug/travel.zig`). These tests attach the session
+//! directly, with a scripted driver, as `capi_debug_test.zig` does; the
+//! adapter's attach does the same over the pump.
+
+const std = @import("std");
+const testing = std.testing;
+const capi = @import("capi.zig");
+const mahina = @import("mahina");
+
+const session_mod = mahina.debug.session;
+const Session = mahina.debug.Session;
+const Stop = session_mod.Stop;
+const Resume = session_mod.Resume;
+const mh_value = capi.mh_value;
+const mh_str = capi.mh_str;
+const Status = capi.mh_status;
+
+fn s(bytes: []const u8) mh_str {
+    return .{ .ptr = if (bytes.len == 0) null else bytes.ptr, .len = bytes.len };
+}
+
+fn lastError(box: *capi.VmBox) []const u8 {
+    const e = capi.mh_last_error(box);
+    if (e.ptr) |p| return p[0..e.len];
+    return "";
+}
+
+fn expectInt(v: mh_value, want: i64) !void {
+    var got: i64 = 0;
+    try testing.expectEqual(Status.ok, capi.mh_value_int(v, &got));
+    try testing.expectEqual(want, got);
+}
+
+/// The driver: each stop is logged (its line, and whether it was in
+/// history), and answered from `plan` (then `continue`). The console is
+/// kept.
+const Script = struct {
+    plan: []const Resume = &.{},
+    n: usize = 0,
+    lines: [32]u32 = undefined,
+    in_history: [32]bool = undefined,
+    stops: usize = 0,
+    console: std.ArrayList(u8) = .empty,
+    /// At the first stop, corrupt the newest host record of this
+    /// operation, so a replay that reads it diverges.
+    tamper: ?mahina.hostrec.Op = null,
+
+    fn driver(self: *Script) session_mod.Driver {
+        return .{ .ctx = self, .stopped = &stopped, .console = &consoleLine };
+    }
+
+    fn stopped(ctx: *anyopaque, sess: *Session, stop: Stop) Resume {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        if (self.stops < self.lines.len) {
+            self.lines[self.stops] = if (sess.stopped_at) |at| at.line() else 0;
+            self.in_history[self.stops] = stop.in_history;
+        }
+        self.stops += 1;
+        if (self.tamper) |op| {
+            self.tamper = null;
+            corrupt(&sess.hist.?.log, op);
+        }
+        if (self.n >= self.plan.len) return .@"continue";
+        defer self.n += 1;
+        return self.plan[self.n];
+    }
+
+    fn consoleLine(ctx: *anyopaque, _: *Session, text: []const u8) void {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        self.console.appendSlice(testing.allocator, text) catch @panic("OOM in a test driver");
+        self.console.append(testing.allocator, '\n') catch @panic("OOM in a test driver");
+    }
+
+    fn has(self: *const Script, needle: []const u8) bool {
+        return std.mem.indexOf(u8, self.console.items, needle) != null;
+    }
+
+    /// No replay differed from the live run (`verify_frontier`), diverged
+    /// from the log, or failed otherwise.
+    fn expectNoFailure(self: *const Script) !void {
+        errdefer std.debug.print("console: {s}\n", .{self.console.items});
+        try testing.expect(!self.has("differs"));
+        try testing.expect(!self.has("diverged"));
+        try testing.expect(!self.has("failed"));
+        try testing.expect(!self.has("cannot"));
+    }
+
+    fn expectStops(self: *const Script, lines: []const u32, history: []const bool) !void {
+        errdefer std.debug.print("stops: {any}\nconsole: {s}\n", .{ self.lines[0..@min(self.stops, self.lines.len)], self.console.items });
+        try testing.expectEqual(lines.len, self.stops);
+        try testing.expectEqualSlices(u32, lines, self.lines[0..lines.len]);
+        try testing.expectEqualSlices(bool, history, self.in_history[0..history.len]);
+    }
+};
+
+/// Give the newest host record of `op` an operation byte no record has.
+fn corrupt(log: *mahina.effectlog.EffectLog, op: mahina.hostrec.Op) void {
+    var i = log.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const e = log.entries.items[i];
+        if (e.kind != .host) continue;
+        const span = e.result.bytes;
+        const first = &log.bytes.items[span.start - log.byte_base];
+        if (first.* != @intFromEnum(op)) continue;
+        first.* = 0xff;
+        return;
+    }
+    @panic("no host record of that operation to corrupt");
+}
+
+/// How many of the session's keyframes were taken inside a host entry,
+/// not idle: an idle keyframe's cursor is at the `park_clear` record of
+/// the entry it was taken before.
+fn entryKeyframes(sess: *Session) usize {
+    const h = &sess.hist.?;
+    var n: usize = 0;
+    for (h.keyframes.items) |k| {
+        if (k.cursor < h.log.len()) {
+            const e = h.log.at(k.cursor);
+            if (e.kind == .host and h.log.bytesOf(e.result.bytes)[0] == @intFromEnum(mahina.hostrec.Op.park_clear)) continue;
+        }
+        n += 1;
+    }
+    return n;
+}
+
+/// A box whose host operations a recording session logs, from an idle
+/// keyframe at attach on.
+const Fixture = struct {
+    box: *capi.VmBox,
+    session: Session = undefined,
+    script: Script = .{},
+
+    fn init(self: *Fixture, min_steps: u64) !void {
+        return self.initBudget(min_steps, 64 << 20);
+    }
+
+    fn initBudget(self: *Fixture, min_steps: u64, budget: usize) !void {
+        self.* = .{ .box = try capi.createVm(testing.allocator, .{}) };
+        self.session.attach(testing.allocator, &self.box.vm, self.script.driver(), .{ .history = .{
+            .program = .none,
+            .min_steps = min_steps,
+            .ratio = 0,
+            .zoom_steps = 1 << 20,
+            .budget = budget,
+            .verify_frontier = true,
+            .scratch = capi.scratchFor(self.box),
+        } });
+        capi.setRecording(self.box, true);
+        try self.session.idleKeyframe();
+    }
+
+    fn deinit(self: *Fixture) void {
+        capi.setRecording(self.box, false);
+        self.session.detach();
+        std.debug.assert(capi.mh_vm_free(self.box) == .ok);
+        self.script.console.deinit(testing.allocator);
+    }
+
+    fn eval(self: *Fixture, src: []const u8, name: []const u8) !mh_value {
+        var r: [1]mh_value = undefined;
+        var n: usize = 0;
+        const st = capi.mh_eval(self.box, s(src), s(name), &r, 1, &n);
+        if (st != .ok) std.debug.print("eval: {s} ({s})\n", .{ @tagName(st), lastError(self.box) });
+        try testing.expectEqual(Status.ok, st);
+        return if (n == 0) capi.mh_nil() else r[0];
+    }
+
+    fn global(self: *Fixture, name: []const u8) !mh_value {
+        var v: mh_value = undefined;
+        try testing.expectEqual(Status.ok, capi.mh_global_get(self.box, s(name), &v));
+        return v;
+    }
+
+    fn call(self: *Fixture, f: mh_value, args: []const mh_value) !mh_value {
+        var r: [1]mh_value = undefined;
+        var n: usize = 0;
+        const st = capi.mh_call(self.box, f, if (args.len == 0) null else args.ptr, args.len, &r, 1, &n);
+        if (st != .ok) std.debug.print("call: {s} ({s})\n", .{ @tagName(st), lastError(self.box) });
+        try testing.expectEqual(Status.ok, st);
+        return if (n == 0) capi.mh_nil() else r[0];
+    }
+
+    fn breakAt(self: *Fixture, source: []const u8, line: u32) !void {
+        var out: [1]session_mod.Breakpoint = undefined;
+        try self.session.setBreakpoints(source, &.{.{ .line = line }}, &out);
+    }
+};
+
+const work_src =
+    \\function work(k)
+    \\    runs = runs + k
+    \\    local a = runs * 2
+    \\    return a + 1
+    \\end
+    \\runs = 0
+;
+
+test "doc 86 §9.6: stepping back from a host call goes back across its boundary into the call before" {
+    var f: Fixture = undefined;
+    try f.init(4);
+    defer f.deinit();
+    _ = try f.eval(work_src, "w");
+    try f.breakAt("w", 3);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .{ .back = .{} }, .{ .back = .{} }, .@"continue" };
+    try expectInt(try f.call(work, &.{capi.mh_int(1)}), 3);
+    try expectInt(try f.call(work, &.{capi.mh_int(10)}), 23);
+    // Live at 3, live at 3 again; back to 2 in the same call; back to 4 of
+    // the call before; forward again to the live stop at 3.
+    try f.script.expectStops(&.{ 3, 3, 2, 4, 3 }, &.{ false, false, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expect(entryKeyframes(&f.session) > 0);
+    try testing.expect(entryKeyframes(&f.session) < f.session.hist.?.keyframes.items.len);
+    try expectInt(try f.eval("return runs", "q"), 11);
+}
+
+test "doc 86 §9.6: with only the keyframe taken at attach, a replay performs every host operation since, and the start of history is the first prologue after it" {
+    var f: Fixture = undefined;
+    // No keyframe falls due after the one taken at attach.
+    try f.init(1 << 40);
+    defer f.deinit();
+    _ = try f.eval(work_src, "w");
+    try f.breakAt("w", 3);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .reverse_continue, .reverse_continue };
+    try expectInt(try f.call(work, &.{capi.mh_int(1)}), 3);
+    try expectInt(try f.call(work, &.{capi.mh_int(10)}), 23);
+    // Live at 3 twice; back to the first call's 3; back to the start, the
+    // chunk's first line; forward through the first call's 3 to the live
+    // stop.
+    try f.script.expectStops(&.{ 3, 3, 3, 1, 3, 3 }, &.{ false, false, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 1), f.session.hist.?.keyframes.items.len);
+    try testing.expectEqual(@as(usize, 0), entryKeyframes(&f.session));
+}
+
+/// Counts a host function's calls by the box they were made with.
+const Calls = struct {
+    live: *capi.VmBox,
+    in_live: usize = 0,
+    elsewhere: usize = 0,
+
+    fn count(self: *Calls, box: *capi.VmBox) void {
+        if (box == self.live) self.in_live += 1 else self.elsewhere += 1;
+    }
+
+    fn destroy(_: ?*anyopaque) callconv(.c) void {}
+};
+
+/// `relay(x)`: the host calls the guest's `inner(x)` and returns what it
+/// returned (an effect function with a nested entry).
+fn relayFn(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) Status {
+    const c: *Calls = @ptrCast(@alignCast(userdata.?));
+    c.count(vm.?);
+    if (nargs < 1 or max_results < 1) return .err_runtime;
+    var inner: mh_value = undefined;
+    if (capi.mh_global_get(vm, s("inner"), &inner) != .ok) return .err_runtime;
+    var n: usize = 0;
+    const st = capi.mh_call(vm, inner, args.?, 1, results.?, 1, &n);
+    if (st != .ok) return st;
+    nresults.* = n;
+    return .ok;
+}
+
+const relay_src =
+    \\function inner(x)
+    \\    local y = x * 3
+    \\    return y + 1
+    \\end
+    \\function outer(x)
+    \\    local r = relay(x)
+    \\    return r * 2
+    \\end
+;
+
+test "doc 86 §9.6: stepping back from inside a host's nested call replays the effect function around it without calling it" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var relay: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, &Calls.destroy));
+    _ = try f.eval(relay_src, "r");
+    try f.breakAt("r", 3);
+    const outer = try f.global("outer");
+    f.script.plan = &.{ .{ .back = .{} }, .{ .back = .{} }, .{ .back = .{} } };
+    try expectInt(try f.call(outer, &.{capi.mh_int(5)}), 32);
+    // Live in the nested call at 3; back to 2 there; back out to the
+    // effect function's caller at 6; back to the chunk that defined it;
+    // forward to the live stop.
+    try f.script.expectStops(&.{ 3, 2, 6, 5, 3 }, &.{ false, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expect(entryKeyframes(&f.session) > 0);
+    try testing.expectEqual(@as(usize, 1), relay.in_live);
+    try testing.expectEqual(@as(usize, 0), relay.elsewhere);
+}
+
+/// The host side of an awaited operation: `start_op()` makes one, and the
+/// wait settles the oldest open one with 20 + its index.
+const Ops = struct {
+    live: *capi.VmBox,
+    refs: [4]u64 = undefined,
+    n: usize = 0,
+    next_open: usize = 0,
+    waits: usize = 0,
+    elsewhere: usize = 0,
+
+    fn destroy(_: ?*anyopaque) callconv(.c) void {}
+};
+
+fn startOpFn(vm: ?*capi.VmBox, userdata: ?*anyopaque, _: ?[*]const mh_value, _: usize, results: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    const o: *Ops = @ptrCast(@alignCast(userdata.?));
+    if (vm.? != o.live) {
+        o.elsewhere += 1;
+        return .err_runtime;
+    }
+    var op: mh_value = undefined;
+    if (capi.mh_pending_new(vm, &op) != .ok) return .err_api;
+    if (capi.mh_ref_create(vm, op, &o.refs[o.n]) != .ok) return .err_api;
+    o.n += 1;
+    results.?[0] = op;
+    nresults.* = 1;
+    return .ok;
+}
+
+fn waitFn(vm: ?*capi.VmBox, userdata: ?*anyopaque) callconv(.c) Status {
+    const o: *Ops = @ptrCast(@alignCast(userdata.?));
+    if (vm.? != o.live) {
+        o.elsewhere += 1;
+        return .err_runtime;
+    }
+    o.waits += 1;
+    var op: mh_value = undefined;
+    if (capi.mh_ref_get(vm, o.refs[o.next_open], &op) != .ok) return .err_api;
+    const v = capi.mh_int(@intCast(20 + o.next_open));
+    o.next_open += 1;
+    return capi.mh_pending_settle(vm, op, 1, &[_]mh_value{v}, 1);
+}
+
+test "doc 86 §9.6: stepping back across the host's wait replays what it settled, without calling it" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var ops: Ops = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("start_op"), capi.MH_FN_EFFECT, &startOpFn, &ops, &Ops.destroy));
+    try testing.expectEqual(Status.ok, capi.mh_set_wait_fn(f.box, &waitFn, &ops));
+    try f.breakAt("a", 3);
+    f.script.plan = &.{ .{ .back = .{} }, .{ .back = .{} } };
+    try expectInt(try f.eval(
+        \\local a = await start_op()
+        \\local b = await start_op()
+        \\local c = a + b
+        \\return c
+    , "a"), 41);
+    try f.script.expectStops(&.{ 3, 2, 1, 3 }, &.{ false, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 2), ops.waits);
+    try testing.expectEqual(@as(usize, 2), ops.n);
+    try testing.expectEqual(@as(usize, 0), ops.elsewhere);
+    for (ops.refs[0..ops.n]) |r| try testing.expectEqual(Status.ok, capi.mh_ref_free(f.box, r));
+}
+
+test "doc 86 §9.6: a host record the replay cannot follow ends the step back with a divergence, and the live stop is shown again" {
+    var f: Fixture = undefined;
+    try f.init(1 << 40);
+    defer f.deinit();
+    _ = try f.eval(work_src, "w");
+    try f.breakAt("w", 3);
+    const work = try f.global("work");
+    f.script.tamper = .global_get;
+    f.script.plan = &.{.{ .back = .{} }};
+    try expectInt(try f.call(work, &.{capi.mh_int(2)}), 5);
+    try f.script.expectStops(&.{ 3, 3 }, &.{ false, false });
+    errdefer std.debug.print("console: {s}\n", .{f.script.console.items});
+    try testing.expect(f.script.has("history: the replay diverged from the recording at step"));
+    try testing.expect(f.script.has("a host record is corrupted"));
+}
+
+test "doc 86 §9.6: stepping back from inside a metamethod the host's table read ran" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    _ = try f.eval(
+        \\probe = setmetatable({}, { __index = function(t, k)
+        \\    local v = #k
+        \\    return v * 2
+        \\end })
+    , "m");
+    try f.breakAt("m", 3);
+    const probe = try f.global("probe");
+    var k: mh_value = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_string_new(f.box, s("abc"), &k));
+    f.script.plan = &.{ .{ .back = .{} }, .{ .back = .{} } };
+    var got: mh_value = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_table_get(f.box, probe, k, &got));
+    try expectInt(got, 6);
+    // Live in `__index` at 3; back to 2 there; back to the chunk that set
+    // it; forward to the live stop.
+    try f.script.expectStops(&.{ 3, 2, 1, 3 }, &.{ false, true, true, false });
+    try f.script.expectNoFailure();
+}
+
+test "doc 86 §9.6: a host's loop of calls with no guest code takes idle keyframes as its log grows, and history reaches back after the cut" {
+    const budget: usize = 1 << 20;
+    var f: Fixture = undefined;
+    try f.initBudget(1 << 40, budget);
+    defer f.deinit();
+    const h = &f.session.hist.?;
+    for (0..40_000) |_| {
+        var v: mh_value = undefined;
+        try testing.expectEqual(Status.ok, capi.mh_string_new(f.box, s("a host string"), &v));
+        var r: u64 = 0;
+        try testing.expectEqual(Status.ok, capi.mh_ref_create(f.box, v, &r));
+        try testing.expectEqual(Status.ok, capi.mh_ref_free(f.box, r));
+        // The log's memory past the newest keyframe stays within its
+        // share of the budget: the keyframe falls due at the next entry
+        // that clears the park, so the share is passed by at most one
+        // iteration's records (three, of a few bytes each).
+        try testing.expect(h.log.held() < h.log_mark + 3 * (@sizeOf(mahina.effectlog.Effect) + 64));
+    }
+    // No step moved: every keyframe after the first was taken idle, when
+    // the log had grown its share of the budget, and the log before the
+    // oldest was cut.
+    try testing.expectEqual(@as(u64, 0), f.box.vm.safepoint_seq);
+    try testing.expect(h.taken > 2);
+    try testing.expect(h.log.base > 0);
+    // Not yet checked: the peak against the budget itself. The log lists'
+    // own growth (a 1.5x realloc between two keyframes) can overshoot it,
+    // and how the budget should hold against that is Bart's open decision
+    // (CURRENT_TASK, doc 86 §6.3).
+
+    // History still reaches back from a later stop, from an idle keyframe
+    // after the cut.
+    _ = try f.eval(work_src, "w");
+    try f.breakAt("w", 3);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .{ .back = .{} }, .{ .back = .{} } };
+    try expectInt(try f.call(work, &.{capi.mh_int(1)}), 3);
+    try expectInt(try f.call(work, &.{capi.mh_int(10)}), 23);
+    try f.script.expectStops(&.{ 3, 3, 2, 4, 3 }, &.{ false, false, true, true, false });
+    try f.script.expectNoFailure();
+}

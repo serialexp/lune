@@ -39,10 +39,10 @@ pub const Options = struct {
     ratio: u64 = 32,
     /// A replay longer than this takes keyframes on the way (§6.4).
     zoom_steps: u64 = 20_000,
-    /// The log may grow by `budget / log_share` encoded bytes past the
-    /// newest keyframe before the next keyframe is taken early, so the log
-    /// before it can go and the budget holds between periodic keyframes
-    /// (§6.3).
+    /// The log may grow by `budget / log_share` bytes of memory
+    /// (`EffectLog.held`) past the newest keyframe before the next keyframe
+    /// is taken early, so the log before it can go and the budget holds
+    /// between periodic keyframes (§6.3).
     log_share: usize = 4,
     /// At the frontier, compare the scratch VM's state with the live VM's
     /// (§6.4): a difference means the replay is not exact, and is reported
@@ -166,6 +166,10 @@ pub const Keyframe = struct {
     /// resumes past, so the replay runs the prologue's check itself and
     /// judges its line visit by this (doc 86 §5.3).
     last: u32 = interp.CallFrame.no_visit,
+    /// Doc 86 §9.6: the embedding host had a wait function set, the one
+    /// piece of box state the VM does not hold. A replay installs its
+    /// scratch box's wait when it did (`Scratch.host`).
+    host_wait: bool = false,
 
     pub fn mark(self: Keyframe) Mark {
         return .{ .step = self.step, .cursor = self.cursor };
@@ -186,8 +190,8 @@ pub const History = struct {
     keyframes: std.ArrayList(Keyframe) = .empty,
     /// The step the next periodic keyframe is due at.
     next_due: u64 = 0,
-    /// The log's encoded size at which the next keyframe is due whatever
-    /// the step (`Options.log_share`).
+    /// The log's held memory (`EffectLog.held`) at which the next keyframe
+    /// is due whatever the step (`Options.log_share`).
     log_mark: usize = std.math.maxInt(usize),
     /// Resident bytes of `keyframes`.
     keyframe_bytes: usize = 0,
@@ -232,7 +236,7 @@ pub const History = struct {
     /// The log may grow its share of the budget from here before the next
     /// keyframe falls due.
     fn markLog(self: *History) void {
-        self.log_mark = self.log.encoded +| self.options.budget / @max(1, self.options.log_share);
+        self.log_mark = self.log.held() +| self.options.budget / @max(1, self.options.log_share);
     }
 
     /// No keyframe could be taken now: the next is asked for at `step`, or
@@ -344,7 +348,7 @@ pub const History = struct {
     /// Whether a keyframe is due at `step`: the periodic one, or an early
     /// one because the log has grown its share of the budget.
     pub fn due(self: *const History, step: u64) bool {
-        return step >= self.next_due or self.log.encoded >= self.log_mark;
+        return step >= self.next_due or self.log.held() >= self.log_mark;
     }
 
     /// The newest keyframe at or before `m`, as an index.
@@ -360,7 +364,8 @@ pub const History = struct {
     }
 
     /// Take the periodic keyframe of `vm`, which must be at a capturable
-    /// prologue. `hits` is the breakpoints' counts now (copied). Fails with
+    /// prologue (`Vm.canCaptureHere`), or idle (doc 86 §9.6: an embedded VM
+    /// between host entries, `last` then `no_visit`). `hits` is the breakpoints' counts now (copied). Fails with
     /// `error.CaptureInsideNativeActivation` where capture is refused, and
     /// leaves the history as it was.
     pub fn capture(self: *History, vm: *Vm, hits: []const HitCount, last: u32) !void {
@@ -423,6 +428,7 @@ pub const History = struct {
             .zoom = zoom,
             .cursor = here.cursor,
             .last = last,
+            .host_wait = vm.host_wait != null,
         });
         return units;
     }

@@ -11,6 +11,8 @@
 //!   runs guest code (a `*_begin` record) runs it, which consumes the
 //!   guest's own records (system effects, nested host calls) and runs the
 //!   prologue checks; its `*_end` record is read once it returns.
+//! - `resumeEntry` finishes the host entry a keyframe was taken inside,
+//!   before the first `next`.
 //! - `hostCall` is the replay of an `MH_FN_EFFECT` function's call, or of
 //!   the host's wait: the guest called it, and the records the host made
 //!   inside it are performed up to its `host_return`, whose outcome is the
@@ -336,7 +338,12 @@ fn performCall(vm: *Vm, r: @FieldType(Record, "call_begin")) OpError!?[]const u8
     var results_buf: Values = .{ .gpa = vm.gpa };
     defer results_buf.deinit();
     const results = try results_buf.get(r.want);
-    const co = try hostops.call(vm, .replay, target, args, results, null);
+    return checkCallEnd(vm, try hostops.call(vm, .replay, target, args, results, null), results);
+}
+
+/// The `call_end` record that must follow a call into the guest, checked
+/// against what the replay's call did.
+fn checkCallEnd(vm: *Vm, co: hostops.CallOutcome, results: []const Value) ?[]const u8 {
     const end = switch (takeEnd(vm, .call_end)) {
         .rec => |e| e,
         .diverged => |why| return why,
@@ -345,6 +352,17 @@ fn performCall(vm: *Vm, r: @FieldType(Record, "call_begin")) OpError!?[]const u8
     if (end.status != co.outcome.status) return "a call into the guest ended otherwise in the replay";
     if (!listMatches(end.results, results[0..co.produced])) return "a call into the guest returned something else in the replay";
     return null;
+}
+
+/// Finish the host entry a keyframe was taken inside (`Vm.host_entry`):
+/// run it to its boundary and check its `call_end`, as `next` does for a
+/// call it began. Null when it ended as the live one did, else why not.
+pub fn resumeEntry(vm: *Vm) OpError!?[]const u8 {
+    std.debug.assert(vm.effect_mode == .replay);
+    var results_buf: Values = .{ .gpa = vm.gpa };
+    defer results_buf.deinit();
+    const results = try results_buf.get(vm.host_entry.?.want);
+    return checkCallEnd(vm, try hostops.resumeEntry(vm, results), results);
 }
 
 /// Replay the guest's call of host function `registration` (an

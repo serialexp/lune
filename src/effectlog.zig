@@ -196,6 +196,15 @@ pub const EffectLog = struct {
         self.encoded += entrySize(result);
     }
 
+    /// The memory the entries hold: each entry and its content, not the
+    /// lists' spare capacity. What a debug session's log share of the
+    /// history budget is measured in (doc 86 §6.3); `encoded` is the size
+    /// of the file, a different thing (a small host record takes far more
+    /// memory than it encodes to).
+    pub fn held(self: *const EffectLog) usize {
+        return self.entries.items.len * @sizeOf(Effect) + self.bytes.items.len;
+    }
+
     /// The content of a `string` or `bytes` result.
     pub fn bytesOf(self: *const EffectLog, span: ByteSpan) []const u8 {
         return self.bytes.items[span.start - self.byte_base ..][0..span.len];

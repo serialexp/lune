@@ -343,6 +343,8 @@ pub const Session = struct {
                 .host_barrier = &hostBarrier,
                 .retain = &retainHost,
                 .host_returned = &hostReturned,
+                .diverged = &diverged,
+                .idle = &idle,
             },
             .entry_pending = opts.stop_on_entry,
             .breakpoints = .init(gpa),
@@ -793,6 +795,34 @@ pub const Session = struct {
         try h.notePure(here, digest);
     }
 
+    /// `DebugHooks.diverged` (doc 86 §9.6): a scratch VM's replay of the
+    /// host's records met something else than the record says, inside
+    /// guest code. Only a replay performs records.
+    fn diverged(ctx: *anyopaque, vm: *Vm, what: []const u8) Error {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.trip) |t| if (t.vm == vm) return travel.diverged(t, vm, what);
+        return Error.EffectKindMismatch;
+    }
+
+    /// `DebugHooks.idle` (doc 86 §9.6): the embedded VM is idle at the
+    /// start of a recorded host entry. The keyframe due is taken here, so
+    /// a host that works between entries with little guest code still
+    /// trims its log (the log mark, §6.3).
+    fn idle(ctx: *anyopaque, vm: *Vm) std.mem.Allocator.Error!void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        std.debug.assert(vm == self.vm);
+        const h = if (self.hist) |*h| h else return;
+        if (h.due(vm.safepoint_seq)) try self.keyframeNow(vm, interp.CallFrame.no_visit);
+    }
+
+    /// Take a keyframe of the live VM now, idle (doc 86 §9.6), which the
+    /// host's attach does to start history where it attached. The VM must
+    /// be idle and record.
+    pub fn idleKeyframe(self: *Session) std.mem.Allocator.Error!void {
+        std.debug.assert(self.vm.depth == 0 and self.vm.native_reentry_depth == 0 and self.hist != null);
+        try self.keyframeNow(self.vm, interp.CallFrame.no_visit);
+    }
+
     fn warnUnflagged(self: *Session, b: *const function.HostBinding) Error!void {
         const gop = try self.warned.getOrPut(self.gpa, b.registration);
         if (gop.found_existing) return;
@@ -802,12 +832,19 @@ pub const Session = struct {
         f(self.driver.ctx, self, text);
     }
 
-    /// Take the periodic keyframe (§6.3) if this prologue can carry one;
-    /// else the next prologue is asked again, since `next_event_step` stays
-    /// due.
+    /// Take the periodic keyframe (§6.3) if this prologue can carry one
+    /// (`Vm.canCaptureHere`: also inside an embedded host's outermost
+    /// entry, doc 86 §9.6); else the next prologue is asked again, since
+    /// `next_event_step` stays due.
     fn takeKeyframe(self: *Session, vm: *Vm, proto: *const Proto, last: u32) Error!void {
+        if (!vm.canCaptureHere(proto) or vm.pending_error != null) return;
+        try self.keyframeNow(vm, last);
+    }
+
+    /// Take the keyframe at a point that can carry one: a capturable
+    /// prologue whose frame's last visit was `last`, or idle.
+    fn keyframeNow(self: *Session, vm: *Vm, last: u32) std.mem.Allocator.Error!void {
         const h = &self.hist.?;
-        if (!vm.canSuspendHere(proto) or vm.pending_error != null) return;
         const was_pending = h.barrier_pending;
         var counts: std.ArrayList(history.HitCount) = .empty;
         defer counts.deinit(self.gpa);

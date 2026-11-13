@@ -110,6 +110,8 @@ inline fn logFirst(vm: *Vm, comptime mode: Mode, rec: hostrec.Record) interp.Log
 /// guest code starts with it (doc 59 §3.3).
 pub fn parkClear(vm: *Vm, comptime mode: Mode) interp.LogError!void {
     if (!idle(vm)) return;
+    // Doc 86 §9.6: where an idle keyframe goes, before the record.
+    if (mode == .record) if (vm.debug) |d| if (d.idle) |f| try f(d.ctx, vm);
     try logFirst(vm, mode, .park_clear);
     clearPark(vm);
 }
@@ -546,13 +548,7 @@ inline fn callIn(vm: *Vm, comptime mode: Mode, target: Target, args: []const Val
         const base = vm.pushHostCall(cl, args) catch |e| return .{ .outcome = try settle(vm, e, entry_depth, entry_top, sink) };
         const fr = vm.runHostEntry(.{ .entry_top = entry_top, .base = base, .want = results.len, .begin = begin }) catch |e|
             return .{ .outcome = try settle(vm, e, entry_depth, entry_top, sink) };
-        std.debug.assert(vm.pending_error == null);
-        // The boundary frame is popped but `stack_top` still covers its
-        // window, so the result registers are live: copy out, then shrink.
-        produced = @min(@as(usize, fr.count), results.len);
-        const w = vm.frameWindow(base + fr.reg, produced);
-        for (results[0..produced], 0..) |*r, k| Value.storeWords(r, w.get(k));
-        vm.stack_top = entry_top;
+        produced = entryResults(vm, fr, base, entry_top, results);
     } else {
         const raises_before = if (vm.debug) |d| d.raises else 0;
         produced = vm.callValue(callee, args, results) catch |e| {
@@ -564,8 +560,38 @@ inline fn callIn(vm: *Vm, comptime mode: Mode, target: Target, args: []const Val
         };
         std.debug.assert(vm.pending_error == null);
     }
-    for (results[0..produced]) |*r| park(vm, Value.loadWords(r)) catch return .{ .outcome = .{ .status = .oom } };
-    return .{ .outcome = .{ .status = .ok }, .produced = produced };
+    return parkResults(vm, results[0..produced]);
+}
+
+/// A call's results, parked as the call returns them.
+fn parkResults(vm: *Vm, results: []Value) CallOutcome {
+    for (results) |*r| park(vm, Value.loadWords(r)) catch return .{ .outcome = .{ .status = .oom } };
+    return .{ .outcome = .{ .status = .ok }, .produced = results.len };
+}
+
+/// The results of an outermost host entry that returned `fr`, copied into
+/// `results`, and the stack given back to the host. The boundary frame is
+/// popped but `stack_top` still covers its window, so the result registers
+/// are live: copy out, then shrink.
+fn entryResults(vm: *Vm, fr: interp.FrameResult, base: usize, entry_top: usize, results: []Value) usize {
+    std.debug.assert(vm.pending_error == null);
+    const produced = @min(@as(usize, fr.count), results.len);
+    const w = vm.frameWindow(base + fr.reg, produced);
+    for (results[0..produced], 0..) |*r, k| Value.storeWords(r, w.get(k));
+    vm.stack_top = entry_top;
+    return produced;
+}
+
+/// Doc 86 §9.6: finish the outermost host entry a VM restored from a
+/// keyframe was taken inside (`Vm.host_entry`), as the live `call` did
+/// after its run: the restored stack runs to the entry's boundary
+/// (`Vm.resumeHostEntry`), and the results are parked. `results` holds the
+/// entry's `want`. A replay only: its `call_end` follows in the log.
+pub fn resumeEntry(vm: *Vm, results: []Value) OpError!CallOutcome {
+    const entry = vm.host_entry.?;
+    std.debug.assert(results.len == entry.want);
+    const fr = vm.resumeHostEntry() catch |e| return .{ .outcome = try settle(vm, e, 0, entry.entry_top, null) };
+    return parkResults(vm, results[0..entryResults(vm, fr, entry.base, entry.entry_top, results)]);
 }
 
 /// How `register` ended.

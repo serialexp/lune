@@ -19,6 +19,11 @@
 //!
 //! A scratch VM leaves its `exec` only by `Error.DebugRewind`, with the
 //! reason in `Trip.pending`; `go` then reads that and builds the next one.
+//!
+//! An embedded VM (doc 86 §9.6) has no one `exec` to run: its host called
+//! into it entry by entry. Its replay performs the host's records in order
+//! (`hostreplay.zig`), each guest call running the checks as `exec` does,
+//! from a keyframe taken idle between entries or inside one.
 
 const std = @import("std");
 const interp = @import("../interp.zig");
@@ -27,6 +32,7 @@ const coroutine = @import("../coroutine.zig");
 const keyframeser = @import("../keyframeser.zig");
 const function = @import("../function.zig");
 const history = @import("history.zig");
+const hostreplay = @import("../hostreplay.zig");
 const session_mod = @import("session.zig");
 
 const Allocator = std.mem.Allocator;
@@ -87,6 +93,10 @@ const Seek = struct {
     target: Position,
     reason: Reason,
     description: ?[]const u8 = null,
+    /// Stop at the first prologue at or after `target`, which need not be
+    /// one: the start of a history whose oldest keyframe is idle (doc 86
+    /// §9.6).
+    first: bool = false,
 };
 
 const Mode = union(enum) { seek: Seek, scan: Scan, run };
@@ -195,7 +205,7 @@ pub fn go(s: *Session, first: Resume, live: Stop, at: ?Location) Error!Outcome {
         const target: Seek = switch (found) {
             .seek => |t| t,
             // Nothing earlier: the start of history.
-            .none => .{ .target = .at(s.hist.?.start().?, .prologue), .reason = .entry, .description = startText(s) },
+            .none => .{ .target = .at(s.hist.?.start().?, .prologue), .reason = .entry, .description = startText(s), .first = true },
             .cut => switch (trip.pending) {
                 .terminate => return .{ .resumed = .terminate },
                 else => return failedOutcome(s, &trip),
@@ -368,6 +378,13 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
         else => {},
     }
     arm(s, trip);
+    // Doc 86 §9.6: the host side of an embedded VM's scratch box, which
+    // performs its records. The wait it had set is the one piece of box
+    // state the keyframe does not hold.
+    const host: ?hostreplay.Host = if (h.options.scratch) |sc| if (sc.host) |f| f(sc.ctx, vm) else null else null;
+    if (host) |hst| vm.host_wait = if (kf.host_wait) hst.wait(hst.ctx) else null;
+    // Idle between host entries: no frame, so no prologue of its own.
+    if (vm.depth == 0) return driveHost(trip, vm, host);
     const top_proto = vm.frames[vm.depth - 1].closure.proto;
     const top_pc = vm.frames[vm.depth - 1].pc;
     // The keyframe's own prologue: the check there ran in the live VM after
@@ -377,6 +394,7 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
         Error.DebugRewind => return trip.pending,
         else => return e,
     };
+    if (vm.host_entry != null) return driveHost(trip, vm, host);
     const outcome = vm.exec() catch |e| switch (e) {
         Error.DebugRewind => return trip.pending,
         Error.OutOfMemory => return e,
@@ -385,6 +403,58 @@ fn drive(s: *Session, trip: *Trip, ki: usize, mode: Mode) Error!Pending {
     };
     _ = outcome;
     return if (trip.rewinding) trip.pending else ended(s, trip);
+}
+
+/// Replay an embedded VM (doc 86 §9.6): finish the host entry the keyframe
+/// was taken inside, if it was, then perform the host's records one by
+/// one until the replay leaves through `Error.DebugRewind` (a stop, the
+/// end of a scan, the frontier). The log always holds the frontier, a stop
+/// inside the host's entry, so running out of records is a divergence.
+fn driveHost(trip: *Trip, vm: *Vm, host: ?hostreplay.Host) Error!Pending {
+    const hst = host orelse return .{ .failed = "history: this keyframe was taken between a host's calls, which only a host that logs its operations can replay" };
+    if (vm.host_entry != null) {
+        const why = hostreplay.resumeEntry(vm) catch |e| return hostFailed(trip, e);
+        if (trip.rewinding) return trip.pending;
+        if (why) |w| return divergedAt(trip, vm, w);
+    }
+    while (true) {
+        const step = hostreplay.next(vm, hst) catch |e| return hostFailed(trip, e);
+        // A raise hook that met the scan's end or the frontier inside a
+        // call the operation settled: the rewind is due now.
+        if (trip.rewinding) return trip.pending;
+        switch (step) {
+            .performed => {},
+            .exhausted => return divergedAt(trip, vm, "the log ends before the position the replay was going to"),
+            .diverged => |w| return divergedAt(trip, vm, w),
+        }
+    }
+}
+
+/// A host operation the replay performed failed itself.
+fn hostFailed(trip: *Trip, e: hostreplay.OpError) Error!Pending {
+    return switch (e) {
+        error.DebugRewind => trip.pending,
+        error.OutOfMemory => Error.OutOfMemory,
+        // A replay appends nothing to the log.
+        error.EffectLogLimit => .{ .failed = "history: the replay tried to add to the log" },
+    };
+}
+
+/// The replay of an embedded VM's host records met something else than a
+/// record says (doc 86 §9.6), at the driver's level: the trip ends there.
+fn divergedAt(trip: *Trip, vm: *Vm, what: []const u8) Error!Pending {
+    return .{ .failed = try divergenceText(trip, vm, what) };
+}
+
+fn divergenceText(trip: *Trip, vm: *Vm, what: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(trip.arena.allocator(), "history: the replay diverged from the recording at step {d}: {s}. The replay stops here", .{ vm.safepoint_seq, what });
+}
+
+/// `DebugHooks.diverged`: the same, met inside guest code (an effect
+/// function's call, the host's wait), which unwinds to the driver.
+pub fn diverged(trip: *Trip, vm: *Vm, what: []const u8) Error {
+    const text = divergenceText(trip, vm, what) catch return Error.OutOfMemory;
+    return rewind(trip, .{ .failed = text });
 }
 
 /// The replay ran to the end of the program.
@@ -466,7 +536,7 @@ fn addChunk(s: *Session, trip: *Trip, root: *const Proto) Error!void {
 
 fn zoomKeyframe(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, last: u32) Error!void {
     if (trip.zoom_i >= trip.zoom_n or vm.safepoint_seq < trip.zoom[trip.zoom_i]) return;
-    if (!vm.canSuspendHere(proto) or vm.pending_error != null) return;
+    if (!vm.canCaptureHere(proto) or vm.pending_error != null) return;
     var counts: std.ArrayList(history.HitCount) = .empty;
     defer counts.deinit(s.gpa);
     try s.breakpoints.hitCounts(s.gpa, &counts);
@@ -551,7 +621,8 @@ pub fn check(s: *Session, trip: *Trip, vm: *Vm, proto: *const Proto, pc: usize, 
             }
         },
         .seek => |sk| {
-            if (pos.order(sk.target) != .eq) return;
+            const o = pos.order(sk.target);
+            if (o == .lt or (o == .gt and !sk.first)) return;
             try stopHere(s, trip, vm, .{
                 .reason = sk.reason,
                 .hits = if (sk.reason == .breakpoint) hits orelse &.{} else &.{},
