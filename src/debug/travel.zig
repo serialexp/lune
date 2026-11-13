@@ -570,9 +570,17 @@ pub fn barrier(trip: *Trip) Error {
     return rewind(trip, .{ .failed = "history: the replay reached a call that cannot be replayed (a barrier); the program is past it" });
 }
 
+/// Leave the scratch VM's run for `p`. Once a rewind is due its reason
+/// stands: what the replay meets on its way out is past the position it
+/// was going to. A raise hook that met the scan's end or the frontier
+/// inside a host's nested call (doc 86 §9.6) leaves that call failing, and
+/// the effect function's replay then reads past the end of the log, which
+/// would otherwise read as a divergence.
 fn rewind(trip: *Trip, p: Pending) Error {
-    trip.pending = p;
-    trip.rewinding = true;
+    if (!trip.rewinding) {
+        trip.pending = p;
+        trip.rewinding = true;
+    }
     return Error.DebugRewind;
 }
 

@@ -43,6 +43,9 @@ const Script = struct {
     n: usize = 0,
     lines: [32]u32 = undefined,
     in_history: [32]bool = undefined,
+    /// An error stop's last character of text (its message's tag in the
+    /// tests below), else 0.
+    raised: [32]u8 = undefined,
     stops: usize = 0,
     console: std.ArrayList(u8) = .empty,
     /// At the first stop, corrupt the newest host record of this
@@ -58,6 +61,7 @@ const Script = struct {
         if (self.stops < self.lines.len) {
             self.lines[self.stops] = if (sess.stopped_at) |at| at.line() else 0;
             self.in_history[self.stops] = stop.in_history;
+            self.raised[self.stops] = if (stop.exception) |ex| if (ex.text.len > 0) ex.text[ex.text.len - 1] else 0 else 0;
         }
         self.stops += 1;
         if (self.tamper) |op| {
@@ -444,4 +448,162 @@ test "doc 86 §9.6: a host's loop of calls with no guest code takes idle keyfram
     try expectInt(try f.call(work, &.{capi.mh_int(10)}), 23);
     try f.script.expectStops(&.{ 3, 3, 2, 4, 3 }, &.{ false, false, true, true, false });
     try f.script.expectNoFailure();
+}
+/// A host table `{ k = k }`, held by a new ref.
+fn heldTable(f: *Fixture, k: i64, ref: *u64) !mh_value {
+    var t: mh_value = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_table_new(f.box, &t));
+    var key: mh_value = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_string_new(f.box, s("k"), &key));
+    try testing.expectEqual(Status.ok, capi.mh_table_set(f.box, t, key, capi.mh_int(k)));
+    try testing.expectEqual(Status.ok, capi.mh_ref_create(f.box, t, ref));
+    return t;
+}
+
+test "doc 86 §9.6: stepping back across a ref the host freed and made again, whose slot holds another table now" {
+    var f: Fixture = undefined;
+    try f.init(4);
+    defer f.deinit();
+    _ = try f.eval(
+        \\function work(t)
+        \\    runs = runs + t.k
+        \\    local a = runs * 2
+        \\    return a + 1
+        \\end
+        \\runs = 0
+    , "w");
+    try f.breakAt("w", 3);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .{ .back = .{} }, .{ .back = .{} }, .@"continue" };
+    var r1: u64 = 0;
+    const t1 = try heldTable(&f, 1, &r1);
+    try expectInt(try f.call(work, &.{t1}), 3);
+    // The ref goes, its table is collected, and the next ref takes the
+    // slot at its next generation, for another table.
+    try testing.expectEqual(Status.ok, capi.mh_ref_free(f.box, r1));
+    try testing.expectEqual(Status.ok, capi.mh_collect(f.box));
+    var r2: u64 = 0;
+    _ = try heldTable(&f, 10, &r2);
+    try testing.expect(r2 != r1);
+    try testing.expectEqual(@as(usize, 0), f.box.vm.host_ref_free_list.items.len);
+    var stale: mh_value = undefined;
+    try testing.expectEqual(Status.err_api, capi.mh_ref_get(f.box, r1, &stale));
+    var t2: mh_value = undefined;
+    try testing.expectEqual(Status.ok, capi.mh_ref_get(f.box, r2, &t2));
+    try expectInt(try f.call(work, &.{t2}), 23);
+    // Live at 3 twice; back to 2 in the second call; back to 4 of the
+    // first, across the ref's free and remake; forward to the live stop,
+    // where the replay's ref table is checked against the live one.
+    try f.script.expectStops(&.{ 3, 3, 2, 4, 3 }, &.{ false, false, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(Status.ok, capi.mh_ref_free(f.box, r2));
+}
+
+/// `tick(x)`: returns `x`; registered with neither flag, so every call is
+/// a history barrier.
+fn tickFn(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    const c: *Calls = @ptrCast(@alignCast(userdata.?));
+    c.count(vm.?);
+    if (nargs < 1) return .err_runtime;
+    results.?[0] = args.?[0];
+    nresults.* = 1;
+    return .ok;
+}
+
+test "doc 86 §9.6: a host function with neither flag is a barrier, coalesced, and stepping back stops at the start of history after the last one" {
+    const min_steps = 64;
+    var f: Fixture = undefined;
+    try f.init(min_steps);
+    defer f.deinit();
+    var tick: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("tick"), 0, &tickFn, &tick, &Calls.destroy));
+    _ = try f.eval(
+        \\function work(k)
+        \\    local t = tick(k)
+        \\    runs = runs + t
+        \\    return runs
+        \\end
+        \\function after(n)
+        \\    local acc = 0
+        \\    for i = 1, n do acc = acc + i end
+        \\    return acc + runs
+        \\end
+        \\runs = 0
+    , "b");
+    const work = try f.global("work");
+    const calls = 40;
+    for (0..calls) |_| _ = try f.call(work, &.{capi.mh_int(1)});
+    try testing.expectEqual(@as(usize, calls), tick.in_live);
+    const h = &f.session.hist.?;
+    try testing.expect(h.barrier);
+    // Each call is a barrier; coalesced, the keyframes stay at the
+    // periodic rate rather than one a call.
+    const steps = f.box.vm.safepoint_seq;
+    try testing.expect(h.taken <= steps / min_steps + 2);
+    try testing.expect(h.taken < calls);
+
+    // A run long enough that the pending barrier's keyframe is taken, then
+    // a stop in it, and back as far as history goes.
+    try f.breakAt("b", 9);
+    f.script.plan = &.{ .{ .back = .{} }, .reverse_continue, .@"continue" };
+    try expectInt(try f.call(try f.global("after"), &.{capi.mh_int(100)}), 5050 + calls);
+    errdefer std.debug.print("console: {s}\n", .{f.script.console.items});
+    try testing.expect(!h.barrier_pending);
+    try testing.expect(f.script.has("host function 'tick' is neither MH_FN_PURE nor MH_FN_EFFECT"));
+    try testing.expect(f.script.has("history now starts at step"));
+    try testing.expect(!f.script.has("differs"));
+    try testing.expect(!f.script.has("diverged"));
+    try testing.expect(!f.script.has("failed"));
+    // Live at 9; back to 8; back to the start of history, the keyframe
+    // the last barrier fell due at, `min_steps` after the cut before it,
+    // which is inside the loop at 8 (line 7 ran before it); forward to the
+    // live stop.
+    try f.script.expectStops(&.{ 9, 8, 8, 9 }, &.{ false, true, true, false });
+    try testing.expectEqual(@as(usize, 0), tick.elsewhere);
+}
+
+/// `twice()`: the host calls the guest's `error` builtin twice, each a
+/// nested entry that raises from the native with no step between, and
+/// returns how many failed (an effect function).
+fn twiceFn(vm: ?*capi.VmBox, userdata: ?*anyopaque, _: ?[*]const mh_value, _: usize, results: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    const c: *Calls = @ptrCast(@alignCast(userdata.?));
+    c.count(vm.?);
+    var err_fn: mh_value = undefined;
+    if (capi.mh_global_get(vm, s("error"), &err_fn) != .ok) return .err_runtime;
+    var failed: i64 = 0;
+    for ([_][]const u8{ "first a", "second b" }) |text| {
+        var msg: mh_value = undefined;
+        if (capi.mh_string_new(vm, s(text), &msg) != .ok) return .err_runtime;
+        var n: usize = 0;
+        var out: [1]mh_value = undefined;
+        if (capi.mh_call(vm, err_fn, &[_]mh_value{ msg, capi.mh_int(0) }, 2, &out, 1, &n) == .err_runtime) failed += 1;
+    }
+    results.?[0] = capi.mh_int(failed);
+    nresults.* = 1;
+    return .ok;
+}
+
+test "doc 86 §9.6: two nested entries that raise from a native at the same step are two places in history, and stepping back goes from the second to the first" {
+    var f: Fixture = undefined;
+    try f.init(4);
+    defer f.deinit();
+    var twice: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("twice"), capi.MH_FN_EFFECT, &twiceFn, &twice, &Calls.destroy));
+    _ = try f.eval(
+        \\function outer()
+        \\    local n = twice()
+        \\    return n * 10
+        \\end
+    , "t");
+    f.session.setExceptionFilters(.{ .uncaught = true, .caught = true });
+    // Live at the first raise, then the second, both in `outer` at the
+    // call (the nested entries have no frame of their own); back from the
+    // second to the first; forward again to the live stop at the second.
+    f.script.plan = &.{ .@"continue", .reverse_continue, .@"continue" };
+    try expectInt(try f.call(try f.global("outer"), &.{}), 20);
+    try f.script.expectStops(&.{ 2, 2, 2, 2 }, &.{ false, false, true, false });
+    try testing.expectEqualSlices(u8, "abab", f.script.raised[0..4]);
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 1), twice.in_live);
+    try testing.expectEqual(@as(usize, 0), twice.elsewhere);
 }

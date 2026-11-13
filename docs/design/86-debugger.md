@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5, P6a and P6b landed; P6c mostly landed (some §9.6 tests and a decision on the Rust epoch's cost outstanding); P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5, P6a and P6b landed; P6c landed but for a decision on the Rust epoch's cost; P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-14
 
@@ -374,15 +374,24 @@ everything inside them is checked.
       - A replay runs under debug hooks that are never due, as a session's
         replay runs with hooks: a frame's `visit_pc` is kept, and a
         keyframe encodes it, only while hooks are attached.
+    - [x] The rest of §9.6's tests, in `capi_history_test.zig`: two
+      nested entries raising from a native at the same step, reverse-
+      continued from the second to the first; stepping back across a ref
+      freed and made again in its slot; a coalesced barrier (keyframes at
+      the periodic rate, and history starting at the keyframe the last
+      barrier fell due at). The corpus gate restores in a vararg entry
+      with surplus arguments and inside a coroutine. The raise test found
+      a bug, fixed with it: a scan that met its end at a raise in the
+      host's nested call left that call failing, and the effect
+      function's replay then read past the end of the log. That read
+      replaced the pending `scanned` with a divergence. `travel.rewind`
+      now keeps the first reason.
     - [ ] **Rust per-operation cost of the scratch epoch** (above). Every
       handle use and drop compares its epoch with the VM's. To make the
       common path free, capi could do the routing instead: refs made in a
       scratch box carry a reserved bit, and `mh_ref_free` defers or drops
       them itself. Measure before building; Bart decides whether the cost
       above is acceptable.
-    - [ ] §9.6 tests not yet written: two entries raising from a native at
-      the same step, a ref freed and reused, a coalesced barrier, a vararg
-      entry with surplus arguments, a cut inside a coroutine.
 - [ ] **P7 — performance budgets** (§10). `zig build bench-debug` measures
   at the sizes in §10.
 - [ ] **Q-B — the keyframe interval ratio** (§6.3). Measure tier-0 `.full`
