@@ -344,3 +344,62 @@ test "doc 86 §9.6: with verify_frontier, a replay names a pure function that re
     errdefer std.debug.print("console: {s}\n", .{script.console.items});
     try testing.expect(script.has("the host function 'ticks' is marked MH_FN_PURE, but called again in a replay it returned something else"));
 }
+
+/// `probe(t)`: in a scratch box, whether its id index resolves `t`'s id to
+/// `t`. The live box has no index.
+const Probe = struct {
+    live: *capi.VmBox,
+    in_live: usize = 0,
+    resolved: usize = 0,
+    unresolved: usize = 0,
+
+    fn destroy(_: ?*anyopaque) callconv(.c) void {}
+};
+
+fn probeFn(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, _: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    const p: *Probe = @ptrCast(@alignCast(userdata.?));
+    const box = vm.?;
+    nresults.* = 0;
+    if (nargs < 1) return .err_runtime;
+    if (box == p.live) {
+        if (box.vm.heap.id_index != null) return .err_runtime;
+        p.in_live += 1;
+        return .ok;
+    }
+    const ix = box.vm.heap.id_index orelse return .err_runtime;
+    const h: *mahina.object.GcHeader = @ptrFromInt(args.?[0].payload);
+    const found = ix.resolve(box.vm.heap, h.id) catch return .err_runtime;
+    if (found == h) p.resolved += 1 else p.unresolved += 1;
+    return .ok;
+}
+
+test "doc 86 §9.6: a scratch box's id index resolves both restored objects and ones its replay made" {
+    const gpa = testing.allocator;
+    const box = try capi.createVm(gpa, .{});
+    defer std.debug.assert(capi.mh_vm_free(box) == .ok);
+    var probe: Probe = .{ .live = box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("probe"), capi.MH_FN_PURE, &probeFn, &probe, &Probe.destroy));
+    // `kept` exists at every keyframe; each `{}` is made after it.
+    const source =
+        \\local kept = {}
+        \\for i = 1, 6 do
+        \\    probe(kept)
+        \\    probe({ i })
+        \\end
+        \\return true
+    ;
+    var prog = try Program.init(gpa, &box.vm, source);
+    defer prog.deinit();
+    var script: Script = .{ .plan = &.{ .@"continue", .@"continue", .@"continue", .reverse_continue, .reverse_continue } };
+    defer script.console.deinit(gpa);
+    var sess: Session = undefined;
+    sess.attach(gpa, &box.vm, script.driver(), .{ .history = recording(box, source, 3) });
+    defer sess.detach();
+    try breakAt(&sess, 3);
+    try testing.expect((try sess.run(prog.chunk.proto)).asBool());
+
+    try testing.expectEqual(@as(usize, 12), probe.in_live);
+    try testing.expect(probe.resolved >= 2);
+    try testing.expectEqual(@as(usize, 0), probe.unresolved);
+    try script.expectNoFailure();
+}

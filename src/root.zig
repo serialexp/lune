@@ -164,6 +164,8 @@ pub const effectlog = @import("effectlog.zig");
 pub const hostrec = @import("hostrec.zig");
 /// Doc 86 §9.6: what an embedding host does to a VM.
 pub const hostops = @import("hostops.zig");
+/// Doc 86 §9.6: a scratch VM's object-id index.
+pub const idindex = @import("idindex.zig");
 
 /// Phase 7 (trace-iteration animation) — execution-log serialization: maps the
 /// IR-interpreter's per-trace execution logs (`execlog.TraceExecLog`) to/from their
@@ -247,6 +249,7 @@ test {
     _ = effectlog;
     _ = hostrec;
     _ = hostops;
+    _ = idindex;
     _ = execlogser;
     _ = coverageser;
 }

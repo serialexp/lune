@@ -48,6 +48,7 @@ const Value = value.Value;
 const GcHeader = object.GcHeader;
 const Proto = bytecode.Proto;
 const Vm = interp.Vm;
+const IdIndex = @import("idindex.zig").IdIndex;
 
 /// The generated binschema codec (structs + encode/decode). Generated from
 /// `schema/trace.json`; shared with `traceser.zig` (one schema, two record
@@ -1195,7 +1196,27 @@ pub fn restoreInto(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const snapshot = try schema.SnapshotFile.decode(arena.allocator(), bytes);
-    return restoreSnapshotInto(vm, gpa, snapshot, program, natives);
+    return restoreImpl(vm, gpa, snapshot, program, natives, null);
+}
+
+/// Doc 86 §9.6: `restoreInto` for a scratch VM, whose replay finds objects
+/// by id. The restore's id map seeds `index` (which must be empty and use
+/// `gpa`), and the VM's sweep keeps it exact from then on
+/// (`Heap.id_index`). The caller owns `index` and keeps it at a stable
+/// address for the VM's life, freeing it after the VM.
+pub fn restoreIntoIndexed(
+    vm: *Vm,
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    program: Program,
+    natives: NativeRegistry,
+    index: *IdIndex,
+) RestoreError!void {
+    std.debug.assert(index.gpa.ptr == gpa.ptr and index.gpa.vtable == gpa.vtable);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const snapshot = try schema.SnapshotFile.decode(arena.allocator(), bytes);
+    return restoreImpl(vm, gpa, snapshot, program, natives, index);
 }
 
 /// Rebuild a live VM from a decoded keyframe (see `restoreSnapshotInto`).
@@ -1225,6 +1246,17 @@ pub fn restoreSnapshotInto(
     snapshot: schema.SnapshotFile,
     program: Program,
     natives: NativeRegistry,
+) RestoreError!void {
+    return restoreImpl(vm, gpa, snapshot, program, natives, null);
+}
+
+fn restoreImpl(
+    vm: *Vm,
+    gpa: std.mem.Allocator,
+    snapshot: schema.SnapshotFile,
+    program: Program,
+    natives: NativeRegistry,
+    index: ?*IdIndex,
 ) RestoreError!void {
     if (snapshot.version != snapshot_format_version) return error.UnsupportedVersion;
     const kf = snapshot.keyframe;
@@ -1677,6 +1709,15 @@ pub fn restoreSnapshotInto(
     try restoreVmState(vm, kf.vm_state);
     try restoreHostRoots(vm, kf.host_roots, &idmap);
     if (entry) |e| enterRestoredHostEntry(vm, kf, &idmap, e);
+    // Doc 86 §9.6: the map seeds the scratch VM's id index, last, so a
+    // failure above leaves the index empty. `idmap` is left empty for its
+    // deferred deinit.
+    if (index) |ix| {
+        const map = idmap.unmanaged;
+        idmap.unmanaged = .empty;
+        try ix.adopt(map, vm.heap);
+        vm.heap.id_index = ix;
+    }
 }
 
 /// Doc 86 §9.6: the host entry a keyframe was taken inside, checked against

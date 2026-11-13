@@ -296,6 +296,10 @@ pub const VmBox = struct {
     /// host natives are bound to. A scratch box's entries never consult
     /// the session or the live debug handle on the way out.
     live: ?*VmBox = null,
+    /// Doc 86 §9.6: a scratch box's object-id index, through which a replay
+    /// resolves the values its host records name (`vm.heap.id_index`
+    /// points here). Unused by a live box.
+    ids: mahina.idindex.IdIndex = undefined,
 };
 
 /// What refuses an entry (`checkFatal`).
@@ -2036,7 +2040,9 @@ fn scratchRestore(ctx: *anyopaque, gpa: std.mem.Allocator, bytes: []const u8, pr
     };
     var with_host = natives;
     with_host.host = .{ .ctx = sb, .bind = &scratchBind };
-    try keyframeser.restoreInto(&sb.vm, sb.tracking.allocator(), bytes, program, with_host);
+    sb.ids = .{ .gpa = sb.tracking.allocator() };
+    // A failed restore leaves the index empty: nothing to free.
+    try keyframeser.restoreIntoIndexed(&sb.vm, sb.tracking.allocator(), bytes, program, with_host, &sb.ids);
     sb.out_sink = io.Writer.Allocating.init(sb.tracking.allocator());
     sb.err_sink = io.Writer.Allocating.init(sb.tracking.allocator());
     sb.vm.out = &sb.out_sink.writer;
@@ -2049,6 +2055,8 @@ fn scratchDrop(_: *anyopaque, vm: *Vm) void {
     std.debug.assert(sb.live != null);
     const gpa = sb.backing;
     sb.vm.deinit();
+    // After the VM, whose teardown frees objects without a sweep.
+    sb.ids.deinit();
     sb.registrations.deinit(gpa);
     sb.out_sink.deinit();
     sb.err_sink.deinit();

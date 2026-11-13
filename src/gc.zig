@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const object = @import("object.zig");
+const idindex = @import("idindex.zig");
 const bytes = @import("bytes.zig");
 const string = @import("string.zig");
 const table = @import("table.zig");
@@ -133,6 +134,9 @@ pub const Heap = struct {
     /// observable rendering (`io.writeValue`) and, later, keyframe heap graphs —
     /// addresses are deliberately never observed (docs/design/02-determinism.md).
     next_obj_id: u32 = 0,
+    /// Doc 86 §9.6: a scratch VM's id index, which the sweep keeps exact
+    /// (`idindex.zig`). Null in every other VM.
+    id_index: ?*idindex.IdIndex = null,
     /// Interning table (lj_str.c shape): a power-of-2 array of bucket heads,
     /// chained through `String.next_intern` — the unique object for given bytes
     /// is found by stored hash + length + byte compare down one short chain.
@@ -1413,6 +1417,12 @@ pub const Heap = struct {
     /// step): the rebuild reuses the existing bucket array, and the optional
     /// shrink below treats OOM as "keep the current table".
     pub fn sweep(self: *Heap) void {
+        // One test per collection: only a scratch VM's sweep updates an id
+        // index.
+        if (self.id_index) |ix| self.sweepWith(true, ix) else self.sweepWith(false, undefined);
+    }
+
+    fn sweepWith(self: *Heap, comptime indexed: bool, ix: *idindex.IdIndex) void {
         @memset(self.strtab, null);
         var live_str: usize = 0;
         // Dense survivors wait for `strtabResettle`, linked through
@@ -1427,6 +1437,7 @@ pub const Heap = struct {
                 // Unreachable: unlink (leaving `slot` pointing at the successor)
                 // and free. Dead strings simply never re-enter the chains.
                 slot.* = h.next;
+                if (indexed) ix.forget(h);
                 destroyObject(self, h);
             } else {
                 // Survivor (reachable, or pinned): reset to white and advance.
