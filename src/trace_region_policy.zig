@@ -271,8 +271,9 @@ pub const RegionPolicy = struct {
         def.recurrence_len = 0;
         def.recurrence_streak = 0;
         def.recurrence_probe_charges = 0;
-        // Doc 88 §3.1: the promotion candidate goes the same way.
-        def.clearPromotionCandidate();
+        // Doc 88 §3.1: the promotion candidate goes the same way, and a
+        // parked proof goes stale (§7.3).
+        def.noteDefsChange();
         self.region_defs_gen +%= 1;
         if (self.region_defs_gen == 0) self.region_defs_gen = 1;
         return true;
@@ -447,6 +448,10 @@ pub const RegionPolicy = struct {
         staged.staged_defs.clearRetainingCapacity();
         for (staged.staged_owner_updates.items) |u| {
             if (self.region_defs.getPtr(u.id)) |d| {
+                // Doc 88 §7.3: a moved owner changes the region's evidence
+                // context; an unchanged one leaves it alone.
+                if (!std.meta.eql(d.owner, u.owner) or !std.meta.eql(d.owner_loop, u.owner_loop))
+                    d.noteDefsChange();
                 d.owner = u.owner;
                 d.owner_loop = u.owner_loop;
             }
@@ -458,6 +463,12 @@ pub const RegionPolicy = struct {
         }
         for (staged.staged_armable_updates.items) |u| {
             if (self.region_defs.getPtr(u.id)) |d| {
+                // Doc 88 §7.3: the rebind changes this region's evidence
+                // context only if one of these moved. (A tier flip is one:
+                // `reset_learning` implies `fallback_owner` changed.)
+                if (u.returned or d.armable != u.armable or d.fallback_owner != u.fallback_owner or
+                    d.dormant != u.dormant)
+                    d.noteDefsChange();
                 d.topology = .live;
                 d.armable = u.armable;
                 d.fallback_owner = u.fallback_owner;
@@ -477,8 +488,8 @@ pub const RegionPolicy = struct {
                     d.recurrence_len = 0;
                     d.recurrence_streak = 0;
                     d.recurrence_probe_charges = 0;
-                    // Doc 88 §3.1: and so is the promotion candidate.
-                    d.clearPromotionCandidate();
+                    // Doc 88 §3.1: and so is the promotion candidate
+                    // (cleared above by `noteDefsChange`).
                 }
             }
         }
@@ -490,6 +501,7 @@ pub const RegionPolicy = struct {
         staged.staged_bridge_updates.clearRetainingCapacity();
         for (staged.staged_tombstones.items) |id| {
             if (self.region_defs.getPtr(id)) |d| {
+                if (!d.tombstoned) d.noteDefsChange();
                 d.armable = false;
                 d.tombstoned = true;
             }

@@ -1912,7 +1912,8 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     // ledger above re-establishes present drain pressure. A proof that fails
     // validation is discarded (take semantics) and the normal detection path
     // resumes below.
-    if (self.registry.native_physical.takeParkedProof(key.region_id)) |parked| {
+    const defs_epoch = if (self.region_policy.region_defs.getPtr(key.region_id)) |d| d.defs_epoch else 0;
+    if (self.registry.native_physical.takeParkedProof(key.region_id, defs_epoch)) |parked| {
         defer self.gpa.free(parked);
         // Doc 88 §3.5: the proof promoted in an earlier activation and the
         // ledger above shows pressure in this one, so the cycle outlives the

@@ -203,6 +203,9 @@ pub const PromotedSet = struct {
 pub const ParkedProof = struct {
     region_id: RegionId,
     edges: []PromotedEdge,
+    /// The region's `RegionDef.defs_epoch` when parked (doc 88 §7.3): a
+    /// proof taken under another value is stale and dropped.
+    defs_epoch: u32,
 };
 /// Doc 88 §7.2: what the touched chain of one native call names — the
 /// sets with at least one edge that fired, as indices into `promoted_sets`
@@ -243,7 +246,11 @@ pub const PendingTeardown = enum(u8) {
     /// `disarmAllLinks`.
     all,
 };
-pub const DemotionReason = enum { activation, region_close, slot_mutation, trace_invalidation, teardown, unfreeze, membership_growth, disuse };
+/// `region_defs` (doc 88 §7.3): a region-defs mutation demoted an activation
+/// set. A region whose own definition changed restarts its evidence through
+/// `RegionDef.noteDefsChange`; for every other region the demotion says
+/// nothing against its relations.
+pub const DemotionReason = enum { activation, region_close, slot_mutation, trace_invalidation, teardown, unfreeze, membership_growth, disuse, region_defs };
 pub const PendingDemotion = struct { id: u32, reason: DemotionReason };
 pub const SlotMutationReason = enum { arm, rearm, retire, disarm_all, disarm_one };
 pub const PreparedSlotMutation = struct { compiled: *nativegen.CompiledTrace, exit: u32 };
@@ -326,6 +333,9 @@ const PromotionDemotions = struct {
     /// Doc 88 §3.6: a resident set fired in none of the last
     /// `resident_disuse_ledgers` dispatcher ledgers.
     disuse: u64 = 0,
+    /// Doc 88 §7.3: a rebuild or a region invalidation demoted an activation
+    /// set (`DemotionReason.region_defs`).
+    region_defs: u64 = 0,
 };
 
 pub const NativePhysicalRegistry = struct {
@@ -662,10 +672,10 @@ pub const NativePhysicalRegistry = struct {
     /// Park a copy of `edges` as this region's proof, replacing any earlier
     /// one. OOM skips the park — a proof is an optimization, never load
     /// correctness state, so failing to retain it merely re-earns the streak.
-    pub fn parkPromotionProof(self: *NativePhysicalRegistry, region_id: RegionId, edges: []const PromotedEdge) void {
+    pub fn parkPromotionProof(self: *NativePhysicalRegistry, region_id: RegionId, edges: []const PromotedEdge, defs_epoch: u32) void {
         const copy = self.gpa.dupe(PromotedEdge, edges) catch return;
         self.dropParkedProof(region_id);
-        self.parked_proofs.append(self.gpa, .{ .region_id = region_id, .edges = copy }) catch {
+        self.parked_proofs.append(self.gpa, .{ .region_id = region_id, .edges = copy, .defs_epoch = defs_epoch }) catch {
             self.gpa.free(copy);
             return;
         };
@@ -673,13 +683,18 @@ pub const NativePhysicalRegistry = struct {
     }
     /// Remove and return the region's parked proof (caller owns/frees), or
     /// null. Removal on take is deliberate: a proof that fails re-validation
-    /// must not be retried forever.
-    pub fn takeParkedProof(self: *NativePhysicalRegistry, region_id: RegionId) ?[]PromotedEdge {
+    /// must not be retried forever. A proof parked under another
+    /// `defs_epoch` (the region's definition changed since, doc 88 §7.3) is
+    /// dropped and reads as none.
+    pub fn takeParkedProof(self: *NativePhysicalRegistry, region_id: RegionId, defs_epoch: u32) ?[]PromotedEdge {
         for (self.parked_proofs.items, 0..) |p, i| {
             if (p.region_id == region_id) {
-                const edges = p.edges;
                 _ = self.parked_proofs.swapRemove(i);
-                return edges;
+                if (p.defs_epoch != defs_epoch) {
+                    self.gpa.free(p.edges);
+                    return null;
+                }
+                return p.edges;
             }
         }
         return null;
@@ -822,13 +837,15 @@ pub const NativePhysicalRegistry = struct {
             .unfreeze => self.silent_demotion_reasons.unfreeze +|= 1,
             .membership_growth => self.silent_demotion_reasons.membership_growth +|= 1,
             .disuse => self.silent_demotion_reasons.disuse +|= 1,
+            .region_defs => self.silent_demotion_reasons.region_defs +|= 1,
         }
         // Doc 88 §3.1: a lifecycle demotion (the activation or region ended)
         // says nothing against the relation, so it keeps the streaks a later
         // activation continues; every other reason is negative evidence.
         // Disuse (§3.6) is a phase ending, also nothing against the relation.
+        // A region-defs demotion (§7.3) resets per region, not globally.
         switch (reason) {
-            .activation, .region_close, .disuse => {},
+            .activation, .region_close, .disuse, .region_defs => {},
             else => self.invalidatePromotionEvidence(),
         }
     }
@@ -890,9 +907,18 @@ pub const NativePhysicalRegistry = struct {
         self.demoteSetsForRegionDefsMutationKeeping(true);
     }
     fn demoteSetsForRegionDefsMutationKeeping(self: *NativePhysicalRegistry, keep_residents: bool) void {
-        // Region membership is part of every parked proof too.
-        self.dropAllParkedProofs();
-        self.invalidatePromotionEvidence();
+        // Doc 88 §7.3: a rebuild or a region invalidation (`keep_residents`)
+        // restarts evidence per region, only where a definition changed
+        // (`RegionDef.noteDefsChange` clears the candidate and makes a parked
+        // proof stale). A region id interns its edge set, so no rebuild
+        // changes a live region's membership; ending every region's streak
+        // and dropping every proof here made each resident publication
+        // restart every other region, and they went resident one at a time.
+        // A wholesale reset (an epoch clear) still ends everything.
+        if (!keep_residents) {
+            self.dropAllParkedProofs();
+            self.invalidatePromotionEvidence();
+        }
         var i = self.promoted_sets.items.len;
         while (i > 0) {
             i -= 1;
@@ -904,7 +930,7 @@ pub const NativePhysicalRegistry = struct {
             // instead (doc 88 §3.4), so a second resident region's
             // publication does not evict the first.
             if (keep_residents and self.promoted_sets.items[i].isResident()) continue;
-            self.demoteSetReason(i, .trace_invalidation);
+            self.demoteSetReason(i, if (keep_residents) .region_defs else .trace_invalidation);
         }
     }
     /// `exit` is the PHYSICAL slot being written (an exit-side arm passes

@@ -731,6 +731,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 .fallback_owner = cand.fallback_owner,
                 .dormant = eff_dormant,
                 .reset_learning = tier_changed,
+                .returned = stored.topology == .vanished,
             });
             // Keep the stored owner fresh: the unique external-entry loop-root can MOVE
             // to a different anchor with the internal edge set (hence the id) unchanged,

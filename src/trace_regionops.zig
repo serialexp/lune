@@ -431,7 +431,7 @@ pub fn demotePromotionsForRegionReason(self: *TraceState, key: RegionKey, reason
             if (reason == .region_close) {
                 if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
                     if (d.fallback_owner and d.armable and !d.tombstoned and !d.dormant)
-                        self.registry.native_physical.parkPromotionProof(key.region_id, set.edges);
+                        self.registry.native_physical.parkPromotionProof(key.region_id, set.edges, d.defs_epoch);
                 }
             }
             self.demoteSetReason(i, reason);

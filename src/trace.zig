@@ -837,23 +837,6 @@ const PromotionRejects = struct {
     region_id_owned: u64 = 0,
 };
 
-const PromotionDemotions = struct {
-    activation: u64 = 0,
-    region_close: u64 = 0,
-    slot_mutation: u64 = 0,
-    trace_invalidation: u64 = 0,
-    teardown: u64 = 0,
-    /// B-3d.1 (doc 17 §B3.17 R2): a low-yield window verdict unfroze the region's
-    /// accumulator, so its live promotion was demoted in the same act — patches
-    /// never outlive the frozen state that justified them, and the drain's
-    /// frozen-accumulator check stays a true invariant instead of a latent crash.
-    unfreeze: u64 = 0,
-    /// B-3d (§B3.17 R1): a NEW armable member edge armed into a region that owns
-    /// a live set — the set no longer covers the region's armed-edge population,
-    /// so it demotes and candidacy regrows with the region-total candidate.
-    membership_growth: u64 = 0,
-};
-
 /// Part B-2a (doc 17 §B.5): the persistent logical relation between the
 /// side exit that caused a side trace to be recorded and that committed child.
 /// The physical sibling-handoff arm is disposable; this relation survives it.
@@ -2312,7 +2295,7 @@ pub const TraceState = struct {
                 self.silent_rejects.region_owned,
                 self.silent_rejects.region_id_owned,
             });
-            jitdbg.log("  silent demotions: activation={d} region-close={d} slot={d} trace={d} teardown={d} unfreeze={d} growth={d} disuse={d}", .{
+            jitdbg.log("  silent demotions: activation={d} region-close={d} slot={d} trace={d} teardown={d} unfreeze={d} growth={d} disuse={d} defs={d}", .{
                 self.registry.native_physical.silent_demotion_reasons.activation,
                 self.registry.native_physical.silent_demotion_reasons.region_close,
                 self.registry.native_physical.silent_demotion_reasons.slot_mutation,
@@ -2321,6 +2304,7 @@ pub const TraceState = struct {
                 self.registry.native_physical.silent_demotion_reasons.unfreeze,
                 self.registry.native_physical.silent_demotion_reasons.membership_growth,
                 self.registry.native_physical.silent_demotion_reasons.disuse,
+                self.registry.native_physical.silent_demotion_reasons.region_defs,
             });
             for (self.dbg_burst_len_hist, 0..) |c, len| {
                 if (c != 0) jitdbg.log("  burst-len {d}: {d}", .{ len, c });

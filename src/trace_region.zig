@@ -305,6 +305,14 @@ pub const RegionDef = struct {
     /// cells do not block the region that replaced it. A def no topology
     /// has published yet (a test fixture) is `.unpublished`.
     topology: TopologyPresence = .unpublished,
+    /// Doc 88 §7.3: moves whenever a rebuild or an invalidation changes what
+    /// this region's evidence was gathered under: its armability, election
+    /// tier, dormancy or owner, or the region came back after vanishing or
+    /// was tombstoned. Its membership cannot change (the id interns the edge
+    /// set, and an incompatible rebind tombstones), so a rebuild that leaves
+    /// the def alone leaves its candidate and its parked proof valid. A
+    /// parked proof records the value it was parked under.
+    defs_epoch: u32 = 0,
     /// Saturating count of promotions destroyed by an `.unfreeze` demotion (a
     /// window strike killing a live promotion — "we paid to patch, then
     /// immediately unpatched"). Decremented when a promotion instead survives to
@@ -385,8 +393,9 @@ pub const RegionDef = struct {
     promotion_last_activation: u64 = 0,
     promotion_last_run: u32 = 0,
     /// The registry's evidence epoch at the latest observation. A slot
-    /// mutation, a negative demotion or a membership change anywhere bumps
-    /// the epoch, and the next observation starts a new streak.
+    /// mutation or a negative demotion anywhere bumps the epoch, and the next
+    /// observation starts a new streak. A change to this region's own
+    /// definition clears the candidate instead (`noteDefsChange`).
     promotion_epoch: u64 = 0,
 
     /// Record one detected promotable set. Returns the streak.
@@ -417,6 +426,13 @@ pub const RegionDef = struct {
         self.promotion_len = 0;
         self.promotion_streak = 0;
         self.promotion_last_run = 0;
+    }
+
+    /// Doc 88 §7.3: this region's definition changed (see `defs_epoch`):
+    /// its candidate restarts and its parked proof goes stale.
+    pub fn noteDefsChange(self: *RegionDef) void {
+        self.defs_epoch +%= 1;
+        self.clearPromotionCandidate();
     }
 };
 

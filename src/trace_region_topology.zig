@@ -101,6 +101,9 @@ pub const StagedArmableUpdate = struct {
     /// the region's fallback learning counters (instability, no_candidate_runs,
     /// admission_failures) so stale evidence never crosses a tier change.
     reset_learning: bool = false,
+    /// Doc 88 §7.3: the stored def had vanished from an earlier topology and
+    /// this rebind brings it back, so its evidence predates a graph change.
+    returned: bool = false,
 };
 pub const Rebuild = struct {
     staged_interns: std.ArrayListUnmanaged(StagedIntern) = .empty,

@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–6 landed; time to residency at large K (§7.3 "As built") and two follow-ups outstanding
+Status: partial — Phases 0–6 and the per-region evidence reset landed; the O(R) rebuild per publication and two follow-ups outstanding
 Owner: Bart + agents
 Last updated: 2026-11-14
 
@@ -142,18 +142,37 @@ inside them is checked.
   128 −88.5%, 256 −86.9%. Not flat yet: per call 12.7k instructions at
   K = 8, 14.2k at 32, 25.5k at 128, 53.5k at 256 (tier 0: 17.9k at every
   K). The next bullet is why.
+- [x] **Time to residency no longer grows with K.** §3.1 "As built
+  (follow-up)". Every topology rebuild used to bump the global
+  `promotion_evidence_epoch` and drop every parked proof, and every
+  resident publication rebuilds, so each publication restarted every
+  other region's streak and regions went resident one at a time
+  (candidates 1,635 at K = 32, 99,199 at K = 256, about 1.5 K²). A rebuild
+  now resets evidence per region: `RegionDef.defs_epoch` moves (and the
+  candidate clears) only for a region whose owner, armable verdict,
+  fallback owner or dormancy changed, that came back from vanished, or
+  that was tombstoned; a parked proof records the `defs_epoch` it was
+  parked under and is stale past it. Activation sets a rebuild demotes
+  count under the new `region_defs` reason. Tests:
+  `trace_promotion_test.zig` "doc 88 P6: one region's resident
+  publication leaves another region's streak running" (fails with the
+  bump restored) and "... a change to a region's own definition restarts
+  its candidate and makes its parked proof stale"; `interp_phaseq_test.zig`
+  "...the region rebuild keeps them too". `--jit-debug` logs identical
+  with Phase 6 on 60 of 69 rows once the new `defs=` field and code
+  addresses are filtered out; of the nine, four move one demotion from
+  `trace` to `defs`, two keep a parked proof past the rebuild until
+  membership growth drops it (same outcome), and records_script,
+  resident_many and resident_phase publish earlier. Measured against
+  Phase 6 (instructions, ReleaseFast): board geomean −0.070%, nothing up
+  (proc_pipe's −2.83% is its process-spawn noise, ±3% run to run in both
+  binaries). `resident_many` K = 1 +0.00%, 2 −0.13%, 4 −0.44%, 8 −1.04%,
+  9 −1.24%, 12 −1.84%, 16 −2.59%, 32 −6.52%, 64 −16.49%, 128 −36.43%,
+  256 −62.17%. Per call 12.6k instructions at K = 8, 13.3k at 32, 16.2k
+  at 128, 20.3k at 256, all under tier 0's 17.9k except K = 256.
 
 ### Outstanding
 
-- [ ] **Time to residency grows with K.** §7.3 "As built". Every
-  topology rebuild bumps the global `promotion_evidence_epoch`, and every
-  resident publication rebuilds, so each publication restarts every other
-  region's streak and regions go resident one at a time (candidates 1,635
-  at K = 32, 99,199 at K = 256, about 1.5 K²). With that bump skipped on
-  the rebuild path, K = 256 falls from 54.8 G to 20.7 G instructions
-  (20.2k a call). A region id is interned by its edge set, so a rebuild
-  never changes a live region's membership; per-region resets already
-  cover the state a rebuild can change.
 - [ ] **The rebuild per resident publication is O(R).** With the epoch
   fixed, `trace_region_topology_build.build`, `topologyView` and their
   allocations are about 30% of K = 256 (about 24 M instructions a
@@ -336,6 +355,25 @@ activation-scoped promotion needs `promotion_last_run >= promote_after`,
 so a partial streak from an earlier activation never delays promotion
 inside the current one. The streak spans activations exactly when it is
 larger than `promotion_last_run`.
+
+**As built (follow-up, 2026-11-14): a rebuild resets per region.** The
+list above put "a membership change" among the epoch's bump sites, and a
+topology rebuild counted as one: it bumped the epoch and dropped every
+parked proof. A region id is interned by its edge set, and an
+incompatible rebind tombstones the region instead of changing it, so a
+rebuild never changes a live region's membership. What a rebuild can
+change is a region's own definition: its owner, its armable verdict,
+its fallback owner, its dormancy, whether it came back from vanished,
+whether it is now a tombstone. Each `RegionDef` carries a `defs_epoch`
+that `noteDefsChange` moves (clearing the candidate) at exactly those
+changes, and a parked proof records the `defs_epoch` it was parked
+under. The rebuild path (`demoteActivationSetsForRegionDefsMutation`) no
+longer touches the global epoch or the parked proofs; the wholesale path
+(`demoteSetsForRegionDefsMutation`, an epoch clear) still does. Under
+the old rule each resident publication, which rebuilds, restarted every
+other region's streak, so time to residency was quadratic in the number
+of regions (§7.3 "As built", last bullet; measured in Implementation
+status).
 
 ### 3.2 Publication as resident (Phase 1)
 
@@ -705,8 +743,9 @@ per firing.
   wakes from the list in place, then clears it.
 - `resident_many` at K = 256 found the cost that was hidden behind the
   cap: time to residency is quadratic in K, because each publication's
-  rebuild bumps the global evidence epoch (Outstanding). The rebuild
-  itself is the O(R²) this section accepts.
+  rebuild bumps the global evidence epoch. The rebuild itself is the
+  O(R²) this section accepts. The epoch bump is gone: a rebuild now
+  resets evidence per region (§3.1 "As built (follow-up)").
 
 ## 8. References
 

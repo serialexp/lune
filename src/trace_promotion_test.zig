@@ -719,7 +719,7 @@ fn expectLinearTeardown(n: usize) !void {
         const key: RegionKey = .{ .region_id = @enumFromInt(100 + i), .activation = 11 };
         cyc.* = try promoteB3Cycle(&state, proto, @intCast(1 + 3 * i), key);
         made += 1;
-        state.registry.native_physical.parkPromotionProof(key.region_id, cyc.edges);
+        state.registry.native_physical.parkPromotionProof(key.region_id, cyc.edges, 0);
         try state.addProvenanceEdge(.{ .parent_id = cyc.guard.id, .exit_instr = 5, .child_id = cyc.done.id });
     }
     const np = &state.registry.native_physical;
@@ -2671,6 +2671,75 @@ test "doc 88 P2/P6: resident sets survive each other's rebuilds, with no cap on 
     try testing.expect(phys.regionHasResidentSet(cycles[n - 1].rid));
     state.demoteAllSets();
     try testing.expectEqual(@as(usize, 0), phys.resident_set_count);
+}
+
+test "doc 88 P6: one region's resident publication leaves another region's streak running" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto1 = Proto{ .id = 1970, .code = &code, .name = "d88-streak-1", .num_registers = 2 };
+    const proto2 = Proto{ .id = 1971, .code = &code, .name = "d88-streak-2", .num_registers = 2 };
+    const c1 = try d88Cycle(&state, &proto1, 600, 95);
+    const c2 = try d88Cycle(&state, &proto2, 602, 96);
+    const key1: RegionKey = .{ .region_id = c1.rid, .activation = 7000 };
+    const key2: RegionKey = .{ .region_id = c2.rid, .activation = 7100 };
+    try installB3PromotionRegion(&state, key1, &.{ c1.a, c1.b });
+    try installB3PromotionRegion(&state, key2, &.{ c2.a, c2.b });
+    const phys = &state.registry.native_physical;
+
+    // Region 2 is three observations into its streak when region 1's span
+    // publishes it resident (and rebuilds the receipt maps).
+    state.region_policy.setContext(1, key2.activation);
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    for (0..3) |_| state.considerSilentPromotion(b3FullYieldedLedger(c2.a, c2.b, &buf));
+    state.closeRegion(key2);
+    const d2 = state.region_policy.region_defs.getPtr(c2.rid).?;
+    try testing.expectEqual(@as(u32, 3), d2.promotion_streak);
+    const defs_epoch = d2.defs_epoch;
+    try d88Span(&state, c1, 7000);
+    try testing.expect(phys.regionHasResidentSet(c1.rid));
+    // Region 2's definition did not change, so its evidence stands: one more
+    // observation in its next activation spans and publishes.
+    const d2_after = state.region_policy.region_defs.getPtr(c2.rid).?;
+    try testing.expectEqual(defs_epoch, d2_after.defs_epoch);
+    try testing.expectEqual(@as(u32, 3), d2_after.promotion_streak);
+    try openFrozenActivation(&state, .{ .region_id = c2.rid, .activation = 7101 });
+    state.considerSilentPromotion(b3FullYieldedLedger(c2.a, c2.b, &buf));
+    try testing.expect(phys.regionHasResidentSet(c2.rid));
+    try testing.expectEqual(@as(usize, 2), phys.resident_set_count);
+    state.demoteAllSets();
+}
+
+test "doc 88 P6: a change to a region's own definition restarts its candidate and makes its parked proof stale" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1972, .code = &code, .name = "d88-defs-epoch", .num_registers = 2 };
+    const c = try d88Cycle(&state, &proto, 610, 97);
+    const key: RegionKey = .{ .region_id = c.rid, .activation = 7200 };
+    try installB3PromotionRegion(&state, key, &.{ c.a, c.b });
+    state.region_policy.setContext(1, key.activation);
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    for (0..3) |_| state.considerSilentPromotion(b3FullYieldedLedger(c.a, c.b, &buf));
+    const d = state.region_policy.region_defs.getPtr(c.rid).?;
+    try testing.expectEqual(@as(u32, 3), d.promotion_streak);
+    const phys = &state.registry.native_physical;
+    const edges = [_]trace.PromotedEdge{.{ .parent = c.a, .exit = 0, .kind = .link_terminal, .child = c.b, .arm_kind = .link_terminal, .resume_pc = 2, .cell = 0 }};
+    phys.parkPromotionProof(c.rid, &edges, d.defs_epoch);
+
+    d.noteDefsChange();
+    try testing.expectEqual(@as(u32, 0), d.promotion_streak);
+    try testing.expect(phys.takeParkedProof(c.rid, d.defs_epoch) == null);
+    try testing.expectEqual(@as(usize, 0), phys.parked_proofs.items.len);
+
+    // A proof parked under the current epoch is taken.
+    phys.parkPromotionProof(c.rid, &edges, d.defs_epoch);
+    const taken = phys.takeParkedProof(c.rid, d.defs_epoch).?;
+    gpa.free(taken);
 }
 
 test "doc 88 P2: revalidation keeps a resident set whose seeded child waits for its episode, and drops one whose child lost its entry" {

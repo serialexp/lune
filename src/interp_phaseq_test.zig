@@ -352,11 +352,13 @@ test "phase Q: an uncompiled trace whose constant dies retires before a lazy com
     try testing.expect(survivor.native == .unattempted);
 }
 
-test "phase Q: the bulk teardown keeps surviving parked proofs; the region rebuild then drops them all" {
+test "phase Q: the bulk teardown keeps surviving parked proofs; the region rebuild keeps them too" {
     // Doc 61 §7.1 step 3: a parked proof naming a doomed trace would hand a
     // dangling pointer to the next re-validation, so the physical teardown
-    // drops exactly those; a proof over survivors is intact until R, whose
-    // existing rebuild behaviour (region defs change) drops every proof.
+    // drops exactly those; a proof over survivors is intact. Doc 88 §7.3: R
+    // keeps it too (a rebuild drops a region's proof only through a change
+    // to that region's definition, `RegionDef.defs_epoch`), and a proof
+    // taken under another epoch reads as none.
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
@@ -370,8 +372,8 @@ test "phase Q: the bulk teardown keeps surviving parked proofs; the region rebui
     const edge = native_registry.PromotedEdge{ .parent = s1, .exit = 0, .kind = .link_terminal, .child = s2, .arm_kind = .link_terminal, .resume_pc = 1, .cell = 0 };
     var doomed_edge = edge;
     doomed_edge.child = d;
-    np.parkPromotionProof(@enumFromInt(1), &.{edge});
-    np.parkPromotionProof(@enumFromInt(2), &.{ edge, doomed_edge });
+    np.parkPromotionProof(@enumFromInt(1), &.{edge}, 0);
+    np.parkPromotionProof(@enumFromInt(2), &.{ edge, doomed_edge }, 0);
     try testing.expectEqual(@as(usize, 2), np.parked_proofs.items.len);
 
     // Steps 3–4 (the registry's physical half), as `removeTraces` runs them.
@@ -387,6 +389,8 @@ test "phase Q: the bulk teardown keeps surviving parked proofs; the region rebui
     // Step 7: R.
     vm.trace.rebuildEdgeCache();
     vm.trace.rebuildRegions();
+    try testing.expectEqual(@as(usize, 1), np.parked_proofs.items.len);
+    try testing.expect(np.takeParkedProof(@enumFromInt(1), 1) == null);
     try testing.expectEqual(@as(usize, 0), np.parked_proofs.items.len);
 }
 
