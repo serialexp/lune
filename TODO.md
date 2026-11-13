@@ -26,6 +26,16 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 ## Bugs found reviewing the doc 86 P6b/P6c plan (noted 2026-11-14)
 
+- [ ] **The history budget can be overshot by the log lists' own growth.**
+      Thinning runs only when a keyframe is added; between keyframes one
+      1.5× growth step of `EffectLog.entries` (counted by capacity, §6.3)
+      can take `resident` past the budget by up to half the log. A loop of
+      40 000 host calls under a 1 MB budget peaked at 1.53 MB. Options put
+      to Bart 2026-11-14, unanswered: a segmented log (fixed-size chunks),
+      thinning with headroom, or a documented peak. The strict bound is
+      left out of `capi_history_test.zig`'s idle-keyframe test until then
+      (doc 86 §6.3 follow-up, P6c).
+
 - [ ] **Object ids can wrap.** `Heap.next_obj_id` is a `u32` and
       `Heap.link` (`gc.zig` ~296) adds 1 with no exhaustion check: Safe
       builds trap after 2^32 allocations, and ReleaseFast wraps, so two
