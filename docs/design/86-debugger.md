@@ -1,6 +1,6 @@
 # Time-travel debugger over DAP — Design
 
-Status: partial — P0 to P5, P6a and P6b landed; P6c mostly landed (the embedded corpus gate, some §9.6 tests and a decision on the Rust epoch's cost outstanding); P7 and the P4 leftovers outstanding
+Status: partial — P0 to P5, P6a and P6b landed; P6c mostly landed (some §9.6 tests and a decision on the Rust epoch's cost outstanding); P7 and the P4 leftovers outstanding
 Owner: Bart
 Last updated: 2026-11-14
 
@@ -358,7 +358,22 @@ everything inside them is checked.
         an operation. The rest moves by ±10% with how LLVM lays out the
         moves in the caller: three equivalent layouts each traded these
         lines differently, and none matched the old numbers on all of them.
-    - [ ] The embedded corpus gate.
+    - [x] The embedded corpus gate (`src/capi_corpus_test.zig`). As
+      built:
+      - The suites' host work is re-expressed as five gate programs
+        (values, host functions, call shapes, coroutines, tasks), since
+        those suites run boxes with no session and check other things.
+      - The session keeps a keyframe due at every prologue (`min_steps =
+        1`) and every 64 log bytes (`log_share`), so idle keyframes follow
+        host work as well as guest steps.
+      - Each keyframe is classified from its decoded bytes; the first of
+        each place, plus nine spread over the run, are restored and
+        replayed to the end. Restoring all of them (about 2,500) took 42 s
+        in Debug, against 1.2 s now. The gate fails when a place is never
+        reached.
+      - A replay runs under debug hooks that are never due, as a session's
+        replay runs with hooks: a frame's `visit_pc` is kept, and a
+        keyframe encodes it, only while hooks are attached.
     - [ ] **Rust per-operation cost of the scratch epoch** (above). Every
       handle use and drop compares its epoch with the VM's. To make the
       common path free, capi could do the routing instead: refs made in a

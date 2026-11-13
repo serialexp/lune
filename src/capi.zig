@@ -2788,6 +2788,7 @@ test {
     _ = @import("capi_hostrec_test.zig");
     _ = @import("capi_hostreplay_test.zig");
     _ = @import("capi_history_test.zig");
+    _ = @import("capi_corpus_test.zig");
     _ = debug_tcp;
     if (hostcall_asm) _ = @import("asm/offsets_x64.zig");
 }
