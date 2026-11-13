@@ -178,6 +178,18 @@ everything inside them is checked.
   - [ ] **P6a — attach, forward only.** The byte pump and its queue,
     `mh_debug_*`, the TCP helper, DAP `attach`, `MH_TERMINATED`, the
     boundary raise hook, Zed's attach configuration, the Rust `Debugger`.
+    - [x] `MH_TERMINATED` and the entries' exit funnel (`leave` in
+      `capi.zig`); tests: `capi_debug_test.zig`'s terminate tests.
+    - [x] The boundary raise hook (`entryFault`). Building it found that a
+      value the host's own `mh_call` of `error` raised reached it as
+      "LuaError"; fixed in `describeFault`.
+    - [x] The adapter's attach mode (`Adapter.initAttach`, `pollOnce`,
+      `Session.quiesce`, the output tee); tests: the "attach mode" tests
+      of `adapter_test.zig`.
+    - [ ] The pump, `mh_debug_*` and the header's DEBUGGING section.
+    - [ ] The TCP helper (`src/debug_tcp.zig`).
+    - [ ] The Rust `Debugger` and its feeder.
+    - [ ] Zed's attach configuration.
   - [ ] **P6b — host function flags.** Pure, effect or barrier, and the
     session's native registry.
   - [ ] **P6c — the host-transaction log and the synthetic driver.**

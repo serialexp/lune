@@ -425,6 +425,21 @@ pub const Session = struct {
         self.inspector.deinit();
     }
 
+    /// Doc 86 §9.4: the client is gone, but the VM may be inside a host's
+    /// call, under protected calls the session tracks, so it cannot detach
+    /// yet. Nothing stops from here on: the flags clear, and with them
+    /// breakpoints and stepping, and no error is reported. A terminate
+    /// already asked for stays, since it ends the host's entry, not the
+    /// session. `protect_leave` still pops, so the session is in step with
+    /// the VM when the host detaches it, once the VM is idle.
+    pub fn quiesce(self: *Session) void {
+        _ = self.hooks.flags.fetchAnd(Flags.terminate, .acq_rel);
+        self.hooks.raise_seen = false;
+        self.stepping = null;
+        self.entry_pending = false;
+        self.exception_filters = .{ .uncaught = false, .caught = false };
+    }
+
     /// Set which errors stop (`setExceptionBreakpoints`). While stopped, or
     /// from `Driver.requests`.
     pub fn setExceptionFilters(self: *Session, filters: ExceptionFilters) void {

@@ -1039,3 +1039,221 @@ test "doc 86 P4: a terminate after a pending restart wins, and the restart is an
         t,
     );
 }
+
+// ---- attach mode (doc 86 §9.4) --------------------------------------------
+
+const parser = @import("../parser.zig");
+const compiler = @import("../compiler.zig");
+const Diagnostics = @import("../diag.zig").Diagnostics;
+const Value = @import("../value.zig").Value;
+
+/// An embedding host: its VM, its own output capture, and an attach-mode
+/// adapter. It compiles chunks as `mh_compile` does (VM-owned, in
+/// `loaded_chunks`) and calls them itself, as `mh_call` does.
+const AttachHost = struct {
+    vm: Vm,
+    adapter: Adapter,
+    captured: std.Io.Writer.Allocating,
+    detached: bool = false,
+
+    fn init(self: *AttachHost, script: *Script) !void {
+        self.* = .{ .vm = try Vm.init(testing.allocator), .adapter = undefined, .captured = .init(testing.allocator) };
+        self.vm.out = &self.captured.writer;
+        try self.adapter.initAttach(testing.allocator, &self.vm, script.host(), "/t");
+        self.adapter.flush_interval_ns = null;
+    }
+
+    fn detach(self: *AttachHost) void {
+        if (self.detached) return;
+        self.detached = true;
+        self.adapter.deinit();
+    }
+
+    fn deinit(self: *AttachHost) void {
+        self.detach();
+        self.captured.deinit();
+        self.vm.deinit();
+    }
+
+    /// Compile `src` as chunk `name` and call it, as the host's entry; on
+    /// an error the boundary is restored, as capi's `guestFault` does.
+    fn call(self: *AttachHost, src: []const u8, name: []const u8) !Value {
+        const vm = &self.vm;
+        const owned = try vm.gpa.allocSentinel(u8, src.len, 0);
+        @memcpy(owned, src);
+        var diags = Diagnostics.init(vm.gpa);
+        defer diags.deinit();
+        var tree = parser.parse(vm.gpa, owned, &diags) catch |e| {
+            vm.gpa.free(owned);
+            return e;
+        };
+        defer tree.deinit();
+        var chunk = compiler.compileWithOptions(vm.gpa, vm.heap, owned, tree.root, &diags, .{
+            .known_globals = &interp.builtin_global_names,
+            .id_base = vm.next_proto_id,
+            .vararg_root = true,
+            .chunk_name = name,
+        }) catch |e| {
+            vm.gpa.free(owned);
+            return e;
+        };
+        try testing.expect(!diags.hasErrors());
+        vm.appendLoadedChunk(.{ .chunk = chunk, .source = owned }) catch |e| {
+            chunk.deinit();
+            vm.gpa.free(owned);
+            return e;
+        };
+        vm.next_proto_id += chunk.proto_count;
+        const cl = try vm.heap.newClosure(chunk.proto, 0);
+        var out: [1]Value = undefined;
+        const depth = vm.depth;
+        const top = vm.stack_top;
+        const n = vm.callValue(Value.heap(&cl.header), &.{}, &out) catch |e| {
+            vm.pending_error = null;
+            vm.unwindTo(depth, top);
+            return e;
+        };
+        return if (n == 0) Value.nil() else out[0];
+    }
+};
+
+fn attachClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    _ = msg;
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("stackTrace", "{\"threadId\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        try s.push("stepBack", "{\"threadId\":1}");
+        try s.push("continue", "{}");
+    }
+}
+
+/// The line of the top frame of the last stack trace.
+fn topLine(script: *Script) !i64 {
+    var st = try script.last("res:stackTrace");
+    defer st.deinit();
+    return field(st.value, &.{ "body", "stackFrames" }).array.items[0].object.get("line").?.integer;
+}
+
+const host_src = "local a = 1\nlocal b = a + 1\nreturn b";
+
+test "doc 86 P6a: attach mode: initialize at a poll, attach and configurationDone while the host runs, stop on entry" {
+    var script: Script = .{ .gpa = testing.allocator, .react = attachClient, .source = "" };
+    defer script.deinit();
+    var h: AttachHost = undefined;
+    try h.init(&script);
+    defer h.deinit();
+
+    try script.push("initialize", "{}");
+    try script.push("launch", "{\"program\":\"/t/a.lua\"}");
+    try script.push("restart", "{}");
+    h.adapter.pollOnce();
+    var caps = try script.last("res:initialize");
+    defer caps.deinit();
+    try testing.expect(!field(caps.value, &.{ "body", "supportsStepBack" }).bool);
+    try testing.expect(!field(caps.value, &.{ "body", "supportsRestartRequest" }).bool);
+    try testing.expect(script.failed("launch: this session is attached"));
+    try testing.expect(script.failed("restart: this session is attached"));
+
+    // Sent while the host's code runs: taken at its first prologue, which
+    // then stops.
+    try script.push("attach", "{\"stopOnEntry\":true}");
+    try script.push("configurationDone", "{}");
+    script.wake();
+    const v = try h.call(host_src, "/t/h.mah");
+    try testing.expectEqual(@as(i64, 2), v.asInt());
+
+    var stopped = try script.last("evt:stopped");
+    defer stopped.deinit();
+    try testing.expectEqualStrings("entry", field(stopped.value, &.{ "body", "reason" }).string);
+    try testing.expectEqual(@as(i64, 1), try topLine(&script));
+    try testing.expect(script.failed("stepBack: an attach session keeps no history"));
+    const t = try script.trace(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(
+        "res:initialize evt:initialized res:launch res:restart res:attach res:configurationDone " ++
+            "evt:stopped res:stackTrace res:stepBack res:continue",
+        t,
+    );
+    try testing.expect(!h.adapter.inert());
+    // The host detaches a session its client still holds: the client hears.
+    h.detach();
+    try testing.expectEqualStrings("evt:terminated", script.names.items[script.names.items.len - 1]);
+}
+
+fn disconnectAtStop(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) try s.push("disconnect", "{\"terminateDebuggee\":true}");
+}
+
+test "doc 86 P6a: attach mode: a disconnect at a stop, or the client going away, lets the host go on" {
+    for ([_]bool{ true, false }) |disconnect| {
+        var script: Script = .{ .gpa = testing.allocator, .react = if (disconnect) disconnectAtStop else nobody, .source = "" };
+        defer script.deinit();
+        var h: AttachHost = undefined;
+        try h.init(&script);
+        defer h.deinit();
+        try script.push("initialize", "{}");
+        try script.push("attach", "{}");
+        try script.push("setBreakpoints", "{\"source\":{\"path\":\"/t/h.mah\"},\"breakpoints\":[{\"line\":2}]}");
+        try script.push("configurationDone", "{}");
+        h.adapter.pollOnce();
+        // The breakpoint binds when the host compiles the chunk; the stop
+        // ends without ending the host's call.
+        const v = try h.call(host_src, "/t/h.mah");
+        try testing.expectEqual(@as(i64, 2), v.asInt());
+        try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
+        try testing.expect(h.adapter.inert());
+        try testing.expectEqual(@as(usize, 0), script.count("evt:terminated"));
+        // Inert: the next call runs through the breakpoint.
+        _ = try h.call(host_src, "/t/h.mah");
+        try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
+        h.detach();
+        try testing.expectEqual(@as(usize, 0), script.count("evt:terminated"));
+    }
+}
+
+fn terminateAtStop(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) try s.push("terminate", "{}");
+}
+
+test "doc 86 P6a: attach mode: a terminate at a stop ends the host's call and the session" {
+    var script: Script = .{ .gpa = testing.allocator, .react = terminateAtStop, .source = "" };
+    defer script.deinit();
+    var h: AttachHost = undefined;
+    try h.init(&script);
+    defer h.deinit();
+    try script.push("initialize", "{}");
+    try script.push("attach", "{}");
+    try script.push("configurationDone", "{}");
+    // A pause at a poll: the host's next call stops at its first prologue.
+    try script.push("pause", "{\"threadId\":1}");
+    h.adapter.pollOnce();
+    try testing.expectError(error.DebugTerminated, h.call(host_src, "/t/h.mah"));
+    var stopped = try script.last("evt:stopped");
+    defer stopped.deinit();
+    try testing.expectEqualStrings("pause", field(stopped.value, &.{ "body", "reason" }).string);
+    try testing.expect(h.adapter.inert());
+    try testing.expectEqual(@as(usize, 1), script.count("evt:terminated"));
+    try testing.expectEqual(@as(u32, 0), h.vm.depth);
+}
+
+test "doc 86 P6a: attach mode: output goes to the host's writer and to the client, and the writer is put back" {
+    var script: Script = .{ .gpa = testing.allocator, .react = nobody, .source = "" };
+    defer script.deinit();
+    var h: AttachHost = undefined;
+    try h.init(&script);
+    defer h.deinit();
+    try script.push("initialize", "{}");
+    try script.push("attach", "{}");
+    try script.push("configurationDone", "{}");
+    h.adapter.pollOnce();
+    _ = try h.call("print(\"hi\")\nio.write(\"there\")", "/t/o.mah");
+    // The host sees it at once; the client when the host's call returns.
+    try testing.expectEqualStrings("hi\nthere", h.captured.writer.buffered());
+    try testing.expectEqual(@as(usize, 0), script.count("evt:output"));
+    h.adapter.flush();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("hi\nthere", try script.output(arena.allocator(), "stdout"));
+    h.detach();
+    try testing.expect(h.vm.out == &h.captured.writer);
+}

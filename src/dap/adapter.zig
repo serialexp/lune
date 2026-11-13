@@ -18,6 +18,14 @@
 //!
 //! A reader thread (the host's) queues the messages and, while a program
 //! runs, calls `Session.notifyRequests` so the VM comes to take them.
+//!
+//! In **attach** mode (doc 86 §9.4) the program is an embedding host's, and
+//! the adapter neither launches nor ends it. The host serves idle requests
+//! with `pollOnce`; `attach` and `configurationDone` are served in any
+//! context. A client that disconnects or goes away leaves the session
+//! inert (`Session.quiesce`) and the host's code running; only `terminate`
+//! ends anything, the host's current outermost call. The VM's writers stay
+//! the host's, and the adapter tees them into `output` events.
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -112,12 +120,12 @@ pub const Host = struct {
     /// A monotonic clock, for coalescing output.
     now_ns: *const fn (ctx: *anyopaque) u64,
     /// The program's text, NUL-terminated and allocated with `gpa`, or null
-    /// when it cannot be read.
-    read_file: *const fn (ctx: *anyopaque, gpa: Allocator, path: []const u8) ?[:0]u8,
+    /// when it cannot be read. Launch mode only.
+    read_file: ?*const fn (ctx: *anyopaque, gpa: Allocator, path: []const u8) ?[:0]u8 = null,
     /// Apply the launch configuration to the VM: system groups, arguments,
     /// stdin, working directory. Null when done, else why it was refused.
-    /// `program` is the resolved path.
-    configure: *const fn (ctx: *anyopaque, vm: *Vm, cfg: LaunchConfig) ?[]const u8,
+    /// `program` is the resolved path. Launch mode only.
+    configure: ?*const fn (ctx: *anyopaque, vm: *Vm, cfg: LaunchConfig) ?[]const u8 = null,
     /// For `restart` (§6.5): rebuild `vm` in place as a fresh, idle VM, and
     /// drop whatever the host keeps for the old run, so `configure` can
     /// apply a launch configuration to it again. Null when done, else why
@@ -134,6 +142,10 @@ pub const Host = struct {
 
 const Context = enum { idle, running, stopped };
 
+/// Whose program it is: the adapter's, which `launch` names and runs to its
+/// end, or an embedding host's, which `attach` joins (doc 86 §9.4).
+pub const Mode = enum { launch, attach };
+
 /// A `restart` the adapter serves once the run has unwound: the request's
 /// seq, and its new launch arguments as JSON (owned), if it sent any.
 const PendingRestart = struct { seq: i64, args: ?[]u8 };
@@ -141,6 +153,7 @@ const PendingRestart = struct { seq: i64, args: ?[]u8 };
 const Command = enum {
     initialize,
     launch,
+    attach,
     configurationDone,
     setBreakpoints,
     setExceptionBreakpoints,
@@ -189,10 +202,13 @@ const Program = struct {
 /// Writes coalesce, since a program may print a million lines and a client
 /// cannot take an event for each: pending text goes out when it is large,
 /// when it has waited `flush_interval_ns`, and at every stop and at the end.
+/// In attach mode each write goes to the host's writer (`downstream`)
+/// first, so the host captures its output as it did undebugged.
 const Sink = struct {
     adapter: *Adapter,
     category: []const u8,
     writer: std.Io.Writer,
+    downstream: ?*std.Io.Writer = null,
     pending: std.ArrayList(u8) = .empty,
     /// When the oldest pending byte was written.
     since_ns: u64 = 0,
@@ -207,6 +223,16 @@ const Sink = struct {
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *Sink = @fieldParentPtr("writer", w);
         const a = self.adapter;
+        if (self.downstream) |d| {
+            for (data[0 .. data.len - 1]) |bytes| try d.writeAll(bytes);
+            try d.splatBytesAll(data[data.len - 1], splat);
+            // An inert session has no client to send the text to.
+            if (a.done) {
+                var total: usize = data[data.len - 1].len * splat;
+                for (data[0 .. data.len - 1]) |bytes| total += bytes.len;
+                return total;
+            }
+        }
         // Text of the other stream goes out first, so the two keep their
         // order; so at most one of them has anything pending.
         const other = if (self == &a.out) &a.err else &a.out;
@@ -278,18 +304,47 @@ pub const Adapter = struct {
     /// `breakpoint` events are held back: a restart reports only the
     /// bindings it changed.
     quiet_breakpoints: bool = false,
-    /// The program's working directory (`Host.cwd`), owned.
+    /// The program's working directory (`Host.cwd`), owned. In attach mode,
+    /// the host's source root.
     base_dir: ?[]u8 = null,
+    mode: Mode = .launch,
+    /// `attach` came (attach mode).
+    attached: bool = false,
+    /// The `attach` request asked to stop at the first prologue after
+    /// `configurationDone`.
+    attach_stop_on_entry: bool = false,
 
     /// Build the adapter in place (the session points back at it, so it must
     /// not move) and attach to `vm`, which must be idle.
     pub fn init(self: *Adapter, gpa: Allocator, vm: *Vm, host: Host) void {
+        self.setUp(gpa, vm, host, .launch);
+        vm.out = &self.out.writer;
+        vm.err = &self.err.writer;
+    }
+
+    /// Build the adapter in place in attach mode (doc 86 §9.4) and attach to
+    /// `vm`, an embedding host's, which must be idle. Relative chunk names
+    /// resolve against `source_root`. The host serves idle requests with
+    /// `pollOnce`, and its writers are teed, then put back at `deinit`.
+    pub fn initAttach(self: *Adapter, gpa: Allocator, vm: *Vm, host: Host, source_root: ?[]const u8) Allocator.Error!void {
+        const root = if (source_root) |r| try gpa.dupe(u8, r) else null;
+        self.setUp(gpa, vm, host, .attach);
+        self.base_dir = root;
+        self.out.downstream = vm.out;
+        self.err.downstream = vm.err;
+        vm.out = &self.out.writer;
+        vm.err = &self.err.writer;
+        host.watch(host.ctx, &self.session);
+    }
+
+    fn setUp(self: *Adapter, gpa: Allocator, vm: *Vm, host: Host, mode: Mode) void {
         self.* = .{
             .gpa = gpa,
             .host = host,
             .vm = vm,
             .arena = .init(gpa),
             .events = .init(gpa),
+            .mode = mode,
         };
         self.out = .init(self, "stdout");
         self.err = .init(self, "stderr");
@@ -301,13 +356,17 @@ pub const Adapter = struct {
             .console = &onConsole,
             .source_name = &sourceName,
         }, .{});
-        vm.out = &self.out.writer;
-        vm.err = &self.err.writer;
     }
 
+    /// Detach. The VM must be idle. In attach mode the host's writers are
+    /// put back; a client still connected is told the session ended.
     pub fn deinit(self: *Adapter) void {
-        self.vm.out = null;
-        self.vm.err = null;
+        if (self.mode == .attach) {
+            self.endSession();
+            self.host.watch(self.host.ctx, null);
+        }
+        self.vm.out = self.out.downstream;
+        self.vm.err = self.err.downstream;
         self.session.detach();
         if (self.program) |*p| p.deinit(self.gpa);
         if (self.launch_args) |b| self.gpa.free(b);
@@ -343,6 +402,57 @@ pub const Adapter = struct {
             }
         }
         return self.exit_code;
+    }
+
+    /// Attach mode: serve what the client has sent, without waiting, while
+    /// the host's VM is idle; then send the output still pending.
+    pub fn pollOnce(self: *Adapter) void {
+        std.debug.assert(self.mode == .attach);
+        while (!self.done) {
+            switch (self.host.recv(self.host.ctx, self.gpa, false)) {
+                .body => |b| {
+                    defer self.gpa.free(b);
+                    _ = self.handleBody(b, .idle);
+                },
+                .empty => break,
+                .eof => self.quiesce(),
+            }
+        }
+        self.flushOutput();
+    }
+
+    /// Attach mode: the session is over (the client disconnected, went
+    /// away, or ended the host's call), and the host detaches it once its
+    /// VM is idle.
+    pub fn inert(self: *const Adapter) bool {
+        return self.done;
+    }
+
+    /// Send the output still pending (attach mode: when the host's
+    /// outermost call returns, so a `print`'s tail does not wait for the
+    /// next one).
+    pub fn flush(self: *Adapter) void {
+        self.flushOutput();
+    }
+
+    /// Attach mode: the client is gone or done, and the host's code goes on
+    /// undebugged until the host detaches the session.
+    fn quiesce(self: *Adapter) void {
+        if (self.done) return;
+        self.done = true;
+        // Text no client will read; the host's writers have it all.
+        self.out.pending.clearRetainingCapacity();
+        self.err.pending.clearRetainingCapacity();
+        self.session.quiesce();
+        self.host.watch(self.host.ctx, null);
+    }
+
+    /// Attach mode: the host ends a session the client still holds.
+    fn endSession(self: *Adapter) void {
+        if (self.done) return;
+        self.flushOutput();
+        self.event("terminated", {});
+        self.quiesce();
     }
 
     // ---- running ---------------------------------------------------------
@@ -508,6 +618,10 @@ pub const Adapter = struct {
                 },
                 .empty => {},
                 .eof => {
+                    if (self.mode == .attach) {
+                        self.quiesce();
+                        return .@"continue";
+                    }
                     self.done = true;
                     self.dropRestart();
                     return .terminate;
@@ -527,6 +641,7 @@ pub const Adapter = struct {
                 },
                 .empty => return,
                 .eof => {
+                    if (self.mode == .attach) return self.quiesce();
                     self.done = true;
                     self.dropRestart();
                     s.requestTerminate();
@@ -607,6 +722,9 @@ pub const Adapter = struct {
     // ---- sending ---------------------------------------------------------
 
     fn event(self: *Adapter, name: []const u8, body: anytype) void {
+        // Attach mode: an inert session's client is gone, and the next
+        // client is another session's.
+        if (self.mode == .attach and self.done) return;
         _ = self.events.reset(.retain_capacity);
         self.seq += 1;
         const bytes = wire.encodeEvent(self.events.allocator(), self.seq, name, body) catch return;
@@ -654,7 +772,7 @@ pub const Adapter = struct {
         };
         // What a running program cannot serve (§8.1).
         if (ctx == .running) switch (cmd) {
-            .setBreakpoints, .setExceptionBreakpoints, .threads, .pause, .disconnect, .terminate, .configurationDone, .restart => {},
+            .setBreakpoints, .setExceptionBreakpoints, .threads, .pause, .disconnect, .terminate, .attach, .configurationDone, .restart => {},
             else => {
                 try self.fail(req, "the program is running");
                 return null;
@@ -663,15 +781,25 @@ pub const Adapter = struct {
         switch (cmd) {
             .initialize => try self.initialize(req),
             .launch => try self.launch(req, ctx),
+            .attach => try self.attach(req),
             .configurationDone => {
                 self.configured = true;
+                // Doc 86 §9.4: whichever of the host's calls runs the next
+                // prologue stops there.
+                if (self.mode == .attach and self.attach_stop_on_entry) {
+                    self.attach_stop_on_entry = false;
+                    self.session.entry_pending = true;
+                    self.session.requestPause();
+                }
                 try self.respond(req, {});
             },
             .setBreakpoints => try self.setBreakpoints(req),
             .setExceptionBreakpoints => try self.setExceptionBreakpoints(req),
             .threads => try self.threads(req),
             .pause => {
-                if (ctx == .running) self.session.requestPause();
+                // Attach mode, idle: the host's next call stops at its first
+                // prologue.
+                if (ctx == .running or (ctx == .idle and self.mode == .attach)) self.session.requestPause();
                 try self.respond(req, {});
             },
             .loadedSources => try self.loadedSources(req),
@@ -694,11 +822,29 @@ pub const Adapter = struct {
         const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch Args{};
         self.lines_from_1 = args.linesStartAt1;
         self.columns_from_1 = args.columnsStartAt1;
-        try self.respond(req, types.Capabilities{ .supportsRestartRequest = self.host.renew != null });
+        // An attach session keeps no history (doc 86 §9.4, until P6c) and
+        // cannot restart the host's program.
+        try self.respond(req, types.Capabilities{
+            .supportsStepBack = self.mode == .launch,
+            .supportsRestartRequest = self.mode == .launch and self.host.renew != null,
+        });
         self.event("initialized", {});
     }
 
+    /// `attach` (doc 86 §9.4): join the host's program where it is. Only its
+    /// `stopOnEntry` is read, and acted on at `configurationDone`.
+    fn attach(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        if (self.mode != .attach) return self.fail(req, "attach: this adapter launches its program; use launch");
+        if (self.attached) return self.fail(req, "attach: already attached");
+        const Args = struct { stopOnEntry: bool = false };
+        const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch return self.fail(req, "attach: the arguments are malformed");
+        self.attached = true;
+        self.attach_stop_on_entry = args.stopOnEntry;
+        try self.respond(req, {});
+    }
+
     fn launch(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!void {
+        if (self.mode == .attach) return self.fail(req, "launch: this session is attached to a host's program, which it cannot launch");
         if (self.launched or ctx != .idle) return self.fail(req, "the program was already launched");
         const cfg = wire.decodeArgs(LaunchConfig, self.arena.allocator(), req) catch return self.fail(req, "launch: the arguments are malformed");
         if (try self.prepare(cfg)) |why| return self.fail(req, why);
@@ -713,6 +859,10 @@ pub const Adapter = struct {
     /// (`relaunch`, once it has unwound). Only after `launch`, and only when
     /// the host can rebuild the VM.
     fn restart(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!?Resume {
+        if (self.mode == .attach) {
+            try self.fail(req, "restart: this session is attached to a host's program, which it cannot restart");
+            return null;
+        }
         if (self.host.renew == null) {
             try self.fail(req, "restart: this host cannot restart the program");
             return null;
@@ -761,10 +911,12 @@ pub const Adapter = struct {
             parseBytes(b) orelse return "launch: `historyBudget` is not a size such as \"1GB\""
         else
             debug.history.default_budget;
-        if (self.host.configure(self.host.ctx, self.vm, cfg)) |why| return why;
+        const configure = self.host.configure orelse return "this host cannot launch a program";
+        const read_file = self.host.read_file orelse return "this host cannot launch a program";
+        if (configure(self.host.ctx, self.vm, cfg)) |why| return why;
         if (self.base_dir) |b| self.gpa.free(b);
         self.base_dir = if (self.host.cwd) |f| f(self.host.ctx, self.gpa) else null;
-        const source = self.host.read_file(self.host.ctx, self.gpa, path) orelse
+        const source = read_file(self.host.ctx, self.gpa, path) orelse
             return try std.fmt.allocPrint(a, "cannot read {s}", .{path});
         if (self.compile(path, source)) |why| {
             self.emitText("stderr", why);
@@ -828,6 +980,7 @@ pub const Adapter = struct {
 
     /// `disconnect` and `terminate`: end the program, however it is held.
     fn end(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!?Resume {
+        if (self.mode == .attach) return self.endAttached(req, ctx);
         // An end wins over a restart still waiting for the run to unwind.
         if (self.pending_restart) |p| {
             self.dropRestart();
@@ -846,6 +999,27 @@ pub const Adapter = struct {
             .idle => {},
         }
         return null;
+    }
+
+    /// Attach mode (doc 86 §9.4): `disconnect` lets the host go on, stopped
+    /// or not (`terminateDebuggee` is not honoured: the host owns its
+    /// program). `terminate` ends the host's current outermost call, if one
+    /// is running, and the session with it. Either way the session is
+    /// inert from here.
+    fn endAttached(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!?Resume {
+        self.flushOutput();
+        try self.respond(req, {});
+        const terminate = std.mem.eql(u8, req.command, "terminate");
+        if (terminate) {
+            self.event("terminated", {});
+            // Asked before the session quiesces, which keeps it.
+            if (ctx == .running) self.session.requestTerminate();
+        }
+        self.quiesce();
+        return switch (ctx) {
+            .stopped => if (terminate) .terminate else .@"continue",
+            .running, .idle => null,
+        };
     }
 
     fn setBreakpoints(self: *Adapter, req: wire.Request) Allocator.Error!void {
@@ -955,7 +1129,10 @@ pub const Adapter = struct {
     /// `stepBack` and `reverseContinue` (§6.5).
     fn reverse(self: *Adapter, req: wire.Request, cmd: Command) Allocator.Error!?Resume {
         if (!self.recording) {
-            try self.fail(req, "the program was launched without history");
+            try self.fail(req, if (self.mode == .attach)
+                "an attach session keeps no history"
+            else
+                "the program was launched without history");
             return null;
         }
         if (cmd == .reverseContinue) {
