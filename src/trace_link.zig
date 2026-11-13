@@ -26,6 +26,7 @@ const table_mod = @import("table.zig");
 const arr = @import("array.zig");
 const function = @import("function.zig");
 const CompositeWalk = @import("trace_code.zig").CompositeWalk;
+const trace_region = @import("trace_region.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
 const Instr = bytecode.Instr;
@@ -1576,7 +1577,7 @@ pub fn edgeMemberOfRegion(self: *TraceState, edge: PromotedEdge, region_id: Regi
 }
 
 pub fn promotionBelongsToRegion(self: *TraceState, edges: []const PromotedEdge, key: RegionKey) bool {
-    const def = self.region_policy.region_defs.get(key.region_id) orelse return false;
+    const def = self.region_policy.region_defs.getPtr(key.region_id) orelse return false;
     if (!def.armable) return false;
     const accum = self.region_policy.region_profit.get(key) orelse return false;
     if (!accum.frozen) return false;
@@ -1628,7 +1629,7 @@ pub fn detectPromotableSetMembers(
     member_rows: usize,
 ) ?[]PromotedEdge {
     std.debug.assert(member_rows <= entries.len);
-    const def = self.region_policy.region_defs.get(key.region_id) orelse return self.rejectPromotion(.region_mismatch);
+    const def = self.region_policy.region_defs.getPtr(key.region_id) orelse return self.rejectPromotion(.region_mismatch);
     if (!def.armable) return self.rejectPromotion(.region_mismatch);
     if (entries.len == 0 or member_rows == 0) return self.rejectPromotion(.open_chain);
 
@@ -1755,8 +1756,8 @@ pub fn promoteResidentSet(self: *TraceState, edges: []const PromotedEdge, rid: R
     const key: RegionKey = .{ .region_id = rid, .activation = native_physical.RESIDENT_ACTIVATION };
     // Physical precedence first, exactly as the activation path orders it.
     try self.registry.native_physical.checkPromotable(edges, key);
-    const def = self.region_policy.region_defs.get(rid) orelse return error.InvalidPromotionRegion;
-    if (!recurrenceEligible(&def)) return error.InvalidPromotionRegion;
+    const def = self.region_policy.region_defs.getPtr(rid) orelse return error.InvalidPromotionRegion;
+    if (!recurrenceEligible(def)) return error.InvalidPromotionRegion;
     for (edges) |edge| {
         if (!self.edgeMemberOfRegion(edge, rid, true)) return error.InvalidPromotionRegion;
     }
@@ -1782,19 +1783,41 @@ pub fn promoteResidentSet(self: *TraceState, edges: []const PromotedEdge, rid: R
     }
 }
 
-pub fn resetPromotionCandidate(self: *TraceState) void {
-    defer self.syncNativeInvalidation();
-    self.registry.native_physical.resetPromotionCandidate();
+comptime {
+    std.debug.assert(trace_region.PROMOTION_SIG_CAP == PROMOTED_SET_CAP);
+}
+
+/// Doc 88 §3.1: the pointer-free signature of a detected set, in the same
+/// canonical order.
+fn promotionSignature(edges: []const PromotedEdge, out: *[PROMOTED_SET_CAP]trace_region.PromotionSigEdge) []const trace_region.PromotionSigEdge {
+    std.debug.assert(edges.len <= PROMOTED_SET_CAP);
+    for (edges, out[0..edges.len]) |e, *s| s.* = .{
+        .parent_id = e.parent.id,
+        .exit = e.exit,
+        .child_id = e.child.id,
+        .resume_pc = e.resume_pc,
+        .cell = e.cell,
+        .kind = @intFromEnum(e.kind),
+        .arm_kind = @intCast(@intFromEnum(e.arm_kind)),
+    };
+    return out[0..edges.len];
+}
+
+fn clearRegionPromotionCandidate(self: *TraceState, rid: RegionId) void {
+    if (self.region_policy.region_defs.getPtr(rid)) |d| d.clearPromotionCandidate();
 }
 
 /// Production promotion gate: only a full forced-yield ledger from a frozen
-/// activation is evidence, and the same canonical physical edge sequence must
-/// be detected on consecutive observations.
+/// activation is evidence, and the region's same canonical physical edge
+/// sequence must be detected on `promote_after` consecutive observations of
+/// that region, with no relation change in between (doc 88 §3.1: the
+/// candidate lives on the region's def, so regions that interleave keep
+/// separate streaks, and a streak may continue into a later activation).
 pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.LedgerEntry) void {
     if (!self.config.silent_promotion_enabled) return;
     if (entries.len != trace_exec.LEDGER_CAP or entries[entries.len - 1].outcome != .yielded) {
-        self.resetPromotionCandidate();
-        // Doc 52: short natural-terminal ledgers carry the recurrence
+        // Doc 88 §3.1 item 3: a short ledger neither counts nor resets any
+        // region's candidate. Doc 52: short natural-terminal ledgers carry the recurrence
         // evidence class; every other non-full-cap shape resets the streaks
         // inside the same funnel.
         tryRecurrencePromotion(self, entries);
@@ -1812,22 +1835,18 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     tryDormantAdmission(self, entries);
     const ctx = self.region_policy.regionContext() orelse {
         self.dbg("silent-consider: no region context (seed t={d})", .{entries[0].id});
-        self.resetPromotionCandidate();
         return;
     };
     const key = self.activeRegionFor(ctx.call_seq) orelse {
         self.dbg("silent-consider: no active region (seed t={d})", .{entries[0].id});
-        self.resetPromotionCandidate();
         return;
     };
     const accum = self.region_policy.region_profit.get(key) orelse {
         self.dbg("silent-consider: no accumulator rid={d}", .{@intFromEnum(key.region_id)});
-        self.resetPromotionCandidate();
         return;
     };
     if (!accum.frozen) {
         self.dbg("silent-consider: accumulator not frozen rid={d}", .{@intFromEnum(key.region_id)});
-        self.resetPromotionCandidate();
         return;
     }
     // Parked-proof reuse (codex C′): a clean `.region_close` parked this
@@ -1845,8 +1864,10 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
         if (self.promoteSet(parked, key)) |_| {
             self.silent_parked_reuses +|= 1;
             self.dbg("silent-promote: parked reuse rid={d} len={d}", .{ @intFromEnum(key.region_id), parked.len });
-            if (self.region_policy.region_defs.getPtr(key.region_id)) |d| d.no_candidate_runs = 0;
-            self.resetPromotionCandidate();
+            if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
+                d.no_candidate_runs = 0;
+                d.clearPromotionCandidate();
+            }
             return;
         } else |_| {
             self.dbg("silent-promote: parked proof stale rid={d}", .{@intFromEnum(key.region_id)});
@@ -1869,14 +1890,31 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
                 }
             }
         }
-        self.resetPromotionCandidate();
+        clearRegionPromotionCandidate(self, key.region_id);
         return;
     };
+    defer self.gpa.free(detected);
     self.silent_promotion_candidates +|= 1;
-    const streak = self.registry.native_physical.observePromotionCandidate(detected, key);
+    const def = self.region_policy.region_defs.getPtr(key.region_id) orelse return;
+    var sig_buf: [PROMOTED_SET_CAP]trace_region.PromotionSigEdge = undefined;
+    _ = def.observePromotionCandidate(
+        promotionSignature(detected, &sig_buf),
+        key.activation,
+        self.registry.native_physical.promotion_evidence_epoch,
+    );
     const threshold = @max(self.config.promote_after, 1);
-    if (streak < threshold) return;
-    self.promoteSet(self.registry.native_physical.promotionCandidate(), key) catch |err| {
+    if (def.promotion_last_run < threshold) {
+        // Doc 88 Phase 0: the streak reached the threshold only by spanning
+        // activations; nothing publishes until Phase 1's resident sets.
+        if (def.promotion_streak >= threshold) {
+            self.silent_promotion_spanning_held +|= 1;
+            self.dbg("silent-consider: spanning streak held rid={d} streak={d} in-activation={d}", .{
+                @intFromEnum(key.region_id), def.promotion_streak, def.promotion_last_run,
+            });
+        }
+        return;
+    }
+    self.promoteSet(detected, key) catch |err| {
         switch (err) {
             // §B3.17 R1: the region already owns a live set (e.g. a growth
             // demote is queued but not yet applied). Distinct counter so the
@@ -1885,7 +1923,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
             error.PromotionRegionOwned => self.silent_rejects.region_owned +|= 1,
             else => self.silent_rejects.no_silent_site +|= 1,
         }
-        self.resetPromotionCandidate();
+        clearRegionPromotionCandidate(self, key.region_id);
         return;
     };
     // A successful promotion clears the region's failed-opportunity debt
@@ -1896,8 +1934,8 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     // net-negative).
     if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
         d.no_candidate_runs = 0;
+        d.clearPromotionCandidate();
     }
-    self.resetPromotionCandidate();
 }
 
 /// Demand-driven admission of dormant fallback regions (doc 47 Increment B
@@ -2642,7 +2680,7 @@ pub fn disarmRegionLinks(self: *TraceState, id: RegionId, gated: ?AnchorKey) voi
     defer self.syncNativeInvalidation();
     const phys = &self.registry.native_physical;
     phys.debug_log = self.config.debug_log;
-    const def = self.region_policy.region_defs.get(id) orelse {
+    const def = self.region_policy.region_defs.getPtr(id) orelse {
         phys.disarmAllLinks(&self.registry.mcode_arena);
         return;
     };

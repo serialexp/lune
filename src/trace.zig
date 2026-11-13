@@ -1466,6 +1466,10 @@ pub const TraceState = struct {
     /// test (a byte-identical run under an open window cannot, by itself, prove a
     /// non-empty registry was torn down — the counter can).
     silent_promotion_candidates: u64 = 0,
+    /// Doc 88 Phase 0: threshold observations whose streak spans activations
+    /// of the region and so have no activation-scoped publication (Phase 1
+    /// publishes them resident).
+    silent_promotion_spanning_held: u64 = 0,
     /// Promotions that reused a parked proof (codex C′) instead of re-earning
     /// the `promote_after` observation streak — the "activation churn skipped"
     /// counter for repeated activations of the same fallback region.
@@ -2269,8 +2273,9 @@ pub const TraceState = struct {
             jitdbg.log("  B-3 seam rows: bridge-free-closed={d} rest={d} total={d}", .{
                 self.dbg_promotable_cycle_rows, self.dbg_other_replay_rows, replay_total,
             });
-            jitdbg.log("  silent: candidates={d} promotions={d} parked-reuses={d} demotions={d} bursts={d} transitions={d} hops={d} budget={d} barren={d} suffix={d}", .{
-                self.silent_promotion_candidates,               self.registry.native_physical.silent_promotions,
+            jitdbg.log("  silent: candidates={d} spanning-held={d} promotions={d} parked-reuses={d} demotions={d} bursts={d} transitions={d} hops={d} budget={d} barren={d} suffix={d}", .{
+                self.silent_promotion_candidates,               self.silent_promotion_spanning_held,
+                self.registry.native_physical.silent_promotions,
                 self.silent_parked_reuses,
                 self.registry.native_physical.silent_demotions, self.silent_bursts_drained,
                 self.silent_transitions_total,                  self.silent_hops_total,
@@ -3275,7 +3280,6 @@ pub const TraceState = struct {
     pub const resetRecurrenceStreaks = trace_link_mod.resetRecurrenceStreaks;
     pub const promoteSet = trace_link_mod.promoteSet;
     pub const promoteResidentSet = trace_link_mod.promoteResidentSet;
-    pub const resetPromotionCandidate = trace_link_mod.resetPromotionCandidate;
     pub const considerSilentPromotion = trace_link_mod.considerSilentPromotion;
     pub const DemotionReason = trace_link_mod.DemotionReason;
     pub const PendingDemotion = trace_link_mod.PendingDemotion;

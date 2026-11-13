@@ -8,7 +8,7 @@ const ProgramPoint = @import("trace_types.zig").ProgramPoint;
 const RegionContext = region.RegionContext;
 
 pub fn regionMemberPoint(self: *const RegionPolicy, rid: RegionId, point: ProgramPoint) bool {
-    const def = self.region_defs.get(rid) orelse return false;
+    const def = self.region_defs.getPtr(rid) orelse return false;
     if (!def.armable) return false;
     for (def.member_points) |p| {
         if (p.proto_id == point.proto_id and p.source_pc == point.source_pc) return true;
@@ -97,7 +97,7 @@ pub fn nextDeparture(self: *RegionPolicy, point: ProgramPoint, ctx: RegionContex
         while (it.next()) |entry| {
             const accum = entry.value_ptr.*;
             if (depth > accum.root_frame_depth) continue;
-            const def = self.region_defs.get(entry.key_ptr.region_id) orelse {
+            const def = self.region_defs.getPtr(entry.key_ptr.region_id) orelse {
                 victim = entry.key_ptr.*;
                 break;
             };
@@ -127,6 +127,6 @@ pub fn departureIsLoopExit(self: *const RegionPolicy, key: RegionKey, point: Pro
             return region.OwnerLoop.exitedAt(f.owner_loop, point, ctx, f.root_frame_depth, f.root_call_seq);
     }
     const accum = self.region_profit.get(key) orelse return false;
-    const def = self.region_defs.get(key.region_id) orelse return false;
+    const def = self.region_defs.getPtr(key.region_id) orelse return false;
     return region.OwnerLoop.exitedAt(def.owner_loop, point, ctx, accum.root_frame_depth, accum.root_call_seq);
 }

@@ -124,7 +124,7 @@ pub const RegionPolicy = struct {
         if (work == 0) return .none;
         self.region_profit_flushes +|= 1;
         self.region_profit_flushed_work +|= work;
-        const def = self.region_defs.get(key.region_id) orelse return .none;
+        const def = self.region_defs.getPtr(key.region_id) orelse return .none;
         if (work >= min_useful) return .{ .recover = def.owner };
         if (self.region_profit.getPtr(key)) |accum| {
             accum.frozen = false;
@@ -179,7 +179,7 @@ pub const RegionPolicy = struct {
     pub const SelectionCursor = struct { invalidation_index: usize = 0 };
     pub fn chooseSource(self: *RegionPolicy, gpa: std.mem.Allocator, candidates: []const RegionId, ctx: RegionContext, cursor: *SelectionCursor) Selection {
         if (self.activeRegionFor(ctx.call_seq)) |active| {
-            const live = if (self.region_defs.get(active.region_id)) |d| d.armable else false;
+            const live = if (self.region_defs.getPtr(active.region_id)) |d| d.armable else false;
             if (!live) return .{ .close = .{ .key = active, .why = .source_not_armable } };
             for (candidates) |id| if (id == active.region_id) return .{ .done = active };
             if (candidates.len == 0) return .{ .done = null };
@@ -209,19 +209,19 @@ pub const RegionPolicy = struct {
         return self.selectCandidates(gpa, candidates, ctx, cursor);
     }
     pub fn openCollision(self: *const RegionPolicy, id: RegionId, ctx: RegionContext) ?RegionKey {
-        const def = self.region_defs.get(id) orelse return null;
+        const def = self.region_defs.getPtr(id) orelse return null;
         if (!def.armable) return null;
         var it = self.region_profit.keyIterator();
         while (it.next()) |key| {
             if (key.activation != ctx.call_seq or key.region_id == id) continue;
-            const old = self.region_defs.get(key.region_id) orelse continue;
+            const old = self.region_defs.getPtr(key.region_id) orelse continue;
             if (std.meta.eql(old.owner, def.owner)) return key.*;
         }
         return null;
     }
     /// Caller applies close effects for openCollision before publishing.
     pub fn openRegion(self: *RegionPolicy, gpa: std.mem.Allocator, id: RegionId, ctx: RegionContext) ?RegionKey {
-        const def = self.region_defs.get(id) orelse return null;
+        const def = self.region_defs.getPtr(id) orelse return null;
         if (!def.armable) return null;
         if (std.debug.runtime_safety) std.debug.assert(self.openCollision(id, ctx) == null);
         const key: RegionKey = .{ .region_id = id, .activation = ctx.call_seq };
@@ -268,6 +268,8 @@ pub const RegionPolicy = struct {
         def.recurrence_len = 0;
         def.recurrence_streak = 0;
         def.recurrence_probe_charges = 0;
+        // Doc 88 §3.1: the promotion candidate goes the same way.
+        def.clearPromotionCandidate();
         self.region_defs_gen +%= 1;
         if (self.region_defs_gen == 0) self.region_defs_gen = 1;
         return true;
@@ -464,6 +466,8 @@ pub const RegionPolicy = struct {
                     d.recurrence_len = 0;
                     d.recurrence_streak = 0;
                     d.recurrence_probe_charges = 0;
+                    // Doc 88 §3.1: and so is the promotion candidate.
+                    d.clearPromotionCandidate();
                 }
             }
         }
@@ -534,7 +538,7 @@ pub const RegionPolicy = struct {
         if (self.region_profit.count() != 1) return;
         var it = self.region_profit.iterator();
         const entry = it.next().?;
-        const def = self.region_defs.get(entry.key_ptr.region_id) orelse return; // slow path closes it
+        const def = self.region_defs.getPtr(entry.key_ptr.region_id) orelse return; // slow path closes it
         const points = def.member_points; // sorted by (proto_id, source_pc), deduped
         if (points.len == 0) return;
         // Group by consecutive proto_id runs. Discovery publishes member_points

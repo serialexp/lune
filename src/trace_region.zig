@@ -343,7 +343,88 @@ pub const RegionDef = struct {
     /// Doc 52: recurrence probe budget (see `config.recurrence_probe_cap`).
     /// Charged per expensive detector probe of this def, win or lose.
     recurrence_probe_charges: u8 = 0,
+    /// Doc 88 §3.1: this region's silent-promotion candidate, the last
+    /// promotable set detected from one of its full-cap forced-yield
+    /// ledgers, in the detector's canonical order. Pointer-free (trace ids
+    /// are never reused), so retirement has nothing to chase.
+    /// `promotion_len == 0` ⇒ no candidate. Transient tiering state.
+    promotion_len: u8 = 0,
+    promotion_sig: [PROMOTION_SIG_CAP]PromotionSigEdge = undefined,
+    /// Identical observations in a row (saturating, so a streak held at
+    /// the threshold stays there).
+    promotion_streak: u32 = 0,
+    /// The activation of the latest observation, and how many of the
+    /// streak's observations lie in it. `promotion_last_run == streak` ⇒ the
+    /// streak lies in one activation; smaller ⇒ it spans activations (doc 88
+    /// §3.1 item 4). The in-activation count is what activation-scoped
+    /// promotion needs, so an earlier activation's partial streak never
+    /// delays it.
+    promotion_last_activation: u64 = 0,
+    promotion_last_run: u32 = 0,
+    /// The registry's evidence epoch at the latest observation. A slot
+    /// mutation, a negative demotion or a membership change anywhere bumps
+    /// the epoch, and the next observation starts a new streak.
+    promotion_epoch: u64 = 0,
+
+    /// Record one detected promotable set. Returns the streak.
+    pub fn observePromotionCandidate(self: *RegionDef, sig: []const PromotionSigEdge, activation: u64, epoch: u64) u32 {
+        std.debug.assert(sig.len <= PROMOTION_SIG_CAP);
+        if (self.promotion_len != 0 and self.promotion_epoch == epoch and
+            PromotionSigEdge.sameSet(self.promotion_sig[0..self.promotion_len], sig))
+        {
+            self.promotion_streak +|= 1;
+            if (self.promotion_last_activation == activation) {
+                self.promotion_last_run +|= 1;
+            } else {
+                self.promotion_last_activation = activation;
+                self.promotion_last_run = 1;
+            }
+            return self.promotion_streak;
+        }
+        @memcpy(self.promotion_sig[0..sig.len], sig);
+        self.promotion_len = @intCast(sig.len);
+        self.promotion_streak = 1;
+        self.promotion_last_activation = activation;
+        self.promotion_last_run = 1;
+        self.promotion_epoch = epoch;
+        return 1;
+    }
+
+    pub fn clearPromotionCandidate(self: *RegionDef) void {
+        self.promotion_len = 0;
+        self.promotion_streak = 0;
+        self.promotion_last_run = 0;
+    }
 };
+
+/// Doc 88 §3.1: one edge of a region's promotion candidate, the fields
+/// promotion's identity check compares, with trace ids for pointers. The kinds are
+/// the raw `nativegen.SilentSiteKind` / `ArmKind` integers, so this file
+/// imports neither.
+pub const PromotionSigEdge = struct {
+    parent_id: u32,
+    exit: u32,
+    child_id: u32,
+    resume_pc: u32,
+    cell: u32,
+    kind: u8,
+    arm_kind: u8,
+
+    /// Fieldwise, never a byte compare over padding.
+    pub fn sameSet(a: []const PromotionSigEdge, b: []const PromotionSigEdge) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (x.parent_id != y.parent_id or x.exit != y.exit or x.child_id != y.child_id or
+                x.resume_pc != y.resume_pc or x.cell != y.cell or x.kind != y.kind or x.arm_kind != y.arm_kind)
+                return false;
+        }
+        return true;
+    }
+};
+
+/// Doc 88: capacity of a region's promotion candidate. Must equal
+/// `PROMOTED_SET_CAP`; asserted at comptime in trace_link.zig.
+pub const PROMOTION_SIG_CAP: usize = 16;
 
 /// Doc 52: capacity of the per-def recurrence signature arrays. Must equal
 /// `trace_exec.LEDGER_CAP`; asserted at comptime in trace_link.zig (this file

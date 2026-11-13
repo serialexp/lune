@@ -2407,6 +2407,150 @@ test "C' parked proof: clean region_close parks; next activation re-promotes wit
     state.demoteAllSets();
 }
 
+// ── Doc 88 Phase 0: one promotion candidate per region ───────────────────────
+
+/// Open a frozen activation of an installed region and make it the context.
+fn openFrozenActivation(state: *TraceState, key: RegionKey) !void {
+    try state.region_policy.region_profit.put(state.gpa, key, .{
+        .root_frame_depth = 1,
+        .root_call_seq = key.activation,
+        .useful_window_seen = true,
+        .useful_streak = state.config.freeze_windows,
+        .frozen = true,
+    });
+    state.region_policy.setContext(1, key.activation);
+}
+
+test "doc 88 P0: a streak continues into the next activation and holds; the in-activation count still promotes" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    try testing.expectEqual(@as(u32, 4), state.config.promote_after);
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1880, .code = &code, .name = "d88-span", .num_registers = 2 };
+    const a = try makeB3LinkTrace(gpa, &state, &proto, 1, 1, 2);
+    const b = try makeB3LinkTrace(gpa, &state, &proto, 2, 2, 1);
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    try testing.expect(try state.armNativeLink(b, 0, a, .link_terminal));
+    // A primary region: nothing parks, so only the candidate carries over.
+    const key1: RegionKey = .{ .region_id = @enumFromInt(9), .activation = 60 };
+    try installB3PromotionRegion(&state, key1, &.{ a, b });
+    state.region_policy.setContext(1, key1.activation);
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    for (0..3) |_| state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    const def = state.region_policy.region_defs.getPtr(key1.region_id).?;
+    try testing.expectEqual(@as(u32, 3), def.promotion_streak);
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promoted_sets.items.len);
+
+    // A short ledger neither counts nor resets, and the lifecycle close keeps
+    // the candidate.
+    state.considerSilentPromotion(buf[0..3]);
+    state.closeRegion(key1);
+    try testing.expectEqual(@as(u32, 3), def.promotion_streak);
+
+    // The next activation's first observation reaches the threshold only by
+    // spanning both activations: Phase 0 holds it.
+    const key2: RegionKey = .{ .region_id = key1.region_id, .activation = 61 };
+    try openFrozenActivation(&state, key2);
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(u32, 4), def.promotion_streak);
+    try testing.expectEqual(@as(u32, 1), def.promotion_last_run);
+    try testing.expectEqual(@as(u64, 1), state.silent_promotion_spanning_held);
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promoted_sets.items.len);
+
+    // Four observations inside one activation promote activation-scoped, as
+    // before doc 88, and the promotion clears the candidate.
+    for (0..3) |_| state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(u64, 3), state.silent_promotion_spanning_held);
+    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.promoted_sets.items.len);
+    try testing.expect(std.meta.eql(key2, state.registry.native_physical.promoted_sets.items[0].region_key));
+    try testing.expectEqual(@as(u8, 0), state.region_policy.region_defs.getPtr(key1.region_id).?.promotion_len);
+    state.demoteAllSets();
+}
+
+test "doc 88 P0: interleaved regions keep separate streaks" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [8]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1881, .code = &code, .name = "d88-interleave", .num_registers = 2 };
+    const a = try makeB3LinkTrace(gpa, &state, &proto, 1, 1, 2);
+    const b = try makeB3LinkTrace(gpa, &state, &proto, 2, 2, 1);
+    const c = try makeB3LinkTrace(gpa, &state, &proto, 3, 3, 4);
+    const d = try makeB3LinkTrace(gpa, &state, &proto, 4, 4, 3);
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    try testing.expect(try state.armNativeLink(b, 0, a, .link_terminal));
+    try testing.expect(try state.armNativeLink(c, 0, d, .link_terminal));
+    try testing.expect(try state.armNativeLink(d, 0, c, .link_terminal));
+    const k1: RegionKey = .{ .region_id = @enumFromInt(10), .activation = 70 };
+    const k2: RegionKey = .{ .region_id = @enumFromInt(11), .activation = 71 };
+    try installB3PromotionRegion(&state, k1, &.{ a, b });
+    try installB3PromotionRegion(&state, k2, &.{ c, d });
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    // One global slot would restart at every switch; per-region streaks
+    // both climb.
+    for (0..3) |_| {
+        state.region_policy.setContext(1, k1.activation);
+        state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+        state.region_policy.setContext(1, k2.activation);
+        state.considerSilentPromotion(b3FullYieldedLedger(c, d, &buf));
+    }
+    try testing.expectEqual(@as(u32, 3), state.region_policy.region_defs.getPtr(k1.region_id).?.promotion_streak);
+    try testing.expectEqual(@as(u32, 3), state.region_policy.region_defs.getPtr(k2.region_id).?.promotion_streak);
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promoted_sets.items.len);
+    state.region_policy.setContext(1, k1.activation);
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.promoted_sets.items.len);
+    try testing.expect(std.meta.eql(k1, state.registry.native_physical.promoted_sets.items[0].region_key));
+    try testing.expectEqual(@as(u32, 3), state.region_policy.region_defs.getPtr(k2.region_id).?.promotion_streak);
+    state.demoteAllSets();
+}
+
+test "doc 88 P0: a relation change, invalidation or a different set restarts the region's streak" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1882, .code = &code, .name = "d88-reset", .num_registers = 2 };
+    const a = try makeB3LinkTrace(gpa, &state, &proto, 1, 1, 2);
+    const b = try makeB3LinkTrace(gpa, &state, &proto, 2, 2, 1);
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    try testing.expect(try state.armNativeLink(b, 0, a, .link_terminal));
+    const key: RegionKey = .{ .region_id = @enumFromInt(12), .activation = 80 };
+    try installB3PromotionRegion(&state, key, &.{ a, b });
+    state.region_policy.setContext(1, key.activation);
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    const rid = key.region_id;
+
+    // A real relation change anywhere ends the streak.
+    for (0..2) |_| state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(u32, 2), state.region_policy.region_defs.getPtr(rid).?.promotion_streak);
+    state.registry.native_physical.invalidatePromotionEvidence();
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(u32, 1), state.region_policy.region_defs.getPtr(rid).?.promotion_streak);
+
+    // An identical re-arm is not a relation change.
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(u32, 2), state.region_policy.region_defs.getPtr(rid).?.promotion_streak);
+
+    // A ledger with no promotable set clears the candidate.
+    for (&buf) |*row| row.* = b3ObservedRow(a, 0, .link_terminal);
+    buf[buf.len - 1].outcome = .yielded;
+    state.considerSilentPromotion(&buf);
+    try testing.expectEqual(@as(u8, 0), state.region_policy.region_defs.getPtr(rid).?.promotion_len);
+
+    // Invalidation clears it with the recurrence fields.
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    try testing.expectEqual(@as(u32, 1), state.region_policy.region_defs.getPtr(rid).?.promotion_streak);
+    state.invalidateRegion(rid);
+    try testing.expectEqual(@as(u8, 0), state.region_policy.region_defs.getPtr(rid).?.promotion_len);
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promoted_sets.items.len);
+}
+
 test "C' parked proof: .unfreeze never parks; a non-fallback (primary) region_close never parks" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;

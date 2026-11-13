@@ -273,17 +273,6 @@ pub fn clearSiblingLatch(link: NativeLink) void {
     link.parent.sibling_reject_exit = std.math.maxInt(u32);
 }
 
-pub fn samePromotionEdges(a: []const PromotedEdge, b: []const PromotedEdge) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (x.parent.id != y.parent.id or x.exit != y.exit or x.child.id != y.child.id or
-            x.kind != y.kind or x.arm_kind != y.arm_kind or x.resume_pc != y.resume_pc or
-            x.cell != y.cell)
-            return false;
-    }
-    return true;
-}
-
 const PromotionDemotions = struct {
     activation: u64 = 0,
     region_close: u64 = 0,
@@ -324,9 +313,13 @@ pub const NativePhysicalRegistry = struct {
     /// ids, rather than list indices, remain stable across swap-removal.
     promoted_cell_owners: std.AutoHashMapUnmanaged(CellKey, u32) = .empty,
     next_promoted_set_id: u32 = 1,
-    promotion_candidate: []PromotedEdge = &.{},
-    promotion_candidate_run: u32 = 0,
-    promotion_candidate_region: ?RegionKey = null,
+    /// Doc 88 §3.1: candidate streaks live per region on `RegionDef`, and
+    /// count only observations made under one value of this epoch. Every
+    /// real relation change (fresh arm, changed re-arm, retire, disarm),
+    /// every negative demotion and every region-membership change bumps it,
+    /// so "consecutive" still means "with no relation change in between"
+    /// without the registry reaching into region state.
+    promotion_evidence_epoch: u64 = 0,
     /// Cycle ids queued while replay is validating the armed-link registry.
     /// Capacity is reserved before promotion publication, so queuing is
     /// infallible.
@@ -418,26 +411,6 @@ pub const NativePhysicalRegistry = struct {
         for (self.promoted_sets.items) |*c|
             @memset(c.summary, std.mem.zeroes(nativegen.SilentSummaryCell));
     }
-    pub fn promotionCandidate(self: *const NativePhysicalRegistry) []const PromotedEdge {
-        return self.promotion_candidate;
-    }
-    /// Takes ownership of edges allocated by this registry's allocator, even
-    /// when an equal observation is discarded. Returned streak is saturating.
-    pub fn observePromotionCandidate(self: *NativePhysicalRegistry, edges: []PromotedEdge, region: RegionKey) u32 {
-        if (self.promotion_candidate_region != null and
-            std.meta.eql(self.promotion_candidate_region.?, region) and
-            samePromotionEdges(self.promotion_candidate, edges))
-        {
-            self.gpa.free(edges);
-            self.promotion_candidate_run +|= 1;
-        } else {
-            self.resetPromotionCandidate();
-            self.promotion_candidate = edges;
-            self.promotion_candidate_region = region;
-            self.promotion_candidate_run = 1;
-        }
-        return self.promotion_candidate_run;
-    }
     pub fn takeInvalidation(self: *NativePhysicalRegistry) bool {
         const result = self.provenance_invalidated;
         self.provenance_invalidated = false;
@@ -471,11 +444,9 @@ pub const NativePhysicalRegistry = struct {
         }
         return resolveSilentSite(compiled, edge.kind, edge.exit) orelse error.SilentSiteMissing;
     }
-    pub fn resetPromotionCandidate(self: *NativePhysicalRegistry) void {
-        if (self.promotion_candidate.len != 0) self.gpa.free(self.promotion_candidate);
-        self.promotion_candidate = &.{};
-        self.promotion_candidate_run = 0;
-        self.promotion_candidate_region = null;
+    /// Ends every region's candidate streak (see `promotion_evidence_epoch`).
+    pub fn invalidatePromotionEvidence(self: *NativePhysicalRegistry) void {
+        self.promotion_evidence_epoch +%= 1;
     }
     pub fn queueDemote(self: *NativePhysicalRegistry, id: u32, reason: DemotionReason) void {
         for (self.pending_demote.items) |pending| if (pending.id == id) return;
@@ -628,7 +599,13 @@ pub const NativePhysicalRegistry = struct {
             .unfreeze => self.silent_demotion_reasons.unfreeze +|= 1,
             .membership_growth => self.silent_demotion_reasons.membership_growth +|= 1,
         }
-        self.resetPromotionCandidate();
+        // Doc 88 §3.1: a lifecycle demotion (the activation or region ended)
+        // says nothing against the relation, so it keeps the streaks a later
+        // activation continues; every other reason is negative evidence.
+        switch (reason) {
+            .activation, .region_close => {},
+            else => self.invalidatePromotionEvidence(),
+        }
     }
     /// `cell` is the physical slot (`PromotedEdge.cell`).
     pub fn demoteSetsTouching(self: *NativePhysicalRegistry, parent: *Trace, cell: u32) void {
@@ -642,7 +619,7 @@ pub const NativePhysicalRegistry = struct {
         @panic("demoteSetsTouching: owner names no live set");
     }
     pub fn demoteSetsTouchingTrace(self: *NativePhysicalRegistry, trace: *Trace) void {
-        self.resetPromotionCandidate();
+        self.invalidatePromotionEvidence();
         var i = self.promoted_sets.items.len;
         while (i > 0) {
             i -= 1;
@@ -658,7 +635,7 @@ pub const NativePhysicalRegistry = struct {
     }
     /// Batch form of `demoteSetsTouchingTrace` over every `doomed` trace.
     pub fn demoteSetsTouchingDoomed(self: *NativePhysicalRegistry, work: *RetireWork) void {
-        self.resetPromotionCandidate();
+        self.invalidatePromotionEvidence();
         var i = self.promoted_sets.items.len;
         while (i > 0) {
             i -= 1;
@@ -686,7 +663,7 @@ pub const NativePhysicalRegistry = struct {
     pub fn demoteSetsForRegionDefsMutation(self: *NativePhysicalRegistry) void {
         // Region membership is part of every parked proof too.
         self.dropAllParkedProofs();
-        self.resetPromotionCandidate();
+        self.invalidatePromotionEvidence();
         var i = self.promoted_sets.items.len;
         while (i > 0) {
             i -= 1;
@@ -706,7 +683,7 @@ pub const NativePhysicalRegistry = struct {
         // that negative provenance invalidated (codex round-4 blocker).
         self.dropParkedProofsTouchingCell(parent, exit);
         switch (reason) {
-            .retire, .disarm_all, .disarm_one => self.resetPromotionCandidate(),
+            .retire, .disarm_all, .disarm_one => self.invalidatePromotionEvidence(),
             .arm, .rearm => {}, // caller distinguishes identical convergence re-arms
         }
         const compiled = switch (parent.native) {
@@ -825,7 +802,7 @@ pub const NativePhysicalRegistry = struct {
     /// `prepareSlotMutation(.retire)` minus its parked-proof rescan, for the
     /// batch teardown only (see `resetLinksTouchingDoomed`).
     fn prepareSlotMutationNoProofScan(self: *NativePhysicalRegistry, parent: *Trace, exit: u32, work: *RetireWork) !PreparedSlotMutation {
-        self.resetPromotionCandidate();
+        self.invalidatePromotionEvidence();
         const compiled = switch (parent.native) {
             .compiled => |*c| c,
             else => return error.NativeTraceUnavailable,
@@ -1183,7 +1160,7 @@ pub const NativePhysicalRegistry = struct {
                 // terminal observation. Keep that from breaking the consecutive
                 // detection streak; a changed relation invalidates the candidate.
                 if (l.child != child or l.kind != kind or c.slots[physical_slot] != target)
-                    self.resetPromotionCandidate();
+                    self.invalidatePromotionEvidence();
                 const prepared = self.prepareSlotMutation(parent, physical_slot, .rearm) catch return .declined;
                 // A re-arm can displace a provenance-published sibling arm with
                 // a different kind/child — re-open publication so the drain can
@@ -1215,7 +1192,7 @@ pub const NativePhysicalRegistry = struct {
         }
         // Fresh slot: append the record BEFORE writing the slot, so a failed append
         // leaves the slot at its prior `shared_exit` value with no dangling record.
-        self.resetPromotionCandidate();
+        self.invalidatePromotionEvidence();
         const prepared = self.prepareSlotMutation(parent, physical_slot, .arm) catch return .declined;
         try self.armed_links.append(self.gpa, .{ .parent = parent, .slot_index = slot_index, .physical_slot = physical_slot, .child = child, .kind = kind, .region_id = region_id, .armed_gen = armed_gen });
         if (kind == .ret_cont) c.ret_cont_keys[physical_slot - ir_slots] = slot_index;
@@ -1258,7 +1235,6 @@ pub const NativePhysicalRegistry = struct {
         self.disarmAllLinks(arena);
         self.armed_links.deinit(self.gpa);
         self.pending_demote.deinit(self.gpa);
-        self.resetPromotionCandidate();
         self.dropAllParkedProofs();
         self.parked_proofs.deinit(self.gpa);
         self.promoted_cell_owners.deinit(self.gpa);
@@ -1404,24 +1380,6 @@ test "native owner invalidation is consumed exactly once" {
     registry.provenance_invalidated = true;
     try std.testing.expect(registry.takeInvalidation());
     try std.testing.expect(!registry.takeInvalidation());
-}
-
-test "native owner candidate consumes equal observations and replaces by region" {
-    var registry = NativePhysicalRegistry.init(std.testing.allocator);
-    defer registry.resetPromotionCandidate();
-    var parent: Trace = undefined;
-    parent.id = 1;
-    var child: Trace = undefined;
-    child.id = 2;
-    const edges = [_]PromotedEdge{.{ .parent = &parent, .child = &child, .exit = 3, .kind = .deopt, .arm_kind = .ordinary_guard, .resume_pc = 4, .cell = 3 }};
-    const key = RegionKey{ .region_id = @enumFromInt(1), .activation = 7 };
-    const first = try std.testing.allocator.dupe(PromotedEdge, &edges);
-    try std.testing.expectEqual(@as(u32, 1), registry.observePromotionCandidate(first, key));
-    try std.testing.expectEqual(@as(u32, 2), registry.observePromotionCandidate(try std.testing.allocator.dupe(PromotedEdge, &edges), key));
-    try std.testing.expect(registry.promotionCandidate().ptr == first.ptr);
-    try std.testing.expectEqual(@as(u32, 1), registry.observePromotionCandidate(try std.testing.allocator.dupe(PromotedEdge, &edges), .{ .region_id = key.region_id, .activation = 8 }));
-    registry.resetPromotionCandidate();
-    try std.testing.expectEqual(@as(usize, 0), registry.promotionCandidate().len);
 }
 
 test "native owner bridge memo requires exact relation and proof" {

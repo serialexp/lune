@@ -266,7 +266,7 @@ pub const TraceRegistry = struct {
         if (self.native_physical.inReplayWalk()) @panic("trace clear during replay");
         self.native_physical.demoteAllSets();
         self.native_physical.disarmAllLinks(&self.mcode_arena);
-        self.native_physical.resetPromotionCandidate();
+        self.native_physical.invalidatePromotionEvidence();
         _ = self.native_physical.drainBarrier(&self.mcode_arena);
         self.entry_registry.dropEntryPatchState();
         for (self.cache.items) |t| t.destroy(self.gpa);
@@ -344,19 +344,17 @@ test "registry failed publication keeps candidate ownership with caller" {
     try testing.expect(registry.traceById(t.id) == null);
 }
 
-test "registry clear drops candidate references even without armed links" {
+test "registry clear ends promotion evidence even without armed links" {
     const testing = std.testing;
     var registry = TraceRegistry.init(testing.allocator);
     defer registry.deinit();
     const t = try emptyCandidate(&registry);
     try registry.publish(t);
-    const Edge = @import("trace_native_registry.zig").PromotedEdge;
-    const edges = try testing.allocator.alloc(Edge, 1);
-    edges[0] = .{ .parent = t, .child = t, .exit = 0, .kind = .deopt, .arm_kind = .ordinary_guard, .resume_pc = 0, .cell = 0 };
-    // Candidate storage is independent from live promotions and armed links.
-    registry.native_physical.promotion_candidate = edges;
+    // Candidate streaks are independent from live promotions and armed
+    // links (doc 88 §3.1), so clear ends them on its own.
+    const epoch = registry.native_physical.promotion_evidence_epoch;
     registry.clear();
-    try testing.expectEqual(@as(usize, 0), registry.native_physical.promotionCandidate().len);
+    try testing.expect(registry.native_physical.promotion_evidence_epoch != epoch);
 }
 
 /// A candidate at `(proto, pc)`, `.loop`-terminated (inner-root shape) or

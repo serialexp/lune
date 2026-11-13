@@ -357,7 +357,7 @@ fn applyWindowDecision(self: *TraceState, key: RegionKey, work: u64, decision: @
         // work=512 late) that repeated global teardown cost ~2× wall-clock. Re-entry via invalidateRegion →
         // closeRegion → applyWindowDecision is bounded: the def is tombstoned
         // by then, so the lookup below takes the remove-and-return path.
-        if (self.region_policy.region_defs.get(key.region_id)) |def| {
+        if (self.region_policy.region_defs.getPtr(key.region_id)) |def| {
             if (def.fallback_owner) {
                 self.dbg("region: fallback owner strike-out — tombstone rid={d} owner pc={d} work={d}", .{ @intFromEnum(key.region_id), owner.pc, work });
                 self.removePenalty(owner);
@@ -403,7 +403,8 @@ pub fn closeRegionBecause(self: *TraceState, key: RegionKey, why: CloseReason) v
             if (d.fallback_owner) d.instability -|= 1;
         }
     }
-    self.resetPromotionCandidate();
+    // Doc 88 §3.1: a lifecycle close keeps the region's candidate streak.
+    self.syncNativeInvalidation();
     self.region_policy.finishClose(self.gpa, key);
 }
 
@@ -429,7 +430,7 @@ pub fn demotePromotionsForRegionReason(self: *TraceState, key: RegionKey, reason
         const set = self.registry.native_physical.promotedSets()[i];
         if (std.meta.eql(set.region_key, key)) {
             if (reason == .region_close) {
-                if (self.region_policy.region_defs.get(key.region_id)) |d| {
+                if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
                     if (d.fallback_owner and d.armable and !d.tombstoned and !d.dormant)
                         self.registry.native_physical.parkPromotionProof(key.region_id, set.edges);
                 }
@@ -520,7 +521,9 @@ pub fn invalidateRegion(self: *TraceState, id: RegionId) void {
     // Doc 63 §5.9.2: every caller is a trace run, an arm, a commit or a
     // window strike, none of which happen while suspended.
     std.debug.assert(!self.suspended());
-    self.resetPromotionCandidate();
+    // The def's candidate is cleared with its recurrence fields
+    // (`RegionPolicy.invalidateRegion`).
+    self.syncNativeInvalidation();
     if (self.region_policy.invalidateRegion(id)) self.demoteSetsForRegionDefsMutation();
     while (self.region_policy.nextInvalidated(id)) |key| closeRegionBecause(self, key, .invalidated);
     // Doc 64 §15 (1d): the tombstoned def keeps its member points, so this
@@ -707,7 +710,7 @@ pub fn tryArmRegionBridge(self: *TraceState, failed: *Trace, exit_instr: u32) vo
         return;
     }
     const id = candidates[0];
-    const def = self.region_policy.region_defs.get(id) orelse return;
+    const def = self.region_policy.region_defs.getPtr(id) orelse return;
     if (!def.armable or def.classifier.kind != .cross_trace_cycle) {
         self.dbg("bridge-arm: decline t={d} ei={d} rid={d} (armable={} kind={s})", .{ failed.id, exit_instr, @intFromEnum(id), def.armable, @tagName(def.classifier.kind) });
         return;
@@ -1425,7 +1428,7 @@ pub inline fn creditRegionWork(self: *TraceState, key: RegionKey, accum: *Region
         // tombstoned the region (instability / strike-out), which ran
         // `closeRegion` and removed this activation's accum — `accum` must
         // not be dereferenced again, so stop the loop.
-        if (self.region_policy.region_defs.get(key.region_id)) |d| {
+        if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
             if (d.tombstoned) return;
         }
     }
@@ -1599,7 +1602,8 @@ pub fn dropRegionActivation(self: *TraceState, call_seq: u64) void {
 }
 
 pub fn resetRegionProfit(self: *TraceState) void {
-    self.resetPromotionCandidate();
+    self.registry.native_physical.invalidatePromotionEvidence();
+    self.syncNativeInvalidation();
     self.region_policy.resetProfit(self.gpa);
 }
 
@@ -1830,7 +1834,7 @@ pub fn closeNonArmableAccumulators(self: *TraceState) void {
         var victim: ?RegionKey = null;
         var it = self.region_policy.region_profit.keyIterator();
         while (it.next()) |k| {
-            const live = if (self.region_policy.region_defs.get(k.region_id)) |d| d.armable else false;
+            const live = if (self.region_policy.region_defs.getPtr(k.region_id)) |d| d.armable else false;
             if (!live) {
                 victim = k.*;
                 break;

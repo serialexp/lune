@@ -1,6 +1,6 @@
 # Promoted cycles that outlive the call — Design
 
-Status: draft, not yet implemented
+Status: partial — Phase 0 landed, Phases 1–4 outstanding
 Owner: Bart + agents
 Last updated: 2026-11-13
 
@@ -12,28 +12,43 @@ inside them is checked.
 
 ### Done
 
-_(nothing yet)_
+- [x] **Q1 — what a quiet region still counts.** Bart 2026-11-13: no
+  activations while resident (§3.3 as written).
+- [x] **Q2 — `RESIDENT_SET_CAP`.** Bart 2026-11-13: 8.
+- [x] **Q3 — disuse eviction.** Bart 2026-11-13: build it with Phase 2.
+- [x] **Q4 — candidate identity.** Bart 2026-11-13: exact identity.
+- [x] **Phase 0 — evidence across activations.** The candidate lives on
+  `RegionDef` (`promotion_sig`, streak, last activation and its run,
+  epoch); the registry keeps only `promotion_evidence_epoch` (§3.1, "As
+  built"). A short ledger and a lifecycle close keep it. An
+  activation-scoped promotion needs `promote_after` observations in the
+  current activation; a streak that reaches the threshold only by spanning
+  activations is held (`silent_promotion_spanning_held`). Tests:
+  `trace_promotion_test.zig` "doc 88 P0" ×3. Measured against HEAD plus
+  string `==` (instructions, ReleaseFast): board geomean +0.078%;
+  records_script holds 39,926 spanning streaks (promotions 0, as before;
+  +0.18%); meta_fields +2.11%. That row now promotes 3 sets during warmup
+  (short ledgers no longer reset), which records a different head sibling
+  first and runs into an older head-selection weakness (TODO.md "Head
+  siblings are tried in id order forever"). Every other row is under
+  0.3%. Built alongside: `region_defs.get` (a by-value copy of the whole
+  def, ~1 KB with the candidate) became `getPtr` at all 18 sites. Before
+  that, the larger def cost nsieve +2.2%, scimark-fft +1.5%,
+  scimark-sparse +1.2% and nsieve-bit-fp +1.4%.
 
 ### Outstanding
 
-- [ ] **Phase 0 — evidence across activations.** The promotion candidate
-  is keyed by `RegionId`, survives a clean region close, and is not reset
-  by a short ledger consistent with it (§3.1). Nothing new is published;
-  the existing activation-scoped promotion fires on the streak.
 - [ ] **Phase 1 — a primary region's set goes resident.** A streak that
   spans activations publishes a resident set (doc 52's sentinel key) and
   quiets the region (§3.2, §3.3). Demotion of the set wakes it.
-- [ ] **Phase 2 — more than one resident set.** `RESIDENT_SET_CAP`,
-  provenance capacity, the demotion notice as a list (§3.4).
+- [ ] **Phase 2 — more than one resident set.** `RESIDENT_SET_CAP` = 8,
+  provenance capacity, the demotion notice as a list (§3.4), disuse
+  eviction (§3.6).
 - [ ] **Phase 3 — fallback regions take the same path.** Parked-proof
   re-promotion per activation replaced by residency (§3.5).
 - [ ] **Phase 4 — measurement.** records_script, nsieve-bit-fp, the
   scimark rows and grid_matmul before/after, and the adversarial benches
   (§5); string `==` (TODO.md) lands on top.
-- [ ] **Q1 — what a quiet region still counts** (§6).
-- [ ] **Q2 — `RESIDENT_SET_CAP`** (§6).
-- [ ] **Q3 — disuse eviction now or as a contingency** (§6).
-- [ ] **Q4 — candidate identity: exact set or growing union** (§6).
 
 ## 1. Why this exists
 
@@ -151,6 +166,61 @@ Change:
 The streak still counts full-cap ledgers only, so the volume proof stays
 doc 17's: each counted observation is a burst that hit the cap.
 
+**Amended 2026-11-13, before Phase 0 was built: one candidate per
+region.** The three changes above keep a single global candidate slot,
+and that cannot work: records_script's per-call regions interleave within
+one round (`carried`, `count`, `configured`, `refine`), so each region's
+full ledger replaces the others' candidate long before any reaches the
+threshold. The candidate moves onto `RegionDef`, next to doc 52's
+recurrence signature, and supersedes the global slot (one model; the
+registry's `promotion_candidate*` fields and their resets go):
+
+1. **A pointer-free signature per region.** Parallel scalar arrays of the
+   detected set's edges in canonical order (parent trace id, cell, child
+   trace id, kind), a streak, and the first and last activation the
+   streak was observed in. Trace ids are never reused
+   (`next_trace_id`), so a retired or re-armed edge cannot match a stale
+   signature, and nothing holds a pointer that retirement would have to
+   chase: the registry's mutation resets become unnecessary. A slot
+   re-armed to another child shows up as a mismatch at the next
+   observation.
+2. **Observation.** A full-cap `.yielded` ledger resolved to region R's
+   active activation (the existing context, active-region, accumulator
+   and frozen checks) runs detection for R as today. A detected set equal
+   to R's signature adds one to R's streak and records the activation as
+   the last; a different set replaces the signature (streak 1); no
+   promotable set clears R's signature. Other regions' signatures are
+   untouched.
+3. **Nothing else resets it.** A short ledger neither counts nor resets
+   (its region is often closing at that drain, and checking it against
+   every live signature would put a scan on every short drain in every
+   program; doc 52's argument applies: a mis-estimate costs economics,
+   never correctness, because promotion re-validates). A lifecycle close
+   keeps it. Invalidation, a defs mutation and an election-tier flip clear
+   it, with the recurrence fields. A successful promotion clears it.
+4. **Threshold.** At `promote_after`, a streak whose first and last
+   activation are equal publishes activation-scoped as today; a streak
+   that spans activations holds in Phase 0 (saturating, nothing
+   published) and publishes resident in Phase 1.
+
+**As built (Phase 0), two refinements of the amendment.** Item 1 says the
+registry's mutation resets become unnecessary. They do not entirely:
+pointer-free identity catches a slot re-armed to another child, but not a
+disarm followed by an identical re-arm between two observations, which
+today's resets treat as a broken streak. So the registry keeps one
+counter, `promotion_evidence_epoch`, bumped at exactly the old reset sites
+(fresh arm, changed re-arm, retire, disarm, a negative demotion, a
+membership change, `clear`). A region's signature records the epoch it was
+observed under, and a different epoch restarts the streak. The registry
+never touches region state. In records_script's steady state there are 16
+real arms over the whole run, so the epoch does not stall cross-call
+streaks. Item 4's "first and last activation" became the last activation
+plus the number of observations made in it (`promotion_last_run`). An
+activation-scoped promotion needs `promotion_last_run >= promote_after`,
+so a partial streak from an earlier activation never delays promotion
+inside the current one. The streak spans activations exactly when it is
+larger than `promotion_last_run`.
+
 ### 3.2 Publication as resident (Phase 1)
 
 At the threshold, a candidate whose observations lie in one activation
@@ -247,6 +317,10 @@ existing OOM caveat.
   is a separate item.
 
 ## 6. Open questions for review
+
+All four answered by Bart on 2026-11-13 (checklist above): (a) for Q1,
+8 for Q2, disuse eviction with Phase 2, exact identity. The options are
+kept as they were put.
 
 1. **Q1 — what a quiet region still counts.** (a) §3.3: no activations
    while resident; its windows stop. (b) Activations stay open and the

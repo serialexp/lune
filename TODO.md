@@ -1311,6 +1311,33 @@ well enough across small masks, and what a collision costs in
       level, and `nativeSite` names that native with no location, as Lua's C
       level does.
 
+## Head siblings are tried in id order forever, even when only the last one completes (noted 2026-11-13)
+
+Found while measuring doc 88 Phase 0 (`bench/meta_fields.lua 200000`,
+jit-debug ReleaseFast). `step` has a head trace and two head siblings.
+In steady state, every call tries them in id order: trace 2 zero-exits
+at exit 22, trace 3 zero-exits at exit 18, and only trace 4 completes. That
+is ~20k calls, two wasted native entries and two `legacy-strike` rows
+each. The base build pays one per call (trace 2 at exit 22, 20,304 times),
+so the waste predates doc 88. Phase 0 only changed which sibling was
+recorded first: its 3 warmup promotions shifted tiering, and meta_fields
+moved +2.11% in instructions.
+
+The ranking is `nextTraceExcluding` (`trace.zig`): highest `hit_count`
+first, ties to the lowest id. `hit_count` grows only in `accountTraceRun`
+when one receipt completes `>= min_useful` (8) iterations, and in silent
+drains. A function-head trace completes about one per call, so for head
+siblings the counts likely stay tied and the order is fixed by id. The
+`legacy-strike` penalty (`penalty=1/18`, `2/18`) resets every call, so
+the failing siblings are never gated either.
+
+- [ ] **Make head-sibling selection learn from completions.** Check that
+      head siblings' `hit_count` really stays flat. Then pick a
+      mechanism (for example, count head completions per trace whatever
+      `min_useful` says, or move the sibling that completed to the front)
+      and measure on meta_fields and the call-heavy rows. It must stay a
+      deterministic function of counters (the replay asterisk).
+
 ## Entering a head trace from tier-0 costs more than a small body saves (noted 2026-10-23)
 
 Found while building doc 68's `pcall` frame tags. `/tmp/headprobe/h2.lua`
