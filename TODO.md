@@ -45,8 +45,9 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 ## Debug history leftovers (doc 86 P4, noted 2026-11-13)
 
-- [ ] **`restart` is not served.** It needs `Adapter.Host` to hand the
-      adapter a fresh VM (and `supportsRestartRequest` advertised).
+- [x] **`restart` is not served.** It needs `Adapter.Host` to hand the
+      adapter a fresh VM (and `supportsRestartRequest` advertised). Done
+      2026-11-13: `Host.renew`, served by `mahina dap` (doc 86 §6.5).
 - [ ] **A barrier takes a keyframe at the next capturable prologue.** A
       program that polls `job:poll()` in a tight loop on a large heap takes
       one per poll. Measure it in P7; a rate limit trades it for a longer

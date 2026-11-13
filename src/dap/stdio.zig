@@ -36,6 +36,8 @@ pub const Transport = host_stdio.Transport;
 pub const Hooks = struct {
     ctx: *anyopaque,
     configure: *const fn (ctx: *anyopaque, vm: *interp.Vm, cfg: adapter_mod.LaunchConfig) ?[]const u8,
+    /// `adapter.Host.renew`: null when the process cannot rebuild the VM.
+    renew: ?*const fn (ctx: *anyopaque, vm: *interp.Vm) ?[]const u8 = null,
 };
 
 pub const Config = struct {
@@ -246,6 +248,7 @@ const Host = struct {
             .now_ns = nowNs,
             .read_file = readFile,
             .configure = configure,
+            .renew = if (self.hooks.renew != null) renew else null,
         };
     }
 
@@ -294,6 +297,11 @@ const Host = struct {
     fn configure(ctx: *anyopaque, vm: *interp.Vm, cfg: adapter_mod.LaunchConfig) ?[]const u8 {
         const self: *Host = @ptrCast(@alignCast(ctx));
         return self.hooks.configure(self.hooks.ctx, vm, cfg);
+    }
+
+    fn renew(ctx: *anyopaque, vm: *interp.Vm) ?[]const u8 {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        return self.hooks.renew.?(self.hooks.ctx, vm);
     }
 };
 

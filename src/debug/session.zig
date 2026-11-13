@@ -330,6 +330,57 @@ pub const Session = struct {
         vm.debug = &self.hooks;
     }
 
+    /// For a restart (§6.5): let go of the VM, which the host rebuilds, and
+    /// of everything that belonged to its run: the history, the chunks the
+    /// breakpoints were bound in, their hit counts, the sources and
+    /// references. The breakpoints themselves (ids, lines, conditions) and
+    /// the exception filters stay, unbound until `adopt` and `load`. Not
+    /// while the program is stopped or in history.
+    pub fn release(self: *Session) void {
+        std.debug.assert(self.stopped_at == null and self.trip == null);
+        self.letGo();
+        self.breakpoints.forgetAll();
+        self.breakpoints.setHitCounts(&.{});
+        self.inspector.reset();
+        self.chunks_seen = 0;
+        self.passing.clearRetainingCapacity();
+        std.debug.assert(self.protects.items.len == 0);
+        self.endOfRun();
+        self.hooks.next_event_step = std.math.maxInt(u64);
+    }
+
+    /// Debug `vm`, the host's rebuilt VM, after `release`. Like `attach`,
+    /// it must be idle and not already debugged.
+    pub fn adopt(self: *Session, vm: *Vm) void {
+        std.debug.assert(vm.debug == null and self.hist == null);
+        self.vm = vm;
+        self.saved_effects = .{ .mode = vm.effect_mode, .limit = vm.effect_log_limit };
+        vm.trace.raiseSuspend();
+        vm.debug = &self.hooks;
+    }
+
+    /// Every breakpoint as the client sees it, appended to `out`.
+    pub fn breakpointViews(self: *const Session, out: *std.ArrayList(Breakpoint)) Error!void {
+        try self.breakpoints.views(self.gpa, out);
+    }
+
+    /// Undo what `attach` and `startRecording` did to the VM.
+    fn letGo(self: *Session) void {
+        std.debug.assert(self.vm.debug == &self.hooks);
+        self.vm.debug = null;
+        self.vm.trace.lowerSuspend();
+        if (self.hist) |*h| {
+            // The VM gets a log of its own back before the session's goes.
+            // Failing to allocate one leaves it sharing a log that is freed,
+            // so it must not run again.
+            self.vm.unshareEffectLog() catch @panic("out of memory detaching a recording session");
+            self.vm.effect_mode = self.saved_effects.mode;
+            self.vm.effect_log_limit = self.saved_effects.limit;
+            h.deinit();
+            self.hist = null;
+        }
+    }
+
     /// Begin recording the run (§6): every effect goes into the session's
     /// log, with no cap, since the history budget takes the cap's place
     /// (§6.2). For a host that learns the program after `attach` (the
@@ -348,19 +399,7 @@ pub const Session = struct {
     /// program is stopped.
     pub fn detach(self: *Session) void {
         std.debug.assert(self.stopped_at == null);
-        std.debug.assert(self.vm.debug == &self.hooks);
-        self.vm.debug = null;
-        self.vm.trace.lowerSuspend();
-        if (self.hist) |*h| {
-            // The VM gets a log of its own back before the session's goes.
-            // Failing to allocate one leaves it sharing a log that is freed,
-            // so it must not run again.
-            self.vm.unshareEffectLog() catch @panic("out of memory detaching a recording session");
-            self.vm.effect_mode = self.saved_effects.mode;
-            self.vm.effect_log_limit = self.saved_effects.limit;
-            h.deinit();
-            self.hist = null;
-        }
+        self.letGo();
         self.breakpoints.deinit();
         self.eval_arena.deinit();
         self.passing.deinit(self.gpa);

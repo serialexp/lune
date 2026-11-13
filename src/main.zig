@@ -638,6 +638,7 @@ const dap_usage =
 const DapEnv = struct {
     gpa: std.mem.Allocator,
     io: mahina.io.Io,
+    environ_map: *std.process.Environ.Map,
     real_sys: mahina.host_system.RealSystem,
     aio_host: mahina.aio_host.AioHost,
     /// The file the program reads as stdin, opened at launch.
@@ -661,6 +662,25 @@ const DapEnv = struct {
         argv[0] = cfg.program orelse "";
         @memcpy(argv[1..], cfg.args);
         if (configureVm(vm, topts, &self.real_sys, &self.aio_host, argv) != null) return "launch: the VM could not be configured; see the adapter's stderr";
+        return null;
+    }
+
+    /// `Hooks.renew`, for `restart`: a fresh VM in place of `vm`, and a
+    /// fresh system behind it, so no file, process or `aio` operation of the
+    /// old run survives into the new one.
+    fn renew(ctx: *anyopaque, vm: *mahina.interp.Vm) ?[]const u8 {
+        const self: *DapEnv = @ptrCast(@alignCast(ctx));
+        // Built first, so a failure leaves the old VM as it was.
+        const fresh = mahina.interp.Vm.init(self.gpa) catch return "restart: a new VM could not be built";
+        // `aio`'s workers go before the VM they report to.
+        self.aio_host.deinit();
+        vm.deinit();
+        vm.* = fresh;
+        self.real_sys.deinit();
+        if (self.stdin) |f| f.close(self.io);
+        self.stdin = null;
+        self.real_sys = mahina.host_system.RealSystem.init(self.gpa, self.io, self.environ_map);
+        self.aio_host = mahina.aio_host.AioHost.init(self.gpa, self.io);
         return null;
     }
 };
@@ -694,13 +714,14 @@ fn dapMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
     var env: DapEnv = .{
         .gpa = gpa,
         .io = init.io,
+        .environ_map = init.environ_map,
         .real_sys = mahina.host_system.RealSystem.init(gpa, init.io, init.environ_map),
         .aio_host = mahina.aio_host.AioHost.init(gpa, init.io),
     };
     defer env.aio_host.deinit();
     defer env.real_sys.deinit();
     defer if (env.stdin) |f| f.close(init.io);
-    return mahina.dap.stdio.run(gpa, &vm, channel, .{ .ctx = &env, .configure = DapEnv.configure }, .{}) catch |err| {
+    return mahina.dap.stdio.run(gpa, &vm, channel, .{ .ctx = &env, .configure = DapEnv.configure, .renew = DapEnv.renew }, .{}) catch |err| {
         mahina.io.eprint("mahina dap: error: {s}\n", .{@errorName(err)});
         return 1;
     };

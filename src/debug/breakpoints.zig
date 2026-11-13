@@ -241,6 +241,27 @@ pub const Table = struct {
         try self.rebind();
     }
 
+    /// Forget every chunk (the VM that compiled them is going away): every
+    /// breakpoint is pending again until `addChunk` binds it.
+    pub fn forgetAll(self: *Table) void {
+        for (self.chunks.items) |c| self.gpa.free(c.sites);
+        self.chunks.clearRetainingCapacity();
+        self.clearBound();
+        for (self.sources.items) |*s| {
+            for (s.entries.items) |*e| {
+                e.verified = false;
+                e.line = 0;
+            }
+        }
+    }
+
+    /// Every breakpoint as the client sees it, appended to `out`.
+    pub fn views(self: *const Table, gpa: Allocator, out: *std.ArrayList(Breakpoint)) !void {
+        for (self.sources.items) |s| {
+            for (s.entries.items) |e| try out.append(gpa, e.view());
+        }
+    }
+
     /// Replace the breakpoints of `source` with `requests`, and write each
     /// one's binding to `out` (same length, same order). A request for a
     /// line that already had a breakpoint keeps that breakpoint's id and

@@ -38,6 +38,14 @@ const Script = struct {
     first_frame: i64 = 0,
     /// Requests the adapter answered with `success: false`, as `command: message`.
     failures: std.ArrayList([]u8) = .empty,
+    /// Whether the host offers `renew` (and so `restart`).
+    can_renew: bool = true,
+    /// `renew` refuses, as a host that cannot build a VM would.
+    renew_fails: bool = false,
+    /// Times `renew` rebuilt the VM.
+    renews: usize = 0,
+    /// The program as it reads after a restart: edited since the launch.
+    next_source: ?[:0]const u8 = null,
 
     fn deinit(self: *Script) void {
         for (self.queue.items) |b| self.gpa.free(b);
@@ -82,7 +90,27 @@ const Script = struct {
     }
 
     fn host(self: *Script) adapter_mod.Host {
-        return .{ .ctx = self, .recv = recv, .send = send, .watch = watch, .now_ns = nowNs, .read_file = readFile, .configure = configure };
+        return .{
+            .ctx = self,
+            .recv = recv,
+            .send = send,
+            .watch = watch,
+            .now_ns = nowNs,
+            .read_file = readFile,
+            .configure = configure,
+            .renew = if (self.can_renew) renew else null,
+        };
+    }
+
+    fn renew(ctx: *anyopaque, vm: *Vm) ?[]const u8 {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        if (self.renew_fails) return "restart: no VM for you";
+        const fresh = Vm.init(self.gpa) catch return "restart: out of memory";
+        vm.deinit();
+        vm.* = fresh;
+        self.renews += 1;
+        if (self.next_source) |src| self.source = src;
+        return null;
     }
 
     fn recv(ctx: *anyopaque, gpa: Allocator, block: bool) adapter_mod.Recv {
@@ -783,4 +811,207 @@ test "doc 86 P4: a loaded chunk is served by reference; loadedSources lists it" 
     try testing.expectEqualStrings(program_path, sources[0].object.get("path").?.string);
     try testing.expectEqualStrings("=gen", sources[1].object.get("name").?.string);
     try testing.expect(sources[1].object.get("sourceReference").?.integer > 0);
+}
+
+/// Stops at the breakpoint on line 4: the first time restart, the second
+/// time look at the stack and go on.
+fn restartStoppedClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        try s.push("continue", "{}");
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("stackTrace", "{\"threadId\":1,\"levels\":1}");
+    } else if (std.mem.eql(u8, label, "res:stackTrace")) {
+        const top = field(msg, &.{ "body", "stackFrames" }).array.items[0].object;
+        try s.lines.append(s.gpa, top.get("line").?.integer);
+        if (s.state == 0) {
+            s.state = 1;
+            try s.push("restart", "{}");
+        } else try s.push("continue", "{}");
+    }
+}
+
+const restart_open = [_][2][]const u8{
+    .{ "initialize", "{}" },
+    .{ "launch", "{\"program\":\"" ++ program_path ++ "\"}" },
+    .{ "setBreakpoints", setBreakpointsArgs(4) },
+    .{ "configurationDone", "{}" },
+};
+
+test "doc 86 P4: restart at a stop runs the program again with the same breakpoints" {
+    var script: Script = .{ .gpa = testing.allocator, .react = restartStoppedClient, .source = lifecycle_source };
+    defer script.deinit();
+    _ = try drive(&script, &restart_open);
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    try testing.expectEqual(@as(usize, 1), script.renews);
+    var caps = try script.last("res:initialize");
+    defer caps.deinit();
+    try testing.expect(field(caps.value, &.{ "body", "supportsRestartRequest" }).bool);
+    // The breakpoint binds where it did: no event about it.
+    try testing.expectEqual(@as(usize, 0), script.count("evt:breakpoint"));
+    try testing.expectEqualSlices(i64, &.{ 4, 4 }, script.lines.items);
+    // One run ends: the restarted one, at its end stop and then for good.
+    try testing.expectEqual(@as(usize, 1), script.count("evt:exited"));
+    try testing.expectEqual(@as(usize, 1), script.count("evt:terminated"));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Each run prints from its start; only the second reaches the end.
+    try testing.expectEqualStrings("hi\nhi\n25\n", try script.output(arena.allocator(), "stdout"));
+    const t = try script.trace(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expect(std.mem.indexOf(u8, t, "res:stackTrace res:restart evt:output evt:stopped") != null);
+}
+
+test "doc 86 P4: restart reads the program again; a breakpoint that moved is reported" {
+    // Line 4 is now blank, so the breakpoint binds to line 5.
+    var script: Script = .{
+        .gpa = testing.allocator,
+        .react = restartStoppedClient,
+        .source = lifecycle_source,
+        .next_source = "local a = 10\nlocal b = a + 5\nprint(\"hi\")\n\na = a + b\nprint(a)\n",
+    };
+    defer script.deinit();
+    _ = try drive(&script, &restart_open);
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    try testing.expectEqualSlices(i64, &.{ 4, 5 }, script.lines.items);
+    try testing.expectEqual(@as(usize, 1), script.count("evt:breakpoint"));
+    var ev = try script.last("evt:breakpoint");
+    defer ev.deinit();
+    try testing.expectEqualStrings("changed", field(ev.value, &.{ "body", "reason" }).string);
+    try testing.expectEqual(@as(i64, 5), field(ev.value, &.{ "body", "breakpoint", "line" }).integer);
+    var bps = try script.last("res:setBreakpoints");
+    defer bps.deinit();
+    const id = field(bps.value, &.{ "body", "breakpoints" }).array.items[0].object.get("id").?.integer;
+    try testing.expectEqual(id, field(ev.value, &.{ "body", "breakpoint", "id" }).integer);
+}
+
+/// The end stop (history is on): the first time restart.
+fn restartEndClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        if (s.state == 0) {
+            s.state = 1;
+            try s.push("restart", "{}");
+        } else try s.push("continue", "{}");
+    }
+}
+
+test "doc 86 P4: restart from the end stop" {
+    var script: Script = .{ .gpa = testing.allocator, .react = restartEndClient, .source = lifecycle_source };
+    defer script.deinit();
+    _ = try drive(&script, &open_run);
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    try testing.expectEqual(@as(usize, 2), script.count("evt:stopped"));
+    try testing.expectEqual(@as(usize, 1), script.count("evt:exited"));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("hi\n25\nhi\n25\n", try script.output(arena.allocator(), "stdout"));
+}
+
+/// Restart while the program runs, then end the second run the same way.
+fn restartRunningClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "res:configurationDone")) {
+        try s.push("restart", "{}");
+        s.wake();
+    } else if (std.mem.eql(u8, label, "res:restart")) {
+        try s.push("terminate", "{}");
+        s.wake();
+    }
+}
+
+test "doc 86 P4: restart reaches a program that is running" {
+    var script: Script = .{ .gpa = testing.allocator, .react = restartRunningClient, .source = loop_source };
+    defer script.deinit();
+    _ = try drive(&script, &open_run);
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    try testing.expectEqual(@as(usize, 1), script.renews);
+    const t = try script.trace(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(
+        "res:initialize evt:initialized res:launch res:configurationDone res:restart res:terminate evt:exited evt:terminated",
+        t,
+    );
+}
+
+/// Stopped on entry: restart with arguments that do not stop on entry.
+fn restartArgsClient(s: *Script, label: []const u8, msg: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped") and atEnd(msg)) {
+        try s.push("continue", "{}");
+    } else if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("restart", "{\"arguments\":{\"program\":\"" ++ program_path ++ "\",\"history\":false}}");
+    }
+}
+
+test "doc 86 P4: restart takes new launch arguments" {
+    var script: Script = .{ .gpa = testing.allocator, .react = restartArgsClient, .source = lifecycle_source };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"stopOnEntry\":true}" },
+        .{ "configurationDone", "{}" },
+    });
+    try testing.expectEqual(@as(usize, 0), script.failures.items.len);
+    // The entry stop only: the second run neither stops on entry nor at
+    // the end, since it has no history.
+    try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
+    try testing.expectEqual(@as(usize, 1), script.count("evt:exited"));
+}
+
+/// Stopped on entry: restart, and continue if that is refused.
+fn restartRefusedClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped")) {
+        try s.push("restart", "{}");
+        try s.push("continue", "{}");
+    }
+}
+
+test "doc 86 P4: a host that cannot renew the VM does not offer restart" {
+    var script: Script = .{ .gpa = testing.allocator, .react = restartRefusedClient, .source = lifecycle_source, .can_renew = false };
+    defer script.deinit();
+    _ = try drive(&script, &.{
+        .{ "initialize", "{}" },
+        .{ "restart", "{}" },
+        .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"stopOnEntry\":true,\"history\":false}" },
+        .{ "configurationDone", "{}" },
+    });
+    var caps = try script.last("res:initialize");
+    defer caps.deinit();
+    try testing.expect(!field(caps.value, &.{ "body", "supportsRestartRequest" }).bool);
+    try testing.expectEqual(@as(usize, 2), script.failures.items.len);
+    // The script prefixes each failure with its command.
+    try testing.expectEqualStrings("restart: restart: this host cannot restart the program", script.failures.items[0]);
+    try testing.expectEqualStrings("restart: restart: this host cannot restart the program", script.failures.items[1]);
+    try testing.expectEqual(@as(usize, 1), script.count("evt:exited"));
+}
+
+/// Stopped on entry: restart once.
+fn restartOnceClient(s: *Script, label: []const u8, _: Json) anyerror!void {
+    if (std.mem.eql(u8, label, "evt:stopped") and s.state == 0) {
+        s.state = 1;
+        try s.push("restart", "{}");
+    }
+}
+
+test "doc 86 P4: a restart before the launch is refused; one that cannot start the program ends the session" {
+    inline for (.{ false, true }) |vm_fails| {
+        var script: Script = .{
+            .gpa = testing.allocator,
+            .react = restartOnceClient,
+            .source = lifecycle_source,
+            .renew_fails = vm_fails,
+            .next_source = "local = 1\n",
+        };
+        defer script.deinit();
+        _ = try drive(&script, &.{
+            .{ "initialize", "{}" },
+            .{ "restart", "{}" },
+            .{ "launch", "{\"program\":\"" ++ program_path ++ "\",\"stopOnEntry\":true}" },
+            .{ "configurationDone", "{}" },
+        });
+        try testing.expectEqual(@as(usize, 2), script.failures.items.len);
+        try testing.expectEqualStrings("restart: restart: the program was not launched", script.failures.items[0]);
+        try testing.expect(script.failed(if (vm_fails) "restart: no VM for you" else "restart: the program does not compile"));
+        // The session ends without a second run.
+        try testing.expectEqual(@as(usize, 0), script.count("evt:exited"));
+        try testing.expectEqual(@as(usize, 1), script.count("evt:terminated"));
+        try testing.expectEqual(@as(usize, 1), script.count("evt:stopped"));
+    }
 }

@@ -145,12 +145,16 @@ everything inside them is checked.
     keyframes (snapshot v26), replaces `LineVisits` (§5.2 follow-up, P4
     leftovers, 2026-11-13). Tests: the one-line loop and the coroutine
     loop in `travel_test.zig`, at every keyframe interval up to 8 and 12.
+  - [x] `restart` (§6.5): served when the host can rebuild the VM
+    (`Host.renew`; `mahina dap` can). It ends the run however it is held,
+    then reads, compiles and launches the program again with the last
+    launch arguments (or the ones the request sends), empty history and
+    the same breakpoints (P4 leftovers, 2026-11-13). Tests: the restart
+    tests of `adapter_test.zig`.
 
 ### Outstanding
 
 - [ ] **P4 leftovers.**
-  - `restart` (§6.5) is not served. It needs the host to hand the
-    adapter a fresh VM, which `Host` cannot do yet.
   - Host functions without a pure or effect flag are barriers too (§6.2);
     that arrives with the embedded API (P6).
   - A barrier takes a keyframe at the next capturable prologue, so a
@@ -1002,6 +1006,20 @@ live VM and empty history. It is not a restore of the oldest keyframe,
 which may not be the start of the program. Embedded sessions report
 `supportsRestartRequest: false`.
 
+As built (2026-11-13): the adapter asks its host to rebuild the VM in
+place (`Host.renew`). A host without it reports `supportsRestartRequest:
+false` and refuses the request, which is how embedded sessions stay out.
+`mahina dap` builds a new VM first, so a failure leaves the old one, and
+then replaces the system and `aio` host behind it, so no file, process or
+job of the old run reaches the new one. A `restart` while the program is
+stopped or running ends that run as `terminate` would, without `exited`
+or `terminated`; one after the program has ended starts it again. The
+program is read and compiled again, so edits take effect, and the run
+uses the last launch arguments unless the request sends its own. The
+breakpoints are kept with their ids; one that now binds elsewhere gets a
+`breakpoint` event with reason `changed`. A restart that cannot start the
+program (no VM, or it no longer compiles) fails and sends `terminated`.
+
 ### 6.6 Latency
 
 A reverse operation that cannot keep running the current scratch VM
@@ -1236,8 +1254,8 @@ text and the VM's configuration, so the same adapter runs under
   conditional and hit-conditional breakpoints, `supportsEvaluateForHovers`,
   `supportsSteppingGranularity`, `supportsTerminateRequest`,
   `supportsExceptionInfoRequest`, `supportsStepBack`,
-  `supportsLoadedSourcesRequest` and the two exception filters.
-  `supportsRestartRequest` waits for `restart` (P4 leftovers).
+  `supportsLoadedSourcesRequest` and the two exception filters, plus
+  `supportsRestartRequest` when the host can rebuild the VM (§6.5).
 - **Sources.** A frame of a chunk that names a file carries its `path`. A
   chunk whose name is not a file (`=name`, `[string ...]`, `<...>`)
   carries a `sourceReference` instead, and `source` serves its text;

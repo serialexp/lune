@@ -118,9 +118,19 @@ pub const Host = struct {
     /// stdin, working directory. Null when done, else why it was refused.
     /// `program` is the resolved path.
     configure: *const fn (ctx: *anyopaque, vm: *Vm, cfg: LaunchConfig) ?[]const u8,
+    /// For `restart` (§6.5): rebuild `vm` in place as a fresh, idle VM, and
+    /// drop whatever the host keeps for the old run, so `configure` can
+    /// apply a launch configuration to it again. Null when done, else why
+    /// it could not, leaving `vm` as it was. A host that leaves this null
+    /// does not offer `restart`.
+    renew: ?*const fn (ctx: *anyopaque, vm: *Vm) ?[]const u8 = null,
 };
 
 const Context = enum { idle, running, stopped };
+
+/// A `restart` the adapter serves once the run has unwound: the request's
+/// seq, and its new launch arguments as JSON (owned), if it sent any.
+const PendingRestart = struct { seq: i64, args: ?[]u8 };
 
 const Command = enum {
     initialize,
@@ -145,6 +155,7 @@ const Command = enum {
     reverseContinue,
     loadedSources,
     source,
+    restart,
 };
 
 /// How the program is compiled, here and again when a keyframe restores it.
@@ -253,6 +264,14 @@ pub const Adapter = struct {
     fault_reported: bool = false,
     /// The client ended the program at its end stop.
     client_ended: bool = false,
+    /// The launch arguments as JSON (owned): what a `restart` without
+    /// arguments of its own relaunches with.
+    launch_args: ?[]u8 = null,
+    /// A `restart` request waiting for the run to unwind.
+    pending_restart: ?PendingRestart = null,
+    /// `breakpoint` events are held back: a restart reports only the
+    /// bindings it changed.
+    quiet_breakpoints: bool = false,
 
     /// Build the adapter in place (the session points back at it, so it must
     /// not move) and attach to `vm`, which must be idle.
@@ -282,6 +301,8 @@ pub const Adapter = struct {
         self.vm.err = null;
         self.session.detach();
         if (self.program) |*p| p.deinit(self.gpa);
+        if (self.launch_args) |b| self.gpa.free(b);
+        if (self.pending_restart) |r| if (r.args) |b| self.gpa.free(b);
         self.out.pending.deinit(self.gpa);
         self.err.pending.deinit(self.gpa);
         self.arena.deinit();
@@ -294,6 +315,10 @@ pub const Adapter = struct {
         self.host.watch(self.host.ctx, &self.session);
         defer self.host.watch(self.host.ctx, null);
         while (!self.done) {
+            if (self.pending_restart != null) {
+                self.relaunch();
+                continue;
+            }
             if (self.launched and self.configured and !self.ran) {
                 self.runProgram();
                 continue;
@@ -326,7 +351,94 @@ pub const Adapter = struct {
         }
         if (self.client_ended) status = 0;
         self.flushOutput();
+        // A restart unwound the run: the session goes on with a new one.
+        if (self.pending_restart != null) return;
         self.event("exited", types.ExitedEvent{ .exitCode = status });
+        self.event("terminated", {});
+    }
+
+    /// Serve the pending `restart` (§6.5): the old run has unwound. The
+    /// host rebuilds the VM, the program is read and compiled again (so
+    /// edits since the launch take effect), and the run starts over with
+    /// empty history and the same breakpoints. On failure the request
+    /// fails and the session ends.
+    fn relaunch(self: *Adapter) void {
+        const pending = self.pending_restart.?;
+        self.pending_restart = null;
+        _ = self.arena.reset(.retain_capacity);
+        const req: wire.Request = .{ .seq = pending.seq, .command = "restart", .arguments = null };
+        // The client's new launch arguments replace the old ones.
+        if (pending.args) |text| {
+            if (self.launch_args) |old| self.gpa.free(old);
+            self.launch_args = text;
+        }
+        self.restartRun(req) catch {
+            self.fail(req, "out of memory") catch {};
+            self.ran = true;
+            self.event("terminated", {});
+        };
+    }
+
+    fn restartRun(self: *Adapter, req: wire.Request) Allocator.Error!void {
+        const a = self.arena.allocator();
+        const cfg_value = std.json.parseFromSliceLeaky(std.json.Value, a, self.launch_args.?, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Written by `launch` or taken from the client's `restart`.
+            else => return self.failRestart(req, "restart: the arguments are malformed"),
+        };
+        const cfg = wire.decodeArgs(LaunchConfig, a, .{ .seq = req.seq, .command = "launch", .arguments = cfg_value }) catch
+            return self.failRestart(req, "restart: the arguments are malformed");
+
+        var before: std.ArrayList(Breakpoint) = .empty;
+        defer before.deinit(self.gpa);
+        self.session.breakpointViews(&before) catch return error.OutOfMemory;
+        self.session.release();
+        if (self.program) |*p| p.deinit(self.gpa);
+        self.program = null;
+        self.vm.out = null;
+        self.vm.err = null;
+        if (self.host.renew.?(self.host.ctx, self.vm)) |why| {
+            // The old VM stays, idle, but its program is gone.
+            self.session.adopt(self.vm);
+            return self.failRestart(req, why);
+        }
+        self.vm.out = &self.out.writer;
+        self.vm.err = &self.err.writer;
+        self.session.adopt(self.vm);
+        self.launched = false;
+        self.ran = false;
+        self.recording = false;
+        self.in_history = false;
+        self.end_err = null;
+        self.fault_reported = false;
+        self.client_ended = false;
+        self.exit_code = 0;
+
+        self.quiet_breakpoints = true;
+        const why = self.prepare(cfg) catch |e| {
+            self.quiet_breakpoints = false;
+            return e;
+        };
+        self.quiet_breakpoints = false;
+        if (why) |w| return self.failRestart(req, w);
+        // Only the bindings that changed (the program may have been edited).
+        var after: std.ArrayList(Breakpoint) = .empty;
+        defer after.deinit(self.gpa);
+        self.session.breakpointViews(&after) catch return error.OutOfMemory;
+        for (after.items) |bp| {
+            const same = for (before.items) |old| {
+                if (old.id == bp.id) break std.meta.eql(old, bp);
+            } else false;
+            if (!same) self.event("breakpoint", types.BreakpointEvent{ .reason = "changed", .breakpoint = self.toBreakpoint(bp) });
+        }
+        try self.respond(req, {});
+    }
+
+    /// A restart that could not start the program: the request fails, and
+    /// the session ends, since there is nothing left to debug.
+    fn failRestart(self: *Adapter, req: wire.Request, why: []const u8) Allocator.Error!void {
+        try self.fail(req, why);
+        self.ran = true;
         self.event("terminated", {});
     }
 
@@ -407,6 +519,7 @@ pub const Adapter = struct {
 
     fn onBreakpointChanged(ctx: *anyopaque, _: *Session, bp: Breakpoint) void {
         const self: *Adapter = @ptrCast(@alignCast(ctx));
+        if (self.quiet_breakpoints) return;
         self.event("breakpoint", types.BreakpointEvent{ .reason = "changed", .breakpoint = self.toBreakpoint(bp) });
     }
 
@@ -522,7 +635,7 @@ pub const Adapter = struct {
         };
         // What a running program cannot serve (§8.1).
         if (ctx == .running) switch (cmd) {
-            .setBreakpoints, .setExceptionBreakpoints, .threads, .pause, .disconnect, .terminate, .configurationDone => {},
+            .setBreakpoints, .setExceptionBreakpoints, .threads, .pause, .disconnect, .terminate, .configurationDone, .restart => {},
             else => {
                 try self.fail(req, "the program is running");
                 return null;
@@ -545,6 +658,7 @@ pub const Adapter = struct {
             .loadedSources => try self.loadedSources(req),
             .source => try self.sourceText(req),
             .disconnect, .terminate => return self.end(req, ctx),
+            .restart => return self.restart(req, ctx),
             .@"continue", .next, .stepIn, .stepOut, .stepBack, .reverseContinue, .stackTrace, .scopes, .variables, .evaluate, .exceptionInfo => {
                 if (ctx != .stopped) {
                     try self.fail(req, if (self.ran) "the program has ended" else "the program is not running");
@@ -561,30 +675,71 @@ pub const Adapter = struct {
         const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch Args{};
         self.lines_from_1 = args.linesStartAt1;
         self.columns_from_1 = args.columnsStartAt1;
-        try self.respond(req, types.Capabilities{});
+        try self.respond(req, types.Capabilities{ .supportsRestartRequest = self.host.renew != null });
         self.event("initialized", {});
     }
 
     fn launch(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!void {
         if (self.launched or ctx != .idle) return self.fail(req, "the program was already launched");
+        const cfg = wire.decodeArgs(LaunchConfig, self.arena.allocator(), req) catch return self.fail(req, "launch: the arguments are malformed");
+        if (try self.prepare(cfg)) |why| return self.fail(req, why);
+        // Kept for a `restart` that sends no arguments of its own.
+        const text = try std.json.Stringify.valueAlloc(self.gpa, req.arguments orelse std.json.Value{ .object = .empty }, .{});
+        if (self.launch_args) |old| self.gpa.free(old);
+        self.launch_args = text;
+        try self.respond(req, {});
+    }
+
+    /// `restart` (§6.5): end the run however it is held, then start it over
+    /// (`relaunch`, once it has unwound). Only after `launch`, and only when
+    /// the host can rebuild the VM.
+    fn restart(self: *Adapter, req: wire.Request, ctx: Context) Allocator.Error!?Resume {
+        if (self.host.renew == null) {
+            try self.fail(req, "restart: this host cannot restart the program");
+            return null;
+        }
+        if (!self.launched or self.pending_restart != null) {
+            try self.fail(req, "restart: the program was not launched");
+            return null;
+        }
+        if (ctx == .idle and !self.ran) {
+            try self.fail(req, "restart: the program has not started");
+            return null;
+        }
+        // Kept past this message, whose arena is reset at the next one.
+        const Args = struct { arguments: ?std.json.Value = null };
+        const args = wire.decodeArgs(Args, self.arena.allocator(), req) catch Args{};
+        const text = if (args.arguments) |v| try std.json.Stringify.valueAlloc(self.gpa, v, .{}) else null;
+        self.pending_restart = .{ .seq = req.seq, .args = text };
+        switch (ctx) {
+            .stopped => return .terminate,
+            .running => self.session.requestTerminate(),
+            .idle => {},
+        }
+        return null;
+    }
+
+    /// Resolve, configure and compile the program `cfg` names, and arm its
+    /// run. Null when ready, else why not (diagnostics are on stderr).
+    fn prepare(self: *Adapter, cfg_in: LaunchConfig) Allocator.Error!?[]const u8 {
         const a = self.arena.allocator();
-        var cfg = wire.decodeArgs(LaunchConfig, a, req) catch return self.fail(req, "launch: the arguments are malformed");
-        const given = cfg.program orelse return self.fail(req, "launch needs a `program`");
+        var cfg = cfg_in;
+        const given = cfg.program orelse return "launch needs a `program`";
         const path = if (cfg.cwd != null and !std.fs.path.isAbsolute(given))
             try std.fs.path.join(a, &.{ cfg.cwd.?, given })
         else
             given;
         cfg.program = path;
         const budget = if (cfg.historyBudget) |b|
-            parseBytes(b) orelse return self.fail(req, "launch: `historyBudget` is not a size such as \"1GB\"")
+            parseBytes(b) orelse return "launch: `historyBudget` is not a size such as \"1GB\""
         else
             debug.history.default_budget;
-        if (self.host.configure(self.host.ctx, self.vm, cfg)) |why| return self.fail(req, why);
+        if (self.host.configure(self.host.ctx, self.vm, cfg)) |why| return why;
         const source = self.host.read_file(self.host.ctx, self.gpa, path) orelse
-            return self.fail(req, try std.fmt.allocPrint(a, "cannot read {s}", .{path}));
+            return try std.fmt.allocPrint(a, "cannot read {s}", .{path});
         if (self.compile(path, source)) |why| {
             self.emitText("stderr", why);
-            return self.fail(req, "the program does not compile; see the output");
+            return "the program does not compile; see the output";
         }
         const program = &self.program.?;
         self.step_back_in = if (cfg.stepBackMode) |m| std.mem.eql(u8, m, "in") else false;
@@ -604,7 +759,7 @@ pub const Adapter = struct {
             self.session.requestPause();
         }
         self.launched = true;
-        try self.respond(req, {});
+        return null;
     }
 
     /// Parse and compile `source` as the program. Null on success, else the

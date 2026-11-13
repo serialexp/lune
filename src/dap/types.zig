@@ -23,6 +23,8 @@ pub const Capabilities = struct {
     supportsExceptionInfoRequest: bool = true,
     supportsStepBack: bool = true,
     supportsLoadedSourcesRequest: bool = true,
+    /// Only when the host can rebuild the VM (`Host.renew`).
+    supportsRestartRequest: bool = false,
     exceptionBreakpointFilters: []const ExceptionFilter = &exception_filters,
 };
 

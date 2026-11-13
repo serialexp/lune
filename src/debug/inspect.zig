@@ -174,6 +174,15 @@ pub const Inspector = struct {
         self.sources.deinit(self.gpa);
     }
 
+    /// Forget the run (a restart): every reference, the sources held, and
+    /// that it ended. References keep counting up, so one from the old run
+    /// never names something new.
+    pub fn reset(self: *Inspector) void {
+        self.clear();
+        self.sources.clearRetainingCapacity();
+        self.ended = false;
+    }
+
     /// Forget every reference: the program resumes.
     pub fn clear(self: *Inspector) void {
         const len: u32 = @intCast(self.handles.items.len);
