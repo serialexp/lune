@@ -218,7 +218,23 @@ pub const MatchState = struct {
         }
     }
 
-    /// `matchbracketclass(c, p, ec)` — `p` at the `[`, `ec` at the closing `]`.
+    /// A set holds code points: a literal or range endpoint written outside
+    /// ASCII (`[é]`, `[а-я]`) is one item, so `[^\n]` matches `…` whole and
+    /// `[^é]` does not match `é`. A `%x` class inside a set stays ASCII
+    /// (`inClass`). Is subject code point `c` in the set at `[p0, ec]`?
+    fn inSet(self: *const MatchState, c: u32, p0: usize, ec: usize) bool {
+        return if (c < 0x80) self.matchBracket(@intCast(c), p0, ec) else self.matchBracketCp(c, p0, ec);
+    }
+
+    /// `matchbracketclass(c, p, ec)` for an ASCII subject byte `c` — `p` at
+    /// the `[`, `ec` at the closing `]`. Lua's byte loop, the hot path: it is
+    /// exact while every item and range end it reads starts with an ASCII
+    /// byte, and a member written outside ASCII puts a byte ≥ 0x80 at one of
+    /// those (an escaped one leaves its continuation bytes there), so on
+    /// the first such byte it reads the set again by code point. An ASCII
+    /// item that matched before then decided it already. `singleMatch` and
+    /// `countRun` inline it: LLVM keeps it a call on its own, and as one
+    /// str_gmatch ran 12% more instructions.
     fn matchBracket(self: *const MatchState, c: u8, p0: usize, ec: usize) bool {
         const pat = self.pat;
         var sig = true;
@@ -233,14 +249,111 @@ pub const MatchState = struct {
             if (pat[p] == l_esc) {
                 p += 1;
                 if (matchClass(c, pat[p])) return sig;
+            } else if (pat[p] >= 0x80) {
+                return self.matchBracketCp(c, p0, ec);
             } else if (pat[p + 1] == '-' and p + 2 < ec) {
                 p += 2;
+                if (pat[p] >= 0x80) return self.matchBracketCp(c, p0, ec);
                 if (pat[p - 2] <= c and c <= pat[p]) return sig;
             } else if (pat[p] == c) {
                 return sig;
             }
         }
         return !sig;
+    }
+
+    /// `matchbracketclass` by code point: for a subject code point outside
+    /// ASCII, and for a set with a member outside ASCII. Out of line, so the
+    /// byte loop stays small enough to inline into `countRun`.
+    noinline fn matchBracketCp(self: *const MatchState, c: u32, p0: usize, ec: usize) bool {
+        const pat = self.pat;
+        var sig = true;
+        var p = p0 + 1;
+        if (pat[p] == '^') {
+            sig = false;
+            p += 1; // skip the '^'
+        }
+        while (p < ec) {
+            if (pat[p] == l_esc) {
+                const item = self.setCp(p + 1, ec);
+                p += 1 + item.len;
+                if (inClass(c, item.cp)) return sig;
+            } else {
+                const lo = self.setCp(p, ec);
+                p += lo.len;
+                if (p + 1 < ec and pat[p] == '-') {
+                    const hi = self.setCp(p + 1, ec);
+                    p += 1 + hi.len;
+                    if (lo.cp <= c and c <= hi.cp) return sig;
+                } else if (lo.cp == c) {
+                    return sig;
+                }
+            }
+        }
+        return !sig;
+    }
+
+    /// A code point no subject holds, above every one that does. A byte in a
+    /// set that does not start a whole UTF-8 sequence before the `]` decodes
+    /// to it (the pattern is not guaranteed valid UTF-8, see `classEnd`): as a
+    /// literal it matches nothing, as a range's start nothing, and as a
+    /// range's end everything from the start up (as Lua's byte compare does
+    /// for the same byte).
+    const no_cp: u32 = std.math.maxInt(u32);
+
+    const SetItem = struct { cp: u32, len: usize };
+
+    /// The code point of the set item at pattern offset `q` (before `ec`, the
+    /// closing `]`) and its width in bytes.
+    fn setCp(self: *const MatchState, q: usize, ec: usize) SetItem {
+        const b = self.pat[q];
+        if (b < 0x80) return .{ .cp = b, .len = 1 };
+        const bad: SetItem = .{ .cp = no_cp, .len = 1 };
+        const n: usize = std.unicode.utf8ByteSequenceLength(b) catch return bad;
+        if (q + n > ec) return bad;
+        const cp = std.unicode.utf8Decode(self.pat[q .. q + n]) catch return bad;
+        return .{ .cp = cp, .len = n };
+    }
+
+    /// `%x` inside a set, for subject code point `c`. A class letter tests
+    /// ASCII only, so a code point outside ASCII is in no class and in every
+    /// complement (`[^%a]` and `[%A]` match `é`). Any other escaped item is a
+    /// literal.
+    fn inClass(c: u32, cl: u32) bool {
+        if (cl >= 0x80) return c == cl;
+        if (c < 0x80) return matchClass(@intCast(c), @intCast(cl));
+        // 0x80 carries no class bits, like every code point outside ASCII.
+        return matchClass(0x80, @intCast(cl));
+    }
+
+    /// `%f[set]` at subject offset `s`: the code point before `s` is not in
+    /// the set and the one at `s` is (the subject's ends read as code point
+    /// 0, as Lua's `'\0'`). Out of line, so `match` stays small.
+    noinline fn atFrontier(self: *const MatchState, s: usize, p: usize, ec: usize) bool {
+        const src = self.src;
+        // Back over continuation bytes to the code point that ends at `s`.
+        const prev: u32 = if (s == 0) 0 else blk: {
+            var b = s - 1;
+            while (b > 0 and (src[b] & 0xC0) == 0x80) b -= 1;
+            break :blk self.subjectCp(b);
+        };
+        const cur: u32 = if (s < src.len) self.subjectCp(s) else 0;
+        return !self.inSet(prev, p, ec) and self.inSet(cur, p, ec);
+    }
+
+    /// Is the code point outside ASCII at subject offset `s` in the set?
+    /// Out of line, so the ASCII paths of `singleMatch` and `countRun` keep
+    /// their size.
+    noinline fn wideInSet(self: *const MatchState, s: usize, p: usize, ec: usize) bool {
+        return self.matchBracketCp(self.subjectCp(s), p, ec);
+    }
+
+    /// The code point at subject offset `s < src.len`. `src` is valid UTF-8
+    /// (S-B); `catch` keeps it total.
+    fn subjectCp(self: *const MatchState, s: usize) u32 {
+        const b = self.src[s];
+        if (b < 0x80) return b;
+        return std.unicode.utf8Decode(self.src[s .. s + self.seqLen(s)]) catch no_cp;
     }
 
     /// Byte width of the UTF-8 code point starting at subject offset `s` (S-D).
@@ -261,18 +374,22 @@ pub const MatchState = struct {
     /// `singlematch(s, p, ep)` — does the single pattern item at `[p, ep)` match
     /// the code point at subject offset `s`? (S-D: takes a subject offset, not a
     /// pre-read byte, so the literal arm can compare a whole multibyte sequence.)
-    /// `.` matches any one code point; a `%`-class / bracket set matches exactly
-    /// one **ASCII** byte — the `src[s] < 0x80` guard is load-bearing, not an
-    /// optimization: without it a UTF-8 continuation/lead byte (≥0x80) would
-    /// wrongly satisfy a *complement* class (`%A`/`%D`/`%S`, `[^…]`), which test
-    /// `!isAlphabetic(b)` etc. and so return true for a high byte.
+    /// `.` matches any one code point; a `%`-class matches exactly one **ASCII**
+    /// byte — the `src[s] < 0x80` guard is load-bearing, not an optimization:
+    /// without it a UTF-8 continuation/lead byte (≥0x80) would wrongly satisfy
+    /// a *complement* class (`%A`/`%D`/`%S`), which tests `!isAlphabetic(b)`
+    /// etc. and so returns true for a high byte. A bracket set matches one
+    /// whole code point (`matchBracket`).
     fn singleMatch(self: *const MatchState, s: usize, p: usize, ep: usize) bool {
         if (s >= self.src.len) return false;
         const c = self.src[s];
         return switch (self.pat[p]) {
             '.' => true,
             l_esc => c < 0x80 and matchClass(c, self.pat[p + 1]),
-            '[' => c < 0x80 and self.matchBracket(c, p, ep - 1),
+            '[' => if (c < 0x80)
+                @call(.always_inline, matchBracket, .{ self, c, p, ep - 1 })
+            else
+                self.wideInSet(s, p, ep - 1),
             // Doc 29 A2: a 1-byte literal item is a single compare (the
             // overwhelmingly common case); multibyte items keep the slice
             // compare. Identical semantics — litEq on a 1-byte item is
@@ -293,17 +410,17 @@ pub const MatchState = struct {
     }
 
     /// Byte width consumed by a *successful* `singleMatch` of the item at `p`
-    /// starting at `s`. `.` consumes the whole subject code point; a class/
-    /// bracket consume exactly one byte (the `singleMatch` guard proved it
-    /// ASCII); a *valid* literal item consumes its own byte length (doc 29 A3
+    /// starting at `s`. `.` and a bracket set consume the whole subject code
+    /// point; a class consumes exactly one byte (the `singleMatch` guard proved
+    /// it ASCII); a *valid* literal item consumes its own byte length (doc 29 A3
     /// — byte-equality of valid UTF-8 proves equal encoded width, so no
     /// re-decode). Carve-out (doc 29 review M3): a malformed 1-byte item with
     /// a high lead byte (`classEnd`'s degraded-tail case) keeps the subject-
     /// width `seqLen` so the defensive boundary-alignment contract holds.
     fn matchWidth(self: *const MatchState, s: usize, p: usize, ep: usize) usize {
         return switch (self.pat[p]) {
-            l_esc, '[' => 1,
-            '.' => self.seqLen(s),
+            l_esc => 1,
+            '.', '[' => self.seqLen(s),
             else => blk: {
                 const w = ep - p;
                 if (w == 1 and self.pat[p] >= 0x80) break :blk self.seqLen(s);
@@ -412,8 +529,17 @@ pub const MatchState = struct {
                 return cur;
             },
             '[' => {
-                while (cur < src.len and src[cur] < 0x80 and
-                    self.matchBracket(src[cur], p, ep - 1)) cur += 1;
+                // A set matches whole code points; ASCII ones are one byte.
+                while (cur < src.len) {
+                    const b = src[cur];
+                    if (b < 0x80) {
+                        if (!@call(.always_inline, matchBracket, .{ self, b, p, ep - 1 })) break;
+                        cur += 1;
+                    } else {
+                        if (!self.wideInSet(cur, p, ep - 1)) break;
+                        cur += self.seqLen(cur);
+                    }
+                }
                 return cur;
             },
             else => {
@@ -512,10 +638,7 @@ pub const MatchState = struct {
                                 p += 2;
                                 if (p >= pat.len or pat[p] != '[') return error.MissingFrontierSet;
                                 const ep = try self.classEnd(p);
-                                const prev: u8 = if (s == 0) 0 else src[s - 1];
-                                const cur: u8 = if (s < src.len) src[s] else 0;
-                                if (self.matchBracket(prev, p, ep - 1) or
-                                    !self.matchBracket(cur, p, ep - 1)) return null;
+                                if (!self.atFrontier(s, p, ep - 1)) return null;
                                 p = ep;
                                 continue; // goto init
                             },
@@ -857,15 +980,12 @@ test "S-D: anchors, %b, and back-references with multibyte" {
 }
 
 test "S-D: %f frontier classifies a multibyte char by its (non-ASCII) bytes" {
-    // `%f` is the one matcher path that feeds subject bytes to an ASCII bracket
-    // set WITHOUT the `singleMatch` `< 0x80` guard — deliberately: it is
-    // zero-width (consumes nothing, so it can never split a code point) and is a
-    // byte-for-byte port of Lua 5.4's frontier (`prev = src[s-1]`, `cur = src[s]`).
-    // Under mahina's ASCII-only classes a multibyte char is NOT an ASCII letter, so
-    // every one of its bytes reads as `%A` (non-alpha). The frontier therefore
-    // fires entering a multibyte char from an ASCII letter — consistent with the
-    // documented "classes stay ASCII" rule, not a leak of the guard. Pinned so the
-    // decision is explicit.
+    // `%f` tests the code points either side of the boundary against its set
+    // (Lua 5.4 tests the bytes `src[s-1]` and `src[s]`). Under mahina's
+    // ASCII-only classes a multibyte char is NOT an ASCII letter, so inside a
+    // set it reads as `%A` (non-alpha). The frontier therefore fires entering a
+    // multibyte char from an ASCII letter — consistent with the documented
+    // "classes stay ASCII" rule. Pinned so the decision is explicit.
     // 'a' then a frontier INTO a non-ASCII-alpha region (the 'é'): fires, so the
     // zero-width match ends right after the 'a' (byte 1).
     try testing.expectEqual(@as(?[2]usize, .{ 0, 1 }), try firstMatch("aé", "a%f[%A]"));
@@ -873,6 +993,95 @@ test "S-D: %f frontier classifies a multibyte char by its (non-ASCII) bytes" {
     try testing.expectEqual(@as(?[2]usize, null), try firstMatch("ab", "a%f[%A]"));
     // Symmetric: a frontier INTO ASCII-alpha fires at the boundary after the 'é'.
     try testing.expectEqual(@as(?[2]usize, .{ 2, 3 }), try firstMatch("éb", "%f[%a]%a"));
+    // A set member outside ASCII: the frontier sees whole code points, so the
+    // boundary between two é's (bytes C3 A9 C3 A9) is not one into or out of é.
+    try testing.expectEqual(@as(?[2]usize, .{ 1, 1 }), try firstMatch("aéé", "%f[é]"));
+    try testing.expectEqual(@as(?[2]usize, .{ 5, 5 }), try firstMatch("aééb", "%f[^é]"));
+}
+
+test "S-D: a bracket set matches one whole code point" {
+    // A complement set matches a character outside ASCII whole: `[^\n]*` reads
+    // a line holding "…" (E2 80 A6) instead of stopping at its first byte.
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 6 }), try firstMatch("x…y\nz", "[^\n]*\n"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 5 }), try firstMatch("x…y", "^[^\n]+$"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 2 }), try firstMatch("é", "[^,]"));
+    // A member written outside ASCII is one item, literal or range endpoint.
+    try testing.expectEqual(@as(?[2]usize, .{ 1, 3 }), try firstMatch("aé", "[é]"));
+    try testing.expectEqual(@as(?[2]usize, null), try firstMatch("é", "[^é]"));
+    try testing.expectEqual(@as(?[2]usize, .{ 4, 5 }), try firstMatch("ééa", "[^é]+"));
+    try testing.expectEqual(@as(?[2]usize, .{ 1, 5 }), try firstMatch("xбя!", "[а-я]+"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 5 }), try firstMatch("é€a", "[é€]+"));
+    // An escaped member outside ASCII is a literal too.
+    try testing.expectEqual(@as(?[2]usize, .{ 1, 3 }), try firstMatch("aé", "[%é]"));
+    // A multibyte item is read whole before looking for a range's '-': after a
+    // range ending in one, or after an escaped one, a '-' is a literal member
+    // (a byte at a time, the continuation byte would start a range instead).
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 1 }), try firstMatch("-", "[a-é-z]"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 1 }), try firstMatch("-", "[%é-z]"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 1 }), try firstMatch("z", "[%é-z]"));
+    // A positive ASCII set stops before a character outside ASCII.
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 2 }), try firstMatch("abé", "[a-z]+"));
+    // Classes inside a set stay ASCII: é is in no class and in every complement.
+    try testing.expectEqual(@as(?[2]usize, null), try firstMatch("é", "[%a]"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 2 }), try firstMatch("é", "[^%a]"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 2 }), try firstMatch("é", "[%A]"));
+    // Lazy and optional quantifiers step by the same whole code point.
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 6 }), try firstMatch("é€x", "[^x]-x"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 3 }), try firstMatch("éx", "[^,]?x"));
+}
+
+test "S-D: set membership of an ASCII byte: the byte loop agrees with the code-point loop" {
+    // `matchBracket` reads a set a byte at a time and hands over to
+    // `matchBracketCp` at its first byte outside ASCII; for every ASCII byte
+    // the two must agree, whatever the set holds.
+    const sets = [_][]const u8{
+        // ASCII only: the byte loop decides alone.
+        "[^,]", "[a-c]", "[^a-c]", "[.a]", "[%a_]", "[^%s%d]",
+        "[]]",  "[^]]",  "[a-]",   "[-a]", "[%]]",  "[%-x]",
+        // A member outside ASCII, as a literal, a range end or escaped.
+        "[é]", // literal
+        "[^é]", // complement
+        "[aé]", // after an ASCII member
+        "[éa]", // before one
+        "[a-é]", // range end
+        "[é-z]", // range start
+        "[a-é-z]", // a '-' after a range ending in one
+        "[%é-z]", // escaped, then a literal '-'
+        "[^%é-z]", // the same, complemented
+        "[€a-c]", // three bytes, before a range
+        "[a-c€]", // after one
+        "[а-я0-9]", // a range of two-byte code points
+        // Bytes that are not whole UTF-8 sequences.
+        "[\xC3]",
+        "[^\xC3]",
+        "[a-\xC3]",
+        "[\xC3-z]",
+        "[%\xC3z]",
+        "[x\xA9-z]",
+    };
+    for (sets) |set| {
+        const ms = MatchState.init(&.{}, set); // set membership reads only `pat`
+        const ec = (try ms.classEnd(0)) - 1;
+        var c: u8 = 0;
+        while (c < 0x80) : (c += 1) {
+            const want = ms.matchBracketCp(c, 0, ec);
+            if (ms.matchBracket(c, 0, ec) != want) {
+                std.debug.print("set {s}: byte 0x{x} want {}\n", .{ set, c, want });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "S-D: a set member that is not a whole UTF-8 sequence matches nothing" {
+    // Defensive, like the classEnd tail test below: a lone lead byte in a set
+    // must not match the code point of the same value (U+00C3, "Ã").
+    try testing.expectEqual(@as(?[2]usize, null), try firstMatch("Ã", "[\xC3]"));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 2 }), try firstMatch("Ã", "[^\xC3]"));
+    // As a range's end it reaches past every code point, as Lua's byte compare
+    // does for ASCII; as a range's start it excludes everything.
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 3 }), try firstMatch("bÃ", "[a-\xC3]+"));
+    try testing.expectEqual(@as(?[2]usize, null), try firstMatch("bÃz", "[\xC3-z]"));
 }
 
 // ---------------------------------------------------------------------------
@@ -942,6 +1151,10 @@ test "doc 29 A4: countRun equals the old loop for every item kind" {
         .{ .src = "%%%a", .pat = "%%" }, // escaped '%'
         .{ .src = "qqqx", .pat = "%q" }, // escaped plain letter
         .{ .src = "abc,def", .pat = "[^,]" }, // bracket complement
+        .{ .src = "x…y,é", .pat = "[^,]" }, // complement over multibyte code points
+        .{ .src = "ééaé", .pat = "[é]" }, // multibyte set member
+        .{ .src = "аб я", .pat = "[а-я]" }, // multibyte range
+        .{ .src = "abé", .pat = "[a-z]" }, // positive ASCII set stops at multibyte
         .{ .src = "a-b-c", .pat = "[a-c-]" }, // bracket with range + literal '-'
         .{ .src = "", .pat = "%d" }, // empty subject
         .{ .src = "ééé", .pat = "%A" }, // complement class over pure multibyte (never matches: <0x80 guard)

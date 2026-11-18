@@ -2,6 +2,17 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Patterns (noted 2026-11-19)
+
+- [ ] **`gmatch` and `gsub` take an empty match where the last match
+      ended, as Lua 5.3 does.** `("a\nb\n"):gmatch("[^\n]*")` yields
+      `"a"`, `""`, `"b"`, `""`, `""` and `("abc"):gsub("%w*", "-")` gives `--`;
+      Lua 5.4 skips an empty match at the end of the previous one
+      (`lastmatch` in `lstrlib.c`) and gives `"a"`, `"b"`, `""` and `-`.
+      Neither `differences-from-lua.md` nor the tests say which is
+      meant. Found fixing the negated-set bug (`string.zig` ~1484, the
+      empty-match step).
+
 ## CRITICAL: the step count differs between tiers (doc 86 §6.1)
 
 - [ ] **Critical — native and tier-1a code do not count steps.** Only the
