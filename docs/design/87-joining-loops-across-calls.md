@@ -10,7 +10,7 @@ board row (`loop_ring`, `loop_ring_16`). Phase 0 landed on 2026-11-12 as
 the glue census (§8 follow-up), and §10.2 has the counts Q4 was waiting
 for. Still open: Q2's choice between (R-a) and (R-b), and Q4's answer.
 Owner: Bart
-Last updated: 2026-11-12
+Last updated: 2026-12-08
 
 ## Implementation status
 
@@ -45,11 +45,18 @@ inside them is checked.
   chain is driven, and the loop lane (`Vm.enterLoopLane`).
   `loop_ring` 150.7 M → 113.1 M instructions (−25.0%), `loop_ring_16`
   457.1 M → 306.5 M (−32.9%).
-- [x] **Phase 0 — the glue census** (§8, follow-up of 2026-11-12). What
+- [x] **Phase 0 — the glue census** (§8, follow-up of 2026-11-12,
+  refreshed 2026-12-08 after doc 88 + string `==` + `nsieve-bit-fp`). What
   tier 0 does between one loop's trace and the next, counted in a
   `-Djit-debug` build under `--glue-census`, and tabulated over the board
   by `just glue-census`. It replaces the counters §8 first listed, which
   count machinery Phases 1 and 2 have yet to build and land with them.
+- [x] **Review round** (2026-12-08). All six §11 claims checked against
+  the current source; findings recorded in §11 (catches: dynamic
+  `all_results` arg spans break adjacency even for non-vararg callees;
+  cross-proto frame rewrite must update or invalidate `frame.code_cache`;
+  `NativeSeedCtx.proto` and `ExecState` reload on frame change; `u16`
+  slots fit via a `caller_base_shift` on `TraceCode` with coarse deopt).
 
 ### Outstanding
 
@@ -59,12 +66,10 @@ inside them is checked.
   reused; §10.1 says what (R-c) would and would not leave behind.
 - [ ] **Q4 — v1 scope** (§7). Bart, 2026-11-11: not enough information.
   §10.1 lists the counts that would answer it; §10.2 has them
-  (2026-11-12), with three things §7 does not settle. Waiting for Bart.
+  (2026-11-12, refreshed 2026-12-08), with four things §7 does not
+  settle. Waiting for Bart.
 - [ ] **Whether the census stays jit-debug only** (§8 follow-up): the
   alternative is counters in every build behind a runtime flag.
-- [ ] **Review round.** §11 lists the claims this draft makes from
-  reading, not from running; each needs a check against the source
-  before the phase that leans on it.
 - [ ] **Seam, left open** (§5.6 follow-up, "What the trim leaves"): a
   lean arm for the exits of `while`, `repeat` and generic `for` loops,
   and whether the patched entry's bar of 8 iterations should move now
@@ -861,23 +866,112 @@ Three things the counts raise that §7 does not settle:
   nest docs 15, 16 and 47 own. It is listed here because the census
   measures it and it is the larger number.
 
-## 11. Claims a review round should verify
+### 10.3 Refreshed census, 2026-12-08 (post-doc 88, string `==`, `nsieve-bit-fp`)
 
-These come from reading the source, not from an experiment:
+`just glue-census` on `7505d3cf` (all 69 board rows, now including the
+three doc 88 `resident_*` rows and `records_script`'s `count` loop):
 
-- A callee's window starts where its caller's ends for every non-vararg
-  call, not only for the self-calls `nativeFrameMotionAssert` checks.
-- `loop_done_linked` commits the final iteration for a child that is not
-  a doc 15 continuation.
-- Nothing a call or a return does in tier 0 is missing from the list
-  "frame fields, `call_seq`, `tick`, region context" (hot-call counters,
-  `onCallEntryTraced`, safepoint numbering for replay).
-- The episode context can change `proto` and `reg_capacity` mid-episode
-  without breaking a consumer that read them at entry.
-- Shape A's addressing from the caller's base fits exit snapshots and
-  exit locations as they are stored today.
-- (R-a)'s replay can derive every row's `call_seq` from marker rows
-  alone when a burst ends mid-ring.
+- **Return-starting windows:** 670,541 (up from 262,572), of which
+  650,359 reach another traced loop within 8 events and **603,855
+  (92.8%)** are already v1 (`1R1C`, numeric `for` to numeric `for`, `RC`
+  or `RBC`).
+- **`records_script`:** 79,975 return-starting windows, **59,948
+  v1-eligible (75%)** — up from 59,975 / 39,956 (67%) now that `count`
+  traces after string `==` landed (`0d4a800`). The remaining 20,008 are
+  still `carried`'s `return math.floor(w * 8)` (`ret_dynamic`).
+- **New `resident_*` rows (doc 88):** `resident_many` 47,970 joined
+  (43,973 v1 = 92%, 3,997 `RBBC` = 8%), `resident_phase` 319,962 joined
+  (279,967 v1 = 88%, 39,995 `RBBC` = 12%), `resident_alternate` 19,989
+  joined (100% v1 `RBC`, `self=1, same_proto=1`). All three have per-call
+  regions of their own — directly relevant to Q2 (`(R-a)` vs `(R-b)`).
+- **`RBBC` (two caller back-edges, still `1R1C`):** 43,992 windows
+  across `resident_many` and `resident_phase` (nested `for round` /
+  `for k` in the caller). Shape A naturally handles any number of caller
+  back-edges up to `loopunroll`, without extra frame motion.
+- **`scimark-fft` and `globals_script`:** unchanged (`scimark-fft`
+  1,997 joined: 999 `1R0C` + 998 `repeat>for`; `globals_script` 461
+  joined: `while>for`).
+
+## 11. Claims verified in review round (2026-12-08)
+
+Each claim checked directly against `7505d3cf`:
+
+1. **Callee window adjacency (`frame.base == parent.base + parent.proto.num_registers`):**
+   *Partially false — requires a runtime wall at return.*
+   `interp.zig` `enterCallee` computes
+   `callee_base = @max(base + st.proto.num_registers, base + a + 1 + nargs)`.
+   A fixed-arg call always fits in the caller's window, so adjacency
+   holds statically on the push side; **however**, a dynamic
+   `all_results` call (`f(g())`) can place `callee_base` past
+   `parent.base + parent.proto.num_registers` even when `f` is
+   non-vararg. Shape A's return wall must check
+   `frame.base == parent.base + parent.proto.num_registers` explicitly,
+   and the push wall must check `base + new_callee.num_registers <= reg_capacity`.
+2. **`loop_done_linked` commits the final iteration for any child:**
+   *Confirmed (with gate widenings).*
+   `nativegen.zig` + `nativegen_emit.zig` (`emitLinkedLoopDoneSnapshot`)
+   commits sunk stores and loop-done register writes purely from
+   `NativeResult.linked_loop_done != 0` and `t.linkedLoopDoneEmitted(ei)`,
+   agnostic to the child's body. Only `computeNativeLoopDoneLink`,
+   `resolveLoopDoneCont`, `armLoopDoneLinkTo`, `promotedEdgeFromLink`,
+   and `replayLedger`'s `.loop_done_linked` arm currently filter on
+   `child.instrs[len - 1].op == .link` and widen cleanly for a glue
+   terminal. Peeled traces and unsupported post-guard tails already set
+   `linked_loop_done_ok = false` and stay mode-0-always.
+3. **Completeness of tier-0 call/return side effects:**
+   *Catch found: `CallFrame.code_cache` / `code_cache_gen`.*
+   `opCall` / `opRet` emit no safepoints directly (`exec_log` /
+   `descent_ok` already keep replay/recording off native frame motion),
+   and skipping `onCallEntry` / `onRetResume` / `tickCallEntry` matches
+   doc 54's inline self-call contract (deterministic via
+   `descent_budget`). **However**, `pushFrameImage` populates
+   `frame.code_cache` and `frame.code_cache_gen` for the callee's proto.
+   Doc 54 self-calls left `code_cache` valid only because
+   `old_proto == new_proto`; a cross-proto rewrite MUST update
+   `code_cache` or zero `code_cache_gen` so tier 0 never dispatches the
+   old callee's bytecode on the new callee's frame.
+4. **Changing `proto` and `reg_capacity` mid-episode on `NativeSeedCtx`:**
+   *Partially false — `reg_capacity` is already constant, `proto` is not.*
+   `NativeSeedCtx.reg_capacity` is `vm.regCapacity()` (the whole VM
+   stack slab), so it never changes across frames. **`ctx.proto` DOES
+   change**, and post-episode consumers (`enterLoopLane`,
+   `enterSelectedTrace`, `consumeNativeEntryHead`, `consumeEntryResult`,
+   `replayLedger`) currently pass entry `proto`/`closure`/`regs`/`base`
+   by value and return `.resume_tier0` assuming `ExecState` still holds
+   the entry frame. Like `consumePushedDescent`, a cross-proto episode
+   must update `ctx.{proto,closure,base,call_seq}` on each move (so
+   `nativeSeedFn` / `liveEpisodeProto` stay coherent) AND return a
+   frame-reload directive so `ExecState` (`st.proto`, `st.closure`,
+   `st.code`, `st.regs`) reloads from `vm.frames[vm.depth - 1]`.
+5. **Shape A caller-base addressing vs exit snapshots and `u16` slots:**
+   *Fits `u16` slots via `caller_base_shift`, with coarse-only exits.*
+   `entry_slots`, `EntryGuard.slot`, `SnapshotSlot.slot`, and
+   `SlotStore.slot` are all unsigned `u16`. Addressing from the caller's
+   base (`caller_base = callee_base - caller_nreg`) keeps caller slots
+   in `[0, caller_nreg)` and both old/new callee slots in
+   `[caller_nreg, ...)`, so every slot stays non-negative `u16`.
+   `TraceCode` adds `caller_base_shift: u16` (0 for normal traces) plus
+   `caller_proto` / `caller_resume_pc` so `matchesFingerprint`,
+   `irinterp`, `nativeSeedFn`, and the native glue prologue (after the
+   caller-pin + adjacency wall) shift `regs` by `-caller_base_shift` and
+   shift back `+caller_base_shift` on deopt or on entering the next
+   callee's loop root. Doc 56 sparse `exit_snapshots` assume
+   `register_count == anchor.proto.num_registers` and anchor-proto PCs,
+   so caller-frame guards remain `off_frame` / non-attachable (coarse
+   deopt to the callee exit pc, with all stores sunk to the link).
+6. **(R-a) deriving `call_seq` from marker rows mid-ring:**
+   *Confirmed, provided `entry_next_call_seq` is captured at burst start.*
+   Because `call_seq` increments monotonically from `vm.next_call_seq`,
+   capturing `entry_next_call_seq` alongside `entry_call_seq` and
+   `caller_call_seq` lets `replayLedger` reconstruct every row's exact
+   activation token forward through marker rows and assert equality with
+   `frames[depth - 1].call_seq` at burst end. Note the performance
+   consequence (Rule #20 / §9 budget): under `(R-a)`, rings never go
+   silent, so `LEDGER_CAP = 32` forces a `replayLedger` bounce every 8
+   rounds on `loop_ring` (4 rows/round) and every 4 rounds on
+   `records_script` (8 rows/round) — ~350–1,000 instructions/round of
+   permanent ledger-walk tax, competing with §9's 460-instruction budget
+   and keeping the doc 88 `resident_*` rows out of silence across hops.
 
 ## References
 
