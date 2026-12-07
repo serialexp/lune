@@ -88,6 +88,10 @@ pub const RegionPolicy = struct {
     /// bridge target (nsieve measured the bridge arming the deopting sibling
     /// when one map served both jobs). Same lifetime/ownership rules.
     arrival_entry_regions: std.AutoHashMapUnmanaged(u32, []RegionId) = .empty,
+    /// Doc 88 §7.3 follow-up: reverse index of each indexed region's keys in
+    /// the three maps above, for O(|keys(rid)|) removal when quieting a region
+    /// on resident publication.
+    region_index_keys: region.RegionIndexKeysMap = .empty,
     /// A-iv: persistent across physical trace retirement/re-arm, bounded by live
     /// activation lifetime and cleared on activation death / restore / epoch end.
     /// Opening a logical region is the only operation that may grow this map;
@@ -422,9 +426,24 @@ pub const RegionPolicy = struct {
         region.freeRegionSetMap(ExitKey, &self.source_exit_regions, gpa);
         region.freeRegionSetMap(u32, &self.dest_entry_regions, gpa);
         region.freeRegionSetMap(u32, &self.arrival_entry_regions, gpa);
+        region.freeRegionIndexKeysMap(&self.region_index_keys, gpa);
         self.source_exit_regions = .empty;
         self.dest_entry_regions = .empty;
         self.arrival_entry_regions = .empty;
+        self.region_index_keys = .empty;
+    }
+
+    /// Doc 88 §7.3 follow-up: remove `rid` from the three physical receipt
+    /// maps in O(|keys(rid)|) when `rid` becomes quiet (resident) without any
+    /// graph change. Leaves `region_index_keys[rid]` intact on OOM so the
+    /// caller can fall back to a full rebuild.
+    pub fn quietRegionInReceiptMaps(self: *RegionPolicy, gpa: std.mem.Allocator, rid: RegionId) !void {
+        var keys = self.region_index_keys.get(rid) orelse return;
+        for (keys.source_exits) |k| try region.removeRegionFromSetMap(ExitKey, &self.source_exit_regions, gpa, k, rid);
+        for (keys.dest_entries) |k| try region.removeRegionFromSetMap(u32, &self.dest_entry_regions, gpa, k, rid);
+        for (keys.arrival_entries) |k| try region.removeRegionFromSetMap(u32, &self.arrival_entry_regions, gpa, k, rid);
+        _ = self.region_index_keys.remove(rid);
+        keys.deinit(gpa);
     }
 
     /// Last fallible step; changes capacity only, never logical contents or ids.
@@ -513,9 +532,11 @@ pub const RegionPolicy = struct {
         self.source_exit_regions = staged.source;
         self.dest_entry_regions = staged.dest;
         self.arrival_entry_regions = staged.arrival;
+        self.region_index_keys = staged.region_keys;
         staged.source = .empty;
         staged.dest = .empty;
         staged.arrival = .empty;
+        staged.region_keys = .empty;
     }
 
     pub fn deinit(self: *RegionPolicy, gpa: std.mem.Allocator) void {
@@ -533,6 +554,7 @@ pub const RegionPolicy = struct {
         region.freeRegionSetMap(ExitKey, &self.source_exit_regions, gpa);
         region.freeRegionSetMap(u32, &self.dest_entry_regions, gpa);
         region.freeRegionSetMap(u32, &self.arrival_entry_regions, gpa);
+        region.freeRegionIndexKeysMap(&self.region_index_keys, gpa);
         self.region_profit.deinit(gpa);
         self.freeObserverFast(gpa); // A-vii-e.1: owned bitset copies
     }

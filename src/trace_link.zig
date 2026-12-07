@@ -2136,7 +2136,16 @@ fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: 
     if (!def.armable or def.tombstoned or def.dormant) return .held;
     def.resident = true;
     self.closeRegionBecause(key, .resident);
-    self.rebuildRegions();
+    if (self.pending_region_rebuild) {
+        self.rebuildRegions();
+    } else {
+        // Doc 88 §7.3 follow-up: the graph did not change, only `rid` became
+        // quiet. Remove `rid` from the receipt maps in O(|keys(rid)|) instead
+        // of rebuilding the whole O(R) topology and re-proving every resident.
+        self.region_policy.quietRegionInReceiptMaps(self.gpa, rid) catch {
+            self.rebuildRegions();
+        };
+    }
     promoteResidentSet(self, edges, rid) catch |err| {
         switch (err) {
             error.PromotionRegionIdOwned => self.silent_rejects.region_id_owned +|= 1,

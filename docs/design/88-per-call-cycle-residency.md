@@ -1,8 +1,8 @@
 # Promoted cycles that outlive the call — Design
 
-Status: partial — Phases 0–6, the per-region evidence reset and episode evidence landed; the O(R) rebuild per publication, nsieve-bit-fp's pc 35 recording and string `==` outstanding
+Status: complete
 Owner: Bart + agents
-Last updated: 2026-11-14
+Last updated: 2026-12-08
 
 ## Implementation status
 
@@ -193,9 +193,12 @@ inside them is checked.
   ..." asks for one chain bind, not two (a mutation that drops the bind
   still fails it, on the give-up equality).
 
-### Outstanding
-
-- [x] **nsieve-bit-fp's `while kidx >= cm` trace forms only by luck.**
+- [x] **String `==` lands on top** (`0d4a800`; TODO.md, CURRENT_TASK doc 87 entry):
+  re-measured against 6ad92f6 (instructions, ReleaseFast, 69 rows):
+  `records_script` −3.043% (8,035 M → 7,791 M), board geomean −0.070%,
+  every other non-OS row within ±0.15%. `just test` + `just hashgate`
+  (ReleaseFast + Debug, 207 digests) green.
+- [x] **nsieve-bit-fp's `while kidx >= cm` trace forms only by luck** (`6c2d457`).
   Fixed two general causes in `src/trace.zig`: (1) past
   `lleave_fast_retries`, `.loop_leave` now backs off exponentially in
   the anchor's OWN back-edge count (batched by `GATE_SKIP = 64`,
@@ -212,17 +215,28 @@ inside them is checked.
   `nsieve:35` 99.3% traced, 99.9% loop coverage), board geomean
   −0.355%, zero regressions. `just test` + `just hashgate` (207
   digests, ReleaseFast + Debug) green.
+- [x] **In-place quieting on resident publication (eliminates O(R) topology rebuild).**
+  `trace_region_topology_build.build` now emits a per-region reverse
+  index (`region_index_keys`) of every key referencing each region in
+  `source_exit_regions`, `dest_entry_regions`, and
+  `arrival_entry_regions`. `publishSpanningResident` (`src/trace_link.zig`)
+  calls `RegionPolicy.quietRegionInReceiptMaps(gpa, rid)` in
+  O(|keys(`rid`)|) — zero allocations for singleton buckets — instead of
+  a full `rebuildRegions()` whenever `!pending_region_rebuild` (falling
+  back to `rebuildRegions()` on pending rebuild or OOM). Test:
+  `src/trace_promotion_test.zig` "doc 88 P6 follow-up: resident
+  publication quiets receipt maps in-place with zero topology rebuilds".
+  Measured against 6c2d457 (ReleaseFast, `perf stat -e instructions:u`):
+  `resident_many 1000 K=256` −23.11% (11.77 G → 9.05 G, −2.72 G),
+  `resident_many 4000 K=256` −12.91% (21.07 G → 18.35 G, −2.72 G),
+  `resident_many 4000 K=64` −4.63%, `resident_many` board row
+  (`4000 K=12`) −1.01%, `resident_phase` −0.208%, 69-row board geomean
+  −0.013%. `just test` + `just hashgate` (207 digests, ReleaseFast +
+  Debug) green.
 
-- [ ] **The rebuild per resident publication is O(R).** With the epoch
-  fixed, `trace_region_topology_build.build`, `topologyView` and their
-  allocations are about 30% of K = 256 (about 24 M instructions a
-  publication over 768 traces). It is bounded by publications, as §7.3
-  accepts, but grows with the trace count.
-- [x] **String `==` lands on top** (TODO.md, CURRENT_TASK doc 87 entry):
-  re-measured against 6ad92f6 (instructions, ReleaseFast, 69 rows):
-  `records_script` −3.043% (8,035 M → 7,791 M), board geomean −0.070%,
-  every other non-OS row within ±0.15%. `just test` + `just hashgate`
-  (ReleaseFast + Debug, 207 digests) green.
+### Outstanding
+
+None.
 
 ## 1. Why this exists
 

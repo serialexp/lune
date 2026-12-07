@@ -889,6 +889,68 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     var new_arrival = try arr_builder.finalize(gpa);
     errdefer freeRegionSetMap(u32, &new_arrival, gpa);
 
+    // Doc 88 §7.3 follow-up: reverse index from each indexed RegionId to its
+    // keys in `new_source`, `new_dest`, and `new_arrival`, enabling O(|keys|)
+    // in-place removal when a region quiets on resident publication.
+    var new_region_keys: region.RegionIndexKeysMap = .empty;
+    errdefer region.freeRegionIndexKeysMap(&new_region_keys, gpa);
+    {
+        const ScratchKeys = struct {
+            src: std.ArrayListUnmanaged(ExitKey) = .empty,
+            dst: std.ArrayListUnmanaged(u32) = .empty,
+            arr: std.ArrayListUnmanaged(u32) = .empty,
+            fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+                self.src.deinit(alloc);
+                self.dst.deinit(alloc);
+                self.arr.deinit(alloc);
+            }
+        };
+        var scratch_keys: std.AutoHashMapUnmanaged(RegionId, ScratchKeys) = .empty;
+        defer {
+            var it = scratch_keys.valueIterator();
+            while (it.next()) |v| v.deinit(gpa);
+            scratch_keys.deinit(gpa);
+        }
+        var sit = new_source.iterator();
+        while (sit.next()) |e| {
+            for (e.value_ptr.*) |rid| {
+                const gop = try scratch_keys.getOrPut(gpa, rid);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                try gop.value_ptr.src.append(gpa, e.key_ptr.*);
+            }
+        }
+        var dit = new_dest.iterator();
+        while (dit.next()) |e| {
+            for (e.value_ptr.*) |rid| {
+                const gop = try scratch_keys.getOrPut(gpa, rid);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                try gop.value_ptr.dst.append(gpa, e.key_ptr.*);
+            }
+        }
+        var ait = new_arrival.iterator();
+        while (ait.next()) |e| {
+            for (e.value_ptr.*) |rid| {
+                const gop = try scratch_keys.getOrPut(gpa, rid);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                try gop.value_ptr.arr.append(gpa, e.key_ptr.*);
+            }
+        }
+        try new_region_keys.ensureUnusedCapacity(gpa, scratch_keys.count());
+        var kit = scratch_keys.iterator();
+        while (kit.next()) |e| {
+            const src_owned = try e.value_ptr.src.toOwnedSlice(gpa);
+            errdefer gpa.free(src_owned);
+            const dst_owned = try e.value_ptr.dst.toOwnedSlice(gpa);
+            errdefer gpa.free(dst_owned);
+            const arr_owned = try e.value_ptr.arr.toOwnedSlice(gpa);
+            new_region_keys.putAssumeCapacity(e.key_ptr.*, .{
+                .source_exits = src_owned,
+                .dest_entries = dst_owned,
+                .arrival_entries = arr_owned,
+            });
+        }
+    }
+
     // A-vii-d.1 (review blocker 3): the live-armable region-id set for the
     // stale-bridge disarm sweep in the publish phase (fallible scratch).
     // `active_regions[i].armable` already reflects this pass's tombstones —
@@ -912,6 +974,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         .source = new_source,
         .dest = new_dest,
         .arrival = new_arrival,
+        .region_keys = new_region_keys,
         .next_id = new_id_counter,
     };
 }

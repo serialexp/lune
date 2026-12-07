@@ -2721,6 +2721,94 @@ test "doc 88 P2/P6: resident sets survive each other's rebuilds, with no cap on 
     try testing.expectEqual(@as(usize, 0), phys.resident_set_count);
 }
 
+test "doc 88 P6 follow-up: resident publication quiets receipt maps in-place with zero topology rebuilds" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code = [_]Instr{
+        Instr.op0(.load_nil),
+        Instr.op0(.load_nil),
+        Instr.op0(.load_nil),
+        .{ .op = .for_loop, .a = 0, .aux = -3 }, // back-edge to pc 1 (loop root)
+        Instr.op0(.halt),
+    };
+    const proto1 = Proto{ .id = 1960, .code = &code, .name = "d88-quiet-1", .num_registers = 2 };
+    const proto2 = Proto{ .id = 1961, .code = &code, .name = "d88-quiet-2", .num_registers = 2 };
+    const c1 = try d88Cycle(&state, &proto1, 500, 91);
+    const c2 = try d88Cycle(&state, &proto2, 502, 92);
+    // Attach link-terminal exit provenance + loop roots so topology discovery
+    // mints real regions and populates the physical receipt maps + reverse index.
+    var next_root_id: u32 = 510;
+    for ([_]*const Proto{ &proto1, &proto2 }) |p| {
+        for ([_]u32{ 1, 2 }) |rpc| {
+            const t = try gpa.create(Trace);
+            errdefer gpa.destroy(t);
+            const instrs = try gpa.dupe(IrInstr, &.{.{ .op = .loop }});
+            errdefer gpa.free(instrs);
+            t.* = .{
+                .code = .{
+                    .anchor = .{ .proto = p, .pc = rpc, .proto_id = p.id },
+                    .instrs = instrs,
+                    .consts = try gpa.alloc(Value, 0),
+                    .entry_slots = try gpa.alloc(u16, 0),
+                    .entry_guards = try gpa.alloc(EntryGuard, 0),
+                },
+                .id = next_root_id,
+            };
+            next_root_id += 1;
+            try state.registry.attach(t);
+        }
+    }
+    // External entry trace at pc 0 -> pc 1 gives each cycle a unique primary
+    // owner at pc 1, so both regions mint armable and non-dormant immediately.
+    const ext1 = try makeB3LinkTrace(gpa, &state, &proto1, 520, 0, 1);
+    const ext2 = try makeB3LinkTrace(gpa, &state, &proto2, 521, 0, 1);
+    for ([_]*Trace{ c1.a, c1.b, c2.a, c2.b, ext1, ext2 }) |t| {
+        t.code.exit_prov = try gpa.dupe(ExitProvEntry, &.{.{ .index = 0, .prov = .{ .link_terminal = .{ .source_proto_id = t.code.anchor.proto.id, .source_pc = t.code.anchor.pc } } }});
+    }
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+    var r1_opt: ?RegionId = null;
+    var r2_opt: ?RegionId = null;
+    var dit = state.region_policy.region_defs.iterator();
+    while (dit.next()) |e| {
+        if (e.value_ptr.owner.proto == &proto1) r1_opt = e.key_ptr.*;
+        if (e.value_ptr.owner.proto == &proto2) r2_opt = e.key_ptr.*;
+    }
+    const r1 = r1_opt.?;
+    const r2 = r2_opt.?;
+    try testing.expect(r1 != r2);
+    try testing.expect(!state.region_policy.receiptsInert());
+    try testing.expect(state.region_policy.source_exit_regions.get(.{ .trace_id = c1.a.id, .exit_instr = 0 }) != null);
+    try testing.expect(state.region_policy.source_exit_regions.get(.{ .trace_id = c2.a.id, .exit_instr = 0 }) != null);
+    try testing.expect(state.region_policy.dest_entry_regions.get(c1.a.id) != null);
+    try testing.expect(state.region_policy.dest_entry_regions.get(c2.a.id) != null);
+
+    // Publish r1 resident: zero topology rebuilds, r1's receipt entries are
+    // removed in-place, and r2's entries remain untouched.
+    const rebuilds_before = state.region_rebuilds;
+    try d88Span(&state, .{ .a = c1.a, .b = c1.b, .rid = r1 }, 6000);
+    try testing.expectEqual(rebuilds_before, state.region_rebuilds);
+    try testing.expect(state.region_policy.region_defs.getPtr(r1).?.resident);
+    try testing.expect(state.region_policy.source_exit_regions.get(.{ .trace_id = c1.a.id, .exit_instr = 0 }) == null);
+    try testing.expect(state.region_policy.dest_entry_regions.get(c1.a.id) == null);
+    try testing.expect(state.region_policy.arrival_entry_regions.get(c1.a.id) == null);
+    try testing.expect(state.region_policy.source_exit_regions.get(.{ .trace_id = c2.a.id, .exit_instr = 0 }) != null);
+    try testing.expect(state.region_policy.dest_entry_regions.get(c2.a.id) != null);
+    try testing.expect(!state.region_policy.receiptsInert());
+
+    // Publish r2 resident too: still zero rebuilds, and receiptsInert() flips
+    // back to true with all three maps empty.
+    try d88Span(&state, .{ .a = c2.a, .b = c2.b, .rid = r2 }, 6100);
+    try testing.expectEqual(rebuilds_before, state.region_rebuilds);
+    try testing.expect(state.region_policy.receiptsInert());
+    try testing.expectEqual(@as(usize, 0), state.region_policy.source_exit_regions.count());
+    try testing.expectEqual(@as(usize, 0), state.region_policy.dest_entry_regions.count());
+    try testing.expectEqual(@as(usize, 0), state.region_policy.arrival_entry_regions.count());
+    state.demoteAllSets();
+}
+
 test "doc 88 P6: one region's resident publication leaves another region's streak running" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;

@@ -116,6 +116,7 @@ pub const Rebuild = struct {
     source: std.AutoHashMapUnmanaged(types.ExitKey, []RegionId) = .empty,
     dest: std.AutoHashMapUnmanaged(u32, []RegionId) = .empty,
     arrival: std.AutoHashMapUnmanaged(u32, []RegionId) = .empty,
+    region_keys: region.RegionIndexKeysMap = .empty,
     next_id: u64,
     pub fn deinit(self: *Rebuild, gpa: std.mem.Allocator) void {
         for (self.staged_interns.items) |s| gpa.free(s.edges);
@@ -135,6 +136,7 @@ pub const Rebuild = struct {
         region.freeRegionSetMap(types.ExitKey, &self.source, gpa);
         region.freeRegionSetMap(u32, &self.dest, gpa);
         region.freeRegionSetMap(u32, &self.arrival, gpa);
+        region.freeRegionIndexKeysMap(&self.region_keys, gpa);
         self.* = undefined;
     }
 };

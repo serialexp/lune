@@ -20,6 +20,7 @@ const trace_types = @import("trace_types.zig");
 const StructuralEdgeId = trace_types.StructuralEdgeId;
 const ProgramPoint = trace_types.ProgramPoint;
 const AnchorKey = trace_types.AnchorKey;
+const ExitKey = trace_types.ExitKey;
 
 // ---------------------------------------------------------------------------
 // Region model (doc 17 §A3.3 / §A3.5 / §A8-ii, A-ii.4)
@@ -616,6 +617,50 @@ pub fn freeRegionSetMap(comptime K: type, map: *std.AutoHashMapUnmanaged(K, []Re
     var it = map.valueIterator();
     while (it.next()) |v| gpa.free(v.*);
     map.deinit(gpa);
+}
+
+/// Doc 88 §7.3 follow-up: reverse index of the receipt-map keys owned by one
+/// indexed region, so quieting a region on resident publication removes only
+/// its own entries in O(|keys(rid)|) instead of running a full O(R) topology
+/// rebuild.
+pub const RegionIndexKeys = struct {
+    source_exits: []ExitKey = &.{},
+    dest_entries: []u32 = &.{},
+    arrival_entries: []u32 = &.{},
+
+    pub fn deinit(self: *RegionIndexKeys, gpa: std.mem.Allocator) void {
+        gpa.free(self.source_exits);
+        gpa.free(self.dest_entries);
+        gpa.free(self.arrival_entries);
+        self.* = .{};
+    }
+};
+
+pub const RegionIndexKeysMap = std.AutoHashMapUnmanaged(RegionId, RegionIndexKeys);
+
+pub fn freeRegionIndexKeysMap(map: *RegionIndexKeysMap, gpa: std.mem.Allocator) void {
+    var it = map.valueIterator();
+    while (it.next()) |v| v.deinit(gpa);
+    map.deinit(gpa);
+}
+
+/// Remove `rid` from `map[key]`. When `rid` is the sole member of `map[key]`
+/// (the common case, since Tarjan SCCs are disjoint), frees the slice and
+/// removes the entry with zero allocation; otherwise allocates a shrunk copy.
+pub fn removeRegionFromSetMap(comptime K: type, map: *std.AutoHashMapUnmanaged(K, []RegionId), gpa: std.mem.Allocator, key: K, rid: RegionId) !void {
+    const entry = map.getEntry(key) orelse return;
+    const slice = entry.value_ptr.*;
+    const pos = std.mem.indexOfScalar(RegionId, slice, rid) orelse return;
+    if (slice.len == 1) {
+        gpa.free(slice);
+        _ = map.remove(key);
+        return;
+    }
+    const shrunk = try gpa.alloc(RegionId, slice.len - 1);
+    @memcpy(shrunk[0..pos], slice[0..pos]);
+    @memcpy(shrunk[pos..], slice[pos + 1 ..]);
+    gpa.free(slice);
+    entry.value_ptr.* = shrunk;
 }
 
 /// Scratch accumulator for a physical classification index during discovery: appends
