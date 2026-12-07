@@ -195,18 +195,23 @@ inside them is checked.
 
 ### Outstanding
 
-- [ ] **nsieve-bit-fp's `while kidx >= cm` trace forms only by luck.**
-  The loop at pc 35 usually runs zero or one iterations, so a recording
-  started at its header leaves the loop and aborts (`lleave`). Before
-  episode evidence, the sixth attempt happened late enough in the run
-  that the loop iterated during recording and trace 7 committed. With the
-  inner loop resident, the dispatcher ticks faster relative to program
-  progress, the six strikes land earlier, the sixth pushes the retry to
-  tick 8,390, and the trace never forms (traces 7, 8 and 12 of the base
-  run are missing; deopt rows 52k → 178k). That accounts for the row's
-  +4.18%. Whether a low-trip loop gets a trace must not depend on when its
-  attempts land: find how LuaJIT covers this shape (a side trace from
-  the parent's exit through the body, not a loop root) and do that.
+- [x] **nsieve-bit-fp's `while kidx >= cm` trace forms only by luck.**
+  Fixed two general causes in `src/trace.zig`: (1) past
+  `lleave_fast_retries`, `.loop_leave` now backs off exponentially in
+  the anchor's OWN back-edge count (batched by `GATE_SKIP = 64`,
+  mirroring LuaJIT's per-pc `penalty_pc` hotcount, capped at
+  `backoff_max` without permanent abandonment) instead of striking the
+  global-tick `record_gate` where unrelated loops burned all 6 strikes
+  during an early 1-trip phase; (2) `finishSideTraceProvenance` no
+  longer adds a coarse-deopt same-anchor `provenance_edge`
+  (`sibling_handoff`) for an exit-side commit carrying modified state
+  (`slots_len != 0` or `!exitIsPreEffect`), preserving the zero-write
+  pre-effect `sibling_handoff` fast path (`guard_append` on
+  `scimark-sparse`/`spectral-norm`). Measured against 0d4a800
+  (ReleaseFast, 69 rows): `nsieve-bit-fp` −24.050% (2,954 M → 2,244 M;
+  `nsieve:35` 99.3% traced, 99.9% loop coverage), board geomean
+  −0.355%, zero regressions. `just test` + `just hashgate` (207
+  digests, ReleaseFast + Debug) green.
 
 - [ ] **The rebuild per resident publication is O(R).** With the epoch
   fixed, `trace_region_topology_build.build`, `topologyView` and their

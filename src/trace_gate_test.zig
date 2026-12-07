@@ -1329,3 +1329,46 @@ test "head want: another anchor's hot exit displaces a stale want; the same anch
     state.noteTakenExit(&tb, 1, 0, .legacy);
     try testing.expectEqual(@as(?AnchorKey, key_a), state.wants_head_sibling);
 }
+
+test "doc 88: loop_leave backoff counts own back-edges, not unrelated global ticks" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var code = [_]Instr{ Instr.op0(.load_nil), Instr.op0(.load_nil) };
+    const proto = Proto{ .code = &code, .name = "t", .num_registers = 1 };
+    const key: AnchorKey = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+    var tags = [_]u8{0};
+    var payloads = [_]u64{0};
+    const regs: @import("regwindow.zig").RegWindow = .{ .tags = &tags, .payloads = &payloads, .n = 1 };
+
+    // Warm up past `hotloop` and exhaust `lleave_fast_retries` with `.loop_leave` aborts.
+    try state.counters.put(gpa, key, state.config.hotloop);
+    var k: u32 = 0;
+    while (k < state.config.lleave_fast_retries) : (k += 1) {
+        state.rec.active = true;
+        state.rec.anchor = key;
+        state.abort(.loop_leave);
+    }
+    // Past fast retries, `.loop_leave` backs off via `lleave_count.retry_at_count`
+    // and never strikes `record_gate` or permanently abandons the anchor.
+    try testing.expect(!state.record_gate.contains(key));
+    try testing.expect(!state.recordingAbandoned(key));
+    const st1 = state.lleave_count.get(key).?;
+    try testing.expectEqual(state.config.lleave_fast_retries, st1.count);
+    try testing.expect(st1.retry_at_count > state.counters.get(key).?);
+
+    // Unrelated loops advancing global `tick` by 100k must NOT trigger a retry
+    // on this anchor's very next single back-edge.
+    state.tick += 100_000;
+    state.onBackEdge(&proto, 0, regs);
+    try testing.expect(!state.isRecording());
+
+    // Advancing this anchor's OWN back-edges to `retry_at_count` arms a retry.
+    const need = st1.retry_at_count - state.counters.get(key).?;
+    var i: u32 = 0;
+    while (i < need) : (i += 1) {
+        state.onBackEdge(&proto, 0, regs);
+    }
+    try testing.expect(state.isRecording());
+}

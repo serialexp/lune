@@ -935,6 +935,12 @@ pub inline fn cycleDelta(now: u64, prev: u64) u64 {
 
 /// All recorder state owned by a `Vm`: the hotness counters, the cache of
 /// committed traces, and the single in-progress `Recorder`.
+/// Per-anchor state for `loop_leave` aborts (doc 38 + doc 88).
+pub const LleaveState = struct {
+    count: u32 = 0,
+    retry_at_count: u32 = 0,
+};
+
 pub const TraceState = struct {
     gpa: std.mem.Allocator,
     config: TraceConfig = .{},
@@ -1161,7 +1167,15 @@ pub const TraceState = struct {
     /// gate strikes resume AND `recWhileLink`'s innerloopleft check lets an
     /// enclosing root unroll it. Reset wholesale with the gates (epoch
     /// boundary) so a freed proto's key never lingers.
-    lleave_count: AnchorMap(u32) = .empty,
+    /// Per-anchor state for `loop_leave` aborts (doc 38 + doc 88):
+    /// `count` tracks total `loop_leave` aborts (feeding `lleave_fast_retries`
+    /// and `unroll_while`); once fast retries are exhausted, `retry_at_count`
+    /// schedules exponential backoff in this anchor's OWN `counters` calls
+    /// (skipped in batches of `GATE_SKIP`, mirroring LuaJIT's per-pc
+    /// `penalty_pc` hotcount backoff) instead of striking the global-tick
+    /// `record_gate` and permanently abandoning a loop whose trip count grows
+    /// in a later phase.
+    lleave_count: AnchorMap(LleaveState) = .empty,
     /// Doc 38 unroll-first policy: per-OUTER-anchor count of proven unroll
     /// failures — a root recording that unrolled an inner while and then
     /// aborted, or a committed unrolled root whose anchor got gated for
@@ -3760,9 +3774,15 @@ pub const TraceState = struct {
     /// +57% jit-vs-t0 drag; pre-split these anchors were dispatch-gated and
     /// skipped). A record-gated anchor WITH a trace must NOT skip: the slow path
     /// is exactly what enters its trace (the review-B3 starvation concern).
+    fn isLleaveCooling(self: *const TraceState, key: AnchorKey) bool {
+        const st = self.lleave_count.get(key) orelse return false;
+        if (st.retry_at_count == 0) return false;
+        return (self.counters.get(key) orelse 0) < st.retry_at_count;
+    }
+
     pub fn afterBackEdge(self: *TraceState, proto: *const Proto, pc: u32) void {
         const key: AnchorKey = .{ .proto = proto, .pc = pc, .proto_id = proto.id };
-        if (self.isGated(key) or (self.isRecordGated(key) and !self.hasTrace(key))) {
+        if (self.isGated(key) or (!self.hasTrace(key) and (self.isRecordGated(key) or self.isLleaveCooling(key)))) {
             self.hotcount[hotIndex(proto, pc)] = GATE_SKIP;
         }
     }
@@ -3936,7 +3956,13 @@ pub const TraceState = struct {
             // second `contains` an aborted root recording — whose warming
             // counter is already past the one-shot `== hotloop` crossing —
             // would never retry (doc 31 §3, review B3).
-            const arm_now = if (self.gate.contains(key) or self.record_gate.contains(key))
+            const arm_now = if (self.lleave_count.get(key)) |st| blk: {
+                if (st.retry_at_count > 0) break :blk count >= st.retry_at_count;
+                break :blk if (self.gate.contains(key) or self.record_gate.contains(key))
+                    true
+                else
+                    count == self.config.hotloop;
+            } else if (self.gate.contains(key) or self.record_gate.contains(key))
                 true // cooldown elapsed → one retry
             else
                 count == self.config.hotloop; // first time crossing hot
@@ -3983,7 +4009,7 @@ pub const TraceState = struct {
             self.rec.context.inner_root_peeled = if (inner) |t| t.code.peeled else false;
             self.rec.context.inner_root_guards = if (inner) |t| t.code.entry_guards else &.{};
             self.rec.context.loop_traced = self.hasTrace(.{ .proto = proto, .pc = dest, .proto_id = proto.id });
-            const leaves = self.lleave_count.get(.{ .proto = proto, .pc = dest, .proto_id = proto.id }) orelse 0;
+            const leaves = if (self.lleave_count.get(.{ .proto = proto, .pc = dest, .proto_id = proto.id })) |st| st.count else 0;
             const fails = self.unroll_fail.get(self.rec.anchor) orelse 0;
             self.rec.context.unroll_while = leaves >= self.config.lleave_fast_retries or fails < self.config.unroll_fail_flip;
         }
@@ -4429,9 +4455,9 @@ pub const TraceState = struct {
         }
         if (reason == .loop_leave) {
             if (self.lleave_count.getOrPut(self.gpa, notice.anchor)) |gop| {
-                if (!gop.found_existing) gop.value_ptr.* = 0;
-                gop.value_ptr.* +|= 1;
-                if (gop.value_ptr.* < self.config.lleave_fast_retries) {
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                gop.value_ptr.count +|= 1;
+                if (gop.value_ptr.count < self.config.lleave_fast_retries) {
                     // No gate entry is created, so `onBackEdge`'s retry probe
                     // (`gate.contains or record_gate.contains`) won't fire —
                     // and the warming counter is already past its one-shot
@@ -4440,9 +4466,26 @@ pub const TraceState = struct {
                     // re-arms: the retry lands on the same instance's next
                     // trip, which is exactly the cond-true pass we want.
                     self.counters.put(self.gpa, notice.anchor, self.config.hotloop -| 1) catch {};
-                    self.dbg("lleave fast-retry: anchor pc={d} count={d}", .{ notice.anchor.pc, gop.value_ptr.* });
+                    self.dbg("lleave fast-retry: anchor pc={d} count={d}", .{ notice.anchor.pc, gop.value_ptr.count });
                     return;
                 }
+                // Past fast retries: back off exponentially in THIS anchor's own
+                // back-edge count (batched by `GATE_SKIP`, mirroring LuaJIT's
+                // per-pc `penalty_pc` hotcount), capped at `backoff_max` without
+                // permanent abandonment. Other loops' global `tick` cannot burn
+                // through this loop's retries before its trip count grows.
+                const extra = gop.value_ptr.count - self.config.lleave_fast_retries;
+                const shift: u5 = @intCast(@min(extra, 16));
+                const base_steps: u32 = @max(1, self.config.backoff_base / GATE_SKIP);
+                const max_steps: u32 = @max(1, self.config.backoff_max / GATE_SKIP);
+                const steps: u32 = @min(base_steps <<| shift, max_steps);
+                const cur_count = self.counters.get(notice.anchor) orelse 0;
+                gop.value_ptr.retry_at_count = cur_count +| steps;
+                self.hotcount[hotIndex(notice.anchor.proto, notice.anchor.pc)] = GATE_SKIP;
+                self.dbg("lleave backoff: anchor pc={d} count={d} cur={d} retry_at={d}", .{
+                    notice.anchor.pc, gop.value_ptr.count, cur_count, gop.value_ptr.retry_at_count,
+                });
+                return;
             } else |_| {}
         }
         self.gateRecordAnchor(notice.anchor, .record_abort);
@@ -4523,6 +4566,32 @@ pub const TraceState = struct {
             self.side_commits_orphaned +|= 1;
             return;
         };
+        // Doc 56 Phase 3: an exit-side child binds (or retires) its wanted exit.
+        // Check this BEFORE same-anchor provenance when the exit carries state
+        // changes (snapshot writes or prior effects): an exit-side parent
+        // anchored at a non-header pc (e.g. a `.loop` marker) can have an
+        // attachable exit whose resume pc is that SAME pc after body work. Its
+        // child expects adapter-flushed state, NOT a coarse-deopt same-anchor
+        // sibling handoff that discards the parent's work. A zero-write
+        // pre-effect exit (e.g. doc 47 `guard_append` at ord=1) has identical
+        // state at `p` and `parent.anchor`, so it keeps the faster `proven_entry`
+        // sibling handoff.
+        if (parent.exitSideAt(src.exit_instr) == .wanted) {
+            if (parent.code.exitResumePc(src.exit_instr)) |p| {
+                if (child.code.anchor.proto == parent.code.anchor.proto and child.code.anchor.pc == p) {
+                    const has_snap_writes = if (parent.code.exitSnapIdx(src.exit_instr)) |si|
+                        parent.code.exit_snapshots[si - 1].slots_len != 0
+                    else
+                        false;
+                    if (has_snap_writes or !exitIsPreEffect(parent, src.exit_instr)) {
+                        self.noteExitSideCommit(parent, src.exit_instr, child);
+                        if (src.exit_instr < parent.exit_counts.len)
+                            parent.exit_counts[src.exit_instr] = Trace.EXIT_COUNT_DONE;
+                        return;
+                    }
+                }
+            }
+        }
         var may_latch_done = true;
         if (parent.code.anchor.proto == child.code.anchor.proto and parent.code.anchor.pc == child.code.anchor.pc and
             src.exit_instr < parent.code.instrs.len)
@@ -4539,9 +4608,6 @@ pub const TraceState = struct {
                 self.dbg("provenance-edge: t={d} ei={d} -> t={d}", .{ parent.id, src.exit_instr, child.id });
             }
         }
-        // Doc 56 Phase 3: an exit-side child binds (or retires) its wanted
-        // exit. Always cross-anchor (the child sits at the exit's resume pc,
-        // never a loop header), so `may_latch_done` holds.
         self.noteExitSideCommit(parent, src.exit_instr, child);
         if (may_latch_done and src.exit_instr < parent.exit_counts.len)
             parent.exit_counts[src.exit_instr] = Trace.EXIT_COUNT_DONE;

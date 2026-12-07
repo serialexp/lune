@@ -2298,3 +2298,64 @@ test "an exit-side continuation reached through its arm is not struck on its own
         .inspect = Inspect.run,
     });
 }
+
+test "doc 88: phase-changing while loop still commits root trace after early 1-trip loop_leave aborts" {
+    // Phase 1 runs the inner `while` 0 or 1 times while an unrelated outer loop
+    // burns thousands of global ticks; phase 2 runs the same `while` 12 times
+    // per outer iteration. With per-anchor `loop_leave` backoff (LuaJIT
+    // `penalty_pc` shape) and same-anchor exit-side provenance kept off
+    // `sibling_handoff` when snapshot writes exist, the `while` root commits
+    // once phase 2 begins and runs natively.
+    const src =
+        \\local function run()
+        \\  local cm = 100
+        \\  local acc = 0
+        \\  for phase = 1, 2 do
+        \\    local step = (phase == 1) and 60 or 1200
+        \\    local outer = (phase == 1) and 4000 or 1200
+        \\    local kidx = 0
+        \\    for i = 1, outer do
+        \\      kidx = kidx + step
+        \\      local kbit = 1
+        \\      while kidx >= cm do
+        \\        kidx = kidx - cm
+        \\        kbit = kbit + 1
+        \\      end
+        \\      acc = acc + kidx + kbit
+        \\    end
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run())
+    ;
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            // A `.loop` root for the inner `while` committed (not permanently
+            // abandoned by phase 1's 1-trip `loop_leave` aborts).
+            var while_roots: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                const n = t.code.instrs.len;
+                if (n == 0 or t.code.instrs[n - 1].op != .loop) continue;
+                const pc = t.code.anchor.pc;
+                if (pc > 0 and t.code.anchor.proto.code[pc - 1].op == .loop) while_roots += 1;
+            }
+            try testing.expect(while_roots >= 1);
+            // No same-anchor `sibling_handoff` provenance edge was created for
+            // an exit that has snapshot writes (modified registers before exit).
+            for (vm.trace.provenance_edges.items) |pe| {
+                const parent = vm.trace.traceById(pe.parent_id) orelse continue;
+                if (parent.exitSideAt(pe.exit_instr) == .attached) {
+                    if (parent.code.exitSnapIdx(pe.exit_instr)) |si| {
+                        try testing.expectEqual(@as(u16, 0), parent.code.exit_snapshots[si - 1].slots_len);
+                    }
+                }
+            }
+        }
+    };
+    try expectProgramTuned(src, "182000\n", .{
+        .exit_side_native = true,
+        .hotloop = (@import("trace.zig").TraceConfig{}).hotloop,
+        .inspect = Inspect.run,
+    });
+}
