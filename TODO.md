@@ -184,7 +184,9 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
       `lj_record_objcmp` compares references for everything without an
       `__eq`. Two tables record since doc 77 Phase 4's fifth part
       (2026-11-11): their identity, or their `__eq` as an inlined call.
-      Strings and the rest not started.
+      Strings record since 2026-12-08 (identity compare on interned
+      strings pinned by `guard_string`, cross-type folds); other heap
+      types not started.
 
 ## `pcall_faults` runs 33% more instructions since Protos carry local names (noted 2026-11-12)
 

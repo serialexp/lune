@@ -4638,8 +4638,9 @@ pub const RecordingSession = struct {
 
     /// The IR value of `eq`/`ne` over `f`'s operands (`f.dst` unused), or
     /// null after an abort or when an `__eq` handler was inlined (finished
-    /// as `finish` says, `eqTables`). Numbers, booleans, tables, and folds
-    /// of constants and of operands of differing types; other types abort.
+    /// as `finish` says, `eqTables`). Numbers, booleans, strings, tables,
+    /// and folds of constants and of operands of differing types; other
+    /// types abort.
     fn eqRef(self: *RecordingSession, op: IrOp, f: BinaryFrame, regs: RegWindow, finish: MetaFinish) !?Ref {
         const vb = operandValue(regs, f.lhs);
         const vc = operandValue(regs, f.rhs);
@@ -4669,6 +4670,17 @@ pub const RecordingSession = struct {
             // konsts above, so any other bool ref here is a typed producer.)
             if (vb.isBool() and vc.isBool() and self.boolTyped(rb) and self.boolTyped(rc))
                 return try self.emit(.{ .op = op, .a = rb, .b = rc, .ty = .boolean });
+            // Two strings: interning makes equal bytes one object, so `==` is
+            // identity (`Value.eql` compares ids; no `__eq` for strings).
+            // Pinned as strings, every tier compares the two by id; native
+            // lowers it as the heap compare of their `GcHeader.id`s.
+            const b_str = isStringValue(vb);
+            const c_str = isStringValue(vc);
+            if (b_str and c_str) {
+                try self.pinString(rb, f.lhs_od);
+                try self.pinString(rc, f.rhs_od);
+                return try self.emit(.{ .op = op, .a = rb, .b = rc, .ty = .boolean });
+            }
             // Cross-type fold — the `x == nil` idiom. Lua equality across
             // distinct type classes is unconditionally false (`__eq` only fires
             // table×table / userdata×userdata, never number×anything-else), and
@@ -4683,13 +4695,18 @@ pub const RecordingSession = struct {
             //
             // A table is pinned by a `guard_table` that allows any
             // metatable: against a value of another type `__eq` never fires
-            // (`valuesEqual`), so the fold holds whatever its metatable.
-            const b_pinned = self.konstValueOf(rb) != null or vb.isNumber() or self.boolTyped(rb) or isTableValue(vb);
-            const c_pinned = self.konstValueOf(rc) != null or vc.isNumber() or self.boolTyped(rc) or isTableValue(vc);
-            const same_class = (vb.isNumber() and vc.isNumber()) or vb.tag == vc.tag;
+            // (`valuesEqual`), so the fold holds whatever its metatable. A
+            // string is pinned by `pinString`. Heap values are of one class
+            // only when their heap types agree (a string is never a table).
+            const b_pinned = self.konstValueOf(rb) != null or vb.isNumber() or self.boolTyped(rb) or isTableValue(vb) or b_str;
+            const c_pinned = self.konstValueOf(rc) != null or vc.isNumber() or self.boolTyped(rc) or isTableValue(vc) or c_str;
+            const same_class = (vb.isNumber() and vc.isNumber()) or
+                (vb.tag == vc.tag and (!vb.isHeap() or vb.heapType() == vc.heapType()));
             if (b_pinned and c_pinned and !same_class) {
                 if (vb.isNumber() and self.konstValueOf(rb) == null) try self.guardNum(rb, vb, .operand_type, f.lhs_od);
                 if (vc.isNumber() and self.konstValueOf(rc) == null) try self.guardNum(rc, vc, .operand_type, f.rhs_od);
+                if (b_str) try self.pinString(rb, f.lhs_od);
+                if (c_str) try self.pinString(rc, f.rhs_od);
                 if (isTableValue(vb)) self.stampProv(try self.emit(.{ .op = .guard_table, .a = rb, .aux = GUARD_TABLE_ANY_META }), .operand_type, f.lhs_od, .neutral);
                 if (isTableValue(vc)) self.stampProv(try self.emit(.{ .op = .guard_table, .a = rc, .aux = GUARD_TABLE_ANY_META }), .operand_type, f.rhs_od, .neutral);
                 return try self.konst(Value.boolean(op == .ne));
@@ -6308,15 +6325,26 @@ pub const RecordingSession = struct {
             }
             return r;
         }
-        if (self.isProvenStringRef(r)) return r;
         const v = regs.get(arg_slot);
-        if (!v.isHeap() or v.heapType() != .string) {
+        if (!self.isProvenStringRef(r) and !isStringValue(v)) {
             self.abort(.bad_type);
             return null;
         }
-        // tropt's GuardKey dedup drops an exact duplicate pin.
-        self.stampProv(try self.emit(.{ .op = .guard_string, .a = r }), .operand_type, operand, .neutral);
+        try self.pinString(r, operand);
         return r;
+    }
+
+    /// Prove `r`, whose observed value is a string, a string on every run:
+    /// a konst or a proven producer (`isProvenStringRef`) already is; any
+    /// other ref gets a `guard_string` pin (tropt's GuardKey dedup drops an
+    /// exact duplicate, so a load's own pin and this one are one guard).
+    pub fn pinString(self: *RecordingSession, r: Ref, operand: OperandDesig) !void {
+        if (self.konstValueOf(r) != null or self.isProvenStringRef(r)) return;
+        self.stampProv(try self.emit(.{ .op = .guard_string, .a = r }), .operand_type, operand, .neutral);
+    }
+
+    fn isStringValue(v: Value) bool {
+        return v.isHeap() and v.heapType() == .string;
     }
 
     /// Resolve a builtin INT argument: konst int passes through; an observed
@@ -6474,12 +6502,11 @@ pub const RecordingSession = struct {
             return .{ .ref = r, .str = string_mod.String.fromHeader(kv.asHeap()) };
         }
         const v = regs.get(arg_slot);
-        if (!v.isHeap() or v.heapType() != .string) {
+        if (!isStringValue(v)) {
             self.abort(.bad_type);
             return null;
         }
-        if (!self.isProvenStringRef(r))
-            self.stampProv(try self.emit(.{ .op = .guard_string, .a = r }), .operand_type, operand, .neutral);
+        try self.pinString(r, operand);
         // Rooting: `konst` interns the pattern Value into the trace pool
         // (an explicit GC root); the guard carries the POOL ID, never a
         // pointer — tier-1a resolves via `t.consts`, native bakes at compile

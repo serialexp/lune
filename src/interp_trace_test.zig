@@ -4743,6 +4743,70 @@ test "math.type() of a string records and answers nil" {
     , "200\n");
 }
 
+test "string == records: element against a local and a literal, by identity, runs native" {
+    // The loop's only abort before was the string `==` (`bad_type jeq`).
+    try expectNativeProgram(
+        \\local names = { "alpha", "be", "gamma" }
+        \\local key = "be"
+        \\local n, m = 0, 0
+        \\for i = 1, 300 do
+        \\  local v = names[i % 3 + 1]
+        \\  if v == key then n = n + 1 end
+        \\  if v ~= "gamma" then m = m + 1 end
+        \\end
+        \\print(n + m * 1000)
+    , "200100\n");
+}
+
+test "string == records: a string against nil, a number and a table folds false" {
+    try expectNativeProgram(
+        \\local names = { "alpha", "be", "gamma" }
+        \\local t = {}
+        \\local a, b, c = 0, 0, 0
+        \\for i = 1, 300 do
+        \\  local v = names[i % 3 + 1]
+        \\  if v == nil then a = a + 1 end
+        \\  if v ~= 3 then b = b + 1 end
+        \\  if v == t then c = c + 1 end
+        \\end
+        \\print(a * 1000000 + b * 1000 + c)
+    , "300000\n");
+}
+
+test "string == records: a built string equals the literal, and an element turning number or table exits" {
+    // `string.sub` builds "a" at run time; interning makes it the literal's
+    // object. Mid-run one element becomes a number and another a table:
+    // the `guard_string` pins exit and tier 0 compares them.
+    try expectNativeProgram(
+        \\local xs = { string.sub("ax", 1, 1), "b", "a" }
+        \\local n = 0
+        \\for i = 1, 300 do
+        \\  if i == 150 then xs[2] = 7 end
+        \\  if i == 200 then xs[3] = {} end
+        \\  if xs[i % 3 + 1] == "a" then n = n + 1 end
+        \\end
+        \\print(n)
+    , "166\n");
+}
+
+test "string == records: a field against a parameter, the records_script count shape" {
+    try expectProgram(
+        \\local function count(inv, kind)
+        \\  local n = 0
+        \\  for i = 1, #inv do
+        \\    local item = inv[i]
+        \\    if item.kind == kind then n = n + item.qty end
+        \\  end
+        \\  return n
+        \\end
+        \\local inv = {}
+        \\for i = 1, 30 do inv[i] = { kind = (i % 3 == 0) and "gem" or "ore", qty = i } end
+        \\local s = 0
+        \\for r = 1, 50 do s = s + count(inv, "gem") + count(inv, "ore") * 2 end
+        \\print(s)
+    , "38250\n");
+}
+
 test "array element doc 85 end-to-end: a loaded string element carried in a local runs native" {
     try expectNativeProgram(
         \\local names = { "alpha", "be", "gamma" }

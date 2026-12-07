@@ -213,8 +213,11 @@ inside them is checked.
   allocations are about 30% of K = 256 (about 24 M instructions a
   publication over 768 traces). It is bounded by publications, as §7.3
   accepts, but grows with the trace count.
-- [ ] **String `==` lands on top** (TODO.md, CURRENT_TASK doc 87 entry):
-  re-measure against HEAD without it, then commit.
+- [x] **String `==` lands on top** (TODO.md, CURRENT_TASK doc 87 entry):
+  re-measured against 6ad92f6 (instructions, ReleaseFast, 69 rows):
+  `records_script` −3.043% (8,035 M → 7,791 M), board geomean −0.070%,
+  every other non-OS row within ±0.15%. `just test` + `just hashgate`
+  (ReleaseFast + Debug, 207 digests) green.
 
 ## 1. Why this exists
 
