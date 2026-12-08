@@ -2146,6 +2146,7 @@ pub const Vm = struct {
                 .upvalue => closure.upvalues[seed.source].get(),
                 .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
                 .lib_native => if (seed.source < self.lib_natives.len) (if (self.lib_natives[seed.source]) |n| Value.heap(&n.header) else Value.nil()) else Value.nil(),
+                .string_metatable => if (self.string_metatable) |smt| Value.heap(&smt.header) else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
                 .hash_cell => blk: {
                     // Resolve the loop-invariant value-cell pointer and stash it raw
@@ -2364,6 +2365,7 @@ pub const Vm = struct {
                 .upvalue => closure.upvalues[seed.source].get(),
                 .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
                 .lib_native => if (seed.source < self.lib_natives.len) (if (self.lib_natives[seed.source]) |n| Value.heap(&n.header) else Value.nil()) else Value.nil(),
+                .string_metatable => if (self.string_metatable) |smt| Value.heap(&smt.header) else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
                 .hash_cell => blk: {
                     const cell_bits = seedHashCell(self.regGet(seed_base + seed.table_reg), ct.consts[seed.source], seed.expected_count);

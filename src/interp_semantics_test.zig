@@ -4599,4 +4599,49 @@ test "8-mode: recorded table.insert, table.remove, table.move, table.sort, and s
     );
 }
 
+test "8-mode: concat (string/int/float/UTF-8/long) and __concat metamethod" {
+    try util.expectProgram(
+        \\local acc = 0
+        \\local pfx = "préfixe-"
+        \\local long_a = string.rep("abcdefghij", 12)
+        \\local long_b = string.rep("0123456789", 12)
+        \\for i = 1, 200 do
+        \\  local s1 = pfx .. "val"
+        \\  local s2 = "k" .. i
+        \\  local s3 = i .. "k"
+        \\  local s4 = "f" .. (i + 0.5)
+        \\  local s5 = (i + 0.5) .. "f"
+        \\  local s6 = i .. (i + 1)
+        \\  local s7 = "a" .. i .. "b" .. (i + 0.25) .. "c"
+        \\  local s8 = long_a .. long_b .. i
+        \\  acc = acc + #s1 + #s2 + #s3 + #s4 + #s5 + #s6 + #s7 + #s8
+        \\end
+        \\local M = {
+        \\  __concat = function(a, b)
+        \\    return (type(a) == "table" and a.n or 1) + (type(b) == "table" and b.n or 2)
+        \\  end,
+        \\}
+        \\local o1 = setmetatable({ n = 10 }, M)
+        \\local o2 = setmetatable({ n = 20 }, M)
+        \\local plain = {}
+        \\local m_acc = 0
+        \\for i = 1, 200 do
+        \\  m_acc = m_acc + (o1 .. o2) + (o1 .. "s") + ("s" .. o2) + (i .. o2) + ((i % 2 == 0) .. o2) + (nil .. o2) + (plain .. o2)
+        \\end
+        \\local smt = getmetatable("")
+        \\local hijack_acc = 0
+        \\for i = 1, 200 do
+        \\  if i == 150 then
+        \\    smt.__concat = function() return 99 end
+        \\  end
+        \\  hijack_acc = hijack_acc + ("h" .. o2)
+        \\end
+        \\smt.__concat = nil
+        \\print(acc, m_acc, hijack_acc)
+        \\
+    ,
+        "57430\t29400\t8178\n",
+    );
+}
+
 

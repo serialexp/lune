@@ -231,6 +231,78 @@ pub noinline fn sjoinRuntime(heap: *gc.Heap, last: *object.GcHeader, n: i64) cal
     return .ok(&r.header);
 }
 
+const ConcatPart = struct { bytes: []const u8, cp_len: usize, ascii: bool };
+
+fn concatPartOf(v: Value, buf: []u8) ?ConcatPart {
+    return switch (v.tag) {
+        .heap_ref => if (v.heapType() == .string) blk: {
+            const s = string_mod.String.fromHeader(v.asHeap());
+            break :blk .{ .bytes = s.bytes(), .cp_len = s.cpLen(), .ascii = s.isAscii() };
+        } else null,
+        .int => blk: {
+            const text = std.fmt.bufPrint(buf, "{d}", .{v.asInt()}) catch unreachable;
+            break :blk .{ .bytes = text, .cp_len = text.len, .ascii = true };
+        },
+        .float => blk: {
+            const text = io.formatFloat(buf, v.asFloat());
+            break :blk .{ .bytes = text, .cp_len = text.len, .ascii = true };
+        },
+        else => null,
+    };
+}
+
+/// Shared `a .. b` core for `sconcat` (tier-1a & native mixed string/number).
+/// Formats numbers into stack buffers with zero intermediate interning so the
+/// object-id stream matches tier-0's `Vm.concat` identically.
+pub fn sconcatValue(heap: *gc.Heap, a: Value, b: Value) StrResult {
+    var buf_a: [64]u8 = undefined;
+    var buf_b: [64]u8 = undefined;
+    const pa = concatPartOf(a, &buf_a) orelse return .decline;
+    const pb = concatPartOf(b, &buf_b) orelse return .decline;
+    const len = std.math.add(usize, pa.bytes.len, pb.bytes.len) catch return .oom;
+    armCharge(heap);
+    defer disarmCharge(heap);
+    if (len <= gc.nominal_object_bytes) {
+        var buf: [gc.nominal_object_bytes]u8 = undefined;
+        @memcpy(buf[0..pa.bytes.len], pa.bytes);
+        @memcpy(buf[pa.bytes.len..len], pb.bytes);
+        const s = heap.internKnown(buf[0..len], .{ .cp_len = pa.cp_len + pb.cp_len, .ascii = pa.ascii and pb.ascii }) catch return chargeFailure(heap);
+        return .ok(&s.header);
+    }
+    var sb = string_mod.String.Builder.init(heap.gpa, len) catch return .oom;
+    defer sb.deinit(heap.gpa);
+    sb.append(pa.bytes, pa.cp_len, pa.ascii);
+    sb.append(pb.bytes, pb.cp_len, pb.ascii);
+    const s = heap.internBuilt(&sb) catch return chargeFailure(heap);
+    return .ok(&s.header);
+}
+
+/// Fast `sconcat` body when native proved both operands are strings.
+pub noinline fn sconcatStrRuntime(heap: *gc.Heap, sa: *object.GcHeader, sb: *object.GcHeader) callconv(.c) StrResult {
+    armCharge(heap);
+    defer disarmCharge(heap);
+    const parts = [2]u64{ @intFromPtr(sa), @intFromPtr(sb) };
+    const r = heap.internJoin(&parts) catch return chargeFailure(heap);
+    return .ok(&r.header);
+}
+
+fn decodeRawVal(tag: u8, pay: u64) Value {
+    const t: value.Tag = @enumFromInt(tag);
+    return switch (t) {
+        .nil => Value.nil(),
+        .boolean => Value.boolean(pay != 0),
+        .int => Value.int(@bitCast(pay)),
+        .float => Value.float(@bitCast(pay)),
+        .heap_ref => Value.heap(@ptrFromInt(@as(usize, @intCast(pay)))),
+        .row_view => Value.nil(),
+    };
+}
+
+/// General `sconcat` body when at least one operand is numeric (int/float).
+pub noinline fn sconcatRuntime(heap: *gc.Heap, tag_a: u8, pay_a: u64, tag_b: u8, pay_b: u64) callconv(.c) StrResult {
+    return sconcatValue(heap, decodeRawVal(tag_a, pay_a), decodeRawVal(tag_b, pay_b));
+}
+
 /// `supper` body: `string.upper(s)` via the shared `caseCore` (doc 26 D2).
 /// Deliberately heap-only — the Unicode-version pin is a committed-trace
 /// invariant (doc 26 D1), never re-derived on trace.

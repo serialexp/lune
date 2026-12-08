@@ -793,7 +793,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1, .supper, .slower => std.debug.assert(ins.a < i),
-            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext => {
+            .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scodes_step, .tbounds, .tnext => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
             },

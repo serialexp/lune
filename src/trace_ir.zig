@@ -975,6 +975,8 @@ pub const IrOp = enum(u8) {
     tmove,
     /// `table.sort(t)` — precise-only default-comparator heapsort (`a` = table). Wire ordinal 138.
     tsort,
+    /// `a .. b` string/number concatenation (`a`, `b` = string/int/float → string, alloc). Wire ordinal 139.
+    sconcat,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1335,7 +1337,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
         .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => true,
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
+        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
         .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,

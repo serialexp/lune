@@ -242,7 +242,7 @@ fn kindOf(op: IrOp) OpKind {
         .ssub, .srev, .schar1, .srep2 => .alloc,
         // Doc 82 §5: the template join, `srep2`-shaped (a string, b a konst
         // count/index). `.alloc` keeps the parts in order and never CSE'd.
-        .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt, .tnext => .alloc,
+        .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt, .tnext => .alloc,
         // Doc 26 D2: the case-mapping pair joins the snew `.alloc` discipline
         // wholesale (never DCE'd/CSE'd/hoisted/reordered; scratch precedes the
         // intern, so a repeat is a fallible operation — codex #8's rule).
@@ -1001,7 +1001,7 @@ pub fn optimize(
                 // reads nothing (`a` unused).
                 .alloc => {
                     live[canon[ins.a]] = true;
-                    if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin or ins.op == .tbounds or ins.op == .tconcat or ins.op == .sgsub or ins.op == .sfmt or ins.op == .tnext) live[canon[ins.b]] = true;
+                    if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin or ins.op == .sconcat or ins.op == .tbounds or ins.op == .tconcat or ins.op == .sgsub or ins.op == .sfmt or ins.op == .tnext) live[canon[ins.b]] = true;
                     if (ins.op == .ssub or ins.op == .tconcat or ins.op == .sgsub) live[canon[@intCast(ins.aux)]] = true;
                 },
                 .gcguard => {},
@@ -1165,7 +1165,7 @@ pub fn optimize(
             },
             .alloc => {
                 out.a = new_index[canon[ins.a]];
-                if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin or ins.op == .tbounds or ins.op == .tconcat or ins.op == .sgsub or ins.op == .sfmt or ins.op == .tnext) out.b = new_index[canon[ins.b]];
+                if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin or ins.op == .sconcat or ins.op == .tbounds or ins.op == .tconcat or ins.op == .sgsub or ins.op == .sfmt or ins.op == .tnext) out.b = new_index[canon[ins.b]];
                 if (ins.op == .ssub or ins.op == .tconcat or ins.op == .sgsub) out.aux = @intCast(new_index[canon[@intCast(ins.aux)]]);
             },
             // `.pure3` (scp): remap all three — a missed `aux` here is a wild

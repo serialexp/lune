@@ -1001,6 +1001,15 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 kinds[i] = .heap;
                 is_string[i] = true;
             },
+            .sconcat => {
+                if (ins.a >= i or ins.b >= i) return false;
+                const a_ok = is_string[ins.a] or kinds[ins.a] == .int or kinds[ins.a] == .float;
+                const b_ok = is_string[ins.b] or kinds[ins.b] == .int or kinds[ins.b] == .float;
+                if (!a_ok or !b_ok) return false;
+                if (ins.ty != .heap) return false;
+                kinds[i] = .heap;
+                is_string[i] = true;
+            },
             // Doc 26 D3/D4: string.codepoint — the NON-allocating string
             // reader (`.pure3`; no guard_gc bound, no heap needed). a =
             // string, b = i (int), aux = j (int ref, ssub's encoding). Result
@@ -2009,7 +2018,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
         .sfmt_arg => .{ .a = true, .b = false },
-        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset, .tinsert, .tremove, .tmove => .{ .a = true, .b = true },
+        .ssub, .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset, .tinsert, .tremove, .tmove => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern
         // ref rides `aux` (the ssub encoding), extended in `analyzeInner`.

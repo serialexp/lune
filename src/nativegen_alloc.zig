@@ -529,7 +529,7 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         // doc 24: tostr_* materialize the interned `*GcHeader` in a GP home;
         // slen the cp_len int. The snew class (c3) likewise materializes its
         // fresh-or-interned `*GcHeader` result in a GP home.
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt => true,
+        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt => true,
         // doc 26: the case producers materialize their `*GcHeader` in a GP
         // home like the snew class; scp its scalar codepoint int.
         .supper, .slower, .scp, .scodes_step => true,
@@ -611,7 +611,7 @@ fn tablePinned(t: *const Trace, ref: u16) bool {
 /// facts (`slen`, snew operands).
 pub fn isStringProducerOp(op: trace_ir.IrOp) bool {
     return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat, .sgsub, .sfmt => true,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
         else => false,
     };
 }
@@ -2773,6 +2773,7 @@ pub fn opMayExitInBody(
         // Doc 82: the template join exits on a failure word (OOM or decline).
         .sjpart,
         .sjoin,
+        .sconcat,
         // Doc 26: the case producers exit on a null return (OOM); scp exits
         // on the −1 sentinel (empty range — tier-0 replays to nil).
         .supper,
@@ -2944,6 +2945,8 @@ pub const BodyCallout = enum {
     /// `stralloc.sjoinRuntime` (doc 82): interns the kept parts through
     /// `Heap.internJoin`. may_allocate = true (≤1 link), may_collect = false.
     sjoin,
+    /// `stralloc.sconcatStrRuntime` / `stralloc.sconcatRuntime`: `a .. b` (≤1 link).
+    sconcat,
     /// `stralloc.scodesStepRuntime`: non-allocating UTF-8 step for `@codes_iter`.
     scodes_step,
     /// `stralloc.tconcatRuntime`: `table.concat` into `str_scratch` + single intern (≤1 link).
@@ -3032,7 +3035,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .resolve_hash_cell, .table_absent, .tostring_handler => false,
         .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ftrunc, .fmodf_frac, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
         .tostr_int, .tostr_num => false,
-        .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin => false,
+        .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .sconcat => false,
         .supper, .slower, .scp, .scodes_step, .tconcat, .sgsub, .sfmt, .tnext => false,
         // Doc 30: the matchers/projection/parse/commit shims never reach
         // `Vm.collect` — scapStr's intern merely ALLOCATES (≤1 link, budgeted
@@ -3099,6 +3102,7 @@ pub fn bodyCalloutOf(
         .srep2 => .srep2,
         .sjpart => .sjpart,
         .sjoin => .sjoin,
+        .sconcat => .sconcat,
         // Doc 30. scap_int is NOT here: it lowers to a baked absolute load,
         // no call, so it needs no save area and invalidates nothing.
         .sfindp => .sfindp,
@@ -3158,7 +3162,7 @@ pub fn computeSeedPlan(
             // non-hash_cell family active preserves seed-order dependencies
             // (this seed reads `slots[callee_slot]`, which an earlier
             // upvalue/global seed may populate).
-            .upvalue, .global, .callee_upvalue, .callee_global, .upvalue_cell, .upvalue_slot_alias, .globals, .caller_upvalue, .lib_native => plan.activate(i),
+            .upvalue, .global, .callee_upvalue, .callee_global, .upvalue_cell, .upvalue_slot_alias, .globals, .caller_upvalue, .lib_native, .string_metatable => plan.activate(i),
             .hash_cell => {
                 for (t.instrs) |ins| {
                     if (ins.op != .href) continue;

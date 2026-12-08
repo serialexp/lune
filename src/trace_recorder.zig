@@ -1115,6 +1115,7 @@ pub const RecordingSession = struct {
     /// The `.globals` seed's `slot_load`, once a `set_global` or a routed read
     /// needed the globals table on trace.
     globals_ref: ?Ref = null,
+    string_mt_ref: ?Ref = null,
     /// Doc 81 §7 read routing: set at arm time from the anchor's
     /// `global_mutable_memo`. When true, SCALAR-observed global reads load
     /// from the globals table per iteration instead of a per-entry snapshot,
@@ -2014,6 +2015,7 @@ pub const RecordingSession = struct {
             // Doc 82 §5: a template's per-hole conversion and its one join.
             .tostr => try self.recTostr(instr, regs, proto),
             .interp => try self.recInterp(instr, regs),
+            .concat => try self.recConcat(instr, regs, proto),
 
             // closures, concat, for_prep, len, …: each pulls in heap-effect
             // / cross-frame / invalidation machinery that is later work. Abort
@@ -2134,6 +2136,79 @@ pub const RecordingSession = struct {
         }
         const count = try self.konst(Value.int(n));
         self.setReg(instr.a, try self.emitAlloc(.{ .op = .sjoin, .a = last, .b = count, .ty = .heap }));
+    }
+
+    /// `concat a, b, c` (`R[a] = R[b] .. R[c]`):
+    /// - When both operands are concatable (string / int / float), guard each
+    ///   operand's type and emit `sconcat` (single intern, zero intermediate
+    ///   string allocation for numeric operands — identical to `Vm.concat`).
+    /// - Otherwise dispatch `__concat` metamethod (first `lhs`, else `rhs`)
+    ///   through `recMetaCall`, proving `lhs` has no `__concat` when falling
+    ///   through to `rhs` (including `guard_absent` on `string_metatable` for
+    ///   `string .. table`).
+    fn recConcat(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto) !void {
+        const vb = regs.get(instr.b);
+        const vc = regs.get(instr.c);
+        const b_ok = vb.isNumber() or isStringValue(vb);
+        const c_ok = vc.isNumber() or isStringValue(vc);
+        if (b_ok and c_ok) {
+            const rb = try self.refOf(instr.b);
+            const rc = try self.refOf(instr.c);
+            if (isStringValue(vb)) {
+                try self.pinString(rb, .b);
+            } else {
+                try self.guardNum(rb, vb, .operand_type, .b);
+            }
+            if (isStringValue(vc)) {
+                try self.pinString(rc, .c);
+            } else {
+                try self.guardNum(rc, vc, .operand_type, .c);
+            }
+            const r = try self.emitAlloc(.{ .op = .sconcat, .a = rb, .b = rc, .ty = .heap });
+            self.setReg(instr.a, r);
+            return;
+        }
+
+        // Metamethod path (`__concat`).
+        var rb = try self.refOf(instr.b);
+        const rc = try self.refOf(instr.c);
+        if (isTableValue(vb)) {
+            if (try self.metaReceiver(rb, vb, "__concat", .b, instr.a)) |mt| {
+                const args = [_]Ref{ rb, rc };
+                return self.recMetaCall(proto, rb, mt, "__concat", &args, instr.a, 1, .b, .result);
+            }
+            if (!self.active) return;
+        } else if (vb.isNumber()) {
+            try self.guardNum(rb, vb, .operand_type, .b);
+        } else if (vb.isNil() or vb.isBool()) {
+            if (try self.pinPrim(rb, vb, .b)) |p| {
+                rb = p;
+            } else if (!self.boolTyped(rb)) {
+                return self.abort(.bad_type);
+            }
+        } else if (isStringValue(vb)) {
+            try self.pinString(rb, .b);
+            const heap = self.context.heap orelse return self.abort(.bad_type);
+            const smt_hdr = heap.string_metatable orelse return self.abort(.bad_type);
+            const smt = table_mod.Table.fromHeader(smt_hdr);
+            const key_ref = (try self.foldInternedStr("__concat")) orelse return self.abort(.has_metatable);
+            if (!smt.get(self.konstValueOf(key_ref).?).isNil()) return self.abort(.has_metatable);
+            const rsmt = (try self.stringMetatableRef()) orelse return;
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rsmt, .aux = metaAux(smt) }), .metamethod, .b, .neutral);
+            if (try self.forwardPendingHashLoad(instr.a, rsmt, key_ref, smt_hdr)) return;
+            self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rsmt, .b = key_ref }), .metamethod, .b, .neutral);
+        } else {
+            return self.abort(.bad_type);
+        }
+
+        if (isTableValue(vc)) {
+            if (try self.metaReceiver(rc, vc, "__concat", .c, instr.a)) |mt| {
+                const args = [_]Ref{ rb, rc };
+                return self.recMetaCall(proto, rc, mt, "__concat", &args, instr.a, 1, .c, .result);
+            }
+            if (!self.active) return;
+        }
+        return self.abort(.bad_type);
     }
 
     // --- recording helpers -------------------------------------------------
@@ -6669,7 +6744,7 @@ pub const RecordingSession = struct {
     /// string-typed results by construction.
     pub fn isProvenStringRef(self: *const RecordingSession, r: Ref) bool {
         return switch (self.instrs.items[@intCast(r)].op) {
-            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat, .sgsub, .sfmt => true,
+            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
             // Doc 30: an interned capture span is a string by construction.
             .scap_str => true,
             else => false,
@@ -9415,6 +9490,31 @@ pub const RecordingSession = struct {
         return ref;
     }
 
+    /// The VM-lifetime `string_metatable` as a trace value (`slot_load` of a
+    /// `.string_metatable` seed). One per recording.
+    fn stringMetatableRef(self: *RecordingSession) !?Ref {
+        if (self.string_mt_ref) |r| return r;
+        const heap = self.context.heap orelse {
+            self.abort(.nyi_opcode);
+            return null;
+        };
+        if (heap.string_metatable == null) {
+            self.abort(.nyi_opcode);
+            return null;
+        }
+        if (self.input_seeds.items.len >= MAX_TRACE_INPUTS or self.next_input_slot == std.math.maxInt(u16)) {
+            self.abort(.input_cap);
+            return null;
+        }
+        const slot = self.next_input_slot;
+        self.next_input_slot += 1;
+        const ref = try self.emit(.{ .op = .slot_load, .aux = @intCast(slot), .ty = .unknown });
+        try self.entry_slots.append(self.gpa, slot);
+        try self.input_seeds.append(self.gpa, .{ .kind = .string_metatable, .source = 0, .slot = slot });
+        self.string_mt_ref = ref;
+        return ref;
+    }
+
     /// Doc 81 §7: `get_global` as a per-iteration load from the globals
     /// table: `hashGetShape` rooted on the `.globals` seed, so a pending
     /// `set_global` of the same name forwards and an emitted one is read back.
@@ -10347,6 +10447,7 @@ pub const RecordingSession = struct {
         self.global_seed_keys.clearRetainingCapacity();
         self.global_store_keys.clearRetainingCapacity();
         self.globals_ref = null;
+        self.string_mt_ref = null;
         self.route_global_reads = false; // doc 81 §7: arm() seeds the anchor memo after reset
         self.route_upvalue_reads = false; // doc 43 P5: arm() seeds the anchor memo after reset
         self.precise = false; // doc 45 D2: arm() seeds the anchor memo after reset

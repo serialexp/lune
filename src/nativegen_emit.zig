@@ -2360,7 +2360,7 @@ pub fn emitTostrCallout(
 /// decline/OOM split on this set, so it must match the emitters exactly.
 pub fn isStrAllocOp(op: trace.IrOp) bool {
     return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat, .sgsub, .sfmt => true,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
         else => false,
     };
 }
@@ -2456,6 +2456,43 @@ pub fn emitSnewCallout(
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
 
+    try emitStrResultCheck(a, alloc, i, exit_labels);
+}
+
+/// Emit the mid-body callout for `sconcat` (`a .. b`):
+/// - Fast path when both operands are proven strings: 3-arg `sconcatStrRuntime(heap, sa, sb)`.
+/// - General path when either operand is int/float: hazard-free 5-arg `sconcatRuntime(heap, tag_a, pay_a, tag_b, pay_b)`.
+pub fn emitSconcatCallout(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    kinds: []const Kind,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    const ka = kinds[ins.a];
+    const kb = kinds[ins.b];
+    try emitCalloutSave(a, alloc);
+    const body: usize = if (ka == .heap and kb == .heap) blk: {
+        try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+        try placeToReg(a, .rdx, placeOfRef(alloc, ins.b));
+        try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+        break :blk @intFromPtr(&stralloc.sconcatStrRuntime);
+    } else blk: {
+        // Hazard-free 5-arg staging: `rdx` is never a home, so reading `ins.a`
+        // into `rdx` first leaves `r8` free for `ins.b` even if `ins.a` lived in `r8`.
+        try stagePayloadToReg(a, .rdx, placeOfRef(alloc, ins.a), ka);
+        try stagePayloadToReg(a, .r8, placeOfRef(alloc, ins.b), kb);
+        try a.movRegImm32(.rsi, valueTagOfKind(ka));
+        try a.movRegImm32(.rcx, valueTagOfKind(kb));
+        try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+        break :blk @intFromPtr(&stralloc.sconcatRuntime);
+    };
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(body));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
     try emitStrResultCheck(a, alloc, i, exit_labels);
 }
 

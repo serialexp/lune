@@ -10109,3 +10109,41 @@ test "doc 44 stitching: minstitch keeps a short body in tier-0" {
         }
     }.inspect });
 }
+
+test "concat records sconcat and __concat natively (including string_metatable seed)" {
+    try util.expectProgramTuned(
+        \\local acc = 0
+        \\for i = 1, 80 do
+        \\  local s = "p" .. i .. (i + 0.5) .. "q"
+        \\  acc = acc + #s
+        \\end
+        \\local M = { __concat = function(a, b) return (type(a) == "table" and a.n or 1) + (type(b) == "table" and b.n or 2) end }
+        \\local o = setmetatable({ n = 7 }, M)
+        \\for i = 1, 80 do
+        \\  acc = acc + ("x" .. o) + (o .. "y") + (i .. o)
+        \\end
+        \\print(acc)
+    , "2622\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            var sconcats: usize = 0;
+            var smt_seeds: usize = 0;
+            var native_bodies: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .sconcat) sconcats += 1;
+                }
+                for (ct.code.inputs) |inp| {
+                    if (inp.kind == .string_metatable) smt_seeds += 1;
+                }
+                if (ct.native == .compiled) native_bodies += 1;
+            }
+            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(sconcats >= 3);
+                try testing.expect(smt_seeds >= 1);
+            }
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(native_bodies >= 2);
+            }
+        }
+    }.inspect });
+}
