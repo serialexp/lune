@@ -1099,3 +1099,32 @@ test "doc 87 phase 5: glue reading and mutating a scalar global retries via glob
     };
     try expectParity(src, S.check);
 }
+
+test "doc 87: loop with both exit-side continuation and armed loop-done glue stays safe inside driveBurstCore" {
+    const src =
+        \\local function step_a(t, k)
+        \\  local s = 0
+        \\  for i = 1, #t do
+        \\    if (i + k) % 7 == 0 then
+        \\      s = s + t[i] * 3
+        \\    else
+        \\      s = s + t[i]
+        \\    end
+        \\  end
+        \\  return s
+        \\end
+        \\local function step_b(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 300 do
+        \\  acc = (acc + step_a(data, r) + step_b(data)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    try expectParity(src, null);
+}

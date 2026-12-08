@@ -240,6 +240,14 @@ pub fn driveChain(
 ) ?ChainResult {
     const exit_instr = result.exit_instr;
     if (exit_instr == std.math.maxInt(u32)) return null;
+    // Doc 87: `driveChain` is a same-frame chain driver (no `*Vm` to reload
+    // `frame`/`proto`/`base`). Suppress inline glue frame motion here so any
+    // armed glue exit declines pre-commit at `glue_ok == 0` (`prologue_fail`).
+    const saved_glue_ok: u8 = if (self.registry.native_seed_ctx) |ctx| ctx.glue_ok else 0;
+    if (self.registry.native_seed_ctx) |ctx| ctx.glue_ok = 0;
+    defer if (self.registry.native_seed_ctx) |ctx| {
+        ctx.glue_ok = saved_glue_ok;
+    };
     // Doc 44 D1/D12b: one-shot traces (head + cont) never chain. Their exits
     // are consumed by the dispatcher's terminal/zero-exit consumers before
     // this is ever reached, but the resume-pc derivation below
@@ -2218,6 +2226,12 @@ pub fn replayLedgerFrom(
                 }
                 const succ = self.traceById(entries[k + 1].id) orelse
                     @panic("replayLedger: exit_side successor id did not resolve");
+                if (succ.code.isGlue()) {
+                    if (k + 1 != entries.len - 1 or entries[k + 1].kind != .prologue_fail)
+                        @panic("replayLedger: exit_side glue did not decline pre-commit");
+                    resume_pc.* = p;
+                    return .{ .break_burst = .entered };
+                }
                 if (!self.hasArmedExitSide(owner, e.exit, succ))
                     @panic("replayLedger: exit_side row has no armed exit-side link to its successor");
                 // Doc 64 step 3: the successor is a continuation at `P` or
@@ -2450,6 +2464,11 @@ pub fn replayLedgerFrom(
                 // `.link` continuation anchored at this inner's post-loop PC.
                 const succ = self.traceById(entries[k + 1].id) orelse
                     @panic("replayLedger: fused continuation id did not resolve");
+                if (succ.code.isGlue()) {
+                    if (k + 1 != entries.len - 1 or entries[k + 1].kind != .prologue_fail)
+                        @panic("replayLedger: loop_done_linked glue did not decline pre-commit");
+                    return .{ .break_burst = .entered };
+                }
                 if (!(succ.code.instrs.len != 0 and
                     succ.code.instrs[succ.code.instrs.len - 1].op == .link and
                     succ.code.anchor.proto == proto and succ.code.anchor.pc == post_pc))
@@ -3018,6 +3037,14 @@ pub fn driveBurstCore(
 ) ChainResult {
     // Burst hop bound: matches the old `visited: [8]*Trace` cap (see the BURST BOUND
     // note below). A named const now that the walk's `visited` array is out of scope.
+    // Doc 87: `driveBurstCore` (called by both `driveChain` and
+    // `driveDispatcherLedger`) is a same-frame burst driver. Suppress inline
+    // glue frame motion so armed glue exits decline pre-commit (`prologue_fail`).
+    const saved_glue_ok: u8 = if (self.registry.native_seed_ctx) |ctx| ctx.glue_ok else 0;
+    if (self.registry.native_seed_ctx) |ctx| ctx.glue_ok = 0;
+    defer if (self.registry.native_seed_ctx) |ctx| {
+        ctx.glue_ok = saved_glue_ok;
+    };
     const max_hops: usize = 8;
     var snt = snt_in;
     var linked_completed: usize = cursor.linked_completed;
