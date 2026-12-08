@@ -10,7 +10,7 @@
 --
 -- @bench args="200000 1" luajit=compatible name=co_pingpong
 -- @bench args="200000 20" luajit=compatible name=co_pingpong_d20
--- @bench args="200000 150" luajit=compatible name=co_pingpong_d150
+-- @bench args="50000 150" luajit=compatible name=co_pingpong_d150
 
 local yield = coroutine.yield
 

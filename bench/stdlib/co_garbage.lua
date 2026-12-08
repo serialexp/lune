@@ -6,12 +6,18 @@
 -- Peak memory shows whether a dropped coroutine's stack weighs in the
 -- collector's pacing. Integer checksum.
 --
---   mahina bench/stdlib/co_garbage.lua 200000 150000
+--   mahina bench/stdlib/co_garbage.lua 100000 15000
 --
--- @bench args="200000 150000" luajit=compatible
+-- 15000 coroutines, not 150000: a safety-checked Debug build fills every
+-- ~1.63 MB coroutine stack block (`co_many`'s note), so 150000 coroutines
+-- turned the Debug hashgate leg into ~244 GB of memset per mode (~193 s × 3).
+-- `live_n` stays well above `n`, so object-count GC alone still cannot collect
+-- any coroutine during the loop.
+--
+-- @bench args="100000 15000" luajit=compatible
 
-local live_n = tonumber(arg and arg[1]) or 200000
-local n = tonumber(arg and arg[2]) or 150000
+local live_n = tonumber(arg and arg[1]) or 100000
+local n = tonumber(arg and arg[2]) or 15000
 local live = {}
 for i = 1, live_n do
     live[i] = {}
