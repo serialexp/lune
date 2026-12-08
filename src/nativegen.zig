@@ -384,7 +384,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         const tr = ar.ensureTrampoline() catch return null;
         shared_exit = tr.shared_exit;
         tramp_entry = tr.entry;
-        const slot_count = n + NATIVE_TRANSITION_SLOTS + exit_side_cells.len;
+        const slot_count = n + NATIVE_TRANSITION_SLOTS + exit_side_cells.len + @intFromBool(t.isGlue());
         // Five trailing cells are first-class physical links: four keyed
         // return-continuation targets and one continuation-to-head target.
         // Doc 56 Phase 5: a page with the exit-side stub gets one more cell
@@ -533,6 +533,31 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         }
         break :blk base + off;
     } else null;
+    const glue_caller_next_slot: ?u32 = if (arena != null and t.isGlue())
+        @intCast(n + NATIVE_TRANSITION_SLOTS + exit_side_cells.len)
+    else
+        null;
+    const glue_prologue_fail: usize = if (glue_caller_next_slot) |gs| blk: {
+        const off = entry_stubs.prologue_fail orelse {
+            var invalid_page = page;
+            invalid_page.deinit();
+            if (silent_sites.len > 0) gpa.free(silent_sites);
+            if (metadata_cells.len > 0) gpa.free(metadata_cells);
+            if (slots.len > 0) gpa.free(slots);
+            return null;
+        };
+        if (off >= page.code.len) {
+            var invalid_page = page;
+            invalid_page.deinit();
+            if (silent_sites.len > 0) gpa.free(silent_sites);
+            if (metadata_cells.len > 0) gpa.free(metadata_cells);
+            if (slots.len > 0) gpa.free(slots);
+            return null;
+        }
+        const addr = base + off;
+        slots[gs] = addr;
+        break :blk addr;
+    } else 0;
     // Wiring invariant (2.3b-0/2.3c-0): a frameless production body (arena present ⟺
     // shared_exit set) ALWAYS emits BOTH secondary entries; a self-framed test page
     // never does. Pins that the mechanism produces real secondary entries before an
@@ -591,6 +616,8 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         .facts = page_facts,
         .exit_side_cells = exit_side_cells,
         .exit_side_metadata_cells = exit_side_metadata_cells,
+        .glue_caller_next_slot = glue_caller_next_slot,
+        .glue_prologue_fail = glue_prologue_fail,
     };
 }
 
@@ -730,6 +757,7 @@ const emitCarriedHomesFlush = emit.emitCarriedHomesFlush;
 const EntryStubs = struct {
     linked_entry: ?usize = null,
     ordinary_entry: ?usize = null,
+    prologue_fail: ?usize = null,
     /// Doc 22 §B.4: whether `lower` actually emitted the seed prologue at
     /// `body_entry`. Recorded from emission itself (`seed_hash_exit != null`),
     /// NOT recomputed from the plan, so `stubEnterable`'s release-assert
@@ -952,16 +980,17 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     const loop_top = try a.label();
     const deopt_exit = try a.label();
     const prologue_fail = try a.label();
+    const glue_caller_miss = try a.label();
 
-    // Doc 87 Phase 3: inline Shape A glue entry wall + caller-base pointer shift.
-    // Must precede `emitAbiPark` and `seed_plan`: on wall decline we jump
-    // straight to `prologue_fail` with `rdi`/`rsi` untouched and no frame
-    // mutated; on pass we shift `rdi`/`rsi` from callee_base down to
-    // caller_base so seeding, body loads, and `.link` φ writes all use
-    // caller-base slot numbering.
+    // Doc 87 Phase 3 / 5c: inline Shape A glue entry wall + caller-base pointer
+    // shift. Must precede `emitAbiPark` and `seed_plan`: on caller-pin miss we
+    // tail-dispatch through `glue_caller_next` (defaulting to `prologue_fail`),
+    // and on shape/wall decline we jump straight to `prologue_fail` — both with
+    // `rdi`/`rsi`/`rdx`/`rbx` untouched and no frame mutated.
     if (t.glue) |gm| {
         const ctx = seed_ctx.?;
-        try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, prologue_fail);
+        const miss_label = if (shared_exit != null) glue_caller_miss else prologue_fail;
+        try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, prologue_fail, miss_label);
     }
 
     // Doc 63 (register pressure, item 3): the ABI registers this trace gave
@@ -3384,6 +3413,12 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // longer wipe the chain's committed work. `movMemReg` is a full 64-bit store
     // (matching `deopt_exit`), so the `usize` field is fully written, not just its
     // low half.
+    if (t.isGlue() and shared_exit != null) {
+        a.bind(glue_caller_miss);
+        const next_slot = slots.len - 1;
+        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&slots[next_slot]))));
+        try a.jmpMem(.rax, 0);
+    }
     a.bind(prologue_fail);
     try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
     try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), -1);
@@ -3495,6 +3530,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // entry kind — this bit is entry-kind-independent by construction.
     stubs.seed_prologue = seed_hash_exit != null;
     stubs.linked_loop_done_ok = linked_loop_done_ok;
+    stubs.prologue_fail = a.labelOffset(prologue_fail);
     if (shared_exit != null) {
         const linked_entry = try a.label();
         a.bind(linked_entry);

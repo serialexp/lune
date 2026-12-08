@@ -831,7 +831,13 @@ pub fn armExitSide(self: *TraceState, parent: *Trace, exit_instr: u32, child: *T
     if (child.code.isGlue()) {
         _ = self.nativeFor(child) orelse return;
         for (self.registry.native_physical.armedLinks()) |l| {
-            if (l.parent == parent and l.slot_index == exit_instr and l.child == child and l.kind == .exit_side) return;
+            if (l.parent == parent and l.slot_index == exit_instr and l.kind == .exit_side) {
+                if (l.child == child) return;
+                if (l.child.code.isGlue()) {
+                    _ = armGlueCallerChain(self, l.child, child);
+                    return;
+                }
+            }
         }
     }
     const armed = self.armNativeLink(parent, exit_instr, child, .exit_side) catch false;
@@ -1508,7 +1514,7 @@ pub fn silentKindForArm(kind: ArmKind) ?nativegen.SilentSiteKind {
         .link_terminal => .link_terminal,
         .loop_done_linked => .loop_done_linked,
         .region_bridge => .region_bridge,
-        .ret_cont, .call_head => null,
+        .ret_cont, .call_head, .glue_caller_next => null,
         // Doc 56 Phase 6: the exit adapter's own silent site.
         .exit_side => .exit_side,
     };
@@ -1622,18 +1628,18 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, al
     // demote it.
     const enterability = self.stubEnterability(link.child, switch (link.kind) {
         .link_terminal => .linked,
-        .ordinary_guard, .loop_done_linked, .sibling_handoff, .region_bridge, .ret_cont, .call_head, .exit_side => .ordinary,
+        .ordinary_guard, .loop_done_linked, .sibling_handoff, .region_bridge, .ret_cont, .call_head, .exit_side, .glue_caller_next => .ordinary,
     }, link.child.code.anchor.proto);
     if (enterability != .ok and !((held != 0 or (allow_cross_proto_seed and self.liveEpisodeProto() != null)) and enterability == .no_episode)) return null;
     const target = switch (link.kind) {
         .link_terminal => child_compiled.linked_entry orelse return null,
-        .ordinary_guard, .loop_done_linked, .sibling_handoff, .ret_cont, .call_head, .exit_side => child_compiled.ordinary_entry orelse return null,
+        .ordinary_guard, .loop_done_linked, .sibling_handoff, .ret_cont, .call_head, .exit_side, .glue_caller_next => child_compiled.ordinary_entry orelse return null,
         .region_bridge => child_compiled.ordinary_entry orelse return null,
     };
     if (resolved.slot.* != target) return null;
 
     const resume_pc: u32 = switch (link.kind) {
-        .ret_cont, .call_head => return null, // frame-motion links never promote
+        .ret_cont, .call_head, .glue_caller_next => return null, // frame-motion / glue-dispatch links never promote
         .exit_side => blk: {
             // Doc 56 §4.8.2 item 6: the adapter left the slab coherent at
             // the exit's resume pc `P`; the child is entered at its own
@@ -1903,7 +1909,8 @@ pub fn detectPromotableSetMembers(
         }
         const edge = found orelse
             return self.rejectPromotion(if (same_exit) .no_silent_site else .open_chain);
-        if (i + 1 < entries.len and edge.child.id != entries[i + 1].id)
+        if (i + 1 < entries.len and edge.child.id != entries[i + 1].id and
+            !(edge.child.code.isGlue() and glueCallerChainContains(self, edge.child, entries[i + 1].id)))
             return self.rejectPromotion(.child_mismatch);
     }
 
@@ -2663,6 +2670,7 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     switch (kind) {
         .ret_cont => if (slot_index >= parent.code.anchor.proto.code.len) return false,
         .call_head => if (slot_index >= parent.code.instrs.len or parent.code.instrs[slot_index].op != .terminal) return false,
+        .glue_caller_next => if (slot_index != 0 or c.glue_caller_next_slot == null) return false,
         // Legacy fixtures may omit synthetic IR while still providing physical
         // slots. Production traces have one physical slot per IR instruction.
         else => if (slot_index >= parent.code.instrs.len and slot_index >= c.slots.len) return false,
@@ -2789,6 +2797,14 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
             if (!c.exitSidePublished(slot_index)) return false;
             if (exitSideTarget(parent, slot_index, child) == null) return false;
             if (!self.stubEnterable(child, .ordinary, child.code.anchor.proto)) return false;
+        },
+        .glue_caller_next => {
+            if (!parent.code.isGlue() or !child.code.isGlue()) return false;
+            if (parent == child) return false;
+            if (parent.code.anchor.proto != child.code.anchor.proto or
+                parent.code.anchor.pc != child.code.anchor.pc) return false;
+            if (c.glue_caller_next_slot == null) return false;
+            if (!self.stubEnterable(child, .ordinary, parent.code.anchor.proto)) return false;
         },
     }
     defer self.syncNativeInvalidation();
@@ -2964,13 +2980,82 @@ pub fn armGlueLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, pos
     _ = self.nativeFor(glue) orelse return;
     if (!self.stubEnterable(glue, .ordinary, inner.code.anchor.proto)) return;
     for (self.registry.native_physical.armedLinks()) |l| {
-        if (l.parent == inner and l.slot_index == guard_idx and l.child == glue and l.kind == .loop_done_linked) return;
+        if (l.parent == inner and l.slot_index == guard_idx and l.kind == .loop_done_linked) {
+            if (l.child == glue) return;
+            if (l.child.code.isGlue()) {
+                _ = armGlueCallerChain(self, l.child, glue);
+                return;
+            }
+        }
     }
     const armed = self.armNativeLink(inner, guard_idx, glue, .loop_done_linked) catch false;
     if (armed) {
         self.glue_stats.arms +|= 1;
         self.native_loopdone_link_arms +|= 1;
     }
+}
+
+/// Doc 87 Phase 5c: maximum sibling glues linked along one `glue_caller_next`
+/// polymorphic caller-dispatch chain (bounds linear walks and guards against cycles).
+const MAX_GLUE_CALLER_CHAIN: usize = 8;
+
+/// Doc 87 Phase 5c: true iff `target_id` is reachable from `head` via armed
+/// `.glue_caller_next` links. Used by silent-set evidence validation when a
+/// parent's armed head glue tail-dispatched to a chained sibling without
+/// writing an intermediate ledger row.
+pub fn glueCallerChainContains(self: *const TraceState, head: *const Trace, target_id: u32) bool {
+    var cur: *const Trace = head;
+    var steps: usize = 0;
+    while (steps < MAX_GLUE_CALLER_CHAIN) : (steps += 1) {
+        if (cur.id == target_id) return true;
+        var next_trace: ?*const Trace = null;
+        for (self.registry.native_physical.armedLinks()) |l| {
+            if (l.parent == cur and l.kind == .glue_caller_next) {
+                next_trace = l.child;
+                break;
+            }
+        }
+        cur = next_trace orelse return false;
+    }
+    return false;
+}
+
+/// Doc 87 Phase 5c: append `glue` to the tail of `head`'s `glue_caller_next`
+/// chain if not already present and within `MAX_GLUE_CALLER_CHAIN`. Never
+/// overwrites the parent's head slot, preventing ping-pong when one helper loop
+/// is called from multiple return sites.
+fn armGlueCallerChain(self: *TraceState, head: *Trace, glue: *Trace) bool {
+    if (!head.code.isGlue() or !glue.code.isGlue()) return false;
+    if (head.code.anchor.proto != glue.code.anchor.proto or
+        head.code.anchor.pc != glue.code.anchor.pc) return false;
+    var cur: *Trace = head;
+    var steps: usize = 0;
+    while (steps < MAX_GLUE_CALLER_CHAIN) : (steps += 1) {
+        if (cur == glue) return false;
+        var next_trace: ?*Trace = null;
+        for (self.registry.native_physical.armedLinks()) |l| {
+            if (l.parent == cur and l.kind == .glue_caller_next) {
+                next_trace = l.child;
+                break;
+            }
+        }
+        if (next_trace) |nt| {
+            cur = nt;
+        } else break;
+    }
+    if (cur == glue or steps + 1 >= MAX_GLUE_CALLER_CHAIN) return false;
+    if (!self.stubEnterable(glue, .ordinary, head.code.anchor.proto)) return false;
+    // Demote any active silent set touching `cur` once so the newly chained
+    // sibling's `.link_terminal` edge joins the next silent promotion.
+    self.registry.native_physical.demoteSetsTouchingTrace(cur);
+    const armed = self.armNativeLink(cur, 0, glue, .glue_caller_next) catch false;
+    if (armed) {
+        self.glue_stats.arms +|= 1;
+        self.dbg("glue-caller-chain: head={d} tail={d} -> child={d} at pc={d}", .{
+            head.id, cur.id, glue.id, glue.code.anchor.pc,
+        });
+    }
+    return armed;
 }
 
 /// Doc 87 Phase 2: arm a compiled Shape A glue trace's `.link` terminal slot

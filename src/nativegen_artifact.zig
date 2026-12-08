@@ -704,6 +704,12 @@ pub const CompiledTrace = struct {
     /// (coherent at the anchor, not at the resume pc). Owned; freed in
     /// `deinit`.
     exit_side_metadata_cells: []usize = &.{},
+    /// Doc 87 Phase 5c: trailing `slots` index for a glue trace's polymorphic
+    /// caller-miss dispatch cell (`glue_caller_next`), plus the default target
+    /// (`glue_prologue_fail`, this page's `prologue_fail` stub) written on init
+    /// and restored on disarm/teardown. `null` / `0` on non-glue or self-framed pages.
+    glue_caller_next_slot: ?u32 = null,
+    glue_prologue_fail: usize = 0,
     /// Doc 56 Phase 4: the exit adapters built for this page, at most one
     /// per exit. An adapter lives until the page dies (a give-up only clears
     /// its cell). Owned; freed in `deinit`.

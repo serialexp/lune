@@ -900,7 +900,7 @@ pub fn applyEdgeCursorTransition(
             cursor.next_entry = .ordinary;
         },
         .region_bridge => cursor.next_entry = .via_bridge,
-        .ret_cont, .call_head => @panic("loop replay saw frame-motion edge"),
+        .ret_cont, .call_head, .glue_caller_next => @panic("loop replay saw frame-motion edge"),
         .sibling_handoff => cursor.next_entry = .via_handoff,
         .ordinary_guard => cursor.next_entry = .{ .via_ordinary_guard = .{
             .parent = parent,
@@ -1204,7 +1204,7 @@ pub fn driveSilentBurst(
                     loop_done_count +|= fires;
                     suppressed_hops +|= fires;
                 },
-                .ret_cont, .call_head => @panic("driveSilentBurst: frame-motion edge promoted"),
+                .ret_cont, .call_head, .glue_caller_next => @panic("driveSilentBurst: frame-motion edge promoted"),
                 // Doc 56 Phase 6: the replay's `.exit_side` row counters —
                 // one hop per firing, fused only when the jump was taken.
                 // Its selection/region work arrived through the generic
@@ -1507,7 +1507,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
                     }
                 },
                 .loop_done_linked => self.native_loopdone_link_fused +|= followed,
-                .ret_cont, .call_head => @panic("drainGlueSilentPrefix: frame-motion edge promoted"),
+                .ret_cont, .call_head, .glue_caller_next => @panic("drainGlueSilentPrefix: frame-motion edge promoted"),
                 .exit_side => {
                     self.exit_side_hops +|= fires;
                     self.exit_side_native_hops +|= fires;

@@ -9879,6 +9879,15 @@ pub const Vm = struct {
         if (self.depth > 0) ts.setRegionContext(self.depth, self.frames[self.depth - 1].call_seq);
         self.syncRegionCallerContext();
 
+        // Doc 87 Phase 5c: snapshot the silent terminal edge before draining so
+        // a first-time caller-miss suffix (`ledger_len == 1, .prologue_fail`)
+        // still knows which parent exit jumped into the glue head.
+        const silent_parent: ?struct { parent: *trace.Trace, exit: u32, arm_kind: trace.ArmKind } = if (result.silent_active != 0 and result.silent_last_cell != 0) blk: {
+            const owner_info = ts.silentCellOwner(result.silent_last_cell) orelse break :blk null;
+            const e = owner_info.set.edges[owner_info.phase];
+            break :blk .{ .parent = e.parent, .exit = e.exit, .arm_kind = e.arm_kind };
+        } else null;
+
         // Doc 87 Phase 4 (R-b): drain any silent prefix (promoted caller-keyed
         // glue ring or internal resident set) before walking suffix ledger rows.
         if (result.silent_active != 0) {
@@ -10033,11 +10042,41 @@ pub const Vm = struct {
             // actual caller if none exists yet.
             if (last.kind == .prologue_fail) {
                 self.noteGluePrologueDecline(last_owner, result);
+                var prev_owner: ?*trace.Trace = null;
+                var prev_exit: u32 = 0;
+                var prev_is_exit_side = false;
                 if (ledger.len >= 2) {
                     const prev = ledger[ledger.len - 2];
                     if (prev.kind == .loop_done_linked or prev.kind == .exit_side) {
-                        if (ts.traceById(prev.id)) |prev_owner| {
-                            self.maybeArmGlueHere(prev_owner, prev.exit, last_owner.code.anchor.proto);
+                        prev_owner = ts.traceById(prev.id);
+                        prev_exit = prev.exit;
+                        prev_is_exit_side = prev.kind == .exit_side;
+                    }
+                } else if (silent_parent) |sp| {
+                    if (sp.arm_kind == .loop_done_linked or sp.arm_kind == .exit_side) {
+                        prev_owner = sp.parent;
+                        prev_exit = sp.exit;
+                        prev_is_exit_side = sp.arm_kind == .exit_side;
+                    }
+                }
+                if (prev_owner) |po| {
+                    const cur_proto = last_owner.code.anchor.proto;
+                    if (self.depth >= 2) {
+                        if (ts.findMatchingGlueTrace(cur_proto, post_pc, self.frames[0..self.depth])) |gct| {
+                            if (gct != last_owner) {
+                                if (prev_is_exit_side) {
+                                    ts.armExitSide(po, prev_exit, gct, safe_to_arm);
+                                } else {
+                                    ts.armGlueLoopDoneLink(po, prev_exit, post_pc, gct, safe_to_arm);
+                                }
+                                ts.armGlueTerminalLink(gct, safe_to_arm);
+                            }
+                        } else {
+                            const exit_src: ?trace.ExitKey = if (prev_is_exit_side)
+                                .{ .trace_id = po.id, .exit_instr = prev_exit }
+                            else
+                                null;
+                            self.maybeArmGlueWithSrc(po, prev_exit, cur_proto, exit_src);
                         }
                     }
                 }

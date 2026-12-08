@@ -1527,56 +1527,30 @@ pub fn emitInlineGlueEnter(
     t: *const Trace,
     gm: trace_code.GlueMeta,
     decline: x64.Label,
+    caller_miss: x64.Label,
 ) !void {
     const Ctx = trace_code.NativeSeedCtx;
     const is_1r1c = gm.is1R1C();
-    // Step 1: silence blackout (non-1R1C requires non-silent; 1R1C participates
-    // in caller-keyed silent rings and resident callee sets, doc 87 Phase 4)
-    // + descent budget (decremented on commit in emitInlineGlueMove).
-    if (!is_1r1c) {
-        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
-        try a.jcc(.ne, decline);
-    } else {
-        const silent_ok = try a.label();
-        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
-        try a.jcc(.e, silent_ok);
-        try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "ledger_len"), 0);
-        try a.jcc(.ne, decline);
-        a.bind(silent_ok);
-    }
+    // Step 1: descent budget (universal across all glues in a caller chain;
+    // decremented on commit in emitInlineGlueMove).
     try a.cmpDwordMemImm(.rdx, @offsetOf(NativeResult, "descent_budget"), 0);
     try a.jcc(.e, decline);
-    // Step 2: episode glue gate (+ unicode pin when required).
-    // 1R1C allows glue_ok >= 1; other kRmC shapes require glue_ok == 2.
+    // Step 2: caller-shape depth check (`depth >= pop_count + 1`). A depth
+    // shortfall can match a shallower sibling glue in `glue_caller_next`, so
+    // it routes to `caller_miss` before any shape-specific wall runs.
     try a.movRegImm64(.r9, @bitCast(@as(u64, @intFromPtr(ctx))));
-    if (is_1r1c) {
-        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 0);
-        try a.jcc(.e, decline);
-    } else {
-        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 2);
-        try a.jcc(.ne, decline);
-    }
-    if (t.requires_unicode_pin) {
-        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "unicode_pinned"), 1);
-        try a.jcc(.ne, decline);
-    }
-    // Step 3: depth walls (`depth >= pop_count + 1` and `depth + net_growth <= max_call_depth`).
     try a.movRegMem(.r8, .r9, @offsetOf(Ctx, "vm"));
     try a.movRegMem32(.rax, .r8, abi.vm_depth_off);
     try a.cmpRegImm32(.rax, @as(i32, gm.pop_count) + 1);
-    try a.jcc(.b, decline);
-    if (gm.push_count > gm.pop_count) {
-        const growth: u32 = gm.push_count - gm.pop_count;
-        try a.cmpRegImm32(.rax, @intCast(abi.max_call_depth - growth));
-        try a.jcc(.a, decline);
-    }
+    try a.jcc(.b, caller_miss);
     // Compute rax = &frames[depth - 1].
     try a.subRegImm32(.rax, 1);
     try a.movRegImm64(.r10, abi.frame_size);
     try a.imulRegReg(.rax, .r10);
     try a.addRegMem(.rax, .r8, abi.vm_frames_off);
-    // Steps 4–6: walk `pop_count` popped frames down to the common ancestor,
-    // verifying caller pin, adjacency, and frame control at every level.
+    // Steps 3–5: walk `pop_count` popped frames down to the common ancestor,
+    // verifying caller pin (→ `caller_miss`), adjacency, and frame control
+    // (→ `decline`) at every level.
     // On exit: rax = &frames[depth - pop_count] (lowest popped frame),
     // r10 = &frames[depth - 1 - pop_count] (common ancestor), rcx = ancestor.base.
     var pi: usize = 0;
@@ -1589,17 +1563,17 @@ pub fn emitInlineGlueEnter(
         try a.movRegMem(.rcx, .rcx, abi.closure_proto_off);
         try a.movRegImm64(.r11, @bitCast(@as(u64, @intFromPtr(pop.parent_proto))));
         try a.cmpRegReg(.rcx, .r11);
-        try a.jcc(.ne, decline);
+        try a.jcc(.ne, caller_miss);
         try a.movRegMem(.rcx, .r10, abi.frame_pc_off);
         try a.movRegImm64(.r11, pop.parent_resume_pc);
         try a.cmpRegReg(.rcx, .r11);
-        try a.jcc(.ne, decline);
+        try a.jcc(.ne, caller_miss);
         try a.movzxRegMem16(.rcx, .rax, abi.frame_ret_dest_off);
         try a.cmpRegImm32(.rcx, pop.ret_dest);
-        try a.jcc(.ne, decline);
+        try a.jcc(.ne, caller_miss);
         try a.movzxRegMem16(.rcx, .rax, abi.frame_ret_count_off);
         try a.cmpRegImm32(.rcx, pop.ret_count);
-        try a.jcc(.ne, decline);
+        try a.jcc(.ne, caller_miss);
         // Adjacency: frame.base == parent.base + pop.shift; keep rcx = parent.base.
         try a.movRegMem(.rcx, .r10, abi.frame_base_off);
         try a.movRegReg(.r11, .rcx);
@@ -1625,6 +1599,41 @@ pub fn emitInlineGlueEnter(
         } else {
             try a.movRegReg(.rax, .r10);
         }
+    }
+    // Step 6: shape-specific walls checked AFTER caller-pin match so a
+    // non-1R1C glue never blocks a 1R1C sibling behind it in `glue_caller_next`.
+    // Silence blackout (non-1R1C requires non-silent; 1R1C participates in
+    // caller-keyed silent rings and resident callee sets, doc 87 Phase 4).
+    if (!is_1r1c) {
+        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
+        try a.jcc(.ne, decline);
+    } else {
+        const silent_ok = try a.label();
+        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
+        try a.jcc(.e, silent_ok);
+        try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "ledger_len"), 0);
+        try a.jcc(.ne, decline);
+        a.bind(silent_ok);
+    }
+    // Episode glue gate (+ unicode pin when required): 1R1C allows glue_ok >= 1;
+    // other kRmC shapes require glue_ok == 2.
+    if (is_1r1c) {
+        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 0);
+        try a.jcc(.e, decline);
+    } else {
+        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 2);
+        try a.jcc(.ne, decline);
+    }
+    if (t.requires_unicode_pin) {
+        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "unicode_pinned"), 1);
+        try a.jcc(.ne, decline);
+    }
+    // Depth growth wall (`depth + net_growth <= max_call_depth`).
+    if (gm.push_count > gm.pop_count) {
+        const growth: u32 = gm.push_count - gm.pop_count;
+        try a.movRegMem32(.r11, .r8, abi.vm_depth_off);
+        try a.cmpRegImm32(.r11, @intCast(abi.max_call_depth - growth));
+        try a.jcc(.a, decline);
     }
     // Step 7: open upvalue wall (`vm.open_upvalue_ceiling <= lowest_popped.base`).
     // One comparison proves none of the `pop_count` popped frames has an open upvalue.

@@ -882,3 +882,193 @@ test "doc 87 phase 5b: open-upvalue modified in popped ancestor aborts safely an
     ;
     try expectParity(src, null);
 }
+
+test "doc 87 phase 5c: two return sites to same helper loop chain via glue_caller_next and promote silent" {
+    const src =
+        \\local function work(t, bias)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] + bias end
+        \\  return s
+        \\end
+        \\local a, b = {}, {}
+        \\for i = 1, 16 do a[i] = i; b[i] = i * 2 end
+        \\local acc = 0
+        \\for r = 1, 400 do
+        \\  local x = work(a, 1)
+        \\  local y = work(b, 3)
+        \\  acc = (acc + x + y) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var glue_count: usize = 0;
+            var min_glue_hits: u64 = std.math.maxInt(u64);
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.isGlue()) {
+                    glue_count += 1;
+                    min_glue_hits = @min(min_glue_hits, t.hit_count);
+                }
+            }
+            try testing.expect(glue_count >= 2);
+            try testing.expect(min_glue_hits >= 200);
+            var has_caller_next = false;
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind == .glue_caller_next) has_caller_next = true;
+            }
+            try testing.expect(has_caller_next);
+            // Zero ping-pong: caller mismatch only fires during initial warmup
+            // while discovering and chaining the second return site.
+            try testing.expect(vm.trace.glue_stats.declines.caller_mismatch <= 16);
+            try testing.expect(vm.trace.glue_stats.hits >= 700);
+            try testing.expect(vm.trace.registry.native_physical.silent_promotions >= 1);
+            try testing.expect(vm.trace.silent_transitions_total >= 1000);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5c: three return sites to same while helper chain via exit_side + glue_caller_next" {
+    const src =
+        \\local function work_w(t, scale)
+        \\  local s = 0
+        \\  local i = 1
+        \\  local n = #t
+        \\  while i <= n do
+        \\    s = s + t[i] * scale
+        \\    i = i + 1
+        \\  end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 350 do
+        \\  local x = work_w(data, 1)
+        \\  local y = work_w(data, 2)
+        \\  local z = work_w(data, 3)
+        \\  acc = (acc + x + y + z) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var glue_count: usize = 0;
+            var min_glue_hits: u64 = std.math.maxInt(u64);
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.isGlue()) {
+                    glue_count += 1;
+                    min_glue_hits = @min(min_glue_hits, t.hit_count);
+                }
+            }
+            try testing.expect(glue_count >= 3);
+            try testing.expect(min_glue_hits >= 150);
+            var chain_links: usize = 0;
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind == .glue_caller_next) chain_links += 1;
+            }
+            try testing.expect(chain_links >= 2);
+            try testing.expect(vm.trace.glue_stats.declines.caller_mismatch <= 24);
+            try testing.expect(vm.trace.glue_stats.hits >= 900);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5c: mixed-shape two return sites (1R2C + 1R0C) on one helper" {
+    // Models scimark-fft's fft_transform called from two sites: site 1 is inside
+    // a wrapper (`1R2C` or `1R1C`), site 2 returns directly to a loop in `main`
+    // (`1R0C`). Both glues coexist in `glue_caller_next` with zero ping-pong.
+    const src =
+        \\local function leaf(t, bias)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] + bias end
+        \\  return s
+        \\end
+        \\local function wrap(t)
+        \\  return leaf(t, 2) + 1
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 350 do
+        \\  local a = leaf(data, 1)
+        \\  local b = wrap(data)
+        \\  local c = 0
+        \\  for i = 1, #data do c = c + data[i] end
+        \\  acc = (acc + a + b + c) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var has_caller_next = false;
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind == .glue_caller_next) has_caller_next = true;
+            }
+            try testing.expect(has_caller_next);
+            try testing.expect(vm.trace.glue_stats.declines.caller_mismatch <= 24);
+            try testing.expect(vm.trace.glue_stats.hits >= 500);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5c: retiring a middle chained glue resets glue_caller_next to glue_prologue_fail" {
+    const src =
+        \\local function work(t, k)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] + k end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 300 do
+        \\  local a = work(data, 1)
+        \\  local b = work(data, 2)
+        \\  local c = work(data, 3)
+        \\  acc = (acc + a + b + c) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            // Locate a glue_caller_next link G1 -> G2, verify G1's cell holds
+            // G2's ordinary_entry, then simulate retiring G2 and confirm G1's
+            // cell resets cleanly to G1.glue_prologue_fail (never shared_exit).
+            var found_parent: ?*trace.Trace = null;
+            var found_child: ?*trace.Trace = null;
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind == .glue_caller_next) {
+                    found_parent = l.parent;
+                    found_child = l.child;
+                    break;
+                }
+            }
+            const g1 = found_parent orelse return error.TestUnexpectedResult;
+            const g2 = found_child orelse return error.TestUnexpectedResult;
+            const c1 = switch (g1.native) {
+                .compiled => |*c| c,
+                else => return error.TestUnexpectedResult,
+            };
+            const c2 = switch (g2.native) {
+                .compiled => |*c| c,
+                else => return error.TestUnexpectedResult,
+            };
+            const slot = c1.glue_caller_next_slot orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(c2.ordinary_entry.?, c1.slots[slot]);
+            try testing.expect(c1.glue_prologue_fail != 0);
+            vm.trace.resetLinksTouching(g2);
+            try testing.expectEqual(c1.glue_prologue_fail, c1.slots[slot]);
+        }
+    };
+    try expectParity(src, S.check);
+}

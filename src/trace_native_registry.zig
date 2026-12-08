@@ -41,6 +41,13 @@ pub const ArmKind = enum {
     /// (`CompiledTrace.exitSideSlot`), never the ordinary cell `slots[ei]`,
     /// which may hold an anchor-coherent arm of the same exit.
     exit_side,
+    /// Doc 87 Phase 5c: polymorphic caller-miss dispatch chain between sibling
+    /// Shape A glue traces anchored at the same `(proto, post_pc)`. When a
+    /// glue's inline entry wall misses its caller pin, it tail-jumps through
+    /// its trailing `glue_caller_next_slot` cell into the next sibling glue's
+    /// `ordinary_entry` (defaulting to its own `glue_prologue_fail` stub on
+    /// init and teardown).
+    glue_caller_next,
 
     /// Doc 67 §6: the write contract of the parent exit an arm of this kind
     /// jumps from, or null for the kinds v1 never targets at a proven entry
@@ -51,7 +58,7 @@ pub const ArmKind = enum {
             .ordinary_guard, .sibling_handoff => .carried,
             .loop_done_linked => .loop_done_linked,
             .region_bridge => .region_bridge,
-            .ret_cont, .call_head, .exit_side => null,
+            .ret_cont, .call_head, .exit_side, .glue_caller_next => null,
         };
     }
 };
@@ -1001,6 +1008,14 @@ pub const NativePhysicalRegistry = struct {
             trace_code.anchorKind(parent.code.anchor.pc) != .loop and
             trace_code.anchorKind(child.code.anchor.pc) != .loop;
     }
+
+    /// Doc 87 Phase 5c: default target written back on disarm/retire. Ordinary
+    /// exit slots reset to the shared trampoline exit; a glue trace's
+    /// `glue_caller_next` cell resets to its own `prologue_fail` stub so a
+    /// caller-pin miss at the tail of the chain reports `.prologue_fail`.
+    fn resetTargetFor(kind: ArmKind, c: *const nativegen.CompiledTrace, shared_exit: usize) usize {
+        return if (kind == .glue_caller_next) c.glue_prologue_fail else shared_exit;
+    }
     pub fn resetLinksTouching(self: *NativePhysicalRegistry, arena: *nativegen.McodeArena, t: *Trace) void {
         if (self.replay_walk_depth != 0) @panic("resetLinksTouching during replay");
         self.dropParkedProofsTouching(t);
@@ -1021,7 +1036,7 @@ pub const NativePhysicalRegistry = struct {
                     .compiled => |*c| if (p < c.slots.len) {
                         const prepared = self.prepareSlotMutation(link.parent, p, .retire) catch
                             @panic("resetLinksTouching: invalid native slot mutation");
-                        self.commitSlotMutation(prepared, shared_exit, false);
+                        self.commitSlotMutation(prepared, resetTargetFor(link.kind, c, shared_exit), false);
                     },
                     else => {},
                 }
@@ -1060,7 +1075,7 @@ pub const NativePhysicalRegistry = struct {
                     .compiled => |*c| if (p < c.slots.len) {
                         const prepared = self.prepareSlotMutationNoProofScan(link.parent, p, work) catch
                             @panic("resetLinksTouchingDoomed: invalid native slot mutation");
-                        self.commitSlotMutation(prepared, shared_exit, false);
+                        self.commitSlotMutation(prepared, resetTargetFor(link.kind, c, shared_exit), false);
                     },
                     else => {},
                 }
@@ -1120,7 +1135,7 @@ pub const NativePhysicalRegistry = struct {
                 .compiled => |*c| if (p < c.slots.len) {
                     const prepared = self.prepareSlotMutation(link.parent, p, .disarm_all) catch
                         @panic("disarmAllLinks: invalid native slot mutation");
-                    self.commitSlotMutation(prepared, shared_exit, false);
+                    self.commitSlotMutation(prepared, resetTargetFor(link.kind, c, shared_exit), false);
                 },
                 else => {},
             }
@@ -1158,7 +1173,7 @@ pub const NativePhysicalRegistry = struct {
             .compiled => |*c| if (p < c.slots.len) {
                 const prepared = self.prepareSlotMutation(link.parent, p, .disarm_one) catch
                     @panic("disarmLinkAt: invalid native slot mutation");
-                self.commitSlotMutation(prepared, shared_exit, false);
+                self.commitSlotMutation(prepared, resetTargetFor(link.kind, c, shared_exit), false);
             },
             else => {},
         }
@@ -1384,6 +1399,7 @@ pub const NativePhysicalRegistry = struct {
             // Doc 56 Phase 5: the exit's own exit-side cell — never
             // `slots[ei]`, the ordinary deopt cell of the same exit.
             .exit_side => physical_slot = c.exitSideSlot(slot_index) orelse return .declined,
+            .glue_caller_next => physical_slot = c.glue_caller_next_slot orelse return .declined,
             else => {},
         }
         if (physical_slot >= c.slots.len) return .declined;
