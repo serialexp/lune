@@ -1,14 +1,12 @@
 # 87 — Joining loops across returns and calls — Design
 
-Status: draft; the join itself is not implemented. Landed: one
-prerequisite fix (an admitted region no longer turns off native frame
-motion, §4.4) and the seam trim Bart ordered before the join (§5.6: the
-dispatcher's share of a loop visit from tier 0 went from about 1,240
-instructions to about 330). Bart answered on 2026-11-11 (§10.1): the shape
-is A (LuaJIT's), the seam is trimmed before the join, and the probe is a
-board row (`loop_ring`, `loop_ring_16`). Phase 0 landed on 2026-11-12 as
-the glue census (§8 follow-up), and §10.2 has the counts Q4 was waiting
-for. Still open: Q2's choice between (R-a) and (R-b), and Q4's answer.
+Status: in progress — all design questions settled (Bart 2026-11-11 and
+2026-12-08): Shape A (LuaJIT's), Q2 = (R-b) caller-keyed cross-proto
+silent regions, Q4 v1 = `1R1C` (incl. `RBBC`) + `1R0C` + fixed-callee
+dynamic returns (`return f(...)`), `--glue-census` available in all
+builds behind its runtime flag, `min_useful = 8` kept until revisited
+after doc 87. Phase 0 (glue census), seam trim (§5.6), and §11 source
+review landed; Phase 1 next.
 Owner: Bart
 Last updated: 2026-12-08
 
@@ -57,19 +55,18 @@ inside them is checked.
   cross-proto frame rewrite must update or invalidate `frame.code_cache`;
   `NativeSeedCtx.proto` and `ExecState` reload on frame change; `u16`
   slots fit via a `caller_base_shift` on `TraceCode` with coarse deopt).
+- [x] **Q2 — regions on a ring** (Bart, 2026-12-08): **(R-b)**,
+  caller-keyed cross-proto regions that promote to silent (rowless) sets.
+  No throwaway `(R-a)` marker-row path.
+- [x] **Q4 — v1 scope** (Bart, 2026-12-08): numeric `for` at both ends,
+  covering `1R1C` (any caller back-edges up to `loopunroll`, incl.
+  `RBBC`), `1R0C` (returning straight into a caller's traced loop), and
+  fixed-callee dynamic returns (`return f(...)`).
+- [x] **`--glue-census` in all builds** (Bart, 2026-12-08): moved behind
+  the runtime `trace.glue != null` check in every build (`just glue-census`
+  uses ReleaseFast directly; `trace_glue_census_test.zig` runs in `just test`).
 
 ### Outstanding
-
-- [ ] **Q2 — regions and the ledger on a ring** (§5.5): rows that carry
-  frame motion (R-a), or the ring as one region of the caller's
-  activation (R-b). Bart, 2026-11-11: no smaller first step unless it is
-  reused; §10.1 says what (R-c) would and would not leave behind.
-- [ ] **Q4 — v1 scope** (§7). Bart, 2026-11-11: not enough information.
-  §10.1 lists the counts that would answer it; §10.2 has them
-  (2026-11-12, refreshed 2026-12-08), with four things §7 does not
-  settle. Waiting for Bart.
-- [ ] **Whether the census stays jit-debug only** (§8 follow-up): the
-  alternative is counters in every build behind a runtime flag.
 - [ ] **Seam, left open** (§5.6 follow-up, "What the trim leaves"): a
   lean arm for the exits of `while`, `repeat` and generic `for` loops,
   and whether the patched entry's bar of 8 iterations should move now

@@ -1,15 +1,12 @@
 //! Doc 87 Phase 0: the glue census on real programs.
 //!
 //! `trace_glue_census.zig` tests the census on events written by hand.
-//! These run a program and check what the interpreter's hooks reported, so
-//! they exist only in a `-Djit-debug` build, where the hooks do
-//! (`zig build test -Djit-debug=true`).
+//! These run a program and check what the interpreter's hooks reported.
 
 const std = @import("std");
 const interp = @import("interp.zig");
 const compiler = @import("compiler.zig");
 const io = @import("io.zig");
-const jitdbg = @import("jitdbg.zig");
 const nativegen = @import("nativegen.zig");
 const census = @import("trace_glue_census.zig");
 
@@ -26,7 +23,6 @@ const Flags = census.Flags;
 /// tier 0. Native where there is a backend, tier 1a elsewhere: the census
 /// watches tier 0 and is the same for both.
 fn censusRun(source: [:0]const u8, expected_out: []const u8, comptime check: fn (*const GlueCensus) anyerror!void) !void {
-    if (!jitdbg.enabled) return error.SkipZigTest;
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();

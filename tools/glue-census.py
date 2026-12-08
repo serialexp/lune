@@ -3,12 +3,8 @@
 
 Runs every bench row once under `--trace --jit-native --glue-census` and
 tabulates what tier 0 did between one loop's trace and the next (the
-"glue" doc 87 wants to record). The census exists only in a jit-debug
-build, so BIN must come from
-
-    zig build -Doptimize=ReleaseFast -Djit-debug=true --prefix <dir>
-
-`just glue-census` builds that binary and runs this.
+"glue" doc 87 wants to record). `just glue-census` builds ReleaseFast and
+runs this.
 
 usage: tools/glue-census.py BIN [--filter SUB] [--jobs N] [--tsv FILE]
 
@@ -75,26 +71,37 @@ def is_joined(w):
     return is_ret(w) and w["to"] in LOOPS
 
 
+# Flags allowed in v1 after Bart's Q4 decision (2026-12-08): fixed-callee
+# dynamic returns (`return f(...)`, counted as `ret_dynamic`).
+V1_ALLOWED_FLAGS = frozenset({"ret_dynamic"})
+
+
 def is_v1(w):
-    return (
-        is_joined(w)
-        and w["from"] == "for"
-        and w["to"] == "for"
-        and w["shape"] in ("RC", "RBC")
-        and not w["flags"]
-    )
+    if not is_joined(w) or w["from"] != "for" or w["to"] != "for":
+        return False
+    if w["flags"] - V1_ALLOWED_FLAGS:
+        return False
+    shape = w["shape"]
+    if "O" in shape:
+        return False
+    rets, calls = shape.count("R"), shape.count("C")
+    # 1R1C (RC, RBC, RBBC, ...) or 1R0C (R, RB, ...), no extra events after C.
+    if rets != 1 or calls not in (0, 1):
+        return False
+    return shape.startswith("R") and (calls == 0 or shape.endswith("C"))
 
 
 def why_not_v1(w):
     """The first reason a joined window is outside section 7's v1."""
-    if w["flags"]:
-        return "frame:" + "+".join(sorted(w["flags"]))
+    bad = w["flags"] - V1_ALLOWED_FLAGS
+    if bad:
+        return "frame:" + "+".join(sorted(bad))
     if w["from"] != "for" or w["to"] != "for":
         return f"kind:{w['from']}>{w['to']}"
     rets, calls = w["shape"].count("R"), w["shape"].count("C")
     if "O" in w["shape"]:
         return "one-shot trace between"
-    if rets != 1 or calls != 1:
+    if rets != 1 or calls not in (0, 1):
         return f"frames:{rets}R{calls}C"
     return "shape:" + w["shape"]
 

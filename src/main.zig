@@ -101,8 +101,7 @@ const usage =
     \\                       running and the next loop trace (returns, calls,
     \\                       loop headers passed; doc 87 Phase 0) and print the
     \\                       counts to stderr after the run, one `[jit] glue:`
-    \\                       line a fact. Needs tracing on (--trace) and a
-    \\                       `zig build -Djit-debug=true` binary, like --jit-debug.
+    \\                       line a fact. Needs tracing on (--trace).
     \\  --jit-coverage       imply --trace and enable JIT execution-coverage
     \\                       accounting, then print a one-line native-vs-tier-0
     \\                       loop-iteration summary to stderr after the run. Combine
@@ -347,9 +346,6 @@ pub fn main(init: std.process.Init) u8 {
             }
         } else if (std.mem.eql(u8, arg, "--glue-census")) {
             topts.glue_census = true;
-            if (!mahina.jitdbg.enabled) {
-                mahina.io.eprint("mahina: warning: --glue-census has no effect in this binary; rebuild with `zig build -Djit-debug=true`\n", .{});
-            }
         } else if (std.mem.eql(u8, arg, "--jit-coverage")) {
             topts.enabled = true;
             topts.execute = true;
@@ -952,9 +948,13 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     }
 
     // --- the glue census (--glue-census) --- to stderr. The chunk is still
-    // alive, so every loop's `proto.name` is valid. Prints nothing when the
-    // census is off, which it always is in a plain build.
-    vm.trace.dbgDumpGlueCensus();
+    // alive, so every loop's `proto.name` is valid.
+    if (vm.trace.glue != null) {
+        mahina.io.flush();
+        const w = mahina.io.stderrWriter();
+        vm.trace.writeGlueCensus(w);
+        w.flush() catch {};
+    }
 
     // --- JIT coverage output --- to stderr. `--jit-stats` prints the full block
     // (event counters + iteration split + per-anchor table); `--jit-coverage`

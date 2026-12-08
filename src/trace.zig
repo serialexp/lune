@@ -1859,29 +1859,27 @@ pub const TraceState = struct {
     }
 
     /// Doc 87 Phase 0: turn the glue census on for this VM (CLI
-    /// `--glue-census`, or a test). Does nothing in a build without
-    /// `-Djit-debug`: the interpreter's hooks are compiled out there, so a
-    /// census would count nothing. Tracing must be on for it to see a loop.
+    /// `--glue-census`, or a test). Available in every build behind the
+    /// `self.glue != null` runtime gate; tracing must be on to see loops.
     pub fn enableGlueCensus(self: *TraceState) std.mem.Allocator.Error!void {
-        if (!jitdbg.enabled or self.glue != null) return;
+        if (self.glue != null) return;
         const g = try self.gpa.create(glue_census.GlueCensus);
         g.* = .init(self.gpa);
         self.glue = g;
     }
 
-    /// Close the census's run and print it, one `[jit] glue:` line a fact
-    /// (`GlueCensus.report`). Not gated on `config.debug_log`: turning the
-    /// census on is the request.
-    pub fn dbgDumpGlueCensus(self: *TraceState) void {
-        // Comptime, so a normal build carries none of the census's code.
-        if (!jitdbg.enabled) return;
+    /// Close the census's run and write it to `w`, one `[jit] glue:` line a
+    /// fact (`GlueCensus.report`). Uses an injected writer (Rule Z-2) so
+    /// `--glue-census` works in every build without pulling `std.Io` here.
+    pub fn writeGlueCensus(self: *TraceState, w: anytype) void {
         const g = self.glue orelse return;
         const Sink = struct {
-            pub fn line(_: @This(), comptime fmt: []const u8, args: anytype) void {
-                jitdbg.log(fmt, args);
+            writer: @TypeOf(w),
+            pub fn line(s: @This(), comptime fmt: []const u8, args: anytype) void {
+                s.writer.print("[jit] " ++ fmt ++ "\n", args) catch {};
             }
         };
-        g.report(Sink{});
+        g.report(Sink{ .writer = w });
     }
 
     /// Dump the `guard_failures` map (one line per `(anchor, exit_pc)` key with
@@ -2421,11 +2419,11 @@ pub const TraceState = struct {
 
         self.dbg_burst_terminals.deinit(self.gpa);
         self.dbg_silent_suffix_rows.deinit(self.gpa);
-        if (jitdbg.enabled) if (self.glue) |g| {
+        if (self.glue) |g| {
             g.deinit();
             self.gpa.destroy(g);
             self.glue = null;
-        };
+        }
         self.counters.deinit(self.gpa);
         self.gate.deinit(self.gpa);
         self.record_gate.deinit(self.gpa);
