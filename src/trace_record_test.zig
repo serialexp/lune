@@ -655,20 +655,18 @@ test "recArraySet aborts: non-table, non-int key, OOB, out-of-lane value, non-nu
     const cases = [_]Case{
         // not a table container.
         .{ .tab = Value.int(7), .key = Value.int(3), .val = Value.boolean(false), .why = .bad_type },
-        // non-int key (hash-part territory).
-        .{ .tab = Value.heap(&t.header), .key = Value.boolean(true), .val = Value.boolean(false), .why = .bad_type },
-        // out of bounds (k > len would grow the array).
-        .{ .tab = Value.heap(&t.header), .key = Value.int(9999), .val = Value.boolean(false), .why = .bad_type },
-        // out-of-lane value (an int into a bool lane would widen → shape change).
+        // non-int key (boolean hash key → promotes to precise `tset`).
+        .{ .tab = Value.heap(&t.header), .key = Value.boolean(true), .val = Value.boolean(false), .why = .needs_precise },
+        // sparse out-of-bounds integer key (promotes to precise `tset`).
+        .{ .tab = Value.heap(&t.header), .key = Value.int(9999), .val = Value.boolean(false), .why = .needs_precise },
+        // out-of-lane value (an int into a bool lane would widen → ordinary abort).
         .{ .tab = Value.heap(&t.header), .key = Value.int(3), .val = Value.int(5), .why = .bad_type },
-        // nil value — a hole-punch / delete, out of B3 scope.
-        .{ .tab = Value.heap(&t.header), .key = Value.int(3), .val = Value.nil(), .why = .bad_type },
-        // .value-lane array with a NON-numeric value — still a scope cut (doc 32 §6):
-        // a heap value is the one shape that would need a real write barrier under a
-        // future generational/incremental collector. An int or a float DOES record
-        // here now; that is pinned by the positive test below.
-        .{ .tab = Value.heap(&tv.header), .key = Value.int(1), .val = Value.heap(&t.header), .why = .nyi_opcode },
-        .{ .tab = Value.heap(&tv.header), .key = Value.int(1), .val = Value.boolean(true), .why = .nyi_opcode },
+        // nil value — delete promotes to precise `tset`.
+        .{ .tab = Value.heap(&t.header), .key = Value.int(3), .val = Value.nil(), .why = .needs_precise },
+        // .value-lane array with a heap or bool value — promotes to precise `tset`
+        // (with full write barrier in `table_runtime.tset`).
+        .{ .tab = Value.heap(&tv.header), .key = Value.int(1), .val = Value.heap(&t.header), .why = .needs_precise },
+        .{ .tab = Value.heap(&tv.header), .key = Value.int(1), .val = Value.boolean(true), .why = .needs_precise },
     };
     for (cases) |c| {
         var state = TraceState.init(gpa);

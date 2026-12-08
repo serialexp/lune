@@ -357,7 +357,22 @@ fn snap(gpa: std.mem.Allocator, box: *capi.VmBox, status: Status, results: []con
     {
         const recs = ts.registry.cache.items;
         try d.p("traces={d} ", .{recs.len});
-        try d.blob(&blobs, "committed", try ts.encodeTraceFile(gpa));
+        if (ts.encodeTraceFile(gpa)) |bytes| {
+            try d.blob(&blobs, "committed", bytes);
+        } else |e| switch (e) {
+            error.UnsupportedPreciseTrace => {
+                // Doc 45 D8 interim: wire format omits precise traces; still
+                // diff every committed trace's deterministic shape across legs.
+                for (recs) |ct| {
+                    try d.p("[{d}:{s}:", .{ ct.code.anchor.pc, @tagName(ct.code.deopt_mode) });
+                    for (ct.code.instrs) |ins| {
+                        try d.p("{d},{d},{d},{d},{d};", .{ @intFromEnum(ins.op), ins.a, ins.b, ins.aux, @intFromEnum(ins.ty) });
+                    }
+                    try d.p("]", .{});
+                }
+            },
+            else => return e,
+        }
     }
     try d.p("heap: objects={d} next_id={d}\n", .{ vm.heap.object_count, vm.heap.next_obj_id });
     if (vm.next_call_seq > 0) {

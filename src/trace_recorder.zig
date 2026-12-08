@@ -1953,7 +1953,7 @@ pub const RecordingSession = struct {
             else if (isStringKey(regs.get(instr.b)))
                 try self.recHashSet(instr, regs, proto)
             else
-                self.abort(.bad_type),
+                try self.recPreciseTset(regs, .{ .tab = instr.a, .key = .{ .reg = instr.b }, .val = instr.c, .tab_od = .a, .key_od = .b, .val_od = .c, .frame_proto = proto }, .bad_type),
 
             // Doc 66 P2: the constant-key forms are the string-key shapes with
             // the key taken from the proto's constants.
@@ -3315,6 +3315,11 @@ pub const RecordingSession = struct {
         const loaded = tbl.getInt(idx);
         if (loaded.isNil()) return self.recordAbsentGet(regs, f);
         if (!arr.ArrayPart.inArray(idx, tbl.array.asize)) {
+            // Sparse/hash-part integer key (e.g. `table.pack(a, nil, c)[3]` or
+            // `t[1000]`): constant integer keys present in the hash part trace
+            // through `hashGetShape` (`href` + `guard_hash` + `hload`).
+            if (f.key_ref == null and vkey.isInt() and tbl.fieldPtr(vkey) != null)
+                return self.hashGetShape(regs, f);
             self.dbg("bad_type arrayGet: idx={d} asize={d} lane={d} pc={d}", .{ idx, tbl.array.asize, @intFromEnum(lane), self.cur_pc });
             return self.abort(.bad_type);
         }
@@ -3677,19 +3682,10 @@ pub const RecordingSession = struct {
         // that table instead (doc 77 §6.2), and a function one takes the
         // value as an argument, whatever it is (Phase 4).
         if (meta_guarded and tbl.getInt(idx).isNil()) return self.recordNewindexHop(regs, f, tbl);
-        if (vval.isNil()) return self.abort(.bad_type); // hole-punch — out of scope
+        if (vval.isNil()) return self.recPreciseTset(regs, f, .bad_type);
         if (meta_guarded and lane == .value) return self.abort(.has_metatable);
         if (tbl.isReadonly()) return self.abort(.readonly_table);
         const table_aux = GUARD_TABLE_WRITABLE | metaAux(tbl);
-        // `.value`-lane store (doc 32): the type-erased lane holds full 16-byte
-        // Values, so *any* value fits and no widen can ever be forced. Admitted for
-        // **int/float** values only — the same restriction `hashSetShape` applies,
-        // and for the same reason: those are the values with a strict type guard
-        // (`guard_int`/`guard_float`) that keeps the cell scalar on-trace. A heap
-        // value would additionally be the one shape needing a real write barrier
-        // under any future generational/incremental collector.
-        if (lane == .value and !(vval.isInt() or vval.isFloat())) return self.abort(.nyi_opcode);
-
         // Grow (append) store: `t[asize] = v` extends the dense run by one (doc 18
         // D2.3: under identity mapping the contiguous successor key IS `asize`).
         // This is
@@ -3732,7 +3728,7 @@ pub const RecordingSession = struct {
             // state the append didn't touch); hash and array parts are
             // disjoint, and same-table hstore+append contradict at the guards
             // (`docs/design/08-multi-store-sinking.md` §soundness).
-            if (self.traceHasArrayRead()) return self.abort(.store_after_load);
+            if (self.traceHasArrayRead()) return self.recPreciseTset(regs, f, .store_after_load);
             // Doc 57: a bool input is value-specialized (the store writes the
             // konst; its `guard_fits` then folds in tropt).
             const rval_raw = try self.refOf(f.val);
@@ -3741,7 +3737,7 @@ pub const RecordingSession = struct {
             const rtab = try self.frameTabRef(f.tab, f.tab_in);
             // P0d: `t[#t+1] = v` (length-dependent append) is non-idempotent under
             // coarse deopt-replay — bar it fail-closed. See `traceHasAlenOf`.
-            if (self.traceHasAlenOf(rtab)) return self.abort(.aliased_input);
+            if (self.traceHasAlenOf(rtab)) return self.recPreciseTset(regs, f, .aliased_input);
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = table_aux }), .container_type, f.tab_od, .neutral);
             try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
             const rkey = try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
@@ -3758,11 +3754,39 @@ pub const RecordingSession = struct {
             return;
         }
 
-        if (!arr.ArrayPart.inArray(idx, tbl.array.asize)) return self.abort(.bad_type);
+        if (!arr.ArrayPart.inArray(idx, tbl.array.asize)) {
+            // In ordinary mode, near-contiguous positive growth (`0 <= idx <=
+            // max(asize*2, 64)`, e.g. `for i=2,m do p[i]=true end` before
+            // rehash or a transient capacity-full append) stays an ordinary
+            // `.bad_type` abort so tier-0 grows/rehashes the array and the
+            // next recording takes fast non-precise `astore_append`.
+            // Already-precise traces and genuinely sparse/negative integer
+            // keys route through `tset`.
+            // Only bool/int/float values on an empty or already-packed array
+            // can narrow to / stay on a packed `astore_append` lane; heap
+            // values and live `.value`-lane arrays promote to precise `tset`.
+            const live_value_lane = tbl.array.asize > 0 and lane == .value;
+            const can_pack_append = !live_value_lane and (vval.isBool() or vval.isInt() or vval.isFloat());
+            const near_grow = can_pack_append and idx >= 0 and idx <= @as(i64, @intCast(@max(tbl.array.asize * 2, 64)));
+            if (self.precise or !near_grow)
+                return self.recPreciseTset(regs, f, if (live_value_lane) .nyi_opcode else .bad_type);
+            return self.abort(.bad_type);
+        }
+        // `.value`-lane store (doc 32): the type-erased lane holds full 16-byte
+        // Values, so *any* value fits and no widen can ever be forced. Admitted for
+        // **int/float** values only in ordinary mode; bool/heap values on a live
+        // `.value`-lane array route through precise `tset` (with write barrier).
+        if (lane == .value and !(vval.isInt() or vval.isFloat())) return self.recPreciseTset(regs, f, .nyi_opcode);
         // The value must fit the current lane unchanged — an out-of-lane store
-        // would widen the array (shape change / allocation) which the native ABI
-        // cannot perform; the prologue `guard_lane` then stays sufficient.
-        if (!tbl.array.fits(vval)) return self.abort(.bad_type);
+        // would widen the array (shape change / allocation) which the ordinary
+        // native ABI cannot perform; in precise mode, `tset` handles widening.
+        if (!tbl.array.fits(vval)) {
+            if (self.precise) return self.recPreciseTset(regs, f, .bad_type);
+            return self.abort(.bad_type);
+        }
+        // Precise mode forbids sunk stores; emit `tset` inline before emitting
+        // any redundant `guard_lane`/`aref`.
+        if (self.precise and self.traceHasHeapLoad()) return self.recPreciseTset(regs, f, .nyi_opcode);
 
         // C1 / store-sinking: if this trace has already read the packed array, an
         // inline store would be deopt-unsound — on a side-exit *after* the store,
@@ -4373,7 +4397,7 @@ pub const RecordingSession = struct {
         const mt = tbl.metatable.?;
         const hop = try self.metamethodIsTable(mt, "__newindex");
         if (!hop and !(f.frame_proto != null and try self.metamethodIsClosure(mt, "__newindex")))
-            return self.abort(.has_metatable);
+            return self.recPreciseTset(regs, f, .has_metatable);
         const vkey = operandValue(regs, f.key);
         const vtab = frameTabValue(regs, f.tab, f.tab_in);
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
@@ -4585,24 +4609,18 @@ pub const RecordingSession = struct {
         // value whatever it is; any other absent key is an insert.
         if (tbl.fieldPtr(vkey) == null) {
             if (tbl.metatable != null and !f.raw) return self.recordNewindexHop(regs, f, tbl);
-            return self.abort(.bad_type); // absent = insert
+            return self.recPreciseTset(regs, f, .bad_type);
         }
-        if (vval.isNil()) return self.abort(.bad_type); // delete — out of scope
-        // Value restriction, the store mirror of `hashGetShape`'s read rule:
-        // int/float (runtime-pinned by the `guardNum` below) and bool (statically
-        // pinned — see the rval check after `refOf`). Covers the int/float field
-        // arithmetic OOP code does (`obj.x = obj.x + dt*vx`) and flag writes
-        // (`obj.done = true`, `p.alive = q.alive`); reference fields
-        // (`obj.next = node`) stay tier-0 pending P2/P3.
-        if (!(vval.isInt() or vval.isFloat() or vval.isBool())) return self.abort(.nyi_opcode);
+        if (vval.isNil()) return self.recPreciseTset(regs, f, .bad_type);
+        if (!(vval.isInt() or vval.isFloat() or vval.isBool())) return self.recPreciseTset(regs, f, .nyi_opcode);
         if (tbl.isReadonly()) return self.abort(.readonly_table);
         const rkey = try self.operandRef(f.key);
-        if (self.instrs.items[@intCast(rkey)].op != .konst) return self.abort(.bad_type);
+        if (self.instrs.items[@intCast(rkey)].op != .konst) return self.recPreciseTset(regs, f, .bad_type);
 
-        // C1 / store-sinking, identical to `recArraySet`: a write following any heap
-        // read is a read-modify-write that must be deferred below every guard so a
-        // side-exit leaves it un-executed and deopt-replay applies it exactly once.
+        // Precise mode forbids sunk stores; emit `tset` inline before emitting
+        // any redundant `href`/`guard_hash`.
         const defer_store = self.traceHasHeapLoad();
+        if (self.precise and defer_store) return self.recPreciseTset(regs, f, .nyi_opcode);
         var rval = try self.refOf(f.val);
         // Pin the **store value's** type. A hash cell holds a full tagged `Value`
         // with no lane to constrain it, so this pin is the analogue of the array
@@ -6452,6 +6470,9 @@ pub const RecordingSession = struct {
             .format => try self.recBSFormat(eff, regs),
             .pairs => try self.recBPairs(eff, regs),
             .next => try self.recBNext(eff, regs),
+            .table_pack => try self.recTablePack(eff, regs),
+            .table_clone => try self.recTableClone(eff, regs),
+            .table_freeze => try self.recTableFreeze(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -7269,7 +7290,7 @@ pub const RecordingSession = struct {
         else if (isStringKey(vkey))
             try self.hashSetShape(regs, .{ .tab = tab_slot, .key = .{ .reg = key_slot }, .val = val_slot, .tab_od = .a1, .key_od = .a2, .val_od = .a3, .raw = true })
         else
-            return self.abort(.bad_type);
+            try self.recPreciseTset(regs, .{ .tab = tab_slot, .key = .{ .reg = key_slot }, .val = val_slot, .tab_od = .a1, .key_od = .a2, .val_od = .a3, .raw = true }, .bad_type);
         if (!self.active) return; // the shape aborted
         if (instr.c == 1) self.setReg(instr.a, try self.refOf(tab_slot));
     }
@@ -8151,6 +8172,207 @@ pub const RecordingSession = struct {
         while (k < instr.c) : (k += 1) {
             self.setReg(instr.a + k, try self.konst(Value.nil()));
         }
+    }
+
+    fn canPromotePrecise(self: *const RecordingSession) bool {
+        return self.kind == .root and self.inline_depth == 0 and self.pending_link_close == null and
+            trace_code.anchorKind(self.anchor.pc) == .loop;
+    }
+
+    fn pinAnyValRef(self: *RecordingSession, op_src: Operand, v: Value, od: OperandDesig) !?Ref {
+        var r = try self.operandRef(op_src);
+        if (v.isNil() or v.isBool()) {
+            if (v.isNil() or !self.boolTyped(r)) {
+                if (try self.pinPrim(r, v, od)) |k| {
+                    r = k;
+                } else if (self.konstValueOf(r) == null) {
+                    return null;
+                }
+            }
+            return r;
+        }
+        if (v.isNumber()) {
+            try self.guardNum(r, v, .operand_type, od);
+            return r;
+        }
+        if (v.isHeap()) {
+            if (self.konstValueOf(r) == null) {
+                switch (v.heapType()) {
+                    .string => if (!self.isProvenStringRef(r))
+                        self.stampProv(try self.emit(.{ .op = .guard_string, .a = r }), .operand_type, od, .neutral),
+                    .table => {
+                        const top = self.instrs.items[@intCast(r)].op;
+                        if (top != .tnew and top != .tclone)
+                            self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = metaAux(table_mod.Table.fromHeader(v.asHeap())) }), .operand_type, od, .neutral);
+                    },
+                    .function => {
+                        const cl = function.Closure.fromHeader(v.asHeap());
+                        self.stampProv(try self.emit(.{ .op = .guard_func, .a = r, .aux = @bitCast(cl.proto.id) }), .operand_type, od, .neutral);
+                    },
+                    .native => {
+                        const nat = function.Native.fromHeader(v.asHeap());
+                        if (nat.recorded) |rb| {
+                            if (!self.guarded_refs.contains(r)) {
+                                const gref = try self.emit(.{ .op = .guard_builtin, .a = r, .aux = @intFromEnum(rb) });
+                                try self.guarded_refs.put(self.gpa, r, @intCast(gref));
+                                self.stampProv(gref, .callee_pure, od, .neutral);
+                            }
+                        } else return null;
+                    },
+                    else => return null,
+                }
+            }
+            return r;
+        }
+        return null;
+    }
+
+    /// Doc 45 D3/D5: record a general table store `t[k] = v` via `IrOp.tset` in
+    /// precise mode (handling growth, lane widening, hash inserts, heap values,
+    /// and nil deletes). Promotes loop roots via `.needs_precise` when ordinary
+    /// mode hits a structurally unrecordable store shape.
+    fn recPreciseTset(self: *RecordingSession, regs: RegWindow, f: SetFrame, fallback_abort: AbortReason) RecordError!void {
+        const vtab = frameTabValue(regs, f.tab, f.tab_in);
+        const vkey = operandValue(regs, f.key);
+        const vval = regs.get(f.val);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(fallback_abort);
+        if (f.tab_in == null and self.globalsStoreBars(vtab)) return self.abort(.aliased_input);
+        if (vkey.isNil() or (vkey.isFloat() and std.math.isNan(vkey.asFloat()))) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        if (tbl.isReadonly()) return self.abort(.readonly_table);
+        var ni_key_ref: ?Ref = null;
+        if (tbl.metatable) |mt| {
+            if (!f.raw) {
+                const kref = (try self.foldInternedStr("__newindex")) orelse return self.abort(fallback_abort);
+                if (!mt.get(self.konstValueOf(kref).?).isNil()) return self.abort(fallback_abort);
+                ni_key_ref = kref;
+            }
+        }
+        if (!isRecordableNextVal(vkey)) return self.abort(fallback_abort);
+        if (!vval.isNil() and !isRecordableNextVal(vval)) return self.abort(fallback_abort);
+        if (self.kind == .glue) return self.abort(fallback_abort);
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(fallback_abort);
+        }
+        const rtab = try self.frameTabRef(f.tab, f.tab_in);
+        const tab_op = self.instrs.items[@intCast(rtab)].op;
+        if (ni_key_ref) |kref| {
+            const aux: i32 = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID | GUARD_TABLE_ANY_META;
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = aux }), .container_type, f.tab_od, .neutral);
+            const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
+            self.stampProv(rmt, .container_type, f.tab_od, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, f.tab_od, .neutral);
+        } else if (tab_op != .tnew and tab_op != .tclone) {
+            const aux: i32 = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID | (if (f.raw) GUARD_TABLE_ANY_META else 0);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = aux }), .container_type, f.tab_od, .neutral);
+        }
+        const rkey = (try self.pinAnyValRef(f.key, vkey, f.key_od)) orelse return self.abort(.bad_type);
+        const rval = (try self.pinAnyValRef(.{ .reg = f.val }, vval, f.val_od)) orelse return self.abort(.bad_type);
+        _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
+    }
+
+    /// Record `table.pack(...)`: allocates 1 fresh table (`tnew`, budget = 1),
+    /// stores each argument at `1..n` via `tset`, and sets `t.n = n`.
+    pub fn recTablePack(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const n_key_ref = (try self.foldInternedStr("n")) orelse return self.abort(.host_barrier);
+        var idx: usize = 0;
+        while (idx < instr.b) : (idx += 1) {
+            const av = regs.get(@intCast(@as(usize, instr.a) + 1 + idx));
+            if (!av.isNil() and !isRecordableNextVal(av)) return self.abort(.bad_type);
+        }
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .table_pack);
+        const rtab = try self.emitAlloc(.{ .op = .tnew, .ty = .heap });
+        idx = 0;
+        while (idx < instr.b) : (idx += 1) {
+            const slot: u16 = @intCast(@as(usize, instr.a) + 1 + idx);
+            const av = regs.get(slot);
+            const rval = (try self.pinAnyValRef(.{ .reg = slot }, av, .none)) orelse return self.abort(.bad_type);
+            const rkey = try self.konst(Value.int(@intCast(idx + 1)));
+            _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
+        }
+        const rn = try self.konst(Value.int(@intCast(instr.b)));
+        _ = try self.emit(.{ .op = .tset, .a = rtab, .b = n_key_ref, .aux = @intCast(rn) });
+        if (instr.c >= 1) self.setReg(instr.a, rtab);
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `table.clone(t)`: shallow clone via `tclone` (budget = 1).
+    pub fn recTableClone(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        var mm_key_ref: ?Ref = null;
+        if (tbl.metatable) |mt| {
+            const kref = (try self.foldInternedStr("__metatable")) orelse return self.abort(.has_metatable);
+            if (!mt.get(self.konstValueOf(kref).?).isNil()) return self.abort(.has_metatable);
+            mm_key_ref = kref;
+        }
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .table_clone);
+        const rtab = try self.refOf(tab_slot);
+        if (mm_key_ref) |kref| {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
+            self.stampProv(rmt, .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, .a1, .neutral);
+        } else {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        }
+        const rcopy = try self.emitAlloc(.{ .op = .tclone, .a = rtab, .ty = .heap });
+        if (instr.c >= 1) self.setReg(instr.a, rcopy);
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `table.freeze(t)`: sets `GcFlags.readonly` via `tfreeze` and returns `t`.
+    pub fn recTableFreeze(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        if (tbl.isReadonly()) return self.abort(.readonly_table);
+        var mm_key_ref: ?Ref = null;
+        if (tbl.metatable) |mt| {
+            const kref = (try self.foldInternedStr("__metatable")) orelse return self.abort(.has_metatable);
+            if (!mt.get(self.konstValueOf(kref).?).isNil()) return self.abort(.has_metatable);
+            mm_key_ref = kref;
+        }
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .table_freeze);
+        const rtab = try self.refOf(tab_slot);
+        if (mm_key_ref) |kref| {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
+            self.stampProv(rmt, .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, .a1, .neutral);
+        } else {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        }
+        _ = try self.emit(.{ .op = .tfreeze, .a = rtab });
+        if (instr.c >= 1) self.setReg(instr.a, rtab);
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
     }
 
     /// Record `table.isfrozen(t)` → boolean (`GcFlags.readonly`).

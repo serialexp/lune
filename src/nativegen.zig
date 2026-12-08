@@ -197,7 +197,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
                 // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (A
                 // precise body always carries the eager guard_gc too, so this
                 // row is belt on top of that suspender.)
-                .tnew => return null,
+                .tnew, .tset, .tclone => return null,
                 // Doc 30: the match/scratch class bakes `heap.match_scratch`
                 // addresses (scap_int) or passes the heap to the shims
                 // (smatch/sgmatch/scap_str). sfindp, str2num_* and sgm_setpos
@@ -743,6 +743,7 @@ const emitSgmSetposCallout = emit.emitSgmSetposCallout;
 const emitHrefCallout = emit.emitHrefCallout;
 const emitGuardAbsent = emit.emitGuardAbsent;
 const emitTnext = emit.emitTnext;
+const emitTset = emit.emitTset;
 const emitGuardTostring = emit.emitGuardTostring;
 const emitHStore = emit.emitHStore;
 const emitAStore = emit.emitAStore;
@@ -1773,6 +1774,37 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     },
                     .xmm, .imm => unreachable, // .heap never homes in an XMM
                 }
+            },
+            .tset => try emitTset(a, alloc, kinds, heap.?, ins, i, exit_labels),
+            .tclone => {
+                const h = heap.?;
+                std.debug.assert(alloc.callout_save_count != 0);
+                const out_disp: i32 = @as(i32, @intCast(alloc.tnew_out.?)) * 8;
+                try emitCalloutSave(a, alloc);
+                try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+                try a.movRegReg(.rdx, .rsp);
+                try a.addRegImm32(.rdx, out_disp);
+                try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(h))));
+                try a.subRegImm32(.rsp, 8);
+                try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&table_runtime.tclone))));
+                try a.callReg(.rax);
+                try a.addRegImm32(.rsp, 8);
+                try a.movzxRegReg8(.rcx, .rax);
+                try emitCalloutRestore(a, alloc);
+                try a.cmpRegImm32(.rcx, 0);
+                try jccNativeExit(a, exit_labels, i, .ne);
+                switch (placeOfRef(alloc, i)) {
+                    .reg => |r| try a.movRegMem(r, .rsp, out_disp),
+                    .mem => |m| {
+                        try a.movRegMem(.rax, .rsp, out_disp);
+                        try a.movMemReg(.rsp, m.frameDisp(), .rax);
+                    },
+                    .xmm, .imm => unreachable,
+                }
+            },
+            .tfreeze => {
+                const treg = try refBaseReg(a, alloc, ins.a, .rcx);
+                try a.btsMemImm8(treg, 0, HEADER_READONLY_BIT);
             },
             // ---- doc 63 §5.1: host calls ------------------------------------------
             // guard_native: the callee is exactly the trace's native constant
@@ -3217,7 +3249,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     // snapshot (finalize's placement rule; admission refuses
                     // the rest).
                     std.debug.assert(!t.snapshots[pins.snap - 1].coherent or trace_ir.isHostCoherentOp(pins.op));
-                    if (pins.op == .tnew or pins.op == .call_host or isStrAllocOp(pins.op))
+                    if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .call_host or isStrAllocOp(pins.op))
                         try a.movMemReg32(.rdx, @offsetOf(NativeResult, "runtime_error"), .rcx);
                     const ml = mat[pins.snap - 1] orelse blk: {
                         const nl = try a.label();

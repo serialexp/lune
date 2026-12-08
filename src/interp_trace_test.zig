@@ -3417,11 +3417,12 @@ test "recorder (doc 81 §7): a store to one global keeps the snapshot of another
     try testing.expectEqual(@as(usize, 0), s.hload);
 }
 
-test "recorder (doc 81 §7): a set_global of a function value still aborts" {
+test "recorder (doc 81 §7 / doc 45 D3): a set_global of a function value promotes to precise tset" {
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
-    // The hash store records scalars and booleans only.
+    // Heap-valued global stores promote to precise `tset` (with write barrier)
+    // instead of aborting, while still tracking `global_store_keys`.
     var chunk = try runForTrace(&vm, gpa,
         \\local function a() end
         \\cb = a
@@ -3431,8 +3432,14 @@ test "recorder (doc 81 §7): a set_global of a function value still aborts" {
     , true);
     defer chunk.deinit();
 
-    try testing.expectEqual(@as(usize, 0), vm.trace.registry.cache.items.len);
-    try testing.expect(vm.trace.record_gate.count() >= 1);
+    try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
+    const ct = vm.trace.registry.cache.items[0];
+    try testing.expect(ct.code.deopt_mode == .precise);
+    var saw_tset = false;
+    for (ct.code.instrs) |ins| {
+        if (ins.op == .tset) saw_tset = true;
+    }
+    try testing.expect(saw_tset);
 }
 
 test "recorder S1: inlined callee slots are seeded — no callee-index slot_load" {
@@ -7959,31 +7966,32 @@ test "recorder (precise deopt, doc 45 D2): new_table cancels needs_precise ONCE,
     var vm = try Vm.init(gpa);
     defer vm.deinit();
     vm.trace.config.record_aborts = true; // read the cancel/retry sequence below
-    // A hot loop whose body constructs a table. First recording is non-precise
-    // → `new_table` cancels `.needs_precise` (no gate strike, anchor memoized,
-    // counter rewound to hotloop-1 so the retry arms on the very next
-    // back-edge). The retry arms with `rec.precise` and — since increment 5 —
-    // records the construction itself as `tnew`, then dies one bytecode LATER
-    // at `t.x = i` (an absent-key hash insert, `.bad_type` — inserts stay out
-    // of scope), striking the gate normally. Net: exactly one non-penalized
-    // retry that provably got PAST the construction, then today's behaviour.
+    // A hot loop whose body constructs a table then hits a permanently
+    // unrecorded barrier (`setmetatable`, doc 77 §4.2). First recording is
+    // non-precise → `new_table` cancels `.needs_precise` (no gate strike,
+    // anchor memoized, counter rewound to hotloop-1 so the retry arms on the
+    // very next back-edge). The retry arms with `rec.precise`, records the
+    // construction itself as `tnew`, then dies one bytecode LATER at
+    // `setmetatable(t, nil)` (`.call`, `.host_barrier`), striking the gate
+    // normally. Net: exactly one non-penalized retry that provably got PAST
+    // the construction.
     var chunk = try runForTrace(&vm, gpa,
         \\local s = 0
         \\for i = 1, 400 do
         \\  local t = {}
-        \\  t.x = i
-        \\  s = s + t.x
+        \\  setmetatable(t, nil)
+        \\  s = s + i
         \\end
         \\print(s)
     , true);
     defer chunk.deinit();
 
-    // Nothing commits (the insert aborts every precise retry).
+    // Nothing commits (the host barrier aborts every precise retry).
     try testing.expectEqual(@as(usize, 0), vm.trace.registry.cache.items.len);
 
     // The abort log carries the transition: one `.needs_precise` row on
     // `new_table`, and at least one retry row at the SAME anchor that aborted
-    // PAST the construction (`set_field`, `.bad_type`) — the retry
+    // PAST the construction (`call`, `.host_barrier`) — the retry
     // re-recorded from the real loop anchor (not blacklisted) and `tnew`
     // recording carried it through the `new_table` bytecode.
     var cancel_row: ?trace.AbortRecord = null;
@@ -7993,7 +8001,7 @@ test "recorder (precise deopt, doc 45 D2): new_table cancels needs_precise ONCE,
             try testing.expect(cancel_row == null); // deduped: one row
             cancel_row = r;
         }
-        if (r.op == .set_field and r.reason == .bad_type) retry_row = r;
+        if (r.op == .call and r.reason == .host_barrier) retry_row = r;
         // The old pre-increment-5 outcome must be gone: no precise retry
         // ever aborts ON the construction bytecode again.
         try testing.expect(!(r.op == .new_table and r.reason == .nyi_opcode));
@@ -8016,6 +8024,53 @@ test "recorder (precise deopt, doc 45 D2): new_table cancels needs_precise ONCE,
     try testing.expect(vm.trace.precise_anchor_memo.contains(anchor));
     try testing.expect(vm.trace.record_gate.count() >= 1);
     try testing.expect(!vm.trace.isRecording());
+}
+
+test "executor (tset native, doc 45 D3): tnew + absent hash insert commits precise and runs natively" {
+    const gpa = testing.allocator;
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    vm.trace.config.enabled = true;
+    vm.trace.config.execute = true;
+    vm.trace.config.native_codegen = @import("nativegen.zig").is_x64_linux;
+    const src =
+        \\local s = 0
+        \\for i = 1, 400 do
+        \\  local t = {}
+        \\  t.x = i
+        \\  s = s + t.x
+        \\end
+        \\print(s)
+    ;
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, src, &diags);
+    defer tree.deinit();
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    vm.out = &sink;
+    var chunk = try compiler.compile(gpa, vm.heap, src, tree.root, &diags);
+    defer chunk.deinit();
+    try testing.expect(!diags.hasErrors());
+    _ = try vm.run(chunk.proto);
+
+    try testing.expectEqualStrings("80200\n", sink.buffered());
+    var saw_tnew = false;
+    var saw_tset = false;
+    for (vm.trace.registry.cache.items) |ct| {
+        if (ct.code.deopt_mode == .precise) {
+            for (ct.code.instrs) |ins| {
+                if (ins.op == .tnew) saw_tnew = true;
+                if (ins.op == .tset) saw_tset = true;
+            }
+        }
+    }
+    try testing.expect(saw_tnew and saw_tset);
+    if (@import("nativegen.zig").is_x64_linux) {
+        try testing.expect(vm.trace.native_entries > 0);
+    }
 }
 
 test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a full-window snapshot per body bytecode" {

@@ -1656,11 +1656,57 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     if (record) rec.exit(i, .guard, Value.nil());
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
-                // Doc 45 D3: `tset` is reserved — nothing emits it yet;
-                // finalize's well-formedness pass traps on it, so reaching
-                // this arm means a malformed hand-built trace. Fail closed.
+                // Doc 45 D3/D5: general table store `t[k] = v` via `table_runtime.tset`.
                 .tset => {
+                    if (ctx.heap) |heap| {
+                        const tv = values[ins.a];
+                        if (tv.isHeap() and tv.heapType() == .table) {
+                            const kv = values[ins.b];
+                            const vv = values[@intCast(ins.aux)];
+                            switch (table_runtime.tset(heap, tv.asHeap(), @intFromEnum(kv.tag), kv.payload.bits, @intFromEnum(vv.tag), vv.payload.bits)) {
+                                .ok => {
+                                    values[i] = Value.nil();
+                                    if (record) rec.value(i, Value.nil());
+                                    continue;
+                                },
+                                else => |status| {
+                                    runtime_error = @intFromEnum(status);
+                                },
+                            }
+                        }
+                    }
                     if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tclone => {
+                    if (ctx.heap) |heap| {
+                        const sv = values[ins.a];
+                        if (sv.isHeap() and sv.heapType() == .table) {
+                            var out_tbl: *table.Table = undefined;
+                            switch (table_runtime.tclone(heap, sv.asHeap(), &out_tbl)) {
+                                .ok => {
+                                    values[i] = Value.heap(&out_tbl.header);
+                                    if (record) rec.value(i, values[i]);
+                                    continue;
+                                },
+                                else => |status| {
+                                    runtime_error = @intFromEnum(status);
+                                },
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tfreeze => {
+                    const tv = values[ins.a];
+                    if (tv.isHeap() and tv.heapType() == .table) {
+                        tv.asHeap().flags.readonly = true;
+                        values[i] = Value.nil();
+                        if (record) rec.value(i, Value.nil());
+                        continue;
+                    }
+                    if (record) rec.exit(i, .guard, tv);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
 

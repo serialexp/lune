@@ -3069,6 +3069,64 @@ pub fn emitTnext(
     a.bind(done);
 }
 
+inline fn valueTagOfKind(k: Kind) u8 {
+    return switch (k) {
+        .nil => layout.TAG_NIL,
+        .int => layout.TAG_INT,
+        .float => layout.TAG_FLOAT,
+        .bool => layout.TAG_BOOL,
+        .heap, .ptr, .func, .native => layout.TAG_HEAP,
+        else => unreachable,
+    };
+}
+
+fn stagePayloadToReg(a: *x64.Assembler, dst: x64.Reg, place: Place, k: Kind) !void {
+    switch (k) {
+        .nil => try a.xorRegReg(dst, dst),
+        .float => {
+            try floatOperandToXmm(a, XMM_SCRATCH0, place, .float);
+            try a.movqRegXmm(dst, XMM_SCRATCH0);
+        },
+        else => try placeToReg(a, dst, place),
+    }
+}
+
+/// Doc 45 D3/D5/D6: precise-only general table store `t[k] = v` via
+/// `table_runtime.tset(heap, hdr, ktag, kpay, vtag, vpay)`.
+///
+/// Hazard-free 6-arg SysV staging: `rsi` and `rcx` are never homes, so reading
+/// `tbl` → `rsi` and `key` → `rcx` first leaves `r9` free to receive `val`
+/// without clobbering any unread operand; `r8`/`rdx`/`rdi` load immediates last.
+pub fn emitTset(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    kinds: []const Kind,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    std.debug.assert(alloc.callout_save_count != 0);
+    const key_kind = kinds[ins.b];
+    const val_kind = kinds[@intCast(ins.aux)];
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+    try stagePayloadToReg(a, .rcx, placeOfRef(alloc, ins.b), key_kind);
+    try stagePayloadToReg(a, .r9, placeOfRef(alloc, @intCast(ins.aux)), val_kind);
+    try a.movRegImm32(.r8, valueTagOfKind(val_kind));
+    try a.movRegImm32(.rdx, valueTagOfKind(key_kind));
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+    const runtime = @import("table_runtime.zig");
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tset))));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try a.movzxRegReg8(.rcx, .rax);
+    try emitCalloutRestore(a, alloc);
+    try a.cmpRegImm32(.rcx, 0);
+    try jccNativeExit(a, exit_labels, i, .ne);
+}
+
 /// `guard_tostring` (doc 82 §5): the table's metatable still carries the
 /// `__tostring` closure the inlined handler call was recorded against. One
 /// callout into `stralloc.tostringHandlerRuntime`, THE predicate tier-1a runs

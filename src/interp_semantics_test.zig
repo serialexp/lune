@@ -4454,4 +4454,69 @@ test "recorded pairs and next across all modes" {
     );
 }
 
+test "8-mode: recorded tset, table.pack, table.clone, and table.freeze across all modes" {
+    try expectProgram(
+        \\-- 1. tnew + absent hash insert + read
+        \\local sum1 = 0
+        \\for i = 1, 400 do
+        \\  local t = {}
+        \\  t.x = i
+        \\  t.y = i * 2
+        \\  sum1 = sum1 + t.x + t.y
+        \\end
+        \\-- 2. table.pack (nil holes + .n + u8->i16 lane widening + sparse int hash read)
+        \\local sum2 = 0
+        \\local nsum2 = 0
+        \\for i = 1, 400 do
+        \\  local p = table.pack(i, nil, i + 10)
+        \\  sum2 = sum2 + p[1] + p[3]
+        \\  nsum2 = nsum2 + p.n
+        \\end
+        \\-- 3. table.clone (array + hash + __index metatable without __newindex; original untouched)
+        \\local mt = { __index = { fallback = 7 } }
+        \\local src = setmetatable({ 10, 20, 30, a = 5 }, mt)
+        \\local sum3 = 0
+        \\for i = 1, 300 do
+        \\  local c = table.clone(src)
+        \\  c[1] = c[1] + i
+        \\  c.b = i * 3
+        \\  sum3 = sum3 + c[1] + c[2] + c.a + c.b + c.fallback
+        \\end
+        \\local orig_ok = (src[1] == 10 and src.b == nil)
+        \\-- 4. table.freeze + table.isfrozen + pcall error on re-freeze / write
+        \\local function write_a(t) t.a = 99 end
+        \\local frz_cnt = 0
+        \\local err_cnt = 0
+        \\for i = 1, 200 do
+        \\  local t = {}
+        \\  t.a = i
+        \\  local r = table.freeze(t)
+        \\  if r == t and table.isfrozen(t) then frz_cnt = frz_cnt + 1 end
+        \\  if i == 150 then
+        \\    local ok1 = pcall(write_a, t)
+        \\    local ok2 = pcall(table.freeze, t)
+        \\    if not ok1 then err_cnt = err_cnt + 1 end
+        \\    if not ok2 then err_cnt = err_cnt + 1 end
+        \\  end
+        \\end
+        \\-- 5. tset: dynamic keys, sparse int keys, heap values, nil delete, rawset
+        \\local keys = {}
+        \\for i = 0, 24 do keys[i] = "k" .. i end
+        \\local dyn = {}
+        \\local sum5 = 0
+        \\for i = 1, 300 do
+        \\  local k = keys[i % 25]
+        \\  dyn[k] = i
+        \\  dyn[i * 1000] = { v = i }
+        \\  rawset(dyn, "r", i)
+        \\  sum5 = sum5 + dyn[k] + dyn[i * 1000].v + dyn.r
+        \\  dyn[i * 1000] = nil
+        \\end
+        \\print(sum1, sum2, nsum2, sum3, orig_ok, frz_cnt, err_cnt, sum5)
+        \\
+    ,
+        "240600\t164400\t1200\t193200\ttrue\t200\t2\t135450\n",
+    );
+}
+
 

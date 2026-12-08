@@ -902,9 +902,9 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // requirement itself is enforced by the finalize loop via
             // `requiresPreciseSnapshot`).
             .tnew => std.debug.assert(precise),
-            // Doc 45 D3 `tset`: reserved — nothing may emit it until the
-            // effect-ordering increment lands.
-            .tset => unreachable,
+            // Doc 45 D3 `tset`: precise-only general table store (a=tbl, b=key, aux=val).
+            .tset => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
+            .tclone, .tfreeze => std.debug.assert(precise and ins.a < i),
             // Doc 63 §5.1: precise-only. `guard_native` reads the callee ref
             // and names a constant; the rest carry a site index, which the
             // placement check bounds (an error there, not an assert).
@@ -936,7 +936,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .tnext => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .tnext, .tset, .tclone, .tfreeze => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };
@@ -961,7 +961,7 @@ fn funcGuardedBefore(instrs: []const IrInstr, at: usize, f: Ref) bool {
 /// Is `tab` a table by the time instruction `at` runs: a `load_meta`
 /// result, or covered by an earlier `guard_table`?
 fn tableGuardedBefore(instrs: []const IrInstr, at: usize, tab: Ref) bool {
-    if (instrs[tab].op == .load_meta) return true;
+    if (instrs[tab].op == .load_meta or instrs[tab].op == .tnew or instrs[tab].op == .tclone) return true;
     for (instrs[0..at]) |g| {
         if (g.op == .guard_table and g.a == tab) return true;
     }

@@ -66,6 +66,45 @@ pub noinline fn tnew(heap: *Heap, out: **table.Table) callconv(.c) Status {
     return .ok;
 }
 
+/// Doc 45 D3/D5: general table store `t[k] = v` on a non-grid, writable,
+/// metatable-free (or raw) table. Executes `Table.set` + `Heap.writeBarrier`
+/// exactly once (matching tier-0 `newindexResolve`). On OOM, preserves the
+/// partial heap with no retry; on nil/NaN key, returns `.type_error` with no
+/// mutation.
+pub noinline fn tset(
+    heap: *Heap,
+    header: *object.GcHeader,
+    key_tag_bits: u64,
+    key_payload_bits: u64,
+    val_tag_bits: u64,
+    val_payload_bits: u64,
+) callconv(.c) Status {
+    const t = table.Table.fromHeader(header);
+    const key = Value{
+        .tag = @enumFromInt(@as(u8, @truncate(key_tag_bits))),
+        .payload = .{ .bits = key_payload_bits },
+    };
+    const val = Value{
+        .tag = @enumFromInt(@as(u8, @truncate(val_tag_bits))),
+        .payload = .{ .bits = val_payload_bits },
+    };
+    t.set(heap.gpa, key, val) catch |e| return switch (e) {
+        error.OutOfMemory => .out_of_memory,
+        error.TypeError => .type_error,
+    };
+    heap.writeBarrier(&t.header, val);
+    return .ok;
+}
+
+/// Shallow table clone (`table.clone(t)`): allocates one fresh table via
+/// `Heap.cloneTable` (budget = 1). Caller proved `src` is a non-grid table
+/// without a protected `__metatable`.
+pub noinline fn tclone(heap: *Heap, src_hdr: *object.GcHeader, out: **table.Table) callconv(.c) Status {
+    const copy = heap.cloneTable(table.Table.fromHeader(src_hdr)) catch return .out_of_memory;
+    out.* = copy;
+    return .ok;
+}
+
 test "effect-shim status ABI ordinals" {
     // `ExecResult.runtime_error` carries these raw; the future native exit
     // stub bakes the shim's return register verbatim — pin the ABI.

@@ -963,6 +963,10 @@ pub const IrOp = enum(u8) {
     tnext,
     /// Typed load from a `tnext` pair pointer — `a` = `tnext` ref (`.href`), `b` = 0 (key) or 1 (val), `ty` = expected type. Wire ordinal 132.
     kvload,
+    /// `table.clone(t)` — precise-only shallow table clone (`a` = guarded non-grid table, `ty` = `.heap`). Wire ordinal 133.
+    tclone,
+    /// `table.freeze(t)` — precise-only readonly mark (`a` = guarded writable non-grid table, produces no value). Wire ordinal 134.
+    tfreeze,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1295,7 +1299,7 @@ pub fn isSideExitInstr(ins: IrInstr) bool {
 /// Allocating producers (`tostr_*`, `snew`, …) only intern and are not here.
 pub fn isStateEffectOp(op: IrOp) bool {
     return switch (op) {
-        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset => true,
+        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze => true,
         .call_host => true,
         else => false,
     };
@@ -1325,7 +1329,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
-        .tnew, .tset => true,
+        .tnew, .tset, .tclone, .tfreeze => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
         else => false,
     };
@@ -1399,6 +1403,8 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .ftrunc,
         .fmodf_frac,
         .tis_frozen,
+        .tclone,
+        .tfreeze,
         .tostr_int,
         .tostr_num,
         .slen,
@@ -1422,7 +1428,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .host_result => try w.print("site={d}  [{d}]", .{ ins.a, ins.aux }),
         // ssub's third operand rides aux as a ref (codex #4); scp shares the
         // encoding (doc 26 D3), as do doc 30's sfindp/smatch.
-        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),
         // Projections: match ref + slot immediate.

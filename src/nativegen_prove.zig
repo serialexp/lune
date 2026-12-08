@@ -100,7 +100,7 @@ fn markBodyReads(t: *const Trace, body_read: []bool) void {
             markRead(body_read, ins.b, i);
         }
         // Ternary ops whose third ref rides `aux` (the analyzeInner list).
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub) and
+        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset) and
             ins.aux >= 0 and @as(usize, @intCast(ins.aux)) < n) markRead(body_read, @intCast(ins.aux), i);
     }
 }
@@ -460,7 +460,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
         if (reads.a and ins.a < n) href_key[ins.a] = false;
         if (reads.b and ins.op != .href and ins.b < n) href_key[ins.b] = false;
         switch (ins.op) {
-            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset => {
                 if (ins.aux >= 0 and ins.aux < n) href_key[@intCast(ins.aux)] = false;
             },
             .phi => if (ins.b < n) {
@@ -492,6 +492,19 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
     defer gpa.free(root_bind);
     @memset(root_bind, .{});
 
+    // Traces containing general table mutators (`tset`, `tfreeze`, ...) can
+    // reallocate/widen arrays, rehash maps, or flip readonly mid-run. Demote
+    // table slot_loads from `.ptr` (prologue-hoisted invariant facts) to `.heap`
+    // (in-body dynamic guards and fresh array/hash loads) so no stale pointer,
+    // lane, readonly bit, or hash seed survives a mutation.
+    var has_table_mut = false;
+    for (t.instrs) |ins| {
+        if (ins.op == .tset or ins.op == .tfreeze) {
+            has_table_mut = true;
+            break;
+        }
+    }
+
     // Pass B: assign kinds, validating operands and constants as we go.
     for (t.instrs, 0..) |ins, i| {
         dbgNoteIdx(i);
@@ -502,7 +515,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 } else if (float_guarded[i]) {
                     kinds[i] = .float; // guard_float-covered → float input
                 } else if (table_guarded[i]) {
-                    kinds[i] = .ptr; // guard_table-covered → invariant table pointer
+                    kinds[i] = if (has_table_mut) .heap else .ptr;
                 } else if (func_guarded[i]) {
                     kinds[i] = .func; // guard_func-covered → invariant callee closure
                 } else if (pure_guarded[i]) {
@@ -1146,6 +1159,35 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             .tnew => {
                 if (t.deopt_mode != .precise) return false;
                 kinds[i] = .heap;
+            },
+            .tset => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i or ins.b >= i or ins.aux < 0 or ins.aux >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                switch (kinds[ins.b]) {
+                    .int, .float, .bool, .nil, .heap, .ptr, .func, .native => {},
+                    else => return false,
+                }
+                switch (kinds[@intCast(ins.aux)]) {
+                    .int, .float, .bool, .nil, .heap, .ptr, .func, .native => {},
+                    else => return false,
+                }
+                // General table stores may widen any table's array lane; force
+                // any subsequent array access to re-establish its lane guard.
+                @memset(root_bind, .{});
+                kinds[i] = .none;
+            },
+            .tclone => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                kinds[i] = .heap;
+            },
+            .tfreeze => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                kinds[i] = .none;
             },
             // --- hash-part field path (H1) --------------------------------------
             // href: a value-cell pointer (`*Value`) for a constant string key into
@@ -1892,7 +1934,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         .aref, .astore, .astore_append, .guard_absent, .guard_tostring => .{ .a = true, .b = true },
         .aload, .guard_bounds, .guard_present, .guard_table, .guard_lane => .{ .a = true, .b = false },
         // Doc 77: load_meta reads the table it loads the metatable from (a).
-        .load_meta, .tis_frozen => .{ .a = true, .b = false },
+        .load_meta, .tis_frozen, .tclone, .tfreeze => .{ .a = true, .b = false },
         // Doc 77 §6.6: uvload reads the closure whose cell it loads (a).
         .uvload, .guard_uvslot => .{ .a = true, .b = false },
         // guard_func reads the callee-snapshot value it identity-checks (a).
@@ -1918,7 +1960,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
         .sfmt_arg => .{ .a = true, .b = false },
-        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext => .{ .a = true, .b = true },
+        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern
         // ref rides `aux` (the ssub encoding), extended in `analyzeInner`.

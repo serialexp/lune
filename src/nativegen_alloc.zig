@@ -553,7 +553,7 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         .garow, .gcell, .gload => true,
         // doc 45 D6: tnew materializes the fresh `*Table`'s `*GcHeader` in a
         // GP home (kind `.heap`), like the snew producer class.
-        .tnew => true,
+        .tnew, .tclone => true,
         // doc 63: host_result materializes the result the shim wrote to the
         // slab, by its kind.
         .host_result => true,
@@ -588,6 +588,13 @@ pub fn locEql(x: Loc, y: Loc) bool {
 fn stringPinned(t: *const Trace, ref: u16) bool {
     for (t.instrs) |g| {
         if (g.op == .guard_string and g.a == ref) return true;
+    }
+    return false;
+}
+
+fn tablePinned(t: *const Trace, ref: u16) bool {
+    for (t.instrs) |g| {
+        if (g.op == .guard_table and g.a == ref) return true;
     }
     return false;
 }
@@ -775,7 +782,9 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             // from int to {int, float}; bool/ptr/aref carried still bail.
             const lk = kinds[@intCast(s.load_ref)];
             const sk = kinds[@intCast(s.store_ref)];
-            if (lk == .ptr and (sk == .ptr or sk == .heap)) {
+            if ((lk == .ptr and (sk == .ptr or sk == .heap)) or
+                (lk == .heap and (sk == .ptr or sk == .heap) and tablePinned(t, @intCast(s.load_ref))))
+            {
                 // [doc 22 §A.1] Carried-heap: a guard_table-covered table slot whose φ
                 // writeback is itself a table (`bi = b[i]` — a VALUE_LANE aload result,
                 // or another table slot_load). The slot's kind becomes `.heap`, NOT
@@ -1170,7 +1179,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var host = false;
         for (t.instrs) |g| {
             if (g.op == .guard_string and g.a == lr) string = true;
-            if ((g.op == .guard_native or g.op == .guard_tostring) and g.a == lr) host = true;
+            if ((g.op == .guard_native or g.op == .guard_tostring or g.op == .guard_table) and g.a == lr) host = true;
         }
         if (!string and !host) return error.Bail;
         s.is_string = string;
@@ -1266,7 +1275,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         // cannot express. Extend its liveness here, exactly as the dyn-href
         // root above, so the end index survives to the callout's staging
         // (ssub → rcx, scp → rdx).
-        if (ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub) {
+        if (ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset) {
             // Doc 30: sfindp/smatch join the ternary club — their PATTERN
             // ref rides `aux` and must survive to the callout staging.
             const ar: usize = @intCast(ins.aux);
@@ -2073,7 +2082,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // dedicated word, never the padding slot (see the field doc on `Alloc`).
     var tnew_out: ?u32 = null;
     for (t.instrs) |ins| {
-        if (ins.op == .tnew) {
+        if (ins.op == .tnew or ins.op == .tclone) {
             tnew_out = spill_count;
             spill_count += 1;
             break;
@@ -2264,7 +2273,7 @@ fn hasNonPinReader(t: *const Trace, ref: u16) bool {
         // only its writeback `b` reads; an internal φ also reads its init `a`.
         if (ins.op == .phi and (ins.b == ref or (ins.aux == trace.PHI_INTERNAL and ins.a == ref))) return true;
         if (ins.op == .href and (ins.a == ref or ins.b == ref)) return true;
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub) and ins.aux == ref) return true;
+        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset) and ins.aux == ref) return true;
     }
     return false;
 }
@@ -2788,6 +2797,8 @@ pub fn opMayExitInBody(
         .guard_sid,
         // Doc 45 D6: tnew exits on a non-.ok Status (OOM → `.precise_error`).
         .tnew,
+        .tset,
+        .tclone,
         // Doc 63 §5.1: guard_native exits through S_B; call_host on a
         // failed call; guard_host_epoch when the epoch moved or the budget
         // is spent; host_result on a tag mismatch.
@@ -2984,6 +2995,10 @@ pub const BodyCallout = enum {
     /// side-exit deopt: the emitter routes a non-`.ok` Status through the
     /// precise-error stub (`.precise_error`, execute-once — never retried).
     tnew,
+    /// `table_runtime.tset` (doc 45 D3/D5): precise-only general table store.
+    tset,
+    /// `table_runtime.tclone`: precise-only shallow table clone.
+    tclone,
     /// `Vm.traceHostCallNative` (doc 63 §5.8): the traced host call.
     /// **may_collect = true**: the host's callbacks run guest code and may
     /// collect. Heap-φ admission accepts it anyway, by the epoch proof
@@ -3013,7 +3028,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .sfindp, .smatch, .sgmatch, .scap_str, .str2num, .sgm_setpos => false,
         // Doc 45 D6: tnew allocates (≤1 link, guard_gc-budgeted) but never
         // collects — see the enum row.
-        .tnew => false,
+        .tnew, .tset, .tclone => false,
         .host_call => true,
     };
 }
@@ -3082,6 +3097,8 @@ pub fn bodyCalloutOf(
         .sgm_setpos => .sgm_setpos,
         // Doc 45 D6: precise-only table allocation callout.
         .tnew => .tnew,
+        .tset => .tset,
+        .tclone => .tclone,
         // Doc 63 §5.8: the traced host call.
         .call_host => .host_call,
         else => null,

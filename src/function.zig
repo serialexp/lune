@@ -457,6 +457,12 @@ pub const RecordedBuiltin = enum(u8) {
     pairs = 51,
     /// `next(t[, ctrl])` and `itern` on `next` — dense array fast path or `tnext` + `kvload`.
     next = 52,
+    /// `table.pack(...)` — precise-mode `tnew` + `tset` sequence + `t.n = n`.
+    table_pack = 53,
+    /// `table.clone(t)` — precise-mode `tclone` (`Heap.cloneTable`, budget = 1).
+    table_clone = 54,
+    /// `table.freeze(t)` — precise-mode `tfreeze` (sets `GcFlags.readonly`).
+    table_freeze = 55,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

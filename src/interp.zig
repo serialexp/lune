@@ -8344,6 +8344,17 @@ pub const Vm = struct {
                 self.trace.dbg("host-blacklist: trace={d} exit={d}", .{ ct.id, result.exit_instr });
                 self.trace.host_blacklists +|= 1;
                 wctx.dead.add(ct);
+            } else if (done == 0 and result.exit_instr < ct.code.instrs.len and
+                ct.code.instrs[result.exit_instr].op == .guard_lane and
+                !wctx.dead.full() and !wctx.dead.has(ct))
+            {
+                // Precise traces have no side-trace wants to grow past a
+                // widened array lane (mirroring the `laneWidenedPast` eviction
+                // below for prologue exits). A zero-progress `guard_lane`
+                // precise-resume retires the stale-lane trace so the anchor
+                // re-records at the wider lane.
+                self.trace.dbg("precise-lane-evict: trace={d} exit={d}", .{ ct.id, result.exit_instr });
+                wctx.dead.add(ct);
             }
             wctx.dead.retire(&self.trace);
             if (mode == .full and self.runFastPath()) {
