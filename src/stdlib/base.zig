@@ -309,8 +309,8 @@ fn nIpairsN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
 pub const natives = [_]function.BaseNative{
     .{ .name = "next", .func = &nNext1, .multi = &nNextN, .slot = .next },
     .{ .name = "pairs", .func = &nPairs1, .multi = &nPairsN },
-    .{ .name = "ipairs", .func = &nIpairs1, .multi = &nIpairsN },
-    .{ .name = ipairs_iter_name, .func = &nInext1, .multi = &nInextN, .itern = .inext, .manual = true, .slot = .ipairs_iter },
+    .{ .name = "ipairs", .func = &nIpairs1, .multi = &nIpairsN, .recorded = .ipairs },
+    .{ .name = ipairs_iter_name, .func = &nInext1, .multi = &nInextN, .itern = .inext, .manual = true, .slot = .ipairs_iter, .recorded = .ipairs_iter },
 };
 
 test "next keeps its sorted view across traversals, and a collection mid-walk drops it" {

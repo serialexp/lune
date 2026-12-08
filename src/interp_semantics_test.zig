@@ -4006,3 +4006,52 @@ test "recorded math.abs, math.min, math.max: int/float, mininteger, -0.0, NaN, v
         "40200\t-40200\t45825\t0\t100\n5662.5\t-5662.5\t5662.5\n100\t100\t100\t100\t100\t100\t100\t100\n",
     );
 }
+
+test "recorded ipairs and @ipairs_iter: dense, floats, tables, holes, empty, metatable, nested" {
+    try expectProgram(
+        \\-- Dense int array loop
+        \\local ints = {}
+        \\for i = 1, 200 do ints[i] = i end
+        \\local s_int = 0
+        \\for i, v in ipairs(ints) do s_int = s_int + i * v end
+        \\-- Dense float array loop
+        \\local flts = {}
+        \\for i = 1, 120 do flts[i] = i * 0.5 end
+        \\local s_flt = 0.0
+        \\for i, v in ipairs(flts) do s_flt = s_flt + v end
+        \\-- Table-of-tables with metatables + nested inner ipairs unroll
+        \\local mt = { __index = function() return 999999 end }
+        \\local objs = {}
+        \\for i = 1, 4 do objs[i] = setmetatable({ x = i * 10 }, mt) end
+        \\setmetatable(objs, mt)
+        \\local s_nested = 0
+        \\for r = 1, 200 do
+        \\  for _, o in ipairs(objs) do
+        \\    s_nested = s_nested + o.x
+        \\  end
+        \\end
+        \\-- Hole stops traversal at first nil (ignores __index)
+        \\local holed = setmetatable({ 10, 20, nil, 40 }, mt)
+        \\local s_hole = 0
+        \\for r = 1, 150 do
+        \\  for i, v in ipairs(holed) do s_hole = s_hole + i + v end
+        \\end
+        \\-- Empty table stops immediately
+        \\local empty = {}
+        \\local s_empty = 0
+        \\for r = 1, 150 do
+        \\  for i, v in ipairs(empty) do s_empty = s_empty + 1 end
+        \\end
+        \\-- Direct iterator call
+        \\local iter, st, var = ipairs(ints)
+        \\local s_dir = 0
+        \\for r = 1, 100 do
+        \\  local k, v = iter(st, r - 1)
+        \\  s_dir = s_dir + k + v
+        \\end
+        \\print(s_int, s_flt, s_nested, s_hole, s_empty, s_dir)
+        \\
+    ,
+        "2686700\t3630\t20000\t4950\t0\t10100\n",
+    );
+}

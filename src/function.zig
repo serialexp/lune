@@ -404,6 +404,11 @@ pub const RecordedBuiltin = enum(u8) {
     min = 27,
     /// `math.max(x, ...)` — left-folded `imax` (all ints) or `fmax` (all floats).
     max = 28,
+    // -- iterator builtins (doc 23 breadth): ipairs + @ipairs_iter.
+    /// `ipairs(t)` — `guard_table(t)` returning `(@ipairs_iter, t, 0)`.
+    ipairs = 29,
+    /// `@ipairs_iter(t, i)` — `j = i + 1; raw array get t[j]` returning `(j, v)` or `nil`.
+    ipairs_iter = 30,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

@@ -3010,6 +3010,10 @@ pub const RecordingSession = struct {
         /// first lookup's handler returned (doc 77 §6.3). `key` still names
         /// the register its ref comes from.
         key_in: ?Value = null,
+        /// Pre-computed SSA key ref when no register holds the key (e.g.
+        /// `@ipairs_iter`'s `i + 1`). When set, `arrayGetShape` uses it directly
+        /// instead of reading `f.key.reg`.
+        key_ref: ?Ref = null,
         /// How a function `__index` handler's return finishes the
         /// instruction: `.result` lands in `dst`; `.index2_mid` feeds the
         /// second lookup of a fused read.
@@ -3339,7 +3343,7 @@ pub const RecordingSession = struct {
             const rtab = try self.frameTabRef(f.tab, f.tab_in);
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = meta_aux }), .container_type, f.tab_od, .neutral);
             try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
-            const rkey = try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
+            const rkey = f.key_ref orelse try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
             if (self.landForward(f, try self.forwardArrayLoadRef(rtab, rkey, idx, vtab.asHeap()))) return;
             const ref = try self.emit(.{ .op = .aref, .a = rtab, .b = rkey, .aux = lane_ord });
             self.stampProv(try self.emit(.{ .op = .guard_bounds, .a = ref }), .bounds, .none, .neutral);
@@ -3377,7 +3381,7 @@ pub const RecordingSession = struct {
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = meta_aux }), .container_type, f.tab_od, .neutral);
         try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
-        const rkey = try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
+        const rkey = f.key_ref orelse try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
         if (self.landForward(f, try self.forwardArrayLoadRef(rtab, rkey, idx, vtab.asHeap()))) return;
         const ref = try self.emit(.{ .op = .aref, .a = rtab, .b = rkey, .aux = lane_ord });
         self.stampProv(try self.emit(.{ .op = .guard_bounds, .a = ref }), .bounds, .none, .neutral);
@@ -4291,7 +4295,7 @@ pub const RecordingSession = struct {
     fn recordAbsentGet(self: *RecordingSession, regs: RegWindow, f: GetFrame) RecordError!void {
         const key = frameKeyValue(regs, f);
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
-        const rkey = if (key.isNumber())
+        const rkey = f.key_ref orelse if (key.isNumber())
             try self.keyRefNarrowed(f.key.reg, f.key_od, key)
         else
             try self.operandRef(f.key);
@@ -5168,7 +5172,17 @@ pub const RecordingSession = struct {
         // closing into a called helper's generic `for` root.
         if (self.inline_depth > 0 and !(self.kind == .glue and self.glue_pops_used > 0 and self.inline_depth <= trace_code.MAX_GLUE_PUSHES))
             return self.abort(.cross_frame);
-        if (v1.isNil()) return self.abort(.bad_type); // end direction
+        const target_check: u32 = @intCast(@as(i64, pc) + instr.aux);
+        if (v1.isNil()) {
+            // Unrolled inner generic `for` finishing cleanly (distinct from
+            // our own anchor loop leaving): pin `v1 == nil` and fall through.
+            if (self.glue_pops_used > 0 or target_check != self.anchor.pc) {
+                const r1 = try self.refOf(a + 3);
+                if (try self.pinPrim(r1, v1, .a) == null) return self.abort(.bad_type);
+                return;
+            }
+            return self.abort(.bad_type); // anchor loop end direction
+        }
         const r1 = try self.refOf(a + 3);
         if (self.konstValueOf(r1) == null and !self.isProvenStringRef(r1)) {
             if (v1.isNumber()) {
@@ -6377,7 +6391,7 @@ pub const RecordingSession = struct {
                 // in v1 — the producer shadow would need the census count.
                 // Doc 43 P4: assert returns ALL its arguments (variable-result
                 // like select), so a dynamic result window is excluded too.
-                .codepoint, .select, .find, .match, .gmatch_iter, .assert => return self.abort(.cross_frame),
+                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter => return self.abort(.cross_frame),
                 else => {},
             }
             eff.c = 1;
@@ -6412,6 +6426,8 @@ pub const RecordingSession = struct {
             .abs => try self.recMathAbs(eff, regs),
             .min => try self.recMathMinMax(eff, regs, .min, false),
             .max => try self.recMathMinMax(eff, regs, .max, true),
+            .ipairs => try self.recBIpairs(eff, regs),
+            .ipairs_iter => try self.recBIpairsIter(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -7433,6 +7449,119 @@ pub const RecordingSession = struct {
             best_ref = try self.emit(.{ .op = bin_op, .a = best_ref, .b = arg_ref, .ty = ty });
         }
         if (instr.c == 1) self.setReg(instr.a, best_ref);
+    }
+
+    /// Seed a VM-lifetime library native singleton (`Vm.lib_natives[slot]`)
+    /// into a synthetic entry slot, deduped via `input_dedup`. Never places a
+    /// raw `*Native` pointer in `t.consts` (stays keyframe/traceser-safe).
+    fn recLibNativeSlot(self: *RecordingSession, lib_slot: function.LibNative) RecordError!?Ref {
+        const src: u16 = @intFromEnum(lib_slot);
+        const key = (@as(u64, @intFromEnum(InputKind.lib_native)) << 40) | src;
+        if (self.input_dedup.get(key)) |ref| return ref;
+        if (self.input_seeds.items.len >= MAX_TRACE_INPUTS) {
+            self.abort(.input_cap);
+            return null;
+        }
+        if (self.next_input_slot == std.math.maxInt(u16)) {
+            self.abort(.input_cap);
+            return null;
+        }
+        const slot = self.next_input_slot;
+        self.next_input_slot += 1;
+        const ref = try self.emit(.{ .op = .slot_load, .aux = @intCast(slot), .ty = .unknown });
+        try self.entry_slots.append(self.gpa, slot);
+        try self.input_seeds.append(self.gpa, .{ .kind = .lib_native, .source = src, .slot = slot });
+        try self.input_dedup.put(self.gpa, key, ref);
+        return ref;
+    }
+
+    /// Record `ipairs(t)` → `(@ipairs_iter, t, 0)` (nil-padded beyond 3 results,
+    /// covering Lua 5.4's 4th closing-variable slot in `tfor_prep`).
+    pub fn recBIpairs(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+
+        try self.guardBuiltinCallee(instr.a, .ipairs);
+        const rtab = try self.refOf(tab_slot);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, .a1, .neutral);
+        if (instr.c >= 1) {
+            const iter_ref = (try self.recLibNativeSlot(.ipairs_iter)) orelse return;
+            // Pin as `.ipairs_iter` so `nativegen_prove` proves `.native` even
+            // if the trace exits before `itern` consumes it (and dedups with
+            // `recBIpairsIter`'s callee check via `guarded_refs`).
+            if (!self.guarded_refs.contains(iter_ref)) {
+                const gref = try self.emit(.{ .op = .guard_builtin, .a = iter_ref, .aux = @intFromEnum(function.RecordedBuiltin.ipairs_iter) });
+                try self.guarded_refs.put(self.gpa, iter_ref, @intCast(gref));
+                self.stampProv(gref, .callee_pure, .a, .neutral);
+            }
+            self.setReg(instr.a, iter_ref);
+        }
+        if (instr.c >= 2) self.setReg(instr.a + 1, rtab);
+        if (instr.c >= 3) self.setReg(instr.a + 2, try self.konst(Value.int(0)));
+        var k: u16 = 3;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
+    /// Record `@ipairs_iter(t, i)` → `(i + 1, t[i + 1])` when `t[i + 1] ~= nil`,
+    /// or `nil` (nil-padded across `instr.c`) when `t[i + 1] == nil`. Uses raw
+    /// array lookup (`Table.getInt`, never `__index`), matching `nInextN`.
+    pub fn recBIpairsIter(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 2) return self.abort(.cross_frame);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const ctrl_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+        const vtab = regs.get(tab_slot);
+        const vctrl = regs.get(ctrl_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        if (!vctrl.isInt()) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.lane == .grid) return self.abort(.bad_type);
+
+        const j: i64 = vctrl.asInt() +% 1;
+        const loaded = tbl.getInt(j);
+
+        try self.guardBuiltinCallee(instr.a, .ipairs_iter);
+        const rctrl = try self.refOf(ctrl_slot);
+        try self.guard(rctrl, .guard_int, .operand_type, .a2);
+        const k1 = try self.konst(Value.int(1));
+        const rj = try self.emit(.{ .op = .add, .a = rctrl, .b = k1, .ty = .int });
+
+        if (loaded.isNil()) {
+            const rtab = try self.refOf(tab_slot);
+            if (try self.forwardArrayLoadRef(rtab, rj, j, vtab.asHeap()) != .miss)
+                return self.abort(.bad_type);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rtab, .b = rj }), .present, .loaded, .neutral);
+            const knil = try self.konst(Value.nil());
+            var k: u16 = 0;
+            while (k < instr.c) : (k += 1) self.setReg(instr.a + k, knil);
+            return;
+        }
+
+        var val_ref: ?Ref = null;
+        try self.arrayGetShape(regs, .{
+            .dst = instr.a,
+            .tab = tab_slot,
+            .key = .{ .reg = ctrl_slot },
+            .key_in = Value.int(j),
+            .key_ref = rj,
+            .tab_od = .a1,
+            .key_od = .a2,
+            .raw = true,
+            .out = &val_ref,
+        });
+        if (!self.active) return;
+        const vref = val_ref orelse return self.abort(.bad_type);
+        if (instr.c >= 1) self.setReg(instr.a, rj);
+        if (instr.c >= 2) self.setReg(instr.a + 1, vref);
+        var k: u16 = 2;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
     }
 
     /// Cross-frame tracing — close an inlined callee (LuaJIT's `lj_record_ret`).

@@ -92,7 +92,7 @@ pub const LanePin = struct { guard_ref: u32, table_id: u32 };
 /// `globals` (doc 81 §7): the VM's globals table itself, the root a
 /// recorded `set_global` (and a global read it routes) stores and loads
 /// through. `source` is unused.
-pub const InputKind = enum(u8) { upvalue, global, hash_cell, callee_upvalue, callee_global, upvalue_cell, upvalue_slot_alias, globals, caller_upvalue };
+pub const InputKind = enum(u8) { upvalue, global, hash_cell, callee_upvalue, callee_global, upvalue_cell, upvalue_slot_alias, globals, caller_upvalue, lib_native };
 
 /// `upvalue_cell` sentinel for `callee_slot`: resolve through the ANCHOR
 /// closure (a depth-0 `get_upval`/`set_upval` path). Never a real slab slot —
