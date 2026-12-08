@@ -1,12 +1,14 @@
 # 87 — Joining loops across returns and calls — Design
 
-Status: in progress — all design questions settled (Bart 2026-11-11 and
-2026-12-08): Shape A (LuaJIT's), Q2 = (R-b) caller-keyed cross-proto
-silent regions, Q4 v1 = `1R1C` (incl. `RBBC`) + `1R0C` + fixed-callee
-dynamic returns (`return f(...)`), `--glue-census` available in all
-builds behind its runtime flag, `min_useful = 8` kept until revisited
-after doc 87. Phase 0 (glue census), seam trim (§5.6), and §11 source
-review, Phase 1 (cross-frame glue recording, finalization, tier-1a execution), and Phase 2 (native glue compilation, C-ABI entry-wall + frame-motion callouts, and native ring arming) landed; Phase 3 (inline machine-code frame motion) next.
+Status: Phases 0–5 landed (2026-12-08) — all design questions settled (Bart
+2026-11-11 and 2026-12-08): Shape A (LuaJIT's), Q2 = (R-b) caller-keyed
+cross-proto silent regions, Q4 v1 = `1R1C` (incl. `RBBC`) + `1R0C` +
+fixed-callee dynamic returns (`return f(...)`), `--glue-census` available in
+all builds behind its runtime flag, `min_useful = 8` kept until revisited
+after doc 87. Phases 0–5 (census, seam trim, Phase 1–4 core + silent rings,
+and Phase 5a/5b/5c widening to `while`/`repeat`/generic `for`, multi-frame
+`kR mC`, and polymorphic `glue_caller_next` multi-site callers) have all
+landed on `master`.
 Owner: Bart
 Last updated: 2026-12-08
 
@@ -75,14 +77,8 @@ inside them is checked.
   `glue (doc 87):` `--jit-stats` counters, and 10 parity/counter tests in
   `src/interp_glue_test.zig` (`just test`, `-Djit-debug`, `just hashgate`
   207/207 ReleaseFast + Debug).
-
-### Outstanding
-- [ ] **Seam, left open** (§5.6 follow-up, "What the trim leaves"): a
-  lean arm for the exits of `while`, `repeat` and generic `for` loops,
-  and whether the patched entry's bar of 8 iterations should move now
-  that an entry is cheaper. Neither blocks Phase 2.
 - [x] **Phase 2 — the join runs natively, with the runtime moving the frames**
-  (2026-12-08): native compilation of Shape A glue traces (`nativegen.zig`),
+  (`6bb6381`, 2026-12-08): native compilation of Shape A glue traces (`nativegen.zig`),
   C-ABI episode-boundary entry wall (`nativeGlueEnterFn`) + `.link` frame-motion
   callout (`nativeGlueMoveFn`) under the `(R-c)` blackout gate, `armGlueLoopDoneLink`
   and `armGlueTerminalLink` (with `glue_stats.arms`), `consumeGlueBurst` /
@@ -90,12 +86,42 @@ inside them is checked.
   `href.aux` synthetic seed shifting fix. `loop_ring` (20000 × 64) 113.1 M →
   **71.62 M** instructions (-36.7%, -52.5% vs pre-doc-87), `loop_ring_16`
   (80000 × 16) 306.5 M → **144.69 M** instructions (-52.8%, -68.3% vs
-  pre-doc-87). Gated with `just test`, `-Djit-debug`, and `just hashgate`
-  (207/207 ReleaseFast + Debug).
-- [ ] **Phase 3 — the frames move in machine code.**
-- [ ] **Phase 4 — regions on a ring** (per Q2).
-- [ ] **Phase 5 — widen**: `while` and generic `for` loops, more than one
-  frame, a caller with several return sites.
+  pre-doc-87).
+- [x] **Phase 3 — the frames move in machine code** (`79a3c7c`, 2026-12-08):
+  deleted `nativeGlueEnterFn` / `nativeGlueMoveFn`; inline x86-64
+  `emitInlineGlueEnter` and `emitInlineGlueMove`; `loop_ring` → **67.34 M**,
+  `loop_ring_16` → **127.51 M**.
+- [x] **Phase 4 — regions on a ring** (`ff338d5`, 2026-12-08): `(R-b)`
+  caller-keyed cross-proto silent regions + spanning doc-88 residency;
+  `loop_ring` → **61.96 M** (31 entries), `loop_ring_16` → **104.79 M** (89
+  entries, 714 instrs/round marginal).
+- [x] **Phase 5 — widen** (`79dac39`, `4bd7edd`, `9fef6c6`, `3fbd229`,
+  2026-12-08):
+  - **5a (`79dac39`):** `while`, `repeat`, and generic `for` (`tfor_loop`) at
+    both ends, attaching via doc 56/58 `.exit_side` adapters and promoting
+    `while`/`repeat` glue rings to `(R-b)` silent sets (`while_ring` 20k×2×64:
+    80.51 M instrs, 48 entries, 39,896 fused exit-side hops).
+  - **5b (`4bd7edd`):** multi-frame `kR mC` glues (`1..4` pops, `0..3` pushes:
+    `2R1C`, `1R2C`, `2R2C`, `3R2C`, ...), unified finalize slot rebase,
+    inline multi-pop/multi-push x86-64 walls & frame motion, and
+    `writableAbsBase()` + `glue_max_open_upval_slot` open-upvalue safety
+    (`2r2c_ring` 20k×2×64: 79.70 M instrs, 39,993/39,994 native glue hits).
+  - **5c (`9fef6c6`):** polymorphic `glue_caller_next` dispatch chain on
+    `caller_miss` (`ArmKind.glue_caller_next`, trailing `slots` cell resetting
+    to `glue_prologue_fail` on teardown, silent-prefix parent recovery, and
+    `glueCallerChainContains` silent-set validation); eliminates ping-pong on
+    multi-site helpers and promotes polymorphic rings to silent (`poly_2site`
+    20k×2×64: 62.29 M instrs, 30 entries, 39,996/39,997 hits, 1 caller miss).
+  - **Follow-up (`3fbd229`):** moved `route_upvalue_reads` / `route_global_reads`
+    memo seeding into `startRecording` so continuations and glues retry after
+    `.global_mutable`/`.upvalue_mutable` (unlocking `globals_script`'s `reap`
+    `2R1C` glue: `runs=3046`).
+
+### Outstanding
+- [ ] **Seam, left open** (§5.6 follow-up, "What the trim leaves"): a
+  lean arm for the exits of `while`, `repeat` and generic `for` loops,
+  and whether the patched entry's bar of 8 iterations should move now
+  that an entry is cheaper.
 - [ ] **Defer: vararg frames, `pcall`'d frames, multiple-result returns
   (`all_results`), coroutine boundaries.** Each declines to tier 0, as
   doc 54's pop does today.
@@ -1067,8 +1093,67 @@ behind a runtime flag in all builds.
   - Gated: `just test` (3,153 tests + `fmt-check` + `check-jit-boundaries` +
     `capi smoke` + `release-lib`), `-Djit-debug`, `just check-release-lib`,
     `just hashgate` (207×2 ReleaseFast & Debug).
-- **Phase 5 (next) — widen:** `while`/`repeat`/generic `for`, multi-frame
-  glues, multiple return sites.
+- **Phase 5a (`79dac39`) — `while`, `repeat`, and generic `for` (`tfor_loop`)
+  at both ends:** widened `isGlueAttachableLoopExit` (preserving
+  `!continuationReachesEnclosingBackEdge` so nested `while` loops inside `for`
+  stay on normal doc-58 exit-side continuations), `computeGlueSeedWith`,
+  `callerReachesGlueTarget`, `routeExitSide`, `armExitSide` (compiling glue
+  children before arming), `reviveExitSideForAnchor` wakeup on `glue_waiting`,
+  `recLoopLink` / `recTForLoop` (`tryGlueCloseAtLoop` + `TForEntryView`), and
+  4 Phase 5a tests in `src/interp_glue_test.zig`. ReleaseFast `while_ring`
+  (20,000 × 2 `while` helpers × 64 trips): **80.51 M instructions** (18.70 M
+  cycles, 4.44 ms), **48 trace entries**, `exit-side fused hops=39896`,
+  `glue: arms=4 runs=39979 hits=39978`. Gated (`just test`, `-Djit-debug`,
+  `just check-release-lib`, `just hashgate` 207×2).
+- **Phase 5b (`4bd7edd`) — multi-frame `kR mC` glues (`1..4` pops, `0..3`
+  pushes):** generalized `GlueMeta` (`pops[4]`, `pushes[3]`, `total_pop_shift`,
+  `target_base_shift`, `target_proto`, `is1R1C()`, `flushLimit()`,
+  `entrySlotBound()`), `InputSeed.caller_depth`, `ancestorChainReachesGlueTarget`
+  scanning across immediate-`ret` thin wrappers, `RecordingSession` multi-pop
+  recording with `writableAbsBase()` + `glue_max_open_upval_slot` open-upvalue
+  alias safety, unified `trace_finalize` slot rebase stripping
+  `glue_unused_shift` (including `upvalue_slot_alias`, `uvload.window`, and
+  `guard_uvslot.slot`), generalized `emitInlineGlueEnter` /
+  `emitInlineGlueMove` (unrolled `pop_count` checks, single
+  `open_upvalue_ceiling <= lowest_popped.base` wall, net `vm.depth` update,
+  multi-push frame init), non-`1R1C` guard in `promotedEdgeFromLinkHeld`,
+  `offsets_x64.inc` refreshed, and 4 Phase 5b tests (`2R1C`, `1R2C`, `2R2C`
+  with ancestor upvalues, and open-upvalue alias abort safety). ReleaseFast
+  `2r2c_ring` (20,000 × 2 leaves × 64 trips): **79.70 M instructions**
+  (18.47 M cycles, 4.29 ms), `glue: arms=4 runs=39994 hits=39993`. Gated
+  (`just test`, `-Djit-debug`, `just check-release-lib`, `just hashgate` 207×2).
+- **Phase 5c (`9fef6c6`) — multiple return sites / polymorphic
+  `glue_caller_next` dispatch:** added `ArmKind.glue_caller_next`, trailing
+  `glue_caller_next_slot` + `glue_prologue_fail` default target on
+  `CompiledTrace` (used by `resetTargetFor` across all four
+  `NativePhysicalRegistry` teardown/disarm paths), `caller_miss` label in
+  `emitInlineGlueEnter` checking `depth` and `caller_pin` before shape walls
+  so mixed-shape siblings (`1R2C` + `1R0C` / `1R1C`) coexist cleanly,
+  `armGlueCallerChain` (bounded `MAX_GLUE_CALLER_CHAIN = 8`, demotes silent
+  set once on append so newly chained siblings join silent promotion),
+  `glueCallerChainContains` in `detectPromotableSetMembers`, silent-prefix
+  parent recovery on `.prologue_fail` in `consumeGlueBurst`, `offsets_x64.inc`
+  refreshed (+24 bytes), and 4 Phase 5c tests (2-site silent ring, 3-site
+  `while` `exit_side` chain, mixed-shape `1R2C` + `1R0C`, and middle-glue
+  teardown safety). ReleaseFast `poly_2site` (20,000 × 2 call sites to one
+  helper × 64 trips): **62.29 M instructions** (15.24 M cycles, 3.62 ms),
+  **30 trace entries**, `glue: arms=4 runs=39997 hits=39996 declines(caller=1)`,
+  100% silent across both call sites. Gated (`just test`, `-Djit-debug`,
+  `just check-release-lib`, `just hashgate` 207×2).
+- **General memo-seeding fix (`3fbd229`):** while profiling `globals_script`
+  after Phase 5c, found `startRecording` did not seed `route_upvalue_reads` /
+  `route_global_reads` (only `armWithPolicy` did), causing continuations and
+  glues that read and mutate a scalar global/upvalue to abort `.global_mutable`
+  repeatedly. Moved both memo seeds into `startRecording` + regression test;
+  unlocked `globals_script`'s `reap` `2R1C` glue (`runs=3046 hits=47`,
+  3,772.9 M → 3,757.1 M instrs). `just glue-census` post-Phase-5: `loop_ring`
+  7 visits, `loop_ring_16` 6 visits, `resident_alternate` 5 opened (9,996
+  continued), `records_script` 19,970 continued; remaining `scimark-fft`
+  `fft_bitreverse:36` `1R0C` glue (`arms=2`) awaits outer `fft_transform`
+  `repeat` root tracing (which aborts `nyi_opcode for_prep`), and
+  `spectral-norm`'s `Av`/`Atv` inner loops already fuse via same-proto
+  loop-done linking (`loopdone=4144`). Gated (`just test`, `just hashgate`
+  207×2).
 
 ## References
 
