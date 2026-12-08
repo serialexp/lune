@@ -1855,7 +1855,7 @@ pub const RecordingSession = struct {
             .for_loop => try self.recForLoop(instr, regs, pc),
             // Doc 30 c4: the generic-for back-edge — mirrors the CONTINUE
             // direction (first loop var non-nil → publish it as ctrl).
-            .tfor_loop => try self.recTForLoop(instr, regs, pc),
+            .tfor_loop => try self.recTForLoop(instr, regs, proto, pc),
             // Doc 76 §6, doc 77 §8: a to-be-closed value that is nil or
             // false needs no `__close` (a generic `for`'s closing value,
             // nearly always) and is pinned so. A closable one is proved
@@ -5110,12 +5110,37 @@ pub const RecordingSession = struct {
         self.loop_iterations += 1;
     }
 
-    pub fn recTForLoop(self: *RecordingSession, instr: Instr, regs: RegWindow, pc: u32) !void {
-        // Same cross-proto pc hazard as `recForLoop`: never process a
-        // back-edge inside an inlined callee.
-        if (self.inline_depth > 0) return self.abort(.cross_frame);
+    const TForEntryView = struct {
+        regs: RegWindow,
+        ctrl_slot: u16,
+        ctrl_val: Value,
+        pub inline fn len(self: @This()) usize {
+            return self.regs.len();
+        }
+        pub inline fn get(self: @This(), r: u16) Value {
+            return if (r == self.ctrl_slot) self.ctrl_val else self.regs.get(r);
+        }
+    };
+
+    pub fn recTForLoop(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, pc: u32) !void {
         const a = instr.a;
         const v1 = regs.get(a + 3);
+        // Doc 87 Phase 5a: a Shape A `.glue` recording started at a generic
+        // `for`'s `tfor_loop` exit sees `v1 == nil`, pins it nil, and falls
+        // through to the post-loop code (`pc`) toward `ret`.
+        if (self.kind == .glue and v1.isNil()) {
+            if (!self.returned_to_caller and self.inline_depth == 0) {
+                const r1 = try self.refOf(a + 3);
+                if (try self.pinPrim(r1, v1, .a) == null) return self.abort(.bad_type);
+                return;
+            }
+            return self.abort(.bad_type);
+        }
+        // Same cross-proto pc hazard as `recForLoop`: never process a
+        // back-edge inside an inlined callee, except a Shape A `.glue`
+        // closing into a called helper's generic `for` root (depth 1).
+        if (self.inline_depth > 0 and !(self.kind == .glue and self.returned_to_caller and self.inline_depth == 1))
+            return self.abort(.cross_frame);
         if (v1.isNil()) return self.abort(.bad_type); // end direction
         const r1 = try self.refOf(a + 3);
         if (self.konstValueOf(r1) == null and !self.isProvenStringRef(r1)) {
@@ -5129,9 +5154,16 @@ pub const RecordingSession = struct {
             } else return self.abort(.bad_type);
         }
         self.setReg(a + 2, r1); // publish ctrl = v1
-        // Going round a generic `for` that is not our own anchor's unrolls it
-        // (G6-Q1(d)); depth is 0 here (inlined back-edges abort above).
         const target: u32 = @intCast(@as(i64, pc) + instr.aux);
+        if (self.kind == .glue and self.returned_to_caller and !self.precise and self.inline_depth <= 1) {
+            const view: TForEntryView = .{ .regs = regs, .ctrl_slot = a + 2, .ctrl_val = v1 };
+            if (try self.tryGlueCloseAtLoop(proto, target, view)) return;
+            if (!self.context.inner_root and self.glue_untraced_for == null) {
+                self.glue_untraced_for = .{ .proto = proto, .pc = target, .proto_id = proto.id };
+            }
+        }
+        // Going round a generic `for` that is not our own anchor's unrolls it
+        // (G6-Q1(d)).
         if (self.returned_to_caller or target != self.anchor.pc) self.noteLoopIteration();
     }
 
@@ -5754,6 +5786,48 @@ pub const RecordingSession = struct {
     ///
     /// Only called at inline depth 0, so `target` is an anchor-proto pc like
     /// `anchor.pc` (a `.continuation` anchor is a raw pc).
+    /// Doc 87 Phase 5a: close a `.glue` recording at any traced loop header
+    /// (`while`/`repeat` `.loop` marker or generic-`for` `tfor_loop`) in the
+    /// caller (`inline_depth == 0`, `1R0C`) or a called helper (`inline_depth == 1`,
+    /// `1R1C`). Returns true if the recording closed.
+    fn tryGlueCloseAtLoop(self: *RecordingSession, proto: *const Proto, target: u32, entry_view: anytype) !bool {
+        if (!self.context.inner_root or self.context.inner_root_peeled) return false;
+        if (!entryGuardsMatch(self.context.inner_root_guards, entry_view)) return false;
+        const caller_proto = self.glue_caller_proto orelse return false;
+        const call: ?trace_code.GlueCall = if (self.inline_depth == 0)
+            null
+        else if (self.inline_depth == 1) blk: {
+            const fr = self.frames[0];
+            if (fr.finish != .result or fr.tostr_answer or fr.callee == null or fr.ret_dest >= self.glue_caller_base_shift)
+                return false;
+            break :blk .{
+                .call_pc = fr.call_pc,
+                .callee_slot = fr.ret_dest,
+                .ret_dest = fr.ret_dest,
+                .ret_count = fr.ret_count,
+            };
+        } else return false;
+        self.link_target = target;
+        self.link_kind = if (call != null) .glue_call else .glue_pop;
+        self.glue_meta = .{
+            .caller_proto = caller_proto,
+            .caller_resume_pc = self.glue_caller_resume_pc,
+            .caller_base_shift = self.glue_caller_base_shift,
+            .ret_dest = self.glue_ret_dest,
+            .ret_count = self.glue_ret_count,
+            .target_proto = proto,
+            .call = call,
+        };
+        self.pending_link_provenance = .{ .link_terminal = .{
+            .path = pathFromFrames(&self.frames, self.inline_depth),
+            .inline_depth = self.inline_depth,
+            .source_proto_id = self.cur_proto_id,
+            .source_pc = self.cur_pc -| 1,
+        } };
+        self.close_requested = true;
+        return true;
+    }
+
     fn linkKindAt(self: *const RecordingSession, proto: *const Proto, target: u32) trace_ir.LinkKind {
         std.debug.assert(self.inline_depth == 0);
         const a = trace_code.entryPc(self.anchor.pc);
@@ -5798,6 +5872,21 @@ pub const RecordingSession = struct {
         // a different loop instance, unrolled like any other.
         if (self.inline_depth == 0 and self.anchor.proto == proto and target == self.anchor.pc) return;
 
+        // Doc 87 Phase 5a: a Shape A `.glue` recording that has returned to
+        // its caller can close directly into a traced `while`/`repeat` root
+        // in either the caller (`inline_depth == 0`, `1R0C`) or a called
+        // helper (`inline_depth == 1`, `1R1C`). If the target loop is not yet
+        // rooted, remember it in `glue_untraced_for` so `glue_waiting` wakes
+        // this glue anchor once the loop commits.
+        if (self.kind == .glue) {
+            if (self.returned_to_caller and !self.precise and self.inline_depth <= 1) {
+                if (try self.tryGlueCloseAtLoop(proto, target, regs)) return;
+                if (!self.context.inner_root and self.glue_untraced_for == null) {
+                    self.glue_untraced_for = .{ .proto = proto, .pc = target, .proto_id = proto.id };
+                }
+            }
+            return self.noteLoopIteration();
+        }
         // Links at inline depth > 0 can't work: `driveChain` resolves
         // `link_target` in the anchor proto, not the callee's. Same constraint
         // as `recForPrepLink`. Going round the callee's loop unrolls it, so it
@@ -5840,9 +5929,7 @@ pub const RecordingSession = struct {
         // Doc 44 D12b: a `.cont` recording never links and never unrolls a
         // while — any backward jmp aborts (straight-line-to-terminal v1).
         if (self.kind == .cont) return self.abort(.cont_backedge);
-        // Doc 87 Phase 1 (v1): pass through while/repeat headers (e.g.
-        // fft_transform's repeat) until reaching a numeric `for`.
-        if (self.kind == .glue) return self.noteLoopIteration();
+
 
         // Side/continuation recordings: no inner root yet → unroll this
         // iteration (bounded by `loopunroll`, G6-Q1(d)). The inner while warms

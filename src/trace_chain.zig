@@ -603,7 +603,8 @@ pub fn driveChain(
         // `records_script`) can flush to the post-loop PC and hand off to a
         // glue trace or arm one, rather than dropping back to tier-0 at `P`.
         if (tier == .ir and is_link and sct.code.linkClosesIteration() and
-            sresult.exit_reason == .normal and sct.code.isGlueSeed(sresult.exit_instr))
+            sresult.exit_reason == .normal and sct.code.isNumericForLoopDoneGuard(sresult.exit_instr) and
+            sct.code.isGlueSeed(sresult.exit_instr))
         {
             if (ir_sbuf) |sbuf| {
                 if (guardExitPc(sct.code.instrs[sresult.exit_instr])) |post_pc| {
@@ -2824,8 +2825,10 @@ pub fn replayLedgerFrom(
                     // Doc 56 Phase 5: the exit's child refused this state —
                     // disarm after the walk; the exit re-arms only when a
                     // chain into the child links again.
-                    if (exit_side_entry) |es|
-                        self.pending_exit_side_disarm = .{ .trace_id = es.parent.id, .exit_instr = es.exit };
+                    if (exit_side_entry) |es| {
+                        if (!owner.code.isGlue())
+                            self.pending_exit_side_disarm = .{ .trace_id = es.parent.id, .exit_instr = es.exit };
+                    }
                     return .{ .return_result = .{
                         .completed = linked_completed.*,
                         .resume_pc = resume_pc.*,
@@ -3526,6 +3529,7 @@ pub fn driveBurstCore(
                 return .{ .completed = linked_completed + cresult.completed, .resume_pc = resume_pc };
             }
             if (cresult.exit_reason == .normal and current_link.code.linkClosesIteration() and
+                current_link.code.isNumericForLoopDoneGuard(cresult.exit_instr) and
                 current_link.code.isGlueSeed(cresult.exit_instr))
             {
                 if (guardExitPc(current_link.code.instrs[cresult.exit_instr])) |post_pc| {

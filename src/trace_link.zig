@@ -269,7 +269,10 @@ pub fn maybeArmGlue(
     if (ctx.callee_base != ctx.caller_base + shift) return;
     const total_regs: u32 = @as(u32, shift) + proto.num_registers;
     if (total_regs > std.math.maxInt(u16)) return;
-    const cont_pc: u32 = guardExitPc(failed.code.instrs[exit_instr]).?;
+    const cont_pc: u32 = if (failed.code.isNumericForLoopDoneGuard(exit_instr))
+        guardExitPc(failed.code.instrs[exit_instr]) orelse return
+    else
+        failed.code.exitResumePc(exit_instr) orelse return;
     const key = AnchorKey{ .proto = proto, .pc = cont_pc, .proto_id = proto.id };
     if (self.findMatchingGlueTrace(proto, cont_pc, ctx.caller_proto, ctx.caller_resume_pc, ctx.ret_dest, ctx.ret_count) != null)
         return;
@@ -285,6 +288,7 @@ pub fn maybeArmGlue(
         .ret_count = ctx.ret_count,
         .callee_call_seq = ctx.callee_call_seq,
     };
+    self.pending_exit_src = ctx.exit_src;
     self.pending_anchor_base = ctx.callee_base;
     self.setPendingExitAnchor(key);
 }
@@ -319,7 +323,7 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
         self.rec.glue_ret_dest = g.ret_dest;
         self.rec.glue_ret_count = g.ret_count;
         self.rec.returned_to_caller = false;
-        self.rec.side_src = null;
+        self.rec.side_src = src;
         return;
     }
     if (!self.startRecording(key, proto.num_registers)) return;
@@ -787,9 +791,16 @@ pub const ExitSideBind = enum { chain, commit, root };
 pub fn armExitSide(self: *TraceState, parent: *Trace, exit_instr: u32, child: *Trace, safe_to_arm: bool) void {
     if (!safe_to_arm) return;
     if (parent.exitSideAt(exit_instr) != .attached) return;
+    if (child.code.isGlue()) {
+        _ = self.nativeFor(child) orelse return;
+        for (self.registry.native_physical.armedLinks()) |l| {
+            if (l.parent == parent and l.slot_index == exit_instr and l.child == child and l.kind == .exit_side) return;
+        }
+    }
     const armed = self.armNativeLink(parent, exit_instr, child, .exit_side) catch false;
     if (armed) {
         self.exit_side_arms +|= 1;
+        if (child.code.isGlue()) self.glue_stats.arms +|= 1;
         setExitSideEntry(self, parent, exit_instr, child);
     }
     self.dbg("exit-side: trace={d} exit={d} arm -> child={d} at pc={d}: {s}", .{ parent.id, exit_instr, child.id, child.code.anchor.pc, if (armed) "armed" else "refused" });
@@ -1025,6 +1036,31 @@ fn servedResumePc(t: *const Trace) ?u32 {
 ///    the root first (`exitSideRootServes`) and arms to it. The exit stays
 ///    attached; only its target changes.
 /// Deterministic: commit order and receipt contents only.
+/// Doc 87 Phase 5a: wake any `.gave_up` exit-side entries waiting at `anchor`
+/// when a downstream target loop that a glue recording was waiting on commits.
+pub fn reviveExitSideForAnchor(self: *TraceState, anchor: AnchorKey) void {
+    var i: usize = 0;
+    while (i < self.exit_side_waiting.items.len) {
+        const w = self.exit_side_waiting.items[i];
+        const parent = self.traceById(w.exit.trace_id) orelse {
+            _ = self.exit_side_waiting.swapRemove(i);
+            continue;
+        };
+        const e = w.exit.exit_instr;
+        if (w.proto_id != anchor.proto_id or w.pc != anchor.pc) {
+            i += 1;
+            continue;
+        }
+        _ = self.exit_side_waiting.swapRemove(i);
+        if (parent.exitSideAt(e) != .gave_up) continue;
+        parent.exit_side[e] = .none;
+        if (e < parent.exit_side_misses.len) parent.exit_side_misses[e] = 0;
+        if (e < parent.exit_counts.len and parent.exit_counts[e] != Trace.EXIT_COUNT_DONE) parent.exit_counts[e] = 0;
+        self.exit_side_revivals +|= 1;
+        self.dbg("exit-side: trace={d} exit={d} revived by glue target commit at pc={d}", .{ parent.id, e, anchor.pc });
+    }
+}
+
 pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
     const pc = servedResumePc(t) orelse return;
     const proto_id = t.code.anchor.proto.id;

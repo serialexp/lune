@@ -971,6 +971,7 @@ pub const GlueArmCtx = struct {
     ret_count: u16,
     frame_ctl_ok: bool,
     open_upvals: bool,
+    exit_src: ?ExitKey = null,
 };
 
 /// Doc 87 Phase 1: `--jit-stats` counters for Shape A glue traces.
@@ -4098,7 +4099,7 @@ pub const TraceState = struct {
         // cursor) for `while`/`repeat` — the `.jmp` closer carries no header.
         const target: ?u32 = if (instr.op == .for_prep or instr.op == .loop)
             pc
-        else if (instr.op == .for_loop and target_i >= 0 and target_i < proto.code.len)
+        else if ((instr.op == .for_loop or instr.op == .tfor_loop) and target_i >= 0 and target_i < proto.code.len)
             @intCast(target_i)
         else
             null;
@@ -4702,7 +4703,7 @@ pub const TraceState = struct {
                         parent.code.exit_snapshots[si - 1].slots_len != 0
                     else
                         false;
-                    if (has_snap_writes or !exitIsPreEffect(parent, src.exit_instr)) {
+                    if (has_snap_writes or !exitIsPreEffect(parent, src.exit_instr) or child.code.isGlue()) {
                         self.noteExitSideCommit(parent, src.exit_instr, child);
                         if (src.exit_instr < parent.exit_counts.len)
                             parent.exit_counts[src.exit_instr] = Trace.EXIT_COUNT_DONE;
@@ -4846,6 +4847,7 @@ pub const TraceState = struct {
                 const w = self.glue_waiting.items[wi];
                 if (w.target.proto == t.code.anchor.proto and w.target.pc == t.code.anchor.pc) {
                     _ = self.record_gate.remove(w.glue);
+                    trace_link_mod.reviveExitSideForAnchor(self, w.glue);
                     _ = self.glue_waiting.swapRemove(wi);
                     woke = true;
                 }

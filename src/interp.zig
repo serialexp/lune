@@ -7686,6 +7686,36 @@ pub const Vm = struct {
             if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
             return .{ .resume_tier0 = p };
         }
+        // Doc 87 Phase 5a: a `while`/`repeat`/generic-`for` exit that has no
+        // enclosing back-edge and reaches `ret` is served by a Shape A glue
+        // trace anchored at `p` (bound and armed on the exit-side cell).
+        if (ct.code.isGlueSeed(ei)) {
+            if (self.depth >= 2) {
+                if (self.selectRunnableGlue(proto, p, safe_to_arm)) |sel| {
+                    ts.noteExitSideChain(ct, ei, .served);
+                    ts.bindExitSide(ct, ei, .chain, sel.gct);
+                    ts.setExitSideEntry(ct, ei, sel.gct);
+                    if (tier == .native_only) {
+                        ts.armExitSide(ct, ei, sel.gct, safe_to_arm);
+                        ts.armGlueTerminalLink(sel.gct, safe_to_arm);
+                    }
+                    return self.execGlueFlushed(sel.gct, sel.slot_bound, proto, p);
+                }
+                if (ct.exitSideAt(ei) == .wanted or ct.exitSideAt(ei) == .attached) {
+                    const src: ?trace.ExitKey = if (ct.exitSideAt(ei) == .wanted)
+                        .{ .trace_id = ct.id, .exit_instr = ei }
+                    else
+                        null;
+                    self.maybeArmGlueWithSrc(ct, ei, proto, src);
+                    if (ts.pending_exit_anchor != null) {
+                        if (mode == .fast) return .{ .switch_mode_at = p };
+                        return .{ .resume_tier0 = p };
+                    }
+                }
+            }
+            if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
+            return .{ .resume_tier0 = p };
+        }
         const chained = ts.driveChain(ct, result, proto, regs, tier, .{ .exit_side = p }, &.{}, safe_to_arm, self.unicode_version_pinned);
         // §4.8.3 R4: an attached exit whose chain keeps missing gives up;
         // doc 64 §10 step 2: a chain that ran into the end of an enclosing
@@ -9541,6 +9571,10 @@ pub const Vm = struct {
     /// `ret`. Called right after `maybeArmContinuation` left
     /// `pending_exit_anchor == null`.
     inline fn maybeArmGlueHere(self: *Vm, failed: *const trace.Trace, exit_instr: u32, proto: *const Proto) void {
+        self.maybeArmGlueWithSrc(failed, exit_instr, proto, null);
+    }
+
+    inline fn maybeArmGlueWithSrc(self: *Vm, failed: *const trace.Trace, exit_instr: u32, proto: *const Proto, exit_src: ?trace.ExitKey) void {
         if (self.depth < 2 or !failed.code.isGlueSeed(exit_instr)) return;
         const frame = &self.frames[self.depth - 1];
         const parent = &self.frames[self.depth - 2];
@@ -9554,6 +9588,7 @@ pub const Vm = struct {
             .ret_count = frame.ret_count,
             .frame_ctl_ok = frame.ctl.protect == .none and frame.ctl.cont == .none and parent.ctl.protect == .none and !self.reg_top_pending,
             .open_upvals = self.open_upvalue_ceiling > frame.base,
+            .exit_src = exit_src,
         });
     }
 
@@ -9930,7 +9965,7 @@ pub const Vm = struct {
                 self.noteGluePrologueDecline(last_owner, result);
                 if (ledger.len >= 2) {
                     const prev = ledger[ledger.len - 2];
-                    if (prev.kind == .loop_done_linked) {
+                    if (prev.kind == .loop_done_linked or prev.kind == .exit_side) {
                         if (ts.traceById(prev.id)) |prev_owner| {
                             self.maybeArmGlueHere(prev_owner, prev.exit, last_owner.code.anchor.proto);
                         }

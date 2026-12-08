@@ -567,3 +567,154 @@ test "doc 87 phase 4: helper with internal exit-side branch glues natively and p
     };
     try expectParity(src, S.check);
 }
+
+test "doc 87 phase 5a: while-to-while 1R1C ring glues natively and promotes to silent" {
+    const src =
+        \\local function sum_w(t)
+        \\  local s = 0
+        \\  local i = 1
+        \\  local n = #t
+        \\  while i <= n do
+        \\    s = s + t[i]
+        \\    i = i + 1
+        \\  end
+        \\  return s
+        \\end
+        \\local function weigh_w(t)
+        \\  local s = 0
+        \\  local i = 1
+        \\  local n = #t
+        \\  while i <= n do
+        \\    s = s + t[i] * i
+        \\    i = i + 1
+        \\  end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 400 do
+        \\  acc = (acc * 31 + sum_w(data) + weigh_w(data)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 2);
+            try testing.expect(vm.trace.glue_stats.arms >= 4);
+            try testing.expect(vm.trace.glue_stats.hits >= 600);
+            try testing.expect(vm.trace.silent_bursts_drained >= 1);
+            try testing.expect(vm.trace.native_entries < 80);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5a: repeat-to-for and for-to-repeat 1R1C ring glues natively" {
+    const src =
+        \\local function sum_rep(t)
+        \\  local s = 0
+        \\  local i = 1
+        \\  local n = #t
+        \\  repeat
+        \\    s = s + t[i]
+        \\    i = i + 1
+        \\  until i > n
+        \\  return s
+        \\end
+        \\local function weigh_for(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] * i end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 400 do
+        \\  acc = (acc + sum_rep(data) + weigh_for(data)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 2);
+            try testing.expect(vm.trace.glue_stats.arms >= 4);
+            try testing.expect(vm.trace.glue_stats.hits >= 600);
+            try testing.expect(vm.trace.silent_bursts_drained >= 1);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5a: generic-for (tfor_loop) target glues natively from numeric-for caller ring" {
+    const src =
+        \\local function next_elem(t, k)
+        \\  return t[k]
+        \\end
+        \\local function sum_tfor(t)
+        \\  local s = 0
+        \\  for k in next_elem, t, 1 do
+        \\    s = s + k
+        \\  end
+        \\  return s
+        \\end
+        \\local function weigh_for(t)
+        \\  local s = 0
+        \\  for i = 1, 15 do s = s + t[i] * i end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 15 do data[i] = i + 1 end
+        \\data[16] = "x"
+        \\data[17] = 1
+        \\data[16] = nil
+        \\local acc = 0
+        \\for r = 1, 400 do
+        \\  acc = (acc + sum_tfor(data) + weigh_for(data)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 1);
+            try testing.expect(vm.trace.glue_stats.arms >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 300);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5a: while helper 1R0C returns into caller numeric for" {
+    const src =
+        \\local function count_down(n)
+        \\  local s = 0
+        \\  local i = n
+        \\  while i > 0 do
+        \\    s = s + i
+        \\    i = i - 1
+        \\  end
+        \\  return s
+        \\end
+        \\local acc = 0
+        \\for r = 1, 400 do
+        \\  acc = acc + count_down(16)
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 1);
+            try testing.expect(vm.trace.glue_stats.arms >= 1);
+            try testing.expect(vm.trace.glue_stats.hits >= 200);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}

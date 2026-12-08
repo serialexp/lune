@@ -347,8 +347,40 @@ fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     const proto = code.anchor.proto;
     if (isMultretConsumer(proto.code[p])) return .{ .refused = .multret_consumer };
     if (isLoopHeader(proto, p, ctx.headers)) return .{ .refused = .resume_header };
-    if (!continuationReachesEnclosingBackEdge(proto, p, code.anchor.pc)) return .{ .refused = .no_back_edge };
+    if (!continuationReachesEnclosingBackEdge(proto, p, code.anchor.pc) and
+        !isGlueAttachableLoopExit(code, idx, p))
+        return .{ .refused = .no_back_edge };
     return .{ .pc = p };
+}
+
+/// Doc 87 Phase 5a: whether a loop exit whose resume pc `p` has no enclosing
+/// back-edge in `code.anchor.proto` can still attach as a Shape A glue seed:
+///  - a `while`/`repeat` own-loop-test exit whose `p` lies strictly outside
+///    the loop's static extent and can reach a `ret`;
+///  - a generic-`for` (`tfor_loop`) non-nil type guard at `p == src_pc` whose
+///    post-loop fallthrough `p + 1` has no enclosing back-edge and reaches a `ret`.
+/// Random mid-body branches that jump to `ret` stay refused (`.no_back_edge`).
+pub fn isGlueAttachableLoopExit(code: *const TraceCode, idx: usize, p: u32) bool {
+    if (trace_code.anchorKind(code.anchor.pc) != .loop) return false;
+    const proto = code.anchor.proto;
+    const header = code.anchor.pc;
+    const src_pc = code.anchorSourcePc(idx) orelse return false;
+    if (src_pc >= proto.code.len) return false;
+    const src = proto.code[src_pc];
+    if (src.op == .tfor_loop) {
+        if (src_pc != p) return false;
+        if (bytecode.loopHeaderOf(src, src_pc) != header) return false;
+        const post_pc = p + 1;
+        if (post_pc >= proto.code.len) return false;
+        if (continuationReachesEnclosingBackEdge(proto, post_pc, header)) return false;
+        return continuationReachesReturn(proto, post_pc);
+    }
+    if (src.op == .for_loop) return false;
+    if (!code.isOwnLoopTest(idx)) return false;
+    const ext = bytecode.loopExtentFor(proto, header) orelse return false;
+    if (p >= ext.start and p <= ext.end) return false;
+    if (continuationReachesEnclosingBackEdge(proto, p, header)) return false;
+    return continuationReachesReturn(proto, p);
 }
 
 /// Rules 3–5: the guard's bytecode `B` and its resume pc `P` — `B` itself
@@ -545,7 +577,7 @@ pub fn callerReachesGlueTarget(caller_proto: *const Proto, caller_resume_pc: u32
     while (pc < scan_limit) : (pc += 1) {
         const ins = caller_proto.code[pc];
         switch (ins.op) {
-            .for_prep, .for_loop, .jfor_loop, .call => return true,
+            .for_prep, .for_loop, .jfor_loop, .loop, .jloop, .tfor_prep, .tfor_loop, .call => return true,
             .jmp => {
                 const target = @as(i64, @intCast(pc)) + 1 + ins.aux;
                 if (target < @as(i64, @intCast(pc)) and target <= @as(i64, @intCast(start))) return true;

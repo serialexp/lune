@@ -836,12 +836,14 @@ pub const TraceCode = struct {
                 .own_loop_test = own,
                 .source_branch = !own and self.anchorBranchShape(i),
                 .cont_seed = cont,
-                .glue_seed = !cont and self.computeGlueSeed(i),
             };
         }
         if (!exit_attach.fillFacts(gpa, self, facts)) {
             gpa.free(facts);
             return;
+        }
+        for (facts, 0..) |*f, i| {
+            f.glue_seed = !f.cont_seed and self.computeGlueSeedWith(i, f.attachable, if (f.attachable) f.resume_pc else null);
         }
         self.exit_facts = facts;
         self.exit_facts_built = true;
@@ -1086,7 +1088,17 @@ pub const TraceCode = struct {
     }
 
     noinline fn computeGlueSeed(self: *const TraceCode, idx: usize) bool {
+        const rp = exit_attach.resumePc(self, idx);
+        return self.computeGlueSeedWith(idx, rp != null, rp);
+    }
+
+    noinline fn computeGlueSeedWith(self: *const TraceCode, idx: usize, attachable: bool, resume_pc: ?u32) bool {
         if (idx >= self.instrs.len or self.instrs.len == 0) return false;
+        if (attachable) {
+            if (resume_pc) |p| {
+                if (exit_attach.isGlueAttachableLoopExit(self, idx, p)) return true;
+            }
+        }
         const last = self.instrs[self.instrs.len - 1];
         const loop_header: u32 = if (last.op == .loop and anchorKind(self.anchor.pc) == .loop)
             self.anchor.pc
