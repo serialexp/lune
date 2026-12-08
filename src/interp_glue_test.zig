@@ -155,7 +155,7 @@ test "doc 87 phase 1: 1R0C return straight into caller numeric for (for_prep and
             var saw_1r0c = false;
             for (vm.trace.registry.cache.items) |t| {
                 if (t.code.glue) |gm| {
-                    if (gm.call == null) saw_1r0c = true;
+                    if (gm.push_count == 0) saw_1r0c = true;
                 }
             }
             try testing.expect(saw_1r0c);
@@ -717,4 +717,168 @@ test "doc 87 phase 5a: while helper 1R0C returns into caller numeric for" {
         }
     };
     try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5b: 2R1C multi-frame glue (while -> wrapper -> main -> wrapper -> for)" {
+    const src =
+        \\local function leaf_while(t)
+        \\  local s = 0
+        \\  local i = 1
+        \\  local n = #t
+        \\  while i <= n do
+        \\    s = s + t[i]
+        \\    i = i + 1
+        \\  end
+        \\  return s
+        \\end
+        \\local function wrap(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] * 2 end
+        \\  return s + leaf_while(t)
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 300 do
+        \\  acc = (acc + wrap(data)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var saw_2r1c = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.glue) |gm| {
+                    if (gm.pop_count == 2 and gm.push_count == 1) saw_2r1c = true;
+                }
+            }
+            try testing.expect(saw_2r1c);
+            try testing.expect(vm.trace.glue_stats.arms >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 200);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5b: 1R2C multi-frame glue (repeat -> main -> wrapper -> inner for)" {
+    const src =
+        \\local function inner_for(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local function outer_wrap(t)
+        \\  local a = inner_for(t)
+        \\  local i = 1
+        \\  local n = #t
+        \\  repeat
+        \\    a = a + t[i] * 3
+        \\    i = i + 1
+        \\  until i > n
+        \\  return a
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 300 do
+        \\  acc = (acc + outer_wrap(data)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var saw_1r2c = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.glue) |gm| {
+                    if (gm.pop_count == 1 and gm.push_count == 2) saw_1r2c = true;
+                }
+            }
+            try testing.expect(saw_1r2c);
+            try testing.expect(vm.trace.glue_stats.arms >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 200);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5b: 2R2C spectral-norm-shaped ring with ancestor upvalues" {
+    const src =
+        \\local function make_ring()
+        \\  local mul_a = 3
+        \\  local mul_b = 5
+        \\  local function leaf_a(t)
+        \\    local s = 0
+        \\    for i = 1, #t do s = s + t[i] end
+        \\    return s
+        \\  end
+        \\  local function leaf_b(t)
+        \\    local s = 0
+        \\    for i = 1, #t do s = s + t[i] * i end
+        \\    return s
+        \\  end
+        \\  local function wrap_pair(t)
+        \\    local a = leaf_a(t) * mul_a
+        \\    local b = leaf_b(t) * mul_b
+        \\    return a + b
+        \\  end
+        \\  return function(t)
+        \\    local acc = 0
+        \\    for r = 1, 300 do
+        \\      acc = (acc + wrap_pair(t) + mul_a) % 1000000007
+        \\    end
+        \\    return acc
+        \\  end
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local run = make_ring()
+        \\print(run(data))
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var saw_2r2c = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.glue) |gm| {
+                    if (gm.pop_count == 2 and gm.push_count == 2) saw_2r2c = true;
+                }
+            }
+            try testing.expect(saw_2r2c);
+            try testing.expect(vm.trace.glue_stats.arms >= 4);
+            try testing.expect(vm.trace.glue_stats.hits >= 500);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 5b: open-upvalue modified in popped ancestor aborts safely and preserves parity" {
+    // `leaf` reads `scale` (an open upvalue living in `main`'s frame) after its loop,
+    // then `wrap` returns to `main` which mutates `scale` before the next `wrap` call.
+    // A `2R1C` glue popping into `main` must detect `scale >= writableAbsBase()`
+    // on the second pop and refuse to snapshot `scale` stale across iterations.
+    const src =
+        \\local scale = 1
+        \\local function leaf(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s + scale
+        \\end
+        \\local function wrap(t)
+        \\  return leaf(t)
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 300 do
+        \\  acc = (acc + wrap(data)) % 1000000007
+        \\  scale = (scale + 7) % 97
+        \\end
+        \\print(acc, scale)
+    ;
+    try expectParity(src, null);
 }

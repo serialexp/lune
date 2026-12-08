@@ -2142,7 +2142,7 @@ pub const Vm = struct {
             const v = switch (seed.kind) {
                 .upvalue_cell, .upvalue_slot_alias => unreachable, // handled above
                 .upvalue => closure.upvalues[seed.source].get(),
-                .caller_upvalue => if (self.depth >= 2) self.frames[self.depth - 2].closure.upvalues[seed.source].get() else Value.nil(),
+                .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
                 .hash_cell => blk: {
                     // Resolve the loop-invariant value-cell pointer and stash it raw
@@ -2264,8 +2264,8 @@ pub const Vm = struct {
                     // a non-function callee is the callee guard's to exit on.
                     .callee_upvalue => self.resolveUpvalueCellBits(base, closure, s) orelse continue,
                     .caller_upvalue => blk: {
-                        if (self.depth < 2) continue;
-                        const parent_cl = self.frames[self.depth - 2].closure;
+                        if (self.depth <= s.caller_depth) continue;
+                        const parent_cl = self.frames[self.depth - 1 - s.caller_depth].closure;
                         if (s.source >= parent_cl.upvalues.len) continue;
                         break :blk switch (parent_cl.upvalues[s.source].loc) {
                             .open => continue,
@@ -2316,14 +2316,14 @@ pub const Vm = struct {
         const proto: *const Proto = @ptrCast(@alignCast(ctx.proto.?));
         // Doc 87 Phase 2: a Shape A glue trace addresses all slots (including
         // synthetic seeds) relative to the caller frame's base.
-        const seed_base: usize = if (ct.glue) |_| blk: {
-            if (self.depth < 2) return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
-            break :blk self.frames[self.depth - 2].base;
+        const seed_base: usize = if (ct.glue) |gm| blk: {
+            if (self.depth < @as(usize, gm.pop_count) + 1) return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+            break :blk self.frames[self.depth - 1 - gm.pop_count].base;
         } else ctx.base;
         // Capacity over ACTIVE seeds only — an inactive seed's slot is never
         // written, so it cannot demand slab room.
         var count: usize = if (ct.glue) |gm|
-            @max(@as(usize, gm.caller_base_shift) + proto.num_registers, @as(usize, gm.flushLimit()))
+            gm.entrySlotBound(proto.num_registers)
         else
             proto.num_registers;
         for (ct.inputs, 0..) |seed, i| {
@@ -2359,7 +2359,7 @@ pub const Vm = struct {
             const v = switch (seed.kind) {
                 .upvalue_cell, .upvalue_slot_alias => unreachable, // handled above
                 .upvalue => closure.upvalues[seed.source].get(),
-                .caller_upvalue => if (self.depth >= 2) self.frames[self.depth - 2].closure.upvalues[seed.source].get() else Value.nil(),
+                .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
                 .hash_cell => blk: {
                     const cell_bits = seedHashCell(self.regGet(seed_base + seed.table_reg), ct.consts[seed.source], seed.expected_count);
@@ -9574,25 +9574,75 @@ pub const Vm = struct {
         self.maybeArmGlueWithSrc(failed, exit_instr, proto, null);
     }
 
+    /// Doc 87 Phase 5b: walk up to `MAX_GLUE_POPS` live poppable ancestor
+    /// frames from the current top callee, stopping at depth 0 or any
+    /// vararg / protected / non-adjacent / `all_results` / u16-overflow boundary.
+    fn collectGluePops(self: *const Vm, callee_nreg: u16) struct {
+        pops: [trace.MAX_GLUE_POPS]trace.GluePop,
+        pop_count: u8,
+        reserved_shift: u16,
+        frame_ctl_ok: bool,
+        open_upvals: bool,
+    } {
+        var pops: [trace.MAX_GLUE_POPS]trace.GluePop = undefined;
+        var pop_count: u8 = 0;
+        var shift_sum: u32 = 0;
+        if (self.depth < 2 or self.reg_top_pending) {
+            return .{ .pops = pops, .pop_count = 0, .reserved_shift = 0, .frame_ctl_ok = false, .open_upvals = false };
+        }
+        const top = &self.frames[self.depth - 1];
+        if (top.ctl.protect != .none or top.ctl.cont != .none) {
+            return .{ .pops = pops, .pop_count = 0, .reserved_shift = 0, .frame_ctl_ok = false, .open_upvals = false };
+        }
+        var pi: usize = 0;
+        while (pi < trace.MAX_GLUE_POPS and self.depth >= pi + 2) : (pi += 1) {
+            const f = &self.frames[self.depth - 1 - pi];
+            const p = &self.frames[self.depth - 2 - pi];
+            if (pi > 0 and (f.in_flight or f.ctl.protect != .none or f.ctl.cont != .none)) break;
+            if (p.in_flight or p.ctl.protect != .none or p.ctl.cont != .none) break;
+            if (p.closure.proto.is_vararg) break;
+            if (f.ret_count == bytecode.all_results) break;
+            const sh: u16 = p.closure.proto.num_registers;
+            if (f.base != p.base + sh) break;
+            if (self.open_upvalue_ceiling > f.base) break;
+            if (shift_sum + sh + callee_nreg > std.math.maxInt(u16)) break;
+            pops[pi] = .{
+                .parent_proto = p.closure.proto,
+                .parent_resume_pc = @intCast(p.pc),
+                .ret_dest = f.ret_dest,
+                .ret_count = f.ret_count,
+                .shift = sh,
+            };
+            shift_sum += sh;
+            pop_count += 1;
+        }
+        return .{
+            .pops = pops,
+            .pop_count = pop_count,
+            .reserved_shift = @intCast(shift_sum),
+            .frame_ctl_ok = pop_count > 0,
+            .open_upvals = false,
+        };
+    }
+
     inline fn maybeArmGlueWithSrc(self: *Vm, failed: *const trace.Trace, exit_instr: u32, proto: *const Proto, exit_src: ?trace.ExitKey) void {
         if (self.depth < 2 or !failed.code.isGlueSeed(exit_instr)) return;
+        const collected = self.collectGluePops(proto.num_registers);
+        if (collected.pop_count == 0) return;
         const frame = &self.frames[self.depth - 1];
-        const parent = &self.frames[self.depth - 2];
         self.trace.maybeArmGlue(failed, exit_instr, proto, .{
-            .caller_proto = parent.closure.proto,
-            .caller_resume_pc = @intCast(parent.pc),
-            .caller_base = parent.base,
+            .pops = collected.pops,
+            .pop_count = collected.pop_count,
+            .reserved_shift = collected.reserved_shift,
             .callee_base = frame.base,
             .callee_call_seq = frame.call_seq,
-            .ret_dest = frame.ret_dest,
-            .ret_count = frame.ret_count,
-            .frame_ctl_ok = frame.ctl.protect == .none and frame.ctl.cont == .none and parent.ctl.protect == .none and !self.reg_top_pending,
-            .open_upvals = self.open_upvalue_ceiling > frame.base,
+            .frame_ctl_ok = collected.frame_ctl_ok,
+            .open_upvals = collected.open_upvals,
             .exit_src = exit_src,
         });
     }
 
-    /// Doc 87 Phase 1: check walls and pick the matching glue trace at
+    /// Doc 87 Phase 1/5b: check walls and pick the matching glue trace at
     /// `(proto, post_pc)`, returning the trace + `slot_bound` if runnable.
     fn selectRunnableGlue(
         self: *Vm,
@@ -9606,33 +9656,45 @@ pub const Vm = struct {
             self.trace.glue_stats.declines.caller_mismatch +|= 1;
             return null;
         }
-        const frame = &self.frames[self.depth - 1];
-        const parent = &self.frames[self.depth - 2];
-        const gct = self.trace.findMatchingGlueTrace(
-            proto,
-            post_pc,
-            parent.closure.proto,
-            @intCast(parent.pc),
-            frame.ret_dest,
-            frame.ret_count,
-        ) orelse {
+        const gct = self.trace.findMatchingGlueTrace(proto, post_pc, self.frames[0..self.depth]) orelse {
             self.trace.glue_stats.declines.caller_mismatch +|= 1;
             return null;
         };
         const gm = gct.code.glue.?;
-        if (frame.ctl.protect != .none or frame.ctl.cont != .none or parent.ctl.protect != .none or self.reg_top_pending) {
+        if (self.depth < @as(usize, gm.pop_count) + 1) {
+            self.trace.glue_stats.declines.caller_mismatch +|= 1;
+            return null;
+        }
+        if (gm.push_count > gm.pop_count and self.depth + (gm.push_count - gm.pop_count) > max_call_depth) {
+            self.trace.glue_stats.declines.capacity +|= 1;
+            return null;
+        }
+        if (self.reg_top_pending) {
             self.trace.glue_stats.declines.frame_ctl +|= 1;
             return null;
         }
-        if (frame.base != parent.base + gm.caller_base_shift) {
-            self.trace.glue_stats.declines.adjacency +|= 1;
-            return null;
+        var pi: usize = 0;
+        while (pi < gm.pop_count) : (pi += 1) {
+            const f = &self.frames[self.depth - 1 - pi];
+            const p = &self.frames[self.depth - 2 - pi];
+            if (f.ctl.protect != .none or f.ctl.cont != .none or (pi > 0 and f.in_flight) or
+                p.in_flight or p.ctl.protect != .none or p.ctl.cont != .none)
+            {
+                self.trace.glue_stats.declines.frame_ctl +|= 1;
+                return null;
+            }
+            if (f.base != p.base + gm.pops[pi].shift) {
+                self.trace.glue_stats.declines.adjacency +|= 1;
+                return null;
+            }
         }
-        if (self.open_upvalue_ceiling > frame.base) {
+        const lowest_popped = &self.frames[self.depth - gm.pop_count];
+        const ancestor = &self.frames[self.depth - 1 - gm.pop_count];
+        if (self.open_upvalue_ceiling > lowest_popped.base) {
             self.trace.glue_stats.declines.open_upval +|= 1;
             return null;
         }
-        if (gm.call != null and self.next_call_seq == std.math.maxInt(u64)) {
+        if (gm.push_count > 0 and self.next_call_seq > std.math.maxInt(u64) - @as(u64, gm.push_count)) {
             self.trace.glue_stats.declines.call_seq +|= 1;
             return null;
         }
@@ -9641,11 +9703,8 @@ pub const Vm = struct {
             return null;
         }
         if (gct.code.requires_unicode_pin) std.debug.assert(self.unicode_version_pinned);
-        const slot_bound: usize = @max(
-            @as(usize, gm.caller_base_shift) + proto.num_registers,
-            @as(usize, gm.flushLimit()),
-        );
-        if (parent.base + slot_bound > self.regCapacity()) {
+        const slot_bound: usize = gm.entrySlotBound(proto.num_registers);
+        if (ancestor.base + slot_bound > self.regCapacity()) {
             self.trace.glue_stats.declines.capacity +|= 1;
             return null;
         }
@@ -9653,15 +9712,16 @@ pub const Vm = struct {
     }
 
     /// Execute `gct` on tier 1a once the callee slab is already coherent at
-    /// `post_pc`, performing the net frame motion on `.link` and returning
+    /// `post_pc`, performing the net `kR mC` frame motion on `.link` and returning
     /// `.resume_frame_motion` (or `.resume_tier0 = post_pc` on any decline).
     fn execGlueFlushed(self: *Vm, gct: *trace.Trace, slot_bound: usize, proto: *const Proto, post_pc: u32) EntryDirective {
-        const frame = &self.frames[self.depth - 1];
-        const parent = &self.frames[self.depth - 2];
         const gm = gct.code.glue.?;
-        const glue_narrow = self.frameWindow(parent.base, slot_bound);
+        const top_frame = &self.frames[self.depth - 1];
+        const ancestor_idx: usize = self.depth - 1 - gm.pop_count;
+        const ancestor = &self.frames[ancestor_idx];
+        const glue_narrow = self.frameWindow(ancestor.base, slot_bound);
         var nat_elig = true;
-        const glue_regs = self.seedTraceInputs(&gct.code, parent.base, frame.closure, proto, glue_narrow, &nat_elig) orelse {
+        const glue_regs = self.seedTraceInputs(&gct.code, ancestor.base, top_frame.closure, proto, glue_narrow, &nat_elig) orelse {
             self.trace.glue_stats.declines.seed +|= 1;
             return .{ .resume_tier0 = post_pc };
         };
@@ -9681,34 +9741,46 @@ pub const Vm = struct {
         gct.hit_count +|= 1;
         self.trace.glue_stats.hits +|= 1;
         const target_pc: usize = @intCast(gct.code.instrs[gres.exit_instr].aux);
-        if (self.trace.regionProfitCount() != 0)
-            self.trace.dropRegionActivation(frame.call_seq);
-        if (gm.call) |gcall| {
-            const new_cl = Closure.fromHeader(self.regGet(parent.base + gcall.callee_slot).asHeap());
-            std.debug.assert(new_cl.proto == gm.target_proto);
-            parent.pc = gcall.call_pc + 1;
-            const new_seq = self.next_call_seq;
-            self.next_call_seq = new_seq + 1;
-            const new_base = parent.base + gm.caller_base_shift;
-            const new_code = self.closureCode(new_cl, gm.target_proto);
-            frame.* = .{
-                .closure = new_cl,
-                .call_seq = new_seq,
-                .base = new_base,
-                .pc = target_pc,
-                .ret_dest = gcall.ret_dest,
-                .ret_count = gcall.ret_count,
-                .varargs_base = 0,
-                .varargs_count = 0,
-                .code_cache = new_code,
-                .code_cache_gen = self.trace.registry.entry_registry.image_gen,
-            };
-            self.stack_top = new_base + gm.target_proto.num_registers;
-            self.trace.tickCallEntry();
+        if (self.trace.regionProfitCount() != 0) {
+            var pi: usize = 0;
+            while (pi < gm.pop_count) : (pi += 1) {
+                self.trace.dropRegionActivation(self.frames[self.depth - 1 - pi].call_seq);
+            }
+        }
+        self.depth = self.depth - gm.pop_count + gm.push_count;
+        if (gm.push_count > 0) {
+            var j: usize = 0;
+            while (j < gm.push_count) : (j += 1) {
+                const gcall = gm.pushes[j];
+                const caller_f = &self.frames[ancestor_idx + j];
+                const new_f = &self.frames[ancestor_idx + 1 + j];
+                caller_f.pc = gcall.call_pc + 1;
+                const new_cl = Closure.fromHeader(self.regGet(ancestor.base + gcall.callee_slot).asHeap());
+                std.debug.assert(new_cl.proto == gcall.callee_proto);
+                const new_seq = self.next_call_seq;
+                self.next_call_seq = new_seq + 1;
+                const new_base = ancestor.base + gcall.base_off;
+                const new_code = self.closureCode(new_cl, gcall.callee_proto);
+                new_f.* = .{
+                    .closure = new_cl,
+                    .call_seq = new_seq,
+                    .base = new_base,
+                    .pc = if (j + 1 == gm.push_count) target_pc else 0,
+                    .ret_dest = gcall.ret_dest,
+                    .ret_count = gcall.ret_count,
+                    .varargs_base = 0,
+                    .varargs_count = 0,
+                    .code_cache = new_code,
+                    .code_cache_gen = self.trace.registry.entry_registry.image_gen,
+                };
+                self.trace.tickCallEntry();
+            }
+            const leaf = &self.frames[self.depth - 1];
+            self.stack_top = leaf.base + gm.target_proto.num_registers;
             return .{ .resume_frame_motion = target_pc };
         } else {
-            self.depth -= 1;
-            self.stack_top = parent.base + gm.caller_proto.num_registers;
+            ancestor.pc = target_pc;
+            self.stack_top = ancestor.base + gm.ancestorProto().num_registers;
             return .{ .resume_frame_motion = target_pc };
         }
     }
@@ -9787,9 +9859,7 @@ pub const Vm = struct {
         if (last.exit == std.math.maxInt(u32) or last.exit >= owner.code.instrs.len) return false;
         if (!owner.code.isNumericForLoopDoneGuard(last.exit)) return false;
         const post_pc = trace.guardExitPc(owner.code.instrs[last.exit]) orelse return false;
-        const frame = &self.frames[self.depth - 1];
-        const parent = &self.frames[self.depth - 2];
-        if (ts.findMatchingGlueTrace(proto, post_pc, parent.closure.proto, @intCast(parent.pc), frame.ret_dest, frame.ret_count)) |gct| {
+        if (ts.findMatchingGlueTrace(proto, post_pc, self.frames[0..self.depth])) |gct| {
             ts.armGlueLoopDoneLink(owner, last.exit, post_pc, gct, safe_to_arm);
             ts.armGlueTerminalLink(gct, safe_to_arm);
             return false;
@@ -9981,9 +10051,7 @@ pub const Vm = struct {
                 if (last.outcome != .yielded) {
                     const cur_proto = last_owner.code.anchor.proto;
                     if (self.depth >= 2) {
-                        const frame = &self.frames[self.depth - 1];
-                        const parent = &self.frames[self.depth - 2];
-                        if (ts.findMatchingGlueTrace(cur_proto, post_pc, parent.closure.proto, @intCast(parent.pc), frame.ret_dest, frame.ret_count)) |gct| {
+                        if (ts.findMatchingGlueTrace(cur_proto, post_pc, self.frames[0..self.depth])) |gct| {
                             ts.armGlueLoopDoneLink(last_owner, last.exit, post_pc, gct, safe_to_arm);
                             ts.armGlueTerminalLink(gct, safe_to_arm);
                         } else {
@@ -10031,10 +10099,8 @@ pub const Vm = struct {
                         const cur_proto = last_owner.code.anchor.proto;
                         if (self.depth >= 2) {
                             const post_pc = trace.guardExitPc(last_owner.code.instrs[last.exit]) orelse 0;
-                            const frame = &self.frames[self.depth - 1];
-                            const parent = &self.frames[self.depth - 2];
                             if (post_pc != 0) {
-                                if (ts.findMatchingGlueTrace(cur_proto, post_pc, parent.closure.proto, @intCast(parent.pc), frame.ret_dest, frame.ret_count)) |gct| {
+                                if (ts.findMatchingGlueTrace(cur_proto, post_pc, self.frames[0..self.depth])) |gct| {
                                     ts.armGlueLoopDoneLink(last_owner, last.exit, post_pc, gct, safe_to_arm);
                                     ts.armGlueTerminalLink(gct, safe_to_arm);
                                 } else {
@@ -10073,7 +10139,7 @@ pub const Vm = struct {
             self.trace.region_policy.glueMotionPerm(self.depth, self.frames[self.depth - 2].call_seq)
         else
             0;
-        const blocked = if (gm.call != null)
+        const blocked = if (gm.is1R1C())
             (perm == 0 or (result.silent_active != 0 and result.ledger_len != 0))
         else
             (result.silent_active != 0 or perm < 2);
@@ -10081,44 +10147,54 @@ pub const Vm = struct {
             gd.blackout +|= 1;
             return;
         }
-        if (self.depth < 2) {
+        if (self.depth < @as(usize, gm.pop_count) + 1) {
             gd.caller_mismatch +|= 1;
             return;
         }
-        const frame = &self.frames[self.depth - 1];
-        const parent = &self.frames[self.depth - 2];
-        if (parent.closure.proto != gm.caller_proto or
-            parent.pc != gm.caller_resume_pc or
-            frame.ret_dest != gm.ret_dest or
-            frame.ret_count != gm.ret_count)
-        {
-            gd.caller_mismatch +|= 1;
-            return;
-        }
-        if (frame.base != parent.base + gm.caller_base_shift) {
-            gd.adjacency +|= 1;
-            return;
-        }
-        if (frame.ctl.protect != .none or frame.ctl.cont != .none or
-            parent.in_flight or parent.ctl.protect != .none or parent.ctl.cont != .none or
-            self.reg_top_pending or self.final_cut != null)
-        {
-            gd.frame_ctl +|= 1;
-            return;
-        }
-        if (self.open_upvalue_ceiling > frame.base) {
-            gd.open_upval +|= 1;
-            return;
-        }
-        const slot_bound: usize = @max(
-            @as(usize, gm.caller_base_shift) + gct.code.anchor.proto.num_registers,
-            @as(usize, gm.flushLimit()),
-        );
-        if (parent.base + slot_bound > self.regCapacity()) {
+        if (gm.push_count > gm.pop_count and self.depth + (gm.push_count - gm.pop_count) > max_call_depth) {
             gd.capacity +|= 1;
             return;
         }
-        if (gm.call != null and self.next_call_seq >= std.math.maxInt(u64) - 1) {
+        if (self.reg_top_pending or self.final_cut != null) {
+            gd.frame_ctl +|= 1;
+            return;
+        }
+        var pi: usize = 0;
+        while (pi < gm.pop_count) : (pi += 1) {
+            const f = &self.frames[self.depth - 1 - pi];
+            const p = &self.frames[self.depth - 2 - pi];
+            const pop = gm.pops[pi];
+            if (p.closure.proto != pop.parent_proto or
+                p.pc != pop.parent_resume_pc or
+                f.ret_dest != pop.ret_dest or
+                f.ret_count != pop.ret_count)
+            {
+                gd.caller_mismatch +|= 1;
+                return;
+            }
+            if (f.base != p.base + pop.shift) {
+                gd.adjacency +|= 1;
+                return;
+            }
+            if (f.ctl.protect != .none or f.ctl.cont != .none or (pi > 0 and f.in_flight) or
+                (pi + 1 == gm.pop_count and (p.in_flight or p.ctl.protect != .none or p.ctl.cont != .none)))
+            {
+                gd.frame_ctl +|= 1;
+                return;
+            }
+        }
+        const lowest_popped = &self.frames[self.depth - gm.pop_count];
+        const ancestor = &self.frames[self.depth - 1 - gm.pop_count];
+        if (self.open_upvalue_ceiling > lowest_popped.base) {
+            gd.open_upval +|= 1;
+            return;
+        }
+        const slot_bound: usize = gm.entrySlotBound(gct.code.anchor.proto.num_registers);
+        if (ancestor.base + slot_bound > self.regCapacity()) {
+            gd.capacity +|= 1;
+            return;
+        }
+        if (gm.push_count > 0 and self.next_call_seq > std.math.maxInt(u64) - @as(u64, gm.push_count)) {
             gd.call_seq +|= 1;
             return;
         }
@@ -10145,9 +10221,7 @@ pub const Vm = struct {
         const post_pc = trace.guardExitPc(final.code.instrs[result.exit_instr]) orelse return null;
         if (!self.trace.hasAnyGlueTraceAt(proto, post_pc)) return null;
         if (self.depth >= 2) {
-            const frame = &self.frames[self.depth - 1];
-            const parent = &self.frames[self.depth - 2];
-            if (self.trace.findMatchingGlueTrace(proto, post_pc, parent.closure.proto, @intCast(parent.pc), frame.ret_dest, frame.ret_count)) |gct| {
+            if (self.trace.findMatchingGlueTrace(proto, post_pc, self.frames[0..self.depth])) |gct| {
                 if (self.trace.nativeFor(gct)) |gnt| {
                     self.trace.armGlueLoopDoneLink(final, result.exit_instr, post_pc, gct, safe_to_arm);
                     self.trace.armGlueTerminalLink(gct, safe_to_arm);

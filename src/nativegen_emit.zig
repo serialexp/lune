@@ -1529,18 +1529,14 @@ pub fn emitInlineGlueEnter(
     decline: x64.Label,
 ) !void {
     const Ctx = trace_code.NativeSeedCtx;
-    // Step 1: silence blackout (1R0C only; 1R1C participates in caller-keyed
-    // silent rings and resident callee sets, doc 87 Phase 4) + descent budget
-    // (decremented on commit in emitInlineGlueMove).
-    if (gm.call == null) {
+    const is_1r1c = gm.is1R1C();
+    // Step 1: silence blackout (non-1R1C requires non-silent; 1R1C participates
+    // in caller-keyed silent rings and resident callee sets, doc 87 Phase 4)
+    // + descent budget (decremented on commit in emitInlineGlueMove).
+    if (!is_1r1c) {
         try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
         try a.jcc(.ne, decline);
     } else {
-        // If a prior silent set (e.g. an inner resident set) already dropped
-        // into a reporting suffix (`silent_active != 0 and ledger_len != 0`),
-        // decline so the next callee enters fresh with `ledger_len == 0` and
-        // can run its own resident silent set. Pure silence (`ledger_len == 0`)
-        // and pure rows mode (`silent_active == 0`) proceed.
         const silent_ok = try a.label();
         try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
         try a.jcc(.e, silent_ok);
@@ -1551,10 +1547,9 @@ pub fn emitInlineGlueEnter(
     try a.cmpDwordMemImm(.rdx, @offsetOf(NativeResult, "descent_budget"), 0);
     try a.jcc(.e, decline);
     // Step 2: episode glue gate (+ unicode pin when required).
-    // 1R1C allows glue_ok >= 1 (1 = caller-keyed region; 2 = no open activation).
-    // 1R0C requires glue_ok == 2 (no open activation).
+    // 1R1C allows glue_ok >= 1; other kRmC shapes require glue_ok == 2.
     try a.movRegImm64(.r9, @bitCast(@as(u64, @intFromPtr(ctx))));
-    if (gm.call != null) {
+    if (is_1r1c) {
         try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 0);
         try a.jcc(.e, decline);
     } else {
@@ -1565,70 +1560,94 @@ pub fn emitInlineGlueEnter(
         try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "unicode_pinned"), 1);
         try a.jcc(.ne, decline);
     }
-    // Step 3: depth >= 2; rax = &frames[depth - 1], r10 = &frames[depth - 2], r8 = vm.
+    // Step 3: depth walls (`depth >= pop_count + 1` and `depth + net_growth <= max_call_depth`).
     try a.movRegMem(.r8, .r9, @offsetOf(Ctx, "vm"));
     try a.movRegMem32(.rax, .r8, abi.vm_depth_off);
-    try a.cmpRegImm32(.rax, 2);
+    try a.cmpRegImm32(.rax, @as(i32, gm.pop_count) + 1);
     try a.jcc(.b, decline);
+    if (gm.push_count > gm.pop_count) {
+        const growth: u32 = gm.push_count - gm.pop_count;
+        try a.cmpRegImm32(.rax, @intCast(abi.max_call_depth - growth));
+        try a.jcc(.a, decline);
+    }
+    // Compute rax = &frames[depth - 1].
     try a.subRegImm32(.rax, 1);
     try a.movRegImm64(.r10, abi.frame_size);
     try a.imulRegReg(.rax, .r10);
     try a.addRegMem(.rax, .r8, abi.vm_frames_off);
-    try a.movRegReg(.r10, .rax);
-    try a.subRegImm32(.r10, abi.frame_size);
-    // Step 4: caller pin (parent.closure.proto, parent.pc, frame.ret_dest, frame.ret_count).
-    try a.movRegMem(.rcx, .r10, abi.frame_closure_off);
-    try a.movRegMem(.rcx, .rcx, abi.closure_proto_off);
-    try a.movRegImm64(.r11, @bitCast(@as(u64, @intFromPtr(gm.caller_proto))));
-    try a.cmpRegReg(.rcx, .r11);
-    try a.jcc(.ne, decline);
-    try a.movRegMem(.rcx, .r10, abi.frame_pc_off);
-    try a.movRegImm64(.r11, gm.caller_resume_pc);
-    try a.cmpRegReg(.rcx, .r11);
-    try a.jcc(.ne, decline);
-    try a.movzxRegMem16(.rcx, .rax, abi.frame_ret_dest_off);
-    try a.cmpRegImm32(.rcx, gm.ret_dest);
-    try a.jcc(.ne, decline);
-    try a.movzxRegMem16(.rcx, .rax, abi.frame_ret_count_off);
-    try a.cmpRegImm32(.rcx, gm.ret_count);
-    try a.jcc(.ne, decline);
-    // Step 5: adjacency wall (frame.base == parent.base + shift); keep rcx = parent.base.
-    const shift_i32: i32 = @intCast(gm.caller_base_shift);
-    try a.movRegMem(.rcx, .r10, abi.frame_base_off);
-    try a.movRegReg(.r11, .rcx);
-    if (shift_i32 != 0) try a.addRegImm32(.r11, shift_i32);
-    try a.cmpRegMem(.r11, .rax, abi.frame_base_off);
-    try a.jcc(.ne, decline);
-    // Step 6: frame control wall (frame.ctl == 0, parent.in_flight == 0, parent.ctl == 0).
-    try a.cmpByteMemImm(.rax, abi.frame_in_flight_off + 1, 0);
-    try a.jcc(.ne, decline);
-    try a.cmpByteMemImm(.r10, abi.frame_in_flight_off, 0);
-    try a.jcc(.ne, decline);
-    try a.cmpByteMemImm(.r10, abi.frame_in_flight_off + 1, 0);
-    try a.jcc(.ne, decline);
-    // Step 7: open upvalue wall (vm.open_upvalue_ceiling <= frame.base).
+    // Steps 4–6: walk `pop_count` popped frames down to the common ancestor,
+    // verifying caller pin, adjacency, and frame control at every level.
+    // On exit: rax = &frames[depth - pop_count] (lowest popped frame),
+    // r10 = &frames[depth - 1 - pop_count] (common ancestor), rcx = ancestor.base.
+    var pi: usize = 0;
+    while (pi < gm.pop_count) : (pi += 1) {
+        const pop = gm.pops[pi];
+        try a.movRegReg(.r10, .rax);
+        try a.subRegImm32(.r10, abi.frame_size);
+        // Caller pin: parent.closure.proto, parent.pc, frame.ret_dest, frame.ret_count.
+        try a.movRegMem(.rcx, .r10, abi.frame_closure_off);
+        try a.movRegMem(.rcx, .rcx, abi.closure_proto_off);
+        try a.movRegImm64(.r11, @bitCast(@as(u64, @intFromPtr(pop.parent_proto))));
+        try a.cmpRegReg(.rcx, .r11);
+        try a.jcc(.ne, decline);
+        try a.movRegMem(.rcx, .r10, abi.frame_pc_off);
+        try a.movRegImm64(.r11, pop.parent_resume_pc);
+        try a.cmpRegReg(.rcx, .r11);
+        try a.jcc(.ne, decline);
+        try a.movzxRegMem16(.rcx, .rax, abi.frame_ret_dest_off);
+        try a.cmpRegImm32(.rcx, pop.ret_dest);
+        try a.jcc(.ne, decline);
+        try a.movzxRegMem16(.rcx, .rax, abi.frame_ret_count_off);
+        try a.cmpRegImm32(.rcx, pop.ret_count);
+        try a.jcc(.ne, decline);
+        // Adjacency: frame.base == parent.base + pop.shift; keep rcx = parent.base.
+        try a.movRegMem(.rcx, .r10, abi.frame_base_off);
+        try a.movRegReg(.r11, .rcx);
+        if (pop.shift != 0) try a.addRegImm32(.r11, @intCast(pop.shift));
+        try a.cmpRegMem(.r11, .rax, abi.frame_base_off);
+        try a.jcc(.ne, decline);
+        // Frame control wall: popped frame ctl == 0 (and in_flight == 0 for intermediate
+        // popped frames); parent in_flight == 0 and ctl == 0.
+        if (pi == 0) {
+            try a.cmpByteMemImm(.rax, abi.frame_in_flight_off + 1, 0);
+            try a.jcc(.ne, decline);
+        } else {
+            try a.cmpByteMemImm(.rax, abi.frame_in_flight_off, 0);
+            try a.jcc(.ne, decline);
+            try a.cmpByteMemImm(.rax, abi.frame_in_flight_off + 1, 0);
+            try a.jcc(.ne, decline);
+        }
+        if (pi + 1 == gm.pop_count) {
+            try a.cmpByteMemImm(.r10, abi.frame_in_flight_off, 0);
+            try a.jcc(.ne, decline);
+            try a.cmpByteMemImm(.r10, abi.frame_in_flight_off + 1, 0);
+            try a.jcc(.ne, decline);
+        } else {
+            try a.movRegReg(.rax, .r10);
+        }
+    }
+    // Step 7: open upvalue wall (`vm.open_upvalue_ceiling <= lowest_popped.base`).
+    // One comparison proves none of the `pop_count` popped frames has an open upvalue.
     try a.movRegMem(.r11, .r8, abi.vm_open_upvalue_ceiling_off);
     try a.cmpRegMem(.r11, .rax, abi.frame_base_off);
     try a.jcc(.a, decline);
-    // Step 8: capacity wall (parent.base + slot_bound <= ctx.reg_capacity).
-    const slot_bound: i32 = @intCast(@max(
-        @as(usize, gm.caller_base_shift) + t.anchor.proto.num_registers,
-        @as(usize, gm.flushLimit()),
-    ));
+    // Step 8: capacity wall (`ancestor.base + slot_bound <= ctx.reg_capacity`).
+    const slot_bound: i32 = @intCast(gm.entrySlotBound(t.anchor.proto.num_registers));
     try a.addRegImm32(.rcx, slot_bound);
     try a.cmpRegMem(.rcx, .r9, @offsetOf(Ctx, "reg_capacity"));
     try a.jcc(.a, decline);
-    // Step 9: call_seq headroom for 1R1C (`next_call_seq < maxInt(u64) - 1`).
-    if (gm.call != null) {
+    // Step 9: call_seq headroom for pushed frames (`next_call_seq <= maxInt(u64) - push_count`).
+    if (gm.push_count > 0) {
         try a.movRegMem(.rcx, .r8, abi.vm_next_call_seq_off);
-        try a.movRegImm64(.r11, @bitCast(@as(u64, std.math.maxInt(u64) - 1)));
+        try a.movRegImm64(.r11, @bitCast(std.math.maxInt(u64) - @as(u64, gm.push_count)));
         try a.cmpRegReg(.rcx, .r11);
-        try a.jcc(.ae, decline);
+        try a.jcc(.a, decline);
     }
-    // Step 10: shift rdi/rsi from callee_base down to caller_base.
-    if (shift_i32 != 0) {
-        try a.subRegImm32(.rdi, shift_i32);
-        try a.subRegImm32(.rsi, shift_i32 * 8);
+    // Step 10: shift rdi/rsi from initial callee_base down to ancestor_base.
+    const total_shift_i32: i32 = @intCast(gm.total_pop_shift);
+    if (total_shift_i32 != 0) {
+        try a.subRegImm32(.rdi, total_shift_i32);
+        try a.subRegImm32(.rsi, total_shift_i32 * 8);
     }
 }
 
@@ -1648,74 +1667,118 @@ pub fn emitInlineGlueMove(
 ) !void {
     const Ctx = trace_code.NativeSeedCtx;
     // Step 1: decrement descent_budget and bump pushed_frames/popped_frames.
+    // Note: kR0C still bumps pushed_frames by 1 so `consumeNativeEntryHead`'s
+    // `pushed_frames > 0` branch always catches glue frame motion.
     try a.movRegMem32(.rax, .rdx, @offsetOf(NativeResult, "descent_budget"));
     try a.subRegImm32(.rax, 1);
     try a.movMemReg32(.rdx, @offsetOf(NativeResult, "descent_budget"), .rax);
-    try a.incMemQword(.rdx, @offsetOf(NativeResult, "pushed_frames"));
-    try a.incMemQword(.rdx, @offsetOf(NativeResult, "popped_frames"));
-    // Step 2: load r9 = &ctx, r8 = vm, r11 = depth, rax = &frames[depth - 1], r10 = &frames[depth - 2].
+    const push_bump: u64 = @max(@as(u64, gm.push_count), 1);
+    if (push_bump == 1) {
+        try a.incMemQword(.rdx, @offsetOf(NativeResult, "pushed_frames"));
+    } else {
+        try a.movRegImm64(.rax, @bitCast(push_bump));
+        try a.addMemReg(.rdx, @offsetOf(NativeResult, "pushed_frames"), .rax);
+    }
+    if (gm.pop_count == 1) {
+        try a.incMemQword(.rdx, @offsetOf(NativeResult, "popped_frames"));
+    } else {
+        try a.movRegImm64(.rax, @bitCast(@as(u64, gm.pop_count)));
+        try a.addMemReg(.rdx, @offsetOf(NativeResult, "popped_frames"), .rax);
+    }
+    // Step 2: load r9 = &ctx, r8 = vm, r11 = depth, r10 = &frames[depth - 1 - pop_count].
     try a.movRegImm64(.r9, @bitCast(@as(u64, @intFromPtr(ctx))));
     try a.movRegMem(.r8, .r9, @offsetOf(Ctx, "vm"));
     try a.movRegMem32(.rax, .r8, abi.vm_depth_off);
     try a.movRegReg(.r11, .rax);
-    try a.subRegImm32(.rax, 1);
+    try a.subRegImm32(.rax, @as(i32, gm.pop_count) + 1);
     try a.movRegImm64(.rcx, abi.frame_size);
     try a.imulRegReg(.rax, .rcx);
     try a.addRegMem(.rax, .r8, abi.vm_frames_off);
     try a.movRegReg(.r10, .rax);
-    try a.subRegImm32(.r10, abi.frame_size);
+    // Update vm.depth = depth - pop_count + push_count.
+    if (gm.push_count > gm.pop_count) {
+        try a.addRegImm32(.r11, @intCast(gm.push_count - gm.pop_count));
+        try a.movMemReg32(.r8, abi.vm_depth_off, .r11);
+    } else if (gm.pop_count > gm.push_count) {
+        try a.subRegImm32(.r11, @intCast(gm.pop_count - gm.push_count));
+        try a.movMemReg32(.r8, abi.vm_depth_off, .r11);
+    }
 
-    if (gm.call) |gcall| {
-        // 1R1C: freeze parent.pc = call_pc + 1, rewrite frame in place for new callee.
-        try a.movMemImm32(.r10, abi.frame_pc_off, @intCast(gcall.call_pc + 1));
-        // new_cl = payloads[caller_base + callee_slot] (Closure.header is at offset 0).
-        try a.movRegMem(.rcx, .rsi, @as(i32, @intCast(gcall.callee_slot)) * 8);
-        try a.movMemReg(.rax, abi.frame_closure_off, .rcx);
+    if (gm.push_count > 0) {
+        // Push `push_count` frames above common ancestor `r10`.
+        // `r10` walks caller -> callee; `rax` is `r10 + frame_size` (the pushed frame).
+        try a.addRegImm32(.rax, abi.frame_size);
+        var j: usize = 0;
+        while (j < gm.push_count) : (j += 1) {
+            const gcall = gm.pushes[j];
+            const prev_nreg: i32 = @intCast(if (j == 0)
+                gm.ancestorProto().num_registers
+            else
+                gm.pushes[j - 1].callee_proto.num_registers);
+            // Freeze immediate caller's resume PC.
+            try a.movMemImm32(.r10, abi.frame_pc_off, @intCast(gcall.call_pc + 1));
+            // new_cl = payloads[ancestor_base + callee_slot].
+            try a.movRegMem(.rcx, .rsi, @as(i32, @intCast(gcall.callee_slot)) * 8);
+            try a.movMemReg(.rax, abi.frame_closure_off, .rcx);
+            // Mint call_seq.
+            try a.movRegMem(.rcx, .r8, abi.vm_next_call_seq_off);
+            try a.movMemReg(.rax, abi.frame_call_seq_off, .rcx);
+            try a.addRegImm32(.rcx, 1);
+            try a.movMemReg(.r8, abi.vm_next_call_seq_off, .rcx);
+            // Adjacent frame base: parent.base + prev_nreg.
+            try a.movRegMem(.rcx, .r10, abi.frame_base_off);
+            if (prev_nreg != 0) try a.addRegImm32(.rcx, prev_nreg);
+            try a.movMemReg(.rax, abi.frame_base_off, .rcx);
+            // Return wiring, varargs, cache invalidation, flags.
+            try a.movRegImm64(.rcx, gcall.ret_dest);
+            try a.storeMemReg(.rax, 2, abi.frame_ret_dest_off, .rcx);
+            try a.movRegImm64(.rcx, gcall.ret_count);
+            try a.storeMemReg(.rax, 2, abi.frame_ret_count_off, .rcx);
+            try a.movMemImm32(.rax, abi.frame_varargs_base_off, 0);
+            try a.movMemImm32(.rax, abi.frame_varargs_count_off, 0);
+            try a.movMemImm32(.rax, abi.frame_code_cache_gen_off, -1);
+            try a.movWordMemImm(.rax, abi.frame_in_flight_off, 0);
+            if (j + 1 < gm.push_count) {
+                try a.movRegReg(.r10, .rax);
+                try a.addRegImm32(.rax, abi.frame_size);
+            }
+        }
+        // Final target frame is `rax`: stamp pc, sync ctx & stack_top & tick & regionContext.
+        try a.movMemImm32(.rax, abi.frame_pc_off, target_pc);
+        try a.movRegMem(.rcx, .rax, abi.frame_closure_off);
         try a.movMemReg(.r9, @offsetOf(Ctx, "closure"), .rcx);
         try a.movRegImm64(.rcx, @bitCast(@as(u64, @intFromPtr(gm.target_proto))));
         try a.movMemReg(.r9, @offsetOf(Ctx, "proto"), .rcx);
-        // Mint call_seq: new_seq = next_call_seq; next_call_seq += 1.
-        try a.movRegMem(.rcx, .r8, abi.vm_next_call_seq_off);
-        try a.movMemReg(.rax, abi.frame_call_seq_off, .rcx);
+        try a.movRegMem(.rcx, .rax, abi.frame_call_seq_off);
         try a.movMemReg(.r9, @offsetOf(Ctx, "call_seq"), .rcx);
         try a.movMemReg(.r8, abi.vm_region_call_seq_off, .rcx);
-        try a.addRegImm32(.rcx, 1);
-        try a.movMemReg(.r8, abi.vm_next_call_seq_off, .rcx);
-        // new_base == existing frame.base (adjacent); update ctx.base and vm.stack_top.
         try a.movRegMem(.rcx, .rax, abi.frame_base_off);
         try a.movMemReg(.r9, @offsetOf(Ctx, "base"), .rcx);
         try a.addRegImm32(.rcx, @intCast(gm.target_proto.num_registers));
         try a.movMemReg(.r8, abi.vm_stack_top_off, .rcx);
-        // pc, ret_dest, ret_count, varargs, code_cache_gen = invalid (-1), in_flight/ctl = 0.
-        try a.movMemImm32(.rax, abi.frame_pc_off, target_pc);
-        try a.movRegImm64(.rcx, gcall.ret_dest);
-        try a.storeMemReg(.rax, 2, abi.frame_ret_dest_off, .rcx);
-        try a.movRegImm64(.rcx, gcall.ret_count);
-        try a.storeMemReg(.rax, 2, abi.frame_ret_count_off, .rcx);
-        try a.movMemImm32(.rax, abi.frame_varargs_base_off, 0);
-        try a.movMemImm32(.rax, abi.frame_varargs_count_off, 0);
-        try a.movMemImm32(.rax, abi.frame_code_cache_gen_off, -1);
-        try a.movWordMemImm(.rax, abi.frame_in_flight_off, 0);
-        // tickCallEntry + regionContext(depth, new_seq).
-        try a.incMemQword(.r8, abi.vm_tick_off);
+        if (gm.push_count == 1) {
+            try a.incMemQword(.r8, abi.vm_tick_off);
+        } else {
+            try a.movRegImm64(.rcx, @bitCast(@as(u64, gm.push_count)));
+            try a.addMemReg(.r8, abi.vm_tick_off, .rcx);
+        }
         try a.movMemReg32(.r8, abi.vm_region_depth_off, .r11);
         try a.movByteMemImm(.r8, abi.vm_region_valid_off, 1);
-        // Shift rdi/rsi up from caller_base to new callee_base.
-        const shift_i32: i32 = @intCast(gm.caller_base_shift);
-        if (shift_i32 != 0) {
-            try a.addRegImm32(.rdi, shift_i32);
-            try a.addRegImm32(.rsi, shift_i32 * 8);
+        // Shift rdi/rsi up from ancestor_base to target frame base.
+        const target_shift_i32: i32 = @intCast(gm.target_base_shift);
+        if (target_shift_i32 != 0) {
+            try a.addRegImm32(.rdi, target_shift_i32);
+            try a.addRegImm32(.rsi, target_shift_i32 * 8);
         }
     } else {
-        // 1R0C: pop frame (depth -= 1), resume parent at target_pc, update stack_top & ctx.
-        try a.subRegImm32(.r11, 1);
-        try a.movMemReg32(.r8, abi.vm_depth_off, .r11);
+        // kR0C: resume common ancestor `r10` at target_pc, update stack_top & ctx.
+        const anc = gm.ancestorProto();
         try a.movMemImm32(.r10, abi.frame_pc_off, target_pc);
         try a.movRegMem(.rcx, .r10, abi.frame_base_off);
         try a.movMemReg(.r9, @offsetOf(Ctx, "base"), .rcx);
-        try a.addRegImm32(.rcx, @intCast(gm.caller_proto.num_registers));
+        try a.addRegImm32(.rcx, @intCast(anc.num_registers));
         try a.movMemReg(.r8, abi.vm_stack_top_off, .rcx);
-        try a.movRegImm64(.rcx, @bitCast(@as(u64, @intFromPtr(gm.caller_proto))));
+        try a.movRegImm64(.rcx, @bitCast(@as(u64, @intFromPtr(anc))));
         try a.movMemReg(.r9, @offsetOf(Ctx, "proto"), .rcx);
         try a.movRegMem(.rcx, .r10, abi.frame_closure_off);
         try a.movMemReg(.r9, @offsetOf(Ctx, "closure"), .rcx);
@@ -1724,7 +1787,7 @@ pub fn emitInlineGlueMove(
         try a.movMemReg32(.r8, abi.vm_region_depth_off, .r11);
         try a.movMemReg(.r8, abi.vm_region_call_seq_off, .rcx);
         try a.movByteMemImm(.r8, abi.vm_region_valid_off, 1);
-        // rdi/rsi already point to caller_base.
+        // rdi/rsi already point to ancestor_base.
     }
 }
 

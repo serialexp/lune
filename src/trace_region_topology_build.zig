@@ -537,7 +537,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             const t = view.traceById(tid) orelse continue;
             if (t.code.glue) |gm| {
                 has_glue = true;
-                if (gm.call == null) all_glues_1r1c = false;
+                if (!gm.is1R1C()) all_glues_1r1c = false;
             }
         }
         comp_pcs.clearRetainingCapacity();

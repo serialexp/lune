@@ -211,32 +211,75 @@ pub const continuationReachesEnclosingBackEdge = @import("trace_exit_attach.zig"
 /// first instruction is the outer body. A no-op (one optional read) when
 /// nothing is pending — the common case. On allocator OOM the arm is dropped
 /// (recording simply doesn't start; tier-0 is unaffected).
-/// Doc 87 Phase 1: highest-hit cached glue trace at `(proto, post_pc)` whose
-/// caller pin matches `(caller_proto, caller_resume_pc, ret_dest, ret_count)`.
+/// Doc 87 Phase 1/5b: highest-hit cached glue trace at `(proto, post_pc)` whose
+/// full pop-chain caller pin (`pops[0..pop_count]`) matches the live `frames`.
 pub fn findMatchingGlueTrace(
     self: *const TraceState,
     proto: *const Proto,
     post_pc: u32,
-    caller_proto: *const Proto,
-    caller_resume_pc: u32,
-    ret_dest: u16,
-    ret_count: u16,
+    frames: anytype,
 ) ?*Trace {
+    const depth = frames.len;
+    if (depth < 2) return null;
     var best: ?*Trace = null;
     var best_hits: u64 = 0;
     var it = self.registry.tracesAt(.{ .proto = proto, .pc = post_pc, .proto_id = proto.id });
     while (it.next()) |t| {
         const gm = t.code.glue orelse continue;
-        if (gm.caller_proto != caller_proto or
-            gm.caller_resume_pc != caller_resume_pc or
-            gm.ret_dest != ret_dest or
-            gm.ret_count != ret_count) continue;
+        if (depth < @as(usize, gm.pop_count) + 1) continue;
+        var matched = true;
+        var pi: usize = 0;
+        while (pi < gm.pop_count) : (pi += 1) {
+            const f = frames[depth - 1 - pi];
+            const p = frames[depth - 2 - pi];
+            const pop = gm.pops[pi];
+            if (p.closure.proto != pop.parent_proto or
+                @as(u32, @intCast(p.pc)) != pop.parent_resume_pc or
+                f.ret_dest != pop.ret_dest or
+                f.ret_count != pop.ret_count)
+            {
+                matched = false;
+                break;
+            }
+        }
+        if (!matched) continue;
         if (best == null or t.hit_count > best_hits) {
             best = t;
             best_hits = t.hit_count;
         }
     }
     return best;
+}
+
+/// Check whether any cached glue trace at `(proto, post_pc)` already matches
+/// the live pop chain `pops[0..pop_count]`.
+fn hasMatchingGlueForPops(
+    self: *const TraceState,
+    proto: *const Proto,
+    post_pc: u32,
+    pops: []const trace_mod.GluePop,
+) bool {
+    var it = self.registry.tracesAt(.{ .proto = proto, .pc = post_pc, .proto_id = proto.id });
+    while (it.next()) |t| {
+        const gm = t.code.glue orelse continue;
+        if (gm.pop_count > pops.len) continue;
+        var matched = true;
+        var pi: usize = 0;
+        while (pi < gm.pop_count) : (pi += 1) {
+            const a = gm.pops[pi];
+            const b = pops[pi];
+            if (a.parent_proto != b.parent_proto or
+                a.parent_resume_pc != b.parent_resume_pc or
+                a.ret_dest != b.ret_dest or
+                a.ret_count != b.ret_count)
+            {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
 }
 
 /// Doc 87 Phase 1: whether any glue trace (for any caller) is cached at `(proto, post_pc)`.
@@ -262,30 +305,25 @@ pub fn maybeArmGlue(
     if (exit_instr == std.math.maxInt(u32)) return;
     if (!failed.code.isGlueSeed(exit_instr)) return;
     if (self.rec.active or self.pending_exit_anchor != null) return;
-    if (ctx.caller_proto.is_vararg or !ctx.frame_ctl_ok or ctx.open_upvals) return;
-    if (ctx.ret_count == bytecode.all_results) return;
-    if (!@import("trace_exit_attach.zig").callerReachesGlueTarget(ctx.caller_proto, ctx.caller_resume_pc)) return;
-    const shift: u16 = ctx.caller_proto.num_registers;
-    if (ctx.callee_base != ctx.caller_base + shift) return;
-    const total_regs: u32 = @as(u32, shift) + proto.num_registers;
+    if (ctx.pop_count == 0 or !ctx.frame_ctl_ok or ctx.open_upvals) return;
+    const pops = ctx.pops[0..ctx.pop_count];
+    if (!@import("trace_exit_attach.zig").ancestorChainReachesGlueTarget(pops)) return;
+    const total_regs: u32 = @as(u32, ctx.reserved_shift) + proto.num_registers;
     if (total_regs > std.math.maxInt(u16)) return;
     const cont_pc: u32 = if (failed.code.isNumericForLoopDoneGuard(exit_instr))
         guardExitPc(failed.code.instrs[exit_instr]) orelse return
     else
         failed.code.exitResumePc(exit_instr) orelse return;
     const key = AnchorKey{ .proto = proto, .pc = cont_pc, .proto_id = proto.id };
-    if (self.findMatchingGlueTrace(proto, cont_pc, ctx.caller_proto, ctx.caller_resume_pc, ctx.ret_dest, ctx.ret_count) != null)
-        return;
+    if (hasMatchingGlueForPops(self, proto, cont_pc, pops)) return;
     if (self.countTracesAt(key) >= self.config.max_traces_per_anchor) return;
     if (self.recordingBarred(key)) return;
     self.glue_stats.wants +|= 1;
-    self.dbg("glue-arm: pending at {s}:{d} caller={s}:{d}", .{ proto.name, cont_pc, ctx.caller_proto.name, ctx.caller_resume_pc });
+    self.dbg("glue-arm: pending at {s}:{d} caller={s}:{d} avail_pops={d}", .{ proto.name, cont_pc, pops[0].parent_proto.name, pops[0].parent_resume_pc, ctx.pop_count });
     self.pending_glue = .{
-        .caller_proto = ctx.caller_proto,
-        .caller_resume_pc = ctx.caller_resume_pc,
-        .caller_base_shift = shift,
-        .ret_dest = ctx.ret_dest,
-        .ret_count = ctx.ret_count,
+        .pops = ctx.pops,
+        .pop_count = ctx.pop_count,
+        .reserved_shift = ctx.reserved_shift,
         .callee_call_seq = ctx.callee_call_seq,
     };
     self.pending_exit_src = ctx.exit_src;
@@ -312,17 +350,16 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
         if (call_seq) |seq| {
             if (seq != g.callee_call_seq) return;
         }
-        const total_regs: u16 = g.caller_base_shift + proto.num_registers;
+        const total_regs: u16 = g.reserved_shift + proto.num_registers;
         if (!self.startRecording(key, total_regs)) return;
-        self.rec.base_off = g.caller_base_shift;
-        self.rec.anchor_abs_base = self.pending_anchor_base - g.caller_base_shift;
+        self.rec.base_off = g.reserved_shift;
+        self.rec.anchor_abs_base = self.pending_anchor_base - g.reserved_shift;
         self.rec.kind = .glue;
-        self.rec.glue_caller_proto = g.caller_proto;
-        self.rec.glue_caller_resume_pc = g.caller_resume_pc;
-        self.rec.glue_caller_base_shift = g.caller_base_shift;
-        self.rec.glue_ret_dest = g.ret_dest;
-        self.rec.glue_ret_count = g.ret_count;
-        self.rec.returned_to_caller = false;
+        self.rec.glue_avail_pops = g.pops;
+        self.rec.glue_avail_pop_count = g.pop_count;
+        self.rec.glue_reserved_shift = g.reserved_shift;
+        self.rec.glue_pops_used = 0;
+        self.rec.glue_unused_shift = 0;
         self.rec.side_src = src;
         return;
     }
@@ -1562,6 +1599,12 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, al
     // unpublished exit never reaches the adapter's silent check.
     if (link.kind == .exit_side and !compiled.exitSidePublished(link.slot_index)) return null;
 
+    if (link.parent.code.glue) |gm| {
+        if (!gm.is1R1C()) return null;
+    }
+    if (link.child.code.glue) |gm| {
+        if (!gm.is1R1C()) return null;
+    }
     const child_compiled = switch (link.child.native) {
         .compiled => |*c| c,
         else => return null,

@@ -161,29 +161,54 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         });
     }
     const glue_meta: ?code_mod.GlueMeta = if (@hasField(@TypeOf(rec.*), "glue_meta")) rec.glue_meta else null;
+    const glue_unused_shift: u16 = if (@hasField(@TypeOf(rec.*), "glue_unused_shift")) rec.glue_unused_shift else 0;
     const flush_limit: usize = if (glue_meta) |gm| gm.flushLimit() else rec.anchor_num_registers;
-    const slot_bound: usize = @max(@as(usize, rec.anchor_num_registers), flush_limit);
-    // Doc 87 Phase 1: when a 1R1C glue trace's new callee is wider than the old
-    // callee, shift synthetic seed slots (`>= anchor_num_registers`, never
-    // in-window `upvalue_slot_alias` slots) above `slot_bound` so entry seeds
-    // and new-callee φ writebacks are strictly disjoint.
-    if (glue_meta != null and slot_bound > rec.anchor_num_registers and rec.input_seeds.items.len != 0) {
-        const delta: u16 = @intCast(slot_bound - rec.anchor_num_registers);
-        const orig_limit: u16 = rec.anchor_num_registers;
+    const orig_limit: u16 = rec.anchor_num_registers;
+    const actual_anchor_nreg: u16 = if (glue_meta != null) orig_limit - glue_unused_shift else orig_limit;
+    const slot_bound: usize = @max(@as(usize, actual_anchor_nreg), flush_limit);
+    // Doc 87 Phase 1/5b: rebase recorded slots for a Shape A glue trace.
+    // Real frame slots (`< orig_limit`) strip `glue_unused_shift` (unused
+    // reserved ancestor prefix); synthetic input seed slots (`>= orig_limit`)
+    // relocate to `>= slot_bound` so entry seeds and pushed-frame φ writebacks
+    // stay strictly disjoint.
+    if (glue_meta != null and (glue_unused_shift != 0 or slot_bound != orig_limit)) {
+        const seed_delta: i32 = @as(i32, @intCast(slot_bound)) - @as(i32, orig_limit);
+        const Rebase = struct {
+            inline fn slot(v: u16, orig: u16, unused: u16, sdelta: i32) u16 {
+                if (v < orig) {
+                    std.debug.assert(v >= unused);
+                    return v - unused;
+                }
+                return @intCast(@as(i32, v) + sdelta);
+            }
+        };
         for (rec.input_seeds.items) |*seed| {
-            if (seed.kind != .upvalue_slot_alias and seed.slot >= orig_limit) seed.slot += delta;
-            if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell) and
-                seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR and seed.callee_slot >= orig_limit)
-                seed.callee_slot += delta;
-            if (seed.kind == .hash_cell and seed.table_reg >= orig_limit) seed.table_reg += delta;
+            seed.slot = Rebase.slot(seed.slot, orig_limit, glue_unused_shift, seed_delta);
+            if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
+                seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
+            {
+                seed.callee_slot = Rebase.slot(seed.callee_slot, orig_limit, glue_unused_shift, seed_delta);
+            }
+            if (seed.kind == .hash_cell) {
+                seed.table_reg = Rebase.slot(seed.table_reg, orig_limit, glue_unused_shift, seed_delta);
+            }
         }
         for (rec.instrs.items) |*ins| {
-            if ((ins.op == .slot_load or ins.op == .uref or ins.op == .href) and ins.aux >= orig_limit) {
-                ins.aux += delta;
+            if (ins.op == .slot_load or ins.op == .uref or (ins.op == .href and ins.aux >= 0)) {
+                const raw: u16 = @intCast(ins.aux);
+                ins.aux = @intCast(Rebase.slot(raw, orig_limit, glue_unused_shift, seed_delta));
+            } else if (ins.op == .uvload) {
+                var ua = ir.UvloadAux.decode(ins.aux);
+                ua.window = @intCast(actual_anchor_nreg);
+                ins.aux = ua.encode();
+            } else if (ins.op == .guard_uvslot) {
+                var ua = ir.UvslotAux.decode(ins.aux);
+                ua.slot = @intCast(Rebase.slot(ua.slot, orig_limit, glue_unused_shift, seed_delta));
+                ins.aux = ua.encode();
             }
         }
         for (rec.entry_slots.items) |*es| {
-            if (es.* >= orig_limit) es.* += delta;
+            es.* = Rebase.slot(es.*, orig_limit, glue_unused_shift, seed_delta);
         }
     }
 
@@ -192,9 +217,9 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     const live = phiLiveRow(rec, &live_buf);
     var glue_caller_live: ?[]const u64 = null;
     if (glue_meta) |gm| {
-        const cp = gm.caller_proto;
+        const cp = gm.ancestorProto();
         if (cp.maskable and cp.reg_live.available()) {
-            const rpc: u32 = if (gm.call) |gcall| gcall.call_pc + 1 else rec.link_target.?;
+            const rpc: u32 = if (gm.push_count > 0) gm.pushes[0].call_pc + 1 else rec.link_target.?;
             if (rpc < cp.code.len) {
                 const row = live_buf[0..cp.reg_live.words];
                 @memcpy(row, cp.reg_live.row(rpc));
@@ -202,22 +227,27 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             }
         }
     }
-    for (rec.reg_map, 0..) |s, slot| {
+    const phi_start: usize = if (glue_meta != null) glue_unused_shift else 0;
+    const phi_end: usize = @min(rec.reg_map.len, phi_start + flush_limit);
+    var map_slot: usize = phi_start;
+    while (map_slot < phi_end) : (map_slot += 1) {
+        const s = rec.reg_map[map_slot];
         if (s.state != .def) continue;
-        if (slot >= flush_limit) continue;
+        const out_slot: u16 = @intCast(map_slot - phi_start);
         if (glue_meta) |gm| {
-            if (slot < gm.caller_base_shift) {
-                const is_callee_slot = if (gm.call) |gcall| slot == gcall.callee_slot else false;
-                if (!is_callee_slot and !phiWritebackKept(rec, @intCast(slot), glue_caller_live)) continue;
+            const anc_nreg: u16 = gm.ancestorProto().num_registers;
+            if (out_slot < anc_nreg) {
+                const is_callee_slot = gm.push_count > 0 and out_slot == gm.pushes[0].callee_slot;
+                if (!is_callee_slot and !phiWritebackKept(rec, out_slot, glue_caller_live)) continue;
             }
-            // New-callee slots (`caller_base_shift .. flush_limit`) are ALL kept
-            // so the new callee's window initializes byte-identically to enterCallee.
+            // Pushed-callee slots (`anc_nreg .. flush_limit`) are ALL kept
+            // so every pushed window initializes byte-identically to enterCallee.
         } else {
-            if (!phiWritebackKept(rec, @intCast(slot), live)) continue;
+            if (!phiWritebackKept(rec, out_slot, live)) continue;
         }
         const steady_phi: Ref = if (rec.peel) |p| blk: {
-            if (slot < p.slots.len) {
-                if (p.slots[slot].phi_ref) |pr| break :blk pr;
+            if (map_slot < p.slots.len) {
+                if (p.slots[map_slot].phi_ref) |pr| break :blk pr;
             }
             break :blk 0;
         } else 0;
@@ -225,7 +255,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             .op = .phi,
             .a = steady_phi,
             .b = s.ref,
-            .aux = @intCast(slot),
+            .aux = @intCast(out_slot),
             .ty = rec.instrs.items[s.ref].ty,
         });
     }
@@ -263,7 +293,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     var exit_by_ord: []ir.SnapIdx = &.{};
     errdefer if (exit_owned) |o| o.deinit(gpa);
     errdefer if (exit_by_ord.len != 0) gpa.free(exit_by_ord);
-    if (!rec.precise and rec.peel == null and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
+    if (glue_meta == null and !rec.precise and rec.peel == null and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
         if (rec.snap_builder.finalize(gpa)) |o| {
             if (gpa.dupe(ir.SnapIdx, rec.exit_snap_by_ord.items)) |m| {
                 exit_owned = o;

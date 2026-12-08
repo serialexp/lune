@@ -224,6 +224,9 @@ pub const InputSeed = struct {
     /// re-resolve the cell and decline the entry unless it equals the pointer
     /// the class's writer seed (same `slot`, earlier in the array) produced.
     verify: bool = false,
+    /// Doc 87 Phase 5b: for `.caller_upvalue`, 1-based ancestor distance from
+    /// the initial glue callee (`1` = `frames[depth - 2]`, `2` = `frames[depth - 3]`, ...).
+    caller_depth: u8 = 1,
 };
 
 /// Doc 22 §B.1: the per-VM native seeding context. A seeded trace's entry
@@ -497,38 +500,67 @@ pub fn needsUpvalueDisjointCheck(inputs: []const InputSeed) bool {
     return classes > 1 or (classes > 0 and snapshots > 0);
 }
 
-/// Doc 87 Phase 1 (1R1C): frame-rewrite details for a Shape A glue trace
-/// that returns to its caller and enters a new callee's loop.
-pub const GlueCall = struct {
-    /// Caller bytecode PC of the `.call` instruction (freeze `parent.pc = call_pc + 1`).
-    call_pc: u32,
-    /// Caller register slot (`< caller_base_shift`) holding the new callee's `*Closure`.
-    callee_slot: u16,
-    /// Return wiring for the new callee frame (`call.a`, `call.c`).
+pub const MAX_GLUE_POPS: usize = 4;
+pub const MAX_GLUE_PUSHES: usize = trace_types.MAX_INLINE_DEPTH;
+
+/// Doc 87 Phase 5b: one frame popped by a Shape A glue trace, ordered from the
+/// initial callee (`pops[0]`) down to the lowest common ancestor (`pops[pop_count - 1]`).
+pub const GluePop = struct {
+    parent_proto: *const bytecode.Proto,
+    parent_resume_pc: u32,
     ret_dest: u16,
     ret_count: u16,
+    /// `parent_proto.num_registers` (adjacency distance `frame.base - parent.base`).
+    shift: u16,
 };
 
-/// Doc 87 Phase 1: Shape A cross-frame glue trace metadata. Present iff
-/// this trace starts at a callee loop's exit, leaves that frame via `ret`,
-/// and links into a loop root in the caller (`call == null`, `1R0C`) or a
-/// new callee (`call != null`, `1R1C`). Every slot in the trace is
-/// addressed relative to `caller_base = callee_base - caller_base_shift`.
-pub const GlueMeta = struct {
-    caller_proto: *const bytecode.Proto,
-    caller_resume_pc: u32,
-    caller_base_shift: u16,
+/// Doc 87 Phase 1/5b: one frame pushed by a Shape A glue trace from the common
+/// ancestor up toward the target loop.
+pub const GlueCall = struct {
+    /// Callee proto pushed by this call.
+    callee_proto: *const bytecode.Proto,
+    /// Caller bytecode PC of the `.call` instruction (freeze `parent.pc = call_pc + 1`).
+    call_pc: u32,
+    /// Ancestor-base-relative register slot holding this call's `*Closure`.
+    callee_slot: u16,
+    /// Return wiring for the pushed frame (`call.a`, `call.c`, relative to its immediate caller).
     ret_dest: u16,
     ret_count: u16,
-    target_proto: *const bytecode.Proto,
-    call: ?GlueCall = null,
+    /// Ancestor-base-relative register window start of the pushed frame.
+    base_off: u16,
+};
 
-    /// Upper bound on slots flushed by `.phi` writebacks (caller-base-relative).
+/// Doc 87 Phase 1/5b: Shape A cross-frame glue trace metadata (`kR mC`,
+/// `1 <= pop_count <= MAX_GLUE_POPS`, `0 <= push_count <= MAX_GLUE_PUSHES`).
+/// Every slot in the trace is addressed relative to `ancestor_base =
+/// callee_base - total_pop_shift`.
+pub const GlueMeta = struct {
+    pops: [MAX_GLUE_POPS]GluePop = undefined,
+    pop_count: u8 = 0,
+    pushes: [MAX_GLUE_PUSHES]GlueCall = undefined,
+    push_count: u8 = 0,
+    /// Sum of `pops[0..pop_count].shift`: initial callee base minus common ancestor base.
+    total_pop_shift: u16,
+    /// Target loop frame base minus common ancestor base (`0` when `push_count == 0`).
+    target_base_shift: u16,
+    target_proto: *const bytecode.Proto,
+
+    pub inline fn ancestorProto(self: *const GlueMeta) *const bytecode.Proto {
+        return self.pops[self.pop_count - 1].parent_proto;
+    }
+
+    pub inline fn is1R1C(self: *const GlueMeta) bool {
+        return self.pop_count == 1 and self.push_count == 1;
+    }
+
+    /// Upper bound on slots flushed by `.phi` writebacks (ancestor-base-relative).
     pub inline fn flushLimit(self: GlueMeta) u16 {
-        return if (self.call != null)
-            self.caller_base_shift + self.target_proto.num_registers
-        else
-            self.caller_base_shift;
+        return self.target_base_shift + self.target_proto.num_registers;
+    }
+
+    /// Upper bound on slots addressed across initial callee and pushed target frames.
+    pub inline fn entrySlotBound(self: GlueMeta, initial_callee_nreg: u16) u16 {
+        return @max(self.total_pop_shift + initial_callee_nreg, self.flushLimit());
     }
 };
 

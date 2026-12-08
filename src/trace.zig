@@ -137,6 +137,8 @@ pub const contAnchorPc = trace_code.contAnchorPc;
 pub const NativeSeedCtx = trace_code.NativeSeedCtx;
 pub const TOUCHED_CAP = trace_code.TOUCHED_CAP;
 pub const FrameMotionAbi = trace_code.FrameMotionAbi;
+pub const MAX_GLUE_POPS = trace_code.MAX_GLUE_POPS;
+pub const GluePop = trace_code.GluePop;
 
 pub const Ref = trace_ir.Ref;
 pub const ObsType = trace_ir.ObsType;
@@ -951,24 +953,20 @@ pub const LleaveState = struct {
 /// `maybeStartContinuationWithSeq`, and cleared whenever
 /// `setPendingExitAnchor(null)` runs.
 pub const PendingGlue = struct {
-    caller_proto: *const Proto,
-    caller_resume_pc: u32,
-    caller_base_shift: u16,
-    ret_dest: u16,
-    ret_count: u16,
-    callee_call_seq: u64,
+    pops: [trace_code.MAX_GLUE_POPS]trace_code.GluePop = undefined,
+    pop_count: u8 = 0,
+    reserved_shift: u16 = 0,
+    callee_call_seq: u64 = 0,
 };
 
-/// Doc 87 Phase 1: live caller/callee frame facts passed from tier-0 to
-/// `maybeArmGlue` at a numeric-`for` loop-done exit.
+/// Doc 87 Phase 1/5b: live ancestor-chain & callee frame facts passed from
+/// tier-0 to `maybeArmGlue` at a loop-done exit.
 pub const GlueArmCtx = struct {
-    caller_proto: *const Proto,
-    caller_resume_pc: u32,
-    caller_base: usize,
+    pops: [trace_code.MAX_GLUE_POPS]trace_code.GluePop = undefined,
+    pop_count: u8 = 0,
+    reserved_shift: u16 = 0,
     callee_base: usize,
     callee_call_seq: u64,
-    ret_dest: u16,
-    ret_count: u16,
     frame_ctl_ok: bool,
     open_upvals: bool,
     exit_src: ?ExitKey = null,
@@ -4828,15 +4826,16 @@ pub const TraceState = struct {
         if (t.code.isGlue()) {
             self.glue_stats.recordings +|= 1;
             if (t.code.glue) |gm| {
-                self.dbg("glue-commit: trace={d} anchor={s}:{d} caller={s}:{d} target={s}:{d} call={}", .{
+                self.dbg("glue-commit: trace={d} anchor={s}:{d} ancestor={s}:{d} target={s}:{d} {d}R{d}C", .{
                     t.id,
                     t.code.anchor.proto.name,
                     t.code.anchor.pc,
-                    gm.caller_proto.name,
-                    gm.caller_resume_pc,
+                    gm.ancestorProto().name,
+                    gm.pops[gm.pop_count - 1].parent_resume_pc,
                     gm.target_proto.name,
                     t.code.instrs[t.code.instrs.len - 1].aux,
-                    gm.call != null,
+                    gm.pop_count,
+                    gm.push_count,
                 });
             }
         } else if (self.glue_waiting.items.len != 0) {
@@ -4965,12 +4964,13 @@ pub const writeIrInstr = trace_ir.writeIrInstr;
 pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
     try w.print("trace {s}:{d}", .{ t.code.anchor.proto.name, t.code.anchor.pc });
     if (t.code.glue) |gm| {
-        try w.print("  [glue caller={s}:{d} shift={d} -> {s} {s}]", .{
-            gm.caller_proto.name,
-            gm.caller_resume_pc,
-            gm.caller_base_shift,
+        try w.print("  [glue caller={s}:{d} shift={d} -> {s} {d}R{d}C]", .{
+            gm.ancestorProto().name,
+            gm.pops[gm.pop_count - 1].parent_resume_pc,
+            gm.total_pop_shift,
             gm.target_proto.name,
-            if (gm.call != null) "1R1C" else "1R0C",
+            gm.pop_count,
+            gm.push_count,
         });
     }
     try w.writeAll("  entry=[");

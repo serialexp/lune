@@ -569,7 +569,9 @@ pub fn continuationReachesReturn(proto: *const Proto, start_pc: u32) bool {
 /// `ret`/`ret_close`/`halt`. Prevents arming doomed 2-return glue recordings
 /// (e.g. a thin wrapper or a `ret_close` frame) that would only abort at the
 /// caller's return and starve the caller's own `.cont` continuation.
-pub fn callerReachesGlueTarget(caller_proto: *const Proto, caller_resume_pc: u32) bool {
+const CallerScanResult = enum { target, ret_out, dead };
+
+fn scanCallerForGlueTarget(caller_proto: *const Proto, caller_resume_pc: u32) CallerScanResult {
     const start: usize = @intCast(caller_resume_pc);
     const scan_limit: usize = @min(caller_proto.code.len, start + 128);
     var pc: usize = start;
@@ -577,27 +579,51 @@ pub fn callerReachesGlueTarget(caller_proto: *const Proto, caller_resume_pc: u32
     while (pc < scan_limit) : (pc += 1) {
         const ins = caller_proto.code[pc];
         switch (ins.op) {
-            .for_prep, .for_loop, .jfor_loop, .loop, .jloop, .tfor_prep, .tfor_loop, .call => return true,
+            .for_prep, .for_loop, .jfor_loop, .loop, .jloop, .tfor_prep, .tfor_loop, .call => return .target,
             .jmp => {
                 const target = @as(i64, @intCast(pc)) + 1 + ins.aux;
-                if (target < @as(i64, @intCast(pc)) and target <= @as(i64, @intCast(start))) return true;
+                if (target < @as(i64, @intCast(pc)) and target <= @as(i64, @intCast(start))) return .target;
                 if (target > @as(i64, @intCast(pc))) {
                     const t: usize = @intCast(target);
                     if (t > furthest_skip) furthest_skip = t;
                 }
             },
-            .ret, .ret_close, .halt => {
-                if (pc >= furthest_skip) return false;
+            .ret => {
+                if (pc >= furthest_skip) return .ret_out;
+            },
+            .ret_close, .halt => {
+                if (pc >= furthest_skip) return .dead;
             },
             else => {
                 if (bytecode.condBranchOf(ins, pc)) |cb| {
-                    if (cb.target < @as(i64, @intCast(pc)) and cb.target <= @as(i64, @intCast(start))) return true;
+                    if (cb.target < @as(i64, @intCast(pc)) and cb.target <= @as(i64, @intCast(start))) return .target;
                     if (cb.target > @as(i64, @intCast(pc))) {
                         const t: usize = @intCast(cb.target);
                         if (t > furthest_skip) furthest_skip = t;
                     }
                 }
             },
+        }
+    }
+    return .dead;
+}
+
+pub fn callerReachesGlueTarget(caller_proto: *const Proto, caller_resume_pc: u32) bool {
+    return scanCallerForGlueTarget(caller_proto, caller_resume_pc) == .target;
+}
+
+/// Doc 87 Phase 5b: whether the poppable ancestor chain `pops` can reach a
+/// glue target (loop or call) within `pops.len` returns. Allows thin wrappers
+/// (e.g. `tick` / `AtAv`) whose post-call code immediately executes `ret` to
+/// continue scanning in the next poppable ancestor.
+pub fn ancestorChainReachesGlueTarget(pops: []const trace_code.GluePop) bool {
+    for (pops, 0..) |pop, i| {
+        switch (scanCallerForGlueTarget(pop.parent_proto, pop.parent_resume_pc)) {
+            .target => return true,
+            .ret_out => {
+                if (i + 1 >= pops.len) return false;
+            },
+            .dead => return false,
         }
     }
     return false;
