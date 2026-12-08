@@ -193,7 +193,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     if (heap == null) {
         for (t.instrs) |ins| {
             switch (ins.op) {
-                .guard_gc, .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub => return null,
+                .guard_gc, .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => return null,
                 // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (A
                 // precise body always carries the eager guard_gc too, so this
                 // row is belt on top of that suspender.)
@@ -1611,7 +1611,37 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // Doc 24 D4/c3: the snew class — mid-body callouts into the shared
             // `stralloc` shims (which run THE SAME cores as tier-0). Side-exit
             // on null (OOM or the collapsed tier-0 raise).
-            .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat, .sgsub => try emitSnewCallout(a, alloc, heap.?, ins, i, exit_labels),
+            .sfmt_arg => {
+                const slot_addr = @intFromPtr(&heap.?.fmt_args[ins.b]);
+                switch (kinds[ins.a]) {
+                    .float => {
+                        try floatOperandToXmm(a, XMM_SCRATCH0, placeOfRef(alloc, ins.a), .float);
+                        try a.movRegImm64(.rcx, @bitCast(@as(u64, slot_addr)));
+                        try a.movByteMemImm(.rcx, VALUE_TAG_OFF, TAG_FLOAT);
+                        try a.movsdMemReg(.rcx, VALUE_PAYLOAD_OFF, XMM_SCRATCH0);
+                    },
+                    .nil => {
+                        try a.movRegImm64(.rcx, @bitCast(@as(u64, slot_addr)));
+                        try a.movByteMemImm(.rcx, VALUE_TAG_OFF, TAG_NIL);
+                        try a.xorRegReg(.rax, .rax);
+                        try a.movMemReg(.rcx, VALUE_PAYLOAD_OFF, .rax);
+                    },
+                    .int, .bool, .heap, .ptr => |k| {
+                        try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
+                        try a.movRegImm64(.rcx, @bitCast(@as(u64, slot_addr)));
+                        const tag: u8 = switch (k) {
+                            .int => TAG_INT,
+                            .bool => TAG_BOOL,
+                            .heap, .ptr => TAG_HEAP,
+                            else => unreachable,
+                        };
+                        try a.movByteMemImm(.rcx, VALUE_TAG_OFF, tag);
+                        try a.movMemReg(.rcx, VALUE_PAYLOAD_OFF, .rax);
+                    },
+                    else => unreachable,
+                }
+            },
+            .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat, .sgsub, .sfmt => try emitSnewCallout(a, alloc, heap.?, ins, i, exit_labels),
             .tbounds => {
                 const jp_addr = @intFromPtr(&heap.?.join_parts);
                 try a.movRegImm64(.rcx, @bitCast(@as(u64, jp_addr)));

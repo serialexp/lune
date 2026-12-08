@@ -955,6 +955,10 @@ pub const IrOp = enum(u8) {
     tconcat,
     /// `string.gsub(s, pat, repl)` — `a` = subject, `b` = pattern, `aux` = repl (string or table) → string (alloc); count in `match_scratch[0]`. Wire ordinal 128.
     sgsub,
+    /// Stage argument `a` into `heap.fmt_args[b]` (`b` = immediate slot `0..fmt_max-1`) for `sfmt`. Produces no value. Wire ordinal 129.
+    sfmt_arg,
+    /// `string.format(fmt, ...)` — `a` = fmt string, `b` = nargs int ref → string (alloc). Wire ordinal 130.
+    sfmt,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1315,7 +1319,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
         .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => true,
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot => true,
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub => true,
+        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
         .tnew, .tset => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
@@ -1418,7 +1422,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),
         // Projections: match ref + slot immediate.
-        .scap_int, .scap_str => try w.print("%{d}  [{d}]", .{ ins.a, ins.b }),
+        .scap_int, .scap_str, .sfmt_arg => try w.print("%{d}  [{d}]", .{ ins.a, ins.b }),
         .str2num_i, .str2num_f => try w.print("%{d}", .{ins.a}),
         .sgm_setpos => try w.print("%{d}  pos=%{d}", .{ ins.a, ins.b }),
         // Closed-cell upvalue access (doc 43 P5): uref renders its seed slot,

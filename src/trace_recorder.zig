@@ -6448,6 +6448,7 @@ pub const RecordingSession = struct {
             .codes_iter => try self.recBCodesIter(eff, regs),
             .table_concat => try self.recTableConcat(eff, regs),
             .gsub => try self.recBSGsub(eff, regs),
+            .format => try self.recBSFormat(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -6639,7 +6640,7 @@ pub const RecordingSession = struct {
     /// string-typed results by construction.
     pub fn isProvenStringRef(self: *const RecordingSession, r: Ref) bool {
         return switch (self.instrs.items[@intCast(r)].op) {
-            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat, .sgsub => true,
+            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat, .sgsub, .sfmt => true,
             // Doc 30: an interned capture span is a string by construction.
             .scap_str => true,
             else => false,
@@ -8370,6 +8371,60 @@ pub const RecordingSession = struct {
         if (instr.c >= 1) self.setReg(instr.a, rstr);
         if (instr.c >= 2) self.setReg(instr.a + 1, rcnt.?);
         var k: u16 = 2;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
+    /// Record `string.format(fmt, ...)` via inline `sfmt_arg` staging + `sfmt`
+    /// (`emitAlloc`, `guard_gc` budget = 1). Admits up to `gc.fmt_max` args of
+    /// scalar/string types (int, float, bool, nil, string); tables/objects and
+    /// format errors decline cleanly to tier-0.
+    pub fn recBSFormat(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        const nargs: usize = instr.b - 1;
+        if (nargs > gc.fmt_max) return self.abort(.cross_frame);
+
+        const fmt_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vfmt = regs.get(fmt_slot);
+        if (!isStringValue(vfmt)) return self.abort(.bad_type);
+
+        // Pre-validate every argument's observed type before emitting anything.
+        for (0..nargs) |idx| {
+            const av = regs.get(@intCast(@as(usize, instr.a) + 2 + idx));
+            if (!(av.isInt() or av.isFloat() or av.isBool() or av.isNil() or isStringValue(av)))
+                return self.abort(.bad_type);
+        }
+
+        try self.guardBuiltinCallee(instr.a, .format);
+        const rfmt = try self.refOf(fmt_slot);
+        try self.pinString(rfmt, .a1);
+
+        var arg_refs: [gc.fmt_max]Ref = undefined;
+        for (0..nargs) |idx| {
+            const slot: u16 = @intCast(@as(usize, instr.a) + 2 + idx);
+            const av = regs.get(slot);
+            var r = try self.refOf(slot);
+            if (av.isInt() or av.isFloat()) {
+                try self.guardNum(r, av, .operand_type, .none);
+            } else if (isStringValue(av)) {
+                try self.pinString(r, .none);
+            } else if (av.isBool()) {
+                if (!self.boolTyped(r)) try self.guard(r, .guard_bool, .operand_type, .none);
+            } else if (av.isNil()) {
+                r = (try self.pinPrim(r, av, .none)) orelse r;
+            }
+            arg_refs[idx] = r;
+        }
+        // Emit all `sfmt_arg` stages consecutively right before `sfmt` so no
+        // guard or intervening callout can interleave with `heap.fmt_args`.
+        for (0..nargs) |idx| {
+            _ = try self.emit(.{ .op = .sfmt_arg, .a = arg_refs[idx], .b = @intCast(idx) });
+        }
+        const rn = try self.konst(Value.int(@intCast(nargs)));
+        const r = try self.emitAlloc(.{ .op = .sfmt, .a = rfmt, .b = rn, .ty = .heap });
+        if (instr.c >= 1) self.setReg(instr.a, r);
+        var k: u16 = 1;
         while (k < instr.c) : (k += 1) {
             self.setReg(instr.a + k, try self.konst(Value.nil()));
         }

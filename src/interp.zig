@@ -1812,6 +1812,7 @@ pub const Vm = struct {
             self.type_names[i] = try self.heap.internValue(name);
         }
         self.subtype_names = .{ try self.heap.internValue("integer"), try self.heap.internValue("float") };
+        self.heap.mm_tostring = self.mm.tostring;
     }
 
     /// `type(v)`'s result: the cached interned name, or a fresh intern in a
@@ -1832,6 +1833,7 @@ pub const Vm = struct {
         const smt = try self.heap.newTable();
         try smt.set(self.gpa, self.mm.index, Value.heap(&string_mod.header));
         self.string_metatable = smt;
+        self.heap.string_metatable = &smt.header;
     }
 
     /// Build a VM with **no seeded heap**: an empty heap (`next_obj_id == 0`, no

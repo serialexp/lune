@@ -9918,38 +9918,40 @@ const stitch_inspect = struct {
 
 test "doc 44 stitching: a numeric-for loop with a host call splits into a root and a continuation" {
     try util.expectProgramTuned(
-        \\local fmt = string.format
+        \\local setmt = setmetatable
         \\local function run(n)
+        \\  local t, mt = { 1, 2, 3, 4 }, {}
         \\  local acc, x = 0, 0.5
         \\  for i = 1, n do
         \\    x = x * 0.5 + i * 0.25
-        \\    local s = fmt("%d|%d", i, i * 2)
-        \\    acc = acc + #s
+        \\    local r = setmt(t, mt)
+        \\    acc = acc + #r
         \\    x = x + acc * 0.001
         \\  end
         \\  return acc, x
         \\end
         \\print(run(1000))
-    , "7341\t514.165\n", .{ .hotguard = 2, .hotloop = 4, .minstitch = 0, .inspect = stitch_inspect });
+    , "4000\t507.492\n", .{ .hotguard = 2, .hotloop = 4, .minstitch = 0, .inspect = stitch_inspect });
 }
 
 test "doc 44 stitching: two host calls in one iteration chain through two continuations" {
     try util.expectProgramTuned(
-        \\local fmt, sub = string.format, string.sub
+        \\local setmt = setmetatable
         \\local function run(n)
+        \\  local t, mt = { 1, 2 }, {}
         \\  local acc, x = 0, 1.5
         \\  for i = 1, n do
         \\    x = x * 0.5 + i
-        \\    local s = fmt("%d", i)
-        \\    x = x + #s
-        \\    local c = sub(s, 1, 2)
-        \\    acc = acc + #c
+        \\    local r1 = setmt(t, mt)
+        \\    x = x + #r1
+        \\    local r2 = setmt(r1, nil)
+        \\    acc = acc + #r2
         \\    x = x * 0.25
         \\  end
         \\  return acc, x
         \\end
         \\print(run(1000))
-    , "1991\t286.78061224489795\n", .{ .hotguard = 2, .hotloop = 4, .minstitch = 0, .inspect = stitch_inspect });
+    , "2000\t286.2448979591837\n", .{ .hotguard = 2, .hotloop = 4, .minstitch = 0, .inspect = stitch_inspect });
 }
 
 test "doc 44 stitching: the callee rebinds, the host call raises, the host call mutates what the trace read" {
@@ -9985,11 +9987,11 @@ test "doc 44 stitching: the callee rebinds, the host call raises, the host call 
 
 test "doc 44 stitching: minstitch keeps a short body in tier-0" {
     try util.expectProgramTuned(
-        \\local fmt = string.format
-        \\local acc = 0
-        \\for i = 1, 600 do acc = acc + #fmt("%d", i) end
+        \\local setmt = setmetatable
+        \\local t, mt, acc = { 1, 2 }, {}, 0
+        \\for i = 1, 600 do acc = acc + #setmt(t, mt) end
         \\print(acc)
-    , "1692\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+    , "1200\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
         fn inspect(vm: *Vm, mode: util.TraceMode) !void {
             _ = mode;
             try testing.expectEqual(@as(usize, 0), countTerminals(vm, .call_interp));

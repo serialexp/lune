@@ -101,6 +101,8 @@ pub inline fn stringUnits(len: usize) usize {
 /// The most string operands a template join keeps in `Heap.join_parts`; a
 /// longer template is not recorded (tier-0 joins any number).
 pub const join_max = 32;
+/// Maximum format arguments (past the format string) staged by recorded `string.format`.
+pub const fmt_max = 32;
 
 pub const MatchScratch = extern struct {
     /// `*const String` of the subject the last match op ran on (`scap_str`
@@ -271,6 +273,16 @@ pub const Heap = struct {
     /// natives (`table.concat`, etc.), lifting per-call ArrayList allocs out of
     /// hot loops. Plain memory: no roots, no serialization, freed in `deinit`.
     str_scratch: std.ArrayListUnmanaged(u8) = .empty,
+    /// Transient argument staging for recorded `string.format` (`sfmt_arg` →
+    /// `sfmt`). Plain memory like `join_parts`/`match_scratch`: no roots, no
+    /// serialization, valid only within the trace iteration that wrote them.
+    fmt_args: [fmt_max]Value = @splat(Value.nil()),
+    /// Mirror of `Vm.string_metatable` and `Vm.mm.tostring` so heap-only shims
+    /// (`sformatFillScratch`) can guard against a user-installed
+    /// `getmetatable("").__tostring` without importing `interp`. Not a root
+    /// (`Vm` already roots both).
+    string_metatable: ?*GcHeader = null,
+    mm_tostring: Value = Value.nil(),
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };

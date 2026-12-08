@@ -4335,4 +4335,35 @@ test "recorded string.gsub (string and table replacement) across all modes" {
     );
 }
 
+test "recorded string.format across all modes" {
+    try expectProgram(
+        \\local len_sum = 0
+        \\local last_line = ""
+        \\local last_q = ""
+        \\for i = 1, 120 do
+        \\  local s = string.format(
+        \\    "%d|%04x|%#o|%+d|% d|%-5s|%7.2f|%g|%c|%s|%s|100%%",
+        \\    i, i, i, i, i, "id", i * 0.25, i / 4, 65 + (i % 26), (i % 2 == 0), nil
+        \\  )
+        \\  local q = string.format("%q %q %q %q", "a\"b", i, i == 120, nil)
+        \\  local plain = string.format("ok%%")
+        \\  len_sum = len_sum + #s + #q + #plain
+        \\  if i == 120 then last_line, last_q = s, q end
+        \\end
+        \\-- Mid-loop format error (out-of-range %c) declines cleanly to tier-0 raise.
+        \\local ok_err = pcall(function()
+        \\  local acc = 0
+        \\  for i = 1, 80 do
+        \\    local cp = (i == 75) and -1 or 65
+        \\    acc = acc + #string.format("%c", cp)
+        \\  end
+        \\  return acc
+        \\end)
+        \\print(len_sum, last_line, last_q, ok_err)
+        \\
+    ,
+        "9238\t120|0078|0170|+120| 120|id   |  30.00|30|Q|true|nil|100%\t\"a\\\"b\" 120 true nil\tfalse\n",
+    );
+}
+
 

@@ -148,6 +148,8 @@ export const IR_OP_NAMES = [
   "tbounds", // 126 stage (lo, hi) bounds into join_parts for tconcat — a=lo, b=hi, aux=mode
   "tconcat", // 127 table.concat — a=table, b=sep (or a for ""), aux=mode ref
   "sgsub", // 128 string.gsub(s, pat, repl) — a=subject, b=pattern, aux=repl (string/table)
+  "sfmt_arg", // 129 stage argument a into heap.fmt_args[b] for sfmt
+  "sfmt", // 130 string.format(fmt, ...) — a=fmt, b=nargs
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];

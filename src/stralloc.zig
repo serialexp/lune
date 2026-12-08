@@ -350,6 +350,29 @@ pub noinline fn sgsubRuntime(
     return .ok(&r.header);
 }
 
+/// `sfmt` body: `string.format(fmt, args[0..nargs])` where `sfmt_arg` staged
+/// each argument into `heap.fmt_args[0..nargs]`. Formats into `heap.str_scratch`
+/// and interns once (≤1 `Heap.link`, budgeted by `guard_gc`). Any spec/arg
+/// error or `__tostring` metatable declines BEFORE interning so tier-0 runs
+/// `sFormat` with full metamethod and located-error support.
+pub noinline fn sfmtRuntime(heap: *gc.Heap, fmt_hdr: *object.GcHeader, nargs: i64) callconv(.c) StrResult {
+    if (nargs < 0 or nargs > gc.fmt_max) return .decline;
+    const status = string_std.sformatFillScratch(
+        heap,
+        string_mod.String.fromHeader(fmt_hdr).bytes(),
+        heap.fmt_args[0..@intCast(nargs)],
+    );
+    switch (status) {
+        .ok => {},
+        .decline => return .decline,
+        .oom => return .oom,
+    }
+    armCharge(heap);
+    defer disarmCharge(heap);
+    const r = heap.intern(heap.str_scratch.items) catch return chargeFailure(heap);
+    return .ok(&r.header);
+}
+
 // ---------------------------------------------------------------------------
 // Doc 30: the pattern-callout shims. Same shim discipline as above; the match
 // ops are allocation-free (they only write the heap's `match_scratch`),

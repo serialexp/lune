@@ -1158,15 +1158,27 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // string `a` as part `b` of the join and answers it; `sjoin`
                 // interns the `b` parts kept so far. The same shims native
                 // calls, so every tier joins through `Heap.internJoin`.
-                .sjpart, .sjoin => {
+                .sfmt_arg => {
+                    if (ctx.heap) |heap| {
+                        if (ins.b < gc.fmt_max) {
+                            heap.fmt_args[ins.b] = values[ins.a];
+                            continue;
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, values[ins.a]);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .sjpart, .sjoin, .sfmt => {
                     const sv = values[ins.a];
                     const nv = values[ins.b];
                     if (sv.isHeap() and sv.heapType() == .string and nv.isInt()) {
                         if (ctx.heap) |heap| {
-                            const r = if (ins.op == .sjpart)
-                                stralloc.sjpartRuntime(heap, sv.asHeap(), nv.asInt())
-                            else
-                                stralloc.sjoinRuntime(heap, sv.asHeap(), nv.asInt());
+                            const r = switch (ins.op) {
+                                .sjpart => stralloc.sjpartRuntime(heap, sv.asHeap(), nv.asInt()),
+                                .sjoin => stralloc.sjoinRuntime(heap, sv.asHeap(), nv.asInt()),
+                                .sfmt => stralloc.sfmtRuntime(heap, sv.asHeap(), nv.asInt()),
+                                else => unreachable,
+                            };
                             if (r.hdr()) |h| {
                                 values[i] = Value.heap(h);
                                 if (record) rec.value(i, values[i]);

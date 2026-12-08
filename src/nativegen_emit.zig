@@ -2360,7 +2360,7 @@ pub fn emitTostrCallout(
 /// decline/OOM split on this set, so it must match the emitters exactly.
 pub fn isStrAllocOp(op: trace.IrOp) bool {
     return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat, .sgsub => true,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat, .sgsub, .sfmt => true,
         else => false,
     };
 }
@@ -2428,7 +2428,7 @@ pub fn emitSnewCallout(
             try placeToReg(a, .rcx, placeOfRef(alloc, @intCast(ins.aux)));
         },
         // srep2(heap, s, n): count in rdx.
-        .srep2, .sjpart, .sjoin => try placeToReg(a, .rdx, placeOfRef(alloc, ins.b)),
+        .srep2, .sjpart, .sjoin, .sfmt => try placeToReg(a, .rdx, placeOfRef(alloc, ins.b)),
         .srev, .schar1, .supper, .slower => {},
         else => unreachable,
     }
@@ -2448,6 +2448,7 @@ pub fn emitSnewCallout(
         .slower => @intFromPtr(&stralloc.slowerRuntime),
         .tconcat => @intFromPtr(&stralloc.tconcatRuntime),
         .sgsub => @intFromPtr(&stralloc.sgsubRuntime),
+        .sfmt => @intFromPtr(&stralloc.sfmtRuntime),
         else => unreachable,
     };
     try a.subRegImm32(.rsp, 8);

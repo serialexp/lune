@@ -824,9 +824,9 @@ const SpecRead = struct {
 /// precision only where `precision_ok`. Reading every flag first and then
 /// checking the set accepts exactly what Lua's `strspn` over the allowed
 /// flags does: a disallowed flag fails either way.
-inline fn checkSpec(vm: *Vm, sr: SpecRead, allowed: u8, precision_ok: bool, span: []const u8, conv: u8) anyerror!FormatSpec {
+inline fn checkSpecRaw(sr: SpecRead, allowed: u8, precision_ok: bool) ?FormatSpec {
     if (!sr.well_formed or sr.flags & ~allowed != 0 or (sr.precision != null and !precision_ok))
-        return specError(vm, .specification, span, conv);
+        return null;
     return .{
         .minus = sr.flags & f_minus != 0,
         .zero = sr.flags & f_zero != 0,
@@ -836,6 +836,10 @@ inline fn checkSpec(vm: *Vm, sr: SpecRead, allowed: u8, precision_ok: bool, span
         .width = sr.width,
         .precision = sr.precision,
     };
+}
+
+inline fn checkSpec(vm: *Vm, sr: SpecRead, allowed: u8, precision_ok: bool, span: []const u8, conv: u8) anyerror!FormatSpec {
+    return checkSpecRaw(sr, allowed, precision_ok) orelse specError(vm, .specification, span, conv);
 }
 
 /// Read up to two digits at `fmt[i.*]` (Lua's `get2digits`); a third makes
@@ -1236,6 +1240,241 @@ fn plainText(buf: *[128]u8, v: Value) []const u8 {
     var w = io.Writer.fixed(buf);
     io.writeValue(&w, v) catch unreachable; // bounded: scalars and identity forms
     return w.buffered();
+}
+
+/// Convert `v` to an exact i64 matching `Vm.intArg` for integer format specs
+/// (int passthrough or exact integral float); returns null on non-integral or
+/// non-numeric values so the JIT shim declines cleanly to tier-0.
+inline fn fmtIntArg(v: Value) ?i64 {
+    if (v.isInt()) return v.asInt();
+    if (v.isFloat()) {
+        const f = v.asFloat();
+        if (!std.math.isFinite(f)) return null;
+        if (@trunc(f) != f) return null;
+        if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) return null;
+        return @intFromFloat(f);
+    }
+    return null;
+}
+
+/// Heap-only `string.format(fmt, args)` into `heap.str_scratch` for tier-1a and
+/// native JIT (`stralloc.sfmtRuntime`). Shares every formatting helper with
+/// `sFormat`; declines BEFORE interning on any error, numeric-string coercion,
+/// or `__tostring` metatable.
+pub fn sformatFillScratch(heap: *gc.Heap, fmt: []const u8, args: []const Value) GsubScratchStatus {
+    const out = &heap.str_scratch;
+    out.clearRetainingCapacity();
+    const gpa = heap.gpa;
+
+    var argi: usize = 0;
+    var i: usize = 0;
+    while (i < fmt.len) {
+        if (fmt[i] != '%') {
+            const next_pct = std.mem.indexOfScalarPos(u8, fmt, i, '%') orelse fmt.len;
+            out.appendSlice(gpa, fmt[i..next_pct]) catch return .oom;
+            i = next_pct;
+            continue;
+        }
+        i += 1; // consume '%'
+        if (i < fmt.len and fmt[i] == '%') {
+            out.append(gpa, '%') catch return .oom;
+            i += 1;
+            continue;
+        }
+
+        if (argi >= args.len) return .decline;
+        const arg = args[argi];
+        argi += 1;
+
+        const span_start = i;
+        var sr: SpecRead = .{};
+        while (i < fmt.len and flag_bit[fmt[i]] != 0) : (i += 1) sr.flags |= flag_bit[fmt[i]];
+        sr.width = specNumber(fmt, &i, &sr.well_formed);
+        if (i < fmt.len and fmt[i] == '.') {
+            i += 1;
+            sr.precision = specNumber(fmt, &i, &sr.well_formed);
+        }
+        while (i < fmt.len and spec_byte[fmt[i]]) : (i += 1) sr.well_formed = false;
+        const span = fmt[span_start..i];
+        if (span.len + 1 >= max_spec_len) return .decline;
+        const conv: u8 = if (i < fmt.len) fmt[i] else 0;
+        i += 1;
+
+        var nbuf: [512]u8 = undefined;
+        switch (conv) {
+            'd', 'i' => {
+                const n = fmtIntArg(arg) orelse return .decline;
+                const spec = checkSpecRaw(sr, flags_int, true) orelse return .decline;
+                const neg = n < 0;
+                const un: u64 = @bitCast(n);
+                const mag: u64 = if (neg) (~un +% 1) else un;
+                const digits = std.fmt.bufPrint(&nbuf, "{d}", .{mag}) catch unreachable;
+                emitNumeric(out, gpa, signPrefix(neg, spec), digits, spec) catch return .oom;
+            },
+            'u' => {
+                const n = fmtIntArg(arg) orelse return .decline;
+                const spec = checkSpecRaw(sr, flags_uint, true) orelse return .decline;
+                const digits = std.fmt.bufPrint(&nbuf, "{d}", .{@as(u64, @bitCast(n))}) catch unreachable;
+                emitNumeric(out, gpa, "", digits, spec) catch return .oom;
+            },
+            'o' => {
+                const n = fmtIntArg(arg) orelse return .decline;
+                const spec = checkSpecRaw(sr, flags_hex, true) orelse return .decline;
+                const digits = std.fmt.bufPrint(&nbuf, "{o}", .{@as(u64, @bitCast(n))}) catch unreachable;
+                const prefix: []const u8 = if (spec.hash and !(digits.len == 1 and digits[0] == '0')) "0" else "";
+                emitNumeric(out, gpa, prefix, digits, spec) catch return .oom;
+            },
+            'x', 'X' => {
+                const n = fmtIntArg(arg) orelse return .decline;
+                const spec = checkSpecRaw(sr, flags_hex, true) orelse return .decline;
+                const u: u64 = @bitCast(n);
+                const digits = if (conv == 'x')
+                    std.fmt.bufPrint(&nbuf, "{x}", .{u}) catch unreachable
+                else
+                    std.fmt.bufPrint(&nbuf, "{X}", .{u}) catch unreachable;
+                const prefix: []const u8 = if (spec.hash and u != 0)
+                    (if (conv == 'x') "0x" else "0X")
+                else
+                    "";
+                emitNumeric(out, gpa, prefix, digits, spec) catch return .oom;
+            },
+            'c' => {
+                const spec = checkSpecRaw(sr, flags_char, false) orelse return .decline;
+                const n = fmtIntArg(arg) orelse return .decline;
+                if (n < 0 or n > 0x10FFFF) return .decline;
+                var tmp: [4]u8 = undefined;
+                const ln = std.unicode.utf8Encode(@intCast(n), &tmp) catch return .decline;
+                emitString(out, gpa, tmp[0..ln], 1, .{ .minus = spec.minus, .width = spec.width }) catch return .oom;
+            },
+            'a', 'A' => {
+                const spec = checkSpecRaw(sr, flags_float, true) orelse return .decline;
+                if (!arg.isNumber()) return .decline;
+                const f = arg.toFloat();
+                const upper = conv == 'A';
+                const neg = std.math.signbit(f) and !std.math.isNan(f);
+                const mag = @abs(f);
+                var fspec = spec;
+                fspec.precision = null;
+                var pbuf: [3]u8 = undefined;
+                var plen: usize = 0;
+                const sign = signPrefix(neg, spec);
+                @memcpy(pbuf[0..sign.len], sign);
+                plen = sign.len;
+                const body = if (std.math.isNan(mag) or std.math.isInf(mag)) blk: {
+                    fspec.zero = false;
+                    break :blk if (std.math.isNan(mag)) (if (upper) "NAN" else "nan") else (if (upper) "INF" else "inf");
+                } else blk: {
+                    pbuf[plen] = '0';
+                    pbuf[plen + 1] = if (upper) 'X' else 'x';
+                    plen += 2;
+                    break :blk hexFloatInto(&nbuf, mag, spec.precision, upper, spec.hash);
+                };
+                emitNumeric(out, gpa, pbuf[0..plen], body, fspec) catch return .oom;
+            },
+            'f', 'e', 'E', 'g', 'G' => {
+                if (!arg.isNumber()) return .decline;
+                const f = arg.toFloat();
+                const spec = checkSpecRaw(sr, flags_float, true) orelse return .decline;
+                const neg = std.math.signbit(f) and !std.math.isNan(f);
+                const mag = if (neg) -f else f;
+                const upper = conv == 'E' or conv == 'G';
+                var rbuf: [float_body_max]u8 = undefined;
+                var body: []const u8 = undefined;
+                var fspec = spec;
+                fspec.precision = null;
+                if (std.math.isNan(mag)) {
+                    body = if (upper) "NAN" else "nan";
+                    fspec.zero = false;
+                } else if (std.math.isInf(mag)) {
+                    body = if (upper) "INF" else "inf";
+                    fspec.zero = false;
+                } else {
+                    switch (conv) {
+                        'f' => body = decimal.fixed(&rbuf, mag, spec.precision orelse 6) catch return .decline,
+                        'e', 'E' => body = decimal.scientific(&rbuf, mag, spec.precision orelse 6, if (upper) 'E' else 'e') catch return .decline,
+                        else => {
+                            const pr = blk: {
+                                const pp = spec.precision orelse 6;
+                                break :blk if (pp == 0) 1 else pp;
+                            };
+                            body = renderG(&rbuf, mag, pr, if (upper) 'E' else 'e', spec.hash) catch return .decline;
+                        },
+                    }
+                    if (spec.hash) body = forcePoint(&nbuf, body);
+                }
+                emitNumeric(out, gpa, signPrefix(neg, spec), body, fspec) catch return .oom;
+            },
+            'q' => {
+                if (span.len != 0) return .decline;
+                if (strObjOf(arg)) |so| {
+                    addQuoted(out, gpa, so.bytes()) catch return .oom;
+                } else {
+                    var qbuf: [48]u8 = undefined;
+                    switch (arg.tag) {
+                        .int => {
+                            const n = arg.asInt();
+                            const text = if (n == std.math.minInt(i64))
+                                "0x8000000000000000"
+                            else
+                                std.fmt.bufPrint(&qbuf, "{d}", .{n}) catch unreachable;
+                            out.appendSlice(gpa, text) catch return .oom;
+                        },
+                        .float => {
+                            const f = arg.asFloat();
+                            if (std.math.isNan(f)) {
+                                out.appendSlice(gpa, "(0/0)") catch return .oom;
+                            } else if (std.math.isInf(f)) {
+                                out.appendSlice(gpa, if (f > 0) "1e9999" else "-1e9999") catch return .oom;
+                            } else {
+                                if (std.math.signbit(f)) out.append(gpa, '-') catch return .oom;
+                                out.appendSlice(gpa, "0x") catch return .oom;
+                                out.appendSlice(gpa, hexFloatInto(&qbuf, @abs(f), null, false, false)) catch return .oom;
+                            }
+                        },
+                        .nil => out.appendSlice(gpa, "nil") catch return .oom,
+                        .boolean => out.appendSlice(gpa, if (arg.asBool()) "true" else "false") catch return .oom,
+                        else => return .decline,
+                    }
+                }
+            },
+            's' => {
+                const sobj = strObjOf(arg);
+                if (sobj != null) {
+                    // Guard against a user-installed `getmetatable("").__tostring`.
+                    if (heap.string_metatable) |smt| {
+                        if (!heap.mm_tostring.isNil() and !Table.fromHeader(smt).getHeap(heap.mm_tostring).isNil())
+                            return .decline;
+                    }
+                } else if (arg.isHeap() or arg.isRowView()) {
+                    return .decline;
+                }
+                var tbuf: [128]u8 = undefined;
+                const full = if (sobj) |so| so.bytes() else plainText(&tbuf, arg);
+                if (span.len == 0) {
+                    out.appendSlice(gpa, full) catch return .oom;
+                    continue;
+                }
+                if (std.mem.indexOfScalar(u8, full, 0) != null) return .decline;
+                const spec = checkSpecRaw(sr, flags_char, true) orelse return .decline;
+                if (spec.precision == null and full.len >= 100) {
+                    out.appendSlice(gpa, full) catch return .oom;
+                    continue;
+                }
+                if (sobj) |so| {
+                    if (spec.precision) |pr| {
+                        emitString(out, gpa, full[0..charPrefixEndS(so, pr)], @min(pr, so.cpLen()), spec) catch return .oom;
+                    } else {
+                        emitString(out, gpa, full, so.cpLen(), spec) catch return .oom;
+                    }
+                } else {
+                    const body = if (spec.precision) |pr| full[0..@min(pr, full.len)] else full;
+                    emitString(out, gpa, body, body.len, spec) catch return .oom;
+                }
+            },
+            else => return .decline,
+        }
+    }
+    return .ok;
 }
 
 /// Emit a string field with width + `-` justification (the `0` flag is ignored
@@ -2264,7 +2503,7 @@ pub const natives = [_]function.BaseNative{
     // `(index, codepoint)` iterator. Raw bytes now come from `s:encode()`.
     .{ .name = "string.codepoint", .func = &sCodepoint1, .multi = &sCodepointN, .module = "string", .field = "codepoint", .recorded = .codepoint },
     .{ .name = "string.codes", .func = &sCodes1, .multi = &sCodesN, .module = "string", .field = "codes" },
-    .{ .name = "string.format", .func = &sFormat, .module = "string", .field = "format" },
+    .{ .name = "string.format", .func = &sFormat, .module = "string", .field = "format", .recorded = .format },
     // The text↔bytes boundary (design doc 06, S-A). `encode` is a `string` field
     // so `s:encode()` resolves through the string metatable; `decode` is a plain
     // module field (byte arrays have no metatable, so it stays a free function).

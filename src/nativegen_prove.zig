@@ -972,7 +972,15 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 kinds[i] = .heap;
                 is_string[i] = true;
             },
-            .srep2, .sjpart, .sjoin => {
+            .sfmt_arg => {
+                if (ins.a >= i or ins.b >= gc.fmt_max) return false;
+                switch (kinds[ins.a]) {
+                    .int, .float, .bool, .nil, .heap, .ptr => {},
+                    else => return false,
+                }
+                kinds[i] = .none;
+            },
+            .srep2, .sjpart, .sjoin, .sfmt => {
                 if (ins.a >= i or ins.b >= i) return false;
                 if (!is_string[ins.a]) return false;
                 if (kinds[ins.b] != .int) return false;
@@ -1887,7 +1895,8 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // doc 26: scp reads string (a) + start index (b) — its END index ref
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
-        .ssub, .srep2, .sjpart, .sjoin, .scp, .scodes_step, .tbounds, .tconcat, .sgsub => .{ .a = true, .b = true },
+        .sfmt_arg => .{ .a = true, .b = false },
+        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern
         // ref rides `aux` (the ssub encoding), extended in `analyzeInner`.

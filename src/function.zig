@@ -451,6 +451,8 @@ pub const RecordedBuiltin = enum(u8) {
     table_concat = 48,
     /// `string.gsub(s, pat, repl)` (string or table replacement) — `sgsub` + `scap_int[0]` count.
     gsub = 49,
+    /// `string.format(fmt, ...)` — inline `sfmt_arg` staging + `sfmt` into `str_scratch`.
+    format = 50,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

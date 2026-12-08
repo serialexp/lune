@@ -792,7 +792,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1, .supper, .slower => std.debug.assert(ins.a < i),
-            .srep2, .sjpart, .sjoin, .scodes_step, .tbounds => {
+            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
             },
@@ -815,6 +815,10 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             .scap_int, .scap_str => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(@as(usize, ins.b) < gc.MatchScratch.n_slots);
+            },
+            .sfmt_arg => {
+                std.debug.assert(ins.a < i);
+                std.debug.assert(@as(usize, ins.b) < gc.fmt_max);
             },
             // Doc 30 str2num: unary on a proven-string ref.
             .str2num_i, .str2num_f => std.debug.assert(ins.a < i),
