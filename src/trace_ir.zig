@@ -915,6 +915,25 @@ pub const IrOp = enum(u8) {
     fmin,
     /// `math.max(float, float)`: `if (b > a) b else a` (ties/NaN keep `a`, matches `maxsd b, a`).
     fmax,
+    // ---- remaining pure math builtins (wire ordinals 113–121) ----
+    /// `math.exp(x)` — unary float callout (`fmath.expRuntime`). Wire ordinal 113.
+    fexp,
+    /// `math.log(x)` — unary float callout (`fmath.logRuntime`). Wire ordinal 114.
+    flog,
+    /// `math.log(x, base)` — binary float callout (`fmath.logBaseRuntime`). Wire ordinal 115.
+    flogb,
+    /// `math.tan(x)` — unary float callout (`fmath.tanRuntime`). Wire ordinal 116.
+    ftan,
+    /// `math.asin(x)` — unary float callout (`fmath.asinRuntime`). Wire ordinal 117.
+    fasin,
+    /// `math.acos(x)` — unary float callout (`fmath.acosRuntime`). Wire ordinal 118.
+    facos,
+    /// `math.atan(y, x)` — binary float callout (`fmath.atan2Runtime`). Wire ordinal 119.
+    fatan2,
+    /// `math.fmod(x, y)` — C truncated remainder: int (`@rem`, exits on y==0) or float (`fmath.remRuntime`). Wire ordinal 120.
+    rem,
+    /// `math.ult(m, n)` — unsigned 64-bit integer `<` → `.boolean`. Wire ordinal 121.
+    ult,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1271,9 +1290,9 @@ pub fn isStateEffectOp(op: IrOp) bool {
 pub fn requiresPreciseSnapshot(op: IrOp) bool {
     return isSideExitGuardOp(op) or switch (op) {
         .guard_sid => true,
-        .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar => true,
-        .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le => true,
-        .fsqrt, .fsin, .fcos, .ffloor, .fceil => true,
+        .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2, .band, .bor, .bxor, .shl, .shr, .sar => true,
+        .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
+        .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil => true,
         .aload, .href, .hload, .uload, .load_meta, .uvload, .guard_uvslot => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin => true,
         .scp, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
@@ -1341,6 +1360,11 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .alen,
         .fsin,
         .fcos,
+        .fexp,
+        .flog,
+        .ftan,
+        .fasin,
+        .facos,
         .ffloor,
         .fceil,
         .tostr_int,

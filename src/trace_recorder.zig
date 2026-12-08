@@ -6433,6 +6433,14 @@ pub const RecordingSession = struct {
             .rad => try self.recMathScale(eff, regs, .rad, std.math.pi / 180.0),
             .tointeger => try self.recMathToInteger(eff, regs),
             .difftime => try self.recOsDifftime(eff, regs),
+            .exp => try self.recFloatUnary(eff, regs, .exp, .fexp),
+            .log => try self.recMathLog(eff, regs),
+            .tan => try self.recFloatUnary(eff, regs, .tan, .ftan),
+            .asin => try self.recFloatUnary(eff, regs, .asin, .fasin),
+            .acos => try self.recFloatUnary(eff, regs, .acos, .facos),
+            .atan => try self.recMathAtan(eff, regs),
+            .fmod => try self.recMathFmod(eff, regs),
+            .ult => try self.recMathUlt(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -7733,6 +7741,147 @@ pub const RecordingSession = struct {
         if (instr.c == 1) self.setReg(instr.a, diff);
     }
 
+    /// Record `math.log(x [, base])`:
+    /// - 1-arg or nil 2nd arg → `flog(x)` (`fmath.logRuntime`).
+    /// - 2-arg numeric `base` → `flogb(x, base)` (`fmath.logBaseRuntime`).
+    pub fn recMathLog(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const s0: u16 = @intCast(@as(usize, instr.a) + 1);
+        const v0 = regs.get(s0);
+        if (!v0.isInt() and !v0.isFloat()) return self.abort(.bad_type);
+
+        if (instr.b >= 2) {
+            const s1: u16 = @intCast(@as(usize, instr.a) + 2);
+            const v1 = regs.get(s1);
+            if (v1.isNil()) {
+                try self.guardBuiltinCallee(instr.a, .log);
+                const r0 = try self.refOf(s0);
+                try self.guard(r0, if (v0.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+                const r1 = try self.refOf(s1);
+                if (self.konstValueOf(r1) == null) {
+                    if ((try self.pinPrim(r1, v1, .a2)) == null) return self.abort(.bad_type);
+                }
+                const r = try self.emit(.{ .op = .flog, .a = r0, .ty = .float });
+                if (instr.c == 1) self.setReg(instr.a, r);
+                return;
+            }
+            if (!v1.isInt() and !v1.isFloat()) return self.abort(.bad_type);
+            try self.guardBuiltinCallee(instr.a, .log);
+            const r0 = try self.refOf(s0);
+            const r1 = try self.refOf(s1);
+            try self.guard(r0, if (v0.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+            try self.guard(r1, if (v1.isFloat()) .guard_float else .guard_int, .operand_type, .a2);
+            const r = try self.emit(.{ .op = .flogb, .a = r0, .b = r1, .ty = .float });
+            if (instr.c == 1) self.setReg(instr.a, r);
+            return;
+        }
+
+        try self.guardBuiltinCallee(instr.a, .log);
+        const r0 = try self.refOf(s0);
+        try self.guard(r0, if (v0.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+        const r = try self.emit(.{ .op = .flog, .a = r0, .ty = .float });
+        if (instr.c == 1) self.setReg(instr.a, r);
+    }
+
+    /// Record `math.atan(y [, x])` as `fatan2(y, x)` (`fmath.atan2Runtime`),
+    /// defaulting an omitted or `nil` second argument to `konst(1.0)`.
+    pub fn recMathAtan(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const s0: u16 = @intCast(@as(usize, instr.a) + 1);
+        const v0 = regs.get(s0);
+        if (!v0.isInt() and !v0.isFloat()) return self.abort(.bad_type);
+
+        if (instr.b >= 2) {
+            const s1: u16 = @intCast(@as(usize, instr.a) + 2);
+            const v1 = regs.get(s1);
+            if (v1.isNil()) {
+                try self.guardBuiltinCallee(instr.a, .atan);
+                const r0 = try self.refOf(s0);
+                try self.guard(r0, if (v0.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+                const r1 = try self.refOf(s1);
+                if (self.konstValueOf(r1) == null) {
+                    if ((try self.pinPrim(r1, v1, .a2)) == null) return self.abort(.bad_type);
+                }
+                const k1 = try self.konst(Value.float(1.0));
+                const r = try self.emit(.{ .op = .fatan2, .a = r0, .b = k1, .ty = .float });
+                if (instr.c == 1) self.setReg(instr.a, r);
+                return;
+            }
+            if (!v1.isInt() and !v1.isFloat()) return self.abort(.bad_type);
+            try self.guardBuiltinCallee(instr.a, .atan);
+            const r0 = try self.refOf(s0);
+            const r1 = try self.refOf(s1);
+            try self.guard(r0, if (v0.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+            try self.guard(r1, if (v1.isFloat()) .guard_float else .guard_int, .operand_type, .a2);
+            const r = try self.emit(.{ .op = .fatan2, .a = r0, .b = r1, .ty = .float });
+            if (instr.c == 1) self.setReg(instr.a, r);
+            return;
+        }
+
+        try self.guardBuiltinCallee(instr.a, .atan);
+        const r0 = try self.refOf(s0);
+        try self.guard(r0, if (v0.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+        const k1 = try self.konst(Value.float(1.0));
+        const r = try self.emit(.{ .op = .fatan2, .a = r0, .b = k1, .ty = .float });
+        if (instr.c == 1) self.setReg(instr.a, r);
+    }
+
+    /// Record `math.fmod(x, y)` as `rem` (`ty = .int` for int×int, `ty = .float`
+    /// when at least one operand is float). Matches `stdlib/math.zig:mFmod`.
+    pub fn recMathFmod(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 2) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const s0: u16 = @intCast(@as(usize, instr.a) + 1);
+        const s1: u16 = @intCast(@as(usize, instr.a) + 2);
+        const v0 = regs.get(s0);
+        const v1 = regs.get(s1);
+        if ((!v0.isInt() and !v0.isFloat()) or (!v1.isInt() and !v1.isFloat())) return self.abort(.bad_type);
+        const is_int = v0.isInt() and v1.isInt();
+        if (is_int and v1.asInt() == 0) return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, .fmod);
+        const r0 = try self.refOf(s0);
+        const r1 = try self.refOf(s1);
+        try self.guard(r0, if (v0.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+        try self.guard(r1, if (v1.isFloat()) .guard_float else .guard_int, .operand_type, .a2);
+        const r = try self.emit(.{ .op = .rem, .a = r0, .b = r1, .ty = if (is_int) .int else .float });
+        if (instr.c == 1) self.setReg(instr.a, r);
+    }
+
+    /// Record `math.ult(m, n)` as `ult` (unsigned 64-bit integer `<` → bool).
+    /// Accepts integers or exact in-range integral floats (matching `Vm.intArg`).
+    pub fn recMathUlt(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 2) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const s0: u16 = @intCast(@as(usize, instr.a) + 1);
+        const s1: u16 = @intCast(@as(usize, instr.a) + 2);
+        const v0 = regs.get(s0);
+        const v1 = regs.get(s1);
+        const ok0 = v0.isInt() or (v0.isFloat() and value.floatAsExactInt(v0.asFloat()) != null);
+        const ok1 = v1.isInt() or (v1.isFloat() and value.floatAsExactInt(v1.asFloat()) != null);
+        if (!ok0 or !ok1) return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, .ult);
+        var r0 = try self.refOf(s0);
+        if (v0.isInt()) {
+            try self.guard(r0, .guard_int, .operand_type, .a1);
+        } else {
+            try self.guard(r0, .guard_float, .operand_type, .a1);
+            r0 = try self.emit(.{ .op = .int_of_float, .a = r0, .ty = .int });
+        }
+        var r1 = try self.refOf(s1);
+        if (v1.isInt()) {
+            try self.guard(r1, .guard_int, .operand_type, .a2);
+        } else {
+            try self.guard(r1, .guard_float, .operand_type, .a2);
+            r1 = try self.emit(.{ .op = .int_of_float, .a = r1, .ty = .int });
+        }
+        const r = try self.emit(.{ .op = .ult, .a = r0, .b = r1, .ty = .boolean });
+        if (instr.c == 1) self.setReg(instr.a, r);
+    }
+
     /// Cross-frame tracing — close an inlined callee (LuaJIT's `lj_record_ret`).
     /// Only reached at `inline_depth > 0` (the anchor-frame `.ret` aborts). Maps the
     /// callee's result slots back into the caller's `ret_dest..` window, nil-padding
@@ -8529,7 +8678,10 @@ pub const RecordingSession = struct {
             .div,
             .idiv,
             .mod,
+            .rem,
             .pow,
+            .flogb,
+            .fatan2,
             .band,
             .bor,
             .bxor,
@@ -8540,6 +8692,7 @@ pub const RecordingSession = struct {
             .ne,
             .lt,
             .le,
+            .ult,
             .neg,
             .not,
             .bnot,
@@ -8558,6 +8711,11 @@ pub const RecordingSession = struct {
             .fsqrt,
             .fsin,
             .fcos,
+            .fexp,
+            .flog,
+            .ftan,
+            .fasin,
+            .facos,
             .ffloor,
             .fceil,
             .iabs,

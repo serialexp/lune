@@ -411,6 +411,7 @@ pub fn compareCond(op: trace.IrOp, kind: Kind) x64.Cond {
         .ne => .ne,
         .lt => .l,
         .le => .le,
+        .ult => .b,
         else => unreachable,
     };
 }
@@ -2148,7 +2149,7 @@ pub fn emitFloatCallout(
     // (`pow`, and doc 25's float mod/idiv) additionally stage their second
     // operand into xmm1 — staging order is safe because operand homes are
     // never the scratch XMMs.
-    const is_binary = ins.op == .pow or ins.op == .mod or ins.op == .idiv;
+    const is_binary = ins.op == .pow or ins.op == .mod or ins.op == .idiv or ins.op == .flogb or ins.op == .fatan2 or ins.op == .rem;
     try floatOperandToXmm(a, XMM_SCRATCH0, placeOfRef(alloc, ins.a), kinds[ins.a]);
     if (is_binary)
         try floatOperandToXmm(a, XMM_SCRATCH1, placeOfRef(alloc, ins.b), kinds[ins.b]);
@@ -2159,6 +2160,14 @@ pub fn emitFloatCallout(
     const kernel: usize = switch (ins.op) {
         .fsin => @intFromPtr(&fmath.sinRuntime),
         .fcos => @intFromPtr(&fmath.cosRuntime),
+        .fexp => @intFromPtr(&fmath.expRuntime),
+        .flog => @intFromPtr(&fmath.logRuntime),
+        .flogb => @intFromPtr(&fmath.logBaseRuntime),
+        .ftan => @intFromPtr(&fmath.tanRuntime),
+        .fasin => @intFromPtr(&fmath.asinRuntime),
+        .facos => @intFromPtr(&fmath.acosRuntime),
+        .fatan2 => @intFromPtr(&fmath.atan2Runtime),
+        .rem => @intFromPtr(&fmath.remRuntime),
         .pow => @intFromPtr(&fmath.powRuntime),
         .mod => @intFromPtr(&fmath.fmodRuntime),
         .idiv => @intFromPtr(&fmath.floordivRuntime),
@@ -2262,14 +2271,17 @@ pub fn emitIntDivMod(
     try a.jcc(.ne, go);
     try a.cmpRegImm32(.rcx, -1);
     try a.jcc(.ne, go);
-    // The pair: mod → 0; idiv → minInt (rax already holds the dividend).
-    if (ins.op == .mod) try a.xorRegReg(.rax, .rax);
+    // The pair: mod/rem → 0; idiv → minInt (rax already holds the dividend).
+    if (ins.op == .mod or ins.op == .rem) try a.xorRegReg(.rax, .rax);
     try a.jmp(done);
     a.bind(go);
     try a.cqo();
     try a.idivReg(.rcx); // rax = trunc quotient, rdx = trunc remainder
-    // Floor adjust: rem != 0 and sign(rem) != sign(divisor).
-    if (ins.op == .mod) {
+    // `rem` (math.fmod) keeps the truncated remainder directly in rdx.
+    // `mod`/`idiv` apply Lua's floor adjust: rem != 0 and sign(rem) != sign(divisor).
+    if (ins.op == .rem) {
+        try a.movRegReg(.rax, .rdx);
+    } else if (ins.op == .mod) {
         // Result = remainder (+ divisor when adjusting), canonicalized into
         // rax; the truncated quotient is dead → xor scratch.
         const move = try a.label();

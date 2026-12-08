@@ -132,6 +132,15 @@ export const IR_OP_NAMES = [
   "imax", // 110 math.max(int, int) — signed integer maximum
   "fmin", // 111 math.min(float, float) — IEEE minimum preserving earlier arg on tie/NaN
   "fmax", // 112 math.max(float, float) — IEEE maximum preserving earlier arg on tie/NaN
+  "fexp", // 113 math.exp(x) — fmath.expRuntime callout
+  "flog", // 114 math.log(x) — fmath.logRuntime callout
+  "flogb", // 115 math.log(x, base) — fmath.logBaseRuntime callout
+  "ftan", // 116 math.tan(x) — fmath.tanRuntime callout
+  "fasin", // 117 math.asin(x) — fmath.asinRuntime callout
+  "facos", // 118 math.acos(x) — fmath.acosRuntime callout
+  "fatan2", // 119 math.atan(y, x) — fmath.atan2Runtime callout
+  "rem", // 120 math.fmod(x, y) — C truncated remainder (int @rem or fmath.remRuntime)
+  "ult", // 121 math.ult(m, n) — unsigned 64-bit integer <
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];

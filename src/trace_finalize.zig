@@ -769,7 +769,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // neither is an operand ref.
             .terminal => std.debug.assert(i == last),
             // binary ops read both `a` and `b`.
-            .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => {
+            .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .ult, .imin, .imax, .fmin, .fmax => {
                 std.debug.assert(ins.a < i and ins.b < i);
             },
             // unary ops and guards read `a` only.
@@ -787,7 +787,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `alen` reads its sole table operand `a` (a prior node).
             .alen => std.debug.assert(ins.a < i),
             // `fsin`/`fcos`/`ffloor`/`fceil` read their sole numeric operand `a` (a prior node).
-            .fsin, .fcos, .ffloor, .fceil => std.debug.assert(ins.a < i),
+            .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil => std.debug.assert(ins.a < i),
             // Doc 24 D4: `tostr_*` read their guarded numeric operand,
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.

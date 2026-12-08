@@ -60,6 +60,58 @@ pub noinline fn cosRuntime(x: f64) callconv(.c) f64 {
     return @cos(x);
 }
 
+/// `math.exp` kernel — the single body all tiers execute.
+pub noinline fn expRuntime(x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return @exp(x);
+}
+
+/// `math.log(x)` (natural log) kernel — the single body all tiers execute.
+pub noinline fn logRuntime(x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return @log(x);
+}
+
+/// `math.log(x, base)` kernel — bases 2 and 10 use `@log2`/`@log10` for
+/// accuracy (matching Lua 5.4), shared across all tiers.
+pub noinline fn logBaseRuntime(x: f64, base: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    if (base == 2.0) return @log2(x);
+    if (base == 10.0) return @log10(x);
+    return @log(x) / @log(base);
+}
+
+/// `math.tan` kernel — the single body all tiers execute.
+pub noinline fn tanRuntime(x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return std.math.tan(x);
+}
+
+/// `math.asin` kernel — the single body all tiers execute.
+pub noinline fn asinRuntime(x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return std.math.asin(x);
+}
+
+/// `math.acos` kernel — the single body all tiers execute.
+pub noinline fn acosRuntime(x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return std.math.acos(x);
+}
+
+/// `math.atan(y, x)` kernel — the single body all tiers execute.
+pub noinline fn atan2Runtime(y: f64, x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return std.math.atan2(y, x);
+}
+
+/// `math.fmod(x, y)` float kernel (C `fmod` / truncated remainder `@rem`),
+/// shared across all tiers. Total: `y == 0` yields NaN.
+pub noinline fn remRuntime(x: f64, y: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return @rem(x, y);
+}
+
 /// `math.floor` kernel (doc 35). Returns the floor as i64, or `minInt(i64)`
 /// as a sentinel on NaN / inf / out-of-range (the caller side-exits on
 /// that sentinel). All three tiers call this body, so bit-identity holds

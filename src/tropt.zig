@@ -88,7 +88,7 @@ fn kindOf(op: IrOp) OpKind {
     return switch (op) {
         .konst => .konst,
         .slot_load => .slot_load,
-        .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => .binary,
+        .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .ult, .imin, .imax, .fmin, .fmax => .binary,
         .neg, .not, .bnot, .iabs, .fabs => .unary,
         // `int_of_float`: a value producer that ALSO side-exits. Its own `cvt` kind
         // so it is a liveness root (its side-exit must survive DCE) yet still emits
@@ -143,7 +143,7 @@ fn kindOf(op: IrOp) OpKind {
         // `fsin`/`fcos` share `fsqrt`'s contract exactly (leaf pure float
         // producers, never constant-folded — the `.unary` fold arm skips all
         // three).
-        .fsqrt, .fsin, .fcos, .ffloor, .fceil => .unary,
+        .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil => .unary,
         // Packed-array address + load: memory ops, conservatively canonical to
         // themselves (never folded, never CSE'd) so a later store can't be
         // reordered past them. DCE'd if not reachable from a live root.
@@ -714,7 +714,7 @@ pub fn optimize(
                 // `@sqrt` at compile time — that avoids any fold-vs-runtime sign/NaN
                 // divergence, exactly like `int_of_float`. It still CSEs below. (And
                 // `evalUnary` is `unreachable` for it — it never folds a constant.)
-                if (ins.op != .fsqrt and ins.op != .fsin and ins.op != .fcos and ins.op != .ffloor and ins.op != .fceil and ins.op != .slen) {
+                if (ins.op != .fsqrt and ins.op != .fsin and ins.op != .fcos and ins.op != .fexp and ins.op != .flog and ins.op != .ftan and ins.op != .fasin and ins.op != .facos and ins.op != .ffloor and ins.op != .fceil and ins.op != .slen) {
                     if (const_val[a2]) |va| {
                         if (ir_eval.evalUnary(ins.op, va)) |res| {
                             const_val[i] = res;
@@ -881,7 +881,7 @@ pub fn optimize(
                 // Every other binary op is total (wraps/masks) or only TypeErrors
                 // on a wrong-typed operand the body's guard catches first, so
                 // hoisting it preserves the deopt outcome.
-                if (ins.op == .idiv or ins.op == .mod) {
+                if (ins.op == .idiv or ins.op == .mod or ins.op == .rem) {
                     inv[i] = false;
                 } else {
                     inv[i] = inv[canon[ins.a]] and inv[canon[ins.b]];

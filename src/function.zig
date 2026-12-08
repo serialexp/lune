@@ -422,6 +422,23 @@ pub const RecordedBuiltin = enum(u8) {
     tointeger = 34,
     /// `os.difftime(t2, t1)` — pure `(f64)t2 - (f64)t1` over integer timestamps.
     difftime = 35,
+    // -- remaining pure single-return `math.*` builtins (doc 23 breadth).
+    /// `math.exp(x)` — `fexp` callout to `fmath.expRuntime`.
+    exp = 36,
+    /// `math.log(x[, base])` — `flog` or `flogb` callout to `fmath.log{,Base}Runtime`.
+    log = 37,
+    /// `math.tan(x)` — `ftan` callout to `fmath.tanRuntime`.
+    tan = 38,
+    /// `math.asin(x)` — `fasin` callout to `fmath.asinRuntime`.
+    asin = 39,
+    /// `math.acos(x)` — `facos` callout to `fmath.acosRuntime`.
+    acos = 40,
+    /// `math.atan(y[, x])` — `fatan2` callout to `fmath.atan2Runtime`.
+    atan = 41,
+    /// `math.fmod(x, y)` — `rem` (inline int `@rem` or `fmath.remRuntime` callout).
+    fmod = 42,
+    /// `math.ult(m, n)` — `ult` (unsigned 64-bit integer `<`).
+    ult = 43,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

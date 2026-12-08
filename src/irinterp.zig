@@ -448,7 +448,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 //      (`evalBinary`, the *same* code the optimizer folds with).
                 //      Any error (only integer //- or %-by-zero is reachable; see
                 //      arith.zig) side-exits to tier-0, which re-raises it. ----
-                .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => {
+                .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .ult, .imin, .imax, .fmin, .fmax => {
                     values[i] = ir_eval.evalBinary(ins.op, values[ins.a], values[ins.b]) catch {
                         if (record) rec.exit(i, .arith, Value.nil());
                         break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
@@ -963,11 +963,21 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // ONE noinline `fmath` kernel, so cross-tier bit-identity holds
                 // by construction (doc 23 D4). Same defensive non-float
                 // side-exit shape as `.fsqrt`.
-                .fsin, .fcos => {
+                .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos => {
                     const v = values[ins.a];
                     if (v.isFloat() or v.isInt()) {
                         const x = if (v.isFloat()) v.asFloat() else @as(f64, @floatFromInt(v.asInt()));
-                        values[i] = Value.float(if (ins.op == .fsin) fmath.sinRuntime(x) else fmath.cosRuntime(x));
+                        const out = switch (ins.op) {
+                            .fsin => fmath.sinRuntime(x),
+                            .fcos => fmath.cosRuntime(x),
+                            .fexp => fmath.expRuntime(x),
+                            .flog => fmath.logRuntime(x),
+                            .ftan => fmath.tanRuntime(x),
+                            .fasin => fmath.asinRuntime(x),
+                            .facos => fmath.acosRuntime(x),
+                            else => unreachable,
+                        };
+                        values[i] = Value.float(out);
                         if (record) rec.value(i, values[i]);
                         continue;
                     }

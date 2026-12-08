@@ -837,7 +837,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // the result is a float. fsqrt lowers to a single `sqrtsd`; fsin/fcos
             // lower to a mid-body callout into the shared noinline `fmath` kernel
             // (doc 23 D4) — there is no bit-identical SSE instruction for them.
-            .fsqrt, .fsin, .fcos => {
+            .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos => {
                 if (ins.a >= i) return false;
                 if (kinds[ins.a] != .float and kinds[ins.a] != .int) return false;
                 kinds[i] = .float;
@@ -1673,11 +1673,16 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // body `arith.pow` runs in tier-0/tier-1a, so bit-identity holds by
             // construction. Operands are any proven numeric (an int promotes
             // via the shared `cvtsi2sd` discipline at the callout).
-            .pow => {
+            .pow, .flogb, .fatan2 => {
                 if (ins.a >= i or ins.b >= i) return false;
                 if (ins.ty != .float) return false; // the oracle always boxes float
                 if (!isNumKind(kinds[ins.a]) or !isNumKind(kinds[ins.b])) return false;
                 kinds[i] = .float;
+            },
+            .ult => {
+                if (ins.a >= i or ins.b >= i) return false;
+                if (kinds[ins.a] != .int or kinds[ins.b] != .int) return false;
+                kinds[i] = .bool;
             },
             // mod/idiv (doc 25): the recorder stamps `.int` iff both operands
             // are int (`arithResultType`), `.float` otherwise. EXHAUSTIVE ty
@@ -1693,7 +1698,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             //     float result requires ≥1 float operand — the oracle computes
             //     int%int as an INTEGER, so a `.float` stamp on two int
             //     operands is malformed and bails (the add/sub/mul rationale).
-            .mod, .idiv => {
+            .mod, .idiv, .rem => {
                 if (ins.a >= i or ins.b >= i) return false;
                 switch (ins.ty) {
                     .int => {
@@ -1800,7 +1805,7 @@ fn isExactF64IntKonst(t: *const Trace, ref: u16) bool {
 /// The operand refs an instruction reads (matching `proveKinds`/`lower` exactly).
 pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
     return switch (ins.op) {
-        .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => .{ .a = true, .b = true },
+        .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .ult, .imin, .imax, .fmin, .fmax => .{ .a = true, .b = true },
         .neg, .bnot, .guard_int, .guard_true, .guard_false => .{ .a = true, .b = false },
         // Doc 57: `not` reads its bool operand; the value pins read what they
         // check (a body compare for a carried/φ operand, liveness either way).
@@ -1826,7 +1831,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         .guard_func => .{ .a = true, .b = false },
         // guard_builtin reads the callee-snapshot native it identity-checks (a);
         // fsqrt/fsin/fcos read their sole float operand (a).
-        .guard_builtin, .fsqrt, .fsin, .fcos, .ffloor, .fceil, .iabs, .fabs => .{ .a = true, .b = false },
+        .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .iabs, .fabs => .{ .a = true, .b = false },
         // Doc 63: guard_native reads its callee (a). call_host,
         // guard_host_epoch and host_result name a site in `a`, not a ref.
         .guard_native => .{ .a = true, .b = false },

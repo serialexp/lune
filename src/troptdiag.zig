@@ -124,9 +124,9 @@ fn detectDeadCarries(
     @memset(uses, 0);
     for (t.instrs) |ins| {
         switch (ins.op) {
-            .add, .sub, .mul, .div, .idiv, .mod, .pow,
+            .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2,
             .band, .bor, .bxor, .shl, .shr, .sar,
-            .eq, .ne, .lt, .le,
+            .eq, .ne, .lt, .le, .ult,
             .imin, .imax, .fmin, .fmax,
             => {
                 uses[ins.a] += 1;
@@ -143,7 +143,7 @@ fn detectDeadCarries(
             .guard_func,
             .guard_uvslot,
             .hload, .guard_hash, .load_meta,
-            .guard_builtin, .fsqrt, .fsin, .fcos, .ffloor, .fceil,
+            .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil,
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
             .supper, .slower,
             // Grid-cell ops reading only `a` (doc 14): the cell load and the
@@ -304,9 +304,9 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
     var found_consumer = false;
     for (instrs, 0..) |ins, i| {
         const consumes = switch (ins.op) {
-            .add, .sub, .mul, .div, .idiv, .mod, .pow,
+            .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2,
             .band, .bor, .bxor, .shl, .shr, .sar,
-            .eq, .ne, .lt, .le,
+            .eq, .ne, .lt, .le, .ult,
             .imin, .imax, .fmin, .fmax,
             => ins.a == idx or ins.b == idx,
             .neg, .not, .bnot, .iabs, .fabs,
@@ -320,7 +320,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .guard_func,
             .guard_uvslot,
             .hload, .guard_hash, .load_meta,
-            .guard_builtin, .fsqrt, .fsin, .fcos, .ffloor, .fceil,
+            .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil,
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
             .supper, .slower,
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
@@ -449,7 +449,7 @@ fn detectUnhoistedInvariants(
         switch (ins.op) {
             .konst => inv[i] = true,
             .slot_load => inv[i] = !carried_slots.contains(ins.aux),
-            .add, .sub, .mul, .div, .idiv, .mod, .pow,
+            .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2,
             .band, .bor, .bxor, .shl, .shr, .sar,
             => inv[i] = inv[ins.a] and inv[ins.b],
             .neg, .not, .bnot => inv[i] = inv[ins.a],
@@ -466,7 +466,7 @@ fn detectUnhoistedInvariants(
         if (!inv[i]) continue;
 
         switch (ins.op) {
-            .add, .sub, .mul, .div, .pow,
+            .add, .sub, .mul, .div, .pow, .flogb, .fatan2,
             .band, .bor, .bxor, .shl, .shr, .sar,
             .neg, .not, .bnot,
             => {
@@ -476,7 +476,7 @@ fn detectUnhoistedInvariants(
                     .{ @tagName(ins.op), i, i });
                 try list.append(gpa, .{ .waste = .unhoisted_invariant, .instrs = owned, .label = label });
             },
-            .idiv, .mod => {
+            .idiv, .mod, .rem => {
                 // Pinned: these can error, so they must stay in the body. Still
                 // worth flagging as "could be hoisted if proven non-zero."
                 const owned = try gpa.dupe(Ref, &.{@intCast(i)});

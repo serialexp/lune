@@ -507,7 +507,7 @@ pub const AnalyzeError = std.mem.Allocator.Error || error{
 /// and the loop marker produce no value.
 pub fn isTransient(op: trace_ir.IrOp) bool {
     return switch (op) {
-        .konst, .add, .sub, .mul, .div, .band, .bor, .bxor, .shl, .shr, .sar, .neg, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le => true,
+        .konst, .add, .sub, .mul, .div, .band, .bor, .bxor, .shl, .shr, .sar, .neg, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
         // doc 57: `not` materializes its 0/1 bool result.
         .not => true,
         // aref materializes idx0 in a register; aload materializes the decoded bool.
@@ -518,11 +518,11 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         // fsqrt materializes the `@sqrt` result in a float home (XMM/spill);
         // fsin/fcos/pow materialize their `fmath` kernel callout's result
         // likewise.
-        .fsqrt, .fsin, .fcos, .pow => true,
+        .fsqrt, .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .pow => true,
         // doc 25: int mod/idiv materialize the floor-adjusted idiv result in
         // a GP home; the float lane its fmath kernel callout result in a
         // float home.
-        .mod, .idiv => true,
+        .mod, .idiv, .rem => true,
         // doc 24: tostr_* materialize the interned `*GcHeader` in a GP home;
         // slen the cp_len int. The snew class (c3) likewise materializes its
         // fresh-or-interned `*GcHeader` result in a GP home.
@@ -2057,7 +2057,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // spans a division, and the exit stubs reload `*NativeResult`.
     var div_save: ?u32 = null;
     if (abi.cell[@intFromEnum(AbiValue.result)] == null) for (t.instrs) |ins| {
-        if ((ins.op == .mod or ins.op == .idiv) and ins.ty == .int) {
+        if ((ins.op == .mod or ins.op == .idiv or ins.op == .rem) and ins.ty == .int) {
             div_save = spill_count;
             spill_count += 1;
             break;
@@ -2236,7 +2236,7 @@ pub inline fn locToPlace(l: Loc) Place {
 fn isFlagsCompare(t: *const Trace, kinds: []const Kind, last_use: []const u32, named: []const bool, i: usize) bool {
     const ins = t.instrs[i];
     switch (ins.op) {
-        .eq, .ne, .lt, .le => {},
+        .eq, .ne, .lt, .le, .ult => {},
         else => return false,
     }
     if (kinds[i] != .bool) return false;
@@ -2402,7 +2402,7 @@ const AbiEvict = struct {
             },
             // Doc 77 §6.6: a body uvload compares its cell against rsi.
             .uref, .uvload, .guard_uvslot => ok &= ~regBit(.rsi),
-            .mod, .idiv => if (ins.ty == .int) {
+            .mod, .idiv, .rem => if (ins.ty == .int) {
                 divides = true;
             },
             else => {},
@@ -2429,7 +2429,7 @@ const AbiEvict = struct {
                 nc += 1;
                 next += 1;
             }
-            if ((ins.op == .mod or ins.op == .idiv) and ins.ty == .int) nd += 1;
+            if ((ins.op == .mod or ins.op == .idiv or ins.op == .rem) and ins.ty == .int) nd += 1;
         }
         self.callouts_below[n] = nc;
         self.divs_below[n] = nd;
@@ -2789,7 +2789,7 @@ pub fn opMayExitInBody(
         // Doc 25: only the INT lane exits (a zero divisor side-exits so
         // tier-0 raises DivisionByZero; the (minInt, -1) pair is computed
         // inline, NO exit). The float lane's fmath kernel is total.
-        .mod, .idiv => ins.ty == .int,
+        .mod, .idiv, .rem => ins.ty == .int,
         // A VALUE_LANE aload tag-checks TAG_HEAP and side-exits on mismatch;
         // scalar-lane aloads are exit-free (guard_present/guard_bounds dominate).
         .aload => ins.aux == VALUE_LANE,
@@ -2878,6 +2878,15 @@ pub const BodyCallout = enum {
     /// `fmath.floordivRuntime` (doc 25): the shared float-`//` kernel
     /// (`floor(x/y)`) — pure (f64, f64) → f64, total; allocates nothing.
     ffloordiv,
+    /// Shared `fmath.*Runtime` kernels for the remaining pure `math.*` builtins.
+    fexp,
+    flog,
+    flogb,
+    ftan,
+    fasin,
+    facos,
+    fatan2,
+    frem,
     /// `stralloc.tostrIntRuntime` (doc 24): renders + interns an int's decimal
     /// string. **may_allocate = true** (at most ONE `Heap.link` per call — the
     /// D5 audit rule; an intern hit links zero), **may_collect = false**
@@ -2972,7 +2981,7 @@ pub const BodyCallout = enum {
 pub fn calloutMayCollect(c: BodyCallout) bool {
     return switch (c) {
         .resolve_hash_cell, .table_absent, .tostring_handler => false,
-        .fsin, .fcos, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
+        .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
         .tostr_int, .tostr_num => false,
         .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin => false,
         .supper, .slower, .scp => false,
@@ -3008,6 +3017,13 @@ pub fn bodyCalloutOf(
         .guard_tostring => .tostring_handler,
         .fsin => .fsin,
         .fcos => .fcos,
+        .fexp => .fexp,
+        .flog => .flog,
+        .flogb => .flogb,
+        .ftan => .ftan,
+        .fasin => .fasin,
+        .facos => .facos,
+        .fatan2 => .fatan2,
         .ffloor => .ffloor,
         .fceil => .fceil,
         .pow => .fpow,
@@ -3015,6 +3031,7 @@ pub fn bodyCalloutOf(
         // inline cqo/idiv (`emitIntDivMod`) with no callout save area.
         .mod => if (ins.ty == .float) .fmod else null,
         .idiv => if (ins.ty == .float) .ffloordiv else null,
+        .rem => if (ins.ty == .float) .frem else null,
         .tostr_int => .tostr_int,
         .tostr_num => .tostr_num,
         .ssub => .ssub,

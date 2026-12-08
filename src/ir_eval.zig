@@ -3,6 +3,7 @@
 
 const ir = @import("trace_ir.zig");
 const arith = @import("arith.zig");
+const fmath = @import("fmath.zig");
 const Value = @import("value.zig").Value;
 
 test "IR evaluator preserves wrapping, floor division, and error semantics" {
@@ -81,6 +82,19 @@ pub fn evalBinary(op: ir.IrOp, a: Value, b: Value) arith.Error!Value {
         .imax => if (a.isInt() and b.isInt()) Value.int(if (b.asInt() > a.asInt()) b.asInt() else a.asInt()) else error.TypeError,
         .fmin => if (a.isFloat() and b.isFloat()) Value.float(if (b.asFloat() < a.asFloat()) b.asFloat() else a.asFloat()) else error.TypeError,
         .fmax => if (a.isFloat() and b.isFloat()) Value.float(if (b.asFloat() > a.asFloat()) b.asFloat() else a.asFloat()) else error.TypeError,
+        .flogb => if (a.isNumber() and b.isNumber()) Value.float(fmath.logBaseRuntime(a.toFloat(), b.toFloat())) else error.TypeError,
+        .fatan2 => if (a.isNumber() and b.isNumber()) Value.float(fmath.atan2Runtime(a.toFloat(), b.toFloat())) else error.TypeError,
+        .rem => blk: {
+            if (a.isInt() and b.isInt()) {
+                const yi = b.asInt();
+                if (yi == 0) break :blk error.DivisionByZero;
+                if (yi == -1) break :blk Value.int(0);
+                break :blk Value.int(@rem(a.asInt(), yi));
+            }
+            if (a.isNumber() and b.isNumber()) break :blk Value.float(fmath.remRuntime(a.toFloat(), b.toFloat()));
+            break :blk error.TypeError;
+        },
+        .ult => if (a.isInt() and b.isInt()) Value.boolean(@as(u64, @bitCast(a.asInt())) < @as(u64, @bitCast(b.asInt()))) else error.TypeError,
         else => unreachable,
     };
 }

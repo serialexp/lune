@@ -1452,7 +1452,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     .imm => unreachable, // only a konst is an immediate
                 }
             },
-            .eq, .ne, .lt, .le => {
+            .eq, .ne, .lt, .le, .ult => {
                 // proveKinds pins the pair to both-numeric or, for eq/ne, two
                 // heap-reference kinds. Heap identity is stable GcHeader.id, not
                 // process address (keyframe restore preserves the former only).
@@ -1542,7 +1542,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // kernel (doc 23 D4) — never an inline SSE re-derivation, so every
             // tier runs the one compiled body and bit-identity holds by
             // construction. No side-exit (total functions of proven numerics).
-            .fsin, .fcos, .pow => try emitFloatCallout(a, alloc, kinds, ins, i),
+            .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .pow => try emitFloatCallout(a, alloc, kinds, ins, i),
             // Doc 35: floor/ceil — integer-returning callout with sentinel check.
             .ffloor, .fceil => try emitFloorCeilCallout(a, alloc, kinds, ins, i, exit_labels),
             // Branchless pure numeric builtins (`math.abs`, `math.min`, `math.max`).
@@ -1592,7 +1592,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // Doc 25: int lane → inline cqo/idiv + floor adjust (side-exit
             // only on a zero divisor); float lane → the shared fmath kernel
             // callout (total, no exit).
-            .mod, .idiv => if (ins.ty == .int)
+            .mod, .idiv, .rem => if (ins.ty == .int)
                 try emitIntDivMod(a, alloc, ins, i, exit_labels)
             else
                 try emitFloatCallout(a, alloc, kinds, ins, i),

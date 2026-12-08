@@ -4118,3 +4118,55 @@ test "recorded getmetatable, math.deg/rad/tointeger, os.difftime across all mode
     );
 }
 
+test "recorded math.exp/log/tan/asin/acos/atan/fmod/ult across all modes" {
+    try expectProgram(
+        \\-- 1. exp, log (1-arg, nil-2nd, base 2, base 10, base e, arbitrary base), tan, asin, acos, atan (1-arg, nil-2nd, 2-arg)
+        \\local s_trans = 0.0
+        \\for i = 1, 120 do
+        \\  local x = i * 0.005
+        \\  s_trans = s_trans + math.exp(x)
+        \\  s_trans = s_trans + math.log(i) + math.log(i, nil) + math.log(i, 2) + math.log(i, 10) + math.log(i, 3)
+        \\  s_trans = s_trans + math.tan(x) + math.asin(x) + math.acos(x)
+        \\  s_trans = s_trans + math.atan(x) + math.atan(x, nil) + math.atan(x, -0.5)
+        \\end
+        \\
+        \\-- 2. math.fmod: int×int (negative, positive, -1, mininteger/-1), float×float, mixed, and zero-divisor exit
+        \\local fm_i = 0
+        \\local fm_f = 0.0
+        \\for i = -60, 55 do
+        \\  local d = (i % 7) - 3
+        \\  if d == 0 then d = -1 end
+        \\  fm_i = fm_i + math.fmod(i, d)
+        \\  fm_f = fm_f + math.fmod(i * 1.25, 3.5) + math.fmod(i, 2.5)
+        \\end
+        \\local min_m1 = math.fmod(math.mininteger, -1)
+        \\local fmod_zero_nan = math.fmod(5.0, 0.0)
+        \\-- Dynamic zero divisor mid-loop side-exits cleanly to tier-0's raise.
+        \\local ok_z = pcall(function()
+        \\  local s = 0
+        \\  for i = 1, 80 do
+        \\    local d = (i == 75) and 0 or 3
+        \\    s = s + math.fmod(i, d)
+        \\  end
+        \\  return s
+        \\end)
+        \\
+        \\-- 3. math.ult: flags-fused and materialized, positive vs negative (high bit set), mininteger/maxinteger
+        \\local u_hits = 0
+        \\local u_mat = 0
+        \\for i = -60, 60 do
+        \\  if math.ult(i, 10) then u_hits = u_hits + 1 end
+        \\  if math.ult(0, i) then u_hits = u_hits + 1 end
+        \\  local b = math.ult(i, -1)
+        \\  if b then u_mat = u_mat + 1 end
+        \\end
+        \\local u_edge = math.ult(math.maxinteger, math.mininteger) and not math.ult(math.mininteger, math.maxinteger)
+        \\
+        \\print(math.floor(s_trans * 1000), fm_i, math.floor(fm_f * 100 + 0.5), min_m1, fmod_zero_nan ~= fmod_zero_nan, ok_z, u_hits, u_mat, u_edge)
+        \\
+    ,
+        "2968489\t-4\t-1050\t0\ttrue\tfalse\t130\t120\ttrue\n",
+    );
+}
+
+

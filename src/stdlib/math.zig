@@ -159,22 +159,22 @@ fn mSqrt(ctx: *anyopaque, args: []const Value) anyerror!Value {
     return sqrtOf(try numArg(ctx, args, 0));
 }
 
-/// `math.exp(x)` — e^x (always float).
+/// `math.exp(x)` — e^x (always float). Routes through `fmath.expRuntime` for
+/// cross-tier bit-identity (doc 23 D4).
 fn mExp(ctx: *anyopaque, args: []const Value) anyerror!Value {
-    return Value.float(@exp((try numArg(ctx, args, 0)).toFloat()));
+    return Value.float(fmath.expRuntime((try numArg(ctx, args, 0)).toFloat()));
 }
 
 /// `math.log(x [, base])` — logarithm of x in `base` (default natural log).
-/// Bases 2 and 10 use the dedicated builtins for accuracy (matching Lua).
+/// Routes through `fmath.logRuntime` / `fmath.logBaseRuntime` for cross-tier
+/// bit-identity (doc 23 D4).
 fn mLog(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const x = (try numArg(ctx, args, 0)).toFloat();
     if (args.len >= 2 and !args[1].isNil()) {
         const base = (try numArg(ctx, args, 1)).toFloat();
-        if (base == 2.0) return Value.float(@log2(x));
-        if (base == 10.0) return Value.float(@log10(x));
-        return Value.float(@log(x) / @log(base));
+        return Value.float(fmath.logBaseRuntime(x, base));
     }
-    return Value.float(@log(x));
+    return Value.float(fmath.logRuntime(x));
 }
 
 /// `math.sin(x)` — sine of x in radians (always float). Routes through the
@@ -193,17 +193,17 @@ fn mCos(ctx: *anyopaque, args: []const Value) anyerror!Value {
 
 /// `math.tan(x)` — tangent of x in radians (always float).
 fn mTan(ctx: *anyopaque, args: []const Value) anyerror!Value {
-    return Value.float(std.math.tan((try numArg(ctx, args, 0)).toFloat()));
+    return Value.float(fmath.tanRuntime((try numArg(ctx, args, 0)).toFloat()));
 }
 
 /// `math.asin(x)` — arc sine, in radians (always float).
 fn mAsin(ctx: *anyopaque, args: []const Value) anyerror!Value {
-    return Value.float(std.math.asin((try numArg(ctx, args, 0)).toFloat()));
+    return Value.float(fmath.asinRuntime((try numArg(ctx, args, 0)).toFloat()));
 }
 
 /// `math.acos(x)` — arc cosine, in radians (always float).
 fn mAcos(ctx: *anyopaque, args: []const Value) anyerror!Value {
-    return Value.float(std.math.acos((try numArg(ctx, args, 0)).toFloat()));
+    return Value.float(fmath.acosRuntime((try numArg(ctx, args, 0)).toFloat()));
 }
 
 /// `math.atan(y [, x])` — atan(y/x) in radians, using both signs to pick the
@@ -211,7 +211,7 @@ fn mAcos(ctx: *anyopaque, args: []const Value) anyerror!Value {
 fn mAtan(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const y = (try numArg(ctx, args, 0)).toFloat();
     const x = try optFloatArg(ctx, args, 1, 1.0);
-    return Value.float(std.math.atan2(y, x));
+    return Value.float(fmath.atan2Runtime(y, x));
 }
 
 /// `math.deg(x)` — convert radians to degrees (always float).
@@ -236,7 +236,7 @@ fn mFmod(ctx: *anyopaque, args: []const Value) anyerror!Value {
         if (yi == -1) return Value.int(0); // avoid @rem(minInt, -1) overflow; result is 0
         return Value.int(@rem(x.asInt(), yi));
     }
-    return Value.float(@rem(x.toFloat(), y.toFloat()));
+    return Value.float(fmath.remRuntime(x.toFloat(), y.toFloat()));
 }
 
 /// `math.max(x, ...)` — the largest argument, preserving its subtype (the actual
@@ -324,22 +324,22 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "math.ceil", .func = &mCeil, .module = "math", .field = "ceil", .recorded = .ceil, .fast = .ceil },
     .{ .name = "math.floor", .func = &mFloor, .module = "math", .field = "floor", .recorded = .floor, .fast = .floor },
     .{ .name = "math.sqrt", .func = &mSqrt, .module = "math", .field = "sqrt", .recorded = .sqrt, .fast = .sqrt },
-    .{ .name = "math.exp", .func = &mExp, .module = "math", .field = "exp" },
-    .{ .name = "math.log", .func = &mLog, .module = "math", .field = "log" },
+    .{ .name = "math.exp", .func = &mExp, .module = "math", .field = "exp", .recorded = .exp },
+    .{ .name = "math.log", .func = &mLog, .module = "math", .field = "log", .recorded = .log },
     .{ .name = "math.sin", .func = &mSin, .module = "math", .field = "sin", .recorded = .sin },
     .{ .name = "math.cos", .func = &mCos, .module = "math", .field = "cos", .recorded = .cos },
-    .{ .name = "math.tan", .func = &mTan, .module = "math", .field = "tan" },
-    .{ .name = "math.asin", .func = &mAsin, .module = "math", .field = "asin" },
-    .{ .name = "math.acos", .func = &mAcos, .module = "math", .field = "acos" },
-    .{ .name = "math.atan", .func = &mAtan, .module = "math", .field = "atan" },
+    .{ .name = "math.tan", .func = &mTan, .module = "math", .field = "tan", .recorded = .tan },
+    .{ .name = "math.asin", .func = &mAsin, .module = "math", .field = "asin", .recorded = .asin },
+    .{ .name = "math.acos", .func = &mAcos, .module = "math", .field = "acos", .recorded = .acos },
+    .{ .name = "math.atan", .func = &mAtan, .module = "math", .field = "atan", .recorded = .atan },
     .{ .name = "math.deg", .func = &mDeg, .module = "math", .field = "deg", .recorded = .deg },
     .{ .name = "math.rad", .func = &mRad, .module = "math", .field = "rad", .recorded = .rad },
-    .{ .name = "math.fmod", .func = &mFmod, .module = "math", .field = "fmod" },
+    .{ .name = "math.fmod", .func = &mFmod, .module = "math", .field = "fmod", .recorded = .fmod },
     .{ .name = "math.modf", .func = &mModf1, .multi = &mModfN, .module = "math", .field = "modf" },
     .{ .name = "math.max", .func = &mMax, .module = "math", .field = "max", .recorded = .max, .fast = .max },
     .{ .name = "math.min", .func = &mMin, .module = "math", .field = "min", .recorded = .min, .fast = .min },
     .{ .name = "math.tointeger", .func = &mToInteger, .module = "math", .field = "tointeger", .recorded = .tointeger },
-    .{ .name = "math.ult", .func = &mUlt, .module = "math", .field = "ult" },
+    .{ .name = "math.ult", .func = &mUlt, .module = "math", .field = "ult", .recorded = .ult },
 };
 
 /// The `math.*` numeric constants. Non-heap `Value`s, installed as fields of the
