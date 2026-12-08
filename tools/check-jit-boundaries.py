@@ -322,6 +322,16 @@ EPISODE_BOUNDARY_ALLOWLIST = frozenset(
         # shim writes to the trace's own frame is tier-0's call-in-progress
         # state (`pc`, `in_flight`), not its identity.
         ("interp.zig", "nativeHostCallFn"),
+        # Doc 87 Phase 2: Shape A glue trace entry-wall check and `.link`
+        # frame-motion commit. Both sit strictly at episode boundaries (never
+        # mid-body): `nativeGlueEnterFn` runs at `ordinary_entry` before any
+        # register load/seed and mutates no frame; `nativeGlueMoveFn` runs at
+        # the `.link` terminal after all φ writes flushed and rewrites/pops the
+        # top CallFrame while updating `NativeSeedCtx` + `regionContext` before
+        # transferring to the target loop's `linked_entry`. Both are removed in
+        # Doc 87 Phase 3 when glue walls and frame motion move inline.
+        ("interp.zig", "nativeGlueEnterFn"),
+        ("interp.zig", "nativeGlueMoveFn"),
     }
 )
 

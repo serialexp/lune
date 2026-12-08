@@ -82,7 +82,8 @@ test "glue census (doc 87 Phase 0): two helpers' loops called in turn are RC and
         \\local a, b = {}, {}
         \\local acc = 0
         \\for round = 1, 400 do
-        \\  if a ~= b then acc = acc + sum(t) + weigh(t) end
+        \\  if a ~= b then acc = acc + sum(t) end
+        \\  if a ~= b then acc = acc + weigh(t) end
         \\end
         \\print(acc)
     , "652800\n", struct {

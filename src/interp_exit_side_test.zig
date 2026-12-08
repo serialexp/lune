@@ -2221,11 +2221,13 @@ test "doc 85: a closed upvalue alternating int and float exits attachably at the
 }
 
 /// `records_script`'s shape, cut down: a root (`carried`'s loop) and two
-/// short loops entered once a round (`configured`'s eight trips, `refine`'s
-/// three) whose exit-side continuations link back to their roots, so a
-/// round runs root, child, root, child and leaves through a child's exit.
+/// loops entered once a round (`configured`'s sixteen trips — past
+/// `loopunroll` so doc 87 glue links into `configured` rather than unrolling
+/// it — and `refine`'s three) whose exit-side continuations link back to
+/// their roots, so a round runs root, child, root, child and leaves through
+/// a child's exit.
 const exit_side_strike_src =
-    \\local settings = { 3, "verbose", true, 0.75, { 1, 2, 3 }, "fast", false, 12 }
+    \\local settings = { 3, "verbose", true, 0.75, { 1, 2, 3 }, "fast", false, 12, 3, "verbose", true, 0.75, { 1, 2, 3 }, "fast", false, 12 }
     \\local steps = {
     \\  function(v) return v + 3 end,
     \\  function(v) return v * 2 end,
@@ -2292,7 +2294,7 @@ test "an exit-side continuation reached through its arm is not struck on its own
             try testing.expect(ts.dispatch_gates.get(.legacy_thrash) < 20);
         }
     };
-    try expectProgramTuned(exit_side_strike_src, "85008137\n", .{
+    try expectProgramTuned(exit_side_strike_src, "721493083\n", .{
         .exit_side_native = true,
         .hotloop = (@import("trace.zig").TraceConfig{}).hotloop,
         .inspect = Inspect.run,

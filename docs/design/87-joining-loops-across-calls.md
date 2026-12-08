@@ -6,7 +6,7 @@ silent regions, Q4 v1 = `1R1C` (incl. `RBBC`) + `1R0C` + fixed-callee
 dynamic returns (`return f(...)`), `--glue-census` available in all
 builds behind its runtime flag, `min_useful = 8` kept until revisited
 after doc 87. Phase 0 (glue census), seam trim (§5.6), and §11 source
-review, and Phase 1 (cross-frame glue recording, finalization, tier-1a execution, and `--jit-stats` counters) landed; Phase 2 next.
+review, Phase 1 (cross-frame glue recording, finalization, tier-1a execution), and Phase 2 (native glue compilation, C-ABI entry-wall + frame-motion callouts, and native ring arming) landed; Phase 3 (inline machine-code frame motion) next.
 Owner: Bart
 Last updated: 2026-12-08
 
@@ -81,8 +81,17 @@ inside them is checked.
   lean arm for the exits of `while`, `repeat` and generic `for` loops,
   and whether the patched entry's bar of 8 iterations should move now
   that an entry is cheaper. Neither blocks Phase 2.
-- [ ] **Phase 2 — the join runs, with the runtime moving the frames.**
-  With its counters: arms and hits.
+- [x] **Phase 2 — the join runs natively, with the runtime moving the frames**
+  (2026-12-08): native compilation of Shape A glue traces (`nativegen.zig`),
+  C-ABI episode-boundary entry wall (`nativeGlueEnterFn`) + `.link` frame-motion
+  callout (`nativeGlueMoveFn`) under the `(R-c)` blackout gate, `armGlueLoopDoneLink`
+  and `armGlueTerminalLink` (with `glue_stats.arms`), `consumeGlueBurst` /
+  `tryRunGlueNative`, `glue_waiting` target-loop wake-up on commit, and
+  `href.aux` synthetic seed shifting fix. `loop_ring` (20000 × 64) 113.1 M →
+  **71.62 M** instructions (-36.7%, -52.5% vs pre-doc-87), `loop_ring_16`
+  (80000 × 16) 306.5 M → **144.69 M** instructions (-52.8%, -68.3% vs
+  pre-doc-87). Gated with `just test`, `-Djit-debug`, and `just hashgate`
+  (207/207 ReleaseFast + Debug).
 - [ ] **Phase 3 — the frames move in machine code.**
 - [ ] **Phase 4 — regions on a ring** (per Q2).
 - [ ] **Phase 5 — widen**: `while` and generic `for` loops, more than one

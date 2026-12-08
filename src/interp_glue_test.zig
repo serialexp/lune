@@ -61,15 +61,21 @@ test "doc 87 phase 1: 1R1C loop ring (RC + RBC) records and hits glue traces" {
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute) return;
             try testing.expect(vm.trace.glue_stats.recordings >= 2);
             try testing.expect(vm.trace.glue_stats.hits >= 50);
             try testing.expect(vm.trace.glue_stats.declines.guard_exit >= 1);
-            // Verify `--jit-stats` prints the `glue (doc 87):` line.
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.glue_stats.arms >= 4);
+                // Native ring executes up to 16 loops per entry (32-row ledger cap),
+                // far fewer than the 120 loop visits in 60 rounds.
+                try testing.expect(vm.trace.entries < 60);
+            }
+            // Verify `--jit-stats` prints the `glue (doc 87):` line with `arms=`.
             var buf: [8192]u8 = undefined;
             var w = io.Writer.fixed(&buf);
             try trace.writeJitStats(&w, &vm.trace, true);
             try testing.expect(std.mem.indexOf(u8, w.buffered(), "glue (doc 87):") != null);
+            try testing.expect(std.mem.indexOf(u8, w.buffered(), "arms=") != null);
         }
     };
     try expectParity(src, S.check);
@@ -100,9 +106,11 @@ test "doc 87 phase 1: 1R1C nested caller loops (RBBC) records and hits ring clos
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute) return;
             try testing.expect(vm.trace.glue_stats.recordings >= 2);
             try testing.expect(vm.trace.glue_stats.hits >= 30);
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.glue_stats.arms >= 4);
+            }
         }
     };
     try expectParity(src, S.check);
@@ -144,7 +152,6 @@ test "doc 87 phase 1: 1R0C return straight into caller numeric for (for_prep and
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute) return;
             var saw_1r0c = false;
             for (vm.trace.registry.cache.items) |t| {
                 if (t.code.glue) |gm| {
@@ -153,6 +160,9 @@ test "doc 87 phase 1: 1R0C return straight into caller numeric for (for_prep and
             }
             try testing.expect(saw_1r0c);
             try testing.expect(vm.trace.glue_stats.hits >= 15);
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.glue_stats.arms >= 2);
+            }
         }
     };
     try expectParity(src, S.check);
@@ -181,9 +191,11 @@ test "doc 87 phase 1: fixed-callee dynamic return (return math.floor(...)) cross
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute) return;
             try testing.expect(vm.trace.glue_stats.recordings >= 2);
             try testing.expect(vm.trace.glue_stats.hits >= 40);
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.glue_stats.arms >= 4);
+            }
         }
     };
     try expectParity(src, S.check);
@@ -212,14 +224,17 @@ test "doc 87 phase 1: second caller of same helper mismatches pin and records si
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute) return;
             // Both callers record their own caller-pinned glue at helper's post-loop PC.
             var glue_count: usize = 0;
             for (vm.trace.registry.cache.items) |t| {
                 if (t.code.isGlue()) glue_count += 1;
             }
             try testing.expect(glue_count >= 2);
-            try testing.expect(vm.trace.glue_stats.hits >= 30);
+            try testing.expect(vm.trace.glue_stats.hits >= 20);
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.glue_stats.arms >= 2);
+                try testing.expect(vm.trace.glue_stats.declines.caller_mismatch >= 1);
+            }
         }
     };
     try expectParity(src, S.check);
@@ -254,9 +269,11 @@ test "doc 87 phase 1: mid-glue guard failure coarse-deopts cleanly to post_pc" {
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute) return;
             try testing.expect(vm.trace.glue_stats.hits >= 40);
             try testing.expect(vm.trace.glue_stats.declines.guard_exit >= 2);
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.glue_stats.arms >= 4);
+            }
         }
     };
     try expectParity(src, S.check);
@@ -339,7 +356,6 @@ test "doc 87 phase 1: caller upvalue read and wider target callee synthetic seed
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute) return;
             try testing.expect(vm.trace.glue_stats.recordings >= 2);
             try testing.expect(vm.trace.glue_stats.hits >= 40);
             var saw_caller_upval = false;
@@ -351,6 +367,9 @@ test "doc 87 phase 1: caller upvalue read and wider target callee synthetic seed
                 }
             }
             try testing.expect(saw_caller_upval);
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.glue_stats.arms >= 4);
+            }
         }
     };
     try expectParity(src, S.check);

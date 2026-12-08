@@ -126,7 +126,9 @@ pub fn computeNativeLoopDoneLink(self: *const TraceState, failed: *const Trace, 
                 visited[nvisited] = sct;
                 nvisited += 1;
             }
-            if (!sct.code.isGlue() and sct.code.instrs.len != 0 and sct.code.instrs[sct.code.instrs.len - 1].op == .link) return true;
+            if (sct.code.instrs.len != 0 and sct.code.instrs[sct.code.instrs.len - 1].op == .link) {
+                if (!sct.code.isGlue() or sct.native != .unsupported) return true;
+            }
         }
     }
     return false;
@@ -2848,6 +2850,57 @@ pub fn armLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, safe_to
 /// the terminal drain's already-resolved `sel.arm` — one selection per
 /// event, D4'). P-G eligibility is re-validated fail-closed — cheap, and it
 /// keeps the invariant local rather than trusting the caller.
+/// Doc 87 Phase 2: arm a loop root's numeric-`for` loop-done slot to a
+/// compiled Shape A glue trace's `ordinary_entry`.
+pub fn armGlueLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, post_pc: u32, glue: *Trace, safe_to_arm: bool) void {
+    if (!safe_to_arm) return;
+    if (!glue.code.isGlue()) return;
+    if (guard_idx == std.math.maxInt(u32) or guard_idx >= inner.code.instrs.len) return;
+    if (!isLoopDoneGuardIndex(inner, guard_idx)) return;
+    if (glue.code.anchor.proto != inner.code.anchor.proto or glue.code.anchor.pc != post_pc) return;
+    if (glue.code.instrs.len == 0 or glue.code.instrs[glue.code.instrs.len - 1].op != .link) return;
+    _ = self.nativeFor(glue) orelse return;
+    if (!self.stubEnterable(glue, .ordinary, inner.code.anchor.proto)) return;
+    const armed = self.armNativeLink(inner, guard_idx, glue, .loop_done_linked) catch false;
+    if (armed) {
+        self.glue_stats.arms +|= 1;
+        self.native_loopdone_link_arms +|= 1;
+    }
+}
+
+/// Doc 87 Phase 2: arm a compiled Shape A glue trace's `.link` terminal slot
+/// to the target proto's compiled loop root (`linked_entry`).
+pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) void {
+    if (!safe_to_arm) return;
+    const gm = glue.code.glue orelse return;
+    if (glue.code.instrs.len == 0) return;
+    const slot: u32 = @intCast(glue.code.instrs.len - 1);
+    const link_ins = glue.code.instrs[slot];
+    if (link_ins.op != .link) return;
+    const target_pc: u32 = @intCast(link_ins.aux);
+    const target_proto = gm.target_proto;
+    var best: ?*Trace = null;
+    var best_hits: u64 = 0;
+    var it = self.registry.tracesAt(.{ .proto = target_proto, .pc = target_pc, .proto_id = target_proto.id });
+    while (it.next()) |t| {
+        if (t.code.isGlue() or t.code.peeled or t.code.deopt_mode == .precise) continue;
+        if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
+        const nt = self.nativeFor(t) orelse continue;
+        if (!nt.linked_loop_done_ok or nt.linked_entry == null) continue;
+        if (!self.stubEnterable(t, .linked, target_proto)) continue;
+        if (best == null or t.hit_count > best_hits) {
+            best = t;
+            best_hits = t.hit_count;
+        }
+    }
+    const target = best orelse return;
+    const armed = self.armNativeLink(glue, slot, target, .link_terminal) catch false;
+    if (armed) {
+        self.glue_stats.arms +|= 1;
+        self.native_link_arms +|= 1;
+    }
+}
+
 pub fn armLoopDoneLinkTo(self: *TraceState, inner: *Trace, guard_idx: u32, post_pc: u32, cont: *Trace) void {
     if (cont.code.isGlue()) return;
     // Continuation eligibility (P-G): a `.link` trace anchored exactly at
@@ -3628,6 +3681,7 @@ pub fn nativeFor(self: *TraceState, t: *Trace) ?*const nativegen.CompiledTrace {
                 }
             };
             t.native = .unsupported;
+            if (t.code.isGlue()) self.registry.cache_gen +%= 1;
             return null;
         },
     }

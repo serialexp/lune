@@ -172,11 +172,13 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         const orig_limit: u16 = rec.anchor_num_registers;
         for (rec.input_seeds.items) |*seed| {
             if (seed.kind != .upvalue_slot_alias and seed.slot >= orig_limit) seed.slot += delta;
-            if (seed.callee_slot >= orig_limit) seed.callee_slot += delta;
-            if (seed.table_reg >= orig_limit) seed.table_reg += delta;
+            if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell) and
+                seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR and seed.callee_slot >= orig_limit)
+                seed.callee_slot += delta;
+            if (seed.kind == .hash_cell and seed.table_reg >= orig_limit) seed.table_reg += delta;
         }
         for (rec.instrs.items) |*ins| {
-            if ((ins.op == .slot_load or ins.op == .uref) and ins.aux >= orig_limit) {
+            if ((ins.op == .slot_load or ins.op == .uref or ins.op == .href) and ins.aux >= orig_limit) {
                 ins.aux += delta;
             }
         }

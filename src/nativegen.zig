@@ -212,7 +212,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // A well-formed native-able trace is non-empty and ends in a terminal `loop`,
     // `link`, or `terminal` (doc 44 head close). Re-checked here because
     // `assertWellFormed` is gone in release builds (never trust the IR).
-    if (t.isGlue()) return null;
+    if (t.isGlue() and (arena == null or seed_ctx == null or seed_ctx.?.glue_enter_fn == null or seed_ctx.?.glue_move_fn == null)) return null;
     if (n == 0 or n > 0xFFFF) return null;
     const terminal = t.instrs[n - 1].op;
     if (terminal != .loop and terminal != .link and terminal != .terminal) return null;
@@ -557,7 +557,10 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     const exit_locs = exitloc.build(gpa, t, kinds, xalloc) catch ExitLocMap{};
     // Doc 67 §5.3: the slab fact tables, likewise read off the finished
     // allocation and fail-closed (null proves nothing).
-    const page_facts = factbuild.build(gpa, t, kinds, xalloc);
+    // Doc 87 Phase 2: glue traces use caller-base slot numbering and run an
+    // entry wall at `ordinary_entry`, so doc 67's proven-entry skip never
+    // applies to edges touching a glue trace.
+    const page_facts = if (t.isGlue()) null else factbuild.build(gpa, t, kinds, xalloc);
     keep_exit_side_cells = true;
     keep_ret_cont_keys = true;
     keep_link_hit_counters = true;
@@ -945,15 +948,47 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // whole body. Un-fused, rbx = 0, so this stores 0 and `local_completed ==
     // completed` (asserted in the wrapper).
     try a.movMemReg(.rdx, @offsetOf(NativeResult, "entry_rbx"), .rbx);
+
+    const loop_top = try a.label();
+    const deopt_exit = try a.label();
+    const prologue_fail = try a.label();
+
+    // Doc 87 Phase 2: Shape A glue entry wall + caller-base pointer shift.
+    // Must precede `emitAbiPark` and `seed_plan`: on wall decline we jump
+    // straight to `prologue_fail` with `rdi`/`rsi` untouched and no frame
+    // mutated; on pass we shift `rdi`/`rsi` from callee_base down to
+    // caller_base so seeding, body loads, and `.link` φ writes all use
+    // caller-base slot numbering.
+    if (t.glue) |gm| {
+        const ctx = seed_ctx.?;
+        const glue_ok = try a.label();
+        try a.push(.rdi);
+        try a.push(.rsi);
+        try a.push(.rdx);
+        try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(ctx))));
+        try a.movRegImm64(.rsi, @bitCast(@as(u64, @intFromPtr(t))));
+        // rdx already holds *NativeResult.
+        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.glue_enter_fn.?))));
+        try a.callReg(.rax);
+        try a.pop(.rdx);
+        try a.pop(.rsi);
+        try a.pop(.rdi);
+        try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.GLUE_ENTER_OK));
+        try a.jcc(.e, glue_ok);
+        try a.jmp(prologue_fail);
+        a.bind(glue_ok);
+        const shift_i32: i32 = @intCast(gm.caller_base_shift);
+        if (shift_i32 != 0) {
+            try a.subRegImm32(.rdi, shift_i32);
+            try a.subRegImm32(.rsi, shift_i32 * 8);
+        }
+    }
+
     // Doc 63 (register pressure, item 3): the ABI registers this trace gave
     // to body values go to their cells; the prologue below still reads them
     // in place (only transients take them, and it runs before any of those
     // is defined).
     try emit.emitAbiPark(a, alloc);
-
-    const loop_top = try a.label();
-    const deopt_exit = try a.label();
-    const prologue_fail = try a.label();
     // Doc 77: the `.loop` back-edge's interrupt exit; bound after the
     // prologue-fail stub iff a back-edge referenced it.
     const interrupt_exit = try a.label();
@@ -2640,9 +2675,34 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // resets to int 0). The receiving trace's prologue re-checks the type,
                 // so flushing with the true store type is correct.
                 try emit.emitExitWrites(a, t, kinds, alloc, .writeback, i);
+                // Doc 87 Phase 2: commit glue frame motion AFTER all caller +
+                // new-callee φ writes flushed, then shift `rdi`/`rsi` to the
+                // target frame's base (`1R1C` shifts back up by `caller_base_shift`;
+                // `1R0C` stays at `caller_base`).
+                if (t.glue) |gm| {
+                    const ctx = seed_ctx.?;
+                    try a.push(.rdi);
+                    try a.push(.rsi);
+                    try a.push(.rdx);
+                    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(ctx))));
+                    try a.movRegImm64(.rsi, @bitCast(@as(u64, @intFromPtr(t))));
+                    // rdx already holds *NativeResult.
+                    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.glue_move_fn.?))));
+                    try a.callReg(.rax);
+                    try a.pop(.rdx);
+                    try a.pop(.rsi);
+                    try a.pop(.rdi);
+                    if (gm.call != null) {
+                        const shift_i32: i32 = @intCast(gm.caller_base_shift);
+                        if (shift_i32 != 0) {
+                            try a.addRegImm32(.rdi, shift_i32);
+                            try a.addRegImm32(.rsi, shift_i32 * 8);
+                        }
+                    }
+                }
                 try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
                 try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), @intCast(i));
-                if (shared_exit != null) try emitSilentSite(a, silent_emissions, metadata_cells, i, .link_terminal);
+                if (shared_exit != null and !t.isGlue()) try emitSilentSite(a, silent_emissions, metadata_cells, i, .link_terminal);
                 // 2.3c-2a: record this `.link` transition (chain source C→I) before the
                 // handoff. `exit_instr` = i is now in memory; `exit_reason` is the inherited
                 // `.normal`.
@@ -3254,7 +3314,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         try a.jcc(.e, l);
         skip_flush = l;
     }
-    try emitCarriedHomesFlush(a, t, kinds, xalloc);
+    if (!t.isGlue()) try emitCarriedHomesFlush(a, t, kinds, xalloc);
     if (skip_flush) |l| a.bind(l);
     try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
     // 2.3c-2a: record this ordinary / loop-done-ordinary transition. The mini-stub wrote

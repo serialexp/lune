@@ -977,6 +977,7 @@ pub const GlueArmCtx = struct {
 pub const GlueStats = struct {
     wants: u64 = 0,
     recordings: u64 = 0,
+    arms: u64 = 0,
     runs: u64 = 0,
     hits: u64 = 0,
     declines: struct {
@@ -1817,6 +1818,12 @@ pub const TraceState = struct {
     pending_exit_src: ?ExitKey = null,
     pending_glue: ?PendingGlue = null,
     glue_stats: GlueStats = .{},
+    /// Doc 87 Phase 2: glue anchors gated only because their target loop had
+    /// not compiled yet (`for_prep` rootless). Cleared as soon as that target
+    /// loop commits so a ring closes on the very next round instead of waiting
+    /// out a 128-tick backoff while the already-linked half advances `tick`
+    /// only once per round.
+    glue_waiting: std.ArrayListUnmanaged(struct { glue: AnchorKey, target: AnchorKey }) = .empty,
     rec_ret_has_open_upvals: bool = false,
     /// **Coherent-state chaining (doc 16, Phase 2).** When non-null, a
     /// branch-guard at this outer-header anchor has gone hot: the next such exit
@@ -2500,6 +2507,7 @@ pub const TraceState = struct {
         self.silent_provenance.deinit(self.gpa);
         self.gpa.free(self.provenance_verdicts);
         self.exit_side_waiting.deinit(self.gpa);
+        self.glue_waiting.deinit(self.gpa);
 
         self.coverage.deinit(self.gpa);
         self.region_policy.deinit(self.gpa);
@@ -3403,6 +3411,20 @@ pub const TraceState = struct {
     pub const armLinkTerminal = trace_link_mod.armLinkTerminal;
     pub const armLoopDoneLink = trace_link_mod.armLoopDoneLink;
     pub const armLoopDoneLinkTo = trace_link_mod.armLoopDoneLinkTo;
+    pub const armGlueLoopDoneLink = trace_link_mod.armGlueLoopDoneLink;
+    pub const armGlueTerminalLink = trace_link_mod.armGlueTerminalLink;
+
+    /// Doc 87 Phase 2: true iff any row in `ledger_scratch[0..ledger_len]` is
+    /// owned by a Shape A glue trace (even if it declined or deopted before
+    /// moving frames).
+    pub fn ledgerTouchesGlue(self: *const TraceState, ledger_len: usize) bool {
+        for (self.ledger_scratch[0..ledger_len]) |row| {
+            if (self.traceById(row.id)) |t| {
+                if (t.code.isGlue()) return true;
+            }
+        }
+        return false;
+    }
     pub const resetLinksTouching = trace_link_mod.resetLinksTouching;
     pub const disarmAllLinks = trace_link_mod.disarmAllLinks;
     pub const disarmRegionLinks = trace_link_mod.disarmRegionLinks;
@@ -4553,6 +4575,20 @@ pub const TraceState = struct {
             } else |_| {}
         }
         self.gateRecordAnchor(notice.anchor, .record_abort);
+        if (notice.kind == .glue) if (notice.glue_waiting_target) |target| {
+            var exists = false;
+            for (self.glue_waiting.items) |w| {
+                if (w.glue.proto == notice.anchor.proto and w.glue.pc == notice.anchor.pc and
+                    w.target.proto == target.proto and w.target.pc == target.pc)
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists and self.glue_waiting.items.len < 64) {
+                self.glue_waiting.append(self.gpa, .{ .glue = notice.anchor, .target = target }) catch {};
+            }
+        };
     }
 
     /// Append-or-bump the abort diagnostic log (`--dump-aborts`). Deduped by
@@ -4783,6 +4819,19 @@ pub const TraceState = struct {
                     gm.call != null,
                 });
             }
+        } else if (self.glue_waiting.items.len != 0) {
+            var wi: usize = self.glue_waiting.items.len;
+            var woke = false;
+            while (wi > 0) {
+                wi -= 1;
+                const w = self.glue_waiting.items[wi];
+                if (w.target.proto == t.code.anchor.proto and w.target.pc == t.code.anchor.pc) {
+                    _ = self.record_gate.remove(w.glue);
+                    _ = self.glue_waiting.swapRemove(wi);
+                    woke = true;
+                }
+            }
+            if (woke) self.noteGatesChanged();
         }
         // Doc 84 §4.1: a published trace's marks are exact (linking left
         // them at the conservative "unknown").
@@ -5049,11 +5098,11 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
     try w.print("    frame links:          ret-cont arms={d} hits={d}; call-head arms={d} hits={d}\n", .{ ts.ret_cont_link_arms, ts.ret_cont_link_hits, ts.call_head_link_arms, ts.call_head_link_hits });
     try w.print("    rowless sibling hits: {d} (doc 54 P2 amendment hops)\n", .{ts.sibling_link_hits});
     try w.print("    link arms:            native={d} source={d} loopdone={d} bridge={d}\n", .{ ts.native_link_arms, ts.native_source_link_arms, ts.native_loopdone_link_arms, ts.native_region_bridge_arms });
-    if (ts.glue_stats.wants != 0 or ts.glue_stats.recordings != 0 or ts.glue_stats.runs != 0) {
+    if (ts.glue_stats.wants != 0 or ts.glue_stats.recordings != 0 or ts.glue_stats.arms != 0 or ts.glue_stats.runs != 0) {
         const gs = ts.glue_stats;
         const gd = gs.declines;
-        try w.print("    glue (doc 87):        wants={d} recordings={d} runs={d} hits={d} declines(caller={d} adj={d} upv={d} ctl={d} cap={d} seq={d} fp={d} seed={d} guard={d} blk={d})\n", .{
-            gs.wants, gs.recordings, gs.runs, gs.hits,
+        try w.print("    glue (doc 87):        wants={d} recordings={d} arms={d} runs={d} hits={d} declines(caller={d} adj={d} upv={d} ctl={d} cap={d} seq={d} fp={d} seed={d} guard={d} blk={d})\n", .{
+            gs.wants, gs.recordings, gs.arms, gs.runs, gs.hits,
             gd.caller_mismatch, gd.adjacency, gd.open_upval, gd.frame_ctl,
             gd.capacity, gd.call_seq, gd.fingerprint, gd.seed, gd.guard_exit, gd.blackout,
         });

@@ -744,7 +744,7 @@ pub const RecordingSession = struct {
         globals_header: ?*const object.GcHeader = null,
         upval_cell: ?*function.Upvalue = null,
     };
-    pub const AbortNotice = struct { reason: AbortReason, anchor: AnchorKey, kind: TraceKind, unrolled_while: bool, pc: u32, op: OpCode, ir_len: u32, force_ordinary: bool };
+    pub const AbortNotice = struct { reason: AbortReason, anchor: AnchorKey, kind: TraceKind, unrolled_while: bool, pc: u32, op: OpCode, ir_len: u32, force_ordinary: bool, glue_waiting_target: ?AnchorKey = null };
     pub const PeelNotice = union(enum) { enter: struct { anchor_pc: u32, marker: usize }, close: struct { anchor_pc: u32, begin: usize, end: usize } };
     pub fn takePeelNotice(self: *RecordingSession) ?PeelNotice {
         const notice = self.peel_notice;
@@ -857,6 +857,7 @@ pub const RecordingSession = struct {
     glue_ret_count: u16 = 0,
     returned_to_caller: bool = false,
     glue_meta: ?trace_code.GlueMeta = null,
+    glue_untraced_for: ?AnchorKey = null,
     /// Transport for the `.link` terminal's exit provenance (doc 17, A-i.4 / edge 2):
     /// the `.link` op is synthesized at COMMIT (not at `recForPrepLink`, and link
     /// traces bypass `tropt.optimize`), so `recForPrepLink` stashes the terminal's
@@ -1242,7 +1243,7 @@ pub const RecordingSession = struct {
             self.rewindPeelAndCloseLink();
             return;
         }
-        self.abort_notice = .{ .reason = reason, .anchor = self.anchor, .kind = self.kind, .unrolled_while = self.unrolled_while, .pc = self.cur_pc, .op = self.cur_op, .ir_len = @intCast(self.instrs.items.len), .force_ordinary = self.force_ordinary };
+        self.abort_notice = .{ .reason = reason, .anchor = self.anchor, .kind = self.kind, .unrolled_while = self.unrolled_while, .pc = self.cur_pc, .op = self.cur_op, .ir_len = @intCast(self.instrs.items.len), .force_ordinary = self.force_ordinary, .glue_waiting_target = self.glue_untraced_for };
         self.abort_reason = reason;
         self.active = false;
         self.multret_top = null;
@@ -1359,7 +1360,7 @@ pub const RecordingSession = struct {
     /// The real abort — unconditionally kills the recording. Called when
     /// `rewindPeelAndCloseLink` itself fails (OOM on emit, etc.).
     fn realAbort(self: *RecordingSession, reason: AbortReason) void {
-        self.abort_notice = .{ .reason = reason, .anchor = self.anchor, .kind = self.kind, .unrolled_while = self.unrolled_while, .pc = self.cur_pc, .op = self.cur_op, .ir_len = @intCast(self.instrs.items.len), .force_ordinary = self.force_ordinary };
+        self.abort_notice = .{ .reason = reason, .anchor = self.anchor, .kind = self.kind, .unrolled_while = self.unrolled_while, .pc = self.cur_pc, .op = self.cur_op, .ir_len = @intCast(self.instrs.items.len), .force_ordinary = self.force_ordinary, .glue_waiting_target = self.glue_untraced_for };
         self.abort_reason = reason;
         self.active = false;
         self.multret_top = null;
@@ -5524,7 +5525,11 @@ pub const RecordingSession = struct {
             }
             // Rootless loop in caller (e.g. `for k = 1, K` in RBBC) or a
             // helper whose loop has not rooted yet: record through up to
-            // `loopunroll`.
+            // `loopunroll`, remembering the first untraced loop header so a
+            // `loopunroll` abort can wake this glue anchor once that loop commits.
+            if (self.glue_untraced_for == null and (self.inline_depth == 0 or self.inline_depth == 1)) {
+                self.glue_untraced_for = .{ .proto = proto, .pc = pc, .proto_id = proto.id };
+            }
             const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, true);
             self.setReg(a, rfirst);
             self.setReg(a + 3, rfirst);
@@ -8403,6 +8408,7 @@ pub const RecordingSession = struct {
         self.glue_ret_count = 0;
         self.returned_to_caller = false;
         self.glue_meta = null;
+        self.glue_untraced_for = null;
         self.terminal_close = null;
         self.pending_link_provenance = null;
         self.clearPendingLinkClose(.reset);
