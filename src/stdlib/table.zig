@@ -614,10 +614,10 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "table.concat", .func = &tConcat, .module = "table", .field = "concat" },
     .{ .name = "table.move", .func = &tMove, .module = "table", .field = "move" },
     .{ .name = "table.pack", .func = &tPack, .module = "table", .field = "pack" },
-    .{ .name = "table.unpack", .func = &tUnpack1, .multi = &tUnpackN, .module = "table", .field = "unpack" },
+    .{ .name = "table.unpack", .func = &tUnpack1, .multi = &tUnpackN, .module = "table", .field = "unpack", .recorded = .table_unpack },
     .{ .name = "table.sort", .func = &tSort, .multi = function.noResults(&tSort), .module = "table", .field = "sort" },
     .{ .name = "table.freeze", .func = &tFreeze, .module = "table", .field = "freeze" },
-    .{ .name = "table.isfrozen", .func = &tIsFrozen, .module = "table", .field = "isfrozen" },
+    .{ .name = "table.isfrozen", .func = &tIsFrozen, .module = "table", .field = "isfrozen", .recorded = .table_isfrozen },
     .{ .name = "table.clone", .func = &tClone, .module = "table", .field = "clone" },
 };
 

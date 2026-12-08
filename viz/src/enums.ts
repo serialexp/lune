@@ -141,6 +141,9 @@ export const IR_OP_NAMES = [
   "fatan2", // 119 math.atan(y, x) — fmath.atan2Runtime callout
   "rem", // 120 math.fmod(x, y) — C truncated remainder (int @rem or fmath.remRuntime)
   "ult", // 121 math.ult(m, n) — unsigned 64-bit integer <
+  "ftrunc", // 122 math.modf(x) integral part — fmath.truncRuntime callout
+  "fmodf_frac", // 123 math.modf(x) fractional part — fmath.modfFracRuntime callout
+  "tis_frozen", // 124 table.isfrozen(t) — table readonly flag read
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];
@@ -230,6 +233,16 @@ export const UNARY_OR_GUARD_OPS: ReadonlySet<IrOpName> = new Set([
   "fcos",
   "ffloor",
   "fceil",
+  "iabs",
+  "fabs",
+  "fexp",
+  "flog",
+  "ftan",
+  "fasin",
+  "facos",
+  "ftrunc",
+  "fmodf_frac",
+  "tis_frozen",
   "alen",
   "tostr_int",
   "tostr_num",

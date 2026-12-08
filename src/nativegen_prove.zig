@@ -776,6 +776,11 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 kinds[i] = .heap;
             },
+            .tis_frozen => {
+                if (ins.a >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                kinds[i] = .bool;
+            },
             // Doc 77 §6.6 `uvload`: a = a proto-pinned closure (an
             // invariant `.func` home or a loaded `.heap` one). The result
             // is the cell's value, of the recorded type (the fused tag exit
@@ -837,7 +842,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // the result is a float. fsqrt lowers to a single `sqrtsd`; fsin/fcos
             // lower to a mid-body callout into the shared noinline `fmath` kernel
             // (doc 23 D4) — there is no bit-identical SSE instruction for them.
-            .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos => {
+            .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ftrunc, .fmodf_frac => {
                 if (ins.a >= i) return false;
                 if (kinds[ins.a] != .float and kinds[ins.a] != .int) return false;
                 kinds[i] = .float;
@@ -1824,14 +1829,14 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         .aref, .astore, .astore_append, .guard_absent, .guard_tostring => .{ .a = true, .b = true },
         .aload, .guard_bounds, .guard_present, .guard_table, .guard_lane => .{ .a = true, .b = false },
         // Doc 77: load_meta reads the table it loads the metatable from (a).
-        .load_meta => .{ .a = true, .b = false },
+        .load_meta, .tis_frozen => .{ .a = true, .b = false },
         // Doc 77 §6.6: uvload reads the closure whose cell it loads (a).
         .uvload, .guard_uvslot => .{ .a = true, .b = false },
         // guard_func reads the callee-snapshot value it identity-checks (a).
         .guard_func => .{ .a = true, .b = false },
         // guard_builtin reads the callee-snapshot native it identity-checks (a);
         // fsqrt/fsin/fcos read their sole float operand (a).
-        .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .iabs, .fabs => .{ .a = true, .b = false },
+        .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac, .iabs, .fabs => .{ .a = true, .b = false },
         // Doc 63: guard_native reads its callee (a). call_host,
         // guard_host_epoch and host_result name a site in `a`, not a ref.
         .guard_native => .{ .a = true, .b = false },

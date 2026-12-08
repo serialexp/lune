@@ -88,6 +88,13 @@ pub const GUARD_TABLE_ANY_META: i32 = 2;
 /// entry for an invariant table. Guards on one table merge by OR on it.
 pub const GUARD_TABLE_NO_GRID: i32 = 4;
 
+/// `guard_table`'s `aux` bit for ops whose tier-0 native (`tableArg` /
+/// `iterableArg`) deflates a grid table: the table must NOT currently be in
+/// the `.grid` array lane (`!tbl.array.isGrid()`). Unlike `GUARD_TABLE_NO_GRID`
+/// (which checks the permanent `no_grid` mark), any ordinary non-grid table
+/// passes regardless of its array lane. Guards merge by OR on it.
+pub const GUARD_TABLE_NOT_GRID: i32 = 8;
+
 pub const IrOp = enum(u8) {
     // ---- inputs ----
     /// `aux` = tier-0 register read at trace entry (a loop-variant input).
@@ -934,6 +941,12 @@ pub const IrOp = enum(u8) {
     rem,
     /// `math.ult(m, n)` — unsigned 64-bit integer `<` → `.boolean`. Wire ordinal 121.
     ult,
+    /// `math.modf(x)` integral part — unary float callout (`fmath.truncRuntime`). Wire ordinal 122.
+    ftrunc,
+    /// `math.modf(x)` fractional part — unary float callout (`fmath.modfFracRuntime`). Wire ordinal 123.
+    fmodf_frac,
+    /// `table.isfrozen(t)` — `a` = guarded table ref → `.boolean` (`GcFlags.readonly`). Wire ordinal 124.
+    tis_frozen,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1292,8 +1305,8 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .guard_sid => true,
         .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2, .band, .bor, .bxor, .shl, .shr, .sar => true,
         .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
-        .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil => true,
-        .aload, .href, .hload, .uload, .load_meta, .uvload, .guard_uvslot => true,
+        .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => true,
+        .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin => true,
         .scp, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
         .tnew, .tset => true,
@@ -1367,6 +1380,9 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .facos,
         .ffloor,
         .fceil,
+        .ftrunc,
+        .fmodf_frac,
+        .tis_frozen,
         .tostr_int,
         .tostr_num,
         .slen,

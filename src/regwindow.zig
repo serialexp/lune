@@ -23,6 +23,9 @@ const value = @import("value.zig");
 const Value = value.Value;
 const Tag = value.Tag;
 
+/// Register slots per VM / coroutine stack (`Vm.regCapacity()`).
+pub const stack_slots: usize = 1 << 16;
+
 pub const RegWindow = struct {
     /// The frame's tag lane: `tags[slot]` is `@intFromEnum(R[slot].tag)`.
     tags: [*]u8,

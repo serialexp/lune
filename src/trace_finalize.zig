@@ -787,7 +787,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `alen` reads its sole table operand `a` (a prior node).
             .alen => std.debug.assert(ins.a < i),
             // `fsin`/`fcos`/`ffloor`/`fceil` read their sole numeric operand `a` (a prior node).
-            .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil => std.debug.assert(ins.a < i),
+            .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => std.debug.assert(ins.a < i),
             // Doc 24 D4: `tostr_*` read their guarded numeric operand,
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.
@@ -853,7 +853,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
                 std.debug.assert(ins.a < i);
             },
             // Doc 77 §5.1: `load_meta` reads its table (`a`).
-            .load_meta => std.debug.assert(ins.a < i),
+            .load_meta, .tis_frozen => std.debug.assert(ins.a < i),
             // Doc 77 §6.6: `uvload` reads its closure (`a`).
             .uvload, .guard_uvslot => std.debug.assert(ins.a < i),
             // `guard_bounds` carries producer-dispatched semantics (doc 18 D3):
@@ -927,7 +927,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href => ins.a,
+                .guard_absent, .href, .tis_frozen => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };

@@ -2168,6 +2168,8 @@ pub fn emitFloatCallout(
         .facos => @intFromPtr(&fmath.acosRuntime),
         .fatan2 => @intFromPtr(&fmath.atan2Runtime),
         .rem => @intFromPtr(&fmath.remRuntime),
+        .ftrunc => @intFromPtr(&fmath.truncRuntime),
+        .fmodf_frac => @intFromPtr(&fmath.modfFracRuntime),
         .pow => @intFromPtr(&fmath.powRuntime),
         .mod => @intFromPtr(&fmath.fmodRuntime),
         .idiv => @intFromPtr(&fmath.floordivRuntime),

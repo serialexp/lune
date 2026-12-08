@@ -112,6 +112,19 @@ pub noinline fn remRuntime(x: f64, y: f64) callconv(.c) f64 {
     return @rem(x, y);
 }
 
+/// `math.modf(x)` integral part (`@trunc(x)`), shared across all tiers.
+pub noinline fn truncRuntime(x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return @trunc(x);
+}
+
+/// `math.modf(x)` fractional part (`0.0` for `±inf`, `x - @trunc(x)` otherwise),
+/// shared across all tiers.
+pub noinline fn modfFracRuntime(x: f64) callconv(.c) f64 {
+    @setFloatMode(.strict);
+    return if (std.math.isInf(x)) 0.0 else x - @trunc(x);
+}
+
 /// `math.floor` kernel (doc 35). Returns the floor as i64, or `minInt(i64)`
 /// as a sentinel on NaN / inf / out-of-range (the caller side-exits on
 /// that sentinel). All three tiers call this body, so bit-identity holds

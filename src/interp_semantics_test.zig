@@ -4169,4 +4169,87 @@ test "recorded math.exp/log/tan/asin/acos/atan/fmod/ult across all modes" {
     );
 }
 
+test "recorded math.modf, table.isfrozen, and table.unpack across all modes" {
+    try expectProgram(
+        \\-- 1. math.modf: float (pos/neg/inf/nan), int, single/multi/nil-pad
+        \\local ip_sum, fp_sum = 0.0, 0.0
+        \\local single_sum, pad_nils = 0.0, 0
+        \\for i = -60, 60 do
+        \\  local ip, fp, extra = math.modf(i * 0.35)
+        \\  ip_sum = ip_sum + ip
+        \\  fp_sum = fp_sum + fp
+        \\  if extra == nil then pad_nils = pad_nils + 1 end
+        \\  local ip1 = math.modf(i * 0.25)
+        \\  single_sum = single_sum + ip1
+        \\  local ii, ff = math.modf(i)
+        \\  ip_sum = ip_sum + ii
+        \\  fp_sum = fp_sum + ff
+        \\end
+        \\local inf_i, inf_f = math.modf(math.huge)
+        \\local ninf_i, ninf_f = math.modf(-math.huge)
+        \\local nan_i, nan_f = math.modf(0.0 / 0.0)
+        \\local modf_edge = (inf_i == math.huge and inf_f == 0.0 and ninf_i == -math.huge and ninf_f == 0.0 and nan_i ~= nan_i and nan_f ~= nan_f and math.type(inf_i) == "float")
+        \\
+        \\-- 2. table.isfrozen: invariant unfrozen/frozen, mixed array, mid-run freeze
+        \\local uf = { 1, 2, 3 }
+        \\local fr = table.freeze({ 4, 5, 6 })
+        \\local mt_fr = table.freeze(setmetatable({ 7 }, { __index = function() return 0 end }))
+        \\local arr = { uf, fr, mt_fr, uf }
+        \\local fz_inv, fz_mix = 0, 0
+        \\for i = 1, 120 do
+        \\  if not table.isfrozen(uf) then fz_inv = fz_inv + 1 end
+        \\  if table.isfrozen(fr) then fz_inv = fz_inv + 1 end
+        \\  if table.isfrozen(arr[(i % 4) + 1]) then fz_mix = fz_mix + 1 end
+        \\end
+        \\-- Freeze a table mid-loop: must flip on exact iteration.
+        \\local late = { 10 }
+        \\local late_hits = 0
+        \\for i = 1, 100 do
+        \\  if i == 70 then table.freeze(late) end
+        \\  if table.isfrozen(late) then late_hits = late_hits + 1 end
+        \\end
+        \\
+        \\-- 3. table.unpack: konst range, omitted j (#t), partial/empty, holes, dynamic bounds, store-fwd, span overflow
+        \\local seq = { 10, 20, 30, 40 }
+        \\local holes = { 5, nil, 15, 25 }
+        \\local mut = { 1, 2, 3 }
+        \\local u_sum = 0
+        \\for i = 1, 120 do
+        \\  local a, b, c = table.unpack(seq, 1, 3)
+        \\  u_sum = u_sum + a + b + c
+        \\  local d, e = table.unpack(seq)
+        \\  u_sum = u_sum + d + e
+        \\  local f1, f2, f3 = table.unpack(seq, 2.0, 3.0)
+        \\  u_sum = u_sum + f1 + f2 + (f3 == nil and 1 or 0)
+        \\  local e1, e2 = table.unpack(seq, 4, 2)
+        \\  if e1 == nil and e2 == nil then u_sum = u_sum + 1 end
+        \\  local h1, h2, h3 = table.unpack(holes, 1, 3)
+        \\  u_sum = u_sum + h1 + (h2 == nil and 1 or 0) + h3
+        \\  -- Dynamic i/j including shrinking range mid-loop
+        \\  local lo = (i % 2) + 1
+        \\  local hi = (i < 90) and (lo + 2) or lo
+        \\  local d1, d2, d3 = table.unpack(seq, lo, hi)
+        \\  u_sum = u_sum + d1 + (d2 or 0) + (d3 or 0)
+        \\  -- Pending store forwarding into unpack
+        \\  mut[2] = i
+        \\  local m1, m2 = table.unpack(mut, 1, 2)
+        \\  u_sum = u_sum + m1 + m2
+        \\end
+        \\local ok_span = pcall(function()
+        \\  local s = 0
+        \\  for i = 1, 80 do
+        \\    local hi = (i == 75) and 100000 or 2
+        \\    local x = table.unpack(seq, 1, hi)
+        \\    s = s + x
+        \\  end
+        \\  return s
+        \\end)
+        \\
+        \\print(math.floor(ip_sum + 0.5), math.floor(fp_sum * 100 + 0.5), math.floor(single_sum + 0.5), pad_nils, modf_edge, fz_inv, fz_mix, late_hits, u_sum, ok_span)
+        \\
+    ,
+        "0\t0\t0\t121\ttrue\t240\t60\t31\t34090\tfalse\n",
+    );
+}
+
 

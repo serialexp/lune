@@ -178,7 +178,7 @@ pub const Error = error{
 /// this one buffer. It is allocated once and **never reallocated**, so a slice
 /// handed to one frame stays valid while a nested call runs above it. 64Ki
 /// `Value` slots = 1 MiB.
-pub const stack_slots: usize = 1 << 16;
+pub const stack_slots: usize = regwindow.stack_slots;
 
 /// Maximum call depth for the tier-0 interpreter. `exec` runs on an explicit
 /// `Vm.frames` call-stack array of this fixed size (no host-stack recursion per

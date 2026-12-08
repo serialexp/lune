@@ -143,7 +143,7 @@ fn kindOf(op: IrOp) OpKind {
         // `fsin`/`fcos` share `fsqrt`'s contract exactly (leaf pure float
         // producers, never constant-folded — the `.unary` fold arm skips all
         // three).
-        .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil => .unary,
+        .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => .unary,
         // Packed-array address + load: memory ops, conservatively canonical to
         // themselves (never folded, never CSE'd) so a later store can't be
         // reordered past them. DCE'd if not reachable from a live root.
@@ -173,7 +173,7 @@ fn kindOf(op: IrOp) OpKind {
         // `load_meta` (doc 77 §5.1) reads the table's metatable field: the
         // load class, never folded/CSE'd/hoisted, DCE'd when dead (its
         // fused exit then protects nothing — no live use reads the result).
-        .load_meta => .aload,
+        .load_meta, .tis_frozen => .aload,
         // Grid-cell load (doc 14, Phase 8): the hash/array-load analogue. Reads the
         // `gcell` address (`a`).
         .gload => .aload,
@@ -360,7 +360,7 @@ fn tableWrites(gpa: std.mem.Allocator, instrs: []const IrInstr, canon: []const R
 /// hoists)?
 fn readsTableOperand(op: IrOp) bool {
     return switch (op) {
-        .load_meta, .href, .guard_absent => true,
+        .load_meta, .tis_frozen, .href, .guard_absent => true,
         else => false,
     };
 }
@@ -401,7 +401,7 @@ fn hoistableRead(
     ins: IrInstr,
 ) bool {
     return switch (ins.op) {
-        .load_meta => inv[canon[ins.a]],
+        .load_meta, .tis_frozen => inv[canon[ins.a]],
         .href => ins.aux < 0 and inv[canon[ins.a]] and inv[canon[ins.b]],
         .guard_hash => hoist[canon[ins.a]],
         .hload => blk: {
@@ -547,7 +547,7 @@ fn guardKeyAux(op: IrOp, aux: i32) i32 {
 /// checks for one (doc 77 §4.1, Q4), and marked `no_grid` if either wanted
 /// it (`GUARD_TABLE_NO_GRID`, OR).
 pub fn mergeTableGuardAux(kept: i32, folded: i32) i32 {
-    const or_bits = (kept | folded) & (trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_NO_GRID);
+    const or_bits = (kept | folded) & (trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_NO_GRID | trace.GUARD_TABLE_NOT_GRID);
     const any_meta = kept & folded & trace.GUARD_TABLE_ANY_META;
     return or_bits | any_meta;
 }
@@ -714,7 +714,7 @@ pub fn optimize(
                 // `@sqrt` at compile time — that avoids any fold-vs-runtime sign/NaN
                 // divergence, exactly like `int_of_float`. It still CSEs below. (And
                 // `evalUnary` is `unreachable` for it — it never folds a constant.)
-                if (ins.op != .fsqrt and ins.op != .fsin and ins.op != .fcos and ins.op != .fexp and ins.op != .flog and ins.op != .ftan and ins.op != .fasin and ins.op != .facos and ins.op != .ffloor and ins.op != .fceil and ins.op != .slen) {
+                if (ins.op != .fsqrt and ins.op != .fsin and ins.op != .fcos and ins.op != .fexp and ins.op != .flog and ins.op != .ftan and ins.op != .fasin and ins.op != .facos and ins.op != .ffloor and ins.op != .fceil and ins.op != .ftrunc and ins.op != .fmodf_frac and ins.op != .slen) {
                     if (const_val[a2]) |va| {
                         if (ir_eval.evalUnary(ins.op, va)) |res| {
                             const_val[i] = res;
@@ -788,7 +788,7 @@ pub fn optimize(
             // writer is `setmetatable`, which no trace calls (§4.2), so two
             // reads of one table's metatable are the same value, and the
             // first one's fused exit covers the second.
-            .aload => if (ins.op == .load_meta) {
+            .aload => if (ins.op == .load_meta or ins.op == .tis_frozen) {
                 const key = CseKey{ .op = ins.op, .a = canon[ins.a], .b = 0, .aux = ins.aux, .ty = ins.ty };
                 if (cse.get(key)) |c| {
                     canon[i] = c;

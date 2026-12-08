@@ -32,6 +32,7 @@ const PHI_INTERNAL = @import("trace_ir.zig").PHI_INTERNAL;
 const GUARD_TABLE_WRITABLE = @import("trace_ir.zig").GUARD_TABLE_WRITABLE;
 const GUARD_TABLE_ANY_META = @import("trace_ir.zig").GUARD_TABLE_ANY_META;
 const GUARD_TABLE_NO_GRID = @import("trace_ir.zig").GUARD_TABLE_NO_GRID;
+const GUARD_TABLE_NOT_GRID = @import("trace_ir.zig").GUARD_TABLE_NOT_GRID;
 const guardExitPc = @import("trace_ir.zig").guardExitPc;
 const guardSourcePc = @import("trace_ir.zig").guardSourcePc;
 const isSideExitGuardOp = @import("trace_ir.zig").isSideExitGuardOp;
@@ -6391,7 +6392,7 @@ pub const RecordingSession = struct {
                 // in v1 — the producer shadow would need the census count.
                 // Doc 43 P4: assert returns ALL its arguments (variable-result
                 // like select), so a dynamic result window is excluded too.
-                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter => return self.abort(.cross_frame),
+                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .modf, .table_unpack => return self.abort(.cross_frame),
                 else => {},
             }
             eff.c = 1;
@@ -6441,6 +6442,9 @@ pub const RecordingSession = struct {
             .atan => try self.recMathAtan(eff, regs),
             .fmod => try self.recMathFmod(eff, regs),
             .ult => try self.recMathUlt(eff, regs),
+            .modf => try self.recMathModf(eff, regs),
+            .table_isfrozen => try self.recTableIsFrozen(eff, regs),
+            .table_unpack => try self.recTableUnpack(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -7496,10 +7500,11 @@ pub const RecordingSession = struct {
         const vtab = regs.get(tab_slot);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
 
         try self.guardBuiltinCallee(instr.a, .ipairs);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
         if (instr.c >= 1) {
             const iter_ref = (try self.recLibNativeSlot(.ipairs_iter)) orelse return;
             // Pin as `.ipairs_iter` so `nativegen_prove` proves `.native` even
@@ -7880,6 +7885,250 @@ pub const RecordingSession = struct {
         }
         const r = try self.emit(.{ .op = .ult, .a = r0, .b = r1, .ty = .boolean });
         if (instr.c == 1) self.setReg(instr.a, r);
+    }
+
+    /// Record `math.modf(x)` → `(ip, fp)` (both floats, nil-padded past 2).
+    /// Integer inputs promote without any callout (`add(x, 0.0, .float)` + `0.0`);
+    /// float inputs emit `ftrunc(x)` (and `fmodf_frac(x)` only when `c >= 2`).
+    pub fn recMathModf(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        const s0: u16 = @intCast(@as(usize, instr.a) + 1);
+        const v0 = regs.get(s0);
+        if (!v0.isNumber()) return self.abort(.bad_type);
+        try self.guardBuiltinCallee(instr.a, .modf);
+        const r0 = try self.refOf(s0);
+        try self.guardNum(r0, v0, .operand_type, .a1);
+        if (instr.c == 0) return;
+
+        var ip_ref: Ref = undefined;
+        var fp_ref: ?Ref = null;
+        if (v0.isInt()) {
+            const k0 = try self.konst(Value.float(0.0));
+            ip_ref = try self.emit(.{ .op = .add, .a = r0, .b = k0, .ty = .float });
+            if (instr.c >= 2) fp_ref = k0;
+        } else {
+            ip_ref = try self.emit(.{ .op = .ftrunc, .a = r0, .ty = .float });
+            if (instr.c >= 2) fp_ref = try self.emit(.{ .op = .fmodf_frac, .a = r0, .ty = .float });
+        }
+        self.setReg(instr.a, ip_ref);
+        if (instr.c >= 2) self.setReg(instr.a + 1, fp_ref.?);
+        var k: u16 = 2;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
+    /// Record `table.isfrozen(t)` → boolean (`GcFlags.readonly`).
+    /// Guards non-grid table (`tableArg` deflates grids), then reads the
+    /// readonly bit directly with `tis_frozen` — handles frozen, unfrozen, and
+    /// mixed tables in one trace without side-exiting.
+    pub fn recTableIsFrozen(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        try self.guardBuiltinCallee(instr.a, .table_isfrozen);
+        const rtab = try self.refOf(tab_slot);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        if (instr.c >= 1) {
+            const r = try self.emit(.{ .op = .tis_frozen, .a = rtab, .ty = .boolean });
+            self.setReg(instr.a, r);
+        }
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
+    const UnpackBound = struct { val: i64, ref: Ref, is_konst: bool };
+
+    /// Resolve an integer argument slot for `table.unpack` (exact int or exact
+    /// integral float, matching `Vm.intArg`). Returns null on abort.
+    fn resolveUnpackIntArg(self: *RecordingSession, slot: u16, regs: RegWindow, od: OperandDesig) !?UnpackBound {
+        const v = regs.get(slot);
+        const r_raw = try self.refOf(slot);
+        if (self.konstValueOf(r_raw)) |kv| {
+            const iv = keyIndexOf(kv) orelse {
+                self.abort(.bad_type);
+                return null;
+            };
+            const r = if (kv.isInt()) r_raw else try self.konst(Value.int(iv));
+            return .{ .val = iv, .ref = r, .is_konst = true };
+        }
+        if (v.isInt()) {
+            try self.guard(r_raw, .guard_int, .operand_type, od);
+            return .{ .val = v.asInt(), .ref = r_raw, .is_konst = false };
+        }
+        if (v.isFloat()) {
+            const iv = keyIndexOf(v) orelse {
+                self.abort(.bad_type);
+                return null;
+            };
+            try self.guard(r_raw, .guard_float, .operand_type, od);
+            const ri = try self.emit(.{ .op = .int_of_float, .a = r_raw, .ty = .int });
+            return .{ .val = iv, .ref = ri, .is_konst = false };
+        }
+        self.abort(.bad_type);
+        return null;
+    }
+
+    /// Record `table.unpack(t[, i[, j]])` for fixed result count `instr.c`.
+    /// Lowers to raw array loads over `t[i..i+write-1]` (respecting pending
+    /// store forwarding and nil holes via `guard_absent`), with `ult`-based
+    /// span/range guards whenever `i` or `j` is dynamic.
+    pub fn recTableUnpack(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+
+        const i_given = instr.b >= 2 and !regs.get(@intCast(@as(usize, instr.a) + 2)).isNil();
+        const j_given = instr.b >= 3 and !regs.get(@intCast(@as(usize, instr.a) + 3)).isNil();
+
+        // Pre-validate omitted-j `#t` fast path before emitting anything.
+        var alen_probe: ?trace_ir.AlenProbe = null;
+        var alen_val: i64 = 0;
+        if (!j_given) {
+            alen_probe = trace_ir.AlenProbe.ofLane(tbl.array.lane) orelse return self.abort(.bad_type);
+            alen_val = tbl.lengthFast() orelse return self.abort(.bad_type);
+        }
+
+        // Pre-validate i / j observed values so we fail closed cleanly.
+        const i_obs: i64 = if (i_given)
+            (keyIndexOf(regs.get(@intCast(@as(usize, instr.a) + 2))) orelse return self.abort(.bad_type))
+        else
+            1;
+        const j_obs: i64 = if (j_given)
+            (keyIndexOf(regs.get(@intCast(@as(usize, instr.a) + 3))) orelse return self.abort(.bad_type))
+        else
+            alen_val;
+
+        const empty = j_obs < i_obs;
+        var obs_span: u64 = 0;
+        if (!empty) {
+            obs_span = @as(u64, @bitCast(j_obs)) -% @as(u64, @bitCast(i_obs));
+            if (obs_span >= regwindow.stack_slots) return self.abort(.bad_type);
+        }
+
+        var res_refs: [256]Ref = undefined;
+        const write: usize = if (empty) 0 else @intCast(@min(obs_span + 1, @as(u64, instr.c)));
+        if (write > res_refs.len) return self.abort(.cross_frame);
+
+        try self.guardBuiltinCallee(instr.a, .table_unpack);
+        const rtab = try self.refOf(tab_slot);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+
+        // Resolve i (arg 2; omitted or nil → 1).
+        const ib: UnpackBound = if (i_given)
+            (try self.resolveUnpackIntArg(@intCast(@as(usize, instr.a) + 2), regs, .a2)) orelse return
+        else blk: {
+            if (instr.b >= 2) {
+                const s2: u16 = @intCast(@as(usize, instr.a) + 2);
+                const r2 = try self.refOf(s2);
+                _ = try self.pinPrim(r2, regs.get(s2), .a2);
+            }
+            break :blk .{ .val = 1, .ref = try self.konst(Value.int(1)), .is_konst = true };
+        };
+
+        // Resolve j (arg 3; omitted or nil → raw #t via alen).
+        const jb: UnpackBound = if (j_given)
+            (try self.resolveUnpackIntArg(@intCast(@as(usize, instr.a) + 3), regs, .a3)) orelse return
+        else blk: {
+            if (instr.b >= 3) {
+                const s3: u16 = @intCast(@as(usize, instr.a) + 3);
+                const r3 = try self.refOf(s3);
+                _ = try self.pinPrim(r3, regs.get(s3), .a3);
+            }
+            const ra = try self.emit(.{ .op = .alen, .a = rtab, .b = @intFromEnum(alen_probe.?), .ty = .int });
+            self.stampProv(ra, .border, .a1, .neutral);
+            break :blk .{ .val = alen_val, .ref = ra, .is_konst = false };
+        };
+
+        const both_konst = ib.is_konst and jb.is_konst;
+        if (empty) {
+            if (!both_konst) {
+                const cmp = try self.emit(.{ .op = .lt, .a = jb.ref, .b = ib.ref, .ty = .boolean });
+                self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .branch_cond, .none, .taken);
+            }
+            const knil = try self.konst(Value.nil());
+            var k: u16 = 0;
+            while (k < instr.c) : (k += 1) self.setReg(instr.a + k, knil);
+            return;
+        }
+
+        if (!both_konst) {
+            const cmp_le = try self.emit(.{ .op = .le, .a = ib.ref, .b = jb.ref, .ty = .boolean });
+            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp_le }), .branch_cond, .none, .taken);
+            const rspan = try self.emit(.{ .op = .sub, .a = jb.ref, .b = ib.ref, .ty = .int });
+            const kcap = try self.konst(Value.int(@intCast(regwindow.stack_slots)));
+            const cmp_cap = try self.emit(.{ .op = .ult, .a = rspan, .b = kcap, .ty = .boolean });
+            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp_cap }), .bounds, .none, .taken);
+            if (obs_span + 1 >= instr.c) {
+                if (instr.c > 1) {
+                    const kmin = try self.konst(Value.int(@intCast(instr.c - 1)));
+                    const cmp_short = try self.emit(.{ .op = .ult, .a = rspan, .b = kmin, .ty = .boolean });
+                    self.stampProv(try self.emit(.{ .op = .guard_false, .a = cmp_short }), .branch_cond, .none, .fallthrough);
+                }
+            } else {
+                const kexact = try self.konst(Value.int(@intCast(obs_span)));
+                const cmp_eq = try self.emit(.{ .op = .eq, .a = rspan, .b = kexact, .ty = .boolean });
+                self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp_eq }), .branch_cond, .none, .taken);
+            }
+        }
+
+        // Read all `write` elements BEFORE writing destination registers (out aliases args).
+        for (0..write) |k| {
+            const elem_idx: i64 = ib.val +% @as(i64, @intCast(k));
+            const rk: Ref = if (ib.is_konst)
+                try self.konst(Value.int(elem_idx))
+            else if (k == 0)
+                ib.ref
+            else
+                try self.emit(.{ .op = .add, .a = ib.ref, .b = try self.konst(Value.int(@intCast(k))), .ty = .int });
+
+            switch (try self.forwardArrayLoadRef(rtab, rk, elem_idx, vtab.asHeap())) {
+                .hit => |fref| {
+                    res_refs[k] = fref;
+                    continue;
+                },
+                .stopped => return,
+                .miss => {},
+            }
+
+            const loaded = tbl.getInt(elem_idx);
+            if (loaded.isNil()) {
+                self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rtab, .b = rk }), .present, .loaded, .neutral);
+                res_refs[k] = try self.konst(Value.nil());
+                continue;
+            }
+
+            var val_ref: ?Ref = null;
+            try self.arrayGetShape(regs, .{
+                .dst = instr.a,
+                .tab = tab_slot,
+                .key = .{ .reg = if (i_given) @intCast(@as(usize, instr.a) + 2) else tab_slot },
+                .key_in = Value.int(elem_idx),
+                .key_ref = rk,
+                .tab_od = .a1,
+                .key_od = if (i_given) .a2 else .none,
+                .raw = true,
+                .out = &val_ref,
+            });
+            if (!self.active) return;
+            res_refs[k] = val_ref orelse return self.abort(.bad_type);
+        }
+
+        for (0..write) |k| {
+            self.setReg(instr.a + @as(u16, @intCast(k)), res_refs[k]);
+        }
+        var k: u16 = @intCast(write);
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
     }
 
     /// Cross-frame tracing — close an inlined callee (LuaJIT's `lj_record_ret`).
@@ -8718,6 +8967,8 @@ pub const RecordingSession = struct {
             .facos,
             .ffloor,
             .fceil,
+            .ftrunc,
+            .fmodf_frac,
             .iabs,
             .fabs,
             .imin,
@@ -8729,6 +8980,7 @@ pub const RecordingSession = struct {
             .href,
             .hload,
             .load_meta,
+            .tis_frozen,
             .uvload,
             .guard_uvslot,
             .alen,

@@ -1145,6 +1145,11 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             try a.cmpByteMemImm(preg, NO_GRID_OFF, 0);
             try a.jcc(.e, prologue_fail);
         }
+        // A non-grid guard for table stdlib ops: `array.lane != .grid`.
+        if (s.not_grid and (s.lane < 0 or s.lane == GRID_LANE)) {
+            try a.cmpByteMemImm(preg, ArrLayout.array_base + ArrLayout.lane, GRID_LANE);
+            try a.jcc(.e, prologue_fail);
+        }
         // Lane check only for array-accessed tables (s.lane >= 0). A hash-only table
         // (H1: href, no aref) has no pinned lane — skip it; the type + metatable checks
         // above already cover the hash path's validity, and the cell pointer was
@@ -1372,6 +1377,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                         try a.cmpByteMemImm(tbl_reg, NO_GRID_OFF, 0);
                         try jccNativeExit(a, exit_labels, i, .e);
                     }
+                    if (ins.aux & trace.GUARD_TABLE_NOT_GRID != 0) {
+                        try a.cmpByteMemImm(tbl_reg, ArrLayout.array_base + ArrLayout.lane, GRID_LANE);
+                        try jccNativeExit(a, exit_labels, i, .e);
+                    }
                 }
                 // else: .ptr → prologue-hoisted, no-op
             },
@@ -1542,7 +1551,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // kernel (doc 23 D4) — never an inline SSE re-derivation, so every
             // tier runs the one compiled body and bit-identity holds by
             // construction. No side-exit (total functions of proven numerics).
-            .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .pow => try emitFloatCallout(a, alloc, kinds, ins, i),
+            .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .ftrunc, .fmodf_frac, .pow => try emitFloatCallout(a, alloc, kinds, ins, i),
             // Doc 35: floor/ceil — integer-returning callout with sentinel check.
             .ffloor, .fceil => try emitFloorCeilCallout(a, alloc, kinds, ins, i, exit_labels),
             // Branchless pure numeric builtins (`math.abs`, `math.min`, `math.max`).
@@ -1926,6 +1935,13 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.movRegMem(.rax, treg, METATABLE_OFF);
                 try a.cmpRegImm32(.rax, 0);
                 try jccNativeExit(a, exit_labels, i, .e); // no metatable → tier-0 decides
+                try regToPlace(a, placeOfRef(alloc, i), .rax);
+            },
+            .tis_frozen => {
+                const treg = try refBaseReg(a, alloc, ins.a, .rcx);
+                try a.xorRegReg(.rax, .rax);
+                try a.btMemImm8(treg, 0, HEADER_READONLY_BIT);
+                try a.setcc(.b, .rax);
                 try regToPlace(a, placeOfRef(alloc, i), .rax);
             },
             // uvload (doc 77 §6.6): the closure's upvalue through its cell's

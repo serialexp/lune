@@ -439,6 +439,12 @@ pub const RecordedBuiltin = enum(u8) {
     fmod = 42,
     /// `math.ult(m, n)` — `ult` (unsigned 64-bit integer `<`).
     ult = 43,
+    /// `math.modf(x)` — `ftrunc` (+ `fmodf_frac` when 2+ results wanted); int promotes without callout.
+    modf = 44,
+    /// `table.isfrozen(t)` — `guard_table(ANY_META | NOT_GRID)` + `tis_frozen`.
+    table_isfrozen = 45,
+    /// `table.unpack(t[, i[, j]])` — raw array loads over `[i..j]` with span/range guards.
+    table_unpack = 46,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

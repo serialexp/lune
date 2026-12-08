@@ -113,6 +113,9 @@ pub const SlotInfo = struct {
     /// `GUARD_TABLE_NO_GRID`, so the prologue also checks once that the table
     /// is marked `no_grid` (a fused store's container, doc 14).
     no_grid: bool = false,
+    /// For a `.ptr` (table) invariant slot: a covering `guard_table` carries
+    /// `GUARD_TABLE_NOT_GRID`, so the prologue checks once that `array.lane != .grid`.
+    not_grid: bool = false,
     /// For a `.func` (cross-frame callee snapshot) invariant slot: the recorded
     /// `Proto.id` its covering `guard_func` pins, checked once in the prologue
     /// (closure type + this id). Unused (0) for non-`.func` slots.
@@ -518,7 +521,7 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         // fsqrt materializes the `@sqrt` result in a float home (XMM/spill);
         // fsin/fcos/pow materialize their `fmath` kernel callout's result
         // likewise.
-        .fsqrt, .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .pow => true,
+        .fsqrt, .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .ftrunc, .fmodf_frac, .pow => true,
         // doc 25: int mod/idiv materialize the floor-adjusted idiv result in
         // a GP home; the float lane its fmath kernel callout result in a
         // float home.
@@ -541,7 +544,7 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         .href, .hload, .uref, .uload => true,
         // doc 77 §5.1: load_meta materializes the metatable's `*GcHeader`
         // in a GP home (kind `.heap`).
-        .load_meta => true,
+        .load_meta, .tis_frozen => true,
         // doc 77 §6.6: uvload materializes the cell's value.
         .uvload => true,
         // grid (doc 14): garow materializes the row base (row0, like aref), gcell the
@@ -1060,6 +1063,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 if (g.aux & trace.GUARD_TABLE_ANY_META != 0) any_meta_guards += 1;
                 if (g.aux & trace.GUARD_TABLE_WRITABLE != 0) s.writable = true;
                 if (g.aux & trace.GUARD_TABLE_NO_GRID != 0) s.no_grid = true;
+                if (g.aux & trace.GUARD_TABLE_NOT_GRID != 0) s.not_grid = true;
             }
         }
         s.meta_ok = guards != 0 and any_meta_guards == guards;
@@ -2887,6 +2891,8 @@ pub const BodyCallout = enum {
     facos,
     fatan2,
     frem,
+    ftrunc,
+    fmodf_frac,
     /// `stralloc.tostrIntRuntime` (doc 24): renders + interns an int's decimal
     /// string. **may_allocate = true** (at most ONE `Heap.link` per call — the
     /// D5 audit rule; an intern hit links zero), **may_collect = false**
@@ -2981,7 +2987,7 @@ pub const BodyCallout = enum {
 pub fn calloutMayCollect(c: BodyCallout) bool {
     return switch (c) {
         .resolve_hash_cell, .table_absent, .tostring_handler => false,
-        .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
+        .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ftrunc, .fmodf_frac, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
         .tostr_int, .tostr_num => false,
         .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin => false,
         .supper, .slower, .scp => false,
@@ -3026,6 +3032,8 @@ pub fn bodyCalloutOf(
         .fatan2 => .fatan2,
         .ffloor => .ffloor,
         .fceil => .fceil,
+        .ftrunc => .ftrunc,
+        .fmodf_frac => .fmodf_frac,
         .pow => .fpow,
         // doc 25: ONLY the float lane is a callout; the int lane lowers to
         // inline cqo/idiv (`emitIntDivMod`) with no callout save area.

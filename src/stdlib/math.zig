@@ -288,8 +288,7 @@ fn mUlt(ctx: *anyopaque, args: []const Value) anyerror!Value {
 /// (C `modf`); the fractional part keeps `x`'s sign. `±inf` has no fractional
 /// part (→ `0.0`), matching C `modf`; a `NaN` propagates to both parts.
 fn modfParts(x: f64) struct { ip: f64, fp: f64 } {
-    const ip = @trunc(x);
-    return .{ .ip = ip, .fp = if (std.math.isInf(x)) 0.0 else x - ip };
+    return .{ .ip = fmath.truncRuntime(x), .fp = fmath.modfFracRuntime(x) };
 }
 
 /// `math.modf(x)` — primary projection (the **integral** part) for single-result
@@ -335,7 +334,7 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "math.deg", .func = &mDeg, .module = "math", .field = "deg", .recorded = .deg },
     .{ .name = "math.rad", .func = &mRad, .module = "math", .field = "rad", .recorded = .rad },
     .{ .name = "math.fmod", .func = &mFmod, .module = "math", .field = "fmod", .recorded = .fmod },
-    .{ .name = "math.modf", .func = &mModf1, .multi = &mModfN, .module = "math", .field = "modf" },
+    .{ .name = "math.modf", .func = &mModf1, .multi = &mModfN, .module = "math", .field = "modf", .recorded = .modf },
     .{ .name = "math.max", .func = &mMax, .module = "math", .field = "max", .recorded = .max, .fast = .max },
     .{ .name = "math.min", .func = &mMin, .module = "math", .field = "min", .recorded = .min, .fast = .min },
     .{ .name = "math.tointeger", .func = &mToInteger, .module = "math", .field = "tointeger", .recorded = .tointeger },

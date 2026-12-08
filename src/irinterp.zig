@@ -869,7 +869,8 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .guard_table => if (values[ins.a].isHeap() and values[ins.a].heapType() == .table and
                     (ins.aux & trace_ir.GUARD_TABLE_ANY_META != 0 or table.Table.fromHeader(values[ins.a].asHeap()).metatable == null) and
                     (ins.aux & trace_ir.GUARD_TABLE_WRITABLE == 0 or !table.Table.fromHeader(values[ins.a].asHeap()).isReadonly()) and
-                    (ins.aux & trace_ir.GUARD_TABLE_NO_GRID == 0 or table.Table.fromHeader(values[ins.a].asHeap()).no_grid))
+                    (ins.aux & trace_ir.GUARD_TABLE_NO_GRID == 0 or table.Table.fromHeader(values[ins.a].asHeap()).no_grid) and
+                    (ins.aux & trace_ir.GUARD_TABLE_NOT_GRID == 0 or !table.Table.fromHeader(values[ins.a].asHeap()).array.isGrid()))
                 {
                     if (record) rec.guardPass(i, values[ins.a]);
                 } else {
@@ -898,6 +899,11 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                         break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                     };
                     values[i] = Value.heap(&mt.header);
+                    if (record) rec.value(i, values[i]);
+                },
+                .tis_frozen => {
+                    const tbl = table.Table.fromHeader(values[ins.a].asHeap());
+                    values[i] = Value.boolean(tbl.isReadonly());
                     if (record) rec.value(i, values[i]);
                 },
                 .guard_absent => {
@@ -963,7 +969,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // ONE noinline `fmath` kernel, so cross-tier bit-identity holds
                 // by construction (doc 23 D4). Same defensive non-float
                 // side-exit shape as `.fsqrt`.
-                .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos => {
+                .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ftrunc, .fmodf_frac => {
                     const v = values[ins.a];
                     if (v.isFloat() or v.isInt()) {
                         const x = if (v.isFloat()) v.asFloat() else @as(f64, @floatFromInt(v.asInt()));
@@ -975,6 +981,8 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                             .ftan => fmath.tanRuntime(x),
                             .fasin => fmath.asinRuntime(x),
                             .facos => fmath.acosRuntime(x),
+                            .ftrunc => fmath.truncRuntime(x),
+                            .fmodf_frac => fmath.modfFracRuntime(x),
                             else => unreachable,
                         };
                         values[i] = Value.float(out);
