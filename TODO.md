@@ -4514,3 +4514,19 @@ The first two review items are fixed (doc 86 §14); these remain.
       on the process's `Io` (`std.process.Init.io`, not `io.hostIo()`, which is
       single-threaded), then stop, `cancel` and join it at the end. Noted
       2026-11-13.
+
+## Precise-mode follow-ups (found while recording `table.*` Slice B)
+
+- [ ] **Write-dominated carried `.nil` slots in `src/nativegen_alloc.zig:859`:**
+      A precise loop that binds a `nil`-valued result into a local (e.g.
+      `local v = table.remove(empty)`) produces a write-dominated carried slot
+      with `lk == .none` and `sk == .nil`, which currently bails nativegen to
+      tier-1a. Supporting `.nil` in that branch (and verifying `.nil` prologue/
+      writeback invariants) will let those loops stay native.
+- [ ] **Short inner `for_prep` unrolling in precise mode (`src/trace_recorder.zig`
+      `recForPrepLink`):** Precise traces currently abort `.nyi_opcode` at a
+      depth-0 running inner `for_prep` (e.g. `bench/stdlib/tbl_ops.lua` outer
+      loop `run:5` over `for j = 1, 10 do insert(t, j * 2) end`), so only the
+      inner loop traces while the outer loop (`tnew`, `insert(t,2,99)`,
+      `remove(t,1)`, `concat`, `move`) stays tier-0. Unrolling bounded inner
+      loops in precise mode would trace constructing outer loops end-to-end.

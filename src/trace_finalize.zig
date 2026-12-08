@@ -902,9 +902,10 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // requirement itself is enforced by the finalize loop via
             // `requiresPreciseSnapshot`).
             .tnew => std.debug.assert(precise),
-            // Doc 45 D3 `tset`: precise-only general table store (a=tbl, b=key, aux=val).
-            .tset => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
-            .tclone, .tfreeze => std.debug.assert(precise and ins.a < i),
+            // Doc 45 D3 `tset`/`tinsert`/`tmove`: precise-only ternary table ops.
+            .tset, .tinsert, .tmove => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
+            .tremove => std.debug.assert(precise and ins.a < i and ins.b < i),
+            .tclone, .tfreeze, .tsort => std.debug.assert(precise and ins.a < i),
             // Doc 63 §5.1: precise-only. `guard_native` reads the callee ref
             // and names a constant; the rest carry a site index, which the
             // placement check bounds (an error there, not an assert).
@@ -936,11 +937,12 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .tnext, .tset, .tclone, .tfreeze => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .tnext, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };
             if (tab) |r| std.debug.assert(tableGuardedBefore(instrs, i, r));
+            if (ins.op == .tmove) std.debug.assert(tableGuardedBefore(instrs, i, ins.b));
         }
         // Doc 77 §6.6: a `uvload` indexes its closure's cells, so the
         // closure's proto (which fixes the cell count) is pinned first.

@@ -8073,6 +8073,62 @@ test "executor (tset native, doc 45 D3): tnew + absent hash insert commits preci
     }
 }
 
+test "executor (table mutators native): table.insert, table.remove, table.move, table.sort, and set_list compile and execute natively" {
+    const gpa = testing.allocator;
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    vm.trace.config.enabled = true;
+    vm.trace.config.execute = true;
+    vm.trace.config.native_codegen = @import("nativegen.zig").is_x64_linux;
+    const src =
+        \\local acc = 0
+        \\for i = 1, 200 do
+        \\  local a = { 5, 2, 4, 1, 3 }
+        \\  table.insert(a, 6)
+        \\  table.insert(a, 2, 9)
+        \\  local removed = table.remove(a, 2)
+        \\  table.sort(a)
+        \\  local b = {}
+        \\  table.move(a, 1, 6, 1, b)
+        \\  acc = acc + removed + b[1] + b[6]
+        \\end
+        \\print(acc)
+    ;
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, src, &diags);
+    defer tree.deinit();
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    vm.out = &sink;
+    var chunk = try compiler.compile(gpa, vm.heap, src, tree.root, &diags);
+    defer chunk.deinit();
+    try testing.expect(!diags.hasErrors());
+    _ = try vm.run(chunk.proto);
+
+    try testing.expectEqualStrings("3200\n", sink.buffered());
+    var saw_tinsert = false;
+    var saw_tremove = false;
+    var saw_tmove = false;
+    var saw_tsort = false;
+    for (vm.trace.registry.cache.items) |ct| {
+        if (ct.code.deopt_mode == .precise) {
+            for (ct.code.instrs) |ins| {
+                if (ins.op == .tinsert) saw_tinsert = true;
+                if (ins.op == .tremove) saw_tremove = true;
+                if (ins.op == .tmove) saw_tmove = true;
+                if (ins.op == .tsort) saw_tsort = true;
+            }
+        }
+    }
+    try testing.expect(saw_tinsert and saw_tremove and saw_tmove and saw_tsort);
+    if (@import("nativegen.zig").is_x64_linux) {
+        try testing.expect(vm.trace.native_entries > 0);
+    }
+}
+
 test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a full-window snapshot per body bytecode" {
     const gpa = testing.allocator;
     const parser = @import("parser.zig");

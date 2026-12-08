@@ -197,7 +197,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
                 // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (A
                 // precise body always carries the eager guard_gc too, so this
                 // row is belt on top of that suspender.)
-                .tnew, .tset, .tclone => return null,
+                .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort => return null,
                 // Doc 30: the match/scratch class bakes `heap.match_scratch`
                 // addresses (scap_int) or passes the heap to the shims
                 // (smatch/sgmatch/scap_str). sfindp, str2num_* and sgm_setpos
@@ -744,6 +744,10 @@ const emitHrefCallout = emit.emitHrefCallout;
 const emitGuardAbsent = emit.emitGuardAbsent;
 const emitTnext = emit.emitTnext;
 const emitTset = emit.emitTset;
+const emitTinsert = emit.emitTinsert;
+const emitTremove = emit.emitTremove;
+const emitTmove = emit.emitTmove;
+const emitTsort = emit.emitTsort;
 const emitGuardTostring = emit.emitGuardTostring;
 const emitHStore = emit.emitHStore;
 const emitAStore = emit.emitAStore;
@@ -1806,6 +1810,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 const treg = try refBaseReg(a, alloc, ins.a, .rcx);
                 try a.btsMemImm8(treg, 0, HEADER_READONLY_BIT);
             },
+            .tinsert => try emitTinsert(a, alloc, kinds, heap.?, ins, i, exit_labels),
+            .tremove => try emitTremove(a, alloc, heap.?, ins, i, exit_labels),
+            .tmove => try emitTmove(a, alloc, heap.?, ins, i, exit_labels),
+            .tsort => try emitTsort(a, alloc, heap.?, ins, i, exit_labels),
             // ---- doc 63 §5.1: host calls ------------------------------------------
             // guard_native: the callee is exactly the trace's native constant
             // (the object, so two registrations of one C function differ), and
@@ -3249,7 +3257,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     // snapshot (finalize's placement rule; admission refuses
                     // the rest).
                     std.debug.assert(!t.snapshots[pins.snap - 1].coherent or trace_ir.isHostCoherentOp(pins.op));
-                    if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .call_host or isStrAllocOp(pins.op))
+                    if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .tinsert or pins.op == .tremove or pins.op == .tmove or pins.op == .tsort or pins.op == .call_host or isStrAllocOp(pins.op))
                         try a.movMemReg32(.rdx, @offsetOf(NativeResult, "runtime_error"), .rcx);
                     const ml = mat[pins.snap - 1] orelse blk: {
                         const nl = try a.label();

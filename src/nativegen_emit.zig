@@ -3127,6 +3127,153 @@ pub fn emitTset(
     try jccNativeExit(a, exit_labels, i, .ne);
 }
 
+/// Common tri-state `MutStatus` tail after a callout:
+/// - `rax == 0x000` (.ok): falls through
+/// - `rax == 0x001` (.out_of_memory): exits with `rcx = 1` → `.precise_error`
+/// - `rax == 0x100` (.decline): exits with `rcx = 0` → `.precise_resume`
+fn emitMutStatusExit(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    try a.movRegReg(.rcx, .rax);
+    try emitCalloutRestore(a, alloc);
+    try a.cmpRegImm32(.rcx, 0);
+    // `movzx` leaves EFLAGS intact: ZF=0 for both 0x001 and 0x100, while
+    // low byte in `rcx` becomes 1 (.out_of_memory) or 0 (.decline).
+    try a.movzxRegReg8(.rcx, .rcx);
+    try jccNativeExit(a, exit_labels, i, .ne);
+}
+
+/// `table_runtime.tinsertAppend(heap, hdr, vtag, vpay)` or
+/// `table_runtime.tinsertAt(heap, hdr, pos, vtag, vpay)`.
+pub fn emitTinsert(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    kinds: []const Kind,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    std.debug.assert(alloc.callout_save_count != 0);
+    const runtime = @import("table_runtime.zig");
+    const val_kind = kinds[@intCast(ins.aux)];
+    try emitCalloutSave(a, alloc);
+    if (ins.b == ins.a) {
+        try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+        try stagePayloadToReg(a, .rcx, placeOfRef(alloc, @intCast(ins.aux)), val_kind);
+        try a.movRegImm32(.rdx, valueTagOfKind(val_kind));
+        try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+        try a.subRegImm32(.rsp, 8);
+        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tinsertAppend))));
+        try a.callReg(.rax);
+        try a.addRegImm32(.rsp, 8);
+    } else {
+        // Read ins.a -> rsi and ins.b -> rdx BEFORE staging ins.aux -> r8
+        // (r8 may be a home for ins.a or ins.b).
+        try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+        try placeToReg(a, .rdx, placeOfRef(alloc, ins.b));
+        try stagePayloadToReg(a, .r8, placeOfRef(alloc, @intCast(ins.aux)), val_kind);
+        try a.movRegImm32(.rcx, valueTagOfKind(val_kind));
+        try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+        try a.subRegImm32(.rsp, 8);
+        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tinsertAt))));
+        try a.callReg(.rax);
+        try a.addRegImm32(.rsp, 8);
+    }
+    try emitMutStatusExit(a, alloc, i, exit_labels);
+}
+
+/// `table_runtime.tremove(heap, hdr, has_pos, pos_in, expect_spec)`.
+/// When `ins.ty` is non-nil/non-unknown, materializes `heap.next_pair[0].payload`.
+pub fn emitTremove(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    std.debug.assert(alloc.callout_save_count != 0);
+    const runtime = @import("table_runtime.zig");
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+    if (ins.b != ins.a) {
+        try placeToReg(a, .rcx, placeOfRef(alloc, ins.b));
+        try a.movRegImm32(.rdx, 1);
+    } else {
+        try a.movRegImm32(.rcx, 0);
+        try a.movRegImm32(.rdx, 0);
+    }
+    try a.movRegImm32(.r8, @bitCast(ins.aux));
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tremove))));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try emitMutStatusExit(a, alloc, i, exit_labels);
+
+    if (ins.ty != .unknown and ins.ty != .nil) {
+        const pay_addr = @intFromPtr(&heap.next_pair[0].payload);
+        try a.movRegImm64(.rax, @bitCast(@as(u64, pay_addr)));
+        switch (placeOfRef(alloc, i)) {
+            .reg => |r| try a.movRegMem(r, .rax, 0),
+            .xmm => |x| try a.movsdRegMem(x, .rax, 0),
+            .mem => |m| {
+                try a.movRegMem(.rax, .rax, 0);
+                try a.movMemReg(.rsp, m.frameDisp(), .rax);
+            },
+            .imm => unreachable,
+        }
+    }
+}
+
+/// `table_runtime.tmove(heap, src_hdr, dst_hdr, tpos)` (`(f, e)` in `heap.join_parts[0..2]`).
+pub fn emitTmove(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    std.debug.assert(alloc.callout_save_count != 0);
+    const runtime = @import("table_runtime.zig");
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+    try placeToReg(a, .rdx, placeOfRef(alloc, ins.b));
+    try placeToReg(a, .rcx, placeOfRef(alloc, @intCast(ins.aux)));
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tmove))));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try emitMutStatusExit(a, alloc, i, exit_labels);
+}
+
+/// `table_runtime.tsort(heap, hdr)` (default `<` comparator heapsort).
+pub fn emitTsort(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    std.debug.assert(alloc.callout_save_count != 0);
+    const runtime = @import("table_runtime.zig");
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tsort))));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try emitMutStatusExit(a, alloc, i, exit_labels);
+}
+
 /// `guard_tostring` (doc 82 §5): the table's metatable still carries the
 /// `__tostring` closure the inlined handler call was recorded against. One
 /// callout into `stralloc.tostringHandlerRuntime`, THE predicate tier-1a runs

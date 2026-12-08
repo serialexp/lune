@@ -613,13 +613,13 @@ fn tClone(ctx: *anyopaque, args: []const Value) anyerror!Value {
 }
 
 pub const natives = [_]function.BaseNative{
-    .{ .name = "table.insert", .func = &tInsert, .multi = function.noResults(&tInsert), .module = "table", .field = "insert" },
-    .{ .name = "table.remove", .func = &tRemove, .module = "table", .field = "remove" },
+    .{ .name = "table.insert", .func = &tInsert, .multi = function.noResults(&tInsert), .module = "table", .field = "insert", .recorded = .table_insert },
+    .{ .name = "table.remove", .func = &tRemove, .module = "table", .field = "remove", .recorded = .table_remove },
     .{ .name = "table.concat", .func = &tConcat, .module = "table", .field = "concat", .recorded = .table_concat },
-    .{ .name = "table.move", .func = &tMove, .module = "table", .field = "move" },
+    .{ .name = "table.move", .func = &tMove, .module = "table", .field = "move", .recorded = .table_move },
     .{ .name = "table.pack", .func = &tPack, .module = "table", .field = "pack", .recorded = .table_pack },
     .{ .name = "table.unpack", .func = &tUnpack1, .multi = &tUnpackN, .module = "table", .field = "unpack", .recorded = .table_unpack },
-    .{ .name = "table.sort", .func = &tSort, .multi = function.noResults(&tSort), .module = "table", .field = "sort" },
+    .{ .name = "table.sort", .func = &tSort, .multi = function.noResults(&tSort), .module = "table", .field = "sort", .recorded = .table_sort },
     .{ .name = "table.freeze", .func = &tFreeze, .module = "table", .field = "freeze", .recorded = .table_freeze },
     .{ .name = "table.isfrozen", .func = &tIsFrozen, .module = "table", .field = "isfrozen", .recorded = .table_isfrozen },
     .{ .name = "table.clone", .func = &tClone, .module = "table", .field = "clone", .recorded = .table_clone },

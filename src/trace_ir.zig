@@ -967,6 +967,14 @@ pub const IrOp = enum(u8) {
     tclone,
     /// `table.freeze(t)` — precise-only readonly mark (`a` = guarded writable non-grid table, produces no value). Wire ordinal 134.
     tfreeze,
+    /// `table.insert(t, [pos,] v)` — precise-only array insert (`a` = table, `b` = pos int or `a` for append, `aux` = val ref). Wire ordinal 135.
+    tinsert,
+    /// `table.remove(t[, pos])` — precise-only array remove (`a` = table, `b` = pos int or `a` for tail, `aux` = expect_spec). Wire ordinal 136.
+    tremove,
+    /// `table.move(a1, f, e, tpos[, a2])` — precise-only range move (`a` = src table, `b` = dst table, `aux` = tpos int ref; `(f, e)` staged via `tbounds`). Wire ordinal 137.
+    tmove,
+    /// `table.sort(t)` — precise-only default-comparator heapsort (`a` = table). Wire ordinal 138.
+    tsort,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1299,7 +1307,7 @@ pub fn isSideExitInstr(ins: IrInstr) bool {
 /// Allocating producers (`tostr_*`, `snew`, …) only intern and are not here.
 pub fn isStateEffectOp(op: IrOp) bool {
     return switch (op) {
-        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze => true,
+        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort => true,
         .call_host => true,
         else => false,
     };
@@ -1329,7 +1337,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
-        .tnew, .tset, .tclone, .tfreeze => true,
+        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
         else => false,
     };
@@ -1405,6 +1413,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .tis_frozen,
         .tclone,
         .tfreeze,
+        .tsort,
         .tostr_int,
         .tostr_num,
         .slen,
@@ -1428,7 +1437,8 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .host_result => try w.print("site={d}  [{d}]", .{ ins.a, ins.aux }),
         // ssub's third operand rides aux as a ref (codex #4); scp shares the
         // encoding (doc 26 D3), as do doc 30's sfindp/smatch.
-        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .tremove => try w.print("%{d}  %{d}  spec=0x{x}", .{ ins.a, ins.b, @as(u32, @bitCast(ins.aux)) }),
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),
         // Projections: match ref + slot immediate.

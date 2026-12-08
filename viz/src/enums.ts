@@ -154,6 +154,10 @@ export const IR_OP_NAMES = [
   "kvload", // 132 typed load from tnext pair — a=tnext ref, b=0 (key) | 1 (val)
   "tclone", // 133 table.clone(t) — precise-only shallow table clone
   "tfreeze", // 134 table.freeze(t) — precise-only readonly mark
+  "tinsert", // 135 table.insert(t, [pos,] v) — precise-only array insert
+  "tremove", // 136 table.remove(t[, pos]) — precise-only array remove
+  "tmove", // 137 table.move(a1, f, e, tpos[, a2]) — precise-only range move
+  "tsort", // 138 table.sort(t) — precise-only default-comparator heapsort
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];
@@ -255,6 +259,7 @@ export const UNARY_OR_GUARD_OPS: ReadonlySet<IrOpName> = new Set([
   "tis_frozen",
   "tclone",
   "tfreeze",
+  "tsort",
   "alen",
   "tostr_int",
   "tostr_num",
@@ -276,7 +281,7 @@ export const UNARY_OR_GUARD_OPS: ReadonlySet<IrOpName> = new Set([
 /** Three-operand ops whose third operand rides `aux` as a ref (mirrors
  * `writeIrInstr`'s `%a  %b  %aux` arm): `ssub` (doc 24 codex #4) and `scp`
  * (doc 26 D3). */
-export const TERNARY_AUX_OPS: ReadonlySet<IrOpName> = new Set(["ssub", "scp", "sfindp", "smatch", "tconcat", "sgsub", "tset"]);
+export const TERNARY_AUX_OPS: ReadonlySet<IrOpName> = new Set(["ssub", "scp", "sfindp", "smatch", "tconcat", "sgsub", "tset", "tinsert", "tmove"]);
 
 /** Map a raw wire ordinal to a name, falling back to `op:N` if out of range. */
 export function irOpName(op: number): string {

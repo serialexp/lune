@@ -4519,4 +4519,84 @@ test "8-mode: recorded tset, table.pack, table.clone, and table.freeze across al
     );
 }
 
+test "8-mode: recorded table.insert, table.remove, table.move, table.sort, and set_list across all modes" {
+    try expectProgram(
+        \\-- 1. table.insert (append + positional) + table.remove (discard + int + float + drift + string + table + nil) + set_list
+        \\local s_int, s_flt, s_str, s_tbl, s_nil, s_err = 0, 0, 0, 0, 0, 0
+        \\for i = 1, 200 do
+        \\  local t = { 10, 20, 30 }
+        \\  table.insert(t, i * 2)
+        \\  table.insert(t, 2, i)
+        \\  table.remove(t, 1)
+        \\  local tail = table.remove(t)
+        \\  local head = table.remove(t, 1)
+        \\  s_int = s_int + tail + head + t[1]
+        \\  local tf = { 1.5, 2.5 }
+        \\  if i == 150 then tf[2] = "drift" end
+        \\  local f1 = table.remove(tf)
+        \\  if type(f1) == "number" then s_flt = s_flt + 1 else s_flt = s_flt + 100 end
+        \\  local ts = { "hi", "world" }
+        \\  local w = table.remove(ts)
+        \\  s_str = s_str + #w
+        \\  local tt = { { x = i } }
+        \\  local obj = table.remove(tt)
+        \\  local ev = table.remove(tt)
+        \\  s_tbl = s_tbl + obj.x
+        \\  if ev == nil then s_nil = s_nil + 1 end
+        \\  if i == 160 then
+        \\    local ok1 = pcall(table.insert, t, 99, 1)
+        \\    local ok2 = pcall(table.remove, t, 99)
+        \\    table.freeze(t)
+        \\    local ok3 = pcall(table.insert, t, 1)
+        \\    local ok4 = pcall(table.remove, t)
+        \\    if not ok1 and not ok2 and not ok3 and not ok4 then s_err = s_err + 1 end
+        \\  end
+        \\end
+        \\-- 2. table.move (overlapping up/down, cross-table, empty e<f on frozen, readonly write error)
+        \\local s_mv, mv_err = 0, 0
+        \\for i = 1, 200 do
+        \\  local a = { 1, 2, 3, 4, 5, 6 }
+        \\  local b = {}
+        \\  table.move(a, 1, 4, 3)
+        \\  table.move(a, 3, 6, 1)
+        \\  local r = table.move(a, 1, 6, 1, b)
+        \\  table.move(a, 5, 2, 1, b)
+        \\  if r == b then
+        \\    s_mv = s_mv + b[1] + b[2] + b[3] + b[4] + b[5] + b[6]
+        \\  end
+        \\  if i == 150 then
+        \\    table.freeze(b)
+        \\    local ok_noop = pcall(table.move, a, 5, 2, 1, b)
+        \\    local ok_wr = pcall(table.move, a, 1, 2, 1, b)
+        \\    if ok_noop and not ok_wr then mv_err = mv_err + 1 end
+        \\  end
+        \\end
+        \\-- 3. table.sort (packed int, packed float, strings, mixed int/float, incomparable & readonly errors, custom comp)
+        \\local s_sort, sort_err = 0, 0
+        \\for i = 1, 200 do
+        \\  local ti = { 9, 3, 7, 1, 5, 2, 8, 4, 6 }
+        \\  table.sort(ti)
+        \\  local tf = { 3.5, 1.25, 2.75, 0.5 }
+        \\  table.sort(tf)
+        \\  local ts = { "delta", "alpha", "charlie", "bravo" }
+        \\  table.sort(ts)
+        \\  local tm = { 3, 1.5, 2, 0.5 }
+        \\  table.sort(tm)
+        \\  s_sort = s_sort + ti[1] * 100 + ti[9] * 10 + (tf[1] == 0.5 and 1 or 0) + (ts[1] == "alpha" and ts[4] == "delta" and 1 or 0) + (tm[1] == 0.5 and tm[4] == 3 and 1 or 0)
+        \\  if i == 150 then
+        \\    local ok_bad = pcall(table.sort, { 1, "two", 3 })
+        \\    local frz = table.freeze({ 3, 2, 1 })
+        \\    local ok_frz = pcall(table.sort, frz)
+        \\    if not ok_bad and not ok_frz then sort_err = sort_err + 1 end
+        \\  end
+        \\end
+        \\local desc = { 1, 4, 2, 3 }
+        \\table.sort(desc, function(a, b) return a > b end)
+        \\print(s_int, s_flt, s_str, s_tbl, s_nil, s_err, s_mv, mv_err, s_sort, sort_err, desc[1], desc[4])
+        \\
+    ,
+        "64300\t299\t1000\t20100\t200\t1\t3400\t1\t38600\t1\t4\t1\n",
+    );
+}
+
 

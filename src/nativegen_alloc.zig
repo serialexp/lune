@@ -553,7 +553,7 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         .garow, .gcell, .gload => true,
         // doc 45 D6: tnew materializes the fresh `*Table`'s `*GcHeader` in a
         // GP home (kind `.heap`), like the snew producer class.
-        .tnew, .tclone => true,
+        .tnew, .tclone, .tremove => true,
         // doc 63: host_result materializes the result the shim wrote to the
         // slab, by its kind.
         .host_result => true,
@@ -858,7 +858,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 // → tier-1a, fail closed.
                 if (sk == .int or sk == .float or sk == .heap or sk == .bool) {
                     s.kind = sk;
-                } else if (sk == .ptr) {
+                } else if (sk == .ptr or sk == .native or sk == .func) {
                     s.kind = .heap; // raw *GcHeader → TAG_HEAP boxing
                 } else {
                     return error.Bail;
@@ -1275,7 +1275,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         // cannot express. Extend its liveness here, exactly as the dyn-href
         // root above, so the end index survives to the callout's staging
         // (ssub → rcx, scp → rdx).
-        if (ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset) {
+        if (ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset or ins.op == .tinsert or ins.op == .tmove) {
             // Doc 30: sfindp/smatch join the ternary club — their PATTERN
             // ref rides `aux` and must survive to the callout staging.
             const ar: usize = @intCast(ins.aux);
@@ -2273,7 +2273,7 @@ fn hasNonPinReader(t: *const Trace, ref: u16) bool {
         // only its writeback `b` reads; an internal φ also reads its init `a`.
         if (ins.op == .phi and (ins.b == ref or (ins.aux == trace.PHI_INTERNAL and ins.a == ref))) return true;
         if (ins.op == .href and (ins.a == ref or ins.b == ref)) return true;
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset) and ins.aux == ref) return true;
+        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset or ins.op == .tinsert or ins.op == .tmove) and ins.aux == ref) return true;
     }
     return false;
 }
@@ -2799,6 +2799,10 @@ pub fn opMayExitInBody(
         .tnew,
         .tset,
         .tclone,
+        .tinsert,
+        .tremove,
+        .tmove,
+        .tsort,
         // Doc 63 §5.1: guard_native exits through S_B; call_host on a
         // failed call; guard_host_epoch when the epoch moved or the budget
         // is spent; host_result on a tag mismatch.
@@ -2999,6 +3003,14 @@ pub const BodyCallout = enum {
     tset,
     /// `table_runtime.tclone`: precise-only shallow table clone.
     tclone,
+    /// `table_runtime.tinsertAppend` / `tinsertAt`: precise-only array insert.
+    tinsert,
+    /// `table_runtime.tremove`: precise-only array remove.
+    tremove,
+    /// `table_runtime.tmove`: precise-only range move.
+    tmove,
+    /// `table_runtime.tsort`: precise-only default heapsort.
+    tsort,
     /// `Vm.traceHostCallNative` (doc 63 §5.8): the traced host call.
     /// **may_collect = true**: the host's callbacks run guest code and may
     /// collect. Heap-φ admission accepts it anyway, by the epoch proof
@@ -3028,7 +3040,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .sfindp, .smatch, .sgmatch, .scap_str, .str2num, .sgm_setpos => false,
         // Doc 45 D6: tnew allocates (≤1 link, guard_gc-budgeted) but never
         // collects — see the enum row.
-        .tnew, .tset, .tclone => false,
+        .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort => false,
         .host_call => true,
     };
 }
@@ -3099,6 +3111,10 @@ pub fn bodyCalloutOf(
         .tnew => .tnew,
         .tset => .tset,
         .tclone => .tclone,
+        .tinsert => .tinsert,
+        .tremove => .tremove,
+        .tmove => .tmove,
+        .tsort => .tsort,
         // Doc 63 §5.8: the traced host call.
         .call_host => .host_call,
         else => null,

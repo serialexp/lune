@@ -1,7 +1,9 @@
 //! Shared non-collecting table helpers for both trace executors.
 const std = @import("std");
+const arith = @import("arith.zig");
 const arr = @import("array.zig");
 const hash_part = @import("hash_part.zig");
+const string_mod = @import("string.zig");
 const table = @import("table.zig");
 const object = @import("object.zig");
 const Value = @import("value.zig").Value;
@@ -103,6 +105,275 @@ pub noinline fn tclone(heap: *Heap, src_hdr: *object.GcHeader, out: **table.Tabl
     const copy = heap.cloneTable(table.Table.fromHeader(src_hdr)) catch return .out_of_memory;
     out.* = copy;
     return .ok;
+}
+
+/// Tri-state C-ABI status for precise table mutators (`tinsert`/`tremove`/
+/// `tmove`/`tsort`):
+/// - `0x000` = `.ok` (mutation succeeded)
+/// - `0x001` = `.out_of_memory` (hard OOM → `.precise_error`, never retried)
+/// - `0x100` = `.decline` (pre-mutation validation failed → `.precise_resume`,
+///   zero mutation performed; low byte is 0 so native `test ecx, ecx; movzx
+///   rcx, cl; jnz exit` maps `.decline` → `runtime_error = 0` and `.out_of_memory`
+///   → `runtime_error = 1` in 3 instructions).
+pub const MutStatus = enum(u32) {
+    ok = 0,
+    out_of_memory = 1,
+    decline = 0x100,
+};
+
+pub const REMOVE_DISCARD_SPEC: i32 = 0xFFFF;
+
+/// `table.insert(t, v)` — append `v` at `#t + 1`.
+pub noinline fn tinsertAppend(
+    heap: *Heap,
+    header: *object.GcHeader,
+    val_tag_bits: u64,
+    val_payload_bits: u64,
+) callconv(.c) MutStatus {
+    const t = table.Table.fromHeader(header);
+    if (t.isReadonly()) return .decline;
+    const val = Value{
+        .tag = @enumFromInt(@as(u8, @truncate(val_tag_bits))),
+        .payload = .{ .bits = val_payload_bits },
+    };
+    const n = t.length();
+    t.set(heap.gpa, Value.int(n + 1), val) catch return .out_of_memory;
+    heap.writeBarrier(&t.header, val);
+    return .ok;
+}
+
+/// `table.insert(t, pos, v)` — validate `1 <= pos <= #t + 1` and writable
+/// BEFORE mutating, shift `t[pos..#t]` up by one, and store `v` at `pos`.
+pub noinline fn tinsertAt(
+    heap: *Heap,
+    header: *object.GcHeader,
+    pos: i64,
+    val_tag_bits: u64,
+    val_payload_bits: u64,
+) callconv(.c) MutStatus {
+    const t = table.Table.fromHeader(header);
+    const n = t.length();
+    if (pos < 1 or pos > n + 1 or t.isReadonly()) return .decline;
+    const val = Value{
+        .tag = @enumFromInt(@as(u8, @truncate(val_tag_bits))),
+        .payload = .{ .bits = val_payload_bits },
+    };
+    var i = n;
+    while (i >= pos) : (i -= 1) {
+        t.set(heap.gpa, Value.int(i + 1), t.getInt(i)) catch return .out_of_memory;
+    }
+    t.set(heap.gpa, Value.int(pos), val) catch return .out_of_memory;
+    heap.writeBarrier(&t.header, val);
+    return .ok;
+}
+
+/// `table.remove(t[, pos])` — validate bounds, writable, and expected result
+/// tag/heap-type BEFORE mutating. On `.ok` with `expect_spec != REMOVE_DISCARD_SPEC`,
+/// writes the removed `Value` into `heap.next_pair[0]`.
+pub noinline fn tremove(
+    heap: *Heap,
+    header: *object.GcHeader,
+    has_pos: u64,
+    pos_in: i64,
+    expect_spec: u64,
+) callconv(.c) MutStatus {
+    const t = table.Table.fromHeader(header);
+    const size = t.length();
+    const pos: i64 = if (has_pos != 0) pos_in else size;
+    if (pos != size and (pos < 1 or pos > size + 1)) return .decline;
+    if (t.isReadonly()) return .decline;
+    const removed = t.getInt(pos);
+    if (expect_spec != @as(u64, @intCast(REMOVE_DISCARD_SPEC))) {
+        const exp_tag: u8 = @truncate(expect_spec);
+        if (@intFromEnum(removed.tag) != exp_tag) return .decline;
+        if (removed.isHeap()) {
+            const exp_ht: u8 = @truncate(expect_spec >> 8);
+            if (exp_ht != 0xFF and @intFromEnum(removed.heapType()) != exp_ht) return .decline;
+        }
+    }
+    var i = pos;
+    while (i < size) : (i += 1) {
+        t.set(heap.gpa, Value.int(i), t.getInt(i + 1)) catch return .out_of_memory;
+    }
+    t.set(heap.gpa, Value.int(i), Value.nil()) catch return .out_of_memory;
+    if (expect_spec != @as(u64, @intCast(REMOVE_DISCARD_SPEC))) {
+        heap.next_pair[0] = removed;
+    }
+    return .ok;
+}
+
+/// `table.move(a1, f, e, tpos[, a2])` — reads `(f, e)` from `heap.join_parts[0..2]`
+/// (staged by `IrOp.tbounds`), validates overflow + writable BEFORE mutating,
+/// and copies `a1[f..e]` into `a2[tpos..]` with write barriers.
+pub noinline fn tmove(
+    heap: *Heap,
+    src_hdr: *object.GcHeader,
+    dst_hdr: *object.GcHeader,
+    tpos: i64,
+) callconv(.c) MutStatus {
+    const f: i64 = @bitCast(heap.join_parts[0]);
+    const e: i64 = @bitCast(heap.join_parts[1]);
+    if (e < f) return .ok;
+    if (!(f > 0 or e < std.math.maxInt(i64) + f)) return .decline;
+    if (tpos > std.math.maxInt(i64) - (e - f)) return .decline;
+    const a1 = table.Table.fromHeader(src_hdr);
+    const a2 = table.Table.fromHeader(dst_hdr);
+    if (a2.isReadonly()) return .decline;
+    if (tpos > e or tpos <= f or a1 != a2) {
+        var i: i64 = 0;
+        while (i <= e - f) : (i += 1) {
+            const v = a1.getInt(f + i);
+            a2.set(heap.gpa, Value.int(tpos + i), v) catch return .out_of_memory;
+            heap.writeBarrier(&a2.header, v);
+        }
+    } else {
+        var i: i64 = e - f;
+        while (i >= 0) : (i -= 1) {
+            const v = a1.getInt(f + i);
+            a2.set(heap.gpa, Value.int(tpos + i), v) catch return .out_of_memory;
+            heap.writeBarrier(&a2.header, v);
+        }
+    }
+    return .ok;
+}
+
+/// Exact 1-based heapsort on a dense packed numeric array (`ptr[1..n+1]`),
+/// matching `stdlib/table.zig:SortState` comparison and swap order identically.
+fn heapsortPacked(comptime T: type, ptr: [*]T, n: usize) void {
+    var start: usize = n >> 1;
+    while (start >= 1) : (start -= 1) {
+        var root = start;
+        while (root * 2 <= n) {
+            var child = root * 2;
+            if (child + 1 <= n and ptr[child] < ptr[child + 1]) child += 1;
+            if (!(ptr[root] < ptr[child])) break;
+            const tmp = ptr[root];
+            ptr[root] = ptr[child];
+            ptr[child] = tmp;
+            root = child;
+        }
+    }
+    var end: usize = n;
+    while (end > 1) : (end -= 1) {
+        const tmp0 = ptr[1];
+        ptr[1] = ptr[end];
+        ptr[end] = tmp0;
+        var root: usize = 1;
+        const lim = end - 1;
+        while (root * 2 <= lim) {
+            var child = root * 2;
+            if (child + 1 <= lim and ptr[child] < ptr[child + 1]) child += 1;
+            if (!(ptr[root] < ptr[child])) break;
+            const tmp = ptr[root];
+            ptr[root] = ptr[child];
+            ptr[child] = tmp;
+            root = child;
+        }
+    }
+}
+
+/// `table.sort(t)` (default `<` comparator) — verifies writable and all
+/// elements `1..#t` are raw-comparable (all numbers or all strings) BEFORE
+/// mutating; declines to tier-0 for `__lt` metamethods or type errors.
+pub noinline fn tsort(heap: *Heap, header: *object.GcHeader) callconv(.c) MutStatus {
+    const t = table.Table.fromHeader(header);
+    if (t.isReadonly()) return .decline;
+    const n = t.length();
+    if (n < 2) return .ok;
+    const nu: usize = @intCast(n);
+
+    // Fast path: dense packed numeric array with no hash entries and no holes in 1..n.
+    if (t.hash.count() == 0 and nu < t.array.asize and t.array.lane.scalarPresenceLane()) {
+        const pres = t.array.present.?;
+        var all_present = true;
+        var k: usize = 1;
+        while (k <= nu) : (k += 1) {
+            if ((pres[k >> 3] & (@as(u8, 1) << @intCast(k & 7))) == 0) {
+                all_present = false;
+                break;
+            }
+        }
+        if (all_present) {
+            const raw = t.array.data.?;
+            switch (t.array.lane) {
+                .i8 => heapsortPacked(i8, @ptrCast(raw), nu),
+                .u8 => heapsortPacked(u8, raw, nu),
+                .i16 => heapsortPacked(i16, @ptrCast(raw), nu),
+                .i32 => heapsortPacked(i32, @ptrCast(raw), nu),
+                .i64 => heapsortPacked(i64, @ptrCast(raw), nu),
+                .f64 => heapsortPacked(f64, @ptrCast(raw), nu),
+                else => unreachable,
+            }
+            return .ok;
+        }
+        return .decline;
+    }
+
+    // General path: verify all 1..n are all-numbers or all-strings before mutating.
+    const v1 = t.getInt(1);
+    const is_num = v1.isNumber();
+    const is_str = v1.isHeap() and v1.heapType() == .string;
+    if (!is_num and !is_str) return .decline;
+    var k: i64 = 2;
+    while (k <= n) : (k += 1) {
+        const vk = t.getInt(k);
+        if (is_num) {
+            if (!vk.isNumber()) return .decline;
+        } else {
+            if (!(vk.isHeap() and vk.heapType() == .string)) return .decline;
+        }
+    }
+
+    // Exact `SortState` heapsort over `t[1..n]`.
+    var start: i64 = @divTrunc(n, 2);
+    while (start >= 1) : (start -= 1) {
+        var root = start;
+        while (root * 2 <= n) {
+            var child = root * 2;
+            if (child + 1 <= n) {
+                const l = t.getInt(child);
+                const r = t.getInt(child + 1);
+                if (rawLessChecked(is_num, l, r)) child += 1;
+            }
+            const vr = t.getInt(root);
+            const vc = t.getInt(child);
+            if (!rawLessChecked(is_num, vr, vc)) break;
+            t.set(heap.gpa, Value.int(root), vc) catch return .out_of_memory;
+            t.set(heap.gpa, Value.int(child), vr) catch return .out_of_memory;
+            root = child;
+        }
+    }
+    var end: i64 = n;
+    while (end > 1) : (end -= 1) {
+        const v1s = t.getInt(1);
+        const ves = t.getInt(end);
+        t.set(heap.gpa, Value.int(1), ves) catch return .out_of_memory;
+        t.set(heap.gpa, Value.int(end), v1s) catch return .out_of_memory;
+        var root: i64 = 1;
+        const lim = end - 1;
+        while (root * 2 <= lim) {
+            var child = root * 2;
+            if (child + 1 <= lim) {
+                const l = t.getInt(child);
+                const r = t.getInt(child + 1);
+                if (rawLessChecked(is_num, l, r)) child += 1;
+            }
+            const vr = t.getInt(root);
+            const vc = t.getInt(child);
+            if (!rawLessChecked(is_num, vr, vc)) break;
+            t.set(heap.gpa, Value.int(root), vc) catch return .out_of_memory;
+            t.set(heap.gpa, Value.int(child), vr) catch return .out_of_memory;
+            root = child;
+        }
+    }
+    return .ok;
+}
+
+inline fn rawLessChecked(is_num: bool, l: Value, r: Value) bool {
+    if (is_num) return arith.lt(l, r) catch unreachable;
+    const sl = string_mod.String.fromHeader(l.asHeap()).bytes();
+    const sr = string_mod.String.fromHeader(r.asHeap()).bytes();
+    return std.mem.order(u8, sl, sr) == .lt;
 }
 
 test "effect-shim status ABI ordinals" {

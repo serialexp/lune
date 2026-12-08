@@ -2004,6 +2004,7 @@ pub const RecordingSession = struct {
             // bytecode (finalize rejects a snap-less `tnew`,
             // `requiresPreciseSnapshot`). The produced ref IS the fresh
             // table of the current iteration; no operands, never reused.
+            .set_list => try self.recSetList(instr, regs),
             .new_table => {
                 if (self.kind == .glue) return self.abort(.nyi_opcode);
                 if (!self.precise) return self.abort(.needs_precise);
@@ -6411,7 +6412,7 @@ pub const RecordingSession = struct {
                 // in v1 — the producer shadow would need the census count.
                 // Doc 43 P4: assert returns ALL its arguments (variable-result
                 // like select), so a dynamic result window is excluded too.
-                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .pairs, .next, .modf, .table_unpack, .codes_iter, .gsub => return self.abort(.cross_frame),
+                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .pairs, .next, .modf, .table_unpack, .codes_iter, .gsub, .table_insert, .table_sort => return self.abort(.cross_frame),
                 else => {},
             }
             eff.c = 1;
@@ -6473,6 +6474,10 @@ pub const RecordingSession = struct {
             .table_pack => try self.recTablePack(eff, regs),
             .table_clone => try self.recTableClone(eff, regs),
             .table_freeze => try self.recTableFreeze(eff, regs),
+            .table_insert => try self.recTableInsert(eff, regs),
+            .table_remove => try self.recTableRemove(eff, regs),
+            .table_move => try self.recTableMove(eff, regs),
+            .table_sort => try self.recTableSort(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -8273,6 +8278,43 @@ pub const RecordingSession = struct {
         _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
     }
 
+    /// Record `set_list` (`{ e1, e2, ... }`): stores `R[a..a+b-1]` into table
+    /// `R[c]` starting at 1-based integer key `instr.aux` via precise `tset`.
+    pub fn recSetList(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        if (instr.b == bytecode.all_results) return self.abort(.cross_frame);
+        const n: usize = instr.b;
+        const vtab = regs.get(instr.c);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        if (tbl.isReadonly()) return self.abort(.readonly_table);
+        if (tbl.metatable != null) return self.abort(.has_metatable);
+        var idx: usize = 0;
+        while (idx < n) : (idx += 1) {
+            const v = regs.get(@intCast(@as(usize, instr.a) + idx));
+            if (!v.isNil() and !isRecordableNextVal(v)) return self.abort(.bad_type);
+        }
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.nyi_opcode);
+        }
+        const rtab = try self.refOf(instr.c);
+        const tab_op = self.instrs.items[@intCast(rtab)].op;
+        if (tab_op != .tnew and tab_op != .tclone) {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .c, .neutral);
+        }
+        const k0: i64 = instr.aux;
+        idx = 0;
+        while (idx < n) : (idx += 1) {
+            const slot: u16 = @intCast(@as(usize, instr.a) + idx);
+            const v = regs.get(slot);
+            const rval = (try self.pinAnyValRef(.{ .reg = slot }, v, .none)) orelse return self.abort(.bad_type);
+            const rkey = try self.konst(Value.int(k0 + @as(i64, @intCast(idx))));
+            _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
+        }
+    }
+
     /// Record `table.pack(...)`: allocates 1 fresh table (`tnew`, budget = 1),
     /// stores each argument at `1..n` via `tset`, and sets `t.n = n`.
     pub fn recTablePack(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
@@ -8372,6 +8414,208 @@ pub const RecordingSession = struct {
         _ = try self.emit(.{ .op = .tfreeze, .a = rtab });
         if (instr.c >= 1) self.setReg(instr.a, rtab);
         var k: u16 = 1;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `table.insert(t, v)` or `table.insert(t, pos, v)` via `IrOp.tinsert`.
+    pub fn recTableInsert(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b != 2 and instr.b != 3) return self.abort(.cross_frame);
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        if (tbl.isReadonly()) return self.abort(.readonly_table);
+        const is_pos = instr.b == 3;
+        if (is_pos) {
+            const pos = keyIndexOf(regs.get(@intCast(@as(usize, instr.a) + 2))) orelse return self.abort(.bad_type);
+            if (pos < 1 or pos > tbl.length() + 1) return self.abort(.bad_type);
+        }
+        const val_slot: u16 = @intCast(@as(usize, instr.a) + (if (is_pos) @as(usize, 3) else @as(usize, 2)));
+        const vval = regs.get(val_slot);
+        if (!vval.isNil() and !isRecordableNextVal(vval)) return self.abort(.bad_type);
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .table_insert);
+        const rtab = try self.refOf(tab_slot);
+        const tab_op = self.instrs.items[@intCast(rtab)].op;
+        if (tab_op != .tnew and tab_op != .tclone) {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        }
+        const rpos: Ref = if (is_pos)
+            ((try self.resolveUnpackIntArg(@intCast(@as(usize, instr.a) + 2), regs, .a2)) orelse return).ref
+        else
+            rtab;
+        const rval = (try self.pinAnyValRef(.{ .reg = val_slot }, vval, if (is_pos) .a3 else .a2)) orelse return self.abort(.bad_type);
+        _ = try self.emit(.{ .op = .tinsert, .a = rtab, .b = rpos, .aux = @intCast(rval) });
+        var k: u16 = 0;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `table.remove(t[, pos])` via `IrOp.tremove`.
+    /// Validates bounds, writability, and expected result tag/heap-type BEFORE mutating.
+    pub fn recTableRemove(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1 or instr.b > 2) return self.abort(.cross_frame);
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        if (tbl.isReadonly()) return self.abort(.readonly_table);
+        const pos_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+        const has_pos = instr.b == 2 and !regs.get(pos_slot).isNil();
+        const size = tbl.length();
+        const pos: i64 = if (has_pos)
+            (keyIndexOf(regs.get(pos_slot)) orelse return self.abort(.bad_type))
+        else
+            size;
+        if (pos != size and (pos < 1 or pos > size + 1)) return self.abort(.bad_type);
+
+        const table_rt = @import("table_runtime.zig");
+        const removed = tbl.getInt(pos);
+        var spec: i32 = table_rt.REMOVE_DISCARD_SPEC;
+        var res_ty: trace_ir.ObsType = .unknown;
+        if (instr.c >= 1) {
+            if (removed.isNil()) {
+                spec = @as(i32, @intFromEnum(value.Tag.nil)) | (0xFF << 8);
+                res_ty = .nil;
+            } else if (removed.isInt() or removed.isFloat() or removed.isBool()) {
+                spec = @as(i32, @intFromEnum(removed.tag)) | (0xFF << 8);
+                res_ty = obsTypeOf(removed);
+            } else if (removed.isHeap() and (removed.heapType() == .string or removed.heapType() == .table)) {
+                spec = @as(i32, @intFromEnum(value.Tag.heap_ref)) | (@as(i32, @intFromEnum(removed.heapType())) << 8);
+                res_ty = .heap;
+            } else {
+                return self.abort(.bad_type);
+            }
+        }
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .table_remove);
+        const rtab = try self.refOf(tab_slot);
+        const tab_op = self.instrs.items[@intCast(rtab)].op;
+        if (tab_op != .tnew and tab_op != .tclone) {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        }
+        const rpos: Ref = if (has_pos)
+            ((try self.resolveUnpackIntArg(pos_slot, regs, .a2)) orelse return).ref
+        else blk: {
+            if (instr.b == 2) {
+                _ = try self.pinPrim(try self.refOf(pos_slot), regs.get(pos_slot), .a2);
+            }
+            break :blk rtab;
+        };
+        const rtrem = try self.emit(.{ .op = .tremove, .a = rtab, .b = rpos, .aux = spec, .ty = res_ty });
+        if (instr.c >= 1) {
+            if (removed.isNil()) {
+                self.setReg(instr.a, try self.konst(Value.nil()));
+            } else {
+                self.setReg(instr.a, rtrem);
+            }
+        }
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `table.move(a1, f, e, tpos[, a2])` via `tbounds` + `tmove`.
+    pub fn recTableMove(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 4 or instr.b > 5) return self.abort(.cross_frame);
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const a1_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const f_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+        const e_slot: u16 = @intCast(@as(usize, instr.a) + 3);
+        const tpos_slot: u16 = @intCast(@as(usize, instr.a) + 4);
+        const a2_slot: u16 = @intCast(@as(usize, instr.a) + 5);
+
+        const va1 = regs.get(a1_slot);
+        if (!va1.isHeap() or va1.heapType() != .table) return self.abort(.bad_type);
+        const t1 = table_mod.Table.fromHeader(va1.asHeap());
+        if (t1.array.isGrid()) return self.abort(.bad_type);
+
+        const has_a2 = instr.b == 5 and !regs.get(a2_slot).isNil();
+        const t2 = if (has_a2) blk: {
+            const va2 = regs.get(a2_slot);
+            if (!va2.isHeap() or va2.heapType() != .table) return self.abort(.bad_type);
+            const tbl2 = table_mod.Table.fromHeader(va2.asHeap());
+            if (tbl2.array.isGrid()) return self.abort(.bad_type);
+            break :blk tbl2;
+        } else t1;
+
+        const fv = keyIndexOf(regs.get(f_slot)) orelse return self.abort(.bad_type);
+        const ev = keyIndexOf(regs.get(e_slot)) orelse return self.abort(.bad_type);
+        const tposv = keyIndexOf(regs.get(tpos_slot)) orelse return self.abort(.bad_type);
+        if (ev >= fv) {
+            if (!(fv > 0 or ev < std.math.maxInt(i64) + fv)) return self.abort(.bad_type);
+            if (tposv > std.math.maxInt(i64) - (ev - fv)) return self.abort(.bad_type);
+            if (t2.isReadonly()) return self.abort(.readonly_table);
+        }
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .table_move);
+        const ra1 = try self.refOf(a1_slot);
+        const a1_op = self.instrs.items[@intCast(ra1)].op;
+        if (a1_op != .tnew and a1_op != .tclone) {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra1, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        }
+        const rf = ((try self.resolveUnpackIntArg(f_slot, regs, .a2)) orelse return).ref;
+        const re = ((try self.resolveUnpackIntArg(e_slot, regs, .a3)) orelse return).ref;
+        const rtpos = ((try self.resolveUnpackIntArg(tpos_slot, regs, .none)) orelse return).ref;
+        const ra2: Ref = if (has_a2) blk: {
+            const r2 = try self.refOf(a2_slot);
+            const a2_op = self.instrs.items[@intCast(r2)].op;
+            if (a2_op != .tnew and a2_op != .tclone) {
+                self.stampProv(try self.emit(.{ .op = .guard_table, .a = r2, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .none, .neutral);
+            }
+            break :blk r2;
+        } else blk: {
+            if (instr.b == 5) {
+                _ = try self.pinPrim(try self.refOf(a2_slot), regs.get(a2_slot), .none);
+            }
+            break :blk ra1;
+        };
+        _ = try self.emit(.{ .op = .tbounds, .a = rf, .b = re, .aux = 2, .ty = .int });
+        _ = try self.emit(.{ .op = .tmove, .a = ra1, .b = ra2, .aux = @intCast(rtpos) });
+        if (instr.c >= 1) self.setReg(instr.a, ra2);
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `table.sort(t)` (1-arg default `<` comparator, or 2-arg with `nil`)
+    /// via `IrOp.tsort`. Custom comparators stay tier-0 (`.host_barrier`).
+    pub fn recTableSort(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1 or instr.b > 2) return self.abort(.cross_frame);
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        if (tbl.isReadonly()) return self.abort(.readonly_table);
+        const comp_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+        if (instr.b == 2 and !regs.get(comp_slot).isNil()) return self.abort(.host_barrier);
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .table_sort);
+        const rtab = try self.refOf(tab_slot);
+        const tab_op = self.instrs.items[@intCast(rtab)].op;
+        if (tab_op != .tnew and tab_op != .tclone) {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        }
+        if (instr.b == 2) {
+            _ = try self.pinPrim(try self.refOf(comp_slot), regs.get(comp_slot), .a2);
+        }
+        _ = try self.emit(.{ .op = .tsort, .a = rtab });
+        var k: u16 = 0;
         while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
     }
 

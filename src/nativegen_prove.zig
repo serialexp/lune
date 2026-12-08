@@ -100,7 +100,7 @@ fn markBodyReads(t: *const Trace, body_read: []bool) void {
             markRead(body_read, ins.b, i);
         }
         // Ternary ops whose third ref rides `aux` (the analyzeInner list).
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset) and
+        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset or ins.op == .tinsert or ins.op == .tmove) and
             ins.aux >= 0 and @as(usize, @intCast(ins.aux)) < n) markRead(body_read, @intCast(ins.aux), i);
     }
 }
@@ -460,7 +460,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
         if (reads.a and ins.a < n) href_key[ins.a] = false;
         if (reads.b and ins.op != .href and ins.b < n) href_key[ins.b] = false;
         switch (ins.op) {
-            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => {
                 if (ins.aux >= 0 and ins.aux < n) href_key[@intCast(ins.aux)] = false;
             },
             .phi => if (ins.b < n) {
@@ -499,7 +499,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
     // lane, readonly bit, or hash seed survives a mutation.
     var has_table_mut = false;
     for (t.instrs) |ins| {
-        if (ins.op == .tset or ins.op == .tfreeze) {
+        if (ins.op == .tset or ins.op == .tfreeze or ins.op == .tinsert or ins.op == .tremove or ins.op == .tmove or ins.op == .tsort) {
             has_table_mut = true;
             break;
         }
@@ -1189,6 +1189,52 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 kinds[i] = .none;
             },
+            .tinsert => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i or ins.b >= i or ins.aux < 0 or ins.aux >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                if (ins.b != ins.a and kinds[ins.b] != .int) return false;
+                switch (kinds[@intCast(ins.aux)]) {
+                    .int, .float, .bool, .nil, .heap, .ptr, .func, .native => {},
+                    else => return false,
+                }
+                @memset(root_bind, .{});
+                kinds[i] = .none;
+            },
+            .tremove => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i or ins.b >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                if (ins.b != ins.a and kinds[ins.b] != .int) return false;
+                @memset(root_bind, .{});
+                kinds[i] = switch (ins.ty) {
+                    .unknown, .nil => .none,
+                    .int => .int,
+                    .float => .float,
+                    .boolean => .bool,
+                    .heap => blk: {
+                        const ht: u8 = @truncate(@as(u32, @bitCast(ins.aux)) >> 8);
+                        if (ht == @intFromEnum(@import("object.zig").ObjectType.string)) is_string[i] = true;
+                        break :blk .heap;
+                    },
+                };
+            },
+            .tmove => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i or ins.b >= i or ins.aux < 0 or ins.aux >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                if (kinds[ins.b] != .ptr and kinds[ins.b] != .heap) return false;
+                if (kinds[@intCast(ins.aux)] != .int) return false;
+                @memset(root_bind, .{});
+                kinds[i] = .none;
+            },
+            .tsort => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                @memset(root_bind, .{});
+                kinds[i] = .none;
+            },
             // --- hash-part field path (H1) --------------------------------------
             // href: a value-cell pointer (`*Value`) for a constant string key into
             // a table's hash part. Two sub-paths:
@@ -1205,11 +1251,14 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     // Loop-invariant: seed slot must be valid.
                     if (ins.aux < 0 or ins.aux > 0xFFFF) return false;
                 } else if (kinds[ins.a] == .heap) {
-                    // Per-iteration: aux is `-1` (resolveHashCell callout) or a
+                    // Per-iteration: aux is `-1` (resolveHashCell callout), a
                     // valid hrefk `(slot, mask)` encoding (doc 49 — inline
-                    // mask/live/key guards, no callout). Anything else is
-                    // malformed and declines native.
-                    if (ins.aux != -1 and trace_ir.HrefAux.decode(ins.aux) == null) return false;
+                    // mask/live/key guards, no callout), or a positive seed
+                    // slot on a `has_table_mut`-demoted `slot_load` root (which
+                    // `effectiveHrefAux` rewrites to hrefk / `-1` callout and
+                    // `computeSeedPlan` deactivates).
+                    const is_demoted_seed = has_table_mut and t.instrs[ins.a].op == .slot_load and ins.aux >= 0 and ins.aux <= 0xFFFF;
+                    if (!is_demoted_seed and ins.aux != -1 and trace_ir.HrefAux.decode(ins.aux) == null) return false;
                 } else {
                     return false;
                 }
@@ -1881,7 +1930,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
         // write the callee closure into the child call frame's slots. A carried
         // `.func` load still bails in `analyze` (lk must be numeric), so this
         // only ever feeds write-only flushes.
-        if (k != .int and k != .bool and k != .float and k != .ptr and k != .heap and k != .func and k != .boxed and k != .nil) return false;
+        if (k != .int and k != .bool and k != .float and k != .ptr and k != .heap and k != .func and k != .native and k != .boxed and k != .nil) return false;
         // Doc 40: an internal φ's back-edge update must deliver the φ's own
         // kind — the other half of the φ-guard discharge (Pass B proved the
         // init; this proves iterations 2+). `b` is a forward ref, so the check
@@ -1934,7 +1983,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         .aref, .astore, .astore_append, .guard_absent, .guard_tostring => .{ .a = true, .b = true },
         .aload, .guard_bounds, .guard_present, .guard_table, .guard_lane => .{ .a = true, .b = false },
         // Doc 77: load_meta reads the table it loads the metatable from (a).
-        .load_meta, .tis_frozen, .tclone, .tfreeze => .{ .a = true, .b = false },
+        .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort => .{ .a = true, .b = false },
         // Doc 77 §6.6: uvload reads the closure whose cell it loads (a).
         .uvload, .guard_uvslot => .{ .a = true, .b = false },
         // guard_func reads the callee-snapshot value it identity-checks (a).
@@ -1960,7 +2009,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
         .sfmt_arg => .{ .a = true, .b = false },
-        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset => .{ .a = true, .b = true },
+        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset, .tinsert, .tremove, .tmove => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern
         // ref rides `aux` (the ssub encoding), extended in `analyzeInner`.

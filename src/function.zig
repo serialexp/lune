@@ -463,6 +463,14 @@ pub const RecordedBuiltin = enum(u8) {
     table_clone = 54,
     /// `table.freeze(t)` — precise-mode `tfreeze` (sets `GcFlags.readonly`).
     table_freeze = 55,
+    /// `table.insert(t, [pos,] v)` — precise-mode `tinsert`.
+    table_insert = 56,
+    /// `table.remove(t[, pos])` — precise-mode `tremove`.
+    table_remove = 57,
+    /// `table.move(a1, f, e, tpos[, a2])` — precise-mode `tbounds` + `tmove`.
+    table_move = 58,
+    /// `table.sort(t)` — precise-mode `tsort` (default `<` comparator).
+    table_sort = 59,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

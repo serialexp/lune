@@ -1709,6 +1709,93 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     if (record) rec.exit(i, .guard, tv);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
+                .tinsert => {
+                    if (ctx.heap) |heap| {
+                        const tv = values[ins.a];
+                        if (tv.isHeap() and tv.heapType() == .table) {
+                            const vv = values[@intCast(ins.aux)];
+                            const st: table_runtime.MutStatus = if (ins.b == ins.a)
+                                table_runtime.tinsertAppend(heap, tv.asHeap(), @intFromEnum(vv.tag), vv.payload.bits)
+                            else if (values[ins.b].isInt())
+                                table_runtime.tinsertAt(heap, tv.asHeap(), values[ins.b].asInt(), @intFromEnum(vv.tag), vv.payload.bits)
+                            else
+                                .decline;
+                            switch (st) {
+                                .ok => {
+                                    values[i] = Value.nil();
+                                    if (record) rec.value(i, Value.nil());
+                                    continue;
+                                },
+                                .out_of_memory => runtime_error = @intFromEnum(table_runtime.Status.out_of_memory),
+                                .decline => {},
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tremove => {
+                    if (ctx.heap) |heap| {
+                        const tv = values[ins.a];
+                        if (tv.isHeap() and tv.heapType() == .table) {
+                            const has_pos: u64 = if (ins.b != ins.a) 1 else 0;
+                            const ok_pos = ins.b == ins.a or values[ins.b].isInt();
+                            if (ok_pos) {
+                                const pos_in: i64 = if (ins.b != ins.a) values[ins.b].asInt() else 0;
+                                const spec: u64 = @as(u32, @bitCast(ins.aux));
+                                switch (table_runtime.tremove(heap, tv.asHeap(), has_pos, pos_in, spec)) {
+                                    .ok => {
+                                        values[i] = if (ins.ty != .unknown and ins.ty != .nil) heap.next_pair[0] else Value.nil();
+                                        if (record) rec.value(i, values[i]);
+                                        continue;
+                                    },
+                                    .out_of_memory => runtime_error = @intFromEnum(table_runtime.Status.out_of_memory),
+                                    .decline => {},
+                                }
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tmove => {
+                    if (ctx.heap) |heap| {
+                        const sv = values[ins.a];
+                        const dv = values[ins.b];
+                        const pv = values[@intCast(ins.aux)];
+                        if (sv.isHeap() and sv.heapType() == .table and dv.isHeap() and dv.heapType() == .table and pv.isInt()) {
+                            switch (table_runtime.tmove(heap, sv.asHeap(), dv.asHeap(), pv.asInt())) {
+                                .ok => {
+                                    values[i] = Value.nil();
+                                    if (record) rec.value(i, Value.nil());
+                                    continue;
+                                },
+                                .out_of_memory => runtime_error = @intFromEnum(table_runtime.Status.out_of_memory),
+                                .decline => {},
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tsort => {
+                    if (ctx.heap) |heap| {
+                        const tv = values[ins.a];
+                        if (tv.isHeap() and tv.heapType() == .table) {
+                            switch (table_runtime.tsort(heap, tv.asHeap())) {
+                                .ok => {
+                                    values[i] = Value.nil();
+                                    if (record) rec.value(i, Value.nil());
+                                    continue;
+                                },
+                                .out_of_memory => runtime_error = @intFromEnum(table_runtime.Status.out_of_memory),
+                                .decline => {},
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
 
                 // ---- doc 63 §5.1: host calls (tier-1a, Phase 2c) ----
                 // `guard_native` passes only for this trace's own native, below

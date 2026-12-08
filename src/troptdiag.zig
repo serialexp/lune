@@ -142,7 +142,7 @@ fn detectDeadCarries(
             .guard_step_up, .guard_step_down,
             .guard_func,
             .guard_uvslot,
-            .hload, .guard_hash, .load_meta, .tis_frozen, .tclone, .tfreeze,
+            .hload, .guard_hash, .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort,
             .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac,
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
             .supper, .slower,
@@ -156,7 +156,7 @@ fn detectDeadCarries(
             // srep2 reads a+b; ssub additionally carries its END ref in `aux`
             // (doc 24 codex #4 — the one three-operand op). guard_absent
             // (doc 45) reads table+key.
-            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext, .guard_absent, .guard_tostring, .guard_for_nov => {
+            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext, .tremove, .guard_absent, .guard_tostring, .guard_for_nov => {
                 uses[ins.a] += 1;
                 uses[ins.b] += 1;
             },
@@ -207,7 +207,7 @@ fn detectDeadCarries(
             .slot_load, .konst, .loop, .preheader, .link, .guard_gc, .uref, .terminal, .tnew => {},
             // Doc 45 D3: `tset` is reserved (nothing emits it yet); its
             // declared encoding reads table (`a`), key (`b`), value (`aux`).
-            .tset => {
+            .tset, .tinsert, .tmove => {
                 uses[ins.a] += 1;
                 uses[ins.b] += 1;
                 uses[@intCast(ins.aux)] += 1;
@@ -319,14 +319,14 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .guard_step_up, .guard_step_down,
             .guard_func,
             .guard_uvslot,
-            .hload, .guard_hash, .load_meta, .tis_frozen, .tclone, .tfreeze,
+            .hload, .guard_hash, .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort,
             .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac,
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
             .supper, .slower,
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
             .alen,
             => ins.a == idx,
-            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext, .guard_absent, .guard_tostring, .guard_for_nov => ins.a == idx or ins.b == idx,
+            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext, .tremove, .guard_absent, .guard_tostring, .guard_for_nov => ins.a == idx or ins.b == idx,
             // scp shares ssub's three-operand encoding (doc 26 D3); doc 30's
             // sfindp/smatch ditto.
             .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
@@ -341,7 +341,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .uload, .uvload => ins.a == idx,
             .phi => (ins.aux == trace.PHI_INTERNAL and ins.a == idx) or ins.b == idx,
             // Doc 45 D3: `tset` (reserved) declares table/key/value refs.
-            .tset => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
+            .tset, .tinsert, .tmove => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
             // `.link` (doc 15) consumes no refs (`aux` is the inner anchor pc).
             // `guard_gc` (doc 24) is operand-free: `a` unused, `aux` = bound A.
             // `uref` (doc 43 P5) likewise reads nothing (`aux` = seed slot).
