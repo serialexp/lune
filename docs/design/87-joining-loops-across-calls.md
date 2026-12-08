@@ -986,6 +986,57 @@ Each claim checked directly against `7505d3cf`:
    permanent ledger-walk tax, competing with §9's 460-instruction budget
    and keeping the doc 88 `resident_*` rows out of silence across hops.
 
+## 12. Implementation log (2026-12-08)
+
+Bart resolved the remaining open questions on 2026-12-08: **Q2 = `(R-b)`**
+(caller-keyed cross-proto silent regions, no throwaway `(R-a)` marker-row
+path per Rule Z-7); **Q4 v1 scope** = numeric `for` at both ends covering
+`1R1C` with any number of caller back-edges up to `loopunroll` (`RC`, `RBC`,
+`RBBC`, …), `1R0C` (returning straight into a caller's traced numeric `for`),
+and fixed-callee dynamic returns (`return f(...)`); `--glue-census` moved
+behind a runtime flag in all builds.
+
+- **Phase 1 (`a4fbee5`) — Shape A glue recording & tier-1a execution:**
+  `TraceKind.glue`, `GlueMeta`, `LinkKind.glue_pop`/`glue_call`,
+  `InputKind.caller_upvalue`, caller-base addressing (`anchor_abs_base =
+  caller_base`), fixed + fixed-callee dynamic `return f(...)`, bounded
+  `continuationReachesReturn` + `callerReachesGlueTarget` admission scans,
+  tier-1a glue execution & chaining, `glue (doc 87):` `--jit-stats`, and 10
+  parity/counter tests in `src/interp_glue_test.zig`. Gated (`just test`,
+  `-Djit-debug`, `just hashgate` 207×2).
+- **Phase 2 (`6bb6381`) — native glue compilation with C-ABI frame motion:**
+  `nativegen.zig` glue codegen with `nativeGlueEnterFn` / `nativeGlueMoveFn`
+  under `(R-c)`, `armGlueLoopDoneLink` + `armGlueTerminalLink`,
+  `glue_waiting` target-loop wake-up on commit (closes rings on round 2),
+  `consumeGlueBurst`, `native_flushed_to_post` guard, `href.aux` synthetic
+  seed-slot shifting (`trace_finalize.zig`), `offsets_x64.inc` refreshed.
+  ReleaseFast `--trace --jit-native` (`perf stat`):
+  - `loop_ring` (20000 × 64): **113.1 M → 71.62 M instructions** (-36.7%;
+    -52.5% vs pre-doc-87), 2,525 entries (`arms=4 runs=39972 hits=39971`).
+  - `loop_ring_16` (80000 × 16): **306.5 M → 144.69 M instructions**
+    (-52.8%; -68.3% vs pre-doc-87), 10,038 entries (`arms=4 runs=159950`).
+- **Phase 3 (inline x86-64 walls & frame motion):** deleted
+  `nativeGlueEnterFn` and `nativeGlueMoveFn` (removed from
+  `tools/check-jit-boundaries.py`); emitted `emitInlineGlueEnter` (~30
+  x86-64 instrs) and `emitInlineGlueMove` (~28 instrs `1R1C` / ~16 instrs
+  `1R0C`) directly in `src/nativegen_emit.zig`; published `ctx.glue_ok` and
+  `ctx.unicode_pinned` in `prepareNativeEpisode` and kept exact cold-path
+  `glue_stats.declines.*` via `noteGluePrologueDecline`. ReleaseFast
+  `--trace --jit-native` (`perf stat`):
+  - `loop_ring` (20000 × 64): **71.62 M → 67.34 M instructions** (-6.0% vs
+    Phase 2, -40.5% vs seam trim, -55.3% vs pre-doc-87; 16.57 M cycles,
+    4.09 ms; ~934 instrs/round over loop bodies vs tier 0's 1,681/round;
+    2,506 entries capped by `LEDGER_CAP = 32` ÷ 4 rows/round = 8 rounds).
+  - `loop_ring_16` (80000 × 16): **144.69 M → 127.51 M instructions**
+    (-11.9% vs Phase 2, -58.4% vs seam trim, -72.1% vs pre-doc-87; 28.31 M
+    cycles, 5.96 ms; 10,005 entries).
+  - Gated: `just test` (3,149 tests + `fmt-check` + `check-jit-boundaries` +
+    `capi smoke` + `release-lib`), `-Djit-debug`, `just hashgate` (207×2).
+- **Phase 4 (next) — `(R-b)` caller-keyed cross-proto silent regions:**
+  turn armed cross-proto rings rowless (eliminating the `LEDGER_CAP = 32`
+  burst exits every 8 rounds on `loop_ring`, and admitting loops with their
+  own regions such as `resident_many`, `records_script`, and `scimark-fft`).
+
 ## References
 
 - `~/Projects/LuaJIT/src/lj_record.c`: `lj_record_ret`, `rec_loop_jit`,

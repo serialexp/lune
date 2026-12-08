@@ -212,7 +212,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // A well-formed native-able trace is non-empty and ends in a terminal `loop`,
     // `link`, or `terminal` (doc 44 head close). Re-checked here because
     // `assertWellFormed` is gone in release builds (never trust the IR).
-    if (t.isGlue() and (arena == null or seed_ctx == null or seed_ctx.?.glue_enter_fn == null or seed_ctx.?.glue_move_fn == null)) return null;
+    if (t.isGlue() and (arena == null or seed_ctx == null or seed_ctx.?.frame_abi == null)) return null;
     if (n == 0 or n > 0xFFFF) return null;
     const terminal = t.instrs[n - 1].op;
     if (terminal != .loop and terminal != .link and terminal != .terminal) return null;
@@ -953,7 +953,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     const deopt_exit = try a.label();
     const prologue_fail = try a.label();
 
-    // Doc 87 Phase 2: Shape A glue entry wall + caller-base pointer shift.
+    // Doc 87 Phase 3: inline Shape A glue entry wall + caller-base pointer shift.
     // Must precede `emitAbiPark` and `seed_plan`: on wall decline we jump
     // straight to `prologue_fail` with `rdi`/`rsi` untouched and no frame
     // mutated; on pass we shift `rdi`/`rsi` from callee_base down to
@@ -961,27 +961,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // caller-base slot numbering.
     if (t.glue) |gm| {
         const ctx = seed_ctx.?;
-        const glue_ok = try a.label();
-        try a.push(.rdi);
-        try a.push(.rsi);
-        try a.push(.rdx);
-        try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(ctx))));
-        try a.movRegImm64(.rsi, @bitCast(@as(u64, @intFromPtr(t))));
-        // rdx already holds *NativeResult.
-        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.glue_enter_fn.?))));
-        try a.callReg(.rax);
-        try a.pop(.rdx);
-        try a.pop(.rsi);
-        try a.pop(.rdi);
-        try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.GLUE_ENTER_OK));
-        try a.jcc(.e, glue_ok);
-        try a.jmp(prologue_fail);
-        a.bind(glue_ok);
-        const shift_i32: i32 = @intCast(gm.caller_base_shift);
-        if (shift_i32 != 0) {
-            try a.subRegImm32(.rdi, shift_i32);
-            try a.subRegImm32(.rsi, shift_i32 * 8);
-        }
+        try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, prologue_fail);
     }
 
     // Doc 63 (register pressure, item 3): the ABI registers this trace gave
@@ -2675,30 +2655,12 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // resets to int 0). The receiving trace's prologue re-checks the type,
                 // so flushing with the true store type is correct.
                 try emit.emitExitWrites(a, t, kinds, alloc, .writeback, i);
-                // Doc 87 Phase 2: commit glue frame motion AFTER all caller +
-                // new-callee φ writes flushed, then shift `rdi`/`rsi` to the
-                // target frame's base (`1R1C` shifts back up by `caller_base_shift`;
-                // `1R0C` stays at `caller_base`).
+                // Doc 87 Phase 3: inline glue frame-motion commit AFTER all
+                // caller + new-callee φ writes flushed, shifting `rdi`/`rsi`
+                // to the target frame's base.
                 if (t.glue) |gm| {
                     const ctx = seed_ctx.?;
-                    try a.push(.rdi);
-                    try a.push(.rsi);
-                    try a.push(.rdx);
-                    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(ctx))));
-                    try a.movRegImm64(.rsi, @bitCast(@as(u64, @intFromPtr(t))));
-                    // rdx already holds *NativeResult.
-                    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.glue_move_fn.?))));
-                    try a.callReg(.rax);
-                    try a.pop(.rdx);
-                    try a.pop(.rsi);
-                    try a.pop(.rdi);
-                    if (gm.call != null) {
-                        const shift_i32: i32 = @intCast(gm.caller_base_shift);
-                        if (shift_i32 != 0) {
-                            try a.addRegImm32(.rdi, shift_i32);
-                            try a.addRegImm32(.rsi, shift_i32 * 8);
-                        }
-                    }
+                    try emit.emitInlineGlueMove(a, ctx, ctx.frame_abi.?, gm, ins.aux);
                 }
                 try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
                 try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), @intCast(i));

@@ -261,7 +261,6 @@ pub const NativeSeedCtx = struct {
     /// The seed slots don't fit the register slab (`base + count > capacity`):
     /// nothing was written; the candidate itself is unusable at this depth.
     pub const SEED_CAPACITY_DECLINE: u64 = 3;
-    pub const GLUE_ENTER_OK: u64 = 0;
 
     // (Values 16/17 were the doc 44 D11 `self_call_push_fn` PUSH_OK/
     // PUSH_DECLINE grammar — doc 54 P2 replaced the last helper-driven push
@@ -325,18 +324,14 @@ pub const NativeSeedCtx = struct {
     /// VM init and never reassigned, so pages bake it. `null` (a hand-built
     /// test ctx) means a trace with host calls does not compile.
     host_call_fn: ?*const fn (ctx: *const NativeSeedCtx, site: u32) callconv(.c) u32 = null,
-    /// Doc 87 Phase 2: C-ABI glue entry-wall check (interp.zig `nativeGlueEnterFn`).
-    /// Validates caller pin, adjacency, open upvals, frame ctl, capacity,
-    /// call_seq, descent_budget, and (R-c) blackout BEFORE the glue body shifts
-    /// rdi/rsi or seeds inputs. Returns GLUE_ENTER_OK (0) on pass, nonzero on
-    /// decline. Installed once at VM init; null prevents glue compilation.
-    glue_enter_fn: ?*const fn (ctx: *const NativeSeedCtx, t: *const TraceCode, nr: *anyopaque) callconv(.c) u64 = null,
-    /// Doc 87 Phase 2: C-ABI glue frame-motion commit (interp.zig `nativeGlueMoveFn`).
-    /// Runs at a glue trace's `.link` AFTER sunk stores + φ writebacks flushed
-    /// the caller + new callee windows. Moves `vm.frames` (`1R0C` pop or `1R1C`
-    /// in-place rewrite), updates `stack_top`/`next_call_seq`/`tick`/`ctx.*`,
-    /// decrements `nr.descent_budget`, and bumps `nr.pushed_frames`/`popped_frames`.
-    glue_move_fn: ?*const fn (ctx: *NativeSeedCtx, t: *const TraceCode, nr: *anyopaque) callconv(.c) void = null,
+    /// Doc 87 Phase 3: per-episode glue gate byte — 1 iff inline Shape A glue
+    /// traces may enter and move frames in this episode (`noOpenActivation() and
+    /// !reg_top_pending and final_cut == null and !record_exec_log`). Published
+    /// by `Vm.prepareNativeEpisode`.
+    glue_ok: u8 = 0,
+    /// Doc 87 Phase 3: 1 iff `Vm.unicode_version_pinned` holds for this episode
+    /// (checked inline only by glue pages with `requires_unicode_pin`).
+    unicode_pinned: u8 = 0,
     /// Doc 54 P0: the per-episode descent gate byte — 1 iff the episode may
     /// perform inline native frame motion. Published by
     /// `Vm.prepareNativeEpisode` from `noOpenActivation() and

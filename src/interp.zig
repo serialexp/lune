@@ -1949,8 +1949,6 @@ pub const Vm = struct {
             // in -Djit-debug builds; normal builds emit no callout at all.
             .frame_motion_assert_fn = if (@import("jitdbg.zig").enabled) &nativeFrameMotionAssert else null,
             .host_call_fn = &nativeHostCallFn,
-            .glue_enter_fn = &nativeGlueEnterFn,
-            .glue_move_fn = &nativeGlueMoveFn,
             .frame_abi = frame_motion_abi,
         });
         // Doc 24 D5: the stable mutable heap channel for allocating traces
@@ -2392,130 +2390,6 @@ pub const Vm = struct {
         return if (ok) trace.NativeSeedCtx.SEED_OK else trace.NativeSeedCtx.SEED_HASH_DECLINE;
     }
 
-    /// Doc 87 Phase 2: C-ABI glue entry wall. Validates every precondition
-    /// BEFORE the glue page shifts `rdi`/`rsi` or seeds inputs. On decline,
-    /// bumps the specific decline counter and returns nonzero so the page
-    /// jumps straight to `prologue_fail` leaving all frames & regs untouched.
-    fn nativeGlueEnterFn(
-        ctx: *const trace.NativeSeedCtx,
-        ct: *const trace.TraceCode,
-        nr_ptr: *anyopaque,
-    ) callconv(.c) u64 {
-        const self: *Vm = @ptrCast(@alignCast(ctx.vm));
-        const nr: *nativegen.NativeResult = @ptrCast(@alignCast(nr_ptr));
-        const gm = ct.glue orelse return 1;
-        if (self.trace.config.record_exec_log or nr.silent_active != 0 or nr.descent_budget == 0 or
-            !self.trace.region_policy.noOpenActivation())
-        {
-            self.trace.glue_stats.declines.blackout +|= 1;
-            return 1;
-        }
-        if (ct.requires_unicode_pin and !self.unicode_version_pinned) {
-            self.trace.glue_stats.declines.blackout +|= 1;
-            return 1;
-        }
-        if (self.depth < 2) {
-            self.trace.glue_stats.declines.caller_mismatch +|= 1;
-            return 1;
-        }
-        const frame = &self.frames[self.depth - 1];
-        const parent = &self.frames[self.depth - 2];
-        if (parent.closure.proto != gm.caller_proto or
-            parent.pc != gm.caller_resume_pc or
-            frame.ret_dest != gm.ret_dest or
-            frame.ret_count != gm.ret_count)
-        {
-            self.trace.glue_stats.declines.caller_mismatch +|= 1;
-            return 1;
-        }
-        if (frame.base != parent.base + gm.caller_base_shift) {
-            self.trace.glue_stats.declines.adjacency +|= 1;
-            return 1;
-        }
-        if (frame.ctl.protect != .none or frame.ctl.cont != .none or
-            parent.ctl.protect != .none or self.reg_top_pending or
-            self.final_cut != null or parent.closure.proto.is_vararg)
-        {
-            self.trace.glue_stats.declines.frame_ctl +|= 1;
-            return 1;
-        }
-        if (self.open_upvalue_ceiling > frame.base) {
-            self.trace.glue_stats.declines.open_upval +|= 1;
-            return 1;
-        }
-        const slot_bound: usize = @max(
-            @as(usize, gm.caller_base_shift) + ct.anchor.proto.num_registers,
-            @as(usize, gm.flushLimit()),
-        );
-        if (parent.base + slot_bound > self.regCapacity()) {
-            self.trace.glue_stats.declines.capacity +|= 1;
-            return 1;
-        }
-        if (gm.call != null and self.next_call_seq >= std.math.maxInt(u64) - 1) {
-            self.trace.glue_stats.declines.call_seq +|= 1;
-            return 1;
-        }
-        return trace.NativeSeedCtx.GLUE_ENTER_OK;
-    }
-
-    /// Doc 87 Phase 2: C-ABI glue frame-motion commit. Runs at a glue page's
-    /// `.link` AFTER sunk stores + φ writebacks flushed caller and new callee
-    /// windows. Rewrites `vm.frames` (`1R1C`) or pops (`1R0C`), updates
-    /// `stack_top`/`next_call_seq`/`tick`/`ctx.*`, decrements `descent_budget`,
-    /// and bumps `pushed_frames`/`popped_frames`.
-    fn nativeGlueMoveFn(
-        ctx: *trace.NativeSeedCtx,
-        ct: *const trace.TraceCode,
-        nr_ptr: *anyopaque,
-    ) callconv(.c) void {
-        const self: *Vm = @ptrCast(@alignCast(ctx.vm));
-        const nr: *nativegen.NativeResult = @ptrCast(@alignCast(nr_ptr));
-        const gm = ct.glue.?;
-        const frame = &self.frames[self.depth - 1];
-        const parent = &self.frames[self.depth - 2];
-        const target_pc: usize = @intCast(ct.instrs[ct.instrs.len - 1].aux);
-        std.debug.assert(nr.descent_budget > 0);
-        nr.descent_budget -= 1;
-        nr.pushed_frames += 1;
-        nr.popped_frames += 1;
-        if (gm.call) |gcall| {
-            const new_cl = Closure.fromHeader(self.regGet(parent.base + gcall.callee_slot).asHeap());
-            std.debug.assert(new_cl.proto == gm.target_proto);
-            parent.pc = gcall.call_pc + 1;
-            const new_seq = self.next_call_seq;
-            self.next_call_seq = new_seq + 1;
-            const new_base = parent.base + gm.caller_base_shift;
-            const new_code = self.closureCode(new_cl, gm.target_proto);
-            frame.* = .{
-                .closure = new_cl,
-                .call_seq = new_seq,
-                .base = new_base,
-                .pc = target_pc,
-                .ret_dest = gcall.ret_dest,
-                .ret_count = gcall.ret_count,
-                .varargs_base = 0,
-                .varargs_count = 0,
-                .code_cache = new_code,
-                .code_cache_gen = self.trace.registry.entry_registry.image_gen,
-            };
-            self.stack_top = new_base + gm.target_proto.num_registers;
-            self.trace.tickCallEntry();
-            ctx.proto = gm.target_proto;
-            ctx.closure = new_cl;
-            ctx.base = new_base;
-            ctx.call_seq = new_seq;
-        } else {
-            self.depth -= 1;
-            parent.pc = target_pc;
-            self.stack_top = parent.base + gm.caller_proto.num_registers;
-            ctx.proto = gm.caller_proto;
-            ctx.closure = parent.closure;
-            ctx.base = parent.base;
-            ctx.call_seq = parent.call_seq;
-        }
-        self.trace.setRegionContext(self.depth, self.frames[self.depth - 1].call_seq);
-    }
-
     /// A global seed's value, out of line so the probe stays out of the
     /// per-entry seed loops (`seedTraceInputs`, `nativeSeedFn`), which most
     /// traces run without a global seed.
@@ -2666,9 +2540,11 @@ pub const Vm = struct {
         // no-ops; both follow from an empty `region_profit` for the one-shot
         // pages frame motion is confined to (`RegionPolicy.noOpenActivation`,
         // `receiptInertFor`).
-        ctx.descent_ok = @intFromBool(self.trace.region_policy.noOpenActivation() and
-            !self.reg_top_pending and self.final_cut == null and
-            ctx.episode_gen != std.math.maxInt(u64));
+        const base_motion_ok = self.trace.region_policy.noOpenActivation() and
+            !self.reg_top_pending and self.final_cut == null;
+        ctx.descent_ok = @intFromBool(base_motion_ok and ctx.episode_gen != std.math.maxInt(u64));
+        ctx.glue_ok = @intFromBool(base_motion_ok and !self.trace.config.record_exec_log);
+        ctx.unicode_pinned = @intFromBool(self.unicode_version_pinned);
     }
 
     // ---- native / callValue boundary scratch --------------------------------
@@ -9906,11 +9782,14 @@ pub const Vm = struct {
             // A glue prologue decline (e.g. second caller mismatch) leaves the
             // old callee frame intact at `post_pc`; arm a sibling glue for the
             // actual caller if none exists yet.
-            if (last.kind == .prologue_fail and ledger.len >= 2) {
-                const prev = ledger[ledger.len - 2];
-                if (prev.kind == .loop_done_linked) {
-                    if (ts.traceById(prev.id)) |prev_owner| {
-                        self.maybeArmGlueHere(prev_owner, prev.exit, last_owner.code.anchor.proto);
+            if (last.kind == .prologue_fail) {
+                self.noteGluePrologueDecline(last_owner, result);
+                if (ledger.len >= 2) {
+                    const prev = ledger[ledger.len - 2];
+                    if (prev.kind == .loop_done_linked) {
+                        if (ts.traceById(prev.id)) |prev_owner| {
+                            self.maybeArmGlueHere(prev_owner, prev.exit, last_owner.code.anchor.proto);
+                        }
                     }
                 }
             }
@@ -9964,6 +9843,65 @@ pub const Vm = struct {
             },
             else => return .{ .resume_frame_motion = trace.entryPc(last_owner.code.anchor.pc) },
         }
+    }
+
+    /// Doc 87 Phase 3: cold-path attribution of an inline glue entry-wall
+    /// decline (`prologue_fail`) into `glue_stats.declines.*`. Mirrors the
+    /// exact wall order of `emitInlineGlueEnter` so `--jit-stats` stays
+    /// exact at zero hot-path cost.
+    noinline fn noteGluePrologueDecline(self: *Vm, gct: *const trace.Trace, result: trace_exec.ExecResult) void {
+        const gm = gct.code.glue orelse return;
+        const gd = &self.trace.glue_stats.declines;
+        if (result.silent_active != 0 or self.trace.config.record_exec_log or
+            !self.trace.region_policy.noOpenActivation() or
+            (gct.code.requires_unicode_pin and !self.unicode_version_pinned))
+        {
+            gd.blackout +|= 1;
+            return;
+        }
+        if (self.depth < 2) {
+            gd.caller_mismatch +|= 1;
+            return;
+        }
+        const frame = &self.frames[self.depth - 1];
+        const parent = &self.frames[self.depth - 2];
+        if (parent.closure.proto != gm.caller_proto or
+            parent.pc != gm.caller_resume_pc or
+            frame.ret_dest != gm.ret_dest or
+            frame.ret_count != gm.ret_count)
+        {
+            gd.caller_mismatch +|= 1;
+            return;
+        }
+        if (frame.base != parent.base + gm.caller_base_shift) {
+            gd.adjacency +|= 1;
+            return;
+        }
+        if (frame.ctl.protect != .none or frame.ctl.cont != .none or
+            parent.in_flight or parent.ctl.protect != .none or parent.ctl.cont != .none or
+            self.reg_top_pending or self.final_cut != null)
+        {
+            gd.frame_ctl +|= 1;
+            return;
+        }
+        if (self.open_upvalue_ceiling > frame.base) {
+            gd.open_upval +|= 1;
+            return;
+        }
+        const slot_bound: usize = @max(
+            @as(usize, gm.caller_base_shift) + gct.code.anchor.proto.num_registers,
+            @as(usize, gm.flushLimit()),
+        );
+        if (parent.base + slot_bound > self.regCapacity()) {
+            gd.capacity +|= 1;
+            return;
+        }
+        if (gm.call != null and self.next_call_seq >= std.math.maxInt(u64) - 1) {
+            gd.call_seq +|= 1;
+            return;
+        }
+        // Remaining cause: descent_budget reached 0 or entry-type guard fail.
+        gd.blackout +|= 1;
     }
 
     /// Doc 87 Phase 2: handle a native linked loop-done exit when `driveChain`
