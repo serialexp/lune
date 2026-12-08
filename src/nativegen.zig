@@ -193,7 +193,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     if (heap == null) {
         for (t.instrs) |ins| {
             switch (ins.op) {
-                .guard_gc, .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat => return null,
+                .guard_gc, .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub => return null,
                 // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (A
                 // precise body always carries the eager guard_gc too, so this
                 // row is belt on top of that suspender.)
@@ -1611,7 +1611,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // Doc 24 D4/c3: the snew class — mid-body callouts into the shared
             // `stralloc` shims (which run THE SAME cores as tier-0). Side-exit
             // on null (OOM or the collapsed tier-0 raise).
-            .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat => try emitSnewCallout(a, alloc, heap.?, ins, i, exit_labels),
+            .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat, .sgsub => try emitSnewCallout(a, alloc, heap.?, ins, i, exit_labels),
             .tbounds => {
                 const jp_addr = @intFromPtr(&heap.?.join_parts);
                 try a.movRegImm64(.rcx, @bitCast(@as(u64, jp_addr)));

@@ -220,7 +220,7 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .aref, .href, .garow, .gcell, .uref => .neutral,
         .aload, .hload, .gload, .uload, .load_meta, .tis_frozen, .uvload => .neutral,
         .smatch, .sgmatch => .neutral,
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat => .neutral,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat, .sgsub => .neutral,
         .astore, .hstore, .gstore, .ustore => .flush_store,
         .astore_append, .sgm_setpos, .tnew, .tset => .effect,
         // Doc 63 §5.1: the host call is an effect. The checks around it

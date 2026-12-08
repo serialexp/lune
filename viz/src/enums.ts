@@ -147,6 +147,7 @@ export const IR_OP_NAMES = [
   "scodes_step", // 125 @codes_iter UTF-8 step — a=string, b=pos → (len<<32)|cp
   "tbounds", // 126 stage (lo, hi) bounds into join_parts for tconcat — a=lo, b=hi, aux=mode
   "tconcat", // 127 table.concat — a=table, b=sep (or a for ""), aux=mode ref
+  "sgsub", // 128 string.gsub(s, pat, repl) — a=subject, b=pattern, aux=repl (string/table)
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];
@@ -267,7 +268,7 @@ export const UNARY_OR_GUARD_OPS: ReadonlySet<IrOpName> = new Set([
 /** Three-operand ops whose third operand rides `aux` as a ref (mirrors
  * `writeIrInstr`'s `%a  %b  %aux` arm): `ssub` (doc 24 codex #4) and `scp`
  * (doc 26 D3). */
-export const TERNARY_AUX_OPS: ReadonlySet<IrOpName> = new Set(["ssub", "scp", "sfindp", "smatch", "tconcat"]);
+export const TERNARY_AUX_OPS: ReadonlySet<IrOpName> = new Set(["ssub", "scp", "sfindp", "smatch", "tconcat", "sgsub"]);
 
 /** Map a raw wire ordinal to a name, falling back to `op:N` if out of range. */
 export function irOpName(op: number): string {

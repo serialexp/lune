@@ -953,6 +953,8 @@ pub const IrOp = enum(u8) {
     tbounds,
     /// `table.concat` — `a` = table, `b` = sep string (or `a` for `""`), `aux` = mode ref (`0` / `tbounds`) → string (alloc). Wire ordinal 127.
     tconcat,
+    /// `string.gsub(s, pat, repl)` — `a` = subject, `b` = pattern, `aux` = repl (string or table) → string (alloc); count in `match_scratch[0]`. Wire ordinal 128.
+    sgsub,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1313,7 +1315,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
         .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => true,
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot => true,
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat => true,
+        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
         .tnew, .tset => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
@@ -1412,7 +1414,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .host_result => try w.print("site={d}  [{d}]", .{ ins.a, ins.aux }),
         // ssub's third operand rides aux as a ref (codex #4); scp shares the
         // encoding (doc 26 D3), as do doc 30's sfindp/smatch.
-        .ssub, .scp, .sfindp, .smatch, .tconcat => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),
         // Projections: match ref + slot immediate.

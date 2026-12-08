@@ -277,7 +277,7 @@ pub noinline fn scodesStepRuntime(s_hdr: *object.GcHeader, pos_raw: i64) callcon
 }
 
 /// Pure `coerceConcat` helper shared by `tconcatRuntime` (no `interp` import).
-fn coerceConcatSlice(v: Value, buf: []u8) ?[]const u8 {
+pub fn coerceConcatSlice(v: Value, buf: []u8) ?[]const u8 {
     return switch (v.tag) {
         .heap_ref => if (v.heapType() == .string)
             string_mod.String.fromHeader(v.asHeap()).bytes()
@@ -319,6 +319,34 @@ pub noinline fn tconcatRuntime(heap: *gc.Heap, tbl_hdr: *object.GcHeader, sep_hd
     armCharge(heap);
     defer disarmCharge(heap);
     const r = heap.intern(out.items) catch return chargeFailure(heap);
+    return .ok(&r.header);
+}
+
+/// `sgsub` body: `string.gsub(s, pat, repl)` for string or table replacement.
+/// Fills `heap.str_scratch` and writes the match count to `heap.match_scratch.words[0]`
+/// (read by `scap_int(sgsub_ref, 0)`), then performs a single `Heap.intern`
+/// (≤1 `Heap.link`, budgeted by `guard_gc`). Any pattern/replacement error
+/// declines BEFORE interning so tier-0 raises the exact located Lua error.
+pub noinline fn sgsubRuntime(
+    heap: *gc.Heap,
+    s_hdr: *object.GcHeader,
+    pat_hdr: *object.GcHeader,
+    repl_hdr: *object.GcHeader,
+) callconv(.c) StrResult {
+    const status = string_std.sgsubFillScratch(
+        heap,
+        string_mod.String.fromHeader(s_hdr),
+        string_mod.String.fromHeader(pat_hdr).bytes(),
+        repl_hdr,
+    );
+    switch (status) {
+        .ok => {},
+        .decline => return .decline,
+        .oom => return .oom,
+    }
+    armCharge(heap);
+    defer disarmCharge(heap);
+    const r = heap.intern(heap.str_scratch.items) catch return chargeFailure(heap);
     return .ok(&r.header);
 }
 

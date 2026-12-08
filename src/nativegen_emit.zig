@@ -2360,7 +2360,7 @@ pub fn emitTostrCallout(
 /// decline/OOM split on this set, so it must match the emitters exactly.
 pub fn isStrAllocOp(op: trace.IrOp) bool {
     return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat => true,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat, .sgsub => true,
         else => false,
     };
 }
@@ -2423,7 +2423,7 @@ pub fn emitSnewCallout(
     switch (ins.op) {
         // ssub(heap, s, i, j): start in rdx, end in rcx (the aux ref — the one
         // three-operand op; analyzeInner extended its liveness to here).
-        .ssub, .tconcat => {
+        .ssub, .tconcat, .sgsub => {
             try placeToReg(a, .rdx, placeOfRef(alloc, ins.b));
             try placeToReg(a, .rcx, placeOfRef(alloc, @intCast(ins.aux)));
         },
@@ -2447,6 +2447,7 @@ pub fn emitSnewCallout(
         .supper => @intFromPtr(&stralloc.supperRuntime),
         .slower => @intFromPtr(&stralloc.slowerRuntime),
         .tconcat => @intFromPtr(&stralloc.tconcatRuntime),
+        .sgsub => @intFromPtr(&stralloc.sgsubRuntime),
         else => unreachable,
     };
     try a.subRegImm32(.rsp, 8);

@@ -100,7 +100,7 @@ fn markBodyReads(t: *const Trace, body_read: []bool) void {
             markRead(body_read, ins.b, i);
         }
         // Ternary ops whose third ref rides `aux` (the analyzeInner list).
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat) and
+        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub) and
             ins.aux >= 0 and @as(usize, @intCast(ins.aux)) < n) markRead(body_read, @intCast(ins.aux), i);
     }
 }
@@ -460,7 +460,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
         if (reads.a and ins.a < n) href_key[ins.a] = false;
         if (reads.b and ins.op != .href and ins.b < n) href_key[ins.b] = false;
         switch (ins.op) {
-            .ssub, .scp, .sfindp, .smatch, .tconcat => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => {
                 if (ins.aux >= 0 and ins.aux < n) href_key[@intCast(ins.aux)] = false;
             },
             .phi => if (ins.b < n) {
@@ -1018,6 +1018,16 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 kinds[i] = .heap;
                 is_string[i] = true;
             },
+            .sgsub => {
+                if (ins.a >= i or ins.b >= i) return false;
+                if (ins.aux < 0 or ins.aux >= i) return false;
+                if (!is_string[ins.a] or !is_string[ins.b]) return false;
+                const ar: usize = @intCast(ins.aux);
+                if (!is_string[ar] and kinds[ar] != .ptr and kinds[ar] != .heap) return false;
+                if (ins.ty != .heap) return false;
+                kinds[i] = .heap;
+                is_string[i] = true;
+            },
             // --- doc 30: the pattern/str2num callout class -----------------
             // sfindp (plain find, heap-free) and smatch (matcher + scratch
             // fill) share ssub/scp's ternary encoding: a = string, b = init
@@ -1054,7 +1064,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // by assertWellFormed; re-checked — never trust the IR).
             .scap_int => {
                 if (ins.a >= i) return false;
-                if (kinds[ins.a] != .int) return false;
+                if (kinds[ins.a] != .int and !(kinds[ins.a] == .heap and t.instrs[ins.a].op == .sgsub)) return false;
                 if (ins.b >= gc.MatchScratch.n_slots) return false;
                 if (ins.ty != .int) return false;
                 kinds[i] = .int;
@@ -1877,7 +1887,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // doc 26: scp reads string (a) + start index (b) — its END index ref
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
-        .ssub, .srep2, .sjpart, .sjoin, .scp, .scodes_step, .tbounds, .tconcat => .{ .a = true, .b = true },
+        .ssub, .srep2, .sjpart, .sjoin, .scp, .scodes_step, .tbounds, .tconcat, .sgsub => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern
         // ref rides `aux` (the ssub encoding), extended in `analyzeInner`.

@@ -4142,7 +4142,7 @@ pub const RecordingSession = struct {
             // `load_meta` (doc 77) too, fail-closed: no trace store writes
             // the metatable field, but it reads the table's state. And
             // `uvload` (doc 77 §6.6), `uload`'s computed-callee twin.
-            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat) return true;
+            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sgsub) return true;
         }
         return false;
     }
@@ -4161,7 +4161,7 @@ pub const RecordingSession = struct {
     /// may alias the appended table (fail-closed, no alias analysis).
     pub fn traceHasArrayRead(self: *const RecordingSession) bool {
         for (self.instrs.items) |ins| {
-            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .guard_absent or ins.op == .tconcat) return true;
+            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .guard_absent or ins.op == .tconcat or ins.op == .sgsub) return true;
         }
         return false;
     }
@@ -6392,7 +6392,7 @@ pub const RecordingSession = struct {
                 // in v1 — the producer shadow would need the census count.
                 // Doc 43 P4: assert returns ALL its arguments (variable-result
                 // like select), so a dynamic result window is excluded too.
-                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .modf, .table_unpack, .codes_iter => return self.abort(.cross_frame),
+                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .modf, .table_unpack, .codes_iter, .gsub => return self.abort(.cross_frame),
                 else => {},
             }
             eff.c = 1;
@@ -6447,6 +6447,7 @@ pub const RecordingSession = struct {
             .table_unpack => try self.recTableUnpack(eff, regs),
             .codes_iter => try self.recBCodesIter(eff, regs),
             .table_concat => try self.recTableConcat(eff, regs),
+            .gsub => try self.recBSGsub(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -6638,7 +6639,7 @@ pub const RecordingSession = struct {
     /// string-typed results by construction.
     pub fn isProvenStringRef(self: *const RecordingSession, r: Ref) bool {
         return switch (self.instrs.items[@intCast(r)].op) {
-            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat => true,
+            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat, .sgsub => true,
             // Doc 30: an interned capture span is a string by construction.
             .scap_str => true,
             else => false,
@@ -8313,6 +8314,62 @@ pub const RecordingSession = struct {
         const r = try self.emitAlloc(.{ .op = .tconcat, .a = rtab, .b = rsep, .aux = @intCast(mode_ref), .ty = .heap });
         if (instr.c >= 1) self.setReg(instr.a, r);
         var k: u16 = 1;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
+    /// Record `string.gsub(s, pat, repl)` (string or table replacement, 3 args
+    /// or nil 4th arg) via `sgsub` + `scap_int[0]` for the match count.
+    /// Allocates at most one interned string (`emitAlloc`, `guard_gc` budget = 1).
+    pub fn recBSGsub(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 3) return self.abort(.cross_frame);
+        if (instr.b >= 4 and !regs.get(@intCast(@as(usize, instr.a) + 4)).isNil())
+            return self.abort(.cross_frame);
+        const s_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const pat_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+        const repl_slot: u16 = @intCast(@as(usize, instr.a) + 3);
+        const vs = regs.get(s_slot);
+        const vpat = regs.get(pat_slot);
+        const vrepl = regs.get(repl_slot);
+        if (!isStringValue(vs) or !isStringValue(vpat)) return self.abort(.bad_type);
+
+        const repl_is_str = isStringValue(vrepl);
+        const repl_is_tbl = !repl_is_str and vrepl.isHeap() and vrepl.heapType() == .table;
+        if (!repl_is_str and !repl_is_tbl) return self.abort(.bad_type);
+        if (repl_is_tbl) {
+            const tbl = table_mod.Table.fromHeader(vrepl.asHeap());
+            if (tbl.array.isGrid()) return self.abort(.bad_type);
+            // Never read stale pre-flush table entries from pending stores.
+            for (self.pending_stores.items) |ps| {
+                if (ps.op != .ustore) return self.abort(.store_after_load);
+            }
+        }
+
+        try self.guardBuiltinCallee(instr.a, .gsub);
+        const rs = try self.refOf(s_slot);
+        try self.pinString(rs, .a1);
+        const rpat = try self.refOf(pat_slot);
+        try self.pinString(rpat, .a2);
+        const rrepl = try self.refOf(repl_slot);
+        if (repl_is_str) {
+            try self.pinString(rrepl, .a3);
+        } else {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rrepl, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a3, .neutral);
+        }
+        if (instr.b >= 4) {
+            const s4: u16 = @intCast(@as(usize, instr.a) + 4);
+            _ = try self.pinPrim(try self.refOf(s4), regs.get(s4), .none);
+        }
+
+        const rstr = try self.emitAlloc(.{ .op = .sgsub, .a = rs, .b = rpat, .aux = @intCast(rrepl), .ty = .heap });
+        var rcnt: ?Ref = null;
+        if (instr.c >= 2) {
+            rcnt = try self.emit(.{ .op = .scap_int, .a = rstr, .b = 0, .ty = .int });
+        }
+        if (instr.c >= 1) self.setReg(instr.a, rstr);
+        if (instr.c >= 2) self.setReg(instr.a + 1, rcnt.?);
+        var k: u16 = 2;
         while (k < instr.c) : (k += 1) {
             self.setReg(instr.a + k, try self.konst(Value.nil()));
         }

@@ -1678,10 +1678,34 @@ fn appendValueText(vm: *Vm, out: *std.ArrayList(u8), v: Value) anyerror!void {
     try out.appendSlice(vm.gpa, try interp.coerceConcat(v, &nb));
 }
 
+/// A capture's raw content without interning a throwaway heap `String` —
+/// either a byte slice into `ms.src` or a 1-based character position.
+const RawCapture = union(enum) {
+    bytes: []const u8,
+    pos: i64,
+};
+
+const RawCaptureErr = error{ InvalidCaptureIndex, UnfinishedCapture };
+
+fn captureRaw(ms: *const pattern.MatchState, subj: *const String, i: usize, whole: [2]usize) RawCaptureErr!RawCapture {
+    if (i >= ms.level) {
+        if (i == 0) return .{ .bytes = ms.src[whole[0]..whole[1]] };
+        return error.InvalidCaptureIndex;
+    }
+    const cap = ms.captures[i];
+    if (cap.len == pattern.cap_unfinished) return error.UnfinishedCapture;
+    if (cap.len == pattern.cap_position) return .{ .pos = @intCast(byteToCharS(subj, cap.init)) };
+    const l: usize = @intCast(cap.len);
+    return .{ .bytes = ms.src[cap.init .. cap.init + l] };
+}
+
 /// `add_s`: expand a string/number replacement, resolving `%0` (whole match),
-/// `%1`–`%9` (captures) and `%%`. A `%` before anything else, or at the end,
-/// is an error, as in Lua 5.4.
+/// `%1`–`%9` (captures) and `%%`, without interning throwaway capture strings.
 fn addReplString(vm: *Vm, out: *std.ArrayList(u8), ms: *const pattern.MatchState, subj: *const String, repl: []const u8, s_off: usize, e_off: usize) anyerror!void {
+    if (std.mem.indexOfScalar(u8, repl, '%') == null) {
+        try out.appendSlice(vm.gpa, repl);
+        return;
+    }
     var i: usize = 0;
     while (i < repl.len) : (i += 1) {
         const c = repl[i];
@@ -1698,17 +1722,39 @@ fn addReplString(vm: *Vm, out: *std.ArrayList(u8), ms: *const pattern.MatchState
         } else if (d == '0') {
             try out.appendSlice(vm.gpa, ms.src[s_off..e_off]); // whole match
         } else {
-            const v = try captureValue(vm, ms, subj, d - '1', .{ s_off, e_off });
-            try appendValueText(vm, out, v);
+            const idx: usize = d - '1';
+            const rc = captureRaw(ms, subj, idx, .{ s_off, e_off }) catch |err| switch (err) {
+                error.InvalidCaptureIndex => {
+                    var buf: [64]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&buf, "invalid capture index %{d}", .{idx + 1}) catch unreachable;
+                    return vm.raiseLocatedError(msg, 1);
+                },
+                error.UnfinishedCapture => return vm.raiseLocatedError("unfinished capture", 1),
+            };
+            switch (rc) {
+                .bytes => |b| try out.appendSlice(vm.gpa, b),
+                .pos => |p| {
+                    var nb: [32]u8 = undefined;
+                    const ps = std.fmt.bufPrint(&nb, "{d}", .{p}) catch unreachable;
+                    try out.appendSlice(vm.gpa, ps);
+                },
+            }
         }
     }
 }
 
-/// `add_value` for a table replacement: look up `repl[firstCapture]`; a
-/// nil/false result keeps the original text.
+/// `add_value` for a table replacement: look up `repl[firstCapture]` via
+/// read-only `internedLookup` (a non-interned slice can never be a key in
+/// `repl`); a nil/false result keeps the original text.
 fn addReplTable(vm: *Vm, out: *std.ArrayList(u8), ms: *const pattern.MatchState, subj: *const String, repl: *Table, s_off: usize, e_off: usize) anyerror!void {
-    const key = try captureValue(vm, ms, subj, 0, .{ s_off, e_off });
-    const v = repl.get(key);
+    const rc = captureRaw(ms, subj, 0, .{ s_off, e_off }) catch |err| switch (err) {
+        error.InvalidCaptureIndex => unreachable,
+        error.UnfinishedCapture => return vm.raiseLocatedError("unfinished capture", 1),
+    };
+    const v: Value = switch (rc) {
+        .bytes => |b| if (vm.heap.internedLookup(b)) |ks| repl.get(Value.heap(&ks.header)) else Value.nil(),
+        .pos => |p| repl.get(Value.int(p)),
+    };
     if (!v.isTruthy()) {
         try out.appendSlice(vm.gpa, ms.src[s_off..e_off]); // keep original
         return;
@@ -1718,6 +1764,104 @@ fn addReplTable(vm: *Vm, out: *std.ArrayList(u8), ms: *const pattern.MatchState,
         return;
     }
     return invalidReplacement(vm, v.typeNameId());
+}
+
+pub const GsubScratchStatus = enum { ok, decline, oom };
+
+/// Heap-only `string.gsub(s, pat, repl)` core for tier-1a and native JIT
+/// (`stralloc.sgsubRuntime`). Mirrors `gsubLoop` (.string / .table) into
+/// `heap.str_scratch` and records the match count in `heap.match_scratch.words[0]`.
+/// Declines BEFORE any GC allocation on any pattern/replacement error.
+pub fn sgsubFillScratch(
+    heap: *gc.Heap,
+    sobj: *const String,
+    pat: []const u8,
+    repl_hdr: *@import("../object.zig").GcHeader,
+) GsubScratchStatus {
+    const s = sobj.bytes();
+    const is_table = repl_hdr.type == .table;
+    const repl_tbl: ?*Table = if (is_table) Table.fromHeader(repl_hdr) else null;
+    const repl_str: []const u8 = if (!is_table) String.fromHeader(repl_hdr).bytes() else "";
+    const repl_has_pct = !is_table and std.mem.indexOfScalar(u8, repl_str, '%') != null;
+
+    const out = &heap.str_scratch;
+    out.clearRetainingCapacity();
+
+    var ms = pattern.MatchState.init(s, pat);
+    var pp: usize = 0;
+    const anchor = pat.len > 0 and pat[0] == '^';
+    if (anchor) pp = 1;
+
+    var src: usize = 0;
+    var count: i64 = 0;
+    const max_n: i64 = @intCast(sobj.len + 1);
+    while (count < max_n) {
+        ms.reset();
+        const e_opt = ms.match(src, pp) catch return .decline;
+        if (e_opt) |e| {
+            count += 1;
+            if (is_table) {
+                const rc = captureRaw(&ms, sobj, 0, .{ src, e }) catch return .decline;
+                const v: Value = switch (rc) {
+                    .bytes => |b| if (heap.internedLookup(b)) |ks| repl_tbl.?.get(Value.heap(&ks.header)) else Value.nil(),
+                    .pos => |p| repl_tbl.?.get(Value.int(p)),
+                };
+                if (!v.isTruthy()) {
+                    out.appendSlice(heap.gpa, s[src..e]) catch return .oom;
+                } else {
+                    var nb: [64]u8 = undefined;
+                    const piece = @import("../stralloc.zig").coerceConcatSlice(v, &nb) orelse return .decline;
+                    out.appendSlice(heap.gpa, piece) catch return .oom;
+                }
+            } else if (!repl_has_pct) {
+                out.appendSlice(heap.gpa, repl_str) catch return .oom;
+            } else {
+                var idx: usize = 0;
+                while (idx < repl_str.len) : (idx += 1) {
+                    const ch = repl_str[idx];
+                    if (ch != '%') {
+                        out.append(heap.gpa, ch) catch return .oom;
+                        continue;
+                    }
+                    idx += 1;
+                    const d = if (idx < repl_str.len) repl_str[idx] else 0;
+                    if (d == '%') {
+                        out.append(heap.gpa, '%') catch return .oom;
+                    } else if (!std.ascii.isDigit(d)) {
+                        return .decline;
+                    } else if (d == '0') {
+                        out.appendSlice(heap.gpa, s[src..e]) catch return .oom;
+                    } else {
+                        const rc = captureRaw(&ms, sobj, d - '1', .{ src, e }) catch return .decline;
+                        switch (rc) {
+                            .bytes => |b| out.appendSlice(heap.gpa, b) catch return .oom,
+                            .pos => |p| {
+                                var nb: [32]u8 = undefined;
+                                const ps = std.fmt.bufPrint(&nb, "{d}", .{p}) catch unreachable;
+                                out.appendSlice(heap.gpa, ps) catch return .oom;
+                            },
+                        }
+                    }
+                }
+            }
+            if (e > src) {
+                src = e;
+            } else if (src < s.len) {
+                const w = ms.seqLen(src);
+                out.appendSlice(heap.gpa, s[src .. src + w]) catch return .oom;
+                src += w;
+            } else break;
+            if (anchor) break;
+        } else if (src < s.len) {
+            const w = ms.seqLen(src);
+            out.appendSlice(heap.gpa, s[src .. src + w]) catch return .oom;
+            src += w;
+            if (anchor) break;
+        } else break;
+    }
+    out.appendSlice(heap.gpa, s[src..]) catch return .oom;
+    heap.match_scratch.words[0] = @bitCast(count);
+    return .ok;
 }
 
 /// The captures a function replacement is called with: the explicit ones, or
@@ -1920,11 +2064,11 @@ fn gsubCore(vm: *Vm, args: []const Value, buf: *ResultBuf) anyerror!usize {
 
     const job: GsubJob = .{ .sobj = sobj, .pat = pat, .repl = repl, .table = repl_table, .text = repl_str };
     var st: GsubState = .{ .max_n = max_n };
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(vm.gpa);
     var caps: [pattern.max_captures]Value = undefined;
 
     if (is_fn) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(vm.gpa);
         if (try gsubLoop(.function, vm, &job, &out, &st, &caps, null) != null) {
             // A match needs its call. Rewind to before it: the activation's
             // first step finds the match again (one extra match per `gsub`,
@@ -1937,12 +2081,19 @@ fn gsubCore(vm: *Vm, args: []const Value, buf: *ResultBuf) anyerror!usize {
             vm.act_seed = .{ .kind = .gsub, .words = st.toWords(), .values = .{ Value.heap(&bb.header), Value.nil() } };
             return error.ActivateNative;
         }
-    } else if (repl_table != null) {
-        _ = try gsubLoop(.table, vm, &job, &out, &st, &caps, null);
+        buf[0] = try vm.heap.internValue(out.items);
+        buf[1] = Value.int(st.count);
+        return 2;
+    }
+
+    const out = &vm.heap.str_scratch;
+    out.clearRetainingCapacity();
+    if (repl_table != null) {
+        _ = try gsubLoop(.table, vm, &job, out, &st, &caps, null);
     } else if (repl_str != null) {
-        _ = try gsubLoop(.string, vm, &job, &out, &st, &caps, null);
+        _ = try gsubLoop(.string, vm, &job, out, &st, &caps, null);
     } else {
-        _ = try gsubLoop(.number, vm, &job, &out, &st, &caps, null);
+        _ = try gsubLoop(.number, vm, &job, out, &st, &caps, null);
     }
     buf[0] = try vm.heap.internValue(out.items);
     buf[1] = Value.int(st.count);
@@ -2122,7 +2273,7 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "string.find", .func = &sFind1, .multi = &sFindN, .module = "string", .field = "find", .recorded = .find },
     .{ .name = "string.match", .func = &sMatch1, .multi = &sMatchN, .module = "string", .field = "match", .recorded = .match },
     .{ .name = "string.gmatch", .func = &sGmatch1, .multi = &sGmatchN, .module = "string", .field = "gmatch" },
-    .{ .name = "string.gsub", .func = &sGsub1, .multi = &sGsubN, .module = "string", .field = "gsub" },
+    .{ .name = "string.gsub", .func = &sGsub1, .multi = &sGsubN, .module = "string", .field = "gsub", .recorded = .gsub },
     // Hidden iterator `gmatch` returns; a bare global like `@ipairs_iter`.
     .{ .name = gmatch_iter_name, .func = &sGmatchAux1, .multi = &sGmatchAuxN, .recorded = .gmatch_iter, .manual = true, .slot = .gmatch_iter },
     // Hidden iterator `s:codes()` returns (S-B); same hidden-global pattern.

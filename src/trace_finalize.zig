@@ -799,7 +799,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // ssub's third operand rides `aux` as a Ref (doc 24 codex #4);
             // `scp` shares the three-operand encoding (doc 26 D3), as do
             // doc 30's `sfindp`/`smatch` (subject, init, pattern-in-aux).
-            .ssub, .scp, .sfindp, .smatch, .tconcat => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
                 std.debug.assert(ins.aux >= 0 and ins.aux < i);

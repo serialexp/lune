@@ -4302,4 +4302,37 @@ test "recorded @codes_iter and table.concat across all modes" {
     );
 }
 
+test "recorded string.gsub (string and table replacement) across all modes" {
+    try expectProgram(
+        \\local text = "the cat sat on the mat with the bat"
+        \\local map = { cat = "dog", mat = 42, bat = "owl", sat = false }
+        \\local len_sum, cnt_sum = 0, 0
+        \\local last1, last2, last3, last4 = "", "", "", ""
+        \\for i = 1, 120 do
+        \\  local r1, c1 = string.gsub(text, "at", "AT")
+        \\  local r2, c2 = string.gsub(text, "%w+", map)
+        \\  local r3, c3 = string.gsub("a=1 b=22", "(%a+)=(%d+)", "%2:%1%%")
+        \\  local r4, c4 = string.gsub("hé", "()(%a)", "%1=%2;")
+        \\  len_sum = len_sum + #r1 + #r2 + #r3 + #r4
+        \\  cnt_sum = cnt_sum + c1 + c2 + c3 + c4
+        \\  if i == 120 then last1, last2, last3, last4 = r1, r2, r3, r4 end
+        \\end
+        \\-- Mid-loop invalid table replacement side-exits cleanly to tier-0 raise.
+        \\local bad_map = { cat = "ok" }
+        \\local ok_err = pcall(function()
+        \\  local acc = 0
+        \\  for i = 1, 80 do
+        \\    if i == 75 then bad_map.cat = {} end
+        \\    local r, c = string.gsub("cat", "%w+", bad_map)
+        \\    acc = acc + #r + c
+        \\  end
+        \\  return acc
+        \\end)
+        \\print(len_sum, cnt_sum, last1, last2, last3, last4, ok_err)
+        \\
+    ,
+        "10080\t1920\tthe cAT sAT on the mAT with the bAT\tthe dog sat on the 42 with the owl\t1:a% 22:b%\t1=h;é\tfalse\n",
+    );
+}
+
 

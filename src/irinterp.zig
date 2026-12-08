@@ -1403,6 +1403,25 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     if (record) rec.exit(i, .guard, tv);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
+                .sgsub => {
+                    const sv = values[ins.a];
+                    const pv = values[ins.b];
+                    const rv = values[@intCast(ins.aux)];
+                    const repl_ok = rv.isHeap() and (rv.heapType() == .string or rv.heapType() == .table);
+                    if (sv.isHeap() and sv.heapType() == .string and pv.isHeap() and pv.heapType() == .string and repl_ok) {
+                        if (ctx.heap) |heap| {
+                            const r = stralloc.sgsubRuntime(heap, sv.asHeap(), pv.asHeap(), rv.asHeap());
+                            if (r.hdr()) |h| {
+                                values[i] = Value.heap(h);
+                                if (record) rec.value(i, values[i]);
+                                continue;
+                            }
+                            runtime_error = strFailure(t, r);
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, sv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
                 // Doc 24 D4: the observed value is a heap string (the string
                 // analogue of `guard_table`'s type half).
                 .guard_string => {

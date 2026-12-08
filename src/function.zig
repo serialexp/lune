@@ -449,6 +449,8 @@ pub const RecordedBuiltin = enum(u8) {
     codes_iter = 47,
     /// `table.concat(t[, sep[, i[, j]]])` — `tconcat` (with optional `tbounds`) into reusable scratch.
     table_concat = 48,
+    /// `string.gsub(s, pat, repl)` (string or table replacement) — `sgsub` + `scap_int[0]` count.
+    gsub = 49,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm
