@@ -580,7 +580,7 @@ pub const InlineFrame = struct {
 /// `.close` is one `__close` of a `close` or `ret_close` (doc 77 §8,
 /// `closeStep`): the result is dropped, and the variables below
 /// `ret_dest` are closed next, then a `ret_close` returns.
-pub const MetaFinish = enum(u8) { result, truthy, truthy_not, branch_true, branch_false, index2_mid, index2_set_mid, close };
+pub const MetaFinish = enum(u8) { result, truthy, truthy_not, branch_true, branch_false, index2_mid, index2_set_mid, close, protect_ok };
 
 /// Doc 77 §6.3: what a pending instruction keeps while a handler it called
 /// runs, besides the frame's own fields: the proto of the frame running the
@@ -2871,7 +2871,7 @@ pub const RecordingSession = struct {
         self.cur_proto_id = fr.caller_proto_id;
         const t = (try self.truthRef(r, v)) orelse return self.abort(.bad_type);
         switch (fr.finish) {
-            .result, .index2_mid, .index2_set_mid, .close => unreachable,
+            .result, .index2_mid, .index2_set_mid, .close, .protect_ok => unreachable,
             .truthy => self.setReg(fr.ret_dest, t),
             .truthy_not => self.setReg(fr.ret_dest, if (self.konstValueOf(t)) |kv|
                 try self.konst(Value.boolean(!kv.isTruthy()))
@@ -4898,6 +4898,12 @@ pub const RecordingSession = struct {
                 if (!self.active) return;
                 return self.finishClose(fr, regs.below(below, self.meta_keys[self.inline_depth].proto.num_registers));
             }
+            if (fr.finish == .protect_ok) {
+                try self.recReturn(instr, multret);
+                if (!self.active) return;
+                self.defineSlotAbs(@as(usize, fr.base_off) + fr.ret_dest - 1, try self.konst(Value.boolean(true)));
+                return;
+            }
             if (fr.tostr_answer) {
                 try self.recTostrAnswer(instr, regs);
                 if (!self.active) return;
@@ -6500,7 +6506,8 @@ pub const RecordingSession = struct {
             if (nargs >= bytecode.all_results) return self.abort(.cross_frame);
             eff.b = @intCast(nargs);
         }
-        if (was_dynamic_c) {
+        const inline_dynamic_c = (rb == .pcall or rb == .xpcall);
+        if (was_dynamic_c and !inline_dynamic_c) {
             switch (rb) {
                 // Doc 30 §5: find/match/gmatch_iter join the D1 EXCLUDED list
                 // in v1 — the producer shadow would need the census count.
@@ -6577,15 +6584,17 @@ pub const RecordingSession = struct {
             .gmatch => try self.recBSGmatch(eff, regs),
             .encode => try self.recBSEncode(eff, regs),
             .decode => try self.recBSDecode(eff, regs),
+            .pcall => try self.recBProtectedCall(eff, regs, proto, false),
+            .xpcall => try self.recBProtectedCall(eff, regs, proto, true),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
-        if (was_dynamic_c and self.active and self.precise)
+        if (was_dynamic_c and !inline_dynamic_c and self.active and self.precise)
             return self.abort(.nyi_opcode);
         // D1 publish — only a LIVE recording may leave a shadow (an aborting arm
         // set `rec.active = false`; §3a truthfulness: set only by a successfully
         // recorded producer).
-        if (was_dynamic_c and self.active)
+        if (was_dynamic_c and !inline_dynamic_c and self.active)
             self.multret_top = @as(u32, eff.a) + 1;
     }
 
@@ -8714,6 +8723,86 @@ pub const RecordingSession = struct {
         if (instr.c >= 1) self.setReg(instr.a, r);
         var k: u16 = 1;
         while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `pcall(f, ...)` (`is_xpcall = false`) and `xpcall(f, msgh, ...)`
+    /// (`is_xpcall = true`) on the non-error Lua-closure fast path (LuaJIT's
+    /// `recff_pcall` / `recff_xpcall`):
+    /// - Guard the builtin callee, `f` as a Lua closure (`guard_func`), and for
+    ///   `xpcall` validate `msgh` is a function (closure or recorded builtin).
+    /// - Inline `f` with `finish = .protect_ok` (when `c >= 1`), so normal
+    ///   returns write `true` to `instr.a` and `f`'s results to `instr.a + 1..`.
+    /// - Any runtime guard failure or error exits coarse before any side effect,
+    ///   and tier-0 runs the real protected call and catches the error.
+    pub fn recBProtectedCall(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, comptime is_xpcall: bool) !void {
+        const min_args: u16 = if (is_xpcall) 2 else 1;
+        if (instr.b < min_args) return self.abort(.cross_frame);
+        if (self.pending_link_close != null or self.precise or self.kind == .glue) return self.abort(.nyi_opcode);
+        const fn_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vfn = regs.get(fn_slot);
+        if (!vfn.isHeap() or vfn.heapType() != .function) return self.abort(.host_barrier);
+        if (is_xpcall) {
+            const msgh_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+            const vmsgh = regs.get(msgh_slot);
+            if (!vmsgh.isHeap()) return self.abort(.bad_type);
+            switch (vmsgh.heapType()) {
+                .function => {},
+                .native => if (function.Native.fromHeader(vmsgh.asHeap()).recorded == null) return self.abort(.bad_type),
+                else => return self.abort(.bad_type),
+            }
+        }
+        const cl = function.Closure.fromHeader(vfn.asHeap());
+        const cp = cl.proto;
+        if (cp.is_vararg) return self.abort(.cross_frame);
+        if (self.inline_depth >= MAX_INLINE_DEPTH) return self.abort(.too_deep);
+
+        const callee_nargs: u32 = instr.b - min_args;
+        const callee_base_off: u32 = self.base_off + proto.num_registers;
+        if (@as(usize, callee_base_off) + cp.num_registers > self.reg_map.len)
+            return self.abort(.frame_bounds);
+        if (@as(u32, instr.a) + 1 + instr.b > proto.num_registers)
+            return self.abort(.frame_bounds);
+
+        try self.guardBuiltinCallee(instr.a, if (is_xpcall) .xpcall else .pcall);
+        if (is_xpcall) {
+            const msgh_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+            const vmsgh = regs.get(msgh_slot);
+            const msgh_ref = try self.refOf(msgh_slot);
+            try self.pinHeapTypeOf(msgh_slot, msgh_ref, vmsgh);
+            if (!self.active) return;
+        }
+        const fn_ref = try self.refOf(fn_slot);
+        self.stampProv(try self.emit(.{ .op = .guard_func, .a = fn_ref, .aux = @bitCast(cp.id) }), .callee_identity, .a1, .neutral);
+
+        const first_arg_slot: usize = @as(usize, instr.a) + 1 + min_args;
+        var i: u16 = 0;
+        while (i < cp.num_registers) : (i += 1) {
+            const seed: Ref = if (i < cp.num_params and i < callee_nargs)
+                try self.refOf(@intCast(first_arg_slot + i))
+            else
+                try self.konst(Value.nil());
+            self.defineSlotAbs(callee_base_off + i, seed);
+        }
+
+        const ret_dest: u16 = if (instr.c == 0) instr.a else @intCast(@as(usize, instr.a) + 1);
+        const ret_count: u16 = if (instr.c == bytecode.all_results)
+            bytecode.all_results
+        else if (instr.c >= 2)
+            instr.c - 1
+        else
+            0;
+        self.frames[self.inline_depth] = .{
+            .base_off = self.base_off,
+            .ret_dest = ret_dest,
+            .ret_count = ret_count,
+            .caller_proto_id = proto.id,
+            .call_pc = self.cur_pc - 1,
+            .callee = fn_ref,
+            .finish = if (instr.c == 0) .result else .protect_ok,
+        };
+        self.glue_callee_protos[self.inline_depth] = cp;
+        self.inline_depth += 1;
+        self.base_off = callee_base_off;
     }
 
     /// Record `table.insert(t, v)` or `table.insert(t, pos, v)` via `IrOp.tinsert`.

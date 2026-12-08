@@ -481,6 +481,10 @@ pub const RecordedBuiltin = enum(u8) {
     encode = 63,
     /// `string.decode(t)` — validate byte array table and intern UTF-8 string (`sdecode`).
     decode = 64,
+    /// `pcall(f, ...)` — inline Lua closure `f` on the non-error path, prepending `true`.
+    pcall = 65,
+    /// `xpcall(f, msgh, ...)` — guard `msgh` callable & inline Lua closure `f`, prepending `true`.
+    xpcall = 66,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

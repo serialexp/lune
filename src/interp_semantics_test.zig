@@ -4734,4 +4734,58 @@ test "8-mode: string.encode, string.decode, string.codes, string.gmatch" {
     );
 }
 
+test "8-mode: pcall and xpcall inline fast path and mid-loop error deopts" {
+    try util.expectProgram(
+        \\local function pair(x) return x, x * 2 end
+        \\local function add2(a, b) return a + b, a - b end
+        \\local function noop(x) end
+        \\local function wrap_ret(x) return pcall(add2, pair(x)) end
+        \\local function msgh(e) return "HANDLED:" .. tostring(e) end
+        \\local acc = 0
+        \\for i = 1, 200 do
+        \\  pcall(noop, i)
+        \\  local ok1 = pcall(add2, i, 3)
+        \\  local ok2, s, d = pcall(add2, i, 3)
+        \\  local ok3, s2, d2 = wrap_ret(i)
+        \\  local ok4, xs = xpcall(add2, msgh, i, 5)
+        \\  local ok5, xs2 = xpcall(add2, tostring, i, 7)
+        \\  if ok1 and ok2 and ok3 and ok4 and ok5 then
+        \\    acc = acc + s + d + s2 + d2 + xs + xs2
+        \\  end
+        \\end
+        \\local function maybe_fail(x)
+        \\  if x == 150 then error("boom") end
+        \\  return x + 1
+        \\end
+        \\local err_acc = 0
+        \\for i = 1, 200 do
+        \\  local ok, v = pcall(maybe_fail, i)
+        \\  if ok then err_acc = err_acc + v elseif string.find(v, "boom", 1, true) then err_acc = err_acc + 777 end
+        \\end
+        \\local xerr_acc = 0
+        \\for i = 1, 200 do
+        \\  local ok, v = xpcall(maybe_fail, msgh, i)
+        \\  if ok then xerr_acc = xerr_acc + v elseif string.find(v, "HANDLED:", 1, true) == 1 then xerr_acc = xerr_acc + 888 end
+        \\end
+        \\local function add_one(v) return v + 1 end
+        \\local te_acc = 0
+        \\for i = 1, 200 do
+        \\  local ok, v = pcall(add_one, i == 150 and nil or i)
+        \\  if ok then te_acc = te_acc + v else te_acc = te_acc + 10000 end
+        \\end
+        \\local h = msgh
+        \\local function call_xp(i) return xpcall(add_one, h, i) end
+        \\local bad_h = 0
+        \\for i = 1, 200 do
+        \\  if i == 150 then h = 42 end
+        \\  local ok_outer, ok_in, v = pcall(call_xp, i)
+        \\  if not ok_outer then bad_h = bad_h + 1 elseif ok_in then bad_h = bad_h + v end
+        \\end
+        \\print(acc, err_acc, xerr_acc, te_acc, bad_h)
+        \\
+    ,
+        "123000\t20926\t21037\t20300\t11375\n",
+    );
+}
+
 

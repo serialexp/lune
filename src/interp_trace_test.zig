@@ -10226,3 +10226,30 @@ test "string.encode, string.decode, string.codes, string.gmatch compile natively
         }
     }.inspect });
 }
+
+test "pcall and xpcall inline Lua closures and compile natively" {
+    try util.expectProgramTuned(
+        \\local function f(a, b) return a + b, a - b end
+        \\local function h(e) return e end
+        \\local acc = 0
+        \\for i = 1, 80 do
+        \\  local ok1, s, d = pcall(f, i, 2)
+        \\  local ok2, x = xpcall(f, h, i, 3)
+        \\  if ok1 and ok2 then acc = acc + s + d + x end
+        \\end
+        \\print(acc)
+    , "9960\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            var native_bodies: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (ct.native == .compiled) native_bodies += 1;
+            }
+            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(vm.trace.registry.cache.items.len >= 1);
+            }
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(native_bodies >= 1);
+            }
+        }
+    }.inspect });
+}

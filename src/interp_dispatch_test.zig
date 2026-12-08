@@ -243,7 +243,7 @@ test "T-6: multi-million-dispatch chain runs in O(1) stack (real handlers)" {
 // must survive the nested run. Pinned at output + safepoint granularity so
 // a conversion that corrupts the outer ExecState across the nested execWith
 // (doc 42 §4.1 ownership) fails loudly here, not just in program output.
-// A loop the JIT gives up on (here: `pcall`, a host barrier the recorder
+// A loop the JIT gives up on (here: `io.type`, a host barrier the recorder
 // aborts on) is gated, and its back-edges are skipped by the hot-count slot.
 // In `.fast` mode the loop handlers take that skip themselves
 // (`gatedBackEdgeHandler`) instead of calling the back-edge epilogue. Either
@@ -254,23 +254,23 @@ test "T-6: multi-million-dispatch chain runs in O(1) stack (real handlers)" {
 test "gated back-edges skipped by the loop handlers advance tick exactly once each" {
     const gpa = testing.allocator;
     const src: [:0]const u8 =
-        \\local function f(x) return x end
+        \\local iotype = io.type
         \\local s = 0
         \\local t = {}
         \\for i = 1, 3000 do
-        \\  local ok, v = pcall(f, i)
-        \\  t[i] = v
-        \\  s = s + v
+        \\  local _ = iotype(i)
+        \\  t[i] = i
+        \\  s = s + i
         \\end
         \\local j = 0
         \\while j < 3000 do
-        \\  local ok, v = pcall(f, j)
-        \\  s = s + v
+        \\  local _ = iotype(j)
+        \\  s = s + j
         \\  j = j + 1
         \\end
         \\for _, x in ipairs(t) do
-        \\  local ok, v = pcall(f, x)
-        \\  s = s + v
+        \\  local _ = iotype(x)
+        \\  s = s + x
         \\end
         \\print(s)
         \\

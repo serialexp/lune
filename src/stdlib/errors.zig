@@ -143,8 +143,8 @@ fn nAssert1(ctx: *anyopaque, args: []const Value) anyerror!Value {
 // ---------------------------------------------------------------------------
 
 pub const natives = [_]function.BaseNative{
-    .{ .name = "pcall", .func = &nPcall1, .multi = &nPcallN },
-    .{ .name = "xpcall", .func = &nXpcall1, .multi = &nXpcallN },
+    .{ .name = "pcall", .func = &nPcall1, .multi = &nPcallN, .recorded = .pcall },
+    .{ .name = "xpcall", .func = &nXpcall1, .multi = &nXpcallN, .recorded = .xpcall },
     .{ .name = "error", .func = &nError },
     .{ .name = "assert", .func = &nAssert1, .multi = &nAssertN, .recorded = .assert },
 };
