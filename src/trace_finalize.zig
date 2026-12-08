@@ -769,11 +769,11 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // neither is an operand ref.
             .terminal => std.debug.assert(i == last),
             // binary ops read both `a` and `b`.
-            .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le => {
+            .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => {
                 std.debug.assert(ins.a < i and ins.b < i);
             },
             // unary ops and guards read `a` only.
-            .neg, .not, .bnot, .guard_int, .guard_float, .guard_number, .guard_true, .guard_false, .guard_func => {
+            .neg, .not, .bnot, .iabs, .fabs, .guard_int, .guard_float, .guard_number, .guard_true, .guard_false, .guard_func => {
                 std.debug.assert(ins.a < i);
             },
             // Doc 57: the primitive pins read `a` only.

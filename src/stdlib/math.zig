@@ -320,7 +320,7 @@ fn mModfN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
 /// appends this slice; install and keyframe-restore both read it by qualified
 /// `name`, so the names here are the serialized identities and must stay unique.
 pub const natives = [_]function.BaseNative{
-    .{ .name = "math.abs", .func = &mAbs, .module = "math", .field = "abs", .fast = .abs },
+    .{ .name = "math.abs", .func = &mAbs, .module = "math", .field = "abs", .recorded = .abs, .fast = .abs },
     .{ .name = "math.ceil", .func = &mCeil, .module = "math", .field = "ceil", .recorded = .ceil, .fast = .ceil },
     .{ .name = "math.floor", .func = &mFloor, .module = "math", .field = "floor", .recorded = .floor, .fast = .floor },
     .{ .name = "math.sqrt", .func = &mSqrt, .module = "math", .field = "sqrt", .recorded = .sqrt, .fast = .sqrt },
@@ -336,8 +336,8 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "math.rad", .func = &mRad, .module = "math", .field = "rad" },
     .{ .name = "math.fmod", .func = &mFmod, .module = "math", .field = "fmod" },
     .{ .name = "math.modf", .func = &mModf1, .multi = &mModfN, .module = "math", .field = "modf" },
-    .{ .name = "math.max", .func = &mMax, .module = "math", .field = "max", .fast = .max },
-    .{ .name = "math.min", .func = &mMin, .module = "math", .field = "min", .fast = .min },
+    .{ .name = "math.max", .func = &mMax, .module = "math", .field = "max", .recorded = .max, .fast = .max },
+    .{ .name = "math.min", .func = &mMin, .module = "math", .field = "min", .recorded = .min, .fast = .min },
     .{ .name = "math.tointeger", .func = &mToInteger, .module = "math", .field = "tointeger" },
     .{ .name = "math.ult", .func = &mUlt, .module = "math", .field = "ult" },
 };

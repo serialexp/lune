@@ -388,9 +388,15 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     try testing.expectEqual(@as(u8, 104), @intFromEnum(IrOp.load_meta));
     try testing.expectEqual(@as(u8, 105), @intFromEnum(IrOp.uvload));
     try testing.expectEqual(@as(u8, 106), @intFromEnum(IrOp.guard_uvslot));
+    try testing.expectEqual(@as(u8, 107), @intFromEnum(IrOp.iabs));
+    try testing.expectEqual(@as(u8, 108), @intFromEnum(IrOp.fabs));
+    try testing.expectEqual(@as(u8, 109), @intFromEnum(IrOp.imin));
+    try testing.expectEqual(@as(u8, 110), @intFromEnum(IrOp.imax));
+    try testing.expectEqual(@as(u8, 111), @intFromEnum(IrOp.fmin));
+    try testing.expectEqual(@as(u8, 112), @intFromEnum(IrOp.fmax));
     // Exhaustiveness: if a member is added/removed, this count changes and forces
     // both this test and enums.ts to be revisited.
-    try testing.expectEqual(@as(usize, 107), @typeInfo(IrOp).@"enum".field_names.len);
+    try testing.expectEqual(@as(usize, 113), @typeInfo(IrOp).@"enum".field_names.len);
 
     const ObsType = trace_ir.ObsType;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(ObsType.unknown));

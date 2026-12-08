@@ -27,6 +27,28 @@ test "IR evaluator preserves mixed numeric tags and signed zero bits" {
     try testing.expectEqual(Value.boolean(false).payload.bits, exact.payload.bits);
 }
 
+test "IR evaluator iabs/fabs/imin/imax/fmin/fmax preserve wrapping, signed zero, and NaN" {
+    const std = @import("std");
+    const testing = std.testing;
+    const min_i = std.math.minInt(i64);
+    try testing.expectEqual(@as(i64, 5), (try evalUnary(.iabs, Value.int(-5))).asInt());
+    try testing.expectEqual(min_i, (try evalUnary(.iabs, Value.int(min_i))).asInt());
+    const pos_zero = try evalUnary(.fabs, Value.float(-0.0));
+    try testing.expectEqual(Value.float(0.0).payload.bits, pos_zero.payload.bits);
+    try testing.expectEqual(@as(i64, -7), (try evalBinary(.imin, Value.int(3), Value.int(-7))).asInt());
+    try testing.expectEqual(@as(i64, 9), (try evalBinary(.imax, Value.int(3), Value.int(9))).asInt());
+    // Signed-zero ties and NaN keep `a` (the earlier argument), matching Lua pickExtremum.
+    const mz = Value.float(-0.0);
+    const pz = Value.float(0.0);
+    try testing.expectEqual(pz.payload.bits, (try evalBinary(.fmin, pz, mz)).payload.bits);
+    try testing.expectEqual(mz.payload.bits, (try evalBinary(.fmin, mz, pz)).payload.bits);
+    try testing.expectEqual(pz.payload.bits, (try evalBinary(.fmax, pz, mz)).payload.bits);
+    try testing.expectEqual(mz.payload.bits, (try evalBinary(.fmax, mz, pz)).payload.bits);
+    const nan = Value.float(std.math.nan(f64));
+    try testing.expectEqual(@as(f64, 2.5), (try evalBinary(.fmin, Value.float(2.5), nan)).asFloat());
+    try testing.expect(std.math.isNan((try evalBinary(.fmin, nan, Value.float(2.5))).asFloat()));
+}
+
 /// Evaluate a binary IR op (arithmetic / bitwise / comparison) over two values,
 /// using the *exact* `arith.zig` functions tier-0 uses. This is the single
 /// evaluator shared by the executor and the trace optimizer's constant
@@ -55,6 +77,10 @@ pub fn evalBinary(op: ir.IrOp, a: Value, b: Value) arith.Error!Value {
         .ne => Value.boolean(!arith.eq(a, b)),
         .lt => Value.boolean(try arith.lt(a, b)),
         .le => Value.boolean(try arith.le(a, b)),
+        .imin => if (a.isInt() and b.isInt()) Value.int(if (b.asInt() < a.asInt()) b.asInt() else a.asInt()) else error.TypeError,
+        .imax => if (a.isInt() and b.isInt()) Value.int(if (b.asInt() > a.asInt()) b.asInt() else a.asInt()) else error.TypeError,
+        .fmin => if (a.isFloat() and b.isFloat()) Value.float(if (b.asFloat() < a.asFloat()) b.asFloat() else a.asFloat()) else error.TypeError,
+        .fmax => if (a.isFloat() and b.isFloat()) Value.float(if (b.asFloat() > a.asFloat()) b.asFloat() else a.asFloat()) else error.TypeError,
         else => unreachable,
     };
 }
@@ -67,6 +93,8 @@ pub fn evalUnary(op: ir.IrOp, a: Value) arith.Error!Value {
         .neg => arith.neg(a),
         .not => Value.boolean(!a.isTruthy()),
         .bnot => arith.bnot(a),
+        .iabs => if (a.isInt()) Value.int(if (a.asInt() < 0) 0 -% a.asInt() else a.asInt()) else error.TypeError,
+        .fabs => if (a.isFloat()) Value.float(@abs(a.asFloat())) else error.TypeError,
         else => unreachable,
     };
 }

@@ -600,6 +600,14 @@ pub const Assembler = struct {
         try self.modrmReg(dst.lo(), src.lo());
     }
 
+    /// `cmovcc dst, src` — REX.W 0F (0x40|cc) /r: reg = dst, rm = src → if cc, dst = src.
+    pub fn cmovccRegReg(self: *Assembler, cc: Cond, dst: Reg, src: Reg) !void {
+        try self.rex(true, dst.hi(), false, src.hi());
+        try self.b(0x0F);
+        try self.b(0x40 | @intFromEnum(cc));
+        try self.modrmReg(dst.lo(), src.lo());
+    }
+
     // ---- integer ALU (reg, mem) / (mem, reg) ------------------------------------
 
     /// `op dst, [base + disp]` — the **load form** `op r64, r/m64`: reg = dst,
@@ -970,6 +978,16 @@ pub const Assembler = struct {
     /// `sqrtsd dst, [base+disp]` — F2 0F 51 /r.
     pub fn sqrtsdRegMem(self: *Assembler, dst: Reg, base: Reg, disp: i32) !void {
         try self.sseRM(0xF2, false, 0x51, dst, base, disp);
+    }
+    /// `minsd dst, src` — F2 0F 5D /r: dst = (dst < src) ? dst : src.
+    /// Note IEEE/Intel operand order: on ties (±0.0) or NaN, `src` wins.
+    pub fn minsdRegReg(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.sseRR(0xF2, false, 0x5D, dst, src);
+    }
+    /// `maxsd dst, src` — F2 0F 5F /r: dst = (dst > src) ? dst : src.
+    /// Note IEEE/Intel operand order: on ties (±0.0) or NaN, `src` wins.
+    pub fn maxsdRegReg(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.sseRR(0xF2, false, 0x5F, dst, src);
     }
 
     /// `ucomisd a, b` — 66 0F 2E /r: unordered compare two doubles, set ZF/PF/CF.
@@ -2163,4 +2181,31 @@ test "enc: jcc forward (side-exit)" {
             }
         }.f,
     );
+}
+
+test "enc: cmovccRegReg, minsdRegReg, maxsdRegReg" {
+    // cmovns rax, rcx → 48 0F 49 C1
+    try expectEnc(&.{ 0x48, 0x0F, 0x49, 0xC1 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.cmovccRegReg(.ns, .rax, .rcx);
+        }
+    }.f);
+    // cmovl r8, r12 → 4D 0F 4C C4
+    try expectEnc(&.{ 0x4D, 0x0F, 0x4C, 0xC4 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.cmovccRegReg(.l, .r8, .r12);
+        }
+    }.f);
+    // minsd xmm0, xmm1 → F2 0F 5D C1
+    try expectEnc(&.{ 0xF2, 0x0F, 0x5D, 0xC1 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.minsdRegReg(xmm0, xmm1);
+        }
+    }.f);
+    // maxsd xmm14, xmm15 → F2 45 0F 5F F7
+    try expectEnc(&.{ 0xF2, 0x45, 0x0F, 0x5F, 0xF7 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.maxsdRegReg(xmm14, xmm15);
+        }
+    }.f);
 }

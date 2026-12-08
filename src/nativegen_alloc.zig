@@ -507,7 +507,7 @@ pub const AnalyzeError = std.mem.Allocator.Error || error{
 /// and the loop marker produce no value.
 pub fn isTransient(op: trace_ir.IrOp) bool {
     return switch (op) {
-        .konst, .add, .sub, .mul, .div, .band, .bor, .bxor, .shl, .shr, .sar, .neg, .bnot, .eq, .ne, .lt, .le => true,
+        .konst, .add, .sub, .mul, .div, .band, .bor, .bxor, .shl, .shr, .sar, .neg, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le => true,
         // doc 57: `not` materializes its 0/1 bool result.
         .not => true,
         // aref materializes idx0 in a register; aload materializes the decoded bool.

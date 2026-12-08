@@ -448,7 +448,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 //      (`evalBinary`, the *same* code the optimizer folds with).
                 //      Any error (only integer //- or %-by-zero is reachable; see
                 //      arith.zig) side-exits to tier-0, which re-raises it. ----
-                .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le => {
+                .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => {
                     values[i] = ir_eval.evalBinary(ins.op, values[ins.a], values[ins.b]) catch {
                         if (record) rec.exit(i, .arith, Value.nil());
                         break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
@@ -457,7 +457,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 },
 
                 // ---- unary (shared evaluator too) ----
-                .neg, .not, .bnot => {
+                .neg, .not, .bnot, .iabs, .fabs => {
                     values[i] = ir_eval.evalUnary(ins.op, values[ins.a]) catch {
                         if (record) rec.exit(i, .arith, Value.nil());
                         break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };

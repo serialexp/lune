@@ -88,8 +88,8 @@ fn kindOf(op: IrOp) OpKind {
     return switch (op) {
         .konst => .konst,
         .slot_load => .slot_load,
-        .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le => .binary,
-        .neg, .not, .bnot => .unary,
+        .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => .binary,
+        .neg, .not, .bnot, .iabs, .fabs => .unary,
         // `int_of_float`: a value producer that ALSO side-exits. Its own `cvt` kind
         // so it is a liveness root (its side-exit must survive DCE) yet still emits
         // a value (the int limit) the body's compare consumes — and is invariant-

@@ -3955,3 +3955,54 @@ test "a constructor's trailing call or `...` expands to all its values" {
         "3\t3\n4\t3\n2\t0\n1\n0\n1\t1\n0\t3\t6\t3\t8\n5\t3\n1800\n",
     );
 }
+
+test "recorded math.abs, math.min, math.max: int/float, mininteger, -0.0, NaN, variadic, mixed" {
+    try expectProgram(
+        \\local abs, min, max = math.abs, math.min, math.max
+        \\-- Integer abs/min/max including mininteger wrap and 1..4 args
+        \\local si, smi, sma, sm3 = 0, 0, 0, 0
+        \\for i = -200, 200 do
+        \\  si = si + abs(i)
+        \\  smi = smi + min(i, -i, 50)
+        \\  sma = sma + max(i, -i, 50, 75)
+        \\  sm3 = sm3 + min(i) + max(i)
+        \\end
+        \\local wrap_ok = 0
+        \\for i = 1, 100 do
+        \\  if abs(math.mininteger) == math.mininteger then wrap_ok = wrap_ok + 1 end
+        \\end
+        \\-- Float abs/min/max including -0.0 tie preservation and NaN propagation
+        \\local sf, fmi, fma = 0.0, 0.0, 0.0
+        \\for i = -150, 150 do
+        \\  local x = i * 0.25
+        \\  sf = sf + abs(x)
+        \\  fmi = fmi + min(x, 10.5, -x)
+        \\  fma = fma + max(x, -10.5, -x)
+        \\end
+        \\local pz, mz, nan = 0.0, -0.0, 0.0 / 0.0
+        \\local z1, z2, z3, z4, n1, n2 = 0, 0, 0, 0, 0, 0
+        \\for i = 1, 100 do
+        \\  if 1.0 / abs(mz) > 0 then z1 = z1 + 1 end
+        \\  if 1.0 / min(pz, mz) > 0 then z2 = z2 + 1 end
+        \\  if 1.0 / min(mz, pz) < 0 then z3 = z3 + 1 end
+        \\  if 1.0 / max(mz, pz) < 0 then z4 = z4 + 1 end
+        \\  if min(2.5, nan) == 2.5 then n1 = n1 + 1 end
+        \\  local r = min(nan, 2.5)
+        \\  if r ~= r then n2 = n2 + 1 end
+        \\end
+        \\-- Mixed int/float falls back cleanly preserving exact Lua subtype
+        \\local mix_int, mix_flt = 0, 0
+        \\for i = 1, 100 do
+        \\  local a = max(0, -1.5)
+        \\  local b = max(0, 1.5)
+        \\  if math.type(a) == "integer" then mix_int = mix_int + 1 end
+        \\  if math.type(b) == "float" then mix_flt = mix_flt + 1 end
+        \\end
+        \\print(si, smi, sma, sm3, wrap_ok)
+        \\print(sf, fmi, fma)
+        \\print(z1, z2, z3, z4, n1, n2, mix_int, mix_flt)
+        \\
+    ,
+        "40200\t-40200\t45825\t0\t100\n5662.5\t-5662.5\t5662.5\n100\t100\t100\t100\t100\t100\t100\t100\n",
+    );
+}

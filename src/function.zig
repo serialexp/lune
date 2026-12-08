@@ -397,6 +397,13 @@ pub const RecordedBuiltin = enum(u8) {
     /// side-exit by construction — a falsy `v` raises in tier-0 and aborts
     /// recording).
     assert = 25,
+    // -- pure numeric builtins (doc 23 breadth): branchless abs / min / max.
+    /// `math.abs(x)` — `iabs` (wrapping int) or `fabs` (sign-bit clear float).
+    abs = 26,
+    /// `math.min(x, ...)` — left-folded `imin` (all ints) or `fmin` (all floats).
+    min = 27,
+    /// `math.max(x, ...)` — left-folded `imax` (all ints) or `fmax` (all floats).
+    max = 28,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

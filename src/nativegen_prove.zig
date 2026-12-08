@@ -846,6 +846,26 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (kinds[ins.a] != .float and kinds[ins.a] != .int) return false;
                 kinds[i] = .int;
             },
+            .iabs => {
+                if (ins.a >= i) return false;
+                if (kinds[ins.a] != .int) return false;
+                kinds[i] = .int;
+            },
+            .fabs => {
+                if (ins.a >= i) return false;
+                if (kinds[ins.a] != .float) return false;
+                kinds[i] = .float;
+            },
+            .imin, .imax => {
+                if (ins.a >= i or ins.b >= i) return false;
+                if (kinds[ins.a] != .int or kinds[ins.b] != .int) return false;
+                kinds[i] = .int;
+            },
+            .fmin, .fmax => {
+                if (ins.a >= i or ins.b >= i) return false;
+                if (kinds[ins.a] != .float or kinds[ins.b] != .float) return false;
+                kinds[i] = .float;
+            },
             // Doc 24 D4/D5: allocating interned-string producers. The operand is
             // the guard-pinned scalar; the result is a raw `*GcHeader` (an
             // interned String) — kind `.heap`, the same class as a carried-heap
@@ -1763,7 +1783,7 @@ pub fn isNumKind(k: Kind) bool {
 /// The operand refs an instruction reads (matching `proveKinds`/`lower` exactly).
 pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
     return switch (ins.op) {
-        .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le => .{ .a = true, .b = true },
+        .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar, .eq, .ne, .lt, .le, .imin, .imax, .fmin, .fmax => .{ .a = true, .b = true },
         .neg, .bnot, .guard_int, .guard_true, .guard_false => .{ .a = true, .b = false },
         // Doc 57: `not` reads its bool operand; the value pins read what they
         // check (a body compare for a carried/φ operand, liveness either way).
@@ -1789,7 +1809,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         .guard_func => .{ .a = true, .b = false },
         // guard_builtin reads the callee-snapshot native it identity-checks (a);
         // fsqrt/fsin/fcos read their sole float operand (a).
-        .guard_builtin, .fsqrt, .fsin, .fcos, .ffloor, .fceil => .{ .a = true, .b = false },
+        .guard_builtin, .fsqrt, .fsin, .fcos, .ffloor, .fceil, .iabs, .fabs => .{ .a = true, .b = false },
         // Doc 63: guard_native reads its callee (a). call_host,
         // guard_host_epoch and host_result name a site in `a`, not a ref.
         .guard_native => .{ .a = true, .b = false },

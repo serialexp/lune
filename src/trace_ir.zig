@@ -902,6 +902,19 @@ pub const IrOp = enum(u8) {
     /// only on where the cell lives, which no trace op changes, so it hoists
     /// with its closure. Produces no value. Wire ordinal 106.
     guard_uvslot,
+    // ---- pure numeric leaf builtins: abs / min / max (wire ordinals 107–112) ----
+    /// `math.abs(int)`: `if (a < 0) 0 -% a else a` (wrapping on `mininteger`).
+    iabs,
+    /// `math.abs(float)`: `@abs(a)` (clears IEEE-754 sign bit).
+    fabs,
+    /// `math.min(int, int)`: `if (b < a) b else a`.
+    imin,
+    /// `math.max(int, int)`: `if (b > a) b else a`.
+    imax,
+    /// `math.min(float, float)`: `if (b < a) b else a` (ties/NaN keep `a`, matches `minsd b, a`).
+    fmin,
+    /// `math.max(float, float)`: `if (b > a) b else a` (ties/NaN keep `a`, matches `maxsd b, a`).
+    fmax,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1259,7 +1272,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
     return isSideExitGuardOp(op) or switch (op) {
         .guard_sid => true,
         .add, .sub, .mul, .div, .idiv, .mod, .pow, .band, .bor, .bxor, .shl, .shr, .sar => true,
-        .neg, .not, .bnot, .eq, .ne, .lt, .le => true,
+        .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le => true,
         .fsqrt, .fsin, .fcos, .ffloor, .fceil => true,
         .aload, .href, .hload, .uload, .load_meta, .uvload, .guard_uvslot => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin => true,
@@ -1304,6 +1317,8 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .neg,
         .not,
         .bnot,
+        .iabs,
+        .fabs,
         .guard_int,
         .guard_float,
         .guard_number,

@@ -126,6 +126,12 @@ export const IR_OP_NAMES = [
   "load_meta", // 104 table a's metatable (heap); exits when it has none (doc 77)
   "uvload", // 105 upvalue aux.index of closure a, through its cell; exits on a tag change or an anchor-window cell (doc 77)
   "guard_uvslot", // 106 closure a's upvalue aux.index is open over anchor slot aux.slot; read as that slot (doc 77)
+  "iabs", // 107 math.abs(int) — wrapping integer absolute value
+  "fabs", // 108 math.abs(float) — IEEE-754 sign-bit clear
+  "imin", // 109 math.min(int, int) — signed integer minimum
+  "imax", // 110 math.max(int, int) — signed integer maximum
+  "fmin", // 111 math.min(float, float) — IEEE minimum preserving earlier arg on tie/NaN
+  "fmax", // 112 math.max(float, float) — IEEE maximum preserving earlier arg on tie/NaN
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];

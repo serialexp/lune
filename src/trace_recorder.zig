@@ -6409,6 +6409,9 @@ pub const RecordingSession = struct {
             .floor => try self.recFloorCeil(eff, regs, .floor, .ffloor),
             .ceil => try self.recFloorCeil(eff, regs, .ceil, .fceil),
             .assert => try self.recBAssert(eff, regs),
+            .abs => try self.recMathAbs(eff, regs),
+            .min => try self.recMathMinMax(eff, regs, .min, false),
+            .max => try self.recMathMinMax(eff, regs, .max, true),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -7372,6 +7375,66 @@ pub const RecordingSession = struct {
         }
     }
 
+    /// Record `math.abs(x)` as a branchless leaf `iabs` (wrapping int) or
+    /// `fabs` (sign-bit clear float), preserving Lua 5.4 numeric subtype.
+    pub fn recMathAbs(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const arg = regs.get(@intCast(@as(usize, instr.a) + 1));
+        if (!arg.isInt() and !arg.isFloat()) return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, .abs);
+        const arg_ref = try self.refOf(@intCast(@as(usize, instr.a) + 1));
+        if (arg.isInt()) {
+            try self.guard(arg_ref, .guard_int, .operand_type, .a1);
+            const r = try self.emit(.{ .op = .iabs, .a = arg_ref, .ty = .int });
+            if (instr.c == 1) self.setReg(instr.a, r);
+        } else {
+            try self.guard(arg_ref, .guard_float, .operand_type, .a1);
+            const r = try self.emit(.{ .op = .fabs, .a = arg_ref, .ty = .float });
+            if (instr.c == 1) self.setReg(instr.a, r);
+        }
+    }
+
+    /// Record `math.min(x, ...)` / `math.max(x, ...)` as a left-fold of
+    /// branchless `imin`/`imax` (all ints) or `fmin`/`fmax` (all floats).
+    /// Mixed int/float argument lists abort `.bad_type` so tier-0 runs the
+    /// exact cross-type `compareNumeric` preserving the winning subtype.
+    pub fn recMathMinMax(self: *RecordingSession, instr: Instr, regs: RegWindow, rb: function.RecordedBuiltin, comptime is_max: bool) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const first = regs.get(@intCast(@as(usize, instr.a) + 1));
+        if (!first.isInt() and !first.isFloat()) return self.abort(.bad_type);
+        const all_int = first.isInt();
+        var k: u16 = 1;
+        while (k < instr.b) : (k += 1) {
+            const v = regs.get(@intCast(@as(usize, instr.a) + 1 + k));
+            if (all_int) {
+                if (!v.isInt()) return self.abort(.bad_type);
+            } else {
+                if (!v.isFloat()) return self.abort(.bad_type);
+            }
+        }
+
+        try self.guardBuiltinCallee(instr.a, rb);
+        const g: IrOp = if (all_int) .guard_int else .guard_float;
+        const bin_op: IrOp = if (all_int)
+            (if (is_max) .imax else .imin)
+        else
+            (if (is_max) .fmax else .fmin);
+        const ty: ObsType = if (all_int) .int else .float;
+
+        var best_ref = try self.refOf(@intCast(@as(usize, instr.a) + 1));
+        try self.guard(best_ref, g, .operand_type, .a1);
+        k = 1;
+        while (k < instr.b) : (k += 1) {
+            const arg_ref = try self.refOf(@intCast(@as(usize, instr.a) + 1 + k));
+            try self.guard(arg_ref, g, .operand_type, .a1);
+            best_ref = try self.emit(.{ .op = bin_op, .a = best_ref, .b = arg_ref, .ty = ty });
+        }
+        if (instr.c == 1) self.setReg(instr.a, best_ref);
+    }
+
     /// Cross-frame tracing — close an inlined callee (LuaJIT's `lj_record_ret`).
     /// Only reached at `inline_depth > 0` (the anchor-frame `.ret` aborts). Maps the
     /// callee's result slots back into the caller's `ret_dest..` window, nil-padding
@@ -8199,6 +8262,12 @@ pub const RecordingSession = struct {
             .fcos,
             .ffloor,
             .fceil,
+            .iabs,
+            .fabs,
+            .imin,
+            .imax,
+            .fmin,
+            .fmax,
             .aref,
             .aload,
             .href,

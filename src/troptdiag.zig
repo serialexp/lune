@@ -127,11 +127,12 @@ fn detectDeadCarries(
             .add, .sub, .mul, .div, .idiv, .mod, .pow,
             .band, .bor, .bxor, .shl, .shr, .sar,
             .eq, .ne, .lt, .le,
+            .imin, .imax, .fmin, .fmax,
             => {
                 uses[ins.a] += 1;
                 uses[ins.b] += 1;
             },
-            .neg, .not, .bnot,
+            .neg, .not, .bnot, .iabs, .fabs,
             .guard_int, .guard_float, .guard_number, .guard_true, .guard_false,
             .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool,
             .aload,
@@ -306,8 +307,9 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .add, .sub, .mul, .div, .idiv, .mod, .pow,
             .band, .bor, .bxor, .shl, .shr, .sar,
             .eq, .ne, .lt, .le,
+            .imin, .imax, .fmin, .fmax,
             => ins.a == idx or ins.b == idx,
-            .neg, .not, .bnot,
+            .neg, .not, .bnot, .iabs, .fabs,
             .guard_int, .guard_float, .guard_number, .guard_true, .guard_false,
             .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool,
             .aload,

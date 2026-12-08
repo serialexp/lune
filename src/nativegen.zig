@@ -1545,6 +1545,50 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             .fsin, .fcos, .pow => try emitFloatCallout(a, alloc, kinds, ins, i),
             // Doc 35: floor/ceil — integer-returning callout with sentinel check.
             .ffloor, .fceil => try emitFloorCeilCallout(a, alloc, kinds, ins, i, exit_labels),
+            // Branchless pure numeric builtins (`math.abs`, `math.min`, `math.max`).
+            .iabs => {
+                try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
+                try a.movRegReg(.rcx, .rax);
+                try a.negReg(.rcx);
+                try a.cmovccRegReg(.ns, .rax, .rcx);
+                try regToPlace(a, placeOfRef(alloc, i), .rax);
+            },
+            .fabs => {
+                try floatOperandToXmm(a, XMM_SCRATCH0, placeOfRef(alloc, ins.a), .float);
+                try a.movqRegXmm(.rax, XMM_SCRATCH0);
+                try a.shlRegImm8(.rax, 1);
+                try a.shrRegImm8(.rax, 1);
+                try a.movqXmmReg(XMM_SCRATCH0, .rax);
+                switch (placeOfRef(alloc, i)) {
+                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movsdRegReg(x, XMM_SCRATCH0),
+                    .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
+                    .reg, .imm => unreachable,
+                }
+            },
+            .imin, .imax => {
+                try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
+                try placeToReg(a, .rcx, placeOfRef(alloc, ins.b));
+                try a.cmpRegReg(.rcx, .rax);
+                try a.cmovccRegReg(if (ins.op == .imax) .g else .l, .rax, .rcx);
+                try regToPlace(a, placeOfRef(alloc, i), .rax);
+            },
+            .fmin, .fmax => {
+                // Lua `pickExtremum(max, best=a, v=b)` picks `b` iff `b </ > a`,
+                // else `a` (preserving ties `±0.0` and `NaN` in `a`). Intel
+                // `minsd/maxsd dst, src` picks `dst` iff `dst </ > src`, else `src`,
+                // so `dst = b` and `src = a` matches bit-for-bit.
+                try floatOperandToXmm(a, XMM_SCRATCH0, placeOfRef(alloc, ins.b), .float);
+                try floatOperandToXmm(a, XMM_SCRATCH1, placeOfRef(alloc, ins.a), .float);
+                if (ins.op == .fmax)
+                    try a.maxsdRegReg(XMM_SCRATCH0, XMM_SCRATCH1)
+                else
+                    try a.minsdRegReg(XMM_SCRATCH0, XMM_SCRATCH1);
+                switch (placeOfRef(alloc, i)) {
+                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movsdRegReg(x, XMM_SCRATCH0),
+                    .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
+                    .reg, .imm => unreachable,
+                }
+            },
             // Doc 25: int lane → inline cqo/idiv + floor adjust (side-exit
             // only on a zero divisor); float lane → the shared fmath kernel
             // callout (total, no exit).
