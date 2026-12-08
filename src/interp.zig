@@ -2142,6 +2142,7 @@ pub const Vm = struct {
             const v = switch (seed.kind) {
                 .upvalue_cell, .upvalue_slot_alias => unreachable, // handled above
                 .upvalue => closure.upvalues[seed.source].get(),
+                .caller_upvalue => if (self.depth >= 2) self.frames[self.depth - 2].closure.upvalues[seed.source].get() else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
                 .hash_cell => blk: {
                     // Resolve the loop-invariant value-cell pointer and stash it raw
@@ -2262,6 +2263,15 @@ pub const Vm = struct {
                     // An open cell is never a class's (classes are closed), and
                     // a non-function callee is the callee guard's to exit on.
                     .callee_upvalue => self.resolveUpvalueCellBits(base, closure, s) orelse continue,
+                    .caller_upvalue => blk: {
+                        if (self.depth < 2) continue;
+                        const parent_cl = self.frames[self.depth - 2].closure;
+                        if (s.source >= parent_cl.upvalues.len) continue;
+                        break :blk switch (parent_cl.upvalues[s.source].loc) {
+                            .open => continue,
+                            .closed => |*v| @intFromPtr(v),
+                        };
+                    },
                     else => continue,
                 };
                 if (other == bits) return false;
@@ -2340,6 +2350,7 @@ pub const Vm = struct {
             const v = switch (seed.kind) {
                 .upvalue_cell, .upvalue_slot_alias => unreachable, // handled above
                 .upvalue => closure.upvalues[seed.source].get(),
+                .caller_upvalue => if (self.depth >= 2) self.frames[self.depth - 2].closure.upvalues[seed.source].get() else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
                 .hash_cell => blk: {
                     const cell_bits = seedHashCell(self.regGet(ctx.base + seed.table_reg), ct.consts[seed.source], seed.expected_count);
@@ -6386,7 +6397,7 @@ pub const Vm = struct {
         // the trace's first op (exactly as a root trace's anchor is).
         // A cheap optional-null read when nothing is pending.
         if (jit_live and self.trace.pending_exit_anchor != null) {
-            self.trace.maybeStartContinuation(st.proto, @intCast(cur));
+            self.trace.maybeStartContinuationWithSeq(st.proto, @intCast(cur), st.frame.call_seq);
         }
         // (10) Coherent-state chaining (doc 16, Phase 2): a prime
         // side-trace armed on a productive branch-guard exit begins at
@@ -6456,6 +6467,7 @@ pub const Vm = struct {
             // the recorder never holds a `*Heap` it wasn't just handed
             // by its driver.
             self.trace.rec_heap = self.heap;
+            self.trace.rec_ret_has_open_upvals = (mi.op == .ret or mi.op == .ret_close) and self.open_upvalue_ceiling > st.base;
             self.trace.recordInstr(mi, st.regs, st.proto, @intCast(cur + 1), resolved);
         }
         // The instruction rides as a POINTER into the fetch image (or
@@ -7653,7 +7665,7 @@ pub const Vm = struct {
                 ts.bindExitSide(ct, ei, .chain, child);
                 ts.setExitSideEntry(ct, ei, child);
                 if (tier == .native_only) ts.armExitSide(ct, ei, child, safe_to_arm);
-                return .{ .resume_tier0 = chain.resume_pc orelse anchor_pc };
+                return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, chain.resume_pc orelse anchor_pc);
             }
             // No continuation ran to its `.link`. One that deopted before it
             // resumes at `P` (its receipt charged), and a wanted exit records
@@ -7663,7 +7675,7 @@ pub const Vm = struct {
             // tier-0 is no longer at `P`.
             const rpc = chain.resume_pc orelse
                 @panic("routeExitSide: an exit-side chain that did not link left no resume pc");
-            if (rpc != p) return .{ .resume_tier0 = rpc };
+            if (rpc != p) return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, rpc);
         }
         if (ct.exitSideAt(ei) == .wanted and ts.maybeArmExitSide(ct, ei, proto, p, base)) {
             if (mode == .fast) return .{ .switch_mode_at = p };
@@ -8526,6 +8538,7 @@ pub const Vm = struct {
             // Output-neutral (the recording aborts at the
             // inner `for_prep` until Phase 2).
             self.trace.maybeArmContinuation(final, result.exit_instr, proto);
+            if (self.trace.pending_exit_anchor == null) self.maybeArmGlueHere(final, result.exit_instr, proto);
             // Coherent-state chaining (doc 16, Phase 2): the
             // prime-side arm counter now lives in the unified
             // hotexit charge above (`noteTakenExit` routes
@@ -8608,7 +8621,11 @@ pub const Vm = struct {
                 if (self.trace.driveChain(final, result, proto, trace_regs, .ir, .{ .ir_numeric_for_done = buf }, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
                     if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
                     wctx.dead.retire(&self.trace);
-                    return .{ .resume_tier0 = pc };
+                    return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
+                }
+                if (self.tryRunGlueTier1a(final, result, proto, trace_regs, buf, safe_to_arm)) |d| {
+                    wctx.dead.retire(&self.trace);
+                    return d;
                 }
             }
             // Coherent-state chaining (doc 16, Phase 2): a
@@ -8665,7 +8682,7 @@ pub const Vm = struct {
                     if (self.trace.driveChain(final, result, proto, regs, .ir, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                         if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
                         wctx.dead.retire(&self.trace);
-                        return .{ .resume_tier0 = pc };
+                        return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
                     }
                 }
             }
@@ -8750,7 +8767,7 @@ pub const Vm = struct {
             if (self.trace.driveChain(final, result, proto, regs, .ir, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                 if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
                 wctx.dead.retire(&self.trace);
-                return .{ .resume_tier0 = pc };
+                return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
             }
         }
         return .next_candidate;
@@ -9462,6 +9479,195 @@ pub const Vm = struct {
     /// unchanged (`finishLoopLane`), so the lane decides nothing they do
     /// not: with `config.loop_lane` off, the same program makes the same
     /// receipts in the same order.
+    /// Doc 87 Phase 1: arm a Shape A glue recording when a numeric `for`
+    /// loop-done exit has no enclosing back-edge in `proto` and can reach a
+    /// `ret`. Called right after `maybeArmContinuation` left
+    /// `pending_exit_anchor == null`.
+    inline fn maybeArmGlueHere(self: *Vm, failed: *const trace.Trace, exit_instr: u32, proto: *const Proto) void {
+        if (self.depth < 2 or !failed.code.isGlueSeed(exit_instr)) return;
+        const frame = &self.frames[self.depth - 1];
+        const parent = &self.frames[self.depth - 2];
+        self.trace.maybeArmGlue(failed, exit_instr, proto, .{
+            .caller_proto = parent.closure.proto,
+            .caller_resume_pc = @intCast(parent.pc),
+            .caller_base = parent.base,
+            .callee_base = frame.base,
+            .callee_call_seq = frame.call_seq,
+            .ret_dest = frame.ret_dest,
+            .ret_count = frame.ret_count,
+            .frame_ctl_ok = frame.ctl.protect == .none and frame.ctl.cont == .none and parent.ctl.protect == .none and !self.reg_top_pending,
+            .open_upvals = self.open_upvalue_ceiling > frame.base,
+        });
+    }
+
+    /// Doc 87 Phase 1: check walls and pick the matching glue trace at
+    /// `(proto, post_pc)`, returning the trace + `slot_bound` if runnable.
+    fn selectRunnableGlue(
+        self: *Vm,
+        proto: *const Proto,
+        post_pc: u32,
+        safe_to_arm: bool,
+    ) ?struct { gct: *trace.Trace, slot_bound: usize } {
+        if (!self.trace.hasAnyGlueTraceAt(proto, post_pc)) return null;
+        if (self.trace.config.record_exec_log) return null;
+        if (self.depth < 2) {
+            self.trace.glue_stats.declines.caller_mismatch +|= 1;
+            return null;
+        }
+        const frame = &self.frames[self.depth - 1];
+        const parent = &self.frames[self.depth - 2];
+        const gct = self.trace.findMatchingGlueTrace(
+            proto,
+            post_pc,
+            parent.closure.proto,
+            @intCast(parent.pc),
+            frame.ret_dest,
+            frame.ret_count,
+        ) orelse {
+            self.trace.glue_stats.declines.caller_mismatch +|= 1;
+            return null;
+        };
+        const gm = gct.code.glue.?;
+        if (frame.ctl.protect != .none or frame.ctl.cont != .none or parent.ctl.protect != .none or self.reg_top_pending) {
+            self.trace.glue_stats.declines.frame_ctl +|= 1;
+            return null;
+        }
+        if (frame.base != parent.base + gm.caller_base_shift) {
+            self.trace.glue_stats.declines.adjacency +|= 1;
+            return null;
+        }
+        if (self.open_upvalue_ceiling > frame.base) {
+            self.trace.glue_stats.declines.open_upval +|= 1;
+            return null;
+        }
+        if (gm.call != null and self.next_call_seq == std.math.maxInt(u64)) {
+            self.trace.glue_stats.declines.call_seq +|= 1;
+            return null;
+        }
+        if (!safe_to_arm and gct.code.alloc_bound > 0) {
+            self.trace.glue_stats.declines.blackout +|= 1;
+            return null;
+        }
+        if (gct.code.requires_unicode_pin) std.debug.assert(self.unicode_version_pinned);
+        const slot_bound: usize = @max(
+            @as(usize, gm.caller_base_shift) + proto.num_registers,
+            @as(usize, gm.flushLimit()),
+        );
+        if (parent.base + slot_bound > self.regCapacity()) {
+            self.trace.glue_stats.declines.capacity +|= 1;
+            return null;
+        }
+        return .{ .gct = gct, .slot_bound = slot_bound };
+    }
+
+    /// Execute `gct` on tier 1a once the callee slab is already coherent at
+    /// `post_pc`, performing the net frame motion on `.link` and returning
+    /// `.resume_frame_motion` (or `.resume_tier0 = post_pc` on any decline).
+    fn execGlueFlushed(self: *Vm, gct: *trace.Trace, slot_bound: usize, proto: *const Proto, post_pc: u32) EntryDirective {
+        const frame = &self.frames[self.depth - 1];
+        const parent = &self.frames[self.depth - 2];
+        const gm = gct.code.glue.?;
+        const glue_narrow = self.frameWindow(parent.base, slot_bound);
+        var nat_elig = true;
+        const glue_regs = self.seedTraceInputs(&gct.code, parent.base, frame.closure, proto, glue_narrow, &nat_elig) orelse {
+            self.trace.glue_stats.declines.seed +|= 1;
+            return .{ .resume_tier0 = post_pc };
+        };
+        if (!gct.code.matchesFingerprint(glue_regs)) {
+            self.trace.glue_stats.declines.fingerprint +|= 1;
+            return .{ .resume_tier0 = post_pc };
+        }
+        const mark = self.trace.valuesMark();
+        const gbuf = self.trace.valuesPush(gct.code.instrs.len) catch return .{ .resume_tier0 = post_pc };
+        defer self.trace.valuesRelease(mark);
+        self.trace.glue_stats.runs +|= 1;
+        const gres = irinterp.executeCtx(.{ .heap = self.heap }, &gct.code, glue_regs, gbuf);
+        if (gres.exit_instr >= gct.code.instrs.len or gct.code.instrs[gres.exit_instr].op != .link) {
+            self.trace.glue_stats.declines.guard_exit +|= 1;
+            return .{ .resume_tier0 = post_pc };
+        }
+        gct.hit_count +|= 1;
+        self.trace.glue_stats.hits +|= 1;
+        const target_pc: usize = @intCast(gct.code.instrs[gres.exit_instr].aux);
+        if (self.trace.regionProfitCount() != 0)
+            self.trace.dropRegionActivation(frame.call_seq);
+        if (gm.call) |gcall| {
+            const new_cl = Closure.fromHeader(self.regGet(parent.base + gcall.callee_slot).asHeap());
+            std.debug.assert(new_cl.proto == gm.target_proto);
+            parent.pc = gcall.call_pc + 1;
+            const new_seq = self.next_call_seq;
+            self.next_call_seq = new_seq + 1;
+            const new_base = parent.base + gm.caller_base_shift;
+            const new_code = self.closureCode(new_cl, gm.target_proto);
+            frame.* = .{
+                .closure = new_cl,
+                .call_seq = new_seq,
+                .base = new_base,
+                .pc = target_pc,
+                .ret_dest = gcall.ret_dest,
+                .ret_count = gcall.ret_count,
+                .varargs_base = 0,
+                .varargs_count = 0,
+                .code_cache = new_code,
+                .code_cache_gen = self.trace.registry.entry_registry.image_gen,
+            };
+            self.stack_top = new_base + gm.target_proto.num_registers;
+            self.trace.tickCallEntry();
+            return .{ .resume_frame_motion = target_pc };
+        } else {
+            self.depth -= 1;
+            self.stack_top = parent.base + gm.caller_proto.num_registers;
+            return .{ .resume_frame_motion = target_pc };
+        }
+    }
+
+    /// Doc 87 Phase 1: execute a committed Shape A glue trace on tier 1a from
+    /// a productive numeric-`for` loop-done exit (flushing the final iteration
+    /// first).
+    noinline fn tryRunGlueTier1a(
+        self: *Vm,
+        final: *const trace.Trace,
+        result: trace_exec.ExecResult,
+        proto: *const Proto,
+        callee_regs: RegWindow,
+        buf: []Value,
+        safe_to_arm: bool,
+    ) ?EntryDirective {
+        if (!final.code.isNumericForLoopDoneGuard(result.exit_instr)) return null;
+        const post_pc = trace.guardExitPc(final.code.instrs[result.exit_instr]) orelse return null;
+        const sel = self.selectRunnableGlue(proto, post_pc, safe_to_arm) orelse return null;
+        if (!irinterp.flushNumericForLoopDone(&final.code, callee_regs, buf, result.exit_instr)) return null;
+        return self.execGlueFlushed(sel.gct, sel.slot_bound, proto, post_pc);
+    }
+
+    /// Doc 87 Phase 1: handle a `ChainResult.glue_exit` (where `runLinkedBurst`
+    /// already flushed the exiting loop's final iteration so the slab is
+    /// coherent at `ge.post_pc`). Runs a matching glue trace on tier 1a or arms
+    /// one if none exists for this caller.
+    noinline fn finishChainGlueExit(
+        self: *Vm,
+        comptime mode: ExecMode,
+        comptime tier: trace.ChainTier,
+        chain: trace.ChainResult,
+        proto: *const Proto,
+        safe_to_arm: bool,
+        fallback_pc: usize,
+    ) EntryDirective {
+        if (chain.glue_exit) |ge| {
+            if (tier == .ir) {
+                if (self.selectRunnableGlue(proto, ge.post_pc, safe_to_arm)) |sel| {
+                    return self.execGlueFlushed(sel.gct, sel.slot_bound, proto, ge.post_pc);
+                }
+            }
+            if (self.trace.pending_exit_anchor == null) {
+                self.maybeArmGlueHere(ge.trace, ge.exit_instr, proto);
+                if (self.trace.pending_exit_anchor != null and mode == .fast)
+                    return .{ .switch_mode_at = ge.post_pc };
+            }
+        }
+        return .{ .resume_tier0 = fallback_pc };
+    }
+
     fn enterLoopLane(
         self: *Vm,
         comptime mode: ExecMode,
@@ -9519,6 +9725,7 @@ pub const Vm = struct {
         ts.dbg("receipt: pc={d} t={d} link_mode={} local={d} exit={d} ledger_len={d} completed={d}", .{ ct.code.anchor.pc, ct.id, false, local_done, ei, nr.ledger_len, nr.completed });
         ts.onSideExitReceipt(ct, local_done, ei, 1, .deferred, .entered);
         ts.maybeArmContinuation(ct, ei, proto);
+        if (ts.pending_exit_anchor == null) self.maybeArmGlueHere(ct, ei, proto);
         // Tier 0 resumes at the header and replays the final trip. A
         // continuation recording that just armed starts from a `.full`
         // prologue; otherwise `.full` drops to `.fast` once nothing holds
@@ -10757,8 +10964,11 @@ pub const Vm = struct {
                 st.frame.pc = rpc;
                 return .switch_mode;
             },
-            // Doc 44 D11: only head pages emit the push epilogue.
-            .resume_frame_motion => @panic("native frame motion from a loop-anchor entry"),
+            // Doc 87: glue link moved frames from a loop-anchor entry.
+            .resume_frame_motion => |rpc| {
+                reloadTopFrame(st);
+                return dispatchTail(mode, st, rpc, vm);
+            },
             // Doc 77 §8: only one-shot recordings close at a return.
             .resume_closed_ret, .resume_frame_motion_closed_ret => @panic("return terminal from a loop-anchor entry"),
             // Doc 45 D5: park the precise effect error at its
@@ -10844,8 +11054,11 @@ pub const Vm = struct {
                         st.frame.pc = rpc;
                         return .switch_mode;
                     },
-                    // Doc 44 D11: only head pages emit the push epilogue.
-                    .resume_frame_motion => @panic("native frame motion from a loop-anchor entry"),
+                    // Doc 87: glue link moved frames from a loop-anchor entry.
+                    .resume_frame_motion => |rpc| {
+                        reloadTopFrame(st);
+                        return dispatchTail(mode, st, rpc, vm);
+                    },
                     // Doc 77 §8: only one-shot recordings close at a return.
                     .resume_closed_ret, .resume_frame_motion_closed_ret => @panic("return terminal from a loop-anchor entry"),
                     // Doc 45 D5: park the precise effect error at its
@@ -13071,7 +13284,7 @@ pub const Vm = struct {
                     // Phase-1 install, or the first clone of this proto's
                     // image).
                     self.trace.drainEntryPatchWork();
-                    if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
+                    if (directive != .resume_frame_motion and self.trace.registry.entry_registry.image_gen != st.code_gen) {
                         st.code = self.cachedCodeFor(st.frame, proto);
                         st.code_gen = self.trace.registry.entry_registry.image_gen;
                     }
@@ -13084,8 +13297,11 @@ pub const Vm = struct {
                             return .{ .dispatch_at = npc };
                         },
                         .switch_mode_at => |npc| return .{ .switch_mode_at = npc },
-                        // Doc 44 D11: only head pages emit the push epilogue.
-                        .resume_frame_motion => @panic("native frame motion from a loop-anchor entry"),
+                        // Doc 87: glue link moved frames from a loop-anchor entry.
+                        .resume_frame_motion => |rpc| {
+                            reloadTopFrame(st);
+                            return .{ .dispatch_at = rpc };
+                        },
                         // Doc 77 §8: only one-shot recordings close at a return.
                         .resume_closed_ret, .resume_frame_motion_closed_ret => @panic("return terminal from a loop-anchor entry"),
                         // Doc 45 D5: relay the precise effect error to the
@@ -15038,4 +15254,5 @@ test {
     _ = @import("interp_nest_test.zig");
     _ = @import("interp_bool_test.zig");
     _ = @import("interp_template_test.zig");
+    _ = @import("interp_glue_test.zig");
 }

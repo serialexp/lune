@@ -6,7 +6,7 @@ silent regions, Q4 v1 = `1R1C` (incl. `RBBC`) + `1R0C` + fixed-callee
 dynamic returns (`return f(...)`), `--glue-census` available in all
 builds behind its runtime flag, `min_useful = 8` kept until revisited
 after doc 87. Phase 0 (glue census), seam trim (§5.6), and §11 source
-review landed; Phase 1 next.
+review, and Phase 1 (cross-frame glue recording, finalization, tier-1a execution, and `--jit-stats` counters) landed; Phase 2 next.
 Owner: Bart
 Last updated: 2026-12-08
 
@@ -65,15 +65,22 @@ inside them is checked.
 - [x] **`--glue-census` in all builds** (Bart, 2026-12-08): moved behind
   the runtime `trace.glue != null` check in every build (`just glue-census`
   uses ReleaseFast directly; `trace_glue_census_test.zig` runs in `just test`).
+- [x] **Phase 1 — cross-frame glue recording, finalization, tier-1a execution,
+  and `--jit-stats` counters** (2026-12-08): `TraceKind.glue` + `GlueMeta` +
+  `LinkKind.glue_pop`/`glue_call` + `InputKind.caller_upvalue`, caller-base
+  slot addressing with synthetic seed slot shifting when target callee is wider,
+  bounded `continuationReachesReturn` + `callerReachesGlueTarget` gates,
+  iteration-closing `.link` continuation loop-done seeds, fixed-callee dynamic
+  `return f(...)` support, tier-1a execution (`selectRunnableGlue`/`execGlueFlushed`),
+  `glue (doc 87):` `--jit-stats` counters, and 10 parity/counter tests in
+  `src/interp_glue_test.zig` (`just test`, `-Djit-debug`, `just hashgate`
+  207/207 ReleaseFast + Debug).
 
 ### Outstanding
 - [ ] **Seam, left open** (§5.6 follow-up, "What the trim leaves"): a
   lean arm for the exits of `while`, `repeat` and generic `for` loops,
   and whether the patched entry's bar of 8 iterations should move now
-  that an entry is cheaper. Neither blocks Phase 1.
-- [ ] **Phase 1 — a recording that starts at a loop's exit and leaves the
-  function.** With its `--jit-stats` counters: glue wants and recordings,
-  and declines by reason.
+  that an entry is cheaper. Neither blocks Phase 2.
 - [ ] **Phase 2 — the join runs, with the runtime moving the frames.**
   With its counters: arms and hits.
 - [ ] **Phase 3 — the frames move in machine code.**

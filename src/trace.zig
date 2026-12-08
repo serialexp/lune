@@ -306,6 +306,11 @@ pub const ChainResult = struct {
     /// is already charged. The dispatcher runs the routing half of the
     /// exit-side consumer for it (chain, bind, arm, or ask for a recording).
     exit_side: ?ExitSideTerminal = null,
+    /// Doc 87 Phase 1: when a linked burst ends on a numeric-`for` loop-done
+    /// exit with no same-proto continuation, report the exiting trace and guard
+    /// so the dispatcher can arm or run a Shape A glue trace (slab is already
+    /// coherent at `post_pc`!).
+    glue_exit: ?struct { trace: *const Trace, exit_instr: u32, post_pc: u32 } = null,
 };
 
 /// Doc 64 §10 step 2 (2d): a given-up exit waiting for a trace to commit at
@@ -939,6 +944,53 @@ pub inline fn cycleDelta(now: u64, prev: u64) u64 {
 pub const LleaveState = struct {
     count: u32 = 0,
     retry_at_count: u32 = 0,
+};
+
+/// Doc 87 Phase 1: Shape A cross-frame glue recording context for
+/// `pending_exit_anchor`. Set by `maybeArmGlue`, consumed by
+/// `maybeStartContinuationWithSeq`, and cleared whenever
+/// `setPendingExitAnchor(null)` runs.
+pub const PendingGlue = struct {
+    caller_proto: *const Proto,
+    caller_resume_pc: u32,
+    caller_base_shift: u16,
+    ret_dest: u16,
+    ret_count: u16,
+    callee_call_seq: u64,
+};
+
+/// Doc 87 Phase 1: live caller/callee frame facts passed from tier-0 to
+/// `maybeArmGlue` at a numeric-`for` loop-done exit.
+pub const GlueArmCtx = struct {
+    caller_proto: *const Proto,
+    caller_resume_pc: u32,
+    caller_base: usize,
+    callee_base: usize,
+    callee_call_seq: u64,
+    ret_dest: u16,
+    ret_count: u16,
+    frame_ctl_ok: bool,
+    open_upvals: bool,
+};
+
+/// Doc 87 Phase 1: `--jit-stats` counters for Shape A glue traces.
+pub const GlueStats = struct {
+    wants: u64 = 0,
+    recordings: u64 = 0,
+    runs: u64 = 0,
+    hits: u64 = 0,
+    declines: struct {
+        caller_mismatch: u64 = 0,
+        adjacency: u64 = 0,
+        open_upval: u64 = 0,
+        frame_ctl: u64 = 0,
+        capacity: u64 = 0,
+        call_seq: u64 = 0,
+        fingerprint: u64 = 0,
+        seed: u64 = 0,
+        guard_exit: u64 = 0,
+        blackout: u64 = 0,
+    } = .{},
 };
 
 pub const TraceState = struct {
@@ -1763,6 +1815,9 @@ pub const TraceState = struct {
     /// Transferred to `Recorder.side_src` by `maybeStartContinuation` (so
     /// the commit can bind the exit) and cleared with `pending_exit_anchor`.
     pending_exit_src: ?ExitKey = null,
+    pending_glue: ?PendingGlue = null,
+    glue_stats: GlueStats = .{},
+    rec_ret_has_open_upvals: bool = false,
     /// **Coherent-state chaining (doc 16, Phase 2).** When non-null, a
     /// branch-guard at this outer-header anchor has gone hot: the next such exit
     /// should arm an *immediate* replay of the current (prime) iteration — recording
@@ -2635,6 +2690,10 @@ pub const TraceState = struct {
             // candidates, so no precise trace is `.link`-tailed — but the
             // doc requires the predicate at BOTH arm and dispatch.
             if (t.code.deopt_mode == .precise) continue;
+            // Doc 87 Phase 1: cross-frame glue traces carry caller-base slots
+            // and move frames at `.link`; single-proto continuation selectors
+            // must never treat them as same-frame continuations.
+            if (t.code.isGlue()) continue;
             // B-iv.3 (doc 22 §B.5): seeded continuations are selectable — the
             // tier-1a seams seed via §B.3 and a native page seeds itself at
             // entry (§B.4 prologue), declining cleanly through the B-iv.2
@@ -2678,6 +2737,7 @@ pub const TraceState = struct {
             if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .link) continue;
             // Doc 45 D6 (P2): no links INTO a precise page (see findLinkTrace).
             if (t.code.deopt_mode == .precise) continue;
+            if (t.code.isGlue()) continue;
             var pos: usize = n;
             for (buf[0..n], 0..) |p, idx| {
                 if (t.hit_count > p.hit_count or (t.hit_count == p.hit_count and t.id < p.id)) {
@@ -3195,7 +3255,11 @@ pub const TraceState = struct {
     pub const hasNativeLoopDoneLink = trace_link_mod.hasNativeLoopDoneLink;
     pub const computeNativeLoopDoneLink = trace_link_mod.computeNativeLoopDoneLink;
     pub const maybeArmContinuation = trace_link_mod.maybeArmContinuation;
+    pub const maybeArmGlue = trace_link_mod.maybeArmGlue;
     pub const maybeStartContinuation = trace_link_mod.maybeStartContinuation;
+    pub const maybeStartContinuationWithSeq = trace_link_mod.maybeStartContinuationWithSeq;
+    pub const findMatchingGlueTrace = trace_link_mod.findMatchingGlueTrace;
+    pub const hasAnyGlueTraceAt = trace_link_mod.hasAnyGlueTraceAt;
     pub const maybeStartReplaySide = trace_link_mod.maybeStartReplaySide;
     pub const clearPendingExitAnchor = trace_link_mod.clearPendingExitAnchor;
     pub const noteTakenExit = trace_link_mod.noteTakenExit;
@@ -3487,6 +3551,7 @@ pub const TraceState = struct {
     // The six pending-field setters: payload and bit always written together.
     pub inline fn setPendingExitAnchor(self: *TraceState, v: ?AnchorKey) void {
         self.pending_exit_anchor = v;
+        if (v == null) self.pending_glue = null;
         self.setFastBit(FastBit.exit_anchor, v != null);
     }
     pub inline fn setPendingReplayAnchor(self: *TraceState, v: ?AnchorKey) void {
@@ -3848,6 +3913,7 @@ pub const TraceState = struct {
     /// instruction belongs to the next iteration, not the one being committed.
     pub fn maybeCloseAtAnchor(self: *TraceState, proto: *const Proto, cur_pc: u32, regs: RegWindow) void {
         if (!self.rec.active or self.rec.instrs.items.len == 0) return;
+        if (self.rec.kind == .glue) return;
         if (self.rec.anchor.proto == proto and self.rec.anchor.pc == cur_pc) {
             self.closeTrace(regs);
         }
@@ -3888,7 +3954,7 @@ pub const TraceState = struct {
                     return;
                 }
             }
-            if (self.rec.anchor.proto == proto and self.rec.anchor.pc == target_pc) {
+            if (self.rec.kind != .glue and self.rec.anchor.proto == proto and self.rec.anchor.pc == target_pc) {
                 self.closeTrace(regs);
             }
             return;
@@ -3995,7 +4061,7 @@ pub const TraceState = struct {
             @intCast(target_i)
         else
             null;
-        self.rec.context = .{ .heap = self.rec_heap, .upval_open = self.rec_upval_open, .globals_header = self.rec_globals_header, .upval_cell = self.rec_upval_cell };
+        self.rec.context = .{ .heap = self.rec_heap, .upval_open = self.rec_upval_open, .globals_header = self.rec_globals_header, .upval_cell = self.rec_upval_cell, .ret_has_open_upvals = self.rec_ret_has_open_upvals };
         if (instr.op == .call and trace_recorder_mod.isOneShotKind(self.rec.kind)) {
             const callee = regs.get(instr.a);
             if (callee.isHeap() and callee.heapType() == .native)
@@ -4703,6 +4769,21 @@ pub const TraceState = struct {
             self.gpa.free(t.exit_side_entry);
         };
         try self.registry.publish(t);
+        if (t.code.isGlue()) {
+            self.glue_stats.recordings +|= 1;
+            if (t.code.glue) |gm| {
+                self.dbg("glue-commit: trace={d} anchor={s}:{d} caller={s}:{d} target={s}:{d} call={}", .{
+                    t.id,
+                    t.code.anchor.proto.name,
+                    t.code.anchor.pc,
+                    gm.caller_proto.name,
+                    gm.caller_resume_pc,
+                    gm.target_proto.name,
+                    t.code.instrs[t.code.instrs.len - 1].aux,
+                    gm.call != null,
+                });
+            }
+        }
         // Doc 84 §4.1: a published trace's marks are exact (linking left
         // them at the conservative "unknown").
         t.anchor_penalty = self.penalty.contains(t.code.anchor);
@@ -4812,7 +4893,17 @@ pub const writeIrInstr = trace_ir.writeIrInstr;
 /// Disassemble a whole trace: header + entry slots + numbered IR (the slot-bound
 /// `phi` rows are the loop-carried writebacks that `exit_stores` used to list).
 pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
-    try w.print("trace {s}:{d}  entry=[", .{ t.code.anchor.proto.name, t.code.anchor.pc });
+    try w.print("trace {s}:{d}", .{ t.code.anchor.proto.name, t.code.anchor.pc });
+    if (t.code.glue) |gm| {
+        try w.print("  [glue caller={s}:{d} shift={d} -> {s} {s}]", .{
+            gm.caller_proto.name,
+            gm.caller_resume_pc,
+            gm.caller_base_shift,
+            gm.target_proto.name,
+            if (gm.call != null) "1R1C" else "1R0C",
+        });
+    }
+    try w.writeAll("  entry=[");
     for (t.code.entry_slots, 0..) |s, i| {
         if (i != 0) try w.writeAll(" ");
         try w.print("r{d}", .{s});
@@ -4958,6 +5049,15 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
     try w.print("    frame links:          ret-cont arms={d} hits={d}; call-head arms={d} hits={d}\n", .{ ts.ret_cont_link_arms, ts.ret_cont_link_hits, ts.call_head_link_arms, ts.call_head_link_hits });
     try w.print("    rowless sibling hits: {d} (doc 54 P2 amendment hops)\n", .{ts.sibling_link_hits});
     try w.print("    link arms:            native={d} source={d} loopdone={d} bridge={d}\n", .{ ts.native_link_arms, ts.native_source_link_arms, ts.native_loopdone_link_arms, ts.native_region_bridge_arms });
+    if (ts.glue_stats.wants != 0 or ts.glue_stats.recordings != 0 or ts.glue_stats.runs != 0) {
+        const gs = ts.glue_stats;
+        const gd = gs.declines;
+        try w.print("    glue (doc 87):        wants={d} recordings={d} runs={d} hits={d} declines(caller={d} adj={d} upv={d} ctl={d} cap={d} seq={d} fp={d} seed={d} guard={d} blk={d})\n", .{
+            gs.wants, gs.recordings, gs.runs, gs.hits,
+            gd.caller_mismatch, gd.adjacency, gd.open_upval, gd.frame_ctl,
+            gd.capacity, gd.call_seq, gd.fingerprint, gd.seed, gd.guard_exit, gd.blackout,
+        });
+    }
     try w.print("    bridge arm attempts:  {d} (pipeline runs; vs {d} arms)\n", .{ ts.native_region_bridge_arm_attempts, ts.native_region_bridge_arms });
     {
         // Doc 67 P0: per arm kind, the arms a proven entry could have taken,

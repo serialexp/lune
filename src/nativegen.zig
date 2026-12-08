@@ -212,6 +212,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // A well-formed native-able trace is non-empty and ends in a terminal `loop`,
     // `link`, or `terminal` (doc 44 head close). Re-checked here because
     // `assertWellFormed` is gone in release builds (never trust the IR).
+    if (t.isGlue()) return null;
     if (n == 0 or n > 0xFFFF) return null;
     const terminal = t.instrs[n - 1].op;
     if (terminal != .loop and terminal != .link and terminal != .terminal) return null;

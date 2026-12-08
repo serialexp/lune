@@ -515,6 +515,62 @@ pub fn continuationReachesEnclosingBackEdge(proto: *const Proto, start_pc: u32, 
     return false;
 }
 
+/// Doc 87 Phase 1: whether a glue recording started at `start_pc` (past a
+/// numeric `for` loop that has no enclosing back-edge) can reach a `ret`
+/// within the same bounded 128-instruction forward scan.
+pub fn continuationReachesReturn(proto: *const Proto, start_pc: u32) bool {
+    const scan_limit: usize = @min(proto.code.len, @as(usize, @intCast(start_pc)) + 128);
+    var pc: usize = @intCast(start_pc);
+    while (pc < scan_limit) : (pc += 1) {
+        switch (proto.code[pc].op) {
+            .ret => return true,
+            .ret_close, .halt => return false,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Doc 87 Phase 1: whether `caller_proto`'s bytecode starting at
+/// `caller_resume_pc` can reach a v1 glue target (`for_prep`, `for_loop`,
+/// `jfor_loop`, `call`, or an enclosing loop back-edge) before an unconditional
+/// `ret`/`ret_close`/`halt`. Prevents arming doomed 2-return glue recordings
+/// (e.g. a thin wrapper or a `ret_close` frame) that would only abort at the
+/// caller's return and starve the caller's own `.cont` continuation.
+pub fn callerReachesGlueTarget(caller_proto: *const Proto, caller_resume_pc: u32) bool {
+    const start: usize = @intCast(caller_resume_pc);
+    const scan_limit: usize = @min(caller_proto.code.len, start + 128);
+    var pc: usize = start;
+    var furthest_skip: usize = 0;
+    while (pc < scan_limit) : (pc += 1) {
+        const ins = caller_proto.code[pc];
+        switch (ins.op) {
+            .for_prep, .for_loop, .jfor_loop, .call => return true,
+            .jmp => {
+                const target = @as(i64, @intCast(pc)) + 1 + ins.aux;
+                if (target < @as(i64, @intCast(pc)) and target <= @as(i64, @intCast(start))) return true;
+                if (target > @as(i64, @intCast(pc))) {
+                    const t: usize = @intCast(target);
+                    if (t > furthest_skip) furthest_skip = t;
+                }
+            },
+            .ret, .ret_close, .halt => {
+                if (pc >= furthest_skip) return false;
+            },
+            else => {
+                if (bytecode.condBranchOf(ins, pc)) |cb| {
+                    if (cb.target < @as(i64, @intCast(pc)) and cb.target <= @as(i64, @intCast(start))) return true;
+                    if (cb.target > @as(i64, @intCast(pc))) {
+                        const t: usize = @intCast(cb.target);
+                        if (t > furthest_skip) furthest_skip = t;
+                    }
+                }
+            },
+        }
+    }
+    return false;
+}
+
 /// Fill every exit's verdict and resume pc into `facts` (one entry per
 /// instruction), once, at commit, for `TraceCode.buildExitFacts`. Cost:
 /// O(n + proto code + g·s) for n instructions, g side-exit guards and s

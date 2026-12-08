@@ -1009,6 +1009,13 @@ pub const LinkKind = enum(u16) {
     /// burst counts it as a completed iteration, exactly as it counts an
     /// inner loop-done.
     enclosing_iteration = 1,
+    /// Doc 87 Phase 1 (1R0C): Shape A glue trace returning from a callee loop
+    /// directly into a traced loop of its caller. Net frame motion: pop 1.
+    glue_pop = 2,
+    /// Doc 87 Phase 1 (1R1C): Shape A glue trace returning from a callee loop
+    /// into its caller, calling a new callee, and entering that callee's loop.
+    /// Net frame motion: pop 1 + push 1 (rewrite top frame).
+    glue_call = 3,
 };
 
 /// Doc 44: what a `.terminal` hands back to tier-0 (rides `terminal.a`).
@@ -1386,6 +1393,8 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .link => switch (@as(LinkKind, @enumFromInt(ins.a))) {
             .inner_root => try w.print("-> {d}", .{ins.aux}),
             .enclosing_iteration => try w.print("-> {d} (iteration)", .{ins.aux}),
+            .glue_pop => try w.print("-> {d} (glue pop)", .{ins.aux}),
+            .glue_call => try w.print("-> {d} (glue call)", .{ins.aux}),
         },
         // `.terminal` (doc 44): one-shot close; kind tag + resume pc.
         .terminal => {

@@ -346,6 +346,7 @@ pub fn driveChain(
         // are only ever entered through `enterSelectedTrace`, whose
         // dedicated arms own their exits.
         if (sct.code.deopt_mode == .precise) continue;
+        if (sct.code.isGlue()) continue;
         // Doc 26 D1 tripwire, chain half: see `enterSelectedTrace`.
         if (sct.code.requires_unicode_pin) std.debug.assert(unicode_pinned);
         const is_link = sct.code.instrs.len != 0 and sct.code.instrs[sct.code.instrs.len - 1].op == .link;
@@ -379,6 +380,7 @@ pub fn driveChain(
         var flushed_resume_pc: ?u32 = null;
         var sresult: trace_exec.ExecResult = undefined;
         var snt: *const nativegen.CompiledTrace = undefined;
+        var ir_sbuf: ?[]Value = null;
         if (tier == .native_only) {
             snt = self.nativeFor(sct) orelse return .{ .completed = 0, .resume_pc = walk_pc };
             flushed_resume_pc = walk_pc;
@@ -520,6 +522,7 @@ pub fn driveChain(
             }
         } else {
             const sbuf = self.valuesPush(sct.code.instrs.len) catch continue;
+            ir_sbuf = sbuf;
             if (loop_done_values) |vals| {
                 if (!irinterp.flushNumericForLoopDone(&failed.code, regs, vals, exit_instr)) return null;
                 flushed_resume_pc = walk_pc;
@@ -594,6 +597,27 @@ pub fn driveChain(
         // not at `driveChain`'s head (measured: "not a completed link run",
         // sct=cont). Arm-only; the receipt/steering below is unaffected.
         if (tier == .native_only) self.maybeArmCompositeExit(sct, sresult.exit_instr, safe_to_arm);
+        // Doc 87 Phase 1: an iteration-closing `.link` continuation that hits
+        // its own closing `for_loop` guard on the final iteration (e.g. an
+        // exit-side branch trace like `resident_alternate` / `scimark-fft` /
+        // `records_script`) can flush to the post-loop PC and hand off to a
+        // glue trace or arm one, rather than dropping back to tier-0 at `P`.
+        if (tier == .ir and is_link and sct.code.linkClosesIteration() and
+            sresult.exit_reason == .normal and sct.code.isGlueSeed(sresult.exit_instr))
+        {
+            if (ir_sbuf) |sbuf| {
+                if (guardExitPc(sct.code.instrs[sresult.exit_instr])) |post_pc| {
+                    if (irinterp.flushNumericForLoopDone(&sct.code, regs, sbuf, sresult.exit_instr)) {
+                        self.onSideExitReceipt(sct, 1, sresult.exit_instr, 1, .deferred, .entered);
+                        return .{
+                            .completed = 1,
+                            .resume_pc = post_pc,
+                            .glue_exit = .{ .trace = sct, .exit_instr = sresult.exit_instr, .post_pc = post_pc },
+                        };
+                    }
+                }
+            }
+        }
         if (flushed_resume_pc) |target_pc| {
             self.onSideExitReceipt(sct, 0, sresult.exit_instr, 0, .deferred, if (sresult.exit_reason == .prologue_fail) .entry_refusal else .entered);
             // Doc 56 §4.8.3 R2 (G1): at an exit-side resume pc, a candidate
@@ -3142,7 +3166,11 @@ pub fn driveBurstCore(
             if (current_link.code.anchor.pc != post_pc) {
                 const cont = self.findLinkTrace(proto, post_pc) orelse {
                     self.onSideExitReceipt(inner, if (inner_local > 0) inner_local else 1, iresult.exit_instr, 1, .deferred, .entered);
-                    return .{ .completed = linked_completed + 1, .resume_pc = post_pc };
+                    return .{
+                        .completed = linked_completed + 1,
+                        .resume_pc = post_pc,
+                        .glue_exit = .{ .trace = inner, .exit_instr = iresult.exit_instr, .post_pc = post_pc },
+                    };
                 };
                 if (tier == .native_only) {
                     snt = self.nativeFor(cont) orelse {
@@ -3329,6 +3357,20 @@ pub fn driveBurstCore(
             if (cresult.completed > 0) {
                 self.onSideExitReceipt(current_link, cresult.completed, cresult.exit_instr, cresult.completed, .deferred, .entered);
                 return .{ .completed = linked_completed + cresult.completed, .resume_pc = resume_pc };
+            }
+            if (cresult.exit_reason == .normal and current_link.code.linkClosesIteration() and
+                current_link.code.isGlueSeed(cresult.exit_instr))
+            {
+                if (guardExitPc(current_link.code.instrs[cresult.exit_instr])) |post_pc| {
+                    if (irinterp.flushNumericForLoopDone(&current_link.code, regs, cbuf, cresult.exit_instr)) {
+                        self.onSideExitReceipt(current_link, 1, cresult.exit_instr, 1, .deferred, .entered);
+                        return .{
+                            .completed = linked_completed + 1,
+                            .resume_pc = post_pc,
+                            .glue_exit = .{ .trace = current_link, .exit_instr = cresult.exit_instr, .post_pc = post_pc },
+                        };
+                    }
+                }
             }
             _ = self.accountRegionProfit(
                 if (cresult.exit_instr < current_link.code.instrs.len)

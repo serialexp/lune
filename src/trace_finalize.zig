@@ -67,6 +67,9 @@ pub const PHI_LIVE_WORDS = (std.math.maxInt(u16) + 64) / 64;
 /// finalize's filter through this and `phiWritebackKept`.
 pub fn phiLiveRow(rec: anytype, buf: *[PHI_LIVE_WORDS]u64) ?[]const u64 {
     if (rec.terminal_close != null) return null;
+    if (@hasField(@TypeOf(rec.*), "glue_meta")) {
+        if (rec.glue_meta != null) return null;
+    }
     const proto = rec.anchor.proto;
     if (!proto.maskable) return null;
     const live = &proto.reg_live;
@@ -157,13 +160,59 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             .ord = ps.ord,
         });
     }
+    const glue_meta: ?code_mod.GlueMeta = if (@hasField(@TypeOf(rec.*), "glue_meta")) rec.glue_meta else null;
+    const flush_limit: usize = if (glue_meta) |gm| gm.flushLimit() else rec.anchor_num_registers;
+    const slot_bound: usize = @max(@as(usize, rec.anchor_num_registers), flush_limit);
+    // Doc 87 Phase 1: when a 1R1C glue trace's new callee is wider than the old
+    // callee, shift synthetic seed slots (`>= anchor_num_registers`, never
+    // in-window `upvalue_slot_alias` slots) above `slot_bound` so entry seeds
+    // and new-callee φ writebacks are strictly disjoint.
+    if (glue_meta != null and slot_bound > rec.anchor_num_registers and rec.input_seeds.items.len != 0) {
+        const delta: u16 = @intCast(slot_bound - rec.anchor_num_registers);
+        const orig_limit: u16 = rec.anchor_num_registers;
+        for (rec.input_seeds.items) |*seed| {
+            if (seed.kind != .upvalue_slot_alias and seed.slot >= orig_limit) seed.slot += delta;
+            if (seed.callee_slot >= orig_limit) seed.callee_slot += delta;
+            if (seed.table_reg >= orig_limit) seed.table_reg += delta;
+        }
+        for (rec.instrs.items) |*ins| {
+            if ((ins.op == .slot_load or ins.op == .uref) and ins.aux >= orig_limit) {
+                ins.aux += delta;
+            }
+        }
+        for (rec.entry_slots.items) |*es| {
+            if (es.* >= orig_limit) es.* += delta;
+        }
+    }
+
     // Dead-at-every-resume slots get no φ (doc 61 §5, `phiLiveRow`).
     var live_buf: [PHI_LIVE_WORDS]u64 = undefined;
     const live = phiLiveRow(rec, &live_buf);
+    var glue_caller_live: ?[]const u64 = null;
+    if (glue_meta) |gm| {
+        const cp = gm.caller_proto;
+        if (cp.maskable and cp.reg_live.available()) {
+            const rpc: u32 = if (gm.call) |gcall| gcall.call_pc + 1 else rec.link_target.?;
+            if (rpc < cp.code.len) {
+                const row = live_buf[0..cp.reg_live.words];
+                @memcpy(row, cp.reg_live.row(rpc));
+                glue_caller_live = row;
+            }
+        }
+    }
     for (rec.reg_map, 0..) |s, slot| {
         if (s.state != .def) continue;
-        if (slot >= rec.anchor_num_registers) continue;
-        if (!phiWritebackKept(rec, @intCast(slot), live)) continue;
+        if (slot >= flush_limit) continue;
+        if (glue_meta) |gm| {
+            if (slot < gm.caller_base_shift) {
+                const is_callee_slot = if (gm.call) |gcall| slot == gcall.callee_slot else false;
+                if (!is_callee_slot and !phiWritebackKept(rec, @intCast(slot), glue_caller_live)) continue;
+            }
+            // New-callee slots (`caller_base_shift .. flush_limit`) are ALL kept
+            // so the new callee's window initializes byte-identically to enterCallee.
+        } else {
+            if (!phiWritebackKept(rec, @intCast(slot), live)) continue;
+        }
         const steady_phi: Ref = if (rec.peel) |p| blk: {
             if (slot < p.slots.len) {
                 if (p.slots[slot].phi_ref) |pr| break :blk pr;
@@ -272,7 +321,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         &.{};
     errdefer if (src_by_ord_owned.len != 0) gpa.free(src_by_ord_owned);
 
-    assertWellFormed(fields.instrs, fields.consts.len, rec.anchor_num_registers, @as(usize, rec.anchor_num_registers) + rec.input_seeds.items.len, rec.precise);
+    assertWellFormed(fields.instrs, fields.consts.len, slot_bound, slot_bound + rec.input_seeds.items.len, rec.precise);
 
     var entry_guards: std.ArrayListUnmanaged(EntryGuard) = .empty;
     errdefer entry_guards.deinit(gpa);
@@ -467,6 +516,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         .exit_snapshots = if (exit_owned) |o| o.snapshots else &.{},
         .exit_snapshot_slots = if (exit_owned) |o| o.snapshot_slots else &.{},
         .exit_snap_by_ord = exit_by_ord,
+        .glue = glue_meta,
         .lane_pins = pins_owned,
     };
     // First: every classifier below asks it per guard.

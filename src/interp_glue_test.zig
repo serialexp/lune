@@ -1,0 +1,396 @@
+//! Doc 87 (joining loops across calls — Shape A glue traces): Phase 1 unit tests.
+//!
+//! Pins recording, finalization, tier-1a execution, walls, coarse deopt, and
+//! `--jit-stats` reporting across all Phase 1 shapes (`1R1C`, `RBBC`, `1R0C`,
+//! fixed-callee dynamic `return f(...)`, continuation loop-done seeds, caller
+//! upvalues, and wider-target synthetic seed slot shifting).
+
+const std = @import("std");
+const testing = std.testing;
+const interp = @import("interp.zig");
+const io = @import("io.zig");
+const trace = @import("trace.zig");
+const util = @import("interp_testutil.zig");
+
+const Vm = interp.Vm;
+const TraceMode = util.TraceMode;
+
+/// Run `source` across tier-0, tier-1a (`record_execute`), and tier-1b
+/// (`record_execute_native`), asserting identical stdout on every leg and
+/// invoking `inspect` on the tier-1a leg (and optionally native leg).
+fn expectParity(
+    source: [:0]const u8,
+    inspect: ?*const fn (*Vm, TraceMode) anyerror!void,
+) !void {
+    const gpa = testing.allocator;
+    var buf0: [4096]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, source, &w0, false, .off, .{});
+
+    for ([_]TraceMode{ .record_execute, .record_execute_native }) |mode| {
+        var buf_m: [4096]u8 = undefined;
+        var wm = io.Writer.fixed(&buf_m);
+        try util.runCapturedTuned(gpa, source, &wm, false, mode, .{
+            .hotloop = 4,
+            .inspect = inspect,
+        });
+        try testing.expectEqualStrings(w0.buffered(), wm.buffered());
+    }
+}
+
+test "doc 87 phase 1: 1R1C loop ring (RC + RBC) records and hits glue traces" {
+    const src =
+        \\local function f(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function g(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] * 2 end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 20 do a[i] = i end
+        \\local total = 0
+        \\for r = 1, 60 do
+        \\  total = total + f(a)
+        \\  total = total + g(a)
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 50);
+            try testing.expect(vm.trace.glue_stats.declines.guard_exit >= 1);
+            // Verify `--jit-stats` prints the `glue (doc 87):` line.
+            var buf: [8192]u8 = undefined;
+            var w = io.Writer.fixed(&buf);
+            try trace.writeJitStats(&w, &vm.trace, true);
+            try testing.expect(std.mem.indexOf(u8, w.buffered(), "glue (doc 87):") != null);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 1: 1R1C nested caller loops (RBBC) records and hits ring closer" {
+    const src =
+        \\local function h1(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function h2(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] + 1 end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local fs = { h1, h2 }
+        \\local total = 0
+        \\for round = 1, 30 do
+        \\  for k = 1, 2 do
+        \\    total = total + fs[k](a)
+        \\  end
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 30);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 1: 1R0C return straight into caller numeric for (for_prep and back-edge)" {
+    const src =
+        \\local function prep_helper(a, n)
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    a[i] = (a[i] or 0) + i
+        \\    s = s + a[i]
+        \\  end
+        \\  return s
+        \\end
+        \\local function driver_prep(a, n)
+        \\  local base = prep_helper(a, n)
+        \\  local sum = base
+        \\  for i = 1, n do
+        \\    sum = sum + a[i] * 2
+        \\  end
+        \\  return sum
+        \\end
+        \\local function driver_backedge(a, n)
+        \\  local total = 0
+        \\  for r = 1, 30 do
+        \\    total = total + prep_helper(a, n)
+        \\  end
+        \\  return total
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local acc = 0
+        \\for k = 1, 25 do
+        \\  acc = acc + driver_prep(a, 16)
+        \\end
+        \\acc = acc + driver_backedge(a, 16)
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            var saw_1r0c = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.glue) |gm| {
+                    if (gm.call == null) saw_1r0c = true;
+                }
+            }
+            try testing.expect(saw_1r0c);
+            try testing.expect(vm.trace.glue_stats.hits >= 15);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 1: fixed-callee dynamic return (return math.floor(...)) crosses glue" {
+    const src =
+        \\local function f(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return math.floor(s * 0.5)
+        \\end
+        \\local function g(a, x)
+        \\  local s = x
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i * 3 end
+        \\local total = 0
+        \\for r = 1, 40 do
+        \\  local v = f(a)
+        \\  total = total + g(a, v)
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 40);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 1: second caller of same helper mismatches pin and records sibling glue" {
+    const src =
+        \\local function helper(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function caller_a(a)
+        \\  local s = 0
+        \\  for r = 1, 30 do s = s + helper(a) end
+        \\  return s
+        \\end
+        \\local function caller_b(a)
+        \\  local s = 0
+        \\  for r = 1, 30 do s = s + helper(a) * 3 end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\print(caller_a(a) + caller_b(a))
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            // Both callers record their own caller-pinned glue at helper's post-loop PC.
+            var glue_count: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.isGlue()) glue_count += 1;
+            }
+            try testing.expect(glue_count >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 30);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 1: mid-glue guard failure coarse-deopts cleanly to post_pc" {
+    const src =
+        \\local function f(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function g(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] * 2 end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local total = 0
+        \\for r = 1, 60 do
+        \\  local v = f(a)
+        \\  if r == 45 then
+        \\    -- Guard fails mid-glue between f() and g() on round 45.
+        \\    total = total + v * 10
+        \\  else
+        \\    total = total + v
+        \\  end
+        \\  total = total + g(a)
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            try testing.expect(vm.trace.glue_stats.hits >= 40);
+            try testing.expect(vm.trace.glue_stats.declines.guard_exit >= 2);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 1: dynamic all_results call arg breaks adjacency wall safely" {
+    const src =
+        \\local function args2(a)
+        \\  return a, 1
+        \\end
+        \\local function f(a, k)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] + k end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local total = 0
+        \\for r = 1, 30 do
+        \\  -- Direct call establishes glue with normal adjacency.
+        \\  total = total + f(a, 1)
+        \\  -- Dynamic multret argument call may shift callee_base; wall must keep parity.
+        \\  total = total + f(args2(a))
+        \\end
+        \\print(total)
+    ;
+    try expectParity(src, null);
+}
+
+test "doc 87 phase 1: open upvalue in callee declines glue cleanly" {
+    const src =
+        \\local function f(a, capture)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  if capture then
+        \\    local fn = function() return s end
+        \\    return fn()
+        \\  end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local total = 0
+        \\for r = 1, 40 do
+        \\  total = total + f(a, r == 25)
+        \\end
+        \\print(total)
+    ;
+    try expectParity(src, null);
+}
+
+test "doc 87 phase 1: caller upvalue read and wider target callee synthetic seed shift" {
+    const src =
+        \\local scale = 7
+        \\local function small(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\-- Many locals so new_callee_nreg > old_callee_nreg (triggers synthetic seed shift).
+        \\local function wide(a)
+        \\  local l1, l2, l3, l4, l5, l6, l7, l8 = 1, 2, 3, 4, 5, 6, 7, 8
+        \\  local l9, l10, l11, l12, l13, l14, l15, l16 = 9, 10, 11, 12, 13, 14, 15, 16
+        \\  local s = l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8 + l9 + l10 + l11 + l12 + l13 + l14 + l15 + l16
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function driver(a)
+        \\  local total = 0
+        \\  for r = 1, 40 do
+        \\    -- Read caller upvalue `scale` between `small` and `wide`.
+        \\    total = total + small(a) * scale
+        \\    total = total + wide(a)
+        \\  end
+        \\  return total
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\print(driver(a))
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 40);
+            var saw_caller_upval = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.isGlue()) {
+                    for (t.code.inputs) |inp| {
+                        if (inp.kind == .caller_upvalue) saw_caller_upval = true;
+                    }
+                }
+            }
+            try testing.expect(saw_caller_upval);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 1: exit-side continuation loop-done feeds glue" {
+    const src =
+        \\local function branchy(a)
+        \\  local s = 0
+        \\  for i = 1, #a do
+        \\    local v = a[i]
+        \\    if v % 2 == 0 then
+        \\      s = s + v
+        \\    else
+        \\      s = s + v * 3
+        \\    end
+        \\  end
+        \\  return s
+        \\end
+        \\local function consumer(a, x)
+        \\  local s = x
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\-- Odd length so the last iteration finishes on the exit-side branch.
+        \\local a = {}
+        \\for i = 1, 17 do a[i] = i end
+        \\local total = 0
+        \\for r = 1, 40 do
+        \\  local v = branchy(a)
+        \\  total = total + consumer(a, v)
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute) return;
+            try testing.expect(vm.trace.glue_stats.recordings >= 1);
+            try testing.expect(vm.trace.glue_stats.hits >= 20);
+        }
+    };
+    try expectParity(src, S.check);
+}

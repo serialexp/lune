@@ -126,7 +126,7 @@ pub fn computeNativeLoopDoneLink(self: *const TraceState, failed: *const Trace, 
                 visited[nvisited] = sct;
                 nvisited += 1;
             }
-            if (sct.code.instrs.len != 0 and sct.code.instrs[sct.code.instrs.len - 1].op == .link) return true;
+            if (!sct.code.isGlue() and sct.code.instrs.len != 0 and sct.code.instrs[sct.code.instrs.len - 1].op == .link) return true;
         }
     }
     return false;
@@ -209,16 +209,117 @@ pub const continuationReachesEnclosingBackEdge = @import("trace_exit_attach.zig"
 /// first instruction is the outer body. A no-op (one optional read) when
 /// nothing is pending — the common case. On allocator OOM the arm is dropped
 /// (recording simply doesn't start; tier-0 is unaffected).
+/// Doc 87 Phase 1: highest-hit cached glue trace at `(proto, post_pc)` whose
+/// caller pin matches `(caller_proto, caller_resume_pc, ret_dest, ret_count)`.
+pub fn findMatchingGlueTrace(
+    self: *const TraceState,
+    proto: *const Proto,
+    post_pc: u32,
+    caller_proto: *const Proto,
+    caller_resume_pc: u32,
+    ret_dest: u16,
+    ret_count: u16,
+) ?*Trace {
+    var best: ?*Trace = null;
+    var best_hits: u64 = 0;
+    var it = self.registry.tracesAt(.{ .proto = proto, .pc = post_pc, .proto_id = proto.id });
+    while (it.next()) |t| {
+        const gm = t.code.glue orelse continue;
+        if (gm.caller_proto != caller_proto or
+            gm.caller_resume_pc != caller_resume_pc or
+            gm.ret_dest != ret_dest or
+            gm.ret_count != ret_count) continue;
+        if (best == null or t.hit_count > best_hits) {
+            best = t;
+            best_hits = t.hit_count;
+        }
+    }
+    return best;
+}
+
+/// Doc 87 Phase 1: whether any glue trace (for any caller) is cached at `(proto, post_pc)`.
+pub fn hasAnyGlueTraceAt(self: *const TraceState, proto: *const Proto, post_pc: u32) bool {
+    var it = self.registry.tracesAt(.{ .proto = proto, .pc = post_pc, .proto_id = proto.id });
+    while (it.next()) |t| {
+        if (t.code.isGlue()) return true;
+    }
+    return false;
+}
+
+/// Doc 87 Phase 1: arm a Shape A glue recording at the post-loop exit pc of a
+/// numeric `for` loop that has no enclosing back-edge in `proto` and whose
+/// post-loop code can reach a `ret`. Checked after `maybeArmContinuation`
+/// leaves `pending_exit_anchor == null`.
+pub fn maybeArmGlue(
+    self: *TraceState,
+    failed: *const Trace,
+    exit_instr: u32,
+    proto: *const Proto,
+    ctx: trace_mod.GlueArmCtx,
+) void {
+    if (exit_instr == std.math.maxInt(u32)) return;
+    if (!failed.code.isGlueSeed(exit_instr)) return;
+    if (self.rec.active or self.pending_exit_anchor != null) return;
+    if (ctx.caller_proto.is_vararg or !ctx.frame_ctl_ok or ctx.open_upvals) return;
+    if (ctx.ret_count == bytecode.all_results) return;
+    if (!@import("trace_exit_attach.zig").callerReachesGlueTarget(ctx.caller_proto, ctx.caller_resume_pc)) return;
+    const shift: u16 = ctx.caller_proto.num_registers;
+    if (ctx.callee_base != ctx.caller_base + shift) return;
+    const total_regs: u32 = @as(u32, shift) + proto.num_registers;
+    if (total_regs > std.math.maxInt(u16)) return;
+    const cont_pc: u32 = guardExitPc(failed.code.instrs[exit_instr]).?;
+    const key = AnchorKey{ .proto = proto, .pc = cont_pc, .proto_id = proto.id };
+    if (self.findMatchingGlueTrace(proto, cont_pc, ctx.caller_proto, ctx.caller_resume_pc, ctx.ret_dest, ctx.ret_count) != null)
+        return;
+    if (self.countTracesAt(key) >= self.config.max_traces_per_anchor) return;
+    if (self.recordingBarred(key)) return;
+    self.glue_stats.wants +|= 1;
+    self.dbg("glue-arm: pending at {s}:{d} caller={s}:{d}", .{ proto.name, cont_pc, ctx.caller_proto.name, ctx.caller_resume_pc });
+    self.pending_glue = .{
+        .caller_proto = ctx.caller_proto,
+        .caller_resume_pc = ctx.caller_resume_pc,
+        .caller_base_shift = shift,
+        .ret_dest = ctx.ret_dest,
+        .ret_count = ctx.ret_count,
+        .callee_call_seq = ctx.callee_call_seq,
+    };
+    self.pending_anchor_base = ctx.callee_base;
+    self.setPendingExitAnchor(key);
+}
+
 pub fn maybeStartContinuation(self: *TraceState, proto: *const Proto, cur_pc: u32) void {
+    self.maybeStartContinuationWithSeq(proto, cur_pc, null);
+}
+
+pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur_pc: u32, call_seq: ?u64) void {
     const key = self.pending_exit_anchor orelse return;
     if (self.rec.active) return; // never clobber an in-flight recording
     if (key.proto != proto or key.pc != cur_pc) return;
     const src = self.pending_exit_src;
+    const pg = self.pending_glue;
     self.setPendingExitAnchor(null);
     self.pending_exit_src = null;
     // Doc 31 D1 (review B3): final eligibility check at the actual start —
     // the request may have been gated between creation and activation.
     if (self.recordingBarred(key)) return;
+    if (pg) |g| {
+        if (call_seq) |seq| {
+            if (seq != g.callee_call_seq) return;
+        }
+        const total_regs: u16 = g.caller_base_shift + proto.num_registers;
+        if (!self.startRecording(key, total_regs)) return;
+        self.rec.base_off = g.caller_base_shift;
+        self.rec.anchor_abs_base = self.pending_anchor_base - g.caller_base_shift;
+        self.rec.kind = .glue;
+        self.rec.glue_caller_proto = g.caller_proto;
+        self.rec.glue_caller_resume_pc = g.caller_resume_pc;
+        self.rec.glue_caller_base_shift = g.caller_base_shift;
+        self.rec.glue_ret_dest = g.ret_dest;
+        self.rec.glue_ret_count = g.ret_count;
+        self.rec.returned_to_caller = false;
+        self.rec.side_src = null;
+        return;
+    }
     if (!self.startRecording(key, proto.num_registers)) return;
     // Doc 43 P0a: seed the anchor's absolute slab base (same as armWithPolicy).
     // Missing this left `anchor_abs_base = 0`, making the open-upvalue aliasing
@@ -783,7 +884,7 @@ pub const ChainOutcome = enum {
 /// `exit_instr` of `parent` (null when no candidate ran).
 pub fn exitSideChainOutcome(self: *const TraceState, parent: *const Trace, exit_instr: u32, chained: ?trace_mod.ChainResult) ChainOutcome {
     const c = chained orelse return .misfit;
-    if (c.linked_trace != null) return .served;
+    if (c.linked_trace != null or c.glue_exit != null) return .served;
     const term = c.terminal orelse {
         self.dbg("exit-side outcome: trace={d} exit={d} misfit (no single-candidate terminal)", .{ parent.id, exit_instr });
         return .misfit;
@@ -1146,6 +1247,8 @@ pub fn resolveSuccessorAnchor(self: *const TraceState, t: *const Trace, e: ExitP
     // pcs against the sentinel/tagged pc (`wp != anchor.pc` is vacuously
     // true). Explicit kind check, fail-closed.
     if (trace_mod.anchorKind(t.code.anchor.pc) != .loop) return null;
+    // Doc 87 Phase 1: cross-proto glue traces join the region graph in Phase 4 (R-b).
+    if (t.code.isGlue()) return null;
     const proto = t.code.anchor.proto;
     switch (e.prov) {
         .link_terminal => {
@@ -2746,6 +2849,7 @@ pub fn armLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, safe_to
 /// event, D4'). P-G eligibility is re-validated fail-closed — cheap, and it
 /// keeps the invariant local rather than trusting the caller.
 pub fn armLoopDoneLinkTo(self: *TraceState, inner: *Trace, guard_idx: u32, post_pc: u32, cont: *Trace) void {
+    if (cont.code.isGlue()) return;
     // Continuation eligibility (P-G): a `.link` trace anchored exactly at
     // the guard's post-loop PC in the same proto — the shape `replayLedger`'s
     // `.loop_done_linked` successor validation release-panics on, so anything

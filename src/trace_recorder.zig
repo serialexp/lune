@@ -637,7 +637,7 @@ pub fn pathFromFrames(frames: []const InlineFrame, depth: u8) [MAX_INLINE_DEPTH]
 ///                  aborts `.cont_backedge` (straight-line-to-terminal v1;
 ///                  distinct from the legacy `.continuation` loop-exit kind,
 ///                  which may `.link`).
-pub const TraceKind = enum { root, side, continuation, head, cont };
+pub const TraceKind = enum { root, side, continuation, head, cont, glue };
 
 /// Doc 44 D12b: the ONE-SHOT recording family — head + cont share the
 /// terminal close grammar and every root-only policy. A behavior class,
@@ -737,6 +737,9 @@ pub const RecordingSession = struct {
         /// recording may end here (`backedge_interp`).
         loop_traced: bool = false,
         unroll_while: bool = false,
+        /// Doc 87 Phase 1: true on a `.ret` when the returning frame has open
+        /// upvalues (`open_upvalue_ceiling > frame.base`), which v1 glue declines.
+        ret_has_open_upvals: bool = false,
         upval_open: ?usize = null,
         globals_header: ?*const object.GcHeader = null,
         upval_cell: ?*function.Upvalue = null,
@@ -843,6 +846,17 @@ pub const RecordingSession = struct {
     /// back-edge of a loop containing the anchor (`linkKindAt`). Meaningless
     /// while `link_target == null`; reset alongside it.
     link_kind: trace_ir.LinkKind = .inner_root,
+    /// Doc 87 Phase 1: Shape A cross-frame glue recording state. Seeded by
+    /// `startGlueRecording` before instruction 0; `returned_to_caller` flips at
+    /// the depth-0 `ret`; `glue_meta` is stamped at the `.link` close for
+    /// `trace_finalize`. All cleared by `reset`.
+    glue_caller_proto: ?*const Proto = null,
+    glue_caller_resume_pc: u32 = 0,
+    glue_caller_base_shift: u16 = 0,
+    glue_ret_dest: u16 = 0,
+    glue_ret_count: u16 = 0,
+    returned_to_caller: bool = false,
+    glue_meta: ?trace_code.GlueMeta = null,
     /// Transport for the `.link` terminal's exit provenance (doc 17, A-i.4 / edge 2):
     /// the `.link` op is synthesized at COMMIT (not at `recForPrepLink`, and link
     /// traces bypass `tropt.optimize`), so `recForPrepLink` stashes the terminal's
@@ -1590,7 +1604,7 @@ pub const RecordingSession = struct {
         self.cur_ord += 1;
         try self.exit_snap_by_ord.append(self.gpa, 0);
         self.noteOrdSource(.{ .proto_id = proto.id, .source_pc = pc -| 1 });
-        if (self.inline_depth != 0 or self.exit_snap_exhausted) return;
+        if (self.inline_depth != 0 or self.exit_snap_exhausted or self.kind == .glue) return;
         // `pc` is post-increment; 0 names no bytecode (synthetic recorder
         // drives in unit tests), so there is no resume point to snapshot —
         // the bytecode's exits simply stay non-attachable.
@@ -1981,6 +1995,7 @@ pub const RecordingSession = struct {
             // `requiresPreciseSnapshot`). The produced ref IS the fresh
             // table of the current iteration; no operands, never reused.
             .new_table => {
+                if (self.kind == .glue) return self.abort(.nyi_opcode);
                 if (!self.precise) return self.abort(.needs_precise);
                 self.setReg(instr.a, try self.emitAlloc(.{ .op = .tnew, .ty = .heap }));
             },
@@ -4792,11 +4807,47 @@ pub const RecordingSession = struct {
         // leave the loop.
         // A fixed-count `ret_close` got here with its closes recorded
         // (`recRet`, `finishClose`): tier 0 performs only the return.
+        if (self.kind == .glue) return self.recGlueReturn(instr, multret);
         if (!isOneShotKind(self.kind)) return self.abort(.cross_frame);
         if (instr.b == bytecode.all_results)
             self.closeDynamicTerminal(.return_interp, instr.a, multret)
         else
             self.closeHeadTerminal(if (instr.op == .ret_close) .return_closed_interp else .return_interp, 0);
+    }
+
+    /// Doc 87 Phase 1: depth-0 `ret` inside a Shape A `.glue` recording.
+    /// Copies the return values from the old callee window (`base_off ==
+    /// glue_caller_base_shift`) into the caller's window (`0 .. caller_nreg`),
+    /// switches `base_off` to 0, and continues recording in `glue_caller_proto`.
+    /// Supports both fixed returns (`instr.b != all_results`) and fixed-callee
+    /// dynamic returns (`return f(...)`, `instr.b == all_results` resolved via
+    /// the doc 27 `multret` shadow, Bart's Q4 decision).
+    fn recGlueReturn(self: *RecordingSession, instr: Instr, multret: ?u32) RecordError!void {
+        if (self.returned_to_caller) return self.abort(.cross_frame);
+        if (instr.op != .ret) return self.abort(.cross_frame);
+        if (self.context.ret_has_open_upvals) return self.abort(.cross_frame);
+        const caller_proto = self.glue_caller_proto orelse return self.abort(.cross_frame);
+        const produced: u32 = if (instr.b == bytecode.all_results) blk: {
+            const top = multret orelse return self.abort(.cross_frame);
+            if (top < instr.a) return self.abort(.cross_frame);
+            const n = top - instr.a;
+            if (n >= bytecode.all_results) return self.abort(.cross_frame);
+            break :blk n;
+        } else instr.b;
+        const want: u32 = self.glue_ret_count;
+        if (@as(u32, self.glue_ret_dest) + want > self.glue_caller_base_shift)
+            return self.abort(.frame_bounds);
+        var k: u32 = 0;
+        while (k < want) : (k += 1) {
+            const ref: Ref = if (k < produced)
+                try self.refOf(@intCast(@as(usize, instr.a) + k))
+            else
+                try self.konst(Value.nil());
+            self.defineSlotAbs(@as(usize, self.glue_ret_dest) + k, ref);
+        }
+        self.base_off = 0;
+        self.returned_to_caller = true;
+        self.cur_proto_id = caller_proto.id;
     }
 
     /// Doc 77 §8: `tbc` of the value in `reg` (also `tfor_prep`'s closing
@@ -5080,7 +5131,7 @@ pub const RecordingSession = struct {
         // Going round a generic `for` that is not our own anchor's unrolls it
         // (G6-Q1(d)); depth is 0 here (inlined back-edges abort above).
         const target: u32 = @intCast(@as(i64, pc) + instr.aux);
-        if (target != self.anchor.pc) self.noteLoopIteration();
+        if (self.returned_to_caller or target != self.anchor.pc) self.noteLoopIteration();
     }
 
     /// Pin a generic `for`'s ctrl (`a+2`) by observed type, where `itern`
@@ -5283,6 +5334,35 @@ pub const RecordingSession = struct {
         // recording as before. Skipped while a doc 47 peel is pending (that
         // close owns this back-edge).
         const entry: ForEntryView = .{ .regs = regs, .a = a, .next = vnext };
+        // Doc 87 Phase 1 (1R0C): a `.glue` recording back in its caller that
+        // reaches a traced numeric `for`'s back-edge closes as `.glue_pop`
+        // directly into that caller loop root.
+        if (within and self.kind == .glue and self.returned_to_caller and
+            self.inline_depth == 0 and !self.precise and
+            self.context.inner_root and !self.context.inner_root_peeled and
+            entryGuardsMatch(self.context.inner_root_guards, entry))
+        {
+            const caller_proto = self.glue_caller_proto orelse return self.abort(.cross_frame);
+            self.link_target = target;
+            self.link_kind = .glue_pop;
+            self.glue_meta = .{
+                .caller_proto = caller_proto,
+                .caller_resume_pc = self.glue_caller_resume_pc,
+                .caller_base_shift = self.glue_caller_base_shift,
+                .ret_dest = self.glue_ret_dest,
+                .ret_count = self.glue_ret_count,
+                .target_proto = caller_proto,
+                .call = null,
+            };
+            self.pending_link_provenance = .{ .link_terminal = .{
+                .path = pathFromFrames(&self.frames, self.inline_depth),
+                .inline_depth = self.inline_depth,
+                .source_proto_id = self.cur_proto_id,
+                .source_pc = self.cur_pc -| 1,
+            } };
+            self.close_requested = true;
+            return;
+        }
         if (within and self.pending_link_close == null and (self.kind == .continuation or self.kind == .side) and
             self.inline_depth == 0 and !self.precise and target != self.anchor.pc and
             self.context.inner_root and !self.context.inner_root_peeled and
@@ -5304,7 +5384,7 @@ pub const RecordingSession = struct {
         // our own anchor's back-edge (that closes), and not under a doc 47
         // peel (the peel bounds itself and owns this back-edge).
         if (within and self.pending_link_close == null and
-            !(self.inline_depth == 0 and target == self.anchor.pc))
+            !(self.inline_depth == 0 and !self.returned_to_caller and target == self.anchor.pc))
             self.noteLoopIteration();
 
         // Doc 47 increment A: consume a pending link close from a continuation
@@ -5422,6 +5502,35 @@ pub const RecordingSession = struct {
         // recording; a mismatch on replay deopts via `guard_true`/`guard_false`
         // failure.
         const within = arith.forWithin(arith.forFirstIndex(vinit, vstep), vlimit, vstep);
+        if (self.kind == .glue) {
+            if (!within) {
+                _ = try self.recForEntryTest(a, vinit, vlimit, vstep, false);
+                return;
+            }
+            if (!self.returned_to_caller) return self.abort(.nyi_opcode);
+            if (self.inline_depth == 0 and self.context.inner_root) {
+                return self.recGlueForPrepClose(instr, regs, proto, pc, vinit, vlimit, vstep, null);
+            }
+            if (self.inline_depth == 1 and self.context.inner_root) {
+                const fr = self.frames[0];
+                if (fr.finish == .result and !fr.tostr_answer and fr.callee != null and fr.ret_dest < self.glue_caller_base_shift) {
+                    return self.recGlueForPrepClose(instr, regs, proto, pc, vinit, vlimit, vstep, .{
+                        .call_pc = fr.call_pc,
+                        .callee_slot = fr.ret_dest,
+                        .ret_dest = fr.ret_dest,
+                        .ret_count = fr.ret_count,
+                    });
+                }
+            }
+            // Rootless loop in caller (e.g. `for k = 1, K` in RBBC) or a
+            // helper whose loop has not rooted yet: record through up to
+            // `loopunroll`.
+            const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, true);
+            self.setReg(a, rfirst);
+            self.setReg(a + 3, rfirst);
+            self.noteLoopIteration();
+            return;
+        }
         if (!within or self.inline_depth > 0) {
             const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, within);
             if (within) {
@@ -5572,6 +5681,59 @@ pub const RecordingSession = struct {
         self.close_requested = true;
     }
 
+    /// Doc 87 Phase 1: close a `.glue` recording at a running `for_prep` whose
+    /// target loop already has a compiled/cached root (`1R0C` when `call == null`,
+    /// `1R1C` when `call != null`). Validates the `for_loop` target and entry
+    /// guards, emits the entry test and first-index bindings, and stamps
+    /// `glue_meta` for `trace_finalize`.
+    fn recGlueForPrepClose(
+        self: *RecordingSession,
+        instr: Instr,
+        regs: RegWindow,
+        proto: *const Proto,
+        pc: u32,
+        vinit: Value,
+        vlimit: Value,
+        vstep: Value,
+        call: ?trace_code.GlueCall,
+    ) !void {
+        const a = instr.a;
+        const fl_i: i64 = @as(i64, pc) + instr.aux;
+        if (fl_i < 0 or fl_i >= @as(i64, @intCast(proto.code.len))) return self.abort(.nyi_opcode);
+        const fl_pc: u32 = @intCast(fl_i);
+        if (proto.code[fl_pc].op != .for_loop) return self.abort(.nyi_opcode);
+        const inner_anchor: u32 = pc;
+        if (@as(i64, @intCast(fl_pc)) + 1 + proto.code[fl_pc].aux != @as(i64, @intCast(inner_anchor)))
+            return self.abort(.nyi_opcode);
+        const inner_guards = self.context.inner_root_guards;
+        if (inner_guards.len > 0) {
+            const entry: ForEntryView = .{ .regs = regs, .a = a, .next = arith.forFirstIndex(vinit, vstep) };
+            if (!entryGuardsMatch(inner_guards, entry)) return self.abort(.type_instability);
+        }
+        const caller_proto = self.glue_caller_proto orelse return self.abort(.cross_frame);
+        const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, true);
+        self.setReg(a, rfirst);
+        self.setReg(a + 3, rfirst);
+        self.link_target = inner_anchor;
+        self.link_kind = if (call != null) .glue_call else .glue_pop;
+        self.glue_meta = .{
+            .caller_proto = caller_proto,
+            .caller_resume_pc = self.glue_caller_resume_pc,
+            .caller_base_shift = self.glue_caller_base_shift,
+            .ret_dest = self.glue_ret_dest,
+            .ret_count = self.glue_ret_count,
+            .target_proto = proto,
+            .call = call,
+        };
+        self.pending_link_provenance = .{ .link_terminal = .{
+            .path = pathFromFrames(&self.frames, self.inline_depth),
+            .inline_depth = self.inline_depth,
+            .source_proto_id = self.cur_proto_id,
+            .source_pc = self.cur_pc -| 1,
+        } };
+        self.close_requested = true;
+    }
+
     /// Doc 56 Phase 3: tag a `.link` close made into the loop whose header (body
     /// start) is `target`. The loop contains this recording's anchor exactly
     /// when the anchor lies inside the loop's static extent (loops nest
@@ -5673,6 +5835,9 @@ pub const RecordingSession = struct {
         // Doc 44 D12b: a `.cont` recording never links and never unrolls a
         // while — any backward jmp aborts (straight-line-to-terminal v1).
         if (self.kind == .cont) return self.abort(.cont_backedge);
+        // Doc 87 Phase 1 (v1): pass through while/repeat headers (e.g.
+        // fft_transform's repeat) until reaching a numeric `for`.
+        if (self.kind == .glue) return self.noteLoopIteration();
 
         // Side/continuation recordings: no inner root yet → unroll this
         // iteration (bounded by `loopunroll`, G6-Q1(d)). The inner while warms
@@ -7100,7 +7265,7 @@ pub const RecordingSession = struct {
                 const ext = bytecode.loopExtentFor(self.anchor.proto, self.anchor.pc) orelse break :blk false;
                 break :blk ext.back_edge_op == .for_loop and !self.precise;
             },
-            .side, .continuation => false,
+            .side, .continuation, .glue => false,
         };
     }
 
@@ -7273,8 +7438,14 @@ pub const RecordingSession = struct {
             // kind == .upvalue at inline_depth > 0 → callee_upvalue seed.
             return self.recCalleeUpval(dest, source, resolved);
         }
+        // Doc 87 Phase 1: after a glue trace returned into its caller, `proto`
+        // is `caller_proto`, not `anchor.proto`, so globals use the proto-free
+        // `callee_global` recipe and upvalues resolve from the caller closure.
+        if (self.returned_to_caller and kind == .global)
+            return self.recCalleeGlobal(dest, proto.constants[source], resolved);
+        const eff_kind: InputKind = if (self.returned_to_caller and kind == .upvalue) .caller_upvalue else kind;
 
-        const key = (@as(u64, @intFromEnum(kind)) << 32) | source;
+        const key = (@as(u64, @intFromEnum(eff_kind)) << 32) | source;
         if (self.input_dedup.get(key)) |ref| {
             // A repeat read of the same upvalue/global reuses the one snapshot.
             self.setReg(dest, ref);
@@ -7300,7 +7471,7 @@ pub const RecordingSession = struct {
         self.next_input_slot += 1;
         const ref = try self.emit(.{ .op = .slot_load, .aux = @intCast(slot), .ty = .unknown });
         try self.entry_slots.append(self.gpa, slot);
-        try self.input_seeds.append(self.gpa, .{ .kind = kind, .source = source, .slot = slot });
+        try self.input_seeds.append(self.gpa, .{ .kind = eff_kind, .source = source, .slot = slot });
         try self.input_dedup.put(self.gpa, key, ref);
         // Doc 43 P5: remember which CELL this snapshot baked, so a later
         // `set_upval` to it aborts `.upvalue_mutable` (and memoizes the anchor)
@@ -7673,7 +7844,7 @@ pub const RecordingSession = struct {
     /// same-proto closures would silently swap cells. Null → caller aborts
     /// `.cross_frame`.
     fn upvalAccessPathSlot(self: *const RecordingSession) ?u16 {
-        if (self.inline_depth == 0) return UPVALUE_CELL_ANCHOR;
+        if (self.inline_depth == 0) return if (self.returned_to_caller) null else UPVALUE_CELL_ANCHOR;
         const callee_ref = self.frames[self.inline_depth - 1].callee orelse return null;
         const callee_ir = self.instrs.items[callee_ref];
         if (callee_ir.op != .slot_load) return null;
@@ -8225,6 +8396,13 @@ pub const RecordingSession = struct {
         self.multret_top = null; // doc 27 §3a: never inherit a stale shadow
         self.link_target = null;
         self.link_kind = .inner_root;
+        self.glue_caller_proto = null;
+        self.glue_caller_resume_pc = 0;
+        self.glue_caller_base_shift = 0;
+        self.glue_ret_dest = 0;
+        self.glue_ret_count = 0;
+        self.returned_to_caller = false;
+        self.glue_meta = null;
         self.terminal_close = null;
         self.pending_link_provenance = null;
         self.clearPendingLinkClose(.reset);

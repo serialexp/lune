@@ -92,7 +92,7 @@ pub const LanePin = struct { guard_ref: u32, table_id: u32 };
 /// `globals` (doc 81 §7): the VM's globals table itself, the root a
 /// recorded `set_global` (and a global read it routes) stores and loads
 /// through. `source` is unused.
-pub const InputKind = enum(u8) { upvalue, global, hash_cell, callee_upvalue, callee_global, upvalue_cell, upvalue_slot_alias, globals };
+pub const InputKind = enum(u8) { upvalue, global, hash_cell, callee_upvalue, callee_global, upvalue_cell, upvalue_slot_alias, globals, caller_upvalue };
 
 /// `upvalue_cell` sentinel for `callee_slot`: resolve through the ANCHOR
 /// closure (a depth-0 `get_upval`/`set_upval` path). Never a real slab slot —
@@ -448,7 +448,9 @@ pub const ExitFacts = packed struct(u64) {
     source_branch: bool = false,
     /// `TraceCode.isContinuationSeed`.
     cont_seed: bool = false,
-    _pad: u27 = 0,
+    /// `TraceCode.isGlueSeed` (doc 87 Phase 1).
+    glue_seed: bool = false,
+    _pad: u26 = 0,
     /// The resume pc `P` (`trace_exit_attach.resumeOf`) when `attachable`;
     /// 0 otherwise.
     resume_pc: u32 = 0,
@@ -481,11 +483,46 @@ pub fn needsUpvalueDisjointCheck(inputs: []const InputSeed) bool {
         .upvalue_cell => if (!s.verify) {
             classes += 1;
         },
-        .upvalue, .callee_upvalue => snapshots += 1,
+        .upvalue, .callee_upvalue, .caller_upvalue => snapshots += 1,
         else => {},
     };
     return classes > 1 or (classes > 0 and snapshots > 0);
 }
+
+/// Doc 87 Phase 1 (1R1C): frame-rewrite details for a Shape A glue trace
+/// that returns to its caller and enters a new callee's loop.
+pub const GlueCall = struct {
+    /// Caller bytecode PC of the `.call` instruction (freeze `parent.pc = call_pc + 1`).
+    call_pc: u32,
+    /// Caller register slot (`< caller_base_shift`) holding the new callee's `*Closure`.
+    callee_slot: u16,
+    /// Return wiring for the new callee frame (`call.a`, `call.c`).
+    ret_dest: u16,
+    ret_count: u16,
+};
+
+/// Doc 87 Phase 1: Shape A cross-frame glue trace metadata. Present iff
+/// this trace starts at a callee loop's exit, leaves that frame via `ret`,
+/// and links into a loop root in the caller (`call == null`, `1R0C`) or a
+/// new callee (`call != null`, `1R1C`). Every slot in the trace is
+/// addressed relative to `caller_base = callee_base - caller_base_shift`.
+pub const GlueMeta = struct {
+    caller_proto: *const bytecode.Proto,
+    caller_resume_pc: u32,
+    caller_base_shift: u16,
+    ret_dest: u16,
+    ret_count: u16,
+    target_proto: *const bytecode.Proto,
+    call: ?GlueCall = null,
+
+    /// Upper bound on slots flushed by `.phi` writebacks (caller-base-relative).
+    pub inline fn flushLimit(self: GlueMeta) u16 {
+        return if (self.call != null)
+            self.caller_base_shift + self.target_proto.num_registers
+        else
+            self.caller_base_shift;
+    }
+};
 
 pub const TraceCode = struct {
     /// Borrowed proto identity; its program image must outlive this artifact.
@@ -593,6 +630,9 @@ pub const TraceCode = struct {
     /// Owned; freed in `deinit`.
     exit_facts: []const ExitFacts = &.{},
     exit_facts_built: bool = false,
+    /// Doc 87 Phase 1: present iff this trace is a Shape A cross-frame glue trace.
+    glue: ?GlueMeta = null,
+
     /// Doc 48: eviction metadata ONLY — the record-time table identity behind
     /// each `guard_lane` on a slot_load-covered root, so widen-eviction
     /// (`laneWidenedPast`) fires only against the very table whose monotonic
@@ -782,11 +822,13 @@ pub const TraceCode = struct {
         const facts = gpa.alloc(ExitFacts, self.instrs.len) catch return;
         for (facts, 0..) |*f, i| {
             const own = self.computeOwnLoopTest(i);
+            const cont = self.computeContinuationSeed(i);
             f.* = .{
                 .numeric_for_done = self.computeNumericForLoopDoneGuard(i),
                 .own_loop_test = own,
                 .source_branch = !own and self.anchorBranchShape(i),
-                .cont_seed = self.computeContinuationSeed(i),
+                .cont_seed = cont,
+                .glue_seed = !cont and self.computeGlueSeed(i),
             };
         }
         if (!exit_attach.fillFacts(gpa, self, facts)) {
@@ -1025,6 +1067,41 @@ pub const TraceCode = struct {
         const src = self.anchorSourceInstr(idx) orelse return false;
         if (src.op != .for_loop) return false;
         return exit_attach.continuationReachesEnclosingBackEdge(self.anchor.proto, exit_pc, self.anchor.pc);
+    }
+
+    /// Doc 87 Phase 1: can guard `idx` seed a Shape A glue recording at its
+    /// post-loop exit pc — a numeric `for` loop-done guard with NO enclosing
+    /// back-edge in this proto whose post-loop code can reach a `ret`?
+    pub fn isGlueSeed(self: *const TraceCode, idx: usize) bool {
+        if (!self.exit_facts_built) return !self.computeContinuationSeed(idx) and self.computeGlueSeed(idx);
+        return idx < self.exit_facts.len and self.exit_facts[idx].glue_seed;
+    }
+
+    noinline fn computeGlueSeed(self: *const TraceCode, idx: usize) bool {
+        if (idx >= self.instrs.len or self.instrs.len == 0) return false;
+        const last = self.instrs[self.instrs.len - 1];
+        const loop_header: u32 = if (last.op == .loop and anchorKind(self.anchor.pc) == .loop)
+            self.anchor.pc
+        else if (self.linkClosesIteration())
+            @intCast(last.aux)
+        else
+            return false;
+        const ins = self.instrs[idx];
+        if (ins.op != .guard_true) return false;
+        const exit_pc = trace_ir.guardExitPc(ins) orelse return false;
+        if (exit_pc == 0 or exit_pc == self.anchor.pc) return false;
+        if (exit_pc >= self.anchor.proto.code.len) return false;
+        if (self.isLoopTestCopy(idx)) return false;
+        const src_pc = self.anchorSourcePc(idx) orelse return false;
+        const src = self.anchor.proto.code[src_pc];
+        if (src.op != .for_loop) return false;
+        if (bytecode.loopHeaderOf(src, src_pc) != loop_header) return false;
+        return exit_attach.continuationReachesReturn(self.anchor.proto, exit_pc);
+    }
+
+    /// True iff this trace is a Shape A cross-frame glue trace (doc 87).
+    pub inline fn isGlue(self: *const TraceCode) bool {
+        return self.glue != null;
     }
 
     /// Doc 39: is exit `idx` in a PEELED trace's steady region — past the
