@@ -6428,6 +6428,11 @@ pub const RecordingSession = struct {
             .max => try self.recMathMinMax(eff, regs, .max, true),
             .ipairs => try self.recBIpairs(eff, regs),
             .ipairs_iter => try self.recBIpairsIter(eff, regs),
+            .getmetatable => try self.recBGetMetatable(eff, regs),
+            .deg => try self.recMathScale(eff, regs, .deg, 180.0 / std.math.pi),
+            .rad => try self.recMathScale(eff, regs, .rad, std.math.pi / 180.0),
+            .tointeger => try self.recMathToInteger(eff, regs),
+            .difftime => try self.recOsDifftime(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -7562,6 +7567,170 @@ pub const RecordingSession = struct {
         while (k < instr.c) : (k += 1) {
             self.setReg(instr.a + k, try self.konst(Value.nil()));
         }
+    }
+
+    /// Record `getmetatable(v)`:
+    /// - table with no metatable → `guard_table(v, 0)` + `konst(nil)`.
+    /// - table with metatable lacking `__metatable` → `guard_table(v, ANY_META)`,
+    ///   `load_meta(v)`, pending-store alias check, `guard_absent(mt, "__metatable")`,
+    ///   result `mt`.
+    /// - number / nil / bool / closure / recorded native (types that never carry a
+    ///   metatable in mahina) → type pin + `konst(nil)`.
+    /// - strings, files, or protected metatables (`__metatable ~= nil`) abort so
+    ///   tier-0 runs `bGetMetatable`.
+    pub fn recBGetMetatable(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const arg_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const argv = regs.get(arg_slot);
+
+        if (isTableValue(argv)) {
+            const tbl = table_mod.Table.fromHeader(argv.asHeap());
+            if (tbl.metatable) |mt| {
+                const key_ref = (try self.foldInternedStr("__metatable")) orelse return self.abort(.has_metatable);
+                if (!mt.get(self.konstValueOf(key_ref).?).isNil()) return self.abort(.has_metatable);
+                try self.guardBuiltinCallee(instr.a, .getmetatable);
+                const arg_ref = try self.refOf(arg_slot);
+                self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
+                const rmt = try self.emit(.{ .op = .load_meta, .a = arg_ref, .ty = .heap });
+                self.stampProv(rmt, .metamethod, .a1, .neutral);
+                switch (try self.forwardHashLoadRef(rmt, key_ref, &mt.header)) {
+                    .miss => {},
+                    .hit => return self.abort(.store_fwd_ambiguity),
+                    .stopped => return,
+                }
+                self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = key_ref }), .metamethod, .a1, .neutral);
+                if (instr.c == 1) self.setReg(instr.a, rmt);
+            } else {
+                try self.guardBuiltinCallee(instr.a, .getmetatable);
+                const arg_ref = try self.refOf(arg_slot);
+                self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = 0 }), .container_type, .a1, .neutral);
+                if (instr.c == 1) self.setReg(instr.a, try self.konst(Value.nil()));
+            }
+            return;
+        }
+
+        // Strings and files carry shared/type metatables; everything else is
+        // metatable-free in mahina (`Vm.metatableOf` returns null).
+        if (argv.isHeap()) {
+            const ht = argv.heapType();
+            if (ht != .function and ht != .native) return self.abort(.bad_type);
+        }
+        try self.guardBuiltinCallee(instr.a, .getmetatable);
+        const arg_ref = try self.refOf(arg_slot);
+        if (self.konstValueOf(arg_ref) == null) {
+            if (argv.isNumber()) {
+                try self.guardNum(arg_ref, argv, .operand_type, .a1);
+            } else if ((try self.pinPrim(arg_ref, argv, .a1)) != null or self.boolTyped(arg_ref)) {
+                // Value-specialized nil/bool or proven bool producer.
+            } else if (argv.isHeap()) {
+                try self.pinHeapTypeOf(arg_slot, arg_ref, argv);
+            } else return self.abort(.bad_type);
+        }
+        if (!self.active) return;
+        if (instr.c == 1) self.setReg(instr.a, try self.konst(Value.nil()));
+    }
+
+    /// Record `math.deg(x)` / `math.rad(x)` as a single float `mul` by the
+    /// exact comptime scale factor (`180 / pi` or `pi / 180`).
+    pub fn recMathScale(self: *RecordingSession, instr: Instr, regs: RegWindow, rb: function.RecordedBuiltin, factor: f64) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const arg_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const arg = regs.get(arg_slot);
+        if (!arg.isInt() and !arg.isFloat()) return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, rb);
+        const arg_ref = try self.refOf(arg_slot);
+        try self.guard(arg_ref, if (arg.isFloat()) .guard_float else .guard_int, .operand_type, .a1);
+        const k = try self.konst(Value.float(factor));
+        const r = try self.emit(.{ .op = .mul, .a = arg_ref, .b = k, .ty = .float });
+        if (instr.c == 1) self.setReg(instr.a, r);
+    }
+
+    /// Record `math.tointeger(x)`:
+    /// - int → identity (`guard_int` + reuse ref).
+    /// - exact in-range integral float → `guard_float` + `int_of_float` (side-exits
+    ///   if a later iteration supplies a fractional / out-of-range / NaN float).
+    /// - konst non-integral float → folds to `nil`.
+    /// - non-number scalar/heap → type pin + `konst(nil)`.
+    /// - non-konst non-integral float → aborts `.bad_type` (tier-0 returns `nil`).
+    pub fn recMathToInteger(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const arg_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const argv = regs.get(arg_slot);
+
+        if (argv.isInt()) {
+            try self.guardBuiltinCallee(instr.a, .tointeger);
+            const arg_ref = try self.refOf(arg_slot);
+            try self.guard(arg_ref, .guard_int, .operand_type, .a1);
+            if (instr.c == 1) self.setReg(instr.a, arg_ref);
+            return;
+        }
+        if (argv.isFloat()) {
+            try self.guardBuiltinCallee(instr.a, .tointeger);
+            const arg_ref = try self.refOf(arg_slot);
+            if (value.floatAsExactInt(argv.asFloat()) != null) {
+                try self.guard(arg_ref, .guard_float, .operand_type, .a1);
+                const r = try self.emit(.{ .op = .int_of_float, .a = arg_ref, .ty = .int });
+                if (instr.c == 1) self.setReg(instr.a, r);
+            } else if (self.konstValueOf(arg_ref) != null) {
+                if (instr.c == 1) self.setReg(instr.a, try self.konst(Value.nil()));
+            } else {
+                return self.abort(.bad_type);
+            }
+            return;
+        }
+
+        try self.guardBuiltinCallee(instr.a, .tointeger);
+        const arg_ref = try self.refOf(arg_slot);
+        if (self.konstValueOf(arg_ref) == null) {
+            if ((try self.pinPrim(arg_ref, argv, .a1)) != null or self.boolTyped(arg_ref)) {
+                // Value-specialized nil/bool or proven bool producer.
+            } else if (argv.isHeap()) {
+                try self.pinHeapTypeOf(arg_slot, arg_ref, argv);
+            } else return self.abort(.bad_type);
+        }
+        if (!self.active) return;
+        if (instr.c == 1) self.setReg(instr.a, try self.konst(Value.nil()));
+    }
+
+    /// Record `os.difftime(t2, t1)` — pure `@as(f64, @floatFromInt(t2)) - @floatFromInt(t1)`.
+    /// Both inputs must be integers or exact in-range integral floats (matching
+    /// `Vm.intArg`). Promotes `t2` to `.float` via `add(i_t2, 0.0)` (exact for
+    /// every `i64` because `@floatFromInt` never yields `-0.0`) so `sub` satisfies
+    /// the ≥1-float-operand invariant of `nativegen_prove`.
+    pub fn recOsDifftime(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 2) return self.abort(.cross_frame);
+        if (instr.c > 1) return self.abort(.cross_frame);
+        const s2: u16 = @intCast(@as(usize, instr.a) + 1);
+        const s1: u16 = @intCast(@as(usize, instr.a) + 2);
+        const v2 = regs.get(s2);
+        const v1 = regs.get(s1);
+        const ok2 = v2.isInt() or (v2.isFloat() and value.floatAsExactInt(v2.asFloat()) != null);
+        const ok1 = v1.isInt() or (v1.isFloat() and value.floatAsExactInt(v1.asFloat()) != null);
+        if (!ok2 or !ok1) return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, .difftime);
+        var r2 = try self.refOf(s2);
+        if (v2.isInt()) {
+            try self.guard(r2, .guard_int, .operand_type, .a1);
+        } else {
+            try self.guard(r2, .guard_float, .operand_type, .a1);
+            r2 = try self.emit(.{ .op = .int_of_float, .a = r2, .ty = .int });
+        }
+        var r1 = try self.refOf(s1);
+        if (v1.isInt()) {
+            try self.guard(r1, .guard_int, .operand_type, .a2);
+        } else {
+            try self.guard(r1, .guard_float, .operand_type, .a2);
+            r1 = try self.emit(.{ .op = .int_of_float, .a = r1, .ty = .int });
+        }
+        const kzero = try self.konst(Value.float(0.0));
+        const f2 = try self.emit(.{ .op = .add, .a = r2, .b = kzero, .ty = .float });
+        const diff = try self.emit(.{ .op = .sub, .a = f2, .b = r1, .ty = .float });
+        if (instr.c == 1) self.setReg(instr.a, diff);
     }
 
     /// Cross-frame tracing — close an inlined callee (LuaJIT's `lj_record_ret`).

@@ -332,13 +332,13 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "math.asin", .func = &mAsin, .module = "math", .field = "asin" },
     .{ .name = "math.acos", .func = &mAcos, .module = "math", .field = "acos" },
     .{ .name = "math.atan", .func = &mAtan, .module = "math", .field = "atan" },
-    .{ .name = "math.deg", .func = &mDeg, .module = "math", .field = "deg" },
-    .{ .name = "math.rad", .func = &mRad, .module = "math", .field = "rad" },
+    .{ .name = "math.deg", .func = &mDeg, .module = "math", .field = "deg", .recorded = .deg },
+    .{ .name = "math.rad", .func = &mRad, .module = "math", .field = "rad", .recorded = .rad },
     .{ .name = "math.fmod", .func = &mFmod, .module = "math", .field = "fmod" },
     .{ .name = "math.modf", .func = &mModf1, .multi = &mModfN, .module = "math", .field = "modf" },
     .{ .name = "math.max", .func = &mMax, .module = "math", .field = "max", .recorded = .max, .fast = .max },
     .{ .name = "math.min", .func = &mMin, .module = "math", .field = "min", .recorded = .min, .fast = .min },
-    .{ .name = "math.tointeger", .func = &mToInteger, .module = "math", .field = "tointeger" },
+    .{ .name = "math.tointeger", .func = &mToInteger, .module = "math", .field = "tointeger", .recorded = .tointeger },
     .{ .name = "math.ult", .func = &mUlt, .module = "math", .field = "ult" },
 };
 

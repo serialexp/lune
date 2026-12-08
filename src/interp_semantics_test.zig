@@ -4055,3 +4055,66 @@ test "recorded ipairs and @ipairs_iter: dense, floats, tables, holes, empty, met
         "2686700\t3630\t20000\t4950\t0\t10100\n",
     );
 }
+
+test "recorded getmetatable, math.deg/rad/tointeger, os.difftime across all modes" {
+    try expectProgram(
+        \\-- 1. getmetatable: plain table, table with mt, scalar, mid-loop __metatable lock & mt swap
+        \\local mt = { tag = 7 }
+        \\local plain = { 1, 2 }
+        \\local obj = setmetatable({ x = 1 }, mt)
+        \\local hits, nils, tags = 0, 0, 0
+        \\for i = 1, 150 do
+        \\  if getmetatable(obj) == mt then hits = hits + 1 end
+        \\  if getmetatable(plain) == nil then nils = nils + 1 end
+        \\  if getmetatable(i) == nil then nils = nils + 1 end
+        \\  if getmetatable(false) == nil then nils = nils + 1 end
+        \\  local m = getmetatable(obj)
+        \\  if type(m) == "table" then tags = tags + m.tag end
+        \\  if i == 100 then mt.__metatable = "locked" end
+        \\  if i == 120 then mt.__metatable = nil end
+        \\  if i == 135 then setmetatable(plain, mt) end
+        \\end
+        \\
+        \\-- 2. math.deg and math.rad: int, float, negative, zero, round-trip
+        \\local sd, sr = 0.0, 0.0
+        \\for i = -40, 80 do
+        \\  sd = sd + math.deg(math.rad(i))
+        \\  sr = sr + math.rad(i * 1.5)
+        \\end
+        \\local neg0 = math.deg(-0.0)
+        \\
+        \\-- 3. math.tointeger: int, exact float (incl -0.0 and -2^63), fractional/NaN/out-of-range side-exit, non-numbers
+        \\local ti_sum, ti_nil = 0, 0
+        \\local vals = {}
+        \\for i = 1, 120 do vals[i] = i * 1.0 end
+        \\vals[90] = 1.5
+        \\vals[91] = 0/0
+        \\vals[92] = 9223372036854775808.0
+        \\vals[93] = -0.0
+        \\for i = 1, 120 do
+        \\  local a = math.tointeger(i)
+        \\  local b = math.tointeger(vals[i])
+        \\  local c = math.tointeger("nope")
+        \\  local d = math.tointeger(true)
+        \\  local e = math.tointeger(1.25)
+        \\  ti_sum = ti_sum + a + (b or 0)
+        \\  if b == nil then ti_nil = ti_nil + 1 end
+        \\  if c == nil and d == nil and e == nil then ti_nil = ti_nil + 1 end
+        \\end
+        \\local min_ok = math.tointeger(-9223372036854775808.0) == math.mininteger
+        \\
+        \\-- 4. os.difftime: int-int, float-int, int-float, -0.0 float
+        \\local dt_sum = 0.0
+        \\for i = 1, 120 do
+        \\  dt_sum = dt_sum + os.difftime(i * 10, i * 3)
+        \\  dt_sum = dt_sum + os.difftime(i * 2.0, i)
+        \\  dt_sum = dt_sum + os.difftime(i, -0.0)
+        \\end
+        \\
+        \\print(hits, nils, tags, math.floor(sd + 0.5), math.floor(sr * 1000 + 0.5), 1/neg0 < 0, ti_sum, ti_nil, min_ok, math.type(dt_sum), math.floor(dt_sum))
+        \\
+    ,
+        "130\t435\t910\t2420\t63355\ttrue\t14154\t123\ttrue\tfloat\t65340\n",
+    );
+}
+

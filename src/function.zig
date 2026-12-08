@@ -409,6 +409,19 @@ pub const RecordedBuiltin = enum(u8) {
     ipairs = 29,
     /// `@ipairs_iter(t, i)` — `j = i + 1; raw array get t[j]` returning `(j, v)` or `nil`.
     ipairs_iter = 30,
+    // -- pure zero-new-IR-op stdlib builtins (doc 23 breadth).
+    /// `getmetatable(v)` — table metatable via `load_meta` + `guard_absent("__metatable")`,
+    /// or `nil` for metatable-free tables and non-string/non-file scalars.
+    getmetatable = 31,
+    /// `math.deg(x)` — `x * (180.0 / pi)` as float.
+    deg = 32,
+    /// `math.rad(x)` — `x * (pi / 180.0)` as float.
+    rad = 33,
+    /// `math.tointeger(x)` — int passthrough, `int_of_float` on exact integral float,
+    /// or `nil` fold on non-numbers / konst non-integral floats.
+    tointeger = 34,
+    /// `os.difftime(t2, t1)` — pure `(f64)t2 - (f64)t1` over integer timestamps.
+    difftime = 35,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm
