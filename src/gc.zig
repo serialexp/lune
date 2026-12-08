@@ -267,6 +267,10 @@ pub const Heap = struct {
     /// the trace iteration that wrote them); `sjoin` joins the first `n`.
     /// Plain memory like `match_scratch`: no roots, no serialization.
     join_parts: [join_max]u64 = @splat(0),
+    /// Reusable transient byte buffer for string-building callouts and stdlib
+    /// natives (`table.concat`, etc.), lifting per-call ArrayList allocs out of
+    /// hot loops. Plain memory: no roots, no serialization, freed in `deinit`.
+    str_scratch: std.ArrayListUnmanaged(u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };
@@ -286,6 +290,7 @@ pub const Heap = struct {
         self.stack_pool.deinit(self.gpa); // after the threads put theirs back
         self.gray.deinit(self.gpa);
         self.threads_to_walk.deinit(self.gpa);
+        self.str_scratch.deinit(self.gpa);
         if (self.strtab.len != 0) self.gpa.free(self.strtab);
         if (self.strtab_dense.len != 0) self.gpa.free(self.strtab_dense);
         self.strtab = &.{};

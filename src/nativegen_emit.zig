@@ -2360,7 +2360,7 @@ pub fn emitTostrCallout(
 /// decline/OOM split on this set, so it must match the emitters exactly.
 pub fn isStrAllocOp(op: trace.IrOp) bool {
     return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin => true,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat => true,
         else => false,
     };
 }
@@ -2423,7 +2423,7 @@ pub fn emitSnewCallout(
     switch (ins.op) {
         // ssub(heap, s, i, j): start in rdx, end in rcx (the aux ref — the one
         // three-operand op; analyzeInner extended its liveness to here).
-        .ssub => {
+        .ssub, .tconcat => {
             try placeToReg(a, .rdx, placeOfRef(alloc, ins.b));
             try placeToReg(a, .rcx, placeOfRef(alloc, @intCast(ins.aux)));
         },
@@ -2446,6 +2446,7 @@ pub fn emitSnewCallout(
         .sjoin => @intFromPtr(&stralloc.sjoinRuntime),
         .supper => @intFromPtr(&stralloc.supperRuntime),
         .slower => @intFromPtr(&stralloc.slowerRuntime),
+        .tconcat => @intFromPtr(&stralloc.tconcatRuntime),
         else => unreachable,
     };
     try a.subRegImm32(.rsp, 8);
@@ -2480,16 +2481,17 @@ pub fn emitScpCallout(
 ) !void {
     try emitCalloutSave(a, alloc);
 
-    // scpRuntime(s, i, j): the string `*GcHeader` in rdi, start index in rsi,
-    // end index in rdx (the aux ref — analyzeInner extended its liveness).
+    // scpRuntime(s, i, j) or scodesStepRuntime(s, pos): string in rdi, int in rsi.
     try placeToReg(a, .rdi, placeOfRef(alloc, ins.a));
     try placeToReg(a, .rsi, placeOfRef(alloc, ins.b));
-    try placeToReg(a, .rdx, placeOfRef(alloc, @intCast(ins.aux)));
+    if (ins.op == .scp)
+        try placeToReg(a, .rdx, placeOfRef(alloc, @intCast(ins.aux)));
 
     // Call the shim via an absolute address in rax. Same alignment dance as
     // emitHrefCallout (body runs with rsp % 16 == 8).
+    const body: usize = if (ins.op == .scp) @intFromPtr(&stralloc.scpRuntime) else @intFromPtr(&stralloc.scodesStepRuntime);
     try a.subRegImm32(.rsp, 8);
-    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&stralloc.scpRuntime))));
+    try a.movRegImm64(.rax, @bitCast(body));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
 

@@ -4142,7 +4142,7 @@ pub const RecordingSession = struct {
             // `load_meta` (doc 77) too, fail-closed: no trace store writes
             // the metatable field, but it reads the table's state. And
             // `uvload` (doc 77 §6.6), `uload`'s computed-callee twin.
-            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload) return true;
+            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat) return true;
         }
         return false;
     }
@@ -4161,7 +4161,7 @@ pub const RecordingSession = struct {
     /// may alias the appended table (fail-closed, no alias analysis).
     pub fn traceHasArrayRead(self: *const RecordingSession) bool {
         for (self.instrs.items) |ins| {
-            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .guard_absent) return true;
+            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .guard_absent or ins.op == .tconcat) return true;
         }
         return false;
     }
@@ -6392,7 +6392,7 @@ pub const RecordingSession = struct {
                 // in v1 — the producer shadow would need the census count.
                 // Doc 43 P4: assert returns ALL its arguments (variable-result
                 // like select), so a dynamic result window is excluded too.
-                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .modf, .table_unpack => return self.abort(.cross_frame),
+                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .modf, .table_unpack, .codes_iter => return self.abort(.cross_frame),
                 else => {},
             }
             eff.c = 1;
@@ -6445,6 +6445,8 @@ pub const RecordingSession = struct {
             .modf => try self.recMathModf(eff, regs),
             .table_isfrozen => try self.recTableIsFrozen(eff, regs),
             .table_unpack => try self.recTableUnpack(eff, regs),
+            .codes_iter => try self.recBCodesIter(eff, regs),
+            .table_concat => try self.recTableConcat(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -6636,7 +6638,7 @@ pub const RecordingSession = struct {
     /// string-typed results by construction.
     pub fn isProvenStringRef(self: *const RecordingSession, r: Ref) bool {
         return switch (self.instrs.items[@intCast(r)].op) {
-            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin => true,
+            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tconcat => true,
             // Doc 30: an interned capture span is a string by construction.
             .scap_str => true,
             else => false,
@@ -8131,6 +8133,191 @@ pub const RecordingSession = struct {
         }
     }
 
+    /// Record `@codes_iter(state)` — UTF-8 codepoint iterator driven by
+    /// `for idx, cp in s:codes() do`. Reads `state[1..3]` (`{s, pos, emitted}`),
+    /// steps one UTF-8 codepoint via `scodes_step` (exiting on EOF so tier-0
+    /// finishes the loop), and sinks `state[2] = pos + len` and
+    /// `state[3] = emitted + 1` into `pending_stores` so coarse deopt stays sound.
+    pub fn recBCodesIter(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        if (self.precise) return self.abort(.nyi_opcode);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid() or tbl.isReadonly()) return self.abort(.bad_type);
+        if (tbl.array.lane != .value or tbl.array.asize < 4) return self.abort(.bad_type);
+
+        const vs = tbl.getInt(1);
+        const vpos = tbl.getInt(2);
+        const vemit = tbl.getInt(3);
+        if (!isStringValue(vs) or !vpos.isInt() or vpos.asInt() < 0 or !vemit.isInt()) return self.abort(.bad_type);
+        const sobj = string_mod.String.fromHeader(vs.asHeap());
+        if (@as(usize, @intCast(vpos.asInt())) >= sobj.len) return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, .codes_iter);
+        const rtab = try self.refOf(tab_slot);
+        const lane_ord: i32 = @intFromEnum(arr.Lane.value);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        try self.emitLaneGuardPinned(rtab, lane_ord, .a1, vtab.asHeap());
+
+        const k1 = try self.konst(Value.int(1));
+        const k2 = try self.konst(Value.int(2));
+        const k3 = try self.konst(Value.int(3));
+        const aref1 = try self.emit(.{ .op = .aref, .a = rtab, .b = k1, .aux = lane_ord });
+        self.stampProv(try self.emit(.{ .op = .guard_bounds, .a = aref1 }), .bounds, .none, .neutral);
+        const aref2 = try self.emit(.{ .op = .aref, .a = rtab, .b = k2, .aux = lane_ord });
+        self.stampProv(try self.emit(.{ .op = .guard_bounds, .a = aref2 }), .bounds, .none, .neutral);
+        const aref3 = try self.emit(.{ .op = .aref, .a = rtab, .b = k3, .aux = lane_ord });
+        self.stampProv(try self.emit(.{ .op = .guard_bounds, .a = aref3 }), .bounds, .none, .neutral);
+
+        const rs: Ref = switch (try self.forwardArrayLoadRef(rtab, k1, 1, vtab.asHeap())) {
+            .hit => |fref| fref,
+            .stopped => return,
+            .miss => blk: {
+                const l = try self.emit(.{ .op = .aload, .a = aref1, .aux = lane_ord, .ty = .heap });
+                self.stampProv(l, .element_type, .loaded, .neutral);
+                break :blk l;
+            },
+        };
+        try self.pinString(rs, .loaded);
+
+        const rpos: Ref = switch (try self.forwardArrayLoadRef(rtab, k2, 2, vtab.asHeap())) {
+            .hit => |fref| fref,
+            .stopped => return,
+            .miss => blk: {
+                const l = try self.emit(.{ .op = .aload, .a = aref2, .aux = lane_ord, .ty = .int });
+                self.stampProv(l, .element_type, .loaded, .neutral);
+                break :blk l;
+            },
+        };
+        const remit: Ref = switch (try self.forwardArrayLoadRef(rtab, k3, 3, vtab.asHeap())) {
+            .hit => |fref| fref,
+            .stopped => return,
+            .miss => blk: {
+                const l = try self.emit(.{ .op = .aload, .a = aref3, .aux = lane_ord, .ty = .int });
+                self.stampProv(l, .element_type, .loaded, .neutral);
+                break :blk l;
+            },
+        };
+
+        const rpacked = try self.emit(.{ .op = .scodes_step, .a = rs, .b = rpos, .ty = .int });
+        const kmask = try self.konst(Value.int(0x1FFFFF));
+        const k32 = try self.konst(Value.int(32));
+        const rcp = try self.emit(.{ .op = .band, .a = rpacked, .b = kmask, .ty = .int });
+        const rdlen = try self.emit(.{ .op = .shr, .a = rpacked, .b = k32, .ty = .int });
+        const rnew_pos = try self.emit(.{ .op = .add, .a = rpos, .b = rdlen, .ty = .int });
+        const rnew_emit = try self.emit(.{ .op = .add, .a = remit, .b = k1, .ty = .int });
+
+        try self.pending_stores.append(self.gpa, .{
+            .aref = aref2,
+            .value = rnew_pos,
+            .lane_ord = lane_ord,
+            .tab_obj = objIdentity(vtab.asHeap()),
+            .key_idx = 2,
+            .ord = self.cur_ord,
+        });
+        try self.pending_stores.append(self.gpa, .{
+            .aref = aref3,
+            .value = rnew_emit,
+            .lane_ord = lane_ord,
+            .tab_obj = objIdentity(vtab.asHeap()),
+            .key_idx = 3,
+            .ord = self.cur_ord,
+        });
+
+        if (instr.c >= 1) self.setReg(instr.a, rnew_emit);
+        if (instr.c >= 2) self.setReg(instr.a + 1, rcp);
+        var k: u16 = 2;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
+    /// Record `table.concat(t[, sep[, lo[, hi]]])` via `tconcat` (plus optional
+    /// `tbounds` when explicit bounds are given), allocating at most one
+    /// interned string (`emitAlloc`, `guard_gc` budget = 1).
+    pub fn recTableConcat(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        // Never read stale pre-flush array slots from a pending store.
+        for (self.pending_stores.items) |ps| {
+            if (ps.op != .hstore and ps.op != .ustore) return self.abort(.store_after_load);
+        }
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+
+        const sep_given = instr.b >= 2 and !regs.get(@intCast(@as(usize, instr.a) + 2)).isNil();
+        if (sep_given and !isStringValue(regs.get(@intCast(@as(usize, instr.a) + 2))))
+            return self.abort(.bad_type);
+        const lo_given = instr.b >= 3 and !regs.get(@intCast(@as(usize, instr.a) + 3)).isNil();
+        const hi_given = instr.b >= 4 and !regs.get(@intCast(@as(usize, instr.a) + 4)).isNil();
+        if (lo_given and keyIndexOf(regs.get(@intCast(@as(usize, instr.a) + 3))) == null)
+            return self.abort(.bad_type);
+        if (hi_given and keyIndexOf(regs.get(@intCast(@as(usize, instr.a) + 4))) == null)
+            return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, .table_concat);
+        const rtab = try self.refOf(tab_slot);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+
+        const rsep: Ref = if (sep_given) blk: {
+            const sep_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+            const r = try self.refOf(sep_slot);
+            try self.pinString(r, .a2);
+            break :blk r;
+        } else blk: {
+            if (instr.b >= 2) {
+                const sep_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+                const r = try self.refOf(sep_slot);
+                _ = try self.pinPrim(r, regs.get(sep_slot), .a2);
+            }
+            break :blk rtab; // `sep == tbl` sentinel encodes `""`
+        };
+
+        const mode_ref: Ref = if (!lo_given and !hi_given) blk: {
+            if (instr.b >= 3) {
+                const s3: u16 = @intCast(@as(usize, instr.a) + 3);
+                _ = try self.pinPrim(try self.refOf(s3), regs.get(s3), .a3);
+            }
+            if (instr.b >= 4) {
+                const s4: u16 = @intCast(@as(usize, instr.a) + 4);
+                _ = try self.pinPrim(try self.refOf(s4), regs.get(s4), .none);
+            }
+            break :blk try self.konst(Value.int(0));
+        } else blk: {
+            const rlo: Ref = if (lo_given)
+                ((try self.resolveUnpackIntArg(@intCast(@as(usize, instr.a) + 3), regs, .a3)) orelse return).ref
+            else inner: {
+                if (instr.b >= 3) {
+                    const s3: u16 = @intCast(@as(usize, instr.a) + 3);
+                    _ = try self.pinPrim(try self.refOf(s3), regs.get(s3), .a3);
+                }
+                break :inner try self.konst(Value.int(1));
+            };
+            const rhi: Ref = if (hi_given)
+                ((try self.resolveUnpackIntArg(@intCast(@as(usize, instr.a) + 4), regs, .none)) orelse return).ref
+            else inner: {
+                if (instr.b >= 4) {
+                    const s4: u16 = @intCast(@as(usize, instr.a) + 4);
+                    _ = try self.pinPrim(try self.refOf(s4), regs.get(s4), .none);
+                }
+                break :inner rlo;
+            };
+            const mode_aux: i32 = if (hi_given) 1 else 2;
+            break :blk try self.emit(.{ .op = .tbounds, .a = rlo, .b = rhi, .aux = mode_aux, .ty = .int });
+        };
+
+        const r = try self.emitAlloc(.{ .op = .tconcat, .a = rtab, .b = rsep, .aux = @intCast(mode_ref), .ty = .heap });
+        if (instr.c >= 1) self.setReg(instr.a, r);
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
     /// Cross-frame tracing — close an inlined callee (LuaJIT's `lj_record_ret`).
     /// Only reached at `inline_depth > 0` (the anchor-frame `.ret` aborts). Maps the
     /// callee's result slots back into the caller's `ret_dest..` window, nil-padding
@@ -8992,6 +9179,7 @@ pub const RecordingSession = struct {
             .slen,
             .guard_string,
             .scp,
+            .scodes_step,
             => true,
             else => false,
         };

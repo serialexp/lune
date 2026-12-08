@@ -148,20 +148,24 @@ fn tConcat(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const lo: i64 = try vm.optIntArg(args, 2, 1);
     const hi: i64 = if (given(args, 3)) try vm.intArg(args, 3) else t.length();
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(vm.gpa);
+    const out = &vm.heap.str_scratch;
+    out.clearRetainingCapacity();
 
-    var k = lo;
-    while (k <= hi) : (k += 1) {
-        var buf: [64]u8 = undefined;
-        const v = t.getInt(k);
-        const s = interp.coerceConcat(v, &buf) catch {
-            var msg_buf: [96]u8 = undefined;
-            const msg = std.fmt.bufPrint(&msg_buf, "invalid value ({s}) at index {d} in table for 'concat'", .{ v.typeName(), k }) catch unreachable;
-            return vm.raiseLocatedError(msg, 1);
-        };
-        try out.appendSlice(vm.gpa, s);
-        if (k < hi) try out.appendSlice(vm.gpa, sep);
+    if (lo <= hi) {
+        var k = lo;
+        while (true) {
+            var buf: [64]u8 = undefined;
+            const v = t.getInt(k);
+            const s = interp.coerceConcat(v, &buf) catch {
+                var msg_buf: [96]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "invalid value ({s}) at index {d} in table for 'concat'", .{ v.typeName(), k }) catch unreachable;
+                return vm.raiseLocatedError(msg, 1);
+            };
+            try out.appendSlice(vm.gpa, s);
+            if (k == hi) break;
+            try out.appendSlice(vm.gpa, sep);
+            k += 1;
+        }
     }
     return vm.heap.internValue(out.items);
 }
@@ -611,7 +615,7 @@ fn tClone(ctx: *anyopaque, args: []const Value) anyerror!Value {
 pub const natives = [_]function.BaseNative{
     .{ .name = "table.insert", .func = &tInsert, .multi = function.noResults(&tInsert), .module = "table", .field = "insert" },
     .{ .name = "table.remove", .func = &tRemove, .module = "table", .field = "remove" },
-    .{ .name = "table.concat", .func = &tConcat, .module = "table", .field = "concat" },
+    .{ .name = "table.concat", .func = &tConcat, .module = "table", .field = "concat", .recorded = .table_concat },
     .{ .name = "table.move", .func = &tMove, .module = "table", .field = "move" },
     .{ .name = "table.pack", .func = &tPack, .module = "table", .field = "pack" },
     .{ .name = "table.unpack", .func = &tUnpack1, .multi = &tUnpackN, .module = "table", .field = "unpack", .recorded = .table_unpack },

@@ -4252,4 +4252,54 @@ test "recorded math.modf, table.isfrozen, and table.unpack across all modes" {
     );
 }
 
+test "recorded @codes_iter and table.concat across all modes" {
+    try expectProgram(
+        \\-- 1. @codes_iter: ASCII + multi-byte UTF-8 (2-, 3-, 4-byte codepoints),
+        \\--    verifying exact 1-based char index and codepoint sum.
+        \\local ascii = string.rep("abcXYZ09", 40)
+        \\local a_idx, a_cp = 0, 0
+        \\for idx, cp in ascii:codes() do
+        \\  a_idx = a_idx + idx
+        \\  a_cp = a_cp + cp
+        \\end
+        \\local utf8 = string.rep("aé中😀", 40)
+        \\local u_idx, u_cp = 0, 0
+        \\for idx, cp in utf8:codes() do
+        \\  u_idx = u_idx + idx
+        \\  u_cp = u_cp + cp
+        \\end
+        \\
+        \\-- 2. table.concat: default (1 arg), sep (2 args), lo-only (3 args),
+        \\--    lo..hi (4 args), empty range, nil-omitted args, mixed numbers+strings,
+        \\--    and mid-loop invalid-element side-exit caught by pcall.
+        \\local parts = { "alpha", 42, 1.5, "beta", "gamma" }
+        \\local c_len = 0
+        \\local last_s = ""
+        \\for i = 1, 120 do
+        \\  local s1 = table.concat(parts)
+        \\  local s2 = table.concat(parts, ",")
+        \\  local s3 = table.concat(parts, "-", 2)
+        \\  local s4 = table.concat(parts, ":", 2, 4)
+        \\  local s5 = table.concat(parts, ",", 4, 2)
+        \\  local s6 = table.concat(parts, nil, nil, 3)
+        \\  c_len = c_len + #s1 + #s2 + #s3 + #s4 + #s5 + #s6
+        \\  if i == 120 then last_s = s2 .. "|" .. s3 .. "|" .. s4 .. "|" .. s6 end
+        \\end
+        \\local bad = { "ok", "fine" }
+        \\local ok_err = pcall(function()
+        \\  local n = 0
+        \\  for i = 1, 80 do
+        \\    if i == 75 then bad[2] = false end
+        \\    n = n + #table.concat(bad, ",")
+        \\  end
+        \\  return n
+        \\end)
+        \\
+        \\print(a_idx, a_cp, u_idx, u_cp, c_len, last_s, ok_err)
+        \\
+    ,
+        "51360\t26640\t12880\t5954200\t9600\talpha,42,1.5,beta,gamma|42-1.5-beta-gamma|42:1.5:beta|alpha421.5\tfalse\n",
+    );
+}
+
 

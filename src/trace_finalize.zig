@@ -792,14 +792,14 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1, .supper, .slower => std.debug.assert(ins.a < i),
-            .srep2, .sjpart, .sjoin => {
+            .srep2, .sjpart, .sjoin, .scodes_step, .tbounds => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
             },
             // ssub's third operand rides `aux` as a Ref (doc 24 codex #4);
             // `scp` shares the three-operand encoding (doc 26 D3), as do
             // doc 30's `sfindp`/`smatch` (subject, init, pattern-in-aux).
-            .ssub, .scp, .sfindp, .smatch => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
                 std.debug.assert(ins.aux >= 0 and ins.aux < i);
@@ -927,7 +927,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };

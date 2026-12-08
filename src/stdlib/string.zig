@@ -189,12 +189,12 @@ fn charByteOffset(s: []const u8, ci: usize) usize {
 }
 
 /// A decoded code point: the scalar and its UTF-8 sequence length.
-const Decoded = struct { cp: u21, len: usize };
+pub const Decoded = struct { cp: u21, len: usize };
 
 /// Decode the code point starting at byte `off` in valid UTF-8 `s`, returning the
 /// scalar value and the byte length of its sequence. Total (U+FFFD / 1-byte step
 /// on malformed input, which does not occur for a valid string).
-fn decodeAt(s: []const u8, off: usize) Decoded {
+pub fn decodeAt(s: []const u8, off: usize) Decoded {
     const n = std.unicode.utf8ByteSequenceLength(s[off]) catch 1;
     const end = @min(off + n, s.len);
     const cp = std.unicode.utf8Decode(s[off..end]) catch 0xFFFD;
@@ -2126,7 +2126,7 @@ pub const natives = [_]function.BaseNative{
     // Hidden iterator `gmatch` returns; a bare global like `@ipairs_iter`.
     .{ .name = gmatch_iter_name, .func = &sGmatchAux1, .multi = &sGmatchAuxN, .recorded = .gmatch_iter, .manual = true, .slot = .gmatch_iter },
     // Hidden iterator `s:codes()` returns (S-B); same hidden-global pattern.
-    .{ .name = codes_iter_name, .func = &sCodesAux1, .multi = &sCodesAuxN, .manual = true, .slot = .codes_iter },
+    .{ .name = codes_iter_name, .func = &sCodesAux1, .multi = &sCodesAuxN, .recorded = .codes_iter, .manual = true, .slot = .codes_iter },
 };
 
 // ---------------------------------------------------------------------------

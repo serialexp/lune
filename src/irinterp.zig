@@ -1355,6 +1355,54 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     if (record) rec.exit(i, .guard, sv);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
+                .scodes_step => {
+                    const sv = values[ins.a];
+                    const pv = values[ins.b];
+                    if (sv.isHeap() and sv.heapType() == .string and pv.isInt()) {
+                        const packed_v = stralloc.scodesStepRuntime(sv.asHeap(), pv.asInt());
+                        if (packed_v >= 0) {
+                            values[i] = Value.int(packed_v);
+                            if (record) rec.value(i, values[i]);
+                            continue;
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, sv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tbounds => {
+                    const lv = values[ins.a];
+                    const hv = values[ins.b];
+                    if (lv.isInt() and hv.isInt()) {
+                        if (ctx.heap) |heap| {
+                            heap.join_parts[0] = @bitCast(lv.asInt());
+                            heap.join_parts[1] = @bitCast(hv.asInt());
+                            values[i] = Value.int(ins.aux);
+                            if (record) rec.value(i, values[i]);
+                            continue;
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, lv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tconcat => {
+                    const tv = values[ins.a];
+                    const sv = values[ins.b];
+                    const mv = values[@intCast(ins.aux)];
+                    const sep_ok = sv.isHeap() and (sv.heapType() == .string or (ins.b == ins.a and sv.heapType() == .table));
+                    if (tv.isHeap() and tv.heapType() == .table and sep_ok and mv.isInt()) {
+                        if (ctx.heap) |heap| {
+                            const r = stralloc.tconcatRuntime(heap, tv.asHeap(), sv.asHeap(), mv.asInt());
+                            if (r.hdr()) |h| {
+                                values[i] = Value.heap(h);
+                                if (record) rec.value(i, values[i]);
+                                continue;
+                            }
+                            runtime_error = strFailure(t, r);
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, tv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
                 // Doc 24 D4: the observed value is a heap string (the string
                 // analogue of `guard_table`'s type half).
                 .guard_string => {

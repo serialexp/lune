@@ -261,6 +261,67 @@ pub noinline fn scpRuntime(s: *object.GcHeader, i: i64, j: i64) callconv(.c) i64
     return string_std.codepointCore(str, i, j) orelse -1;
 }
 
+/// `scodes_step` body: decode one UTF-8 codepoint of `s` at 0-based byte offset
+/// `pos_raw`. Returns `(@as(i64, byte_len) << 32) | @as(i64, codepoint)`, or
+/// `-1` when `pos_raw < 0` or `pos_raw >= s.len` (exhausted → side-exit so
+/// tier-0 finishes the loop). Non-allocating, heap-free.
+pub noinline fn scodesStepRuntime(s_hdr: *object.GcHeader, pos_raw: i64) callconv(.c) i64 {
+    if (pos_raw < 0) return -1;
+    const sobj = string_mod.String.fromHeader(s_hdr);
+    const bytes = sobj.bytes();
+    const pos: usize = @intCast(pos_raw);
+    if (pos >= bytes.len) return -1;
+    if (sobj.isAscii()) return (@as(i64, 1) << 32) | @as(i64, bytes[pos]);
+    const d = string_std.decodeAt(bytes, pos);
+    return (@as(i64, @intCast(d.len)) << 32) | @as(i64, d.cp);
+}
+
+/// Pure `coerceConcat` helper shared by `tconcatRuntime` (no `interp` import).
+fn coerceConcatSlice(v: Value, buf: []u8) ?[]const u8 {
+    return switch (v.tag) {
+        .heap_ref => if (v.heapType() == .string)
+            string_mod.String.fromHeader(v.asHeap()).bytes()
+        else
+            null,
+        .int => std.fmt.bufPrint(buf, "{d}", .{v.asInt()}) catch unreachable,
+        .float => io.formatFloat(buf, v.asFloat()),
+        else => null,
+    };
+}
+
+/// `tconcat` body: `table.concat(t[, sep[, lo[, hi]]])` into `heap.str_scratch`
+/// followed by a single `Heap.intern` (≤1 `Heap.link`, budgeted by `guard_gc`).
+/// `sep_hdr == tbl_hdr` encodes an omitted/nil separator (`""`).
+/// `mode == 0`: default `1..#t`; `mode == 1`: explicit `lo..hi` in
+/// `heap.join_parts[0..2]`; `mode == 2`: explicit `lo..#t` (`join_parts[0]`).
+/// Any non-string/non-number element declines BEFORE interning so tier-0 raises
+/// the exact located Lua error; OOM returns `.oom`.
+pub noinline fn tconcatRuntime(heap: *gc.Heap, tbl_hdr: *object.GcHeader, sep_hdr: *object.GcHeader, mode: i64) callconv(.c) StrResult {
+    const tbl = table_mod.Table.fromHeader(tbl_hdr);
+    const sep: []const u8 = if (sep_hdr == tbl_hdr) "" else string_mod.String.fromHeader(sep_hdr).bytes();
+    const lo: i64 = if (mode == 0) 1 else @bitCast(heap.join_parts[0]);
+    const hi: i64 = if (mode == 1) @bitCast(heap.join_parts[1]) else tbl.length();
+
+    const out = &heap.str_scratch;
+    out.clearRetainingCapacity();
+
+    if (lo <= hi) {
+        var k = lo;
+        while (true) {
+            var buf: [64]u8 = undefined;
+            const s = coerceConcatSlice(tbl.getInt(k), &buf) orelse return .decline;
+            out.appendSlice(heap.gpa, s) catch return .oom;
+            if (k == hi) break;
+            if (sep.len > 0) out.appendSlice(heap.gpa, sep) catch return .oom;
+            k += 1;
+        }
+    }
+    armCharge(heap);
+    defer disarmCharge(heap);
+    const r = heap.intern(out.items) catch return chargeFailure(heap);
+    return .ok(&r.header);
+}
+
 // ---------------------------------------------------------------------------
 // Doc 30: the pattern-callout shims. Same shim discipline as above; the match
 // ops are allocation-free (they only write the heap's `match_scratch`),

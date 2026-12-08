@@ -947,6 +947,12 @@ pub const IrOp = enum(u8) {
     fmodf_frac,
     /// `table.isfrozen(t)` — `a` = guarded table ref → `.boolean` (`GcFlags.readonly`). Wire ordinal 124.
     tis_frozen,
+    /// `@codes_iter` step — `a` = string, `b` = byte offset → packed `(len<<32)|cp` int; exits on `-1` (EOF). Wire ordinal 125.
+    scodes_step,
+    /// Stage `(lo, hi)` bounds into `heap.join_parts[0..2]` for `tconcat` (`aux` = mode 1 or 2) → mode int. Wire ordinal 126.
+    tbounds,
+    /// `table.concat` — `a` = table, `b` = sep string (or `a` for `""`), `aux` = mode ref (`0` / `tbounds`) → string (alloc). Wire ordinal 127.
+    tconcat,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1307,8 +1313,8 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
         .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => true,
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot => true,
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin => true,
-        .scp, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
+        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat => true,
+        .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
         .tnew, .tset => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
         else => false,
@@ -1406,7 +1412,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .host_result => try w.print("site={d}  [{d}]", .{ ins.a, ins.aux }),
         // ssub's third operand rides aux as a ref (codex #4); scp shares the
         // encoding (doc 26 D3), as do doc 30's sfindp/smatch.
-        .ssub, .scp, .sfindp, .smatch => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .ssub, .scp, .sfindp, .smatch, .tconcat => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),
         // Projections: match ref + slot immediate.

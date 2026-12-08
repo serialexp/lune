@@ -81,7 +81,7 @@ const OpKind = enum { konst, slot_load, binary, unary, cvt, guard, aref, aload, 
 /// The `.cvt` ops that read `b` as well as `a`. Every `.cvt` arm below
 /// (invariance, liveness, the preheader cone, the remap) consults it.
 fn cvtReadsB(op: IrOp) bool {
-    return op == .guard_for_nov;
+    return op == .guard_for_nov or op == .scodes_step;
 }
 
 fn kindOf(op: IrOp) OpKind {
@@ -103,7 +103,7 @@ fn kindOf(op: IrOp) OpKind {
         // The numeric-for overflow guard likewise: its outcome depends only on
         // its bound and step, so on the (invariant) limit it hoists to once
         // per entry, LuaJIT's hoisted ADDOV. On the index it stays put.
-        .guard_for_nov => .cvt,
+        .guard_for_nov, .scodes_step => .cvt,
         .guard_int, .guard_float, .guard_number, .guard_true, .guard_false => .guard,
         // Doc 57: the primitive pins are ordinary one-operand type guards.
         .guard_is_nil, .guard_is_false, .guard_is_true => .guard,
@@ -242,7 +242,7 @@ fn kindOf(op: IrOp) OpKind {
         .ssub, .srev, .schar1, .srep2 => .alloc,
         // Doc 82 §5: the template join, `srep2`-shaped (a string, b a konst
         // count/index). `.alloc` keeps the parts in order and never CSE'd.
-        .sjpart, .sjoin => .alloc,
+        .sjpart, .sjoin, .tbounds, .tconcat => .alloc,
         // Doc 26 D2: the case-mapping pair joins the snew `.alloc` discipline
         // wholesale (never DCE'd/CSE'd/hoisted/reordered; scratch precedes the
         // intern, so a repeat is a fallible operation — codex #8's rule).
@@ -1001,8 +1001,8 @@ pub fn optimize(
                 // reads nothing (`a` unused).
                 .alloc => {
                     live[canon[ins.a]] = true;
-                    if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin) live[canon[ins.b]] = true;
-                    if (ins.op == .ssub) live[canon[@intCast(ins.aux)]] = true;
+                    if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin or ins.op == .tbounds or ins.op == .tconcat) live[canon[ins.b]] = true;
+                    if (ins.op == .ssub or ins.op == .tconcat) live[canon[@intCast(ins.aux)]] = true;
                 },
                 .gcguard => {},
                 // `aref` (table+index) and `astore` (aref+value) both keep two
@@ -1165,8 +1165,8 @@ pub fn optimize(
             },
             .alloc => {
                 out.a = new_index[canon[ins.a]];
-                if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin) out.b = new_index[canon[ins.b]];
-                if (ins.op == .ssub) out.aux = @intCast(new_index[canon[@intCast(ins.aux)]]);
+                if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin or ins.op == .tbounds or ins.op == .tconcat) out.b = new_index[canon[ins.b]];
+                if (ins.op == .ssub or ins.op == .tconcat) out.aux = @intCast(new_index[canon[@intCast(ins.aux)]]);
             },
             // `.pure3` (scp): remap all three — a missed `aux` here is a wild
             // ref after compaction (review M4's exact hazard).

@@ -156,13 +156,13 @@ fn detectDeadCarries(
             // srep2 reads a+b; ssub additionally carries its END ref in `aux`
             // (doc 24 codex #4 — the one three-operand op). guard_absent
             // (doc 45) reads table+key.
-            .srep2, .sjpart, .sjoin, .guard_absent, .guard_tostring, .guard_for_nov => {
+            .srep2, .sjpart, .sjoin, .scodes_step, .tbounds, .guard_absent, .guard_tostring, .guard_for_nov => {
                 uses[ins.a] += 1;
                 uses[ins.b] += 1;
             },
             // scp shares ssub's three-operand encoding (doc 26 D3), as do
             // doc 30's sfindp/smatch (subject, init, pattern-in-aux).
-            .ssub, .scp, .sfindp, .smatch => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat => {
                 uses[ins.a] += 1;
                 uses[ins.b] += 1;
                 uses[@intCast(ins.aux)] += 1;
@@ -326,10 +326,10 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
             .alen,
             => ins.a == idx,
-            .srep2, .sjpart, .sjoin, .guard_absent, .guard_tostring, .guard_for_nov => ins.a == idx or ins.b == idx,
+            .srep2, .sjpart, .sjoin, .scodes_step, .tbounds, .guard_absent, .guard_tostring, .guard_for_nov => ins.a == idx or ins.b == idx,
             // scp shares ssub's three-operand encoding (doc 26 D3); doc 30's
             // sfindp/smatch ditto.
-            .ssub, .scp, .sfindp, .smatch => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
+            .ssub, .scp, .sfindp, .smatch, .tconcat => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
             // Doc 30 one-ref ops (aux/b are immediates, never refs).
             .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid => ins.a == idx,
             .sgm_setpos => ins.a == idx or ins.b == idx,

@@ -529,10 +529,10 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         // doc 24: tostr_* materialize the interned `*GcHeader` in a GP home;
         // slen the cp_len int. The snew class (c3) likewise materializes its
         // fresh-or-interned `*GcHeader` result in a GP home.
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin => true,
+        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .tbounds, .tconcat => true,
         // doc 26: the case producers materialize their `*GcHeader` in a GP
         // home like the snew class; scp its scalar codepoint int.
-        .supper, .slower, .scp => true,
+        .supper, .slower, .scp, .scodes_step => true,
         // doc 30: the match/parse class materialize their status / index /
         // scratch word / `*GcHeader` / parsed number in a home. sgm_setpos
         // and guard_sid are value-less effects/guards — NOT here.
@@ -604,7 +604,7 @@ fn stringPinned(t: *const Trace, ref: u16) bool {
 /// facts (`slen`, snew operands).
 pub fn isStringProducerOp(op: trace_ir.IrOp) bool {
     return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin => true,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat => true,
         else => false,
     };
 }
@@ -1266,7 +1266,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         // cannot express. Extend its liveness here, exactly as the dyn-href
         // root above, so the end index survives to the callout's staging
         // (ssub → rcx, scp → rdx).
-        if (ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch) {
+        if (ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat) {
             // Doc 30: sfindp/smatch join the ternary club — their PATTERN
             // ref rides `aux` and must survive to the callout staging.
             const ar: usize = @intCast(ins.aux);
@@ -2264,7 +2264,7 @@ fn hasNonPinReader(t: *const Trace, ref: u16) bool {
         // only its writeback `b` reads; an internal φ also reads its init `a`.
         if (ins.op == .phi and (ins.b == ref or (ins.aux == trace.PHI_INTERNAL and ins.a == ref))) return true;
         if (ins.op == .href and (ins.a == ref or ins.b == ref)) return true;
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch) and ins.aux == ref) return true;
+        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat) and ins.aux == ref) return true;
     }
     return false;
 }
@@ -2767,6 +2767,8 @@ pub fn opMayExitInBody(
         .supper,
         .slower,
         .scp,
+        .scodes_step,
+        .tconcat,
         // Doc 30: the match callouts exit on a negative status (sfindp also
         // on 0 — matched index is ≥ 1); scap_str on null (OOM); str2num_* on
         // a kind mismatch / non-number; sgm_setpos on bad_layout; guard_sid
@@ -2923,6 +2925,10 @@ pub const BodyCallout = enum {
     /// `stralloc.sjoinRuntime` (doc 82): interns the kept parts through
     /// `Heap.internJoin`. may_allocate = true (≤1 link), may_collect = false.
     sjoin,
+    /// `stralloc.scodesStepRuntime`: non-allocating UTF-8 step for `@codes_iter`.
+    scodes_step,
+    /// `stralloc.tconcatRuntime`: `table.concat` into `str_scratch` + single intern (≤1 link).
+    tconcat,
     /// `stralloc.supperRuntime` (doc 26): full-Unicode `string.upper` via the
     /// shared `caseCore`. **may_allocate = true** (host scratch first, then at
     /// most ONE `Heap.link` at the final intern — the D5 audit rule; an intern
@@ -2990,7 +2996,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ftrunc, .fmodf_frac, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
         .tostr_int, .tostr_num => false,
         .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin => false,
-        .supper, .slower, .scp => false,
+        .supper, .slower, .scp, .scodes_step, .tconcat => false,
         // Doc 30: the matchers/projection/parse/commit shims never reach
         // `Vm.collect` — scapStr's intern merely ALLOCATES (≤1 link, budgeted
         // by guard_gc); the rest touch only host scratch / one table cell.
@@ -3048,6 +3054,8 @@ pub fn bodyCalloutOf(
         .supper => .supper,
         .slower => .slower,
         .scp => .scp,
+        .scodes_step => .scodes_step,
+        .tconcat => .tconcat,
         .srep2 => .srep2,
         .sjpart => .sjpart,
         .sjoin => .sjoin,

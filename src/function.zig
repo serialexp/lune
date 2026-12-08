@@ -445,6 +445,10 @@ pub const RecordedBuiltin = enum(u8) {
     table_isfrozen = 45,
     /// `table.unpack(t[, i[, j]])` — raw array loads over `[i..j]` with span/range guards.
     table_unpack = 46,
+    /// `@codes_iter(state)` — UTF-8 codepoint step (`scodes_step`) + sunk state updates.
+    codes_iter = 47,
+    /// `table.concat(t[, sep[, i[, j]]])` — `tconcat` (with optional `tbounds`) into reusable scratch.
+    table_concat = 48,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm
