@@ -1072,3 +1072,30 @@ test "doc 87 phase 5c: retiring a middle chained glue resets glue_caller_next to
     };
     try expectParity(src, S.check);
 }
+
+test "doc 87 phase 5: glue reading and mutating a scalar global retries via global_mutable_memo" {
+    const src =
+        \\G_ACC = 0
+        \\local function leaf(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\for r = 1, 300 do
+        \\  local v = leaf(data)
+        \\  G_ACC = (G_ACC + v) % 1000000007
+        \\end
+        \\print(G_ACC)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.glue_stats.arms >= 2);
+            try testing.expect(vm.trace.glue_stats.hits >= 200);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}

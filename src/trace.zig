@@ -3627,6 +3627,8 @@ pub const TraceState = struct {
             self.assertTraceBitsInSync();
         }
         self.rec.start(self.gpa, key, num_registers, self.config.debug_log) catch return false;
+        self.rec.route_upvalue_reads = self.upvalue_mutable_memo.contains(key);
+        self.rec.route_global_reads = self.global_mutable_memo.contains(key);
         return true;
     }
 
@@ -4431,12 +4433,8 @@ pub const TraceState = struct {
         // aliasing check. `reset` zeroes it; the dispatch loop stashed `st.base`
         // in `pending_anchor_base` just before this `onBackEdge` call.
         self.rec.anchor_abs_base = self.pending_anchor_base;
-        // Doc 43 P5: arm with the anchor's mutable-upvalue memo, so a retry
-        // after an `.upvalue_mutable` abort routes scalar closed-cell reads
-        // through `uload` from the first instruction.
-        self.rec.route_upvalue_reads = self.upvalue_mutable_memo.contains(.{ .proto = proto, .pc = target_pc, .proto_id = proto.id });
-        // Doc 81 §7: likewise for scalar global reads after `.global_mutable`.
-        self.rec.route_global_reads = self.global_mutable_memo.contains(.{ .proto = proto, .pc = target_pc, .proto_id = proto.id });
+        // Doc 43 P5 / doc 81 §7: `route_upvalue_reads` and `route_global_reads`
+        // are seeded for every recording kind inside `startRecording`.
         // Doc 45 D2: arm with the anchor's precise-mode memo, so a retry after
         // a `.needs_precise` cancel records per-bytecode snapshots from the
         // first instruction (deterministic re-recording, never a retroactive
