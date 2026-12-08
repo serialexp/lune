@@ -979,6 +979,10 @@ pub const IrOp = enum(u8) {
     sconcat,
     /// `setmetatable(t, mt)` — precise-only metatable store (`a` = guarded writable table, `b` = table or nil). Wire ordinal 140.
     tsetmt,
+    /// `string.encode(s)` — precise-only UTF-8 byte array table (`a` = string → table, alloc). Wire ordinal 141.
+    sencode,
+    /// `string.decode(t)` — validate byte array table and intern UTF-8 string (`a` = table → string, alloc). Wire ordinal 142.
+    sdecode,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1311,7 +1315,7 @@ pub fn isSideExitInstr(ins: IrInstr) bool {
 /// Allocating producers (`tostr_*`, `snew`, …) only intern and are not here.
 pub fn isStateEffectOp(op: IrOp) bool {
     return switch (op) {
-        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => true,
+        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
         .call_host => true,
         else => false,
     };
@@ -1339,9 +1343,9 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
         .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => true,
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
+        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .sdecode, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
-        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => true,
+        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
         else => false,
     };
@@ -1426,6 +1430,8 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .schar1,
         .supper,
         .slower,
+        .sencode,
+        .sdecode,
         => try w.print("%{d}", .{ins.a}),
         // guard_lane pins the array lane in aux — print it, so a dump answers
         // "which lane does this sibling specialize on?" directly (the

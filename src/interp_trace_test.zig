@@ -10187,3 +10187,42 @@ test "tostring (__tostring + string) and setmetatable (tsetmt) compile natively"
         }
     }.inspect });
 }
+
+test "string.encode, string.decode, string.codes, string.gmatch compile natively" {
+    try util.expectProgramTuned(
+        \\local acc = 0
+        \\for i = 1, 80 do
+        \\  local b = string.encode("abé")
+        \\  local s = string.decode(b)
+        \\  acc = acc + #b + #s
+        \\end
+        \\for i = 1, 80 do
+        \\  local fc, sc = string.codes("xy")
+        \\  local idx, cp = fc(sc)
+        \\  local fg, sg = string.gmatch("hello world", "%w+")
+        \\  local w = fg(sg)
+        \\  acc = acc + idx + cp + #w
+        \\end
+        \\print(acc)
+    , "10640\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            var sencodes: usize = 0;
+            var sdecodes: usize = 0;
+            var native_bodies: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .sencode) sencodes += 1;
+                    if (ins.op == .sdecode) sdecodes += 1;
+                }
+                if (ct.native == .compiled) native_bodies += 1;
+            }
+            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(sencodes >= 1);
+                try testing.expect(sdecodes >= 1);
+            }
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(native_bodies >= 2);
+            }
+        }
+    }.inspect });
+}

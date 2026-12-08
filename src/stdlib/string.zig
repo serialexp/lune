@@ -2502,16 +2502,16 @@ pub const natives = [_]function.BaseNative{
     // positions) replaces the byte-returning `string.byte`; `string.codes` is the
     // `(index, codepoint)` iterator. Raw bytes now come from `s:encode()`.
     .{ .name = "string.codepoint", .func = &sCodepoint1, .multi = &sCodepointN, .module = "string", .field = "codepoint", .recorded = .codepoint },
-    .{ .name = "string.codes", .func = &sCodes1, .multi = &sCodesN, .module = "string", .field = "codes" },
+    .{ .name = "string.codes", .func = &sCodes1, .multi = &sCodesN, .module = "string", .field = "codes", .recorded = .codes },
     .{ .name = "string.format", .func = &sFormat, .module = "string", .field = "format", .recorded = .format },
     // The text↔bytes boundary (design doc 06, S-A). `encode` is a `string` field
     // so `s:encode()` resolves through the string metatable; `decode` is a plain
     // module field (byte arrays have no metatable, so it stays a free function).
-    .{ .name = "string.encode", .func = &sEncode, .module = "string", .field = "encode" },
-    .{ .name = "string.decode", .func = &sDecode, .module = "string", .field = "decode" },
+    .{ .name = "string.encode", .func = &sEncode, .module = "string", .field = "encode", .recorded = .encode },
+    .{ .name = "string.decode", .func = &sDecode, .module = "string", .field = "decode", .recorded = .decode },
     .{ .name = "string.find", .func = &sFind1, .multi = &sFindN, .module = "string", .field = "find", .recorded = .find },
     .{ .name = "string.match", .func = &sMatch1, .multi = &sMatchN, .module = "string", .field = "match", .recorded = .match },
-    .{ .name = "string.gmatch", .func = &sGmatch1, .multi = &sGmatchN, .module = "string", .field = "gmatch" },
+    .{ .name = "string.gmatch", .func = &sGmatch1, .multi = &sGmatchN, .module = "string", .field = "gmatch", .recorded = .gmatch },
     .{ .name = "string.gsub", .func = &sGsub1, .multi = &sGsubN, .module = "string", .field = "gsub", .recorded = .gsub },
     // Hidden iterator `gmatch` returns; a bare global like `@ipairs_iter`.
     .{ .name = gmatch_iter_name, .func = &sGmatchAux1, .multi = &sGmatchAuxN, .recorded = .gmatch_iter, .manual = true, .slot = .gmatch_iter },

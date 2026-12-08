@@ -160,6 +160,8 @@ export const IR_OP_NAMES = [
   "tsort", // 138 table.sort(t) — precise-only default-comparator heapsort
   "sconcat", // 139 a .. b — string/number concatenation
   "tsetmt", // 140 setmetatable(t, mt) — precise-only metatable store
+  "sencode", // 141 string.encode(s) — precise-only UTF-8 byte array table
+  "sdecode", // 142 string.decode(t) — validate byte array table and intern UTF-8 string
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];
@@ -271,6 +273,8 @@ export const UNARY_OR_GUARD_OPS: ReadonlySet<IrOpName> = new Set([
   "schar1",
   "supper",
   "slower",
+  "sencode",
+  "sdecode",
   // Single-operand grid ops (doc 14): the cell load + three structural guards
   // render `%a`. garow/gcell/gstore/guard_gcol are two-operand (guard_gcol carries
   // the column ref in `%b`) and use the default `%a, %b`.

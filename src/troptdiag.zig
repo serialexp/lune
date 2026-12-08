@@ -145,7 +145,7 @@ fn detectDeadCarries(
             .hload, .guard_hash, .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort,
             .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac,
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
-            .supper, .slower,
+            .supper, .slower, .sencode, .sdecode,
             // Grid-cell ops reading only `a` (doc 14): the cell load and the
             // structural guards that reach the table/cell through the address chain.
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
@@ -322,7 +322,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .hload, .guard_hash, .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort,
             .guard_builtin, .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac,
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
-            .supper, .slower,
+            .supper, .slower, .sencode, .sdecode,
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
             .alen,
             => ins.a == idx,

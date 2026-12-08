@@ -2360,7 +2360,7 @@ pub fn emitTostrCallout(
 /// decline/OOM split on this set, so it must match the emitters exactly.
 pub fn isStrAllocOp(op: trace.IrOp) bool {
     return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sencode, .sdecode, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
         else => false,
     };
 }
@@ -2429,7 +2429,7 @@ pub fn emitSnewCallout(
         },
         // srep2(heap, s, n): count in rdx.
         .srep2, .sjpart, .sjoin, .sfmt => try placeToReg(a, .rdx, placeOfRef(alloc, ins.b)),
-        .srev, .schar1, .supper, .slower => {},
+        .srev, .schar1, .supper, .slower, .sencode, .sdecode => {},
         else => unreachable,
     }
     // arg0: the Heap, baked absolute (stable for the VM's lifetime).
@@ -2446,6 +2446,8 @@ pub fn emitSnewCallout(
         .sjoin => @intFromPtr(&stralloc.sjoinRuntime),
         .supper => @intFromPtr(&stralloc.supperRuntime),
         .slower => @intFromPtr(&stralloc.slowerRuntime),
+        .sencode => @intFromPtr(&stralloc.sencodeRuntime),
+        .sdecode => @intFromPtr(&stralloc.sdecodeRuntime),
         .tconcat => @intFromPtr(&stralloc.tconcatRuntime),
         .sgsub => @intFromPtr(&stralloc.sgsubRuntime),
         .sfmt => @intFromPtr(&stralloc.sfmtRuntime),

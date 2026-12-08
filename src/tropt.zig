@@ -220,7 +220,7 @@ fn kindOf(op: IrOp) OpKind {
         // contract (ordered effect roots, no CSE/DCE/hoist/sink) is "the
         // optimizer must not touch me". Doc 63's host-call ops are
         // precise-only for the same reason.
-        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => unreachable,
+        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => unreachable,
         .guard_native, .call_host, .guard_host_epoch, .host_result => unreachable,
         // Doc 24 D4: allocating interned-string producers. `.alloc` is a
         // side-effecting VALUE-PRODUCING root class: allocation events are
@@ -246,7 +246,7 @@ fn kindOf(op: IrOp) OpKind {
         // Doc 26 D2: the case-mapping pair joins the snew `.alloc` discipline
         // wholesale (never DCE'd/CSE'd/hoisted/reordered; scratch precedes the
         // intern, so a repeat is a fallible operation — codex #8's rule).
-        .supper, .slower => .alloc,
+        .supper, .slower, .sdecode => .alloc,
         // Doc 26 D3: `scp` is the one PURE THREE-operand producer (`aux` rides
         // the end ref, the ssub encoding) — its own kind rather than `.binary`
         // plus scattered op-keyed exceptions (review M4: liveness, LICM and

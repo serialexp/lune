@@ -473,6 +473,14 @@ pub const RecordedBuiltin = enum(u8) {
     table_sort = 59,
     /// `setmetatable(t, mt)` — precise-mode inline metatable store (`tsetmt`).
     setmetatable = 60,
+    /// `string.codes(s)` — returns `(@codes_iter, state, nil)` (or `@codes_iter` for c<=1).
+    codes = 61,
+    /// `string.gmatch(s, pat)` — returns `(@gmatch_iter, state, nil)` (or `@gmatch_iter` for c<=1).
+    gmatch = 62,
+    /// `string.encode(s)` — precise-mode UTF-8 byte array table (`sencode`).
+    encode = 63,
+    /// `string.decode(t)` — validate byte array table and intern UTF-8 string (`sdecode`).
+    decode = 64,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

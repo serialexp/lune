@@ -792,7 +792,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // Doc 24 D4: `tostr_*` read their guarded numeric operand,
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.
-            .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1, .supper, .slower => std.debug.assert(ins.a < i),
+            .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1, .supper, .slower, .sdecode => std.debug.assert(ins.a < i),
             .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scodes_step, .tbounds, .tnext => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
@@ -905,7 +905,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // Doc 45 D3 `tset`/`tinsert`/`tmove`: precise-only ternary table ops.
             .tset, .tinsert, .tmove => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
             .tremove => std.debug.assert(precise and ins.a < i and ins.b < i),
-            .tclone, .tfreeze, .tsort => std.debug.assert(precise and ins.a < i),
+            .tclone, .tfreeze, .tsort, .sencode => std.debug.assert(precise and ins.a < i),
             .tsetmt => std.debug.assert(precise and ins.a < i and ins.b < i),
             // Doc 63 §5.1: precise-only. `guard_native` reads the callee ref
             // and names a constant; the rest carry a site index, which the
@@ -938,7 +938,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .tnext, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };
@@ -964,7 +964,7 @@ fn funcGuardedBefore(instrs: []const IrInstr, at: usize, f: Ref) bool {
 /// Is `tab` a table by the time instruction `at` runs: a `load_meta`
 /// result, or covered by an earlier `guard_table`?
 fn tableGuardedBefore(instrs: []const IrInstr, at: usize, tab: Ref) bool {
-    if (instrs[tab].op == .load_meta or instrs[tab].op == .tnew or instrs[tab].op == .tclone) return true;
+    if (instrs[tab].op == .load_meta or instrs[tab].op == .tnew or instrs[tab].op == .tclone or instrs[tab].op == .sencode) return true;
     for (instrs[0..at]) |g| {
         if (g.op == .guard_table and g.a == tab) return true;
     }

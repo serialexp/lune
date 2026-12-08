@@ -303,6 +303,47 @@ pub noinline fn sconcatRuntime(heap: *gc.Heap, tag_a: u8, pay_a: u64, tag_b: u8,
     return sconcatValue(heap, decodeRawVal(tag_a, pay_a), decodeRawVal(tag_b, pay_b));
 }
 
+/// `sencode` body (`string.encode(s)`, precise-only): allocate a fresh byte-array
+/// table populated with `s`'s UTF-8 bytes at 1..#s (matching `sEncode` identically).
+/// Returns `.ok(&t.header)` or `.oom`.
+pub noinline fn sencodeRuntime(heap: *gc.Heap, s_hdr: *object.GcHeader) callconv(.c) StrResult {
+    const s = string_mod.String.fromHeader(s_hdr).bytes();
+    armCharge(heap);
+    defer disarmCharge(heap);
+    const t = heap.newTable() catch return chargeFailure(heap);
+    for (s, 0..) |b, i| {
+        t.set(heap.gpa, Value.int(@intCast(i + 1)), Value.int(@intCast(b))) catch return .oom;
+    }
+    return .ok(&t.header);
+}
+
+/// `sdecode` body (`string.decode(t)`): read `t[1..#t]`, validate each element is
+/// an integer in `0..255` and valid UTF-8, and intern the resulting string (≤1 link).
+/// Returns `.decline` on any validation error (zero links, tier-0 raises exact error)
+/// or `.oom` on allocation failure.
+pub noinline fn sdecodeRuntime(heap: *gc.Heap, t_hdr: *object.GcHeader) callconv(.c) StrResult {
+    const t = table_mod.Table.fromHeader(t_hdr);
+    const n_i64 = t.length();
+    if (n_i64 < 0) return .decline;
+    const n: usize = @intCast(n_i64);
+    const out = &heap.str_scratch;
+    out.clearRetainingCapacity();
+    out.ensureTotalCapacity(heap.gpa, n) catch return .oom;
+    var i: i64 = 1;
+    while (i <= n_i64) : (i += 1) {
+        const v = t.getInt(i);
+        if (!v.isInt()) return .decline;
+        const code = v.asInt();
+        if (code < 0 or code > 255) return .decline;
+        out.appendAssumeCapacity(@intCast(code));
+    }
+    if (!std.unicode.utf8ValidateSlice(out.items)) return .decline;
+    armCharge(heap);
+    defer disarmCharge(heap);
+    const r = heap.intern(out.items) catch return chargeFailure(heap);
+    return .ok(&r.header);
+}
+
 /// `supper` body: `string.upper(s)` via the shared `caseCore` (doc 26 D2).
 /// Deliberately heap-only — the Unicode-version pin is a committed-trace
 /// invariant (doc 26 D1), never re-derived on trace.

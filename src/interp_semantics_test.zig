@@ -4700,4 +4700,38 @@ test "8-mode: tostring (__tostring + string) and setmetatable (tsetmt)" {
     );
 }
 
+test "8-mode: string.encode, string.decode, string.codes, string.gmatch" {
+    try util.expectProgram(
+        \\local acc, errs = 0, 0
+        \\local src = "héllo-🌍-123"
+        \\for i = 1, 200 do
+        \\  local bytes = string.encode(src)
+        \\  local back = string.decode(bytes)
+        \\  acc = acc + #bytes + #back + bytes[1]
+        \\end
+        \\local raw = { 65, 66, 67, 195, 169 }
+        \\for i = 1, 200 do
+        \\  local s = string.decode(raw)
+        \\  acc = acc + #s
+        \\end
+        \\if not pcall(string.decode, { 256 }) then errs = errs + 1 end
+        \\if not pcall(string.decode, { -1 }) then errs = errs + 10 end
+        \\if not pcall(string.decode, { 0xff, 0xfe }) then errs = errs + 100 end
+        \\if not pcall(string.decode, { "x" }) then errs = errs + 1000 end
+        \\for i = 1, 200 do
+        \\  local fn_c, st_c = string.codes("abé")
+        \\  local idx, cp = fn_c(st_c)
+        \\  local fn_g, st_g = string.gmatch("foo bar", "%w+")
+        \\  local w = fn_g(st_g)
+        \\  local f1 = string.codes("x")
+        \\  local f2 = string.gmatch("x", "%w")
+        \\  acc = acc + idx + cp + #w + (rawequal(f1, fn_c) and 1 or 0) + (rawequal(f2, fn_g) and 1 or 0)
+        \\end
+        \\print(acc, errs)
+        \\
+    ,
+        "47400\t1111\n",
+    );
+}
+
 

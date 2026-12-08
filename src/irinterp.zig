@@ -1245,6 +1245,38 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     if (record) rec.exit(i, .guard, av);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
+                .sencode => {
+                    const sv = values[ins.a];
+                    if (sv.isHeap() and sv.heapType() == .string) {
+                        if (ctx.heap) |heap| {
+                            const r = stralloc.sencodeRuntime(heap, sv.asHeap());
+                            if (r.hdr()) |h| {
+                                values[i] = Value.heap(h);
+                                if (record) rec.value(i, values[i]);
+                                continue;
+                            }
+                            runtime_error = strFailure(t, r);
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, sv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .sdecode => {
+                    const tv = values[ins.a];
+                    if (tv.isHeap() and tv.heapType() == .table) {
+                        if (ctx.heap) |heap| {
+                            const r = stralloc.sdecodeRuntime(heap, tv.asHeap());
+                            if (r.hdr()) |h| {
+                                values[i] = Value.heap(h);
+                                if (record) rec.value(i, values[i]);
+                                continue;
+                            }
+                            runtime_error = strFailure(t, r);
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, tv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
                 // Doc 26 D2: the case-mapping pair — heap-only by the
                 // committed-trace pin invariant (D1); the session's Unicode
                 // version was pinned before this trace could commit, so the
