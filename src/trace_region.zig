@@ -280,6 +280,12 @@ pub const RegionDef = struct {
     /// the election itself was unprofitable (measured: fft's dual=1 butterfly
     /// phases, +96% wall from repeated gate+disarmAllLinks cycles).
     fallback_owner: bool = false,
+    /// Doc 87 Phase 4 (R-b): true when the SCC contains a 1R1C cross-frame glue
+    /// trace. Its activation is keyed by the CALLER frame's `(depth - 1, call_seq)`
+    /// rather than the callee's ephemeral `call_seq`, so the entire cross-proto
+    /// ring stays inside one activation and can promote to a silent (and resident)
+    /// set. Member loops run one frame above `root_frame_depth`.
+    caller_keyed: bool = false,
     /// Doc 47 Increment B follow-up (demand-driven admission): a fallback-elected
     /// region mints DORMANT — excluded from the source/dest receipt maps so
     /// `receiptsInert()` keeps short-circuiting and receipts pay nothing for it.

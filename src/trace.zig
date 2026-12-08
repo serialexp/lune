@@ -3256,6 +3256,7 @@ pub const TraceState = struct {
     pub const driveDispatcherLedger = trace_chain_mod.driveDispatcherLedger;
     pub const finishDispatcherDirective = trace_chain_mod.finishDispatcherDirective;
     pub const driveDispatcherSilentResult = trace_chain_mod.driveDispatcherSilentResult;
+    pub const drainGlueSilentPrefix = trace_chain_mod.drainGlueSilentPrefix;
     pub const driveSeedLedger = trace_chain_mod.driveSeedLedger;
 
     // ----- moved to trace_link.zig (file-split pass): exit/continuation
@@ -3421,6 +3422,24 @@ pub const TraceState = struct {
         for (self.ledger_scratch[0..ledger_len]) |row| {
             if (self.traceById(row.id)) |t| {
                 if (t.code.isGlue()) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Doc 87 Phase 4 (R-b): true when a silent burst fired any edge belonging
+    /// to a caller-keyed glue region (or whose parent/child is a glue trace).
+    pub fn silentResultTouchesGlue(self: *TraceState, result: trace_exec.ExecResult) bool {
+        if (result.silent_active == 0) return false;
+        inline for (.{ result.silent_cell, result.silent_last_cell }) |cell_addr| {
+            if (cell_addr != 0) {
+                if (self.silentCellOwner(cell_addr)) |o| {
+                    const edge = o.set.edges[o.phase];
+                    if (edge.parent.code.isGlue() or edge.child.code.isGlue()) return true;
+                    if (self.region_policy.region_defs.getPtr(o.set.region_key.region_id)) |d| {
+                        if (d.caller_keyed) return true;
+                    }
+                }
             }
         }
         return false;

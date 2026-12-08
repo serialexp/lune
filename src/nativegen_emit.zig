@@ -1529,15 +1529,38 @@ pub fn emitInlineGlueEnter(
     decline: x64.Label,
 ) !void {
     const Ctx = trace_code.NativeSeedCtx;
-    // Step 1: silence blackout + descent budget (decremented on commit in emitInlineGlueMove).
-    try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
-    try a.jcc(.ne, decline);
+    // Step 1: silence blackout (1R0C only; 1R1C participates in caller-keyed
+    // silent rings and resident callee sets, doc 87 Phase 4) + descent budget
+    // (decremented on commit in emitInlineGlueMove).
+    if (gm.call == null) {
+        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
+        try a.jcc(.ne, decline);
+    } else {
+        // If a prior silent set (e.g. an inner resident set) already dropped
+        // into a reporting suffix (`silent_active != 0 and ledger_len != 0`),
+        // decline so the next callee enters fresh with `ledger_len == 0` and
+        // can run its own resident silent set. Pure silence (`ledger_len == 0`)
+        // and pure rows mode (`silent_active == 0`) proceed.
+        const silent_ok = try a.label();
+        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
+        try a.jcc(.e, silent_ok);
+        try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "ledger_len"), 0);
+        try a.jcc(.ne, decline);
+        a.bind(silent_ok);
+    }
     try a.cmpDwordMemImm(.rdx, @offsetOf(NativeResult, "descent_budget"), 0);
     try a.jcc(.e, decline);
     // Step 2: episode glue gate (+ unicode pin when required).
+    // 1R1C allows glue_ok >= 1 (1 = caller-keyed region; 2 = no open activation).
+    // 1R0C requires glue_ok == 2 (no open activation).
     try a.movRegImm64(.r9, @bitCast(@as(u64, @intFromPtr(ctx))));
-    try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 1);
-    try a.jcc(.ne, decline);
+    if (gm.call != null) {
+        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 0);
+        try a.jcc(.e, decline);
+    } else {
+        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 2);
+        try a.jcc(.ne, decline);
+    }
     if (t.requires_unicode_pin) {
         try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "unicode_pinned"), 1);
         try a.jcc(.ne, decline);

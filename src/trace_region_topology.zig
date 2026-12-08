@@ -94,6 +94,8 @@ pub const StagedArmableUpdate = struct {
     id: RegionId,
     armable: bool,
     fallback_owner: bool = false,
+    /// Doc 87 Phase 4 (R-b): caller-keyed cross-frame glue region.
+    caller_keyed: bool = false,
     /// Effective dormancy after this rebind (kept from the stored def when the
     /// election tier is unchanged; reset to `fallback_owner` when it flips).
     dormant: bool = false,

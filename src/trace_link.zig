@@ -1249,9 +1249,23 @@ pub fn resolveSuccessorAnchor(self: *const TraceState, t: *const Trace, e: ExitP
     // pcs against the sentinel/tagged pc (`wp != anchor.pc` is vacuously
     // true). Explicit kind check, fail-closed.
     if (trace_mod.anchorKind(t.code.anchor.pc) != .loop) return null;
-    // Doc 87 Phase 1: cross-proto glue traces join the region graph in Phase 4 (R-b).
-    if (t.code.isGlue()) return null;
     const proto = t.code.anchor.proto;
+    // Doc 87 Phase 4 (R-b): glue traces contribute their `.link_terminal` edge
+    // to the target loop root (cross-proto for 1R1C, caller-proto for 1R0C).
+    // Glue guards deopt to the glue's own anchor and produce no structural edge.
+    if (t.code.glue) |gm| {
+        switch (e.prov) {
+            .link_terminal => {
+                const li = t.code.instrs[e.index];
+                if (li.op != .link or li.aux < 0) return null;
+                const target_proto = gm.target_proto;
+                const succ_pc: u32 = @intCast(li.aux);
+                if (!self.hasInnerRootAt(target_proto, succ_pc)) return null;
+                return .{ .proto_id = target_proto.id, .pc = succ_pc };
+            },
+            .guard => return null,
+        }
+    }
     switch (e.prov) {
         .link_terminal => {
             const li = t.code.instrs[e.index];
@@ -1485,13 +1499,17 @@ pub fn validateRegionBridgeReceipt(self: *TraceState, owner: *Trace, exit: u32, 
 /// Re-check the activation-local static shapes in release mode. The arm path
 /// proved these once; promotion deliberately does not trust historical proof.
 pub fn promotedEdgeFromLink(self: *TraceState, link: NativeLink) ?PromotedEdge {
-    return promotedEdgeFromLinkHeld(self, link, 0);
+    return promotedEdgeFromLinkHeld(self, link, 0, false);
 }
 
 /// `promotedEdgeFromLink` for an edge a live set already publishes: the
 /// exit's silent data cell must hold `held` (that set's metadata address for
 /// the edge) rather than 0. Doc 88 §3.4 revalidation.
-fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize) ?PromotedEdge {
+/// `allow_cross_proto_seed` (doc 87 Phase 4 (R-b)): inside a `caller_keyed`
+/// cross-proto glue ring, `emitInlineGlueMove` refreshes `ctx.{proto,closure,base,call_seq}`
+/// before entering each callee frame, so seeded edges whose child lives in
+/// another proto of the ring are enterable whenever a live episode exists.
+fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, allow_cross_proto_seed: bool) ?PromotedEdge {
     const kind = silentKindForArm(link.kind) orelse return null;
     const compiled = switch (link.parent.native) {
         .compiled => |*c| c,
@@ -1527,7 +1545,7 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize) ?P
         .link_terminal => .linked,
         .ordinary_guard, .loop_done_linked, .sibling_handoff, .region_bridge, .ret_cont, .call_head, .exit_side => .ordinary,
     }, link.child.code.anchor.proto);
-    if (enterability != .ok and !(held != 0 and enterability == .no_episode)) return null;
+    if (enterability != .ok and !((held != 0 or (allow_cross_proto_seed and self.liveEpisodeProto() != null)) and enterability == .no_episode)) return null;
     const target = switch (link.kind) {
         .link_terminal => child_compiled.linked_entry orelse return null,
         .ordinary_guard, .loop_done_linked, .sibling_handoff, .ret_cont, .call_head, .exit_side => child_compiled.ordinary_entry orelse return null,
@@ -1562,8 +1580,12 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize) ?P
         },
         .link_terminal => blk: {
             const ins = link.parent.code.instrs[link.slot_index];
-            if (ins.op != .link or ins.aux < 0 or
-                link.parent.code.anchor.proto != link.child.code.anchor.proto or
+            if (ins.op != .link or ins.aux < 0) return null;
+            const target_proto = if (link.parent.code.glue) |gm|
+                gm.target_proto
+            else
+                link.parent.code.anchor.proto;
+            if (target_proto != link.child.code.anchor.proto or
                 @as(u32, @intCast(ins.aux)) != link.child.code.anchor.pc) return null;
             break :blk link.child.code.anchor.pc;
         },
@@ -1748,7 +1770,7 @@ pub fn detectPromotableSetMembers(
     var scratch: [PROMOTED_SET_CAP]PromotedEdge = undefined;
     var n: usize = 0;
     for (self.registry.native_physical.armedLinks()) |link| {
-        const edge = self.promotedEdgeFromLink(link) orelse continue;
+        const edge = promotedEdgeFromLinkHeld(self, link, 0, def.caller_keyed) orelse continue;
         if (!self.edgeMemberOfRegion(edge, key.region_id, true)) continue;
         if (self.registry.native_physical.cellIsPromoted(edge.parent.id, edge.cell))
             continue;
@@ -1818,13 +1840,14 @@ pub fn promoteSet(self: *TraceState, edges: []const PromotedEdge, region_key: Re
     // over policy validation, exactly as before the checks were shared.
     try self.registry.native_physical.checkPromotable(edges, region_key);
     if (!self.promotionBelongsToRegion(edges, region_key)) return error.InvalidPromotionRegion;
+    const allow_xproto = if (self.region_policy.region_defs.getPtr(region_key.region_id)) |d| d.caller_keyed else false;
     for (edges) |edge| {
-        const validated = self.promotedEdgeFromLink(.{
+        const validated = promotedEdgeFromLinkHeld(self, .{
             .parent = edge.parent,
             .slot_index = edge.exit,
             .child = edge.child,
             .kind = edge.arm_kind,
-        }) orelse return error.InvalidPromotionSet;
+        }, 0, allow_xproto) orelse return error.InvalidPromotionSet;
         if (validated.kind != edge.kind or validated.resume_pc != edge.resume_pc or
             validated.cell != edge.cell)
             return error.InvalidPromotionSet;
@@ -1906,7 +1929,7 @@ fn residentProof(self: *TraceState, edges: []const PromotedEdge, rid: RegionId, 
             .slot_index = edge.exit,
             .child = edge.child,
             .kind = edge.arm_kind,
-        }, if (held) |m| @intFromPtr(&m[phase]) else 0) orelse return error.InvalidPromotionSet;
+        }, if (held) |m| @intFromPtr(&m[phase]) else 0, def.caller_keyed) orelse return error.InvalidPromotionSet;
         if (validated.kind != edge.kind or validated.resume_pc != edge.resume_pc or
             validated.cell != edge.cell)
             return error.InvalidPromotionSet;
@@ -1995,7 +2018,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
         self.dbg("silent-consider: no region context (seed t={d})", .{entries[0].id});
         return;
     };
-    const key = self.activeRegionFor(ctx.call_seq) orelse {
+    const key = self.region_policy.activeRegionForContext(ctx) orelse {
         self.dbg("silent-consider: no active region (seed t={d})", .{entries[0].id});
         return;
     };
@@ -2861,6 +2884,9 @@ pub fn armGlueLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, pos
     if (glue.code.instrs.len == 0 or glue.code.instrs[glue.code.instrs.len - 1].op != .link) return;
     _ = self.nativeFor(glue) orelse return;
     if (!self.stubEnterable(glue, .ordinary, inner.code.anchor.proto)) return;
+    for (self.registry.native_physical.armedLinks()) |l| {
+        if (l.parent == inner and l.slot_index == guard_idx and l.child == glue and l.kind == .loop_done_linked) return;
+    }
     const armed = self.armNativeLink(inner, guard_idx, glue, .loop_done_linked) catch false;
     if (armed) {
         self.glue_stats.arms +|= 1;
@@ -2887,13 +2913,17 @@ pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) v
         if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
         const nt = self.nativeFor(t) orelse continue;
         if (!nt.linked_loop_done_ok or nt.linked_entry == null) continue;
-        if (!self.stubEnterable(t, .linked, target_proto)) continue;
+        const ent = self.stubEnterability(t, .linked, target_proto);
+        if (ent != .ok and ent != .no_episode) continue;
         if (best == null or t.hit_count > best_hits) {
             best = t;
             best_hits = t.hit_count;
         }
     }
     const target = best orelse return;
+    for (self.registry.native_physical.armedLinks()) |l| {
+        if (l.parent == glue and l.slot_index == slot and l.child == target and l.kind == .link_terminal) return;
+    }
     const armed = self.armNativeLink(glue, slot, target, .link_terminal) catch false;
     if (armed) {
         self.glue_stats.arms +|= 1;

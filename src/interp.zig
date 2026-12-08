@@ -2540,11 +2540,24 @@ pub const Vm = struct {
         // no-ops; both follow from an empty `region_profit` for the one-shot
         // pages frame motion is confined to (`RegionPolicy.noOpenActivation`,
         // `receiptInertFor`).
+        self.syncRegionCallerContext();
         const base_motion_ok = self.trace.region_policy.noOpenActivation() and
             !self.reg_top_pending and self.final_cut == null;
         ctx.descent_ok = @intFromBool(base_motion_ok and ctx.episode_gen != std.math.maxInt(u64));
-        ctx.glue_ok = @intFromBool(base_motion_ok and !self.trace.config.record_exec_log);
+        ctx.glue_ok = if (!self.reg_top_pending and self.final_cut == null and
+            !self.trace.config.record_exec_log and self.depth >= 2)
+            self.trace.region_policy.glueMotionPerm(self.depth, self.frames[self.depth - 2].call_seq)
+        else
+            0;
         ctx.unicode_pinned = @intFromBool(self.unicode_version_pinned);
+    }
+
+    inline fn syncRegionCallerContext(self: *Vm) void {
+        if (self.depth >= 2) {
+            self.trace.region_policy.setCallerContext(self.depth - 1, self.frames[self.depth - 2].call_seq);
+        } else {
+            self.trace.region_policy.clearCallerContext();
+        }
     }
 
     // ---- native / callValue boundary scratch --------------------------------
@@ -3760,6 +3773,7 @@ pub const Vm = struct {
         if (base + nreg > self.regCapacity()) return Error.StackOverflow;
         self.pushFrameTrusted(closure, nreg, base, ret_dest, ret_count, varargs_base, varargs_count);
         self.trace.setRegionContext(self.depth, self.frames[self.depth - 1].call_seq);
+        self.syncRegionCallerContext();
     }
 
     /// The trusted core of `pushFrameVararg` for `callValue`'s two closure
@@ -3819,6 +3833,11 @@ pub const Vm = struct {
         }
         if (new_depth > 0)
             self.trace.setRegionContext(new_depth, self.frames[new_depth - 1].call_seq);
+        if (new_depth >= 2) {
+            self.trace.region_policy.setCallerContext(new_depth - 1, self.frames[new_depth - 2].call_seq);
+        } else {
+            self.trace.region_policy.clearCallerContext();
+        }
     }
 
     /// Lay out a host-entered closure's window at `stack_top`, bind `args`
@@ -5208,6 +5227,7 @@ pub const Vm = struct {
                 .entry_stop = stop_depth,
             };
             self.trace.setRegionContext(self.depth, frame.call_seq);
+            self.syncRegionCallerContext();
             switch (@call(.never_inline, chainEntry(.fast), .{ &st, 0, undefined, self, st.regs.tags, st.regs.payloads })) {
                 .finished => {
                     self.trace.clearPendingExitAnchor();
@@ -6006,6 +6026,7 @@ pub const Vm = struct {
         const regs = vm.frameWindow(base, proto.num_registers);
         st.regs = regs;
         vm.trace.setRegionContext(depth, frame.call_seq);
+        vm.syncRegionCallerContext();
         return regs;
     }
 
@@ -7748,7 +7769,9 @@ pub const Vm = struct {
             wctx.dead.retire(&self.trace);
             return d;
         }
-        if (result.ledger_len >= 2 and self.trace.ledgerTouchesGlue(result.ledger_len)) {
+        if ((result.ledger_len >= 2 and self.trace.ledgerTouchesGlue(result.ledger_len)) or
+            (result.silent_active != 0 and ((result.ledger_len >= 1 and self.trace.ledgerTouchesGlue(result.ledger_len)) or self.trace.silentResultTouchesGlue(result))))
+        {
             self.trace.last_exit_instr = result.exit_instr;
             const d = self.consumeGlueBurst(mode, ct, result, safe_to_arm);
             wctx.dead.retire(&self.trace);
@@ -7767,8 +7790,9 @@ pub const Vm = struct {
                 return d;
             }
             const armed_side = self.trace.consumeSideTraceWantAtResume(proto, @intCast(pc));
+            const armed_glue = !armed_side and self.maybeArmGlueAfterDispatcherBurst(result, proto, safe_to_arm);
             wctx.dead.retire(&self.trace);
-            if (armed_side and mode == .fast) {
+            if ((armed_side or armed_glue) and mode == .fast) {
                 return .{ .switch_mode_at = pc };
             }
             return .{ .resume_tier0 = pc };
@@ -8482,8 +8506,9 @@ pub const Vm = struct {
             // dispatch must switch up, exactly as the
             // `wants_prime_side` consumption below does.
             const armed_side = self.trace.consumeSideTraceWantAtResume(proto, @intCast(pc));
+            const armed_glue = !armed_side and self.maybeArmGlueAfterDispatcherBurst(result, proto, safe_to_arm);
             wctx.dead.retire(&self.trace);
-            if (armed_side and mode == .fast) {
+            if ((armed_side or armed_glue) and mode == .fast) {
                 return .{ .switch_mode_at = pc }; // → .full
             }
             return .{ .resume_tier0 = pc };
@@ -9705,6 +9730,39 @@ pub const Vm = struct {
     /// ledger whose suffix touched a glue trace that declined/deopted before
     /// moving frames). Accounts every row, arms any unarmed glue boundary, and
     /// returns `.resume_frame_motion` at the exact coherent PC of `vm.frames[depth-1]`.
+    /// Doc 87 Phase 4: when a native silent or multi-row burst ends on a
+    /// numeric-`for` loop-done guard (common when a helper loop has internal
+    /// exit-side arms or a doc-88 resident silent set, e.g. `resident_many`,
+    /// `resident_alternate`, `records_script`), arm or link a Shape A glue.
+    /// Returns true if a glue recording was armed (caller in `.fast` mode must
+    /// switch up to `.full`).
+    fn maybeArmGlueAfterDispatcherBurst(
+        self: *Vm,
+        result: trace_exec.ExecResult,
+        proto: *const Proto,
+        safe_to_arm: bool,
+    ) bool {
+        if (result.ledger_len == 0 or self.depth < 2) return false;
+        const ts = &self.trace;
+        if (ts.pending_exit_anchor != null) return false;
+        const last = ts.ledger_scratch[result.ledger_len - 1];
+        if (last.kind != .deopt and last.kind != .loop_done_linked) return false;
+        const owner = ts.traceById(last.id) orelse return false;
+        if (owner.code.isGlue()) return false;
+        if (last.exit == std.math.maxInt(u32) or last.exit >= owner.code.instrs.len) return false;
+        if (!owner.code.isNumericForLoopDoneGuard(last.exit)) return false;
+        const post_pc = trace.guardExitPc(owner.code.instrs[last.exit]) orelse return false;
+        const frame = &self.frames[self.depth - 1];
+        const parent = &self.frames[self.depth - 2];
+        if (ts.findMatchingGlueTrace(proto, post_pc, parent.closure.proto, @intCast(parent.pc), frame.ret_dest, frame.ret_count)) |gct| {
+            ts.armGlueLoopDoneLink(owner, last.exit, post_pc, gct, safe_to_arm);
+            ts.armGlueTerminalLink(gct, safe_to_arm);
+            return false;
+        }
+        self.maybeArmGlueHere(owner, last.exit, proto);
+        return ts.pending_exit_anchor != null;
+    }
+
     noinline fn consumeGlueBurst(
         self: *Vm,
         comptime mode: ExecMode,
@@ -9713,11 +9771,33 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) EntryDirective {
         const ts = &self.trace;
+        if (self.depth > 0) ts.setRegionContext(self.depth, self.frames[self.depth - 1].call_seq);
+        self.syncRegionCallerContext();
+
+        // Doc 87 Phase 4 (R-b): drain any silent prefix (promoted caller-keyed
+        // glue ring or internal resident set) before walking suffix ledger rows.
+        if (result.silent_active != 0) {
+            const silent_resume_pc = ts.drainGlueSilentPrefix(result);
+            var provenance: trace.TraceState.NativeCallProvenance = .{};
+            ts.captureNativeCallProvenance(
+                .dispatcher_root,
+                result,
+                ts.ledger_scratch[0..result.ledger_len],
+                &provenance,
+            );
+            ts.settleNativeCallProvenance(&provenance, safe_to_arm);
+            if (result.ledger_len == 0) {
+                ts.drainPendingRegionRebuild();
+                ts.applyPendingDisarms();
+                return .{ .resume_frame_motion = silent_resume_pc };
+            }
+        }
+
         if (result.ledger_len == 0) @panic("glue burst: empty ledger");
         const ledger = ts.ledger_scratch[0..result.ledger_len];
         if (comptime @import("jitdbg.zig").enabled) if (ts.config.debug_log) {
-            ts.dbg("glue-burst: ct={d} pushed={d} popped={d} rows={d} exit_reason={s}", .{
-                ct.id, result.pushed_frames, result.popped_frames, ledger.len, @tagName(result.exit_reason),
+            ts.dbg("glue-burst: ct={d} pushed={d} popped={d} rows={d} silent={} exit_reason={s}", .{
+                ct.id, result.pushed_frames, result.popped_frames, ledger.len, result.silent_active != 0, @tagName(result.exit_reason),
             });
             for (ledger, 0..) |row, ri| {
                 ts.dbg("glue-burst:   [{d}] id={d} kind={s} exit={d} cum={d} outcome={s}", .{
@@ -9725,12 +9805,47 @@ pub const Vm = struct {
                 });
             }
         };
+        var prev_cum: usize = if (result.silent_active != 0) @intCast(result.silent_cum) else 0;
+        var last_local: usize = 0;
         for (ledger, 0..) |row, i| {
             const owner = ts.traceById(row.id) orelse @panic("glue burst: row owner did not resolve");
-            const seg_local: usize = row.cum - (if (i == 0) 0 else ledger[i - 1].cum);
+            const seg_local: usize = row.cum - prev_cum;
+            prev_cum = row.cum;
+            last_local = seg_local;
+            const dest: trace.RegionDestination = if (i + 1 < ledger.len)
+                .{ .known_trace = ledger[i + 1].id }
+            else
+                .deferred;
+            const exit_key: ?trace.ExitKey = if (row.exit != std.math.maxInt(u32))
+                .{ .trace_id = row.id, .exit_instr = row.exit }
+            else
+                null;
+            // When frames moved (`pushed_frames > 0`), `frames[depth - 1].call_seq`
+            // is the final callee's seq, not earlier popped callees'. Only
+            // `caller_keyed` regions (keyed on the invariant parent frame) may
+            // be accounted across moved-frame rows.
+            const allow_region = result.pushed_frames == 0 or
+                (exit_key != null and blk: {
+                    for (ts.classifyExit(exit_key.?)) |rid| {
+                        if (ts.region_policy.region_defs.getPtr(rid)) |d| {
+                            if (d.caller_keyed) break :blk true;
+                        }
+                    }
+                    break :blk false;
+                }) or
+                (ts.region_policy.callerContext() != null and blk: {
+                    const cctx = ts.region_policy.callerContext().?;
+                    if (ts.activeRegionFor(cctx.call_seq)) |ak| {
+                        if (ts.region_policy.region_defs.getPtr(ak.region_id)) |d| {
+                            if (d.caller_keyed) break :blk true;
+                        }
+                    }
+                    break :blk false;
+                });
             if (owner.code.isGlue()) {
                 switch (row.kind) {
                     .link_terminal => {
+                        if (allow_region) _ = ts.accountRegionProfit(exit_key, 0, dest);
                         owner.hit_count +|= 1;
                         ts.glue_stats.runs +|= 1;
                         ts.glue_stats.hits +|= 1;
@@ -9738,6 +9853,7 @@ pub const Vm = struct {
                         trace.TraceState.accountCandidateCharge(owner, .entered);
                     },
                     .deopt => {
+                        if (allow_region) _ = ts.accountRegionProfit(exit_key, 0, dest);
                         ts.glue_stats.runs +|= 1;
                         ts.glue_stats.declines.guard_exit +|= 1;
                     },
@@ -9751,24 +9867,52 @@ pub const Vm = struct {
                 switch (row.kind) {
                     .loop_done_linked => {
                         const done_iters = if (seg_local > 0) seg_local else 1;
-                        ts.accountTraceRun(owner, done_iters);
-                        trace.TraceState.accountCandidateCharge(owner, .entered);
+                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, 1, dest) else false;
+                        ts.accountLedgerRow(owner, done_iters, std.math.maxInt(u32), consumed, .entered);
                     },
                     .deopt => {
-                        if (seg_local > 0) {
-                            ts.accountTraceRun(owner, seg_local);
+                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, seg_local, dest) else false;
+                        const ends_link = owner.code.instrs.len != 0 and
+                            owner.code.instrs[owner.code.instrs.len - 1].op == .link;
+                        const is_intermediate_handoff = i + 1 < ledger.len;
+                        if ((is_intermediate_handoff or ends_link) and seg_local == 0) {
+                            // Mirror `replayLedger`: an intermediate sibling
+                            // handoff handed off cleanly (not a failed burst),
+                            // and a `.link`-closed exit-side continuation is
+                            // never entered by the anchor walk — neither strikes.
+                            ts.accountTraceRun(owner, 0);
                             trace.TraceState.accountCandidateCharge(owner, .entered);
                         } else {
-                            ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
+                            ts.accountLedgerRow(owner, seg_local, row.exit, consumed, .entered);
                         }
                     },
-                    .prologue_fail => ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entry_refusal),
+                    .exit_side => {
+                        const done_iters = seg_local + 1;
+                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, done_iters, dest) else false;
+                        ts.accountLedgerRow(owner, done_iters, row.exit, consumed, .entered);
+                    },
+                    .link_terminal => {
+                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, 0, dest) else false;
+                        if (seg_local > 0) ts.accountLedgerRow(owner, seg_local, std.math.maxInt(u32), consumed, .entered);
+                    },
+                    .prologue_fail => {
+                        const consumed = if (allow_region) ts.accountRegionProfit(null, 0, dest) else false;
+                        ts.accountLedgerRow(owner, 0, std.math.maxInt(u32), consumed, .entry_refusal);
+                    },
                     else => if (seg_local > 0) {
                         ts.accountTraceRun(owner, seg_local);
                         trace.TraceState.accountCandidateCharge(owner, .entered);
                     },
                 }
             }
+        }
+        // Doc 87 Phase 4 (R-b): run silent promotion (including dormant
+        // admission on Burst 1 and resident spanning promotion) on full-cap
+        // yielded glue bursts, then flush any deferred topology/disarm work.
+        if (safe_to_arm) {
+            ts.considerSilentPromotion(ledger);
+            ts.drainPendingRegionRebuild();
+            ts.applyPendingDisarms();
         }
         const last = ledger[ledger.len - 1];
         const last_owner = ts.traceById(last.id) orelse @panic("glue burst: last owner did not resolve");
@@ -9814,8 +9958,22 @@ pub const Vm = struct {
                 }
                 return .{ .resume_frame_motion = post_pc };
             },
+            .exit_side => {
+                const cur_frame = &self.frames[self.depth - 1];
+                const cur_proto = last_owner.code.anchor.proto;
+                const cur_regs = self.frameWindow(cur_frame.base, cur_proto.num_registers);
+                const d = self.consumeExitSideTerminal(mode, .{
+                    .trace = last_owner,
+                    .exit = last.exit,
+                    .done = last_local + 1,
+                }, cur_proto, cur_regs, cur_frame.base, safe_to_arm);
+                return switch (d) {
+                    .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
+                    .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
+                    else => d,
+                };
+            },
             .deopt => {
-                const last_local: usize = last.cum - (if (ledger.len >= 2) ledger[ledger.len - 2].cum else 0);
                 if (result.exit_reason == .exit_side and last.exit < last_owner.code.instrs.len and
                     last_owner.exitSideAt(last.exit).materializes())
                 {
@@ -9833,29 +9991,58 @@ pub const Vm = struct {
                         else => d,
                     };
                 }
-                if (last.exit < last_owner.code.instrs.len and !last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
-                    ts.noteTakenExit(last_owner, last.exit, last_local, if (ts.exitSideNative()) .native_direct else .legacy);
+                if (last.exit < last_owner.code.instrs.len) {
+                    if (last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
+                        const cur_proto = last_owner.code.anchor.proto;
+                        if (self.depth >= 2) {
+                            const post_pc = trace.guardExitPc(last_owner.code.instrs[last.exit]) orelse 0;
+                            const frame = &self.frames[self.depth - 1];
+                            const parent = &self.frames[self.depth - 2];
+                            if (post_pc != 0) {
+                                if (ts.findMatchingGlueTrace(cur_proto, post_pc, parent.closure.proto, @intCast(parent.pc), frame.ret_dest, frame.ret_count)) |gct| {
+                                    ts.armGlueLoopDoneLink(last_owner, last.exit, post_pc, gct, safe_to_arm);
+                                    ts.armGlueTerminalLink(gct, safe_to_arm);
+                                } else {
+                                    self.maybeArmGlueHere(last_owner, last.exit, cur_proto);
+                                }
+                            }
+                        }
+                    } else {
+                        ts.noteTakenExit(last_owner, last.exit, last_local, if (ts.exitSideNative()) .native_direct else .legacy);
+                    }
                 }
                 return .{ .resume_frame_motion = trace.entryPc(last_owner.code.anchor.pc) };
             },
             .link_terminal => {
-                return .{ .resume_frame_motion = @intCast(last_owner.code.instrs[last.exit].aux) };
+                const target_pc: u32 = @intCast(last_owner.code.instrs[last.exit].aux);
+                if (last.outcome != .yielded and safe_to_arm) {
+                    if (ts.nextTraceExcluding(last_owner.code.anchor.proto, target_pc, &.{})) |inner| {
+                        ts.armLinkTerminal(last_owner, inner, safe_to_arm);
+                    }
+                }
+                return .{ .resume_frame_motion = target_pc };
             },
             else => return .{ .resume_frame_motion = trace.entryPc(last_owner.code.anchor.pc) },
         }
     }
 
-    /// Doc 87 Phase 3: cold-path attribution of an inline glue entry-wall
+    /// Doc 87 Phase 3/4: cold-path attribution of an inline glue entry-wall
     /// decline (`prologue_fail`) into `glue_stats.declines.*`. Mirrors the
     /// exact wall order of `emitInlineGlueEnter` so `--jit-stats` stays
     /// exact at zero hot-path cost.
     noinline fn noteGluePrologueDecline(self: *Vm, gct: *const trace.Trace, result: trace_exec.ExecResult) void {
         const gm = gct.code.glue orelse return;
         const gd = &self.trace.glue_stats.declines;
-        if (result.silent_active != 0 or self.trace.config.record_exec_log or
-            !self.trace.region_policy.noOpenActivation() or
-            (gct.code.requires_unicode_pin and !self.unicode_version_pinned))
-        {
+        const perm: u8 = if (!self.reg_top_pending and self.final_cut == null and
+            !self.trace.config.record_exec_log and self.depth >= 2)
+            self.trace.region_policy.glueMotionPerm(self.depth, self.frames[self.depth - 2].call_seq)
+        else
+            0;
+        const blocked = if (gm.call != null)
+            (perm == 0 or (result.silent_active != 0 and result.ledger_len != 0))
+        else
+            (result.silent_active != 0 or perm < 2);
+        if (blocked or (gct.code.requires_unicode_pin and !self.unicode_version_pinned)) {
             gd.blackout +|= 1;
             return;
         }
@@ -10164,6 +10351,7 @@ pub const Vm = struct {
             .entry_stop = stop_depth,
         };
         self.trace.setRegionContext(self.depth, frame.call_seq);
+        self.syncRegionCallerContext();
         const resuming = if (self.resume_at) |r| r.call_seq == frame.call_seq and r.pc == frame.pc else false;
         if (resuming) self.resume_at = null;
         const entry = if (resuming) resumeEntry(mode) else chainEntry(mode);

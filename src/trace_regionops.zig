@@ -456,7 +456,7 @@ pub inline fn prepareNativeEntry(self: *TraceState) void {
     // keeps this the same one-branch fast path.
     const phys = &self.registry.native_physical;
     if (phys.activation_set_count == 0) return;
-    const active = if (self.region_policy.regionContext()) |ctx| self.activeRegionFor(ctx.call_seq) else null;
+    const active = if (self.region_policy.regionContext()) |ctx| self.region_policy.activeRegionForContext(ctx) else null;
     // Doc 88 §7.2: only activation sets, never the residents. Backwards: a
     // demotion swap-removes its id, moving an already-visited one into `i`.
     var i = phys.activation_set_ids.items.len;
@@ -493,7 +493,7 @@ pub inline fn silentStaging(self: *TraceState) nativegen.SilentStaging {
     var zero_run: u64 = 0;
     if (self.registry.native_physical.activation_set_count != 0) {
         if (self.region_policy.regionContext()) |ctx| {
-            if (self.activeRegionFor(ctx.call_seq)) |key| {
+            if (self.region_policy.activeRegionForContext(ctx)) |key| {
                 if (self.region_policy.region_profit.get(key)) |accum| zero_run = accum.barren_run;
             }
         }
@@ -1415,7 +1415,7 @@ pub fn accountRegionProfit(self: *TraceState, key: ?ExitKey, work: usize, dest: 
     const selected = self.chooseSource(candidates, ctx);
     var member: ?RegionKey = null;
     if (selected == null and candidates.len == 0) {
-        if (self.activeRegionFor(ctx.call_seq)) |active| {
+        if (self.region_policy.activeRegionForContext(ctx)) |active| {
             if (self.regionMemberTraceAnchor(active.region_id, exit_key.trace_id)) member = active;
         }
     }

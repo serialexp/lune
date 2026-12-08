@@ -74,24 +74,22 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     }
     const nnodes = nodes.items.len;
 
+    // Doc 87 Phase 4 (R-b): if any glue-bearing SCC has more internal edges
+    // than a promoted silent set can hold (`PROMOTION_SIG_CAP`), strip the
+    // glue `.link_terminal` edges inside that oversized SCC before finalizing
+    // components so its inner per-proto cycles remain intact and promotable
+    // (e.g. a 12-helper ring whose helpers each have their own doc-88 resident
+    // branch cycle).
+    var edge_active = try gpa.alloc(bool, edges.items.len);
+    defer gpa.free(edge_active);
+    @memset(edge_active, true);
+    var tarjan_pass: u8 = 0;
+
     // 2. CSR adjacency (edge indices per from-node), then iterative Tarjan SCC.
     var offsets = try gpa.alloc(u32, nnodes + 1);
     defer gpa.free(offsets);
-    @memset(offsets, 0);
-    for (edges.items) |e| offsets[e.from + 1] += 1;
-    for (1..nnodes + 1) |i| offsets[i] += offsets[i - 1];
     var adj = try gpa.alloc(u32, edges.items.len);
     defer gpa.free(adj);
-    {
-        var cursor = try gpa.alloc(u32, nnodes);
-        defer gpa.free(cursor);
-        for (0..nnodes) |i| cursor[i] = offsets[i];
-        for (edges.items, 0..) |e, ei| {
-            adj[cursor[e.from]] = @intCast(ei);
-            cursor[e.from] += 1;
-        }
-    }
-
     const comp = try gpa.alloc(u32, nnodes);
     defer gpa.free(comp);
     var ncomp: u32 = 0;
@@ -99,63 +97,119 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         const UNVISITED: i64 = -1;
         const idx_of = try gpa.alloc(i64, nnodes);
         defer gpa.free(idx_of);
-        @memset(idx_of, UNVISITED);
         const lowlink = try gpa.alloc(i64, nnodes);
         defer gpa.free(lowlink);
         const on_stack = try gpa.alloc(bool, nnodes);
         defer gpa.free(on_stack);
-        @memset(on_stack, false);
         var tstack: std.ArrayListUnmanaged(u32) = .empty;
         defer tstack.deinit(gpa);
         const Frame = struct { v: u32, cursor: u32 };
         var dfs: std.ArrayListUnmanaged(Frame) = .empty;
         defer dfs.deinit(gpa);
-        var next_index: i64 = 0;
+        const cursor_buf = try gpa.alloc(u32, nnodes);
+        defer gpa.free(cursor_buf);
 
-        for (0..nnodes) |s| {
-            if (idx_of[s] != UNVISITED) continue;
-            idx_of[s] = next_index;
-            lowlink[s] = next_index;
-            next_index += 1;
-            try tstack.append(gpa, @intCast(s));
-            on_stack[s] = true;
-            try dfs.append(gpa, .{ .v = @intCast(s), .cursor = 0 });
-            while (dfs.items.len > 0) {
-                const top = &dfs.items[dfs.items.len - 1];
-                const v = top.v;
-                const start = offsets[v];
-                const end = offsets[v + 1];
-                if (top.cursor < end - start) {
-                    const ei = adj[start + top.cursor];
-                    top.cursor += 1;
-                    const w = edges.items[ei].to;
-                    if (idx_of[w] == UNVISITED) {
-                        idx_of[w] = next_index;
-                        lowlink[w] = next_index;
-                        next_index += 1;
-                        try tstack.append(gpa, w);
-                        on_stack[w] = true;
-                        try dfs.append(gpa, .{ .v = w, .cursor = 0 });
-                    } else if (on_stack[w]) {
-                        lowlink[v] = @min(lowlink[v], idx_of[w]);
-                    }
-                } else {
-                    if (lowlink[v] == idx_of[v]) {
-                        while (true) {
-                            const w = tstack.pop().?;
-                            on_stack[w] = false;
-                            comp[w] = ncomp;
-                            if (w == v) break;
+        while (true) {
+            @memset(offsets, 0);
+            for (edges.items, 0..) |e, ei| {
+                if (edge_active[ei]) offsets[e.from + 1] += 1;
+            }
+            for (1..nnodes + 1) |i| offsets[i] += offsets[i - 1];
+            for (0..nnodes) |i| cursor_buf[i] = offsets[i];
+            for (edges.items, 0..) |e, ei| {
+                if (!edge_active[ei]) continue;
+                adj[cursor_buf[e.from]] = @intCast(ei);
+                cursor_buf[e.from] += 1;
+            }
+
+            ncomp = 0;
+            @memset(idx_of, UNVISITED);
+            @memset(on_stack, false);
+            tstack.clearRetainingCapacity();
+            dfs.clearRetainingCapacity();
+            var next_index: i64 = 0;
+
+            for (0..nnodes) |s| {
+                if (idx_of[s] != UNVISITED) continue;
+                idx_of[s] = next_index;
+                lowlink[s] = next_index;
+                next_index += 1;
+                try tstack.append(gpa, @intCast(s));
+                on_stack[s] = true;
+                try dfs.append(gpa, .{ .v = @intCast(s), .cursor = 0 });
+                while (dfs.items.len > 0) {
+                    const top = &dfs.items[dfs.items.len - 1];
+                    const v = top.v;
+                    const start = offsets[v];
+                    const end = offsets[v + 1];
+                    if (top.cursor < end - start) {
+                        const ei = adj[start + top.cursor];
+                        top.cursor += 1;
+                        const w = edges.items[ei].to;
+                        if (idx_of[w] == UNVISITED) {
+                            idx_of[w] = next_index;
+                            lowlink[w] = next_index;
+                            next_index += 1;
+                            try tstack.append(gpa, w);
+                            on_stack[w] = true;
+                            try dfs.append(gpa, .{ .v = w, .cursor = 0 });
+                        } else if (on_stack[w]) {
+                            lowlink[v] = @min(lowlink[v], idx_of[w]);
                         }
-                        ncomp += 1;
-                    }
-                    _ = dfs.pop();
-                    if (dfs.items.len > 0) {
-                        const parent = dfs.items[dfs.items.len - 1].v;
-                        lowlink[parent] = @min(lowlink[parent], lowlink[v]);
+                    } else {
+                        if (lowlink[v] == idx_of[v]) {
+                            while (true) {
+                                const w = tstack.pop().?;
+                                on_stack[w] = false;
+                                comp[w] = ncomp;
+                                if (w == v) break;
+                            }
+                            ncomp += 1;
+                        }
+                        _ = dfs.pop();
+                        if (dfs.items.len > 0) {
+                            const parent = dfs.items[dfs.items.len - 1].v;
+                            lowlink[parent] = @min(lowlink[parent], lowlink[v]);
+                        }
                     }
                 }
             }
+
+            // Pass 0 check: if any glue-bearing SCC has more internal edges
+            // than `PROMOTION_SIG_CAP`, disable its glue edges and rerun
+            // Tarjan once so its inner per-proto cycles survive intact.
+            if (tarjan_pass > 0) break;
+            tarjan_pass = 1;
+            const c_edge_cnt = try gpa.alloc(u32, ncomp);
+            defer gpa.free(c_edge_cnt);
+            @memset(c_edge_cnt, 0);
+            const c_has_glue = try gpa.alloc(bool, ncomp);
+            defer gpa.free(c_has_glue);
+            @memset(c_has_glue, false);
+            for (edges.items, 0..) |e, ei| {
+                if (!edge_active[ei]) continue;
+                const cc = comp[e.from];
+                if (cc != comp[e.to]) continue;
+                c_edge_cnt[cc] += 1;
+                if (view.traceById(e.key.trace_id)) |t| {
+                    if (t.code.isGlue()) c_has_glue[cc] = true;
+                }
+            }
+            var stripped = false;
+            for (edges.items, 0..) |e, ei| {
+                if (!edge_active[ei]) continue;
+                const cc = comp[e.from];
+                if (cc != comp[e.to]) continue;
+                if (c_has_glue[cc] and c_edge_cnt[cc] > region.PROMOTION_SIG_CAP) {
+                    if (view.traceById(e.key.trace_id)) |t| {
+                        if (t.code.isGlue()) {
+                            edge_active[ei] = false;
+                            stripped = true;
+                        }
+                    }
+                }
+            }
+            if (!stripped) break;
         }
     }
 
@@ -167,7 +221,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     const has_self = try gpa.alloc(bool, ncomp);
     defer gpa.free(has_self);
     @memset(has_self, false);
-    for (edges.items) |e| {
+    for (edges.items, 0..) |e, ei| {
+        if (!edge_active[ei]) continue;
         if (e.from == e.to) has_self[comp[e.from]] = true;
     }
 
@@ -188,7 +243,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     const comp_edge_off = try gpa.alloc(u32, ncomp + 1);
     defer gpa.free(comp_edge_off);
     @memset(comp_edge_off, 0);
-    for (edges.items) |e| {
+    for (edges.items, 0..) |e, ei| {
+        if (!edge_active[ei]) continue;
         if (comp[e.from] == comp[e.to]) comp_edge_off[comp[e.from] + 1] += 1;
     }
     for (1..ncomp + 1) |i| comp_edge_off[i] += comp_edge_off[i - 1];
@@ -206,6 +262,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         }
         @memcpy(cursor, comp_edge_off[0..ncomp]);
         for (edges.items, 0..) |e, ei| {
+            if (!edge_active[ei]) continue;
             const c = comp[e.from];
             if (c != comp[e.to]) continue;
             comp_edges[cursor[c]] = @intCast(ei);
@@ -216,7 +273,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     const ext_dest = try gpa.alloc(bool, nnodes);
     defer gpa.free(ext_dest);
     @memset(ext_dest, false);
-    for (edges.items) |e| {
+    for (edges.items, 0..) |e, ei| {
+        if (!edge_active[ei]) continue;
         if (comp[e.from] != comp[e.to]) ext_dest[e.to] = true;
     }
     // `inner_root[n]`: a trace of inner-loop-root shape is bound at n. A node
@@ -251,6 +309,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         /// Threaded into `RegionDef.fallback_owner` (mint + rebind) so the
         /// window-strike policy can tombstone instead of gate+disarm.
         fallback_owner: bool,
+        /// Doc 87 Phase 4 (R-b): caller-keyed 1R1C glue ring.
+        caller_keyed: bool,
         /// Finding 3 (recorder-path completeness): true iff every physical member
         /// trace was found by id AND carries a complete recorded path
         /// (`rec_path_complete`). A truncated/absent membership must never mint or keep
@@ -467,6 +527,19 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         var single_proto: ?u32 = null;
         var multi_proto = false;
         var open = false; // some member is the destination of a boundary edge
+        // Doc 87 Phase 4 (R-b): detect whether this SCC crosses frames via glue
+        // traces. Even a same-proto glue ring (`f -> glue(caller=main) -> f`,
+        // e.g. `resident_alternate`) must be caller-keyed so callee `call_seq`
+        // rotation does not close the activation on every hop.
+        var has_glue = false;
+        var all_glues_1r1c = true;
+        for (member_trace_ids) |tid| {
+            const t = view.traceById(tid) orelse continue;
+            if (t.code.glue) |gm| {
+                has_glue = true;
+                if (gm.call == null) all_glues_1r1c = false;
+            }
+        }
         comp_pcs.clearRetainingCapacity();
         for (c_nodes) |n| {
             const a = nodes.items[n];
@@ -505,7 +578,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             // [ext.start, ext.end]. Same-proto members are distinct anchors,
             // so their pcs differ from `a.pc`; count the members in range and
             // discount `a` itself.
-            const enclosing = !is_ext and blk: {
+            const enclosing = !is_ext and !has_glue and blk: {
                 const ext = bytecode.loopExtentFor(proto, a.pc) orelse break :blk false;
                 if (multi_proto) break :blk false;
                 const pcs = comp_pcs.items;
@@ -550,7 +623,46 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         // ambiguous case into the single-qualifier shortcut. No dominant root,
         // or several, stays unarmable (sibling-branch loops).
         const primary_count = both_count;
-        if (both_count == 0) closed: {
+        var caller_keyed = false;
+        if (has_glue) {
+            // Doc 87 Phase 4 (R-b): cross-frame 1R1C glue ring election.
+            // A `1R0C` glue inside an SCC changes frame depth and stays unarmable.
+            both_count = 0;
+            if (all_glues_1r1c) glue_elect: {
+                if (open and primary_count == 1) {
+                    both_count = 1;
+                    caller_keyed = true;
+                    break :glue_elect;
+                }
+                if (open) break :glue_elect;
+                // Elect the canonical smallest `(proto_id, pc)` inner-root node
+                // targeted by an internal glue `.link_terminal` edge.
+                var best_node: ?u32 = null;
+                var best_id: AnchorId = undefined;
+                for (c_edges) |ei| {
+                    const e = edges.items[ei];
+                    if (!inner_root[e.to]) continue;
+                    switch (e.eid.exit) {
+                        .link_terminal => {},
+                        .guard => continue,
+                    }
+                    const src_t = view.traceById(e.key.trace_id) orelse continue;
+                    if (!src_t.code.isGlue()) continue;
+                    const dst = nodes.items[e.to];
+                    if (best_node == null or dst.proto_id < best_id.proto_id or
+                        (dst.proto_id == best_id.proto_id and dst.pc < best_id.pc))
+                    {
+                        best_node = e.to;
+                        best_id = dst;
+                    }
+                }
+                if (best_node) |bn| {
+                    owner_node = bn;
+                    both_count = 1;
+                    caller_keyed = true;
+                }
+            }
+        } else if (both_count == 0) closed: {
             if (open) break :closed; // open SCC: incoming boundary edge
             if (multi_proto) break :closed; // cross-proto: out of v1 scope
             const pid = single_proto orelse break :closed;
@@ -606,7 +718,9 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         const owner_anchor: AnchorId = if (both_count == 1) nodes.items[owner_node] else (smallest orelse return error.RegionGraphInconsistent);
         const owner_proto = proto_by_id.get(owner_anchor.proto_id) orelse return error.RegionGraphInconsistent;
         const owner: AnchorKey = .{ .proto = owner_proto, .pc = owner_anchor.pc, .proto_id = owner_proto.id };
-        const owner_loop: ?OwnerLoop = if (bytecode.loopExtentFor(owner_proto, owner_anchor.pc)) |ext|
+        const owner_loop: ?OwnerLoop = if (caller_keyed)
+            null
+        else if (bytecode.loopExtentFor(owner_proto, owner_anchor.pc)) |ext|
             .{ .proto_id = owner_proto.id, .start = ext.start, .end = ext.end }
         else
             null;
@@ -624,7 +738,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 .member_count = comp_size[c],
             },
             .armable_owner = both_count == 1,
-            .fallback_owner = primary_count == 0 and both_count == 1,
+            .fallback_owner = (primary_count == 0 or caller_keyed) and both_count == 1,
+            .caller_keyed = caller_keyed,
             .membership_complete = membership_complete,
         });
     }
@@ -723,12 +838,13 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             // stays admitted) UNLESS the election tier flipped, which resets
             // ALL fallback learning: dormancy re-arms (a re-fallback region
             // needs fresh admission evidence) and publish zeroes the counters.
-            const tier_changed = stored.fallback_owner != cand.fallback_owner;
+            const tier_changed = stored.fallback_owner != cand.fallback_owner or stored.caller_keyed != cand.caller_keyed;
             const eff_dormant = cand.fallback_owner and (tier_changed or stored.dormant);
             staged_armable_updates.appendAssumeCapacity(.{
                 .id = existing_id,
                 .armable = eff_armable,
                 .fallback_owner = cand.fallback_owner,
+                .caller_keyed = cand.caller_keyed,
                 .dormant = eff_dormant,
                 .reset_learning = tier_changed,
                 .returned = stored.topology == .vanished,
@@ -766,6 +882,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 .bridges = bridge_copy,
                 .armable = first_armable,
                 .fallback_owner = cand.fallback_owner,
+                .caller_keyed = cand.caller_keyed,
                 // Demand-driven admission: fallback regions mint dormant and
                 // stay out of the receipt maps until a full-cap yielded ledger
                 // proves a promotable set (`tryDormantAdmission`).

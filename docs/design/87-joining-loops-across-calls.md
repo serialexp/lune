@@ -1032,10 +1032,43 @@ behind a runtime flag in all builds.
     cycles, 5.96 ms; 10,005 entries).
   - Gated: `just test` (3,149 tests + `fmt-check` + `check-jit-boundaries` +
     `capi smoke` + `release-lib`), `-Djit-debug`, `just hashgate` (207×2).
-- **Phase 4 (next) — `(R-b)` caller-keyed cross-proto silent regions:**
-  turn armed cross-proto rings rowless (eliminating the `LEDGER_CAP = 32`
-  burst exits every 8 rounds on `loop_ring`, and admitting loops with their
-  own regions such as `resident_many`, `records_script`, and `scimark-fft`).
+- **Phase 4 — `(R-b)` caller-keyed cross-proto silent regions:**
+  `RegionDef.caller_keyed` and `RegionPolicy.caller_context` (keying cross-frame
+  `1R1C` glue SCCs — including same-proto self-rings — on the invariant parent
+  frame `(depth - 1, call_seq)`); `resolveSuccessorAnchor` emits glue
+  `.link_terminal` edges into topology discovery (stripping oversized glue
+  SCCs `> PROMOTION_SIG_CAP` in a second Tarjan pass so inner per-proto cycles
+  like `resident_many`'s 12 doc-88 resident sets stay intact);
+  `emitSilentSite` enabled on glue `.link` terminals; `emitInlineGlueEnter`
+  permits `1R1C` in pure silence (`ledger_len == 0`) and under a `caller_keyed`
+  activation (`glue_ok >= 1`) while declining after a reporting suffix begins
+  (`silent_active != 0 and ledger_len != 0`) so downstream resident sets are
+  not poisoned; `drainGlueSilentPrefix` + `consumeGlueBurst` caller-keyed
+  accounting, promotion, and intermediate-handoff / exit-side continuation
+  strike suppression; `maybeArmGlueAfterDispatcherBurst` unlocks glue arming
+  after silent/multi-row bursts; `offsets_x64.inc` refreshed (+16 bytes); 4 new
+  Phase 4 tests in `src/interp_glue_test.zig`. ReleaseFast `--trace
+  --jit-native` (`perf stat`):
+  - `loop_ring` (20000 × 64): **67.34 M → 61.96 M instructions** (-8.0% vs
+    Phase 3, -45.2% vs seam trim, -58.9% vs pre-doc-87); **31 trace entries**
+    (down from 2,506 in Phase 3 / 40,000 pre-doc-87), `link fused:
+    loopdone=39913`.
+  - `loop_ring_16` (80000 × 16): **127.51 M → 104.79 M instructions** (-17.8%
+    vs Phase 3, -65.8% vs seam trim, -77.1% vs pre-doc-87); **89 trace
+    entries** (down from 10,005 / 160,000), `link fused: loopdone=159907`.
+    Marginal round cost (60k-round delta): **714 instructions/round** (vs
+    5,094 pre-doc-87, 3,224 post-seam-trim, 1,681 tier 0 — 2.35× faster than
+    tier 0's glue; 7.1× faster than pre-doc-87).
+  - `resident_alternate`: **58.05 M instructions**, `trace entries: 4,029 →
+    2,033`, `link fused: loopdone=3994`, `resident=1`.
+  - `resident_many`: **650.60 M instructions**, `resident=12` intact.
+  - `records_script` (20000): **7,950.5 M instructions**, `trace entries:
+    1,439,467 → 1,419,458`, `glue: arms=4 runs=19970 hits=19970`, `resident=2`.
+  - Gated: `just test` (3,153 tests + `fmt-check` + `check-jit-boundaries` +
+    `capi smoke` + `release-lib`), `-Djit-debug`, `just check-release-lib`,
+    `just hashgate` (207×2 ReleaseFast & Debug).
+- **Phase 5 (next) — widen:** `while`/`repeat`/generic `for`, multi-frame
+  glues, multiple return sites.
 
 ## References
 

@@ -1126,7 +1126,8 @@ pub fn driveSilentBurst(
     // panic moved into the per-set loop (nothing gets weaker for the existing
     // path: a fired activation set with no activation, or with a key ≠
     // active, still panics).
-    const active = if (self.region_policy.regionContext()) |ctx| self.activeRegionFor(ctx.call_seq) else null;
+    const active_cur = if (self.region_policy.regionContext()) |ctx| self.activeRegionFor(ctx.call_seq) else null;
+    const active_caller = if (self.region_policy.callerContext()) |cctx| self.activeRegionFor(cctx.call_seq) else null;
 
     // Doc 52 P1: the fired activation set's accumulator — unique (at most one
     // activation set is live at native-call time, and every fired activation
@@ -1178,17 +1179,24 @@ pub fn driveSilentBurst(
             }
             switch (edge.arm_kind) {
                 .link_terminal => {
-                    self.native_link_exits +|= fires;
-                    self.native_link_follow_count +|= followed;
-                    self.link_follow_count +|= followed;
-                    // Doc 56 §4.8.2 item 8: the twin of the replay's `.link`
-                    // row credit — a `.link` that closes an iteration of its
-                    // enclosing loop finished that iteration. Fires, not
-                    // `followed`: the replay credits a yielded last `.link`
-                    // row too. rbx does not count it (a `.link` never bumps
-                    // it), so without this an exit-side cycle — whose parent
-                    // never reaches its `.loop` — would lose every iteration.
-                    if (edge.parent.code.linkClosesIteration()) link_closed_count +|= fires;
+                    if (edge.parent.code.isGlue()) {
+                        edge.parent.hit_count +|= fires;
+                        self.glue_stats.runs +|= fires;
+                        self.glue_stats.hits +|= fires;
+                        self.accountTraceRun(edge.parent, @intCast(fires));
+                    } else {
+                        self.native_link_exits +|= fires;
+                        self.native_link_follow_count +|= followed;
+                        self.link_follow_count +|= followed;
+                        // Doc 56 §4.8.2 item 8: the twin of the replay's `.link`
+                        // row credit — a `.link` that closes an iteration of its
+                        // enclosing loop finished that iteration. Fires, not
+                        // `followed`: the replay credits a yielded last `.link`
+                        // row too. rbx does not count it (a `.link` never bumps
+                        // it), so without this an exit-side cycle — whose parent
+                        // never reaches its `.loop` — would lose every iteration.
+                        if (edge.parent.code.linkClosesIteration()) link_closed_count +|= fires;
+                    }
                 },
                 .loop_done_linked => {
                     self.native_loopdone_link_fused +|= followed;
@@ -1247,7 +1255,10 @@ pub fn driveSilentBurst(
             continue;
         }
         // Only a cycle that actually fired must be — and is — provably part of
-        // the live activation it credits.
+        // the live activation it credits. Doc 87 Phase 4 (R-b): a `caller_keyed`
+        // glue region resolves against the caller frame's activation.
+        const is_caller_keyed = if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| rd.caller_keyed else false;
+        const active = if (is_caller_keyed) active_caller else active_cur;
         if (active == null)
             @panic("driveSilentBurst: activation-scoped silent burst outside an activation");
         if (!std.meta.eql(active.?, c.region_key))
@@ -1412,6 +1423,162 @@ pub fn drainSilentResult(
         safe_to_arm,
         regs,
     );
+}
+
+/// Doc 87 Phase 4 (R-b): drain the silent summary prefix of a glue burst
+/// (rowless budget/barren return OR silent prefix followed by a reporting
+/// suffix ledger in `consumeGlueBurst`). Shares the exact validation, work
+/// credit, barren settlement, and mailbox clear contract with
+/// `driveSilentBurst`, returning the last fired silent edge's `resume_pc`.
+pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u32 {
+    if (result.silent_active == 0 or result.silent_transitions == 0 or result.silent_cell == 0)
+        @panic("drainGlueSilentPrefix: malformed silent result");
+    if (result.silent_last_cell == 0)
+        @panic("drainGlueSilentPrefix: missing silent terminal cell");
+    const last_owner = self.silentCellOwner(result.silent_last_cell) orelse
+        @panic("drainGlueSilentPrefix: silent terminal cell has no live promotion");
+    const last_set = last_owner.set;
+    const last_phase = last_owner.phase;
+    const last_edge = last_set.edges[last_phase];
+    const phys = &self.registry.native_physical;
+    const touched = phys.collectTouched(result.silent_touched);
+    for (touched.sets) |si| {
+        const c = &phys.promotedSets()[si];
+        if (c.edges.len == 0 or c.edges.len != c.summary.len or c.edges.len != c.metadata.len)
+            @panic("drainGlueSilentPrefix: promoted set storage is inconsistent");
+    }
+    if (result.ledger_len > trace_exec.LEDGER_CAP)
+        @panic("drainGlueSilentPrefix: suffix ledger exceeds cap");
+    self.silent_provenance.clearRetainingCapacity();
+
+    var last_productive_ordinal: u64 = 0;
+    var total_firings: u64 = 0;
+    var sibling_fired = false;
+    var fired_edges: usize = 0;
+    for (touched.sets) |si| {
+        const c = &phys.promotedSets()[si];
+        for (c.summary, c.edges) |cell, edge| {
+            last_productive_ordinal = @max(last_productive_ordinal, cell.last_productive_ordinal);
+            total_firings +|= cell.firings;
+            if (cell.firings == 0) continue;
+            fired_edges += 1;
+            if (edge.arm_kind == .sibling_handoff) sibling_fired = true;
+        }
+    }
+    if (fired_edges != touched.edges)
+        @panic("drainGlueSilentPrefix: fired edges disagree with touched chain");
+    if (sibling_fired) phys.stampLatestFiringsOutOfParents(touched.sets);
+    if (total_firings != result.silent_transitions)
+        @panic("drainGlueSilentPrefix: summary firings disagree with transition count");
+
+    const active_cur = if (self.region_policy.regionContext()) |ctx| self.activeRegionFor(ctx.call_seq) else null;
+    const active_caller = if (self.region_policy.callerContext()) |cctx| self.activeRegionFor(cctx.call_seq) else null;
+    var fired_activation_accum: ?*RegionAccum = null;
+    var fired_activation_key: RegionKey = undefined;
+
+    for (touched.sets) |si| {
+        const set_idx: usize = si;
+        const c = &phys.promotedSets()[set_idx];
+        var region_work: u64 = 0;
+        var set_firings: u64 = 0;
+        for (c.edges, 0..) |edge, phase| {
+            const cell = c.summary[phase];
+            if (cell.firings == 0) continue;
+            const fires = cell.firings;
+            set_firings +|= fires;
+            const is_terminal = c == last_set and phase == last_phase;
+            const followed = fires - @intFromBool(result.ledger_len == 0 and is_terminal);
+            region_work +|= cell.region_work;
+            if (edge.arm_kind != .link_terminal) {
+                self.accountLedgerRowsBulk(edge.parent, @intCast(cell.selection_work), cell.qualifying_rows, true);
+            }
+            switch (edge.arm_kind) {
+                .link_terminal => {
+                    if (edge.parent.code.isGlue()) {
+                        edge.parent.hit_count +|= fires;
+                        self.glue_stats.runs +|= fires;
+                        self.glue_stats.hits +|= fires;
+                        self.accountTraceRun(edge.parent, @intCast(fires));
+                    } else {
+                        self.native_link_exits +|= fires;
+                        self.native_link_follow_count +|= followed;
+                        self.link_follow_count +|= followed;
+                    }
+                },
+                .loop_done_linked => self.native_loopdone_link_fused +|= followed,
+                .ret_cont, .call_head => @panic("drainGlueSilentPrefix: frame-motion edge promoted"),
+                .exit_side => {
+                    self.exit_side_hops +|= fires;
+                    self.exit_side_native_hops +|= fires;
+                    self.exit_side_fused +|= followed;
+                },
+                .sibling_handoff => {
+                    self.sibling_handoff_fused +|= followed;
+                    const evidence = self.silentSiblingEvidence(
+                        cell,
+                        followed,
+                        last_productive_ordinal,
+                        phys.latestFiringOutOfParent(edge.parent),
+                        edge.parent.id,
+                        self.ledger_scratch[0..result.ledger_len],
+                    );
+                    self.stageSilentSiblingProvenance(edge, followed, evidence.productive, evidence.returned_to_parent);
+                },
+                .ordinary_guard => self.native_source_link_fused +|= followed,
+                .region_bridge => self.native_region_bridge_fused +|= followed,
+            }
+        }
+        if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| {
+            if (rd.fallback_owner) rd.transitions_credit +|= set_firings;
+        }
+        if (c.isResident()) {
+            phys.noteResidentFired(set_idx);
+            continue;
+        }
+        const is_caller_keyed = if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| rd.caller_keyed else false;
+        const active = if (is_caller_keyed) active_caller else active_cur;
+        if (active == null or !std.meta.eql(active.?, c.region_key))
+            @panic("drainGlueSilentPrefix: promoted set activation is not active");
+        const c_accum = self.region_policy.region_profit.getPtr(c.region_key) orelse
+            @panic("drainGlueSilentPrefix: promoted set accumulator is missing");
+        if (!c_accum.frozen)
+            @panic("drainGlueSilentPrefix: promoted set accumulator is not frozen");
+        if (region_work != 0) self.creditRegionWork(c.region_key, c_accum, @intCast(region_work));
+        fired_activation_accum = c_accum;
+        fired_activation_key = c.region_key;
+    }
+
+    const barren_exhausted = result.cur_zero_run >= result.barren_budget;
+    const budget_exhausted = result.silent_transitions >= result.silent_budget;
+    if (fired_activation_accum) |accum| {
+        if (barren_exhausted) {
+            if (self.config.max_barren_run == 0) @panic("drainGlueSilentPrefix: zero barren budget");
+            accum.barren_run = self.config.max_barren_run - 1;
+            self.noteBarrenConsumed(fired_activation_key, accum);
+            self.silent_barren_exhaustions +|= 1;
+        } else {
+            accum.barren_run = @intCast(result.cur_zero_run);
+        }
+    } else if (barren_exhausted) {
+        @panic("drainGlueSilentPrefix: barren exhaustion without a fired activation set");
+    }
+
+    if (last_set.summary[last_phase].last_ordinal != result.silent_transitions)
+        @panic("drainGlueSilentPrefix: terminal cell does not own the final ordinal");
+    phys.clearTouchedSummaries(touched.sets);
+    self.silent_bursts_drained +|= 1;
+    self.silent_transitions_total +|= result.silent_transitions;
+    self.silent_hops_total +|= result.silent_transitions;
+
+    if (result.ledger_len > 0) {
+        self.stageSilentSuffixProvenance(self.ledger_scratch[0..result.ledger_len], @intCast(result.silent_cum));
+        self.silent_suffix_drains +|= 1;
+    } else {
+        if (!budget_exhausted and !barren_exhausted)
+            @panic("drainGlueSilentPrefix: rowless silent result exhausted no budget");
+        if (budget_exhausted) self.silent_budget_exhaustions +|= 1;
+    }
+    return last_edge.resume_pc;
 }
 
 pub fn captureSilentSuffixProvenance(

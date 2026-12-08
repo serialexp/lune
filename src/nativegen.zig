@@ -2664,7 +2664,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 }
                 try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
                 try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), @intCast(i));
-                if (shared_exit != null and !t.isGlue()) try emitSilentSite(a, silent_emissions, metadata_cells, i, .link_terminal);
+                if (shared_exit != null) try emitSilentSite(a, silent_emissions, metadata_cells, i, .link_terminal);
                 // 2.3c-2a: record this `.link` transition (chain source C→I) before the
                 // handoff. `exit_instr` = i is now in memory; `exit_reason` is the inherited
                 // `.normal`.

@@ -413,3 +413,157 @@ test "doc 87 phase 1: exit-side continuation loop-done feeds glue" {
     };
     try expectParity(src, S.check);
 }
+
+test "doc 87 phase 4: caller-keyed cross-proto ring promotes to silent and collapses entries" {
+    const src =
+        \\local function sum(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local function weigh(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] * i end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i % 7 end
+        \\local acc = 0
+        \\for r = 1, 400 do
+        \\  acc = (acc * 31 + sum(data) + weigh(data)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var saw_caller_keyed = false;
+            var it = vm.trace.region_policy.region_defs.valueIterator();
+            while (it.next()) |def| {
+                if (def.caller_keyed and def.armable) saw_caller_keyed = true;
+            }
+            try testing.expect(saw_caller_keyed);
+            try testing.expect(vm.trace.silent_bursts_drained >= 1);
+            try testing.expect(vm.trace.silent_transitions_total >= 1000);
+            try testing.expect(vm.trace.native_entries < 40);
+            try testing.expect(vm.trace.glue_stats.hits >= 700);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 4: multi-call cross-proto ring publishes resident across caller activations" {
+    const src =
+        \\local function sum(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local function weigh(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] * i end
+        \\  return s
+        \\end
+        \\local function run_ring(t, rounds)
+        \\  local acc = 0
+        \\  for r = 1, rounds do
+        \\    acc = (acc + sum(t) + weigh(t)) % 1000000007
+        \\  end
+        \\  return acc
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local total = 0
+        \\for outer = 1, 8 do
+        \\  total = (total + run_ring(data, 120)) % 1000000007
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var saw_resident_caller_keyed = false;
+            var it = vm.trace.region_policy.region_defs.valueIterator();
+            while (it.next()) |def| {
+                if (def.caller_keyed and def.resident) saw_resident_caller_keyed = true;
+            }
+            try testing.expect(saw_resident_caller_keyed);
+            try testing.expect(vm.trace.silent_transitions_total >= 2500);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 4: same-proto glue self-ring is caller-keyed and promotes to silent" {
+    const src =
+        \\local function work(t, off)
+        \\  local s = off
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local acc = 0
+        \\for r = 1, 400 do
+        \\  acc = acc + work(data, r % 5)
+        \\end
+        \\print(acc)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            var saw_caller_keyed = false;
+            var it = vm.trace.region_policy.region_defs.valueIterator();
+            while (it.next()) |def| {
+                if (def.caller_keyed and def.armable) saw_caller_keyed = true;
+            }
+            try testing.expect(saw_caller_keyed);
+            try testing.expect(vm.trace.silent_bursts_drained >= 1);
+            try testing.expect(vm.trace.silent_transitions_total >= 500);
+            try testing.expect(vm.trace.native_entries < 40);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 87 phase 4: helper with internal exit-side branch glues natively and promotes to silent" {
+    const src =
+        \\local function branchy(a)
+        \\  local s = 0
+        \\  for i = 1, #a do
+        \\    local v = a[i]
+        \\    if v % 2 == 0 then
+        \\      s = s + v
+        \\    else
+        \\      s = s + v * 3
+        \\    end
+        \\  end
+        \\  return s
+        \\end
+        \\local function plain(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local total = 0
+        \\for r = 1, 400 do
+        \\  total = total + branchy(a) + plain(a)
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.glue_stats.arms >= 4);
+            try testing.expect(vm.trace.glue_stats.hits >= 600);
+            try testing.expect(vm.trace.silent_bursts_drained >= 1);
+            try testing.expect(vm.trace.region_policy.noOpenActivation());
+        }
+    };
+    try expectParity(src, S.check);
+}

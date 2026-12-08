@@ -107,6 +107,11 @@ pub const RegionPolicy = struct {
     /// file is reserved for the JIT offset descriptor.
     region_context: RegionContext = .{ .depth = 0, .call_seq = 0 },
     region_context_valid: bool = false,
+    /// Doc 87 Phase 4 (R-b): parent frame's `(depth - 1, call_seq)` when
+    /// `vm.depth >= 2`, invariant across an entire `1R1C` cross-proto glue
+    /// ring. Used to key and look up `RegionDef.caller_keyed` activations.
+    caller_context: RegionContext = .{ .depth = 0, .call_seq = 0 },
+    caller_context_valid: bool = false,
     /// A-vii-e.1: single-accumulator observer fast path (see `ObserverFast`).
     observer_fast: ?ObserverFast = null,
     /// A-vii-e.2: inline hot-span cache over `observer_fast` (see `ObserverHot`).
@@ -181,8 +186,25 @@ pub const RegionPolicy = struct {
     pub const Selection = union(enum) { done: ?RegionKey, close: SelectionClose, invalidate: RegionId };
     pub const SelectionClose = struct { key: RegionKey, why: region.CloseReason };
     pub const SelectionCursor = struct { invalidation_index: usize = 0 };
+    pub fn contextForRegion(self: *const RegionPolicy, id: RegionId, fallback_ctx: RegionContext) ?RegionContext {
+        if (self.region_defs.getPtr(id)) |def| {
+            if (def.caller_keyed) return self.callerContext();
+        }
+        return fallback_ctx;
+    }
+    pub fn activeRegionForContext(self: *const RegionPolicy, ctx: RegionContext) ?RegionKey {
+        if (self.activeRegionFor(ctx.call_seq)) |active| return active;
+        if (self.callerContext()) |cctx| {
+            if (self.activeRegionFor(cctx.call_seq)) |active| {
+                if (self.region_defs.getPtr(active.region_id)) |d| {
+                    if (d.caller_keyed) return active;
+                }
+            }
+        }
+        return null;
+    }
     pub fn chooseSource(self: *RegionPolicy, gpa: std.mem.Allocator, candidates: []const RegionId, ctx: RegionContext, cursor: *SelectionCursor) Selection {
-        if (self.activeRegionFor(ctx.call_seq)) |active| {
+        if (self.activeRegionForContext(ctx)) |active| {
             const live = if (self.region_defs.getPtr(active.region_id)) |d| d.armable else false;
             if (!live) return .{ .close = .{ .key = active, .why = .source_not_armable } };
             for (candidates) |id| if (id == active.region_id) return .{ .done = active };
@@ -193,8 +215,9 @@ pub const RegionPolicy = struct {
     }
     fn selectCandidates(self: *RegionPolicy, gpa: std.mem.Allocator, candidates: []const RegionId, ctx: RegionContext, cursor: *SelectionCursor) Selection {
         if (candidates.len == 1) {
-            if (self.openCollision(candidates[0], ctx)) |key| return .{ .close = .{ .key = key, .why = .collision } };
-            return .{ .done = self.openRegion(gpa, candidates[0], ctx) };
+            const eff_ctx = self.contextForRegion(candidates[0], ctx) orelse return .{ .done = null };
+            if (self.openCollision(candidates[0], eff_ctx)) |key| return .{ .close = .{ .key = key, .why = .collision } };
+            return .{ .done = self.openRegion(gpa, candidates[0], eff_ctx) };
         }
         if (cursor.invalidation_index < candidates.len) {
             const id = candidates[cursor.invalidation_index];
@@ -291,11 +314,14 @@ pub const RegionPolicy = struct {
         if (self.activeRegionFor(seq)) |key| return key;
         if (self.region_context_valid and self.region_context.call_seq == seq)
             self.region_context_valid = false;
+        if (self.caller_context_valid and self.caller_context.call_seq == seq)
+            self.caller_context_valid = false;
         return null;
     }
     pub fn resetProfit(self: *RegionPolicy, gpa: std.mem.Allocator) void {
         self.region_profit.clearRetainingCapacity();
         self.region_context_valid = false;
+        self.caller_context_valid = false;
         self.freeObserverFast(gpa);
     }
     /// The current context, or null when none is set. The optional view every
@@ -309,6 +335,33 @@ pub const RegionPolicy = struct {
     }
     pub fn clearContext(self: *RegionPolicy) void {
         self.region_context_valid = false;
+        self.caller_context_valid = false;
+    }
+    pub inline fn callerContext(self: *const RegionPolicy) ?RegionContext {
+        return if (self.caller_context_valid) self.caller_context else null;
+    }
+    pub fn setCallerContext(self: *RegionPolicy, depth: u32, seq: u64) void {
+        self.caller_context = .{ .depth = depth, .call_seq = seq };
+        self.caller_context_valid = true;
+    }
+    pub fn clearCallerContext(self: *RegionPolicy) void {
+        self.caller_context_valid = false;
+    }
+    /// Doc 87 Phase 4 (R-b): episode permission for inline glue frame motion.
+    ///   2 = no open activation (both 1R1C and 1R0C glues permitted)
+    ///   1 = single open activation is a `caller_keyed` region owned by the
+    ///       parent frame `(depth - 1, parent_call_seq)` (1R1C glues permitted)
+    ///   0 = disallowed (callee-frame or non-caller-keyed activation open)
+    pub fn glueMotionPerm(self: *const RegionPolicy, depth: u32, parent_call_seq: u64) u8 {
+        const count = self.region_profit.count();
+        if (count == 0) return 2;
+        if (count != 1 or depth < 2) return 0;
+        var it = self.region_profit.iterator();
+        const entry = it.next().?;
+        const accum = entry.value_ptr.*;
+        if (accum.root_frame_depth != depth - 1 or accum.root_call_seq != parent_call_seq) return 0;
+        const def = self.region_defs.getPtr(entry.key_ptr.region_id) orelse return 0;
+        return if (def.caller_keyed) 1 else 0;
     }
     /// True iff a concrete receipt is provably a no-op end to end, so the
     /// coordinator may skip the whole classify/choose/credit/destination
@@ -486,11 +539,12 @@ pub const RegionPolicy = struct {
                 // context only if one of these moved. (A tier flip is one:
                 // `reset_learning` implies `fallback_owner` changed.)
                 if (u.returned or d.armable != u.armable or d.fallback_owner != u.fallback_owner or
-                    d.dormant != u.dormant)
+                    d.caller_keyed != u.caller_keyed or d.dormant != u.dormant)
                     d.noteDefsChange();
                 d.topology = .live;
                 d.armable = u.armable;
                 d.fallback_owner = u.fallback_owner;
+                d.caller_keyed = u.caller_keyed;
                 d.dormant = u.dormant;
                 if (u.reset_learning) {
                     // Election tier flipped primary↔fallback: stale fallback
