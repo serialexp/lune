@@ -499,7 +499,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
     // lane, readonly bit, or hash seed survives a mutation.
     var has_table_mut = false;
     for (t.instrs) |ins| {
-        if (ins.op == .tset or ins.op == .tfreeze or ins.op == .tinsert or ins.op == .tremove or ins.op == .tmove or ins.op == .tsort) {
+        if (ins.op == .tset or ins.op == .tfreeze or ins.op == .tinsert or ins.op == .tremove or ins.op == .tmove or ins.op == .tsort or ins.op == .tsetmt) {
             has_table_mut = true;
             break;
         }
@@ -1196,6 +1196,14 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (t.deopt_mode != .precise) return false;
                 if (ins.a >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                kinds[i] = .none;
+            },
+            .tsetmt => {
+                if (t.deopt_mode != .precise) return false;
+                if (ins.a >= i or ins.b >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                if (kinds[ins.b] != .nil and kinds[ins.b] != .ptr and kinds[ins.b] != .heap) return false;
+                @memset(root_bind, .{});
                 kinds[i] = .none;
             },
             .tinsert => {
@@ -2018,7 +2026,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
         .sfmt_arg => .{ .a = true, .b = false },
-        .ssub, .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset, .tinsert, .tremove, .tmove => .{ .a = true, .b = true },
+        .ssub, .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset, .tinsert, .tremove, .tmove, .tsetmt => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern
         // ref rides `aux` (the ssub encoding), extended in `analyzeInner`.

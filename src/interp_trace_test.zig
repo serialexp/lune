@@ -7966,20 +7966,20 @@ test "recorder (precise deopt, doc 45 D2): new_table cancels needs_precise ONCE,
     var vm = try Vm.init(gpa);
     defer vm.deinit();
     vm.trace.config.record_aborts = true; // read the cancel/retry sequence below
-    // A hot loop whose body constructs a table then hits a permanently
-    // unrecorded barrier (`setmetatable`, doc 77 §4.2). First recording is
-    // non-precise → `new_table` cancels `.needs_precise` (no gate strike,
-    // anchor memoized, counter rewound to hotloop-1 so the retry arms on the
-    // very next back-edge). The retry arms with `rec.precise`, records the
-    // construction itself as `tnew`, then dies one bytecode LATER at
-    // `setmetatable(t, nil)` (`.call`, `.host_barrier`), striking the gate
+    // A hot loop whose body constructs a table then hits an unrecorded host
+    // barrier (`io.type`). First recording is non-precise → `new_table` cancels
+    // `.needs_precise` (no gate strike, anchor memoized, counter rewound to
+    // hotloop-1 so the retry arms on the very next back-edge). The retry arms
+    // with `rec.precise`, records the construction itself as `tnew`, then dies
+    // later at `io.type(t)` (`.call`, `.host_barrier`), striking the gate
     // normally. Net: exactly one non-penalized retry that provably got PAST
     // the construction.
     var chunk = try runForTrace(&vm, gpa,
+        \\local iotype = io.type
         \\local s = 0
         \\for i = 1, 400 do
         \\  local t = {}
-        \\  setmetatable(t, nil)
+        \\  iotype(t)
         \\  s = s + i
         \\end
         \\print(s)
@@ -10029,14 +10029,14 @@ const stitch_inspect = struct {
 
 test "doc 44 stitching: a numeric-for loop with a host call splits into a root and a continuation" {
     try util.expectProgramTuned(
-        \\local setmt = setmetatable
+        \\local iotype = io.type
         \\local function run(n)
-        \\  local t, mt = { 1, 2, 3, 4 }, {}
+        \\  local t = { 1, 2, 3, 4 }
         \\  local acc, x = 0, 0.5
         \\  for i = 1, n do
         \\    x = x * 0.5 + i * 0.25
-        \\    local r = setmt(t, mt)
-        \\    acc = acc + #r
+        \\    local r = iotype(t)
+        \\    acc = acc + (r == nil and #t or 0)
         \\    x = x + acc * 0.001
         \\  end
         \\  return acc, x
@@ -10047,16 +10047,16 @@ test "doc 44 stitching: a numeric-for loop with a host call splits into a root a
 
 test "doc 44 stitching: two host calls in one iteration chain through two continuations" {
     try util.expectProgramTuned(
-        \\local setmt = setmetatable
+        \\local iotype = io.type
         \\local function run(n)
-        \\  local t, mt = { 1, 2 }, {}
+        \\  local t = { 1, 2 }
         \\  local acc, x = 0, 1.5
         \\  for i = 1, n do
         \\    x = x * 0.5 + i
-        \\    local r1 = setmt(t, mt)
-        \\    x = x + #r1
-        \\    local r2 = setmt(r1, nil)
-        \\    acc = acc + #r2
+        \\    local r1 = iotype(t)
+        \\    x = x + (r1 == nil and #t or 0)
+        \\    local r2 = iotype(i)
+        \\    acc = acc + (r2 == nil and #t or 0)
         \\    x = x * 0.25
         \\  end
         \\  return acc, x
@@ -10098,9 +10098,9 @@ test "doc 44 stitching: the callee rebinds, the host call raises, the host call 
 
 test "doc 44 stitching: minstitch keeps a short body in tier-0" {
     try util.expectProgramTuned(
-        \\local setmt = setmetatable
-        \\local t, mt, acc = { 1, 2 }, {}, 0
-        \\for i = 1, 600 do acc = acc + #setmt(t, mt) end
+        \\local iotype = io.type
+        \\local acc = 0
+        \\for i = 1, 600 do acc = acc + (iotype(i) == nil and 2 or 0) end
         \\print(acc)
     , "1200\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
         fn inspect(vm: *Vm, mode: util.TraceMode) !void {
@@ -10140,6 +10140,46 @@ test "concat records sconcat and __concat natively (including string_metatable s
             if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
                 try testing.expect(sconcats >= 3);
                 try testing.expect(smt_seeds >= 1);
+            }
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(native_bodies >= 2);
+            }
+        }
+    }.inspect });
+}
+
+test "tostring (__tostring + string) and setmetatable (tsetmt) compile natively" {
+    try util.expectProgramTuned(
+        \\local M = { __tostring = function(o) return o.s end }
+        \\local obj = setmetatable({ s = "ok" }, M)
+        \\local acc = 0
+        \\for i = 1, 80 do
+        \\  acc = acc + #tostring(obj) + #tostring("hi")
+        \\end
+        \\local MT1 = { k = 3 }
+        \\local MT2 = { k = 5 }
+        \\for i = 1, 80 do
+        \\  local t = setmetatable({ v = i }, MT1)
+        \\  local a = getmetatable(t).k
+        \\  setmetatable(t, MT2)
+        \\  local b = getmetatable(t).k
+        \\  setmetatable(t, nil)
+        \\  local c = getmetatable(t)
+        \\  acc = acc + t.v + a + b + (c == nil and 1 or 0)
+        \\end
+        \\print(acc)
+    , "4280\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            var tsetmts: usize = 0;
+            var native_bodies: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .tsetmt) tsetmts += 1;
+                }
+                if (ct.native == .compiled) native_bodies += 1;
+            }
+            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(tsetmts >= 3);
             }
             if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
                 try testing.expect(native_bodies >= 2);

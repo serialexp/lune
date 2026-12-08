@@ -308,7 +308,7 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "rawget", .func = &bRawGet, .recorded = .rawget, .fast = .rawget },
     .{ .name = "rawset", .func = &bRawSet, .recorded = .rawset },
     .{ .name = "rawlen", .func = &bRawLen, .recorded = .rawlen, .fast = .rawlen },
-    .{ .name = "setmetatable", .func = &bSetMetatable },
+    .{ .name = "setmetatable", .func = &bSetMetatable, .recorded = .setmetatable },
     .{ .name = "getmetatable", .func = &bGetMetatable, .recorded = .getmetatable },
     .{ .name = "math.type", .func = &mType, .module = "math", .field = "type", .recorded = .mtype, .fast = .math_type },
     .{ .name = "os.difftime", .func = &osDiffTime, .module = "os", .field = "difftime", .recorded = .difftime },

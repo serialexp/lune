@@ -159,6 +159,7 @@ export const IR_OP_NAMES = [
   "tmove", // 137 table.move(a1, f, e, tpos[, a2]) — precise-only range move
   "tsort", // 138 table.sort(t) — precise-only default-comparator heapsort
   "sconcat", // 139 a .. b — string/number concatenation
+  "tsetmt", // 140 setmetatable(t, mt) — precise-only metatable store
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];

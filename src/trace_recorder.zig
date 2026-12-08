@@ -16,6 +16,7 @@ const arith = @import("arith.zig");
 const gc = @import("gc.zig");
 const object = @import("object.zig");
 const jitdbg = @import("jitdbg.zig");
+const native_act = @import("native_act.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
 const Instr = bytecode.Instr;
@@ -545,6 +546,10 @@ pub const InlineFrame = struct {
     /// A `__tostring` handler's frame (doc 82 `recTostrHandler`): its return
     /// is converted as `tostringAnswer` does, before it lands in `ret_dest`.
     tostr_answer: bool = false,
+    /// True when this `tostr_answer` frame was entered via `tostring()`'s
+    /// `.tostring` native activation (so `.native_act` at pc 0 and pc 2 are
+    /// transparent bookkeeping steps around the inlined `__tostring` body).
+    from_tostring_act: bool = false,
     /// The ref of the closure running in this frame, which the callee's
     /// upvalue reads go through (doc 77 §6.1: explicit, not derived from
     /// `ret_dest`, which names the destination register). A `.call` sets it
@@ -1030,6 +1035,7 @@ pub const RecordingSession = struct {
     /// Number of inlined calls currently open (frame-stack depth). 0 at the anchor
     /// frame; a `.call` beyond `MAX_INLINE_DEPTH` aborts `.too_deep`.
     inline_depth: u8 = 0,
+    pending_tostring_act_done: u8 = 0,
     /// Doc 27: frame-relative one-past-the-end of the values the immediately-
     /// preceding recorded instruction produced under `c == all_results` — the
     /// recorder's shadow of tier-0's `reg_top`/`reg_top_pending` handshake.
@@ -2016,6 +2022,16 @@ pub const RecordingSession = struct {
             .tostr => try self.recTostr(instr, regs, proto),
             .interp => try self.recInterp(instr, regs),
             .concat => try self.recConcat(instr, regs, proto),
+            .native_act => {
+                if (instr.b == @intFromEnum(native_act.Kind.tostring)) {
+                    if (pc == 1 and self.inline_depth > 0 and self.frames[self.inline_depth - 1].from_tostring_act) return;
+                    if (pc == 3 and self.pending_tostring_act_done > 0) {
+                        self.pending_tostring_act_done -= 1;
+                        return;
+                    }
+                }
+                self.abort(.nyi_opcode);
+            },
 
             // closures, concat, for_prep, len, …: each pulls in heap-effect
             // / cross-frame / invalidation machinery that is later work. Abort
@@ -2086,7 +2102,7 @@ pub const RecordingSession = struct {
     /// else (or no value) raises in tier-0, so the recording aborts and
     /// tier-0 owns it.
     fn recTostrAnswer(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
-        if (instr.b != 1) return self.abort(.cross_frame);
+        if (instr.b == 0 or instr.b == bytecode.all_results) return self.abort(.cross_frame);
         const v = regs.get(instr.a);
         if (v.isNumber()) return self.recTostrScalar(instr.a, v);
         if (!v.isHeap() or v.heapType() != .string) return self.abort(.bad_type);
@@ -4886,6 +4902,9 @@ pub const RecordingSession = struct {
                 try self.recTostrAnswer(instr, regs);
                 if (!self.active) return;
             }
+            if (fr.from_tostring_act) {
+                self.pending_tostring_act_done += 1;
+            }
             if (fr.finish != .result) {
                 // Doc 77 §6.3: a compare handler, or a fused read's or
                 // store's first lookup. Its first result is read in its own
@@ -6148,7 +6167,7 @@ pub const RecordingSession = struct {
             // Anything untagged stays the host barrier.
             .native => {
                 const nat = function.Native.fromHeader(callee.asHeap());
-                if (nat.recorded) |rb| return self.recBuiltin(rb, instr, regs, multret);
+                if (nat.recorded) |rb| return self.recBuiltin(rb, instr, regs, proto, multret);
                 // Doc 63: a host call in a precise loop root is recorded, not a
                 // barrier; every shape it declines falls through to stitching.
                 if (try self.recHostCall(nat, instr, regs, multret)) return;
@@ -6451,7 +6470,7 @@ pub const RecordingSession = struct {
         }
     }
 
-    pub fn recBuiltin(self: *RecordingSession, rb: function.RecordedBuiltin, instr: Instr, regs: RegWindow, multret: ?u32) !void {
+    pub fn recBuiltin(self: *RecordingSession, rb: function.RecordedBuiltin, instr: Instr, regs: RegWindow, proto: *const Proto, multret: ?u32) !void {
         // Doc 27: dynamic multret windows resolve here instead of aborting.
         //
         // Consumer half (D2, `b == all_results`): the actual argument count is
@@ -6495,7 +6514,7 @@ pub const RecordingSession = struct {
         switch (rb) {
             .sqrt => try self.recPureSqrt(eff, regs),
             .type => try self.recBType(eff, regs),
-            .tostring => try self.recBTostring(eff, regs),
+            .tostring => try self.recBTostring(eff, regs, proto, was_dynamic_c),
             .tonumber => try self.recBTonumber(eff, regs),
             .select => try self.recBSelect(eff),
             .rawequal => try self.recBRawequal(eff, regs),
@@ -6553,6 +6572,7 @@ pub const RecordingSession = struct {
             .table_remove => try self.recTableRemove(eff, regs),
             .table_move => try self.recTableMove(eff, regs),
             .table_sort => try self.recTableSort(eff, regs),
+            .setmetatable => try self.recBSetMetatable(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -6712,31 +6732,64 @@ pub const RecordingSession = struct {
     /// body's `guard_gc` budget guard). The `__tostring` impossibility argument
     /// is the same (the guard proves non-heap). Everything else (observed
     /// strings/bools/nil/heap) stays a tier-0 barrier.
-    pub fn recBTostring(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+    pub fn recBTostring(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, was_dynamic_c: bool) !void {
         if (instr.b != 1) return self.abort(.cross_frame);
         if (instr.c != 1) return self.abort(.cross_frame);
         const arg_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const argv = regs.get(arg_slot);
         // Doc 57: a nil/bool input is value-specialized, so it takes the konst
         // fold below ("true"/"false"/"nil").
         const arg_raw = try self.refOf(arg_slot);
-        const arg_ref = (try self.pinPrim(arg_raw, regs.get(arg_slot), .a1)) orelse arg_raw;
+        const arg_ref = (try self.pinPrim(arg_raw, argv, .a1)) orelse arg_raw;
         if (self.konstValueOf(arg_ref)) |kv| {
-            if (kv.isHeap()) return self.abort(.bad_type);
+            if (!kv.isHeap()) {
+                try self.guardBuiltinCallee(instr.a, .tostring);
+                var buf: [128]u8 = undefined;
+                var w = io.Writer.fixed(&buf);
+                io.writeValue(&w, kv) catch unreachable; // scalars render in <32 bytes
+                const kref = (try self.foldInternedStr(w.buffered())) orelse return self.abort(.bad_type);
+                self.setReg(instr.a, kref);
+                return;
+            }
+        }
+        if (argv.isNumber()) {
             try self.guardBuiltinCallee(instr.a, .tostring);
-            var buf: [128]u8 = undefined;
-            var w = io.Writer.fixed(&buf);
-            io.writeValue(&w, kv) catch unreachable; // scalars render in <32 bytes
-            const kref = (try self.foldInternedStr(w.buffered())) orelse return self.abort(.bad_type);
-            self.setReg(instr.a, kref);
+            try self.guardNum(arg_ref, argv, .operand_type, .a1);
+            const op: IrOp = if (argv.isInt()) .tostr_int else .tostr_num;
+            const r = try self.emitAlloc(.{ .op = op, .a = arg_ref, .ty = .heap });
+            self.setReg(instr.a, r);
             return;
         }
-        const argv = regs.get(arg_slot);
-        if (!argv.isNumber()) return self.abort(.bad_type);
-        try self.guardBuiltinCallee(instr.a, .tostring);
-        try self.guardNum(arg_ref, argv, .operand_type, .a1);
-        const op: IrOp = if (argv.isInt()) .tostr_int else .tostr_num;
-        const r = try self.emitAlloc(.{ .op = op, .a = arg_ref, .ty = .heap });
-        self.setReg(instr.a, r);
+        if (isStringValue(argv)) {
+            const heap = self.context.heap orelse return self.abort(.bad_type);
+            const smt_hdr = heap.string_metatable orelse return self.abort(.bad_type);
+            const smt = table_mod.Table.fromHeader(smt_hdr);
+            const key_ref = (try self.foldInternedStr("__tostring")) orelse return self.abort(.has_metatable);
+            if (!smt.get(self.konstValueOf(key_ref).?).isNil()) return self.abort(.has_metatable);
+            try self.guardBuiltinCallee(instr.a, .tostring);
+            try self.pinString(arg_ref, .a1);
+            const rsmt = (try self.stringMetatableRef()) orelse return;
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rsmt, .aux = metaAux(smt) }), .metamethod, .a1, .neutral);
+            if (try self.forwardPendingHashLoad(instr.a, rsmt, key_ref, smt_hdr)) return;
+            self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rsmt, .b = key_ref }), .metamethod, .a1, .neutral);
+            self.setReg(instr.a, arg_ref);
+            return;
+        }
+        if (isTableValue(argv)) {
+            if (was_dynamic_c) return self.abort(.cross_frame);
+            try self.guardBuiltinCallee(instr.a, .tostring);
+            if (try self.metaReceiver(arg_ref, argv, "__tostring", .a1, instr.a)) |mt| {
+                const args = [_]Ref{arg_ref};
+                try self.recMetaCall(proto, arg_ref, mt, "__tostring", &args, instr.a, 1, .a1, .result);
+                if (self.active) {
+                    self.frames[self.inline_depth - 1].tostr_answer = true;
+                    self.frames[self.inline_depth - 1].from_tostring_act = true;
+                }
+                return;
+            }
+            if (!self.active) return;
+        }
+        return self.abort(.bad_type);
     }
 
     /// Is `r`'s producer an op whose result is a PROVEN string (needs no
@@ -8487,6 +8540,55 @@ pub const RecordingSession = struct {
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
         }
         _ = try self.emit(.{ .op = .tfreeze, .a = rtab });
+        if (instr.c >= 1) self.setReg(instr.a, rtab);
+        var k: u16 = 1;
+        while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
+    }
+
+    /// Record `setmetatable(t, mt)`: sets `t.metatable` inline via `tsetmt` and returns `t`.
+    pub fn recBSetMetatable(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 2) return self.abort(.cross_frame);
+        if (self.kind == .glue) return self.abort(.nyi_opcode);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const mt_slot: u16 = @intCast(@as(usize, instr.a) + 2);
+        const vtab = regs.get(tab_slot);
+        const vmt = regs.get(mt_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        if (tbl.isReadonly()) return self.abort(.readonly_table);
+        const mt_is_nil = vmt.isNil();
+        if (!mt_is_nil) {
+            if (!vmt.isHeap() or vmt.heapType() != .table) return self.abort(.bad_type);
+            if (table_mod.Table.fromHeader(vmt.asHeap()).array.isGrid()) return self.abort(.bad_type);
+        }
+        var mm_key_ref: ?Ref = null;
+        if (tbl.metatable) |cur| {
+            const kref = (try self.foldInternedStr("__metatable")) orelse return self.abort(.has_metatable);
+            if (!cur.get(self.konstValueOf(kref).?).isNil()) return self.abort(.has_metatable);
+            mm_key_ref = kref;
+        }
+        if (!self.precise) {
+            if (self.canPromotePrecise()) return self.abort(.needs_precise);
+            return self.abort(.host_barrier);
+        }
+        try self.guardBuiltinCallee(instr.a, .setmetatable);
+        const rtab = try self.refOf(tab_slot);
+        if (mm_key_ref) |kref| {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            const rcur = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
+            self.stampProv(rcur, .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rcur, .b = kref }), .present, .a1, .neutral);
+        } else {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        }
+        var rmt = try self.refOf(mt_slot);
+        if (mt_is_nil) {
+            rmt = (try self.pinPrim(rmt, vmt, .a2)) orelse return self.abort(.bad_type);
+        } else {
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rmt, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .operand_type, .a2, .neutral);
+        }
+        _ = try self.emit(.{ .op = .tsetmt, .a = rtab, .b = rmt });
         if (instr.c >= 1) self.setReg(instr.a, rtab);
         var k: u16 = 1;
         while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
@@ -10422,6 +10524,7 @@ pub const RecordingSession = struct {
         self.pending_link_provenance = null;
         self.clearPendingLinkClose(.reset);
         self.inline_depth = 0;
+        self.pending_tostring_act_done = 0;
         if (self.peel) |p| gpa.free(p.slots);
         self.peel = null;
         self.unroll_used = 0;

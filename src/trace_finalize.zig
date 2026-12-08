@@ -906,6 +906,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             .tset, .tinsert, .tmove => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
             .tremove => std.debug.assert(precise and ins.a < i and ins.b < i),
             .tclone, .tfreeze, .tsort => std.debug.assert(precise and ins.a < i),
+            .tsetmt => std.debug.assert(precise and ins.a < i and ins.b < i),
             // Doc 63 §5.1: precise-only. `guard_native` reads the callee ref
             // and names a constant; the rest carry a site index, which the
             // placement check bounds (an error there, not an assert).
@@ -937,7 +938,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .tnext, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .tnext, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };

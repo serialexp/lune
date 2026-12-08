@@ -1812,6 +1812,16 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 const treg = try refBaseReg(a, alloc, ins.a, .rcx);
                 try a.btsMemImm8(treg, 0, HEADER_READONLY_BIT);
             },
+            .tsetmt => {
+                const treg = try refBaseReg(a, alloc, ins.a, .rcx);
+                if (kinds[ins.b] == .nil) {
+                    try a.xorRegReg(.rax, .rax);
+                    try a.movMemReg(treg, METATABLE_OFF, .rax);
+                } else {
+                    const mreg = try refBaseReg(a, alloc, ins.b, .rax);
+                    try a.movMemReg(treg, METATABLE_OFF, mreg);
+                }
+            },
             .tinsert => try emitTinsert(a, alloc, kinds, heap.?, ins, i, exit_labels),
             .tremove => try emitTremove(a, alloc, heap.?, ins, i, exit_labels),
             .tmove => try emitTmove(a, alloc, heap.?, ins, i, exit_labels),

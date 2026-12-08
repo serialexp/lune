@@ -1724,6 +1724,23 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     if (record) rec.exit(i, .guard, tv);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
+                .tsetmt => {
+                    const tv = values[ins.a];
+                    const mv = values[ins.b];
+                    if (tv.isHeap() and tv.heapType() == .table and (mv.isNil() or (mv.isHeap() and mv.heapType() == .table))) {
+                        const tbl = table.Table.fromHeader(tv.asHeap());
+                        const new_mt: ?*table.Table = if (mv.isNil()) null else table.Table.fromHeader(mv.asHeap());
+                        tbl.metatable = new_mt;
+                        if (ctx.heap) |heap| {
+                            if (new_mt) |m| heap.writeBarrier(&tbl.header, Value.heap(&m.header));
+                        }
+                        values[i] = Value.nil();
+                        if (record) rec.value(i, Value.nil());
+                        continue;
+                    }
+                    if (record) rec.exit(i, .guard, tv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
                 .tinsert => {
                     if (ctx.heap) |heap| {
                         const tv = values[ins.a];

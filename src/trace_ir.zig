@@ -977,6 +977,8 @@ pub const IrOp = enum(u8) {
     tsort,
     /// `a .. b` string/number concatenation (`a`, `b` = string/int/float → string, alloc). Wire ordinal 139.
     sconcat,
+    /// `setmetatable(t, mt)` — precise-only metatable store (`a` = guarded writable table, `b` = table or nil). Wire ordinal 140.
+    tsetmt,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1309,7 +1311,7 @@ pub fn isSideExitInstr(ins: IrInstr) bool {
 /// Allocating producers (`tostr_*`, `snew`, …) only intern and are not here.
 pub fn isStateEffectOp(op: IrOp) bool {
     return switch (op) {
-        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort => true,
+        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => true,
         .call_host => true,
         else => false,
     };
@@ -1339,7 +1341,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
-        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort => true,
+        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
         else => false,
     };

@@ -856,7 +856,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 // and bool too, whose 8 payload bytes are a canonical 0/1).
                 // An entry value of a different class refuses in the prologue
                 // → tier-1a, fail closed.
-                if (sk == .int or sk == .float or sk == .heap or sk == .bool) {
+                if (sk == .int or sk == .float or sk == .heap or sk == .bool or sk == .nil) {
                     s.kind = sk;
                 } else if (sk == .ptr or sk == .native or sk == .func) {
                     s.kind = .heap; // raw *GcHeader → TAG_HEAP boxing

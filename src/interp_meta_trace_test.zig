@@ -291,18 +291,35 @@ test "doc 77 §5.3: a matrix whose outer table has a metatable records as nested
     , "24400\t0\n", .{ .inspect = expectAnyMetaTraceRan });
 }
 
-test "doc 77 §4.2: setmetatable is not a recorded builtin, so no trace sets a metatable" {
-    // The native prologue checks a table's metatable once per entry
-    // (`SlotInfo.meta_ok`), and `load_meta` is not re-run after a store:
-    // both rest on nothing on trace setting one. Tagging setmetatable must
-    // revisit that first.
+test "doc 77 §4.2: recorded setmetatable (tsetmt) stays precise and never hoists meta_ok or CSEs load_meta" {
+    // `setmetatable` records as precise-only `tsetmt`, which bypasses `tropt`
+    // (so `load_meta` is never CSE'd across `tsetmt`) and sets `has_table_mut`
+    // in `nativegen_prove` (demoting all `slot_load` table roots to `.heap` so
+    // `SlotInfo.meta_ok` is never hoisted to the prologue). Verify a loop that
+    // mutates an existing table's metatable mid-iteration sees every change.
     var found = false;
     for (basic.natives) |n| {
         if (!std.mem.eql(u8, n.name, "setmetatable")) continue;
         found = true;
-        try testing.expect(n.recorded == null);
+        try testing.expectEqual(@import("function.zig").RecordedBuiltin.setmetatable, n.recorded.?);
     }
     try testing.expect(found);
+    try expectProgramTuned(
+        \\local MT1 = { k = 10 }
+        \\local MT2 = { k = 25 }
+        \\local t = {}
+        \\local acc = 0
+        \\for i = 1, 200 do
+        \\  setmetatable(t, MT1)
+        \\  local a = getmetatable(t).k
+        \\  setmetatable(t, MT2)
+        \\  local b = getmetatable(t).k
+        \\  setmetatable(t, nil)
+        \\  local c = getmetatable(t)
+        \\  acc = acc + a + b + (c == nil and 1 or 0)
+        \\end
+        \\print(acc)
+    , "7200\n", .{ .hotguard = 2, .hotloop = 4 });
 }
 
 // ---- Phase 3: `__index` and `__newindex` tables (doc 77 §6.2) ----

@@ -4517,7 +4517,7 @@ The first two review items are fixed (doc 86 §14); these remain.
 
 ## Precise-mode follow-ups (found while recording `table.*` Slice B)
 
-- [ ] **Write-dominated carried `.nil` slots in `src/nativegen_alloc.zig:859`:**
+- [x] **Write-dominated carried `.nil` slots in `src/nativegen_alloc.zig:859`:**
       A precise loop that binds a `nil`-valued result into a local (e.g.
       `local v = table.remove(empty)`) produces a write-dominated carried slot
       with `lk == .none` and `sk == .nil`, which currently bails nativegen to

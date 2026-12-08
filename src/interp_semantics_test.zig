@@ -4644,4 +4644,60 @@ test "8-mode: concat (string/int/float/UTF-8/long) and __concat metamethod" {
     );
 }
 
+test "8-mode: tostring (__tostring + string) and setmetatable (tsetmt)" {
+    try util.expectProgram(
+        \\local tag = "T:"
+        \\local Inner = { __tostring = function(o) return tag .. o.v end }
+        \\local Outer = { __tostring = function(o) return "[" .. tostring(o.inner) .. "]" end }
+        \\local Num = { __tostring = function(o) return o.n end }
+        \\local a = setmetatable({ inner = setmetatable({ v = 42 }, Inner) }, Outer)
+        \\local b = setmetatable({ n = 12345 }, Num)
+        \\local t_acc = 0
+        \\for i = 1, 200 do
+        \\  local s1 = tostring(a)
+        \\  local s2 = tostring(b)
+        \\  local s3 = tostring("hello")
+        \\  local s4 = tostring(s1)
+        \\  t_acc = t_acc + #s1 + #s2 + #s3 + #s4
+        \\end
+        \\local smt = getmetatable("")
+        \\local h_acc = 0
+        \\for i = 1, 200 do
+        \\  if i == 150 then smt.__tostring = function() return "HIJACK" end end
+        \\  h_acc = h_acc + #tostring("abc")
+        \\end
+        \\smt.__tostring = nil
+        \\local MT1 = { tag = 10 }
+        \\local MT2 = { tag = 20 }
+        \\local PROT = { __metatable = "locked" }
+        \\local m_acc, errs = 0, 0
+        \\for i = 1, 200 do
+        \\  local o = setmetatable({ x = i }, MT1)
+        \\  local m1 = getmetatable(o)
+        \\  setmetatable(o, MT2)
+        \\  local m2 = getmetatable(o)
+        \\  setmetatable(o, nil)
+        \\  local m3 = getmetatable(o)
+        \\  m_acc = m_acc + o.x + m1.tag + m2.tag + (m3 == nil and 1 or 0)
+        \\end
+        \\local dyn = { tag = 5 }
+        \\local t_dyn = setmetatable({}, dyn)
+        \\for i = 1, 200 do
+        \\  if i == 150 then dyn.__metatable = "sealed" end
+        \\  if pcall(setmetatable, t_dyn, MT1) then
+        \\    setmetatable(t_dyn, dyn)
+        \\    m_acc = m_acc + 1
+        \\  else
+        \\    errs = errs + 1
+        \\  end
+        \\end
+        \\if not pcall(setmetatable, table.freeze({}), MT1) then errs = errs + 1000 end
+        \\if not pcall(setmetatable, setmetatable({}, PROT), nil) then errs = errs + 10000 end
+        \\print(t_acc, h_acc, m_acc, errs)
+        \\
+    ,
+        "4400\t753\t26449\t11051\n",
+    );
+}
+
 

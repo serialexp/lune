@@ -471,6 +471,8 @@ pub const RecordedBuiltin = enum(u8) {
     table_move = 58,
     /// `table.sort(t)` — precise-mode `tsort` (default `<` comparator).
     table_sort = 59,
+    /// `setmetatable(t, mt)` — precise-mode inline metatable store (`tsetmt`).
+    setmetatable = 60,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm
