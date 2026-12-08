@@ -424,16 +424,16 @@ pub fn invertCond(cc: x64.Cond) x64.Cond {
 /// Set the flags for compare `op` over operands of kind `kind` without
 /// materializing the bool; `compareCond(op, kind)` reads them. The guard
 /// after a flags compare (`Loc.flags`) branches on them directly.
-pub fn emitCompareFlags(a: *x64.Assembler, op: trace.IrOp, kind: Kind, pa: Place, pb: Place) !void {
-    switch (kind) {
-        .float => {
-            std.debug.assert(op == .lt or op == .le);
-            try floatOperandToXmm(a, XMM_SCRATCH0, pa, .float); // lhs
-            try floatOperandToXmm(a, XMM_SCRATCH1, pb, .float); // rhs
-            try a.ucomisdRegReg(XMM_SCRATCH1, XMM_SCRATCH0);
-        },
-        .ptr, .heap => try heapCompareFlags(a, pa, pb),
-        else => try intCompareFlags(a, pa, pb),
+pub fn emitCompareFlags(a: *x64.Assembler, op: trace.IrOp, ka: Kind, kb: Kind, pa: Place, pb: Place) !void {
+    if (ka == .float or kb == .float) {
+        std.debug.assert(op == .lt or op == .le);
+        try floatOperandToXmm(a, XMM_SCRATCH0, pa, ka); // lhs
+        try floatOperandToXmm(a, XMM_SCRATCH1, pb, kb); // rhs
+        try a.ucomisdRegReg(XMM_SCRATCH1, XMM_SCRATCH0);
+    } else if (ka == .ptr or ka == .heap) {
+        try heapCompareFlags(a, pa, pb);
+    } else {
+        try intCompareFlags(a, pa, pb);
     }
 }
 
@@ -516,9 +516,9 @@ fn heapCompareFlags(a: *x64.Assembler, pa: Place, pb: Place) !void {
 /// it is unobservable in mahina anyway: FP exceptions are masked (SysV default), there is
 /// no MXCSR/feenableexcept seam, and a signaling NaN is unreachable from Lua source
 /// (0.0/0.0 yields a quiet NaN; there is no sNaN literal).
-pub fn emitFloatCompare(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa: Place, pb: Place) !void {
-    try floatOperandToXmm(a, XMM_SCRATCH0, pa, .float); // lhs
-    try floatOperandToXmm(a, XMM_SCRATCH1, pb, .float); // rhs
+pub fn emitFloatCompare(a: *x64.Assembler, op: trace.IrOp, dst: Place, ka: Kind, kb: Kind, pa: Place, pb: Place) !void {
+    try floatOperandToXmm(a, XMM_SCRATCH0, pa, ka); // lhs
+    try floatOperandToXmm(a, XMM_SCRATCH1, pb, kb); // rhs
     switch (op) {
         // a < b: compare (rhs ? lhs); `seta` = CF==0 && ZF==0 = rhs>lhs = a<b. A NaN
         // sets CF=1 → seta=0 (false), as required.
@@ -573,8 +573,12 @@ pub fn floatOperandToXmm(a: *x64.Assembler, dst_xmm: Reg, place: Place, kind: Ki
             .mem => |m| try a.cvtsi2sdRegMem(dst_xmm, m.base, m.disp),
             .xmm => unreachable, // an int never lives in an XMM register
             .imm => |v| {
-                try a.movRegImm32Sx(.rax, v);
-                try a.cvtsi2sdRegReg(dst_xmm, .rax);
+                if (v == 0) {
+                    try a.xorpdRegReg(dst_xmm, dst_xmm);
+                } else {
+                    try a.movRegImm32Sx(.rax, v);
+                    try a.cvtsi2sdRegReg(dst_xmm, .rax);
+                }
             },
         },
         else => unreachable, // proveKinds admits only int/float operands to a float op

@@ -298,3 +298,99 @@ test "nativegen(F2): a mixed int/float compare bails (oracle compares exactly, n
     const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
     try expectBail(&t);
 }
+
+test "nativegen(F2): mixed float vs exact-in-f64 int constant lowers identically to oracle" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const max_exact: i64 = @as(i64, 1) << 53;
+    const ops = [_]trace.IrOp{ .lt, .le, .eq, .ne };
+    const ks = [_]i64{ 0, -1, 42, max_exact, -max_exact };
+    const xs = [_]f64{
+        0.0,
+        -0.0,
+        -1.0,
+        -1.5,
+        42.0,
+        41.5,
+        42.5,
+        @as(f64, @floatFromInt(max_exact)),
+        @as(f64, @floatFromInt(max_exact)) - 1.0,
+        @as(f64, @floatFromInt(max_exact)) + 2.0,
+        -@as(f64, @floatFromInt(max_exact)),
+        std.math.inf(f64),
+        -std.math.inf(f64),
+        std.math.nan(f64),
+    };
+    for (ops) |op| {
+        for (ks) |k| {
+            // float <op> konst_int (materialized)
+            var instrs_lr = [_]I{
+                .{ .op = .slot_load, .aux = 0 }, // 0: i
+                .{ .op = .guard_int, .a = 0 }, // 1
+                .{ .op = .konst, .aux = 0 }, // 2: 1
+                .{ .op = .lt, .a = 0, .b = 2 }, // 3: i < 1
+                .{ .op = .guard_true, .a = 3 }, // 4
+                .{ .op = .slot_load, .aux = 1 }, // 5: x (float)
+                .{ .op = .guard_float, .a = 5 }, // 6
+                .{ .op = .konst, .aux = 1 }, // 7: k (exact int)
+                .{ .op = op, .a = 5, .b = 7 }, // 8: x <op> k
+                .{ .op = .add, .a = 0, .b = 2 }, // 9
+                .{ .op = .phi, .b = 8, .aux = 2 }, // 10: result bool
+                .{ .op = .phi, .b = 9, .aux = 0 }, // 11
+                .{ .op = .loop }, // 12
+            };
+            // konst_int <op> float (materialized)
+            var instrs_rl = instrs_lr;
+            instrs_rl[8] = .{ .op = op, .a = 7, .b = 5 };
+            var consts = [_]Value{ Value.int(1), Value.int(k) };
+            var es = [_]u16{};
+            const t_lr = Trace{ .anchor = undefined, .instrs = &instrs_lr, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
+            const t_rl = Trace{ .anchor = undefined, .instrs = &instrs_rl, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
+            for (xs) |x| {
+                try expectMatch(&t_lr, &.{ Value.int(0), Value.float(x), Value.boolean(false) });
+                try expectMatch(&t_rl, &.{ Value.int(0), Value.float(x), Value.boolean(false) });
+            }
+        }
+    }
+    // Flags-fused float < 0 and 0 <= float (guards directly on ucomisd flags)
+    var instrs_flags = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: x (float)
+        .{ .op = .guard_float, .a = 0 }, // 1
+        .{ .op = .konst, .aux = 0 }, // 2: int 0
+        .{ .op = .lt, .a = 2, .b = 0 }, // 3: 0 < x (flags)
+        .{ .op = .guard_true, .a = 3 }, // 4
+        .{ .op = .konst, .aux = 1 }, // 5: 1.0
+        .{ .op = .sub, .a = 0, .b = 5, .ty = .float }, // 6
+        .{ .op = .phi, .b = 6, .aux = 0 }, // 7
+        .{ .op = .loop }, // 8
+    };
+    var consts_f = [_]Value{ Value.int(0), Value.float(1.0) };
+    var es_f = [_]u16{};
+    const tf = Trace{ .anchor = undefined, .instrs = &instrs_flags, .consts = &consts_f, .entry_slots = &es_f, .entry_guards = &.{} };
+    try expectMatch(&tf, &.{Value.float(5.5)});
+    try expectMatch(&tf, &.{Value.float(-0.0)});
+    try expectMatch(&tf, &.{Value.float(std.math.nan(f64))});
+}
+
+test "nativegen(F2): mixed float vs inexact (> 2^53) int constant still bails" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const inexact: i64 = (@as(i64, 1) << 53) + 1;
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_int, .a = 0 },
+        .{ .op = .konst, .aux = 0 },
+        .{ .op = .lt, .a = 0, .b = 2 },
+        .{ .op = .guard_true, .a = 3 },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .guard_float, .a = 5 },
+        .{ .op = .konst, .aux = 1 },
+        .{ .op = .lt, .a = 5, .b = 7 },
+        .{ .op = .add, .a = 0, .b = 2 },
+        .{ .op = .phi, .b = 8, .aux = 2 },
+        .{ .op = .phi, .b = 9, .aux = 0 },
+        .{ .op = .loop },
+    };
+    var consts = [_]Value{ Value.int(1), Value.int(inexact) };
+    var es = [_]u16{};
+    const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
+    try expectBail(&t);
+}

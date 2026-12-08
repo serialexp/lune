@@ -2240,7 +2240,7 @@ fn isFlagsCompare(t: *const Trace, kinds: []const Kind, last_use: []const u32, n
         else => return false,
     }
     if (kinds[i] != .bool) return false;
-    if ((ins.op == .eq or ins.op == .ne) and kinds[ins.a] == .float) return false;
+    if ((ins.op == .eq or ins.op == .ne) and (kinds[ins.a] == .float or kinds[ins.b] == .float)) return false;
     if (i + 1 >= t.instrs.len) return false;
     const g = t.instrs[i + 1];
     if ((g.op != .guard_true and g.op != .guard_false) or g.a != i) return false;

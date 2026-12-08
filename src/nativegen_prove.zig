@@ -672,7 +672,10 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 // have different addresses while preserving language identity.
                 const ka = kinds[ins.a];
                 const kb = kinds[ins.b];
-                if ((ka == .int and kb == .int) or (ka == .float and kb == .float)) {
+                if ((ka == .int and kb == .int) or (ka == .float and kb == .float) or
+                    (ka == .float and kb == .int and isExactF64IntKonst(t, ins.b)) or
+                    (ka == .int and kb == .float and isExactF64IntKonst(t, ins.a)))
+                {
                     kinds[i] = .bool;
                 } else if ((ins.op == .eq or ins.op == .ne) and ka == .bool and kb == .bool) {
                     // Doc 57: two bools compare as their canonical 0/1 payloads
@@ -1778,6 +1781,20 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
 // pub for nativegen.zig's analyze/exit classification (file-split pass).
 pub fn isNumKind(k: Kind) bool {
     return k == .int or k == .float;
+}
+
+/// True iff `ref` is an integer `.konst` with `|k| <= 2^53`, whose `f64`
+/// conversion (`cvtsi2sd`) is mathematically exact (zero rounding error).
+/// Comparing a float against such a constant via `ucomisd` matches
+/// `value.compareIntFloat` on every `f64` including `±0.0`, `±inf`, and `NaN`.
+fn isExactF64IntKonst(t: *const Trace, ref: u16) bool {
+    const ins = t.instrs[ref];
+    if (ins.op != .konst) return false;
+    const v = t.consts[@intCast(ins.aux)];
+    if (!v.isInt()) return false;
+    const k = v.asInt();
+    const max_exact: i64 = @as(i64, 1) << 53;
+    return k >= -max_exact and k <= max_exact;
 }
 
 /// The operand refs an instruction reads (matching `proveKinds`/`lower` exactly).

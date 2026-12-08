@@ -1459,9 +1459,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 if (alloc.loc[i] == .flags) {
                     // Only the guard right after reads it (`isFlagsCompare`):
                     // set the flags and let it branch on them.
-                    try emitCompareFlags(a, ins.op, kinds[ins.a], placeOfRef(alloc, ins.a), placeOfRef(alloc, ins.b));
-                } else if (kinds[ins.a] == .float) {
-                    try emitFloatCompare(a, ins.op, placeOfRef(alloc, i), placeOfRef(alloc, ins.a), placeOfRef(alloc, ins.b));
+                    try emitCompareFlags(a, ins.op, kinds[ins.a], kinds[ins.b], placeOfRef(alloc, ins.a), placeOfRef(alloc, ins.b));
+                } else if (kinds[ins.a] == .float or kinds[ins.b] == .float) {
+                    try emitFloatCompare(a, ins.op, placeOfRef(alloc, i), kinds[ins.a], kinds[ins.b], placeOfRef(alloc, ins.a), placeOfRef(alloc, ins.b));
                 } else if (kinds[ins.a] == .ptr or kinds[ins.a] == .heap) {
                     try emitHeapCompare(a, ins.op, placeOfRef(alloc, i), placeOfRef(alloc, ins.a), placeOfRef(alloc, ins.b));
                 } else {
@@ -2572,7 +2572,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 .int, .float, .ptr, .func, .native, .heap => {},
                 .bool => if (alloc.loc[ins.a] == .flags) {
                     const c = t.instrs[ins.a];
-                    try jccNativeExit(a, exit_labels, i, invertCond(compareCond(c.op, kinds[c.a]))); // false → side-exit
+                    const ck: Kind = if (kinds[c.a] == .float or kinds[c.b] == .float) .float else kinds[c.a];
+                    try jccNativeExit(a, exit_labels, i, invertCond(compareCond(c.op, ck))); // false → side-exit
                 } else {
                     switch (placeOfRef(alloc, ins.a)) {
                         .reg => |r| try a.cmpRegImm32(r, 0),
@@ -2593,7 +2594,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 .int, .float, .ptr, .func, .native, .heap => try jmpNativeExit(a, exit_labels, i),
                 .bool => if (alloc.loc[ins.a] == .flags) {
                     const c = t.instrs[ins.a];
-                    try jccNativeExit(a, exit_labels, i, compareCond(c.op, kinds[c.a])); // true → side-exit
+                    const ck: Kind = if (kinds[c.a] == .float or kinds[c.b] == .float) .float else kinds[c.a];
+                    try jccNativeExit(a, exit_labels, i, compareCond(c.op, ck)); // true → side-exit
                 } else {
                     switch (placeOfRef(alloc, ins.a)) {
                         .reg => |r| try a.cmpRegImm32(r, 0),
