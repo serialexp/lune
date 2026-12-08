@@ -2933,6 +2933,142 @@ pub fn emitGuardAbsent(
     a.bind(pass);
 }
 
+/// `tnext` (`next(t, ctrl)` / `for k, v in pairs(t)`): advance one step over
+/// table `a` after control key `b`.
+///
+/// Fast path (inline, zero callout, zero spills — uses only rax/rcx):
+/// when `a` and `b` live in GP register homes and `b` is a non-nil, non-float
+/// key outside the array part (`b >=u asize` for ints), check `t.hash.iter_valid`
+/// and `isLastReturned(b)` inline, scan `iter_keys[pos+1..]` skipping dead
+/// nodes, store `t.hash.iter_pos`, and yield `&nodes[slot]` directly (or exit
+/// immediately on EOF with zero callout).
+///
+/// Cold fallback (`callout`): calls `table_runtime.tnextRuntime(heap, tbl,
+/// ctrl_tag, ctrl_payload)` for array-part steps, `ctrl == nil`, float/spilled
+/// controls, binary-search resync after delete/out-of-order `ctrl`, or unbuilt
+/// views (returns 0 = must-exit, 1 = EOF, >= 2 = `*const [2]Value`).
+pub fn emitTnext(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    kinds: []const Kind,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    const ctrl_kind = kinds[ins.b];
+    const ctrl_tag: u8 = switch (ctrl_kind) {
+        .nil => layout.TAG_NIL,
+        .int => layout.TAG_INT,
+        .float => layout.TAG_FLOAT,
+        .bool => layout.TAG_BOOL,
+        .heap, .ptr, .func, .native => layout.TAG_HEAP,
+        else => unreachable,
+    };
+    const tbl_place = placeOfRef(alloc, ins.a);
+    const ctrl_place = placeOfRef(alloc, ins.b);
+    const expect_eof = ins.aux != 0;
+
+    const done = try a.label();
+    const callout = try a.label();
+
+    // Inline hash-part fast path when both operands are in GP register homes
+    // and ctrl is a GP-payload non-nil value (int, bool, or heap ref).
+    if (ctrl_kind != .nil and ctrl_kind != .float) {
+        if (tbl_place == .reg and ctrl_place == .reg) {
+            const treg = tbl_place.reg;
+            const creg = ctrl_place.reg;
+            // For int ctrl, ensure `!ArrayPart.inArray(ctrl, asize)` (unsigned >= asize).
+            if (ctrl_kind == .int) {
+                try a.cmpRegMem(creg, treg, layout.ArrLayout.array_base + layout.ArrLayout.asize);
+                try a.jcc(.b, callout);
+            }
+            // Require a built sorted view (`iter_valid != 0`).
+            try a.cmpByteMemImm(treg, layout.HASH_ITER_VALID_FROM_HEADER, 0);
+            try a.jcc(.e, callout);
+            // pos = t.hash.iter_pos; require pos < iter_len.
+            try a.movRegMem32(.rax, treg, layout.HASH_ITER_POS_FROM_HEADER);
+            try a.movRegMem32(.rcx, treg, layout.HASH_ITER_LEN_FROM_HEADER);
+            try a.cmpRegReg(.rax, .rcx);
+            try a.jcc(.ae, callout);
+            // n = &nodes[iter_keys[pos].slot]  (IterKey is 24 bytes, Node is 32 bytes).
+            try a.leaRegMemSib(.rcx, .rax, .rax, 2, 0);
+            try a.shlRegImm8(.rcx, 3);
+            try a.addRegMem(.rcx, treg, layout.HASH_ITER_KEYS_FROM_HEADER);
+            try a.movRegMem32(.rcx, .rcx, layout.ITER_KEY_SLOT_OFF);
+            try a.shlRegImm8(.rcx, 5);
+            try a.addRegMem(.rcx, treg, layout.HASH_NODES_FROM_HEADER);
+            // Verify `isLastReturned(ctrl)`: key_tag == ctrl_tag, live value, key_payload == ctrl.
+            try a.cmpByteMemImm(.rcx, layout.NODE_KEY_TAG_OFF, ctrl_tag);
+            try a.jcc(.ne, callout);
+            try a.cmpByteMemImm(.rcx, layout.NODE_VALUE_OFF + layout.VALUE_TAG_OFF, layout.TAG_NIL);
+            try a.jcc(.e, callout);
+            try a.cmpRegMem(creg, .rcx, layout.NODE_KEY_PAYLOAD_OFF);
+            try a.jcc(.ne, callout);
+
+            // Advance `lo = pos + 1 .. iter_len - 1`, skipping any deleted (nil-value) nodes.
+            const scan = try a.label();
+            a.bind(scan);
+            try a.incReg(.rax);
+            try a.movRegMem32(.rcx, treg, layout.HASH_ITER_LEN_FROM_HEADER);
+            try a.cmpRegReg(.rax, .rcx);
+            if (expect_eof) {
+                try a.jcc(.ae, done);
+            } else {
+                try jccNativeExit(a, exit_labels, i, .ae);
+            }
+            try a.leaRegMemSib(.rcx, .rax, .rax, 2, 0);
+            try a.shlRegImm8(.rcx, 3);
+            try a.addRegMem(.rcx, treg, layout.HASH_ITER_KEYS_FROM_HEADER);
+            try a.movRegMem32(.rcx, .rcx, layout.ITER_KEY_SLOT_OFF);
+            try a.shlRegImm8(.rcx, 5);
+            try a.addRegMem(.rcx, treg, layout.HASH_NODES_FROM_HEADER);
+            try a.cmpByteMemImm(.rcx, layout.NODE_VALUE_OFF + layout.VALUE_TAG_OFF, layout.TAG_NIL);
+            try a.jcc(.e, scan);
+
+            // Found live node at rcx, index rax.
+            if (expect_eof) {
+                try jmpNativeExit(a, exit_labels, i);
+            } else {
+                try a.movMemReg32(treg, layout.HASH_ITER_POS_FROM_HEADER, .rax);
+                try regToPlace(a, placeOfRef(alloc, i), .rcx);
+                try a.jmp(done);
+            }
+        }
+    }
+
+    // Cold fallback: shared `table_runtime.tnextRuntime(heap, header, ctrl_tag, ctrl_payload)`.
+    a.bind(callout);
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rsi, tbl_place);
+    try a.movRegImm32(.rdx, ctrl_tag);
+    switch (ctrl_kind) {
+        .nil => try a.xorRegReg(.rcx, .rcx),
+        .float => {
+            try floatOperandToXmm(a, XMM_SCRATCH0, ctrl_place, .float);
+            try a.movqRegXmm(.rcx, XMM_SCRATCH0);
+        },
+        else => try placeToReg(a, .rcx, ctrl_place),
+    }
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+    const runtime = @import("table_runtime.zig");
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tnextRuntime))));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try a.movRegReg(.rcx, .rax);
+    try emitCalloutRestore(a, alloc);
+    if (expect_eof) {
+        try a.cmpRegImm32(.rcx, 1);
+        try jccNativeExit(a, exit_labels, i, .ne);
+    } else {
+        try a.cmpRegImm32(.rcx, 1);
+        try jccNativeExit(a, exit_labels, i, .be);
+        try regToPlace(a, placeOfRef(alloc, i), .rcx);
+    }
+    a.bind(done);
+}
+
 /// `guard_tostring` (doc 82 §5): the table's metatable still carries the
 /// `__tostring` closure the inlined handler call was recorded against. One
 /// callout into `stralloc.tostringHandlerRuntime`, THE predicate tier-1a runs

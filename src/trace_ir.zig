@@ -959,6 +959,10 @@ pub const IrOp = enum(u8) {
     sfmt_arg,
     /// `string.format(fmt, ...)` — `a` = fmt string, `b` = nargs int ref → string (alloc). Wire ordinal 130.
     sfmt,
+    /// `next(t, ctrl)` step — `a` = table, `b` = ctrl, `aux` = 0 (expect entry → `*const [2]Value` / `.href`) or 1 (expect EOF → `.none`). Wire ordinal 131.
+    tnext,
+    /// Typed load from a `tnext` pair pointer — `a` = `tnext` ref (`.href`), `b` = 0 (key) or 1 (val), `ty` = expected type. Wire ordinal 132.
+    kvload,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1263,7 +1267,7 @@ pub const AlenProbe = enum(u8) {
 /// here and nowhere else (doc 85 §5.2).
 pub fn isTypedLoad(ins: IrInstr) bool {
     return switch (ins.op) {
-        .hload, .uload, .uvload => true,
+        .hload, .uload, .uvload, .kvload => true,
         .aload => ins.aux == @intFromEnum(array.Lane.value),
         else => false,
     };
@@ -1318,7 +1322,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2, .band, .bor, .bxor, .shl, .shr, .sar => true,
         .neg, .not, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
         .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => true,
-        .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot => true,
+        .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
         .tnew, .tset => true,
@@ -1422,7 +1426,8 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),
         // Projections: match ref + slot immediate.
-        .scap_int, .scap_str, .sfmt_arg => try w.print("%{d}  [{d}]", .{ ins.a, ins.b }),
+        .scap_int, .scap_str, .sfmt_arg, .kvload => try w.print("%{d}  [{d}]", .{ ins.a, ins.b }),
+        .tnext => if (ins.aux != 0) try w.print("%{d}  %{d}  eof", .{ ins.a, ins.b }) else try w.print("%{d}  %{d}", .{ ins.a, ins.b }),
         .str2num_i, .str2num_f => try w.print("%{d}", .{ins.a}),
         .sgm_setpos => try w.print("%{d}  pos=%{d}", .{ ins.a, ins.b }),
         // Closed-cell upvalue access (doc 43 P5): uref renders its seed slot,

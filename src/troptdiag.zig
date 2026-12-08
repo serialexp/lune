@@ -156,7 +156,7 @@ fn detectDeadCarries(
             // srep2 reads a+b; ssub additionally carries its END ref in `aux`
             // (doc 24 codex #4 — the one three-operand op). guard_absent
             // (doc 45) reads table+key.
-            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .guard_absent, .guard_tostring, .guard_for_nov => {
+            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext, .guard_absent, .guard_tostring, .guard_for_nov => {
                 uses[ins.a] += 1;
                 uses[ins.b] += 1;
             },
@@ -169,7 +169,7 @@ fn detectDeadCarries(
             },
             // Doc 30 one-ref ops: sgmatch (aux = konst id imm), the scratch
             // projections (b = slot imm), str2num, guard_sid (aux = konst id).
-            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg => {
+            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg, .kvload => {
                 uses[ins.a] += 1;
             },
             // Doc 30 sgm_setpos: state + new-pos.
@@ -326,12 +326,12 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
             .alen,
             => ins.a == idx,
-            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .guard_absent, .guard_tostring, .guard_for_nov => ins.a == idx or ins.b == idx,
+            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext, .guard_absent, .guard_tostring, .guard_for_nov => ins.a == idx or ins.b == idx,
             // scp shares ssub's three-operand encoding (doc 26 D3); doc 30's
             // sfindp/smatch ditto.
             .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
             // Doc 30 one-ref ops (aux/b are immediates, never refs).
-            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg => ins.a == idx,
+            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg, .kvload => ins.a == idx,
             .sgm_setpos => ins.a == idx or ins.b == idx,
             .aref, .astore, .astore_append, .href, .hstore,
             .garow, .gcell, .gstore, .guard_gcol => ins.a == idx or ins.b == idx,

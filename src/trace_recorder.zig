@@ -2437,7 +2437,7 @@ pub const RecordingSession = struct {
             .eq, .ne, .lt, .le, .not => true,
             .aload => ins.aux == @intFromEnum(arr.Lane.boolean) or
                 (ins.aux == @intFromEnum(arr.Lane.value) and ins.ty == .boolean),
-            .hload, .uload => ins.ty == .boolean,
+            .hload, .uload, .kvload => ins.ty == .boolean,
             else => false,
         };
     }
@@ -4142,7 +4142,7 @@ pub const RecordingSession = struct {
             // `load_meta` (doc 77) too, fail-closed: no trace store writes
             // the metatable field, but it reads the table's state. And
             // `uvload` (doc 77 §6.6), `uload`'s computed-callee twin.
-            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sgsub) return true;
+            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tnext) return true;
         }
         return false;
     }
@@ -4161,7 +4161,7 @@ pub const RecordingSession = struct {
     /// may alias the appended table (fail-closed, no alias analysis).
     pub fn traceHasArrayRead(self: *const RecordingSession) bool {
         for (self.instrs.items) |ins| {
-            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .guard_absent or ins.op == .tconcat or ins.op == .sgsub) return true;
+            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .guard_absent or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tnext) return true;
         }
         return false;
     }
@@ -6243,8 +6243,9 @@ pub const RecordingSession = struct {
     fn recItern(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, multret: ?u32) !void {
         const a = instr.a;
         const f = regs.get(a);
-        if (f.isHeap() and f.heapType() == .native and stdbase.isNext(function.Native.fromHeader(f.asHeap())))
-            return self.abort(.itern_next);
+        if (f.isHeap() and f.heapType() == .native and stdbase.isNext(function.Native.fromHeader(f.asHeap()))) {
+            return self.recNextStep(a, a + 1, a + 2, a + 3, instr.c, regs);
+        }
         try self.pinIterCtrl(a, regs);
         var k: u16 = 0;
         while (k < 3) : (k += 1) self.setReg(a + 3 + k, try self.refOf(a + k));
@@ -6392,7 +6393,7 @@ pub const RecordingSession = struct {
                 // in v1 — the producer shadow would need the census count.
                 // Doc 43 P4: assert returns ALL its arguments (variable-result
                 // like select), so a dynamic result window is excluded too.
-                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .modf, .table_unpack, .codes_iter, .gsub => return self.abort(.cross_frame),
+                .codepoint, .select, .find, .match, .gmatch_iter, .assert, .ipairs, .ipairs_iter, .pairs, .next, .modf, .table_unpack, .codes_iter, .gsub => return self.abort(.cross_frame),
                 else => {},
             }
             eff.c = 1;
@@ -6449,6 +6450,8 @@ pub const RecordingSession = struct {
             .table_concat => try self.recTableConcat(eff, regs),
             .gsub => try self.recBSGsub(eff, regs),
             .format => try self.recBSFormat(eff, regs),
+            .pairs => try self.recBPairs(eff, regs),
+            .next => try self.recBNext(eff, regs),
         }
         // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
         // precise mode refuses the shadow's producer outright, fail-closed.
@@ -7584,6 +7587,234 @@ pub const RecordingSession = struct {
         while (k < instr.c) : (k += 1) {
             self.setReg(instr.a + k, try self.konst(Value.nil()));
         }
+    }
+
+    /// Record `pairs(t)` → `(lib_native(.next), t, nil)` (mirroring `recBIpairs`).
+    pub fn recBPairs(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+
+        try self.guardBuiltinCallee(instr.a, .pairs);
+        const rtab = try self.refOf(tab_slot);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        if (instr.c >= 1) {
+            const iter_ref = (try self.recLibNativeSlot(.next)) orelse return;
+            if (!self.guarded_refs.contains(iter_ref)) {
+                const gref = try self.emit(.{ .op = .guard_builtin, .a = iter_ref, .aux = @intFromEnum(function.RecordedBuiltin.next) });
+                try self.guarded_refs.put(self.gpa, iter_ref, @intCast(gref));
+                self.stampProv(gref, .callee_pure, .a, .neutral);
+            }
+            self.setReg(instr.a, iter_ref);
+        }
+        if (instr.c >= 2) self.setReg(instr.a + 1, rtab);
+        var k: u16 = 2;
+        while (k < instr.c) : (k += 1) {
+            self.setReg(instr.a + k, try self.konst(Value.nil()));
+        }
+    }
+
+    /// Record direct `next(t[, ctrl])` calls.
+    pub fn recBNext(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
+        if (instr.b < 1) return self.abort(.cross_frame);
+        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        const ctrl_slot_opt: ?u16 = if (instr.b >= 2) @intCast(@as(usize, instr.a) + 2) else null;
+        return self.recNextStep(instr.a, tab_slot, ctrl_slot_opt, instr.a, instr.c, regs);
+    }
+
+    fn isRecordableNextVal(v: Value) bool {
+        return v.isInt() or v.isFloat() or v.isBool() or
+            (v.isHeap() and switch (v.heapType()) {
+                .string, .table, .function, .native => true,
+                else => false,
+            });
+    }
+
+    fn pinKvLoaded(self: *RecordingSession, rload: Ref, fv: Value) !void {
+        if (fv.isHeap()) {
+            switch (fv.heapType()) {
+                .function => {
+                    const cl = function.Closure.fromHeader(fv.asHeap());
+                    self.stampProv(try self.emit(.{ .op = .guard_func, .a = rload, .aux = @bitCast(cl.proto.id) }), .callee_identity, .loaded, .neutral);
+                },
+                .table => {
+                    const ft = table_mod.Table.fromHeader(fv.asHeap());
+                    self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = metaAux(ft) }), .field_type, .loaded, .neutral);
+                },
+                .string => {
+                    self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .field_type, .loaded, .neutral);
+                },
+                .native => {},
+                else => return self.abort(.nyi_opcode),
+            }
+        } else if (!fv.isBool()) {
+            try self.guardNum(rload, fv, .field_type, .loaded);
+        }
+    }
+
+    /// Shared recorder core for `itern` (`next` lane) and direct `next(t[, ctrl])`.
+    /// - Dense packed-scalar array steps (`ctrl` in `0..asize-1`, `t[ctrl+1] ~= nil`)
+    ///   reuse `arrayGetShape` for full `ipairs`-speed hoisted unboxed loads.
+    /// - Hash-part steps, sparse arrays, `ctrl == nil`, and EOF emit `tnext` +
+    ///   typed `kvload` projections (omitting value load/guard when `want < 2`).
+    fn recNextStep(
+        self: *RecordingSession,
+        callee_slot: u16,
+        tab_slot: u16,
+        ctrl_slot_opt: ?u16,
+        dst_base: u16,
+        want: u16,
+        regs: RegWindow,
+    ) !void {
+        const vtab = regs.get(tab_slot);
+        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
+        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
+
+        // Fail closed on pending stores to the same table or unsupported store ops.
+        for (self.pending_stores.items) |ps| {
+            switch (ps.op) {
+                .ustore => continue,
+                .astore, .hstore => {
+                    if (ps.storedTo(vtab.asHeap())) return self.abort(.store_after_load);
+                },
+                else => return self.abort(.store_after_load),
+            }
+        }
+
+        const vctrl = if (ctrl_slot_opt) |cs| regs.get(cs) else Value.nil();
+        const ctrl_ok = vctrl.isNil() or vctrl.isInt() or vctrl.isFloat() or vctrl.isBool() or
+            (vctrl.isHeap() and switch (vctrl.heapType()) {
+                .string, .table, .function => true,
+                else => false,
+            });
+        if (!ctrl_ok) return self.abort(.bad_type);
+
+        // Observe the step without mutating `tbl.hash.iter_pos` or allocating.
+        var peek_pair: [2]Value = .{ Value.nil(), Value.nil() };
+        const saved_pos = tbl.hash.iter_pos;
+        const peek_res = @import("table_runtime.zig").tnextStep(&peek_pair, vtab.asHeap(), vctrl);
+        tbl.hash.iter_pos = saved_pos;
+        if (peek_res == 0) return self.abort(.itern_next);
+
+        // Dense packed-scalar array fast path: identical speed to `ipairs`.
+        if (peek_res > 1 and self.pending_stores.items.len == 0 and ctrl_slot_opt != null and
+            vctrl.isInt() and arr.ArrayPart.inArray(vctrl.asInt(), tbl.array.asize) and
+            tbl.array.lane != .value and tbl.array.lane != .grid)
+        {
+            const pair: *const [2]Value = @ptrFromInt(peek_res);
+            const j: i64 = vctrl.asInt() +% 1;
+            if (pair[0].isInt() and pair[0].asInt() == j) {
+                try self.guardBuiltinCallee(callee_slot, .next);
+                const rctrl = try self.refOf(ctrl_slot_opt.?);
+                try self.guard(rctrl, .guard_int, .operand_type, .a2);
+                const k0 = try self.konst(Value.int(0));
+                const neg_cmp = try self.emit(.{ .op = .lt, .a = rctrl, .b = k0, .ty = .boolean });
+                self.stampProv(try self.emit(.{ .op = .guard_false, .a = neg_cmp }), .bounds, .a2, .neutral);
+                const k1 = try self.konst(Value.int(1));
+                const rj = try self.emit(.{ .op = .add, .a = rctrl, .b = k1, .ty = .int });
+                var val_ref: ?Ref = null;
+                try self.arrayGetShape(regs, .{
+                    .dst = dst_base,
+                    .tab = tab_slot,
+                    .key = .{ .reg = ctrl_slot_opt.? },
+                    .key_in = Value.int(j),
+                    .key_ref = rj,
+                    .tab_od = .a1,
+                    .key_od = .a2,
+                    .raw = true,
+                    .out = &val_ref,
+                });
+                if (!self.active) return;
+                const vref = val_ref orelse return self.abort(.bad_type);
+                if (want >= 1) self.setReg(dst_base, rj);
+                if (want >= 2) self.setReg(dst_base + 1, vref);
+                var k: u16 = 2;
+                while (k < want) : (k += 1) self.setReg(dst_base + k, try self.konst(Value.nil()));
+                return;
+            }
+        }
+
+        // Validate observed key/val types before emitting IR.
+        var obs_key: Value = Value.nil();
+        var obs_val: Value = Value.nil();
+        if (peek_res > 1) {
+            const pair: *const [2]Value = @ptrFromInt(peek_res);
+            obs_key = pair[0];
+            obs_val = pair[1];
+            if (want >= 1 and !isRecordableNextVal(obs_key)) return self.abort(.nyi_opcode);
+            if (want >= 2 and !isRecordableNextVal(obs_val)) return self.abort(.nyi_opcode);
+        }
+
+        try self.guardBuiltinCallee(callee_slot, .next);
+        const rtab = try self.refOf(tab_slot);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+
+        // Disambiguate any pending stores to distinct tables.
+        for (self.pending_stores.items) |ps| {
+            if (ps.op != .astore and ps.op != .hstore) continue;
+            const addr = self.instrs.items[ps.aref];
+            if (addr.a == rtab) return self.abort(.store_after_load);
+            const cmp = try self.emit(.{ .op = .ne, .a = rtab, .b = addr.a, .ty = .boolean });
+            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+        }
+
+        var rctrl: Ref = if (ctrl_slot_opt) |cs| try self.refOf(cs) else try self.konst(Value.nil());
+        if (vctrl.isNil() or vctrl.isBool()) {
+            if (vctrl.isNil() or !self.boolTyped(rctrl)) {
+                if (try self.pinPrim(rctrl, vctrl, .a2)) |k| {
+                    rctrl = k;
+                } else if (self.konstValueOf(rctrl) == null) {
+                    return self.abort(.bad_type);
+                }
+            }
+        } else if (vctrl.isNumber()) {
+            try self.guardNum(rctrl, vctrl, .operand_type, .a2);
+        } else if (vctrl.isHeap()) {
+            if (self.konstValueOf(rctrl) == null) {
+                switch (vctrl.heapType()) {
+                    .string => if (!self.isProvenStringRef(rctrl))
+                        self.stampProv(try self.emit(.{ .op = .guard_string, .a = rctrl }), .operand_type, .a2, .neutral),
+                    .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = rctrl, .aux = metaAux(table_mod.Table.fromHeader(vctrl.asHeap())) }), .operand_type, .a2, .neutral),
+                    .function => {
+                        const cl = function.Closure.fromHeader(vctrl.asHeap());
+                        self.stampProv(try self.emit(.{ .op = .guard_func, .a = rctrl, .aux = @bitCast(cl.proto.id) }), .operand_type, .a2, .neutral);
+                    },
+                    else => return self.abort(.bad_type),
+                }
+            }
+        }
+
+        if (peek_res == 1) {
+            const eof_ref = try self.emit(.{ .op = .tnext, .a = rtab, .b = rctrl, .aux = 1, .ty = .nil });
+            self.stampProv(eof_ref, .present, .a1, .neutral);
+            const knil = try self.konst(Value.nil());
+            var k: u16 = 0;
+            while (k < want) : (k += 1) self.setReg(dst_base + k, knil);
+            return;
+        }
+
+        const rpair = try self.emit(.{ .op = .tnext, .a = rtab, .b = rctrl, .aux = 0, .ty = .int });
+        self.stampProv(rpair, .present, .a1, .neutral);
+        var rkey: Ref = 0;
+        var rval: Ref = 0;
+        if (want >= 1) {
+            rkey = try self.emit(.{ .op = .kvload, .a = rpair, .b = 0, .ty = obsTypeOf(obs_key) });
+            self.stampProv(rkey, .field_type, .loaded, .neutral);
+            try self.pinKvLoaded(rkey, obs_key);
+        }
+        if (want >= 2) {
+            rval = try self.emit(.{ .op = .kvload, .a = rpair, .b = 1, .ty = obsTypeOf(obs_val) });
+            self.stampProv(rval, .field_type, .loaded, .neutral);
+            try self.pinKvLoaded(rval, obs_val);
+        }
+        if (want >= 1) self.setReg(dst_base, rkey);
+        if (want >= 2) self.setReg(dst_base + 1, rval);
+        var k: u16 = 2;
+        while (k < want) : (k += 1) self.setReg(dst_base + k, try self.konst(Value.nil()));
     }
 
     /// Record `getmetatable(v)`:

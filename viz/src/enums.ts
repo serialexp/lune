@@ -150,6 +150,8 @@ export const IR_OP_NAMES = [
   "sgsub", // 128 string.gsub(s, pat, repl) — a=subject, b=pattern, aux=repl (string/table)
   "sfmt_arg", // 129 stage argument a into heap.fmt_args[b] for sfmt
   "sfmt", // 130 string.format(fmt, ...) — a=fmt, b=nargs
+  "tnext", // 131 next(t, ctrl) step — a=table, b=ctrl, aux=0 (entry) | 1 (eof)
+  "kvload", // 132 typed load from tnext pair — a=tnext ref, b=0 (key) | 1 (val)
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];

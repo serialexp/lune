@@ -392,6 +392,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
     var runtime_error: u32 = 0;
     // Doc 63 §5.6: the heap's epoch before the traced call, for `guard_host_epoch`.
     var host_epoch: u64 = 0;
+    var local_next_pair: [2]Value = .{ Value.nil(), Value.nil() };
     // Phase E1 (LICM): instructions before the `preheader` marker run **once**
     // (on the first pass); their `values[]` persist and are reused every later
     // iteration. `body_start` is the first per-iteration instruction (0 when there
@@ -904,6 +905,45 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .tis_frozen => {
                     const tbl = table.Table.fromHeader(values[ins.a].asHeap());
                     values[i] = Value.boolean(tbl.isReadonly());
+                    if (record) rec.value(i, values[i]);
+                },
+                .tnext => {
+                    const tv = values[ins.a];
+                    if (tv.isHeap() and tv.heapType() == .table) {
+                        const pair_buf: *[2]Value = if (ctx.heap) |h| &h.next_pair else &local_next_pair;
+                        const res = table_runtime.tnextStep(pair_buf, tv.asHeap(), values[ins.b]);
+                        if (ins.aux == 0) {
+                            if (res > 1) {
+                                values[i] = .{ .tag = .int, .payload = .{ .bits = res } };
+                                if (record) rec.value(i, Value.nil());
+                                continue;
+                            }
+                        } else {
+                            if (res == 1) {
+                                values[i] = Value.nil();
+                                if (record) rec.value(i, Value.nil());
+                                continue;
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, tv);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .kvload => {
+                    const pair: *const [2]Value = @ptrFromInt(@as(usize, @intCast(values[ins.a].payload.bits)));
+                    const fv = pair[ins.b];
+                    const type_ok = switch (ins.ty) {
+                        .int => fv.isInt(),
+                        .float => fv.isFloat(),
+                        .boolean => fv.isBool(),
+                        .heap => fv.isHeap(),
+                        else => false,
+                    };
+                    if (!type_ok) {
+                        if (record) rec.exit(i, .guard, Value.nil());
+                        break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                    }
+                    values[i] = fv;
                     if (record) rec.value(i, values[i]);
                 },
                 .guard_absent => {

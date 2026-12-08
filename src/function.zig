@@ -453,6 +453,10 @@ pub const RecordedBuiltin = enum(u8) {
     gsub = 49,
     /// `string.format(fmt, ...)` — inline `sfmt_arg` staging + `sfmt` into `str_scratch`.
     format = 50,
+    /// `pairs(t)` — `guard_table(ANY_META | NOT_GRID)` returning `(lib_native(.next), t, nil)`.
+    pairs = 51,
+    /// `next(t[, ctrl])` and `itern` on `next` — dense array fast path or `tnext` + `kvload`.
+    next = 52,
 };
 
 /// A builtin with a **tier-0 fast path** (doc 70): `callTail`'s native arm

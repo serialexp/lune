@@ -541,7 +541,7 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         // materializes the decoded scalar field value. hstore/guard_hash are effects.
         // Doc 43 P5: uref/uload are their closed-upvalue-cell twins (uref the
         // seeded cell pointer, uload the decoded scalar); ustore is an effect.
-        .href, .hload, .uref, .uload => true,
+        .href, .hload, .uref, .uload, .tnext, .kvload => true,
         // doc 77 §5.1: load_meta materializes the metatable's `*GcHeader`
         // in a GP home (kind `.heap`).
         .load_meta, .tis_frozen => true,
@@ -2735,6 +2735,8 @@ pub fn opMayExitInBody(
         .ffloor,
         .fceil,
         .hload,
+        .tnext,
+        .kvload,
         // Doc 43 P5: uload tag-checks the cell per iteration and side-exits on
         // a type drift between entries — a body exit, exactly like hload.
         // (`uref` and `ustore` are exit-free: the cell is entry-proven and a
@@ -2935,6 +2937,8 @@ pub const BodyCallout = enum {
     sgsub,
     /// `stralloc.sfmtRuntime`: `string.format` into `str_scratch` + single intern (≤1 link).
     sfmt,
+    /// `table_runtime.tnextRuntime`: non-allocating `next(t, ctrl)` fallback.
+    tnext,
     /// `stralloc.supperRuntime` (doc 26): full-Unicode `string.upper` via the
     /// shared `caseCore`. **may_allocate = true** (host scratch first, then at
     /// most ONE `Heap.link` at the final intern — the D5 audit rule; an intern
@@ -3002,7 +3006,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ftrunc, .fmodf_frac, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
         .tostr_int, .tostr_num => false,
         .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin => false,
-        .supper, .slower, .scp, .scodes_step, .tconcat, .sgsub, .sfmt => false,
+        .supper, .slower, .scp, .scodes_step, .tconcat, .sgsub, .sfmt, .tnext => false,
         // Doc 30: the matchers/projection/parse/commit shims never reach
         // `Vm.collect` — scapStr's intern merely ALLOCATES (≤1 link, budgeted
         // by guard_gc); the rest touch only host scratch / one table cell.
@@ -3064,6 +3068,7 @@ pub fn bodyCalloutOf(
         .tconcat => .tconcat,
         .sgsub => .sgsub,
         .sfmt => .sfmt,
+        .tnext => .tnext,
         .srep2 => .srep2,
         .sjpart => .sjpart,
         .sjoin => .sjoin,

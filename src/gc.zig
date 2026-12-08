@@ -283,6 +283,11 @@ pub const Heap = struct {
     /// (`Vm` already roots both).
     string_metatable: ?*GcHeader = null,
     mm_tostring: Value = Value.nil(),
+    /// Transient `(key, val)` pair buffer for `IrOp.tnext` array-part steps
+    /// (hash-part steps return `&HashPart.Node` directly, which has the exact
+    /// same 32-byte layout). Plain memory: no roots, no serialization, valid
+    /// only between a `tnext` and its immediately following `kvload`s.
+    next_pair: [2]Value = .{ Value.nil(), Value.nil() },
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };

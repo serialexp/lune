@@ -143,7 +143,7 @@ fn markRead(body_read: []bool, ref: usize, reader: usize) void {
 pub fn isLoadedHeapRef(t: *const Trace, kinds: []const Kind, ref: u16) bool {
     if (kinds[ref] != .heap) return false;
     return switch (t.instrs[ref].op) {
-        .hload, .aload => true,
+        .hload, .aload, .kvload => true,
         else => false,
     };
 }
@@ -1205,6 +1205,28 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     else => return false, // string/unknown field value → tier-1a
                 };
             },
+            .tnext => {
+                if (ins.a >= i or ins.b >= i) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                switch (kinds[ins.b]) {
+                    .int, .float, .bool, .nil, .heap, .ptr, .func, .native => {},
+                    else => return false,
+                }
+                if (ins.aux != 0 and ins.aux != 1) return false;
+                kinds[i] = if (ins.aux == 0) .href else .none;
+            },
+            .kvload => {
+                if (ins.a >= i) return false;
+                if (t.instrs[ins.a].op != .tnext or kinds[ins.a] != .href) return false;
+                if (ins.b > 1) return false;
+                kinds[i] = switch (ins.ty) {
+                    .int => .int,
+                    .float => .float,
+                    .boolean => .bool,
+                    .heap => .heap,
+                    else => return false,
+                };
+            },
             // hstore: overwrite the present cell in place (no grow — the present-key
             // rule holds). `a` is the href, `b` the value; native lowers int/float/
             // bool values to a tag+payload store and declines a heap value. A `.bool`
@@ -1896,7 +1918,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
         .sfmt_arg => .{ .a = true, .b = false },
-        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub => .{ .a = true, .b = true },
+        .ssub, .srep2, .sjpart, .sjoin, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern
         // ref rides `aux` (the ssub encoding), extended in `analyzeInner`.
@@ -1918,7 +1940,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // write (b). guard_hash reads the href token (a) it is anchored on (lowers to
         // nothing, but operand liveness must keep the href live across it).
         .href => .{ .a = false, .b = false },
-        .hload, .guard_hash => .{ .a = true, .b = false },
+        .hload, .guard_hash, .kvload => .{ .a = true, .b = false },
         .hstore => .{ .a = true, .b = true },
         // Doc 43 P5: uref reads nothing (the cell pointer comes from the
         // seeded slab slot, `ins.aux` — the href discipline); uload reaches

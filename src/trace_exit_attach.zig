@@ -218,7 +218,7 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .guard_tostring,
         => .neutral,
         .aref, .href, .garow, .gcell, .uref => .neutral,
-        .aload, .hload, .gload, .uload, .load_meta, .tis_frozen, .uvload => .neutral,
+        .aload, .hload, .gload, .uload, .load_meta, .tis_frozen, .uvload, .tnext, .kvload => .neutral,
         .smatch, .sgmatch => .neutral,
         .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .tconcat, .sgsub, .sfmt_arg, .sfmt => .neutral,
         .astore, .hstore, .gstore, .ustore => .flush_store,

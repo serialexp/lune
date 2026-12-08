@@ -363,6 +363,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             .guard_float => .float,
             .guard_number => .number,
             .guard_table => .table,
+            .guard_string => .string,
             .guard_is_nil => .nil,
             .guard_is_false => .false_,
             .guard_is_true => .true_,
@@ -792,9 +793,13 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1, .supper, .slower => std.debug.assert(ins.a < i),
-            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds => {
+            .srep2, .sjpart, .sjoin, .sfmt, .scodes_step, .tbounds, .tnext => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
+            },
+            .kvload => {
+                std.debug.assert(ins.a < i);
+                std.debug.assert(ins.b <= 1);
             },
             // ssub's third operand rides `aux` as a Ref (doc 24 codex #4);
             // `scp` shares the three-operand encoding (doc 26 D3), as do
@@ -931,7 +936,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .tnext => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };

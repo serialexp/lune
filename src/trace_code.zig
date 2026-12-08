@@ -26,6 +26,7 @@ pub const EntryGuardType = enum(u8) {
     float,
     number, // accepts both int and float (guard_number)
     table,
+    string,
     // Doc 57: value-specialized primitive pins (`guard_is_*`) — the value
     // itself, not only its type.
     nil,
@@ -43,6 +44,7 @@ pub const EntryGuardType = enum(u8) {
             .float => v.isFloat(),
             .number => v.isNumber(),
             .table => v.isHeap() and v.heapType() == .table,
+            .string => v.isHeap() and v.heapType() == .string,
             .nil => v.isNil(),
             .false_ => v.isBool() and !v.asBool(),
             .true_ => v.isBool() and v.asBool(),

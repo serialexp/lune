@@ -158,7 +158,7 @@ const Ident = struct {
 /// Ordered exactly as `key_order.keyLessThan` orders keys (tag ordinal, then
 /// heap id, else payload bits), from the stored identity, so a dead heap key
 /// needs no pointer.
-const IterKey = extern struct {
+pub const IterKey = extern struct {
     tag: value.Tag,
     _pad: [3]u8 = .{ 0, 0, 0 },
     id: u32,
@@ -499,12 +499,11 @@ pub const HashPart = extern struct {
     /// The view records each key's slot. Slots don't move while the view is
     /// valid: only an insertion can rehash, and every insertion of a key
     /// invalidates the view (an overwrite neither rehashes nor invalidates).
-    pub fn nextLive(self: *HashPart, gpa: std.mem.Allocator, ctrl: ?Value) std.mem.Allocator.Error!?Entry {
-        if (self.live == 0) {
-            self.dropIterCache(gpa);
-            return null;
-        }
-        if (!self.iter_valid) try self.buildIterCache(gpa);
+    /// Non-allocating step over an already-built view (`iter_valid and live != 0`),
+    /// returning the live `*Node` directly (zero copy; layout-identical to
+    /// `[2]Value`). Shared by `nextLive` and the JIT's `tnext` shim.
+    pub fn nextLiveBuilt(self: *HashPart, ctrl: ?Value) ?*Node {
+        if (std.debug.runtime_safety) std.debug.assert(self.iter_valid and self.live != 0);
         const keys = self.iter_keys.?[0..self.iter_len];
         var lo: usize = 0;
         if (ctrl) |c| {
@@ -520,7 +519,17 @@ pub const HashPart = extern struct {
                 }
             }
         }
-        return self.liveFrom(lo);
+        return self.liveFromNode(lo);
+    }
+
+    pub fn nextLive(self: *HashPart, gpa: std.mem.Allocator, ctrl: ?Value) std.mem.Allocator.Error!?Entry {
+        if (self.live == 0) {
+            self.dropIterCache(gpa);
+            return null;
+        }
+        if (!self.iter_valid) try self.buildIterCache(gpa);
+        const n = self.nextLiveBuilt(ctrl) orelse return null;
+        return .{ .key = n.key(), .value_ptr = &n.value };
     }
 
     /// Is `nextLive`'s step after `c` its usual one, from a built view and
@@ -532,21 +541,27 @@ pub const HashPart = extern struct {
         return n.key_tag == c.tag and n.key_payload.bits == c.payload.bits and !n.value.isNil();
     }
 
-    /// The first live entry of the built view at or after position `first`.
-    pub inline fn liveFrom(self: *HashPart, first: usize) ?Entry {
+    /// The first live node of the built view at or after position `first`.
+    pub inline fn liveFromNode(self: *HashPart, first: usize) ?*Node {
         const keys = self.iter_keys.?[0..self.iter_len];
         const nodes = self.nodes.?;
         var lo = first;
         while (lo < keys.len) : (lo += 1) {
             const n = &nodes[keys[lo].slot];
-            std.debug.assert(keys[lo].names(n));
+            if (std.debug.runtime_safety) std.debug.assert(keys[lo].names(n));
             if (n.value.isNil()) continue; // removed since the build
             self.iter_pos = @intCast(lo);
-            return .{ .key = n.key(), .value_ptr = &n.value };
+            return n;
         }
         // Past the last key. The view stays for the next traversal; a
         // collection drops it (`gc.zig`, `blacken`).
         return null;
+    }
+
+    /// The first live entry of the built view at or after position `first`.
+    pub inline fn liveFrom(self: *HashPart, first: usize) ?Entry {
+        const n = self.liveFromNode(first) orelse return null;
+        return .{ .key = n.key(), .value_ptr = &n.value };
     }
 
     /// Is `c` the key of view entry `k`? First by the node's raw key bits,

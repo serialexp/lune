@@ -193,7 +193,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     if (heap == null) {
         for (t.instrs) |ins| {
             switch (ins.op) {
-                .guard_gc, .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => return null,
+                .guard_gc, .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt, .tnext => return null,
                 // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (A
                 // precise body always carries the eager guard_gc too, so this
                 // row is belt on top of that suspender.)
@@ -742,6 +742,7 @@ const emitStr2NumCallout = emit.emitStr2NumCallout;
 const emitSgmSetposCallout = emit.emitSgmSetposCallout;
 const emitHrefCallout = emit.emitHrefCallout;
 const emitGuardAbsent = emit.emitGuardAbsent;
+const emitTnext = emit.emitTnext;
 const emitGuardTostring = emit.emitGuardTostring;
 const emitHStore = emit.emitHStore;
 const emitAStore = emit.emitAStore;
@@ -1656,6 +1657,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // string readers. No heap arg; −1 sentinel → side-exit.
             .scp, .scodes_step => try emitScpCallout(a, alloc, ins, i, exit_labels),
             .guard_absent => try emitGuardAbsent(a, alloc, kinds, ins, i, exit_labels),
+            .tnext => try emitTnext(a, alloc, kinds, heap.?, ins, i, exit_labels),
             .guard_tostring => try emitGuardTostring(a, alloc, ins, i, exit_labels),
             // --- doc 30: the pattern/str2num callout class -------------------
             // (compileImpl bailed heapless traces containing the heap-needing
@@ -1982,6 +1984,31 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.btMemImm8(treg, 0, HEADER_READONLY_BIT);
                 try a.setcc(.b, .rax);
                 try regToPlace(a, placeOfRef(alloc, i), .rax);
+            },
+            .kvload => {
+                const preg = try refBaseReg(a, alloc, ins.a, .rcx);
+                const base_off: i32 = @as(i32, ins.b) * @sizeOf(value.Value);
+                const want_tag: u8 = switch (kinds[i]) {
+                    .float => TAG_FLOAT,
+                    .bool => TAG_BOOL,
+                    .heap => TAG_HEAP,
+                    else => TAG_INT,
+                };
+                try a.cmpByteMemImm(preg, base_off + VALUE_TAG_OFF, want_tag);
+                try jccNativeExit(a, exit_labels, i, .ne);
+                if (kinds[i] == .float) {
+                    switch (placeOfRef(alloc, i)) {
+                        .xmm => |x| try a.movsdRegMem(x, preg, base_off + VALUE_PAYLOAD_OFF),
+                        .mem => |m| {
+                            try a.movsdRegMem(XMM_SCRATCH0, preg, base_off + VALUE_PAYLOAD_OFF);
+                            try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0);
+                        },
+                        .reg, .imm => unreachable,
+                    }
+                } else {
+                    try a.movRegMem(.rax, preg, base_off + VALUE_PAYLOAD_OFF);
+                    try regToPlace(a, placeOfRef(alloc, i), .rax);
+                }
             },
             // uvload (doc 77 §6.6): the closure's upvalue through its cell's
             // lane pointers. rax = the cell, rcx = its tag pointer, then its

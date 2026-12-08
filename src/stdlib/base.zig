@@ -307,8 +307,8 @@ fn nIpairsN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
 
 /// The basic-library iterator natives, concatenated into `interp.base_natives`.
 pub const natives = [_]function.BaseNative{
-    .{ .name = "next", .func = &nNext1, .multi = &nNextN, .slot = .next },
-    .{ .name = "pairs", .func = &nPairs1, .multi = &nPairsN },
+    .{ .name = "next", .func = &nNext1, .multi = &nNextN, .slot = .next, .recorded = .next },
+    .{ .name = "pairs", .func = &nPairs1, .multi = &nPairsN, .recorded = .pairs },
     .{ .name = "ipairs", .func = &nIpairs1, .multi = &nIpairsN, .recorded = .ipairs },
     .{ .name = ipairs_iter_name, .func = &nInext1, .multi = &nInextN, .itern = .inext, .manual = true, .slot = .ipairs_iter, .recorded = .ipairs_iter },
 };

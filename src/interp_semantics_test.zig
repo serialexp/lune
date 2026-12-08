@@ -4366,4 +4366,92 @@ test "recorded string.format across all modes" {
     );
 }
 
+test "recorded pairs and next across all modes" {
+    try expectProgram(
+        \\-- 1. Dense packed-scalar array via pairs (dense array fast path).
+        \\local arr = {}
+        \\for i = 1, 100 do arr[i] = i * 3 end
+        \\local arr_sum = 0
+        \\for r = 1, 4 do
+        \\  for k, v in pairs(arr) do
+        \\    arr_sum = arr_sum + k + v
+        \\  end
+        \\end
+        \\-- 2. Sparse array with holes + key 0 (tnext array scan).
+        \\local sp = { [0] = 7 }
+        \\for i = 1, 100, 2 do sp[i] = i end
+        \\local sp_sum = 0
+        \\for r = 1, 4 do
+        \\  for k, v in pairs(sp) do
+        \\    sp_sum = sp_sum + k + v
+        \\  end
+        \\end
+        \\-- 3. Hash table with mixed sparse-int + string keys (sibling traces + inline hash fast path).
+        \\local mix = {}
+        \\for i = 1, 120 do mix["k" .. i] = i end
+        \\for i = 1, 80 do mix[i * 100003] = i * 2 end
+        \\local mix_sum = 0
+        \\local key_len_sum = 0
+        \\for r = 1, 4 do
+        \\  for k, v in pairs(mix) do
+        \\    mix_sum = mix_sum + v
+        \\    if type(k) == "string" then key_len_sum = key_len_sum + #k end
+        \\  end
+        \\end
+        \\-- 4. Single-variable `for k in pairs(t)` over mixed value types (omits value load/guard).
+        \\local mv = {}
+        \\for i = 1, 100 do
+        \\  local m = i % 4
+        \\  if m == 0 then mv["s" .. i] = i
+        \\  elseif m == 1 then mv["s" .. i] = "v" .. i
+        \\  elseif m == 2 then mv["s" .. i] = (i % 8 == 2)
+        \\  else mv["s" .. i] = { i }
+        \\  end
+        \\end
+        \\local mv_cnt = 0
+        \\for r = 1, 3 do
+        \\  for k in pairs(mv) do
+        \\    mv_cnt = mv_cnt + #k
+        \\  end
+        \\end
+        \\-- 5. Direct `next(t)` / `next(t, k)` + EOF check (`next(empty) == nil`) + negative/float ctrl.
+        \\local empty = {}
+        \\local empty_hits = 0
+        \\local neg_hits = 0
+        \\local fctrl_hits = 0
+        \\for i = 1, 120 do
+        \\  if next(empty) == nil then empty_hits = empty_hits + 1 end
+        \\  local nk = next(sp, -1)
+        \\  if nk == nil then neg_hits = neg_hits + 1 end
+        \\  local fk, fv = next(arr, 1.0)
+        \\  if fk == 2 and fv == 6 then fctrl_hits = fctrl_hits + 1 end
+        \\end
+        \\local direct_sum = 0
+        \\local dk, dv = next(mix)
+        \\while dk ~= nil do
+        \\  direct_sum = direct_sum + dv
+        \\  dk, dv = next(mix, dk)
+        \\end
+        \\-- 6. Distinct-table mutation inside pairs loop (alias disambiguation).
+        \\local stats = { total = 0 }
+        \\for r = 1, 3 do
+        \\  for k, v in pairs(mix) do
+        \\    stats.total = stats.total + v
+        \\  end
+        \\end
+        \\-- 7. Delete-while-traversing.
+        \\local del = {}
+        \\for i = 1, 150 do del["d" .. i] = i end
+        \\local del_sum = 0
+        \\for k, v in pairs(del) do
+        \\  del[k] = nil
+        \\  del_sum = del_sum + v
+        \\end
+        \\print(arr_sum, sp_sum, mix_sum, key_len_sum, mv_cnt, empty_hits, neg_hits, fctrl_hits, direct_sum, stats.total, del_sum, next(del) == nil)
+        \\
+    ,
+        "80800\t20028\t54960\t1488\t876\t120\t120\t120\t13740\t41220\t11325\ttrue\n",
+    );
+}
+
 

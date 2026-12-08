@@ -1,8 +1,23 @@
 //! Shared non-collecting table helpers for both trace executors.
+const std = @import("std");
+const arr = @import("array.zig");
+const hash_part = @import("hash_part.zig");
 const table = @import("table.zig");
 const object = @import("object.zig");
 const Value = @import("value.zig").Value;
 const Heap = @import("gc.zig").Heap;
+
+comptime {
+    // `tnextStep` returns either `&HashPart.Node` (hash entries) or
+    // `&[2]Value` (array entries) so `kvload` reads `[ptr + 0]` (key) and
+    // `[ptr + 16]` (val) identically without branching on source.
+    std.debug.assert(@sizeOf(hash_part.Node) == @sizeOf([2]Value));
+    std.debug.assert(@offsetOf(hash_part.Node, "key_tag") == @offsetOf(Value, "tag"));
+    std.debug.assert(@offsetOf(hash_part.Node, "key_payload") == @offsetOf(Value, "payload"));
+    std.debug.assert(@offsetOf(hash_part.Node, "value") == @sizeOf(Value));
+    std.debug.assert(@sizeOf(hash_part.IterKey) == 24);
+    std.debug.assert(@offsetOf(hash_part.IterKey, "slot") == 16);
+}
 
 /// C-ABI status for the Doc 45 D5 effect shims and the doc 63 host-call shim.
 /// An int enum (not a Zig error union) so native code can branch on a
@@ -54,7 +69,6 @@ pub noinline fn tnew(heap: *Heap, out: **table.Table) callconv(.c) Status {
 test "effect-shim status ABI ordinals" {
     // `ExecResult.runtime_error` carries these raw; the future native exit
     // stub bakes the shim's return register verbatim — pin the ABI.
-    const std = @import("std");
     try std.testing.expectEqual(@as(u32, 0), @intFromEnum(Status.ok));
     try std.testing.expectEqual(@as(u32, 1), @intFromEnum(Status.out_of_memory));
     try std.testing.expectEqual(@as(u32, 2), @intFromEnum(Status.type_error));
@@ -65,7 +79,6 @@ test "effect-shim status ABI ordinals" {
 }
 
 test "every failure status decodes to tier-0's error" {
-    const std = @import("std");
     try std.testing.expectEqual(error.OutOfMemory, toError(.out_of_memory));
     try std.testing.expectEqual(error.TypeError, toError(.type_error));
     try std.testing.expectEqual(error.LuaError, toError(.lua_error));
@@ -88,4 +101,70 @@ pub noinline fn absentInt(header: *object.GcHeader, key: i64) callconv(.c) u64 {
 
 pub noinline fn absentString(header: *object.GcHeader, key: *object.GcHeader) callconv(.c) u64 {
     return @intFromBool(isAbsent(header, Value.heap(key)));
+}
+
+/// Non-allocating `next(t, ctrl)` step for `IrOp.tnext` (shared by tier-1a
+/// `irinterp` and tier-1b native fallback).
+///
+/// Return value:
+/// - `0`: decline / must side-exit (non-table, grid to deflate, or hash view
+///        needs building or freeing: `live != 0 and !iter_valid`, or
+///        `live == 0 and iter_keys != null`).
+/// - `1`: clean EOF (no next entry, no allocation/free needed).
+/// - `>= 2`: aligned pointer (`*const [2]Value` / `*const HashPart.Node`) where
+///        `[0]` is key and `[1]` is value. Hash entries return `&nodes[slot]`
+///        directly (zero copy); array entries populate `pair_buf`.
+pub fn tnextStep(pair_buf: *[2]Value, header: *object.GcHeader, ctrl: Value) usize {
+    if (header.type != .table) return 0;
+    const t = table.Table.fromHeader(header);
+    if (t.array.isGrid()) return 0;
+
+    const n: i64 = @intCast(t.array.asize);
+    const nctrl = table.normalizeKey(ctrl);
+
+    var start: i64 = undefined;
+    var in_array = true;
+    if (nctrl.isNil()) {
+        start = 0;
+    } else if (nctrl.isInt() and arr.ArrayPart.inArray(nctrl.asInt(), t.array.asize)) {
+        start = nctrl.asInt() + 1;
+    } else {
+        in_array = false;
+    }
+
+    if (in_array) {
+        var i = start;
+        while (i < n) : (i += 1) {
+            const v = t.array.get(@intCast(i));
+            if (!v.isNil()) {
+                pair_buf[0] = Value.int(i);
+                pair_buf[1] = v;
+                return @intFromPtr(pair_buf);
+            }
+        }
+        return hashNextBuilt(t, null);
+    }
+    return hashNextBuilt(t, nctrl);
+}
+
+inline fn hashNextBuilt(t: *table.Table, ctrl: ?Value) usize {
+    if (t.hash.live == 0) {
+        return if (t.hash.iter_keys == null) 1 else 0;
+    }
+    if (!t.hash.iter_valid) return 0;
+    const node = t.hash.nextLiveBuilt(ctrl) orelse return 1;
+    return @intFromPtr(node);
+}
+
+pub noinline fn tnextRuntime(
+    heap: *Heap,
+    header: *object.GcHeader,
+    ctrl_tag_bits: u64,
+    ctrl_payload_bits: u64,
+) callconv(.c) usize {
+    const ctrl = Value{
+        .tag = @enumFromInt(@as(u8, @truncate(ctrl_tag_bits))),
+        .payload = .{ .bits = ctrl_payload_bits },
+    };
+    return tnextStep(&heap.next_pair, header, ctrl);
 }
