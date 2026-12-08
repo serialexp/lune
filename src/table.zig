@@ -779,14 +779,8 @@ pub const Table = struct {
         // emptied capacity, quadratic over the pops. On an array with holes
         // the border found can sit below the highest present index; any
         // border is a valid `#t`, and it is a pure function of the table.
-        if (n > 0 and self.array.get(n).isNil()) {
-            var lo: usize = 0;
-            var hi: usize = n;
-            while (hi - lo > 1) {
-                const mid = lo + (hi - lo) / 2;
-                if (self.array.get(mid).isNil()) hi = mid else lo = mid;
-            }
-            return @intCast(lo);
+        if (n > 0) {
+            if (self.array.findTrailingNilBorder(n)) |border| return @intCast(border);
         }
 
         // Array part is non-nil through its end; the border may continue into the

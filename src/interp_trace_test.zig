@@ -10253,3 +10253,39 @@ test "pcall and xpcall inline Lua closures and compile natively" {
         }
     }.inspect });
 }
+
+test "tlen: general #t records IrOp.tlen, reuses unmutated #t, and executes natively" {
+    try util.expectProgramTuned(
+        \\local t = {}
+        \\for i = 1, 200 do t[#t + 1] = i end
+        \\local acc = 0
+        \\for _ = 1, 100 do
+        \\  acc = acc + t[#t]
+        \\  t[#t] = nil
+        \\end
+        \\for i = 1, 100 do t[#t + 1] = i * 3 end
+        \\while #t > 0 do
+        \\  acc = acc + t[#t]
+        \\  t[#t] = nil
+        \\end
+        \\print(acc)
+        \\
+    , "35250\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            var tlen_ops: usize = 0;
+            var native_bodies: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .tlen) tlen_ops += 1;
+                }
+                if (ct.native == .compiled) native_bodies += 1;
+            }
+            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(tlen_ops >= 3);
+            }
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(native_bodies >= 4);
+            }
+        }
+    }.inspect });
+}

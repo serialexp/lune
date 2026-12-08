@@ -4788,4 +4788,50 @@ test "8-mode: pcall and xpcall inline fast path and mid-loop error deopts" {
     );
 }
 
+test "tlen: general #t / rawlen / table.unpack on trailing-nil, hash, boolean, value tables (8-mode)" {
+    try expectProgram(
+        \\local t = {}
+        \\for i = 1, 200 do t[#t + 1] = i end
+        \\local acc = 0
+        \\for _ = 1, 100 do
+        \\  acc = acc + t[#t]
+        \\  t[#t] = nil
+        \\end
+        \\for i = 1, 100 do t[#t + 1] = i * 3 end
+        \\while #t > 0 do
+        \\  acc = acc + t[#t]
+        \\  t[#t] = nil
+        \\end
+        \\local h = {10, 20, 30, 40, a = 1}
+        \\h[4] = nil
+        \\local uacc = 0
+        \\for i = 1, 100 do
+        \\  local a, b, c = table.unpack(h)
+        \\  uacc = uacc + a + b + c + rawlen(h)
+        \\end
+        \\local s = {1, 2, 3, 4}
+        \\s[4] = nil
+        \\local sacc = 0
+        \\for i = 1, 100 do
+        \\  local cur = s[1]
+        \\  s[4] = (i % 2 == 0) and 40 or nil
+        \\  sacc = sacc + cur + #s
+        \\end
+        \\local b = {}
+        \\for i = 1, 100 do b[i] = (i % 2 == 0) end
+        \\b[100] = nil
+        \\local bacc = 0
+        \\for i = 1, 80 do bacc = bacc + #b end
+        \\local v = {}
+        \\for i = 1, 100 do v[i] = "x" end
+        \\v[100] = nil
+        \\local vacc = 0
+        \\for i = 1, 80 do vacc = vacc + #v end
+        \\print(acc, uacc, sacc, bacc, vacc)
+        \\
+    ,
+        "35250\t6300\t450\t7920\t7920\n",
+    );
+}
+
 

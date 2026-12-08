@@ -4258,7 +4258,7 @@ pub const RecordingSession = struct {
             // `load_meta` (doc 77) too, fail-closed: no trace store writes
             // the metatable field, but it reads the table's state. And
             // `uvload` (doc 77 §6.6), `uload`'s computed-callee twin.
-            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext) return true;
+            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext or ins.op == .tlen) return true;
         }
         return false;
     }
@@ -4277,7 +4277,7 @@ pub const RecordingSession = struct {
     /// may alias the appended table (fail-closed, no alias analysis).
     pub fn traceHasArrayRead(self: *const RecordingSession) bool {
         for (self.instrs.items) |ins| {
-            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .guard_absent or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext) return true;
+            if (ins.op == .aload or ins.op == .gload or ins.op == .alen or ins.op == .tlen or ins.op == .guard_absent or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext) return true;
         }
         return false;
     }
@@ -4294,9 +4294,25 @@ pub const RecordingSession = struct {
     /// (needs a loop-done snapshot that pins the pre-append length).
     fn traceHasAlenOf(self: *const RecordingSession, rtab: Ref) bool {
         for (self.instrs.items) |ins| {
-            if (ins.op == .alen and ins.a == rtab) return true;
+            if ((ins.op == .alen or ins.op == .tlen) and ins.a == rtab) return true;
         }
         return false;
+    }
+
+    /// Reuse an earlier `.alen`/`.tlen` of the same table ref when no
+    /// state-effect op (and no pending sunk store) intervened. Keeps repeated
+    /// `#t` reads (e.g. `if #t > 0 then ... t[#t]; t[#t] = nil end`) to one
+    /// border query in both ordinary and precise traces.
+    fn lastUnmutatedLenRef(self: *const RecordingSession, rtab: Ref) ?Ref {
+        if (self.pending_stores.items.len > 0) return null;
+        var idx: usize = self.instrs.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const ins = self.instrs.items[idx];
+            if ((ins.op == .alen or ins.op == .tlen) and ins.a == rtab) return @intCast(idx);
+            if (trace_ir.isStateEffectOp(ins.op)) return null;
+        }
+        return null;
     }
 
     /// Is `v` a heap **string** — i.e. an `obj.field`-shaped (hash-part) table key?
@@ -7484,10 +7500,17 @@ pub const RecordingSession = struct {
         // frame.
         if (tbl.metatable) |mt| if (!raw) if (frame_proto) |fp| if (try self.metamethodIsClosure(mt, "__len"))
             return self.recUnaryMeta("__len", fp, dst, tab_slot, regs);
-        // Record only what the op can answer: tier 0's own fast case, on a
-        // lane the op has a probe for (a grid has none).
-        const probe = trace_ir.AlenProbe.ofLane(tbl.array.lane) orelse return self.abort(.bad_type);
-        if (tbl.lengthFast() == null) return self.abort(.bad_type);
+        // Prefer the inline `alen` fast case (zero callout / zero reg-clobber)
+        // when the observed table satisfies it; otherwise emit general `tlen`
+        // (calls `Table.length()`, handling trailing nils, hash borders, grids).
+        const probe = trace_ir.AlenProbe.ofLane(tbl.array.lane);
+        const use_fast = probe != null and tbl.lengthFast() != null;
+        // `tlen` reads the live table without side-exiting on a stale pre-store
+        // border, so deferred sunk stores must not precede it; promote to
+        // precise mode where stores execute inline.
+        if (!use_fast and self.pending_stores.items.len > 0) {
+            return self.abort(if (self.precise) .nyi_opcode else .needs_precise);
+        }
         const rtab = try self.refOf(tab_slot);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, tab_od, .neutral);
         // Doc 77 §5.4: `#t` on a table with a metatable is the raw border
@@ -7496,8 +7519,15 @@ pub const RecordingSession = struct {
         if (tbl.metatable) |mt| if (!raw) {
             if (!try self.guardNoMetamethod(rtab, mt, "__len", tab_od, dst)) return;
         };
-        const r = try self.emit(.{ .op = .alen, .a = rtab, .b = @intFromEnum(probe), .ty = .int });
-        self.stampProv(r, .border, tab_od, .neutral);
+        if (self.lastUnmutatedLenRef(rtab)) |prev| {
+            self.setReg(dst, prev);
+            return;
+        }
+        const r = if (use_fast) blk: {
+            const ra = try self.emit(.{ .op = .alen, .a = rtab, .b = @intFromEnum(probe.?), .ty = .int });
+            self.stampProv(ra, .border, tab_od, .neutral);
+            break :blk ra;
+        } else try self.emit(.{ .op = .tlen, .a = rtab, .ty = .int });
         self.setReg(dst, r);
     }
 
@@ -9078,12 +9108,22 @@ pub const RecordingSession = struct {
         const i_given = instr.b >= 2 and !regs.get(@intCast(@as(usize, instr.a) + 2)).isNil();
         const j_given = instr.b >= 3 and !regs.get(@intCast(@as(usize, instr.a) + 3)).isNil();
 
-        // Pre-validate omitted-j `#t` fast path before emitting anything.
+        // Pre-validate omitted-j `#t` path before emitting anything: prefer fast
+        // inline `alen`, falling back to general `tlen` on trailing nils / hash.
         var alen_probe: ?trace_ir.AlenProbe = null;
+        var alen_use_fast = false;
         var alen_val: i64 = 0;
         if (!j_given) {
-            alen_probe = trace_ir.AlenProbe.ofLane(tbl.array.lane) orelse return self.abort(.bad_type);
-            alen_val = tbl.lengthFast() orelse return self.abort(.bad_type);
+            alen_probe = trace_ir.AlenProbe.ofLane(tbl.array.lane);
+            if (alen_probe != null and tbl.lengthFast() != null) {
+                alen_use_fast = true;
+                alen_val = tbl.lengthFast().?;
+            } else {
+                if (self.pending_stores.items.len > 0) {
+                    return self.abort(if (self.precise) .nyi_opcode else .needs_precise);
+                }
+                alen_val = tbl.length();
+            }
         }
 
         // Pre-validate i / j observed values so we fail closed cleanly.
@@ -9132,8 +9172,11 @@ pub const RecordingSession = struct {
                 const r3 = try self.refOf(s3);
                 _ = try self.pinPrim(r3, regs.get(s3), .a3);
             }
-            const ra = try self.emit(.{ .op = .alen, .a = rtab, .b = @intFromEnum(alen_probe.?), .ty = .int });
-            self.stampProv(ra, .border, .a1, .neutral);
+            const ra = if (alen_use_fast) blk2: {
+                const fast = try self.emit(.{ .op = .alen, .a = rtab, .b = @intFromEnum(alen_probe.?), .ty = .int });
+                self.stampProv(fast, .border, .a1, .neutral);
+                break :blk2 fast;
+            } else try self.emit(.{ .op = .tlen, .a = rtab, .ty = .int });
             break :blk .{ .val = alen_val, .ref = ra, .is_konst = false };
         };
 
@@ -10397,6 +10440,7 @@ pub const RecordingSession = struct {
             .uvload,
             .guard_uvslot,
             .alen,
+            .tlen,
             .guard_table,
             .guard_lane,
             .guard_bounds,

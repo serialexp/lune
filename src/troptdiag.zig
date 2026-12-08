@@ -149,7 +149,7 @@ fn detectDeadCarries(
             // Grid-cell ops reading only `a` (doc 14): the cell load and the
             // structural guards that reach the table/cell through the address chain.
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
-            .alen,
+            .alen, .tlen,
             => {
                 uses[ins.a] += 1;
             },
@@ -324,7 +324,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
             .supper, .slower, .sencode, .sdecode,
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
-            .alen,
+            .alen, .tlen,
             => ins.a == idx,
             .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scodes_step, .tbounds, .tnext, .tremove, .tsetmt, .guard_absent, .guard_tostring, .guard_for_nov => ins.a == idx or ins.b == idx,
             // scp shares ssub's three-operand encoding (doc 26 D3); doc 30's

@@ -1873,11 +1873,10 @@ test "len opcode: #t on an in-band lane records alen with that lane's probe" {
     }
 }
 
-test "len opcode: alen abort matrix — trailing hole, hash border, metatable" {
+test "len opcode: tlen fallback matrix — trailing hole, hash border, metatable" {
     const gpa = testing.allocator;
 
-    // A `.value` lane whose last slot is nil: tier 0 searches for the border,
-    // so there is no fast case to record.
+    // A `.value` lane whose last slot is nil: falls back to general `tlen`.
     {
         const inner = try table_mod.Table.create(gpa);
         defer inner.destroy(gpa);
@@ -1894,11 +1893,12 @@ test "len opcode: alen abort matrix — trailing hole, hash border, metatable" {
         try state.startRecordingForTest(gpa, .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, proto.num_registers);
         var regs = [_]Value{ Value.nil(), Value.heap(&t.header), Value.nil() };
         state.recordInstr(.{ .op = .len, .a = 0, .b = 1 }, winRO(&regs), &proto, 0, Value.nil());
-        try testing.expect(!state.isRecording());
-        try testing.expectEqual(AbortReason.bad_type, state.rec.abort_reason.?);
+        try testing.expect(state.isRecording());
+        const ops = state.rec.instrs.items;
+        try testing.expectEqual(IrOp.tlen, ops[ops.len - 1].op);
     }
 
-    // Non-empty hash part: the border may continue past the array — abort.
+    // Non-empty hash part: the border may continue past the array — records `tlen`.
     {
         const t = try table_mod.Table.create(gpa);
         defer t.destroy(gpa);
@@ -1912,8 +1912,9 @@ test "len opcode: alen abort matrix — trailing hole, hash border, metatable" {
         try state.startRecordingForTest(gpa, .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, proto.num_registers);
         var regs = [_]Value{ Value.nil(), Value.heap(&t.header), Value.nil() };
         state.recordInstr(.{ .op = .len, .a = 0, .b = 1 }, winRO(&regs), &proto, 0, Value.nil());
-        try testing.expect(!state.isRecording());
-        try testing.expectEqual(AbortReason.bad_type, state.rec.abort_reason.?);
+        try testing.expect(state.isRecording());
+        const ops = state.rec.instrs.items;
+        try testing.expectEqual(IrOp.tlen, ops[ops.len - 1].op);
     }
 
     // Metatable: proving `__len` absent needs the interned name, and this

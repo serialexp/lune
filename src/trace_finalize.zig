@@ -785,8 +785,8 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             .guard_for_nov => std.debug.assert(ins.a < i and ins.b < i),
             // `int_of_float` reads its sole float operand `a` (a prior node).
             .int_of_float => std.debug.assert(ins.a < i),
-            // `alen` reads its sole table operand `a` (a prior node).
-            .alen => std.debug.assert(ins.a < i),
+            // `alen`/`tlen` read their sole table operand `a` (a prior node).
+            .alen, .tlen => std.debug.assert(ins.a < i),
             // `fsin`/`fcos`/`ffloor`/`fceil` read their sole numeric operand `a` (a prior node).
             .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac => std.debug.assert(ins.a < i),
             // Doc 24 D4: `tostr_*` read their guarded numeric operand,
@@ -938,7 +938,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tlen, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };

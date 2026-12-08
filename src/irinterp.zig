@@ -555,6 +555,11 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // owns the general border search (holes, hash borders, grids).
                 // The lane-class test is what native code branches on, so the
                 // two tiers leave at the same tables.
+                .tlen => {
+                    const tbl = table.Table.fromHeader(values[ins.a].asHeap());
+                    values[i] = Value.int(tbl.length());
+                    if (record) rec.value(i, values[i]);
+                },
                 .alen => {
                     const tbl = table.Table.fromHeader(values[ins.a].asHeap());
                     const in_class = trace_ir.AlenProbe.ofLane(tbl.array.lane) == trace_ir.AlenProbe.of(ins);

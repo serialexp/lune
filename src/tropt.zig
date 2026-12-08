@@ -183,7 +183,7 @@ fn kindOf(op: IrOp) OpKind {
         // `astore_append`/`hstore`/`gstore` all mutate what it reads), DCE'd only
         // when dead (a dead border read's side-exit protects nothing — deopt
         // replay recomputes `#t` in tier-0). Reads the table value (`a`).
-        .alen => .aload,
+        .alen, .tlen => .aload,
         // `astore_append` is the grow analogue of `astore`: an effectful, never-DCE'd
         // alias/CSE barrier. Same `.astore` kind (reads `a`=aref + `b`=value).
         // `hstore` is the hash-field store — same effectful never-DCE'd treatment.

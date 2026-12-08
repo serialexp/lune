@@ -800,6 +800,51 @@ pub const ArrayPart = extern struct {
         if (self.present) |p| return getBit(p, idx);
         return false; // narrow lane with no allocation ⇒ no live slots
     }
+
+    /// Binary-search a non-nil → nil transition in `0..n` when slot `n` is nil,
+    /// dispatching on `lane` once outside the loop (avoids per-step `Value`
+    /// decode and, on scalar lanes, never touches `data`). Returns `null` when
+    /// slot `n` is present (so the border is at least `n`).
+    pub fn findTrailingNilBorder(self: *const ArrayPart, n: usize) ?usize {
+        std.debug.assert(n > 0 and n < self.asize);
+        switch (self.lane) {
+            .value => {
+                const base: [*]align(@alignOf(Value)) u8 = self.data orelse return 0;
+                const vs: [*]const Value = @ptrCast(base);
+                if (!vs[n].isNil()) return null;
+                var lo: usize = 0;
+                var hi: usize = n;
+                while (hi - lo > 1) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (vs[mid].isNil()) hi = mid else lo = mid;
+                }
+                return lo;
+            },
+            .boolean => {
+                const bs: [*]const u8 = self.data orelse return 0;
+                if (bs[n] != 0) return null;
+                var lo: usize = 0;
+                var hi: usize = n;
+                while (hi - lo > 1) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (bs[mid] == 0) hi = mid else lo = mid;
+                }
+                return lo;
+            },
+            .i8, .i16, .i32, .i64, .f64, .u8 => {
+                const p = self.present orelse return 0;
+                if (getBit(p, n)) return null;
+                var lo: usize = 0;
+                var hi: usize = n;
+                while (hi - lo > 1) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (!getBit(p, mid)) hi = mid else lo = mid;
+                }
+                return lo;
+            },
+            .grid => return null,
+        }
+    }
     fn setPresent(self: *ArrayPart, idx: usize) void {
         if (self.present) |p| setBit(p, idx, true);
     }

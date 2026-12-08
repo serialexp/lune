@@ -49,6 +49,7 @@ const U8_LANE = layout.U8_LANE;
 const VALUE_LANE = layout.VALUE_LANE;
 const HASH_SIZE_FROM_HEADER = layout.HASH_SIZE_FROM_HEADER;
 const resolveHashCell = layout.resolveHashCell;
+const tableLengthRuntime = layout.tableLengthRuntime;
 const intLaneWidth = layout.intLaneWidth;
 
 const prove = @import("nativegen_prove.zig");
@@ -2798,6 +2799,26 @@ pub fn emitHrefCallout(
     try jccNativeExit(a, exit_labels, i, .e); // ZF=1 → rcx==0 → miss
 
     // 7. Store the cell pointer (in rcx) into the href's home.
+    try regToPlace(a, placeOfRef(alloc, i), .rcx);
+}
+
+/// General `#t` / `rawlen(t)` callout (`IrOp.tlen`): saves caller-saved homes,
+/// calls `tableLengthRuntime(tbl)` (total — no allocation, no error, no exit),
+/// restores caller-saved homes, and writes the `i64` border into `i`'s home.
+pub fn emitTlenCallout(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    ins: trace.IrInstr,
+    i: usize,
+) !void {
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rdi, placeOfRef(alloc, ins.a));
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@intFromPtr(&tableLengthRuntime)));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try a.movRegReg(.rcx, .rax);
+    try emitCalloutRestore(a, alloc);
     try regToPlace(a, placeOfRef(alloc, i), .rcx);
 }
 

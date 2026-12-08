@@ -176,6 +176,7 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .fmodf_frac,
         .int_of_float,
         .alen,
+        .tlen,
         .slen,
         .scp,
         .scodes_step,

@@ -666,7 +666,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // compares (mirroring guard_append) and side-exits on any miss, so no
             // analysis-time table state is baked into the code. Result: the
             // border, an int.
-            .alen => {
+            .alen, .tlen => {
                 if (ins.a >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 kinds[i] = .int;
@@ -2002,7 +2002,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         .not, .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool => .{ .a = true, .b = false },
         // int_of_float reads its sole float operand (a); alen its sole table
         // operand (a).
-        .int_of_float, .alen => .{ .a = true, .b = false },
+        .int_of_float, .alen, .tlen => .{ .a = true, .b = false },
         // The step-direction guards read the step (a).
         .guard_step_up, .guard_step_down => .{ .a = true, .b = false },
         // The overflow guard reads its bound (a) and step (b).

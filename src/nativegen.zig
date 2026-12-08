@@ -742,6 +742,7 @@ const isStrAllocOp = emit.isStrAllocOp;
 const emitStr2NumCallout = emit.emitStr2NumCallout;
 const emitSgmSetposCallout = emit.emitSgmSetposCallout;
 const emitHrefCallout = emit.emitHrefCallout;
+const emitTlenCallout = emit.emitTlenCallout;
 const emitGuardAbsent = emit.emitGuardAbsent;
 const emitTnext = emit.emitTnext;
 const emitTset = emit.emitTset;
@@ -2486,6 +2487,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // contiguous ordinals `i8..u8` (pinned by a comptime assert
             // against `Lane.scalarPresenceLane` below); an in-band lane is
             // one ordinal, one compare.
+            .tlen => try emitTlenCallout(a, alloc, ins, i),
             .alen => {
                 comptime {
                     for (@typeInfo(arr.Lane).@"enum".field_values) |fv| {

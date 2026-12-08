@@ -983,6 +983,8 @@ pub const IrOp = enum(u8) {
     sencode,
     /// `string.decode(t)` — validate byte array table and intern UTF-8 string (`a` = table → string, alloc). Wire ordinal 142.
     sdecode,
+    /// General `#t` / `rawlen(t)` via `Table.length()` (`a` = guarded table → `.int`). Total: handles trailing nils, non-empty hash borders, and grids without side-exiting. Wire ordinal 143.
+    tlen,
 };
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
@@ -1407,6 +1409,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .guard_func,
         .fsqrt,
         .alen,
+        .tlen,
         .fsin,
         .fcos,
         .fexp,

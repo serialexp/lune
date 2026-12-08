@@ -230,6 +230,14 @@ pub fn resolveHashCell(header_bits: usize, key_tag_bits: u64, key_payload_bits: 
     return @intFromPtr(cell);
 }
 
+/// Pure `#t` / `rawlen(t)` runtime helper for `IrOp.tlen`: computes the general
+/// border (`Table.length()`, handling trailing nils, hash borders, and grids)
+/// without allocating, raising, or side-exiting.
+pub fn tableLengthRuntime(header_bits: usize) callconv(.c) i64 {
+    const header: *object.GcHeader = @ptrFromInt(header_bits);
+    return table.Table.fromHeader(header).length();
+}
+
 /// The native scalar `Kind` a packed lane decodes to, or `null` when the native
 /// array path does not lower this lane (`.value` → tier-1a). The bool lane
 /// yields a 0/1 boolean; the i8…i64 lanes yield a sign-extended int; the

@@ -517,7 +517,7 @@ pub fn isTransient(op: trace_ir.IrOp) bool {
         .aref, .aload => true,
         // int_of_float materializes the converted int limit in a register; alen
         // the border int.
-        .int_of_float, .ffloor, .fceil, .alen => true,
+        .int_of_float, .ffloor, .fceil, .alen, .tlen => true,
         // fsqrt materializes the `@sqrt` result in a float home (XMM/spill);
         // fsin/fcos/pow materialize their `fmath` kernel callout's result
         // likewise.
@@ -3020,6 +3020,8 @@ pub const BodyCallout = enum {
     tmove,
     /// `table_runtime.tsort`: precise-only default heapsort.
     tsort,
+    /// `nativegen_layout.tableLengthRuntime`: pure general `#t` border search.
+    tlen,
     /// `Vm.traceHostCallNative` (doc 63 §5.8): the traced host call.
     /// **may_collect = true**: the host's callbacks run guest code and may
     /// collect. Heap-φ admission accepts it anyway, by the epoch proof
@@ -3049,7 +3051,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .sfindp, .smatch, .sgmatch, .scap_str, .str2num, .sgm_setpos => false,
         // Doc 45 D6: tnew allocates (≤1 link, guard_gc-budgeted) but never
         // collects — see the enum row.
-        .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort => false,
+        .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort, .tlen => false,
         .host_call => true,
     };
 }
@@ -3107,6 +3109,7 @@ pub fn bodyCalloutOf(
         .sgsub => .sgsub,
         .sfmt => .sfmt,
         .tnext => .tnext,
+        .tlen => .tlen,
         .srep2 => .srep2,
         .sjpart => .sjpart,
         .sjoin => .sjoin,

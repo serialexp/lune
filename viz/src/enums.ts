@@ -162,6 +162,7 @@ export const IR_OP_NAMES = [
   "tsetmt", // 140 setmetatable(t, mt) — precise-only metatable store
   "sencode", // 141 string.encode(s) — precise-only UTF-8 byte array table
   "sdecode", // 142 string.decode(t) — validate byte array table and intern UTF-8 string
+  "tlen", // 143 general #t / rawlen(t) via Table.length()
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];
