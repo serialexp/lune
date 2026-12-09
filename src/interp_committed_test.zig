@@ -551,6 +551,91 @@ test "doc 89 §6.13 (Phase 4): a committed inner loop's loop-done links to its c
     , "118350.50003784048\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
 
+test "doc 89 §6.13 (Phase 4): glue returning into a caller links into the next helper's committed root" {
+    // Two helpers with a loop each, called in turn (doc 87's loop ring).
+    // Both loops commit. The glue that runs from one helper's return to
+    // the next helper's loop must arm its `.link` terminal into that
+    // committed root; before, `armGlueTerminalLink` only took entry-replay
+    // roots, so every round ran a tier-0 lap per helper.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            var linked: usize = 0;
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind == .link_terminal and l.parent.code.isGlue() and l.child.code.deopt_mode == .committed) linked += 1;
+            }
+            const ts = &vm.trace;
+            testing.expect(linked > 0 and ts.native_loopdone_link_fused > 0) catch |e| {
+                std.debug.print("glue->committed arms={d} link arms={d} loop-done fused={d}\n", .{ linked, ts.native_link_arms, ts.native_loopdone_link_fused });
+                return e;
+            };
+        }
+    };
+    try expectProgramTuned(
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i % 13 end
+        \\local function sum(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local function weigh(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] * i end
+        \\  return s
+        \\end
+        \\local check = 0
+        \\for round = 1, 400 do
+        \\  check = (check * 31 + sum(data) + weigh(data)) % 1000000007
+        \\  data[round % 16 + 1] = round % 13
+        \\end
+        \\print(check)
+    , "583374319\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
+
+test "doc 89 §6.13 (Phase 4): a glue burst that ends in a committed root's exit resumes at its record" {
+    // Glue returns from `sum` and links into `scan`'s committed while
+    // root, which then exits through a committed guard: the burst's last
+    // row is `.committed`, its record already restored mid-iteration. The
+    // glue burst's own ledger walk used to fall through to "resume at the
+    // last owner's anchor", re-running `scan`'s body from the restored
+    // state (bench/globals_script read `t[#t + 1]` and raised).
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            const ts = &vm.trace;
+            testing.expect(ts.committed_exits_fused > 0 and ts.glue_stats.arms > 0) catch |e| {
+                std.debug.print("committed fused={d} glue arms={d}\n", .{ ts.committed_exits_fused, ts.glue_stats.arms });
+                return e;
+            };
+        }
+    };
+    try expectProgramTuned(
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i % 13 end
+        \\local function sum(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local function scan(t)
+        \\  local i = 1
+        \\  local c = 0
+        \\  while i <= #t do
+        \\    if t[i] > 6 then c = c + t[i] end
+        \\    i = i + 1
+        \\  end
+        \\  return c
+        \\end
+        \\local check = 0
+        \\for round = 1, 400 do
+        \\  check = (check * 31 + sum(data) + scan(data)) % 1000000007
+        \\  data[round % 16 + 1] = round % 13
+        \\end
+        \\print(check)
+    , "179993479\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
+
 test "doc 89: with the switch off no trace is committed and no exit names a record" {
     const Inspect = struct {
         fn run(vm: *Vm, _: TraceMode) !void {

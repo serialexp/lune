@@ -10136,6 +10136,21 @@ pub const Vm = struct {
         return ts.pending_exit_anchor != null;
     }
 
+    /// Doc 87: after a glue burst ends in `owner`'s numeric-`for` loop-done
+    /// exit at `post_pc` inside a callee, link that exit to the glue that
+    /// returns to this caller, or arm one to be recorded there.
+    fn armGlueAfterLoopDone(self: *Vm, owner: *trace.Trace, exit: u32, post_pc: u32, safe_to_arm: bool) void {
+        if (self.depth < 2) return;
+        const ts = &self.trace;
+        const cur_proto = owner.code.anchor.proto;
+        if (ts.findMatchingGlueTrace(cur_proto, post_pc, self.frames[0..self.depth])) |gct| {
+            ts.armGlueLoopDoneLink(owner, exit, post_pc, gct, safe_to_arm);
+            ts.armGlueTerminalLink(gct, safe_to_arm);
+        } else {
+            self.maybeArmGlueHere(owner, exit, cur_proto);
+        }
+    }
+
     noinline fn consumeGlueBurst(
         self: *Vm,
         comptime mode: ExecMode,
@@ -10189,6 +10204,10 @@ pub const Vm = struct {
         };
         var prev_cum: usize = if (result.silent_active != 0) @intCast(result.silent_cum) else 0;
         var last_local: usize = 0;
+        // Doc 89 §6.13 (Phase 4): the resume pc of a terminal `.committed`
+        // row (a glue `.link` armed into a committed loop root whose guard
+        // then restored its record).
+        var committed_resume: ?u32 = null;
         for (ledger, 0..) |row, i| {
             const owner = ts.traceById(row.id) orelse @panic("glue burst: row owner did not resolve");
             const seg_local: usize = row.cum - prev_cum;
@@ -10281,6 +10300,10 @@ pub const Vm = struct {
                         const consumed = if (allow_region) ts.accountRegionProfit(null, 0, dest) else false;
                         ts.accountLedgerRow(owner, 0, std.math.maxInt(u32), consumed, .entry_refusal);
                     },
+                    .committed => {
+                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, seg_local, dest) else false;
+                        committed_resume = ts.consumeCommittedRow(owner, row, i + 1 == ledger.len, seg_local, consumed);
+                    },
                     else => if (seg_local > 0) {
                         ts.accountTraceRun(owner, seg_local);
                         trace.TraceState.accountCandidateCharge(owner, .entered);
@@ -10355,18 +10378,21 @@ pub const Vm = struct {
             .loop_done_linked => {
                 const post_pc = trace.guardExitPc(last_owner.code.instrs[last.exit]) orelse
                     @panic("glue burst: loop_done_linked without exit pc");
-                if (last.outcome != .yielded) {
-                    const cur_proto = last_owner.code.anchor.proto;
-                    if (self.depth >= 2) {
-                        if (ts.findMatchingGlueTrace(cur_proto, post_pc, self.frames[0..self.depth])) |gct| {
-                            ts.armGlueLoopDoneLink(last_owner, last.exit, post_pc, gct, safe_to_arm);
-                            ts.armGlueTerminalLink(gct, safe_to_arm);
-                        } else {
-                            self.maybeArmGlueHere(last_owner, last.exit, cur_proto);
-                        }
-                    }
-                }
+                if (last.outcome != .yielded) self.armGlueAfterLoopDone(last_owner, last.exit, post_pc, safe_to_arm);
                 return .{ .resume_frame_motion = post_pc };
+            },
+            // Doc 89 §6.13 (Phase 4): the burst ran into a committed loop
+            // root whose guard restored its record; the slab is coherent at
+            // the record's resume pc (`consumeCommittedRow` above). A numeric
+            // `for`'s loop-done record leaves at the post-loop pc, where glue
+            // returning to the caller begins, as after a `.deopt` loop-done.
+            .committed => {
+                const p = committed_resume orelse @panic("glue burst: committed row was not consumed");
+                if (last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
+                    if (std.debug.runtime_safety) std.debug.assert(trace.guardExitPc(last_owner.code.instrs[last.exit]) == p);
+                    self.armGlueAfterLoopDone(last_owner, last.exit, p, safe_to_arm);
+                }
+                return .{ .resume_frame_motion = p };
             },
             .exit_side => {
                 if (last.outcome == .yielded) {
@@ -10409,18 +10435,8 @@ pub const Vm = struct {
                 }
                 if (last.exit < last_owner.code.instrs.len) {
                     if (last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
-                        const cur_proto = last_owner.code.anchor.proto;
-                        if (self.depth >= 2) {
-                            const post_pc = trace.guardExitPc(last_owner.code.instrs[last.exit]) orelse 0;
-                            if (post_pc != 0) {
-                                if (ts.findMatchingGlueTrace(cur_proto, post_pc, self.frames[0..self.depth])) |gct| {
-                                    ts.armGlueLoopDoneLink(last_owner, last.exit, post_pc, gct, safe_to_arm);
-                                    ts.armGlueTerminalLink(gct, safe_to_arm);
-                                } else {
-                                    self.maybeArmGlueHere(last_owner, last.exit, cur_proto);
-                                }
-                            }
-                        }
+                        const post_pc = trace.guardExitPc(last_owner.code.instrs[last.exit]) orelse 0;
+                        if (post_pc != 0) self.armGlueAfterLoopDone(last_owner, last.exit, post_pc, safe_to_arm);
                     } else {
                         ts.noteTakenExit(last_owner, last.exit, last_local, if (ts.exitSideNative()) .native_direct else .legacy);
                     }

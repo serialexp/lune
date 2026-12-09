@@ -4386,7 +4386,19 @@ nothing at all.
       span ends in `.loop_done_linked`. The arm is still reachable (a
       committed child entered fused outside link mode, or a committed
       non-loop-done exit inside a span); find a program that takes it, or
-      a `trace_replay_test`-style synthetic ledger, and pin it.
+      a `trace_replay_test`-style synthetic ledger, and pin it. Since doc
+      89 Phase 4c the row's validation and accounting live in
+      `TraceState.consumeCommittedRow`, which the glue burst's walk also
+      calls and the "glue burst that ends in a committed root's exit" test
+      pins; only `replayLedger`'s own call (its cursor/return) is untested.
+- [ ] **Glue `.link` terminals cost records_script 4.9% (seen 2026-12-10,
+      doc 89 Phase 4c).** Switch off, `--trace --jit-native
+      bench/records_script.lua 20000`: 4.717 G instructions with
+      `armGlueTerminalLink` arming, 4.496 G with it returning early. The
+      glue runs 19,997 times with 59,972 `blk` declines. Linking a glue
+      trace into a loop root is assumed to pay everywhere; on this row it
+      doesn't. Find out what the linked span pays for (ledger walks per
+      round? a prologue the dispatcher entry skips?) before adding any gate.
 - [ ] **A loop-done continuation whose lane guard went stale is never
       retired (seen 2026-12-10 writing doc 89 Phase 4's committed loop-done
       test, same with the switch off).** `t[i] = t[i] + j` over values that

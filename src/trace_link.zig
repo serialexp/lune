@@ -3185,7 +3185,12 @@ pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) v
     var best_hits: u64 = 0;
     var it = self.registry.tracesAt(.{ .proto = target_proto, .pc = target_pc, .proto_id = target_proto.id });
     while (it.next()) |t| {
-        if (t.code.isGlue() or t.code.peeled or t.code.deopt_mode != .entry_replay) continue;
+        // Doc 89 §6.13 (Phase 4): a committed root is entered linked at its
+        // anchor exactly like an entry-replay one (`arm` admits a committed
+        // `.link_terminal` child); `linked_loop_done_ok` below still demands
+        // every loop-done guard restore its own record. Precise pages are
+        // only entered through the dispatcher.
+        if (t.code.isGlue() or t.code.peeled or t.code.deopt_mode == .precise) continue;
         if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
         const nt = self.nativeFor(t) orelse continue;
         if (!nt.linked_loop_done_ok or nt.linked_entry == null) continue;

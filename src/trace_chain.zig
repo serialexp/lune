@@ -1800,6 +1800,43 @@ noinline fn settleNativeCallProvenanceFull(
 ///   `[C.link]`          un-armed slot: standalone `.link`     → `run_inner`
 ///   `[C.<guard>]`       continuation's OWN deopt (no `.link`) → productive / break
 ///   `[C.link, I.exit]`  armed slot fused into the inner root  → drain the inner
+/// Doc 89 §6.13 (Phase 4b): validate and account a burst's `.committed`
+/// row and return its record's resume pc `P`. A committed root entered
+/// through an armed link failed a guard whose record does work past the
+/// iteration start; its tail restored that record and left through
+/// `shared_exit`, so the row is always the last and the slab is coherent
+/// at `P`, mid-iteration. Every ledger walk that can reach a committed
+/// root ends here — `replayLedger` and the glue burst's own walk
+/// (`Vm.consumeGlueBurst`) — so the row's contract, hotness and
+/// accounting live in one place. `local` is the owner's completed laps;
+/// `region_consumed` says the caller already charged the region receipt.
+pub fn consumeCommittedRow(
+    self: *TraceState,
+    owner: *Trace,
+    e: trace_exec.LedgerEntry,
+    is_last: bool,
+    local: usize,
+    region_consumed: bool,
+) u32 {
+    if (!(is_last and e.reason == .committed and e.outcome == .normal and
+        owner.code.deopt_mode == .committed and e.exit < owner.code.instrs.len))
+        @panic("committed row violates its static contract");
+    const snap = owner.code.instrs[e.exit].snap;
+    if (snap == 0 or snap > owner.code.exit_snapshots.len)
+        @panic("committed row names an exit without its own record");
+    const work = trace_exit_attach.exitWork(&owner.code, e.exit);
+    if (work == 0)
+        @panic("committed row names an exit with no work past the iteration start");
+    const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
+    self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} work={d}", .{ owner.id, e.exit, snap, p, local, work });
+    self.committed_exits +|= 1;
+    self.committed_exits_fused +|= 1;
+    self.accountCommittedLedgerRow(owner, local, e.exit, work, region_consumed);
+    if (!isLoopDoneGuardIndex(owner, e.exit))
+        self.noteTakenExit(owner, e.exit, local, if (self.exitSideNative()) .native_direct else .legacy);
+    return p;
+}
+
 pub fn replayLedger(
     self: *TraceState,
     entries: []const trace_exec.LedgerEntry,
@@ -2214,22 +2251,7 @@ pub fn replayLedgerFrom(
             // spans cold forever (exit_pressure: 16k fused committed exits,
             // none ever wanted).
             .committed => {
-                if (!(is_last and e.reason == .committed and e.outcome == .normal and
-                    owner.code.deopt_mode == .committed and e.exit < owner.code.instrs.len))
-                    @panic("replayLedger: committed row violates its static contract");
-                const snap = owner.code.instrs[e.exit].snap;
-                if (snap == 0 or snap > owner.code.exit_snapshots.len)
-                    @panic("replayLedger: committed row names an exit without its own record");
-                const work = trace_exit_attach.exitWork(&owner.code, e.exit);
-                if (work == 0)
-                    @panic("replayLedger: committed row names an exit with no work past the iteration start");
-                const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
-                self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} work={d}", .{ owner.id, e.exit, snap, p, local, work });
-                self.committed_exits +|= 1;
-                self.committed_exits_fused +|= 1;
-                self.accountCommittedLedgerRow(owner, local, e.exit, work, region_consumed);
-                if (!isLoopDoneGuardIndex(owner, e.exit))
-                    self.noteTakenExit(owner, e.exit, local, if (self.exitSideNative()) .native_direct else .legacy);
+                const p = self.consumeCommittedRow(owner, e, is_last, local, region_consumed);
                 linked_completed.* += local;
                 resume_pc.* = p;
                 return .{ .return_result = .{

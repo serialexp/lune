@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1, 4b-2 landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1, 4b-2, 4c landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4b-2 landed: a committed loop-done exit links through its compiled restore)
+Last updated: 2026-12-10 (Phase 4c landed: glue links into committed loop roots)
 
 ## Implementation status
 
@@ -356,6 +356,36 @@ its old contract, so no trace ever mixes the two.
   −32.4%, euler14-bit −30.9%, pi_leibniz −25.8%, field_hash −9.0%,
   grid_matmul −7.6%, nsieve −5.5%. Switch off unchanged (geomean
   +0.07%, process rows only).
+- [x] **Phase 4c — glue links into committed roots (§6.13).**
+  `armGlueTerminalLink` refused every target that was not entry replay,
+  so the glue returning from one helper never linked into the next
+  helper's committed loop root and every round ran a tier-0 lap per
+  helper (loop_ring_16: 0 link arms and 0 fused loop-dones with the
+  switch on against 2 and 159,907 off). It now refuses only precise
+  roots; `arm` already admitted a committed `.link_terminal` child, and
+  `linked_loop_done_ok` still demands every loop-done guard restore its
+  own record. Turning it on exposed a bug in the glue burst's own ledger
+  walk (`Vm.consumeGlueBurst`): it had no `.committed` arm, so a burst
+  that ran into a committed root's guard resumed at the root's anchor
+  over the already-restored record and re-ran the iteration
+  (globals_script indexed `t[#t + 1]`). The row's validation and
+  accounting moved out of `replayLedger` into
+  `TraceState.consumeCommittedRow`, which both walks call; the glue walk
+  resumes at the record's resume pc and arms glue after a committed
+  numeric-`for` loop-done as after a `.deopt` one
+  (`Vm.armGlueAfterLoopDone`, now shared by the three arms that did
+  this inline). Tests: `interp_committed_test` (the loop ring links glue
+  into committed roots; a glue burst ending in a committed while-loop
+  exit resumes at its record — fails without the arm). Gates: `just
+  test`; both hashgates 210/210 on Release and Debug. Board, switch on,
+  against 4b-2 switch on: geomean −3.17% instructions; loop_ring_16
+  −71.9%, loop_ring −53.5%, resident_alternate −9.5%, globals −3.9%;
+  records_script +4.2% (back to switch off: the glue link itself costs
+  that row 4.9% with the switch off too, TODO.md). Switch on against
+  switch off: −2.50% geomean (4b-2: +0.69%). Rows still above off:
+  scimark-fft +20.0%, globals +13.1%, pcall_faults +2.6%, proc_pipe
+  +2.7% (process row); loop_ring −12.3% and loop_ring_16 −7.2% are now
+  below off. Switch off unchanged (−0.03%).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -363,11 +393,10 @@ its old contract, so no trace ever mixes the two.
 ### Outstanding
 
 - [ ] **Phase 4 — linking parity for committed traces; switch on.**
-  4a (merged snapshots), 4b-1 (arms into committed traces) and 4b-2
-  (committed loop-done linking) landed above. Next: the rows still above
-  switch off (loop_ring/loop_ring_16, scimark-fft, globals,
-  resident_alternate); glue arms into committed roots
-  (`armGlueTerminalLink` refuses committed targets); a committed
+  4a (merged snapshots), 4b-1 (arms into committed traces), 4b-2
+  (committed loop-done linking) and 4c (glue into committed roots)
+  landed above. Next: the rows still above switch off (scimark-fft,
+  globals, pcall_faults); a committed
   parent's merged exits take the anchor-entry arms (sibling handoff,
   ordinary guard, region bridge) an entry-replay trace's exits take.
   What the anchor-entry arms gave committed traces comes back as P-entry

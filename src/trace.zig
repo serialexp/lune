@@ -3317,6 +3317,7 @@ pub const TraceState = struct {
     pub const settlementHeadIdle = trace_chain_mod.settlementHeadIdle;
     pub const nativeCallCapturesNothing = trace_chain_mod.nativeCallCapturesNothing;
     pub const replayLedger = trace_chain_mod.replayLedger;
+    pub const consumeCommittedRow = trace_chain_mod.consumeCommittedRow;
     pub const replayLedgerSuffix = trace_chain_mod.replayLedgerSuffix;
     pub const replayLedgerFrom = trace_chain_mod.replayLedgerFrom;
     pub const runLinkedBurst = trace_chain_mod.runLinkedBurst;
