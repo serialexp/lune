@@ -20,7 +20,6 @@ const cloneRegionBridges = region.cloneRegionBridges;
 const programPointLess = region.programPointLess;
 const programPointsEqual = region.programPointsEqual;
 const programPointsSubset = region.programPointsSubset;
-const appendUniqueSlot = region.appendUniqueSlot;
 const freeRegionSetMap = region.freeRegionSetMap;
 const StagedIntern = api.StagedIntern;
 const StagedDef = api.StagedDef;
@@ -287,7 +286,73 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     for (nodes.items, inner_root) |a, *r| {
         r.* = if (proto_by_id.get(a.proto_id)) |p| view.hasInnerRootAt(p, a.pc) else false;
     }
+    // Each cycle-internal edge's bridge emission set E (the slots its parent's
+    // dominating slot-bound φs define at the edge's exit; the one definition is
+    // `TraceCode.bridgeEmissions`), sorted and deduped, plus whether the
+    // edge's parent trace is still bound. Gathered once per build: the
+    // liveness fixed point (3d) and the bridge descriptors ask "does this
+    // edge emit slot s" per live slot per round, and asking the trace
+    // (`bridgeEmitsSlot`, a scan of every IR instruction) cost
+    // O(rounds · edges · slots · trace length) — 76% of exit_pressure once its
+    // 64 branch exits each grew a child (doc 89 Phase 4b). Built this way it
+    // is O(Σ trace length) for the scan and O(log |E|) per question.
+    const edge_kill_off = try gpa.alloc(u32, edges.items.len + 1);
+    defer gpa.free(edge_kill_off);
+    const edge_parent = try gpa.alloc(bool, edges.items.len);
+    defer gpa.free(edge_parent);
+    var edge_kill: std.ArrayListUnmanaged(u16) = .empty;
+    defer edge_kill.deinit(gpa);
+    for (edges.items, 0..) |e, ei| {
+        edge_kill_off[ei] = @intCast(edge_kill.items.len);
+        edge_parent[ei] = false;
+        if (!edge_active[ei]) continue;
+        const cc = comp[e.from];
+        if (cc != comp[e.to] or !(comp_size[cc] >= 2 or has_self[cc])) continue;
+        const parent = view.traceById(e.key.trace_id) orelse continue;
+        edge_parent[ei] = true;
+        const begin = edge_kill.items.len;
+        var emitted = parent.code.bridgeEmissions(e.key.exit_instr);
+        while (emitted.next()) |p| {
+            // A φ's slot never exceeds u16; one that did could match no slot.
+            if (p.aux < 0 or p.aux > std.math.maxInt(u16)) continue;
+            try edge_kill.append(gpa, @intCast(p.aux));
+        }
+        const run = edge_kill.items[begin..];
+        std.mem.sort(u16, run, {}, std.sort.asc(u16));
+        var w: usize = 0;
+        for (run) |s| {
+            if (w != 0 and run[w - 1] == s) continue;
+            run[w] = s;
+            w += 1;
+        }
+        edge_kill.shrinkRetainingCapacity(begin + w);
+    }
+    edge_kill_off[edges.items.len] = @intCast(edge_kill.items.len);
+    const Kills = struct {
+        off: []const u32,
+        slots: []const u16,
+        fn of(k: @This(), ei: u32) []const u16 {
+            return k.slots[k.off[ei]..k.off[ei + 1]];
+        }
+        fn emits(k: @This(), ei: u32, slot: u16) bool {
+            const xs = k.of(ei);
+            var lo: usize = 0;
+            var hi: usize = xs.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (xs[mid] < slot) lo = mid + 1 else hi = mid;
+            }
+            return lo < xs.len and xs[lo] == slot;
+        }
+    };
+
     // Per-candidate scratch, reused across candidates.
+    var live_bits: std.ArrayListUnmanaged(u64) = .empty;
+    defer live_bits.deinit(gpa);
+    var kill_bits: std.ArrayListUnmanaged(u64) = .empty;
+    defer kill_bits.deinit(gpa);
+    var slot_scratch: std.ArrayListUnmanaged(u16) = .empty;
+    defer slot_scratch.deinit(gpa);
     var comp_pcs: std.ArrayListUnmanaged(u32) = .empty;
     defer comp_pcs.deinit(gpa);
     var qualifies_local: std.ArrayListUnmanaged(bool) = .empty;
@@ -412,33 +477,56 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         // query is the one definition of that dominance fact. Thus live_in[to] is
         // exactly successor entry_slots union values live through later cycle edges.
         // Indexed by component-local node (`local_of`).
-        const live_in = try gpa.alloc(std.ArrayListUnmanaged(u16), c_nodes.len);
-        defer {
-            for (live_in) |*set| set.deinit(gpa);
-            gpa.free(live_in);
+        //
+        // The sets are bitsets one word per 64 slots, as wide as the highest
+        // seeded slot (only seeds ever become live), so one edge visit is
+        // `from |= to & ~E` over a few words rather than a per-slot membership
+        // question and a linear de-dup per insert.
+        var max_slot: usize = 0;
+        for (member_trace_ids) |tid| {
+            const t = view.traceById(tid) orelse continue;
+            for (t.code.entry_slots) |slot| max_slot = @max(max_slot, slot);
         }
-        for (live_in) |*set| set.* = .empty;
+        const words = max_slot / 64 + 1;
+        try live_bits.resize(gpa, c_nodes.len * words);
+        @memset(live_bits.items, 0);
+        try kill_bits.resize(gpa, c_edges.len * words);
+        @memset(kill_bits.items, 0);
         for (member_trace_ids) |tid| {
             const t = view.traceById(tid) orelse continue;
             const ni = node_index.get(.{ .proto_id = t.code.anchor.proto.id, .pc = t.code.anchor.pc }) orelse
                 return error.RegionGraphInconsistent;
             // A realizer of an internal edge anchors at that edge's source.
             std.debug.assert(comp[ni] == c);
-            for (t.code.entry_slots) |slot| _ = try appendUniqueSlot(&live_in[local_of[ni]], gpa, slot);
+            const live = live_bits.items[local_of[ni] * words ..][0..words];
+            for (t.code.entry_slots) |slot| live[slot / 64] |= @as(u64, 1) << @intCast(slot % 64);
+        }
+        const kills: Kills = .{ .off = edge_kill_off, .slots = edge_kill.items };
+        for (c_edges, 0..) |ei, k| {
+            const kb = kill_bits.items[k * words ..][0..words];
+            for (kills.of(ei)) |slot| {
+                if (slot > max_slot) break; // ascending: nothing past here is live
+                kb[slot / 64] |= @as(u64, 1) << @intCast(slot % 64);
+            }
         }
         var changed = true;
         while (changed) {
             changed = false;
-            for (c_edges) |ei| {
+            for (c_edges, 0..) |ei, k| {
+                if (!edge_parent[ei]) continue;
                 const e = edges.items[ei];
-                const parent = view.traceById(e.key.trace_id) orelse continue;
-                for (live_in[local_of[e.to]].items) |slot| {
-                    if (parent.code.bridgeEmitsSlot(e.key.exit_instr, slot)) continue;
-                    if (try appendUniqueSlot(&live_in[local_of[e.from]], gpa, slot)) changed = true;
+                const to = live_bits.items[local_of[e.to] * words ..][0..words];
+                const from = live_bits.items[local_of[e.from] * words ..][0..words];
+                const kb = kill_bits.items[k * words ..][0..words];
+                for (from, to, kb) |*fw, tw, kw| {
+                    const add = tw & ~kw & ~fw.*;
+                    if (add != 0) {
+                        fw.* |= add;
+                        changed = true;
+                    }
                 }
             }
         }
-        for (live_in) |*set| std.mem.sort(u16, set.items, {}, std.sort.asc(u16));
 
         // Retain one canonical descriptor per bridge-capable structural edge.
         // `required_slots` is the successor fixed-point set. A required slot is
@@ -466,7 +554,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         }.less);
         for (bridge_edges.items) |ei| {
             const e = edges.items[ei];
-            const parent = view.traceById(e.key.trace_id).?;
+            // Gathered above only for edges whose parent is bound.
+            std.debug.assert(edge_parent[ei]);
 
             const existing: ?*RegionBridgeDef = if (bridge_list.items.len != 0 and
                 bridge_list.items[bridge_list.items.len - 1].edge.eql(e.eid))
@@ -479,7 +568,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 var common: std.ArrayListUnmanaged(u16) = .empty;
                 defer common.deinit(gpa);
                 for (b.invariant_slots) |slot| {
-                    if (!parent.code.bridgeEmitsSlot(e.key.exit_instr, slot))
+                    if (!kills.emits(ei, slot))
                         try common.append(gpa, slot);
                 }
                 const replacement = try gpa.dupe(u16, common.items);
@@ -488,7 +577,9 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 continue;
             }
 
-            const required = try gpa.dupe(u16, live_in[local_of[e.to]].items);
+            slot_scratch.clearRetainingCapacity();
+            try appendSetSlots(gpa, live_bits.items[local_of[e.to] * words ..][0..words], &slot_scratch);
+            const required = try gpa.dupe(u16, slot_scratch.items);
             errdefer gpa.free(required);
             // A required slot outside E is "invariant" across the bridge in the
             // sense that the stub leaves its slab value as the guest's: the
@@ -498,7 +589,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             var inv_list: std.ArrayListUnmanaged(u16) = .empty;
             defer inv_list.deinit(gpa);
             for (required) |slot| {
-                if (!parent.code.bridgeEmitsSlot(e.key.exit_instr, slot))
+                if (!kills.emits(ei, slot))
                     try inv_list.append(gpa, slot);
             }
             const invariants = try gpa.dupe(u16, inv_list.items);
@@ -1188,6 +1279,16 @@ const DomEnvelope = struct {
         return dom.pre[gate] <= lo and hi <= dom.post[gate];
     }
 };
+
+/// Append the set bits of `bits` (bit `i` of word `w` is slot `64w + i`) to
+/// `out` as slots, ascending.
+fn appendSetSlots(gpa: std.mem.Allocator, bits: []const u64, out: *std.ArrayListUnmanaged(u16)) !void {
+    for (bits, 0..) |word, wi| {
+        var w = word;
+        while (w != 0) : (w &= w - 1)
+            try out.append(gpa, @intCast(wi * 64 + @ctz(w)));
+    }
+}
 
 /// Index of the first element of ascending `xs` that is ≥ `x` (`xs.len` if none).
 fn lowerBound(xs: []const u32, x: u32) usize {
