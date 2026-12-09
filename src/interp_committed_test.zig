@@ -469,16 +469,18 @@ test "doc 89 §6.13: a committed parent takes no arm that enters at the anchor" 
 test "doc 89 §6.13 (Phase 4b): a continuation links into a committed root" {
     // The loop root commits; its branch exit grows an exit-side
     // continuation that ends in a `.link` back to the root. Phase 4b arms
-    // that `.link` into the committed root, so a span fuses through it and
-    // ends in the root's committed loop-done row, which `replayLedger`
-    // consumes. Before 4b every iteration after the branch paid a ledger
-    // walk and a tier-0 lap.
+    // that `.link` into the committed root, so a span fuses through it.
+    // Before 4b every iteration after the branch paid a ledger walk and a
+    // tier-0 lap. The span used to end in the root's committed loop-done
+    // row; since the committed loop-done links (doc 89 §6.13, Phase 4) the
+    // root's loop-done exit arms into the glue that returns to the caller,
+    // and the spans run on through it.
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
             const ts = &vm.trace;
-            testing.expect(ts.committed_exits_fused > 0 and ts.native_link_arms > 0) catch |e| {
-                std.debug.print("committed exits={d} fused={d} link arms={d}\n", .{ ts.committed_exits, ts.committed_exits_fused, ts.native_link_arms });
+            testing.expect(ts.native_link_arms > 0 and ts.native_loopdone_link_arms > 0 and ts.native_loopdone_link_fused > 0) catch |e| {
+                std.debug.print("committed exits={d} fused={d} link arms={d} loop-done arms={d} fused={d}\n", .{ ts.committed_exits, ts.committed_exits_fused, ts.native_link_arms, ts.native_loopdone_link_arms, ts.native_loopdone_link_fused });
                 return e;
             };
         }
@@ -498,6 +500,55 @@ test "doc 89 §6.13 (Phase 4b): a continuation links into a committed root" {
         \\for r = 1, 300 do total = total + f(a) end
         \\print(total)
     , "132000\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
+
+test "doc 89 §6.13 (Phase 4): a committed inner loop's loop-done links to its continuation" {
+    // The inner `for` commits; its loop-done exit restores the post-loop
+    // record. Phase 4 lets that exit arm a continuation at the post-loop
+    // pc: the page's linked branch runs the record's compiled restore
+    // (`emitCompiledRestore`) and leaves through the guard's slot. Before,
+    // every outer iteration left the page through the restore trampoline
+    // and tier 0 ran the outer body. The second program carries a float
+    // across the loop-done exit, so a row restores from an XMM home.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            var linked: usize = 0;
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind == .loop_done_linked and l.parent.code.deopt_mode == .committed) linked += 1;
+            }
+            const ts = &vm.trace;
+            testing.expect(linked > 0 and ts.native_loopdone_link_fused > 0) catch |e| {
+                std.debug.print("committed loop-done arms={d} loop-done arms={d} fused={d}\n", .{ linked, ts.native_loopdone_link_arms, ts.native_loopdone_link_fused });
+                return e;
+            };
+        }
+    };
+    try expectProgramTuned(
+        \\local t = {}
+        \\for i = 1, 64 do t[i] = i * 100000 end
+        \\local s = 0
+        \\for j = 1, 300 do
+        \\  for i = 1, 64 do
+        \\    t[i] = t[i] + j
+        \\  end
+        \\  s = s + t[j % 64 + 1]
+        \\end
+        \\print(s)
+    , "939945100\n", .{ .committed_exits = true, .inspect = Inspect.run });
+    try expectProgramTuned(
+        \\local t = {}
+        \\for i = 1, 64 do t[i] = i end
+        \\local s = 0.5
+        \\for j = 1, 300 do
+        \\  local x = 0.5
+        \\  for i = 1, 64 do
+        \\    x = x * 0.75 + t[i]
+        \\  end
+        \\  s = s + x + j
+        \\end
+        \\print(s)
+    , "118350.50003784048\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
 
 test "doc 89: with the switch off no trace is committed and no exit names a record" {

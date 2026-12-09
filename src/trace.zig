@@ -350,7 +350,7 @@ pub const ChainTier = enum { ir, native_only };
 ///                                was entered with `runLinkedLoopDone`, so the final
 ///                                iteration is already materialized — no flush owed.
 ///                                `driveChain` declines any exit whose guard does
-///                                not emit the linked flush (`linkedLoopDoneEmitted`).
+///                                not emit a linked branch (`nativeLinkedLoopDone`).
 pub const ExitMaterialization = union(enum) {
     ordinary_header,
     ir_numeric_for_done: []Value,

@@ -262,7 +262,7 @@ pub fn driveChain(
     // other exit of a run in link mode is an ordinary deopt, coherent at the
     // anchor: an unrolled `.loop_test_copy` owes the rest of its trip, and
     // chaining at its post-loop pc would skip it.
-    if (materialization == .native_numeric_for_done and !failed.code.linkedLoopDoneEmitted(exit_instr)) return null;
+    if (materialization == .native_numeric_for_done and !failed.code.nativeLinkedLoopDone(exit_instr)) return null;
     // A-vii-d (doc 17 §A-vii.2): region-bridge arm site — beside the M1
     // `.ordinary_guard` arms below, never inside them. Native path only,
     // observation-blackout gated (`safe_to_arm`, same rule as every other
@@ -3402,7 +3402,7 @@ pub fn driveBurstCore(
             }
             // Native committed the loop-done inside `runLinkedLoopDone` — but
             // only where the page emitted the linked branch. Where it did not
-            // (`linkedLoopDoneEmitted`: the closed store inventory, doc 39's
+            // (`nativeLinkedLoopDone`: the closed store inventory, doc 39's
             // peel, doc 61 §5 site 5's live `R[a+3]`) the guard is
             // mode-0-always: an ordinary deopt at the loop header, with the
             // final iteration still owed to tier-0. Advancing past the loop
@@ -3412,7 +3412,7 @@ pub fn driveBurstCore(
             // `resume_pc` stands on every hop.
             if (tier == .ir) {
                 if (!irinterp.flushNumericForLoopDone(&inner.code, regs, ibuf, iresult.exit_instr)) break;
-            } else if (!inner.code.linkedLoopDoneEmitted(iresult.exit_instr)) break;
+            } else if (!inner.code.nativeLinkedLoopDone(iresult.exit_instr)) break;
             // Hole B (doc 16, Phase 3): hand the ping-pong to the continuation
             // anchored at the inner's post-loop PC. When the burst was seeded
             // by a prime-side entry ramp (anchored at the outer header), swap

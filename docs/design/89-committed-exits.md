@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1 landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1, 4b-2 landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4b-1 landed: arms into committed traces; rule 8's scan and region-topology liveness fixed on the way)
+Last updated: 2026-12-10 (Phase 4b-2 landed: a committed loop-done exit links through its compiled restore)
 
 ## Implementation status
 
@@ -318,6 +318,44 @@ its old contract, so no trace ever mixes the two.
   and leaves every other row within ±0.8% (geomean −0.04%): its 64
   hot exits now each get a side trace, as LuaJIT's would, and code per
   trace halves (112 → 55 KB).
+- [x] **Phase 4b-2 — committed loop-done linking (§6.13).** A committed
+  loop-done guard that restores its own post-loop record
+  (`TraceCode.committedLoopDoneLinked`: `snap != 0`, `work > 0`) gets
+  the linked branch. In link mode it runs the record's compiled restore
+  (`nativegen_restore.emitCompiledRestore`: the applied sunk stores
+  through the body's leaf emitters, then the descriptor entry's rows as
+  inline moves, in `restoreExit`'s order) and leaves through the guard's
+  slot with a `.loop_done_linked` row, exactly the legacy flush's tail;
+  outside link mode it keeps the trampoline restore and its `.committed`
+  row. `nativeLinkedLoopDone` is the one predicate the readers ask
+  (dispatcher, `tryRunGlueNative`, `driveChain`, the burst, the fact
+  builder). `arm` admits `.loop_done_linked` out of a committed parent
+  at such a guard. `consumeCommittedExit` arms the continuation (or
+  glue) at the post-loop pc for a loop-done exit and the caller resumes
+  there in `.full`, so the first committed loop-done grows the trace the
+  next ones link to. The fact tables list the exit with its row writes
+  (`transferRows`: a tag per row, an exact value per scalar constant, a
+  copy row only kills), so proven-entry elision stays sound. A link
+  through `link_terminal` enters the committed root in link mode, so a
+  fused span now ends in the root's `.loop_done_linked` row instead of
+  its `.committed` row; Phase 4b-1's end-to-end test of the fused
+  committed row asserts the loop-done link instead, and no test program
+  ends a span in a committed row any more (TODO.md). Tests:
+  `interp_committed_test` (a committed inner loop links to its
+  continuation, with an int and an XMM-carried float record),
+  `nativegen_factbuild_test` (the row transfer). Gates: `just test`;
+  both hashgates 210/210 on Release and Debug. Board, switch on, against
+  4b-1 switch on: geomean −8.0% instructions; scimark-sparse −78.2%,
+  sieve_int −57.9%, nsieve −61.6%, scimark-fft −55.5%, nsieve-bit
+  −50.7%, nsieve-bit-fp −43.3%, scimark-lu −35.8%, scimark-sor −14.6%,
+  grid_matmul −12.2%; records_script +7.3%, loop_ring_16 +6.6%,
+  loop_ring +3.9%, resident_many/phase +3.1%. Switch on against switch
+  off: +0.69% geomean (4b-1: +9.46%). Rows still above off: loop_ring_16
+  +230.7%, loop_ring +88.5%, scimark-fft +19.8%, globals +17.7%,
+  resident_alternate +9.1%, pcall_faults +2.6%; below: while_shortcircuit
+  −32.4%, euler14-bit −30.9%, pi_leibniz −25.8%, field_hash −9.0%,
+  grid_matmul −7.6%, nsieve −5.5%. Switch off unchanged (geomean
+  +0.07%, process rows only).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -325,22 +363,19 @@ its old contract, so no trace ever mixes the two.
 ### Outstanding
 
 - [ ] **Phase 4 — linking parity for committed traces; switch on.**
-  4a (merged snapshots) and 4b-1 (arms into committed traces) landed
-  above. Next: a committed loop-done exit links to its post-loop code
-  (glue arms into committed roots too; `maybeArmGlueAfterDispatcherBurst`
-  reacts only to `.deopt`/`.loop_done_linked` rows, and
-  `armGlueTerminalLink` refuses committed targets), and a committed
+  4a (merged snapshots), 4b-1 (arms into committed traces) and 4b-2
+  (committed loop-done linking) landed above. Next: the rows still above
+  switch off (loop_ring/loop_ring_16, scimark-fft, globals,
+  resident_alternate); glue arms into committed roots
+  (`armGlueTerminalLink` refuses committed targets); a committed
   parent's merged exits take the anchor-entry arms (sibling handoff,
   ordinary guard, region bridge) an entry-replay trace's exits take.
   What the anchor-entry arms gave committed traces comes back as P-entry
   linking (§6.13): the composite bridge as root linking at P == header,
   the dispatcher sibling trial on P-state. The legacy taken-exit route,
   prime/replay side, M1 and the `.ordinary_header` walk no longer serve
-  committed traces. Moved here from Phase 2: `loop_done_linked`'s flush
-  rewritten to §6.4's rows (with `linked_loop_done_ok` and
-  `link_terminal` into a committed child), `replayLedger` accepting a
-  committed row at a chain's end, and silent promotion of adapter cycles
-  out of a committed page. Moved here from Phase 3: committed-page
+  committed traces. Moved here from Phase 2: silent promotion of adapter
+  cycles out of a committed page. Moved here from Phase 3: committed-page
   adapters read the exit's own record, not the boundary record, so an
   in-place update never makes one fail closed. The switch turns on at the end of this phase,
   and the performance budget gates from there (§8, D6).

@@ -4378,6 +4378,25 @@ nothing at all.
       root's side traces with it (`trace_flushroot`). Ours are shared by
       resume pc (doc 56 rev 5), so the analogue needs a binder count
       (retire when the last binding parent goes), not a parent pointer.
+- [ ] **No end-to-end test ends a fused span in a `.committed` row
+      (doc 89 Phase 4b-2, 2026-12-10).** `replayLedger`'s `.committed`
+      arm (`trace_chain.zig`, `accountCommittedLedgerRow`) lost its only
+      program-level test when committed loop-done exits started linking:
+      a `link_terminal` enters the committed root in link mode, so the
+      span ends in `.loop_done_linked`. The arm is still reachable (a
+      committed child entered fused outside link mode, or a committed
+      non-loop-done exit inside a span); find a program that takes it, or
+      a `trace_replay_test`-style synthetic ledger, and pin it.
+- [ ] **A loop-done continuation whose lane guard went stale is never
+      retired (seen 2026-12-10 writing doc 89 Phase 4's committed loop-done
+      test, same with the switch off).** `t[i] = t[i] + j` over values that
+      start in a narrow lane: the inner root retires and retraces wider
+      (lanes 7 → 3), but the continuation at the post-loop pc keeps its
+      recorded `guard_lane` and fails its prologue on every outer
+      iteration (`chain-candidate ... reason=prologue_fail`, no arm, no
+      retrace: `cont-arm refuse: has_trace=true`). The narrow-lane retire
+      (doc 48) runs on direct entry only; a chain candidate's prologue
+      refusal should feed the same retire.
 - [ ] **Exits of a child reached inside a burst never get exit-side
       service (doc 56 P6-Q3, deferred).** Seen writing the doc 58 §4.5 test:
       a post-loop child that guards a phase branch deopts at its OWN exit

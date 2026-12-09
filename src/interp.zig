@@ -8264,6 +8264,18 @@ pub const Vm = struct {
             self.trace.noteTakenExit(ct, result.exit_instr, done, route);
         }
         self.trace.onCommittedExitReceipt(ct, done, result.exit_instr, work);
+        if (trace.isLoopDoneGuardIndex(ct, result.exit_instr)) {
+            // Doc 89 §6.13 (Phase 4): a numeric `for` ran to completion and
+            // its record put the slab at the post-loop pc, which is where a
+            // continuation (or glue) recording begins: arm it there, as the
+            // entry-replay loop-done exit does after tier 0 replays the
+            // final trip (`consumeEntryResult`'s productive arm). The
+            // caller resumes there in `.full`, whose prologue starts it.
+            // Once that trace exists the page runs in link mode and the
+            // guard leaves through its linked branch instead.
+            self.trace.maybeArmContinuation(ct, result.exit_instr, proto);
+            if (self.trace.pending_exit_anchor == null) self.maybeArmGlueHere(ct, result.exit_instr, proto);
+        }
         return @intCast(rec.resume_pc);
     }
 
@@ -8530,8 +8542,9 @@ pub const Vm = struct {
         // iteration start. The executor applied the exit's deferred stores
         // and wrote its record, so the slab is coherent at the record's
         // `resume_pc` P, mid-iteration: no sibling trial, no anchor chain,
-        // no continuation/glue/prime-side arm (doc 89 Phase 4 builds the
-        // exit-anchored successors). The exit still counts toward hotness
+        // no prime-side arm. A numeric `for`'s loop-done exit arms its
+        // post-loop continuation or glue at P (doc 89 Phase 4,
+        // `consumeCommittedExit`). The exit still counts toward hotness
         // (`noteTakenExit`, which may make an attachable exit wanted, after
         // which doc 56's `.exit_side` flow above serves it), and its receipt
         // charges completed iterations plus the exit's work (§6.7).
@@ -8554,6 +8567,11 @@ pub const Vm = struct {
             }
             const resume_pc = self.consumeCommittedExit(ct, proto, result, ran_native);
             wctx.dead.retire(&self.trace);
+            // A recording armed at `resume_pc` starts from a `.full` prologue.
+            if (self.trace.pending_exit_anchor != null) {
+                if (mode == .fast) return .{ .switch_mode_at = resume_pc };
+                return .{ .resume_tier0 = resume_pc };
+            }
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = resume_pc };
             }
@@ -8842,7 +8860,7 @@ pub const Vm = struct {
             // Output-neutral (the recording aborts at the
             // inner `for_prep` until Phase 2).
             const native_flushed_to_post = ran_native and ran_native_link_mode and
-                final.code.linkedLoopDoneEmitted(result.exit_instr);
+                final.code.nativeLinkedLoopDone(result.exit_instr);
             self.trace.maybeArmContinuation(final, result.exit_instr, proto);
             // Doc 87 Phase 2: when `native_flushed_to_post` already committed
             // the final iteration to `post_pc`, arming a sibling glue must
@@ -10512,7 +10530,7 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) ?EntryDirective {
         if (!final.code.isNumericForLoopDoneGuard(result.exit_instr)) return null;
-        if (!final.code.linkedLoopDoneEmitted(result.exit_instr)) return null;
+        if (!final.code.nativeLinkedLoopDone(result.exit_instr)) return null;
         const post_pc = trace.guardExitPc(final.code.instrs[result.exit_instr]) orelse return null;
         if (!self.trace.hasAnyGlueTraceAt(proto, post_pc)) return null;
         if (self.depth >= 2) {

@@ -2789,6 +2789,13 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
             .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
                 (parent.code.deopt_mode != .precise or nativegen.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
             .exit_side => parent.code.deopt_mode == .committed and child_ok,
+            // Doc 89 §6.13 (Phase 4): a committed loop-done guard that
+            // restores its own post-loop record leaves through its slot in
+            // link mode (`committedLoopDoneLinked`), with the slab coherent
+            // at the post-loop pc exactly as the legacy linked flush leaves
+            // it — a P-entry target, checked below like any loop-done arm.
+            .loop_done_linked => parent.code.deopt_mode == .committed and child_ok and
+                parent.code.committedLoopDoneLinked(slot_index),
             else => false,
         };
         if (!one_shot_frame_ok) return false;

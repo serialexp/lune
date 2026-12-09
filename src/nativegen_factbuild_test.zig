@@ -22,6 +22,54 @@ const Kind = artifact.Kind;
 const Fact = slab_facts.Fact;
 const PageFacts = slab_facts.PageFacts;
 
+test "doc 89 §6.13: a committed loop-done exit's facts come from its restore rows" {
+    const gpa = testing.allocator;
+    const Row = artifact.RestoreRow;
+    const konst = [_]u64{ 7, @bitCast(@as(f64, 2.5)), 0x1234 };
+    const rows = [_]Row{
+        // A copy row: kills slot 4's facts, proves nothing.
+        .{ .slot = 4, .src = .{ .place = .copy, .aux = 9 } },
+        // A register row: the tag only.
+        .{ .slot = 2, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 8 } },
+        // Scalar constants: the tag and the exact value.
+        .{ .slot = 3, .src = .{ .place = .konst, .tag = layout.TAG_INT, .aux = 0 } },
+        .{ .slot = 6, .src = .{ .place = .konst, .tag = layout.TAG_FLOAT, .aux = 1 } },
+        // A heap constant: the tag only.
+        .{ .slot = 7, .src = .{ .place = .konst, .tag = layout.TAG_HEAP, .aux = 2 } },
+        // Slot 2 again: the last write wins.
+        .{ .slot = 2, .src = .{ .place = .xmm, .tag = layout.TAG_FLOAT, .aux = 3 } },
+    };
+    const entry = [_]Fact{
+        Fact.tag(1, layout.TAG_INT), // survives
+        Fact.tag(2, layout.TAG_INT), // killed, rewritten
+        Fact.tag(4, layout.TAG_FLOAT), // killed by the copy
+        Fact.novSlots(1, 3), // killed through its second slot
+        Fact.novConst(1, 5), // survives
+        Fact.stepUp(5), // survives
+    };
+    var killed: std.ArrayList(u16) = .empty;
+    defer killed.deinit(gpa);
+    var sorted: std.ArrayList(artifact.RestoreRow) = .empty;
+    defer sorted.deinit(gpa);
+    var out: [entry.len + 2 * rows.len]Fact = undefined;
+    const n = try factbuild.transferRows(gpa, &entry, &rows, &konst, &killed, &sorted, &out);
+    const got = slab_facts.canonicalize(out[0..n]);
+    var want = [_]Fact{
+        Fact.tag(1, layout.TAG_INT),
+        Fact.novConst(1, 5),
+        Fact.stepUp(5),
+        Fact.tag(2, layout.TAG_FLOAT),
+        Fact.tag(3, layout.TAG_INT),
+        Fact.exact(3, Value.int(7)),
+        Fact.tag(6, layout.TAG_FLOAT),
+        Fact.exact(6, Value.float(2.5)),
+        Fact.tag(7, layout.TAG_HEAP),
+    };
+    const want_c = slab_facts.canonicalize(&want);
+    try testing.expectEqual(want_c.len, got.len);
+    for (want_c, got) |w, g| try testing.expectEqual(w, g);
+}
+
 const Analyzed = struct {
     kinds: []Kind,
     slot_of: []i32,
@@ -45,7 +93,7 @@ const Analyzed = struct {
     }
 
     fn facts(self: *const Analyzed, t: *const Trace) !PageFacts {
-        return factbuild.buildChecked(testing.allocator, t, self.kinds, &self.alloc, factbuild.BUDGET_BYTES);
+        return factbuild.buildChecked(testing.allocator, t, self.kinds, &self.alloc, null, factbuild.BUDGET_BYTES);
     }
 };
 
@@ -214,10 +262,10 @@ test "facts: an over-budget page and an allocation failure both fail closed" {
     const t = oneshotTrace();
     var an = try Analyzed.init(&t);
     defer an.deinit();
-    try testing.expectError(error.OverBudget, factbuild.buildChecked(testing.allocator, &t, an.kinds, &an.alloc, 64));
+    try testing.expectError(error.OverBudget, factbuild.buildChecked(testing.allocator, &t, an.kinds, &an.alloc, null, 64));
     try std.testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator, tr: *const Trace, kinds: []const Kind, alloc: *const ngalloc.Alloc) !void {
-            var pf = try factbuild.buildChecked(gpa, tr, kinds, alloc, factbuild.BUDGET_BYTES);
+            var pf = try factbuild.buildChecked(gpa, tr, kinds, alloc, null, factbuild.BUDGET_BYTES);
             pf.deinit(gpa);
         }
     }.run, .{ &t, an.kinds, &an.alloc });

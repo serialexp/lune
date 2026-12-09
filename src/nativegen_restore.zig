@@ -39,6 +39,8 @@ const ngalloc = @import("nativegen_alloc.zig");
 const exitloc = @import("nativegen_exitloc.zig");
 const boundary = @import("nativegen_boundary.zig");
 const mcode = @import("nativegen_mcode.zig");
+const x64 = @import("x64.zig");
+const emit = @import("nativegen_emit.zig");
 
 const Trace = trace_code.TraceCode;
 const Kind = artifact.Kind;
@@ -140,6 +142,87 @@ pub fn restoreExit(
             tags[r.slot] = r.src.tag;
             payloads[r.slot] = env.word(r.src);
         }
+    }
+}
+
+/// Doc 89 §6.13 (Phase 4): the COMPILED restore of committed exit `gi`,
+/// emitted inline from the same descriptor entry `restoreExit` interprets,
+/// so the exit can leave through its own slot instead of the restore
+/// trampoline. A committed page's linked loop-done branch runs it before
+/// its `.loop_done_linked` tail (a continuation or glue jumps in once
+/// armed), which is why it must be native: it fires once per outer
+/// iteration.
+///
+/// The stores go through the body's own leaf emitters with the page's
+/// exit view (the legacy linked flush and the doc 56 adapters do the
+/// same). `appliesAtExit` admits only stores below the guard, which the
+/// body runs after it on the continuing path, so every operand is still in
+/// its place at the exit stub. The rows then write the slab in descriptor
+/// order (slab readers first). Clobbers rax, rcx, the XMM scratch pair and
+/// the flags, like every exit stub; reads allocatable registers, the
+/// body's spill cells and the slab exactly as `restoreExit` does through
+/// the trampoline's save area.
+pub fn emitCompiledRestore(
+    a: *x64.Assembler,
+    t: *const Trace,
+    kinds: []const Kind,
+    alloc: *const Alloc,
+    desc: *const ExitRestoreDesc,
+    gi: usize,
+) !void {
+    const e = desc.find(@intCast(gi)).?; // `committedLoopDoneLinked` ⇒ a descriptor entry
+    var applied: u32 = 0;
+    for (gi + 1..t.instrs.len) |i| {
+        if (!exit_attach.appliesAtExit(t, gi, i)) continue;
+        const ins = t.instrs[i];
+        switch (ins.op) {
+            .astore => try emit.emitAStore(a, t, kinds, alloc, ins, false, null), // exit stub: guards past `gi` never ran
+            .hstore, .ustore => try emit.emitHStore(a, kinds, alloc, ins),
+            .gstore => try emit.emitGStore(a, t, alloc, ins, null),
+            else => unreachable, // `appliesAtExit` admits only the flush stores
+        }
+        applied += 1;
+    }
+    // The descriptor applied exactly these stores (`Builder.addExit` step 1).
+    std.debug.assert(applied == e.stores_len);
+    for (desc.rows[e.rows_begin..][0..e.rows_len]) |r| try emitRow(a, desc, r);
+}
+
+/// One descriptor row as code: `restoreExit`'s row loop for `r`.
+fn emitRow(a: *x64.Assembler, desc: *const ExitRestoreDesc, r: RestoreRow) !void {
+    const slot: i32 = @intCast(r.slot);
+    const poff: i32 = slot * 8;
+    if (r.src.place == .copy) {
+        const src: i32 = @intCast(r.src.aux);
+        try a.movzxRegMem8(.rcx, .rdi, src);
+        try a.movByteMemReg(.rdi, slot, .rcx);
+        try a.movRegMem(.rax, .rsi, src * 8);
+        try a.movMemReg(.rsi, poff, .rax);
+        return;
+    }
+    try a.movByteMemImm(.rdi, slot, r.src.tag);
+    const aux: i32 = @intCast(r.src.aux);
+    switch (r.src.place) {
+        .reg => {
+            const reg: x64.Reg = @enumFromInt(r.src.aux);
+            // `gprSrc` names only trampoline-saved registers, never a base.
+            std.debug.assert(reg != .rdi and reg != .rsi and reg != .rdx and reg != .rax and reg != .rcx);
+            try a.movMemReg(.rsi, poff, reg);
+        },
+        .xmm => try a.movsdMemReg(.rsi, poff, @enumFromInt(r.src.aux)),
+        .spill => {
+            try a.movRegMem(.rax, .rsp, aux * 8);
+            try a.movMemReg(.rsi, poff, .rax);
+        },
+        .payload => {
+            try a.movRegMem(.rax, .rsi, aux * 8);
+            try a.movMemReg(.rsi, poff, .rax);
+        },
+        .konst => {
+            try a.movRegImm64(.rax, @bitCast(desc.konst[r.src.aux]));
+            try a.movMemReg(.rsi, poff, .rax);
+        },
+        .copy => unreachable, // handled above
     }
 }
 

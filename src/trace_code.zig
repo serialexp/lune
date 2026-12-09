@@ -995,6 +995,33 @@ pub const TraceCode = struct {
             self.loopDoneFlushSupported(instr_idx);
     }
 
+    /// Doc 89 §6.13 (Phase 4): does a committed page emit the linked
+    /// loop-done branch at guard `instr_idx`? It does wherever the guard
+    /// restores its own post-loop record (`snap != 0` and work past the
+    /// iteration start, exactly the exits the page's restore descriptor
+    /// covers): the branch runs that record's compiled restore
+    /// (`nativegen_restore.emitCompiledRestore`) and leaves through the
+    /// guard's slot. A loop-done guard merged to the iteration start (§6.6)
+    /// is an ordinary loop-done deopt and never links. The record names
+    /// every slot live at the post-loop pc, so neither the legacy flush's
+    /// store inventory nor its `R[a+3]` skip (doc 61 §5) applies.
+    pub fn committedLoopDoneLinked(self: *const TraceCode, instr_idx: usize) bool {
+        return self.deopt_mode == .committed and self.isNumericForLoopDoneGuard(instr_idx) and
+            self.instrs[instr_idx].snap != 0 and exit_attach.exitWork(self, instr_idx) > 0;
+    }
+
+    /// Does the native page emit a linked loop-done branch at guard
+    /// `instr_idx`, whichever flush it runs: the committed restore on a
+    /// committed page, the legacy flush otherwise. Every reader that must
+    /// know whether a linked-mode native run committed the final iteration
+    /// at that guard asks this.
+    pub fn nativeLinkedLoopDone(self: *const TraceCode, instr_idx: usize) bool {
+        return if (self.deopt_mode == .committed)
+            self.committedLoopDoneLinked(instr_idx)
+        else
+            self.linkedLoopDoneEmitted(instr_idx);
+    }
+
     /// Is guard `instr_idx` a numeric-`for` loop-done guard: a `guard_true`
     /// at inline depth 0, not a mid-trip copy, whose exit pc follows a
     /// `for_loop` of a loop-anchored trace? Reads the commit-time memo.
