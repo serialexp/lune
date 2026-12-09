@@ -5,6 +5,7 @@ traffic and exit-snapshot census under `--jit-native` (doc 89 Phase 0).
     tools/jit_board.py --out base.tsv                 # measure the corpus
     tools/jit_board.py --out new.tsv --filter scimark # a subset
     tools/jit_board.py --compare base.tsv new.tsv     # per-row deltas + geomean
+    tools/jit_board.py --out on.tsv --flag=--jit-committed-exits  # a switch on
 
 Columns (one row per @bench program, discovered through bench/run.py):
 
@@ -101,16 +102,17 @@ def rsp_operand_count(code):
     return sum(1 for line in dis.splitlines() if RSP_MEM_RE.search(line))
 
 
-def measure(mahina, bench, reps):
+def measure(mahina, bench, reps, extra):
+    base = ["--jit-native", *extra]
     instr, cycles = None, None
     for _ in range(reps):
-        i, c = perf_counts(mahina, bench, ["--jit-native"])
+        i, c = perf_counts(mahina, bench, base)
         instr = i if instr is None else min(instr, i)
         cycles = c if cycles is None else min(cycles, c)
-    dump = run_text(mahina, bench, ["--jit-native", "--dump-native"])
+    dump = run_text(mahina, bench, [*base, "--dump-native"])
     sizes = [int(n) for n in COMPILED_RE.findall(dump)]
     rsp_ops = rsp_operand_count(native_bytes(dump))
-    stats = run_text(mahina, bench, ["--jit-native", "--jit-stats"])
+    stats = run_text(mahina, bench, [*base, "--jit-stats"])
     snap = SNAP_RE.search(stats)
     att = ATTACH_RE.search(stats)
     comp = COMPILE_RE.search(stats)
@@ -181,6 +183,8 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--mahina", default=os.environ.get("MAHINA", DEFAULT_MAHINA))
+    ap.add_argument("--flag", action="append", default=[],
+                    help="extra mahina flag for every run (repeatable), e.g. --flag=--jit-committed-exits")
     args = ap.parse_args()
     if args.compare:
         compare(*args.compare)
@@ -191,7 +195,7 @@ def main():
     br = _load_bench_runner()
     rows = []
     for bench in br.discover(args.filter, 1.0):
-        row = measure(mahina, bench, args.reps)
+        row = measure(mahina, bench, args.reps, args.flag)
         print(f"{row['name']:<24} instr={row['instr']:>14,} code={row['code']:>7} "
               f"traces={row['traces']:>3} rsp_ops={row['rsp_ops']:>5} refused={row['refused']}",
               flush=True)
