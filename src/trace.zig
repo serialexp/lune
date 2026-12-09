@@ -66,6 +66,7 @@ const trace_regionops_mod = @import("trace_regionops.zig");
 const trace_chain_mod = @import("trace_chain.zig");
 const trace_recorder_mod = @import("trace_recorder.zig");
 const trace_code = @import("trace_code.zig");
+const trace_snapshot = @import("trace_snapshot.zig");
 const trace_record = @import("trace_record.zig");
 const traceser = @import("traceser.zig");
 const exit_attach = @import("trace_exit_attach.zig");
@@ -5049,6 +5050,26 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
         try writeIrInstr(w, ins);
         try w.writeAll("\n");
     }
+    // The state each exit restores: a precise snapshot (`snap`) or an ordinary
+    // trace's sparse exit snapshot (doc 56), as `slot=ref` pairs and the
+    // resume pc — so "which value does this exit read?" needs no debugger.
+    for (t.code.instrs, 0..) |ins, i| {
+        if (ins.snap != 0) {
+            const rec = t.code.snapshots[ins.snap - 1];
+            try w.print("  snap   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
+            try writeSnapSlots(w, t.code.snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
+        }
+        if (t.code.exitSnapIdx(i)) |si| {
+            const rec = t.code.exit_snapshots[si - 1];
+            try w.print("  exit   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
+            try writeSnapSlots(w, t.code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
+        }
+    }
+}
+
+fn writeSnapSlots(w: *io.Writer, slots: []const trace_snapshot.SnapshotSlot) io.Writer.Error!void {
+    for (slots) |ss| try w.print(" r{d}=%{d:0>3}", .{ ss.slot, ss.ref });
+    try w.writeAll("\n");
 }
 
 /// Render the abort log (`--dump-aborts`) as one aligned row per distinct
