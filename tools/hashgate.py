@@ -97,13 +97,18 @@ def _load_bench_runner():
 BR = _load_bench_runner()
 
 
+# Extra CLI flags appended to every run (`--flag`). A JIT mode that must not
+# change output (doc 89's `--jit-committed-exits`) gates against the same refs.
+EXTRA_FLAGS = []
+
+
 def run_digest(mahina, bench, flags):
     """Run one (program, mode) and return (rc, sha256-of-stdout).
 
     Runs from the program's own directory so `require("x")` resolves `./x.lua`,
     matching run.py and LuaJIT's run.sh.
     """
-    cmd = [mahina, *flags, bench.path, *bench.argv]
+    cmd = [mahina, *flags, *EXTRA_FLAGS, bench.path, *bench.argv]
     proc = subprocess.run(cmd, capture_output=True, cwd=os.path.dirname(bench.path))
     return proc.returncode, hashlib.sha256(proc.stdout).hexdigest(), proc.stderr
 
@@ -211,9 +216,16 @@ def main():
     ap.add_argument("--also-mahina", action="append", default=[], metavar="BIN",
                     help="additional binary to gate against the same refs "
                          "(repeatable; use it for a safety-checked Debug build)")
+    ap.add_argument("--flag", action="append", default=[], metavar="FLAG",
+                    help="extra CLI flag for every run, gated against the same "
+                         "refs (repeatable; e.g. --flag=--jit-committed-exits); "
+                         "refused with --generate")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2),
                     help="parallel program runs (timing is never measured here)")
     args = ap.parse_args()
+    if args.flag and args.generate:
+        sys.exit("--flag gates a mode against the refs; it never generates them")
+    EXTRA_FLAGS.extend(args.flag)
 
     # Absolute, because every child runs with cwd set to its own bench directory.
     mahina = os.path.abspath(args.mahina)
