@@ -531,21 +531,7 @@ test "nativegen: bails on unsupported traces" {
     }
 }
 
-/// Helper: run proveKinds + analyze and return whether the carried slot `slot`
-/// coalesced its store into its home (win 2). Caller frees nothing; this owns it.
-fn slotCoalesced(t: *const Trace, slot: u16) !bool {
-    const kinds = try testing.allocator.alloc(Kind, t.instrs.len);
-    defer testing.allocator.free(kinds);
-    const slot_of = try testing.allocator.alloc(i32, t.instrs.len);
-    defer testing.allocator.free(slot_of);
-    if (!proveKinds(testing.allocator, t, kinds, slot_of)) return error.ProveFailed;
-    var al = analyze(testing.allocator, t, kinds, slot_of) orelse return error.AnalyzeBailed;
-    defer al.deinit(testing.allocator);
-    for (al.slots) |s| {
-        if (s.slot == slot) return s.coalesced;
-    }
-    return error.NoSuchSlot;
-}
+const slotCoalesced = util.slotCoalesced;
 
 test "nativegen win2: accumulator coalesces when no guard follows the update" {
     if (comptime !is_x64_linux) return error.SkipZigTest;

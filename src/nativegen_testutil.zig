@@ -28,6 +28,22 @@ const McodeArena = nativegen.McodeArena;
 const compile = nativegen.compile;
 const compileInto = nativegen.compileInto;
 
+/// Run proveKinds + analyze and return whether the carried slot `slot`
+/// coalesced its store into its home (win 2).
+pub fn slotCoalesced(t: *const Trace, slot: u16) !bool {
+    const kinds = try testing.allocator.alloc(nativegen.Kind, t.instrs.len);
+    defer testing.allocator.free(kinds);
+    const slot_of = try testing.allocator.alloc(i32, t.instrs.len);
+    defer testing.allocator.free(slot_of);
+    if (!nativegen.proveKinds(testing.allocator, t, kinds, slot_of)) return error.ProveFailed;
+    var al = nativegen.analyze(testing.allocator, t, kinds, slot_of) orelse return error.AnalyzeBailed;
+    defer al.deinit(testing.allocator);
+    for (al.slots) |s| {
+        if (s.slot == slot) return s.coalesced;
+    }
+    return error.NoSuchSlot;
+}
+
 /// Compare two register files **semantically** (tag + payload bits). The 7 padding
 /// bytes of a `Value` are non-semantic and left undefined by `Value.int`/etc., so a
 /// raw byte compare would spuriously fail against native code that zeroes them.

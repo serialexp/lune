@@ -593,9 +593,6 @@ pub fn locEql(x: Loc, y: Loc) bool {
     return Place.eql(locToPlace(x), locToPlace(y));
 }
 
-/// Ops whose result can be computed *into* a destination home in place (win 2). A
-/// compare result is Bool, never carried (type-stability bails), and konst has no
-/// operand to anchor the home — so only arithmetic/bitwise + unary qualify.
 /// Whether a `guard_string` covers `ref` (a `slot_load`): the prologue then
 /// pins it to a string.
 fn stringPinned(t: *const Trace, ref: u16) bool {
@@ -629,10 +626,6 @@ pub fn isStringProducerOp(op: trace_ir.IrOp) bool {
     };
 }
 
-/// The immediate konst `i` lowers to (`Loc.imm`), or null when it keeps a
-/// home: an int, bool or nil konst whose payload sign-extends from 32 bits.
-/// A float konst keeps one (its readers want an XMM), as do a heap konst (a
-/// 64-bit pointer) and a `.none` one (no native value at all).
 /// The home-less location konst `i` lowers to, or null when it needs a home:
 /// an immediate (`konstImm`) or a float pool constant (`Loc.fk`).
 pub fn konstLoc(t: *const Trace, kinds: []const Kind, i: usize) ?Loc {
@@ -642,6 +635,10 @@ pub fn konstLoc(t: *const Trace, kinds: []const Kind, i: usize) ?Loc {
     return if (konstImm(t, kinds, i)) |v| .{ .imm = v } else null;
 }
 
+/// The immediate konst `i` lowers to (`Loc.imm`): an int, bool or nil konst
+/// whose payload sign-extends from 32 bits. A heap konst (a 64-bit pointer)
+/// and a `.none` one (no native value at all) keep a home; a float konst is
+/// `Loc.fk` instead (`konstLoc`).
 pub fn konstImm(t: *const Trace, kinds: []const Kind, i: usize) ?i32 {
     const ins = t.instrs[i];
     if (ins.op != .konst) return null;
@@ -653,9 +650,50 @@ pub fn konstImm(t: *const Trace, kinds: []const Kind, i: usize) ?i32 {
     return std.math.cast(i32, bits);
 }
 
+/// Int ops whose result can be computed *into* a destination home in place (win 2). A
+/// compare result is Bool, never carried (type-stability bails), and konst has no
+/// operand to anchor the home — so only arithmetic/bitwise + unary qualify.
 pub fn isCoalescibleOp(op: trace_ir.IrOp) bool {
     return switch (op) {
         .add, .sub, .mul, .band, .bor, .bxor, .neg, .bnot => true,
+        else => false,
+    };
+}
+
+/// A live XMM transient in the linear scan: its register and last use.
+const XmmActive = struct { reg: Reg, last: u32 };
+
+/// Operand reuse (win 1) for float op `ins` at `i`: the XMM register of an
+/// operand that dies here (`last_use == i`) and is not a slot home — `a`, or
+/// for a commutative op `b` — with its active entry taken over for the result's
+/// range. Null when neither qualifies.
+fn reuseDyingXmm(ins: trace_ir.IrInstr, i: usize, last_use: []const u32, loc: []const Loc, home_xmm_mask: u16, active_xmm: []XmmActive) ?Reg {
+    const rd = operandReads(ins);
+    const cands = [2]struct { ref: usize, ok: bool }{
+        .{ .ref = ins.a, .ok = rd.a },
+        .{ .ref = ins.b, .ok = rd.b and isCommutative(ins.op) },
+    };
+    for (cands) |c| {
+        if (!c.ok or loc[c.ref] != .xmm or last_use[c.ref] != i) continue;
+        const r = loc[c.ref].xmm;
+        if (home_xmm_mask & regBit(r) != 0) continue;
+        for (active_xmm) |*e| {
+            if (e.reg == r) {
+                e.last = last_use[i];
+                return r;
+            }
+        }
+    }
+    return null;
+}
+
+/// Float ops lowered two-address by `emitFloatBinOp`: the result is computed in
+/// its own XMM register with `pa` copied there first, so it may share `pa`'s
+/// register (or, commutative, `pb`'s) — operand reuse (win 1) and in-place home
+/// updates (win 2) both rest on this.
+pub fn isFloatTwoAddressOp(op: trace_ir.IrOp) bool {
+    return switch (op) {
+        .add, .sub, .mul, .div => true,
         else => false,
     };
 }
@@ -1664,11 +1702,6 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             // into it would resurrect it with (potentially) the wrong register
             // class, and the back-edge shuffle deliberately skips these homes.
             if (s.steady_phi >= 0) continue;
-            // [Phase D] Float coalescing is disabled in the first cut: SSE has no
-            // `op [mem],xmm` store form and a float op always materializes into a
-            // scratch XMM before writing its home, so there is no in-place win to
-            // capture. Skip — the back-edge shuffle handles the float carry.
-            if (s.kind == .float) continue;
             // A carried slot whose store kind differs from its home's (load)
             // kind cannot coalesce: a float-kind store_ref into an int-kind GP
             // home is unreachable in the float lowering. Classification admits
@@ -1678,11 +1711,13 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             if (kinds[@intCast(s.store_ref)] != s.kind) continue;
             const j: usize = @intCast(s.store_ref);
             const def = t.instrs[j];
-            if (!isCoalescibleOp(def.op)) continue;
+            // A float op computes in the home's XMM register (a spilled home: xmm0,
+            // then one store), like any two-address float op.
+            if (!(if (s.kind == .float) isFloatTwoAddressOp(def.op) else isCoalescibleOp(def.op))) continue;
             // (1) no side-exit follows the in-place update.
             if (@as(i64, @intCast(j)) <= last_body_guard) continue;
             // [RV] imul has no [mem],reg store form → a spilled-home mul can't go in place.
-            if (def.op == .mul and s.home != .reg) continue;
+            if (s.kind != .float and def.op == .mul and s.home != .reg) continue;
             // (2) S's OLD value is fully dead by j: no slot_load(S) ref is read after j.
             // (The operand read at j itself has last_use == j ≤ j, which is fine.)
             var old_live = false;
@@ -1797,7 +1832,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // `base` names the shared base an entry holds (NO_BASE for a transient).
     var active: [ALLOC_ORDER.len + ABI_ORDER.len]struct { reg: Reg, last: u32, base: u32 = NO_BASE } = undefined;
     var active_len: usize = 0;
-    var active_xmm: [XMM_ALLOC_ORDER.len]struct { reg: Reg, last: u32 } = undefined;
+    var active_xmm: [XMM_ALLOC_ORDER.len]XmmActive = undefined;
     var active_xmm_len: usize = 0;
     // The refs some snapshot captures, for `isFlagsCompare`: an exit that
     // materializes a value needs it in a home.
@@ -1880,10 +1915,16 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             continue;
         }
 
-        // [Phase D] A float transient draws from the XMM pool. Operand coalescing
-        // (win 1) is disabled for floats (the value always lands in a scratch XMM
-        // first — see the win-2 skip above), so allocate a fresh XMM or a spill cell.
+        // [Phase D] A float transient draws from the XMM pool. A two-address op
+        // takes a dying operand's XMM register (win 1, the rules below); anything
+        // else gets a fresh XMM or a spill cell.
         if (kinds[i] == .float) {
+            if (isFloatTwoAddressOp(ins.op)) {
+                if (reuseDyingXmm(ins, i, last_use, loc, home_xmm_mask, active_xmm[0..active_xmm_len])) |r| {
+                    loc[i] = .{ .xmm = r };
+                    continue;
+                }
+            }
             if (pickRegFrom(&free_xmm, &XMM_ALLOC_ORDER) orelse
                 evictPrologueOnly(&evictable, slots.items, loc, &home_xmm_mask, .xmm)) |r|
             {
