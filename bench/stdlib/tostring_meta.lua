@@ -1,14 +1,14 @@
 -- `tostring` of an object whose `__tostring` is a Lua function (doc 68 §10):
 -- each call is a call from the `tostring` activation (§7.5), through a
 -- plain method-style handler, a handler that reads its object, and a handler
--- answering a number (converted). Integer checksum over result lengths, so
--- the output is the same on every correct implementation.
+-- answering a number (converted to a string, Lua 5.4 semantics — LuaJIT / 5.1
+-- returns the raw number, so `#tostring(C)` errors there). Integer checksum
+-- over result lengths.
 --
 --   mahina              bench/stdlib/tostring_meta.lua 200000   # tier-0
 --   mahina --jit-native bench/stdlib/tostring_meta.lua 200000   # tier-1b
---   luajit              bench/stdlib/tostring_meta.lua 200000   # reference
 --
--- @bench args="200000" luajit=compatible
+-- @bench args="200000" luajit=skip
 
 local tostring = tostring
 
