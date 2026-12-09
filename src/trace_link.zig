@@ -1054,6 +1054,23 @@ fn awaitExitSideRevival(self: *TraceState, parent: *const Trace, exit_instr: u32
     }) catch {};
 }
 
+/// Doc 64 2d: return given-up exit `e` of `parent` to `.none` so it
+/// re-heats through `hotexit` like a fresh exit. The counter restarts even
+/// when DONE-latched: a give-up at commit (`noteExitSideCommit`, the
+/// recording at `P` was not a `.link` continuation) always latches DONE, so
+/// keeping the latch made every such revival a no-op — the exit stayed
+/// `.none` at DONE, never counted again and never routed to the root that
+/// revived it (scimark-fft with committed exits: a peeled root at the
+/// header, a loop at the marker, then the real root; 61k unlinked exits).
+/// The latch's job — never record from this exit again — is kept by the
+/// revival's own bound: one revival per commit that can serve the exit.
+fn reviveExitSide(self: *TraceState, parent: *Trace, e: u32) void {
+    parent.exit_side[e] = .none;
+    if (e < parent.exit_side_misses.len) parent.exit_side_misses[e] = 0;
+    if (e < parent.exit_counts.len) parent.exit_counts[e] = 0;
+    self.exit_side_revivals +|= 1;
+}
+
 /// The resume pc `P` a just-committed `t` can serve exits at, if any: its
 /// anchor for a `.link` continuation, or (doc 64 step 3) the `.loop` marker
 /// in front of a loop root's header.
@@ -1099,10 +1116,7 @@ pub fn reviveExitSideForAnchor(self: *TraceState, anchor: AnchorKey) void {
         }
         _ = self.exit_side_waiting.swapRemove(i);
         if (parent.exitSideAt(e) != .gave_up) continue;
-        parent.exit_side[e] = .none;
-        if (e < parent.exit_side_misses.len) parent.exit_side_misses[e] = 0;
-        if (e < parent.exit_counts.len and parent.exit_counts[e] != Trace.EXIT_COUNT_DONE) parent.exit_counts[e] = 0;
-        self.exit_side_revivals +|= 1;
+        reviveExitSide(self, parent, e);
         self.dbg("exit-side: trace={d} exit={d} revived by glue target commit at pc={d}", .{ parent.id, e, anchor.pc });
     }
 }
@@ -1124,10 +1138,7 @@ pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
         }
         _ = self.exit_side_waiting.swapRemove(i);
         if (parent.exitSideAt(e) != .gave_up) continue;
-        parent.exit_side[e] = .none;
-        if (e < parent.exit_side_misses.len) parent.exit_side_misses[e] = 0;
-        if (e < parent.exit_counts.len and parent.exit_counts[e] != Trace.EXIT_COUNT_DONE) parent.exit_counts[e] = 0;
-        self.exit_side_revivals +|= 1;
+        reviveExitSide(self, parent, e);
         self.dbg("exit-side: trace={d} exit={d} revived by t={d} at pc={d}", .{ parent.id, e, t.id, pc });
     }
     if (t.code.anchor.pc == pc) return; // a continuation: nothing to retarget

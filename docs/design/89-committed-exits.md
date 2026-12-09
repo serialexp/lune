@@ -386,6 +386,24 @@ its old contract, so no trace ever mixes the two.
   scimark-fft +20.0%, globals +13.1%, pcall_faults +2.6%, proc_pipe
   +2.7% (process row); loop_ring −12.3% and loop_ring_16 −7.2% are now
   below off. Switch off unchanged (−0.03%).
+- [x] **Phase 4c follow-up — a revived exit re-heats (doc 64 2d).**
+  scimark-fft's hot committed exit (t2 e75 → the `while` marker at pc 30,
+  61k firings, every one ending a span in a `.committed` row) never
+  reached the loop root behind its marker. With the switch on the root
+  at the header was first recorded peeled (`k` still an int on the
+  while's first trip), which `exitSideTarget` refuses, so the exit
+  recorded at `P`, got a loop at the marker instead of a `.link`
+  continuation and gave up at commit, which DONE-latches its counter. The
+  real root's commit then revived it, but the revival kept the DONE latch,
+  so the exit never counted again. A switch-off bug the switch-off run
+  dodged only by recording the root first; fixed in doc 64's revival
+  (`reviveExitSide` restarts the counter). Test: `interp_nest_test` (a
+  revived exit re-heats even when its give-up DONE-latched the counter;
+  fails with the old reset). Board, switch on against 4c on: −0.17%
+  geomean; scimark-fft −17.7%, repack −5.4%. Switch on against switch
+  off: −2.72% geomean; scimark-fft −1.2% (was +20.0%). Rows still above
+  off: globals +13.0%, pcall_faults +2.6%. Switch off unchanged
+  (+0.02%, process rows only).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -395,8 +413,8 @@ its old contract, so no trace ever mixes the two.
 - [ ] **Phase 4 — linking parity for committed traces; switch on.**
   4a (merged snapshots), 4b-1 (arms into committed traces), 4b-2
   (committed loop-done linking) and 4c (glue into committed roots)
-  landed above. Next: the rows still above switch off (scimark-fft,
-  globals, pcall_faults); a committed
+  landed above. Next: the rows still above switch off (globals,
+  pcall_faults); a committed
   parent's merged exits take the anchor-entry arms (sibling handoff,
   ordinary guard, region bridge) an entry-replay trace's exits take.
   What the anchor-entry arms gave committed traces comes back as P-entry

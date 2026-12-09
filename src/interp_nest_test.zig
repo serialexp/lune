@@ -330,6 +330,61 @@ test "doc 64 step 2: natural stops never give an exit up; misfits do, and the ne
     try testing.expectEqualStrings("9006\n", sink.buffered());
 }
 
+test "doc 64 2d: a revived exit re-heats even when its give-up DONE-latched the counter" {
+    // A give-up at commit (`noteExitSideCommit`: the recording at `P` was
+    // not a `.link` continuation) latches the exit's counter DONE. The
+    // revival used to keep that latch, so the exit sat at `.none` and never
+    // counted again: scimark-fft with committed exits fired such an exit
+    // 61k times unlinked while a root behind its marker could serve it.
+    const gpa = testing.allocator;
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            _ = mode;
+            const ts = &vm.trace;
+            const Found = struct { parent: *trace.Trace, exit: u32, child: *trace.Trace };
+            const found: Found = blk: for (ts.registry.cache.items) |parent| {
+                for (parent.exit_side, 0..) |s, e| {
+                    if (s != .attached) continue;
+                    const p = parent.code.exitResumePc(@intCast(e)) orelse continue;
+                    for (ts.registry.cache.items) |c| {
+                        const n = c.code.instrs.len;
+                        if (c.code.anchor.proto != parent.code.anchor.proto or c.code.anchor.pc != p) continue;
+                        if (n == 0 or c.code.instrs[n - 1].op != .link) continue;
+                        break :blk .{ .parent = parent, .exit = @intCast(e), .child = c };
+                    }
+                }
+            } else return error.TestUnexpectedResult;
+            const parent = found.parent;
+            const e = found.exit;
+            for (0..ts.config.tryside) |_| ts.noteExitSideChain(parent, e, .misfit);
+            try testing.expect(parent.exitSideAt(e) == .gave_up);
+            // What a give-up at commit leaves behind.
+            parent.exit_counts[e] = trace.Trace.EXIT_COUNT_DONE;
+            ts.reviveExitSideAt(found.child);
+            try testing.expect(parent.exitSideAt(e) == .none);
+            try testing.expectEqual(@as(u8, 0), parent.exit_counts[e]);
+            // It re-heats through `hotexit` like a fresh exit.
+            for (0..ts.config.hotexit) |_| ts.noteTakenExit(parent, e, 0, .tier1a_direct);
+            try testing.expect(parent.exitSideAt(e) == .wanted);
+        }
+    };
+    try util.runCapturedTuned(gpa,
+        \\local s = 0
+        \\for i = 1, 3000 do
+        \\  local j = i * 13
+        \\  for k = 1, 2 do
+        \\    while j >= 7 do j = j - 7 end
+        \\    s = s + j
+        \\    j = j + i
+        \\  end
+        \\end
+        \\print(s)
+    , &sink, false, .record_execute, .{ .inspect = Inspect.run });
+    try testing.expectEqualStrings("9006\n", sink.buffered());
+}
+
 test "doc 64 step 2: a chain ending at an enclosing `for`'s loop-done is a natural stop; the `while` exit itself is not" {
     // White-box classification (`chainEndsEnclosingLoop`). It had an
     // integration witness in nsieve-bit-fp's dispatcher chains until 1d

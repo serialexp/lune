@@ -713,6 +713,17 @@ switched off):
     the root would fit (`exit_side_root_retargets`). The next firing
     routes, finds the root first, and arms to it.
 
+  **Follow-up (2026-12-10, doc 89 Phase 4).** As built, a revival reset
+  the exit's counter only when it was not DONE-latched. A give-up at
+  commit (`noteExitSideCommit`: the recording at `P` was not a `.link`
+  continuation) always latches DONE, so every revival of such an exit
+  was a no-op: `.none` at DONE, never counted, never routed. scimark-fft
+  with committed exits hit it (a peeled root at the header, so the
+  recording at `P` produced a loop at the marker and gave up; the later
+  real root revived nothing; 61k unlinked exits). A revival now restarts
+  the counter whatever its value (`reviveExitSide`); the bound on
+  revivals stays one per commit that can serve the exit.
+
 **Why the bound entry is per exit, not static.** The first build let the
 topology prefer the root whenever one existed at the header. fft got
 +47.6% instructions. In bit-reverse, two exits resume at the same
