@@ -572,6 +572,18 @@ pub const RegionPolicy = struct {
             d.bridges = u.bridges;
         }
         staged.staged_bridge_updates.clearRetainingCapacity();
+        var refresh_observer = false;
+        for (staged.staged_member_points_updates.items) |u| {
+            const d = self.region_defs.getPtr(u.id).?;
+            gpa.free(d.member_points);
+            d.member_points = u.member_points;
+            d.noteDefsChange();
+            if (self.observer_fast) |f| {
+                if (f.key.region_id == u.id) refresh_observer = true;
+            }
+        }
+        staged.staged_member_points_updates.clearRetainingCapacity();
+        if (refresh_observer) self.refreshObserverFast(gpa);
         for (staged.staged_tombstones.items) |id| {
             if (self.region_defs.getPtr(id)) |d| {
                 if (!d.tombstoned) d.noteDefsChange();

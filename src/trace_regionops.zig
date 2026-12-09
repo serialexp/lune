@@ -393,6 +393,12 @@ pub fn closeRegionBecause(self: *TraceState, key: RegionKey, why: CloseReason) v
     if (self.region_policy.region_defs.getPtr(key.region_id)) |d| d.episode +%= 1;
     self.dbg("region: close rid={d} activation={d} work={d} why={t}", .{ @intFromEnum(key.region_id), key.activation, close.work, why });
     applyWindowDecision(self, key, close.work, close.window);
+    // A clean loop exit that produced real traced work (`close.work > 0`) had
+    // its productive receipts consumed by the region while any pre-qualification
+    // barren exits still billed legacy; without clearing those member penalties
+    // at loop completion, a short-trip loop (< min_useful per call) leaks
+    // legacy strikes monotonically across calls until it self-gates.
+    if (why == .loop_exit and close.work > 0) self.clearMemberAnchorState(key.region_id);
     const survived = self.demotePromotionsForRegion(key);
     // Instability recovery: a promotion that lived until the activation's own
     // lifecycle close (rather than being struck down by `.unfreeze`) is

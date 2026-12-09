@@ -610,6 +610,22 @@ pub fn programPointsEqual(a: []const ProgramPoint, b: []const ProgramPoint) bool
     return true;
 }
 
+/// True iff every point in `sub` appears in `sup` (both sorted by
+/// `programPointLess` and deduped). Adding a polymorphic sibling trace at an
+/// existing cycle anchor grows `member_points` monotonically (`stored ⊂ cand`),
+/// extending the region's footprint without tombstoning; losing a previously
+/// recorded point (`!(stored ⊆ cand)`) still tombstones fail-closed.
+pub fn programPointsSubset(sub: []const ProgramPoint, sup: []const ProgramPoint) bool {
+    if (sub.len > sup.len) return false;
+    var j: usize = 0;
+    for (sub) |s| {
+        while (j < sup.len and programPointLess({}, sup[j], s)) : (j += 1) {}
+        if (j >= sup.len or sup[j].proto_id != s.proto_id or sup[j].source_pc != s.source_pc) return false;
+        j += 1;
+    }
+    return true;
+}
+
 pub fn appendUniqueSlot(list: *std.ArrayListUnmanaged(u16), gpa: std.mem.Allocator, slot: u16) !bool {
     for (list.items) |s| if (s == slot) return false;
     try list.append(gpa, slot);

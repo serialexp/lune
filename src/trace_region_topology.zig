@@ -89,6 +89,7 @@ pub fn buildEdges(gpa: std.mem.Allocator, view: View) !EdgeMap {
 pub const StagedIntern = struct { edges: []StructuralEdgeId, id: RegionId };
 pub const StagedDef = struct { id: RegionId, def: RegionDef };
 pub const StagedBridgeUpdate = struct { id: RegionId, bridges: []RegionBridgeDef };
+pub const StagedMemberPointsUpdate = struct { id: RegionId, member_points: []types.ProgramPoint };
 pub const StagedOwnerUpdate = struct { id: RegionId, owner: AnchorKey, owner_loop: ?region.OwnerLoop };
 pub const StagedArmableUpdate = struct {
     id: RegionId,
@@ -111,6 +112,7 @@ pub const Rebuild = struct {
     staged_interns: std.ArrayListUnmanaged(StagedIntern) = .empty,
     staged_defs: std.ArrayListUnmanaged(StagedDef) = .empty,
     staged_bridge_updates: std.ArrayListUnmanaged(StagedBridgeUpdate) = .empty,
+    staged_member_points_updates: std.ArrayListUnmanaged(StagedMemberPointsUpdate) = .empty,
     staged_tombstones: std.ArrayListUnmanaged(RegionId) = .empty,
     staged_owner_updates: std.ArrayListUnmanaged(StagedOwnerUpdate) = .empty,
     staged_armable_updates: std.ArrayListUnmanaged(StagedArmableUpdate) = .empty,
@@ -128,9 +130,11 @@ pub const Rebuild = struct {
             region.freeRegionBridges(gpa, s.def.bridges);
         }
         for (self.staged_bridge_updates.items) |s| region.freeRegionBridges(gpa, s.bridges);
+        for (self.staged_member_points_updates.items) |s| gpa.free(s.member_points);
         self.staged_interns.deinit(gpa);
         self.staged_defs.deinit(gpa);
         self.staged_bridge_updates.deinit(gpa);
+        self.staged_member_points_updates.deinit(gpa);
         self.staged_tombstones.deinit(gpa);
         self.staged_owner_updates.deinit(gpa);
         self.staged_armable_updates.deinit(gpa);

@@ -19,11 +19,13 @@ const freeRegionBridges = region.freeRegionBridges;
 const cloneRegionBridges = region.cloneRegionBridges;
 const programPointLess = region.programPointLess;
 const programPointsEqual = region.programPointsEqual;
+const programPointsSubset = region.programPointsSubset;
 const appendUniqueSlot = region.appendUniqueSlot;
 const freeRegionSetMap = region.freeRegionSetMap;
 const StagedIntern = api.StagedIntern;
 const StagedDef = api.StagedDef;
 const StagedBridgeUpdate = api.StagedBridgeUpdate;
+const StagedMemberPointsUpdate = api.StagedMemberPointsUpdate;
 const StagedOwnerUpdate = api.StagedOwnerUpdate;
 const StagedArmableUpdate = api.StagedArmableUpdate;
 pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cache: *const api.EdgeMap) !api.Rebuild {
@@ -785,6 +787,11 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         for (staged_bridge_updates.items) |s| freeRegionBridges(gpa, s.bridges);
         staged_bridge_updates.deinit(gpa);
     }
+    var staged_member_points_updates: std.ArrayListUnmanaged(StagedMemberPointsUpdate) = .empty;
+    errdefer {
+        for (staged_member_points_updates.items) |s| gpa.free(s.member_points);
+        staged_member_points_updates.deinit(gpa);
+    }
     var staged_tombstones: std.ArrayListUnmanaged(RegionId) = .empty;
     errdefer staged_tombstones.deinit(gpa);
     var staged_owner_updates: std.ArrayListUnmanaged(StagedOwnerUpdate) = .empty;
@@ -804,18 +811,29 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     try staged_owner_updates.ensureUnusedCapacity(gpa, candidates.items.len);
     try staged_armable_updates.ensureUnusedCapacity(gpa, candidates.items.len);
     try staged_bridge_updates.ensureUnusedCapacity(gpa, candidates.items.len);
+    try staged_member_points_updates.ensureUnusedCapacity(gpa, candidates.items.len);
     try active_regions.ensureUnusedCapacity(gpa, candidates.items.len);
 
     var new_id_counter: u64 = old.next_id;
     for (candidates.items) |cand| {
         if (old.intern.lookup(cand.sorted_internal)) |existing_id| {
             // Rebind: confirm compatible membership or fail closed (§A3.5).
+            // A polymorphic sibling trace joining an existing anchor grows
+            // `member_points` monotonically (`stored ⊂ cand`), which extends
+            // the region's footprint without tombstoning; dropping or replacing
+            // a previously recorded point (`!(stored ⊆ cand)`) still tombstones.
             const stored = old.defs.get(existing_id) orelse return error.RegionGraphInconsistent;
-            const compatible = programPointsEqual(stored.member_points, cand.member_points);
+            const points_equal = programPointsEqual(stored.member_points, cand.member_points);
+            const compatible = points_equal or programPointsSubset(stored.member_points, cand.member_points);
             // Finding 3: an incomplete membership tombstones the region too — the
             // stored def may have been minted from a complete pass and must not stay
             // armable once a truncated pass appears (fail-closed, sticky).
-            if (!compatible or !cand.membership_complete) staged_tombstones.appendAssumeCapacity(existing_id);
+            if (!compatible or !cand.membership_complete) {
+                staged_tombstones.appendAssumeCapacity(existing_id);
+            } else if (!points_equal and !stored.tombstoned) {
+                const mp_copy = try gpa.dupe(ProgramPoint, cand.member_points);
+                staged_member_points_updates.appendAssumeCapacity(.{ .id = existing_id, .member_points = mp_copy });
+            }
             // Finding 5 (review, boundary-edge evolution) + A-vii-d.0 correction:
             // armability is RECOMPUTED from the current graph on every rebind, in
             // BOTH directions. Boundary edges are excluded from `RegionId`, so a
@@ -1084,6 +1102,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         .staged_interns = staged_interns,
         .staged_defs = staged_defs,
         .staged_bridge_updates = staged_bridge_updates,
+        .staged_member_points_updates = staged_member_points_updates,
         .staged_tombstones = staged_tombstones,
         .staged_owner_updates = staged_owner_updates,
         .staged_armable_updates = staged_armable_updates,

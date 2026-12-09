@@ -10118,6 +10118,12 @@ pub const Vm = struct {
                 return .{ .resume_frame_motion = post_pc };
             },
             .exit_side => {
+                if (last.outcome == .yielded) {
+                    const p = last_owner.code.exitResumePc(last.exit) orelse
+                        @panic("glue burst: exit_side without resume pc");
+                    ts.exit_side_yields +|= 1;
+                    return .{ .resume_frame_motion = p };
+                }
                 const cur_frame = &self.frames[self.depth - 1];
                 const cur_proto = last_owner.code.anchor.proto;
                 const cur_regs = self.frameWindow(cur_frame.base, cur_proto.num_registers);

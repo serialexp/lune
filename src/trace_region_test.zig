@@ -1548,6 +1548,74 @@ test "A-ii.4 rebind tombstone: same edge set, incompatible member_points → arm
     while (state.registry.cache.items.len > 0) state.removeTrace(state.registry.cache.items[0]);
 }
 
+test "rebind monotone member_points extension: polymorphic sibling extends footprint without tombstoning" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    const P_ID: u32 = 7;
+    var code: [41]Instr = undefined;
+    loopDoneCode(&code);
+    const proto = Proto{ .code = &code, .id = P_ID, .name = "t", .num_registers = 1 };
+
+    // Armable cycle A@2 ↔ B@7 with external entry X@40→A; B carries a callee point.
+    const mkTrace = struct {
+        fn go(g: std.mem.Allocator, p: *const Proto, id: u32, pc: u32, aux: i32, kind: GuardRole, guard_pc: u32, is_loop: bool, path: []const ProgramPoint) !*Trace {
+            const instrs = if (is_loop)
+                try g.dupe(IrInstr, &[_]IrInstr{ .{ .op = .guard_true, .a = 0, .aux = aux }, .{ .op = .loop } })
+            else
+                try g.dupe(IrInstr, &[_]IrInstr{.{ .op = .guard_true, .a = 0, .aux = aux }});
+            const t = try g.create(Trace);
+            t.* = .{
+                .code = .{
+                    .anchor = .{ .proto = p, .pc = pc, .proto_id = p.id },
+                    .instrs = instrs,
+                    .consts = try g.alloc(Value, 0),
+                    .entry_slots = try g.alloc(u16, 0),
+                    .entry_guards = try g.alloc(EntryGuard, 0),
+                    .exit_prov = try g.dupe(ExitProvEntry, &[_]ExitProvEntry{.{ .index = 0, .prov = guardProv(guard_pc, kind) }}),
+                    .rec_path = try g.dupe(ProgramPoint, path),
+                },
+                .id = id,
+            };
+            return t;
+        }
+    }.go;
+
+    const a = try mkTrace(gpa, &proto, 1, 2, 7, .loop_done, 1, true, &.{.{ .proto_id = P_ID, .source_pc = 3 }});
+    const b1 = try mkTrace(gpa, &proto, 2, 7, 2, .branch_cond, 6, false, &.{.{ .proto_id = 101, .source_pc = 4 }});
+    const x = try mkTrace(gpa, &proto, 3, 40, 2, .branch_cond, 39, false, &.{});
+    try state.registry.attach(a);
+    try state.registry.attach(b1);
+    try state.registry.attach(x);
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+    const rids = state.classifyExit(.{ .trace_id = 1, .exit_instr = 0 });
+    try testing.expectEqual(@as(usize, 1), rids.len);
+    const rid = rids[0];
+    const def_before = state.region_policy.region_defs.get(rid).?;
+    try testing.expect(def_before.armable);
+    try testing.expect(!def_before.tombstoned);
+    const epoch_before = def_before.defs_epoch;
+    const points_before = def_before.member_points.len;
+
+    // A second polymorphic sibling B2@7 realizes the same (7→2) edge while
+    // inlining a different callee (proto 102): member_points grows monotonically.
+    const b2 = try mkTrace(gpa, &proto, 4, 7, 2, .branch_cond, 6, false, &.{.{ .proto_id = 102, .source_pc = 9 }});
+    try state.registry.attach(b2);
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+
+    const def_after = state.region_policy.region_defs.get(rid).?;
+    try testing.expect(def_after.armable);
+    try testing.expect(!def_after.tombstoned);
+    try testing.expect(def_after.member_points.len > points_before);
+    try testing.expect(def_after.defs_epoch != epoch_before);
+    try testing.expectEqual(@as(usize, 1), state.classifyExit(.{ .trace_id = 4, .exit_instr = 0 }).len);
+
+    while (state.registry.cache.items.len > 0) state.removeTrace(state.registry.cache.items[0]);
+}
+
 test "A-ii.4 lifetime: removeTrace preserves region_defs (logical); clearCache empties it" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
