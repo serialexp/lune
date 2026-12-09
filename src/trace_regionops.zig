@@ -1714,6 +1714,14 @@ pub inline fn accountTraceRun(self: *TraceState, t: *Trace, completed: usize) vo
         {
             self.registry.entry_registry.markInstallPending(t);
         }
+    } else if (completed > 0 and t.entry_patch == .eligible and
+        trace_mod.anchorKind(t.code.anchor.pc) == .loop and
+        !self.config.coverage and self.config.native_codegen and t.native == .compiled)
+    {
+        t.short_trip_iters +|= @intCast(@min(completed, std.math.maxInt(u32)));
+        if (t.short_trip_iters >= self.config.min_useful) {
+            self.registry.entry_registry.markInstallPending(t);
+        }
     }
 }
 

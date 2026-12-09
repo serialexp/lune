@@ -545,3 +545,45 @@ test "doc 84 §4.5: the collision rule settles its pc; a live .jcont refuses at 
     state.onRetResume(&proto, 4, 0, 0, state.codeFor(&proto));
     try testing.expectEqual(@as(usize, 1), state.counters.count());
 }
+
+test "short-trip entry-patch qualification: cumulative productive iters reach min_useful" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    state.config.native_codegen = true;
+    state.config.min_useful = 8;
+
+    var code = entryPatchTestCode();
+    const proto = Proto{ .code = &code, .id = 7, .name = "t", .num_registers = 8 };
+    const t = try entryPatchTestTrace(gpa, 1, &proto, 2);
+    try state.registry.attach(t);
+    t.native = .{ .compiled = .{ .page = undefined, .gpa = gpa } };
+    defer t.native = .unattempted;
+
+    // Zero-progress exits never accumulate toward entry patching.
+    state.accountTraceRun(t, 0);
+    state.accountTraceRun(t, 0);
+    try testing.expectEqual(@as(u32, 0), t.short_trip_iters);
+    try testing.expectEqual(EntryPatchState.eligible, t.entry_patch);
+
+    // Coverage mode never qualifies for entry patching.
+    state.config.coverage = true;
+    for (0..6) |_| state.accountTraceRun(t, 2);
+    try testing.expectEqual(@as(u32, 0), t.short_trip_iters);
+    try testing.expectEqual(EntryPatchState.eligible, t.entry_patch);
+    state.config.coverage = false;
+
+    // Three short-trip calls (2 iters each = 6 < 8) stay eligible.
+    for (0..3) |_| state.accountTraceRun(t, 2);
+    try testing.expectEqual(@as(u32, 6), t.short_trip_iters);
+    try testing.expectEqual(EntryPatchState.eligible, t.entry_patch);
+
+    // Fourth short-trip call reaches min_useful (8) and schedules install.
+    state.accountTraceRun(t, 2);
+    try testing.expectEqual(@as(u32, 8), t.short_trip_iters);
+    try testing.expectEqual(EntryPatchState.pending, t.entry_patch);
+
+    state.drainEntryPatchWork();
+    try testing.expectEqual(EntryPatchState.bound, t.entry_patch);
+    try testing.expectEqual(OpCode.jfor_loop, state.codeFor(&proto)[5].op);
+}

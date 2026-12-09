@@ -1742,7 +1742,7 @@ test "doc 77 §8: a continuation trace after a call returns runs its ret_close's
         \\end
         \\local function f(x)
         \\  local h <close> = g
-        \\  local y = sum(x % 3)
+        \\  local y = sum(20 + x % 3)
         \\  return x + y
         \\end
         \\local s = 0
@@ -1750,7 +1750,7 @@ test "doc 77 §8: a continuation trace after a call returns runs its ret_close's
         \\  s = s + f(i)
         \\end
         \\print(s, c.n)
-    , "45550\t300\n", .{ .record_aborts = true, .inspect = expectContRetClose });
+    , "114550\t300\n", .{ .record_aborts = true, .inspect = expectContRetClose });
 }
 
 test "doc 77 §7: a head trace's ret_close handlers exit by route, and each close runs once" {

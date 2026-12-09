@@ -80,6 +80,12 @@ pub const TraceRecord = struct {
     /// return the most-successful trace first — a stable frequency-based
     /// priority that does not thrash on alternating types.
     hit_count: u64 = 0,
+    /// Cumulative completed iterations from short-trip entries (`0 < completed <
+    /// min_useful`) while `entry_patch == .eligible`. Lets consistently
+    /// productive short loops (`for k = 1, 3`, etc.) qualify for an entry patch
+    /// (`jfor_loop` + `enterLoopLane`) once their total work reaches `min_useful`
+    /// instead of paying the unpatched `enterSelectedTrace` walk forever.
+    short_trip_iters: u32 = 0,
     /// Consecutive native-prologue refusals for this candidate. Any body entry
     /// resets the streak; a maxed streak suppresses only this trace.
     consec_refusals: u32 = 0,
