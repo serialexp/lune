@@ -2,7 +2,7 @@
 
 Status: design approved, not yet implemented. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-09
+Last updated: 2026-12-09 (Phase 0 landed)
 
 ## Implementation status
 
@@ -23,23 +23,40 @@ its old contract, so no trace ever mixes the two.
 - [x] **End state.** Bart 2026-12-09: retire entry replay (D1).
 - [x] **Q1 / Q2 settled.** After second opinions from Codex and
   Antigravity (D2, D3).
+- [x] **Phase 0 — baselines.** `tools/jit_board.py` measures every
+  `@bench` row under `--jit-native`: min `instructions:u`/`cycles:u` over
+  3 runs, native code bytes, traces, `rsp`-operand instructions (objdump
+  of the `--dump-native` bytes; the register-pressure proxy for B2), exit
+  snapshot bytes and the attach census; `--compare` prints per-row deltas
+  and the instruction geomean. Baseline: 
+  `bench/results/doc89-board-p0-3e9631e.tsv` (70 rows). The adversarial
+  row is `bench/exit_pressure.lua` (64 carried locals, 64 rarely-taken
+  branches, two stores per iteration; hashgate digests added): 2.57 G
+  instructions, 335 KB of native code in 3 traces, 13,607 `rsp`
+  operands, 31 KB of exit snapshots, 176 exits refused `no_back_edge`.
+  It runs only 0.7% of its time as a trace: every exit replays to tier-0,
+  which runs on until the next entry, so it is also the row that shows
+  what committed exits buy. As built, two items moved: exit firing counts
+  per kind are counted by `restoreExit` itself in Phase 2 (counting them
+  in today's dispatcher means four hand-tuned consume paths, for a number
+  Phase 2 measures directly), and the admission-budget boundary tests
+  that exist (doc 45's snapshot budgets) are the Phase 0 set; each new
+  budget gets its boundary test in the phase that adds it. Nothing
+  measures compile time today, so Phase 1 adds the counter (below).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
 
 ### Outstanding
 
-- [ ] **Phase 0 — baselines.** Board instructions/cycles, code size per
-  trace, spills per trace, exit firing counts per exit kind, compile time,
-  snapshot memory, and the §3.3 census as checked-in tool output; plus
-  an adversarial bench (§8) and deterministic budget-boundary tests.
 - [ ] **Phase 1 — the committed contract (switch off).**
   `DeoptMode.committed`; the exit-site enumerator and the per-trace
   eligibility predicate (§6.1); per-exit snapshots (§6.6), loop tests
   included, with the fail-soft drops closed; liveness to every exit and
   the restore rule (§6.3, §6.4); per-exit work metadata, the ledger and
   accounting grammar (§6.7); tier-1a executes committed traces;
-  serialization carries snapshots and the mode (§6.10).
+  serialization carries snapshots and the mode (§6.10); a native
+  compile-time counter in `--jit-stats` and a board column for it.
 - [ ] **Phase 2 — native generic restore (switch off).** Per-trace exit
   tail → shared trampoline → `restoreExit` with its `resume` and `raise`
   outcomes (§6.2, §6.9); committed traces take no arm that enters at the
