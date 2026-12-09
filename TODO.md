@@ -15,7 +15,8 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
       (`--dump-traces` now prints them), which the exit-side adapters need.
       The real fix is a deopt-model change — e.g. the trailing loop-test
       exits resume through their exit snapshot instead of entry replay,
-      the LuaJIT shape — and needs a design pass with Bart.
+      the LuaJIT shape. Designed in `docs/design/89-committed-exits.md`
+      (approved 2026-12-09; win-2 lands in its Phase 3).
 
 ## Patterns (noted 2026-11-19)
 

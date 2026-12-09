@@ -1,0 +1,817 @@
+# 89 — Committed exits: retiring entry replay — Design
+
+Status: design approved, not yet implemented. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Owner: Bart + agents
+Last updated: 2026-12-09
+
+## Implementation status
+
+Tracking the gap between this design and what's on the main branch.
+Tick items as they land; move whole sections to "done" once everything
+inside them is checked. Every phase lands behind `just test` and
+`just hashgate`. Phases 1–2 land behind the runtime switch
+`committed_exits` (default off), as doc 56 did, so the board and every
+digest stay identical until Phase 3 turns it on. A trace converts as a
+whole (§6.1): until Phase 11 a trace that is not commit-eligible keeps
+its old contract, so no trace ever mixes the two.
+
+### Done
+
+- [x] **Research round.** LuaJIT exits, snapshots, PHIs and stores (§2);
+  mahina's exit model and the ~35 mechanisms that depend on entry replay
+  (§3); census of exit attachability across the board (§3.3).
+- [x] **End state.** Bart 2026-12-09: retire entry replay (D1).
+- [x] **Q1 / Q2 settled.** After second opinions from Codex and
+  Antigravity (D2, D3).
+- [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
+  REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
+  (folded in); round 5 Codex APPROVE. Dispositions in §12.
+
+### Outstanding
+
+- [ ] **Phase 0 — baselines.** Board instructions/cycles, code size per
+  trace, spills per trace, exit firing counts per exit kind, compile time,
+  snapshot memory, and the §3.3 census as checked-in tool output; plus
+  an adversarial bench (§8) and deterministic budget-boundary tests.
+- [ ] **Phase 1 — the committed contract (switch off).**
+  `DeoptMode.committed`; the exit-site enumerator and the per-trace
+  eligibility predicate (§6.1); per-exit snapshots (§6.6), loop tests
+  included, with the fail-soft drops closed; liveness to every exit and
+  the restore rule (§6.3, §6.4); per-exit work metadata, the ledger and
+  accounting grammar (§6.7); tier-1a executes committed traces;
+  serialization carries snapshots and the mode (§6.10).
+- [ ] **Phase 2 — native generic restore (switch off).** Per-trace exit
+  tail → shared trampoline → `restoreExit` with its `resume` and `raise`
+  outcomes (§6.2, §6.9); committed traces take no arm that enters at the
+  anchor (§6.13); doc 56 adapters rebuilt on the restore rule; the parity
+  table (§6.11).
+- [ ] **Phase 3 — in-place carried updates; switch on.** win-2 without
+  condition (1) on committed traces; carried-home targeting for any
+  producer (§6.5). The performance budget starts gating here (§8).
+- [ ] **Phase 4 — linking parity for committed traces.** What the
+  anchor-entry arms gave committed traces comes back as P-entry linking
+  (§6.13): the composite bridge as root linking at P == header, the
+  dispatcher sibling trial on P-state. The legacy taken-exit route,
+  prime/replay side, M1 and the `.ordinary_header` walk no longer serve
+  committed traces.
+- [ ] **Phase 5 — same-bytecode effects.** Guards before effects within
+  a bytecode, or a post-effect snapshot (§6.8); the `own_effect` refusal
+  goes.
+- [ ] **Phase 6 — peeled traces.** Pre-roll and body snapshots commit;
+  the `rbx == entry_rbx` skip goes.
+- [ ] **Phase 7 — `guard_gc` at iteration top** for every trace, as
+  precise traces already do (trace_recorder.zig ~1741).
+- [ ] **Phase 8 — precise unification, head/continuation traces, host
+  calls.** Doc 45 precise becomes `committed`; the coherent outcome
+  (§6.9); head/cont traces commit; sibling handoff and head siblings are
+  deleted only now.
+- [ ] **Phase 9 — frames.** Per-exit frame deltas (pops and pushes),
+  restore through the dispatcher, call sequence, multret top, coroutines
+  (§6.12).
+- [ ] **Phase 10 — inline stores and `lj_opt_mem`.** §7.
+- [ ] **Phase 11 — delete entry replay.** `entry_replay` and `precise`
+  leave `DeoptMode` (the enum goes), `deopt_exit` goes, the switch goes,
+  doc 02's exit contract is reworded.
+- [ ] **Defer — register inheritance.** LuaJIT's `asm_head_side`: a side
+  trace imports the parent's registers and the patched guard skips
+  restore. Until then doc 56 adapters stay the native link path (D2). It
+  gets its own design doc.
+- [ ] **Question B1 — generic restore cost on hot unlinked exits.** §9.
+- [ ] **Question B2 — exit-liveness register pressure.** §9.
+- [ ] **Question B3 — alias rules Phase 10 needs.** §9.
+
+## 1. Why this exists
+
+Every ordinary mahina loop trace uses the **entry replay** contract. A
+failing guard writes the loop-carried slot homes back with the values
+they had at the top of the iteration, and tier-0 resumes at the trace's
+anchor and runs the whole iteration again
+(`nativegen.zig` `deopt_exit`, ~line 3491; doc 02). It is simple and it
+made the early JIT sound, but three costs come from it and they no
+longer pay:
+
+1. **Carried slots can never be updated in place.** The iteration-start
+   value must survive until the last exit. Every `while`/`for` trace tests
+   at the bottom, so the last exit is the loop test itself, and win-2
+   (`nativegen_alloc.zig` ~1694–1718, condition (1)) never fires on a
+   real loop. Every carried slot pays a back-edge copy, and its new value
+   lives in a second register across the test (TODO.md "in-place carried
+   updates vs the bottom loop test", 2026-12-09). On pi_leibniz that is
+   three copies per iteration.
+2. **Stores are sunk.** Replay must be idempotent, so a store that follows
+   a heap read is moved below every guard (`pending_stores`,
+   trace_recorder.zig ~975; appended by trace_finalize.zig ~149). The
+   recorder needs its own forwarding (`forwardPendingArrayLoad`,
+   `forwardHashLoadRef`) and aborts shapes it cannot defer (the C1
+   `.store_after_load`/`.needs_precise` aborts). Store operands stay live
+   to the trace end.
+3. **A second exit model grew on top.** Doc 45 (precise, `new_table`
+   anchors) and doc 56 (exit snapshots and native adapters for hot exits)
+   both restore state at the exit's own pc, because replay cannot express
+   what they need. Each has its own fallbacks to replay, and the
+   accounting has to know which contract every row used. About 35
+   mechanisms (§3.2) exist to bridge the two.
+
+LuaJIT has one model: every exit restores the guest state at its own
+resume pc from its snapshot and carries on from there. Nothing is ever
+replayed. This doc is the contract for moving mahina to that model and
+deleting entry replay.
+
+## 2. How LuaJIT does it
+
+All references are to `~/Projects/LuaJIT/src/`.
+
+### 2.1 Snapshots name the state at the resume pc
+
+- Each guard has a snapshot: slot → IR ref, plus the pc to resume at.
+  `rec_comp_fixup` (`lj_record.c:2205`) retargets a comparison's snapshot
+  to the branch *not* taken, so an exit resumes exactly where the
+  interpreter would have gone.
+- `rec_for` (`lj_record.c:520`) emits `idx + step`, then the snapshot at
+  the post-loop pc, then the compare guard. The bottom exit's snapshot
+  names the *new* index. Nothing needs the old one after the add.
+
+### 2.2 Restore is generic
+
+- `asm_exitstub_gen` (`lj_asm_x86.h:9`) emits groups of tiny stubs:
+  `push exitno; jmp` into a common handler. The handler (`->vm_exit_handler`,
+  `vm_x64.dasc`) saves every GPR and XMM into an `ExitState` and calls
+  `lj_trace_exit`.
+- `lj_snap_restore` (`lj_snap.c:940`) walks the snapshot: each entry is a
+  constant, a register (read from `ExitState`) or a spill slot. It writes
+  the Lua stack, rebuilds frames, materialises sunk allocations, and
+  returns the pc to resume at.
+- `asm_snap_alloc` (`lj_asm.c:1014`) makes every snapshot ref a weak
+  reference: it keeps a register or a spill slot until the snapshot's
+  guard, and no longer.
+- Register renames after a snapshot are recorded per snapshot
+  (`ra_rename`, `lj_asm.c:734`; `IR_RENAME`; `snap_renamefilter` in
+  `lj_snap.c`), so the restorer reads the right register. This exists
+  because LuaJIT assembles backwards; mahina's forward linear scan gives
+  each ref one location over its live range and needs no renames (§6.3).
+
+### 2.3 Hot exits skip restore
+
+`lj_asm_patchexit` (`lj_asm_x86.h:3127`) rewrites the guard's `jcc` to
+jump straight into the side trace. `asm_head_side` (`lj_asm.c:1941`)
+makes the side trace read the parent's registers and spill slots
+directly. A hot edge never runs `lj_snap_restore`.
+
+### 2.4 Loop-carried values are updated in place by allocation
+
+`lj_opt_loop.c` copy-substitutes the body into a pre-roll plus loop and
+emits PHIs below it (`loop_emit_phi`, line 104). `asm_phi`
+(`lj_asm.c:1647`) gives the PHI's right ref a register r and hints the
+left ref to r, so the update lands in the carried register by
+construction. A mismatch is fixed by `asm_phi_shuffle` (line 1491) and
+`asm_phi_break`; `asm_loop` (line 1686) ties it together. Because exits
+restore from snapshots, no exit needs the old value once the new one
+exists: the copy disappears.
+
+### 2.5 Stores are where the bytecode puts them
+
+There is no store sinking for replay (LuaJIT's `lj_opt_sink` sinks
+*allocations*, a different thing). `lj_opt_mem.c` does alias analysis
+(`aa_table`, `aa_ahref`: NO/MAY/MUST), store-to-load and load-to-load
+forwarding, and dead-store elimination that refuses to cross a guard
+(line ~352), because an exit can observe the heap.
+
+## 3. mahina today
+
+### 3.1 Exit paths
+
+- **`deopt_exit`** (default): `emitCarriedHomesFlush`
+  (`nativegen_emit.zig:3704`) → `boundary.carriedWrites`, a `.deopt`
+  ledger row, jump to the exit target; the dispatcher resumes at the
+  anchor (`interp.zig` ~8946).
+- **Doc 45 precise** (`DeoptMode.precise`, `trace_snapshot.zig:44`):
+  compile-time flush code per snapshot (`emitPreciseSnapshotFlush`,
+  `nativegen.zig:842`) with a store budget; over budget the trace is not
+  compiled natively.
+- **Doc 56 adapters** (`nativegen_adapter.zig`): built at runtime when an
+  attachable exit attaches to a child. They apply sunk stores of earlier
+  bytecodes (`appliesAtExit`, `trace_exit_attach.zig:266`), write carried
+  homes and snapshot slots, write an `.exit_side` ledger row and jump
+  straight to the child's `ordinary_entry` (Phase 5 direct jump).
+  Tier-1a has the same contract in `materializeExitSide`
+  (`irinterp.zig:203`).
+- **Loop done** (`emitLinkedLoopDoneSnapshot`, `nativegen_emit.zig:3664`):
+  the numeric-`for` bottom exit's mode-1 stub.
+
+### 3.2 What depends on entry replay
+
+The research round listed about 35 mechanisms. Grouped by what happens
+to them:
+
+- **Deleted:** the C1 sunk-store rationale and its aborts; prime-side and
+  replay-side; head siblings and `force_ordinary`; sibling handoff
+  (doc 17 Part S); M1; the `.ordinary_header` walk; the legacy
+  `noteTakenExit` route; precise as a separate mode; the
+  `rbx == entry_rbx` skip.
+- **Adapted:** exit location and liveness (all exits); the composite
+  bridge (P = loop header becomes ordinary linking); the dispatcher
+  sibling trial; loop-done and continuation; accounting (partial-commit
+  semantics; `accountLegacyThrash` needs a new rule); peeled traces;
+  tier-1a exits; snapshot serialization; `guard_gc` placement;
+  host-call snapshots.
+- **Unaffected:** interrupt poll, keyframes, `.link`/`.terminal`,
+  coroutines.
+
+### 3.3 Census
+
+`--jit-stats` "exit attach:" over the 64 bench programs: 3152 exits
+attachable today. Refused: `trace_shape` 2038 (precise, peeled or
+non-loop anchor; ray 1189, globals_script 395, array3d 92,
+binary-trees 62, fft 59, sparse 59, meta_fields 58, records_script 37),
+`resume_header` 299, `loop_done` 224, `resume_mismatch` 9,
+`no_back_edge` 3, `multret_consumer` 2. Every refusal is a shape a phase
+below converts.
+
+## 4. Goals
+
+- Every exit of every trace resumes at its own pc with the guest state
+  tier-0 would have there, or raises the error tier-0 would raise. No
+  exit re-runs bytecode.
+- Loop-carried values are updated in place; a back-edge copy remains only
+  where a snapshot genuinely needs the old value.
+- Stores stay in bytecode order; `tropt` forwards and eliminates through
+  alias analysis instead of the recorder deferring.
+- One exit model, one ledger meaning for an exit row, one accounting
+  rule.
+- Determinism unchanged: every tiering decision stays a pure function of
+  deterministic counters; every mode's hashgate digests stay identical
+  (no phase changes program output).
+
+## 5. Non-goals
+
+- Register inheritance on side-trace entry (deferred, D2).
+- New side-trace policy. Which exits get children stays doc 56's.
+- Allocation sinking (`lj_opt_sink`). Separate design if wanted.
+
+## 6. Design
+
+### 6.1 Per-trace conversion
+
+`DeoptMode` gains `committed`. Finalize gives a trace `committed` when
+the switch is on and **every** exit passes `commitEligible`; otherwise
+the trace keeps `entry_replay` (or `precise`) unchanged. A trace never
+mixes contracts, so the dispatcher, ledger and accounting each look at
+one mode per trace (D4).
+
+"Every exit" needs one definition. `exitSites(code)` enumerates every
+instruction that can leave the trace: the side-exit instructions
+(`isSideExitInstr`, trace_ir.zig ~1304) **and** every helper or
+arithmetic failure exit. A Phase 1 test asserts that nativegen emits
+exactly one exit stub per site it lists, so the two cannot drift.
+
+`commitEligible(code, gi)` is one predicate in `trace_exit_attach.zig`,
+built from the attachability rules that are about *state* (the exit can
+be restored exactly), not those about *side-trace policy* (whether a
+child is worth recording). It holds when:
+
+- the exit has a snapshot (no fail-soft drop, §6.6);
+- every deferred effect ordered before the exit is one restore can apply:
+  `appliesAtExit` covers its kind, and its operands are ready at the exit
+  (today's `store_unordered`/`store_kind`/`store_operand` rules,
+  trace_exit_attach.zig ~498). A deferred kind it does not cover, such as
+  `sgm_setpos` (trace_recorder.zig ~7291, not a `flush_store`), makes the
+  trace ineligible until that kind gets a restore leaf or Phase 10
+  removes deferral;
+- no effect of the same bytecode ran before the guard (until Phase 5);
+- the exit is not a multret consumer's (`multret_consumer`,
+  trace_exit_attach.zig ~368; until Phase 9 restores the top);
+- the trace is not peeled (until Phase 6), not a head/continuation or
+  host-call trace (until Phase 8), and has no inlined or glue frame live
+  at the exit (until Phase 9).
+
+Each phase widens `commitEligible`; Phase 11 deletes it, because by then
+it is always true. The census (§3.3) is rerun at each phase as
+"committed traces / all traces".
+
+### 6.2 Generic restore (D2)
+
+- **Exit tail.** Each exit's stub runs `emitAbiRestore` (the body may
+  have evicted `rdi`/`rsi`/`rdx` into `abi_cell` spill slots,
+  nativegen_alloc.zig ~480; nativegen_emit.zig ~720), stores the exit
+  number into `NativeResult.exit_instr` as today, and jumps to a
+  per-trace tail that loads the trace's `ExitRestoreDesc` pointer and
+  jumps to one per-VM trampoline in `nativegen_mcode.zig`, beside
+  `ensureTrampoline`. The identity is needed because a fused burst chains
+  traces without returning to Zig, and `final_trace_id` is only stamped
+  in `emitReturn`. `ExitRestoreDesc` (trace id, exit location map,
+  snapshot rows, frame size) is heap-allocated and owned by the
+  `CompiledTrace` like `slots` and `exit_side_cells`, and freed in its
+  `deinit`, because `compileImpl` returns `CompiledTrace` by value
+  (nativegen.zig ~621) and no address inside it is stable at emit time.
+  A helper-failure exit's status lives in `rcx` (the precise stubs
+  publish it today, nativegen.zig ~3293); the tail stores it into
+  `NativeResult` before anything clobbers `rcx`.
+- **Trampoline.** Pushes the allocatable GPRs and XMMs onto the stack
+  (LuaJIT's `ExitState` layout in `vm_x64.dasc`), which clobbers nothing,
+  is re-entrant, and leaves the body's spill area at a fixed offset. It
+  calls `restoreExit`, pops the saved state and jumps to `shared_exit`.
+  `restoreExit` stamps `final_trace_id` and `completed` (from the saved
+  `rbx`) itself.
+- **`restoreExit`** lives in nativegen, obeys
+  `tools/check-jit-boundaries.py`, and takes only `tags`, `payloads`,
+  `*NativeResult`, `*const ExitRestoreDesc`, `*const ExitRegs` and the
+  spill base. No allocation per
+  firing. It writes the state at P by the order rule (§6.4), applies the
+  sunk stores `appliesAtExit` selects (until Phase 10), writes the ledger
+  row, and returns an outcome: `resume(P)`, `coherent(P)` or `raise`
+  (§6.9), or `needs_vm(P)` (frames, §6.12) for the dispatcher to finish.
+  Cost is O(snapshot entries + applicable stores); every location is
+  resolved at compile time, so nothing scans IR at exit.
+- **Linked exits.** An exit with a native child keeps doc 56's adapter
+  and direct jump. Restore is the unlinked path. There is no third tier
+  for hot unlinked exits unless B1 shows one is needed.
+
+### 6.3 Liveness and the location map
+
+Every snapshot ref stays live to its guard, like `asm_snap_alloc`:
+`extendExitSideLiveness` (nativegen_alloc.zig ~731) covers every exit of
+a committed trace. It also extends, for every exit `gi` and every carried
+slot that is live at the exit's P and that `gi`'s snapshot does not name,
+that slot's entry-load ref to `gi` (to `gi + 1` when `gi` is itself the
+producer that would overwrite the home, i.e. an exiting op such as
+`int_of_float` or a typed load). This is what makes §6.4 step 2 sound: an
+exit that still needs the old value keeps it alive, so win-2's condition
+(2) refuses any coalescing that would destroy it. mahina's allocator is a
+forward linear scan, so each
+ref has one location over `[def, last_use]`, and the location map reads
+it from there. Nothing is pinned past the last snapshot that needs it,
+and no rename table is needed. If B2 shows pressure, the lever is
+spilling refs that only snapshots read (or splitting their ranges), not
+LuaJIT's renames. The extension costs O(exits × (snapshot + stores)) at
+compile time and is part of the Phase 0 compile-time baseline.
+
+### 6.4 Restore order
+
+Restore writes each slot of the window at most once:
+
+1. Slots the exit snapshot names get their snapshot ref.
+2. A carried slot that is live at P and that the snapshot does not name
+   still has its guest value from the top of this iteration (no bytecode
+   before the exit assigned it). It is written from its entry-load ref,
+   which §6.3 keeps live at that exit. It does not matter where
+   the value is produced: in `local t = i + 1; if c then break end; i = t` the add
+   runs before the guard, but `i`'s load stays live to the guard, so the
+   add cannot take `i`'s home there. A producer that CSE merged with an
+   earlier one is covered the same way.
+3. Slots dead at P are not written, under doc 61's contract and only
+   there: the proto is `maskable` and the slot is not live-in at P
+   (`proto.reg_live`). On a proto that is not maskable the GC scans every
+   register of the frame and captured registers count as live
+   everywhere (bc_liveness.zig ~21), so every slot is live and steps 1–2
+   cover it. Doc 56 snapshots already apply this rule when they omit
+   changed-but-dead slots (trace_recorder.zig ~1708–1719).
+4. Nothing else is written; the slab already holds it.
+
+**The `for` visible variable.** Under `for_alias` (trace_recorder.zig
+~1760–1774; nativegen_alloc.zig ~1028) `R[a+3]` is an input aliasing
+`R[a]`'s load and the back-edge never writes it, which saves a store per
+iteration on every `for` loop; it stays that way.
+
+- An exit before the increment flushes `R[a+3]` from `R[a]`'s entry-load
+  ref (`flushSource`, nativegen_exitloc.zig ~95). That ref is live there
+  under §6.3, because `R[a]` has not been assigned yet.
+- The loop-exit snapshot names `R[a]` (`rnext`, as tier-0 leaves it) and
+  `R[a+3]` (the old index) unless step 3 lets it drop them: the proto is
+  maskable and the slot is not live-in after the loop. That is the same
+  gate `loopDoneFlushSupported` uses today (trace_code.zig ~956–975).
+  When it holds, the snapshot names none of `R[a..a+3]`, which is
+  LuaJIT's `J->maxslot = ra` (`lj_record.c` ~571).
+- The body-polarity exit's snapshot names `R[a]` and `R[a+3]`, both from
+  `rnext`.
+
+So where the loop-exit slots are dead, the old index is never needed
+past the increment and `R[a]` is updated in place. Where `R[a+3]` is
+live after the loop (or the proto is not maskable), the old index stays
+live to the loop test and that one copy remains: it is the value tier-0
+leaves there.
+
+Doc 56 adapters (nativegen_adapter.zig ~277) change from "all carried
+homes, then the snapshot" to this order in Phase 2, so an adapter no
+longer refuses (`.not_held`) after a coalesced update.
+
+### 6.5 In-place carried updates
+
+On a committed trace win-2's condition (1) goes; only condition (2), "is
+the old value still live", remains, and liveness includes snapshot uses
+(§6.3). Phase 3 generalises win-2 from "the update op reuses the home" to
+LuaJIT's PHI hint: the producer of a carried slot's back-edge value is
+allocated into the home where possible, and a shuffle in the
+`asm_phi_shuffle` shape fixes the rest. Because Phase 1 already commits
+loop-test exits, every eligible `for` and `while` loop trace qualifies
+from Phase 3 on.
+
+### 6.6 Snapshots for every exit, loop tests included
+
+- **Per-exit snapshots.** Today an exit finds its snapshot by bytecode
+  ordinal, one per bytecode (`exit_snap_by_ord`, trace_code.zig ~672–679).
+  One bytecode can need two states (the numeric `for` below needs the old
+  index before the increment and the new one after), so a committed
+  trace's exit names its snapshot itself, through the `IrInstr.snap`
+  index doc 45 already uses (one-based into the trace's snapshots). The
+  ordinal lookup stays only as the way the recorder picks the default
+  snapshot. Serialization carries `snap` (§6.10).
+- **The optimizer and snapshots.** `tropt` roots and remaps snapshots
+  through `snap` for every exit site (not only `isSideExitInstr`, and not
+  through `by_ord`, tropt.zig ~594–604, ~1227–1240), and tracks the
+  `(slots_begin, slots_len)` spans it has remapped, since shared vectors
+  are no longer only consecutive ordinal runs. A guard CSE merges keeps
+  the earlier guard's snapshot. A guard LICM hoists into the preheader
+  (tropt.zig ~616, ~1142–1145) runs before any of the body, so its body
+  snapshot would name refs that have not run yet (validation rejects
+  them, trace_snapshot.zig ~380). A hoisted exit therefore gets the
+  entry-state snapshot instead: resume at the anchor pc with `work = 0`.
+  That is exact, because nothing of the iteration has run. The same
+  holds for a prologue exit.
+  Today `snap != 0` means "precise exit" everywhere (trace_code.zig
+  ~670); Phase 1 changes those checks to read the trace's `deopt_mode`,
+  the first step of Phase 8's unification.
+- The fail-soft drops close. The `inline_depth`/`exit_snap_exhausted`/glue
+  early return (trace_recorder.zig ~1625) and finalize's OOM and
+  validation drops (trace_finalize.zig ~492–515) make the trace
+  ineligible instead of leaving an exit without a snapshot. Ineligible
+  keeps the old contract until Phase 11, when they become recording
+  aborts with their own reason.
+- **Numeric `for`.** Today's bytecode-boundary snapshot precedes the
+  increment and `rnext` comes later (trace_recorder.zig ~5544). The
+  committed contract has three exits, each specified against tier-0's
+  `forloop` semantics:
+  - the overflow/limit precondition before the increment resumes at the
+    `forloop` bytecode with the old index (nothing of it ran, so tier-0
+    re-executing it is exact);
+  - the loop-exit polarity (the test fails, the loop ends) resumes after
+    the loop with the index as tier-0 leaves it;
+  - the opposite recorded polarity (trace_recorder.zig ~5575: the trace
+    recorded the exit path and the guard fails into the body) resumes at
+    the body with both the index and the visible variable updated, the
+    way LuaJIT moves the snapshot pc around the guard (`lj_record.c`
+    ~566).
+
+  Each of the three exits names its own snapshot, and unrolled copies
+  get their own set per copy.
+- **`while`.** The test exit resumes at the branch not taken
+  (`rec_comp_fixup`).
+- `resume_header` and `loop_test_copy` exits resume at their own pc;
+  when P is the loop header they link to the root.
+
+### 6.7 Ledger and accounting
+
+- A committed exit writes an exit row with its resume pc. The
+  `.exit_side` consumers today assume the exit is attachable and
+  `.wanted`/`.attached` (interp.zig ~7744 asserts `materializes()`;
+  trace_chain.zig ~2195 panics otherwise). Phase 1 defines a committed
+  row for every exit of a committed trace and updates the direct,
+  chained, burst and silent consumers together. Ledger replay resumes a
+  committed row at its pc.
+- **Coherence is not progress.** Finalize gives every exit a `work`
+  number: how many bytecodes of the current iteration its restore
+  commits. It counts the bytecodes before the guard's, plus the guard's
+  own bytecode when the exit resumes after it (a post-effect snapshot,
+  the body-polarity `for` exit). P alone cannot tell this: a body-polarity
+  `for` exit resumes at the loop header having committed a whole body. A
+  row's progress is `completed` iterations and the exit's `work`. Zero of
+  both (a top-of-iteration `guard_gc` or type guard on the first
+  iteration) is zero progress and strikes, as a `.gave_up` exit does
+  today, so a trace that always exits there retires instead of
+  turnstiling. `accountLegacyThrash`'s replay rule becomes this rule, and
+  `done = completed + 1` (interp.zig ~7748) is not used for committed
+  rows.
+
+### 6.8 Same-bytecode effects (Phase 5)
+
+An exit after an effect of its own bytecode cannot resume at that
+bytecode (the effect would run twice). Each `own_effect` site
+(trace_exit_attach.zig ~78, ~226) is converted one of two ways:
+
+- **Guards first.** LuaJIT's invariant: every guard of a bytecode
+  precedes its effect. Where the guard checks a precondition, the
+  recorder emits it before the effect.
+- **Post-effect snapshot.** Where the guard checks the effect's result,
+  the exit resumes at the next bytecode with a snapshot taken after the
+  effect, which describes the bytecode's full result.
+
+The inventory of sites, with the choice per site, is Phase 5's first
+deliverable; no site keeps replay.
+
+### 6.9 Errors (Phase 2) and coherent snapshots (Phase 8)
+
+- **Raise (Phase 2).** Any trace that converts can hold an allocating
+  helper, so the raise outcome lands with native restore; until then an
+  ordinary trace discards the failure and tier-0's replay raises it
+  (irinterp.zig ~221). A helper that fails (`tnew`, `tset`, `tinsert`, `call_host`,
+  string OOM via `strFailure`, irinterp.zig ~221) restores the state at
+  its bytecode and raises there, without retry or tiering receipts, as
+  `.precise_error` does today (trace_exec.zig ~58; interp.zig
+  ~8412–8440). `restoreExit` returns `raise`.
+- **Coherent (Phase 8).** After a host call the slab is already the truth
+  (`Snapshot.coherent`, trace_snapshot.zig ~62): restore writes nothing
+  and returns `coherent(P)`. A callback that mutates the window and then
+  errors is a test case.
+
+### 6.10 Serialization (Phase 1)
+
+The trace schema gains `deopt_mode`, snapshots and exit snapshots, and
+the doc 45 D8 refusal (traceser.zig ~101) goes, because precise traces
+round-trip too. `record_exec_log` stops suppressing precise traces.
+`execlog.zig` and `viz/` are checked for any assumption that an `.exit`
+event resumes at the anchor. A round-trip test preserves the mode, every
+resume pc and every snapshot ref.
+
+### 6.11 Parity
+
+One test table runs `restoreExit`, the doc 56 adapter builder and
+tier-1a's `materializeExitSide` on the same exits and compares every
+slot live at P, heap effects, the resume pc, the error outcome, frame
+and top state (from Phase 9) and the ledger row. Slots dead at P are
+excluded (§6.4 step 3). It extends doc
+56's parity matrix and is the oracle for every phase.
+
+### 6.12 Frames (Phase 9)
+
+`Snapshot` holds one activation today (trace_snapshot.zig ~48), and the
+recorder takes no snapshot inside inlined or glue frames. Inlined frames
+only push; glue traces also return out of activations and rebase onto an
+ancestor (trace_code.zig ~549). So Phase 9 gives each exit a **frame
+delta** relative to trace entry:
+
+- the activations popped before the exit, each with its upvalues to
+  close and its region cleanup, in tier-0's order;
+- then the frames pushed and live at the exit, each with proto, closure,
+  base offset, return pc, return base and count, and vararg state;
+- the call-sequence offset from trace entry.
+
+Restore returns `needs_vm(P)`: the dispatcher (which has `*Vm`;
+nativegen does not) applies the pops, then the pushes, publishes the
+new frames to the GC before anything can allocate, sets `next_call_seq`
+to the value tier-0 would have at P (it is observable:
+stdlib/errors.zig ~175 and keyframes), invalidates by `code_cache_gen`
+as doc 54 P0 does, and resumes.
+
+Frame and slab capacity is checked where tier-0 checks it: at the call
+boundary, before any of the callee's effects (interp.zig ~3778; native
+physical pushes already do this, nativegen_emit.zig ~1242). The trace
+emits that check as an ordinary exit before the inlined callee's first
+effect, which resumes at the call bytecode. Reconstruction at a later
+exit therefore cannot run out of capacity, and an overflow raises at the
+call, as tier-0 raises it. A multret consumer
+records its top; the dispatcher sets `reg_top` and `reg_top_pending`.
+Frames go onto the running coroutine's stack. Tests: unwinding through
+a restored frame, a glue exit after a return, a coroutine yield and
+resume across a restored frame, an error that observes `next_call_seq`,
+and capacity exhaustion at a restore.
+
+### 6.13 Arms on committed traces (Phase 2, Phase 4)
+
+An armed exit jumps somewhere without the runtime. Several arm kinds
+today assume entry-replay state: the target is entered at the shared
+anchor with the iteration-start homes. Examples are ordinary-guard arms,
+which take precedence over adapters (nativegen.zig ~3313), sibling
+handoff (trace_link.zig ~2847), and region bridges into an anchor. After
+a committed exit the state is the state at P, so entering at the anchor
+would run part of the iteration twice. On a committed trace, Phase 2
+therefore arms only P-entry targets:
+
+- doc 56 exit-side children through their adapter;
+- `loop_done_linked`, with its flush rewritten (below);
+- `link_terminal`, unchanged (below);
+- `ret_cont` and `call_head` where the target's entry pc is P.
+
+`arm` (`trace_link.zig`) refuses the other kinds for a committed trace,
+and a test pins that.
+
+The two linked kinds have opposite contracts, and they are specified
+separately:
+
+- **`loop_done_linked`** takes the numeric-`for` post-loop exit into a
+  continuation or glue trace through the legacy mode-1 flush,
+  `emitLinkedLoopDoneSnapshot` (nativegen_emit.zig ~3664), gated by
+  `linked_loop_done_ok` (trace_link.zig ~2780–2803). It commits the final
+  inner iteration and fires once per outer iteration, so it must stay
+  native. On a committed trace Phase 2 rewrites that flush to emit §6.4's
+  rows for the loop-exit snapshot. It becomes the compiled restore for
+  one exit kind, built from the same rows as `restoreExit`, and the
+  parity table covers it.
+- **`link_terminal`** is not an exit. It is a continuation's `.link`
+  terminal: the continuation writes back its slot-bound values
+  (`emitExitWrites(.writeback)`, nativegen.zig ~2860–2874) and enters the
+  inner root at its entry, with that root's full entry state
+  (trace_chain.zig ~2315–2327). Committed exits do not change it, and it
+  keeps its own writeback; it is never given loop-exit rows. Its only tie
+  to this design is the condition it already has: the child's loop-done
+  guard must support the linked flush (`linked_loop_done_ok`,
+  trace_link.zig ~2805–2815). On a committed child that means the
+  rewritten flush above.
+
+Arms *into* a committed child do not change the child's entry contract.
+They can, however, end a fused burst with a committed or `raise` row,
+which the chain replay panics on today (trace_chain.zig ~2103, ~2189).
+Phase 1's ledger grammar (§6.7) makes `replayLedger` accept those rows
+at a chain's end. Until it does, `arm` refuses a committed child the way
+it refuses a precise one (trace_link.zig ~2771).
+
+Phase 4 then gives committed traces back what
+those arms bought, as P-entry linking: the composite bridge becomes root
+linking at the header, and the dispatcher sibling trial runs from
+P-state.
+
+## 7. Stores (D3)
+
+Through Phases 1–9 stores stay sunk and restore applies the ones that
+precede the exit pc, exactly as adapters do today. Phase 10 ends
+sinking:
+
+- The recorder emits stores in bytecode order. `pending_stores`,
+  `forwardPendingArrayLoad`, `forwardHashLoadRef` and the C1 aborts go.
+- `tropt` gets LuaJIT's NO/MAY/MUST alias analysis for arrays, hashes,
+  grids, upvalues and globals, as one forward pass in trace order that
+  keeps per-kind store chains. LuaJIT does this on the fly through
+  `J->chain`; mahina's `tropt` is a batch pass, so the pass builds the
+  chains as it walks. A NO alias is skipped, a MUST alias forwards, a
+  MAY alias stops forwarding; nothing aborts recording.
+- Store-to-load and load-to-load forwarding. A forwarded load's presence
+  and type guards fold, since the stored value's type is known;
+  otherwise traces keep guards that recorder forwarding removes today.
+- DSE never crosses a guard (an exit can observe the heap) nor any op
+  that reads, reshapes or re-tags a table: `tset`, `tinsert`, `tremove`,
+  `tmove`, `tsort`, `tclone`, `tfreeze`, `tsetmt`, `astore_append`,
+  `call_host`, `tlen`, `alen`, `tbounds`, `tnext`, `tconcat`. The check
+  is an exhaustive switch over `IrOp`, like `resumeClass`
+  (trace_exit_attach.zig ~116), so a new op cannot slip past it.
+- `tableWrites` (tropt.zig ~340) includes every table-mutating op, so
+  key-sensitive LICM (`hoistableRead`, ~394) stays sound with body
+  stores.
+- Restore and adapters lose exit-side store application.
+
+## 8. Phasing and budget
+
+As in the checklist. Phase 1 builds the contract together with tier-1a
+and the ledger, so the first native phase lands on a complete contract.
+Phase 3 delivers the first measurable win (the back-edge copies) on
+every eligible loop trace. Phases 4–9 widen eligibility, 10 changes the
+store model, 11 deletes the old path.
+
+**Performance budget (Rule #20).**
+
+- Phases 1–2: with the switch off, every trace's `--dump-native` size
+  line and the board are identical to Phase 0. With it on they are
+  measured and recorded here, not gated.
+- From Phase 3: board geomean (instructions) does not regress against
+  Phase 0; no single row regresses more than 2% without an explanation
+  recorded in this doc; code size per trace grows no more than 10%;
+  compile time and snapshot memory grow no more than 10% on the board's
+  largest traces (ray, globals_script).
+- Exit firing cost is measured per exit kind in Phase 2 (B1).
+- **Adversarial bench** (Phase 0, kept in `bench/`): a loop with a wide
+  window (200 live slots), 64 exits and a deep sunk-store queue. It
+  bounds compile time, snapshot memory and restore cost at the worst
+  shape the budgets admit. Deterministic tests sit at each admission
+  budget's boundary (at the limit and one over), as doc 45's do.
+
+## 9. Questions only building can answer
+
+- **B1 — generic restore on hot unlinked exits.** Some exits fire every
+  outer iteration and never get a native child (an inner loop's done
+  exit, for one). Phase 2 measures restore cost per firing against
+  today's inline `deopt_exit`. If a row regresses past the budget, the
+  answer is a compiled restore for that exit built from the same rows
+  (the doc 56 adapter builder with target = P), added then, not before.
+- **B2 — exit-liveness register pressure.** Phase 1 measures spills per
+  trace across the board with liveness to every exit.
+- **B3 — alias rules.** Which alias rules Phase 10 needs before inline
+  stores stop regressing read-modify-write loops. Settled by the board
+  at Phase 10.
+
+## 10. Decisions
+
+- **D1 — retire entry replay.** Bart, 2026-12-09. Not "commit where
+  needed": the end state is LuaJIT-complete; every exit commits and
+  replay is deleted.
+- **D2 — exit restore: generic restore; adapters stay for linked exits.**
+  Settled by Claude as tiebreaker, 2026-12-09, after Bart asked for
+  second opinions. The options were (a) generic restore, (b) an inline
+  materializer per exit, (c) a hybrid with inline adapters for hot exits.
+  Codex recommended (a): it is LuaJIT's shape, it avoids per-exit code
+  and doc 45's store-budget cliff, and a third tier should wait for
+  evidence. Antigravity recommended (c): without register inheritance a
+  hot hop through Zig costs ~600 ns (doc 56 Phase 4 measured fft
+  208 → 344 ms when hops went through the runtime), so hot exits need
+  native adapters. Both agree that (b) costs too much code (doc 56 §4.6
+  priced compile-time materializers at 5–10 KB per trace), and that the
+  existing doc 56 adapter stays the path for exits linked to a native
+  child. They differ only on whether hot *unlinked* exits get one too.
+  The hops Antigravity cites were linked hops, which doc 56 Phase 5
+  already made native. Nothing yet shows an unlinked hot exit that needs
+  one, so that tier waits for B1.
+- **D3 — stores: keep sinking through the exit phases; inline stores and
+  an `lj_opt_mem` port as Phase 10.** Claude, 2026-12-09; Codex and
+  Antigravity both recommended this. Doing both at once couples two
+  large correctness surfaces (exit state and alias/DSE). Keeping sinking
+  forever keeps the C1 aborts, the exit-side store work and the register
+  pressure (Z-7).
+- **D4 — convert per trace, behind a switch.** Claude, 2026-12-09, from
+  review round 1. A trace is committed only when every exit is eligible,
+  so no consumer ever sees mixed contracts in one trace. Phases 1–2 land
+  with the switch off, so the gates hold while the contract is
+  incomplete.
+
+- **D5 — per-exit snapshots, per-exit work, P-entry arms only.**
+  Claude, 2026-12-09, from review round 2. A bytecode can need two
+  states, so committed exits name their snapshot (§6.6). P cannot tell
+  progress, so finalize stamps `work` per exit (§6.7). An anchor-entry
+  arm is unsound after a committed exit, so committed traces arm only
+  P-entry targets from the phase their native exits land (§6.13).
+
+## 11. References
+
+- Doc 02 (determinism), doc 17 (exit patching, Part S), doc 45 (precise
+  deopt), doc 54 (frame motion ABI), doc 56 (exit-started side traces),
+  doc 63 (host calls, coherent snapshots).
+- LuaJIT: `lj_snap.c`, `lj_asm.c`, `lj_asm_x86.h`, `lj_opt_loop.c`,
+  `lj_opt_mem.c`, `lj_record.c`, `vm_x64.dasc`.
+- TODO.md "JIT: in-place carried updates vs the bottom loop test"
+  (2026-12-09).
+- `tools/check-jit-boundaries.py` (what nativegen may import).
+
+## 12. Review
+
+### Round 1 (2026-12-09): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Each finding was checked against the tree before it was applied. All
+were accepted; none were rejected.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | A complete snapshot is not enough; deferred `sgm_setpos` is not applied at exits (Codex, blocker) | Accepted: `commitEligible` (§6.1). Verified: trace_recorder.zig ~7291 defers it; `appliesAtExit` takes only `flush_store` |
+| 2 | Adapters flush carried homes from entry-load refs, which an in-place update kills (both, blocker) | Accepted: restore order (§6.4); adapters change in Phase 2; the `for` visible variable is its own slot |
+| 3 | Phase 2 before ledger and tier-1a breaks asserts, hashgate and tier parity (both, blocker/major) | Accepted: Phase 1 builds tier-1a, ledger and accounting; Phases 1–2 behind a switch (D4). Verified: interp.zig ~7744 asserts |
+| 4 | Phase 3 cannot fire on `for` loops before loop tests commit (Antigravity, blocker) | Accepted: loop-test snapshots moved to Phase 1 (§6.6) |
+| 5 | Trampoline misses `AbiEvict`, trace identity in fused bursts, re-entrant register save, the JIT boundary check (Antigravity, blocker) | Accepted: §6.2 |
+| 6 | `ra_rename` does not apply to a forward linear scan (Antigravity, blocker) | Accepted: §6.3; §2.2 notes why LuaJIT needs it |
+| 7 | Committed is not progress; zero-progress exits would turnstile (both, major) | Accepted: §6.7 |
+| 8 | Snapshots have no frame records; `next_call_seq`, multret top and coroutines unspecified (both, major) | Accepted: §6.12. Verified: trace_snapshot.zig ~48 |
+| 9 | Error and coherent outcomes missing (both, major) | Accepted: §6.9 |
+| 10 | Numeric `for` needs separate pre-increment and both-polarity contracts (Codex, major) | Accepted: §6.6 |
+| 11 | `own_effect` exits have no plan (Antigravity, major) | Accepted: Phase 5, §6.8 |
+| 12 | `guard_gc` must move before stores inline (Antigravity, major) | Accepted: Phase 7, before Phase 10 |
+| 13 | Sibling handoff deleted before head/cont traces convert (Antigravity, major) | Accepted: deleted in Phase 8 |
+| 14 | `lj_opt_mem` is on-the-fly in LuaJIT and batch here; guard folding; barrier list; `tableWrites` (Antigravity, major) | Accepted: §7 |
+| 15 | Serialization scheduled after it matters; the precise refusal; execlog/viz (both) | Accepted: Phase 1, §6.10. Verified: traceser.zig ~101 |
+| 16 | Finalize also drops snapshots on OOM/validation (Antigravity, minor) | Accepted: §6.6 |
+| 17 | The `rbx == entry_rbx` skip belongs to the peeled phase (Antigravity, minor) | Accepted: Phase 6 |
+| 18 | Budget too strict for Phases 1–2; add compile time and metadata memory (both, minor) | Accepted: §8 |
+| 19 | Parity must cover heap effects, errors, resume pc, frames and the ledger (Codex, minor) | Accepted: §6.11 |
+
+### Round 2 (2026-12-09): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Antigravity found 18 of the 19 round-1 items resolved; Codex found #3,
+#8 and #9 resolved and the rest partly. The new findings were checked
+against the tree, and all were accepted.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | §6.4's "every later snapshot names it" is false: a producer can run before the assigning bytecode, CSE can merge producers, an exiting producer can overwrite the home (Antigravity, blocker); sparse snapshots omit changed-but-dead slots (Codex, blocker) | Accepted: §6.3 extends each carried slot's entry-load ref to every exit that needs it; §6.4 rewritten; dead slots stated as unwritten |
+| 2 | `R[a+3]` is a `for_alias` input with no home; removing `flushSource` makes it stale, and keeping the old value at the loop exit blocks the in-place index (both, blocker) | Accepted: §6.4 keeps `for_alias`, flushes before the increment, and leaves `R[a..a+3]` out of the loop-exit snapshot (LuaJIT `maxslot = ra`) |
+| 3 | Ordinary arms and sibling handoff enter at the anchor; they must be excluded the moment committed native exits land (Codex, blocker) | Accepted: §6.13, Phase 2; Phase 4 redefined as P-entry linking parity |
+| 4 | `commitEligible` misses multret consumers, store operand readiness and the full runtime-exit inventory (Codex, major) | Accepted: §6.1 (`exitSites`, a stub-count test, the added conditions) |
+| 5 | The progress rule contradicts the body-polarity `for` exit, which resumes at the header after a whole body (Codex major, Antigravity minor) | Accepted: per-exit `work` (§6.7) |
+| 6 | One snapshot per bytecode ordinal cannot hold both `for` states (Codex, major) | Accepted: per-exit snapshots through `IrInstr.snap` (§6.6) |
+| 7 | Errors scheduled too late; `rcx` carries helper failure status (Codex, major) | Accepted: raise outcome in Phase 2 (§6.9); the exit tail saves `rcx` (§6.2) |
+| 8 | Glue traces pop activations too (Codex, major) | Accepted: per-exit frame delta (§6.12) |
+| 9 | `CompiledTrace` is returned by value, so its addresses are not stable at emit time (Antigravity, major) | Accepted: heap `ExitRestoreDesc` (§6.2) |
+| 10 | DSE barriers miss `tclone`/`tfreeze`/`tsetmt`; make the check exhaustive (Antigravity, minor) | Accepted: §7 |
+| 11 | Scale validation is board-only (Codex, minor) | Accepted: adversarial bench and boundary tests (§8, Phase 0) |
+
+### Round 3 (2026-12-09): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Both agree that round-2 items #4, #5, #7, #8, #9, #10 and #11 are
+resolved. Codex also counts #2, #3 and #6 resolved; Antigravity counts
+#1, #2, #3 and #6 partial. The findings below were checked against the
+tree, and all were accepted.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | Dropping `R[a..a+3]` at the loop exit ignores doc 61: only maskable protos with the slot not live-in may leave slots unwritten; §6.4 and §6.6 contradicted each other (both) | Accepted: §6.4 step 3 and the loop-exit bullet are gated on `maskable` and `reg_live`, like `loopDoneFlushSupported` |
+| 2 | A guard LICM hoists into the preheader cannot keep its body snapshot; tropt roots and remaps by `by_ord` and assumes shared vectors come in consecutive runs (both) | Accepted: §6.6 "The optimizer and snapshots": hoisted and prologue exits get the entry-state snapshot with `work = 0`; rooting and remapping by `snap` |
+| 3 | Frame capacity found at restore is too late; tier-0 checks at the call (Codex) | Accepted: §6.12 checks at the call boundary, before callee effects |
+| 4 | `loop_done_linked`/`link_terminal` run the legacy mode-1 flush, not root linking; arms into committed children can end a fused burst with rows the chain replay panics on (Antigravity) | Accepted: §6.13 rewrites the flush onto §6.4 rows; `replayLedger` accepts committed rows in Phase 1, and `arm` refuses committed children until it does |
+| 5 | `isSideExitInstr` is at trace_ir.zig ~1304 (Antigravity, nit) | Fixed |
+
+### Round 4 (2026-12-09): Antigravity APPROVE, Codex CHANGES REQUESTED
+
+Both confirmed every round-3 finding resolved. Antigravity found nothing
+new. It noted one implementation point: the `in_pre` operand-cone check
+in `tropt` must gate snapshot rooting as well, not only `hoist[i]`
+(tropt.zig ~988). Phase 1 carries that.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | §6.13 conflated `link_terminal` with `loop_done_linked`. `link_terminal` is a continuation's `.link` writeback into the inner root, not the loop-done flush (Codex, major) | Accepted, checked at nativegen.zig ~2860 and trace_chain.zig ~2315: §6.13 specifies the two separately, and `link_terminal` keeps its own writeback |
+
+### Round 5 (2026-12-09): Codex APPROVE
+
+Codex confirmed the round-4 finding resolved and found nothing new.
+With Antigravity's round-4 APPROVE, the design is approved by both.
