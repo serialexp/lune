@@ -565,25 +565,41 @@ pub fn emitFloatCompare(a: *x64.Assembler, op: trace.IrOp, dst: Place, ka: Kind,
 pub fn floatOperandToXmm(a: *x64.Assembler, dst_xmm: Reg, place: Place, kind: Kind) !void {
     switch (kind) {
         .float => switch (place) {
-            .xmm => |x| try a.movsdRegReg(dst_xmm, x),
+            .xmm => |x| if (x != dst_xmm) try a.movapsRegReg(dst_xmm, x),
             .mem => |m| try a.movsdRegMem(dst_xmm, m.base, m.disp),
             .reg => unreachable, // a float never lives in a GP register
             .imm => unreachable, // a float konst keeps its home (`konstImm`)
         },
         .int => switch (place) {
-            .reg => |r| try a.cvtsi2sdRegReg(dst_xmm, r),
-            .mem => |m| try a.cvtsi2sdRegMem(dst_xmm, m.base, m.disp),
+            .reg => |r| try intToXmm(a, dst_xmm, .{ .reg = r }),
+            .mem => |m| try intToXmm(a, dst_xmm, .{ .mem = m }),
             .xmm => unreachable, // an int never lives in an XMM register
             .imm => |v| {
                 if (v == 0) {
-                    try a.xorpdRegReg(dst_xmm, dst_xmm);
+                    try a.xorpsRegReg(dst_xmm, dst_xmm);
                 } else {
                     try a.movRegImm32Sx(.rax, v);
-                    try a.cvtsi2sdRegReg(dst_xmm, .rax);
+                    try intToXmm(a, dst_xmm, .{ .reg = .rax });
                 }
             },
         },
         else => unreachable, // proveKinds admits only int/float operands to a float op
+    }
+}
+
+/// An int source for `intToXmm`: a GP register or a spill/slab cell.
+pub const IntSrc = union(enum) { reg: Reg, mem: Place.Mem };
+
+/// `dst_xmm = (f64)src`. `cvtsi2sd` only writes the low lane, so on its own it
+/// reads `dst_xmm` and waits for whatever last wrote it; `xorps dst, dst` first
+/// is the zeroing idiom that cuts that false dependency (LuaJIT,
+/// `lj_asm_x86.h` asm_conv: "Avoid partial register stall"). Every int→float
+/// promotion goes through here.
+pub fn intToXmm(a: *x64.Assembler, dst_xmm: Reg, src: IntSrc) !void {
+    try a.xorpsRegReg(dst_xmm, dst_xmm);
+    switch (src) {
+        .reg => |r| try a.cvtsi2sdRegReg(dst_xmm, r),
+        .mem => |m| try a.cvtsi2sdRegMem(dst_xmm, m.base, m.disp),
     }
 }
 
@@ -604,7 +620,7 @@ pub fn emitFloatBinOp(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa: Place, 
         else => unreachable,
     }
     switch (dst) {
-        .xmm => |x| if (x != XMM_SCRATCH0) try a.movsdRegReg(x, XMM_SCRATCH0),
+        .xmm => |x| if (x != XMM_SCRATCH0) try a.movapsRegReg(x, XMM_SCRATCH0),
         .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
         .reg, .imm => unreachable, // a float result never homes in a GP register
     }
@@ -722,7 +738,7 @@ pub fn movePlace(a: *x64.Assembler, dst: Place, src: Place) !void {
     switch (dst) {
         .reg => |r| try placeToReg(a, r, src),
         .xmm => |dx| switch (src) {
-            .xmm => |sx| try a.movsdRegReg(dx, sx),
+            .xmm => |sx| try a.movapsRegReg(dx, sx),
             .mem => |sm| try a.movsdRegMem(dx, sm.base, sm.disp),
             .reg => unreachable, // a float src never lives in a GP register
             .imm => unreachable, // a float konst keeps its home (`konstImm`)
@@ -782,7 +798,7 @@ pub fn emitParallelMove(a: *x64.Assembler, moves: []Move, done: []bool) !void {
         const fcycle = moves[start].is_float;
         if (fcycle) {
             switch (moves[start].dst) {
-                .xmm => |x| try a.movsdRegReg(XMM_SCRATCH1, x),
+                .xmm => |x| try a.movapsRegReg(XMM_SCRATCH1, x),
                 .mem => |dm| try a.movsdRegMem(XMM_SCRATCH1, dm.base, dm.disp),
                 .reg, .imm => unreachable,
             }
@@ -809,7 +825,7 @@ pub fn emitParallelMove(a: *x64.Assembler, moves: []Move, done: []bool) !void {
                 // m.src is the (clobbered) cycle start; restore from the saved scratch.
                 if (fcycle) {
                     switch (m.dst) {
-                        .xmm => |x| try a.movsdRegReg(x, XMM_SCRATCH1),
+                        .xmm => |x| try a.movapsRegReg(x, XMM_SCRATCH1),
                         .mem => |dm| try a.movsdMemReg(.rsp, dm.frameDisp(), XMM_SCRATCH1),
                         .reg, .imm => unreachable,
                     }
@@ -2184,7 +2200,7 @@ pub fn emitFloatCallout(
     // Result is in xmm0; restore (which leaves xmm0 alone), then home it.
     try emitCalloutRestore(a, alloc);
     switch (placeOfRef(alloc, i)) {
-        .xmm => |x| if (x != XMM_SCRATCH0) try a.movsdRegReg(x, XMM_SCRATCH0),
+        .xmm => |x| if (x != XMM_SCRATCH0) try a.movapsRegReg(x, XMM_SCRATCH0),
         .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
         .reg, .imm => unreachable, // a float result never homes in a GP register
     }

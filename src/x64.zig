@@ -923,9 +923,18 @@ pub const Assembler = struct {
         try self.modrmMem(reg.lo(), base, disp);
     }
 
-    /// `movsd dst, src` — F2 0F 10 /r: copy a scalar double between XMM regs.
-    pub fn movsdRegReg(self: *Assembler, dst: Reg, src: Reg) !void {
-        try self.sseRR(0xF2, false, 0x10, dst, src);
+    /// `movaps dst, src` — 0F 28 /r: copy an XMM register (all 128 bits). This is
+    /// THE register-to-register float copy. The scalar `movsd xmm, xmm` form merges
+    /// into the destination's upper lane, so it reads `dst` and chains every copy
+    /// onto whatever last wrote that register — in a loop that serialises
+    /// independent float ops (a `divsd` landed on the carried chain and cost ~10×
+    /// on pi_leibniz). `movaps` writes the whole register and is eliminated at
+    /// rename. LuaJIT uses the same form (`lj_emit_x86.h`, `emit_movrr`).
+    pub fn movapsRegReg(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.rex(false, dst.hi(), false, src.hi());
+        try self.b(0x0F);
+        try self.b(0x28);
+        try self.modrmReg(dst.lo(), src.lo());
     }
     /// `movsd dst, [base+disp]` — F2 0F 10 /r: load a double into an XMM reg.
     pub fn movsdRegMem(self: *Assembler, dst: Reg, base: Reg, disp: i32) !void {
@@ -1001,7 +1010,9 @@ pub const Assembler = struct {
     }
 
     /// `cvtsi2sd dst_xmm, src_gp` — F2 REX.W 0F 2A /r: convert a signed 64-bit
-    /// integer to a double (round-to-nearest, matching `@floatFromInt`).
+    /// integer to a double (round-to-nearest, matching `@floatFromInt`). Like
+    /// `movsd xmm, xmm` it merges into `dst`'s upper lane, so code generation
+    /// clears `dst` with `xorps` first (`nativegen_emit.intToXmm`).
     pub fn cvtsi2sdRegReg(self: *Assembler, dst_xmm: Reg, src_gp: Reg) !void {
         try self.sseRR(0xF2, true, 0x2A, dst_xmm, src_gp);
     }
@@ -1028,6 +1039,16 @@ pub const Assembler = struct {
     /// (reg field = the source XMM, rm = the destination GP).
     pub fn movqRegXmm(self: *Assembler, dst_gp: Reg, src_xmm: Reg) !void {
         try self.sseRR(0x66, true, 0x7E, src_xmm, dst_gp);
+    }
+
+    /// `xorps dst, src` — 0F 57 /r: bitwise-xor two XMM registers. `xorps x, x` is
+    /// the recognised zeroing idiom that breaks the dependency on `x` (used ahead
+    /// of `cvtsi2sd`, which would otherwise merge into the stale register).
+    pub fn xorpsRegReg(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.rex(false, dst.hi(), false, src.hi());
+        try self.b(0x0F);
+        try self.b(0x57);
+        try self.modrmReg(dst.lo(), src.lo());
     }
 
     /// `xorpd dst, src` — 66 0F 57 /r: bitwise-xor two doubles (the sign-flip
@@ -1557,16 +1578,22 @@ test "enc: loadRegMem (no index) and cmp qword [mem], imm32" {
 }
 
 test "enc: SSE2 scalar-double arith (reg, reg)" {
-    // movsd xmm0, xmm1 — F2 0F 10 /r
-    try expectEnc(&.{ 0xF2, 0x0F, 0x10, 0xC1 }, struct {
+    // movaps xmm0, xmm1 — 0F 28 /r
+    try expectEnc(&.{ 0x0F, 0x28, 0xC1 }, struct {
         fn f(a: *Assembler) !void {
-            try a.movsdRegReg(xmm0, xmm1);
+            try a.movapsRegReg(xmm0, xmm1);
         }
     }.f);
-    // movsd xmm1, xmm0
-    try expectEnc(&.{ 0xF2, 0x0F, 0x10, 0xC8 }, struct {
+    // movaps xmm1, xmm0
+    try expectEnc(&.{ 0x0F, 0x28, 0xC8 }, struct {
         fn f(a: *Assembler) !void {
-            try a.movsdRegReg(xmm1, xmm0);
+            try a.movapsRegReg(xmm1, xmm0);
+        }
+    }.f);
+    // xorps xmm3, xmm3 — 0F 57 /r
+    try expectEnc(&.{ 0x0F, 0x57, 0xDB }, struct {
+        fn f(a: *Assembler) !void {
+            try a.xorpsRegReg(xmm3, xmm3);
         }
     }.f);
     // addsd xmm0, xmm1 — F2 0F 58
@@ -1704,10 +1731,22 @@ test "enc: SSE2 GP<->XMM moves + cvtsi2sd" {
 }
 
 test "enc: SSE2 high registers (xmm8-15 + r8-15)" {
-    // movsd xmm8, xmm15 — REX.R (reg=xmm8) + REX.B (rm=xmm15) = 0x45
-    try expectEnc(&.{ 0xF2, 0x45, 0x0F, 0x10, 0xC7 }, struct {
+    // movaps xmm8, xmm15 — REX.R (reg=xmm8) + REX.B (rm=xmm15) = 0x45
+    try expectEnc(&.{ 0x45, 0x0F, 0x28, 0xC7 }, struct {
         fn f(a: *Assembler) !void {
-            try a.movsdRegReg(xmm8, xmm15);
+            try a.movapsRegReg(xmm8, xmm15);
+        }
+    }.f);
+    // xorps xmm9, xmm9 — REX.R + REX.B = 0x45
+    try expectEnc(&.{ 0x45, 0x0F, 0x57, 0xC9 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.xorpsRegReg(xmm9, xmm9);
+        }
+    }.f);
+    // movaps xmm2, xmm12 — REX.B only = 0x41
+    try expectEnc(&.{ 0x41, 0x0F, 0x28, 0xD4 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movapsRegReg(xmm2, xmm12);
         }
     }.f);
     // addsd xmm15, xmm8 — REX.R (xmm15) + REX.B (xmm8) = 0x45, modrm reg=7 rm=0

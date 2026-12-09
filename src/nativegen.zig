@@ -1498,7 +1498,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             .int_of_float => {
                 try floatOperandToXmm(a, XMM_SCRATCH0, placeOfRef(alloc, ins.a), .float);
                 try a.cvttsd2siRegReg(.rax, XMM_SCRATCH0); // rax = (i64)trunc(f) or indefinite
-                try a.cvtsi2sdRegReg(XMM_SCRATCH1, .rax); // back to double
+                try emit.intToXmm(a, XMM_SCRATCH1, .{ .reg = .rax }); // back to double
                 try a.ucomisdRegReg(XMM_SCRATCH0, XMM_SCRATCH1);
                 try jccNativeExit(a, exit_labels, i, .ne); // ordered & not equal → non-integral / out-of-range
                 try jccNativeExit(a, exit_labels, i, .p); // unordered (NaN) → side-exit
@@ -1554,7 +1554,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try floatOperandToXmm(a, XMM_SCRATCH0, placeOfRef(alloc, ins.a), kinds[ins.a]);
                 try a.sqrtsdRegReg(XMM_SCRATCH0, XMM_SCRATCH0);
                 switch (placeOfRef(alloc, i)) {
-                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movsdRegReg(x, XMM_SCRATCH0),
+                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movapsRegReg(x, XMM_SCRATCH0),
                     .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
                     .reg, .imm => unreachable, // a float result never homes in a GP register
                 }
@@ -1581,7 +1581,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.shrRegImm8(.rax, 1);
                 try a.movqXmmReg(XMM_SCRATCH0, .rax);
                 switch (placeOfRef(alloc, i)) {
-                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movsdRegReg(x, XMM_SCRATCH0),
+                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movapsRegReg(x, XMM_SCRATCH0),
                     .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
                     .reg, .imm => unreachable,
                 }
@@ -1605,7 +1605,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 else
                     try a.minsdRegReg(XMM_SCRATCH0, XMM_SCRATCH1);
                 switch (placeOfRef(alloc, i)) {
-                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movsdRegReg(x, XMM_SCRATCH0),
+                    .xmm => |x| if (x != XMM_SCRATCH0) try a.movapsRegReg(x, XMM_SCRATCH0),
                     .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
                     .reg, .imm => unreachable,
                 }
