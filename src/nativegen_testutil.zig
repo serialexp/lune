@@ -114,6 +114,8 @@ pub fn expectMatch(t: *const Trace, regs_init: []const Value) !void {
         // Doc 56 Phase 3: exit-side materialization is tier-1a only until
         // Phase 4 gives native its own contract.
         .exit_side => return error.UnexpectedExitSide,
+        // Doc 89 Phase 1: native refuses committed traces (`compileImpl`).
+        .committed => return error.UnexpectedCommittedExit,
     }
     try expectRegsEqual(iregs, nregs);
 }

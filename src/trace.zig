@@ -205,7 +205,7 @@ pub const programPointLess = trace_region.programPointLess;
 /// option (b) invariant, 2.3c-0a), which reads the commit-time memo. Safe on
 /// synthetic traces with an undefined anchor and empty `instrs`: both the memo and
 /// its oracle refuse an out-of-range `idx` before touching the anchor.
-pub fn isLoopDoneGuardIndex(t: *const Trace, idx: usize) bool {
+pub inline fn isLoopDoneGuardIndex(t: *const Trace, idx: usize) bool {
     return t.code.isNumericForLoopDoneGuard(idx);
 }
 
@@ -224,7 +224,7 @@ pub fn isLoopDoneGuardIndex(t: *const Trace, idx: usize) bool {
 /// `isAnyLoopDoneGuardIndex`): with the condition at the END of the trace, a
 /// `while` exit is an ordinary exit that resumes after the loop, so there is
 /// nothing left for those to classify.
-pub fn isOwnLoopTestIndex(t: *const Trace, idx: usize) bool {
+pub inline fn isOwnLoopTestIndex(t: *const Trace, idx: usize) bool {
     return t.code.isOwnLoopTest(idx);
 }
 
@@ -687,6 +687,13 @@ pub const TraceConfig = struct {
     /// Off (`--jit-no-exit-side-native`), the machine code is byte-identical
     /// to a pre-Phase-4 page — an ablation knob, not a supported tier.
     exit_side_native: bool = true,
+    /// Doc 89: committed exits. On, finalize gives a trace
+    /// `DeoptMode.committed` when every exit of it is commit-eligible
+    /// (`trace_exit_attach.commitEligible`): every exit then restores the
+    /// guest state at its own resume pc and nothing replays the iteration.
+    /// Off by default while doc 89 Phases 1–2 build the contract; Phase 3
+    /// turns it on and Phase 11 deletes the switch with entry replay.
+    committed_exits: bool = false,
     /// Doc 87 §5.6: a loop patch's entry takes the loop lane
     /// (`Vm.enterLoopLane`) when the lane admits it. Off
     /// (`--jit-no-loop-lane`), every entry goes through
@@ -1354,6 +1361,12 @@ pub const TraceState = struct {
     /// entry replay is observationally equivalent) — the executor tests
     /// assert on this witness. No tiering path reads it.
     precise_resumes: u64 = 0,
+    /// Doc 89 diagnostic: `.committed` exits consumed — a committed trace's
+    /// exit with work past the iteration start restored its record and the
+    /// dispatcher resumed tier-0 at the record's `resume_pc`. Like
+    /// `precise_resumes`, the witness that the path fired (outputs alone
+    /// cannot tell it from entry replay). No tiering path reads it.
+    committed_exits: u64 = 0,
     /// Doc 63 §5.9 diagnostic: traces retired because a `guard_native` exit
     /// found its native over the disturb threshold. No tiering path reads it.
     host_blacklists: u64 = 0,
@@ -3096,6 +3109,26 @@ pub const TraceState = struct {
         }
     }
 
+    /// Doc 89 §6.7: the receipt of a committed exit. Coherence is not
+    /// progress, but committed work is: the row's progress is `completed`
+    /// iterations plus the exit's `work` (bytecodes of the failing iteration
+    /// its restore committed), so a mid-iteration exit after a partial
+    /// iteration is productive for the thrash machine, while one with zero of
+    /// both strikes like any zero-progress exit. Iteration coverage
+    /// (`accountTraceRun`) and region work count only whole iterations.
+    pub fn onCommittedExitReceipt(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, work: u32) void {
+        std.debug.assert(t.code.deopt_mode == .committed and exit_instr < t.code.instrs.len);
+        self.accountTraceRun(t, completed);
+        const key: ExitKey = .{ .trace_id = t.id, .exit_instr = exit_instr };
+        const region_live = self.region_policy.regionContext() != null and
+            !self.region_policy.receiptsInert();
+        if (region_live and self.accountRegionProfit(key, completed, .deferred)) {
+            accountCandidateCharge(t, .entered);
+            return;
+        }
+        self.accountLegacyThrash(t, completed + @intFromBool(work > 0), exit_instr, .entered);
+    }
+
     /// Remove `anchor`'s dispatch gate (doc 31 D2 clear-on-productive).
     /// Inline for the same reason as `removePenalty`: a region window's
     /// `.recover` calls it per flush, nearly always for an ungated anchor.
@@ -4110,7 +4143,7 @@ pub const TraceState = struct {
     /// frame; recording proper begins at the next dispatch-loop iteration (which
     /// is the anchor instruction). On OOM we simply don't arm.
     fn configureRecording(self: *TraceState) void {
-        self.rec.options = .{ .maxrecord = self.config.maxrecord, .peel = self.config.peel, .instunroll = self.config.instunroll, .loopunroll = self.config.loopunroll, .minstitch = self.config.minstitch, .refuse_op = self.config.refuse_op, .host_calls = self.config.trace_host_calls and !self.config.record_exec_log, .optimize = self.config.optimize, .snapshot_budget = self.config.snapshot_budget };
+        self.rec.options = .{ .maxrecord = self.config.maxrecord, .peel = self.config.peel, .instunroll = self.config.instunroll, .loopunroll = self.config.loopunroll, .minstitch = self.config.minstitch, .refuse_op = self.config.refuse_op, .host_calls = self.config.trace_host_calls and !self.config.record_exec_log, .optimize = self.config.optimize, .snapshot_budget = self.config.snapshot_budget, .committed_exits = self.config.committed_exits and !self.config.record_exec_log };
         self.rec.host_epoch_probe = if (self.exec_heap) |h| &h.host_epoch else null;
     }
     pub fn recordInstr(self: *TraceState, instr: Instr, regs: RegWindow, proto: *const Proto, pc: u32, resolved: Value) void {
@@ -5050,15 +5083,26 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
         try writeIrInstr(w, ins);
         try w.writeAll("\n");
     }
-    // The state each exit restores: a precise snapshot (`snap`) or an ordinary
-    // trace's sparse exit snapshot (doc 56), as `slot=ref` pairs and the
-    // resume pc — so "which value does this exit read?" needs no debugger.
+    // The state each exit restores: a precise snapshot (`snap`), a committed
+    // exit's own record (doc 89, `snap` into the exit snapshots; `post` when
+    // it resumes past its bytecode) or an ordinary trace's sparse exit
+    // snapshot (doc 56), as `slot=ref` pairs and the resume pc — so "which
+    // value does this exit read?" needs no debugger.
+    if (t.code.deopt_mode == .committed) try w.writeAll("  mode   committed\n");
     for (t.code.instrs, 0..) |ins, i| {
-        if (ins.snap != 0) {
-            const rec = t.code.snapshots[ins.snap - 1];
-            try w.print("  snap   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
-            try writeSnapSlots(w, t.code.snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
-        }
+        if (ins.snap != 0) switch (t.code.deopt_mode) {
+            .precise => {
+                const rec = t.code.snapshots[ins.snap - 1];
+                try w.print("  snap   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
+                try writeSnapSlots(w, t.code.snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
+            },
+            .committed => {
+                const rec = t.code.exit_snapshots[ins.snap - 1];
+                try w.print("  commit %{d:0>3} @pc{d}{s}:", .{ i, rec.resume_pc, if (rec.post) "+" else "" });
+                try writeSnapSlots(w, t.code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
+            },
+            .entry_replay => unreachable, // finalize clears `snap` on these
+        };
         if (t.code.exitSnapIdx(i)) |si| {
             const rec = t.code.exit_snapshots[si - 1];
             try w.print("  exit   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
@@ -5329,6 +5373,29 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
             any_refused = true;
         }
         try w.writeAll(if (any_refused) "\n" else " none\n");
+        // Doc 89: the committed-exit census — how many traces converted,
+        // why the rest did not, and how many committed exits restored.
+        if (ts.config.committed_exits) {
+            var n_committed: usize = 0;
+            var n_ordinary: usize = 0;
+            var by_refusal = std.enums.EnumArray(exit_attach.CommitRefusal, usize).initFill(0);
+            for (ts.registry.cache.items) |t| switch (t.code.deopt_mode) {
+                .committed => n_committed += 1,
+                .entry_replay => {
+                    n_ordinary += 1;
+                    if (t.code.commit_refusal) |why| by_refusal.getPtr(why).* += 1;
+                },
+                .precise => {},
+            };
+            try w.print("    committed:            traces={d}/{d} exits={d}; refused:", .{ n_committed, n_committed + n_ordinary, ts.committed_exits });
+            var any_commit_refused = false;
+            for (std.enums.values(exit_attach.CommitRefusal)) |why| {
+                if (by_refusal.get(why) == 0) continue;
+                try w.print(" {s}={d}", .{ @tagName(why), by_refusal.get(why) });
+                any_commit_refused = true;
+            }
+            try w.writeAll(if (any_commit_refused) "\n" else " none\n");
+        }
         // Doc 56 Phase 3: the tier-1a exit-side path.
         try w.print("    exit side:            wants={d} records={d} binds={d} (by chain {d}) giveups={d} hops={d} chained={d} retries={d} miss-giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_chain_binds, ts.exit_side_giveups, ts.exit_side_hops, ts.exit_side_chains, ts.exit_side_retries, ts.exit_side_miss_giveups });
         try w.print("    exit-side chain ends: natural stops={d} revivals={d}\n", .{ ts.exit_side_natural_stops, ts.exit_side_revivals });

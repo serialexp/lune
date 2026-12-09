@@ -649,6 +649,96 @@ pub fn ancestorChainReachesGlueTarget(pops: []const trace_code.GluePop) bool {
     return false;
 }
 
+/// Doc 89 §6.1: why a trace or one of its exits cannot take the committed
+/// contract. Reported by `--jit-stats` ("committed:") and pinned by tests.
+pub const CommitRefusal = enum(u8) {
+    /// Precise, peeled, glue, not loop-anchored, or not closed by `.loop`
+    /// (a head, continuation or link trace) — until Phases 6–9.
+    trace_shape,
+    /// A body exit with no snapshot of its own: inside an inlined frame, a
+    /// snapshot budget or OOM drop, or a bytecode with no eligible boundary.
+    no_snapshot,
+    /// An effect of the exit's own bytecode ran before it (until Phase 5).
+    own_effect,
+    /// An earlier bytecode's deferred effect restore cannot apply.
+    store_kind,
+    store_unordered,
+    store_operand,
+    /// The exit resumes at a multret consumer (until Phase 9).
+    multret_consumer,
+};
+
+/// Doc 89 §6.1: the trace-level half of `commitEligible`.
+pub fn commitShapeOk(code: *const TraceCode) bool {
+    const n = code.instrs.len;
+    if (n == 0 or code.instrs[n - 1].op != .loop) return false;
+    if (code.deopt_mode == .precise or code.peeled or code.isGlue()) return false;
+    return trace_code.anchorKind(code.anchor.pc) == .loop;
+}
+
+/// Doc 89 §6.1: whether exit site `gi` can restore the guest state at its
+/// resume pc exactly — the STATE rules of attachability (a snapshot, no own
+/// effect before it, every earlier deferred store applicable), not the
+/// side-trace policy ones. Null when it can (or `gi` is no exit site); the
+/// refusal otherwise. `snap == 0` with no ordinal is an entry-state exit
+/// (prologue or preheader), which restores trivially. Assumes
+/// `commitShapeOk`.
+pub fn commitEligible(code: *const TraceCode, gi: usize) ?CommitRefusal {
+    return commitEligibleWith(code, gi, .{});
+}
+
+fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusal {
+    const ins = code.instrs[gi];
+    if (!trace_ir.isExitSiteOp(ins.op)) return null;
+    if (ins.snap == 0) return if (ins.ord == 0) null else .no_snapshot;
+    if (ins.snap > code.exit_snapshots.len) return .no_snapshot;
+    if (ownEffect(code, gi, ctx)) return .own_effect;
+    if (storeVerdict(code, gi, ctx)) |v| return switch (v) {
+        .store_kind => .store_kind,
+        .store_unordered => .store_unordered,
+        .store_operand => .store_operand,
+        else => unreachable, // storeRule returns only the three store verdicts
+    };
+    const p = code.exit_snapshots[ins.snap - 1].resume_pc;
+    if (isMultretConsumer(code.anchor.proto.code[p])) return .multret_consumer;
+    return null;
+}
+
+/// Doc 89 §6.1: the first refusal over the whole trace, or null when every
+/// exit site of it commits (finalize then gives it `DeoptMode.committed`).
+/// O(n + exits × deferred effects), like `fillFacts`. An OOM refuses
+/// (`no_snapshot`): conversion is an optimization, never required.
+pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefusal {
+    if (!commitShapeOk(code)) return .trace_shape;
+    var n_eff: usize = 0;
+    for (code.instrs) |ins| n_eff += @intFromBool(resumeClass(ins.op) != .neutral);
+    const effects = gpa.alloc(u32, n_eff) catch return .no_snapshot;
+    defer gpa.free(effects);
+    var k: usize = 0;
+    for (code.instrs, 0..) |ins, i| {
+        if (resumeClass(ins.op) == .neutral) continue;
+        effects[k] = @intCast(i);
+        k += 1;
+    }
+    const ctx: Ctx = .{ .effects = effects };
+    for (0..code.instrs.len) |i| {
+        if (commitEligibleWith(code, i, ctx)) |r| return r;
+    }
+    return null;
+}
+
+/// Doc 89 §6.7: how many bytecodes of the current iteration a committed
+/// exit's restore commits — the ones before its own (its ordinal is one-
+/// based from the iteration's first bytecode), plus its own when the record
+/// resumes past it. 0 for an entry-state exit. With `completed`, this is the
+/// exit's progress: zero of both strikes like any zero-progress exit.
+pub fn exitWork(code: *const TraceCode, gi: usize) u32 {
+    const ins = code.instrs[gi];
+    if (ins.snap == 0 or ins.ord == 0) return 0;
+    const post = code.exit_snapshots[ins.snap - 1].post;
+    return @as(u32, ins.ord - 1) + @intFromBool(post);
+}
+
 /// Fill every exit's verdict and resume pc into `facts` (one entry per
 /// instruction), once, at commit, for `TraceCode.buildExitFacts`. Cost:
 /// O(n + proto code + g·s) for n instructions, g side-exit guards and s

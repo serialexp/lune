@@ -2824,7 +2824,30 @@ pub fn opMayExitInBody(
     idx: usize,
 ) bool {
     const ins = t.instrs[idx];
-    return switch (ins.op) {
+    return switch (bodyExitShape(ins.op)) {
+        .never => false,
+        .always => true,
+        .int_lane => ins.ty == .int,
+        .value_lane => ins.aux == VALUE_LANE,
+        .dyn_table => isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a),
+        .inline_lane => isInlineGuardLane(kinds, slots, slot_id_of_ref, ins.a),
+        .heap_operand => kinds[ins.a] == .heap,
+        .loaded_heap_string => prove.isLoadedHeapRef(t, kinds, ins.a),
+        .carried_pin => !pinHoisted(t, slots, slot_id_of_ref, ins.a),
+        .dyn_href => isDynHref(t, kinds, slots, slot_id_of_ref, idx),
+        .dyn_href_operand => isDynHref(t, kinds, slots, slot_id_of_ref, ins.a),
+    };
+}
+
+/// When lowering emits a body exit for an op (`opMayExitInBody`'s
+/// inventory): never, always, or only for the operand shape named. Split out
+/// so the op-level inventory can be checked against the IR's exit sites
+/// (doc 89: every op that can exit natively is a `trace_ir.isExitSiteOp`).
+pub const BodyExit = enum { never, always, int_lane, value_lane, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
+
+/// The op-level half of `opMayExitInBody`; see there.
+pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
+    return switch (op) {
         .guard_true,
         .guard_false,
         .guard_bounds,
@@ -2909,43 +2932,44 @@ pub fn opMayExitInBody(
         .call_host,
         .guard_host_epoch,
         .host_result,
-        => true,
+        => .always,
         // Doc 25: only the INT lane exits (a zero divisor side-exits so
         // tier-0 raises DivisionByZero; the (minInt, -1) pair is computed
         // inline, NO exit). The float lane's fmath kernel is total.
-        .mod, .idiv, .rem => ins.ty == .int,
+        .mod, .idiv, .rem => .int_lane,
         // A VALUE_LANE aload tag-checks TAG_HEAP and side-exits on mismatch;
         // scalar-lane aloads are exit-free (guard_present/guard_bounds dominate).
-        .aload => ins.aux == VALUE_LANE,
+        .aload => .value_lane,
         // The dynamic (per-iteration) table checks side-exit; the `.ptr` forms
         // are prologue-hoisted / seed-validated and emit nothing in the body.
-        .guard_table => isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a),
+        .guard_table => .dyn_table,
         // doc 43 P3: a guard_lane on a `.heap`-kinded root (hload'd table
         // field) compares the lane byte per-iteration and side-exits on
         // mismatch; the `.ptr` form is prologue-hoisted and exit-free.
-        .guard_lane => isInlineGuardLane(kinds, slots, slot_id_of_ref, ins.a),
+        .guard_lane => .inline_lane,
         // doc 43 P2: a guard_func on a `.heap`-kinded hload (function field)
         // side-exits in the body; the `.func` callee-snapshot form is
         // prologue-hoisted and exit-free. Without this row, carried-home
         // coalescing could commit a resumable home before the identity check
         // and a failed method guard would deopt a partial iteration.
-        .guard_func => kinds[ins.a] == .heap,
+        .guard_func => .heap_operand,
         // Doc 85: a guard_builtin or guard_string on a heap value read out
         // of a table checks it in the body; the slot_load forms are the
         // prologue's and a proven-string producer's guard emits nothing.
-        .guard_builtin => kinds[ins.a] == .heap,
-        .guard_string => prove.isLoadedHeapRef(t, kinds, ins.a),
+        .guard_builtin => .heap_operand,
+        .guard_string => .loaded_heap_string,
         // Doc 57: a bool pin on a carried slot or an internal φ compares the
         // value per iteration and side-exits; on an invariant slot it is the
         // prologue check and emits nothing. `guard_is_nil` is always the
         // prologue check (a `.nil` slot is never carried).
-        .guard_is_false, .guard_is_true => !pinHoisted(t, slots, slot_id_of_ref, ins.a),
+        .guard_is_false, .guard_is_true => .carried_pin,
         // A dynamically-resolved href side-exits on callout miss (cell == 0).
-        .href => isDynHref(t, kinds, slots, slot_id_of_ref, idx),
-        .guard_hash => isDynHref(t, kinds, slots, slot_id_of_ref, ins.a),
-        else => false,
+        .href => .dyn_href,
+        .guard_hash => .dyn_href_operand,
+        else => .never,
     };
 }
+
 
 // doc 22 §A.2 (HelperCaps), doc 24 D5 (the may_allocate/may_collect split): a
 // heap φ keeps a raw `*GcHeader` in a register or spill cell across the whole

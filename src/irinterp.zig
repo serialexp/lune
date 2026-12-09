@@ -201,11 +201,19 @@ fn applySunkStore(t: *const Trace, p: trace_ir.IrInstr, refs: anytype) void {
 /// exit snapshot's slots (every captured ref precedes the guard — finalize's
 /// `refsDefinedAt` — so `values[ref]` is this iteration's value).
 fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize) void {
+    materializeExitRecord(t, regs, values, gi, t.exitSnapIdx(gi).?); // attachable implies a snapshot
+}
+
+/// Doc 56 §4.1 / doc 89 D3, tier-1a: apply exit `gi`'s deferred stores, then
+/// write the one-based `exit_snapshots` record `si`'s slots. Shared by the
+/// attachable exit (`si` through the boundary ordinal) and the committed exit
+/// (`si` = `IrInstr.snap`); both leave the slab coherent at the record's
+/// `resume_pc`.
+fn materializeExitRecord(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize, si: trace_ir.SnapIdx) void {
     const refs: ExitRefs = .{ .t = t, .regs = regs, .values = values, .gi = gi };
     for (gi + 1..t.instrs.len) |e| {
         if (exit_attach.appliesAtExit(t, gi, e)) applySunkStore(t, t.instrs[e], refs);
     }
-    const si = t.exitSnapIdx(gi).?; // attachable implies a snapshot
     const s = t.exit_snapshots[si - 1];
     for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
         std.debug.assert(@as(usize, ss.ref) < gi);
@@ -2049,6 +2057,37 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
         std.debug.assert(t.exitAttachable(out.exit_instr));
         materializeExitSide(t, regs, values, out.exit_instr);
         out.exit_reason = .exit_side;
+        // Doc 89: a committed trace's own record for this exit resumes at
+        // the same pc (the branch retarget and doc 56's fix-up agree).
+        if (std.debug.runtime_safety and t.deopt_mode == .committed and t.instrs[out.exit_instr].snap != 0) {
+            std.debug.assert(t.exit_snapshots[t.instrs[out.exit_instr].snap - 1].resume_pc == t.exitResumePc(out.exit_instr).?);
+        }
+    } else if (t.deopt_mode == .committed and out.exit_instr != std.math.maxInt(u32)) {
+        // Doc 89 D3, tier-1a: a committed exit whose record has done work
+        // past the iteration start resumes at the record's pc. Tier-1a's
+        // registers still hold the iteration-start state (written only at
+        // `.loop`), so the restore is the attachable exit's: the earlier
+        // bytecodes' sunk stores, then the record's slots. An exit with no
+        // such work (`exitWork == 0`: an entry-state exit, or the first
+        // bytecode's own pre-state) IS the entry-replay exit and stays
+        // `.normal`. `.terminal`/`.link`/`.loop` are completions, not exits.
+        const gi = out.exit_instr;
+        const ins = t.instrs[gi];
+        switch (ins.op) {
+            .terminal, .link, .loop => {},
+            else => {
+                std.debug.assert(out.exit_reason == .normal and runtime_error == 0);
+                std.debug.assert(trace_ir.isExitSiteOp(ins.op));
+                std.debug.assert(ins.snap != 0 or ins.ord == 0); // finalize's commitVerdict
+                if (exit_attach.exitWork(t, gi) > 0) {
+                    materializeExitRecord(t, regs, values, gi, ins.snap);
+                    out.exit_reason = .committed;
+                    out.snapshot_id = ins.snap;
+                    out.activation_base = ctx.activation_base;
+                    out.activation_depth = ctx.activation_depth;
+                }
+            },
+        }
     }
     // A nonzero `runtime_error` is only ever set in a precise trace: `tnew`
     // exists only there (finalize-asserted), and the string helpers report

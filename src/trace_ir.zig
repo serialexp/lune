@@ -1353,6 +1353,17 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
     };
 }
 
+/// Doc 89 §6.1: every op whose runtime failure can leave a trace, in either
+/// executor — doc 45's inventory (`requiresPreciseSnapshot`: the guards, the
+/// fallible helpers, the fallible effects) plus `guard_gc`, which an ordinary
+/// trace emits mid-body before its first allocating op (a precise trace's is
+/// the snap-less prologue guard). A committed trace gives every body exit of
+/// these ops a snapshot; native lowering's exits are a subset
+/// (`nativegen_alloc.opMayExitInBody`, pinned by a test).
+pub fn isExitSiteOp(op: IrOp) bool {
+    return op == .guard_gc or requiresPreciseSnapshot(op);
+}
+
 /// Whether a trace actually entered its body or refused in its hoisted native
 /// prologue. `exit_instr` is overloaded and cannot identify a refusal.
 pub const ChargeKind = enum { entered, entry_refusal };

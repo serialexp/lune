@@ -75,6 +75,16 @@ pub const ExitReason = enum(u32) {
     /// the anchor. The dispatcher resumes (or chains) at `P` and never
     /// re-runs the iteration from the anchor.
     exit_side = 6,
+    /// Doc 89 D3 (Phase 1 tier-1a): a COMMITTED trace (`deopt_mode ==
+    /// .committed`) failed a guard whose record has done work beyond the
+    /// iteration start (`exitWork > 0`). The executor has ALREADY applied the
+    /// exit's sunk stores and written the record's slots, so the guest
+    /// registers are the tier-0 state at the record's `resume_pc` P;
+    /// `snapshot_id` names the one-based record in `exit_snapshots`. The
+    /// dispatcher resumes tier-0 at P and never re-runs the iteration from
+    /// the anchor. A committed exit with no work past the iteration start is
+    /// exactly an entry-replay exit and stays `.normal`.
+    committed = 7,
 };
 
 /// 2.3c-2a (doc 17): capacity of the per-transition native ledger carried in
@@ -406,6 +416,7 @@ test "execution contract wire ordinals and capacity" {
     try std.testing.expectEqual(@as(u32, 4), @intFromEnum(ExitReason.precise_resume));
     try std.testing.expectEqual(@as(u32, 5), @intFromEnum(ExitReason.precise_error));
     try std.testing.expectEqual(@as(u32, 6), @intFromEnum(ExitReason.exit_side));
+    try std.testing.expectEqual(@as(u32, 7), @intFromEnum(ExitReason.committed));
     try std.testing.expectEqual(@as(u32, 0), @intFromEnum(LedgerKind.link_terminal));
     try std.testing.expectEqual(@as(u32, 1), @intFromEnum(LedgerKind.loop_done_linked));
     try std.testing.expectEqual(@as(u32, 2), @intFromEnum(LedgerKind.deopt));

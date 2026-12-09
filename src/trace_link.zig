@@ -880,7 +880,7 @@ pub fn exitSideTarget(parent: *const Trace, exit_instr: u32, child: *const Trace
     }
     const h = markerHeaderAt(proto, p) orelse return null;
     if (child.code.anchor.pc != h or h == parent.code.anchor.pc) return null;
-    if (child.code.instrs[n - 1].op != .loop or child.code.peeled or child.code.deopt_mode == .precise) return null;
+    if (child.code.instrs[n - 1].op != .loop or child.code.peeled or child.code.deopt_mode != .entry_replay) return null;
     return .{ .resume_pc = p, .entry_pc = h };
 }
 
@@ -2767,8 +2767,10 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // page whose exits carry snapshot contracts the burst machinery cannot
     // honor. Structurally unreachable today (precise never compiles to
     // native, and `.compiled` is required above), but the doc mandates the
-    // predicate at the arm boundary explicitly.
-    if (parent.code.deopt_mode == .precise or child.code.deopt_mode == .precise) {
+    // predicate at the arm boundary explicitly. Doc 89 Phase 1: a committed
+    // page (loop anchors only) is refused the same way until Phase 4 gives
+    // its exits link consumers.
+    if (parent.code.deopt_mode != .entry_replay or child.code.deopt_mode != .entry_replay) {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,
             .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
@@ -3162,7 +3164,7 @@ pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) v
     var best_hits: u64 = 0;
     var it = self.registry.tracesAt(.{ .proto = target_proto, .pc = target_pc, .proto_id = target_proto.id });
     while (it.next()) |t| {
-        if (t.code.isGlue() or t.code.peeled or t.code.deopt_mode == .precise) continue;
+        if (t.code.isGlue() or t.code.peeled or t.code.deopt_mode != .entry_replay) continue;
         if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
         const nt = self.nativeFor(t) orelse continue;
         if (!nt.linked_loop_done_ok or nt.linked_entry == null) continue;

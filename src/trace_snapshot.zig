@@ -41,7 +41,14 @@ pub const SnapIdx = trace_ir.SnapIdx;
 /// replay-idempotent). `precise` restores from per-bytecode snapshots and
 /// resumes mid-iteration — required the moment a trace records an effect
 /// that must EXECUTE ONCE (table allocation, general stores).
-pub const DeoptMode = enum(u8) { entry_replay = 0, precise = 1 };
+/// `committed` (doc 89 §6.1) is LuaJIT's contract for an ordinary trace:
+/// every body exit names its own sparse exit snapshot (`IrInstr.snap`, one-
+/// based into `TraceCode.exit_snapshots`) and resumes at that snapshot's
+/// `resume_pc` with the state tier-0 has there; nothing is replayed. An
+/// exit with `snap == 0` on a committed trace is an entry-state exit (the
+/// prologue, or a guard `tropt` hoisted into the preheader): nothing of the
+/// iteration ran, so resuming at the anchor is exact.
+pub const DeoptMode = enum(u8) { entry_replay = 0, precise = 1, committed = 2 };
 
 /// One per-bytecode deopt record. Two PCs may SHARE a slot vector (interning)
 /// while remaining distinct records.
@@ -60,6 +67,11 @@ pub const Snapshot = struct {
     /// record has no vector (`slots_len == 0`) and executors write nothing.
     /// `register_count` is still the window width.
     coherent: bool = false,
+    /// Doc 89 §6.7: the record resumes PAST the bytecode whose exit carries
+    /// it (a branch's not-taken successor, a numeric `for`'s loop exit or
+    /// body re-entry), so that bytecode counts toward the exit's `work`.
+    /// False for a boundary record, which re-executes its bytecode.
+    post: bool = false,
 };
 
 /// One captured register: physical `slot` (activation-relative) → the IR ref
@@ -184,6 +196,11 @@ pub const Builder = struct {
     /// not consulted (records bound vectors); `max_records`/`max_slots` are,
     /// before any allocation. Returns the one-based record index.
     pub fn addSparse(self: *Builder, resume_pc: u32, register_count: u16, vec: []const SnapshotSlot) Error!SnapIdx {
+        return self.addSparseExt(resume_pc, register_count, vec, false);
+    }
+
+    /// `addSparse` with the record's `post` flag (doc 89 §6.7).
+    pub fn addSparseExt(self: *Builder, resume_pc: u32, register_count: u16, vec: []const SnapshotSlot, post: bool) Error!SnapIdx {
         if (self.records.items.len >= self.budget.max_records) return error.SnapshotLimit;
         const begin_len: struct { u32, u32 } = blk: {
             if (self.vectors.items.len != 0) {
@@ -202,7 +219,22 @@ pub const Builder = struct {
             .slots_begin = begin_len[0],
             .slots_len = begin_len[1],
             .register_count = register_count,
+            .post = post,
         });
+        return @intCast(self.records.items.len); // one-based
+    }
+
+    /// Doc 89 §6.6: append a record that shares record `si`'s vector (one-
+    /// based) but resumes at `resume_pc` — a branch exit's not-taken
+    /// successor, whose state is its bytecode's boundary state. Costs one
+    /// record, no slots. Returns the one-based index.
+    pub fn addShared(self: *Builder, si: SnapIdx, resume_pc: u32, post: bool) Error!SnapIdx {
+        std.debug.assert(si != 0 and si <= self.records.items.len);
+        if (self.records.items.len >= self.budget.max_records) return error.SnapshotLimit;
+        var r = self.records.items[si - 1];
+        r.resume_pc = resume_pc;
+        r.post = post;
+        try self.records.append(self.gpa, r);
         return @intCast(self.records.items.len); // one-based
     }
 
@@ -309,57 +341,68 @@ pub fn validateSparse(
     return true;
 }
 
-/// Doc 56 §4.2: keep only the records `by_ord` still names (`tropt` zeroes
-/// the ordinals whose every exit it removed), in ordinal order, and renumber
-/// `by_ord` to the compacted records. A vector shared by a run of kept
-/// records stays shared (vectors are only ever shared by consecutive
-/// records — `Builder.addSparse`). Returns null, touching nothing, when
-/// `by_ord` names a record outside `snapshots` or a vector outside
+/// Doc 56 §4.2 / doc 89 §6.6: keep only the records `keep` marks (one flag
+/// per record, in record order), and fill `remap` (length `snapshots.len +
+/// 1`) with each old one-based index's new one, 0 for a dropped record and
+/// at index 0. The caller rewrites every reference (`by_ord`, the committed
+/// exits' `IrInstr.snap`) through it. A vector shared by several kept
+/// records stays shared, wherever those records sit (a branch exit's record
+/// shares an older vector, `Builder.addShared`). Returns null, touching
+/// nothing but `remap`, when a kept record's vector lies outside
 /// `snapshot_slots` (the caller drops the exit snapshots — fail-soft
-/// metadata); `by_ord` is rewritten only after both allocations succeed, so
-/// an error leaves it untouched too. Nothing kept → empty slices, no
-/// allocation. O(ordinals + kept slots).
-pub fn compactSparse(
+/// metadata). Nothing kept → empty slices, no allocation. O(records +
+/// slots); one scratch array of `snapshot_slots.len` words.
+pub fn compactKept(
     gpa: std.mem.Allocator,
     snapshots: []const Snapshot,
     snapshot_slots: []const SnapshotSlot,
-    by_ord: []SnapIdx,
+    keep: []const bool,
+    remap: []SnapIdx,
 ) std.mem.Allocator.Error!?Builder.Owned {
+    std.debug.assert(keep.len == snapshots.len and remap.len == snapshots.len + 1);
+    @memset(remap, 0);
     var n_recs: usize = 0;
-    var n_slots: usize = 0;
-    var last: ?Snapshot = null;
-    for (by_ord) |si| {
-        if (si == 0) continue;
-        if (si > snapshots.len) return null;
-        const r = snapshots[si - 1];
+    for (snapshots, keep) |r, k| {
+        if (!k) continue;
         if (r.slots_begin > snapshot_slots.len or snapshot_slots.len - r.slots_begin < r.slots_len) return null;
         n_recs += 1;
-        if (last) |l| if (l.slots_begin == r.slots_begin and l.slots_len == r.slots_len) continue;
-        last = r;
-        n_slots += r.slots_len;
     }
     if (n_recs == 0) return .{ .snapshots = &.{}, .snapshot_slots = &.{} };
+    // Old vector start → its new start (maxInt: not copied yet). Vectors are
+    // identified by their start: the builder never overlaps two vectors.
+    const moved = try gpa.alloc(u32, snapshot_slots.len);
+    defer gpa.free(moved);
+    @memset(moved, std.math.maxInt(u32));
+    var n_slots: usize = 0;
+    for (snapshots, keep) |r, k| {
+        if (!k or r.slots_len == 0 or moved[r.slots_begin] != std.math.maxInt(u32)) continue;
+        moved[r.slots_begin] = 0; // counted
+        n_slots += r.slots_len;
+    }
+    @memset(moved, std.math.maxInt(u32));
     const out_snaps = try gpa.alloc(Snapshot, n_recs);
     errdefer gpa.free(out_snaps);
     const out_slots = try gpa.alloc(SnapshotSlot, n_slots);
     var k: usize = 0;
     var pos: u32 = 0;
-    var new_begin: u32 = 0;
-    last = null;
-    for (by_ord) |*si| {
-        if (si.* == 0) continue;
-        const r = snapshots[si.* - 1];
-        const shared = if (last) |l| l.slots_begin == r.slots_begin and l.slots_len == r.slots_len else false;
-        if (!shared) {
+    for (snapshots, keep, 0..) |r, kept, old| {
+        if (!kept) continue;
+        var out = r;
+        if (r.slots_len == 0) {
+            out.slots_begin = 0;
+        } else if (moved[r.slots_begin] != std.math.maxInt(u32)) {
+            out.slots_begin = moved[r.slots_begin];
+        } else {
             @memcpy(out_slots[pos..][0..r.slots_len], snapshot_slots[r.slots_begin..][0..r.slots_len]);
-            new_begin = pos;
+            moved[r.slots_begin] = pos;
+            out.slots_begin = pos;
             pos += r.slots_len;
-            last = r;
         }
-        out_snaps[k] = .{ .resume_pc = r.resume_pc, .slots_begin = new_begin, .slots_len = r.slots_len, .register_count = r.register_count };
+        out_snaps[k] = out;
         k += 1;
-        si.* = @intCast(k);
+        remap[old + 1] = @intCast(k);
     }
+    std.debug.assert(pos == n_slots);
     return .{ .snapshots = out_snaps, .snapshot_slots = out_slots };
 }
 
@@ -669,40 +712,55 @@ test "validateSparse accepts ascending subsets, rejects disorder, dups, range an
     try testing.expect(!validateSparse(&two, &dup_slots, 10));
 }
 
-test "compactSparse keeps the named records in order, keeps runs shared, renumbers by_ord" {
+test "compactKept keeps the marked records in order, shares vectors, fills remap" {
     const gpa = testing.allocator;
-    // Records 1 and 2 share vector [0,2); record 3 owns [2,3).
+    // Records 1 and 2 share vector [0,2); record 3 owns [2,3); record 4
+    // shares record 1's vector out of order (a branch record).
     const snaps = [_]Snapshot{
         .{ .resume_pc = 4, .slots_begin = 0, .slots_len = 2, .register_count = 8 },
         .{ .resume_pc = 5, .slots_begin = 0, .slots_len = 2, .register_count = 8 },
         .{ .resume_pc = 6, .slots_begin = 2, .slots_len = 1, .register_count = 8 },
+        .{ .resume_pc = 7, .slots_begin = 0, .slots_len = 2, .register_count = 8, .post = true },
     };
     const slots = [_]SnapshotSlot{ .{ .slot = 0, .ref = 7 }, .{ .slot = 3, .ref = 8 }, .{ .slot = 5, .ref = 9 } };
+    var remap: [5]SnapIdx = undefined;
 
-    // Drop the FIRST of the shared run: its partner still owns the vector.
-    var by_ord = [_]SnapIdx{ 0, 0, 2, 0, 3 };
-    const o = (try compactSparse(gpa, &snaps, &slots, &by_ord)).?;
+    // Drop the FIRST of the shared run: its partners still own the vector.
+    const o = (try compactKept(gpa, &snaps, &slots, &.{ false, true, true, true }, &remap)).?;
     defer o.deinit(gpa);
-    try testing.expectEqualSlices(SnapIdx, &.{ 0, 0, 1, 0, 2 }, &by_ord);
-    try testing.expectEqual(@as(usize, 2), o.snapshots.len);
+    try testing.expectEqualSlices(SnapIdx, &.{ 0, 0, 1, 2, 3 }, &remap);
+    try testing.expectEqual(@as(usize, 3), o.snapshots.len);
     try testing.expectEqualSlices(SnapshotSlot, &slots, o.snapshot_slots);
     try testing.expectEqual(@as(u32, 5), o.snapshots[0].resume_pc);
     try testing.expectEqual(@as(u32, 0), o.snapshots[0].slots_begin);
     try testing.expectEqual(@as(u32, 2), o.snapshots[1].slots_begin);
+    try testing.expectEqual(@as(u32, 0), o.snapshots[2].slots_begin);
+    try testing.expect(o.snapshots[2].post);
 
-    // Keep the whole shared run: the vector is copied once, not twice.
-    var by_ord2 = [_]SnapIdx{ 0, 1, 2 };
-    const o2 = (try compactSparse(gpa, &snaps, &slots, &by_ord2)).?;
+    // Keep only records 3 and 4: record 4's vector is copied once, after 3's.
+    const o2 = (try compactKept(gpa, &snaps, &slots, &.{ false, false, true, true }, &remap)).?;
     defer o2.deinit(gpa);
-    try testing.expectEqual(@as(usize, 2), o2.snapshot_slots.len);
-    try testing.expectEqual(o2.snapshots[0].slots_begin, o2.snapshots[1].slots_begin);
+    try testing.expectEqual(@as(usize, 3), o2.snapshot_slots.len);
+    try testing.expectEqual(@as(u32, 1), o2.snapshots[1].slots_begin);
+    try testing.expectEqual(@as(Ref, 7), o2.snapshot_slots[1].ref);
 
-    // Nothing kept → empty, no allocation; an out-of-range record → null,
-    // with by_ord untouched.
-    var none = [_]SnapIdx{ 0, 0 };
-    const o3 = (try compactSparse(gpa, &snaps, &slots, &none)).?;
+    // Nothing kept → empty, no allocation; an out-of-range vector → null.
+    const o3 = (try compactKept(gpa, &snaps, &slots, &.{ false, false, false, false }, &remap)).?;
     try testing.expectEqual(@as(usize, 0), o3.snapshots.len);
-    var bad = [_]SnapIdx{ 0, 4 };
-    try testing.expect((try compactSparse(gpa, &snaps, &slots, &bad)) == null);
-    try testing.expectEqualSlices(SnapIdx, &.{ 0, 4 }, &bad);
+    const bad = [_]Snapshot{.{ .resume_pc = 4, .slots_begin = 2, .slots_len = 2, .register_count = 8 }};
+    var remap1: [2]SnapIdx = undefined;
+    try testing.expect((try compactKept(gpa, &bad, &slots, &.{true}, &remap1)) == null);
+}
+
+test "addShared reuses a record's vector at another resume pc" {
+    var b = Builder.init(testing.allocator, .{ .max_records = 2 });
+    defer b.deinit();
+    const v = [_]SnapshotSlot{.{ .slot = 1, .ref = 3 }};
+    const s1 = try b.addSparse(4, 3, &v);
+    const s2 = try b.addShared(s1, 9, true);
+    try testing.expectEqual(@as(SnapIdx, 2), s2);
+    try testing.expectEqual(@as(usize, 1), b.slots.items.len);
+    try testing.expectEqual(@as(u32, 9), b.records.items[1].resume_pc);
+    try testing.expect(b.records.items[1].post and !b.records.items[0].post);
+    try testing.expectError(error.SnapshotLimit, b.addShared(s1, 5, false));
 }

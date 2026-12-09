@@ -32,6 +32,7 @@ const function = @import("function.zig");
 const coroutine = @import("coroutine.zig");
 const trace = @import("trace.zig");
 const trace_exec = @import("trace_exec.zig");
+const trace_exit_attach = @import("trace_exit_attach.zig");
 const jitdbg = @import("jitdbg.zig");
 const table_runtime = @import("table_runtime.zig");
 const nativegen = @import("nativegen.zig");
@@ -8236,6 +8237,29 @@ pub const Vm = struct {
     /// Its own function so the loop lane, which runs the page itself, can
     /// hand over a result its lean arm does not take (`finishLoopLane`,
     /// doc 87 §5.6); `enterSelectedTrace` inlines it.
+    /// Doc 89 D3 (Phase 1): validate and account a tier-1a `.committed`
+    /// exit of `ct` (see `consumeEntryResult`'s arm), returning the record's
+    /// resume pc. Outlined: a cold path that must not perturb the codegen of
+    /// the hot entry consumers it would otherwise inline into.
+    noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, result: trace_exec.ExecResult) u32 {
+        std.debug.assert(ct.code.deopt_mode == .committed);
+        std.debug.assert(result.exit_instr < ct.code.instrs.len);
+        std.debug.assert(result.snapshot_id == ct.code.instrs[result.exit_instr].snap);
+        std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.exit_snapshots.len);
+        const rec = ct.code.exit_snapshots[result.snapshot_id - 1];
+        std.debug.assert(rec.register_count == proto.num_registers);
+        std.debug.assert(rec.resume_pc < proto.code.len);
+        const work = trace_exit_attach.exitWork(&ct.code, result.exit_instr);
+        std.debug.assert(work > 0);
+        const done: usize = result.completed;
+        self.trace.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} work={d}", .{ ct.id, result.exit_instr, result.snapshot_id, rec.resume_pc, done, work });
+        self.trace.committed_exits +|= 1;
+        if (!trace.isLoopDoneGuardIndex(ct, result.exit_instr))
+            self.trace.noteTakenExit(ct, result.exit_instr, done, .tier1a_direct);
+        self.trace.onCommittedExitReceipt(ct, done, result.exit_instr, work);
+        return @intCast(rec.resume_pc);
+    }
+
     fn consumeEntryResult(
         self: *Vm,
         comptime mode: ExecMode,
@@ -8494,6 +8518,26 @@ pub const Vm = struct {
                 return .{ .switch_mode_at = @intCast(snap.resume_pc) };
             }
             return .{ .resume_tier0 = @intCast(snap.resume_pc) };
+        }
+        // Doc 89 D3 (Phase 1): a committed exit with work past the
+        // iteration start. The executor applied the exit's deferred stores
+        // and wrote its record, so the slab is coherent at the record's
+        // `resume_pc` P, mid-iteration: no sibling trial, no anchor chain,
+        // no continuation/glue/prime-side arm (doc 89 Phase 4 builds the
+        // exit-anchored successors). The exit still counts toward hotness
+        // (`noteTakenExit`, which may make an attachable exit wanted, after
+        // which doc 56's `.exit_side` flow above serves it), and its receipt
+        // charges completed iterations plus the exit's work (§6.7).
+        // Phase 1: committed traces never compile natively, so only tier-1a
+        // produces the reason.
+        if (result.exit_reason == .committed) {
+            std.debug.assert(!ran_native and final == ct);
+            const resume_pc = self.consumeCommittedExit(ct, proto, result);
+            wctx.dead.retire(&self.trace);
+            if (mode == .full and self.runFastPath()) {
+                return .{ .switch_mode_at = resume_pc };
+            }
+            return .{ .resume_tier0 = resume_pc };
         }
         // Doc 56 Phases 3–4: an exit-side exit (tier-1a, or a native exit
         // adapter). The slab is coherent at the exit's resume pc, so none
@@ -14073,7 +14117,9 @@ pub const Vm = struct {
                         // skip is about entry-replay bodies tier-0 can
                         // replay for free; a precise body records effects
                         // tier-0 would re-execute from the anchor anyway.
-                        if (ct.code.deopt_mode != .precise) {
+                        // Doc 89 Phase 1: a COMMITTED trace likewise runs
+                        // tier-1a only until Phase 2 compiles its restore.
+                        if (ct.code.deopt_mode == .entry_replay) {
                             saw_native_unsupported = true;
                             continue;
                         }
@@ -16062,6 +16108,7 @@ test {
     _ = @import("interp_fastcall_test.zig");
     _ = @import("interp_lanes_test.zig");
     _ = @import("interp_exit_side_test.zig");
+    _ = @import("interp_committed_test.zig");
     _ = @import("interp_nest_test.zig");
     _ = @import("interp_bool_test.zig");
     _ = @import("interp_template_test.zig");

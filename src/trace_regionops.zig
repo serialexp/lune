@@ -920,8 +920,8 @@ noinline fn drainProvenanceArmsScan(self: *TraceState) void {
         // `parent.native` inspection, and with no compile-on-demand: precise
         // traces are excluded from the chain selectors and burst grammar, so
         // nothing needs the child page this edge would have compiled.
-        if (parent.code.deopt_mode == .precise or child.code.deopt_mode == .precise) {
-            self.dbg("provenance-drain: t={d} ei={d} decline: precise endpoint (edge deleted)", .{ edge.parent_id, edge.exit_instr });
+        if (parent.code.deopt_mode != .entry_replay or child.code.deopt_mode != .entry_replay) {
+            self.dbg("provenance-drain: t={d} ei={d} decline: precise/committed endpoint (edge deleted)", .{ edge.parent_id, edge.exit_instr });
             _ = self.provenance_edges.swapRemove(i);
             continue;
         }

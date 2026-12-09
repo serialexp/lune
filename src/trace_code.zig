@@ -660,17 +660,27 @@ pub const TraceCode = struct {
     /// entry replay (the historical contract) or per-bytecode precise deopt
     /// via `snapshots`. Arm/dispatch validation must check this, not infer it.
     deopt_mode: trace_snapshot.DeoptMode = .entry_replay,
+    /// Doc 89 §6.1 diagnostic: why finalize kept an ordinary trace
+    /// `entry_replay` while `committed_exits` was on (the first refusal of
+    /// `trace_exit_attach.commitVerdict`); null otherwise. Feeds the
+    /// `--jit-stats` census; no tiering path reads it.
+    commit_refusal: ?exit_attach.CommitRefusal = null,
     /// Doc 63 §5.1: the host call sites of a precise trace, indexed by the
     /// host ops' `a`. Empty on every other trace. Read-only at run time.
     /// Owned; freed in `deinit`.
     host_sites: []trace_ir.HostCallSite = &.{},
-    /// Doc 56 §4.2: the SPARSE exit snapshots of an ordinary (`entry_replay`)
-    /// trace — per guard-bearing bytecode, the `.def` anchor-window slots
-    /// mapped to committed IR refs, resuming at that bytecode. Kept apart
-    /// from the precise `snapshots` above on purpose: `IrInstr.snap != 0`
-    /// means a PRECISE exit everywhere, and ordinary traces keep `snap == 0`.
-    /// A guard finds its snapshot through its `ord`: `exit_snap_by_ord[ord]`
-    /// (one-based; 0 = none; entry 0 is always 0). Fail-soft metadata: empty
+    /// Doc 56 §4.2: the SPARSE exit snapshots of an ordinary (`entry_replay`
+    /// or `committed`) trace — per guard-bearing bytecode, the `.def`
+    /// anchor-window slots mapped to committed IR refs, resuming at that
+    /// bytecode. Kept apart from the precise `snapshots` above. A guard finds
+    /// its bytecode's snapshot through its `ord`: `exit_snap_by_ord[ord]`
+    /// (one-based; 0 = none; entry 0 is always 0). Doc 89 §6.6: on a
+    /// `committed` trace every exit also names its OWN record here through
+    /// `IrInstr.snap` (one-based; 0 = an entry-state exit), which can differ
+    /// from its bytecode's (a branch's not-taken successor, a numeric `for`'s
+    /// loop exit). What `snap` indexes is the trace's `deopt_mode`'s
+    /// business: `snapshots` on a precise trace, these on a committed one,
+    /// nothing (`snap == 0`) on an entry-replay one. Fail-soft metadata: empty
     /// (every exit non-attachable) on precise, peeled and deserialized traces,
     /// on ordinal overflow, and when validation or allocation failed. Owned;
     /// freed in `deinit`.
@@ -988,7 +998,7 @@ pub const TraceCode = struct {
     /// Is guard `instr_idx` a numeric-`for` loop-done guard: a `guard_true`
     /// at inline depth 0, not a mid-trip copy, whose exit pc follows a
     /// `for_loop` of a loop-anchored trace? Reads the commit-time memo.
-    pub fn isNumericForLoopDoneGuard(self: *const TraceCode, instr_idx: usize) bool {
+    pub inline fn isNumericForLoopDoneGuard(self: *const TraceCode, instr_idx: usize) bool {
         if (!self.exit_facts_built) return self.computeNumericForLoopDoneGuard(instr_idx);
         return instr_idx < self.exit_facts.len and self.exit_facts[instr_idx].numeric_for_done;
     }
@@ -1034,7 +1044,7 @@ pub const TraceCode = struct {
     /// (review r3 finding 1; the dispatcher counts it — B2 review blocker 2 —
     /// and `noteTakenExit` stops it before every legacy route). Reads the
     /// commit-time memo.
-    pub fn isOwnLoopTest(self: *const TraceCode, idx: usize) bool {
+    pub inline fn isOwnLoopTest(self: *const TraceCode, idx: usize) bool {
         if (!self.exit_facts_built) return self.computeOwnLoopTest(idx);
         return idx < self.exit_facts.len and self.exit_facts[idx].own_loop_test;
     }

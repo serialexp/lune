@@ -18,10 +18,15 @@ const EntryGuard = code_mod.EntryGuard;
 const EntryGuardType = code_mod.EntryGuardType;
 const InputSeed = code_mod.InputSeed;
 const trace_snapshot = @import("trace_snapshot.zig");
+const trace_exit_attach = @import("trace_exit_attach.zig");
 pub const RecordingCandidate = @import("trace_candidate.zig").RecordingCandidate;
 
 pub const Options = struct {
     optimize: bool = true,
+    /// Doc 89: `Config.committed_exits`. A trace every exit of which is
+    /// commit-eligible gets `DeoptMode.committed`; any other keeps its
+    /// mode, and its exits' own records are dropped.
+    committed_exits: bool = false,
 };
 
 /// Words in the widest liveness row: `Proto.num_registers` is a `u16`.
@@ -485,24 +490,25 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     }
 
     // Doc 56 §4.2: tropt zeroed every ordinal whose exits it all removed
-    // (their refs were not rooted, nor remapped); compact the store down to
-    // the kept records. Every recorded ordinal names its own record, so
-    // "kept == records" means nothing was dropped. Fail-soft: an OOM or an
-    // inconsistent map drops them all.
+    // (their refs were not rooted, nor remapped), and doc 89 §6.6 every
+    // committed exit whose record it could not root; compact the store down
+    // to the records still named by an ordinal or an exit's `snap`, and
+    // renumber both. Fail-soft: an OOM or an inconsistent map drops them all
+    // (and with them every committed exit's record, so the trace keeps entry
+    // replay).
     if (exit_owned) |o| {
-        var kept: usize = 0;
-        for (exit_by_ord) |si| kept += @intFromBool(si != 0);
-        if (kept != o.snapshots.len) {
-            const c = trace_snapshot.compactSparse(gpa, o.snapshots, o.snapshot_slots, exit_by_ord) catch null;
+        if (compactExitSnapshots(gpa, o, exit_by_ord, fields.instrs)) |c| {
+            if (c) |co| {
+                o.deinit(gpa);
+                exit_owned = if (co.snapshots.len != 0) co else null;
+            }
+        } else |_| {
             o.deinit(gpa);
             exit_owned = null;
-            if (c) |co| {
-                if (co.snapshots.len != 0) exit_owned = co;
-            }
-            if (exit_owned == null) {
-                gpa.free(exit_by_ord);
-                exit_by_ord = &.{};
-            }
+        }
+        if (exit_owned == null) {
+            gpa.free(exit_by_ord);
+            exit_by_ord = &.{};
         }
     }
 
@@ -516,6 +522,12 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             gpa.free(exit_by_ord);
             exit_by_ord = &.{};
         }
+    }
+    // Doc 89 §6.6: an ordinary trace without exit snapshots (none taken, or
+    // dropped above) has no committed exit records either; `snap` must not
+    // name a record that is not there.
+    if (!rec.precise and exit_owned == null) {
+        for (fields.instrs) |*ins| ins.snap = 0;
     }
 
     var code: TraceCode = .{
@@ -552,6 +564,9 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         .glue = glue_meta,
         .lane_pins = pins_owned,
     };
+    // Doc 89 §6.1: convert the whole trace or none of it. Before the memos
+    // below, which must see the final snapshot store.
+    if (!rec.precise) settleCommitted(gpa, &code, options.committed_exits);
     // First: every classifier below asks it per guard.
     code.buildFrameMemo(gpa);
     buildBridgeCandMemo(gpa, &code);
@@ -586,12 +601,83 @@ pub fn exitSnapshotsValid(
     }
     for (instrs, 0..) |ins, i| {
         if (ins.ord >= by_ord.len) return false;
+        // Doc 89 §6.6: a committed exit's own record, checked like the
+        // boundary record below.
+        if (ins.snap > o.snapshots.len) return false;
+        if (!trace_snapshot.refsDefinedAt(ins.snap, i, o.snapshots, o.snapshot_slots)) return false;
         if (!ir.isSideExitInstr(ins)) continue;
         const si = by_ord[ins.ord];
         if (si == 0) continue;
         if (!trace_snapshot.refsDefinedAt(si, i, o.snapshots, o.snapshot_slots)) return false;
     }
     return true;
+}
+
+/// Doc 89 §6.1: give an ordinary trace `DeoptMode.committed` when the switch
+/// is on and every exit site commits (`trace_exit_attach.commitVerdict`).
+/// Otherwise its exits' own records (`IrInstr.snap`) are dropped and the
+/// store compacted back to the ordinal records, so an ineligible trace is
+/// what it was without the switch. The compaction is fail-soft: on OOM the
+/// unnamed records stay (valid, merely unused).
+fn settleCommitted(gpa: std.mem.Allocator, code: *TraceCode, on: bool) void {
+    std.debug.assert(code.deopt_mode == .entry_replay);
+    if (on) {
+        code.commit_refusal = trace_exit_attach.commitVerdict(gpa, code);
+        if (code.commit_refusal == null) {
+            code.deopt_mode = .committed;
+            return;
+        }
+    }
+    var any = false;
+    for (code.instrs) |*ins| {
+        any = any or ins.snap != 0;
+        ins.snap = 0;
+    }
+    if (!any or code.exit_snapshots.len == 0) return;
+    const o: trace_snapshot.Builder.Owned = .{ .snapshots = code.exit_snapshots, .snapshot_slots = code.exit_snapshot_slots };
+    const c = (compactExitSnapshots(gpa, o, code.exit_snap_by_ord, code.instrs) catch return) orelse return;
+    o.deinit(gpa);
+    code.exit_snapshots = c.snapshots;
+    code.exit_snapshot_slots = c.snapshot_slots;
+}
+
+/// Doc 56 §4.2 / doc 89 §6.6: compact an ordinary trace's exit snapshots
+/// down to the records still named by an ordinal (`by_ord`) or by an exit
+/// (`IrInstr.snap`), renumbering both in place. Null when every record is
+/// still named (nothing to do); `error.InconsistentSnapshots` when a name is
+/// out of range or a kept vector escapes the slot array (the caller drops
+/// them all). `by_ord` and `instrs` are rewritten only on success.
+fn compactExitSnapshots(
+    gpa: std.mem.Allocator,
+    o: trace_snapshot.Builder.Owned,
+    by_ord: []ir.SnapIdx,
+    instrs: []IrInstr,
+) error{ OutOfMemory, InconsistentSnapshots }!?trace_snapshot.Builder.Owned {
+    const n = o.snapshots.len;
+    const keep = try gpa.alloc(bool, n);
+    defer gpa.free(keep);
+    @memset(keep, false);
+    var kept: usize = 0;
+    for (by_ord) |si| {
+        if (si == 0) continue;
+        if (si > n) return error.InconsistentSnapshots;
+        kept += @intFromBool(!keep[si - 1]);
+        keep[si - 1] = true;
+    }
+    for (instrs) |ins| {
+        if (ins.snap == 0) continue;
+        if (ins.snap > n) return error.InconsistentSnapshots;
+        kept += @intFromBool(!keep[ins.snap - 1]);
+        keep[ins.snap - 1] = true;
+    }
+    if (kept == n) return null;
+    const remap = try gpa.alloc(ir.SnapIdx, n + 1);
+    defer gpa.free(remap);
+    const c = (try trace_snapshot.compactKept(gpa, o.snapshots, o.snapshot_slots, keep, remap)) orelse
+        return error.InconsistentSnapshots;
+    for (by_ord) |*si| si.* = remap[si.*];
+    for (instrs) |*ins| ins.snap = remap[ins.snap];
+    return c;
 }
 
 /// Populate `code.bridge_cand` / `code.bridge_cand_built` by evaluating the

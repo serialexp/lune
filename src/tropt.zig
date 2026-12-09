@@ -576,31 +576,34 @@ pub fn dupe(
 ///
 /// Doc 56 §4.2: a trace's sparse exit snapshots, as `optimize` sees them.
 /// `by_ord[ord]` is the one-based record of boundary `ord` (0 = none).
-/// Records are in ordinal order, and a vector is shared only by a run of
-/// consecutive records (`Builder.addSparse` interns against the last vector).
+/// Doc 89 §6.6: a recording made with committed exits also names a record on
+/// every exit op itself (`IrInstr.snap`); a branch or numeric-`for` exit's
+/// record shares or extends its bytecode's boundary record. Records may share
+/// a vector anywhere (`Builder.addShared`), so vectors are identified by
+/// their start.
 pub const ExitSnaps = struct {
     snapshots: []const trace_snapshot.Snapshot = &.{},
     slots: []trace_snapshot.SnapshotSlot = &.{},
     by_ord: []trace.SnapIdx = &.{},
 };
 
-/// Doc 56 §4.2: root boundary `ord`'s snapshot (if it has one) for its side
-/// exit at index `i`, and mark the ord rooted. Every captured ref must
-/// precede `i` (a boundary binding is bound before its bytecode's first op),
-/// or the descending liveness sweep would never propagate its operands; a
-/// snapshot that breaks that (a recorder bug) is left unrooted, so it is
-/// dropped rather than committed with a dangling ref — exit snapshots are
-/// fail-soft metadata. O(vector length), once per ordinal.
-fn rootExitSnap(exit: ExitSnaps, ord: u16, i: usize, canon: []const Ref, live: []bool, ord_rooted: []bool) void {
-    const si = exit.by_ord[ord];
-    if (si == 0 or si > exit.snapshots.len) return;
+/// Doc 56 §4.2: root record `si` (one-based; 0 = none) for the exit at index
+/// `i`, and mark it rooted. Every captured ref must precede `i` (a boundary
+/// binding is bound before its bytecode's first op, and a post record's
+/// refs before its guard), or the descending liveness sweep would never
+/// propagate its operands; a snapshot that breaks that (a recorder bug) is
+/// left unrooted, so it is dropped rather than committed with a dangling ref
+/// — its exits then have no snapshot (doc 56: anchor-coherent only; doc 89:
+/// the trace is not commit-eligible). O(vector length), once per record.
+fn rootExitSnap(exit: ExitSnaps, si: trace.SnapIdx, i: usize, canon: []const Ref, live: []bool, rec_rooted: []bool) void {
+    if (si == 0 or si > exit.snapshots.len or rec_rooted[si - 1]) return;
     const rec = exit.snapshots[si - 1];
     const vec = exit.slots[rec.slots_begin..][0..rec.slots_len];
     for (vec) |s| {
         if (s.ref >= i or canon[s.ref] >= i) return;
     }
     for (vec) |s| live[canon[s.ref]] = true;
-    ord_rooted[ord] = true;
+    rec_rooted[si - 1] = true;
 }
 
 /// `exit` (doc 56 §4.2) is the trace's sparse exit snapshots. A snapshot's
@@ -615,7 +618,10 @@ fn rootExitSnap(exit: ExitSnaps, ord: u16, i: usize, canon: []const Ref, live: [
 /// to name committed instructions. Untouched on error. Every op's `ord` is
 /// copied verbatim, except that an op hoisted into the preheader loses it
 /// (`ord = 0`): its failure there happens before the body, where no
-/// boundary snapshot describes the state.
+/// boundary snapshot describes the state. Doc 89 §6.6: the same holds for
+/// an exit's own `snap`, which a preheader op loses (an entry-state exit),
+/// as does an exit whose record could not be rooted. Records that no
+/// emitted exit names keep stale refs; the caller drops them.
 pub fn optimize(
     gpa: std.mem.Allocator,
     instrs: []const IrInstr,
@@ -966,14 +972,15 @@ pub fn optimize(
         // reaches `b`. For a backward `b` (every E0 φ) this is a redundant no-op.
         if (ins.op == .phi) live[canon[ins.b]] = true;
     }
-    // Doc 56 §4.2: `ord_rooted[ord]` — boundary `ord`'s snapshot is rooted,
-    // because a live, unfolded side-exit op of that bytecode survives. Set by
-    // the backward sweep at the ord's LAST such op; a snapshot ref is a
-    // boundary binding, bound before its bytecode's first op, so it precedes
-    // the op and the same descending sweep propagates its operands.
-    const ord_rooted = try gpa.alloc(bool, exit.by_ord.len);
-    defer gpa.free(ord_rooted);
-    @memset(ord_rooted, false);
+    // Doc 56 §4.2: `rec_rooted[si - 1]` — record `si` is rooted, because a
+    // live, unfolded exit that uses it survives: a side-exit op of its
+    // bytecode (through `by_ord`), or a committed exit naming it (`snap`).
+    // Set by the backward sweep at the record's LAST such op; a snapshot ref
+    // is bound before the exit that carries it, so it precedes the op and the
+    // same descending sweep propagates its operands.
+    const rec_rooted = try gpa.alloc(bool, exit.snapshots.len);
+    defer gpa.free(rec_rooted);
+    @memset(rec_rooted, false);
     {
         var i = n;
         while (i > 0) {
@@ -985,8 +992,11 @@ pub fn optimize(
             if (fold_aux[i] != null) continue; // now a konst: no operands to keep alive
             // A hoisted side exit fails in the preheader, before any
             // boundary: it roots nothing (its ordinal is dropped below).
-            if (!dead[i] and !hoist[i] and ins.ord != 0 and ins.ord < exit.by_ord.len and !ord_rooted[ins.ord] and trace.isSideExitInstr(ins))
-                rootExitSnap(exit, ins.ord, i, canon, live, ord_rooted);
+            if (!dead[i] and !hoist[i] and ins.ord != 0) {
+                if (ins.ord < exit.by_ord.len and trace.isSideExitInstr(ins))
+                    rootExitSnap(exit, exit.by_ord[ins.ord], i, canon, live, rec_rooted);
+                rootExitSnap(exit, ins.snap, i, canon, live, rec_rooted);
+            }
             switch (kindOf(ins.op)) {
                 .binary => {
                     live[canon[ins.a]] = true;
@@ -1128,6 +1138,14 @@ pub fn optimize(
     const ord_kept = try gpa.alloc(bool, exit.by_ord.len);
     defer gpa.free(ord_kept);
     @memset(ord_kept, false);
+    // Doc 89 §6.6: records an emitted committed exit still names.
+    const rec_kept = try gpa.alloc(bool, exit.snapshots.len);
+    defer gpa.free(rec_kept);
+    @memset(rec_kept, false);
+    // Vector starts already remapped (records may share a vector anywhere).
+    const vec_done = try gpa.alloc(bool, exit.slots.len);
+    defer gpa.free(vec_done);
+    @memset(vec_done, false);
 
     for (order.items) |entry| {
         if (entry == MARKER) {
@@ -1142,11 +1160,27 @@ pub fn optimize(
         // Doc 56 §4.2: a hoisted op (e.g. a hoisted `int_of_float`, which can
         // side-exit) runs before the body; no boundary snapshot describes the
         // state there, so it must never look attachable.
-        if (in_pre[i]) out.ord = 0;
+        // Doc 89 §6.6: so does its own snapshot — a preheader exit is an
+        // entry-state exit (`snap == 0`, resume at the anchor), which is exact
+        // because the preheader runs before any of the iteration.
+        if (in_pre[i]) {
+            out.ord = 0;
+            out.snap = 0;
+        }
         // Doc 56 §4.2: an emitted, unfolded BODY side exit keeps its rooted
         // boundary snapshot.
-        if (!in_pre[i] and fold_aux[i] == null and ins.ord != 0 and ins.ord < ord_kept.len and ord_rooted[ins.ord] and trace.isSideExitInstr(ins))
-            ord_kept[ins.ord] = true;
+        if (!in_pre[i] and fold_aux[i] == null and ins.ord != 0 and ins.ord < ord_kept.len and trace.isSideExitInstr(ins)) {
+            const si = exit.by_ord[ins.ord];
+            if (si != 0 and si <= rec_rooted.len and rec_rooted[si - 1]) ord_kept[ins.ord] = true;
+        }
+        // Doc 89 §6.6: a committed exit keeps its own record when it was
+        // rooted; otherwise the exit has none (the trace is then not
+        // commit-eligible).
+        if (out.snap != 0) {
+            if (fold_aux[i] == null and out.snap <= rec_rooted.len and rec_rooted[out.snap - 1]) {
+                rec_kept[out.snap - 1] = true;
+            } else out.snap = 0;
+        }
         if (fold_aux[i]) |aux| {
             out = .{ .op = .konst, .aux = aux, .ty = ins.ty };
         } else switch (kindOf(ins.op)) {
@@ -1223,17 +1257,18 @@ pub fn optimize(
     // last fallible call, so an error leaves `exit` untouched (the caller's
     // `dupe` fallback keeps the identity map). Every kept ref was rooted (a
     // live canonical survivor), so `new_index` is defined there. A vector
-    // shared by a run of kept records is remapped once.
-    var last: ?trace_snapshot.Snapshot = null;
+    // shared by several kept records is remapped once.
     for (exit.by_ord, 0..) |*si, ord| {
         if (si.* == 0) continue;
         if (!ord_kept[ord]) {
             si.* = 0;
             continue;
         }
-        const rec = exit.snapshots[si.* - 1];
-        if (last) |l| if (l.slots_begin == rec.slots_begin and l.slots_len == rec.slots_len) continue;
-        last = rec;
+        rec_kept[si.* - 1] = true;
+    }
+    for (exit.snapshots, rec_kept) |rec, kept| {
+        if (!kept or rec.slots_len == 0 or vec_done[rec.slots_begin]) continue;
+        vec_done[rec.slots_begin] = true;
         const vec = exit.slots[rec.slots_begin..][0..rec.slots_len];
         for (vec) |s| std.debug.assert(old_to_new[canon[s.ref]] != null);
         trace_snapshot.remapRefs(vec, canon, new_index);

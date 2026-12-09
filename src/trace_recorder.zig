@@ -706,6 +706,10 @@ pub const RecordingSession = struct {
         /// recordings. Defaults are the contract values; tests inject smaller
         /// ones to exercise exact-boundary and one-over refusal.
         snapshot_budget: trace_snapshot.Budget = .{},
+        /// Doc 89: `Config.committed_exits`. An ordinary recording then gives
+        /// every exit-site op its own exit snapshot (`IrInstr.snap`), and
+        /// finalize converts the trace when every exit is eligible.
+        committed_exits: bool = false,
     };
     /// `upval_open`: for a `get_upval` whose resolved cell is OPEN, its `loc.open`
     /// absolute slab index; null for `get_global`, a closed cell, or any other
@@ -1498,7 +1502,7 @@ pub const RecordingSession = struct {
             self.side_src = null;
             self.multret_top = null;
         }
-        return @import("trace_finalize.zig").finalize(self.gpa, self, .{ .optimize = self.options.optimize });
+        return @import("trace_finalize.zig").finalize(self.gpa, self, .{ .optimize = self.options.optimize, .committed_exits = self.options.committed_exits });
     }
     // --- per-instruction recording ----------------------------------------
 
@@ -1733,6 +1737,45 @@ pub const RecordingSession = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         self.exit_snap_by_ord.items[self.cur_ord] = idx;
+    }
+
+    /// Doc 89 §6.6: commit a POST record for the exit just emitted — the state
+    /// after the current bytecode's register writes so far, resuming at
+    /// `rpc`: the `.def` anchor-window slots NOW (not through the undo log),
+    /// live at `rpc` under the same doc 61 rule as `commitExitSnap`, with
+    /// `extra` naming one more slot's value (a write tier-0 makes on that
+    /// path that the recording has not bound yet). Returns the one-based
+    /// record, or 0 when the budget refuses it (the exit then has no record
+    /// and the trace is not commit-eligible). O(words + captured slots).
+    fn addPostExitSnap(self: *RecordingSession, rpc: u32, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
+        const n = self.anchor_num_registers;
+        const proto = self.anchor.proto;
+        const live_row: ?[]const u64 = if (proto.maskable) proto.reg_live.row(rpc) else null;
+        const extra_live = if (extra) |x| live_row == null or (live_row.?[x.slot / 64] >> @intCast(x.slot % 64)) & 1 != 0 else false;
+        var len: u16 = 0;
+        for (self.exit_def_bits, 0..) |d, wi| {
+            var m = d & if (live_row) |row| row[wi] else ~@as(u64, 0);
+            if (extra_live) {
+                const x = extra.?;
+                if (x.slot / 64 == wi) m |= @as(u64, 1) << @intCast(x.slot % 64);
+            }
+            while (m != 0) : (m &= m - 1) {
+                const slot: usize = wi * 64 + @ctz(m);
+                if (extra_live and slot == extra.?.slot) {
+                    self.snap_scratch[len] = extra.?;
+                    len += 1;
+                    continue;
+                }
+                const s = self.reg_map[slot];
+                if (s.state != .def) continue;
+                self.snap_scratch[len] = .{ .slot = @intCast(slot), .ref = s.ref };
+                len += 1;
+            }
+        }
+        return self.snap_builder.addSparseExt(rpc, n, self.snap_scratch[0..len], true) catch |e| switch (e) {
+            error.SnapshotLimit => 0,
+            error.OutOfMemory => error.OutOfMemory,
+        };
     }
 
     /// Doc 45 D2: emit a PRECISE recording's entry prologue — force the full
@@ -2266,7 +2309,14 @@ pub const RecordingSession = struct {
         // side exit (a guard or a typed load) commits the boundary snapshot
         // it will resume from.
         ins_mut.ord = self.cur_ord;
-        if (self.exit_snap_pending and trace_ir.isSideExitInstr(ins_mut)) try self.commitExitSnap();
+        // Doc 89 §6.6: with committed exits, EVERY exit site (not only the
+        // side exits) commits its bytecode's boundary snapshot and names it
+        // itself. A bytecode with no record (inlined, budget, no eligible
+        // boundary) leaves `snap == 0` on a body op, which finalize reads as
+        // "not commit-eligible".
+        const committed_site = self.options.committed_exits and !self.precise and trace_ir.isExitSiteOp(ins_mut.op);
+        if (self.exit_snap_pending and (committed_site or trace_ir.isSideExitInstr(ins_mut))) try self.commitExitSnap();
+        if (committed_site and self.cur_ord != 0) ins_mut.snap = self.exit_snap_by_ord.items[self.cur_ord];
         const ref: Ref = @intCast(self.instrs.items.len);
         try self.instrs.append(self.gpa, ins_mut);
         // Grow the exit-provenance table in lockstep (A-i.1): one `null` per append,
@@ -5298,6 +5348,28 @@ pub const RecordingSession = struct {
         // unrolled copy (doc 57 P3's `.loop_test_copy` for `while` is gone with
         // the top-of-trace classifier that needed it).
         self.stampProv(gref, .branch_cond, .a, if (jumped) .taken else .fallthrough);
+        try self.retargetBranchExit(gref, cb, jumped);
+    }
+
+    /// Doc 89 §6.6 (LuaJIT `rec_comp_fixup`): a committed branch exit resumes
+    /// at the successor the recorded path did NOT take — the branch itself
+    /// writes no register, so the state there is its boundary state, and its
+    /// record shares the boundary vector (`Builder.addShared`). `post`: the
+    /// branch bytecode counts toward the exit's work. Only a condition test's
+    /// successor is retargeted (`??` and the rest keep resuming AT the
+    /// branch, which re-executing from its boundary state is exact too); so
+    /// is a branch whose record the budget refuses.
+    fn retargetBranchExit(self: *RecordingSession, gref: Ref, cb: bytecode.CondBranch, jumped: bool) !void {
+        const si = self.instrs.items[gref].snap;
+        if (si == 0 or self.precise or !cb.cond.isCondition()) return;
+        const b: i64 = @as(i64, self.cur_pc) - 1;
+        const p: i64 = if (jumped) b + 1 else cb.target;
+        if (p < 0 or p >= @as(i64, @intCast(self.anchor.proto.code.len))) return;
+        const ni = self.snap_builder.addShared(si, @intCast(p), true) catch |e| switch (e) {
+            error.SnapshotLimit => return,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        self.instrs.items[gref].snap = ni;
     }
 
     /// `for_loop` (numeric-for back-edge): record the increment and the
@@ -5570,6 +5642,10 @@ pub const RecordingSession = struct {
             const done_g = try self.emit(.{ .op = .guard_true, .a = cmp });
             self.stampProv(done_g, .loop_done, .none, .neutral); // loop-continuation test
             self.setReg(a, rnext);
+            // Doc 89 §6.6: the loop ends here — tier-0 leaves `R[a]` stepped
+            // and the visible variable as it was, and goes on after the loop.
+            if (!self.precise and self.instrs.items[done_g].snap != 0)
+                self.instrs.items[done_g].snap = try self.addPostExitSnap(pc, null);
             self.setReg(a + 3, rnext);
         } else {
             // Loop-exit direction (zero-trip skip / final fall-out): assert the
@@ -5584,6 +5660,10 @@ pub const RecordingSession = struct {
             const skip_g = try self.emit(.{ .op = .guard_false, .a = cmp });
             self.stampProv(skip_g, .loop_done, .none, .neutral); // loop-exit test
             self.setReg(a, rnext);
+            // Doc 89 §6.6: the loop goes on here — tier-0 steps `R[a]`,
+            // publishes it to the visible variable, and jumps into the body.
+            if (!self.precise and self.instrs.items[skip_g].snap != 0)
+                self.instrs.items[skip_g].snap = try self.addPostExitSnap(target, .{ .slot = @intCast(a + 3), .ref = rnext });
         }
 
         // Doc 56 Phase 3: a `.continuation` recording that loops back into a

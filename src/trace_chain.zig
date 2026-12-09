@@ -352,8 +352,10 @@ pub fn driveChain(
         // it has no `.precise_resume` consumer, and a precise page's
         // restore-then-resume contract cannot ride a burst. Precise traces
         // are only ever entered through `enterSelectedTrace`, whose
-        // dedicated arms own their exits.
-        if (sct.code.deopt_mode == .precise) continue;
+        // dedicated arms own their exits. Doc 89 Phase 1: the same holds for
+        // a committed page (`.committed` rows have no chain consumer until
+        // Phase 4).
+        if (sct.code.deopt_mode != .entry_replay) continue;
         if (sct.code.isGlue()) continue;
         // Doc 26 D1 tripwire, chain half: see `enterSelectedTrace`.
         if (sct.code.requires_unicode_pin) std.debug.assert(unicode_pinned);
@@ -3122,6 +3124,18 @@ pub fn driveBurstCore(
                     @panic("driveChain: fused final trace is not the expected inner root");
             } else {
                 inner = self.findLoopTrace(proto, inner_pc) orelse break;
+            }
+            // Doc 89 Phase 1 (and doc 45 D6 for precise): the burst consumes
+            // its inner's exits with entry-replay grammar, so a committed or
+            // precise inner (whose exits restore mid-iteration state) is never
+            // run here. End the burst chargeless at the inner's anchor — the
+            // slab is coherent there — and let the dispatcher enter it, whose
+            // dedicated arms own those exits (the seed decline's shape below).
+            // A fused result is native-only and neither mode compiles into a
+            // link slot, so it never names such an inner.
+            if (inner.code.deopt_mode != .entry_replay) {
+                std.debug.assert(fused_inner == null);
+                return .{ .completed = linked_completed, .resume_pc = inner_pc };
             }
             // B-iii (doc 22 §B.3): a seeded inner is enterable on tier-1a
             // after per-entry seeding through the episode ctx (capacity

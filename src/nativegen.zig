@@ -231,6 +231,9 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // notion of the run-once/steady split), and a valid in-range one-based
     // snapshot on every op that can take a precise exit. `tset` is reserved
     // (finalize traps it); proveKinds rejects it below via its `else` arm.
+    // Doc 89 Phase 1: a committed trace's exits restore through `restoreExit`
+    // (Phase 2); until then it runs on tier-1a only.
+    if (t.deopt_mode == .committed) return null;
     if (t.deopt_mode == .precise) {
         if (terminal != .loop and
             !(terminal == .terminal and trace_code.anchorKind(t.anchor.pc) != .loop))
