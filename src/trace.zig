@@ -2080,19 +2080,30 @@ pub const TraceState = struct {
         // the anchor branch. Require the POSITIVE property instead: the guard's source
         // opcode is a conditional branch — the one bytecode shape where "this guard
         // failed" and "the sibling's branch was taken" are the same statement.
-        if (!self.isSourceBranchGuardExit(t, exit_instr)) return false;
-        if (t.code.anchorCondBranch(exit_instr) == null) return false;
-        // Doc 44 D10 (round 4) / D12b: one-shot parents (head + cont) demand
-        // the POSITIVE provenance proof, not just the source-opcode shape
-        // above: a real guard stamped `.branch_cond`. (`anchorSourcePc`
-        // already refused an inlined callee's guard, for every anchor kind.)
         if (anchorKind(t.code.anchor.pc) != .loop) {
+            // One-shot parents (head + cont) admit either a proven `.branch_cond`
+            // guard or a pre-effect specialization guard (`guard_lane` /
+            // `guard_absent`, already behind `exitIsPreEffect` above). Non-branch
+            // arms additionally check `siblingHandoffCompatible` at arm time so
+            // a failing lane/absence guard only hands off to a distinct sibling,
+            // and `consumeHeadBurst` disarms any full-cap yield cycle.
+            const op = t.code.instrs[exit_instr].op;
+            if (op == .guard_lane or op == .guard_absent) {
+                if (exit_instr < 64 and (t.sibling_banned_exits & (@as(u64, 1) << @intCast(exit_instr))) != 0)
+                    return false;
+                return true;
+            }
+            if (!self.isSourceBranchGuardExit(t, exit_instr)) return false;
+            if (t.code.anchorCondBranch(exit_instr) == null) return false;
             const prov = t.code.provAt(exit_instr) orelse return false;
             switch (prov) {
                 .guard => |gp| if (gp.role != .branch_cond) return false,
                 .link_terminal => return false,
             }
+            return true;
         }
+        if (!self.isSourceBranchGuardExit(t, exit_instr)) return false;
+        if (t.code.anchorCondBranch(exit_instr) == null) return false;
         return true;
     }
 
@@ -2211,7 +2222,10 @@ pub const TraceState = struct {
         if (child.code.anchor.proto != parent.code.anchor.proto or child.code.anchor.pc != parent.code.anchor.pc)
             return; // different anchor: this entry is not the one the request meant
         self.pending_sibling_arm = null;
-        _ = self.publishSiblingArm(parent, key.exit_instr, child);
+        if (!self.publishSiblingArm(parent, key.exit_instr, child)) {
+            parent.sibling_watch_exit = std.math.maxInt(u32);
+            parent.sibling_watch_count = 0;
+        }
     }
 
     /// Shared Part-S / Part-B publication funnel. On success only, publish the
@@ -3272,6 +3286,7 @@ pub const TraceState = struct {
     pub const maybeStartReplaySide = trace_link_mod.maybeStartReplaySide;
     pub const clearPendingExitAnchor = trace_link_mod.clearPendingExitAnchor;
     pub const noteTakenExit = trace_link_mod.noteTakenExit;
+    pub const noteOneShotPrologueFail = trace_link_mod.noteOneShotPrologueFail;
     pub const ExitRoute = trace_link_mod.ExitRoute;
     pub const exitSideNative = trace_link_mod.exitSideNative;
     pub const bindExitSide = trace_link_mod.bindExitSide;

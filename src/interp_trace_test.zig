@@ -6753,13 +6753,16 @@ fn laneDeclineProbe(comptime tune: fn (*Vm) void) !u64 {
     var vm = try Vm.init(gpa);
     defer vm.deinit();
     const source =
+        \\local a, b = {}, {}
         \\local function weight(node)
-        \\  if node[2] then return node[1] + 1 end
+        \\  if type(node) == "number" then
+        \\    if a ~= b then return node + 1 end
+        \\    return 0
+        \\  end
         \\  return node[1]
         \\end
-        \\local inner = { 3, {}, {} }
+        \\local inner = 3
         \\local leaf = { 4 }
-        \\local a, b = {}, {}
         \\local acc = 0
         \\for i = 1, 400 do
         \\  if a ~= b then acc = acc + weight(inner) + weight(leaf) end
@@ -10372,6 +10375,76 @@ test "precise root: short inner for loop unrolls into outer precise trace and co
             if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
                 try testing.expect(native_outer);
             }
+        }
+    }.inspect });
+}
+
+test "one-shot polymorphic guard_lane: mixed-lane head records siblings and arms native sibling_handoff" {
+    try util.expectProgramTuned(
+        \\local function score(t)
+        \\  if t[2] then
+        \\    return t[1] + t[2][1]
+        \\  else
+        \\    return t[1]
+        \\  end
+        \\end
+        \\local leaf = { 7 }
+        \\local node = { 3, leaf }
+        \\local fnode = { 2.5 }
+        \\local acc = 0
+        \\for i = 1, 200 do
+        \\  local arg = (i % 3 == 0) and leaf or ((i % 3 == 1) and node or fnode)
+        \\  acc = acc + score(setmetatable({}, nil) and arg)
+        \\end
+        \\print(acc)
+        \\
+    , "1299.5\n", .{ .hotguard = 4, .hotexit = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            var score_heads: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (trace.anchorKind(ct.code.anchor.pc) == .head and
+                    std.mem.eql(u8, ct.code.anchor.proto.name, "score") and
+                    ct.native == .compiled)
+                {
+                    score_heads += 1;
+                }
+            }
+            try testing.expect(score_heads >= 2);
+            try testing.expect(vm.trace.sibling_handoff_arms >= 1);
+        }
+    }.inspect });
+}
+
+test "one-shot prologue_fail: type-polymorphic head records second specialization" {
+    try util.expectProgramTuned(
+        \\local function val(x)
+        \\  if type(x) == "number" then
+        \\    return x + 1
+        \\  else
+        \\    return #x
+        \\  end
+        \\end
+        \\local acc = 0
+        \\for i = 1, 200 do
+        \\  local arg = (i % 2 == 0) and i or "abcd"
+        \\  acc = acc + val(setmetatable({}, nil) and arg)
+        \\end
+        \\print(acc)
+        \\
+    , "10600\n", .{ .hotguard = 4, .hotexit = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            var val_heads: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (trace.anchorKind(ct.code.anchor.pc) == .head and
+                    std.mem.eql(u8, ct.code.anchor.proto.name, "val") and
+                    ct.native == .compiled)
+                {
+                    val_heads += 1;
+                }
+            }
+            try testing.expect(val_heads >= 2);
         }
     }.inspect });
 }

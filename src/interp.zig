@@ -7079,6 +7079,27 @@ pub const Vm = struct {
                         if (ledger.len != trace_exec.LEDGER_CAP)
                             @panic("head burst: yielded row below full cap");
                         ts.dbg("head-burst yield: rows={d} last t={d} exit={d}", .{ ledger.len, owner.id, row.exit });
+                        // Non-branch specialization handoffs (`guard_lane` / `guard_absent`)
+                        // can form a 2-cycle if a 3rd runtime shape fails both siblings.
+                        // Break any cycle on the very first full-cap yield and pin the
+                        // exit ineligible so it cannot re-arm into a ping-pong loop.
+                        if (row.exit < owner.code.instrs.len) {
+                            const yop = owner.code.instrs[row.exit].op;
+                            if (yop == .guard_lane or yop == .guard_absent) {
+                                var li = ts.registry.native_physical.armedLinks().len;
+                                while (li > 0) {
+                                    li -= 1;
+                                    const al = ts.registry.native_physical.armedLinks()[li];
+                                    if (al.kind == .sibling_handoff and al.parent == owner and al.slot_index == row.exit) {
+                                        ts.disarmLinkAt(li);
+                                        break;
+                                    }
+                                }
+                                if (row.exit < 64)
+                                    owner.sibling_banned_exits |= @as(u64, 1) << @intCast(row.exit);
+                                owner.sibling_reject_exit = row.exit;
+                            }
+                        }
                         ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
                         return .next_candidate;
                     }
@@ -7098,7 +7119,7 @@ pub const Vm = struct {
                     // scalar semantics (`exit == maxInt` bounds-refuses the
                     // hot-exit charge inside), `.entry_refusal` charge kind.
                     ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ owner.id, true, @tagName(row.reason), row.exit, row.cum });
-                    ts.noteTakenExit(owner, row.exit, seg_local, .legacy);
+                    ts.noteOneShotPrologueFail(owner);
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entry_refusal);
                     return .next_candidate;
                 },
@@ -7584,8 +7605,13 @@ pub const Vm = struct {
         if (exit_instr != std.math.maxInt(u32))
             ts.head_walk_fail = .{ .trace_id = ct.id, .exit_instr = exit_instr };
         // `noteTakenExit`'s first test, here: an entry refusal names no
-        // exit (`maxInt`), so it has no counter and makes no call.
-        if (exit_instr < ct.exit_counts.len) ts.noteTakenExit(ct, exit_instr, local_done, .legacy);
+        // exit (`maxInt`), so count it through the one-shot prologue-fail route
+        // so polymorphic functions still record alternate specializations.
+        if (exit_reason == .prologue_fail) {
+            ts.noteOneShotPrologueFail(ct);
+        } else if (exit_instr < ct.exit_counts.len) {
+            ts.noteTakenExit(ct, exit_instr, local_done, .legacy);
+        }
         ts.onSideExitReceipt(
             ct,
             local_done,
@@ -8421,7 +8447,11 @@ pub const Vm = struct {
             // ever unpatching (the pc-0 patch is the sole entry). A
             // prologue-fail exit (`exit_instr == maxInt`) is bounds-refused
             // inside, exactly like the loop arms.
-            self.trace.noteTakenExit(final, result.exit_instr, local_done, .legacy);
+            if (result.exit_reason == .prologue_fail) {
+                self.trace.noteOneShotPrologueFail(final);
+            } else {
+                self.trace.noteTakenExit(final, result.exit_instr, local_done, .legacy);
+            }
             self.trace.onSideExitReceipt(
                 final,
                 local_done,

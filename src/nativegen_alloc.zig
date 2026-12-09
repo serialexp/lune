@@ -98,8 +98,13 @@ pub const SlotInfo = struct {
     load_ref: i32, // the slot_load ref, or -1
     store_ref: i32, // the exit_store ref feeding it, or -1
     /// For a `.ptr` (table) invariant slot: the bool-lane ordinal its `guard_lane`
-    /// pins, checked once in the prologue. `-1` for non-`.ptr` slots.
+    /// pins, checked once in the prologue (or inline at `guard_lane` when
+    /// `lane_in_body` is set on a one-shot trace). `-1` for non-`.ptr` slots.
     lane: i32,
+    /// True on ordinary one-shot traces for non-grid `.ptr` slots: the lane check
+    /// runs inline at `guard_lane` (zero extra instructions vs prologue, gives it
+    /// a real `exit_instr` and `.sibling_handoff` slot for mixed-lane dispatch).
+    lane_in_body: bool = false,
     /// For a `.ptr` (table) invariant slot the trace stores into: a covering
     /// `guard_table` carries `GUARD_TABLE_WRITABLE`, so the prologue also checks
     /// once that the table is not frozen (doc 76 §5).
@@ -1066,7 +1071,11 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var any_meta_guards: u32 = 0;
         for (t.instrs) |g| {
             if (g.op == .aref and g.a == lr) has_aref = true;
-            if (g.op == .guard_lane and g.a == lr) s.lane = g.aux;
+            if (g.op == .guard_lane and g.a == lr) {
+                s.lane = g.aux;
+                if (trace_code.anchorKind(t.anchor.pc) != .loop and t.deopt_mode != .precise)
+                    s.lane_in_body = true;
+            }
             if (g.op == .guard_table and g.a == lr) {
                 guards += 1;
                 if (g.aux & trace.GUARD_TABLE_ANY_META != 0) any_meta_guards += 1;
@@ -1099,6 +1108,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         if (!has_garow) continue;
         if (s.lane >= 0 or ge < 0 or gs < 0) return error.Bail;
         s.lane = GRID_LANE;
+        s.lane_in_body = false;
         s.grid_elem = ge;
         s.grid_stride = gs;
     }
@@ -2349,7 +2359,8 @@ const HomeReads = struct {
             .guard_builtin => if (kinds[r] == .heap) self.hot.set(r),
             .guard_string => if (prove.isLoadedHeapRef(t, kinds, r)) self.hot.set(r),
             .guard_is_false, .guard_is_true => if (!pinHoisted(t, slots, slot_id_of_ref, r)) self.hot.set(r),
-            .guard_table, .guard_lane => if (isDynTableRoot(kinds, slots, slot_id_of_ref, r)) self.hot.set(r),
+            .guard_table => if (isDynTableRoot(kinds, slots, slot_id_of_ref, r)) self.hot.set(r),
+            .guard_lane => if (isInlineGuardLane(kinds, slots, slot_id_of_ref, r)) self.hot.set(r),
             .guard_func => if (kinds[r] == .heap) self.hot.set(r),
             else => self.hot.set(r),
         }
@@ -2678,6 +2689,14 @@ pub fn isDynTableRoot(kinds: []const Kind, slots: []const SlotInfo, slot_id_of_r
     return kinds[ref] == .heap or isCarriedHeapRoot(slots, slot_id_of_ref, ref);
 }
 
+/// True iff `guard_lane` on `ref` runs inline in the body (with its own exit
+/// slot) rather than hoisted into the entry prologue.
+pub fn isInlineGuardLane(kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, ref: u16) bool {
+    if (isDynTableRoot(kinds, slots, slot_id_of_ref, ref)) return true;
+    const sid = slot_id_of_ref[ref];
+    return sid >= 0 and slots[@intCast(sid)].lane_in_body;
+}
+
 /// Doc 49 P5: the aux an href at `idx` actually lowers with. A SEEDED href
 /// (`aux >= 0`) whose root turns out dynamic at emission (carried-heap — the
 /// recorder saw a `slot_load`, the body's φ rewrites the slot each iteration)
@@ -2843,7 +2862,7 @@ pub fn opMayExitInBody(
         // doc 43 P3: a guard_lane on a `.heap`-kinded root (hload'd table
         // field) compares the lane byte per-iteration and side-exits on
         // mismatch; the `.ptr` form is prologue-hoisted and exit-free.
-        .guard_lane => isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a),
+        .guard_lane => isInlineGuardLane(kinds, slots, slot_id_of_ref, ins.a),
         // doc 43 P2: a guard_func on a `.heap`-kinded hload (function field)
         // side-exits in the body; the `.func` callee-snapshot form is
         // prologue-hoisted and exit-free. Without this row, carried-home

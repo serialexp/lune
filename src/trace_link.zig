@@ -1167,6 +1167,70 @@ pub fn drainPendingExitSideDisarm(self: *TraceState) void {
 ///
 /// Doc 84 §4.3: the test for a standing want is inline; a completion with
 /// none (the usual one) makes no call.
+/// Count a native prologue refusal on a one-shot trace (`exit_instr == maxInt`,
+/// which `noteTakenExit` bounds-refuses). When a polymorphic function's second
+/// branch differs by a prologue-hoisted type/shape guard, crossing `hotexit`
+/// raises `wants_head_sibling` so the alternate specialization still records.
+pub fn noteOneShotPrologueFail(self: *TraceState, t: *Trace) void {
+    if (trace_mod.anchorKind(t.code.anchor.pc) == .loop) return;
+    if (t.prologue_fail_count == trace_mod.Trace.EXIT_COUNT_DONE) return;
+    if (t.prologue_fail_count < trace_mod.Trace.EXIT_COUNT_DONE - 1) t.prologue_fail_count += 1;
+    if (t.prologue_fail_count < self.config.hotexit) return;
+    if (self.recordingBarred(t.code.anchor)) return;
+    if (self.wants_head_sibling) |standing| {
+        if (standing.proto == t.code.anchor.proto and standing.pc == t.code.anchor.pc) return;
+    }
+    if (self.countTracesAt(t.code.anchor) >= self.config.max_traces_per_anchor) return;
+    if (self.wants_head_sibling) |stale|
+        self.dbg("head want displaced: anchor pc={d} (src t={?})", .{ stale.pc, if (self.head_want_src) |s| s.trace_id else null });
+    self.dbg("hot-prologue-fail: trace id={d} count={d} -> want HEAD sibling", .{ t.id, t.prologue_fail_count });
+    self.wants_head_sibling = t.code.anchor;
+    self.head_want_src = .{ .trace_id = t.id, .exit_instr = std.math.maxInt(u32) };
+}
+
+/// Progress check for non-branch one-shot `.sibling_handoff` arms (`guard_lane`
+/// and `guard_absent`): refuse to link a failing specialization guard to a
+/// sibling that asserts the EXACT same failing condition on the same entry slot
+/// (which could never succeed where `parent` just failed).
+pub fn siblingHandoffCompatible(parent: *const Trace, exit_instr: u32, child: *const Trace) bool {
+    if (exit_instr >= parent.code.instrs.len) return false;
+    const ins = parent.code.instrs[exit_instr];
+    switch (ins.op) {
+        .guard_lane => {
+            if (ins.a >= parent.code.instrs.len) return true;
+            const load = parent.code.instrs[ins.a];
+            if (load.op != .slot_load) return true;
+            const slot = load.aux;
+            for (child.code.instrs) |ci| {
+                if (ci.op == .guard_lane and ci.aux == ins.aux and ci.a < child.code.instrs.len) {
+                    const cload = child.code.instrs[ci.a];
+                    if (cload.op == .slot_load and cload.aux == slot) return false;
+                }
+            }
+            return true;
+        },
+        .guard_absent => {
+            if (ins.a >= parent.code.instrs.len or ins.b >= parent.code.instrs.len) return true;
+            const load = parent.code.instrs[ins.a];
+            const k = parent.code.instrs[ins.b];
+            if (load.op != .slot_load or k.op != .konst) return true;
+            const slot = load.aux;
+            const kval = parent.code.consts[@intCast(k.aux)];
+            for (child.code.instrs) |ci| {
+                if (ci.op == .guard_absent and ci.a < child.code.instrs.len and ci.b < child.code.instrs.len) {
+                    const cload = child.code.instrs[ci.a];
+                    const ck = child.code.instrs[ci.b];
+                    if (cload.op == .slot_load and cload.aux == slot and
+                        ck.op == .konst and child.code.consts[@intCast(ck.aux)].eql(kval))
+                        return false;
+                }
+            }
+            return true;
+        },
+        else => return true,
+    }
+}
+
 pub inline fn noteHeadSiblingCompletion(self: *TraceState, anchor: AnchorKey, completed_id: u32) void {
     if (self.wants_head_sibling == null) return;
     retireHeadSiblingWant(self, anchor, completed_id);
@@ -1182,8 +1246,11 @@ noinline fn retireHeadSiblingWant(self: *TraceState, anchor: AnchorKey, complete
         // past the source's zero exit: that path is now covered.
         if (src.trace_id == completed_id) return;
         if (self.traceById(src.trace_id)) |parent| {
-            if (src.exit_instr < parent.exit_counts.len)
+            if (src.exit_instr == std.math.maxInt(u32)) {
+                parent.prologue_fail_count = trace_mod.Trace.EXIT_COUNT_DONE;
+            } else if (src.exit_instr < parent.exit_counts.len) {
                 parent.exit_counts[src.exit_instr] = trace_mod.Trace.EXIT_COUNT_DONE;
+            }
         }
     }
     self.wants_head_sibling = null;
@@ -2779,6 +2846,12 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
             // The defining property: parent and child share an anchor.
             if (child.code.anchor.proto != parent.code.anchor.proto or
                 child.code.anchor.pc != parent.code.anchor.pc) return false;
+            if (head_parent) {
+                const sop = parent.code.instrs[slot_index].op;
+                if ((sop == .guard_lane or sop == .guard_absent) and
+                    !siblingHandoffCompatible(parent, slot_index, child))
+                    return false;
+            }
             // B-iv.3 (doc 22 §B.5): the page prologue owns the seeding
             // (§B.4), so a seeded child IS stub-enterable when its episode
             // ctx is fresh — consult the shared predicate instead of the

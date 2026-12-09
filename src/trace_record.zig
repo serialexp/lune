@@ -89,6 +89,16 @@ pub const TraceRecord = struct {
     /// Consecutive native-prologue refusals for this candidate. Any body entry
     /// resets the streak; a maxed streak suppresses only this trace.
     consec_refusals: u32 = 0,
+    /// One-shot prologue-refusal hotness counter (parallels `exit_counts` for
+    /// hoisted entry guards whose failure carries `exit_instr == maxInt`).
+    /// Crossing `hotexit` raises `wants_head_sibling` so polymorphic one-shot
+    /// anchors record their alternate type/shape specializations; retired to
+    /// `EXIT_COUNT_DONE` once another sibling completes.
+    prologue_fail_count: u8 = 0,
+    /// Permanent bitmask of non-branch exits (`exit_instr < 64`) that hit a
+    /// full-cap head-burst yield and were disarmed to break a cycle; never
+    /// cleared on arm/disarm so the cycle cannot re-arm.
+    sibling_banned_exits: u64 = 0,
 
     /// B-iv.3 backoff: the exit whose composite-bridge arm pipeline last ran in
     /// full and declined because the child's page was not stub-enterable.

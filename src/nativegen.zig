@@ -673,6 +673,7 @@ const ALLOC_ORDER = ngalloc.ALLOC_ORDER;
 const XMM_ALLOC_ORDER = ngalloc.XMM_ALLOC_ORDER;
 const isCarriedHeapRoot = ngalloc.isCarriedHeapRoot;
 const isDynTableRoot = ngalloc.isDynTableRoot;
+const isInlineGuardLane = ngalloc.isInlineGuardLane;
 const opMayExitInBody = ngalloc.opMayExitInBody;
 const BodyCallout = ngalloc.BodyCallout;
 const calloutMayCollect = ngalloc.calloutMayCollect;
@@ -1162,7 +1163,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         // (H1: href, no aref) has no pinned lane — skip it; the type + metatable checks
         // above already cover the hash path's validity, and the cell pointer was
         // resolved + validated per-entry by seedTraceInputs.
-        if (s.lane >= 0) {
+        if (s.lane >= 0 and !s.lane_in_body) {
             try a.cmpByteMemImm(preg, ArrLayout.array_base + ArrLayout.lane, @intCast(s.lane));
             try a.jcc(.ne, prologue_fail);
         }
@@ -1331,7 +1332,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // loaded table may be a different table each iteration, or the same
             // table rehashed to a different lane).
             .guard_lane => {
-                if (isDynTableRoot(kinds, alloc.slots, alloc.slot_id_of_ref, ins.a)) {
+                if (isInlineGuardLane(kinds, alloc.slots, alloc.slot_id_of_ref, ins.a)) {
                     const tbreg = try refBaseReg(a, alloc, ins.a, .rax);
                     try a.cmpByteMemImm(tbreg, ArrLayout.array_base + ArrLayout.lane, @intCast(ins.aux));
                     try jccNativeExit(a, exit_labels, i, .ne); // lane changed → side-exit
@@ -3521,8 +3522,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         try a.jcc(.e, old_tail); // unarmed
         try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "frame_motion_taken"), 0);
         try a.jcc(.e, old_tail); // rows mode (no motion yet)
-        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "sibling_hop_taken"), 0);
-        try a.jcc(.ne, old_tail); // already hopped since the last motion
+        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "sibling_hop_taken"), 4);
+        try a.jcc(.ae, old_tail); // max 4 rowless sibling hops since the last motion
         // Per-slot gate byte: slot_rowless_ok[exit_instr] (layout parallel
         // to `slots`; only one-shot→one-shot sibling arms publish 1).
         try a.movRegMem32(.rcx, .rdx, @offsetOf(NativeResult, "exit_instr"));
@@ -3547,7 +3548,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         // Mark the hop window consumed, then jump straight into the
         // sibling's ordinary entry. No row, no completed/final stamps (the
         // eventual real exit stamps its own), no forced-yield check.
-        try a.movByteMemImm(.rdx, @offsetOf(NativeResult, "sibling_hop_taken"), 1);
+        try a.movzxRegMem8(.rcx, .rdx, @offsetOf(NativeResult, "sibling_hop_taken"));
+        try a.addRegImm32(.rcx, 1);
+        try a.movByteMemReg(.rdx, @offsetOf(NativeResult, "sibling_hop_taken"), .rcx);
         try a.jmpReg(.rax);
         deopt_rows_tail = old_tail;
     };
