@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–2 landed (switch off); Phases 3–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–3 landed (switch off); Phases 4–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 2 landed; region-receipt check done; switch-on moved to Phase 4, D6)
+Last updated: 2026-12-10 (Phase 3 landed: in-place carried updates and carried-home targeting)
 
 ## Implementation status
 
@@ -11,7 +11,8 @@ Tick items as they land; move whole sections to "done" once everything
 inside them is checked. Every phase lands behind `just test` and
 `just hashgate`. Phases 1–2 land behind the runtime switch
 `committed_exits` (default off), as doc 56 did, so the board and every
-digest stay identical until Phase 3 turns it on. A trace converts as a
+digest stay identical until Phase 4 turns it on (D6; Phase 3 landed
+behind it too). A trace converts as a
 whole (§6.1): until Phase 11 a trace that is not commit-eligible keeps
 its old contract, so no trace ever mixes the two.
 
@@ -161,16 +162,79 @@ its old contract, so no trace ever mixes the two.
   cases side by side. A committed page cannot be a region member yet
   (the provenance drain declines committed endpoints); Phase 4 revisits
   this when it can.
+- [x] **Phase 3 — in-place carried updates (switch off).** Commits
+  974e650 (and 384cdf8, the board's `in_place`/`kept_by` columns;
+  84af855 made the adapter allocation-failure test independent of heap
+  layout, which the allocator's new scratch buffer had shifted). As
+  built, in `nativegen_alloc.analyzeInner`'s home coalescing (win 2):
+  - **Condition (1)** blocks an update only if an entry-replay exit
+    (`opMayExitInBody && !committedExit`) is at or after it, or a
+    committed exit at or after it restores the slot from its home.
+    `carriedHomeRow` is §6.4 steps 2–3 as one predicate: a slot whose
+    record names it by its own entry load, or does not name it and is
+    live at the resume pc, is restored from the home; one dead there on
+    a maskable proto is not written. The allocator gate, the native
+    restore builder and committed-page adapters all call it, and the
+    restore builder fails closed (asserting in Safe builds) if it would
+    ever read a home an update already overwrote.
+  - **Carried-home targeting** (§6.5, `homeTarget`): any producer that
+    materializes a result (`isTransient`, not a konst, not a body
+    callout) is computed into the home when nothing reads the old value
+    at it, since the home is then as free as any register the scan hands
+    out. When the old value is an operand, only win 1's alias shapes
+    qualify: `a` (with `b` possibly the same ref), or a commutative op's
+    `b`, no `aux` read, a register home unless the op is one the
+    lowering updates in place (and not `imul` into a spilled home); a
+    float op must be two-address. A ref that updates two slots (a
+    generic `for`'s control slot and its visible copy) goes into the
+    first claimant's home and the other copies it. The first cut let
+    both claim it and left one home unwritten; two program tests caught
+    it, and a lowering test now pins the shape.
+  - **Census.** `SlotInfo.in_place` records the outcome or the first
+    condition that kept a carried slot out (exit conditions first, so
+    `op`/`operand` count only producer-blocked slots); `--jit-stats`
+    prints `in-place ordinary:`/`in-place committed:` with the reasons,
+    and the board sums them.
+
+  Tests: `interp_committed_test` (a while loop and a `for` loop update
+  every carried slot in place across the bottom loop test with the
+  switch on and none with it off; a slot whose new value precedes an
+  exit that still needs the old one stays in its home; a slot dead at
+  the exit updates in place), and `nativegen_lowering_test` (`-y` into
+  `home(x)` with the old `x` dead, `x + x`, and a producer feeding two
+  slots), each run against the oracle. Gates: `just test`; `just
+  hashgate` and `just hashgate --flag=--jit-committed-exits` 210/210 on
+  Release and Debug. Switch off, the board against Phase 2: code size
+  identical on all 70 rows and instructions identical (geomean +0.001%
+  over the 68 rows without the noisy `proc_*` pair). No carried slot of
+  an entry-replay trace goes in place: its bottom loop test is a replay
+  exit. Switch on (recorded, not gated, D6), against Phase 2 switch on:
+  geomean −1.29% instructions over 68 rows; pi_leibniz −25.8%,
+  field_hash −9.0%, loop_ring −7.4%, grid_matmul −4.9%, grid_matmul_f64
+  −5.0%, partialsums −4.1% (code −10.5%, 30 fewer `rsp` operands),
+  scimark-lu −3.8%, loop_ring_16 −3.9%, scimark-sor −3.1%, sieve_int
+  −2.5%; no row above +0.3%. Census, switch on: 242 of 456 carried
+  slots update in place (exit_pressure 67/67, 134 fewer `rsp` operands).
+  Of the rest, 205 are kept by entry-replay exits, which are traces that
+  do not commit yet (Phases 5–11 widen eligibility); `op` 3, `home_read`
+  2, `kind` 2 and `peeled` 2 account for the remainder. Targeting beyond
+  win 2's old op set added little on its own (−0.02% over step A's
+  board) but is the general rule: every producer `op` blocked before
+  (74, 65 of them exit_pressure's `% M`) now goes in. Deviation, moved
+  to Phase 4:
+  - **Adapters on a committed page read the boundary record**
+    (`exitSnapIdx` by ord), while the restore reads the exit's own
+    record. An in-place update can leave an adapter's home row stale; the
+    adapter then fails closed (`.not_held`, through `valueRow`'s
+    `live_until = store_ref - 1`) and the exit restores generically.
+    Phase 4's P-entry linking moves committed adapters to the exit's own
+    record.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
 
 ### Outstanding
 
-- [ ] **Phase 3 — in-place carried updates (switch off).** win-2 without
-  condition (1) on committed traces; carried-home targeting for any
-  producer (§6.5). Measured with the switch on; the switch itself waits
-  for Phase 4 (D6).
 - [ ] **Phase 4 — linking parity for committed traces; switch on.**
   What the anchor-entry arms gave committed traces comes back as P-entry
   linking (§6.13): the composite bridge as root linking at P == header,
@@ -180,7 +244,9 @@ its old contract, so no trace ever mixes the two.
   rewritten to §6.4's rows (with `linked_loop_done_ok` and
   `link_terminal` into a committed child), `replayLedger` accepting a
   committed row at a chain's end, and silent promotion of adapter cycles
-  out of a committed page. The switch turns on at the end of this phase,
+  out of a committed page. Moved here from Phase 3: committed-page
+  adapters read the exit's own record, not the boundary record, so an
+  in-place update never makes one fail closed. The switch turns on at the end of this phase,
   and the performance budget gates from there (§8, D6).
 - [ ] **Phase 5 — same-bytecode effects.** Guards before effects within
   a bytecode, or a post-effect snapshot (§6.8); the `own_effect` refusal

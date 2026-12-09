@@ -4,7 +4,11 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 ## JIT: in-place carried updates vs the bottom loop test (noted 2026-12-09)
 
-- [ ] **win-2 (in-place carried update) never fires on real loops.** Every
+- [x] **win-2 (in-place carried update) never fires on real loops.**
+      Done for committed traces by doc 89 Phase 3 (974e650, 2026-12-10):
+      242 of 456 board carried slots update in place with the switch on;
+      the rest sit on traces that do not commit yet, which later doc 89
+      phases take on. Every
       `while`/`for` trace tests its loop condition at the bottom (`lt`/`le` +
       `guard_true` after the updates), and win-2's condition (1) — no body
       exit after the update — exists because an ordinary (`entry_replay`)
@@ -17,6 +21,20 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
       exits resume through their exit snapshot instead of entry replay,
       the LuaJIT shape. Designed in `docs/design/89-committed-exits.md`
       (approved 2026-12-09; win-2 lands in its Phase 3).
+
+## Tests: allocation-failure sweeps and heap layout (noted 2026-12-10)
+
+- [ ] **`checkAllAllocationFailures` on the plain testing allocator can
+      flake on unrelated changes.** It requires the same allocation count
+      on every pass; code that grows a buffer in place (`ArrayList`
+      remap) allocates more or less depending on where the heap put
+      neighbouring blocks. doc 89 Phase 3's one extra scratch buffer in
+      `analyzeInner` made the adapter sweep fail with
+      `NondeterministicMemoryUsage` (fixed in 84af855 with
+      `test_alloc.NoResizeInPlace`). The other callers (`array.zig`,
+      `table.zig`, `execlog*.zig`, `debug/breakpoints_test.zig`,
+      `nativegen_factbuild_test.zig`) still pass `testing.allocator`;
+      wrap them the same way where the code under test resizes.
 
 ## Patterns (noted 2026-11-19)
 
