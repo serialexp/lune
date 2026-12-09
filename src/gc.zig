@@ -1014,6 +1014,7 @@ pub const Heap = struct {
             }
             return self.internKnown(buf[0..len], .{ .cp_len = cps, .ascii = ascii });
         }
+        try self.precheckTraceCharge(len);
         var sb = try String.Builder.init(self.gpa, len);
         defer sb.deinit(self.gpa);
         for (parts) |p| {
@@ -1047,6 +1048,16 @@ pub const Heap = struct {
             @branchHint(.unlikely);
             s.hash = self.strtabHash(s.bytes());
         }
+    }
+
+    /// Pre-build check for armed trace callouts whose final byte length is
+    /// already known: if linking a string of `len` bytes would exceed the
+    /// trace's GC headroom, refuse before allocating, copying, and hashing
+    /// `len` bytes only to discard them in `linkNew`. Sound: refusing declines
+    /// to tier-0, which finds any existing intern hit or links+collects
+    /// identically.
+    pub inline fn precheckTraceCharge(self: *Heap, len: usize) std.mem.Allocator.Error!void {
+        if (self.trace_callout and self.chargeRefused(stringUnits(len))) return error.OutOfMemory;
     }
 
     /// Whether a trace callout's charge of `units` must be refused (doc 80
@@ -2313,6 +2324,28 @@ test "doc 80 §4: internBuilt under an armed callout refuses a charge as intern 
     try testing.expect(heap.trace_charge_refused);
     try testing.expectEqual(count, heap.object_count);
     try testing.expectEqual(@as(usize, 0), heap.string_debt);
+}
+
+test "internJoin under an armed callout refuses oversized charge before allocating" {
+    const mem = @import("mem.zig");
+    var tracker = mem.TrackingAllocator.init(testing.allocator);
+    var heap = Heap.init(tracker.allocator());
+    defer heap.deinit();
+    var buf: [6 * nominal_object_bytes]u8 = undefined;
+    @memset(&buf, 'a');
+    const a = try heap.intern(&buf);
+    const b = try heap.intern("b");
+    heap.setGcTarget(heap.object_count + 8);
+    heap.trace_alloc_bound = 2;
+    heap.trace_callout = true;
+    const allocs_before = tracker.stats.alloc_count;
+    const bytes_before = tracker.stats.total_bytes;
+    const parts = [2]u64{ @intFromPtr(&a.header), @intFromPtr(&b.header) };
+    try testing.expectError(error.OutOfMemory, heap.internJoin(&parts));
+    try testing.expect(heap.trace_charge_refused);
+    // Refusal must happen BEFORE allocating String.Builder or copying bytes.
+    try testing.expectEqual(allocs_before, tracker.stats.alloc_count);
+    try testing.expectEqual(bytes_before, tracker.stats.total_bytes);
 }
 
 test "shouldCollect honours the stress knob and the threshold" {

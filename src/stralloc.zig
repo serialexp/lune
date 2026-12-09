@@ -269,6 +269,7 @@ pub fn sconcatValue(heap: *gc.Heap, a: Value, b: Value) StrResult {
         const s = heap.internKnown(buf[0..len], .{ .cp_len = pa.cp_len + pb.cp_len, .ascii = pa.ascii and pb.ascii }) catch return chargeFailure(heap);
         return .ok(&s.header);
     }
+    heap.precheckTraceCharge(len) catch return chargeFailure(heap);
     var sb = string_mod.String.Builder.init(heap.gpa, len) catch return .oom;
     defer sb.deinit(heap.gpa);
     sb.append(pa.bytes, pa.cp_len, pa.ascii);
@@ -279,6 +280,8 @@ pub fn sconcatValue(heap: *gc.Heap, a: Value, b: Value) StrResult {
 
 /// Fast `sconcat` body when native proved both operands are strings.
 pub noinline fn sconcatStrRuntime(heap: *gc.Heap, sa: *object.GcHeader, sb: *object.GcHeader) callconv(.c) StrResult {
+    if (string_mod.String.fromHeader(sa).len == 0) return .ok(sb);
+    if (string_mod.String.fromHeader(sb).len == 0) return .ok(sa);
     armCharge(heap);
     defer disarmCharge(heap);
     const parts = [2]u64{ @intFromPtr(sa), @intFromPtr(sb) };

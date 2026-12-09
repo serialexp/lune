@@ -261,6 +261,7 @@ pub fn subCore(heap: *gc.Heap, s: *const String, i_arg: i64, j_arg: i64) std.mem
 /// itself from `cp_len`.
 pub fn reverseCore(heap: *gc.Heap, s: *const String) std.mem.Allocator.Error!*String {
     const bytes = s.bytes();
+    try heap.precheckTraceCharge(bytes.len);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(heap.gpa);
     try buf.resize(heap.gpa, bytes.len);
@@ -312,6 +313,7 @@ pub fn rep2Core(heap: *gc.Heap, str: *const String, n: i64) (error{TooLarge} || 
     if (n <= 0) return heap.internKnown("", .{ .cp_len = 0, .ascii = true });
     const bytes = str.bytes();
     const total = repBytes(bytes.len, n, 0) orelse return error.TooLarge;
+    try heap.precheckTraceCharge(total);
     var buf: std.ArrayList(u8) = try .initCapacity(heap.gpa, total);
     defer buf.deinit(heap.gpa);
     const count: usize = @intCast(n);
@@ -402,6 +404,7 @@ pub fn caseCore(heap: *gc.Heap, str: *const String, comptime kind: CaseKind) std
         // append/grow discipline of the general loop was ~15% of str_manip)
         // and a straight byte map the compiler can vectorize. Result: same
         // length, same character count, still ASCII.
+        try heap.precheckTraceCharge(s.len);
         try buf.resize(heap.gpa, s.len);
         for (s, buf.items) |b, *d| d.* = switch (kind) {
             .upper => std.ascii.toUpper(b),
