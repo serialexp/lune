@@ -18,6 +18,10 @@ Columns (one row per @bench program, discovered through bench/run.py):
     snap_b    exit snapshot bytes (`--jit-stats` "exit snapshots: bytes=")
     attach    exits attachable today (`exit attach: attachable=`)
     refused   the census of refused exits, `reason:n,...` (`none` if none)
+    compile_kc  TSC kilocycles spent in native compiles, from one `--jit-stats`
+              run ("native compiles: ... cycles:"); 0 off x86-64. Compile
+              time is wall-clock-like, so compare it on a quiet machine
+              (doc 89 §8's 10% budget on the largest traces)
 
 Instructions are the number that gates (doc 89 §8); cycles are recorded for
 context. Runs from each program's own directory, like run.py and hashgate.
@@ -35,13 +39,14 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MAHINA = os.path.join(ROOT, "zig-out", "bin", "mahina")
-COLUMNS = ["name", "instr", "cycles", "code", "traces", "rsp_ops", "snap_b", "attach", "refused"]
+COLUMNS = ["name", "instr", "cycles", "code", "traces", "rsp_ops", "snap_b", "attach", "refused", "compile_kc"]
 
 COMPILED_RE = re.compile(r"^trace #\d+: compiled, (\d+) bytes of x86-64", re.MULTILINE)
 HEX_RE = re.compile(r"^  [0-9a-f]{4,}: ((?:[0-9a-f]{2} ?)+)$")
 RSP_MEM_RE = re.compile(r"\(%rsp\)|\(%rsp,")
 SNAP_RE = re.compile(r"exit snapshots:\s+traces=\d+ snaps=\d+ slots=\d+ bytes=(\d+)")
 ATTACH_RE = re.compile(r"exit attach:\s+attachable=(\d+) .*?refused: (.*)$", re.MULTILINE)
+COMPILE_RE = re.compile(r"native compiles:\s+\d+ \(bails: \d+; cycles: (\d+)\)")
 
 
 def _load_bench_runner():
@@ -108,6 +113,7 @@ def measure(mahina, bench, reps):
     stats = run_text(mahina, bench, ["--jit-native", "--jit-stats"])
     snap = SNAP_RE.search(stats)
     att = ATTACH_RE.search(stats)
+    comp = COMPILE_RE.search(stats)
     refused = "none"
     if att and att.group(2).strip() != "none":
         refused = ",".join(p.replace("=", ":") for p in att.group(2).split())
@@ -116,6 +122,7 @@ def measure(mahina, bench, reps):
         "code": sum(sizes), "traces": len(sizes), "rsp_ops": rsp_ops,
         "snap_b": int(snap.group(1)) if snap else 0,
         "attach": int(att.group(1)) if att else 0, "refused": refused,
+        "compile_kc": int(comp.group(1)) // 1000 if comp else 0,
     }
 
 
@@ -140,11 +147,18 @@ def pct(a, b):
     return (b - a) / a * 100.0 if a else 0.0
 
 
+def compile_delta(b, w):
+    """The compile-time delta, or n/a when a board predates the column."""
+    if "compile_kc" not in b or "compile_kc" not in w:
+        return "n/a"
+    return f"{pct(int(b['compile_kc']), int(w['compile_kc'])):+.1f}"
+
+
 def compare(base_path, new_path):
     base, new = read_tsv(base_path), read_tsv(new_path)
     names = [n for n in base if n in new]
     logs = []
-    print(f"{'program':<24} {'instr%':>8} {'cycles%':>8} {'code%':>7} {'rsp_ops':>9} {'snap_b%':>8}")
+    print(f"{'program':<24} {'instr%':>8} {'cycles%':>8} {'code%':>7} {'rsp_ops':>9} {'snap_b%':>8} {'compile%':>9}")
     for n in names:
         b, w = base[n], new[n]
         di = pct(int(b["instr"]), int(w["instr"]))
@@ -152,7 +166,7 @@ def compare(base_path, new_path):
         print(f"{n:<24} {di:>+8.2f} {pct(int(b['cycles']), int(w['cycles'])):>+8.2f} "
               f"{pct(int(b['code']), int(w['code'])):>+7.1f} "
               f"{int(w['rsp_ops']) - int(b['rsp_ops']):>+9d} "
-              f"{pct(int(b['snap_b']), int(w['snap_b'])):>+8.1f}")
+              f"{pct(int(b['snap_b']), int(w['snap_b'])):>+8.1f} {compile_delta(b, w):>9}")
     for n in base:
         if n not in new:
             print(f"{n:<24} missing from {new_path}")

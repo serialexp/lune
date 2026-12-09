@@ -204,3 +204,35 @@ test "doc 89 §6.10: a committed trace round-trips its mode, every resume pc and
         \\print(s)
     , "112840\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
+
+test "doc 89 Phase 1: the compile counter counts each native verdict once" {
+    // `nativeFor` compiles a trace at most once and memoizes the verdict, so
+    // every compile attempt left a trace with one, and every bail an
+    // `.unsupported` verdict. (Retired traces would break the equality;
+    // this program retires none.)
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            var verdicts: u64 = 0;
+            var bails: u64 = 0;
+            for (vm.trace.registry.cache.items) |t| switch (t.native) {
+                .unattempted => {},
+                .compiled => verdicts += 1,
+                .unsupported => {
+                    verdicts += 1;
+                    bails += 1;
+                },
+            };
+            try testing.expectEqual(verdicts, vm.trace.native_compiles);
+            try testing.expectEqual(bails, vm.trace.native_compile_bails);
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux)
+                try testing.expect(vm.trace.native_compiles - vm.trace.native_compile_bails > 0);
+        }
+    };
+    try expectProgramTuned(
+        \\local s = 0
+        \\for j = 1, 30 do
+        \\  for i = 1, j do s = s + i * j end
+        \\end
+        \\print(s)
+    , "112840\n", .{ .inspect = Inspect.run });
+}

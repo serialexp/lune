@@ -3897,7 +3897,14 @@ pub fn nativeFor(self: *TraceState, t: *Trace) ?*const nativegen.CompiledTrace {
         .unsupported => return null,
         .unattempted => {
             const opts: nativegen.CompileOpts = .{ .exit_side = self.exitSideNative() };
-            if (nativegen.compileIntoWith(self.gpa, &self.registry.mcode_arena, &t.code, t.id, self.registry.native_seed_ctx, self.exec_heap, opts)) |ct| {
+            // Doc 89 Phase 1: the compile-time counter (`--jit-stats`
+            // "native compiles"). Diagnostic only; nothing reads it back.
+            const compile_start = trace_mod.readCycles();
+            const compiled = nativegen.compileIntoWith(self.gpa, &self.registry.mcode_arena, &t.code, t.id, self.registry.native_seed_ctx, self.exec_heap, opts);
+            self.native_compiles +%= 1;
+            self.native_compile_cycles +|= trace_mod.cycleDelta(trace_mod.readCycles(), compile_start);
+            if (compiled == null) self.native_compile_bails +%= 1;
+            if (compiled) |ct| {
                 t.native = .{ .compiled = ct };
                 // Doc 56 Phase 4: exits that became wanted or attached before
                 // this page existed (on tier-1a) get their adapters now. A

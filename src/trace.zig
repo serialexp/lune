@@ -924,7 +924,7 @@ pub const AnchorCoverage = struct {
 /// `rdtscp`/`cpuid` fences (too slow for a per-back-edge hook). Returns 0 on
 /// non-x86_64 (e.g. the wasm VM), which makes every cycle delta 0 → the report shows
 /// n/a time rather than garbage. Diagnostic only: the value is gated on
-/// `config.coverage`, lives solely in the stderr/report path, and never feeds
+/// `config.coverage` (or times a cold native compile), lives solely in the stderr/report path, and never feeds
 /// tiering, hot-counts, snapshots, replay, or program output — so its inherent
 /// nondeterminism can't leak into anything observable (docs/design/02).
 pub inline fn readCycles() u64 {
@@ -1323,6 +1323,13 @@ pub const TraceState = struct {
     /// that says native trace bodies are still being entered *through the
     /// dispatcher*, which is exactly the post-blackout state R2-4 describes.
     native_entries: u64 = 0,
+    /// Doc 89 Phase 1: native compilations attempted (`nativeFor`'s one
+    /// lazy compile per trace), how many bailed to tier-1a, and the TSC
+    /// cycles they took in all (0 off x86-64). The compile-time budget of
+    /// doc 89 §8 reads them; diagnostic only — no tiering path does.
+    native_compiles: u64 = 0,
+    native_compile_bails: u64 = 0,
+    native_compile_cycles: u64 = 0,
     /// `for_prep` first trips handed to their loop's live `.jfor_loop` slot
     /// (`Vm.patchedForEntry`, LuaJIT's JFORI) instead of the discovery walk.
     /// Diagnostic/test only — no tiering path reads it.
@@ -5217,6 +5224,7 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
     try w.writeAll("mahina: JIT stats\n");
     try w.writeAll("  event counters:\n");
     try w.print("    trace entries:        {d} (native bodies: {d})\n", .{ ts.entries, ts.native_entries });
+    try w.print("    native compiles:      {d} (bails: {d}; cycles: {d})\n", .{ ts.native_compiles, ts.native_compile_bails, ts.native_compile_cycles });
     try w.print("    for_prep patched:     {d} (first trips through the loop's patched entry)\n", .{ts.for_prep_patched});
     try w.print("    self-call pushes:     {d} (doc 44 D11 native descents)\n", .{ts.self_call_pushes});
     try w.print("    self-ret pops:        {d} (doc 44 D12c native unwinds)\n", .{ts.self_ret_pops});
