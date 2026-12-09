@@ -425,6 +425,37 @@ test "doc 56 attach: the resume pc must not be a loop header and must reach a ba
     try testing.expectEqual(Verdict.resume_header, try verdict(&f, E_LATE));
 }
 
+test "doc 89 Phase 4b: rule 8 scans a resume pc inside the anchor loop to the loop's own closer" {
+    // `for` loop headed at pc 1 whose body is 300 bytecodes long: pc 0 is
+    // the `for_prep`, pc 301 the `for_loop` back to pc 1, pc 302 the `ret`.
+    const len = 303;
+    const code = try testing.allocator.alloc(Instr, len);
+    defer testing.allocator.free(code);
+    code[0] = Instr.opAx(.for_prep, 0, 300);
+    for (code[1..301]) |*ins| ins.* = Instr.opABC(.add, 5, 5, 3);
+    code[301] = Instr.opAx(.for_loop, 0, -301);
+    code[302] = Instr.opAB(.ret, 0, 1);
+    var proto: bytecode.Proto = .{ .code = code, .name = "long-body", .id = PROTO_ID };
+    try testing.expectEqual(@as(u32, 301), bytecode.loopExtentFor(&proto, 1).?.end);
+    // 296 bytecodes before the closer: past the old flat 128-bytecode scan,
+    // still inside the loop, so the continuation closes at its back-edge.
+    try testing.expect(attach.continuationReachesEnclosingBackEdge(&proto, 5, 1));
+    try testing.expect(attach.continuationReachesEnclosingBackEdge(&proto, 300, 1));
+    // A `ret` between the resume pc and the closer still refuses it.
+    code[200] = Instr.opAB(.ret, 0, 1);
+    try testing.expect(!attach.continuationReachesEnclosingBackEdge(&proto, 5, 1));
+    try testing.expect(attach.continuationReachesEnclosingBackEdge(&proto, 201, 1));
+    code[200] = Instr.opABC(.add, 5, 5, 3);
+    // Outside the anchor loop the flat bound still applies: the `ret` past
+    // the closer is all a continuation from there meets.
+    try testing.expect(!attach.continuationReachesEnclosingBackEdge(&proto, 302, 1));
+    // Without a loop extent at the anchor (pc 0 is no loop entry once it is
+    // not a `for_prep`), a start 296 bytecodes back stays out of reach.
+    code[0] = Instr.opABC(.add, 3, 3, 3);
+    try testing.expect(!attach.continuationReachesEnclosingBackEdge(&proto, 5, 1));
+    try testing.expect(attach.continuationReachesEnclosingBackEdge(&proto, 200, 1));
+}
+
 test "doc 56 attach: the resume pc must not be the consumer half of a multret pair" {
     var f: Fixture = .{};
     f.init();

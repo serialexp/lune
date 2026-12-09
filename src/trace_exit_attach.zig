@@ -541,8 +541,21 @@ fn isLoopHeader(proto: *const Proto, p: u32, headers: ?[]const u8) bool {
 /// an enclosing loop's back-edge (one whose target is at or before
 /// `inner_anchor`) within a bounded forward scan. Shared by the loop-done
 /// continuation arm (`trace_link.maybeArmContinuation`) and rule 8.
+///
+/// The scan covers 128 bytecodes, or, when `start_pc` lies inside the
+/// loop headed at `inner_anchor`, up to that loop's own closer, whichever
+/// reaches further. A mid-body exit's continuation runs to the end of
+/// its own loop however long the body is (LuaJIT records a side trace
+/// until it meets a trace start, with no distance bound), and the old flat
+/// 128 refused every exit more than 128 bytecodes before the back-edge
+/// (doc 89 Phase 4b: exit_pressure's first 50 of 64 branch exits). The
+/// extent lookup is O(1), and the scan stays bounded by the loop's length.
 pub fn continuationReachesEnclosingBackEdge(proto: *const Proto, start_pc: u32, inner_anchor: u32) bool {
-    const scan_limit: usize = @min(proto.code.len, @as(usize, @intCast(start_pc)) + 128);
+    var scan_limit: usize = @min(proto.code.len, @as(usize, @intCast(start_pc)) + 128);
+    if (bytecode.loopExtentFor(proto, inner_anchor)) |ext| {
+        if (start_pc >= ext.start and start_pc <= ext.end)
+            scan_limit = @max(scan_limit, @as(usize, ext.end) + 1);
+    }
     var pc: usize = @intCast(start_pc);
     while (pc < scan_limit) : (pc += 1) {
         const ins = proto.code[pc];
