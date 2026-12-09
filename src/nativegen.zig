@@ -3264,12 +3264,15 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // resolves directly to `shared_exit`.
     var linked_loop_done_ok = true;
     // Doc 89 §6.2: a committed page's exits with work past the iteration
-    // start share one tail into the restore trampoline. The linked
-    // loop-done branch is not emitted on a committed page (doc 89 Phase 4
-    // owns its committed form), so no linked loop-done chain may target it.
+    // start share one tail into the restore trampoline. A committed page
+    // emits no linked loop-done branch: a loop-done guard whose record does
+    // work restores it and ends the burst with a terminal `.committed` row,
+    // which `replayLedger` consumes (Phase 4b), so a linked entry into the
+    // page stays sound. A loop-done guard merged to the iteration start
+    // (§6.6) is an ordinary loop-done deopt, which a linked fusion cannot
+    // model: the branch below then clears `linked_loop_done_ok`.
     const committed_tail: ?x64.Label = if (restore_tail != null) try a.label() else null;
     var committed_stubs: usize = 0;
-    if (t.deopt_mode == .committed) linked_loop_done_ok = false;
     for (exit_labels, 0..) |maybe_l, ei| {
         if (maybe_l) |l| {
             // Home coalescing orders in-place carried updates after every

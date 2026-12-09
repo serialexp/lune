@@ -245,6 +245,21 @@ pub inline fn accountLedgerRow(self: *TraceState, t: *Trace, completed: usize, e
     }
 }
 
+/// Doc 89 §6.7: the selection receipt of a committed exit whose region
+/// receipt is already accounted (`region_consumed`). Iteration coverage
+/// counts whole laps; the thrash machine also counts the failing
+/// iteration's committed `work`, so a mid-iteration exit after a partial
+/// iteration is productive. Shared by the direct consumer
+/// (`onCommittedExitReceipt`) and `replayLedger`'s committed row.
+pub inline fn accountCommittedLedgerRow(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, work: u32, region_consumed: bool) void {
+    self.accountTraceRun(t, completed);
+    if (!region_consumed) {
+        self.accountLegacyThrash(t, completed + @intFromBool(work > 0), exit_instr, .entered);
+    } else {
+        accountCandidateCharge(t, .entered);
+    }
+}
+
 pub inline fn accountCandidateCharge(t: *Trace, charge_kind: ChargeKind) void {
     switch (charge_kind) {
         .entered => t.consec_refusals = 0,
@@ -920,7 +935,9 @@ noinline fn drainProvenanceArmsScan(self: *TraceState) void {
         // `parent.native` inspection, and with no compile-on-demand: precise
         // traces are excluded from the chain selectors and burst grammar, so
         // nothing needs the child page this edge would have compiled.
-        if (parent.code.deopt_mode != .entry_replay or child.code.deopt_mode != .entry_replay) {
+        // Doc 89 Phase 4b: a committed child is armable (`arm`); a
+        // committed parent is not yet.
+        if (parent.code.deopt_mode != .entry_replay or child.code.deopt_mode == .precise) {
             self.dbg("provenance-drain: t={d} ei={d} decline: precise/committed endpoint (edge deleted)", .{ edge.parent_id, edge.exit_instr });
             _ = self.provenance_edges.swapRemove(i);
             continue;

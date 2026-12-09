@@ -7953,6 +7953,15 @@ pub const Vm = struct {
                 wctx.dead.retire(&self.trace);
                 return d;
             }
+            // Doc 89 Phase 4b: a silent burst that ended in a committed
+            // root's exit; as the ledger branch below.
+            if (result.exit_reason == .committed) {
+                wctx.dead.retire(&self.trace);
+                if (mode == .full and self.runFastPath()) {
+                    return .{ .switch_mode_at = pc };
+                }
+                return .{ .resume_tier0 = pc };
+            }
             const armed_side = self.trace.consumeSideTraceWantAtResume(proto, @intCast(pc));
             const armed_cont = !armed_side and self.maybeArmContinuationAfterDispatcherBurst(result, proto, @intCast(pc));
             const armed_glue = !armed_side and !armed_cont and self.maybeArmGlueAfterDispatcherBurst(result, proto, safe_to_arm);
@@ -8527,11 +8536,12 @@ pub const Vm = struct {
         // which doc 56's `.exit_side` flow above serves it), and its receipt
         // charges completed iterations plus the exit's work (§6.7).
         // Doc 89 §6.2 (Phase 2): natively, the page's exit tail appended
-        // its one `.committed` row and `restoreExit` wrote the record. A
-        // committed page arms only its exit adapters, whose children are
-        // `entry_replay`, and nothing arms into one until Phase 4: a
-        // committed row is always the first and only row of its ledger.
-        if (result.exit_reason == .committed) {
+        // its `.committed` row and `restoreExit` wrote the record. This arm
+        // owns the entered trace's own exit (the only row). Since Phase 4b
+        // an armed link can fuse into a committed root, so a longer ledger
+        // ending in a committed row replays its prefix through
+        // `driveDispatcherLedger` below.
+        if (result.exit_reason == .committed and (!ran_native or result.ledger_len <= 1)) {
             std.debug.assert(final == ct);
             if (ran_native) {
                 std.debug.assert(result.ledger_len == 1);
@@ -8732,6 +8742,16 @@ pub const Vm = struct {
                 const d = self.consumeExitSideTerminal(mode, es, proto, regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
                 return d;
+            }
+            // Doc 89 Phase 4b: the span ended in a committed root's exit,
+            // mid-iteration at its record's pc. Exactly the direct
+            // committed arm's steering: no anchor-keyed arming.
+            if (result.exit_reason == .committed) {
+                wctx.dead.retire(&self.trace);
+                if (mode == .full and self.runFastPath()) {
+                    return .{ .switch_mode_at = pc };
+                }
+                return .{ .resume_tier0 = pc };
             }
             // Side-trace precision: if this burst's terminal
             // crossed the hotguard threshold, arm the recording

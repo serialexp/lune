@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1 landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4a landed: exits before the iteration's first snapshot point resume at the iteration start, §6.6, D7)
+Last updated: 2026-12-10 (Phase 4b-1 landed: arms into committed traces; rule 8's scan and region-topology liveness fixed on the way)
 
 ## Implementation status
 
@@ -259,6 +259,65 @@ its old contract, so no trace ever mixes the two.
   on rows with merged exits (grid_matmul 15.8 → 21.3 KB, off 49.8 KB):
   a merged exit carries the ordinary stub (bridge candidate, silent
   site), which serves the anchor-entry arms Phase 4b lets it take.
+- [x] **Phase 4b-1 — arms into committed traces (§6.13).** Commits
+  32fb15f, f307e57 and the Phase 4b-1 commit. Every arm whose child is
+  committed is legal: a committed child's entry is an ordinary
+  anchor entry, and whatever it exits through is its own contract.
+  `arm` refuses only precise children (and anchor-entry arms out of a
+  committed parent, as before), `exitSideTarget` accepts a committed
+  loop root, and a committed page may take the linked loop-done branch
+  when every loop-done guard restores its own record
+  (`linked_loop_done_ok`; a merged loop-done guard still clears it).
+  `replayLedger` accepts a committed row as a span's last row: it
+  checks the row's static contract (owner committed, own record,
+  `work > 0`), resumes at the record's pc and charges it as
+  `consumeCommittedExit` does (`accountCommittedLedgerRow`, shared with
+  the direct consumer), hotness (`noteTakenExit`) included. The charge
+  sits in the walk, not in a driver, because the row is always last and
+  always returns: the first cut charged it in `driveDispatcherLedger`
+  only, and exits reached through `driveChain`'s seed spans never got
+  hot. `driveChain`'s hop-0 sends a 2-row `.link` span ending in a
+  committed root to `driveSeedLedger`; the dispatcher's direct committed
+  arm takes only one-row results, and a fused committed result skips
+  the anchor-keyed side/cont/glue arming. The provenance drain deletes
+  an edge only for an entry-replay parent with a non-precise child.
+  `--jit-stats` prints `exits=N (fused F)`. Two pre-existing defects
+  surfaced on exit_pressure and were fixed on the way:
+  - **Rule 8's flat 128-bytecode scan** (f307e57). A resume pc more
+    than 128 bytecodes before its loop's back-edge was refused
+    `no_back_edge`, so 50 of exit_pressure's 64 branch exits could never
+    grow a child at P; with entry replay their prime-side siblings had
+    hidden it. A start inside the anchor's loop now scans to that loop's
+    closer.
+  - **Region-topology liveness** (32fb15f) asked the parent trace per
+    live slot per edge per round; with 67 traces it took 76% of
+    exit_pressure. It now runs on per-edge emission bitsets.
+
+  Tests: `interp_committed_test` (a continuation links into a committed
+  root, and the fused committed exit is taken natively; a committed
+  parent still takes no anchor-entry arm) and `trace_exit_attach_test`
+  (rule 8 at a 300-bytecode body). Gates: `just test`; both hashgates
+  210/210 on Release and Debug. Board, switch on, against Phase 4a
+  switch on: geomean −15.0% instructions; resident_many −86.7%,
+  resident_phase −87.4%, resident_alternate −89.4%, nsieve-bit-fp
+  −67.7%, scimark-fft −62.1%, records −41.5%, globals −39.4%,
+  nsieve-bit −38.1%, nsieve −34.1%, sieve_int −33.0%,
+  while_shortcircuit_probe −29.9%. exit_pressure is −19.4% against the
+  arms alone, which first cost it +16.9% (its 21 children linked back
+  into the committed root, but its 43 other hot exits could not attach
+  until rule 8's scan was fixed). Switch on against switch off: +9.46% geomean (Phase 4a:
+  +28.8%). Rows still above off: scimark-sparse +348.5%, loop_ring_16
+  +210.2%, scimark-fft +169.1%, nsieve +146.1%, sieve_int +125.9%,
+  nsieve-bit +93.4%, loop_ring +81.4%, nsieve-bit-fp +71.5%,
+  scimark-lu +48.7%, globals +17.7%, resident_alternate +15.8%,
+  scimark-sor +13.7%. resident_alternate's remainder, and nsieve's
+  `t2 ei19`, is the committed loop-done exit with no link (switch off
+  links it `loop_done_linked` into glue). Switch off, the scan fix
+  moves exit_pressure +4.8% instructions (3 → 67 traces, code
+  335 → 3,659 KB, snapshots 31 → 1,014 KB, compile 5.2 → 59 M cycles)
+  and leaves every other row within ±0.8% (geomean −0.04%): its 64
+  hot exits now each get a side trace, as LuaJIT's would, and code per
+  trace halves (112 → 55 KB).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -266,10 +325,13 @@ its old contract, so no trace ever mixes the two.
 ### Outstanding
 
 - [ ] **Phase 4 — linking parity for committed traces; switch on.**
-  4a (merged snapshots) landed above. Next, 4b: a committed parent's
-  merged exits take the anchor-entry arms (sibling handoff, ordinary
-  guard, region bridge) an entry-replay trace's exits take, and arms into
-  a committed child need `replayLedger` to accept its committed row.
+  4a (merged snapshots) and 4b-1 (arms into committed traces) landed
+  above. Next: a committed loop-done exit links to its post-loop code
+  (glue arms into committed roots too; `maybeArmGlueAfterDispatcherBurst`
+  reacts only to `.deopt`/`.loop_done_linked` rows, and
+  `armGlueTerminalLink` refuses committed targets), and a committed
+  parent's merged exits take the anchor-entry arms (sibling handoff,
+  ordinary guard, region bridge) an entry-replay trace's exits take.
   What the anchor-entry arms gave committed traces comes back as P-entry
   linking (§6.13): the composite bridge as root linking at P == header,
   the dispatcher sibling trial on P-state. The legacy taken-exit route,

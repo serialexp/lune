@@ -428,10 +428,11 @@ test "doc 89 §6.13: a committed page's exit adapter is armed and fuses into its
     , "1503000000\t4501500.5\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
 
-test "doc 89 §6.13: a committed page takes no arm that enters at the anchor" {
-    // The arm funnel refuses every anchor-entry kind with a committed source
-    // or child; frame transitions (`ret_cont`, `call_head`) and a committed
+test "doc 89 §6.13: a committed parent takes no arm that enters at the anchor" {
+    // The arm funnel refuses every anchor-entry kind out of a committed
+    // page; frame transitions (`ret_cont`, `call_head`) and a committed
     // page's exit adapter (`expectRestoredAndAdapted`) are P-entry arms.
+    // Arms INTO a committed page are Phase 4b's (the next test).
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             try expectNativeRestored(vm, mode);
@@ -449,9 +450,6 @@ test "doc 89 §6.13: a committed page takes no arm that enters at the anchor" {
                         try testing.expect(!try trace_link.armNativeLink(&vm.trace, p, @intCast(ei), c, kind));
                         checked += 1;
                     };
-                    for (0..c.code.instrs.len) |ei| for (kinds) |kind| {
-                        try testing.expect(!try trace_link.armNativeLink(&vm.trace, c, @intCast(ei), p, kind));
-                    };
                 }
             }
             try testing.expect(checked > 0);
@@ -466,6 +464,40 @@ test "doc 89 §6.13: a committed page takes no arm that enters at the anchor" {
         \\end
         \\print(s, c)
     , "27090\t900\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
+
+test "doc 89 §6.13 (Phase 4b): a continuation links into a committed root" {
+    // The loop root commits; its branch exit grows an exit-side
+    // continuation that ends in a `.link` back to the root. Phase 4b arms
+    // that `.link` into the committed root, so a span fuses through it and
+    // ends in the root's committed loop-done row, which `replayLedger`
+    // consumes. Before 4b every iteration after the branch paid a ledger
+    // walk and a tier-0 lap.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            const ts = &vm.trace;
+            testing.expect(ts.committed_exits_fused > 0 and ts.native_link_arms > 0) catch |e| {
+                std.debug.print("committed exits={d} fused={d} link arms={d}\n", .{ ts.committed_exits, ts.committed_exits_fused, ts.native_link_arms });
+                return e;
+            };
+        }
+    };
+    try expectProgramTuned(
+        \\local function f(a)
+        \\  local s = 0
+        \\  for i = 1, #a do
+        \\    local v = a[i]
+        \\    if v % 2 == 0 then s = s + v else s = s + 1 end
+        \\  end
+        \\  return s
+        \\end
+        \\local a = {}
+        \\for i = 1, 40 do a[i] = i end
+        \\local total = 0
+        \\for r = 1, 300 do total = total + f(a) end
+        \\print(total)
+    , "132000\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
 
 test "doc 89: with the switch off no trace is committed and no exit names a record" {

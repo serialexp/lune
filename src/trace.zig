@@ -1374,6 +1374,10 @@ pub const TraceState = struct {
     /// `precise_resumes`, the witness that the path fired (outputs alone
     /// cannot tell it from entry replay). No tiering path reads it.
     committed_exits: u64 = 0,
+    /// Doc 89 Phase 4b diagnostic: the subset of `committed_exits` that
+    /// ended a fused span (an armed link entered the committed root, and
+    /// `replayLedger` consumed its terminal row). No tiering path reads it.
+    committed_exits_fused: u64 = 0,
     /// Doc 63 §5.9 diagnostic: traces retired because a `guard_native` exit
     /// found its native over the disturb threshold. No tiering path reads it.
     host_blacklists: u64 = 0,
@@ -3125,15 +3129,11 @@ pub const TraceState = struct {
     /// (`accountTraceRun`) and region work count only whole iterations.
     pub fn onCommittedExitReceipt(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, work: u32) void {
         std.debug.assert(t.code.deopt_mode == .committed and exit_instr < t.code.instrs.len);
-        self.accountTraceRun(t, completed);
         const key: ExitKey = .{ .trace_id = t.id, .exit_instr = exit_instr };
         const region_live = self.region_policy.regionContext() != null and
             !self.region_policy.receiptsInert();
-        if (region_live and self.accountRegionProfit(key, completed, .deferred)) {
-            accountCandidateCharge(t, .entered);
-            return;
-        }
-        self.accountLegacyThrash(t, completed + @intFromBool(work > 0), exit_instr, .entered);
+        const consumed = region_live and self.accountRegionProfit(key, completed, .deferred);
+        self.accountCommittedLedgerRow(t, completed, exit_instr, work, consumed);
     }
 
     /// Remove `anchor`'s dispatch gate (doc 31 D2 clear-on-productive).
@@ -3245,6 +3245,7 @@ pub const TraceState = struct {
     // forwarding decls keep every `self.foo(...)` / `TraceState.Foo` spelling working.
     pub const accountLegacyThrash = trace_regionops_mod.accountLegacyThrash;
     pub const accountLedgerRow = trace_regionops_mod.accountLedgerRow;
+    pub const accountCommittedLedgerRow = trace_regionops_mod.accountCommittedLedgerRow;
     pub const accountCandidateCharge = trace_regionops_mod.accountCandidateCharge;
     pub const accountLedgerRowsBulk = trace_regionops_mod.accountLedgerRowsBulk;
     pub const flushRegionWindow = trace_regionops_mod.flushRegionWindow;
@@ -5438,7 +5439,7 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
                 },
                 .precise => {},
             };
-            try w.print("    committed:            traces={d}/{d} exits={d} entry-merged={d}/{d}; refused:", .{ n_committed, n_committed + n_ordinary, ts.committed_exits, n_merged, n_sites });
+            try w.print("    committed:            traces={d}/{d} exits={d} (fused {d}) entry-merged={d}/{d}; refused:", .{ n_committed, n_committed + n_ordinary, ts.committed_exits, ts.committed_exits_fused, n_merged, n_sites });
             var any_commit_refused = false;
             for (std.enums.values(exit_attach.CommitRefusal)) |why| {
                 if (by_refusal.get(why) == 0) continue;

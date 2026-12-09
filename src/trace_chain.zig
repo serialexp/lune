@@ -23,6 +23,7 @@ const trace_exec = @import("trace_exec.zig");
 const jitdbg = @import("jitdbg.zig");
 const function = @import("function.zig");
 const native_physical = @import("trace_native_registry.zig");
+const trace_exit_attach = @import("trace_exit_attach.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
 
@@ -438,7 +439,12 @@ pub fn driveChain(
             // scalar seam's model.
             const nonlink_headed = sresult.ledger_len >= 2 and
                 self.ledger_scratch[0].kind != .link_terminal;
-            if (sresult.ledger_len > 2 or nonlink_headed) {
+            // Doc 89 Phase 4b: a `.link` that fused into a committed root.
+            // Call A runs only entry-replay inners (its scalar grammar
+            // consumes their exits), so even the 2-row `[C.link, I.x]`
+            // shape is replay-owned when `I` is committed.
+            const fused_committed = sresult.ledger_len >= 2 and fusedIntoCommitted(self, sresult);
+            if (sresult.ledger_len > 2 or nonlink_headed or fused_committed) {
                 if (safe_to_arm and materialization == .ordinary_header and
                     self.stubEnterable(sct, .ordinary, proto) and
                     self.isSourceBranchGuardExit(failed, exit_instr))
@@ -2103,9 +2109,9 @@ pub fn replayLedgerFrom(
             // Doc 45 D6: precise exits are always terminal — never armed,
             // never fused, never chain members.
             .precise_deopt, .precise_error => @panic("replayLedger: precise row in a chain ledger"),
-            // Doc 89 §6.2: a committed exit returns to the runtime through no
-            // slot, and nothing chains into a committed page until Phase 4.
-            .committed => @panic("replayLedger: committed row in a chain ledger"),
+            // Doc 89 §6.7: the owner's completed laps. The failing iteration's
+            // committed work is progress for the thrash machine only.
+            .committed => local,
             // Doc 77: the laps the back-edge committed before it saw the
             // request, like a deopt's.
             .interrupt => local,
@@ -2192,9 +2198,45 @@ pub fn replayLedgerFrom(
             // Doc 45 D6: precise exits are always terminal and never armed —
             // this row kind cannot reach a chain ledger.
             .precise_deopt, .precise_error => @panic("replayLedger: precise row in a chain ledger"),
-            // Doc 89 §6.2: a committed exit is terminal and a committed page
-            // is never a chain member until Phase 4.
-            .committed => @panic("replayLedger: committed row in a chain ledger"),
+            // Doc 89 §6.13 (Phase 4b): a committed root entered through an
+            // armed link (`.link_terminal`, a sibling handoff, a bridge or an
+            // exit-side route) failed a guard whose record does work past the
+            // iteration start. Its tail restored that record and left through
+            // `shared_exit`, so the row is always the last; the slab is
+            // coherent at the record's resume pc `P`, mid-iteration. The
+            // direct consumer's accounting (`consumeCommittedExit`) applies,
+            // hotness included. The row is charged here rather than by the
+            // ledger driver (`noteDispatcherLedgerTerminal`): it is always the
+            // last row and its arm always returns, so the walk visits it
+            // exactly once whichever driver runs it — dispatcher, silent
+            // drain, hop-0 seed span or burst core. Charging only in the
+            // dispatcher driver left exits reached through seed and burst
+            // spans cold forever (exit_pressure: 16k fused committed exits,
+            // none ever wanted).
+            .committed => {
+                if (!(is_last and e.reason == .committed and e.outcome == .normal and
+                    owner.code.deopt_mode == .committed and e.exit < owner.code.instrs.len))
+                    @panic("replayLedger: committed row violates its static contract");
+                const snap = owner.code.instrs[e.exit].snap;
+                if (snap == 0 or snap > owner.code.exit_snapshots.len)
+                    @panic("replayLedger: committed row names an exit without its own record");
+                const work = trace_exit_attach.exitWork(&owner.code, e.exit);
+                if (work == 0)
+                    @panic("replayLedger: committed row names an exit with no work past the iteration start");
+                const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
+                self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} work={d}", .{ owner.id, e.exit, snap, p, local, work });
+                self.committed_exits +|= 1;
+                self.committed_exits_fused +|= 1;
+                self.accountCommittedLedgerRow(owner, local, e.exit, work, region_consumed);
+                if (!isLoopDoneGuardIndex(owner, e.exit))
+                    self.noteTakenExit(owner, e.exit, local, if (self.exitSideNative()) .native_direct else .legacy);
+                linked_completed.* += local;
+                resume_pc.* = p;
+                return .{ .return_result = .{
+                    .completed = linked_completed.*,
+                    .resume_pc = p,
+                } };
+            },
             .exit_side => {
                 // Doc 56 Phase 5: an exit adapter made the slab coherent at
                 // the exit's resume pc `P`, wrote this row, and then jumped
@@ -3629,6 +3671,19 @@ pub fn driveBurstCore(
     return .{ .completed = 0, .resume_pc = resume_pc };
 }
 
+/// Doc 89 Phase 4b: whether `row`'s owner is a committed trace.
+fn committedOwner(self: *const TraceState, row: trace_exec.LedgerEntry) bool {
+    const owner = self.traceById(row.id) orelse return false;
+    return owner.code.deopt_mode == .committed;
+}
+
+/// Doc 89 Phase 4b: whether a fused native run ended in a committed root
+/// (an armed link entered one). Only `replayLedger` consumes such a span.
+fn fusedIntoCommitted(self: *const TraceState, r: trace_exec.ExecResult) bool {
+    if (r.ledger_len < 2) return false;
+    return committedOwner(self, self.ledger_scratch[r.ledger_len - 1]);
+}
+
 /// 2.3c-2d D2b-ii: the dispatcher's direct-native-entry ledger drain. When a
 /// dispatcher native entry at `seed` (an ordinarily-dispatched trace — e.g. the
 /// nsieve skip trace) fuses forward through an armed slot, its `NativeResult`
@@ -3653,6 +3708,8 @@ pub fn noteDispatcherLedgerTerminal(
     const term = entries[entries.len - 1];
     const prev_cum = if (entries.len >= 2) entries[entries.len - 2].cum else first_prev_cum;
     const term_local = term.cum -| prev_cum;
+    // A committed terminal (doc 89 Phase 4b) is charged by `replayLedger`'s
+    // committed arm, which every driver reaches; it is not a `.deopt` row.
     if (term.kind != .deopt or term.reason != .normal or term.outcome != .normal) return;
     const owner = self.traceById(term.id) orelse return;
     self.noteSiblingTerminal(owner, term.exit);
@@ -3944,7 +4001,9 @@ pub fn driveSeedLedger(
         @panic("driveSeedLedger: first entry does not belong to the seed");
     switch (e0.kind) {
         .link_terminal => {
-            if (entries.len < 3)
+            // Two rows only when the `.link` fused into a committed root
+            // (`fusedIntoCommitted`); otherwise the scalar seam owns them.
+            if (entries.len < 2 or (entries.len == 2 and !committedOwner(self, entries[1])))
                 @panic("driveSeedLedger: expected a deep (>2-entry) hop-0 ledger");
             if (!(seed.code.instrs.len != 0 and seed.code.instrs[seed.code.instrs.len - 1].op == .link))
                 @panic("driveSeedLedger: seed does not end in .link");

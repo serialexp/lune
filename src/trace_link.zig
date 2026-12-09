@@ -880,7 +880,9 @@ pub fn exitSideTarget(parent: *const Trace, exit_instr: u32, child: *const Trace
     }
     const h = markerHeaderAt(proto, p) orelse return null;
     if (child.code.anchor.pc != h or h == parent.code.anchor.pc) return null;
-    if (child.code.instrs[n - 1].op != .loop or child.code.peeled or child.code.deopt_mode != .entry_replay) return null;
+    // Doc 89 Phase 4b: a committed root serves the route too (its entry
+    // contract is the anchor's); a precise one never links.
+    if (child.code.instrs[n - 1].op != .loop or child.code.peeled or child.code.deopt_mode == .precise) return null;
     return .{ .resume_pc = p, .entry_pc = h };
 }
 
@@ -2771,18 +2773,22 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // honor. Structurally unreachable today (precise never compiles to
     // native, and `.compiled` is required above), but the doc mandates the
     // predicate at the arm boundary explicitly. Doc 89 Phase 1: a committed
-    // page (loop anchors only) is refused the same way until Phase 4 gives
+    // parent (loop anchors only) is refused the same way until Phase 4 gives
     // its exits link consumers. Doc 89 §6.13 (Phase 2): an exit adapter is
-    // a P-entry target, so a committed parent may arm one. Its child is
-    // `entry_replay` (`exitSideTarget` and the commit verdict both refuse
-    // the others), so a fused burst out of a committed page meets no
-    // committed row past its seed.
-    if (parent.code.deopt_mode != .entry_replay or child.code.deopt_mode != .entry_replay) {
+    // a P-entry target, so a committed parent may arm one.
+    // Doc 89 §6.13 (Phase 4b): a committed CHILD is entered at its anchor
+    // with the anchor's entry state, exactly like an entry-replay one; only
+    // its exits differ, and every row they end a burst with now has a
+    // consumer (`replayLedger`'s `.committed` arm; merged exits are
+    // ordinary `.deopt` rows). A linked entry still needs every loop-done
+    // guard to restore its own record (`linked_loop_done_ok`, below).
+    const child_ok = child.code.deopt_mode != .precise;
+    if (parent.code.deopt_mode != .entry_replay or !child_ok) {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,
             .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
                 (parent.code.deopt_mode != .precise or nativegen.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
-            .exit_side => parent.code.deopt_mode == .committed and child.code.deopt_mode == .entry_replay,
+            .exit_side => parent.code.deopt_mode == .committed and child_ok,
             else => false,
         };
         if (!one_shot_frame_ok) return false;
