@@ -474,7 +474,7 @@ test "§R3: failing-allocator restore during the array-part lane and grid rebuil
     };
     // Restore re-parses the program, so its allocation count is only
     // deterministic on a backing allocator that never grows in place.
-    var backing: util.NoResizeInPlace = .{ .child = gpa };
+    var backing: @import("test_alloc.zig").NoResizeInPlace = .{ .child = gpa };
     try testing.checkAllAllocationFailures(backing.allocator(), Inner.run, .{ snap, keyframeser.Program.of(source) });
 }
 

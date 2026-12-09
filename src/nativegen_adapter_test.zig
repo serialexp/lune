@@ -192,7 +192,10 @@ test "doc 56 Phase 4 adapter: allocation failure at any point is clean" {
             }
         }
         fn run(vm: *Vm, t: *const TraceCode, id: u32, ct: *nativegen.CompiledTrace, gi: u32) !void {
-            try testing.checkAllAllocationFailures(testing.allocator, buildOnce, .{ &vm.trace.registry.mcode_arena, t, id, &ct.exit_locs, gi, &ct.slots[ct.exitSideSlot(gi).?], &ct.exit_side_metadata_cells[gi] });
+            // The assembler grows its code buffer, so the count is only
+            // deterministic on a backing allocator that never grows in place.
+            var backing: @import("test_alloc.zig").NoResizeInPlace = .{ .child = testing.allocator };
+            try testing.checkAllAllocationFailures(backing.allocator(), buildOnce, .{ &vm.trace.registry.mcode_arena, t, id, &ct.exit_locs, gi, &ct.slots[ct.exitSideSlot(gi).?], &ct.exit_side_metadata_cells[gi] });
         }
     };
     try withAdapter(konst_store_src, konst_store_out, Check.run);
