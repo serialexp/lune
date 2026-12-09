@@ -23,6 +23,9 @@ Columns (one row per @bench program, discovered through bench/run.py):
               run ("native compiles: ... cycles:"); 0 off x86-64. Compile
               time is wall-clock-like, so compare it on a quiet machine
               (doc 89 §8's 10% budget on the largest traces)
+    in_place  carried slots updated in their homes over all carried slots,
+              `n/m`, both deopt modes summed (`--jit-stats` "in-place ...")
+    kept_by   why the rest copy at the back edge, `reason:n,...` (`none`)
 
 Instructions are the number that gates (doc 89 §8); cycles are recorded for
 context. Runs from each program's own directory, like run.py and hashgate.
@@ -40,7 +43,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MAHINA = os.path.join(ROOT, "zig-out", "bin", "mahina")
-COLUMNS = ["name", "instr", "cycles", "code", "traces", "rsp_ops", "snap_b", "attach", "refused", "compile_kc"]
+COLUMNS = ["name", "instr", "cycles", "code", "traces", "rsp_ops", "snap_b", "attach", "refused", "compile_kc", "in_place", "kept_by"]
 
 COMPILED_RE = re.compile(r"^trace #\d+: compiled, (\d+) bytes of x86-64", re.MULTILINE)
 HEX_RE = re.compile(r"^  [0-9a-f]{4,}: ((?:[0-9a-f]{2} ?)+)$")
@@ -48,6 +51,21 @@ RSP_MEM_RE = re.compile(r"\(%rsp\)|\(%rsp,")
 SNAP_RE = re.compile(r"exit snapshots:\s+traces=\d+ snaps=\d+ slots=\d+ bytes=(\d+)")
 ATTACH_RE = re.compile(r"exit attach:\s+attachable=(\d+) .*?refused: (.*)$", re.MULTILINE)
 COMPILE_RE = re.compile(r"native compiles:\s+\d+ \(bails: \d+; cycles: (\d+)\)")
+IN_PLACE_RE = re.compile(r"in-place (?:ordinary|committed):\s+(\d+)/(\d+); kept by: (.*)$", re.MULTILINE)
+
+
+def in_place_census(stats):
+    """Sum the per-mode in-place lines into (`n/m`, `reason:n,...`)."""
+    done, carried, kept = 0, 0, {}
+    for n, m, reasons in IN_PLACE_RE.findall(stats):
+        done, carried = done + int(n), carried + int(m)
+        for part in reasons.split():
+            if part == "none":
+                continue
+            key, val = part.split("=")
+            kept[key] = kept.get(key, 0) + int(val)
+    kept_by = ",".join(f"{k}:{v}" for k, v in sorted(kept.items())) or "none"
+    return f"{done}/{carried}", kept_by
 
 
 def _load_bench_runner():
@@ -119,12 +137,14 @@ def measure(mahina, bench, reps, extra):
     refused = "none"
     if att and att.group(2).strip() != "none":
         refused = ",".join(p.replace("=", ":") for p in att.group(2).split())
+    in_place, kept_by = in_place_census(stats)
     return {
         "name": bench.name, "instr": instr, "cycles": cycles,
         "code": sum(sizes), "traces": len(sizes), "rsp_ops": rsp_ops,
         "snap_b": int(snap.group(1)) if snap else 0,
         "attach": int(att.group(1)) if att else 0, "refused": refused,
         "compile_kc": int(comp.group(1)) // 1000 if comp else 0,
+        "in_place": in_place, "kept_by": kept_by,
     }
 
 
@@ -197,7 +217,8 @@ def main():
     for bench in br.discover(args.filter, 1.0):
         row = measure(mahina, bench, args.reps, args.flag)
         print(f"{row['name']:<24} instr={row['instr']:>14,} code={row['code']:>7} "
-              f"traces={row['traces']:>3} rsp_ops={row['rsp_ops']:>5} refused={row['refused']}",
+              f"traces={row['traces']:>3} rsp_ops={row['rsp_ops']:>5} refused={row['refused']} "
+              f"in_place={row['in_place']} kept_by={row['kept_by']}",
               flush=True)
         rows.append(row)
     write_tsv(args.out, rows)
