@@ -1,0 +1,4 @@
+# mahina bench suite  rev=c972b43  stamp=20261209-124325  reps=5  scale=1.0
+program	args	luajit_mode	cross	luajit_match	mahina_t0_ms	mahina_jit_ms	luajit_ms	mahina_t0_execns	mahina_jit_execns	mahina_t0_maxrss_kb	mahina_jit_maxrss_kb	luajit_maxrss_kb	mahina_jit_res_pct
+array3d	80	-	ok	ok	94.080	8.550	7.701	93409827	8772022	6008	8120	6548	81.3
+ray	6 64	-	ok	ok	464.388	758.369	32.309	482923272	780904608	5688	10616	2912	36.1

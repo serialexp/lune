@@ -1,0 +1,5 @@
+# mahina bench suite  rev=465956c  stamp=20261208-213511  reps=5  scale=1.0
+program	args	luajit_mode	cross	luajit_match	mahina_t0_ms	mahina_jit_ms	luajit_ms	mahina_t0_execns	mahina_jit_execns	mahina_t0_maxrss_kb	mahina_jit_maxrss_kb	luajit_maxrss_kb	mahina_jit_res_pct
+nsieve-bit-fp	6	-	ok	ok	107.332	117.862	15.773	106756318	116351688	3792	5912	2360	88.0
+nsieve-bit	6	-	ok	ok	64.171	16.141	8.257	92917618	32592156	3860	5720	2720	76.6
+nsieve	7	-	ok	ok	103.247	21.968	24.295	214250867	19885087	7440	9820	18812	69.6

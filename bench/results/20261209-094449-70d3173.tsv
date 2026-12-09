@@ -1,0 +1,3 @@
+# mahina bench suite  rev=70d3173  stamp=20261209-094449  reps=5  scale=1.0
+program	args	luajit_mode	cross	luajit_match	mahina_t0_ms	mahina_jit_ms	luajit_ms	mahina_t0_execns	mahina_jit_execns	mahina_t0_maxrss_kb	mahina_jit_maxrss_kb	luajit_maxrss_kb	mahina_jit_res_pct
+tostring_meta	200000	-	ok	skip	40.560	0.865		41640718	353816	4004	5156		38.3

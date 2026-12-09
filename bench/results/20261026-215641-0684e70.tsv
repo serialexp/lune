@@ -1,0 +1,7 @@
+# mahina bench suite  rev=0684e70  stamp=20261026-215641  reps=5  scale=1.0
+program	args	luajit_mode	cross	luajit_match	mahina_t0_ms	mahina_jit_ms	luajit_ms	mahina_t0_execns	mahina_jit_execns	mahina_t0_maxrss_kb	mahina_jit_maxrss_kb	luajit_maxrss_kb	mahina_jit_res_pct
+co_churn	50000	-	ok	ok	7.661	7.838	6.343	7616346	7326159	3356	3420	2528	0.0
+co_many	10000 4	-	ok	ok	72.783	70.371	2.833	42878056	44041045	168796	169244	7544	0.0
+co_pingpong	200000 1	-	ok	ok	17.793	19.570	7.169	17305473	19385468	3100	3676	2312	0.0
+co_pingpong_d20	200000 20	-	ok	ok	96.699	301.957	16.659	99491877	306269501	3100	3868	2352	41.4
+co_pingpong_d150	200000 150	-	ok	ok	608.764	2208.092	76.629	620369510	2206086782	3100	4060	2432	49.7

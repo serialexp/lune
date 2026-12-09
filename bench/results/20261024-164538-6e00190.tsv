@@ -1,0 +1,3 @@
+# mahina bench suite  rev=6e00190  stamp=20261024-164538  reps=7  scale=1.0
+program	args	luajit_mode	cross	luajit_match	mahina_t0_ms	mahina_jit_ms	luajit_ms	mahina_t0_execns	mahina_jit_execns	mahina_t0_maxrss_kb	mahina_jit_maxrss_kb	luajit_maxrss_kb	mahina_jit_res_pct
+os_date	300000	-	ok	DIFF	160.290	161.340	277.332	161330769	163385786	3324	3708	2540	0.0

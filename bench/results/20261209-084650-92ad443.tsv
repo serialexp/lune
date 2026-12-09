@@ -1,0 +1,3 @@
+# mahina bench suite  rev=92ad443  stamp=20261209-084650  reps=5  scale=1.0
+program	args	luajit_mode	cross	luajit_match	mahina_t0_ms	mahina_jit_ms	luajit_ms	mahina_t0_execns	mahina_jit_execns	mahina_t0_maxrss_kb	mahina_jit_maxrss_kb	luajit_maxrss_kb	mahina_jit_res_pct
+str_long_keys	300000	-	ok	ok	21.288	15.740	6.987	20136394	15589658	3876	5476	2296	98.9
