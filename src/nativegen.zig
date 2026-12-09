@@ -1397,7 +1397,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // or carried-heap slot), emit the per-iteration hash.count() check.
             .guard_hash => {
                 const href_ins = t.instrs[ins.a];
-                if (isDynTableRoot(kinds, alloc.slots, alloc.slot_id_of_ref, href_ins.a)) {
+                if (ngalloc.isDynHref(t, kinds, alloc.slots, alloc.slot_id_of_ref, ins.a)) {
                     // Load the element table's *GcHeader (the href's table operand).
                     const tbl_reg = try refBaseReg(a, alloc, href_ins.a, .rax);
                     // Compare hash.count() (u32) against the recorded population.
@@ -1936,7 +1936,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // payload slot `ins.aux` tagged TAG_INT); the body reads it instead of
             // recomputing the hash lookup, exactly as `aref` reads an invariant base.
             .href => {
-                if (isDynTableRoot(kinds, alloc.slots, alloc.slot_id_of_ref, ins.a)) {
+                if (ngalloc.isDynHref(t, kinds, alloc.slots, alloc.slot_id_of_ref, i)) {
                     // Doc 49 P5: dispatch on the EFFECTIVE aux — for a
                     // deactivated seed (carried-heap root) this substitutes
                     // the seed's stamped hrefk hint, mirroring

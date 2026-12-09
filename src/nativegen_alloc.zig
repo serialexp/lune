@@ -1231,8 +1231,9 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // pinned slot home — but routing both roots through the one predicate keeps
     // analysis and lowering deciding identically.)
     for (t.instrs, 0..) |ins, i| {
-        if (ins.op == .href and isDynTableRoot(kinds, slots.items, slot_id_of_ref, ins.a)) {
+        if (ins.op == .href and isDynHref(t, kinds, slots.items, slot_id_of_ref, i)) {
             if (last_use[ins.a] < i) last_use[ins.a] = @intCast(i);
+            if (t.instrs[ins.b].op != .konst and last_use[ins.b] < i) last_use[ins.b] = @intCast(i);
         }
         if (ins.op == .href) {
             home_reads.read(ins.a);
@@ -1240,7 +1241,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         }
         if (ins.op == .guard_hash) {
             const href_ins = t.instrs[ins.a];
-            if (isDynTableRoot(kinds, slots.items, slot_id_of_ref, href_ins.a)) {
+            if (isDynHref(t, kinds, slots.items, slot_id_of_ref, ins.a)) {
                 if (last_use[href_ins.a] < i) last_use[href_ins.a] = @intCast(i);
             }
         }
@@ -2409,8 +2410,8 @@ const AbiEvict = struct {
         }
         const body_from = if (marker_idx) |m| m + 1 else 0;
         var divides = false;
-        for (t.instrs[body_from..]) |ins| switch (ins.op) {
-            .href => if (!isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a)) {
+        for (t.instrs[body_from..], body_from..) |ins, idx| switch (ins.op) {
+            .href => if (!isDynHref(t, kinds, slots, slot_id_of_ref, idx)) {
                 ok &= ~regBit(.rsi);
             },
             // Doc 77 §6.6: a body uvload compares its cell against rsi.
@@ -2688,6 +2689,21 @@ pub fn isDynTableRoot(kinds: []const Kind, slots: []const SlotInfo, slot_id_of_r
 /// reservation (`bodyCalloutOf`) and the emit dispatch — MUST route through
 /// this one helper so they decide identically (a mismatch is either a missing
 /// save frame under a callout, or a dead reserved frame).
+/// Is `href` resolved dynamically per iteration rather than seeded once at
+/// entry? True when either its table root is dynamic (`isDynTableRoot`) or its
+/// key operand `ins.b` is a runtime string (not a `.konst`).
+pub fn isDynHref(
+    t: *const Trace,
+    kinds: []const Kind,
+    slots: []const SlotInfo,
+    slot_id_of_ref: []const i32,
+    href_idx: usize,
+) bool {
+    const ins = t.instrs[href_idx];
+    std.debug.assert(ins.op == .href);
+    return isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a) or t.instrs[ins.b].op != .konst;
+}
+
 pub fn effectiveHrefAux(
     t: *const Trace,
     kinds: []const Kind,
@@ -2845,8 +2861,8 @@ pub fn opMayExitInBody(
         // prologue check (a `.nil` slot is never carried).
         .guard_is_false, .guard_is_true => !pinHoisted(t, slots, slot_id_of_ref, ins.a),
         // A dynamically-resolved href side-exits on callout miss (cell == 0).
-        .href => isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a),
-        .guard_hash => isDynTableRoot(kinds, slots, slot_id_of_ref, t.instrs[ins.a].a),
+        .href => isDynHref(t, kinds, slots, slot_id_of_ref, idx),
+        .guard_hash => isDynHref(t, kinds, slots, slot_id_of_ref, ins.a),
         else => false,
     };
 }
@@ -3071,7 +3087,7 @@ pub fn bodyCalloutOf(
         // so it must NOT reserve the (large) callout save frame. Doc 49 P5:
         // the EFFECTIVE aux — a deactivated seed's stamped hrefk hint counts
         // as hrefk here, exactly as the emit dispatch will lower it.
-        .href => if (isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a) and
+        .href => if (isDynHref(t, kinds, slots, slot_id_of_ref, idx) and
             trace_ir.HrefAux.decode(effectiveHrefAux(t, kinds, slots, slot_id_of_ref, idx)) == null) .resolve_hash_cell else null,
         .guard_absent => .table_absent,
         .guard_tostring => .tostring_handler,

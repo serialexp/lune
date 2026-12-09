@@ -3635,9 +3635,15 @@ pub const RecordingSession = struct {
             }
             const addr = self.instrs.items[ps.aref];
             std.debug.assert(addr.op == .href);
-            // Distinct interned-string keys are distinct cells regardless of which
-            // table each ref holds → NO.
-            if (addr.b != rkey) continue;
+            // Two distinct `.konst` interned-string keys are provably distinct
+            // cells (`konst` dedups by value). If either key is dynamic, they
+            // may alias at runtime — fail closed (promote to precise mode so
+            // stores execute inline before loads, or abort ambiguity).
+            if (addr.b != rkey) {
+                if (self.instrs.items[addr.b].op == .konst and self.instrs.items[rkey].op == .konst) continue;
+                self.abort(if (self.precise) .store_fwd_ambiguity else .needs_precise);
+                return .stopped;
+            }
             // Same key + same table SSA ref → MUST: forward the newest pending
             // value. Its type is already pinned by the store-side `guardNum`, and
             // at record time tier-0 has executed the store, so the observed loaded
@@ -4299,6 +4305,27 @@ pub const RecordingSession = struct {
         return false;
     }
 
+    /// Reuse an earlier `href(rtab, rkey)` + `guard_hash` when no state-effect
+    /// op intervened (keeps RMW patterns like `counts[k] = counts[k] + 1` to a
+    /// single dynamic `resolveHashCell` lookup).
+    fn lastUnmutatedHref(self: *const RecordingSession, rtab: Ref, rkey: Ref) ?Ref {
+        var idx: usize = self.instrs.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const ins = self.instrs.items[idx];
+            if (ins.op == .href and ins.a == rtab and ins.b == rkey) {
+                if (idx + 1 < self.instrs.items.len and
+                    self.instrs.items[idx + 1].op == .guard_hash and
+                    self.instrs.items[idx + 1].a == @as(Ref, @intCast(idx)))
+                {
+                    return @intCast(idx);
+                }
+            }
+            if (trace_ir.isStateEffectOp(ins.op)) return null;
+        }
+        return null;
+    }
+
     /// Reuse an earlier `.alen`/`.tlen` of the same table ref when no
     /// state-effect op (and no pending sunk store) intervened. Keeps repeated
     /// `#t` reads (e.g. `if #t > 0 then ... t[#t]; t[#t] = nil end`) to one
@@ -4432,7 +4459,12 @@ pub const RecordingSession = struct {
             try self.keyRefNarrowed(f.key.reg, f.key_od, key)
         else
             try self.operandRef(f.key);
-        if (!key.isNumber() and self.konstValueOf(rkey) == null) return self.abort(.bad_type);
+        if (!key.isNumber() and self.konstValueOf(rkey) == null) {
+            if (!isStringKey(key)) return self.abort(.bad_type);
+            if (!self.isProvenStringRef(rkey)) {
+                self.stampProv(try self.emit(.{ .op = .guard_string, .a = rkey }), .value_type, f.key_od, .neutral);
+            }
+        }
         // Pending mutations are not yet in the executor heap. The existing
         // forwarding paths either resolve them or refuse ambiguous aliases.
         const vtab = frameTabValue(regs, f.tab, f.tab_in);
@@ -4607,33 +4639,40 @@ pub const RecordingSession = struct {
         // Loading a table field consults none of its metatable (the element
         // precedent in `arrayGetShape`).
         const field_aux: i32 = if (is_tbl_field) metaAux(table_mod.Table.fromHeader(fv.asHeap())) else 0;
-        // The key must be a recorded `konst` (the bytecode literal interned via
-        // `load_const`), so its ref is provably the constant — no runtime key-
-        // identity guard is needed and the cell is pinnable. A computed key reaches
-        // here as a `slot_load`/arith ref and aborts (v1 scope).
         const rkey = try self.operandRef(f.key);
-        if (self.instrs.items[@intCast(rkey)].op != .konst) return self.abort(.bad_type);
+        const is_konst_key = self.instrs.items[@intCast(rkey)].op == .konst;
+        if (!is_konst_key) {
+            if (!isStringKey(vkey)) return self.abort(.bad_type);
+            if (!self.isProvenStringRef(rkey)) {
+                self.stampProv(try self.emit(.{ .op = .guard_string, .a = rkey }), .value_type, f.key_od, .neutral);
+            }
+        }
 
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
         // Resolve against the deferred-store buffer BEFORE emitting the load chain
         // (doc 08 §2026-08-20): a MUST-alias forwards the pending value (the store
         // side already emitted `guard_table`/`href`/`guard_hash`/`guardNum` on this
-        // same table ref + key konst, so no chain is re-emitted here), NO keeps
-        // scanning / falls through to the heap read, MAY aborts fail-closed.
+        // same table ref + key, so no chain is re-emitted here), NO keeps
+        // scanning / falls through to the heap read, MAY promotes/aborts fail-closed.
         if (self.landForward(f, try self.forwardHashLoadRef(rtab, rkey, vtab.asHeap()))) return;
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, f.tab_od, .neutral);
-        // Seed the loop-invariant cell pointer for native (H1); `href.aux` carries
-        // the synthetic slab slot, the hrefk `(slot, mask)` encoding for a
-        // dynamic root (doc 49), or `-1` (per-iteration callout).
-        // The tier-1a oracle ignores `aux`, so H0 is untouched either way.
-        const count: u32 = @intCast(tbl.hash.count());
-        const seed_slot = try self.seedHashCell(rtab, rkey, count, hrefkAuxOf(tbl, vkey));
-        const ref = try self.emit(.{ .op = .href, .a = rtab, .b = rkey, .aux = hrefAuxFor(seed_slot, tbl, vkey) });
-        // Fused native producer-exit (A-i.3): native `href` side-exits at the address
-        // node on cell-resolution failure (`nativegen.zig`), no `guard_*` — same guest
-        // hash access as `guard_hash`, so it shares `(hash_struct, b)`.
-        self.stampProv(ref, .hash_struct, f.tab_od, .neutral);
-        self.stampProv(try self.emit(.{ .op = .guard_hash, .a = ref, .aux = @intCast(count) }), .hash_struct, f.tab_od, .neutral);
+        const ref = if (self.lastUnmutatedHref(rtab, rkey)) |prev| prev else blk: {
+            // Seed the loop-invariant cell pointer for native (H1) when the key is
+            // a constant; dynamic string keys resolve per-iteration via `resolveHashCell`
+            // (`aux = -1`). The tier-1a oracle ignores `aux`.
+            const count: u32 = @intCast(tbl.hash.count());
+            const href_aux: i32 = if (is_konst_key) blk2: {
+                const seed_slot = try self.seedHashCell(rtab, rkey, count, hrefkAuxOf(tbl, vkey));
+                break :blk2 hrefAuxFor(seed_slot, tbl, vkey);
+            } else -1;
+            const hr = try self.emit(.{ .op = .href, .a = rtab, .b = rkey, .aux = href_aux });
+            // Fused native producer-exit (A-i.3): native `href` side-exits at the address
+            // node on cell-resolution failure (`nativegen.zig`), no `guard_*` — same guest
+            // hash access as `guard_hash`, so it shares `(hash_struct, b)`.
+            self.stampProv(hr, .hash_struct, f.tab_od, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_hash, .a = hr, .aux = @intCast(count) }), .hash_struct, f.tab_od, .neutral);
+            break :blk hr;
+        };
         const rload = try self.emit(.{ .op = .hload, .a = ref, .ty = obsTypeOf(fv) });
         // Fused native producer-exit (A-i.3): native `hload` side-exits at the load on
         // a field-type change, no `guard_*` node — same site as the consumer guardNum.
@@ -4723,7 +4762,8 @@ pub const RecordingSession = struct {
         if (!(vval.isInt() or vval.isFloat() or vval.isBool())) return self.recPreciseTset(regs, f, .nyi_opcode);
         if (tbl.isReadonly()) return self.abort(.readonly_table);
         const rkey = try self.operandRef(f.key);
-        if (self.instrs.items[@intCast(rkey)].op != .konst) return self.recPreciseTset(regs, f, .bad_type);
+        const is_konst_key = self.instrs.items[@intCast(rkey)].op == .konst;
+        if (!is_konst_key and !isStringKey(vkey)) return self.recPreciseTset(regs, f, .bad_type);
 
         // Precise mode forbids sunk stores; emit `tset` inline before emitting
         // any redundant `href`/`guard_hash`.
@@ -4755,17 +4795,25 @@ pub const RecordingSession = struct {
         } else {
             try self.guardNum(rval, vval, .value_type, f.val_od);
         }
+        if (!is_konst_key and !self.isProvenStringRef(rkey)) {
+            self.stampProv(try self.emit(.{ .op = .guard_string, .a = rkey }), .value_type, f.key_od, .neutral);
+        }
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | metaAux(tbl) }), .container_type, f.tab_od, .neutral);
-        // Seed the cell pointer for native (H1) — see `recHashGet`. An RMW's read and
-        // write `href`s dedup onto the same slot via `seedHashCell`. A dynamic
-        // root gets the hrefk `(slot, mask)` aux instead (doc 49).
-        const count: u32 = @intCast(tbl.hash.count());
-        const seed_slot = try self.seedHashCell(rtab, rkey, count, hrefkAuxOf(tbl, vkey));
-        const ref = try self.emit(.{ .op = .href, .a = rtab, .b = rkey, .aux = hrefAuxFor(seed_slot, tbl, vkey) });
-        // Fused native producer-exit (A-i.3): native `href` cell-resolution failure.
-        self.stampProv(ref, .hash_struct, f.tab_od, .neutral);
-        self.stampProv(try self.emit(.{ .op = .guard_hash, .a = ref, .aux = @intCast(count) }), .hash_struct, f.tab_od, .neutral);
+        const ref = if (self.lastUnmutatedHref(rtab, rkey)) |prev| prev else blk: {
+            // Seed the cell pointer for native (H1) when the key is a constant;
+            // dynamic string keys resolve per-iteration via `resolveHashCell` (`aux = -1`).
+            const count: u32 = @intCast(tbl.hash.count());
+            const href_aux: i32 = if (is_konst_key) blk2: {
+                const seed_slot = try self.seedHashCell(rtab, rkey, count, hrefkAuxOf(tbl, vkey));
+                break :blk2 hrefAuxFor(seed_slot, tbl, vkey);
+            } else -1;
+            const hr = try self.emit(.{ .op = .href, .a = rtab, .b = rkey, .aux = href_aux });
+            // Fused native producer-exit (A-i.3): native `href` cell-resolution failure.
+            self.stampProv(hr, .hash_struct, f.tab_od, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_hash, .a = hr, .aux = @intCast(count) }), .hash_struct, f.tab_od, .neutral);
+            break :blk hr;
+        };
         // `hstore` is effectful (overwrites the present cell in place) and defines no
         // register. A present-key overwrite never grows the map, so `guard_hash`
         // (population) stays sufficient. The store value's type is pinned by the

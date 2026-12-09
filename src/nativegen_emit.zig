@@ -2756,25 +2756,26 @@ pub fn emitHrefCallout(
     try emitCalloutSave(a, alloc);
 
     // 2. Set up SysV ABI arguments:
-    //    rdi = *GcHeader (from the aload's home — the .heap table pointer)
-    //    rsi = key tag bits (compile-time constant from the trace's const pool)
-    //    rdx = key payload bits (compile-time constant)
-    //
-    // The href's ins.b is a konst instruction; the konst's aux indexes t.consts.
-    const konst_ins = t.instrs[ins.b];
-    const key = t.consts[@intCast(konst_ins.aux)];
-    const key_tag: u64 = @intFromEnum(key.tag);
-    const key_payload: u64 = key.payload.bits;
-
-    // Load the table *GcHeader into rdi (arg0). The aload result (ins.a) might be
-    // in a register home, a spill, or might have been clobbered if its home was rdi
-    // — but we already saved rdi, and refBaseReg uses .rax as scratch, which is fine
-    // since we haven't loaded args into it yet.
-    try placeToReg(a, .rdi, placeOfRef(alloc, ins.a));
-
-    // Key tag and payload are compile-time constants.
-    try a.movRegImm64(.rsi, @bitCast(key_tag));
-    try a.movRegImm64(.rdx, @bitCast(key_payload));
+    //    rdi = *GcHeader (table pointer, `.ptr` or `.heap`)
+    //    rsi = key tag bits (`TAG_HEAP` for a dynamic string key, else konst tag)
+    //    rdx = key payload bits (dynamic string `*GcHeader` or konst payload)
+    // Stage operands through scratch rax/rcx first so a dynamic key living in
+    // rdi cannot be clobbered before it is moved into rdx.
+    const key_ins = t.instrs[ins.b];
+    if (key_ins.op == .konst) {
+        const key = t.consts[@intCast(key_ins.aux)];
+        const key_tag: u64 = @intFromEnum(key.tag);
+        const key_payload: u64 = key.payload.bits;
+        try placeToReg(a, .rdi, placeOfRef(alloc, ins.a));
+        try a.movRegImm64(.rsi, @bitCast(key_tag));
+        try a.movRegImm64(.rdx, @bitCast(key_payload));
+    } else {
+        try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
+        try placeToReg(a, .rcx, placeOfRef(alloc, ins.b));
+        try a.movRegReg(.rdi, .rax);
+        try a.movRegImm64(.rsi, TAG_HEAP);
+        try a.movRegReg(.rdx, .rcx);
+    }
 
     // 3. Call resolveHashCell via an absolute address in rax.
     // The JIT body runs with rsp % 16 == 8 (return-address push from the
@@ -2978,8 +2979,10 @@ pub fn emitGuardAbsent(
     // fallback): the shared full semantic lookup, THE predicate tier-1a runs.
     a.bind(callout);
     try emitCalloutSave(a, alloc);
-    try placeToReg(a, .rdi, placeOfRef(alloc, ins.a));
-    try placeToReg(a, .rsi, placeOfRef(alloc, ins.b));
+    try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
+    try placeToReg(a, .rcx, placeOfRef(alloc, ins.b));
+    try a.movRegReg(.rdi, .rax);
+    try a.movRegReg(.rsi, .rcx);
     const runtime = @import("table_runtime.zig");
     const helper = if (is_int_key) @intFromPtr(&runtime.absentInt) else @intFromPtr(&runtime.absentString);
     try a.subRegImm32(.rsp, 8);

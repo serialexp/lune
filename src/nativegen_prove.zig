@@ -1277,8 +1277,12 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // → accepted `.none`). The result is a distinct `.href` kind.
             .href => {
                 if (ins.a >= i or ins.b >= i) return false;
-                if (t.instrs[ins.b].op != .konst) return false; // key is a constant
-                if (kinds[ins.a] == .ptr) {
+                if (t.instrs[ins.b].op != .konst) {
+                    // Dynamic string key: must be a proven heap string and unseeded (`aux == -1`).
+                    if (kinds[ins.b] != .heap or !is_string[ins.b]) return false;
+                    if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                    if (ins.aux != -1) return false;
+                } else if (kinds[ins.a] == .ptr) {
                     // Loop-invariant: seed slot must be valid.
                     if (ins.aux < 0 or ins.aux > 0xFFFF) return false;
                 } else if (kinds[ins.a] == .heap) {

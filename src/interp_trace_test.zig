@@ -5164,13 +5164,12 @@ test "hash field doc 85: a string or native field under a truth test, then repla
     , "440\n");
 }
 
-test "recorder (hash field): a computed (non-konst) key aborts (const-key rule)" {
+test "recorder (hash field): a computed (non-konst) string key records unseeded dynamic href" {
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
-    // `t[k]` with `k` a runtime variable reaches the hash path (k holds a string), but
-    // its key ref is a `slot_load`, not a `konst`. A runtime-varying key cannot be
-    // pinned to one cell, so the recorder aborts (v1 scope: only literal `t.field`).
+    // `t[k]` with `k` a runtime string variable records `guard_string(k)` +
+    // unseeded `href(t, k, aux=-1)` + `guard_hash` + `hload`.
     var chunk = try runForTrace(&vm, gpa,
         \\local t = {a = 1}
         \\local k = "a"
@@ -5180,9 +5179,16 @@ test "recorder (hash field): a computed (non-konst) key aborts (const-key rule)"
     , true);
     defer chunk.deinit();
 
-    try testing.expectEqual(@as(usize, 0), vm.trace.registry.cache.items.len);
-    try testing.expect(vm.trace.record_gate.count() >= 1); // doc 31: aborts gate RECORDING
-    try testing.expect(!vm.trace.isRecording());
+    try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
+    const code = vm.trace.registry.cache.items[0].code;
+    var saw_dyn_href = false;
+    var saw_guard_string = false;
+    for (code.instrs) |ins| {
+        if (ins.op == .guard_string) saw_guard_string = true;
+        if (ins.op == .href and code.instrs[ins.b].op != .konst and ins.aux == -1) saw_dyn_href = true;
+    }
+    try testing.expect(saw_guard_string);
+    try testing.expect(saw_dyn_href);
 }
 
 // --- hash-cell alias classification after deferred stores (doc 08 §2026-08-20) --
@@ -10285,6 +10291,49 @@ test "tlen: general #t records IrOp.tlen, reuses unmutated #t, and executes nati
             }
             if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
                 try testing.expect(native_bodies >= 4);
+            }
+        }
+    }.inspect });
+}
+
+test "dynamic string-key hash RMW records single reused href and compiles natively" {
+    try util.expectProgramTuned(
+        \\local counts = {}
+        \\for i = 0, 7 do counts["k" .. tostring(i)] = 0 end
+        \\for i = 1, 100 do
+        \\  local k = "k" .. tostring(i % 8)
+        \\  counts[k] = counts[k] + 1
+        \\end
+        \\local acc = 0
+        \\for i = 0, 7 do acc = acc + counts["k" .. tostring(i)] end
+        \\print(acc)
+        \\
+    , "100\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            var dyn_hrefs: usize = 0;
+            var rmw_reused = false;
+            var native_bodies: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                var hrefs_in_trace: usize = 0;
+                var has_hload = false;
+                var has_hstore = false;
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .href and ct.code.instrs[ins.b].op != .konst) {
+                        dyn_hrefs += 1;
+                        hrefs_in_trace += 1;
+                    }
+                    if (ins.op == .hload) has_hload = true;
+                    if (ins.op == .hstore) has_hstore = true;
+                }
+                if (hrefs_in_trace == 1 and has_hload and has_hstore) rmw_reused = true;
+                if (ct.native == .compiled) native_bodies += 1;
+            }
+            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(dyn_hrefs >= 1);
+                try testing.expect(rmw_reused);
+            }
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(native_bodies >= 1);
             }
         }
     }.inspect });

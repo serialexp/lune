@@ -4834,4 +4834,72 @@ test "tlen: general #t / rawlen / table.unpack on trailing-nil, hash, boolean, v
     );
 }
 
+test "dynamic string-key hash get, set, absent, aliasing, metatable, and type-change (8-mode)" {
+    try expectProgram(
+        \\local counts = {}
+        \\for i = 0, 15 do counts["k" .. tostring(i)] = 0 end
+        \\for i = 1, 200 do
+        \\  local k = "k" .. tostring(i % 16)
+        \\  counts[k] = counts[k] + 1
+        \\end
+        \\local s1 = 0
+        \\for i = 0, 15 do s1 = s1 + counts["k" .. tostring(i)] end
+        \\local sparse = {}
+        \\local s2 = 0
+        \\for i = 1, 200 do
+        \\  local k = "miss_" .. tostring(i % 8)
+        \\  if i == 150 then sparse["miss_2"] = 77 end
+        \\  local v = sparse[k]
+        \\  if v then s2 = s2 + v else s2 = s2 + 1 end
+        \\end
+        \\local alias_t = { a0 = 1, a1 = 2, a2 = 3, a3 = 4 }
+        \\local s3, s4 = 0, 0
+        \\for i = 1, 200 do
+        \\  local k = "a" .. tostring(i % 4)
+        \\  alias_t[k] = i
+        \\  s3 = s3 + alias_t[k]
+        \\end
+        \\for i = 1, 200 do
+        \\  local k1 = "a" .. tostring(i % 4)
+        \\  local k2 = "a" .. tostring((i + (i % 2 == 0 and 0 or 1)) % 4)
+        \\  alias_t[k1] = i * 2
+        \\  s4 = s4 + alias_t[k2]
+        \\end
+        \\local fresh = {}
+        \\for i = 1, 150 do
+        \\  local k = "new_" .. tostring(i)
+        \\  fresh[k] = i * 3
+        \\end
+        \\local s5 = 0
+        \\for i = 1, 150 do s5 = s5 + fresh["new_" .. tostring(i)] end
+        \\local proto_t = { p0 = 10, p1 = 20, p2 = 30, p3 = 40 }
+        \\local obj = setmetatable({}, { __index = proto_t })
+        \\local s6 = 0
+        \\for i = 1, 200 do
+        \\  local k = "p" .. tostring(i % 4)
+        \\  s6 = s6 + obj[k]
+        \\end
+        \\local objs = {}
+        \\for j = 1, 4 do
+        \\  objs[j] = { f0 = j, f1 = j * 10, f2 = j * 100, f3 = j * 1000 }
+        \\end
+        \\local s7 = 0
+        \\for i = 1, 200 do
+        \\  local o = objs[(i % 4) + 1]
+        \\  local k = "f" .. tostring(i % 4)
+        \\  s7 = s7 + o[k]
+        \\end
+        \\local mix = { [1] = 500, m0 = 5, m1 = 6 }
+        \\local s8 = 0
+        \\for i = 1, 200 do
+        \\  local k = (i == 150) and 1 or ("m" .. tostring(i % 2))
+        \\  s8 = s8 + mix[k]
+        \\end
+        \\print(s1, s2, s3, s4, s5, s6, s7, s8)
+        \\
+    ,
+        "200\t656\t20100\t40002\t33975\t5000\t216050\t1595\n",
+    );
+}
+
 
