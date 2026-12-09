@@ -5182,6 +5182,46 @@ const CoverageRow = struct {
 /// `readCycles` returns a real TSC — is the one to trust. Requires `ts.config.coverage`
 /// to have been on during the run, else the counts are all zero (the event counters
 /// are always live).
+/// Doc 89 Phase 4: the committed exits that restored most often, each with
+/// its resume pc `P` and the trace anchored there, if any (a loop root at
+/// `P`, else a continuation at `P`). A hot exit with a trace at `P` is a
+/// P-entry link the runtime pays a round trip for; one without is tier-0
+/// work no trace covers yet.
+fn writeHotCommittedExits(w: *io.Writer, ts: *const TraceState) io.Writer.Error!void {
+    const Hot = struct { fired: u64, t: *const Trace, ei: u32, snap: u32 };
+    var hot: [8]?Hot = @splat(null);
+    for (ts.registry.cache.items) |t| switch (t.native) {
+        .compiled => |*cc| if (cc.restore) |d| {
+            for (d.exits, d.fired) |e, fired| {
+                if (fired == 0) continue;
+                var cand: Hot = .{ .fired = fired, .t = t, .ei = e.exit_instr, .snap = e.snap };
+                for (&hot) |*h| {
+                    if (h.* == null or h.*.?.fired < cand.fired) {
+                        const prev = h.*;
+                        h.* = cand;
+                        cand = prev orelse break;
+                    }
+                }
+            }
+        },
+        else => {},
+    };
+    for (hot) |maybe| {
+        const h = maybe orelse break;
+        const rec = h.t.code.exit_snapshots[h.snap - 1];
+        const proto = h.t.code.anchor.proto;
+        try w.print("    hot committed exit:   t={d} anchor pc={d} ei={d} -> pc {d}{s} fired={d}; at P:", .{
+            h.t.id, trace_code.entryPc(h.t.code.anchor.pc), h.ei, rec.resume_pc, if (rec.post) "+" else "", h.fired,
+        });
+        if (ts.findTrace(proto, rec.resume_pc)) |at| {
+            try w.print(" loop t={d} ({s})", .{ at.id, @tagName(at.code.deopt_mode) });
+        } else if (ts.findTrace(proto, trace_code.contAnchorPc(rec.resume_pc))) |at| {
+            try w.print(" cont t={d} ({s})", .{ at.id, @tagName(at.code.deopt_mode) });
+        } else try w.writeAll(" none");
+        try w.writeAll("\n");
+    }
+}
+
 pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer.Error!void {
     const traced = ts.iters_traced;
     const covered_interp = ts.iters_tier0_covered;
@@ -5378,16 +5418,27 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
         if (ts.config.committed_exits) {
             var n_committed: usize = 0;
             var n_ordinary: usize = 0;
+            // §6.6: exits merged to the iteration start (LuaJIT's loop
+            // snapshot), out of every committed body exit site.
+            var n_merged: usize = 0;
+            var n_sites: usize = 0;
             var by_refusal = std.enums.EnumArray(exit_attach.CommitRefusal, usize).initFill(0);
             for (ts.registry.cache.items) |t| switch (t.code.deopt_mode) {
-                .committed => n_committed += 1,
+                .committed => {
+                    n_committed += 1;
+                    for (t.code.instrs) |ins| {
+                        if (ins.ord == 0 or !trace_ir.isExitSiteOp(ins.op)) continue;
+                        n_sites += 1;
+                        n_merged += @intFromBool(ins.snap == 0);
+                    }
+                },
                 .entry_replay => {
                     n_ordinary += 1;
                     if (t.code.commit_refusal) |why| by_refusal.getPtr(why).* += 1;
                 },
                 .precise => {},
             };
-            try w.print("    committed:            traces={d}/{d} exits={d}; refused:", .{ n_committed, n_committed + n_ordinary, ts.committed_exits });
+            try w.print("    committed:            traces={d}/{d} exits={d} entry-merged={d}/{d}; refused:", .{ n_committed, n_committed + n_ordinary, ts.committed_exits, n_merged, n_sites });
             var any_commit_refused = false;
             for (std.enums.values(exit_attach.CommitRefusal)) |why| {
                 if (by_refusal.get(why) == 0) continue;
@@ -5409,6 +5460,7 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
                 else => {},
             };
             try w.print("    committed native:     pages={d} restores={d} desc bytes={d}\n", .{ pages, restores, desc_bytes });
+            try writeHotCommittedExits(w, ts);
         }
         // Doc 89 §6.5: carried slots updated in their homes, and why the
         // rest copy at the back edge, on the live native pages by contract.

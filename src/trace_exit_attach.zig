@@ -697,7 +697,11 @@ pub fn commitEligible(code: *const TraceCode, gi: usize) ?CommitRefusal {
 fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusal {
     const ins = code.instrs[gi];
     if (!trace_ir.isExitSiteOp(ins.op)) return null;
-    if (ins.snap == 0) return if (ins.ord == 0) null else .no_snapshot;
+    // Before `mergeEntryExits`: a body exit with no record is one the
+    // recorder or the optimizer could not give one (the trace is then not
+    // committed). After it, on a committed trace, the same shape is a merged
+    // entry exit, which restores trivially.
+    if (ins.snap == 0) return if (ins.ord == 0 or code.deopt_mode == .committed) null else .no_snapshot;
     if (ins.snap > code.exit_snapshots.len) return .no_snapshot;
     if (ownEffect(code, gi, ctx)) return .own_effect;
     if (storeVerdict(code, gi, ctx)) |v| return switch (v) {
@@ -744,6 +748,87 @@ pub fn exitWork(code: *const TraceCode, gi: usize) u32 {
     if (ins.snap == 0 or ins.ord == 0) return 0;
     const post = code.exit_snapshots[ins.snap - 1].post;
     return @as(u32, ins.ord - 1) + @intFromBool(post);
+}
+
+/// Doc 89 §6.6: where the iteration passes its first SNAPSHOT POINT, past
+/// which no exit resumes at the iteration start.
+const SnapshotPoint = struct {
+    /// LuaJIT's discipline (`lj_record.c`: `needsnap` after a store or an
+    /// effectful call, `lj_snap_add` at the loop start, a comparison's
+    /// retargeted snapshot): the first ordinal with an instruction that has
+    /// a guest effect (`resumeClass` `.flush_store` or `.effect`; a sunk
+    /// store keeps its bytecode's ordinal wherever finalize placed it) or an
+    /// exit whose record resumes past its bytecode (`post`: a condition
+    /// test's not-taken successor, a numeric `for`'s loop exit or body
+    /// re-entry). Structural rows (φ, markers, terminals) are trace shape,
+    /// not guest effects. By ordinal, since a sunk store sits below the
+    /// guards that precede it in bytecode order.
+    ord: u16 = std.math.maxInt(u16),
+    /// The first instruction that produces a carried slot's next value (a
+    /// slot φ's update). An exit past it that resumed at the iteration start
+    /// would need the slot's old value, so the update could not land in the
+    /// slot's home (§6.5): LuaJIT pays that copy (its loop snapshot names the
+    /// PHI's left ref); mahina keeps the exit on its own record instead,
+    /// which resumes at `P` just as exactly and needs no old value. By
+    /// instruction index, since an exit of the producer's own bytecode that
+    /// precedes it needs the old value only until then.
+    producer: usize = std.math.maxInt(usize),
+};
+
+/// The iteration's first snapshot point (`SnapshotPoint`). O(n).
+fn firstSnapshotPoint(code: *const TraceCode) SnapshotPoint {
+    var sp: SnapshotPoint = .{};
+    for (code.instrs) |ins| {
+        if (ins.op == .phi and ins.aux != trace_ir.PHI_INTERNAL) {
+            if (ins.b >= 0) sp.producer = @min(sp.producer, @as(usize, @intCast(ins.b)));
+            continue;
+        }
+        if (ins.ord == 0 or ins.ord >= sp.ord) continue;
+        const point = switch (resumeClass(ins.op)) {
+            .flush_store, .effect => true,
+            .neutral, .structural => ins.snap != 0 and trace_ir.isExitSiteOp(ins.op) and
+                ins.snap <= code.exit_snapshots.len and code.exit_snapshots[ins.snap - 1].post,
+        };
+        if (point) sp.ord = ins.ord;
+    }
+    return sp;
+}
+
+/// Doc 89 §6.6: point every exit of committed trace `code` that no snapshot
+/// point precedes (`firstSnapshotPoint`) at the iteration start instead
+/// of its own record (`snap = 0`, `work = 0`). This is LuaJIT's merged
+/// snapshot: a guard recorded before the iteration's first effect exits to
+/// the loop snapshot, and the interpreter re-executes the pure bytecodes
+/// since. Re-executing them from the iteration-start state is exact, since
+/// they read only that state and write only registers, so the exit
+/// stays anchor-coherent. That keeps every anchor-entry consumer sound for it
+/// (sibling trial, sibling handoff), and a trace whose bounds or append
+/// guard fails on every entry hands off to the sibling that fits, as an
+/// entry-replay trace does (doc 47's fill-then-reuse convergence).
+///
+/// The exit's own record must be a boundary record (`post` false): a
+/// `post` exit has committed its own bytecode's control transfer. An exit
+/// at the effect point's own ordinal still merges: commit refuses an
+/// effect of the exit's bytecode before it (`own_effect`), so a point at
+/// the same ordinal comes after the exit. An exit must precede every
+/// carried slot's producer, so a merged exit never keeps an update out of
+/// its home. Runs on a trace `commitVerdict` accepted,
+/// where every body exit site names a record, so `snap == 0` with an
+/// ordinal now means exactly "merged". The ordinal records stay
+/// (`exit_snap_by_ord`, doc 56's adapters read them). Returns the number
+/// merged. O(n).
+pub fn mergeEntryExits(code: *TraceCode) u32 {
+    std.debug.assert(code.deopt_mode == .committed);
+    const sp = firstSnapshotPoint(code);
+    var merged: u32 = 0;
+    for (code.instrs, 0..) |*ins, i| {
+        if (!trace_ir.isExitSiteOp(ins.op) or ins.snap == 0 or ins.ord == 0) continue;
+        if (ins.ord > sp.ord or i >= sp.producer) continue;
+        if (code.exit_snapshots[ins.snap - 1].post) continue;
+        ins.snap = 0;
+        merged += 1;
+    }
+    return merged;
 }
 
 /// Fill every exit's verdict and resume pc into `facts` (one entry per

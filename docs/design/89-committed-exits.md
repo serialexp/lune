@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–3 landed (switch off); Phases 4–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 3 landed: in-place carried updates and carried-home targeting)
+Last updated: 2026-12-10 (Phase 4a landed: exits before the iteration's first snapshot point resume at the iteration start, §6.6, D7)
 
 ## Implementation status
 
@@ -229,6 +229,36 @@ its old contract, so no trace ever mixes the two.
     `live_until = store_ref - 1`) and the exit restores generically.
     Phase 4's P-entry linking moves committed adapters to the exit's own
     record.
+- [x] **Phase 4a — LuaJIT's merged snapshots (§6.6, D7).** Found while
+  diagnosing nsieve's switch-on cost: the append trace of its init loop
+  fails `guard_append` at its first iteration on every later call
+  (fill-then-reuse, doc 47), and as a committed exit at `pc 5` with
+  `true` loaded it resumed mid-iteration in tier-0 every time (3.84 M
+  restores at `nsieve 9`) instead of handing off to the in-bounds sibling,
+  which never ran. LuaJIT never resumes such a guard there: it takes a
+  new snapshot only after an effect, at a comparison and at `FORL`, so a
+  guard before the iteration's first effect exits to the loop snapshot.
+  As built: finalize's `trace_exit_attach.mergeEntryExits` gives every
+  exit of a committed trace before the iteration's first snapshot point
+  `snap = 0` (an entry-state exit, `work = 0`, the anchor-coherent
+  replay path). A point is an effect (`resumeClass` `.flush_store` or
+  `.effect`, sunk stores by their ordinal), an exit with a `post` record
+  (a condition test's retarget, a `for` loop exit), or (mahina's
+  addition) a carried slot's producer, so a merged exit never keeps an
+  update out of its home (§6.5). The ordinal records stay for doc 56's
+  adapters. `--jit-stats`' committed line gains `entry-merged=`. Tests:
+  `trace_exit_attach_test` (the effect point, a `post` point, an
+  effect-free body, a producer point) and `interp_committed_test`
+  (fill-then-reuse: the append guard is merged on every leg). Gates:
+  `just test`; both hashgates 210/210 on Release and Debug. Board,
+  switch on, against Phase 3 switch on: geomean −1.37% instructions over
+  70 rows; nsieve −67.8%. repack +19.9% (225 M → 270 M; switch off is
+  290 M): its fresh-table guards are anchor-coherent again and take the
+  entry-replay routes switch off takes (6 traces, as off's 7, against
+  Phase 3's 3), where Phase 3 had resumed them mid-iteration. Code grows
+  on rows with merged exits (grid_matmul 15.8 → 21.3 KB, off 49.8 KB):
+  a merged exit carries the ordinary stub (bridge candidate, silent
+  site), which serves the anchor-entry arms Phase 4b lets it take.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -236,6 +266,10 @@ its old contract, so no trace ever mixes the two.
 ### Outstanding
 
 - [ ] **Phase 4 — linking parity for committed traces; switch on.**
+  4a (merged snapshots) landed above. Next, 4b: a committed parent's
+  merged exits take the anchor-entry arms (sibling handoff, ordinary
+  guard, region bridge) an entry-replay trace's exits take, and arms into
+  a committed child need `replayLedger` to accept its committed row.
   What the anchor-entry arms gave committed traces comes back as P-entry
   linking (§6.13): the composite bridge as root linking at P == header,
   the dispatcher sibling trial on P-state. The legacy taken-exit route,
@@ -660,6 +694,30 @@ from Phase 3 on.
 - `resume_header` and `loop_test_copy` exits resume at their own pc;
   when P is the loop header they link to the root.
 
+**Follow-up (Phase 4a, D7): merged snapshots.** The per-exit snapshot
+above was written as if every LuaJIT guard had a snapshot at its own
+bytecode. It does not. `lj_record.c` takes a new snapshot only when
+`needsnap` is set (after a store or an effectful call, `lj_record.c`
+~585, ~711, ~1861, ~2220) and at a comparison's retarget and `FORL`
+(~574, ~2201). `lj_snap_add` (`lj_snap.c` ~181) merges a snapshot with
+no guard since the last one, so a guard recorded before the iteration's
+first effect exits to the loop snapshot, and the interpreter re-executes
+the pure bytecodes since. Re-executing them from the iteration-start
+state is exact, so such an exit stays anchor-coherent: the sibling trial
+and sibling handoff stay sound for it, and a trace whose first-iteration
+guard fails on every entry hands off to the sibling that fits (doc 47's
+fill-then-reuse) instead of resuming mid-iteration each time. Finalize
+therefore merges every exit of a committed trace before the iteration's
+first snapshot point into the iteration start (`snap = 0`, `work = 0`,
+the entry-replay exit until Phase 11 turns it into the entry record's
+restore). Points are effects (sunk stores by ordinal), exits with a
+`post` record, and, beyond LuaJIT, the producer of a carried slot's next
+value. LuaJIT pays a copy there (its loop snapshot names the PHI's old
+ref, so `asm_phi` cannot land the update in place); keeping such an exit
+on its own record at `P` is just as exact and keeps §6.5's in-place
+update. The ordinal records (`exit_snap_by_ord`) are untouched, so doc
+56's adapters still resume at `P`.
+
 ### 6.7 Ledger and accounting
 
 - A committed exit writes an exit row with its resume pc. The
@@ -935,6 +993,16 @@ store model, 11 deletes the old path.
   of restore cost. Phase 3's budget (no geomean regression against
   Phase 0) cannot hold without them, so Phase 3 lands switch off and
   Phase 4 ends by turning it on.
+
+- **D7 — merged snapshots before the iteration's first snapshot point.**
+  Claude, 2026-12-10, from Phase 4's nsieve diagnosis. LuaJIT's
+  discipline (§6.6 follow-up): an exit before the first effect, `post`
+  exit or carried producer resumes at the iteration start, not at its
+  bytecode. The alternative, P-entry siblings for those exits (a second
+  continuation at `P` beside the stale one), rebuilds the anchor's
+  sibling machinery at every `P`, and LuaJIT has no such thing. This
+  does not reopen D1: in the end state these exits restore the entry
+  record like any other committed exit, and what tier-0 re-runs is pure.
 
 ## 11. References
 

@@ -625,6 +625,7 @@ fn settleCommitted(gpa: std.mem.Allocator, code: *TraceCode, on: bool) void {
         code.commit_refusal = trace_exit_attach.commitVerdict(gpa, code);
         if (code.commit_refusal == null) {
             code.deopt_mode = .committed;
+            _ = trace_exit_attach.mergeEntryExits(code);
             return;
         }
     }

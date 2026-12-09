@@ -2078,7 +2078,6 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
             else => {
                 std.debug.assert(out.exit_reason == .normal and runtime_error == 0);
                 std.debug.assert(trace_ir.isExitSiteOp(ins.op));
-                std.debug.assert(ins.snap != 0 or ins.ord == 0); // finalize's commitVerdict
                 if (exit_attach.exitWork(t, gi) > 0) {
                     materializeExitRecord(t, regs, values, gi, ins.snap);
                     out.exit_reason = .committed;

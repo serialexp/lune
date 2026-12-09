@@ -574,3 +574,41 @@ test "doc 89 Phase 1: the compile counter counts each native verdict once" {
         \\print(s)
     , "112840\n", .{ .inspect = Inspect.run });
 }
+
+test "doc 89 §6.6: a guard before the iteration's first effect resumes at the iteration start" {
+    // LuaJIT's loop snapshot: the append guard of `p[i] = true` precedes the
+    // iteration's first effect (its own store), so it exits to the
+    // iteration start, not to its bytecode with `true` loaded. The second
+    // and third calls reuse the array the first one grew, so the append
+    // trace fails that guard on every entry: anchor-coherent, it hands off to
+    // the in-bounds sibling as an entry-replay trace does (doc 47), instead
+    // of resuming mid-iteration on every entry.
+    try expectProgramTuned(
+        \\local function fill(p, m)
+        \\  for i = 1, m do p[i] = true end
+        \\end
+        \\local p = {}
+        \\fill(p, 3000)
+        \\fill(p, 2000)
+        \\fill(p, 2000)
+        \\local n = 0
+        \\for i = 1, #p do if p[i] then n = n + 1 end end
+        \\print(n)
+    , "3000\n", .{ .committed_exits = true, .inspect = struct {
+        fn f(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            var seen: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.deopt_mode != .committed) continue;
+                for (t.code.instrs, 0..) |ins, i| {
+                    if (ins.op != .guard_append) continue;
+                    seen += 1;
+                    try testing.expect(ins.ord != 0);
+                    try testing.expectEqual(@as(trace_ir.SnapIdx, 0), ins.snap);
+                    try testing.expectEqual(@as(u32, 0), exit_attach.exitWork(&t.code, i));
+                }
+            }
+            try testing.expect(seen > 0);
+        }
+    }.f });
+}

@@ -472,6 +472,90 @@ test "doc 56 attach: the memo build is fail-soft under allocation failure" {
     for (0..c.instrs.len + 9) |i| try expectFactsAgree(&o, &c, i);
 }
 
+/// The fixture as a committed trace: every exit names its bytecode's
+/// boundary record, as the recorder gives a committed recording.
+fn committedCode(f: *Fixture) TraceCode {
+    for (&f.instrs) |*ins| {
+        if (ins.ord != 0 and trace_ir.isExitSiteOp(ins.op)) ins.snap = f.by_ord[ins.ord];
+    }
+    var c = f.code();
+    c.deopt_mode = .committed;
+    return c;
+}
+
+/// Every body exit site of `c` up to ordinal `through` merged (`snap == 0`)
+/// and every later one kept its bytecode's record.
+fn expectMergedThrough(f: *const Fixture, c: *const TraceCode, through: u16) !void {
+    for (c.instrs) |ins| {
+        if (ins.ord == 0 or !trace_ir.isExitSiteOp(ins.op)) continue;
+        const want: trace_ir.SnapIdx = if (ins.ord <= through) 0 else f.by_ord[ins.ord];
+        try testing.expectEqual(want, ins.snap);
+    }
+}
+
+test "doc 89 §6.6: exits before the iteration's first snapshot point merge to the iteration start" {
+    var f: Fixture = .{};
+    f.init();
+    var c = committedCode(&f);
+    // pc 4's sunk store (ordinal 4) is the first point. The exits up to its
+    // ordinal resume at the anchor; pc 4's own bounds check comes before the
+    // store, so it merges too.
+    _ = attach.mergeEntryExits(&c);
+    try expectMergedThrough(&f, &c, 4);
+    for ([_]usize{ E_BRANCH, E_ADD, E_BOUNDS }) |e| {
+        try testing.expectEqual(@as(trace_ir.SnapIdx, 0), c.instrs[e].snap);
+        try testing.expectEqual(@as(u32, 0), attach.exitWork(&c, e));
+        try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitEligible(&c, e));
+    }
+    // pc 5 follows the store: it keeps its own record and its work.
+    try testing.expectEqual(f.by_ord[5], c.instrs[E_LATE].snap);
+    try testing.expectEqual(@as(u32, 4), attach.exitWork(&c, E_LATE));
+    // The ordinal records stay for doc 56's adapters.
+    try testing.expectEqualSlices(trace_ir.SnapIdx, &.{ 0, 0, 1, 2, 3, 4, 0 }, c.exit_snap_by_ord);
+}
+
+test "doc 89 §6.6: a condition test's retargeted exit is a snapshot point" {
+    var f: Fixture = .{};
+    f.init();
+    // pc 2's branch resumes at its not-taken successor: a `post` record.
+    f.snaps[0].post = true;
+    var c = committedCode(&f);
+    // Only what precedes the branch's ordinal merges (pc 1's `lt` is no
+    // exit site), and the branch keeps its record.
+    _ = attach.mergeEntryExits(&c);
+    try expectMergedThrough(&f, &c, 1);
+    try testing.expectEqual(@as(u32, 2), attach.exitWork(&c, E_BRANCH));
+    try testing.expectEqual(@as(u32, 2), attach.exitWork(&c, E_ADD));
+}
+
+test "doc 89 §6.6: an effect-free iteration merges every boundary exit" {
+    var f: Fixture = .{};
+    f.init();
+    // No store: the body only reads and computes. Everything before the
+    // carried slot's producer (pc 6's add, the φ's update) merges.
+    f.instrs[13] = .{ .op = .konst, .aux = 0, .ord = 4 };
+    var c = committedCode(&f);
+    _ = attach.mergeEntryExits(&c);
+    try expectMergedThrough(&f, &c, 5);
+    try testing.expectEqual(@as(u32, 0), attach.exitWork(&c, E_LATE));
+}
+
+test "doc 89 §6.6: an exit past a carried slot's producer keeps its record, so the update stays in place" {
+    var f: Fixture = .{};
+    f.init();
+    f.instrs[13] = .{ .op = .konst, .aux = 0, .ord = 4 };
+    // The slot's next value is pc 3's add (instruction 6): its own result
+    // check (instruction 7) comes after it and would need the old value.
+    f.instrs[14].b = 6;
+    var c = committedCode(&f);
+    _ = attach.mergeEntryExits(&c);
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 0), c.instrs[E_BRANCH].snap);
+    for ([_]usize{ E_ADD, E_BOUNDS, E_LATE }) |e| {
+        try testing.expectEqual(f.by_ord[c.instrs[e].ord], c.instrs[e].snap);
+        try testing.expect(attach.exitWork(&c, e) > 0);
+    }
+}
+
 test "doc 56 attach: the resume classes of the ops the rules lean on" {
     try testing.expectEqual(attach.ResumeClass.flush_store, attach.resumeClass(.astore));
     try testing.expectEqual(attach.ResumeClass.flush_store, attach.resumeClass(.ustore));
