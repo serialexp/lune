@@ -1772,6 +1772,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(h))));
                 try a.movRegReg(.rsi, .rsp);
                 try a.addRegImm32(.rsi, out_disp);
+                try a.movRegImm64(.rdx, @as(u32, @bitCast(ins.aux)));
                 try a.subRegImm32(.rsp, 8);
                 try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&table_runtime.tnew))));
                 try a.callReg(.rax);

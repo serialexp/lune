@@ -1694,7 +1694,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .tnew => {
                     if (ctx.heap) |heap| {
                         var out_tbl: *table.Table = undefined;
-                        switch (table_runtime.tnew(heap, &out_tbl)) {
+                        switch (table_runtime.tnew(heap, &out_tbl, @bitCast(ins.aux))) {
                             .ok => {
                                 values[i] = Value.heap(&out_tbl.header);
                                 if (record) rec.value(i, values[i]);

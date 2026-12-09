@@ -62,8 +62,48 @@ pub fn toError(status: Status) error{ OutOfMemory, TypeError, LuaError, StackOve
 /// OOM (D5: partial heap preserved, no rollback). GC headroom is the
 /// caller's problem: `guard_gc` (aux = the trace's alloc bound) already
 /// proved the budget at the loop head, so this shim never collects.
-pub noinline fn tnew(heap: *Heap, out: **table.Table) callconv(.c) Status {
-    const t = heap.newTable() catch return .out_of_memory;
+/// Packed `tnew.aux` constructor preallocation hint (0 = no hint):
+/// bits 0..15 = exact initial array `cap`, bits 16..23 = `lane_ord + 1`,
+/// bit 24 = `frozen` (`commit.isNarrow()`, matching `ArrayPart.storeRun`).
+pub const TnewHint = struct {
+    lane: arr.Lane,
+    cap: u16,
+    frozen: bool,
+
+    pub fn encode(lane: arr.Lane, cap: u16, frozen: bool) u32 {
+        std.debug.assert(lane != .grid and cap > 0);
+        const lane_bits: u32 = @as(u32, @intFromEnum(lane)) + 1;
+        const freeze_bit: u32 = if (frozen) (@as(u32, 1) << 24) else 0;
+        return freeze_bit | (lane_bits << 16) | cap;
+    }
+
+    pub fn decode(raw: u32) ?TnewHint {
+        if (raw == 0) return null;
+        const lane_plus = (raw >> 16) & 0xFF;
+        if (lane_plus == 0) return null;
+        const lane = std.enums.fromInt(arr.Lane, lane_plus - 1) orelse return null;
+        if (lane == .grid) return null;
+        const cap: u16 = @truncate(raw);
+        if (cap == 0) return null;
+        return .{
+            .lane = lane,
+            .cap = cap,
+            .frozen = (raw & (@as(u32, 1) << 24)) != 0,
+        };
+    }
+};
+
+pub noinline fn tnew(heap: *Heap, out: **table.Table, hint_raw: u32) callconv(.c) Status {
+    var pre: arr.ArrayPart = .{};
+    if (TnewHint.decode(hint_raw)) |h| {
+        pre.preallocateHint(heap.gpa, h.lane, h.cap, h.frozen) catch return .out_of_memory;
+    }
+    errdefer pre.deinit(heap.gpa);
+    const t = heap.newTable() catch {
+        pre.deinit(heap.gpa);
+        return .out_of_memory;
+    };
+    if (pre.cap != 0) t.array = pre;
     out.* = t;
     return .ok;
 }
@@ -477,4 +517,42 @@ pub noinline fn tnextRuntime(
         .payload = .{ .bits = ctrl_payload_bits },
     };
     return tnextStep(&heap.next_pair, header, ctrl);
+}
+
+test "TnewHint: preallocates mixed-type constructor in one array allocation with zero conversion" {
+    const testing = std.testing;
+    const mem = @import("mem.zig");
+    var tracker = mem.TrackingAllocator.init(testing.allocator);
+    var heap = Heap.init(tracker.allocator());
+    defer heap.deinit();
+
+    const hint = TnewHint.encode(.value, 4, true);
+    const dec = TnewHint.decode(hint).?;
+    try testing.expectEqual(arr.Lane.value, dec.lane);
+    try testing.expectEqual(@as(u16, 4), dec.cap);
+    try testing.expect(dec.frozen);
+    try testing.expectEqual(@as(?TnewHint, null), TnewHint.decode(0));
+
+    var child: *table.Table = undefined;
+    try testing.expectEqual(Status.ok, tnew(&heap, &child, 0));
+
+    const allocs_before = tracker.stats.alloc_count;
+    var node: *table.Table = undefined;
+    try testing.expectEqual(Status.ok, tnew(&heap, &node, hint));
+    try testing.expectEqual(arr.Lane.value, node.array.lane);
+    try testing.expectEqual(@as(usize, 4), node.array.cap);
+    try testing.expect(node.array.frozen);
+
+    const allocs_after_tnew = tracker.stats.alloc_count;
+    // Exactly 2 allocations: 1 ArrayPart buffer + 1 Table struct.
+    try testing.expectEqual(allocs_before + 2, allocs_after_tnew);
+
+    const Tag = @import("value.zig").Tag;
+    // Storing mixed int + table + table performs ZERO further allocations/conversions.
+    try testing.expectEqual(Status.ok, tset(&heap, &node.header, @intFromEnum(Tag.int), 1, @intFromEnum(Tag.int), 42));
+    try testing.expectEqual(Status.ok, tset(&heap, &node.header, @intFromEnum(Tag.int), 2, @intFromEnum(Tag.heap_ref), @intFromPtr(&child.header)));
+    try testing.expectEqual(Status.ok, tset(&heap, &node.header, @intFromEnum(Tag.int), 3, @intFromEnum(Tag.heap_ref), @intFromPtr(&child.header)));
+    try testing.expectEqual(allocs_after_tnew, tracker.stats.alloc_count);
+    try testing.expectEqual(arr.Lane.value, node.array.lane);
+    try testing.expectEqual(@as(usize, 4), node.array.cap);
 }
