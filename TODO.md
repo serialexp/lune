@@ -2,6 +2,21 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## JIT: in-place carried updates vs the bottom loop test (noted 2026-12-09)
+
+- [ ] **win-2 (in-place carried update) never fires on real loops.** Every
+      `while`/`for` trace tests its loop condition at the bottom (`lt`/`le` +
+      `guard_true` after the updates), and win-2's condition (1) — no body
+      exit after the update — exists because an ordinary (`entry_replay`)
+      exit replays the iteration from the old homes. So each carried slot
+      pays a back-edge copy (pi_leibniz: 2 `movaps` + 1 `mov` per trip).
+      Sinking the update below the last exit does not work either: the
+      bottom exits' doc-56 exit snapshots name the new values
+      (`--dump-traces` now prints them), which the exit-side adapters need.
+      The real fix is a deopt-model change — e.g. the trailing loop-test
+      exits resume through their exit snapshot instead of entry replay,
+      the LuaJIT shape — and needs a design pass with Bart.
+
 ## Patterns (noted 2026-11-19)
 
 - [ ] **`gmatch` and `gsub` take an empty match where the last match
