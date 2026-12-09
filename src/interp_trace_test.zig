@@ -10338,3 +10338,40 @@ test "dynamic string-key hash RMW records single reused href and compiles native
         }
     }.inspect });
 }
+
+test "precise root: short inner for loop unrolls into outer precise trace and compiles natively" {
+    try util.expectProgramTuned(
+        \\local acc = 0
+        \\for i = 1, 80 do
+        \\  local t = {}
+        \\  for j = 1, 5 do table.insert(t, j * 2) end
+        \\  acc = acc + #t + t[5]
+        \\end
+        \\print(acc)
+        \\
+    , "1200\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            var outer_unrolled = false;
+            var native_outer = false;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (ct.code.deopt_mode != .precise) continue;
+                var has_tnew = false;
+                var tinserts: usize = 0;
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .tnew) has_tnew = true;
+                    if (ins.op == .tinsert) tinserts += 1;
+                }
+                if (has_tnew and tinserts == 5) {
+                    outer_unrolled = true;
+                    if (ct.native == .compiled) native_outer = true;
+                }
+            }
+            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(outer_unrolled);
+            }
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(native_outer);
+            }
+        }
+    }.inspect });
+}

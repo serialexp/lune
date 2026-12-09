@@ -5631,6 +5631,15 @@ pub const RecordingSession = struct {
             return;
         }
 
+        // A precise `.root` that exits its own loop and reaches an ENCLOSING
+        // outer `for_loop` (`target < anchor.pc`) has left its loop — abort
+        // `.loop_leave` so it does not wrap around and re-enter its own
+        // `for_prep` out of phase.
+        if (within and self.precise and self.kind == .root and self.inline_depth == 0 and
+            self.glue_pops_used == 0 and target < self.anchor.pc)
+        {
+            return self.abort(.loop_leave);
+        }
         // No link: going round this loop unrolls it (bounded, G6-Q1(d)). Not
         // our own anchor's back-edge (that closes), and not under a doc 47
         // peel (the peel bounds itself and owns this back-edge).
@@ -5777,7 +5786,12 @@ pub const RecordingSession = struct {
             self.noteLoopIteration();
             return;
         }
-        if (!within or self.inline_depth > 0) {
+        // Precise roots cannot participate in continuation-linking (`trace_link`
+        // excludes `deopt_mode == .precise`), so a short strictly-inner `for`
+        // (`pc > anchor.pc`) inside a precise root unrolls inline, bounded by
+        // `loopunroll` — exact same path as `inline_depth > 0`. Never re-enter
+        // our own anchor (`pc == anchor.pc`) or an outer loop (`pc < anchor.pc`).
+        if (!within or self.inline_depth > 0 or (self.precise and self.kind == .root and pc > self.anchor.pc)) {
             const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, within);
             if (within) {
                 self.setReg(a, rfirst);
@@ -6153,9 +6167,11 @@ pub const RecordingSession = struct {
         if (self.kind == .root or self.kind == .head) {
             // innerloopleft: an inner that PROVED it cannot root (LLEAVE budget
             // exhausted) can only ever be unrolled — no evidence overrides this.
-            // (doc 44: `.head` is root-like — same policy, same escape hatch.)
-            if (self.context.unroll_while) {
-                self.unrolled_while = true;
+            // Precise roots likewise cannot link to inner roots (`deopt_mode ==
+            // .precise`), so they unroll short inner while/repeat loops inline,
+            // bounded by `loopunroll`.
+            if (self.context.unroll_while or (self.precise and self.kind == .root and target > self.anchor.pc)) {
+                if (self.context.unroll_while) self.unrolled_while = true;
                 // LuaJIT bounds this unrolling too (`--J->loopunroll < 0` in
                 // the root arm of `rec_loop_interp`). An abort here carries
                 // `unrolled_while`, so it feeds the outer anchor's

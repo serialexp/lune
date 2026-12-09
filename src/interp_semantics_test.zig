@@ -4902,4 +4902,50 @@ test "dynamic string-key hash get, set, absent, aliasing, metatable, and type-ch
     );
 }
 
+test "precise root: bounded inner for/while unrolling and variable trip-count deopt (8-mode)" {
+    try expectProgram(
+        \\local s1 = 0
+        \\for i = 1, 120 do
+        \\  local t = {}
+        \\  for j = 1, 6 do table.insert(t, i + j) end
+        \\  s1 = s1 + t[1] + t[6]
+        \\end
+        \\local s2 = 0
+        \\for i = 1, 120 do
+        \\  local t = {}
+        \\  local lim = (i <= 90) and 4 or ((i % 6) + 1)
+        \\  for j = 1, lim do table.insert(t, j * 3) end
+        \\  s2 = s2 + #t + t[#t]
+        \\end
+        \\local s3 = 0
+        \\for i = 1, 120 do
+        \\  local t = {}
+        \\  local k = 1
+        \\  local lim = (i <= 90) and 3 or ((i % 5) + 1)
+        \\  while k <= lim do
+        \\    table.insert(t, k * 5)
+        \\    k = k + 1
+        \\  end
+        \\  s3 = s3 + #t + t[#t]
+        \\end
+        \\local s4 = 0
+        \\for i = 1, 80 do
+        \\  local t = {}
+        \\  for j = 1, 40 do table.insert(t, j) end
+        \\  s4 = s4 + #t + t[40]
+        \\end
+        \\local s5 = 0
+        \\for i = 1, 120 do
+        \\  local t = {10}
+        \\  local lim = (i == 100) and 3 or 0
+        \\  for j = 1, lim do table.insert(t, j) end
+        \\  s5 = s5 + #t
+        \\end
+        \\print(s1, s2, s3, s4, s5)
+        \\
+    ,
+        "15360\t1860\t2160\t6400\t123\n",
+    );
+}
+
 

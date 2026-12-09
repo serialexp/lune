@@ -4523,7 +4523,7 @@ The first two review items are fixed (doc 86 §14); these remain.
       with `lk == .none` and `sk == .nil`, which currently bails nativegen to
       tier-1a. Supporting `.nil` in that branch (and verifying `.nil` prologue/
       writeback invariants) will let those loops stay native.
-- [ ] **Short inner `for_prep` unrolling in precise mode (`src/trace_recorder.zig`
+- [x] **Short inner `for_prep` unrolling in precise mode (`src/trace_recorder.zig`
       `recForPrepLink`):** Precise traces currently abort `.nyi_opcode` at a
       depth-0 running inner `for_prep` (e.g. `bench/stdlib/tbl_ops.lua` outer
       loop `run:5` over `for j = 1, 10 do insert(t, j * 2) end`), so only the
