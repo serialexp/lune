@@ -394,3 +394,126 @@ test "nativegen(F2): mixed float vs inexact (> 2^53) int constant still bails" {
     const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
     try expectBail(&t);
 }
+
+// --- two-address float lowering (emitFloatBinOp / emitFloatCompare) -----------
+//
+// These run the emitter directly on chosen placements, because the allocator
+// decides which of them a real trace reaches. The one that must not go wrong is
+// `pb` living in `dst`'s own register: copying `pa` there first would clobber it.
+
+const ngemit = @import("nativegen_emit.zig");
+const Place = @import("nativegen_alloc.zig").Place;
+const Kind = nativegen.Kind;
+
+/// The cells the probe reads and writes, addressed off rdi.
+const Probe = extern struct {
+    xmm: [4]f64, // xmm2..xmm5 on entry
+    int: i64, // r8 on entry
+    cell: f64, // a memory operand, [rdi + 40]
+    out: f64, // the float result
+    out_int: i64, // a compare's bool
+};
+const probe_cell: Place = .{ .mem = .{ .base = .rdi, .disp = @offsetOf(Probe, "cell") } };
+
+/// Assemble `xmm2..5 = p.xmm; r8 = p.int; body; ret`, run it on `p`.
+fn runProbe(p: *Probe, body: anytype) !void {
+    var a = x64.Assembler.init(testing.allocator);
+    defer a.deinit();
+    const xs = [_]Reg{ x64.xmm2, x64.xmm3, x64.xmm4, x64.xmm5 };
+    for (xs, 0..) |x, k| try a.movsdRegMem(x, .rdi, @intCast(k * 8));
+    try a.movRegMem(.r8, .rdi, @offsetOf(Probe, "int"));
+    try a.subRegImm32(.rsp, 24);
+    try body.emit(&a);
+    try a.addRegImm32(.rsp, 24);
+    try a.ret();
+    a.resolve();
+    var page = try nativegen.mapExecutable(a.code.items);
+    defer page.deinit();
+    page.entry(fn (*Probe) callconv(.c) void)(p);
+}
+
+fn binOp(op: trace.IrOp, dst: Place, pa: Place, ka: Kind, pb: Place, kb: Kind, p: Probe) !f64 {
+    var probe = p;
+    try runProbe(&probe, struct {
+        op: trace.IrOp,
+        dst: Place,
+        pa: Place,
+        ka: Kind,
+        pb: Place,
+        kb: Kind,
+        fn emit(s: @This(), a: *x64.Assembler) !void {
+            try ngemit.emitFloatBinOp(a, s.op, s.dst, s.pa, s.ka, s.pb, s.kb);
+            switch (s.dst) {
+                .xmm => |x| try a.movsdMemReg(.rdi, @offsetOf(Probe, "out"), x),
+                .mem => |m| {
+                    try a.movsdRegMem(x64.xmm0, .rsp, m.disp);
+                    try a.movsdMemReg(.rdi, @offsetOf(Probe, "out"), x64.xmm0);
+                },
+                else => unreachable,
+            }
+        }
+    }{ .op = op, .dst = dst, .pa = pa, .ka = ka, .pb = pb, .kb = kb });
+    return probe.out;
+}
+
+test "nativegen float binop: every operand placement computes pa <op> pb" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const p: Probe = .{ .xmm = .{ 10.0, 4.0, 0, 0 }, .int = 7, .cell = 0.5, .out = 0, .out_int = 0 };
+    const x2: Place = .{ .xmm = x64.xmm2 };
+    const x3: Place = .{ .xmm = x64.xmm3 };
+    const x4: Place = .{ .xmm = x64.xmm4 };
+    const r8: Place = .{ .reg = .r8 };
+    // pb lives in dst, pa does not: non-commutative ops must not clobber pb.
+    try testing.expectEqual(@as(f64, 6.0), try binOp(.sub, x3, x2, .float, x3, .float, p));
+    try testing.expectEqual(@as(f64, 2.5), try binOp(.div, x3, x2, .float, x3, .float, p));
+    try testing.expectEqual(@as(f64, 1.75), try binOp(.div, x3, r8, .int, x3, .float, p));
+    // ... and commutative ones swap.
+    try testing.expectEqual(@as(f64, 14.0), try binOp(.add, x3, x2, .float, x3, .float, p));
+    try testing.expectEqual(@as(f64, 40.0), try binOp(.mul, x3, x2, .float, x3, .float, p));
+    // pa lives in dst; x*x in place.
+    try testing.expectEqual(@as(f64, 6.0), try binOp(.sub, x2, x2, .float, x3, .float, p));
+    try testing.expectEqual(@as(f64, 100.0), try binOp(.mul, x2, x2, .float, x2, .float, p));
+    // A memory pb is read in place; an int pa is promoted.
+    try testing.expectEqual(@as(f64, 6.5), try binOp(.sub, x4, r8, .int, probe_cell, .float, p));
+    try testing.expectEqual(@as(f64, 14.0), try binOp(.div, x4, r8, .int, probe_cell, .float, p));
+    // An int pb (register and immediate), and a spilled dst.
+    try testing.expectEqual(@as(f64, 3.0), try binOp(.sub, x4, x2, .float, r8, .int, p));
+    try testing.expectEqual(@as(f64, 7.0), try binOp(.sub, .{ .mem = .frame(8) }, x2, .float, .{ .imm = 3 }, .int, p));
+    try testing.expectEqual(@as(f64, 5.0), try binOp(.div, .{ .mem = .frame(0) }, x2, .float, .{ .imm = 2 }, .int, p));
+}
+
+fn compare(op: trace.IrOp, pa: Place, ka: Kind, pb: Place, kb: Kind, p: Probe) !i64 {
+    var probe = p;
+    try runProbe(&probe, struct {
+        op: trace.IrOp,
+        pa: Place,
+        ka: Kind,
+        pb: Place,
+        kb: Kind,
+        fn emit(s: @This(), a: *x64.Assembler) !void {
+            try ngemit.emitFloatCompare(a, s.op, .{ .reg = .rax }, s.ka, s.kb, s.pa, s.pb);
+            try a.movMemReg(.rdi, @offsetOf(Probe, "out_int"), .rax);
+        }
+    }{ .op = op, .pa = pa, .ka = ka, .pb = pb, .kb = kb });
+    return probe.out_int;
+}
+
+test "nativegen float compare: operands read in place keep their order and NaN rule" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const nan = std.math.nan(f64);
+    const p: Probe = .{ .xmm = .{ 10.0, 4.0, nan, 4.0 }, .int = 7, .cell = 0.5, .out = 0, .out_int = 0 };
+    const x2: Place = .{ .xmm = x64.xmm2 };
+    const x3: Place = .{ .xmm = x64.xmm3 };
+    const x4: Place = .{ .xmm = x64.xmm4 };
+    const x5: Place = .{ .xmm = x64.xmm5 };
+    try testing.expectEqual(@as(i64, 1), try compare(.lt, probe_cell, .float, x2, .float, p)); // 0.5 < 10
+    try testing.expectEqual(@as(i64, 0), try compare(.lt, x2, .float, probe_cell, .float, p)); // 10 < 0.5
+    try testing.expectEqual(@as(i64, 1), try compare(.le, x3, .float, x5, .float, p)); // 4 <= 4
+    try testing.expectEqual(@as(i64, 1), try compare(.lt, x3, .float, .{ .reg = .r8 }, .int, p)); // 4 < 7
+    try testing.expectEqual(@as(i64, 0), try compare(.lt, .{ .imm = 7 }, .int, x3, .float, p)); // 7 < 4
+    try testing.expectEqual(@as(i64, 1), try compare(.eq, x3, .float, x5, .float, p));
+    try testing.expectEqual(@as(i64, 0), try compare(.eq, x4, .float, x4, .float, p)); // NaN == NaN
+    try testing.expectEqual(@as(i64, 1), try compare(.ne, x4, .float, x2, .float, p));
+    try testing.expectEqual(@as(i64, 0), try compare(.lt, x4, .float, x2, .float, p));
+    try testing.expectEqual(@as(i64, 0), try compare(.le, x2, .float, x4, .float, p));
+}

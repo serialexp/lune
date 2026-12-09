@@ -429,9 +429,7 @@ pub fn invertCond(cc: x64.Cond) x64.Cond {
 pub fn emitCompareFlags(a: *x64.Assembler, op: trace.IrOp, ka: Kind, kb: Kind, pa: Place, pb: Place) !void {
     if (ka == .float or kb == .float) {
         std.debug.assert(op == .lt or op == .le);
-        try floatOperandToXmm(a, XMM_SCRATCH0, pa, ka); // lhs
-        try floatOperandToXmm(a, XMM_SCRATCH1, pb, kb); // rhs
-        try a.ucomisdRegReg(XMM_SCRATCH1, XMM_SCRATCH0);
+        try ucomisdPlaces(a, pb, kb, pa, ka); // rhs ? lhs
     } else if (ka == .ptr or ka == .heap) {
         try heapCompareFlags(a, pa, pb);
     } else {
@@ -519,25 +517,24 @@ fn heapCompareFlags(a: *x64.Assembler, pa: Place, pb: Place) !void {
 /// no MXCSR/feenableexcept seam, and a signaling NaN is unreachable from Lua source
 /// (0.0/0.0 yields a quiet NaN; there is no sNaN literal).
 pub fn emitFloatCompare(a: *x64.Assembler, op: trace.IrOp, dst: Place, ka: Kind, kb: Kind, pa: Place, pb: Place) !void {
-    try floatOperandToXmm(a, XMM_SCRATCH0, pa, ka); // lhs
-    try floatOperandToXmm(a, XMM_SCRATCH1, pb, kb); // rhs
     switch (op) {
         // a < b: compare (rhs ? lhs); `seta` = CF==0 && ZF==0 = rhs>lhs = a<b. A NaN
         // sets CF=1 → seta=0 (false), as required.
         .lt => {
-            try a.ucomisdRegReg(XMM_SCRATCH1, XMM_SCRATCH0);
+            try ucomisdPlaces(a, pb, kb, pa, ka);
             try a.setcc(.a, .rax);
             try a.movzxRegReg8(.rax, .rax);
         },
         // a <= b: `setae` = CF==0 = rhs>=lhs = a<=b. NaN sets CF=1 → 0 (false).
         .le => {
-            try a.ucomisdRegReg(XMM_SCRATCH1, XMM_SCRATCH0);
+            try ucomisdPlaces(a, pb, kb, pa, ka);
             try a.setcc(.ae, .rax);
             try a.movzxRegReg8(.rax, .rax);
         },
         // a == b, NaN→false: ordered (np) AND equal (ZF). On NaN, ZF=1 but PF=1 → np=0.
+        // Equality is symmetric, so the operand order is free.
         .eq => {
-            try a.ucomisdRegReg(XMM_SCRATCH0, XMM_SCRATCH1);
+            try ucomisdPlaces(a, pa, ka, pb, kb);
             try a.setcc(.e, .rax); // ZF: equal OR unordered
             try a.setcc(.np, .rcx); // ordered (not-parity)
             try a.movzxRegReg8(.rax, .rax);
@@ -546,7 +543,7 @@ pub fn emitFloatCompare(a: *x64.Assembler, op: trace.IrOp, dst: Place, ka: Kind,
         },
         // a != b, NaN→true: unordered (p) OR not-equal (!ZF). On NaN, ZF=1 → setne=0 but PF=1 → p=1.
         .ne => {
-            try a.ucomisdRegReg(XMM_SCRATCH0, XMM_SCRATCH1);
+            try ucomisdPlaces(a, pa, ka, pb, kb);
             try a.setcc(.ne, .rax); // !ZF
             try a.setcc(.p, .rcx); // unordered (parity)
             try a.movzxRegReg8(.rax, .rax);
@@ -603,26 +600,80 @@ pub fn intToXmm(a: *x64.Assembler, dst_xmm: Reg, src: IntSrc) !void {
     }
 }
 
-/// Lower a float binary op `dst = pa <op> pb`. Both operands are staged into the reserved
-/// scratch XMMs (xmm0 = lhs, xmm1 = rhs; an int operand is `cvtsi2sd`-promoted), the SSE
-/// op runs in xmm0 preserving operand order (matters for sub/div), then the result moves
-/// to the home. Float coalescing is disabled in the first cut, so `dst` is xmm2..15 or a
-/// spill cell — never a scratch XMM — and staging through xmm0/xmm1 cannot clobber it
-/// before both operands are read (so `x*x` and reused-register dsts are safe).
-pub fn emitFloatBinOp(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa: Place, ka: Kind, pb: Place, kb: Kind) !void {
-    try floatOperandToXmm(a, XMM_SCRATCH0, pa, ka);
-    try floatOperandToXmm(a, XMM_SCRATCH1, pb, kb);
-    switch (op) {
-        .add => try a.addsdRegReg(XMM_SCRATCH0, XMM_SCRATCH1),
-        .sub => try a.subsdRegReg(XMM_SCRATCH0, XMM_SCRATCH1),
-        .mul => try a.mulsdRegReg(XMM_SCRATCH0, XMM_SCRATCH1),
-        .div => try a.divsdRegReg(XMM_SCRATCH0, XMM_SCRATCH1),
-        else => unreachable,
+/// A register holding numeric operand `place` as a double: the operand's own XMM
+/// home when it is a float there (read in place, no copy), else `scratch` after
+/// `floatOperandToXmm` loads or promotes it.
+fn floatOperandReg(a: *x64.Assembler, scratch: Reg, place: Place, kind: Kind) !Reg {
+    if (kind == .float and place == .xmm) return place.xmm;
+    try floatOperandToXmm(a, scratch, place, kind);
+    return scratch;
+}
+
+/// `ucomisd lhs, rhs` over two numeric operands, each read in place where it can
+/// be: `lhs` from its XMM home (else xmm0), `rhs` from its XMM home or memory
+/// cell (else promoted into xmm1). Sets ZF/PF/CF for the caller's `setcc`/`jcc`.
+fn ucomisdPlaces(a: *x64.Assembler, lhs: Place, kl: Kind, rhs: Place, kr: Kind) !void {
+    const l = try floatOperandReg(a, XMM_SCRATCH0, lhs, kl);
+    if (kr == .float and rhs == .mem) {
+        try a.ucomisdRegMem(l, rhs.mem.base, rhs.mem.disp);
+    } else {
+        try a.ucomisdRegReg(l, try floatOperandReg(a, XMM_SCRATCH1, rhs, kr));
+    }
+}
+
+/// Lower a float binary op `dst = pa <op> pb` as a two-address SSE op, the way
+/// LuaJIT's `asm_fparith` does: the result is computed in `dst`'s own XMM register
+/// (or xmm0 when `dst` is a spill cell), `pa` is copied there first, and `pb` is
+/// read in place — straight from its XMM home or memory cell, with only an int
+/// operand promoted through xmm1. The one placement that cannot work in `dst` is
+/// `pb` living in `dst`'s register while `pa` does not (the copy of `pa` would
+/// clobber it): a commutative op swaps its operands, `sub`/`div` work in xmm0.
+/// xmm0/xmm1 are never homes, so neither can alias an operand.
+pub fn emitFloatBinOp(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa_in: Place, ka_in: Kind, pb_in: Place, kb_in: Kind) !void {
+    var pa = pa_in;
+    var ka = ka_in;
+    var pb = pb_in;
+    var kb = kb_in;
+    const commutative = op == .add or op == .mul;
+    const work: Reg = switch (dst) {
+        .xmm => |d| blk: {
+            const b_in_d = kb == .float and pb == .xmm and pb.xmm == d;
+            const a_in_d = ka == .float and pa == .xmm and pa.xmm == d;
+            if (!b_in_d or a_in_d) break :blk d;
+            if (commutative) {
+                std.mem.swap(Place, &pa, &pb);
+                std.mem.swap(Kind, &ka, &kb);
+                break :blk d;
+            }
+            break :blk XMM_SCRATCH0;
+        },
+        .mem => XMM_SCRATCH0,
+        .reg, .imm => unreachable, // a float result never homes in a GP register
+    };
+    try floatOperandToXmm(a, work, pa, ka);
+    if (kb == .float and pb == .mem) {
+        const m = pb.mem;
+        switch (op) {
+            .add => try a.addsdRegMem(work, m.base, m.disp),
+            .sub => try a.subsdRegMem(work, m.base, m.disp),
+            .mul => try a.mulsdRegMem(work, m.base, m.disp),
+            .div => try a.divsdRegMem(work, m.base, m.disp),
+            else => unreachable,
+        }
+    } else {
+        const rb = try floatOperandReg(a, XMM_SCRATCH1, pb, kb);
+        switch (op) {
+            .add => try a.addsdRegReg(work, rb),
+            .sub => try a.subsdRegReg(work, rb),
+            .mul => try a.mulsdRegReg(work, rb),
+            .div => try a.divsdRegReg(work, rb),
+            else => unreachable,
+        }
     }
     switch (dst) {
-        .xmm => |x| if (x != XMM_SCRATCH0) try a.movapsRegReg(x, XMM_SCRATCH0),
-        .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
-        .reg, .imm => unreachable, // a float result never homes in a GP register
+        .xmm => |x| if (x != work) try a.movapsRegReg(x, work),
+        .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), work),
+        .reg, .imm => unreachable,
     }
 }
 
