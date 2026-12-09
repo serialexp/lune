@@ -601,6 +601,7 @@ pub fn noteTakenExit(self: *TraceState, t: *Trace, exit_instr: u32, completed: u
     // of a walk that could consume it raises it again. Same rule as
     // `fileRetContArm`.
     if (trace_mod.anchorKind(t.code.anchor.pc) != .loop) {
+        if (t.code.deopt_mode == .precise and t.code.instrs[exit_instr].op == .guard_gc) return;
         if (self.wants_head_sibling) |standing| {
             if (standing.proto == t.code.anchor.proto and standing.pc == t.code.anchor.pc) return;
         }
@@ -1223,6 +1224,17 @@ pub fn siblingHandoffCompatible(parent: *const Trace, exit_instr: u32, child: *c
                     if (cload.op == .slot_load and cload.aux == slot and
                         ck.op == .konst and child.code.consts[@intCast(ck.aux)].eql(kval))
                         return false;
+                }
+            }
+            return true;
+        },
+        .guard_true, .guard_false => {
+            const src_pc = parent.code.anchorSourcePc(exit_instr) orelse return true;
+            for (child.code.instrs, 0..) |ci, ci_idx| {
+                if (ci.op == ins.op) {
+                    if (child.code.anchorSourcePc(@intCast(ci_idx))) |cspc| {
+                        if (cspc == src_pc) return false;
+                    }
                 }
             }
             return true;
@@ -2756,7 +2768,15 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // honor. Structurally unreachable today (precise never compiles to
     // native, and `.compiled` is required above), but the doc mandates the
     // predicate at the arm boundary explicitly.
-    if (parent.code.deopt_mode == .precise or child.code.deopt_mode == .precise) return false;
+    if (parent.code.deopt_mode == .precise or child.code.deopt_mode == .precise) {
+        const one_shot_frame_ok = switch (kind) {
+            .ret_cont, .call_head => true,
+            .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
+                (parent.code.deopt_mode != .precise or nativegen.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
+            else => false,
+        };
+        if (!one_shot_frame_ok) return false;
+    }
     // P-C option (b) invariant (2.3c-0a): a numeric-for loop-done guard's slot is
     // exclusively its linked-materialized exit. Enforce that the arm's declared kind
     // matches the slot's guard shape — a mismatch is a wiring bug (assert in debug),
@@ -2846,12 +2866,8 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
             // The defining property: parent and child share an anchor.
             if (child.code.anchor.proto != parent.code.anchor.proto or
                 child.code.anchor.pc != parent.code.anchor.pc) return false;
-            if (head_parent) {
-                const sop = parent.code.instrs[slot_index].op;
-                if ((sop == .guard_lane or sop == .guard_absent) and
-                    !siblingHandoffCompatible(parent, slot_index, child))
-                    return false;
-            }
+            if (head_parent and !siblingHandoffCompatible(parent, slot_index, child))
+                return false;
             // B-iv.3 (doc 22 §B.5): the page prologue owns the seeding
             // (§B.4), so a seeded child IS stub-enterable when its episode
             // ctx is fresh — consult the shared predicate instead of the

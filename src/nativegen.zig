@@ -232,7 +232,9 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // snapshot on every op that can take a precise exit. `tset` is reserved
     // (finalize traps it); proveKinds rejects it below via its `else` arm.
     if (t.deopt_mode == .precise) {
-        if (terminal != .loop) return null;
+        if (terminal != .loop and
+            !(terminal == .terminal and trace_code.anchorKind(t.anchor.pc) != .loop))
+            return null;
         if (t.peeled) return null;
         // Doc 63 §5.8: host calls reach the shim through the baked context,
         // and their runs must keep finalize's placement rule (§5.2), which
@@ -674,6 +676,22 @@ const XMM_ALLOC_ORDER = ngalloc.XMM_ALLOC_ORDER;
 const isCarriedHeapRoot = ngalloc.isCarriedHeapRoot;
 const isDynTableRoot = ngalloc.isDynTableRoot;
 const isInlineGuardLane = ngalloc.isInlineGuardLane;
+
+/// True iff `ei` is a pre-effect entry-pc branch guard on a one-shot precise
+/// trace: zero allocations, zero state effects, and `regs[]` untouched at
+/// `entryPc`, so it can safely stage `slots[ei]` for `.sibling_handoff` and
+/// take `deopt_exit` (identical to an ordinary one-shot branch guard).
+pub fn isPrecisePreEffectBranchExit(t: *const Trace, ei: usize) bool {
+    if (t.deopt_mode != .precise or trace_code.anchorKind(t.anchor.pc) == .loop) return false;
+    if (ei >= t.instrs.len) return false;
+    const pins = t.instrs[ei];
+    if (pins.snap == 0 or (pins.op != .guard_true and pins.op != .guard_false)) return false;
+    if (t.snapshots[pins.snap - 1].resume_pc != trace_code.entryPc(t.anchor.pc)) return false;
+    for (t.instrs[0..ei]) |prior| {
+        if (trace_ir.isStateEffectOp(prior.op) or isStrAllocOp(prior.op)) return false;
+    }
+    return true;
+}
 const opMayExitInBody = ngalloc.opMayExitInBody;
 const BodyCallout = ngalloc.BodyCallout;
 const calloutMayCollect = ngalloc.calloutMayCollect;
@@ -3257,10 +3275,23 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // inventory the allocator extended snapshot-ref liveness for
                 // (`analyzeInner`), or the flush reads recycled homes.
                 std.debug.assert(pins.snap == 0 or opMayExitInBody(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
+                const pre_effect_branch = isPrecisePreEffectBranchExit(t, ei);
                 if (pins.snap == 0) {
                     std.debug.assert(pins.op == .guard_gc);
                     if (shared_exit) |se| {
                         try a.movRegImm64(.rax, @bitCast(@as(u64, se)));
+                        try a.movMemReg(.rdx, @offsetOf(NativeResult, "exit_target"), .rax);
+                    }
+                    try a.jmp(deopt_exit);
+                } else if (pre_effect_branch) {
+                    // Entry-coherent pre-effect branch guard on a one-shot
+                    // precise trace: zero allocations, zero state effects, and
+                    // regs[] untouched at entryPc -> stage slot[ei] for
+                    // `.sibling_handoff` and take `deopt_exit`, identical to an
+                    // ordinary one-shot branch guard.
+                    if (shared_exit != null) {
+                        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&slots[ei]))));
+                        try a.movRegMem(.rax, .rax, 0);
                         try a.movMemReg(.rdx, @offsetOf(NativeResult, "exit_target"), .rax);
                     }
                     try a.jmp(deopt_exit);

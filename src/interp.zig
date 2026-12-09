@@ -6744,6 +6744,8 @@ pub const Vm = struct {
         /// tier-0 re-run would be a forbidden retry). Never `pending_error`,
         /// never a mode switch, never a sibling/chain continuation.
         raise_at: RaiseAt,
+        /// `raise_at` after native frame motion: reload the top frame first.
+        raise_frame_motion_at: RaiseAt,
     };
 
     /// The resume a `.terminal` completion hands tier 0: at `term.aux`, with
@@ -7019,6 +7021,7 @@ pub const Vm = struct {
     fn consumeHeadBurst(
         self: *Vm,
         ct: *trace.Trace,
+        result: trace_exec.ExecResult,
         ledger: []const trace_exec.LedgerEntry,
         proto: *const Proto,
     ) EntryDirective {
@@ -7108,7 +7111,9 @@ pub const Vm = struct {
                     // handoff evidence (a later completer may extend the
                     // chain by arming THIS exit).
                     ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ owner.id, true, @tagName(row.reason), row.exit, row.cum });
-                    if (row.exit != std.math.maxInt(u32))
+                    if (ts.head_walk_fail == null and row.exit != std.math.maxInt(u32) and
+                        (owner.code.deopt_mode != .precise or
+                        (row.exit < owner.code.instrs.len and owner.code.instrs[row.exit].op != .guard_gc)))
                         ts.head_walk_fail = .{ .trace_id = owner.id, .exit_instr = row.exit };
                     ts.noteTakenExit(owner, row.exit, seg_local, .legacy);
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
@@ -7129,6 +7134,31 @@ pub const Vm = struct {
                     ts.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ owner.id, owner.code.anchor.pc });
                     ts.seed_capacity_declines +|= 1;
                     return .next_candidate;
+                },
+                .precise_deopt => {
+                    std.debug.assert(owner.code.deopt_mode == .precise);
+                    std.debug.assert(result.exit_reason == .precise_resume);
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
+                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    std.debug.assert(snap.register_count == proto.num_registers);
+                    std.debug.assert(snap.resume_pc < proto.code.len);
+                    ts.dbg("head-burst precise-resume: trace={d} exit={d} snap={d} resume_pc={d}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc });
+                    ts.precise_resumes +|= 1;
+                    ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
+                    if (snap.resume_pc == trace.entryPc(owner.code.anchor.pc)) return .next_candidate;
+                    return .{ .resume_tier0 = @intCast(snap.resume_pc) };
+                },
+                .precise_error => {
+                    std.debug.assert(owner.code.deopt_mode == .precise);
+                    std.debug.assert(result.exit_reason == .precise_error);
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
+                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    std.debug.assert(snap.register_count == proto.num_registers);
+                    std.debug.assert(snap.resume_pc < proto.code.len);
+                    const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
+                    ts.dbg("head-burst precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc });
+                    ts.precise_errors +|= 1;
+                    return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
                 },
                 else => @panic("head burst: terminal row kind outside the head grammar"),
             }
@@ -7192,8 +7222,8 @@ pub const Vm = struct {
         // this, the want lingers under descents and re-records duplicate
         // shapes to the population cap). Runs exactly once, disposition-
         // independent; the genuine `head_terminal` receipt stays separate.
-        self.consumeHeadWalkFail(ct.id);
         ts.noteHeadSiblingCompletion(.{ .proto = ct.code.anchor.proto, .pc = ct.code.anchor.pc, .proto_id = ct.code.anchor.proto_id }, ct.id);
+        self.consumeHeadWalkFail(ct.id);
         var i: usize = 0;
         while (i < ledger.len) : (i += 1) {
             const row = ledger[i];
@@ -7356,7 +7386,10 @@ pub const Vm = struct {
                     // start). Never for `.yielded` (a CUT, not a failure —
                     // the last exit is armed and live, the D10 rationale) and
                     // only for a real guard exit (the scalar provenance bar).
-                    if (row.outcome == .normal and row.exit != std.math.maxInt(u32)) {
+                    if (row.outcome == .normal and row.exit != std.math.maxInt(u32) and
+                        (owner.code.deopt_mode != .precise or
+                        (row.exit < owner.code.instrs.len and owner.code.instrs[row.exit].op != .guard_gc)))
+                    {
                         ts.pending_descent_fail = .{
                             .exit = .{ .trace_id = owner.id, .exit_instr = row.exit },
                             .call_seq = self.frames[self.depth - 1].call_seq,
@@ -7377,6 +7410,33 @@ pub const Vm = struct {
                     // take the entry activation's scalar tier-1a rerun.
                     ts.dbg("pushed-descent seed-decline: pushed={d} rows={d} last t={d} kind={s}", .{ result.pushed_frames, ledger_len, owner.id, @tagName(row.kind) });
                     return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
+                },
+                .precise_deopt => {
+                    std.debug.assert(owner.code.deopt_mode == .precise);
+                    std.debug.assert(result.exit_reason == .precise_resume);
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
+                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    const top_proto = self.frames[self.depth - 1].closure.proto;
+                    std.debug.assert(snap.register_count == top_proto.num_registers);
+                    std.debug.assert(snap.resume_pc < top_proto.code.len);
+                    ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
+                    ts.precise_resumes +|= 1;
+                    if (snap.resume_pc != trace.entryPc(owner.code.anchor.pc))
+                        ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
+                    return .{ .resume_frame_motion = @intCast(snap.resume_pc) };
+                },
+                .precise_error => {
+                    std.debug.assert(owner.code.deopt_mode == .precise);
+                    std.debug.assert(result.exit_reason == .precise_error);
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
+                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    const top_proto = self.frames[self.depth - 1].closure.proto;
+                    std.debug.assert(snap.register_count == top_proto.num_registers);
+                    std.debug.assert(snap.resume_pc < top_proto.code.len);
+                    const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
+                    ts.dbg("pushed-descent precise-error: pushed={d} rows={d} trace={d} exit={d} raise_pc={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
+                    ts.precise_errors +|= 1;
+                    return .{ .raise_frame_motion_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
                 },
                 else => @panic("pushed descent: terminal row kind outside the head grammar"),
             }
@@ -7420,8 +7480,8 @@ pub const Vm = struct {
         if (row.outcome != .normal) @panic("motion totals: yielded final row in a row-free episode");
         // Doc 44 D12a (A1) — verbatim the rows path's single evidence
         // funnel, keyed on the ENTERED trace.
-        self.consumeHeadWalkFail(ct.id);
         ts.noteHeadSiblingCompletion(.{ .proto = ct.code.anchor.proto, .pc = ct.code.anchor.pc, .proto_id = ct.code.anchor.proto_id }, ct.id);
+        self.consumeHeadWalkFail(ct.id);
         // Bounded drain: walk the records this episode's row-free hits
         // published — O(distinct slots touched), ≤ `TOUCHED_CAP`, never a
         // registry scan (Rule #20). Per record, the drained count feeds the
@@ -7544,7 +7604,7 @@ pub const Vm = struct {
             // resumption. May set `pending_sibling_arm` / penalty state,
             // which correctly ends quietness for the NEXT entry.
             ts.last_exit_instr = result.exit_instr; // full-path diagnostic parity
-            return self.consumeHeadBurst(ct, ts.ledger_scratch[0..result.ledger_len], proto);
+            return self.consumeHeadBurst(ct, result, ts.ledger_scratch[0..result.ledger_len], proto);
         }
         const exit_reason: trace_exec.ExitReason = @enumFromInt(nr.exit_reason);
         const exit_instr = nr.exit_instr;
@@ -7565,6 +7625,30 @@ pub const Vm = struct {
             ts.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
             ts.seed_capacity_declines +|= 1;
             return .next_candidate;
+        }
+        if (exit_reason == .precise_error) {
+            std.debug.assert(ct.code.deopt_mode == .precise);
+            std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.snapshots.len);
+            const snap = ct.code.snapshots[nr.snapshot_id - 1];
+            std.debug.assert(snap.register_count == proto.num_registers);
+            std.debug.assert(snap.resume_pc < proto.code.len);
+            const err: Error = table_runtime.toError(@enumFromInt(nr.runtime_error));
+            ts.dbg("quiet precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc });
+            ts.precise_errors +|= 1;
+            return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
+        }
+        if (exit_reason == .precise_resume) {
+            std.debug.assert(ct.code.deopt_mode == .precise);
+            std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.snapshots.len);
+            const snap = ct.code.snapshots[nr.snapshot_id - 1];
+            std.debug.assert(snap.register_count == proto.num_registers);
+            std.debug.assert(snap.resume_pc < proto.code.len);
+            ts.last_exit_instr = exit_instr;
+            ts.dbg("quiet precise-resume: trace={d} exit={d} snap={d} resume_pc={d}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc });
+            ts.precise_resumes +|= 1;
+            ts.onSideExitReceipt(ct, 0, exit_instr, 0, .deferred, .entered);
+            if (snap.resume_pc == trace.entryPc(ct.code.anchor.pc)) return .next_candidate;
+            return .{ .resume_tier0 = @intCast(snap.resume_pc) };
         }
         ts.last_exit_instr = exit_instr;
         if (exit_instr != std.math.maxInt(u32) and
@@ -7602,7 +7686,9 @@ pub const Vm = struct {
         ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ ct.id, true, @tagName(exit_reason), exit_instr, nr.completed });
         // Doc 44 D10: a REAL guard deopt (never a prologue-fail — that says
         // nothing about the branch) records the walk-local handoff evidence.
-        if (exit_instr != std.math.maxInt(u32))
+        if (ts.head_walk_fail == null and exit_instr != std.math.maxInt(u32) and
+            (ct.code.deopt_mode != .precise or
+            (exit_instr < ct.code.instrs.len and ct.code.instrs[exit_instr].op != .guard_gc)))
             ts.head_walk_fail = .{ .trace_id = ct.id, .exit_instr = exit_instr };
         // `noteTakenExit`'s first test, here: an entry refusal names no
         // exit (`maxInt`), so count it through the one-shot prologue-fail route
@@ -8212,7 +8298,7 @@ pub const Vm = struct {
         if (ran_native and result.ledger_len > 1 and
             trace.anchorKind(ct.code.anchor.pc) != .loop)
         {
-            const d = self.consumeHeadBurst(ct, self.trace.ledger_scratch[0..result.ledger_len], proto);
+            const d = self.consumeHeadBurst(ct, result, self.trace.ledger_scratch[0..result.ledger_len], proto);
             wctx.dead.retire(&self.trace);
             return d;
         }
@@ -8396,6 +8482,9 @@ pub const Vm = struct {
                 wctx.dead.add(ct);
             }
             wctx.dead.retire(&self.trace);
+            if (trace.anchorKind(ct.code.anchor.pc) != .loop and
+                snap.resume_pc == trace.entryPc(ct.code.anchor.pc))
+                return .next_candidate;
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = @intCast(snap.resume_pc) };
             }
@@ -8440,7 +8529,9 @@ pub const Vm = struct {
             // handoff evidence (native-only, matching Part S — evidence
             // from a tier-1a run would memo-reject on the uncompiled
             // parent; prologue-fail carries no branch information).
-            if (ran_native and result.exit_instr != std.math.maxInt(u32))
+            if (self.trace.head_walk_fail == null and ran_native and result.exit_instr != std.math.maxInt(u32) and
+                (final.code.deopt_mode != .precise or
+                (result.exit_instr < final.code.instrs.len and final.code.instrs[result.exit_instr].op != .guard_gc)))
                 self.trace.head_walk_fail = .{ .trace_id = final.id, .exit_instr = result.exit_instr };
             // Doc 44 D8: head guard fails DO accrue hot-exit hotness now —
             // `noteTakenExit`'s head route raises the sibling want without
@@ -9169,7 +9260,7 @@ pub const Vm = struct {
                     if (wanted.proto == proto and wanted.pc == anchor_pc and
                         !self.trace.isRecording() and self.trace.pending_call_anchor == null and
                         self.trace.pending_ret_anchor == null and
-                        !self.trace.recordingBarred(wanted))
+                        !self.trace.isRecordGated(wanted))
                     {
                         self.trace.wants_head_sibling = null;
                         const src = self.trace.head_want_src;
@@ -11670,7 +11761,7 @@ pub const Vm = struct {
                 return dispatchTail(mode, st, rpc, vm);
             },
             // Doc 77 §8: only one-shot recordings close at a return.
-            .resume_closed_ret, .resume_frame_motion_closed_ret => @panic("return terminal from a loop-anchor entry"),
+            .resume_closed_ret, .resume_frame_motion_closed_ret, .raise_frame_motion_at => @panic("return/frame-motion terminal from a loop-anchor entry"),
             // Doc 45 D5: park the precise effect error at its
             // bytecode — registers already snapshot-restored.
             .raise_at => |r| {
@@ -11764,7 +11855,7 @@ pub const Vm = struct {
                         return dispatchTail(mode, st, rpc, vm);
                     },
                     // Doc 77 §8: only one-shot recordings close at a return.
-                    .resume_closed_ret, .resume_frame_motion_closed_ret => @panic("return terminal from a loop-anchor entry"),
+                    .resume_closed_ret, .resume_frame_motion_closed_ret, .raise_frame_motion_at => @panic("return/frame-motion terminal from a loop-anchor entry"),
                     // Doc 45 D5: park the precise effect error at its
                     // bytecode — registers already snapshot-restored.
                     .raise_at => |r| {
@@ -11870,6 +11961,11 @@ pub const Vm = struct {
                         st.frame.pc = r.pc;
                         return parkErr(st, r.err);
                     },
+                    .raise_frame_motion_at => |r| {
+                        reloadTopFrame(st);
+                        st.frame.pc = r.pc;
+                        return parkErr(st, r.err);
+                    },
                 }
             }
         }.h;
@@ -11952,6 +12048,11 @@ pub const Vm = struct {
                     // Doc 45 D5: park the precise effect error at its
                     // bytecode — registers already snapshot-restored.
                     .raise_at => |r| {
+                        st.frame.pc = r.pc;
+                        return parkErr(st, r.err);
+                    },
+                    .raise_frame_motion_at => |r| {
+                        reloadTopFrame(st);
                         st.frame.pc = r.pc;
                         return parkErr(st, r.err);
                     },
@@ -14008,7 +14109,7 @@ pub const Vm = struct {
                             return .{ .dispatch_at = rpc };
                         },
                         // Doc 77 §8: only one-shot recordings close at a return.
-                        .resume_closed_ret, .resume_frame_motion_closed_ret => @panic("return terminal from a loop-anchor entry"),
+                        .resume_closed_ret, .resume_frame_motion_closed_ret, .raise_frame_motion_at => @panic("return/frame-motion terminal from a loop-anchor entry"),
                         // Doc 45 D5: relay the precise effect error to the
                         // trampoline (which parks it — never a retry).
                         .raise_at => |r| return .{ .raise_at = r },

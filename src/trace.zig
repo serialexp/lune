@@ -2221,6 +2221,19 @@ pub const TraceState = struct {
         if (parent == child) return; // not a sibling handoff; wait for a real sibling
         if (child.code.anchor.proto != parent.code.anchor.proto or child.code.anchor.pc != parent.code.anchor.pc)
             return; // different anchor: this entry is not the one the request meant
+        if (anchorKind(parent.code.anchor.pc) != .loop and
+            !trace_link_mod.siblingHandoffCompatible(parent, key.exit_instr, child))
+        {
+            // Don't discard the request on a duplicate-branch sibling if a
+            // compatible sibling exists at this anchor (tried next in the walk).
+            var it = self.registry.tracesAt(parent.code.anchor);
+            while (it.next()) |sib| {
+                if (sib == parent or sib == child) continue;
+                if (sib.native != .unsupported and
+                    trace_link_mod.siblingHandoffCompatible(parent, key.exit_instr, sib))
+                    return;
+            }
+        }
         self.pending_sibling_arm = null;
         if (!self.publishSiblingArm(parent, key.exit_instr, child)) {
             parent.sibling_watch_exit = std.math.maxInt(u32);

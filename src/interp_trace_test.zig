@@ -9684,7 +9684,45 @@ fn d61Truth(gpa: std.mem.Allocator, out: *[64]u8) !usize {
     return len;
 }
 
-test "selection (one-shot precise, doc 45 D6.1): under native mode an unsupported precise head trace is declined, memoized, and never runs tier-1a" {
+// A precise head trace that genuinely exceeds `PRECISE_FLUSH_STORE_MAX` (1024)
+// so native codegen bails and exercises the D6.1 native-unsupported decline +
+// memo safety net (while normal precise one-shot traces like `D61_MK_SOURCE`
+// now compile and run natively).
+const D61_UNSUPPORTED_SOURCE: [:0]const u8 =
+    \\local function mk(a, b)
+    \\  local v01, v02, v03, v04, v05, v06, v07, v08 = a+1, a+2, a+3, a+4, a+5, a+6, a+7, a+8
+    \\  local v09, v10, v11, v12, v13, v14, v15, v16 = a+9, a+10, a+11, a+12, a+13, a+14, a+15, a+16
+    \\  local v17, v18, v19, v20, v21, v22, v23, v24 = a+17, a+18, a+19, a+20, a+21, a+22, a+23, a+24
+    \\  local v25, v26, v27, v28, v29, v30, v31, v32 = a+25, a+26, a+27, a+28, a+29, a+30, a+31, a+32
+    \\  local t = {}
+    \\  t[1] = v01; t[2] = v02; t[3] = v03; t[4] = v04; t[5] = v05; t[6] = v06; t[7] = v07; t[8] = v08
+    \\  t[9] = v09; t[10] = v10; t[11] = v11; t[12] = v12; t[13] = v13; t[14] = v14; t[15] = v15; t[16] = v16
+    \\  t[17] = v17; t[18] = v18; t[19] = v19; t[20] = v20; t[21] = v21; t[22] = v22; t[23] = v23; t[24] = v24
+    \\  t[25] = v25; t[26] = v26; t[27] = v27; t[28] = v28; t[29] = v29; t[30] = v30; t[31] = v31; t[32] = v32
+    \\  t[33] = v01; t[34] = v02; t[35] = v03; t[36] = v04; t[37] = v05; t[38] = v06; t[39] = v07; t[40] = v08
+    \\  return a + b
+    \\end
+    \\local r = 0
+    \\r = mk(r, 1)
+    \\r = mk(r, 2)
+    \\r = mk(r, 3)
+    \\r = mk(r, 4)
+    \\r = mk(r, 5)
+    \\r = mk(r, 6)
+    \\r = mk(r, 7)
+    \\r = mk(r, 8)
+    \\r = mk(r, 9)
+    \\r = mk(r, 10)
+    \\r = mk(r, 11)
+    \\r = mk(r, 12)
+    \\r = mk(r, 13)
+    \\r = mk(r, 14)
+    \\r = mk(r, 15)
+    \\r = mk(r, 16)
+    \\print(r)
+;
+
+test "selection (one-shot precise): compilable precise head trace runs natively" {
     const gpa = testing.allocator;
     const parser = @import("parser.zig");
     const diag = @import("diag.zig");
@@ -9697,6 +9735,41 @@ test "selection (one-shot precise, doc 45 D6.1): under native mode an unsupporte
     var diags = diag.Diagnostics.init(gpa);
     defer diags.deinit();
     var tree = try parser.parse(gpa, D61_MK_SOURCE, &diags);
+    defer tree.deinit();
+    vm.trace.config.enabled = true;
+    vm.trace.config.execute = true;
+    vm.trace.config.optimize = false;
+    vm.trace.config.native_codegen = @import("nativegen.zig").is_x64_linux;
+    vm.trace.config.hotcall = 4;
+    vm.trace.config.max_strikes = 1;
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    vm.out = &sink;
+    var chunk = try compiler.compile(gpa, vm.heap, D61_MK_SOURCE, tree.root, &diags);
+    defer chunk.deinit();
+    try testing.expect(!diags.hasErrors());
+    _ = try vm.run(chunk.proto);
+
+    try testing.expectEqualStrings(truth[0..truth_len], sink.buffered());
+    if (@import("nativegen.zig").is_x64_linux) {
+        try testing.expect(vm.trace.native_entries > 0);
+        try testing.expectEqual(vm.trace.entries, vm.trace.native_entries);
+    }
+}
+
+test "selection (one-shot precise, doc 45 D6.1): under native mode an unsupported precise head trace is declined, memoized, and never runs tier-1a" {
+    const gpa = testing.allocator;
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+
+    var truth: [64]u8 = undefined;
+    const truth_len = try d61Truth(gpa, &truth);
+
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, D61_UNSUPPORTED_SOURCE, &diags);
     defer tree.deinit();
     vm.trace.config.enabled = true;
     vm.trace.config.execute = true;
@@ -9715,7 +9788,7 @@ test "selection (one-shot precise, doc 45 D6.1): under native mode an unsupporte
     var buf: [64]u8 = undefined;
     var sink = io.Writer.fixed(&buf);
     vm.out = &sink;
-    var chunk = try compiler.compile(gpa, vm.heap, D61_MK_SOURCE, tree.root, &diags);
+    var chunk = try compiler.compile(gpa, vm.heap, D61_UNSUPPORTED_SOURCE, tree.root, &diags);
     defer chunk.deinit();
     try testing.expect(!diags.hasErrors());
     _ = try vm.run(chunk.proto);
@@ -10445,6 +10518,44 @@ test "one-shot prologue_fail: type-polymorphic head records second specializatio
                 }
             }
             try testing.expect(val_heads >= 2);
+        }
+    }.inspect });
+}
+
+test "one-shot precise native: recursive allocating tree builder runs natively with frame links and mid-descent precise_resume" {
+    try util.expectProgramTuned(
+        \\local function build(item, depth)
+        \\  if depth > 0 then
+        \\    local i = item + item
+        \\    local l, r = build(i - 1, depth - 1), build(i, depth - 1)
+        \\    return { item, l, r }
+        \\  else
+        \\    return { item }
+        \\  end
+        \\end
+        \\local function sum(t)
+        \\  if t[2] then return t[1] + sum(t[2]) - sum(t[3]) else return t[1] end
+        \\end
+        \\local acc = 0
+        \\for i = 1, 20 do
+        \\  acc = acc + sum(build(1, 5))
+        \\end
+        \\print(acc)
+        \\
+    , "0\n", .{ .hotguard = 4, .hotexit = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            var compiled_precise_oneshot: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (ct.code.deopt_mode == .precise and
+                    trace.anchorKind(ct.code.anchor.pc) != .loop and
+                    ct.native == .compiled)
+                {
+                    compiled_precise_oneshot += 1;
+                }
+            }
+            try testing.expect(compiled_precise_oneshot >= 2);
+            try testing.expect(vm.trace.ret_cont_link_arms >= 2);
         }
     }.inspect });
 }
