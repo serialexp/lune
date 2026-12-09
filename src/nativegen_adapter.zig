@@ -278,11 +278,15 @@ fn emitAdapter(
 
     // 2. The carried homes (what `deopt_exit` writes), except a slot the
     // snapshot restores from another value (doc 89 §6.4): step 3 writes it,
-    // and the home need not hold anything there.
+    // and the home need not hold anything there. On a committed page, also
+    // except a slot dead at the resume pc, exactly as its native restore
+    // does (`ngalloc.carriedHomeRow`, which also gates in-place updates).
     const s = t.exit_snapshots[si - 1];
     const snap_slots = t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len];
     for (map.carried) |c| {
-        if (snapOverrides(snap_slots, c)) continue;
+        if (t.deopt_mode == .committed) {
+            if (!ngalloc.carriedHomeRow(t, @intCast(si), c.slot, c.ref)) continue;
+        } else if (snapOverrides(snap_slots, c)) continue;
         const r = map.at(c.ref, gi) orelse return .at(.not_held, c.ref);
         const place = placeOf(r) orelse return .at(.not_held, c.ref);
         const k = flushKind(c.kind) orelse return .at(.kind, c.ref);

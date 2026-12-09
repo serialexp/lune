@@ -735,6 +735,38 @@ pub const ExitRegs = extern struct {
     }
 };
 
+/// Doc 89 §6.5: what the allocator decided for one carried slot's back-edge
+/// value (win 2, `nativegen_alloc.analyzeInner`): updated in its home, or
+/// the first condition that kept it out. The census `--jit-stats` prints.
+pub const InPlace = enum(u8) {
+    /// The producer computes into the home: no back-edge copy.
+    in_place,
+    /// A peeled trace's steady-φ slot (doc 39).
+    peeled,
+    /// The back-edge value's kind differs from the home's.
+    kind,
+    /// An entry-replay exit at or after the producer would flush the home.
+    replay_exit,
+    /// A committed exit at or after the producer restores the slot from its
+    /// home (doc 89 §6.4 step 2).
+    home_read,
+    /// Something reads the slot's old value after the producer.
+    old_live,
+    /// The producer already updates another carried slot in its home.
+    shared,
+    /// The producer materializes no result of its own (a konst, a
+    /// non-transient) or is a body callout.
+    op,
+    /// An integer multiply that reads the old value from a spilled home
+    /// (no `imul [mem], reg` form).
+    spilled_mul,
+    /// The producer reads the old value in a way its lowering may not
+    /// survive sharing a register with its result.
+    operand,
+};
+
+pub const InPlaceCensus = std.enums.EnumArray(InPlace, u16);
+
 /// A compiled trace: an executable page whose entry is
 /// `fn(tags: [*]u8, payloads: [*]u64, result: *NativeResult) callconv(.c) void` —
 /// the SoA register file's two base pointers (tags in rdi, payloads in rsi), plus
@@ -890,6 +922,10 @@ pub const CompiledTrace = struct {
     /// address its exit tail bakes. Null on every other page. Owned; freed
     /// in `deinit`.
     restore: ?*ExitRestoreDesc = null,
+    /// Doc 89 §6.5: per outcome, how many of the page's carried slots the
+    /// allocator updated in place or kept out of their home, and why. Read
+    /// only by `--jit-stats`.
+    in_place: InPlaceCensus = InPlaceCensus.initFill(0),
 
     pub const EntryFn = fn ([*]u8, [*]u64, *NativeResult) callconv(.c) void;
     /// The shared frameless trampoline's C-ABI type: SoA lanes + result out-param,

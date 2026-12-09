@@ -122,6 +122,8 @@ pub const NATIVE_TRANSITION_SLOTS = artifact.NATIVE_TRANSITION_SLOTS;
 pub const SilentSite = artifact.SilentSite;
 pub const SeedPlan = artifact.SeedPlan;
 pub const CompiledTrace = artifact.CompiledTrace;
+pub const InPlace = artifact.InPlace;
+pub const InPlaceCensus = artifact.InPlaceCensus;
 pub const NativeState = artifact.NativeState;
 pub const LinkHitCounter = artifact.LinkHitCounter;
 pub const LinkHitKind = artifact.LinkHitKind;
@@ -644,6 +646,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         .glue_caller_next_slot = glue_caller_next_slot,
         .glue_prologue_fail = glue_prologue_fail,
         .restore = restore_desc,
+        .in_place = alloc.inPlaceCensus(),
     };
 }
 

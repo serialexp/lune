@@ -208,8 +208,10 @@ const Builder = struct {
     stores: std.ArrayListUnmanaged(RestoreStore) = .empty,
     konst: std.ArrayListUnmanaged(u64) = .empty,
 
-    /// The carried homes every exit writes unless its record names the slot.
+    /// The carried homes an exit may write (`ngalloc.carriedHomeRow` picks
+    /// per exit), and per row the slot id whose home it reads.
     carried: std.ArrayListUnmanaged(RestoreRow) = .empty,
+    carried_src: std.ArrayListUnmanaged(u32) = .empty,
     /// The flush-store instructions, and per instruction the `stores` index
     /// its descriptor got (`NO_STORE` until first used).
     flush_stores: []u32 = &.{},
@@ -223,6 +225,7 @@ const Builder = struct {
 
     fn deinitScratch(self: *Builder) void {
         self.carried.deinit(self.gpa);
+        self.carried_src.deinit(self.gpa);
         if (self.flush_stores.len != 0) self.gpa.free(self.flush_stores);
         if (self.store_of.len != 0) self.gpa.free(self.store_of);
         self.pending.deinit(self.gpa);
@@ -291,7 +294,20 @@ const Builder = struct {
         };
         var ok = true;
         try boundary.forEachExitWrite(self.t, self.kinds, self.alloc, .carried, 0, Sink{ .b = self, .ok = &ok });
-        return ok;
+        if (!ok) return false;
+        for (self.carried.items) |c| {
+            const src = self.carriedSourceOf(@intCast(c.slot)) orelse unreachable; // `carriedWrites` wrote it
+            try self.carried_src.append(self.gpa, @intCast(src));
+        }
+        return true;
+    }
+
+    /// The slot id whose home carried row `slot` reads (`ngalloc.carriedRowSource`).
+    fn carriedSourceOf(self: *const Builder, slot: u16) ?usize {
+        for (self.alloc.slots, 0..) |s, sid| {
+            if (s.slot == slot) return ngalloc.carriedRowSource(self.alloc.slots, sid);
+        }
+        return null;
     }
 
     fn addExit(self: *Builder, gi: usize) std.mem.Allocator.Error!bool {
@@ -330,9 +346,9 @@ const Builder = struct {
                 const sid = self.alloc.slot_id_of_ref[ref];
                 if (sid >= 0) {
                     const s = self.alloc.slots[@intCast(sid)];
-                    if (s.slot == ss.slot and self.hasCarried(ss.slot)) {
-                        // The slot's own entry load: its iteration-entry value
-                        // is the carried home the carried row writes.
+                    if (self.carriedLoad(ss.slot) == @as(i32, @intCast(ref))) {
+                        // The entry load of the slot's own home (an alias's:
+                        // its index's): the carried row writes it.
                         continue;
                     }
                     if (s.class == .invariant) {
@@ -353,12 +369,20 @@ const Builder = struct {
             try self.named.append(self.gpa, ss.slot);
             try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = src });
         }
-        // The carried homes the record does not name come before its own
-        // slots (the record overrides; with distinct slots the order only
-        // matters for the slab-reading group below).
+        // The carried homes the exit writes (§6.4 steps 2–3) come before its
+        // own slots (with distinct slots the order only matters for the
+        // slab-reading group below).
         var carried_rows: usize = 0;
-        for (self.carried.items) |c| {
-            if (std.mem.indexOfScalar(u32, self.named.items, c.slot) != null) continue;
+        for (self.carried.items, self.carried_src.items) |c, src| {
+            const s = self.alloc.slots[src];
+            if (!ngalloc.carriedHomeRow(t, si, @intCast(c.slot), s.load_ref)) continue;
+            std.debug.assert(std.mem.indexOfScalar(u32, self.named.items, c.slot) == null);
+            // The allocator updates a home in place only after every exit
+            // that reads it (`carriedHomeRow` gates the update too).
+            if (s.coalesced and s.store_ref >= 0 and gi >= @as(usize, @intCast(s.store_ref))) {
+                if (std.debug.runtime_safety) unreachable;
+                return false;
+            }
             try self.pending.insert(self.gpa, carried_rows, c);
             carried_rows += 1;
         }
@@ -379,9 +403,13 @@ const Builder = struct {
         return true;
     }
 
-    fn hasCarried(self: *const Builder, slot: u16) bool {
-        for (self.carried.items) |c| if (c.slot == slot) return true;
-        return false;
+    /// The entry load of the home carried row `slot` reads, or -1 when
+    /// `slot` writes no carried row.
+    fn carriedLoad(self: *const Builder, slot: u16) i32 {
+        for (self.carried.items, self.carried_src.items) |c, src| {
+            if (c.slot == slot) return self.alloc.slots[src].load_ref;
+        }
+        return -1;
     }
 
     fn pushKonst(self: *Builder, bits: u64) std.mem.Allocator.Error!u32 {

@@ -704,10 +704,12 @@ test "nativegen win2: commutative-right home coalesces; non-commutative-right do
     try expectMatch(&ts, &.{ Value.int(1), Value.int(4), Value.int(0) });
 }
 
-test "nativegen win2: unary into a carried slot whose operand is NOT its home" {
+test "nativegen win2: a unary into a carried slot whose old value is dead computes into its home" {
     if (comptime !is_x64_linux) return error.SkipZigTest;
-    // x = neg y, stored to slot x.  home(x) holds the OLD x, not y, so `neg home(x)`
-    // would compute -x_old, not -y.  cond 3 (operand must be home(S)) blocks it.
+    // x = neg y, stored to slot x. Nothing reads the old x at or after the neg
+    // (its guard at %7 is its last read), so home(x) is free there and the neg
+    // computes -y straight into it (doc 89 §6.5, carried-home targeting): the
+    // lowering stages y, never the home's old value.
     var instrs = [_]I{
         .{ .op = .slot_load, .aux = 0 }, // 0: i
         .{ .op = .slot_load, .aux = 1 }, // 1: limit
@@ -729,8 +731,69 @@ test "nativegen win2: unary into a carried slot whose operand is NOT its home" {
     var consts = [_]Value{Value.int(1)};
     var es = [_]u16{};
     const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
-    try testing.expect(!(try slotCoalesced(&t, 2))); // x = -y must NOT coalesce into home(x)
+    try testing.expect(try slotCoalesced(&t, 2));
     try expectMatch(&t, &.{ Value.int(0), Value.int(3), Value.int(0), Value.int(7) });
+}
+
+test "nativegen win2: x = x + x updates its home in place" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    // Both operands are the old x. Operand reuse (win 1) gives a dying `a`'s
+    // register to the result whatever `b` is, so `add home, home` is sound.
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: i
+        .{ .op = .slot_load, .aux = 1 }, // 1: limit
+        .{ .op = .guard_int, .a = 0 }, // 2
+        .{ .op = .guard_int, .a = 1 }, // 3
+        .{ .op = .lt, .a = 0, .b = 1 }, // 4
+        .{ .op = .guard_true, .a = 4 }, // 5
+        .{ .op = .slot_load, .aux = 2 }, // 6: x
+        .{ .op = .guard_int, .a = 6 }, // 7
+        .{ .op = .add, .a = 6, .b = 6 }, // 8: x + x
+        .{ .op = .konst, .aux = 0 }, // 9: 1
+        .{ .op = .add, .a = 0, .b = 9 }, // 10: i + 1
+        .{ .op = .phi, .b = 8, .aux = 2 },
+        .{ .op = .phi, .b = 10, .aux = 0 },
+        .{ .op = .loop }, // 11
+    };
+    var consts = [_]Value{Value.int(1)};
+    var es = [_]u16{};
+    const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
+    try testing.expect(try slotCoalesced(&t, 2));
+    try expectMatch(&t, &.{ Value.int(0), Value.int(20), Value.int(3) });
+}
+
+test "nativegen win2: a producer that updates two carried slots lives in one home" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    // c = i * 3 feeds both x (slot 2) and y (slot 3), like a generic for's
+    // control slot and its visible copy. Neither old value is read, so both
+    // could take it, but a ref has one location: the first slot claims it and
+    // the other copies it at the back edge. Two claims would leave one home
+    // never written.
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: i
+        .{ .op = .slot_load, .aux = 1 }, // 1: limit
+        .{ .op = .guard_int, .a = 0 }, // 2
+        .{ .op = .guard_int, .a = 1 }, // 3
+        .{ .op = .lt, .a = 0, .b = 1 }, // 4
+        .{ .op = .guard_true, .a = 4 }, // 5
+        .{ .op = .slot_load, .aux = 2 }, // 6: x
+        .{ .op = .guard_int, .a = 6 }, // 7
+        .{ .op = .slot_load, .aux = 3 }, // 8: y
+        .{ .op = .guard_int, .a = 8 }, // 9
+        .{ .op = .konst, .aux = 1 }, // 10: 3
+        .{ .op = .mul, .a = 0, .b = 10 }, // 11: i * 3, into x AND y
+        .{ .op = .konst, .aux = 0 }, // 12: 1
+        .{ .op = .add, .a = 0, .b = 12 }, // 13: i + 1
+        .{ .op = .phi, .b = 11, .aux = 2 },
+        .{ .op = .phi, .b = 11, .aux = 3 },
+        .{ .op = .phi, .b = 13, .aux = 0 },
+        .{ .op = .loop }, // 14
+    };
+    var consts = [_]Value{ Value.int(1), Value.int(3) };
+    var es = [_]u16{};
+    const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
+    try testing.expect((try slotCoalesced(&t, 2)) != (try slotCoalesced(&t, 3)));
+    try expectMatch(&t, &.{ Value.int(0), Value.int(5), Value.int(-1), Value.int(-2) });
 }
 
 test "nativegen win2: a coalesced result consumed by a later op is not scavenged" {

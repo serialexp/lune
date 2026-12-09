@@ -18,6 +18,8 @@ const Reg = x64.Reg;
 const Trace = trace_code.TraceCode;
 const Kind = @import("nativegen_artifact.zig").Kind;
 const SeedPlan = @import("nativegen_artifact.zig").SeedPlan;
+const InPlace = @import("nativegen_artifact.zig").InPlace;
+const InPlaceCensus = @import("nativegen_artifact.zig").InPlaceCensus;
 const NativeSeedCtx = trace_code.NativeSeedCtx;
 const isNumKind = prove.isNumKind;
 const operandReads = prove.operandReads;
@@ -178,6 +180,9 @@ pub const SlotInfo = struct {
     /// home in place and the back-edge shuffle move for this slot self-elides. Only set
     /// for `carried` slots passing the safety predicate (see `analyzeInner`).
     coalesced: bool,
+    /// Doc 89 §6.5: for a `carried` slot, `.in_place` when `coalesced`, else
+    /// the first condition that kept its back-edge value out of the home.
+    in_place: InPlace = .op,
     /// `.alias`: the slot id of the carried index whose writes it shares.
     alias_of: i32 = -1,
     /// Doc 39 (peeled trace): the ref of this slot's INTERNAL (steady-state) φ —
@@ -354,6 +359,15 @@ pub const Alloc = struct {
         const b = self.shared_bases[bi];
         // An eviction may have cut the range short of `at`.
         return if (b.reg != null and at >= b.first and at <= b.last) b else null;
+    }
+
+    /// Doc 89 §6.5: the in-place outcome of every carried slot.
+    pub fn inPlaceCensus(self: *const Alloc) InPlaceCensus {
+        var c = InPlaceCensus.initFill(0);
+        for (self.slots) |s| {
+            if (s.class == .carried) c.getPtr(s.in_place).* +|= 1;
+        }
+        return c;
     }
 
     pub fn deinit(self: *Alloc, gpa: std.mem.Allocator) void {
@@ -660,6 +674,55 @@ pub fn isCoalescibleOp(op: trace_ir.IrOp) bool {
     };
 }
 
+/// Win-2 condition (3), doc 89 §6.5's carried-home targeting (LuaJIT's PHI
+/// register hint): can carried slot `s`'s back-edge producer `j` be computed
+/// straight into the slot's home? Null when it can, else why not. The caller
+/// has already proved the slot's old value is read at `j` at the latest.
+///
+/// - The producer must materialize its result (`isTransient`, not a konst,
+///   which has no code) and not be a body callout, whose save/restore around
+///   the call treats the home as a live value to preserve.
+/// - When nothing reads the old value at `j`, the home is as free there as
+///   any register the linear scan could hand out, so any such producer goes
+///   in: a spilled home is a frame cell, which every transient may get.
+/// - When the old value is read at `j`, the home is also an operand. Only
+///   the shapes operand reuse (win 1) already gives every GP op are sound:
+///   the result shares `a`'s register (`b` may be the same ref), or a
+///   commutative op's `b`'s, and the op reads the home through nothing else
+///   (no `aux` ref, no other ref of the slot). A float op must be two-address
+///   (`emitFloatBinOp`), which computes in the home's XMM register (a spilled
+///   home: xmm0, then one store). A GP op the lowering updates in place
+///   (`isCoalescibleOp`) takes a spilled home too, except `imul`, which has
+///   no `[mem], reg` form; any other op needs a register home, as win 1 does.
+fn homeTarget(t: *const Trace, slot_id_of_ref: []const i32, last_use: []const u32, callouts: []const u32, s: SlotInfo, sid: usize, j: usize) ?InPlace {
+    const def = t.instrs[j];
+    if (!isTransient(def.op) or def.op == .konst) return .op;
+    if (std.sort.binarySearch(u32, callouts, @as(u32, @intCast(j)), orderU32) != null) return .op;
+    const rd = operandReads(def);
+    var a_alias = false;
+    var b_alias = false;
+    for (slot_id_of_ref[0..j], 0..) |owner, r| {
+        if (owner != @as(i32, @intCast(sid)) or last_use[r] != j) continue;
+        // `x + x` (`b` the same ref as `a`) is win 1's shape too: it gives
+        // a dying `a`'s register to the result whatever `b` is.
+        if (rd.a and def.a == r and !a_alias) {
+            a_alias = true;
+        } else if (rd.b and def.b == r and isCommutative(def.op) and !b_alias) {
+            b_alias = true;
+        } else return .operand;
+    }
+    if (!a_alias and !b_alias) return null;
+    if (a_alias and b_alias) return .operand;
+    if (readsAuxRef(def.op)) return .operand;
+    if (s.kind == .float) return if (isFloatTwoAddressOp(def.op)) null else .operand;
+    if (isCoalescibleOp(def.op)) return if (def.op == .mul and s.home != .reg) .spilled_mul else null;
+    return if (s.home == .reg) null else .operand;
+}
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    return std.math.order(key, item);
+}
+
 /// A live XMM transient in the linear scan: its register and last use.
 const XmmActive = struct { reg: Reg, last: u32 };
 
@@ -685,6 +748,15 @@ fn reuseDyingXmm(ins: trace_ir.IrInstr, i: usize, last_use: []const u32, loc: []
         }
     }
     return null;
+}
+
+/// Ops that read a third operand, the ref in `aux`, which `operandReads`'
+/// two-field shape cannot express (ssub's end index, sfindp's pattern, ...).
+pub fn readsAuxRef(op: trace_ir.IrOp) bool {
+    return switch (op) {
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => true,
+        else => false,
+    };
 }
 
 /// Float ops lowered two-address by `emitFloatBinOp`: the result is computed in
@@ -753,6 +825,43 @@ pub fn committedExit(t: *const Trace, kinds: []const Kind, slots: []const SlotIn
     if (t.deopt_mode != .committed) return false;
     if (t.instrs[i].snap == 0 or exit_attach.exitWork(t, i) == 0) return false;
     return opMayExitInBody(t, kinds, slots, slot_id_of_ref, i);
+}
+
+/// Doc 89 §6.4 steps 2–3: whether the exit whose record is `si` (one-based)
+/// writes `slot`, a carried slot or a `for` alias, from its source's home,
+/// whose entry load is `load_ref`. A slot the record names from another
+/// value is restored from that value (step 1). One the record names from
+/// its own entry load, or does not name and that tier-0 may read at the
+/// resume pc, still has its iteration-entry value: no bytecode before the
+/// exit assigned it (the recorder names every `.def` slot live there), so
+/// the home writes it (step 2). A slot the record leaves out because it is
+/// dead at the resume pc is not written at all (step 3, doc 61's contract:
+/// only on a maskable proto). The one predicate for the in-place update
+/// gate (`analyzeInner`), the native restore (`nativegen_restore`) and a
+/// committed page's adapters (`nativegen_adapter`); they must agree, or an
+/// exit reads a home an in-place update already overwrote.
+pub fn carriedHomeRow(t: *const Trace, si: trace_ir.SnapIdx, slot: u16, load_ref: i32) bool {
+    std.debug.assert(si != 0);
+    const rec = t.exit_snapshots[si - 1];
+    for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
+        if (ss.slot == slot) return @as(i32, ss.ref) == load_ref;
+    }
+    const proto = t.anchor.proto;
+    if (!proto.maskable) return true;
+    // Falling off the end of the code reads nothing.
+    if (rec.resume_pc >= proto.code.len) return false;
+    if (slot >= proto.num_registers) return true;
+    return proto.reg_live.liveIn(rec.resume_pc, slot);
+}
+
+/// The slot id whose home carried-row slot `sid` is written from: the
+/// index of a `for` alias, else `sid` itself. Null when `sid` writes no
+/// carried row (`boundary.carriedWrites`' set).
+pub fn carriedRowSource(slots: []const SlotInfo, sid: usize) ?usize {
+    const s = slots[sid];
+    const src: usize = if (s.class == .alias) @intCast(s.alias_of) else sid;
+    if (slots[src].class != .carried) return null;
+    return src;
 }
 
 /// Doc 89 §6.2: keep every value a committed exit's restore reads live up to
@@ -1371,7 +1480,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         // cannot express. Extend its liveness here, exactly as the dyn-href
         // root above, so the end index survives to the callout's staging
         // (ssub → rcx, scp → rdx).
-        if (ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset or ins.op == .tinsert or ins.op == .tmove) {
+        if (readsAuxRef(ins.op)) {
             // Doc 30: sfindp/smatch join the ternary club — their PATTERN
             // ref rides `aux` and must survive to the callout staging.
             const ar: usize = @intCast(ins.aux);
@@ -1715,18 +1824,37 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     defer gpa.free(is_coalesced_home);
     @memset(is_coalesced_home, false);
     {
-        // The last side-exiting instruction. An in-place home update that PRECEDES
-        // any mid-body side-exit would be committed by the deopt flush even though
-        // the iteration aborted — so home coalescing must be blocked past the last
+        // The last entry-replay side exit. An in-place home update that PRECEDES
+        // such an exit would be committed by the deopt flush even though the
+        // iteration aborted — so home coalescing must be blocked past the last
         // of them. `opMayExitInBody` is the closed inventory of every exit the body
         // emitter can produce (the hoisted guards — guard_int/guard_lane and the
         // `.ptr` forms of guard_table/guard_hash — never exit mid-body; their
         // dynamic per-iteration forms and the href callout DO). Trace order is
         // straight-line, so index order == dominance: "after" == strictly greater
         // index.
-        var last_body_guard: i64 = -1;
+        //
+        // Doc 89 §6.5: a committed exit (`committedExit`) restores from its own
+        // record and replays nothing, so an update may precede it, unless its
+        // restore writes the slot from the home (`carriedHomeRow`): then the home
+        // must still hold the iteration-entry value there. `home_read[sid]` is
+        // the last committed exit that reads carried slot `sid`'s home; an exit
+        // AT the update reads it too (the op may exit after writing it).
+        var last_replay_exit: i64 = -1;
+        const home_read = try gpa.alloc(i64, slots.items.len);
+        defer gpa.free(home_read);
+        @memset(home_read, -1);
         for (0..n) |idx| {
-            if (opMayExitInBody(t, kinds, slots.items, slot_id_of_ref, idx)) last_body_guard = @intCast(idx);
+            if (!opMayExitInBody(t, kinds, slots.items, slot_id_of_ref, idx)) continue;
+            if (!committedExit(t, kinds, slots.items, slot_id_of_ref, idx)) {
+                last_replay_exit = @intCast(idx);
+                continue;
+            }
+            for (slots.items, 0..) |x, xid| {
+                const src = carriedRowSource(slots.items, xid) orelse continue;
+                if (carriedHomeRow(t, t.instrs[idx].snap, x.slot, slots.items[src].load_ref))
+                    home_read[src] = @intCast(idx);
+            }
         }
         for (slots.items, 0..) |*s, sid| {
             if (s.class != .carried) continue;
@@ -1734,23 +1862,34 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             // home is DEAD after the run-once region — pinning a body transient
             // into it would resurrect it with (potentially) the wrong register
             // class, and the back-edge shuffle deliberately skips these homes.
-            if (s.steady_phi >= 0) continue;
+            if (s.steady_phi >= 0) {
+                s.in_place = .peeled;
+                continue;
+            }
             // A carried slot whose store kind differs from its home's (load)
             // kind cannot coalesce: a float-kind store_ref into an int-kind GP
             // home is unreachable in the float lowering. Classification admits
             // no such slot today (one-shot traces are `.invariant`; a peeled
             // widened slot rides its steady φ, skipped above), so this is the
             // fail-safe for any future admission.
-            if (kinds[@intCast(s.store_ref)] != s.kind) continue;
+            if (kinds[@intCast(s.store_ref)] != s.kind) {
+                s.in_place = .kind;
+                continue;
+            }
             const j: usize = @intCast(s.store_ref);
-            const def = t.instrs[j];
-            // A float op computes in the home's XMM register (a spilled home: xmm0,
-            // then one store), like any two-address float op.
-            if (!(if (s.kind == .float) isFloatTwoAddressOp(def.op) else isCoalescibleOp(def.op))) continue;
-            // (1) no side-exit follows the in-place update.
-            if (@as(i64, @intCast(j)) <= last_body_guard) continue;
-            // [RV] imul has no [mem],reg store form → a spilled-home mul can't go in place.
-            if (s.kind != .float and def.op == .mul and s.home != .reg) continue;
+            // The conditions on the exits and the old value come before the
+            // ones on the producer, so the census's `op`/`operand` reasons
+            // count slots nothing but their producer keeps out of the home.
+            // (1) no entry-replay exit follows the in-place update, and no
+            // committed exit at or after it restores the slot from its home.
+            if (@as(i64, @intCast(j)) <= last_replay_exit) {
+                s.in_place = .replay_exit;
+                continue;
+            }
+            if (@as(i64, @intCast(j)) <= home_read[sid]) {
+                s.in_place = .home_read;
+                continue;
+            }
             // (2) S's OLD value is fully dead by j: no slot_load(S) ref is read after j.
             // (The operand read at j itself has last_use == j ≤ j, which is fine.)
             var old_live = false;
@@ -1760,18 +1899,28 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     break;
                 }
             }
-            if (old_live) continue;
-            // (3) home(S) holds an operand at the op: left operand is home (any op), or a
-            // commutative op's right operand is home. Unary requires its sole operand.
-            const a_home = operandReads(def).a and locEql(loc[def.a], s.home);
-            const b_home = operandReads(def).b and locEql(loc[def.b], s.home);
-            const op_ok = a_home or (b_home and isCommutative(def.op));
-            if (!op_ok) continue;
+            if (old_live) {
+                s.in_place = .old_live;
+                continue;
+            }
+            // A ref that updates two slots (a generic for's control slot
+            // and its visible copy) lives in one home: the first slot to
+            // claim it. The other copies it at the back edge.
+            if (is_coalesced_home[j]) {
+                s.in_place = .shared;
+                continue;
+            }
+            // (3) the producer can be computed into the home (`homeTarget`).
+            if (homeTarget(t, slot_id_of_ref, last_use, callouts.items, s.*, sid, j)) |why| {
+                s.in_place = why;
+                continue;
+            }
             // Coalesce: pin the transient into the home, mark the slot, and extend the
             // transient's live range to the loop marker so the scan never frees the home
             // [RV: the coalesced value IS snapshot state from j onward].
             loc[j] = s.home;
             s.coalesced = true;
+            s.in_place = .in_place;
             is_coalesced_home[j] = true;
             if (last_use[j] < n - 1) last_use[j] = @intCast(n - 1);
         }

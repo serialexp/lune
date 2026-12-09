@@ -5410,6 +5410,33 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
             };
             try w.print("    committed native:     pages={d} restores={d} desc bytes={d}\n", .{ pages, restores, desc_bytes });
         }
+        // Doc 89 §6.5: carried slots updated in their homes, and why the
+        // rest copy at the back edge, on the live native pages by contract.
+        {
+            const InPlace = nativegen.InPlace;
+            var by_mode = [2]nativegen.InPlaceCensus{ .initFill(0), .initFill(0) };
+            for (ts.registry.cache.items) |t| switch (t.native) {
+                .compiled => |*cc| {
+                    const m = &by_mode[@intFromBool(t.code.deopt_mode == .committed)];
+                    for (std.enums.values(InPlace)) |o| m.getPtr(o).* +|= cc.in_place.get(o);
+                },
+                else => {},
+            };
+            const labels = [2][]const u8{ "    in-place ordinary:    ", "    in-place committed:   " };
+            for (by_mode, labels) |m, label| {
+                var carried: u32 = 0;
+                for (std.enums.values(InPlace)) |o| carried += m.get(o);
+                if (carried == 0) continue;
+                try w.print("{s}{d}/{d}; kept by:", .{ label, m.get(.in_place), carried });
+                var any = false;
+                for (std.enums.values(InPlace)) |o| {
+                    if (o == .in_place or m.get(o) == 0) continue;
+                    try w.print(" {s}={d}", .{ @tagName(o), m.get(o) });
+                    any = true;
+                }
+                try w.writeAll(if (any) "\n" else " none\n");
+            }
+        }
         // Doc 56 Phase 3: the tier-1a exit-side path.
         try w.print("    exit side:            wants={d} records={d} binds={d} (by chain {d}) giveups={d} hops={d} chained={d} retries={d} miss-giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_chain_binds, ts.exit_side_giveups, ts.exit_side_hops, ts.exit_side_chains, ts.exit_side_retries, ts.exit_side_miss_giveups });
         try w.print("    exit-side chain ends: natural stops={d} revivals={d}\n", .{ ts.exit_side_natural_stops, ts.exit_side_revivals });

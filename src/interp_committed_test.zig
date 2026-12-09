@@ -18,6 +18,8 @@ const util = @import("interp_testutil.zig");
 const nativegen = @import("nativegen.zig");
 const trace_link = @import("trace_link.zig");
 const ArmKind = @import("trace.zig").ArmKind;
+const TraceCode = @import("trace_code.zig").TraceCode;
+const DeoptMode = @import("trace_snapshot.zig").DeoptMode;
 const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
 
@@ -74,6 +76,34 @@ fn expectRestoredAndAdapted(vm: *Vm, mode: TraceMode) !void {
         else => {},
     };
     try testing.expect(adapters > 0);
+}
+
+/// Whether the allocator updates carried slot `slot`'s home in place on
+/// `t` (win 2, `SlotInfo.coalesced`); null when `slot` is not carried.
+fn inPlace(t: *const TraceCode, slot: u16) !?bool {
+    const gpa = testing.allocator;
+    const kinds = try gpa.alloc(nativegen.Kind, t.instrs.len);
+    defer gpa.free(kinds);
+    const slot_of = try gpa.alloc(i32, t.instrs.len);
+    defer gpa.free(slot_of);
+    if (!nativegen.proveKinds(gpa, t, kinds, slot_of)) return error.ProveFailed;
+    var al = nativegen.analyze(gpa, t, kinds, slot_of) orelse return error.AnalyzeBailed;
+    defer al.deinit(gpa);
+    for (al.slots) |s| {
+        if (s.slot == slot and s.class == .carried) return s.coalesced;
+    }
+    return null;
+}
+
+/// The legs that record and run traces.
+fn executes(mode: TraceMode) bool {
+    return mode != .off and mode != .record_only;
+}
+
+/// The first trace of a one-loop program.
+fn loopTrace(vm: *Vm) !*const TraceCode {
+    if (vm.trace.registry.cache.items.len == 0) return error.NoTrace;
+    return &vm.trace.registry.cache.items[0].code;
 }
 
 test "doc 89: a branch exit after carried work resumes at the branch target" {
@@ -283,6 +313,89 @@ test "doc 89 §6.2: native restore reads spilled values under register pressure"
         \\print(k, l, m, n, o, u, v, w, x, y)
     , "5660619\t300\t601\t902\t1203\t1504\t1805\t2106\t2407\t2708\t3009\n" ++
         "45160\t90611\t136062\t181513\t226964\t272415\t317866\t363317\t408768\t454219\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.5: a committed loop updates its carried slots in place across the bottom loop test" {
+    // `s` and `i` are updated before the loop test, whose exit restores both
+    // from its record. Entry replay must keep each old value up to that
+    // test (win 2's condition 1), so the same trace off the switch copies
+    // both at the back edge.
+    const src =
+        \\local i, s = 0, 0
+        \\while i < 3000 do
+        \\  s = s + i
+        \\  i = i + 1
+        \\end
+        \\print(i, s)
+    ;
+    const out = "3000\t4498500\n";
+    const Inspect = struct {
+        fn on(vm: *Vm, mode: TraceMode) !void {
+            try expectNativeRestored(vm, mode);
+            if (!executes(mode)) return;
+            const t = try loopTrace(vm);
+            try testing.expectEqual(DeoptMode.committed, t.deopt_mode);
+            try testing.expectEqual(@as(?bool, true), try inPlace(t, 0));
+            try testing.expectEqual(@as(?bool, true), try inPlace(t, 1));
+        }
+        fn off(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            const t = try loopTrace(vm);
+            try testing.expectEqual(DeoptMode.entry_replay, t.deopt_mode);
+            try testing.expectEqual(@as(?bool, false), try inPlace(t, 0));
+            try testing.expectEqual(@as(?bool, false), try inPlace(t, 1));
+        }
+    };
+    try expectProgramTuned(src, out, .{ .committed_exits = true, .inspect = Inspect.on });
+    try expectProgramTuned(src, out, .{ .inspect = Inspect.off });
+}
+
+test "doc 89 §6.5: a slot whose new value is computed before an exit that still needs the old one stays in its home" {
+    // `i = t` is computed by `i + 1` before the break guard, but the break
+    // exit resumes with `i` unassigned and live (`print(i)`): its restore
+    // writes `i` from the home, so the add must not land there (§6.4 step 2).
+    try expectProgramTuned(
+        \\local i, s = 0, 0
+        \\while true do
+        \\  local t = i + 1
+        \\  if t > 2500 then break end
+        \\  s = s + t
+        \\  i = t
+        \\end
+        \\print(i, s)
+    , "2500\t3126250\n", .{ .committed_exits = true, .inspect = struct {
+        fn f(vm: *Vm, mode: TraceMode) !void {
+            try expectNativeRestored(vm, mode);
+            if (!executes(mode)) return;
+            const t = try loopTrace(vm);
+            try testing.expectEqual(DeoptMode.committed, t.deopt_mode);
+            try testing.expectEqual(@as(?bool, false), try inPlace(t, 0));
+        }
+    }.f });
+}
+
+test "doc 89 §6.4 step 3: a carried slot dead at the exit is not restored, so it updates in place" {
+    // `x` and the `for` index are dead after the loop: the loop exit's
+    // record leaves them out and the restore does not write them (doc 61's
+    // contract), so nothing keeps their old values to the loop test.
+    try expectProgramTuned(
+        \\local s, x = 0, 0
+        \\for i = 1, 3000 do
+        \\  x = x + i
+        \\  s = s + x % 7
+        \\end
+        \\print(s)
+    , "6005\n", .{ .committed_exits = true, .inspect = struct {
+        fn f(vm: *Vm, mode: TraceMode) !void {
+            try expectNativeRestored(vm, mode);
+            if (!executes(mode)) return;
+            const t = try loopTrace(vm);
+            try testing.expectEqual(DeoptMode.committed, t.deopt_mode);
+            try testing.expectEqual(@as(?bool, true), try inPlace(t, 0)); // s
+            try testing.expectEqual(@as(?bool, true), try inPlace(t, 1)); // x
+            try testing.expectEqual(@as(?bool, true), try inPlace(t, 2)); // the index
+        }
+    }.f });
 }
 
 test "doc 89 §6.13: a committed page's exit adapter is armed and fuses into its child" {
