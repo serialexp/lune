@@ -626,7 +626,8 @@ otherwise** (today's behaviour, so nothing regresses):
   the shape native admits; host calls in head-anchored precise traces
   are a later item;
 - exec-log sessions never produce a precise trace (doc 45); there the
-  host call stays a barrier.
+  host call stays a barrier. (Lifted 2026-12-09: doc 89 §6.10's wire v7
+  serializes precise traces, so exec-log sessions record host calls too.)
 
 Tier-0 then executes the call. It runs suspended (§5.9), so a callback
 does not feed the recording. If the epoch moved across the call
@@ -1500,7 +1501,8 @@ a host call in a loop root records and tier-1a runs it.
   finalize rewrites it to the count remaining after the site.
 - **Recording-time suspension.** `callHostNative` raises suspension while a
   recording is active, so a callback cannot feed it (§5.9).
-- **Exec-log sessions** never record host ops.
+- **Exec-log sessions** never record host ops. (Lifted by doc 89 §6.10,
+  wire v7.)
 
 **Tests** (`capi_hosttrace_test.zig`, "doc 63 2c"). Each traced run is paired
 with a flag-off control and gets the same answer and the same host call count:

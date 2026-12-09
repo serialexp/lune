@@ -9378,16 +9378,17 @@ test "executor (tnew mixed body, doc 45 D3): an immediate store rides a precise 
     try testing.expect(saw_mixed);
 }
 
-test "recorder (precise deopt, doc 45 D8 interim): an exec-log session never produces a precise trace and serializes cleanly" {
+test "recorder (precise deopt, doc 89 §6.10): an exec-log session runs a precise trace and its snapshots round-trip" {
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
     vm.trace.config.record_exec_log = true;
-    // The increment-2 constructing loop: under an exec-log session the
-    // `needs_precise` cancel must fall through to an ORDINARY strike — no
-    // memo, no precise retry, no precise commit — because the wire format
-    // cannot carry a precise trace until the D8 bump.
-    var chunk = try runForTrace(&vm, gpa,
+    // The increment-2 constructing loop. Wire v7 carries precise traces, so
+    // an exec-log session takes the precise retry like any other, runs the
+    // trace (its exec log joins to it by id) and serializes it whole.
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    var chunk = try runForExecLog(&vm, gpa,
         \\local s = 0
         \\for i = 1, 400 do
         \\  local t = {}
@@ -9395,16 +9396,38 @@ test "recorder (precise deopt, doc 45 D8 interim): an exec-log session never pro
         \\  s = s + t.x
         \\end
         \\print(s)
-    , true);
+    , &sink, true);
     defer chunk.deinit();
+    try testing.expectEqualStrings("80200\n", sink.buffered());
 
-    try testing.expectEqual(@as(usize, 0), vm.trace.precise_anchor_memo.count());
+    var precise: ?*const trace.Trace = null;
     for (vm.trace.registry.cache.items) |ct| {
-        try testing.expect(ct.code.deopt_mode != .precise);
+        if (ct.code.deopt_mode == .precise) precise = ct;
     }
-    // The whole cache serializes (would hard-error on any precise trace).
+    const pt = precise orelse return error.TestExpectedPreciseTrace;
+    try testing.expect(pt.code.snapshots.len != 0);
+    var logged = false;
+    for (vm.trace.exec_logs.items) |log| {
+        if (log.trace_id == pt.id and log.entries.items.len != 0) logged = true;
+    }
+    try testing.expect(logged);
+
     const bytes = try vm.trace.encodeTraceFile(gpa);
-    gpa.free(bytes);
+    defer gpa.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const file = try traceser.schema.TraceFile.decode(arena.allocator(), bytes);
+    var found = false;
+    for (file.traces) |dt| {
+        if (dt.id != pt.id) continue;
+        found = true;
+        try testing.expectEqual(@intFromEnum(pt.code.deopt_mode), dt.deopt_mode);
+        try testing.expectEqual(pt.code.snapshots.len, dt.snapshots.len);
+        for (pt.code.snapshots, dt.snapshots) |o, d| try testing.expectEqual(o.resume_pc, d.resume_pc);
+        try testing.expectEqual(pt.code.snapshot_slots.len, dt.snapshot_slots.len);
+        for (pt.code.snapshot_slots, dt.snapshot_slots) |o, d| try testing.expectEqual(o.ref, d.ref);
+    }
+    try testing.expect(found);
 }
 
 test "executor (tnew native, doc 45 D6): the construction loop runs on the NATIVE page and loop-done rides the precise materializer" {

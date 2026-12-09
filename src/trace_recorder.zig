@@ -698,8 +698,7 @@ pub const RecordingSession = struct {
         refuse_op: ?bytecode.OpCode = null,
         /// Doc 63 §5.3: record host calls in precise loop roots (`guard_native`,
         /// `call_host`, `guard_host_epoch`, `host_result`) instead of
-        /// stitching around them. `Config.trace_host_calls`, and never under an
-        /// exec-log session (precise traces cannot serialize yet).
+        /// stitching around them. `Config.trace_host_calls`.
         host_calls: bool = false,
         optimize: bool = true,
         /// Doc 45 D2: deterministic snapshot admission budgets for PRECISE

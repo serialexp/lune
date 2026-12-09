@@ -18,6 +18,7 @@ const std = @import("std");
 const trace_ir = @import("trace_ir.zig");
 const trace_code = @import("trace_code.zig");
 const TraceCode = trace_code.TraceCode;
+const trace_snapshot = @import("trace_snapshot.zig");
 const value = @import("value.zig");
 const string = @import("string.zig");
 
@@ -52,7 +53,14 @@ pub const schema = @import("gen/trace_schema.zig");
 /// v6: source mapping for the visualiser. Each instruction carries its
 /// bytecode ordinal `ord`, and each Trace record ends with `src_by_ord`, the
 /// ordinal → `{proto_id, pc}` table (`TraceCode.src_by_ord`).
-pub const format_version: u32 = 6;
+///
+/// v7 (doc 89 §6.10): the exit contract. Each Trace record ends with its
+/// `deopt_mode`, the precise `snapshots`/`snapshot_slots`, the sparse
+/// `exit_snapshots`/`exit_snapshot_slots` and `exit_snap_by_ord`, so a
+/// precise or committed trace round-trips with every resume pc and every
+/// snapshot ref its one-based `snap` indexes name. The doc 45 D8 refusal of
+/// precise traces is gone with it.
+pub const format_version: u32 = 7;
 
 /// Map one trace constant. A `heap_ref` const is always a string — the only
 /// heap value a trace constant can be (tables/closures are never compile-time
@@ -93,12 +101,6 @@ pub const WireTrace = struct {
 /// pointer; the stable trace `id` leads (wire v5).
 pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
     const t = wt.code;
-    // Doc 45 D8 (fail-closed until it lands): the schema has no
-    // snapshots/deopt_mode fields yet, so serializing a PRECISE trace would
-    // silently strip its correctness metadata — the decoded trace would carry
-    // dangling one-based `snap` indexes and claim entry-replay semantics.
-    // Refuse rather than round-trip a lie.
-    if (t.deopt_mode == .precise) return error.UnsupportedPreciseTrace;
     const instrs = try a.alloc(schema.IrInstr, t.instrs.len);
     for (t.instrs, 0..) |ins, i| instrs[i] = .{
         .op = @intFromEnum(ins.op),
@@ -126,7 +128,36 @@ pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
         // `[]u16` coerces directly to the schema's `[]const u16` — no remap.
         .entry_slots = t.entry_slots,
         .src_by_ord = src_by_ord,
+        .deopt_mode = @intFromEnum(t.deopt_mode),
+        .snapshots = try toSchemaRecords(a, t.snapshots),
+        .snapshot_slots = try toSchemaSlots(a, t.snapshot_slots),
+        .exit_snapshots = try toSchemaRecords(a, t.exit_snapshots),
+        .exit_snapshot_slots = try toSchemaSlots(a, t.exit_snapshot_slots),
+        // `[]SnapIdx` (u32) coerces to the schema's `[]const u32`.
+        .exit_snap_by_ord = t.exit_snap_by_ord,
     };
+}
+
+/// `SnapRecord.flags` bits (wire v7).
+pub const snap_flag_coherent: u8 = 1 << 0;
+pub const snap_flag_post: u8 = 1 << 1;
+
+fn toSchemaRecords(a: std.mem.Allocator, records: []const trace_snapshot.Snapshot) ![]schema.SnapRecord {
+    const out = try a.alloc(schema.SnapRecord, records.len);
+    for (records, out) |r, *o| o.* = .{
+        .resume_pc = r.resume_pc,
+        .slots_begin = r.slots_begin,
+        .slots_len = r.slots_len,
+        .register_count = r.register_count,
+        .flags = (if (r.coherent) snap_flag_coherent else 0) | (if (r.post) snap_flag_post else 0),
+    };
+    return out;
+}
+
+fn toSchemaSlots(a: std.mem.Allocator, slots: []const trace_snapshot.SnapshotSlot) ![]schema.SnapSlot {
+    const out = try a.alloc(schema.SnapSlot, slots.len);
+    for (slots, out) |s, *o| o.* = .{ .slot = s.slot, .ref = s.ref };
+    return out;
 }
 
 /// Serialize a whole trace cache to bytes (a versioned `TraceFile`). The
@@ -137,11 +168,6 @@ pub fn encodeFile(gpa: std.mem.Allocator, traces: []const WireTrace) ![]u8 {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Doc 45 D8 interim: no filtering here. An exec-log session never
-    // PRODUCES a precise trace at all: `consumeRecordingAbort` treats
-    // `needs_precise` as an ordinary strike under `record_exec_log` (no memo,
-    // no precise retry), so this hard error stays what it is — an invariant
-    // trip, not a filter case — until the format bump serializes snapshots.
     const sch = try a.alloc(schema.Trace, traces.len);
     for (traces, 0..) |t, i| sch[i] = try toSchemaTrace(a, t);
 

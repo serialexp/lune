@@ -12,6 +12,7 @@ const Vm = interp.Vm;
 const trace_ir = @import("trace_ir.zig");
 const ngalloc = @import("nativegen_alloc.zig");
 const exit_attach = @import("trace_exit_attach.zig");
+const traceser = @import("traceser.zig");
 const util = @import("interp_testutil.zig");
 const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
@@ -149,4 +150,57 @@ test "doc 89: with the switch off no trace is committed and no exit names a reco
         \\end
         \\print(s, c)
     , "27090\t900\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 §6.10: a committed trace round-trips its mode, every resume pc and every snapshot ref" {
+    // Wire v7: everything the restore reads rides the trace file, field for
+    // field, so the visualiser sees the same exit contract the VM ran.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try expectCommittedFired(vm, mode);
+            if (mode == .off or mode == .record_only) return;
+            const gpa = testing.allocator;
+            const bytes = try vm.trace.encodeTraceFile(gpa);
+            defer gpa.free(bytes);
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const file = try traceser.schema.TraceFile.decode(arena.allocator(), bytes);
+            const cache = vm.trace.registry.cache.items;
+            try testing.expectEqual(cache.len, file.traces.len);
+            var saw_post = false;
+            for (cache, file.traces) |t, d| {
+                const c = &t.code;
+                try testing.expectEqual(t.id, d.id);
+                try testing.expectEqual(@intFromEnum(c.deopt_mode), d.deopt_mode);
+                for (c.instrs, d.instrs) |o, w| try testing.expectEqual(o.snap, w.snap);
+                try testing.expectEqualSlices(trace_ir.SnapIdx, c.exit_snap_by_ord, d.exit_snap_by_ord);
+                try testing.expectEqual(c.exit_snapshots.len, d.exit_snapshots.len);
+                for (c.exit_snapshots, d.exit_snapshots) |o, w| {
+                    try testing.expectEqual(o.resume_pc, w.resume_pc);
+                    try testing.expectEqual(o.slots_begin, w.slots_begin);
+                    try testing.expectEqual(o.slots_len, w.slots_len);
+                    try testing.expectEqual(o.register_count, w.register_count);
+                    try testing.expectEqual(o.coherent, w.flags & traceser.snap_flag_coherent != 0);
+                    try testing.expectEqual(o.post, w.flags & traceser.snap_flag_post != 0);
+                    saw_post = saw_post or o.post;
+                }
+                try testing.expectEqual(c.exit_snapshot_slots.len, d.exit_snapshot_slots.len);
+                for (c.exit_snapshot_slots, d.exit_snapshot_slots) |o, w| {
+                    try testing.expectEqual(o.slot, w.slot);
+                    try testing.expectEqual(o.ref, w.ref);
+                }
+                try testing.expectEqual(c.snapshots.len, d.snapshots.len);
+                try testing.expectEqual(c.snapshot_slots.len, d.snapshot_slots.len);
+            }
+            // The loop-done guard's record resumes past the `for_loop`.
+            try testing.expect(saw_post);
+        }
+    };
+    try expectProgramTuned(
+        \\local s = 0
+        \\for j = 1, 30 do
+        \\  for i = 1, j do s = s + i * j end
+        \\end
+        \\print(s)
+    , "112840\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }

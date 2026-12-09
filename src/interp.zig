@@ -8007,16 +8007,6 @@ pub const Vm = struct {
         const outer = self.trace.executing;
         self.trace.executing = ct;
         defer self.trace.executing = outer;
-        // Doc 45 D8 interim: a PRECISE trace cannot serialize yet
-        // (`traceser` has no snapshot schema until the format bump), so under
-        // an exec-log recording session it must not RUN either — its exec-log
-        // rows would reference a trace absent from the session's trace file,
-        // breaking the visualiser's record. Decline here (not only in the
-        // back-edge walk) so patched head/cont entries are covered too;
-        // tier-0 owns precise anchors for the session. Deterministic: a pure
-        // function of config + the trace's committed mode.
-        if (ct.code.deopt_mode == .precise and self.trace.config.record_exec_log)
-            return .next_candidate;
         // Doc 26 D1 tripwire: a trace carrying `supper`/`slower` can only have
         // committed after a successful tier-0 upper/lower pinned the session's
         // Unicode version, and the pin is monotone for this VM's lifetime — so
@@ -14066,9 +14056,8 @@ pub const Vm = struct {
                     // Doc 45 D6: PRECISE traces execute on tier-1a (the
                     // snapshot-restore executor) and, since the native
                     // precise executor landed, on tier-1b when `compileImpl`
-                    // accepts them. One standing decline remains: exec-log
-                    // sessions (handled inside `enterSelectedTrace` — no
-                    // serialization schema until D8's format bump). A
+                    // accepts them. Exec-log sessions run them too (wire
+                    // v7 serializes their snapshots, doc 89 §6.10). A
                     // precise candidate whose native compile BAILED falls
                     // through to tier-1a below instead of the
                     // native-unsupported skip — see that arm.

@@ -92,6 +92,8 @@ test "real recorded numeric loop round-trips struct-exact (incl. proto id)" {
                 try testing.expectEqual(o.ord, d.ord);
             }
             for (orig.entry_slots, dec.entry_slots) |o, d| try testing.expectEqual(o, d);
+            // Wire v7: the mode rides along (an ordinary loop: entry replay).
+            try testing.expectEqual(@intFromEnum(orig.deopt_mode), dec.deopt_mode);
 
             // Wire v6 source mapping: every ordinal resolves to a bytecode in
             // the anchor proto, and the trace's `mul` maps back to line 3
@@ -202,6 +204,19 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                     .{ .proto_id = 2, .pc = 9 },
                     .{ .proto_id = 2, .pc = 10 },
                 },
+                // Wire v7: a committed trace's exit contract.
+                .deopt_mode = 2,
+                .snapshots = &.{},
+                .snapshot_slots = &.{},
+                .exit_snapshots = &.{
+                    .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .flags = 0 },
+                    .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
+                },
+                .exit_snapshot_slots = &.{
+                    .{ .slot = 0, .ref = 3 },
+                    .{ .slot = 65535, .ref = 65535 },
+                },
+                .exit_snap_by_ord = &.{ 0, 1, 2, std.math.maxInt(u32) },
             },
             .{
                 .id = 7,
@@ -212,6 +227,13 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 .consts = &.{},
                 .entry_slots = &.{},
                 .src_by_ord = &.{},
+                // A precise trace: its records live in `snapshots`.
+                .deopt_mode = 1,
+                .snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .flags = 0 }},
+                .snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
+                .exit_snapshots = &.{},
+                .exit_snapshot_slots = &.{},
+                .exit_snap_by_ord = &.{},
             },
         },
     };
@@ -243,12 +265,23 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     // the slot-bound φ rode the instr stream (op 35, carries slot 3 via aux)
     try testing.expectEqual(@as(u8, 35), t0.instrs[3].op);
     try testing.expectEqual(@as(i32, 3), t0.instrs[3].aux);
+    // Wire v7: the exit contract survives field for field.
+    try testing.expectEqual(@as(u8, 2), t0.deopt_mode);
+    try testing.expectEqual(@as(usize, 2), t0.exit_snapshots.len);
+    try testing.expectEqual(std.math.maxInt(u32), t0.exit_snapshots[1].resume_pc);
+    try testing.expectEqual(@as(u16, 65535), t0.exit_snapshots[1].register_count);
+    try testing.expectEqual(ser.snap_flag_coherent | ser.snap_flag_post, t0.exit_snapshots[1].flags);
+    try testing.expectEqual(@as(u16, 65535), t0.exit_snapshot_slots[1].ref);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, std.math.maxInt(u32) }, t0.exit_snap_by_ord);
 
     const t1 = got.traces[1];
     try testing.expectEqual(@as(u8, 0), t1.peeled);
     try testing.expectEqual(@as(u32, 12345), t1.anchor_pc);
     try testing.expectEqual(@as(u8, 99), t1.instrs[0].op);
     try testing.expectEqual(@as(usize, 0), t1.consts.len);
+    try testing.expectEqual(@as(u8, 1), t1.deopt_mode);
+    try testing.expectEqual(@as(u32, 12345), t1.snapshots[0].resume_pc);
+    try testing.expectEqual(@as(usize, 1), t1.snapshot_slots.len);
 }
 
 test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
@@ -428,6 +461,13 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     // Exhaustiveness: if a member is added/removed, this count changes and forces
     // both this test and enums.ts to be revisited.
     try testing.expectEqual(@as(usize, 144), @typeInfo(IrOp).@"enum".field_names.len);
+
+    // Wire v7: `Trace.deopt_mode`.
+    const DeoptMode = @import("trace_snapshot.zig").DeoptMode;
+    try testing.expectEqual(@as(u8, 0), @intFromEnum(DeoptMode.entry_replay));
+    try testing.expectEqual(@as(u8, 1), @intFromEnum(DeoptMode.precise));
+    try testing.expectEqual(@as(u8, 2), @intFromEnum(DeoptMode.committed));
+    try testing.expectEqual(@as(usize, 3), @typeInfo(DeoptMode).@"enum".field_names.len);
 
     const ObsType = trace_ir.ObsType;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(ObsType.unknown));

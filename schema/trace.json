@@ -55,8 +55,27 @@
       ]
     },
 
+    "SnapRecord": {
+      "description": "One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` of the record's family (a precise record indexes `Trace.snapshot_slots`, an exit record `Trace.exit_snapshot_slots`). `register_count` is the anchor window width the vector covers. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it).",
+      "sequence": [
+        { "name": "resume_pc",      "type": "uint32" },
+        { "name": "slots_begin",    "type": "uint32" },
+        { "name": "slots_len",      "type": "uint32" },
+        { "name": "register_count", "type": "uint16" },
+        { "name": "flags",          "type": "uint8" }
+      ]
+    },
+
+    "SnapSlot": {
+      "description": "One captured register in a snapshot vector (src/trace_snapshot.zig `SnapshotSlot`): activation-relative `slot` takes the value of SSA instruction `ref` at the exit.",
+      "sequence": [
+        { "name": "slot", "type": "uint16" },
+        { "name": "ref",  "type": "uint16" }
+      ]
+    },
+
     "Trace": {
-      "description": "A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map.",
+      "description": "A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, precise=1, committed=2) says what an instruction's one-based `snap` indexes — `snapshots` on a precise trace, `exit_snapshots` on a committed one; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none).",
       "sequence": [
         { "name": "id",              "type": "uint32" },
         { "name": "anchor_proto_id", "type": "uint32" },
@@ -65,7 +84,13 @@
         { "name": "instrs",      "type": "array", "kind": "length_prefixed", "length_type": "uint16", "items": { "type": "IrInstr" } },
         { "name": "consts",      "type": "array", "kind": "length_prefixed", "length_type": "uint16", "items": { "type": "ConstValue" } },
         { "name": "entry_slots", "type": "array", "kind": "length_prefixed", "length_type": "uint16", "items": { "type": "uint16" } },
-        { "name": "src_by_ord",  "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SourcePoint" } }
+        { "name": "src_by_ord",  "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SourcePoint" } },
+        { "name": "deopt_mode",          "type": "uint8" },
+        { "name": "snapshots",           "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SnapRecord" } },
+        { "name": "snapshot_slots",      "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SnapSlot" } },
+        { "name": "exit_snapshots",      "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SnapRecord" } },
+        { "name": "exit_snapshot_slots", "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SnapSlot" } },
+        { "name": "exit_snap_by_ord",    "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "uint32" } }
       ]
     },
 

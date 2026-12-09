@@ -43,14 +43,14 @@ test("loadBytes populates the store and auto-selects the first trace", () => {
   loadBytes("counting-loop.mahinatrace", bytes);
   expect(state.error).toBeNull();
   expect(state.fileName).toBe("counting-loop.mahinatrace");
-  expect(state.version).toBe(6); // v6: instructions map back to their bytecode
+  expect(state.version).toBe(7); // v7: the exit contract rides each trace
   expect(state.traces.length).toBe(1);
   expect(state.selected).toBe(0);
 
   const t = selectedTrace();
   expect(t).not.toBeNull();
   expect(t!.anchorPc).toBe(5);
-  expect(t!.instrs.length).toBe(24);
+  expect(t!.instrs.length).toBe(22);
 });
 
 test("a loaded trace is never mapped through the last run's disassembly", () => {
