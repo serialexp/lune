@@ -7836,9 +7836,10 @@ pub const Vm = struct {
                 return d;
             }
             const armed_side = self.trace.consumeSideTraceWantAtResume(proto, @intCast(pc));
-            const armed_glue = !armed_side and self.maybeArmGlueAfterDispatcherBurst(result, proto, safe_to_arm);
+            const armed_cont = !armed_side and self.maybeArmContinuationAfterDispatcherBurst(result, proto, @intCast(pc));
+            const armed_glue = !armed_side and !armed_cont and self.maybeArmGlueAfterDispatcherBurst(result, proto, safe_to_arm);
             wctx.dead.retire(&self.trace);
-            if ((armed_side or armed_glue) and mode == .fast) {
+            if ((armed_side or armed_cont or armed_glue) and mode == .fast) {
                 return .{ .switch_mode_at = pc };
             }
             return .{ .resume_tier0 = pc };
@@ -8563,9 +8564,10 @@ pub const Vm = struct {
             // dispatch must switch up, exactly as the
             // `wants_prime_side` consumption below does.
             const armed_side = self.trace.consumeSideTraceWantAtResume(proto, @intCast(pc));
-            const armed_glue = !armed_side and self.maybeArmGlueAfterDispatcherBurst(result, proto, safe_to_arm);
+            const armed_cont = !armed_side and self.maybeArmContinuationAfterDispatcherBurst(result, proto, @intCast(pc));
+            const armed_glue = !armed_side and !armed_cont and self.maybeArmGlueAfterDispatcherBurst(result, proto, safe_to_arm);
             wctx.dead.retire(&self.trace);
-            if ((armed_side or armed_glue) and mode == .fast) {
+            if ((armed_side or armed_cont or armed_glue) and mode == .fast) {
                 return .{ .switch_mode_at = pc }; // → .full
             }
             return .{ .resume_tier0 = pc };
@@ -9870,6 +9872,27 @@ pub const Vm = struct {
     /// `resident_alternate`, `records_script`), arm or link a Shape A glue.
     /// Returns true if a glue recording was armed (caller in `.fast` mode must
     /// switch up to `.full`).
+    fn maybeArmContinuationAfterDispatcherBurst(
+        self: *Vm,
+        result: trace_exec.ExecResult,
+        proto: *const Proto,
+        resume_pc: u32,
+    ) bool {
+        if (result.ledger_len == 0) return false;
+        const ts = &self.trace;
+        if (ts.pending_exit_anchor != null) return false;
+        const last = ts.ledger_scratch[result.ledger_len - 1];
+        if (last.outcome == .yielded) return false;
+        if (last.kind != .loop_done_linked) return false;
+        const owner = ts.traceById(last.id) orelse return false;
+        if (owner.code.anchor.proto != proto or owner.code.isGlue()) return false;
+        if (last.exit == std.math.maxInt(u32) or last.exit >= owner.code.instrs.len) return false;
+        const post_pc = trace.guardExitPc(owner.code.instrs[last.exit]) orelse return false;
+        if (resume_pc != post_pc) return false;
+        ts.maybeArmContinuation(owner, last.exit, proto);
+        return ts.pending_exit_anchor != null;
+    }
+
     fn maybeArmGlueAfterDispatcherBurst(
         self: *Vm,
         result: trace_exec.ExecResult,

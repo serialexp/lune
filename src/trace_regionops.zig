@@ -1302,6 +1302,10 @@ pub fn applyDestination(self: *TraceState, selected: ?RegionKey, dest: RegionDes
         .known_trace => |id| self.region_policy.arrival_entry_regions.get(id) orelse &.{},
         else => &.{},
     };
+    const dest_is_loop_root = switch (dest) {
+        .known_trace => |id| if (self.traceById(id)) |t| (t.code.instrs.len != 0 and t.code.instrs[t.code.instrs.len - 1].op == .loop) else false,
+        else => false,
+    };
     var source = selected;
     var cursor: @import("trace_region_policy.zig").RegionPolicy.SelectionCursor = .{};
     while (true) switch (self.region_policy.applyDestination(self.gpa, &source, candidates, dest == .deferred, ctx, &cursor)) {
@@ -1316,7 +1320,11 @@ pub fn applyDestination(self: *TraceState, selected: ?RegionKey, dest: RegionDes
             }
             return;
         },
-        .close => |c| closeRegionBecause(self, c.key, c.why),
+        .close => |c| closeRegionBecause(
+            self,
+            c.key,
+            if (c.why == .destination_outside and dest_is_loop_root) .nested_loop_handoff else c.why,
+        ),
         .invalidate => |id| self.invalidateRegion(id),
     };
 }

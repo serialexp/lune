@@ -523,6 +523,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         // armable=false.
         var both_count: usize = 0;
         var owner_node: u32 = 0;
+        var enclosing_count: usize = 0;
+        var enclosing_node: u32 = 0;
         var smallest: ?AnchorId = null;
         // The component's proto (when it has one) and its sorted member pcs:
         // the `enclosing` test below is then two binary searches per node.
@@ -591,6 +593,36 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             if ((is_ext or enclosing) and has_root) {
                 both_count += 1;
                 owner_node = @intCast(n);
+                if (enclosing) {
+                    enclosing_count += 1;
+                    enclosing_node = @intCast(n);
+                }
+            }
+        }
+        // When a single loop root statically encloses the entire same-proto SCC
+        // (`enclosing_count == 1`) and every incoming boundary edge into the SCC
+        // originates INSIDE that enclosing loop's extent (e.g. an orphaned
+        // inner-loop side trace targeting an inner header inside the outer loop
+        // body), those edges are internal to the enclosing loop, not external
+        // entries — the enclosing root is the unique outermost owner.
+        if (both_count >= 2 and !has_glue and !multi_proto and enclosing_count == 1) {
+            const enc_a = nodes.items[enclosing_node];
+            if (proto_by_id.get(enc_a.proto_id)) |enc_proto| {
+                if (bytecode.loopExtentFor(enc_proto, enc_a.pc)) |enc_ext| {
+                    var all_in_extent = true;
+                    for (edges.items) |e| {
+                        if (comp[e.to] != c or comp[e.from] == c) continue;
+                        const src_a = nodes.items[e.from];
+                        if (src_a.proto_id != enc_a.proto_id or src_a.pc < enc_ext.start or src_a.pc > enc_ext.end) {
+                            all_in_extent = false;
+                            break;
+                        }
+                    }
+                    if (all_in_extent) {
+                        owner_node = enclosing_node;
+                        both_count = 1;
+                    }
+                }
             }
         }
         // 3e-b (doc 47 Increment B): fully-CLOSED SCC fallback. A cycle whose

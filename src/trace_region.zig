@@ -120,6 +120,11 @@ pub const CloseReason = enum {
     /// opening activations. Its last window neither strikes nor recovers:
     /// residency is the opposite of low yield.
     resident,
+    /// An outer-loop region transitioned natively (`.known_trace`) into a
+    /// compiled inner loop-root trace outside the region. A productive short
+    /// segment (`work > 0 and work < min_useful`) is a clean nested-loop
+    /// handoff, not low-yield thrash (zero-work closes still strike).
+    nested_loop_handoff,
 };
 
 /// A-vii-e.1: one proto's membership bitset for the observer fast path. Bit
@@ -477,7 +482,7 @@ pub const PromotionSigEdge = struct {
 
 /// Doc 88: capacity of a region's promotion candidate. Must equal
 /// `PROMOTED_SET_CAP`; asserted at comptime in trace_link.zig.
-pub const PROMOTION_SIG_CAP: usize = 16;
+pub const PROMOTION_SIG_CAP: usize = 32;
 
 /// Doc 52: capacity of the per-def recurrence signature arrays. Must equal
 /// `trace_exec.LEDGER_CAP`; asserted at comptime in trace_link.zig (this file

@@ -9,7 +9,7 @@ const StructuralEdgeId = @import("trace_types.zig").StructuralEdgeId;
 const RetireWork = @import("trace_types.zig").RetireWork;
 const RegionId = @import("trace_region.zig").RegionId;
 const RegionKey = @import("trace_region.zig").RegionKey;
-pub const PROMOTED_SET_CAP: usize = 16;
+pub const PROMOTED_SET_CAP: usize = 32;
 pub const ArmKind = enum {
     /// `.link`-terminal handoff (2.3b-1). The terminal is a `.link` op, never a guard.
     link_terminal,

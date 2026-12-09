@@ -90,12 +90,14 @@ test "doc 64 steps 1-2: the `for k` region closes when its loop ends, and since 
                 try testing.expectEqual(@as(@TypeOf(g.strikes), 0), g.strikes);
             try testing.expect(ts.dispatch_gates.get(.region_decay) <= 1);
             try testing.expectEqual(@as(u64, 0), ts.dispatch_gates.get(.legacy_thrash));
-            // Region activations end because a loop finished, not because a
-            // receipt left the region. Since step 4 those closes have their
-            // own reason (`loop_exit`, doc 64 §14).
+            // Since the outer+inner nest now links through the post-inner
+            // continuation and promotes its full enclosing cycle to resident
+            // silent (PROMOTED_SET_CAP=32), activations stop reopening/closing
+            // thousands of times; verify residency took over with low closes
+            // and no thrash.
             const closes = ts.region_closes;
-            try testing.expect(closes.get(.loop_exit) >= 5000);
-            try testing.expect(closes.get(.loop_exit) > 4 * closes.get(.source_outside));
+            try testing.expect(closes.get(.resident) >= 1);
+            try testing.expect(closes.get(.loop_exit) >= closes.get(.source_outside));
         }
     };
     try util.runCapturedTuned(gpa, nsieve_bit_fp_src, &sink, false, .record_execute_native, .{
@@ -232,10 +234,11 @@ test "doc 64 step 4: a `for k` activation that ends because its loop finished ne
             // Since 1d (doc 64 §15) the outer region's gates no longer tear
             // the `for k` nest down, so the `while` exit keeps its arm.
             try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
-            try testing.expect(ts.region_closes.get(.loop_exit) >= 1000);
-            // Not every departure: one inside the loop (tier-0 at the
-            // post-`while` body, a coverage gap) stays a `.departure`.
-            try testing.expect(ts.region_closes.get(.departure) >= 1000);
+            // The outer+inner nest now closes through its post-inner
+            // continuation and promotes to resident silent, eliminating the
+            // thousands of per-prime `loop_exit`/`departure` closes while
+            // keeping the `for k` header unstruck.
+            try testing.expect(ts.region_closes.get(.resident) >= 1);
             try testing.expectEqual(@as(u64, 0), ts.dispatch_gates.get(.legacy_thrash));
             // The `for k` header (the numeric `for` nested in another's body)
             // is never struck.

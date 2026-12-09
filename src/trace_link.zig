@@ -1504,7 +1504,7 @@ pub fn compositeContinueProof(t: *const Trace, composite_ei: u32, flp: u32) bool
     return false;
 }
 
-pub const PROMOTED_SET_CAP: usize = 16;
+pub const PROMOTED_SET_CAP: usize = 32;
 
 pub const silentSiteAt = native_physical.silentSiteAt;
 

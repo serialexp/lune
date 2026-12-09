@@ -2650,3 +2650,148 @@ test "receiptInertFor: an admitted region leaves a one-shot trace's receipts unt
     try testing.expect(!pol.receiptInertFor(head.id));
     try testing.expect(!pol.receiptInertFor(ext.id));
 }
+
+test "enclosing loop root wins owner election when boundary edge originates inside its extent" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    // Outer loop: for_prep@1, body [2..20], for_loop@20 → pc 2.
+    // Inner loop: for_prep@7, body [8..14], for_loop@14 → pc 8.
+    // Orphaned inner-body trace at pc 10 (inside outer [2..20]) has an incoming
+    // boundary edge 10 → 8 into the SCC {2, 8}: previously `both_count == 2`
+    // (outer@2 enclosing + inner@8 is_ext) minted armable=false.
+    var code: [22]Instr = undefined;
+    loopDoneCode(&code);
+    code[1] = Instr.opAx(.for_prep, 0, 18); // skip to 20
+    code[20] = Instr.opAx(.for_loop, 0, -19); // back to 2
+    code[7] = Instr.opAx(.for_prep, 0, 6); // skip to 14
+    code[14] = Instr.opAx(.for_loop, 0, -7); // back to 8
+    const proto = Proto{ .code = &code, .id = 91, .name = "nest", .num_registers = 4 };
+
+    // outer@2 -> side@5 -> inner@8 -> cont@15 -> outer@2, plus orphan@10 -> inner@8.
+    var outer_i = [_]IrInstr{ .{ .op = .guard_true, .a = 0, .aux = 5 }, .{ .op = .loop } };
+    var outer_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(4, .loop_done) }};
+    var outer: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id },
+            .instrs = &outer_i,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_prov = &outer_p,
+        },
+        .id = 1,
+    };
+    var side_i = [_]IrInstr{.{ .op = .link, .aux = 8 }};
+    var side_p = [_]ExitProvEntry{.{ .index = 0, .prov = .{ .link_terminal = .{ .source_proto_id = proto.id, .source_pc = 7, .inline_depth = 0 } } }};
+    var side: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 5, .proto_id = proto.id },
+            .instrs = &side_i,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_prov = &side_p,
+        },
+        .id = 2,
+    };
+    var inner_i = [_]IrInstr{ .{ .op = .guard_true, .a = 0, .aux = 15 }, .{ .op = .loop } };
+    var inner_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(14, .loop_done) }};
+    var inner: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 8, .proto_id = proto.id },
+            .instrs = &inner_i,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_prov = &inner_p,
+        },
+        .id = 3,
+    };
+    var cont_i = [_]IrInstr{.{ .op = .link, .aux = 2 }};
+    var cont_p = [_]ExitProvEntry{.{ .index = 0, .prov = .{ .link_terminal = .{ .source_proto_id = proto.id, .source_pc = 20, .inline_depth = 0 } } }};
+    var cont: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 15, .proto_id = proto.id },
+            .instrs = &cont_i,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_prov = &cont_p,
+        },
+        .id = 4,
+    };
+    var orphan_i = [_]IrInstr{.{ .op = .guard_true, .a = 0, .aux = 8 }};
+    var orphan_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(10, .branch_cond) }};
+    var orphan: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = &orphan_i,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_prov = &orphan_p,
+        },
+        .id = 5,
+    };
+    try state.registry.attach(&outer);
+    try state.registry.attach(&side);
+    try state.registry.attach(&inner);
+    try state.registry.attach(&cont);
+    try state.registry.attach(&orphan);
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+
+    try testing.expectEqual(@as(usize, 1), state.region_policy.region_defs.count());
+    var kit = state.region_policy.region_defs.keyIterator();
+    const rid = kit.next().?.*;
+    const def = state.region_policy.region_defs.get(rid).?;
+    try testing.expect(def.armable);
+    try testing.expectEqual(@as(u32, 2), def.owner.pc);
+}
+
+test "nested_loop_handoff close with productive short work is neutral while destination_outside strikes" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    var code: [41]Instr = undefined;
+    loopDoneCode(&code);
+    const proto = Proto{ .code = &code, .id = 92, .name = "nlh", .num_registers = 2 };
+    var a_i = [_]IrInstr{ .{ .op = .guard_true, .a = 0, .aux = 7 }, .{ .op = .loop } };
+    var a_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(1, .loop_done) }};
+    var a: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id }, .instrs = &a_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .exit_prov = &a_p }, .id = 1 };
+    var b_i = [_]IrInstr{.{ .op = .guard_true, .a = 0, .aux = 2 }};
+    var b_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(6, .branch_cond) }};
+    var b: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 7, .proto_id = proto.id }, .instrs = &b_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .exit_prov = &b_p }, .id = 2 };
+    var x_i = [_]IrInstr{.{ .op = .guard_true, .a = 0, .aux = 2 }};
+    var x_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(39, .branch_cond) }};
+    var x: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 40, .proto_id = proto.id }, .instrs = &x_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .exit_prov = &x_p }, .id = 3 };
+    // Unrelated inner loop-root trace at pc 25 outside the region.
+    var inner_i = [_]IrInstr{.{ .op = .loop }};
+    var inner: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 25, .proto_id = proto.id }, .instrs = &inner_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 4 };
+    // Unrelated non-loop trace at pc 30 outside the region.
+    var other_i = [_]IrInstr{.{ .op = .terminal, .a = 0, .aux = 31 }};
+    var other: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 30, .proto_id = proto.id }, .instrs = &other_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 5 };
+    try state.registry.attach(&a);
+    try state.registry.attach(&b);
+    try state.registry.attach(&x);
+    try state.registry.attach(&inner);
+    try state.registry.attach(&other);
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+
+    state.setRegionContext(1, 1);
+    // Open region with 2 traversals (< min_useful) and hand off to inner loop root: neutral, no strike.
+    _ = state.accountRegionProfit(.{ .trace_id = 1, .exit_instr = 0 }, 2, .{ .known_trace = 4 });
+    try testing.expectEqual(@as(u64, 1), state.region_closes.get(.nested_loop_handoff));
+    try testing.expectEqual(@as(?u32, null), state.penalty.get(a.code.anchor));
+
+    // Same short work into a non-loop trace outside the region still closes destination_outside and strikes.
+    _ = state.accountRegionProfit(.{ .trace_id = 1, .exit_instr = 0 }, 2, .{ .known_trace = 5 });
+    try testing.expectEqual(@as(u64, 1), state.region_closes.get(.destination_outside));
+    try testing.expectEqual(@as(u32, 1), state.penalty.get(a.code.anchor).?);
+}
