@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0 and 1 landed (switch off); Phases 2–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–2 landed (switch off); Phases 3–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-09 (Phase 1 landed)
+Last updated: 2026-12-10 (Phase 2 landed; switch-on moved to Phase 4, D6)
 
 ## Implementation status
 
@@ -89,33 +89,90 @@ its old contract, so no trace ever mixes the two.
     iteration; the hashgate `--flag` run found it). Phase 4 brings them
     back as P-entry linking.
   - **`strFailure`** stays precise-only; the raise outcome is Phase 2.
+- [x] **Phase 2 — native generic restore (switch off).** Commit 928eb4d
+  (and b00379a, the board's `--flag`). As built: a committed trace
+  compiles natively. Every committed exit with `work > 0` gets a stub
+  (`emitAbiRestore`, `exit_instr`, the doc 56 adapter check) that jumps
+  to one per-page tail; the tail stamps `completed` from `rbx`, reason
+  `.committed`, its `.committed` ledger row (`LedgerKind.committed = 14`)
+  and `final_trace_id` in asm, then enters the per-VM restore trampoline
+  (`McodeArena.ensureRestoreTrampoline`: saves `rbp`, `r8`–`r15` and
+  `xmm2`–`xmm15` into an `ExitRegs` frame and calls
+  `nativegen_restore.restoreExit`, then leaves through `shared_exit`).
+  `restoreExit` applies the exit's sunk stores (array, hash or upvalue
+  cell, grid) and then the record's rows from registers, spills, slab
+  payloads, a constant pool or a slab copy, all resolved at compile time
+  into the `ExitRestoreDesc` the `CompiledTrace` owns, and counts firings
+  per exit (`fired`). `work == 0` exits stay entry replay through
+  `deopt_exit`. The allocator extends liveness to every committed exit's
+  record and store operands (§6.3). `--jit-stats` prints
+  `committed native: pages= restores= desc bytes=`. A committed page arms
+  its doc 56 adapters (`.exit_side`, a P-entry arm) and `arm` refuses
+  every anchor-entry kind into or out of it (§6.13; tests pin both).
+  Adapters skip a carried home the exit's snapshot overrides, so both
+  restore paths write the same state at P. Parity: `interp_committed_test`
+  runs float, bool and int registers, constant and copy rows, a pending
+  hash, array, upvalue and grid store and a 20-local spill program on
+  the ten-leg matrix; on the native leg each must restore generically
+  and through an adapter on the committed page. Two pre-existing bugs
+  fixed on the way: `forEachStoreRead` did not name a `gstore`'s row and
+  column, so an adapter read a placeholder spill for them; and
+  `opMayExitInBody` over-approximated (`guard_fits` on f64, bool and i64
+  lanes and `guard_true`/`guard_false` on proven kinds emit no exit).
+  The inventory is now exact (`layout.fitsGuardExits`, `.truth_true`,
+  `.truth_false`), lowering asserts every exit it emits is in it, and a
+  committed page asserts one stub per restore entry (the stub-per-site
+  test). Gates: `just test`; `just hashgate` and
+  `just hashgate --flag=--jit-committed-exits` 210/210 on Release and
+  Debug. Switch off, the board against a HEAD shadow: code size
+  identical on all 70 rows, geomean −0.004% instructions; euler14-bit
+  +0.34% and nsieve-bit-fp −0.46% are LLVM codegen in the inlined
+  `finishLoopLane` (callgrind: ~20 instructions per call spread over
+  `ExecResult` copies and region-op inlines, no new logic on the path).
+  Switch on (recorded, not gated, §8): geomean +32.3% instructions, and
+  it is linking, not restore. On nsieve, link arms fall 13 → 0, the
+  linked loop-done and bridge fusions (~4,100 each) go, and native
+  execution falls from 47% to 23% of the run. On resident_alternate,
+  adapter bursts out of the committed page are not silent-promoted, so
+  `replayLedger` walks rise 13 → 479,846. Hence D6. Deviations, each
+  moved to the phase that now owns it:
+  - **Raise outcome.** A failing helper on a committed exit resumes at
+    the helper's own bytecode and tier-0 re-executes it and raises
+    there, which is the same observable outcome; the dedicated `raise`
+    outcome (and `strFailure`) moves to Phase 8 with the coherent one.
+  - **`loop_done_linked`'s rewritten flush and `replayLedger`'s committed
+    rows** move to Phase 4. A committed page emits no linked loop-done
+    branch (`linked_loop_done_ok = false`), and its committed row is
+    always the only row of its ledger (asserted by the dispatcher), so
+    neither has a consumer yet.
+  - **§6.11's comparison table** is the ten-leg output matrix, as doc
+    56's own parity matrix is; every restored value is printed.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
 
 ### Outstanding
 
-- [ ] **Phase 2 — native generic restore (switch off).** Per-trace exit
-  tail → shared trampoline → `restoreExit` with its `resume` and `raise`
-  outcomes (§6.2, §6.9); committed traces take no arm that enters at the
-  anchor (§6.13); doc 56 adapters rebuilt on the restore rule; the parity
-  table (§6.11). Moved here from Phase 1: §6.3's liveness extension, the
-  native ledger's committed rows (`replayLedger` resuming a row at its
-  pc), the stub-per-site test, and `strFailure`'s raise.
 - [ ] **Check before Phase 3 — region receipts of committed exits.** A
   committed exit with `completed = 0` and `work > 0` reaches
   `accountRegionProfit` as zero completions; the region machine may read
   that as a barren entry. Untested; a test with a live region decides
   whether the receipt needs the exit's work.
-- [ ] **Phase 3 — in-place carried updates; switch on.** win-2 without
+- [ ] **Phase 3 — in-place carried updates (switch off).** win-2 without
   condition (1) on committed traces; carried-home targeting for any
-  producer (§6.5). The performance budget starts gating here (§8).
-- [ ] **Phase 4 — linking parity for committed traces.** What the
-  anchor-entry arms gave committed traces comes back as P-entry linking
-  (§6.13): the composite bridge as root linking at P == header, the
-  dispatcher sibling trial on P-state. The legacy taken-exit route,
+  producer (§6.5). Measured with the switch on; the switch itself waits
+  for Phase 4 (D6).
+- [ ] **Phase 4 — linking parity for committed traces; switch on.**
+  What the anchor-entry arms gave committed traces comes back as P-entry
+  linking (§6.13): the composite bridge as root linking at P == header,
+  the dispatcher sibling trial on P-state. The legacy taken-exit route,
   prime/replay side, M1 and the `.ordinary_header` walk no longer serve
-  committed traces.
+  committed traces. Moved here from Phase 2: `loop_done_linked`'s flush
+  rewritten to §6.4's rows (with `linked_loop_done_ok` and
+  `link_terminal` into a committed child), `replayLedger` accepting a
+  committed row at a chain's end, and silent promotion of adapter cycles
+  out of a committed page. The switch turns on at the end of this phase,
+  and the performance budget gates from there (§8, D6).
 - [ ] **Phase 5 — same-bytecode effects.** Guards before effects within
   a bytecode, or a post-effect snapshot (§6.8); the `own_effect` refusal
   goes.
@@ -126,7 +183,8 @@ its old contract, so no trace ever mixes the two.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
-  deleted only now.
+  deleted only now. Moved here from Phase 2: the `raise` outcome
+  (`strFailure` and the helper statuses), alongside `.precise_error`.
 - [ ] **Phase 9 — frames.** Per-exit frame deltas (pops and pushes),
   restore through the dispatcher, call sequence, multret top, coroutines
   (§6.12).
@@ -139,6 +197,13 @@ its old contract, so no trace ever mixes the two.
   restore. Until then doc 56 adapters stay the native link path (D2). It
   gets its own design doc.
 - [ ] **Question B1 — generic restore cost on hot unlinked exits.** §9.
+  Phase 2 measured it (callgrind, exact counts): `restoreExit` costs
+  ~1,280 instructions per firing on `exit_pressure`'s 64-row exits
+  (~20 per row, plus ~45 for the trampoline), 0.05% of that run. The
+  inline `deopt_exit` it replaces writes ~2 words per carried home but
+  makes tier-0 replay the partial iteration. No row's switch-on
+  regression comes from restore cost (all are linking, D6), so the
+  verdict on a compiled restore waits for the board after Phase 4.
 - [ ] **Question B2 — exit-liveness register pressure.** §9.
 - [ ] **Question B3 — alias rules Phase 10 needs.** §9.
 
@@ -786,6 +851,15 @@ store model, 11 deletes the old path.
   progress, so finalize stamps `work` per exit (§6.7). An anchor-entry
   arm is unsound after a committed exit, so committed traces arm only
   P-entry targets from the phase their native exits land (§6.13).
+
+- **D6 — the switch turns on after Phase 4, not Phase 3.** Claude,
+  2026-12-10, from Phase 2's switch-on board (+32.3% geomean
+  instructions; nsieve +1067%, scimark-fft +617%). Every large row
+  regresses because a committed page loses the linked loop-done, the
+  bridge and silent promotion, which Phase 4 restores, and not because
+  of restore cost. Phase 3's budget (no geomean regression against
+  Phase 0) cannot hold without them, so Phase 3 lands switch off and
+  Phase 4 ends by turning it on.
 
 ## 11. References
 
