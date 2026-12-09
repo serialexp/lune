@@ -290,6 +290,7 @@ pub const EntryRegistry = struct {
         patched.op = patched_op;
         patched.b = idx;
         img[patch_pc] = patched;
+        if (patched_op == .jcont) self.clearSettled();
         self.bumpImageGen();
         return .installed;
     }

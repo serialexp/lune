@@ -454,6 +454,7 @@ test "doc 84 §4.5: an abandoned continuation settles its resume pc; a gate move
     state.config.enabled = true;
 
     var code = entryPatchTestCode();
+    code[3] = .{ .op = .move, .a = 0, .b = 0 };
     const proto = Proto{ .code = &code, .id = 7, .name = "t", .num_registers = 8 };
     const cont = AnchorKey{ .proto = &proto, .pc = trace.contAnchorPc(3), .proto_id = proto.id };
     const sites = &state.registry.entry_registry.settled_sites;
@@ -502,6 +503,8 @@ test "doc 84 §4.5: the collision rule settles its pc; a live .jcont refuses at 
     state.config.enabled = true;
 
     var code = entryPatchTestCode();
+    code[3] = .{ .op = .move, .a = 0, .b = 0 };
+    code[4] = .{ .op = .move, .a = 0, .b = 0 };
     const proto = Proto{ .code = &code, .id = 7, .name = "t", .num_registers = 8 };
     const sites = &state.registry.entry_registry.settled_sites;
 

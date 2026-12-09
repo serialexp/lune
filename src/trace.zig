@@ -3738,17 +3738,17 @@ pub const TraceState = struct {
         return gate.retry_at;
     }
 
-    /// The call/return hooks' fast reject: `anchor` has no trace and its
-    /// recording is barred, by an entry `recordingBarredMemo` filled. Exact:
-    /// a hit is what `!hasTrace(anchor) and recordingBarred(anchor)` would
-    /// answer, which safe builds assert.
+    /// The call/return hooks' fast reject: `anchor`'s recording/repatching is
+    /// barred, by an entry `recordingBarredMemo` filled. Exact: a hit is what
+    /// `recordingBarred(anchor)` would answer (for both no-trace recording and
+    /// unpatched `maybeRepatchHead`/`maybeRepatchCont`), which safe builds assert.
     inline fn barCached(self: *const TraceState, anchor: AnchorKey) bool {
         const tab = self.bar_cache orelse return false;
         const e = &tab[barIndex(anchor.proto_id, anchor.pc)];
         const hit = e.proto == anchor.proto and e.pc == anchor.pc and e.proto_id == anchor.proto_id and
             e.gate_gen == self.gate_gen and e.cache_gen == self.registry.cache_gen and self.tick < e.until;
         if (std.debug.runtime_safety and hit) {
-            std.debug.assert(!self.hasTrace(anchor) and self.recordingBarred(anchor));
+            std.debug.assert(self.recordingBarred(anchor));
         }
         return hit;
     }
@@ -4199,6 +4199,9 @@ pub const TraceState = struct {
         // conditions are `fast_block` bits: one load and test.
         if ((self.fast_block & (FastBit.recording | FastBit.jit_suspended)) != 0) return true;
         if (proto.is_vararg) return true;
+        // A body that is only its `ret` has nothing to trace; refuse before
+        // `onCallEntrySlow` so it never hashes `counters` repeatedly.
+        if (proto.code.len == 0 or proto.code[0].op == .ret) return true;
         // Doc 44 D9 (S1): the caller passes the callee's freshly-reloaded
         // image, so the patched steady state is one bounds-checked opcode
         // compare — entry is the patch's job (`maybeRepatchHead` returned on
@@ -4246,7 +4249,7 @@ pub const TraceState = struct {
     fn maybeRepatchHead(self: *TraceState, proto: *const Proto, key: AnchorKey, img: []const Instr) void {
         if (!self.config.execute) return; // same gate as install-at-commit
         if (img.len == 0 or img[0].op == .jfunc_head) return; // live patch (or empty proto)
-        if (self.recordingBarred(key)) return;
+        if (self.recordingBarredMemo(key) != .open) return;
         const best = self.nextTraceExcluding(proto, FUNC_HEAD_PC, &.{}) orelse return;
         self.dbg("head repatch: re-requesting install for trace={d}", .{best.id});
         self.registry.entry_registry.markInstallPending(best);
@@ -4314,9 +4317,12 @@ pub const TraceState = struct {
     /// anchor with no trace that is abandoned.
     fn resumeSettledHolds(self: *const TraceState, proto: *const Proto, resume_pc: u32) bool {
         if (resume_pc >= proto.code.len) return false;
+        if (proto.code[resume_pc].op == .ret) return true;
         if (trace_entry_registry.EntryRegistry.patchedEntryOp(proto.code[resume_pc].op) != null) return true;
         const key = AnchorKey{ .proto = proto, .pc = contAnchorPc(resume_pc), .proto_id = proto.id };
-        return !self.hasTrace(key) and self.recordingAbandoned(key);
+        if (!self.recordingAbandoned(key)) return false;
+        const img = self.registry.entry_registry.codeFor(proto);
+        return resume_pc >= img.len or img[resume_pc].op != .jcont;
     }
 
     /// Mark `resume_pc`'s refusal settled (doc 84 §4.5). Call only where
@@ -4360,6 +4366,13 @@ pub const TraceState = struct {
         // Patched steady state: one bounds-checked opcode compare (D9 S1).
         const resumed_op = img[resume_pc].op;
         if (resumed_op == .jcont) return true;
+        // A resume pc that is the caller's own `ret` (`f() end` or `return f()`)
+        // has nothing to trace, for good; settle it so every later return stops
+        // at the 1-bit test in `onRetResume`.
+        if (proto.code[resume_pc].op == .ret) {
+            if (settle) self.settleResume(proto, resume_pc);
+            return true;
+        }
         // Collision rule: the pc hosts (or could host) a different patch
         // kind. The canonical op decides the loop kinds, for good.
         if (trace_entry_registry.EntryRegistry.patchedEntryOp(proto.code[resume_pc].op) != null) {
@@ -4408,7 +4421,14 @@ pub const TraceState = struct {
         if (!self.config.execute) return; // same gate as install-at-commit
         const resume_pc = trace_code.entryPc(key.pc);
         if (resume_pc >= img.len or img[resume_pc].op == .jcont) return; // live patch
-        if (self.recordingBarred(key)) return;
+        switch (self.recordingBarredMemo(key)) {
+            .open => {},
+            .cooling => return,
+            .abandoned => {
+                self.settleResume(proto, resume_pc);
+                return;
+            },
+        }
         const best = self.nextTraceExcluding(proto, key.pc, &.{}) orelse return;
         self.dbg("cont repatch: re-requesting install for trace={d}", .{best.id});
         self.registry.entry_registry.markInstallPending(best);

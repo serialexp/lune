@@ -6272,8 +6272,8 @@ test "self-terminal refusal (doc 44): a head or resume pc holding its `ret` form
         if (ins.op == .call and v[i + 1].op == .ret) call_then_ret = true;
     }
     try testing.expect(call_then_ret);
-    // Both pcs went hot, yet nothing gates or commits at a pc holding a
-    // `ret`.
+    // Neither pc counts into `counters`, gates, or commits: `.ret` heads and
+    // resume pcs are refused before the counter (and `.ret` resume pcs settle).
     const atRet = struct {
         fn f(key: trace.AnchorKey) bool {
             if (trace.anchorKind(key.pc) == .loop) return false;
@@ -6285,7 +6285,7 @@ test "self-terminal refusal (doc 44): a head or resume pc holding its `ret` form
     while (cit.next()) |entry| {
         if (atRet(entry.key_ptr.*)) hot += 1;
     }
-    try testing.expectEqual(@as(usize, 2), hot);
+    try testing.expectEqual(@as(usize, 0), hot);
     var git = vm.trace.record_gate.iterator();
     while (git.next()) |entry| try testing.expect(!atRet(entry.key_ptr.*));
     for (vm.trace.registry.cache.items) |t| try testing.expect(!atRet(t.code.anchor));
@@ -7177,6 +7177,60 @@ test "return hook (doc 84 §4.5): an abandoned continuation's resume pc ends up 
         try testing.expect(!vm.trace.hasTrace(key));
     }
     try testing.expectEqual(@as(usize, 1), settled);
+}
+
+test "return hook: tail-position .ret resume pc settles without counting" {
+    const gpa = testing.allocator;
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    const source =
+        \\local function leaf(x) return x + 1 end
+        \\local function wrap(x)
+        \\  local y = leaf(x)
+        \\  return y
+        \\end
+        \\local function tailwrap(x)
+        \\  return leaf(x)
+        \\end
+        \\local s = 0
+        \\for i = 1, 200 do
+        \\  s = s + wrap(i) + tailwrap(i)
+        \\end
+        \\print(s)
+    ;
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, source, &diags);
+    defer tree.deinit();
+    vm.trace.config.enabled = true;
+    vm.trace.config.execute = true;
+    vm.trace.config.optimize = true;
+    vm.trace.config.hotloop = 500; // keep loop unpatched so wrap/tailwrap return via tier-0 opRet
+    vm.trace.config.hotcall = 4;
+    var buf: [256]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    vm.out = &sink;
+    var chunk = try compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+    defer chunk.deinit();
+    try testing.expect(!diags.hasErrors());
+    _ = try vm.run(chunk.proto);
+    try testing.expectEqualStrings("40600\n", sink.buffered());
+
+    // Find `wrap` (its post-call resume pc is `.ret`) and confirm that pc settled.
+    const EntryRegistry = trace.trace_entry_registry.EntryRegistry;
+    var found_settled_ret = false;
+    for (chunk.proto.protos) |p| {
+        const img = vm.trace.codeFor(p);
+        if (img.ptr == p.code.ptr) continue;
+        for (1..p.code.len) |pc| {
+            if (p.code[pc].op == .ret and EntryRegistry.resumeSettled(p, img, @intCast(pc))) {
+                found_settled_ret = true;
+            }
+        }
+    }
+    try testing.expect(found_settled_ret);
 }
 
 test "an activation's proto never has a code image (enterCallee reads its canonical code)" {
