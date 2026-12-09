@@ -10559,3 +10559,61 @@ test "one-shot precise native: recursive allocating tree builder runs natively w
         }
     }.inspect });
 }
+
+test "inline native seed prologue: upvalue, global, callee_global, hash_cell hit fast path and fall back cleanly on _G rehash and mutation" {
+    try util.expectProgramTuned(
+        \\G_SCALE = 3
+        \\G_ADD = 7
+        \\local function helper(x)
+        \\  return x * G_SCALE + G_ADD
+        \\end
+        \\local function make_adder(bias)
+        \\  return function(tbl, n)
+        \\    local s = 0
+        \\    for i = 1, n do
+        \\      s = s + helper(i) + tbl.step + bias + G_SCALE
+        \\    end
+        \\    return s
+        \\  end
+        \\end
+        \\local open_bias = 5
+        \\local function open_loop(tbl, n)
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    s = s + tbl.step + open_bias + G_ADD
+        \\  end
+        \\  return s
+        \\end
+        \\local closed_fn = make_adder(11)
+        \\local obj = { step = 2 }
+        \\-- Warm up both traces so they compile natively with inline seed prologues.
+        \\local a = closed_fn(obj, 60)
+        \\local b = open_loop(obj, 60)
+        \\-- Force `_G` to rehash (mask changes -> inline global probe must jump to seed_fallback).
+        \\for k = 1, 200 do
+        \\  _G["rehash_pad_" .. k] = k
+        \\end
+        \\G_SCALE = 5
+        \\local c = closed_fn(obj, 40)
+        \\-- Mutate open upvalue and drift obj's hash count (hash_cell fallback).
+        \\open_bias = 9
+        \\obj.extra = 99
+        \\local d = open_loop(obj, 40)
+        \\-- Delete a global (nil -> inline global probe sees TAG_NIL -> seed_fallback -> type guard deopt).
+        \\G_ADD = nil
+        \\local ok = pcall(function() return open_loop(obj, 5) end)
+        \\print(a, b, c, d, ok)
+        \\
+    , "6870\t840\t5100\t720\tfalse\n", .{ .hotguard = 4, .hotexit = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            var seeded_native: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (ct.native == .compiled and ct.native.compiled.seed_plan.nonEmpty()) {
+                    seeded_native += 1;
+                }
+            }
+            try testing.expect(seeded_native >= 2);
+        }
+    }.inspect });
+}

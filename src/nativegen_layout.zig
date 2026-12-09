@@ -167,6 +167,11 @@ comptime {
     // byte *order* can't be asserted at comptime (an optional has no well-defined
     // comptime layout to deref) — it's pinned by the runtime test below instead.
     std.debug.assert(@sizeOf(?function.RecordedBuiltin) == 2);
+    // Inline `.lib_native` seeding reads `lib_natives[source]` as a raw 8-byte
+    // optional `*GcHeader` (`header` at offset 0 of `function.Native`).
+    std.debug.assert(@offsetOf(function.Native, "header") == 0);
+    std.debug.assert(@sizeOf(?*function.Native) == 8);
+    std.debug.assert(@sizeOf(?*const anyopaque) == 8);
 }
 /// Packed-lane ordinals the native array path can lower. The bool lane (B2/B3,
 /// the nsieve sieve) is bit-packed; the int lanes (B4) are byte-packed and

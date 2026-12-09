@@ -1048,38 +1048,23 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // see emitHrefCallout) to ≡0, so the call site is aligned with no fixup.
     var seed_hash_exit: ?x64.Label = null;
     var seed_capacity_exit: ?x64.Label = null;
+    var seed_fallback_stub: ?struct { fallback_l: x64.Label, seed_ok: x64.Label } = null;
     if (seed_plan.nonEmpty()) {
         const ctx = seed_ctx.?;
         const hash_l = try a.label();
         const cap_l = try a.label();
         const seed_ok = try a.label();
-        try a.push(.rdi);
-        try a.push(.rsi);
-        try a.push(.rdx);
-        // SysV args: rdi = &ctx (per-VM, heap-stable), rsi = &t (committed traces
-        // are heap-allocated + immutable), rdx = the plan bitmap BY VALUE (the
-        // returned CompiledTrace has no stable address to bake — see
-        // `NativeSeedCtx.seed_fn`).
-        try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(ctx))));
-        try a.movRegImm64(.rsi, @bitCast(@as(u64, @intFromPtr(t))));
-        try a.movRegImm64(.rdx, @bitCast(seed_plan.bits));
-        // `seed_fn` is installed once at VM init and never reassigned — safe to
-        // read at compile time and bake.
-        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.seed_fn))));
-        try a.callReg(.rax);
-        try a.pop(.rdx);
-        try a.pop(.rsi);
-        try a.pop(.rdi);
-        // Tri-state result, fail closed: SEED_OK runs the body, SEED_HASH_DECLINE
-        // takes the hash exit, and EVERYTHING else (SEED_CAPACITY_DECLINE or a
-        // value outside the grammar) takes the capacity exit — whose consumer
-        // moves to the next candidate, which is sound for any unexpected value.
-        try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.SEED_OK));
-        try a.jcc(.e, seed_ok);
-        try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.SEED_HASH_DECLINE));
-        try a.jcc(.e, hash_l);
-        try a.jmp(cap_l);
-        a.bind(seed_ok);
+        if (canInlineSeeds(t, seed_plan, ctx)) |count| {
+            const fallback_l = try a.label();
+            const used_fallback = try emitInlineSeedPrologue(a, ctx, t, seed_plan, count, cap_l, fallback_l);
+            a.bind(seed_ok);
+            if (used_fallback) {
+                seed_fallback_stub = .{ .fallback_l = fallback_l, .seed_ok = seed_ok };
+            }
+        } else {
+            try emitSeedCallout(a, ctx, t, seed_plan, seed_ok, hash_l, cap_l);
+            a.bind(seed_ok);
+        }
         seed_hash_exit = hash_l;
         seed_capacity_exit = cap_l;
     }
@@ -3687,6 +3672,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // 0-bits cell slot); a capacity decline moves to the next candidate (nothing
     // was written). Present iff the seed prologue is (same `plan.nonEmpty()` gate).
     if (seed_hash_exit) |hash_l| {
+        if (seed_fallback_stub) |fb| {
+            a.bind(fb.fallback_l);
+            try emitSeedCallout(a, seed_ctx.?, t, seed_plan, fb.seed_ok, hash_l, seed_capacity_exit.?);
+        }
         a.bind(hash_l);
         try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
         try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), -1);
@@ -3769,6 +3758,255 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         stubs.ordinary_entry = a.labelOffset(ordinary_entry);
     }
     return stubs;
+}
+
+/// Returns the compile-time slab capacity `count` when every active seed in
+/// `seed_plan` can be emitted inline in x86-64 (eliminating the per-entry
+/// `nativeSeedFn` C-ABI callout), or `null` to keep the direct C-ABI callout.
+///
+/// Safety invariants:
+/// - Requires `ctx.inline_seed_ok` (true on real `Vm`s, false on hand-built
+///   mock-`seed_fn` test contexts).
+/// - Requires `t.glue == null` and `!t.upvalue_disjoint_check`.
+/// - Every active seed writes a distinct synthetic slot `>= proto.num_registers`,
+///   and the capacity check precedes every write, so jumping to the cold
+///   `seed_fn` fallback on any miss (e.g. rehashed `_G`, deleted global, or
+///   drifted hash count) is mathematically idempotent.
+fn canInlineSeeds(t: *const Trace, seed_plan: SeedPlan, ctx: *const NativeSeedCtx) ?i32 {
+    if (!ctx.inline_seed_ok) return null;
+    if (t.glue != null or t.upvalue_disjoint_check) return null;
+    const nreg: usize = t.anchor.proto.num_registers;
+    var count: usize = nreg;
+    var seen_slots: [64]u16 = undefined;
+    var seen_len: usize = 0;
+
+    var m = seed_plan.bits;
+    while (m != 0) : (m &= m - 1) {
+        const i: usize = @ctz(m);
+        if (i >= t.inputs.len) return null;
+        const seed = t.inputs[i];
+        if (seed.slot < nreg) return null;
+        if (@as(usize, seed.slot) * 8 > std.math.maxInt(i32)) return null;
+        for (seen_slots[0..seen_len]) |prev| {
+            if (prev == seed.slot) return null;
+        }
+        seen_slots[seen_len] = seed.slot;
+        seen_len += 1;
+        count = @max(count, @as(usize, seed.slot) + 1);
+
+        switch (seed.kind) {
+            .upvalue => {
+                const off = @as(usize, @intCast(layout.CLOSURE_CELLS_OFF)) + @as(usize, seed.source) * 8;
+                if (off > std.math.maxInt(i32)) return null;
+            },
+            .globals, .string_metatable => {},
+            .global => {
+                if (seed.source >= t.anchor.proto.constants.len) return null;
+                if (!t.anchor.proto.constants[seed.source].isHeap()) return null;
+                if (trace.HrefAux.decode(seed.hrefk_aux) == null) return null;
+            },
+            .callee_global => {
+                if (seed.source >= t.consts.len) return null;
+                if (!t.consts[seed.source].isHeap()) return null;
+                if (trace.HrefAux.decode(seed.hrefk_aux) == null) return null;
+            },
+            .hash_cell => {
+                if (seed.source >= t.consts.len) return null;
+                if (!t.consts[seed.source].isHeap()) return null;
+                if (trace.HrefAux.decode(seed.hrefk_aux) == null) return null;
+                if (@as(usize, seed.table_reg) * 8 > std.math.maxInt(i32)) return null;
+            },
+            .lib_native => {
+                if (@as(usize, seed.source) * 8 > std.math.maxInt(i32)) return null;
+            },
+            .callee_upvalue, .upvalue_cell, .upvalue_slot_alias, .caller_upvalue => return null,
+        }
+    }
+    if (count > std.math.maxInt(i32)) return null;
+    return @intCast(count);
+}
+
+/// Emit the C-ABI `NativeSeedCtx.seed_fn` callout (used both directly when
+/// `canInlineSeeds` declines and as the out-of-line cold fallback when an
+/// inline probe misses). Caller maintains `rsp ≡ 8 (mod 16)` and live
+/// `(rdi, rsi, rdx, rbx)`.
+fn emitSeedCallout(
+    a: *x64.Assembler,
+    ctx: *const NativeSeedCtx,
+    t: *const Trace,
+    seed_plan: SeedPlan,
+    seed_ok: x64.Label,
+    hash_l: x64.Label,
+    cap_l: x64.Label,
+) !void {
+    try a.push(.rdi);
+    try a.push(.rsi);
+    try a.push(.rdx);
+    // SysV args: rdi = &ctx (per-VM, heap-stable), rsi = &t (committed traces
+    // are heap-allocated + immutable), rdx = the plan bitmap BY VALUE.
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(ctx))));
+    try a.movRegImm64(.rsi, @bitCast(@as(u64, @intFromPtr(t))));
+    try a.movRegImm64(.rdx, @bitCast(seed_plan.bits));
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.seed_fn))));
+    try a.callReg(.rax);
+    try a.pop(.rdx);
+    try a.pop(.rsi);
+    try a.pop(.rdi);
+    // Tri-state result, fail closed: SEED_OK runs the body, SEED_HASH_DECLINE
+    // takes the hash exit, and EVERYTHING else takes the capacity exit.
+    try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.SEED_OK));
+    try a.jcc(.e, seed_ok);
+    try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.SEED_HASH_DECLINE));
+    try a.jcc(.e, hash_l);
+    try a.jmp(cap_l);
+}
+
+/// Emit straight-line inline seeding for all active seeds in `seed_plan`.
+/// Returns true iff any seed emitted a branch to `fallback_l`.
+///
+/// Register plan (all caller-saved scratches free at `body_entry`):
+/// - `rdi`/`rsi`/`rdx`/`rbx`: untouched live entry registers.
+/// - `r8`: `&ctx` (baked imm64).
+/// - `r9`: `ctx.closure` (loaded once if any `.upvalue` seed is active).
+/// - `rcx`: `ctx.globals` (loaded once if any `.globals`/`.global`/`.callee_global` seed is active).
+/// - `rax`, `r10`, `r11`: per-seed scratch.
+fn emitInlineSeedPrologue(
+    a: *x64.Assembler,
+    ctx: *const NativeSeedCtx,
+    t: *const Trace,
+    seed_plan: SeedPlan,
+    count: i32,
+    cap_l: x64.Label,
+    fallback_l: x64.Label,
+) !bool {
+    try a.movRegImm64(.r8, @bitCast(@as(u64, @intFromPtr(ctx))));
+
+    // 1. Capacity check before any slab write (`base + count > reg_capacity`).
+    try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "base"));
+    try a.addRegImm32(.rax, count);
+    try a.cmpRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "reg_capacity"));
+    try a.jcc(.a, cap_l);
+
+    var need_closure = false;
+    var need_globals = false;
+    {
+        var m = seed_plan.bits;
+        while (m != 0) : (m &= m - 1) {
+            switch (t.inputs[@ctz(m)].kind) {
+                .upvalue => need_closure = true,
+                .globals, .global, .callee_global => need_globals = true,
+                else => {},
+            }
+        }
+    }
+
+    var used_fallback = false;
+    if (need_closure) {
+        try a.movRegMem(.r9, .r8, @offsetOf(NativeSeedCtx, "closure"));
+    }
+    if (need_globals) {
+        try a.movRegMem(.rcx, .r8, @offsetOf(NativeSeedCtx, "globals"));
+        try a.cmpRegImm32(.rcx, 0);
+        try a.jcc(.e, fallback_l);
+        used_fallback = true;
+    }
+
+    var active_bits = seed_plan.bits;
+    while (active_bits != 0) : (active_bits &= active_bits - 1) {
+        const seed = t.inputs[@ctz(active_bits)];
+        const slot_i32: i32 = @intCast(seed.slot);
+        const payload_off: i32 = slot_i32 * 8;
+        switch (seed.kind) {
+            .upvalue => {
+                const cell_off: i32 = layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8;
+                try a.movRegMem(.r10, .r9, cell_off);
+                try a.movRegMem(.r11, .r10, layout.UPVALUE_TAG_PTR_OFF);
+                try a.movzxRegMem8(.rax, .r11, 0);
+                try a.movByteMemReg(.rdi, slot_i32, .rax);
+                try a.movRegMem(.r11, .r10, layout.UPVALUE_PAYLOAD_PTR_OFF);
+                try a.movRegMem(.rax, .r11, 0);
+                try a.movMemReg(.rsi, payload_off, .rax);
+            },
+            .globals => {
+                try a.movByteMemImm(.rdi, slot_i32, TAG_HEAP);
+                try a.movMemReg(.rsi, payload_off, .rcx);
+            },
+            .global, .callee_global => {
+                const key = if (seed.kind == .global)
+                    t.anchor.proto.constants[seed.source]
+                else
+                    t.consts[seed.source];
+                const dec = trace.HrefAux.decode(seed.hrefk_aux).?;
+                const key_id: u32 = key.asHeap().id;
+                const node_off: i32 = @as(i32, @intCast(dec.slot)) * layout.NODE_SIZE;
+                try a.cmpDwordMemImm(.rcx, layout.HASH_MASK_FROM_HEADER, dec.mask);
+                try a.jcc(.ne, fallback_l);
+                try a.movRegMem(.r10, .rcx, layout.HASH_NODES_FROM_HEADER);
+                try a.cmpByteMemImm(.r10, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
+                try a.jcc(.e, fallback_l);
+                try a.cmpByteMemImm(.r10, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
+                try a.jcc(.ne, fallback_l);
+                try a.cmpDwordMemImm(.r10, node_off + layout.NODE_KEY_ID_OFF, key_id);
+                try a.jcc(.ne, fallback_l);
+                try a.movzxRegMem8(.rax, .r10, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF);
+                try a.movByteMemReg(.rdi, slot_i32, .rax);
+                try a.movRegMem(.rax, .r10, node_off + layout.NODE_VALUE_OFF + VALUE_PAYLOAD_OFF);
+                try a.movMemReg(.rsi, payload_off, .rax);
+                used_fallback = true;
+            },
+            .hash_cell => {
+                const key = t.consts[seed.source];
+                const dec = trace.HrefAux.decode(seed.hrefk_aux).?;
+                const key_id: u32 = key.asHeap().id;
+                const node_off: i32 = @as(i32, @intCast(dec.slot)) * layout.NODE_SIZE;
+                const treg_i32: i32 = @intCast(seed.table_reg);
+                try a.cmpByteMemImm(.rdi, treg_i32, TAG_HEAP);
+                try a.jcc(.ne, fallback_l);
+                try a.movRegMem(.r10, .rsi, treg_i32 * 8);
+                try a.cmpByteMemImm(.r10, HEADER_TYPE_OFF, TABLE_TYPE);
+                try a.jcc(.ne, fallback_l);
+                try a.cmpDwordMemImm(.r10, HASH_SIZE_FROM_HEADER, seed.expected_count);
+                try a.jcc(.ne, fallback_l);
+                try a.cmpDwordMemImm(.r10, layout.HASH_MASK_FROM_HEADER, dec.mask);
+                try a.jcc(.ne, fallback_l);
+                try a.movRegMem(.r10, .r10, layout.HASH_NODES_FROM_HEADER);
+                try a.cmpByteMemImm(.r10, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
+                try a.jcc(.e, fallback_l);
+                try a.cmpByteMemImm(.r10, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
+                try a.jcc(.ne, fallback_l);
+                try a.cmpDwordMemImm(.r10, node_off + layout.NODE_KEY_ID_OFF, key_id);
+                try a.jcc(.ne, fallback_l);
+                try a.addRegImm32(.r10, node_off + layout.NODE_VALUE_OFF);
+                try a.movByteMemImm(.rdi, slot_i32, TAG_INT);
+                try a.movMemReg(.rsi, payload_off, .r10);
+                used_fallback = true;
+            },
+            .lib_native => {
+                try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "lib_natives_len"));
+                try a.cmpRegImm32(.rax, @intCast(seed.source));
+                try a.jcc(.be, fallback_l);
+                try a.movRegMem(.r10, .r8, @offsetOf(NativeSeedCtx, "lib_natives_ptr"));
+                try a.cmpRegImm32(.r10, 0);
+                try a.jcc(.e, fallback_l);
+                try a.movRegMem(.rax, .r10, @as(i32, @intCast(seed.source)) * 8);
+                try a.cmpRegImm32(.rax, 0);
+                try a.jcc(.e, fallback_l);
+                try a.movByteMemImm(.rdi, slot_i32, TAG_HEAP);
+                try a.movMemReg(.rsi, payload_off, .rax);
+                used_fallback = true;
+            },
+            .string_metatable => {
+                try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "string_metatable"));
+                try a.cmpRegImm32(.rax, 0);
+                try a.jcc(.e, fallback_l);
+                try a.movByteMemImm(.rdi, slot_i32, TAG_HEAP);
+                try a.movMemReg(.rsi, payload_off, .rax);
+                used_fallback = true;
+            },
+            else => unreachable,
+        }
+    }
+    return used_fallback;
 }
 
 // ---------------------------------------------------------------------------

@@ -1947,6 +1947,7 @@ pub const Vm = struct {
         try vm.trace.registry.createSeedContext(.{
             .seed_fn = &nativeSeedFn,
             .seed_tier1a_fn = &nativeSeedTier1aFn,
+            .inline_seed_ok = true,
             // Doc 54 P1: the structural-invariant assert callout exists only
             // in -Djit-debug builds; normal builds emit no callout at all.
             .frame_motion_assert_fn = if (@import("jitdbg.zig").enabled) &nativeFrameMotionAssert else null,
@@ -2511,6 +2512,10 @@ pub const Vm = struct {
         ctx.reg_capacity = self.regCapacity();
         ctx.proto = proto;
         ctx.call_seq = self.frames[self.depth - 1].call_seq;
+        ctx.globals = self.trace.rec_globals_header;
+        ctx.string_metatable = if (self.string_metatable) |smt| &smt.header else null;
+        ctx.lib_natives_ptr = @ptrCast(&self.lib_natives);
+        ctx.lib_natives_len = self.lib_natives.len;
         // Doc 54 P2: new episode → all row-free hit-counter records go cold
         // (their `gen` no longer matches) and the touched drain list starts
         // empty. This funnel is the episode-entry init point: every

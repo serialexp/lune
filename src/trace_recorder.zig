@@ -9900,7 +9900,17 @@ pub const RecordingSession = struct {
         self.next_input_slot += 1;
         const ref = try self.emit(.{ .op = .slot_load, .aux = @intCast(slot), .ty = .unknown });
         try self.entry_slots.append(self.gpa, slot);
-        try self.input_seeds.append(self.gpa, .{ .kind = eff_kind, .source = source, .slot = slot, .caller_depth = cdepth });
+        const global_hrefk_aux: i32 = if (eff_kind == .global)
+            (if (self.context.globals_header) |gh| hrefkAuxOf(table_mod.Table.fromHeaderConst(gh), proto.constants[source]) else -1)
+        else
+            -1;
+        try self.input_seeds.append(self.gpa, .{
+            .kind = eff_kind,
+            .source = source,
+            .slot = slot,
+            .hrefk_aux = global_hrefk_aux,
+            .caller_depth = cdepth,
+        });
         try self.input_dedup.put(self.gpa, key, ref);
         // Doc 43 P5: remember which CELL this snapshot baked, so a later
         // `set_upval` to it aborts `.upvalue_mutable` (and memoizes the anchor)
@@ -10272,10 +10282,15 @@ pub const RecordingSession = struct {
         self.next_input_slot += 1;
         const ref = try self.emit(.{ .op = .slot_load, .aux = @intCast(slot), .ty = .unknown });
         try self.entry_slots.append(self.gpa, slot);
+        const global_hrefk_aux: i32 = if (self.context.globals_header) |gh|
+            hrefkAuxOf(table_mod.Table.fromHeaderConst(gh), key)
+        else
+            -1;
         try self.input_seeds.append(self.gpa, .{
             .kind = .callee_global,
             .source = const_idx,
             .slot = slot,
+            .hrefk_aux = global_hrefk_aux,
         });
         try self.callee_global_dedup.put(self.gpa, dkey, ref);
 

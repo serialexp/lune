@@ -163,6 +163,10 @@ pub const Table = struct {
         return @alignCast(@fieldParentPtr("header", h));
     }
 
+    pub fn fromHeaderConst(h: *const GcHeader) *const Table {
+        return @alignCast(@fieldParentPtr("header", h));
+    }
+
     /// `t[key]`. Returns `nil` for an absent or `nil`/`NaN` key (reads never
     /// error).
     pub fn get(self: *const Table, key: Value) Value {

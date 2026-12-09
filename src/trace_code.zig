@@ -203,13 +203,13 @@ pub const InputSeed = struct {
     /// native analogue of the oracle's per-iteration `guard_hash` count check), else
     /// the entry declines native and runs tier-1a (which side-exits at `guard_hash`).
     expected_count: u32 = 0,
-    /// `hash_cell` only (doc 49 P5): the `HrefAux`-encoded `(slot, mask)` observed
-    /// for this key in the recorded table, or `-1` when unavailable (non-heap key,
-    /// encode overflow). When emission discovers the seeded href's root is dynamic
-    /// (carried-heap — the seed is deactivated and its slab slot never read), this
-    /// hint lets the href lower to hrefk inline guards instead of the
-    /// per-iteration `resolveHashCell` callout (`effectiveHrefAux`). Pure
-    /// compile-time data: never consulted by any seeding twin.
+    /// `hash_cell` / `global` / `callee_global` (doc 49 P5 + inline seeding):
+    /// the `HrefAux`-encoded `(slot, mask)` observed for this key in the
+    /// recorded table (or `_G`), or `-1` when unavailable (non-heap key,
+    /// encode overflow). For `hash_cell` on a dynamic root this lets the href
+    /// lower to hrefk inline guards (`effectiveHrefAux`); for all three kinds
+    /// it lets the native seed prologue probe the slot inline without calling
+    /// `nativeSeedFn`. Pure compile-time data: never consulted by any seeding twin.
     hrefk_aux: i32 = -1,
     /// `callee_upvalue` only (inlined-callee upvalues): anchor-slab slot where the inlined callee's
     /// closure lives at entry time. The callee was already seeded (as an `upvalue`
@@ -337,6 +337,20 @@ pub const NativeSeedCtx = struct {
     /// Doc 87 Phase 3: 1 iff `Vm.unicode_version_pinned` holds for this episode
     /// (checked inline only by glue pages with `requires_unicode_pin`).
     unicode_pinned: u8 = 0,
+    /// True on real VM contexts (`Vm.initBare`); false on hand-built test
+    /// contexts whose mock `seed_fn` must remain authoritative. Enables inline
+    /// x86-64 seed prologues (with cold fallback to `seed_fn` on any miss).
+    inline_seed_ok: bool = false,
+    /// `*const object.GcHeader` of `Vm.globals` (offset 0 of `Table`),
+    /// refreshed in `prepareNativeEpisode` (survives keyframe restore).
+    globals: ?*const anyopaque = null,
+    /// `*const object.GcHeader` of `Vm.string_metatable`, refreshed in
+    /// `prepareNativeEpisode`.
+    string_metatable: ?*const anyopaque = null,
+    /// Pointer to `Vm.lib_natives` elements (`[*]const ?*const anyopaque`) and
+    /// its length, refreshed in `prepareNativeEpisode` alongside `vm`.
+    lib_natives_ptr: ?[*]const ?*const anyopaque = null,
+    lib_natives_len: usize = 0,
     /// Doc 54 P0: the per-episode descent gate byte — 1 iff the episode may
     /// perform inline native frame motion. Published by
     /// `Vm.prepareNativeEpisode` from `noOpenActivation() and
