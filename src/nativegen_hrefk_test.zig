@@ -507,14 +507,14 @@ test "nativegen(doc49): hrefk mask guard exits on a rehashed table and on an emp
     try testing.expectEqual(@as(i64, 7), R.get(key_val).asInt());
 }
 
-test "nativegen(doc49): a static-root href with a hrefk aux fails closed (bail)" {
+test "nativegen(doc49): a static-root href with a valid hrefk aux compiles natively; invalid negative aux bails" {
     if (comptime !is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
 
-    // The recorder only encodes hrefk when the seed path declined (dynamic
-    // root); a `.ptr`-rooted href must carry a seed slab slot (aux >= 0).
-    // Malformed IR pairing a static root with a hrefk encoding must decline
-    // native, not silently misread the aux as a slab slot.
+    // One-shot traces emit inline `hrefk` directly on `.ptr` `slot_load` roots
+    // instead of `.hash_cell` entry seeds. Valid `HrefAux` compiles via
+    // `emitHrefK` (no seed slab slot read); an invalid negative aux (`-1` with
+    // a const key on a `.ptr` root, or malformed `HrefAux`) still fails closed.
     const kt = try table.Table.create(gpa);
     defer kt.destroy(gpa);
     const key = try string.String.create(gpa, "v");
@@ -530,11 +530,27 @@ test "nativegen(doc49): a static-root href with a hrefk aux fails closed (bail)"
         .{ .op = .href, .a = 0, .b = 2, .aux = trace_ir.HrefAux.encode(sm.slot, sm.mask).? }, // 3
         .{ .op = .guard_hash, .a = 3, .aux = 1 }, // 4
         .{ .op = .hload, .a = 3, .ty = .int }, // 5
+        .{ .op = .slot_load, .aux = 2 }, // 6: counter
+        .{ .op = .guard_int, .a = 6 }, // 7
+        .{ .op = .konst, .aux = 1 }, // 8: 1
+        .{ .op = .add, .a = 6, .b = 8 }, // 9
+        .{ .op = .le, .a = 9, .b = 8 }, // 10: stop after 1 iter
+        .{ .op = .guard_true, .a = 10 }, // 11
         .{ .op = .phi, .b = 5, .aux = 1 },
+        .{ .op = .phi, .b = 9, .aux = 2 },
         .{ .op = .loop },
     };
-    var consts = [_]Value{key_val};
+    var consts = [_]Value{ key_val, Value.int(1) };
     var es = [_]u16{};
     const tr = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
+    var ct = compile(gpa, &tr, 0) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    var nregs = [_]Value{ Value.heap(&kt.header), Value.int(0), Value.int(0) };
+    const nres = try runNative(ct, &nregs);
+    try testing.expectEqual(@as(usize, 1), nres.local_completed);
+    try testing.expectEqual(@as(i64, 7), nregs[1].asInt());
+
+    // Invalid negative aux (-1 with const key on a .ptr root) still bails.
+    instrs[3].aux = -1;
     try expectBail(&tr);
 }

@@ -2701,7 +2701,7 @@ pub fn isDynHref(
 ) bool {
     const ins = t.instrs[href_idx];
     std.debug.assert(ins.op == .href);
-    return isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a) or t.instrs[ins.b].op != .konst;
+    return isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a) or t.instrs[ins.b].op != .konst or ins.aux < 0;
 }
 
 pub fn effectiveHrefAux(

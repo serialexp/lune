@@ -4371,6 +4371,14 @@ pub const RecordingSession = struct {
     /// tier-1a trace stands, native just declines (returns `null`). An RMW's read and
     /// write `href`s dedup onto one slot via `hash_cell_dedup`.
     pub fn seedHashCell(self: *RecordingSession, rtab: Ref, rkey: Ref, count: u32, hrefk_aux: i32) !?u16 {
+        // One-shot traces (.head/.cont) execute their body once per entry, so
+        // hoisting `href` into a `.hash_cell` entry seed pays a C-ABI
+        // `nativeSeedFn -> seedHashCell` lookup for one use instead of inline
+        // `hrefk` (slot+mask check), and sets `has_hash_seed = true` which
+        // disqualifies them from `headEpisodeQuiet`/`enterOneShotLane` and
+        // `sibling_handoff`. Keep `.hash_cell` on `.root`/`.side`/`.continuation`
+        // where heterogeneous-layout tables or multi-iteration loops benefit.
+        if ((self.kind == .head or self.kind == .cont) and hrefk_aux < -1) return null;
         const tab_instr = self.instrs.items[@intCast(rtab)];
         // The table must live in a re-readable anchor slot (a `slot_load`, which both
         // an ordinary register read and a U0-seeded upvalue/global resolve to). A

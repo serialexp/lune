@@ -1283,8 +1283,10 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                     if (ins.aux != -1) return false;
                 } else if (kinds[ins.a] == .ptr) {
-                    // Loop-invariant: seed slot must be valid.
-                    if (ins.aux < 0 or ins.aux > 0xFFFF) return false;
+                    // Loop-invariant root: seed slot (`0..0xFFFF`), or inline `hrefk`
+                    // (chosen directly on one-shot traces to avoid `.hash_cell`
+                    // seeding overhead and keep `has_hash_seed = false`).
+                    if (!((ins.aux >= 0 and ins.aux <= 0xFFFF) or trace_ir.HrefAux.decode(ins.aux) != null)) return false;
                 } else if (kinds[ins.a] == .heap) {
                     // Per-iteration: aux is `-1` (resolveHashCell callout), a
                     // valid hrefk `(slot, mask)` encoding (doc 49 — inline

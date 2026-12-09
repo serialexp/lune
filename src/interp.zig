@@ -2330,14 +2330,19 @@ pub const Vm = struct {
             gm.entrySlotBound(proto.num_registers)
         else
             proto.num_registers;
-        for (ct.inputs, 0..) |seed, i| {
-            if (!plan.isActive(i)) continue;
-            count = @max(count, @as(usize, seed.slot) + 1);
+        {
+            var m = plan.bits;
+            while (m != 0) : (m &= m - 1) {
+                const i: usize = @ctz(m);
+                count = @max(count, @as(usize, ct.inputs[i].slot) + 1);
+            }
         }
         if (seed_base + count > ctx.reg_capacity) return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
         var ok = true;
-        for (ct.inputs, 0..) |seed, i| {
-            if (!plan.isActive(i)) continue;
+        var active_bits = plan.bits;
+        while (active_bits != 0) : (active_bits &= active_bits - 1) {
+            const i: usize = @ctz(active_bits);
+            const seed = ct.inputs[i];
             // Doc 43 P5: upvalue_cell resolution/verification failure declines
             // the whole candidate (the capacity grammar — the emitted prologue
             // routes it to the capacity exit → `.next_candidate`); tier-1a
@@ -6873,10 +6878,15 @@ pub const Vm = struct {
         // `applyPendingDisarms` also syncs this field unconditionally; a
         // mismatch takes one full entry to synchronize (round 3).
         if (phys.debug_log != ts.config.debug_log) return null;
-        // `prepareNativeEntry` no-op; `silentStaging() == .{}`.
-        if (phys.promotedSets().len != 0) return null;
-        // Provenance capture/settle/drain and sibling arming no-op.
-        if (ts.provenance_edges.items.len != 0) return null;
+        // `prepareNativeEntry` sweeps only activation sets (residents are exempt);
+        // one-shot traces never join a promoted set, so `silentStaging()` stays idle.
+        if (phys.activation_set_count != 0) return null;
+        // One-shot entries only touch provenance via `drainProvenanceArms`, which
+        // is an O(1) no-op unless a drain is pending.
+        if (ts.provenance_edges.items.len != 0 and
+            (ts.provenance_arms_pending or
+                (ts.provenance_arms_episode_pending and ts.liveEpisodeProto() != ts.provenance_drain_episode)))
+            return null;
         if (ts.pending_sibling_arm != null or ts.pending_bridge_arm != null) return null;
         // Frame-link requests are consumed only by the full entry path.
         if (ts.pending_ret_cont_arm != null or ts.pending_call_head_arm != null) return null;
