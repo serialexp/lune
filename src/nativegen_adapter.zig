@@ -115,7 +115,7 @@ pub fn build(gpa: std.mem.Allocator, arena: *McodeArena, t: *const Trace, trace_
     defer a.deinit();
     var silent: ?SilentEmission = null;
     if (try emitAdapter(gpa, &a, t, trace_id, map, gi, si, target, tr.shared_exit, metadata_cell, &silent)) |r| return .{ .refused = r };
-    a.resolve();
+    try a.resolve();
     const page = arena.alloc(a.code.items) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = .{ .why = .emit } },

@@ -81,6 +81,8 @@ pub fn placeToReg(a: *x64.Assembler, dst: Reg, src: Place) !void {
         .reg => |r| if (r != dst) try a.movRegReg(dst, r),
         .mem => |m| try a.movRegMem(dst, m.base, m.disp),
         .imm => |v| try a.movRegImm32Sx(dst, v),
+        // A float konst's raw bits (an 8-byte copy that does not care about kind).
+        .fk => |bits| try a.movRegImm64(dst, @bitCast(bits)),
         .xmm => unreachable, // a GP destination never receives a float source
     }
 }
@@ -90,7 +92,7 @@ pub fn regToPlace(a: *x64.Assembler, dst: Place, src: Reg) !void {
         .reg => |r| if (r != src) try a.movRegReg(r, src),
         .mem => |m| try a.movMemReg(.rsp, m.frameDisp(), src),
         .xmm => unreachable, // a GP source never targets a float home
-        .imm => unreachable, // an immediate is never written
+        .imm, .fk => unreachable, // an immediate is never written
     }
 }
 
@@ -114,7 +116,7 @@ pub fn refBaseReg(a: *x64.Assembler, alloc: *const Alloc, ref: usize, scratch: R
             try a.movRegImm32Sx(scratch, v);
             return scratch;
         },
-        .xmm => unreachable, // array-path operands are int/ptr, never float
+        .xmm, .fk => unreachable, // array-path operands are int/ptr, never float
     }
 }
 
@@ -185,7 +187,7 @@ pub fn refHomeBaseReg(a: *x64.Assembler, s: SlotInfo, scratch: Reg) !Reg {
             return scratch;
         },
         .xmm => unreachable, // only `.ptr`/`.func`/`.native` heap-pointer slots reach here, never float
-        .imm => unreachable, // a slot home is a register or a cell
+        .imm, .fk => unreachable, // a slot home is a register or a cell
     }
 }
 
@@ -221,7 +223,7 @@ pub fn emitAluRegPlace(a: *x64.Assembler, op: trace.IrOp, dst: Reg, src: Place) 
             .bxor => try a.xorRegImm32(dst, v),
             else => unreachable,
         },
-        .xmm => unreachable, // integer ALU never reads a float operand
+        .xmm, .fk => unreachable, // integer ALU never reads a float operand
     }
 }
 
@@ -266,7 +268,7 @@ pub fn emitBinAlu(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa: Place, pb: 
                         try a.movRegImm32Sx(.rcx, v);
                         break :blk .rcx;
                     },
-                    .xmm => unreachable,
+                    .xmm, .fk => unreachable,
                 };
                 switch (op) {
                     .add => try a.addMemReg(.rsp, D, src_reg),
@@ -284,7 +286,7 @@ pub fn emitBinAlu(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa: Place, pb: 
             }
         },
         .xmm => unreachable, // integer ALU never writes a float home (see emitFloatBinOp)
-        .imm => unreachable, // only a konst is an immediate
+        .imm, .fk => unreachable, // only a konst is an immediate
     }
 }
 
@@ -306,7 +308,7 @@ pub fn emitShift(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa: Place, pb: P
         .reg => |R| R,
         .mem => .rax,
         .xmm => unreachable, // a shift result is int, never a float home
-        .imm => unreachable, // only a konst is an immediate
+        .imm, .fk => unreachable, // only a konst is an immediate
     };
     // A constant count decides every leg below at compile time.
     if (pb == .imm) {
@@ -450,13 +452,13 @@ fn intCompareFlags(a: *x64.Assembler, pa: Place, pb: Place) !void {
             try a.movRegImm32Sx(.rax, v);
             break :blk .rax;
         },
-        .xmm => unreachable, // F1 admits only int compare operands (float compare is F2)
+        .xmm, .fk => unreachable, // F1 admits only int compare operands (float compare is F2)
     };
     switch (pb) {
         .reg => |r| try a.cmpRegReg(lhs, r),
         .mem => |m| try a.cmpRegMem(lhs, m.base, m.disp),
         .imm => |v| try a.cmpRegImm32(lhs, v),
-        .xmm => unreachable, // F1 admits only int compare operands (float compare is F2)
+        .xmm, .fk => unreachable, // F1 admits only int compare operands (float compare is F2)
     }
 }
 
@@ -473,7 +475,7 @@ fn condToPlace(a: *x64.Assembler, cc: x64.Cond, dst: Place) !void {
             try a.movMemReg(.rsp, m.frameDisp(), .rax);
         },
         .xmm => unreachable, // a comparison result is a bool, never homed in an XMM
-        .imm => unreachable, // only a konst is an immediate
+        .imm, .fk => unreachable, // only a konst is an immediate
     }
 }
 
@@ -564,13 +566,18 @@ pub fn floatOperandToXmm(a: *x64.Assembler, dst_xmm: Reg, place: Place, kind: Ki
         .float => switch (place) {
             .xmm => |x| if (x != dst_xmm) try a.movapsRegReg(dst_xmm, x),
             .mem => |m| try a.movsdRegMem(dst_xmm, m.base, m.disp),
+            // A pool konst; +0.0 is the zeroing idiom instead of a load.
+            .fk => |bits| if (bits == 0)
+                try a.xorpsRegReg(dst_xmm, dst_xmm)
+            else
+                try a.movsdRegRip(dst_xmm, try a.constF64(bits)),
             .reg => unreachable, // a float never lives in a GP register
-            .imm => unreachable, // a float konst keeps its home (`konstImm`)
+            .imm => unreachable, // an immediate is an int konst
         },
         .int => switch (place) {
             .reg => |r| try intToXmm(a, dst_xmm, .{ .reg = r }),
             .mem => |m| try intToXmm(a, dst_xmm, .{ .mem = m }),
-            .xmm => unreachable, // an int never lives in an XMM register
+            .xmm, .fk => unreachable, // an int never lives in an XMM register or the float pool
             .imm => |v| {
                 if (v == 0) {
                     try a.xorpsRegReg(dst_xmm, dst_xmm);
@@ -611,11 +618,13 @@ fn floatOperandReg(a: *x64.Assembler, scratch: Reg, place: Place, kind: Kind) !R
 
 /// `ucomisd lhs, rhs` over two numeric operands, each read in place where it can
 /// be: `lhs` from its XMM home (else xmm0), `rhs` from its XMM home or memory
-/// cell (else promoted into xmm1). Sets ZF/PF/CF for the caller's `setcc`/`jcc`.
+/// cell or the constant pool (else promoted into xmm1). Sets ZF/PF/CF for the caller's `setcc`/`jcc`.
 fn ucomisdPlaces(a: *x64.Assembler, lhs: Place, kl: Kind, rhs: Place, kr: Kind) !void {
     const l = try floatOperandReg(a, XMM_SCRATCH0, lhs, kl);
     if (kr == .float and rhs == .mem) {
         try a.ucomisdRegMem(l, rhs.mem.base, rhs.mem.disp);
+    } else if (rhs == .fk) {
+        try a.ucomisdRegRip(l, try a.constF64(rhs.fk));
     } else {
         try a.ucomisdRegReg(l, try floatOperandReg(a, XMM_SCRATCH1, rhs, kr));
     }
@@ -624,7 +633,8 @@ fn ucomisdPlaces(a: *x64.Assembler, lhs: Place, kl: Kind, rhs: Place, kr: Kind) 
 /// Lower a float binary op `dst = pa <op> pb` as a two-address SSE op, the way
 /// LuaJIT's `asm_fparith` does: the result is computed in `dst`'s own XMM register
 /// (or xmm0 when `dst` is a spill cell), `pa` is copied there first, and `pb` is
-/// read in place — straight from its XMM home or memory cell, with only an int
+/// read in place — straight from its XMM home, memory cell or (a float konst) the
+/// constant pool, with only an int
 /// operand promoted through xmm1. The one placement that cannot work in `dst` is
 /// `pb` living in `dst`'s register while `pa` does not (the copy of `pa` would
 /// clobber it): a commutative op swaps its operands, `sub`/`div` work in xmm0.
@@ -635,6 +645,13 @@ pub fn emitFloatBinOp(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa_in: Plac
     var pb = pb_in;
     var kb = kb_in;
     const commutative = op == .add or op == .mul;
+    // A pool konst is read in place as `pb`, so a commutative op moves one on
+    // the left there: `2.0 * k` promotes `k` into the work register and
+    // multiplies by the pool cell, instead of loading 2.0 and staging `k`.
+    if (commutative and pa == .fk and pb != .fk) {
+        std.mem.swap(Place, &pa, &pb);
+        std.mem.swap(Kind, &ka, &kb);
+    }
     const work: Reg = switch (dst) {
         .xmm => |d| blk: {
             const b_in_d = kb == .float and pb == .xmm and pb.xmm == d;
@@ -648,7 +665,7 @@ pub fn emitFloatBinOp(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa_in: Plac
             break :blk XMM_SCRATCH0;
         },
         .mem => XMM_SCRATCH0,
-        .reg, .imm => unreachable, // a float result never homes in a GP register
+        .reg, .imm, .fk => unreachable, // a float result never homes in a GP register
     };
     try floatOperandToXmm(a, work, pa, ka);
     if (kb == .float and pb == .mem) {
@@ -658,6 +675,15 @@ pub fn emitFloatBinOp(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa_in: Plac
             .sub => try a.subsdRegMem(work, m.base, m.disp),
             .mul => try a.mulsdRegMem(work, m.base, m.disp),
             .div => try a.divsdRegMem(work, m.base, m.disp),
+            else => unreachable,
+        }
+    } else if (pb == .fk) {
+        const k = try a.constF64(pb.fk);
+        switch (op) {
+            .add => try a.addsdRegRip(work, k),
+            .sub => try a.subsdRegRip(work, k),
+            .mul => try a.mulsdRegRip(work, k),
+            .div => try a.divsdRegRip(work, k),
             else => unreachable,
         }
     } else {
@@ -673,7 +699,7 @@ pub fn emitFloatBinOp(a: *x64.Assembler, op: trace.IrOp, dst: Place, pa_in: Plac
     switch (dst) {
         .xmm => |x| if (x != work) try a.movapsRegReg(x, work),
         .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), work),
-        .reg, .imm => unreachable,
+        .reg, .imm, .fk => unreachable,
     }
 }
 
@@ -756,6 +782,10 @@ pub fn flushBoxedSlot(a: *x64.Assembler, dst_slot: i32, tag_spill: u32, payload:
             try a.movMemReg(.rsi, poff, .rax);
         },
         .imm => |v| try a.movMemImm32(.rsi, poff, v),
+        .fk => |bits| {
+            try a.movRegImm64(.rax, @bitCast(bits));
+            try a.movMemReg(.rsi, poff, .rax);
+        },
         .xmm => unreachable,
     }
 }
@@ -777,6 +807,10 @@ pub fn flushSlot(a: *x64.Assembler, slot: i32, kind: Kind, payload: Place) !void
             try a.movMemReg(.rsi, poff, .rax);
         },
         .imm => |v| try a.movMemImm32(.rsi, poff, v),
+        .fk => |bits| {
+            try a.movRegImm64(.rax, @bitCast(bits));
+            try a.movMemReg(.rsi, poff, .rax);
+        },
     }
 }
 
@@ -791,8 +825,9 @@ pub fn movePlace(a: *x64.Assembler, dst: Place, src: Place) !void {
         .xmm => |dx| switch (src) {
             .xmm => |sx| try a.movapsRegReg(dx, sx),
             .mem => |sm| try a.movsdRegMem(dx, sm.base, sm.disp),
+            .fk => try floatOperandToXmm(a, dx, src, .float),
             .reg => unreachable, // a float src never lives in a GP register
-            .imm => unreachable, // a float konst keeps its home (`konstImm`)
+            .imm => unreachable, // an immediate is an int konst
         },
         .mem => |dm| switch (src) {
             .reg => |sr| try a.movMemReg(.rsp, dm.frameDisp(), sr),
@@ -802,8 +837,12 @@ pub fn movePlace(a: *x64.Assembler, dst: Place, src: Place) !void {
                 try a.movMemReg(.rsp, dm.frameDisp(), .rax);
             },
             .imm => |v| try a.movMemImm32(.rsp, dm.frameDisp(), v),
+            .fk => |bits| {
+                try a.movRegImm64(.rax, @bitCast(bits));
+                try a.movMemReg(.rsp, dm.frameDisp(), .rax);
+            },
         },
-        .imm => unreachable, // an immediate is never written
+        .imm, .fk => unreachable, // an immediate is never written
     }
 }
 
@@ -851,7 +890,7 @@ pub fn emitParallelMove(a: *x64.Assembler, moves: []Move, done: []bool) !void {
             switch (moves[start].dst) {
                 .xmm => |x| try a.movapsRegReg(XMM_SCRATCH1, x),
                 .mem => |dm| try a.movsdRegMem(XMM_SCRATCH1, dm.base, dm.disp),
-                .reg, .imm => unreachable,
+                .reg, .imm, .fk => unreachable,
             }
         } else {
             try placeToReg(a, .rcx, moves[start].dst);
@@ -878,7 +917,7 @@ pub fn emitParallelMove(a: *x64.Assembler, moves: []Move, done: []bool) !void {
                     switch (m.dst) {
                         .xmm => |x| try a.movapsRegReg(x, XMM_SCRATCH1),
                         .mem => |dm| try a.movsdMemReg(.rsp, dm.frameDisp(), XMM_SCRATCH1),
-                        .reg, .imm => unreachable,
+                        .reg, .imm, .fk => unreachable,
                     }
                 } else {
                     try regToPlace(a, m.dst, .rcx);
@@ -2253,7 +2292,7 @@ pub fn emitFloatCallout(
     switch (placeOfRef(alloc, i)) {
         .xmm => |x| if (x != XMM_SCRATCH0) try a.movapsRegReg(x, XMM_SCRATCH0),
         .mem => |m| try a.movsdMemReg(.rsp, m.frameDisp(), XMM_SCRATCH0),
-        .reg, .imm => unreachable, // a float result never homes in a GP register
+        .reg, .imm, .fk => unreachable, // a float result never homes in a GP register
     }
 }
 
@@ -2769,7 +2808,7 @@ pub fn emitStr2NumCallout(
     } else switch (placeOfRef(alloc, i)) {
         .xmm => |x| try a.movqXmmReg(x, .rax),
         .mem => |m| try a.movMemReg(.rsp, m.frameDisp(), .rax),
-        .reg, .imm => unreachable,
+        .reg, .imm, .fk => unreachable,
     }
 }
 
@@ -3355,7 +3394,7 @@ pub fn emitTremove(
                 try a.movRegMem(.rax, .rax, 0);
                 try a.movMemReg(.rsp, m.frameDisp(), .rax);
             },
-            .imm => unreachable,
+            .imm, .fk => unreachable,
         }
     }
 }

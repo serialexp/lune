@@ -31,7 +31,7 @@ const expectMatch = util.expectMatch;
 
 // --- Phase D / F1: float add/sub/mul native path -----------------------------
 
-test "nativegen(F1): float-accumulate loop matches the strict-FP oracle (movq const + addsd + XMM carry + float flush)" {
+test "nativegen(F1): float-accumulate loop matches the strict-FP oracle (pool const + addsd + XMM carry + float flush)" {
     if (comptime !is_x64_linux) return error.SkipZigTest;
     // int-controlled loop, float body: while (i < limit) { acc += 0.1; i += 1 }
     // r0=i (int), r1=limit (int), r2=acc (float). The loop condition stays int
@@ -426,7 +426,7 @@ fn runProbe(p: *Probe, body: anytype) !void {
     try body.emit(&a);
     try a.addRegImm32(.rsp, 24);
     try a.ret();
-    a.resolve();
+    try a.resolve();
     var page = try nativegen.mapExecutable(a.code.items);
     defer page.deinit();
     page.entry(fn (*Probe) callconv(.c) void)(p);
@@ -482,6 +482,33 @@ test "nativegen float binop: every operand placement computes pa <op> pb" {
     try testing.expectEqual(@as(f64, 5.0), try binOp(.div, .{ .mem = .frame(0) }, x2, .float, .{ .imm = 2 }, .int, p));
 }
 
+/// A float konst's place: its bits, read from the constant pool.
+fn fk(v: f64) Place {
+    return .{ .fk = @bitCast(v) };
+}
+
+test "nativegen float binop: a pool konst operand on either side, in place or staged" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const p: Probe = .{ .xmm = .{ 10.0, 4.0, 0, 0 }, .int = 7, .cell = 0.5, .out = 0, .out_int = 0 };
+    const x2: Place = .{ .xmm = x64.xmm2 };
+    const x3: Place = .{ .xmm = x64.xmm3 };
+    const x4: Place = .{ .xmm = x64.xmm4 };
+    const r8: Place = .{ .reg = .r8 };
+    // pb from the pool, read in place.
+    try testing.expectEqual(@as(f64, 7.5), try binOp(.sub, x4, x2, .float, fk(2.5), .float, p));
+    try testing.expectEqual(@as(f64, 9.75), try binOp(.sub, .{ .mem = .frame(8) }, x2, .float, fk(0.25), .float, p));
+    // pa from the pool: a non-commutative op loads it, keeping the order.
+    try testing.expectEqual(@as(f64, -9.0), try binOp(.sub, x4, fk(1.0), .float, x2, .float, p));
+    try testing.expectEqual(@as(f64, -10.0), try binOp(.sub, x4, fk(0.0), .float, x2, .float, p)); // +0.0: xorps
+    try testing.expectEqual(@as(f64, 5.0), try binOp(.div, x3, fk(20.0), .float, x3, .float, p)); // pb in dst
+    // ... a commutative one swaps it to the right.
+    try testing.expectEqual(@as(f64, 14.0), try binOp(.mul, x3, fk(2.0), .float, r8, .int, p));
+    try testing.expectEqual(@as(f64, 6.0), try binOp(.add, x3, fk(2.0), .float, x3, .float, p)); // pb in dst
+    try testing.expectEqual(@as(f64, 10.0), try binOp(.add, x4, fk(0.0), .float, x2, .float, p));
+    // Both sides the same konst: one pool cell serves both.
+    try testing.expectEqual(@as(f64, 9.0), try binOp(.mul, x4, fk(3.0), .float, fk(3.0), .float, p));
+}
+
 fn compare(op: trace.IrOp, pa: Place, ka: Kind, pb: Place, kb: Kind, p: Probe) !i64 {
     var probe = p;
     try runProbe(&probe, struct {
@@ -516,4 +543,10 @@ test "nativegen float compare: operands read in place keep their order and NaN r
     try testing.expectEqual(@as(i64, 1), try compare(.ne, x4, .float, x2, .float, p));
     try testing.expectEqual(@as(i64, 0), try compare(.lt, x4, .float, x2, .float, p));
     try testing.expectEqual(@as(i64, 0), try compare(.le, x2, .float, x4, .float, p));
+    // A pool konst on either side.
+    try testing.expectEqual(@as(i64, 1), try compare(.lt, x2, .float, fk(11.0), .float, p)); // 10 < 11
+    try testing.expectEqual(@as(i64, 0), try compare(.lt, fk(11.0), .float, x2, .float, p)); // 11 < 10
+    try testing.expectEqual(@as(i64, 1), try compare(.le, fk(4.0), .float, x3, .float, p)); // 4 <= 4
+    try testing.expectEqual(@as(i64, 0), try compare(.eq, x4, .float, fk(nan), .float, p)); // NaN == NaN
+    try testing.expectEqual(@as(i64, 1), try compare(.ne, fk(nan), .float, x4, .float, p));
 }

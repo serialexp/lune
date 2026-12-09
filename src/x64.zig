@@ -113,6 +113,9 @@ const Fixup = struct {
     label: u32,
 };
 
+/// One 8-byte constant in the pool `resolve` lays out after the code.
+const PoolEntry = struct { bits: u64, label: Label };
+
 /// The growable code buffer + label machinery. Drive it with the typed `emit*`
 /// methods, `bind` labels, then `resolve` once before reading `code.items`.
 pub const Assembler = struct {
@@ -121,6 +124,9 @@ pub const Assembler = struct {
     /// Bound target offsets, indexed by `Label.id`; `null` until `bind`.
     labels: std.ArrayListUnmanaged(?usize) = .empty,
     fixups: std.ArrayListUnmanaged(Fixup) = .empty,
+    /// The constant pool (`constF64`): distinct 8-byte values code reads
+    /// RIP-relative. `resolve` places it after the last instruction.
+    pool: std.ArrayListUnmanaged(PoolEntry) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Assembler {
         return .{ .gpa = gpa };
@@ -130,6 +136,7 @@ pub const Assembler = struct {
         self.code.deinit(self.gpa);
         self.labels.deinit(self.gpa);
         self.fixups.deinit(self.gpa);
+        self.pool.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -923,6 +930,53 @@ pub const Assembler = struct {
         try self.modrmMem(reg.lo(), base, disp);
     }
 
+    /// RIP-relative scalar-SSE form: `<prefix> [REX] 0F <opcode> /r` with ModRM
+    /// mod=00 rm=101, `[rip + disp32]`, the disp32 a fixup to label `k` (a pool
+    /// constant from `constF64`). The disp32 ends the instruction, so the
+    /// label fixup's `target - (at + 4)` is exactly the RIP-relative offset.
+    fn sseRip(self: *Assembler, prefix: u8, opcode: u8, reg: Reg, k: Label) !void {
+        try self.b(prefix);
+        try self.rex(false, reg.hi(), false, false);
+        try self.b(0x0F);
+        try self.b(opcode);
+        try self.b((@as(u8, reg.lo()) << 3) | 0b101);
+        try self.recordFixup(k);
+    }
+
+    /// The pool label of the 8-byte constant `bits` (one entry per distinct
+    /// value). Read it with the `*RegRip` forms; `resolve` lays the pool out.
+    pub fn constF64(self: *Assembler, bits: u64) !Label {
+        for (self.pool.items) |e| if (e.bits == bits) return e.label;
+        const k = try self.label();
+        try self.pool.append(self.gpa, .{ .bits = bits, .label = k });
+        return k;
+    }
+
+    /// `movsd dst, [rip + k]` — F2 0F 10 /r: load a pool double.
+    pub fn movsdRegRip(self: *Assembler, dst: Reg, k: Label) !void {
+        try self.sseRip(0xF2, 0x10, dst, k);
+    }
+    /// `addsd dst, [rip + k]` — F2 0F 58 /r.
+    pub fn addsdRegRip(self: *Assembler, dst: Reg, k: Label) !void {
+        try self.sseRip(0xF2, 0x58, dst, k);
+    }
+    /// `subsd dst, [rip + k]` — F2 0F 5C /r.
+    pub fn subsdRegRip(self: *Assembler, dst: Reg, k: Label) !void {
+        try self.sseRip(0xF2, 0x5C, dst, k);
+    }
+    /// `mulsd dst, [rip + k]` — F2 0F 59 /r.
+    pub fn mulsdRegRip(self: *Assembler, dst: Reg, k: Label) !void {
+        try self.sseRip(0xF2, 0x59, dst, k);
+    }
+    /// `divsd dst, [rip + k]` — F2 0F 5E /r.
+    pub fn divsdRegRip(self: *Assembler, dst: Reg, k: Label) !void {
+        try self.sseRip(0xF2, 0x5E, dst, k);
+    }
+    /// `ucomisd lhs, [rip + k]` — 66 0F 2E /r.
+    pub fn ucomisdRegRip(self: *Assembler, lhs: Reg, k: Label) !void {
+        try self.sseRip(0x66, 0x2E, lhs, k);
+    }
+
     /// `movaps dst, src` — 0F 28 /r: copy an XMM register (all 128 bits). This is
     /// THE register-to-register float copy. The scalar `movsd xmm, xmm` form merges
     /// into the destination's upper lane, so it reads `dst` and chains every copy
@@ -1142,9 +1196,18 @@ pub const Assembler = struct {
         try self.recordFixup(l);
     }
 
-    /// Patch every recorded jump with its bound label's relative offset. Call once,
-    /// after all code is emitted and all labels bound, before reading `code.items`.
-    pub fn resolve(self: *Assembler) void {
+    /// Lay out the constant pool after the code (8-aligned, padded with `int3`),
+    /// then patch every recorded jump and RIP-relative read with its bound
+    /// label's relative offset. Call once, after all code is emitted and all
+    /// labels bound, before reading `code.items`.
+    pub fn resolve(self: *Assembler) !void {
+        if (self.pool.items.len > 0) {
+            while (self.code.items.len % 8 != 0) try self.b(0xCC);
+            for (self.pool.items) |e| {
+                self.bind(e.label);
+                try self.imm64(@bitCast(e.bits));
+            }
+        }
         for (self.fixups.items) |f| {
             const target = self.labels.items[f.label].?; // bound or it's a bug
             const rel: i64 = @as(i64, @intCast(target)) - @as(i64, @intCast(f.at + 4));
@@ -1164,7 +1227,7 @@ fn expectEnc(expected: []const u8, build_fn: anytype) !void {
     var a = Assembler.init(testing.allocator);
     defer a.deinit();
     try build_fn(&a);
-    a.resolve();
+    try a.resolve();
     try testing.expectEqualSlices(u8, expected, a.code.items);
 }
 
@@ -1675,6 +1738,34 @@ test "enc: SSE2 scalar-double mem forms" {
     try expectEnc(&.{ 0x66, 0x0F, 0x2E, 0x07 }, struct {
         fn f(a: *Assembler) !void {
             try a.ucomisdRegMem(xmm0, .rdi, 0);
+        }
+    }.f);
+}
+
+test "enc: RIP-relative pool constants (dedup, 8-aligned after the code)" {
+    // movsd xmm2, [rip+16]: F2 0F 10, modrm 00 010 101 = 0x15, ends at 8.
+    // addsd xmm9, [rip+7]: F2 REX.R(0x44) 0F 58, modrm 00 001 101 = 0x0D, ends at 17.
+    // Both read the one pool entry (1.0), which lands at 24 after int3 padding.
+    try expectEnc(&.{
+        0xF2, 0x0F, 0x10, 0x15, 0x10, 0x00, 0x00, 0x00,
+        0xF2, 0x44, 0x0F, 0x58, 0x0D, 0x07, 0x00, 0x00,
+        0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F,
+    }, struct {
+        fn f(a: *Assembler) !void {
+            const one = try a.constF64(@bitCast(@as(f64, 1.0)));
+            try a.movsdRegRip(xmm2, one);
+            try testing.expectEqual(one, try a.constF64(@bitCast(@as(f64, 1.0))));
+            try a.addsdRegRip(xmm9, one);
+        }
+    }.f);
+    // ucomisd xmm0, [rip+0] with the pool immediately after (already aligned).
+    try expectEnc(&.{
+        0x66, 0x0F, 0x2E, 0x05, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0xBF,
+    }, struct {
+        fn f(a: *Assembler) !void {
+            try a.ucomisdRegRip(xmm0, try a.constF64(@bitCast(@as(f64, -1.0))));
         }
     }.f);
 }

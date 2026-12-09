@@ -223,7 +223,7 @@ pub const McodeArena = struct {
         try a.pop(.rbp);
         try a.pop(.rbx);
         try a.ret();
-        a.resolve();
+        try a.resolve();
 
         // Alloc into the arena; the returned page is intentionally never deinit'd —
         // this slot is permanent (never on the free-list), so its address is stable.

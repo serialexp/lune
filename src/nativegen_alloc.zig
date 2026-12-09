@@ -53,6 +53,13 @@ pub const Loc = union(enum) {
     /// immediate operand, or materializes it where it needs a register
     /// (LuaJIT's `asm_isk32` and `ra_rematk`). The konst itself emits nothing.
     imm: i32,
+    /// A float konst (its raw f64 bits). Like `imm` it has no register or
+    /// cell: each reader takes it straight from the trace's constant pool
+    /// (`x64.Assembler.constF64`) as a `[rip + k]` memory operand, the way
+    /// LuaJIT fuses a constant load (`asm_fuseload`). The konst emits nothing,
+    /// and a loop that reads it pays no per-iteration materialization and
+    /// spends no XMM register on it.
+    fk: u64,
     /// The slot's own payload cell in the register file, `[rsi + slot*8]`:
     /// the home of a prologue-only invariant slot that gave up its register
     /// (doc 63 register pressure, item 2). Nothing in the trace writes an
@@ -580,8 +587,9 @@ pub fn isCommutative(op: trace_ir.IrOp) bool {
 
 /// Whether two `Loc`s name the same physical home (register or spill slot).
 pub fn locEql(x: Loc, y: Loc) bool {
-    // A flags compare or an immediate has no home, so it shares one with nothing.
-    if (x == .flags or y == .flags or x == .imm or y == .imm) return false;
+    // A flags compare or an immediate (int or pooled float) has no home, so it
+    // shares one with nothing.
+    if (x == .flags or y == .flags or x == .imm or y == .imm or x == .fk or y == .fk) return false;
     return Place.eql(locToPlace(x), locToPlace(y));
 }
 
@@ -625,6 +633,15 @@ pub fn isStringProducerOp(op: trace_ir.IrOp) bool {
 /// home: an int, bool or nil konst whose payload sign-extends from 32 bits.
 /// A float konst keeps one (its readers want an XMM), as do a heap konst (a
 /// 64-bit pointer) and a `.none` one (no native value at all).
+/// The home-less location konst `i` lowers to, or null when it needs a home:
+/// an immediate (`konstImm`) or a float pool constant (`Loc.fk`).
+pub fn konstLoc(t: *const Trace, kinds: []const Kind, i: usize) ?Loc {
+    const ins = t.instrs[i];
+    if (ins.op != .konst) return null;
+    if (kinds[i] == .float) return .{ .fk = t.consts[@intCast(ins.aux)].payload.bits };
+    return if (konstImm(t, kinds, i)) |v| .{ .imm = v } else null;
+}
+
 pub fn konstImm(t: *const Trace, kinds: []const Kind, i: usize) ?i32 {
     const ins = t.instrs[i];
     if (ins.op != .konst) return null;
@@ -1424,9 +1441,9 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         if (rd.b and t.instrs[ins.b].op == .konst) float_read.set(ins.b);
     }
     const imm = struct {
-        fn f(tr: *const Trace, ks: []const Kind, fr: *const std.DynamicBitSetUnmanaged, i: usize) ?i32 {
-            if (fr.isSet(i)) return null;
-            return konstImm(tr, ks, i);
+        fn f(tr: *const Trace, ks: []const Kind, fr: *const std.DynamicBitSetUnmanaged, i: usize) ?Loc {
+            if (ks[i] != .float and fr.isSet(i)) return null;
+            return konstLoc(tr, ks, i);
         }
     }.f;
     {
@@ -1439,9 +1456,9 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             // those too) carries no native value: the body scan gives it the
             // dead Loc it gives one in the body.
             if (kinds[i] == .none) continue;
-            // An immediate konst needs no home, run-once or not.
-            if (imm(t, kinds, &float_read, i)) |v| {
-                loc[i] = .{ .imm = v };
+            // An immediate or pool konst needs no home, run-once or not.
+            if (imm(t, kinds, &float_read, i)) |l| {
+                loc[i] = l;
                 continue;
             }
             if (is_int_phi) {
@@ -1825,9 +1842,9 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         // A const-key aref is an immediate wherever it is read (`refBaseReg`
         // via `Alloc.trace`), so it takes no register either.
         if (prove.arefConstIdx(t, i) != null) continue;
-        // Nor does an immediate konst: each reader takes it as an operand.
-        if (imm(t, kinds, &float_read, i)) |v| {
-            loc[i] = .{ .imm = v };
+        // Nor does an immediate or pool konst: each reader takes it as an operand.
+        if (imm(t, kinds, &float_read, i)) |l| {
+            loc[i] = l;
             continue;
         }
         // expire GP transients whose last use precedes i
@@ -1963,7 +1980,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     seen_xmm |= b;
                 },
                 .spill, .slab => {},
-                .flags, .imm => unreachable, // a slot home is a register or a cell
+                .flags, .imm, .fk => unreachable, // a slot home is a register or a cell
             }
         }
         // Computed homes (preheader values + internal φs) are also register-disjoint
@@ -1982,7 +1999,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     seen_xmm |= b;
                 },
                 .spill => {},
-                .flags, .imm, .slab => unreachable, // a computed home is a register or a frame cell
+                .flags, .imm, .fk, .slab => unreachable, // a computed home is a register or a frame cell
             }
         }
         // [Phase 2] Invariant array-base homes are register-disjoint from slot homes,
@@ -2006,7 +2023,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             switch (loc[i]) {
                 .reg => |r| std.debug.assert(home_reg_mask & regBit(r) == 0),
                 .xmm => |r| std.debug.assert(home_xmm_mask & regBit(r) == 0),
-                .spill, .flags, .imm => {},
+                .spill, .flags, .imm, .fk => {},
                 .slab => unreachable, // only a slot home is a slab cell
             }
         }
@@ -2014,7 +2031,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         for (t.instrs) |ins| {
             if (ins.op != .phi or ins.aux < 0) continue;
             const l = loc[ins.b];
-            std.debug.assert(l == .reg or l == .xmm or l == .spill or l == .imm);
+            std.debug.assert(l == .reg or l == .xmm or l == .spill or l == .imm or l == .fk);
         }
     }
 
@@ -2047,7 +2064,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     switch (l) {
                         .reg => |r| gp.* |= regBit(r),
                         .xmm => |r| xmm.* |= regBit(r),
-                        .spill, .flags, .imm, .slab => {},
+                        .spill, .flags, .imm, .fk, .slab => {},
                     }
                 }
             }.f;
@@ -2197,6 +2214,7 @@ pub const Place = union(enum) {
     // same 0..15 index never compare equal (they are physically distinct registers).
     mem: Mem, // an 8-byte cell (kind-agnostic)
     imm: i32, // a constant operand, sign-extended to 64 bits (`Loc.imm`)
+    fk: u64, // a float konst's bits, read from the constant pool (`Loc.fk`)
 
     /// A cell at `[base + disp]`: a frame cell off rsp (`Loc.spill`), or a
     /// slot's payload cell off rsi (`Loc.slab`), which only reads take.
@@ -2229,6 +2247,7 @@ pub const Place = union(enum) {
             .xmm => x.xmm == y.xmm,
             .mem => x.mem.eql(y.mem),
             .imm => x.imm == y.imm,
+            .fk => x.fk == y.fk,
         };
     }
 };
@@ -2245,6 +2264,7 @@ pub inline fn locToPlace(l: Loc) Place {
         // the flags without asking for a place.
         .flags => unreachable,
         .imm => |v| .{ .imm = v },
+        .fk => |bits| .{ .fk = bits },
     };
 }
 

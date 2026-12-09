@@ -1114,7 +1114,7 @@ test "nativegen A-v: composite bridge prefix emits but unarmed exit takes ordina
     try prefix.cmpRegReg(.rax, .rcx);
     try prefix.jcc(.e, ordinary_mini);
     prefix.bind(ordinary_mini);
-    prefix.resolve();
+    try prefix.resolve();
     try testing.expect(prefix.code.items.len > 4);
     try testing.expect(std.mem.indexOf(
         u8,
@@ -1293,7 +1293,7 @@ test "exec memory: assemble, map, and call a native fn(i64)->i64" {
     try a.addRegReg(.rax, .rdi);
     try a.incReg(.rax);
     try a.ret();
-    a.resolve();
+    try a.resolve();
 
     var page = try mapExecutable(a.code.items);
     defer page.deinit();
@@ -1326,7 +1326,7 @@ test "exec memory: a loop with a backward jump runs natively" {
     try a.jmp(loop);
     a.bind(end);
     try a.ret();
-    a.resolve();
+    try a.resolve();
 
     var page = try mapExecutable(a.code.items);
     defer page.deinit();
