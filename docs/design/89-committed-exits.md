@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: design approved, not yet implemented. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0 and 1 landed (switch off); Phases 2–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-09 (Phase 0 landed)
+Last updated: 2026-12-09 (Phase 1 landed)
 
 ## Implementation status
 
@@ -43,25 +43,70 @@ its old contract, so no trace ever mixes the two.
   that exist (doc 45's snapshot budgets) are the Phase 0 set; each new
   budget gets its boundary test in the phase that adds it. Nothing
   measures compile time today, so Phase 1 adds the counter (below).
+- [x] **Phase 1 — the committed contract (switch off).** Commits
+  eabd078 (contract, tier-1a), e973b10 (`hashgate --flag`), 4955d8e
+  (wire v7), fa87117 (compile counter). As built:
+  `DeoptMode.committed`, decided per trace in finalize
+  (`settleCommitted` → `commitVerdict`, refusal kept in
+  `TraceCode.commit_refusal`); with `--jit-committed-exits` every
+  exit-site op gets its own exit record through `IrInstr.snap`
+  (`Snapshot.post` marks a record that resumes past its bytecode; the
+  numeric `for`'s loop exit and body re-entry and a branch's not-taken
+  successor are post records); `tropt` roots and remaps records through
+  `snap`; `exitWork = (ord - 1) + post`. Tier-1a restores a `work > 0`
+  exit (the `appliesAtExit` sunk stores, then the record's slots) and
+  returns `ExitReason.committed` (wire 7); `work == 0` stays `.normal`,
+  which is entry replay exactly. The dispatcher resumes tier-0 at the
+  record's pc (`consumeCommittedExit`) with a progress-aware receipt
+  (`onCommittedExitReceipt`: `completed + (work > 0)` for the legacy
+  thrash rule). Wire v7 carries `deopt_mode`, both snapshot families and
+  `exit_snap_by_ord`; the D8 refusal and every exec-log suppression of
+  precise traces (and host calls) are gone; the viz reads v7. `--jit-stats`
+  prints `committed: traces=N/M exits=K; refused: …` when the switch is on
+  and `native compiles: N (bails: B; cycles: C)` always; the board has
+  `compile_kc`. Gates: `just test`, `just hashgate` 210/210, and
+  `just hashgate --flag=--jit-committed-exits` 210/210 on the Release
+  and Debug binaries. Switch off, the board against a HEAD shadow is
+  geomean −0.003% instructions (while_shortcircuit_probe +0.55%: per-trace
+  record cost; euler14-bit's +1.23% from LLVM un-inlining
+  `finishLoopLane`'s memo readers was fixed by marking them `inline`).
+  Census, switch on, all 70 rows under `--jit-native`: 117 of 384 traces
+  commit (39 rows have one); 9.07 M committed exits fired; refusals
+  `trace_shape` 221 (link-tailed, head/continuation, peeled), `no_snapshot`
+  44, `multret_consumer` 2. Deviations from the plan, each moved to the
+  phase that now owns it:
+  - **§6.1's stub-per-site test** is an op inventory instead (every op
+    native lowering can exit at, `bodyExitShape != .never`, is an
+    `isExitSiteOp`); the per-site stub check lands with Phase 2's exit
+    tails, which are what emit one stub per site.
+  - **§6.3's liveness extension** and native-ledger committed rows move
+    to Phase 2: native refuses committed traces in Phase 1, so neither has
+    a consumer yet.
+  - **Chains, links and bursts.** Committed traces are excluded from
+    `driveChain`'s sibling walk, every link arm and the provenance drain,
+    and `runLinkedBurst` ends at a committed (or precise) inner root's
+    anchor (it once ran one on tier-1a and replayed a committed exit's
+    iteration; the hashgate `--flag` run found it). Phase 4 brings them
+    back as P-entry linking.
+  - **`strFailure`** stays precise-only; the raise outcome is Phase 2.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
 
 ### Outstanding
 
-- [ ] **Phase 1 — the committed contract (switch off).**
-  `DeoptMode.committed`; the exit-site enumerator and the per-trace
-  eligibility predicate (§6.1); per-exit snapshots (§6.6), loop tests
-  included, with the fail-soft drops closed; liveness to every exit and
-  the restore rule (§6.3, §6.4); per-exit work metadata, the ledger and
-  accounting grammar (§6.7); tier-1a executes committed traces;
-  serialization carries snapshots and the mode (§6.10); a native
-  compile-time counter in `--jit-stats` and a board column for it.
 - [ ] **Phase 2 — native generic restore (switch off).** Per-trace exit
   tail → shared trampoline → `restoreExit` with its `resume` and `raise`
   outcomes (§6.2, §6.9); committed traces take no arm that enters at the
   anchor (§6.13); doc 56 adapters rebuilt on the restore rule; the parity
-  table (§6.11).
+  table (§6.11). Moved here from Phase 1: §6.3's liveness extension, the
+  native ledger's committed rows (`replayLedger` resuming a row at its
+  pc), the stub-per-site test, and `strFailure`'s raise.
+- [ ] **Check before Phase 3 — region receipts of committed exits.** A
+  committed exit with `completed = 0` and `work > 0` reaches
+  `accountRegionProfit` as zero completions; the region machine may read
+  that as a barren entry. Untested; a test with a live region decides
+  whether the receipt needs the exit's work.
 - [ ] **Phase 3 — in-place carried updates; switch on.** win-2 without
   condition (1) on committed traces; carried-home targeting for any
   producer (§6.5). The performance budget starts gating here (§8).
