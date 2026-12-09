@@ -417,6 +417,103 @@ test "gate-fix consumption boundary: qualified activations own member barren rec
     try testing.expectEqual(@as(u32, 1), state.penalty.get(owner).?);
 }
 
+test "doc 89 §6.7: a committed exit's receipt reads like its entry-replay twin to a live region; only legacy sees its work" {
+    // The Phase 3 gate question: a committed exit with `completed = 0` but
+    // `work > 0` reports region work = 0. Does the region machine misread the
+    // partial iteration as barren? Region work counts outer traversals, and
+    // an entry-replay exit at the same point also reports 0 (tier-0 re-runs
+    // the partial iteration), so the two must be indistinguishable to the
+    // region machine. The exit's work reaches only the legacy thrash machine,
+    // where §6.7 makes a partial iteration productive.
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var code = [_]Instr{ Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil) };
+    const proto = Proto{ .id = 64, .code = &code, .name = "committed_receipt", .num_registers = 1 };
+    const rid: RegionId = @enumFromInt(6);
+    try state.region_policy.region_defs.put(gpa, rid, .{
+        .members = try gpa.dupe(StructuralEdgeId, &.{}),
+        .member_points = try gpa.dupe(ProgramPoint, &.{
+            .{ .proto_id = 64, .source_pc = 0 },
+            .{ .proto_id = 64, .source_pc = 1 },
+        }),
+        .owner = .{ .proto = &proto, .pc = 0, .proto_id = proto.id },
+        .classifier = .{ .kind = .self_loop, .member_count = 1 },
+        .armable = true,
+    });
+    try state.region_policy.source_exit_regions.put(gpa, .{ .trace_id = 9, .exit_instr = 0 }, try gpa.dupe(RegionId, &.{rid}));
+    try state.region_policy.source_exit_regions.put(gpa, .{ .trace_id = 11, .exit_instr = 0 }, try gpa.dupe(RegionId, &.{rid}));
+    var committed_instrs = [_]IrInstr{ .{ .op = .slot_load, .aux = 0 }, .{ .op = .loop } };
+    var committed: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 1, .proto_id = proto.id },
+            .instrs = &committed_instrs,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .deopt_mode = .committed,
+        },
+        .id = 9,
+    };
+    var replay_instrs = [_]IrInstr{ .{ .op = .slot_load, .aux = 0 }, .{ .op = .loop } };
+    var replay: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 1, .proto_id = proto.id },
+            .instrs = &replay_instrs,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 11,
+    };
+    try state.registry.attach(&committed);
+    try state.registry.attach(&replay);
+    defer state.registry.detachAll(); // stack-backed traces: never destroy()
+    const anchor = committed.code.anchor;
+    const key: RegionKey = .{ .region_id = rid, .activation = 3 };
+
+    // (a) UNQUALIFIED activation: neither twin's zero-completion receipt is
+    // consumed, so each falls to legacy. The replay exit made no progress
+    // and strikes; the committed exit's partial iteration is progress
+    // (§6.7) and clears; a committed exit with no work strikes like replay.
+    state.setRegionContext(1, 3);
+    _ = state.accountRegionProfit(.{ .trace_id = 9, .exit_instr = 0 }, 1, .deferred); // open, 1 traversal
+    try testing.expect(!state.region_policy.region_profit.get(key).?.useful_window_seen);
+    state.onSideExitReceipt(&replay, 0, 0, 0, .deferred, .entered);
+    try testing.expectEqual(@as(u32, 1), state.penalty.get(anchor).?);
+    state.onCommittedExitReceipt(&committed, 0, 0, 5);
+    try testing.expectEqual(@as(?u32, null), state.penalty.get(anchor));
+    state.onCommittedExitReceipt(&committed, 0, 0, 0);
+    try testing.expectEqual(@as(u32, 1), state.penalty.get(anchor).?);
+    try testing.expectEqual(@as(u64, 1), state.region_policy.region_profit.get(key).?.outer_traversals);
+
+    // (b) Qualify the activation; the amnesty clears the member penalty.
+    _ = state.accountRegionProfit(.{ .trace_id = 9, .exit_instr = 0 }, state.config.min_useful, .deferred);
+    try testing.expect(state.region_policy.region_profit.get(key).?.useful_window_seen);
+    try testing.expectEqual(@as(?u32, null), state.penalty.get(anchor));
+    const traversals = state.region_policy.region_profit.get(key).?.outer_traversals;
+    const barren0 = state.region_policy.region_profit.get(key).?.barren_run;
+
+    // (c) QUALIFIED: both twins' zero-completion receipts are consumed as
+    // the same barren intra-region transition. The committed exit's work is
+    // not credited as traversals, and neither strikes legacy.
+    state.onSideExitReceipt(&replay, 0, 0, 0, .deferred, .entered);
+    try testing.expectEqual(barren0 + 1, state.region_policy.region_profit.get(key).?.barren_run);
+    state.onCommittedExitReceipt(&committed, 0, 0, 5);
+    try testing.expectEqual(barren0 + 2, state.region_policy.region_profit.get(key).?.barren_run);
+    try testing.expectEqual(traversals, state.region_policy.region_profit.get(key).?.outer_traversals);
+    try testing.expectEqual(@as(?u32, null), state.penalty.get(anchor));
+
+    // (d) Completed iterations credit the region identically: two each.
+    state.onSideExitReceipt(&replay, 2, 0, 2, .deferred, .entered);
+    try testing.expectEqual(traversals + 2, state.region_policy.region_profit.get(key).?.outer_traversals);
+    try testing.expectEqual(@as(u32, 0), state.region_policy.region_profit.get(key).?.barren_run);
+    state.onCommittedExitReceipt(&committed, 2, 0, 5);
+    try testing.expectEqual(traversals + 4, state.region_policy.region_profit.get(key).?.outer_traversals);
+    try testing.expectEqual(@as(u32, 0), state.region_policy.region_profit.get(key).?.barren_run);
+}
+
 test "A-vii-e.1 observer fast path: built on open, survive verdicts match the slow predicate, cleared on close" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);

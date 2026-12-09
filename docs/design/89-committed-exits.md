@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–2 landed (switch off); Phases 3–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 2 landed; switch-on moved to Phase 4, D6)
+Last updated: 2026-12-10 (Phase 2 landed; region-receipt check done; switch-on moved to Phase 4, D6)
 
 ## Implementation status
 
@@ -147,17 +147,26 @@ its old contract, so no trace ever mixes the two.
     neither has a consumer yet.
   - **§6.11's comparison table** is the ten-leg output matrix, as doc
     56's own parity matrix is; every restored value is printed.
+- [x] **Check before Phase 3 — region receipts of committed exits.** The
+  receipt does not need the exit's work. Region work counts outer
+  traversals, and an entry-replay exit at the same point also reports
+  zero (tier-0 re-runs the partial iteration), so a committed exit with
+  `completed = 0` and `work > 0` is the same barren intra-region
+  transition its entry-replay twin is: consumed and counted toward
+  `barren_run` in a qualified activation, unconsumed in an unqualified
+  one. The exit's work reaches only the legacy thrash machine, where
+  §6.7 makes a partial iteration productive (it clears where the twin
+  strikes). The gate test "doc 89 §6.7: a committed exit's receipt reads
+  like its entry-replay twin…" (`trace_gate_test.zig`) pins all four
+  cases side by side. A committed page cannot be a region member yet
+  (the provenance drain declines committed endpoints); Phase 4 revisits
+  this when it can.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
 
 ### Outstanding
 
-- [ ] **Check before Phase 3 — region receipts of committed exits.** A
-  committed exit with `completed = 0` and `work > 0` reaches
-  `accountRegionProfit` as zero completions; the region machine may read
-  that as a barren entry. Untested; a test with a live region decides
-  whether the receipt needs the exit's work.
 - [ ] **Phase 3 — in-place carried updates (switch off).** win-2 without
   condition (1) on committed traces; carried-home targeting for any
   producer (§6.5). Measured with the switch on; the switch itself waits
