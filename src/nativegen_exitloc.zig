@@ -75,7 +75,7 @@ pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc
     var vi: usize = 0;
     for (needed, 0..) |b, r| {
         if (!b) continue;
-        values[vi] = row(t, kinds, alloc, r);
+        values[vi] = valueRow(t, kinds, alloc, r);
         vi += 1;
     }
     return .{ .values = values, .carried = carried, .frame_words = frameWords(kinds, alloc) };
@@ -104,7 +104,10 @@ fn flushedCarried(s: SlotInfo, n: usize) bool {
     return s.load_ref >= 0 and @as(usize, @intCast(s.load_ref)) < n;
 }
 
-fn row(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, ref: usize) ExitLoc {
+/// Where IR value `ref` lives in the compiled body and over which exits
+/// that place holds it (one row of the map). Also read by the committed
+/// exits' restore descriptor (`nativegen_restore.build`).
+pub fn valueRow(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, ref: usize) ExitLoc {
     const ins = t.instrs[ref];
     const k = kinds[ref];
     var out: ExitLoc = .{

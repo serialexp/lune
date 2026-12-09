@@ -1,0 +1,554 @@
+//! Doc 89 §6.2 (Phase 2): the NATIVE GENERIC RESTORE of a committed trace.
+//!
+//! A committed exit with work past the iteration start (`exitWork > 0`)
+//! resumes tier-0 at its own record's pc instead of replaying the iteration
+//! from the anchor. Natively the state is spread over registers, spill
+//! cells and the slab, so the exit cannot just jump back to the runtime: it
+//! stores `completed`, stamps `.committed`, appends its ledger row and jumps
+//! to the arena's shared restore trampoline (`McodeArena.
+//! ensureRestoreTrampoline`). The trampoline saves the allocatable registers
+//! (`ExitRegs`) and calls `restoreExit`, which reads this page's
+//! `ExitRestoreDesc` and writes the slab exactly as tier-1a's
+//! `materializeExitRecord` does, plus the carried homes tier-1a never needs
+//! (its registers ARE the iteration-start state; a native body keeps carried
+//! slots in machine homes):
+//!   1. the sunk stores of EARLIER bytecodes (`appliesAtExit`), in stream
+//!      order;
+//!   2. the rows: every carried home the record does not name, then the
+//!      record's own slots. Rows that read the slab (a copy of an invariant
+//!      slot, a value whose place is a slab cell) run first, so every read
+//!      sees the slab the body left.
+//!
+//! `build` resolves every source at compile time, so nothing scans IR when
+//! an exit fires. When any value cannot be named (not held at the exit, a
+//! kind no flush can box, a register the trampoline does not save) `build`
+//! returns null and the compile falls back to tier-1a, which restores the
+//! same record from its own value array.
+//!
+//! The descriptor is data owned by the `CompiledTrace` (`restore`); its
+//! address is baked into the page's committed exit tail.
+
+const std = @import("std");
+const trace_ir = @import("trace_ir.zig");
+const trace_code = @import("trace_code.zig");
+const exit_attach = @import("trace_exit_attach.zig");
+const value = @import("value.zig");
+const table = @import("table.zig");
+const artifact = @import("nativegen_artifact.zig");
+const ngalloc = @import("nativegen_alloc.zig");
+const exitloc = @import("nativegen_exitloc.zig");
+const boundary = @import("nativegen_boundary.zig");
+const mcode = @import("nativegen_mcode.zig");
+
+const Trace = trace_code.TraceCode;
+const Kind = artifact.Kind;
+const Alloc = ngalloc.Alloc;
+const Place = ngalloc.Place;
+const ExitLoc = artifact.ExitLoc;
+const NativeResult = artifact.NativeResult;
+const ExitRestoreDesc = artifact.ExitRestoreDesc;
+const ExitRegs = artifact.ExitRegs;
+const RestoreSrc = artifact.RestoreSrc;
+const RestoreRow = artifact.RestoreRow;
+const RestoreStore = artifact.RestoreStore;
+const RestoreExit = artifact.RestoreExit;
+const Value = value.Value;
+
+comptime {
+    // The trampoline pushes nine GPRs over fourteen XMM words; `restoreExit`
+    // reads them through this layout and finds the body's frame right above.
+    std.debug.assert(@sizeOf(ExitRegs) == FRAME_BYTES);
+    std.debug.assert(FRAME_BYTES == mcode.McodeArena.RESTORE_FRAME_BYTES);
+    std.debug.assert(@offsetOf(ExitRegs, "r15") == 14 * 8);
+    std.debug.assert(@offsetOf(ExitRegs, "rbp") == 22 * 8);
+    std.debug.assert(@sizeOf(artifact.RestoreSrc) == 8);
+}
+
+/// The bytes the restore trampoline puts below the body's frame: the saved
+/// XMM words, then the saved GPRs (`ExitRegs`).
+pub const FRAME_BYTES: u32 = 184;
+
+/// The GPRs the trampoline saves (the allocator's whole GPR pool: rbp and
+/// r8–r15). Bit `n` is register number `n`.
+pub const SAVED_GPRS: u16 = (1 << 5) | 0xFF00;
+/// The XMMs the trampoline saves: xmm2..xmm15 (the allocator's pool; xmm0/1
+/// are the emitters' scratch pair).
+pub const FIRST_SAVED_XMM: u32 = 2;
+
+/// Whether exit `gi` of `t` restores natively (doc 89 §6.2): the trace is
+/// committed, the exit names its own record, that record does work past the
+/// iteration start, and lowering emits the exit in the body. Every other
+/// exit of a committed trace is the ordinary entry-replay exit.
+pub fn committedExit(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, gi: usize) bool {
+    return ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, gi);
+}
+
+pub const BuildError = std.mem.Allocator.Error || error{
+    /// Some exit's state cannot be named natively (a value not held at
+    /// the exit, a kind no flush can box, a register the trampoline does
+    /// not save). The trace runs on tier-1a.
+    Unrestorable,
+};
+
+/// Build the restore descriptor of committed trace `t`, compiled with
+/// allocation `alloc` (the exit view: a given-up ABI register's value is in
+/// its shadow cell, as the stub head reloaded the register). Null when no
+/// exit restores natively (every exit is an entry-replay exit).
+pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) BuildError!?*ExitRestoreDesc {
+    std.debug.assert(t.deopt_mode == .committed);
+    // `commitVerdict` refuses peeled and glue traces (rule 1), so no
+    // steady-φ carried slot and no boxed pass-through ever reaches here.
+    std.debug.assert(!t.peeled and !t.isGlue());
+    var b: Builder = .{ .gpa = gpa, .t = t, .kinds = kinds, .alloc = alloc };
+    defer b.deinitScratch();
+    const ok = b.run() catch |e| {
+        b.deinitOut();
+        return e;
+    };
+    if (!ok or b.exits.items.len == 0) {
+        b.deinitOut();
+        return if (ok) null else error.Unrestorable;
+    }
+    return try b.finish();
+}
+
+/// The C-ABI restore the trampoline calls (doc 89 §6.2). `regs` is the
+/// trampoline's save area; `spill` is the body's frame (`[rsp + i*8]` at the
+/// exit). Writes the exit's record id; the tail already stamped
+/// `completed`, `exit_reason`, the ledger row and `final_trace_id`.
+pub fn restoreExit(
+    tags: [*]u8,
+    payloads: [*]u64,
+    result: *NativeResult,
+    desc: *const ExitRestoreDesc,
+    regs: *const ExitRegs,
+    spill: [*]const u64,
+) callconv(.c) void {
+    const ei = desc.indexOf(result.exit_instr) orelse
+        @panic("committed exit without a restore entry");
+    const e = desc.exits[ei];
+    desc.fired[ei] +%= 1;
+    result.snapshot_id = e.snap;
+    result.runtime_error = 0;
+    const env: Env = .{ .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
+    for (desc.store_refs[e.stores_begin..][0..e.stores_len]) |si| applyStore(desc.stores[si], env);
+    for (desc.rows[e.rows_begin..][0..e.rows_len]) |r| {
+        if (r.src.place == .copy) {
+            tags[r.slot] = tags[r.src.aux];
+            payloads[r.slot] = payloads[r.src.aux];
+        } else {
+            tags[r.slot] = r.src.tag;
+            payloads[r.slot] = env.word(r.src);
+        }
+    }
+}
+
+/// What a source reads from.
+const Env = struct {
+    payloads: [*]u64,
+    desc: *const ExitRestoreDesc,
+    regs: *const ExitRegs,
+    spill: [*]const u64,
+
+    fn word(self: Env, s: RestoreSrc) u64 {
+        return switch (s.place) {
+            .reg => self.regs.gpr(s.aux),
+            .xmm => self.regs.xmm[s.aux - FIRST_SAVED_XMM],
+            .spill => self.spill[s.aux],
+            .payload => self.payloads[s.aux],
+            .konst => self.desc.konst[s.aux],
+            .copy => unreachable, // a row form, never an operand
+        };
+    }
+
+    fn val(self: Env, s: RestoreSrc) Value {
+        return .{ .tag = @enumFromInt(s.tag), .payload = .{ .bits = self.word(s) } };
+    }
+};
+
+/// One sunk store, exactly as the body's emitter would have written it
+/// (and as tier-1a's `applySunkStore` does).
+fn applyStore(st: RestoreStore, env: Env) void {
+    switch (st.op) {
+        .astore => {
+            const tbl = table.Table.fromHeader(@ptrFromInt(env.word(st.srcs[0])));
+            tbl.array.setInLane(@intCast(env.word(st.srcs[1])), env.val(st.srcs[2]));
+        },
+        .cell => {
+            // Tag and payload only, as `emitHStore` writes them: the padding
+            // bytes stay as they are.
+            const cell: *Value = @ptrFromInt(env.word(st.srcs[0]));
+            const v = env.val(st.srcs[1]);
+            cell.tag = v.tag;
+            cell.payload = v.payload;
+        },
+        .gstore => {
+            const tbl = table.Table.fromHeader(@ptrFromInt(env.word(st.srcs[0])));
+            const row: usize = @intCast(env.word(st.srcs[1]));
+            const col: usize = @intCast(@as(i64, @bitCast(env.word(st.srcs[2]))) - 1);
+            tbl.array.gridSet(row, col, env.val(st.srcs[3]));
+        },
+    }
+}
+
+/// A row before ordering: whether it reads the slab decides its group.
+fn readsSlab(s: RestoreSrc) bool {
+    return s.place == .copy or s.place == .payload;
+}
+
+const Builder = struct {
+    gpa: std.mem.Allocator,
+    t: *const Trace,
+    kinds: []const Kind,
+    alloc: *const Alloc,
+
+    exits: std.ArrayListUnmanaged(RestoreExit) = .empty,
+    rows: std.ArrayListUnmanaged(RestoreRow) = .empty,
+    store_refs: std.ArrayListUnmanaged(u32) = .empty,
+    stores: std.ArrayListUnmanaged(RestoreStore) = .empty,
+    konst: std.ArrayListUnmanaged(u64) = .empty,
+
+    /// The carried homes every exit writes unless its record names the slot.
+    carried: std.ArrayListUnmanaged(RestoreRow) = .empty,
+    /// The flush-store instructions, and per instruction the `stores` index
+    /// its descriptor got (`NO_STORE` until first used).
+    flush_stores: []u32 = &.{},
+    store_of: []u32 = &.{},
+    /// One exit's rows before ordering.
+    pending: std.ArrayListUnmanaged(RestoreRow) = .empty,
+    /// The slots the current exit's record names.
+    named: std.ArrayListUnmanaged(u32) = .empty,
+
+    const NO_STORE = std.math.maxInt(u32);
+
+    fn deinitScratch(self: *Builder) void {
+        self.carried.deinit(self.gpa);
+        if (self.flush_stores.len != 0) self.gpa.free(self.flush_stores);
+        if (self.store_of.len != 0) self.gpa.free(self.store_of);
+        self.pending.deinit(self.gpa);
+        self.named.deinit(self.gpa);
+    }
+
+    fn deinitOut(self: *Builder) void {
+        self.exits.deinit(self.gpa);
+        self.rows.deinit(self.gpa);
+        self.store_refs.deinit(self.gpa);
+        self.stores.deinit(self.gpa);
+        self.konst.deinit(self.gpa);
+    }
+
+    fn finish(self: *Builder) std.mem.Allocator.Error!*ExitRestoreDesc {
+        const d = self.gpa.create(ExitRestoreDesc) catch |e| {
+            self.deinitOut();
+            return e;
+        };
+        d.* = .{};
+        errdefer d.destroy(self.gpa);
+        d.exits = try self.exits.toOwnedSlice(self.gpa);
+        d.rows = try self.rows.toOwnedSlice(self.gpa);
+        d.store_refs = try self.store_refs.toOwnedSlice(self.gpa);
+        d.stores = try self.stores.toOwnedSlice(self.gpa);
+        d.konst = try self.konst.toOwnedSlice(self.gpa);
+        d.fired = try self.gpa.alloc(u64, d.exits.len);
+        @memset(d.fired, 0);
+        return d;
+    }
+
+    /// False when some exit cannot be restored natively.
+    fn run(self: *Builder) std.mem.Allocator.Error!bool {
+        const t = self.t;
+        const n = t.instrs.len;
+        if (!try self.collectCarried()) return false;
+        self.flush_stores = try exit_attach.flushStoreIndices(self.gpa, t);
+        self.store_of = try self.gpa.alloc(u32, n);
+        @memset(self.store_of, NO_STORE);
+        for (0..n) |gi| {
+            if (!committedExit(t, self.kinds, self.alloc, gi)) continue;
+            if (!try self.addExit(gi)) return false;
+        }
+        return true;
+    }
+
+    /// The carried writes the ordinary deopt flush performs
+    /// (`boundary.forEachExitWrite(.carried)`, what `deopt_exit` emits).
+    fn collectCarried(self: *Builder) std.mem.Allocator.Error!bool {
+        const Sink = struct {
+            b: *Builder,
+            ok: *bool,
+            pub fn write(s: @This(), w: boundary.Write) std.mem.Allocator.Error!void {
+                if (!s.ok.*) return;
+                if (w.kind == .boxed) {
+                    s.ok.* = false;
+                    return;
+                }
+                var src = (try s.b.placeSrc(w.place)) orelse {
+                    s.ok.* = false;
+                    return;
+                };
+                src.tag = boundary.flushTag(w.kind);
+                try s.b.carried.append(s.b.gpa, .{ .slot = w.slot, .src = src });
+            }
+        };
+        var ok = true;
+        try boundary.forEachExitWrite(self.t, self.kinds, self.alloc, .carried, 0, Sink{ .b = self, .ok = &ok });
+        return ok;
+    }
+
+    fn addExit(self: *Builder, gi: usize) std.mem.Allocator.Error!bool {
+        const t = self.t;
+        const ins = t.instrs[gi];
+        const si = ins.snap;
+        std.debug.assert(si != 0);
+        const rec = t.exit_snapshots[si - 1];
+        const snap_slots = t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len];
+
+        // 1. The stores of earlier bytecodes, in stream order.
+        const stores_begin: u32 = @intCast(self.store_refs.items.len);
+        for (self.flush_stores) |e32| {
+            const e: usize = e32;
+            if (!exit_attach.appliesAtExit(t, gi, e)) continue;
+            const idx = (try self.storeOf(e)) orelse return false;
+            if (!self.storeHeldAt(e, gi)) return false;
+            try self.store_refs.append(self.gpa, idx);
+        }
+
+        // 2. The record's slots.
+        self.pending.clearRetainingCapacity();
+        self.named.clearRetainingCapacity();
+        for (snap_slots) |ss| {
+            const ref: usize = ss.ref;
+            if (ref >= gi) return false; // `refsDefinedAt`: never for a valid record
+            const rins = t.instrs[ref];
+            if (rins.op == .konst) {
+                const v = t.consts[@intCast(rins.aux)];
+                const k = try self.pushKonst(v.payload.bits);
+                try self.named.append(self.gpa, ss.slot);
+                try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .konst, .tag = @intFromEnum(v.tag), .aux = k } });
+                continue;
+            }
+            if (rins.op == .slot_load) {
+                const sid = self.alloc.slot_id_of_ref[ref];
+                if (sid >= 0) {
+                    const s = self.alloc.slots[@intCast(sid)];
+                    if (s.slot == ss.slot and self.hasCarried(ss.slot)) {
+                        // The slot's own entry load: its iteration-entry value
+                        // is the carried home the carried row writes.
+                        continue;
+                    }
+                    if (s.class == .invariant) {
+                        // Nothing in the body writes an invariant slot, so its
+                        // slab holds the loaded value, tag and all.
+                        try self.named.append(self.gpa, ss.slot);
+                        if (s.slot == ss.slot) continue;
+                        try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .copy, .aux = s.slot } });
+                        continue;
+                    }
+                }
+            }
+            const r = exitloc.valueRow(t, self.kinds, self.alloc, ref);
+            if (!r.holdsAt(gi)) return false;
+            const fk = flushKind(r.kind) orelse return false;
+            var src = locSrc(r) orelse return false;
+            src.tag = boundary.flushTag(fk);
+            try self.named.append(self.gpa, ss.slot);
+            try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = src });
+        }
+        // The carried homes the record does not name come before its own
+        // slots (the record overrides; with distinct slots the order only
+        // matters for the slab-reading group below).
+        var carried_rows: usize = 0;
+        for (self.carried.items) |c| {
+            if (std.mem.indexOfScalar(u32, self.named.items, c.slot) != null) continue;
+            try self.pending.insert(self.gpa, carried_rows, c);
+            carried_rows += 1;
+        }
+
+        // Rows that read the slab first, so they see what the body left.
+        const rows_begin: u32 = @intCast(self.rows.items.len);
+        for (self.pending.items) |r| if (readsSlab(r.src)) try self.rows.append(self.gpa, r);
+        for (self.pending.items) |r| if (!readsSlab(r.src)) try self.rows.append(self.gpa, r);
+
+        try self.exits.append(self.gpa, .{
+            .exit_instr = @intCast(gi),
+            .snap = si,
+            .rows_begin = rows_begin,
+            .rows_len = @as(u32, @intCast(self.rows.items.len)) - rows_begin,
+            .stores_begin = stores_begin,
+            .stores_len = @as(u32, @intCast(self.store_refs.items.len)) - stores_begin,
+        });
+        return true;
+    }
+
+    fn hasCarried(self: *const Builder, slot: u16) bool {
+        for (self.carried.items) |c| if (c.slot == slot) return true;
+        return false;
+    }
+
+    fn pushKonst(self: *Builder, bits: u64) std.mem.Allocator.Error!u32 {
+        try self.konst.append(self.gpa, bits);
+        return @intCast(self.konst.items.len - 1);
+    }
+
+    /// The `stores` index of flush store `e`'s descriptor, built on first
+    /// use. Null when an operand has no place at all.
+    fn storeOf(self: *Builder, e: usize) std.mem.Allocator.Error!?u32 {
+        if (self.store_of[e] != NO_STORE) return self.store_of[e];
+        const t = self.t;
+        const ins = t.instrs[e];
+        var st: RestoreStore = .{ .op = undefined, .srcs = undefined };
+        for (&st.srcs) |*s| s.* = .{ .place = .konst, .aux = 0 };
+        switch (ins.op) {
+            .astore => {
+                const ar = t.instrs[ins.a];
+                st.op = .astore;
+                st.srcs[0] = (try self.operandSrc(ar.a, false)) orelse return null;
+                st.srcs[1] = (try self.operandSrc(ins.a, false)) orelse return null;
+                st.srcs[2] = (try self.operandSrc(ins.b, true)) orelse return null;
+            },
+            .hstore, .ustore => {
+                st.op = .cell;
+                st.srcs[0] = (try self.operandSrc(ins.a, false)) orelse return null;
+                st.srcs[1] = (try self.operandSrc(ins.b, true)) orelse return null;
+            },
+            .gstore => {
+                const gcell = t.instrs[ins.a];
+                const garow = t.instrs[gcell.a];
+                st.op = .gstore;
+                st.srcs[0] = (try self.operandSrc(garow.a, false)) orelse return null;
+                st.srcs[1] = (try self.operandSrc(gcell.a, false)) orelse return null;
+                st.srcs[2] = (try self.operandSrc(gcell.b, false)) orelse return null;
+                st.srcs[3] = (try self.operandSrc(ins.b, true)) orelse return null;
+            },
+            else => unreachable, // `appliesAtExit` admits only the four flush stores
+        }
+        try self.stores.append(self.gpa, st);
+        const idx: u32 = @intCast(self.stores.items.len - 1);
+        self.store_of[e] = idx;
+        return idx;
+    }
+
+    /// The operand refs of flush store `e`, as `storeOf` reads them.
+    fn storeRefs(t: *const Trace, e: usize, out: *[4]usize) []const usize {
+        const ins = t.instrs[e];
+        switch (ins.op) {
+            .astore => {
+                out.* = .{ t.instrs[ins.a].a, ins.a, ins.b, 0 };
+                return out[0..3];
+            },
+            .hstore, .ustore => {
+                out.* = .{ ins.a, ins.b, 0, 0 };
+                return out[0..2];
+            },
+            .gstore => {
+                const gcell = t.instrs[ins.a];
+                out.* = .{ t.instrs[gcell.a].a, gcell.a, gcell.b, ins.b };
+                return out[0..4];
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Whether every operand flush store `e` reads is held at exit `gi`.
+    fn storeHeldAt(self: *const Builder, e: usize, gi: usize) bool {
+        var buf: [4]usize = undefined;
+        for (storeRefs(self.t, e, &buf)) |ref| {
+            if (self.rebuilt(ref)) continue;
+            if (!exitloc.valueRow(self.t, self.kinds, self.alloc, ref).holdsAt(gi)) return false;
+        }
+        return true;
+    }
+
+    /// An operand the descriptor rebuilds rather than reads from the body:
+    /// a constant, a `uref`'s seed slot, a const-key `aref`'s index.
+    fn rebuilt(self: *const Builder, ref: usize) bool {
+        const op = self.t.instrs[ref].op;
+        return op == .konst or op == .uref or self.alloc.arefImm(ref) != null;
+    }
+
+    /// Where a store reads operand `ref`. A stored value (`is_value`) carries
+    /// the tag its kind boxes with; addresses, indices and tables carry 0.
+    fn operandSrc(self: *Builder, ref: usize, is_value: bool) std.mem.Allocator.Error!?RestoreSrc {
+        const t = self.t;
+        const ins = t.instrs[ref];
+        switch (ins.op) {
+            .konst => {
+                const v = t.consts[@intCast(ins.aux)];
+                const k = try self.pushKonst(v.payload.bits);
+                return .{ .place = .konst, .tag = if (is_value) @intFromEnum(v.tag) else 0, .aux = k };
+            },
+            // The seed slot the entry wrote the cell pointer to; no body
+            // code and no earlier restore step writes it.
+            .uref => return .{ .place = .payload, .aux = @intCast(ins.aux) },
+            else => {},
+        }
+        if (self.alloc.arefImm(ref)) |k| {
+            return .{ .place = .konst, .aux = try self.pushKonst(k) };
+        }
+        const r = exitloc.valueRow(t, self.kinds, self.alloc, ref);
+        var src = locSrc(r) orelse return null;
+        if (is_value) {
+            // The store emitters box by the IR value's own kind.
+            const fk = flushKind(r.ir_kind) orelse return null;
+            src.tag = boundary.flushTag(fk);
+        }
+        return src;
+    }
+
+    /// A carried home's `Place` as a source.
+    fn placeSrc(self: *Builder, p: Place) std.mem.Allocator.Error!?RestoreSrc {
+        return switch (p) {
+            .reg => |r| gprSrc(@intFromEnum(r)),
+            .xmm => |r| xmmSrc(@intFromEnum(r)),
+            .mem => |m| memSrc(m),
+            .imm => |v| .{ .place = .konst, .aux = try self.pushKonst(@bitCast(@as(i64, v))) },
+            .fk => |bits| .{ .place = .konst, .aux = try self.pushKonst(bits) },
+        };
+    }
+};
+
+/// An exit-location-map row's place as a source (no tag yet).
+fn locSrc(r: ExitLoc) ?RestoreSrc {
+    return switch (r.tag) {
+        .reg => gprSrc(r.payload),
+        .xmm => xmmSrc(r.payload),
+        .spill => .{ .place = .spill, .aux = r.payload / 8 },
+        .slab => .{ .place = .payload, .aux = r.payload },
+        // A row's `.konst` is the snapshot path's; it never reaches here.
+        .konst, .none => null,
+    };
+}
+
+fn gprSrc(reg: u32) ?RestoreSrc {
+    if (reg >= 16 or (SAVED_GPRS >> @intCast(reg)) & 1 == 0) return null;
+    return .{ .place = .reg, .aux = reg };
+}
+
+fn xmmSrc(reg: u32) ?RestoreSrc {
+    if (reg < FIRST_SAVED_XMM or reg >= 16) return null;
+    return .{ .place = .xmm, .aux = reg };
+}
+
+fn memSrc(m: Place.Mem) ?RestoreSrc {
+    if (m.disp < 0 or @rem(m.disp, 8) != 0) return null;
+    const cell: u32 = @intCast(@divExact(m.disp, 8));
+    return switch (m.base) {
+        .rsp => .{ .place = .spill, .aux = cell },
+        .rsi => .{ .place = .payload, .aux = cell },
+        else => null,
+    };
+}
+
+/// The kind a slot flush boxes a value with, or null when it cannot (the
+/// exit adapter's set: `.native` is a raw `*GcHeader` and boxes as a heap
+/// ref).
+fn flushKind(k: Kind) ?Kind {
+    return switch (k) {
+        .int, .bool, .float, .ptr, .heap, .func => k,
+        .native => .heap,
+        .none, .aref, .href, .boxed, .nil => null,
+    };
+}
+
+test {
+    _ = @import("nativegen_restore_test.zig");
+}

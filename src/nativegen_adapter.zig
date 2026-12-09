@@ -11,9 +11,11 @@
 //! The sequence, in the order tier-1a's materializer defines:
 //!   1. every sunk store of an EARLIER bytecode (`appliesAtExit`), in stream
 //!      order, through the body's own leaf emitters;
-//!   2. every carried home (the slab is stale for those; the ordinary exit's
-//!      `deopt_exit` writes the same homes);
-//!   3. the exit snapshot's slots, overriding step 2;
+//!   2. every carried home the snapshot does not restore from another value
+//!      (the slab is stale for those; the ordinary exit's `deopt_exit` writes
+//!      the same homes). Doc 89 §6.4: a slot the snapshot restores is left
+//!      to step 3, so its home need not hold anything at the exit;
+//!   3. the exit snapshot's slots;
 //!   4. `completed`, reason `.exit_side`, an `.exit_side` ledger row, the
 //!      final trace id, then `jmp` through the exit's exit-side cell in the
 //!      parent's `slots`: the runtime while unarmed, the child's
@@ -274,8 +276,13 @@ fn emitAdapter(
         }
     }
 
-    // 2. The carried homes (what `deopt_exit` writes).
+    // 2. The carried homes (what `deopt_exit` writes), except a slot the
+    // snapshot restores from another value (doc 89 §6.4): step 3 writes it,
+    // and the home need not hold anything there.
+    const s = t.exit_snapshots[si - 1];
+    const snap_slots = t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len];
     for (map.carried) |c| {
+        if (snapOverrides(snap_slots, c)) continue;
         const r = map.at(c.ref, gi) orelse return .at(.not_held, c.ref);
         const place = placeOf(r) orelse return .at(.not_held, c.ref);
         const k = flushKind(c.kind) orelse return .at(.kind, c.ref);
@@ -283,8 +290,6 @@ fn emitAdapter(
     }
 
     // 3. The exit snapshot's slots, which override step 2.
-    const s = t.exit_snapshots[si - 1];
-    const snap_slots = t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len];
     // 3a. An untyped load of a slot the body never writes, restoring ANOTHER
     // slot: a pass-through `move` the trace never typed (`local kidx = idx`
     // in nsieve-bit-fp's `for k` link trace). The source's slab is its entry
@@ -364,6 +369,15 @@ fn emitAdapter(
         try emit.emitSilentEpilogue(a, .exit_side, metadata_cell.?, shared_exit, trace_id);
     }
     return null;
+}
+
+/// Whether the snapshot restores carried slot `c.slot` from a value other
+/// than its own entry load (which step 2's home flush already writes).
+fn snapOverrides(snap_slots: []const SnapshotSlot, c: artifact.CarriedHome) bool {
+    for (snap_slots) |ss| {
+        if (ss.slot == c.slot) return ss.ref != c.ref;
+    }
+    return false;
 }
 
 /// Whether `ref` is the entry load of carried slot `slot` (its home is

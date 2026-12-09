@@ -292,7 +292,14 @@ pub fn forEachStoreRead(code: *const TraceCode, gi: usize, stores: []const u32, 
         sink.need(ins.b);
         switch (ins.op) {
             .astore => sink.need(code.instrs[ins.a].a),
-            .gstore => sink.need(code.instrs[code.instrs[ins.a].a].a),
+            .gstore => {
+                // `emitGStore` also raises the row's length from the row
+                // token (row0) and the column.
+                const gcell = code.instrs[ins.a];
+                sink.need(gcell.a);
+                sink.need(gcell.b);
+                sink.need(code.instrs[gcell.a].a);
+            },
             .hstore, .ustore => {},
             else => unreachable, // `appliesAtExit` admits only the four flush stores
         }

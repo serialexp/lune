@@ -742,6 +742,36 @@ fn extendExitSideLiveness(gpa: std.mem.Allocator, t: *const Trace, last_use: []u
     }
 }
 
+/// Doc 89 §6.2: whether body exit `i` of `t` restores its own exit record
+/// natively (`nativegen_restore`): the trace is committed, the exit names a
+/// record with work past the iteration start (`exitWork > 0`), and lowering
+/// emits the exit in the body. Every other exit of a committed trace is the
+/// ordinary entry-replay exit. The one predicate for liveness, lowering and
+/// the restore descriptor; they must agree, or a restore reads a recycled
+/// place.
+pub fn committedExit(t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, i: usize) bool {
+    if (t.deopt_mode != .committed) return false;
+    if (t.instrs[i].snap == 0 or exit_attach.exitWork(t, i) == 0) return false;
+    return opMayExitInBody(t, kinds, slots, slot_id_of_ref, i);
+}
+
+/// Doc 89 §6.2: keep every value a committed exit's restore reads live up to
+/// that exit, exactly as `extendExitSideLiveness` does for an attachable
+/// exit: the record's refs and the applied stores' operands. Must run before
+/// any allocation decision. Cost O(exits × (record + stores)).
+fn extendCommittedLiveness(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, last_use: []u32) std.mem.Allocator.Error!void {
+    if (t.deopt_mode != .committed) return;
+    const stores = try exit_attach.flushStoreIndices(gpa, t);
+    defer gpa.free(stores);
+    for (0..t.instrs.len) |gi| {
+        if (!committedExit(t, kinds, slots, slot_id_of_ref, gi)) continue;
+        const ext: ExitNeedExtender = .{ .t = t, .gi = gi, .last_use = last_use };
+        const s = t.exit_snapshots[t.instrs[gi].snap - 1];
+        for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| ext.need(ss.ref);
+        exit_attach.forEachStoreRead(t, gi, stores, ext);
+    }
+}
+
 const ExitNeedExtender = struct {
     t: *const Trace,
     gi: usize,
@@ -1389,6 +1419,9 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         }
     }
     if (opts.exit_side) try extendExitSideLiveness(gpa, t, last_use);
+    // Doc 89 §6.2: a committed exit's restore reads its record's refs and
+    // its applied stores' operands where the body left them.
+    try extendCommittedLiveness(gpa, t, kinds, slots.items, slot_id_of_ref, last_use);
 
     // --- allocation: pin slot homes, then linear-scan the transients ---
     const loc = try gpa.alloc(Loc, n);
@@ -2600,10 +2633,14 @@ const AbiEvict = struct {
     }
 };
 
-/// The first instruction that can exit through an exit snapshot, if any.
+/// The first instruction that can exit through an exit snapshot, if any: an
+/// attachable exit's boundary record, or (doc 89) a committed trace's exit
+/// naming its own record.
 pub fn firstExit(t: *const Trace) ?usize {
+    const committed = t.deopt_mode == .committed;
     for (0..t.instrs.len) |i| {
         if (t.exitSnapIdx(i) != null) return i;
+        if (committed and t.instrs[i].snap != 0 and trace_ir.isExitSiteOp(t.instrs[i].op)) return i;
     }
     return null;
 }
@@ -2829,6 +2866,9 @@ pub fn opMayExitInBody(
         .always => true,
         .int_lane => ins.ty == .int,
         .value_lane => ins.aux == VALUE_LANE,
+        .narrow_lane => layout.fitsGuardExits(ins.aux),
+        .truth_true => kinds[ins.a] == .nil or kinds[ins.a] == .bool,
+        .truth_false => kinds[ins.a] != .nil,
         .dyn_table => isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a),
         .inline_lane => isInlineGuardLane(kinds, slots, slot_id_of_ref, ins.a),
         .heap_operand => kinds[ins.a] == .heap,
@@ -2843,18 +2883,15 @@ pub fn opMayExitInBody(
 /// inventory): never, always, or only for the operand shape named. Split out
 /// so the op-level inventory can be checked against the IR's exit sites
 /// (doc 89: every op that can exit natively is a `trace_ir.isExitSiteOp`).
-pub const BodyExit = enum { never, always, int_lane, value_lane, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
+pub const BodyExit = enum { never, always, int_lane, value_lane, narrow_lane, truth_true, truth_false, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
 
 /// The op-level half of `opMayExitInBody`; see there.
 pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
     return switch (op) {
-        .guard_true,
-        .guard_false,
         .guard_bounds,
         .guard_present,
         .guard_absent,
         .guard_tostring,
-        .guard_fits,
         .guard_append,
         .int_of_float,
         .guard_step_up,
@@ -2940,6 +2977,14 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // A VALUE_LANE aload tag-checks TAG_HEAP and side-exits on mismatch;
         // scalar-lane aloads are exit-free (guard_present/guard_bounds dominate).
         .aload => .value_lane,
+        // Only a narrow int lane's range check exits; i64, f64 and bool
+        // lanes' `guard_fits` emits nothing (`layout.fitsGuardExits`).
+        .guard_fits => .narrow_lane,
+        // A truth test on a proven kind folds: a non-bool, non-nil value is
+        // always truthy, nil always falsy. Lowering's `.guard_true`/
+        // `.guard_false` arms emit an exit exactly where these say.
+        .guard_true => .truth_true,
+        .guard_false => .truth_false,
         // The dynamic (per-iteration) table checks side-exit; the `.ptr` forms
         // are prologue-hoisted / seed-validated and emit nothing in the body.
         .guard_table => .dyn_table,

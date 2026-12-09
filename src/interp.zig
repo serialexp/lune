@@ -8231,7 +8231,7 @@ pub const Vm = struct {
     /// exit of `ct` (see `consumeEntryResult`'s arm), returning the record's
     /// resume pc. Outlined: a cold path that must not perturb the codegen of
     /// the hot entry consumers it would otherwise inline into.
-    noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, result: trace_exec.ExecResult) u32 {
+    noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, result: trace_exec.ExecResult, ran_native: bool) u32 {
         std.debug.assert(ct.code.deopt_mode == .committed);
         std.debug.assert(result.exit_instr < ct.code.instrs.len);
         std.debug.assert(result.snapshot_id == ct.code.instrs[result.exit_instr].snap);
@@ -8244,8 +8244,16 @@ pub const Vm = struct {
         const done: usize = result.completed;
         self.trace.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} work={d}", .{ ct.id, result.exit_instr, result.snapshot_id, rec.resume_pc, done, work });
         self.trace.committed_exits +|= 1;
-        if (!trace.isLoopDoneGuardIndex(ct, result.exit_instr))
-            self.trace.noteTakenExit(ct, result.exit_instr, done, .tier1a_direct);
+        if (!trace.isLoopDoneGuardIndex(ct, result.exit_instr)) {
+            // The route of a direct run, as the ordinary exit arm picks it.
+            const route: trace.TraceState.ExitRoute = if (!ran_native)
+                .tier1a_direct
+            else if (self.trace.exitSideNative())
+                .native_direct
+            else
+                .legacy;
+            self.trace.noteTakenExit(ct, result.exit_instr, done, route);
+        }
         self.trace.onCommittedExitReceipt(ct, done, result.exit_instr, work);
         return @intCast(rec.resume_pc);
     }
@@ -8518,11 +8526,23 @@ pub const Vm = struct {
         // (`noteTakenExit`, which may make an attachable exit wanted, after
         // which doc 56's `.exit_side` flow above serves it), and its receipt
         // charges completed iterations plus the exit's work (§6.7).
-        // Phase 1: committed traces never compile natively, so only tier-1a
-        // produces the reason.
+        // Doc 89 §6.2 (Phase 2): natively, the page's exit tail appended
+        // its one `.committed` row and `restoreExit` wrote the record. A
+        // committed page arms only its exit adapters, whose children are
+        // `entry_replay`, and nothing arms into one until Phase 4: a
+        // committed row is always the first and only row of its ledger.
         if (result.exit_reason == .committed) {
-            std.debug.assert(!ran_native and final == ct);
-            const resume_pc = self.consumeCommittedExit(ct, proto, result);
+            std.debug.assert(final == ct);
+            if (ran_native) {
+                std.debug.assert(result.ledger_len == 1);
+                std.debug.assert(result.silent_active == 0);
+                std.debug.assert(result.pushed_frames == 0 and result.popped_frames == 0);
+                std.debug.assert(self.trace.ledger_scratch[0].kind == .committed);
+                std.debug.assert(self.trace.ledger_scratch[0].outcome == .normal);
+                std.debug.assert(self.trace.ledger_scratch[0].id == result.final_trace_id);
+                std.debug.assert(self.trace.ledger_scratch[0].exit == result.exit_instr);
+            }
+            const resume_pc = self.consumeCommittedExit(ct, proto, result, ran_native);
             wctx.dead.retire(&self.trace);
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = resume_pc };

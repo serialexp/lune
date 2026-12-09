@@ -1,6 +1,7 @@
 //! Doc 89 (committed exits): a trace whose every exit commits restores each
 //! exit's state at the exit's own resume pc instead of replaying the
-//! iteration from the anchor. Phase 1 runs committed traces on tier-1a only.
+//! iteration from the anchor. Phase 1 restores on tier-1a; Phase 2 adds the
+//! native restore (`nativegen_restore.restoreExit`).
 //! Every program here runs on the full ten-leg matrix with the switch on and
 //! must print exactly what tier 0 prints; the inspection proves the committed
 //! path actually fired (outputs alone cannot tell it from entry replay).
@@ -14,6 +15,9 @@ const ngalloc = @import("nativegen_alloc.zig");
 const exit_attach = @import("trace_exit_attach.zig");
 const traceser = @import("traceser.zig");
 const util = @import("interp_testutil.zig");
+const nativegen = @import("nativegen.zig");
+const trace_link = @import("trace_link.zig");
+const ArmKind = @import("trace.zig").ArmKind;
 const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
 
@@ -39,6 +43,39 @@ fn expectCommittedFired(vm: *Vm, mode: TraceMode) !void {
     try testing.expect(vm.trace.committed_exits > 0);
 }
 
+/// `expectCommittedFired`, and on the native leg some committed page
+/// restored an exit natively (`restoreExit`'s own counters): the leg's
+/// output then proves native restore parity with tier 0 and tier-1a.
+fn expectNativeRestored(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    var restores: u64 = 0;
+    for (vm.trace.registry.cache.items) |t| switch (t.native) {
+        .compiled => |*cc| if (cc.restore) |d| {
+            restores += d.firedTotal();
+        },
+        else => {},
+    };
+    try testing.expect(restores > 0);
+}
+
+/// `expectNativeRestored`, and some committed page also carries a doc 56
+/// adapter: the exit's first firings restore generically, and once it is
+/// hot its exit-side child binds and later firings take the adapter. Both
+/// write the state at `P` by the same rule (§6.2), and the output pins both.
+fn expectRestoredAndAdapted(vm: *Vm, mode: TraceMode) !void {
+    try expectNativeRestored(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    var adapters: usize = 0;
+    for (vm.trace.registry.cache.items) |t| switch (t.native) {
+        .compiled => |*cc| if (t.code.deopt_mode == .committed) {
+            adapters += cc.exit_adapters.items.len;
+        },
+        else => {},
+    };
+    try testing.expect(adapters > 0);
+}
+
 test "doc 89: a branch exit after carried work resumes at the branch target" {
     // The recorded shape takes the else branch; every fifth iteration exits
     // at the branch guard with `c = c + 1` already done. A committed exit
@@ -52,7 +89,7 @@ test "doc 89: a branch exit after carried work resumes at the branch target" {
         \\  c = c + 2
         \\end
         \\print(s, c)
-    , "27090\t900\n", .{ .committed_exits = true, .inspect = expectCommittedFired });
+    , "27090\t900\n", .{ .committed_exits = true, .inspect = expectNativeRestored });
 }
 
 test "doc 89: a committed exit past a sunk store applies that store first" {
@@ -67,7 +104,7 @@ test "doc 89: a committed exit past a sunk store applies that store first" {
         \\  if i % 3 == 0 then s = s + t[1] else s = s - 1 end
         \\end
         \\print(s, t[1])
-    , "1530000\t45150.5\n", .{ .committed_exits = true, .inspect = expectCommittedFired });
+    , "1530000\t45150.5\n", .{ .committed_exits = true, .inspect = expectNativeRestored });
 }
 
 test "doc 89: a type guard failing mid-iteration resumes at its own bytecode" {
@@ -82,7 +119,7 @@ test "doc 89: a type guard failing mid-iteration resumes at its own bytecode" {
         \\  s = s + x
         \\end
         \\print(s, x)
-    , "30379\t1.5\n", .{ .committed_exits = true, .inspect = expectCommittedFired });
+    , "30379\t1.5\n", .{ .committed_exits = true, .inspect = expectNativeRestored });
 }
 
 test "doc 89: a numeric for's loop exit resumes past the loop with the final control value" {
@@ -95,7 +132,7 @@ test "doc 89: a numeric for's loop exit resumes past the loop with the final con
         \\  for i = 1, j do s = s + i * j end
         \\end
         \\print(s)
-    , "112840\n", .{ .committed_exits = true, .inspect = expectCommittedFired });
+    , "112840\n", .{ .committed_exits = true, .inspect = expectNativeRestored });
 }
 
 test "doc 89: a linked burst ends before a committed inner root" {
@@ -128,6 +165,194 @@ test "doc 89: a linked burst ends before a committed inner root" {
         \\end
         \\print(s)
     , "16\n", .{ .committed_exits = true, .hotloop = 56, .inspect = Inspect.run });
+}
+
+// --- Phase 2: native generic restore (§6.2, §6.11) -------------------------
+// Each program prints every value a restore writes, so a wrong slot on any
+// leg changes the output. The native leg must have restored generically and
+// through a doc 56 adapter on the committed page (`expectRestoredAndAdapted`).
+
+test "doc 89 §6.2: native restore writes float, bool and int values from registers" {
+    // `f` is a carried float (an XMM home), `b` a carried bool, `c` an int;
+    // the branch exit after their updates restores all three mid-iteration.
+    try expectProgramTuned(
+        \\local f, b, c, s = 0.25, false, 0, 0
+        \\for i = 1, 300 do
+        \\  f = f * 1.5 - c
+        \\  b = not b
+        \\  c = c + 3
+        \\  if i % 7 == 0 then s = s + (b and 1 or 2) + f else s = s - 1 end
+        \\end
+        \\print(s, f, b, c)
+    , "-7.363096043322426e+52\t-7.896153517292121e+53\tfalse\t900\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.2: native restore names a constant and copies an untyped pass-through" {
+    // `k = name` moves a string the trace never types (an invariant slot);
+    // the record restores `k` by copying `name`'s slab tag and payload, and
+    // `z` from the constant pool.
+    try expectProgramTuned(
+        \\local name = "abc"
+        \\local s, z, k = 0, 0, nil
+        \\for i = 1, 300 do
+        \\  k = name
+        \\  z = 7
+        \\  s = s + i
+        \\  if i % 4 == 0 then s = s + #k + z else s = s - 1 end
+        \\end
+        \\print(s, z, k)
+    , "45675\t7\tabc\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.2: native restore applies a pending hash-field store" {
+    try expectProgramTuned(
+        \\local t = {x = 0}
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  t.x = t.x + i
+        \\  if i % 5 == 0 then s = s + t.x else s = s - 1 end
+        \\end
+        \\print(s, t.x)
+    , "926960\t45150\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.2: native restore applies a pending integer array store" {
+    try expectProgramTuned(
+        \\local t = {1, 2, 3, 4}
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  t[2] = t[2] + i
+        \\  t[(i % 4) + 1] = i
+        \\  if i % 3 == 0 then s = s + t[2] else s = s - t[1] end
+        \\end
+        \\print(s, t[1], t[2], t[3], t[4])
+    , "7998\t300\t1194\t298\t299\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.2: native restore applies a pending closed-upvalue store" {
+    try expectProgramTuned(
+        \\local function make()
+        \\  local total = 0
+        \\  return function(n)
+        \\    local s = 0
+        \\    for i = 1, n do
+        \\      total = total + i
+        \\      if i % 6 == 0 then s = s + total else s = s - 1 end
+        \\    end
+        \\    return s, total
+        \\  end
+        \\end
+        \\local f = make()
+        \\print(f(300))
+    , "776225\t45150\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.2: native restore applies a pending grid store" {
+    // The store writes the cell from a carried value only (a load-then-store
+    // of the same cell aborts recording with `store_after_load`).
+    try expectProgramTuned(
+        \\local m = {}
+        \\for i = 1, 8 do m[i] = {1, 2, 3, 4, 5, 6, 7, 8} end
+        \\local s = 0
+        \\for r = 1, 400 do
+        \\  local i = r % 8 + 1
+        \\  for j = 1, 8 do
+        \\    m[i][j] = s % 97 + j
+        \\    if j % 3 == 0 then s = s + m[i][j] else s = s - 1 end
+        \\  end
+        \\end
+        \\print(s, m[1][1], m[8][8])
+    , "43692\t12\t20\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.2: native restore reads spilled values under register pressure" {
+    // Twenty carried locals outnumber the allocatable registers, so some
+    // homes and transients live in spill cells at the exit.
+    try expectProgramTuned(
+        \\local a, b, c, d, e, f, g, h, p, q = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+        \\local k, l, m, n, o, u, v, w, x, y = 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  a = a + 1; b = b + 2; c = c + 3; d = d + 4; e = e + 5
+        \\  f = f + 6; g = g + 7; h = h + 8; p = p + 9; q = q + 10
+        \\  k = k + a; l = l + b; m = m + c; n = n + d; o = o + e
+        \\  u = u + f; v = v + g; w = w + h; x = x + p; y = y + q
+        \\  if i % 9 == 0 then s = s + a + k + y else s = s - 1 end
+        \\end
+        \\print(s, a, b, c, d, e, f, g, h, p, q)
+        \\print(k, l, m, n, o, u, v, w, x, y)
+    , "5660619\t300\t601\t902\t1203\t1504\t1805\t2106\t2407\t2708\t3009\n" ++
+        "45160\t90611\t136062\t181513\t226964\t272415\t317866\t363317\t408768\t454219\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
+}
+
+test "doc 89 §6.13: a committed page's exit adapter is armed and fuses into its child" {
+    // An adapter leaves the slab coherent at `P` and enters its child there:
+    // a P-entry arm, so a committed parent arms it and its hops skip the
+    // dispatcher. The child is `entry_replay`, so the fused ledger is the
+    // adapter's row and then the child's own rows.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try expectRestoredAndAdapted(vm, mode);
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            // Cumulative: a link can be gone from the live set by the time
+            // the run ends. The program has one loop, so these are the
+            // committed page's.
+            const ts = &vm.trace;
+            testing.expect(ts.exit_side_arms > 0 and ts.exit_side_fused > 0) catch |e| {
+                std.debug.print("exit side: binds={d} hops={d} arms={d} fused={d} disarms={d}\n", .{ ts.exit_side_binds, ts.exit_side_hops, ts.exit_side_arms, ts.exit_side_fused, ts.exit_side_disarms });
+                return e;
+            };
+        }
+    };
+    try expectProgramTuned(
+        \\local t = {0.5}
+        \\local s = 0
+        \\for i = 1, 3000 do
+        \\  t[1] = t[1] + i
+        \\  if i % 3 == 0 then s = s + t[1] else s = s - 1 end
+        \\end
+        \\print(s, t[1])
+    , "1503000000\t4501500.5\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
+
+test "doc 89 §6.13: a committed page takes no arm that enters at the anchor" {
+    // The arm funnel refuses every anchor-entry kind with a committed source
+    // or child; frame transitions (`ret_cont`, `call_head`) and a committed
+    // page's exit adapter (`expectRestoredAndAdapted`) are P-entry arms.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try expectNativeRestored(vm, mode);
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            const cache = vm.trace.registry.cache.items;
+            var checked: usize = 0;
+            for (cache) |p| {
+                if (p.code.deopt_mode != .committed or p.native != .compiled) continue;
+                for (cache) |c| {
+                    if (c.native != .compiled) continue;
+                    const kinds = [_]ArmKind{ .ordinary_guard, .sibling_handoff, .region_bridge, .link_terminal };
+                    // `arm` refuses before writing anything, so probing it
+                    // leaves every slot as the run left it.
+                    for (0..p.code.instrs.len) |ei| for (kinds) |kind| {
+                        try testing.expect(!try trace_link.armNativeLink(&vm.trace, p, @intCast(ei), c, kind));
+                        checked += 1;
+                    };
+                    for (0..c.code.instrs.len) |ei| for (kinds) |kind| {
+                        try testing.expect(!try trace_link.armNativeLink(&vm.trace, c, @intCast(ei), p, kind));
+                    };
+                }
+            }
+            try testing.expect(checked > 0);
+        }
+    };
+    try expectProgramTuned(
+        \\local s, c = 0, 0
+        \\for i = 1, 300 do
+        \\  c = c + 1
+        \\  if i % 5 == 0 then s = s + c else s = s - 1 end
+        \\  c = c + 2
+        \\end
+        \\print(s, c)
+    , "27090\t900\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
 
 test "doc 89: with the switch off no trace is committed and no exit names a record" {

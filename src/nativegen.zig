@@ -231,9 +231,9 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // notion of the run-once/steady split), and a valid in-range one-based
     // snapshot on every op that can take a precise exit. `tset` is reserved
     // (finalize traps it); proveKinds rejects it below via its `else` arm.
-    // Doc 89 Phase 1: a committed trace's exits restore through `restoreExit`
-    // (Phase 2); until then it runs on tier-1a only.
-    if (t.deopt_mode == .committed) return null;
+    // Doc 89 §6.2: a committed trace's exits restore through the arena's
+    // shared restore trampoline, so only a frameless page can carry them.
+    if (t.deopt_mode == .committed and arena == null) return null;
     if (t.deopt_mode == .precise) {
         if (terminal != .loop and
             !(terminal == .terminal and trace_code.anchorKind(t.anchor.pc) != .loop))
@@ -301,6 +301,17 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     var exit_view = alloc.exitView(gpa) catch return null;
     defer if (exit_view) |v| gpa.free(v.loc);
     const xalloc: *const Alloc = if (exit_view) |*v| v else &alloc;
+    // Doc 89 §6.2: a committed page's restore descriptor, resolved from the
+    // finished allocation before `lower` bakes its address. A state the
+    // descriptor cannot name sends the trace to tier-1a, which restores the
+    // same records from its own values.
+    const restore_desc: ?*artifact.ExitRestoreDesc = if (t.deopt_mode == .committed)
+        (ngrestore.build(gpa, t, kinds, xalloc) catch return null)
+    else
+        null;
+    var keep_restore = false;
+    defer if (!keep_restore) if (restore_desc) |d| d.destroy(gpa);
+    var restore_tail: ?RestoreTail = null;
 
     // Doc 22 §A.1b/§B.4: the page-owned seed plan. Needs the slot classes
     // (carried-heap discrimination), so it runs after `analyze`. `null` ⇒ more
@@ -389,6 +400,10 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         const tr = ar.ensureTrampoline() catch return null;
         shared_exit = tr.shared_exit;
         tramp_entry = tr.entry;
+        if (restore_desc) |d| restore_tail = .{
+            .desc = d,
+            .trampoline = ar.ensureRestoreTrampoline(@intFromPtr(&ngrestore.restoreExit)) catch return null,
+        };
         const slot_count = n + NATIVE_TRANSITION_SLOTS + exit_side_cells.len + @intFromBool(t.isGlue());
         // Five trailing cells are first-class physical links: four keyed
         // return-continuation targets and one continuation-to-head target.
@@ -466,7 +481,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
 
     var asm_buf = x64.Assembler.init(gpa);
     defer asm_buf.deinit();
-    const entry_stubs = lower(gpa, t, trace_id, kinds, &alloc, xalloc, &asm_buf, shared_exit, slots, ret_cont_keys, link_hit_counters, slot_rowless_ok, metadata_cells, silent_emissions, exit_side_cells, seed_ctx, seed_plan, heap) catch |e| {
+    const entry_stubs = lower(gpa, t, trace_id, kinds, &alloc, xalloc, &asm_buf, shared_exit, slots, ret_cont_keys, link_hit_counters, slot_rowless_ok, metadata_cells, silent_emissions, exit_side_cells, seed_ctx, seed_plan, heap, restore_tail) catch |e| {
         if (comptime jitdbg.enabled) dbg_lower_error = e;
         if (metadata_cells.len > 0) gpa.free(metadata_cells);
         if (slots.len > 0) gpa.free(slots);
@@ -596,6 +611,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // applies to edges touching a glue trace.
     const page_facts = if (t.isGlue()) null else factbuild.build(gpa, t, kinds, xalloc);
     keep_exit_side_cells = true;
+    keep_restore = true;
     keep_ret_cont_keys = true;
     keep_link_hit_counters = true;
     keep_slot_rowless_ok = true;
@@ -627,8 +643,16 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         .exit_side_metadata_cells = exit_side_metadata_cells,
         .glue_caller_next_slot = glue_caller_next_slot,
         .glue_prologue_fail = glue_prologue_fail,
+        .restore = restore_desc,
     };
 }
+
+/// Doc 89 §6.2: what a committed page's exit tail bakes — its restore
+/// descriptor and the arena's restore trampoline.
+const RestoreTail = struct {
+    desc: *const artifact.ExitRestoreDesc,
+    trampoline: usize,
+};
 
 // ---------------------------------------------------------------------------
 // Kind proving / admission lives in `nativegen_prove.zig` (file-split
@@ -713,6 +737,8 @@ const computeSeedPlan = ngalloc.computeSeedPlan;
 
 const emit = @import("nativegen_emit.zig");
 const boundary = @import("nativegen_boundary.zig");
+const ngrestore = @import("nativegen_restore.zig");
+const exit_attach = @import("trace_exit_attach.zig");
 pub const factbuild = @import("nativegen_factbuild.zig");
 pub const slab_facts = @import("nativegen_facts.zig");
 const placeToReg = emit.placeToReg;
@@ -928,7 +954,7 @@ fn emitPreciseSnapshotFlush(a: *x64.Assembler, t: *const Trace, kinds: []const K
 /// head reads values through `xalloc` (`Alloc.exitView`, or `alloc` itself). Loop-carried/invariant slots live in registers
 /// across iterations (loaded + type-guarded once in the prologue); `regs[]` is written
 /// only on a side-exit (the single snapshot) or for write-only slots at the back-edge.
-fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const Kind, alloc: *const Alloc, xalloc: *const Alloc, a: *x64.Assembler, shared_exit: ?usize, slots: []usize, ret_cont_keys: []u32, link_hit_counters: []artifact.LinkHitCounter, slot_rowless_ok: []u8, metadata_cells: []usize, silent_emissions: []?SilentSiteEmission, exit_side_cells: []usize, seed_ctx: ?*const NativeSeedCtx, seed_plan: SeedPlan, heap: ?*gc.Heap) !EntryStubs {
+fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const Kind, alloc: *const Alloc, xalloc: *const Alloc, a: *x64.Assembler, shared_exit: ?usize, slots: []usize, ret_cont_keys: []u32, link_hit_counters: []artifact.LinkHitCounter, slot_rowless_ok: []u8, metadata_cells: []usize, silent_emissions: []?SilentSiteEmission, exit_side_cells: []usize, seed_ctx: ?*const NativeSeedCtx, seed_plan: SeedPlan, heap: ?*gc.Heap, restore_tail: ?RestoreTail) !EntryStubs {
     const exit_labels = try gpa.alloc(?x64.Label, t.instrs.len);
     defer gpa.free(exit_labels);
     @memset(exit_labels, null);
@@ -2411,16 +2437,15 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // that no longer fits must drop back to tier-1a (which then widens). i64
             // holds every int → no check. The compare clobbers only rax (scratch).
             .guard_fits => {
-                if (ins.aux == F64_LANE) {
-                    // f64-lane guard_fits is a tier-1a-only soundness guard: every
-                    // 8-byte bit pattern is a valid double and the lane never narrows,
-                    // so there is nothing to range-check. The value is already proven
-                    // `.float` in proveKinds. (The oracle, which runs the raw trace,
-                    // still re-checks `fits` — but native f64 stores can never widen.)
-                } else if (ins.aux == BOOL_LANE) {
-                    // Bool-lane guard_fits is a tier-1a-only soundness guard; the
-                    // value is already proven `.bool` in proveKinds, so there is
-                    // nothing to range-check here.
+                // `layout.fitsGuardExits` is the inventory twin of this arm
+                // (`opMayExitInBody`): only a narrow int lane emits an exit.
+                // The f64 and bool lanes' guard_fits is a tier-1a-only
+                // soundness guard: every 8-byte pattern is a valid double and
+                // the lane never narrows, and a bool is proven `.bool` in
+                // proveKinds. (The oracle, which runs the raw trace, still
+                // re-checks `fits`.) i64 holds every int.
+                if (!layout.fitsGuardExits(ins.aux)) {
+                    std.debug.assert(ins.aux == F64_LANE or ins.aux == BOOL_LANE or ins.aux == I64_LANE);
                 } else if (ins.aux == U8_LANE) {
                     // u8 lane: range-check against the *unsigned-byte* bounds
                     // `[0,255]` (NOT the i8 `[-128,127]` the width-1 signed lane
@@ -2434,25 +2459,23 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     try jccNativeExit(a, exit_labels, i, .g); // value > 255 → side-exit (widen)
                 } else {
                     const w = intLaneWidth(ins.aux);
-                    if (w < 8) {
-                        const lo: i32 = switch (w) {
-                            1 => std.math.minInt(i8),
-                            2 => std.math.minInt(i16),
-                            4 => std.math.minInt(i32),
-                            else => unreachable,
-                        };
-                        const hi: i32 = switch (w) {
-                            1 => std.math.maxInt(i8),
-                            2 => std.math.maxInt(i16),
-                            4 => std.math.maxInt(i32),
-                            else => unreachable,
-                        };
-                        try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
-                        try a.cmpRegImm32(.rax, lo);
-                        try jccNativeExit(a, exit_labels, i, .l); // value < lane min → side-exit (signed)
-                        try a.cmpRegImm32(.rax, hi);
-                        try jccNativeExit(a, exit_labels, i, .g); // value > lane max → side-exit (signed)
-                    }
+                    const lo: i32 = switch (w) {
+                        1 => std.math.minInt(i8),
+                        2 => std.math.minInt(i16),
+                        4 => std.math.minInt(i32),
+                        else => unreachable,
+                    };
+                    const hi: i32 = switch (w) {
+                        1 => std.math.maxInt(i8),
+                        2 => std.math.maxInt(i16),
+                        4 => std.math.maxInt(i32),
+                        else => unreachable,
+                    };
+                    try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
+                    try a.cmpRegImm32(.rax, lo);
+                    try jccNativeExit(a, exit_labels, i, .l); // value < lane min → side-exit (signed)
+                    try a.cmpRegImm32(.rax, hi);
+                    try jccNativeExit(a, exit_labels, i, .g); // value > lane max → side-exit (signed)
                 }
             },
             // --- lane-aware array write path (B3 bool / B4b int) -----------------
@@ -2710,6 +2733,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             .gstore => {
                 try emitGStore(a, t, alloc, ins, i);
             },
+            // The kind cases below are `ngalloc.bodyExitShape`'s
+            // `.truth_true`/`.truth_false`: change both together.
             .guard_true => switch (kinds[ins.a]) {
                 .nil => try jmpNativeExit(a, exit_labels, i),
                 // Every non-bool proven value is statically truthy (only
@@ -3235,8 +3260,21 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // — that slot is EXCLUSIVELY the linked exit (P-C option (b) invariant) — so it
     // resolves directly to `shared_exit`.
     var linked_loop_done_ok = true;
+    // Doc 89 §6.2: a committed page's exits with work past the iteration
+    // start share one tail into the restore trampoline. The linked
+    // loop-done branch is not emitted on a committed page (doc 89 Phase 4
+    // owns its committed form), so no linked loop-done chain may target it.
+    const committed_tail: ?x64.Label = if (restore_tail != null) try a.label() else null;
+    var committed_stubs: usize = 0;
+    if (t.deopt_mode == .committed) linked_loop_done_ok = false;
     for (exit_labels, 0..) |maybe_l, ei| {
         if (maybe_l) |l| {
+            // Home coalescing orders in-place carried updates after every
+            // exit `opMayExitInBody` names, and the allocator extends
+            // snapshot-ref liveness only to those (`analyzeInner`): an exit
+            // outside it could commit a partial iteration or read recycled
+            // homes.
+            std.debug.assert(opMayExitInBody(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
             a.bind(l);
             try emit.emitAbiRestore(a, xalloc);
             try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), @intCast(ei));
@@ -3261,10 +3299,6 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             //                picks its tail on `runtime_error`.
             if (precise) {
                 const pins = t.instrs[ei];
-                // Every exit that materializes a snapshot must be in the
-                // inventory the allocator extended snapshot-ref liveness for
-                // (`analyzeInner`), or the flush reads recycled homes.
-                std.debug.assert(pins.snap == 0 or opMayExitInBody(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
                 const pre_effect_branch = isPrecisePreEffectBranchExit(t, ei);
                 if (pins.snap == 0) {
                     std.debug.assert(pins.op == .guard_gc);
@@ -3337,6 +3371,17 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.jmpMem(.rax, 0);
                 a.bind(ordinary);
             }
+            // Doc 89 §6.2: a committed exit restores its record and returns
+            // to the runtime. Every exit lowering emits is in
+            // `opMayExitInBody`'s inventory, so each one with work past the
+            // iteration start has a descriptor entry.
+            if (t.deopt_mode == .committed and t.instrs[ei].snap != 0 and exit_attach.exitWork(t, ei) > 0) {
+                std.debug.assert(ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
+                std.debug.assert(restore_tail.?.desc.find(@intCast(ei)) != null);
+                committed_stubs += 1;
+                try a.jmp(committed_tail.?);
+                continue;
+            }
             if (isNumericForLoopDoneGuard(t, ei)) {
                 // [doc 30 §6 named coupling] Only emit the linked branch when the
                 // snapshot walk can commit EVERY sunk store below the guard — a
@@ -3352,7 +3397,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // (the φ snapshot would commit entry-class state). Mode-0-always:
                 // ordinary deopt through `deopt_exit`, which carries the peeled
                 // flush semantics.
-                if (t.linkedLoopDoneEmitted(ei)) {
+                if (t.deopt_mode != .committed and t.linkedLoopDoneEmitted(ei)) {
                     try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "linked_loop_done"), 0);
                     try a.jcc(.ne, try nativeLinkedLoopDoneLabel(a, linked_loop_done_labels, ei));
                 } else linked_loop_done_ok = false;
@@ -3431,6 +3476,32 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try emitSilentSite(a, silent_emissions, metadata_cells, ei, .deopt);
             try a.jmp(deopt_exit);
         }
+    }
+
+    // Doc 89 §6.2: the committed exit tail. The stub reloaded the ABI
+    // registers and wrote `exit_instr`; the body's values are still in
+    // their places. Stamp `completed`, the reason, the terminal ledger row
+    // and the final id, then hand the descriptor (rax) to the restore
+    // trampoline, which saves the allocatable registers, runs
+    // `restoreExit` and leaves through `shared_exit`.
+    if (committed_tail) |l| {
+        const rt = restore_tail.?;
+        // One stub per descriptor entry: `opMayExitInBody` is exactly the
+        // set of ops lowering emits an exit for, so a descriptor entry with
+        // no stub means the inventory drifted.
+        if (std.debug.runtime_safety and committed_stubs != rt.desc.exits.len) {
+            for (rt.desc.exits) |e| if (exit_labels[e.exit_instr] == null)
+                std.debug.panic("committed exit %{d} ({s}) has a restore entry but no stub: opMayExitInBody drifted from lowering", .{ e.exit_instr, @tagName(t.instrs[e.exit_instr].op) });
+            unreachable;
+        }
+        a.bind(l);
+        try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
+        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intFromEnum(trace_exec.ExitReason.committed));
+        try emitLedgerAppend(a, trace_id, .committed);
+        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "final_trace_id"), @bitCast(trace_id));
+        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(rt.desc))));
+        try a.movRegImm64(.rcx, @bitCast(@as(u64, rt.trampoline)));
+        try a.jmpReg(.rcx);
     }
 
     // LINKED_LOOP_DONE_EXIT: only used by `runLinkedLoopDone`. The ordinary native

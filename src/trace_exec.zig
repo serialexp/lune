@@ -312,6 +312,14 @@ pub const LedgerKind = enum(u32) {
     /// reason `.normal`). Always terminal and never a chain source: the stub
     /// returns to `shared_exit`, never through a slot.
     interrupt = 13,
+    /// Doc 89 §6.2 (Phase 2): a committed trace's exit with work past the
+    /// iteration start (`exitWork > 0`). `restoreExit` applied the exit's
+    /// sunk stores and wrote its record, so the slab is the tier-0 state at
+    /// the record's resume pc, mid-iteration (`reason = .committed`,
+    /// `snapshot_id` = the record). Always terminal in Phase 2: a committed
+    /// page takes no arm that enters at an anchor, and nothing chains into
+    /// one until Phase 4.
+    committed = 14,
 
     /// Whether a row of this kind proves the burst COMMITTED guest work at
     /// that exit, independent of the `cum` back-edge counter. `cum` counts
@@ -334,6 +342,8 @@ pub const LedgerKind = enum(u32) {
             .call_push,
             // The interrupted iteration is committed forward up to `P`.
             .exit_side,
+            // Only an exit with work past the iteration start commits.
+            .committed,
             => true,
             .deopt,
             .prologue_fail,

@@ -1817,6 +1817,9 @@ pub fn rowSilentKind(kind: trace_exec.LedgerKind) ?nativegen.SilentSiteKind {
         // Doc 77: the interrupt stub returns to `shared_exit` through no
         // slot, so there is no exit branch to patch.
         .interrupt => null,
+        // Doc 89 §6.2: a committed exit's tail jumps to the restore
+        // trampoline through no slot — there is no exit branch to patch.
+        .committed => null,
         // Doc 56 Phase 6: an exit adapter's row (its site is on the
         // adapter's page).
         .exit_side => .exit_side,
@@ -2769,12 +2772,17 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // native, and `.compiled` is required above), but the doc mandates the
     // predicate at the arm boundary explicitly. Doc 89 Phase 1: a committed
     // page (loop anchors only) is refused the same way until Phase 4 gives
-    // its exits link consumers.
+    // its exits link consumers. Doc 89 §6.13 (Phase 2): an exit adapter is
+    // a P-entry target, so a committed parent may arm one. Its child is
+    // `entry_replay` (`exitSideTarget` and the commit verdict both refuse
+    // the others), so a fused burst out of a committed page meets no
+    // committed row past its seed.
     if (parent.code.deopt_mode != .entry_replay or child.code.deopt_mode != .entry_replay) {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,
             .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
                 (parent.code.deopt_mode != .precise or nativegen.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
+            .exit_side => parent.code.deopt_mode == .committed and child.code.deopt_mode == .entry_replay,
             else => false,
         };
         if (!one_shot_frame_ok) return false;

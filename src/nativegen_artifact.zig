@@ -571,6 +571,170 @@ pub const ExitLocMap = struct {
     }
 };
 
+/// Doc 89 §6.2 (Phase 2): where `restoreExit` reads one native word at a
+/// committed exit. Every place is resolved at compile time
+/// (`nativegen_restore.build`), so nothing scans IR when an exit fires.
+pub const RestorePlace = enum(u8) {
+    /// An allocatable GPR, saved by the restore trampoline (`aux` = its
+    /// `x64.Reg` number).
+    reg,
+    /// An allocatable XMM register, saved by the trampoline (`aux` = its
+    /// number, 2..15).
+    xmm,
+    /// A body spill cell (`aux` = the cell index, `[rsp + aux*8]`).
+    spill,
+    /// A slab payload cell (`aux` = the slot): a prologue-only home moved
+    /// to its own cell, or a `uref`'s seed slot.
+    payload,
+    /// A word from the descriptor's constant pool (`aux` = its index).
+    konst,
+    /// Copy slot `aux`'s tag and payload as they are (a snapshot row whose
+    /// value is an untyped load of an invariant slot, doc 56's step 3a).
+    copy,
+};
+
+/// One source: a place plus the tag the value is boxed with when written
+/// to the slab or stored as a `Value` (`boundary.flushTag` of its kind, or
+/// the constant's own tag). Operands that are not values (a table, an
+/// index, a cell pointer) carry tag 0, which nothing reads.
+pub const RestoreSrc = extern struct {
+    place: RestorePlace,
+    tag: u8 = 0,
+    _pad: u16 = 0,
+    aux: u32,
+};
+
+/// One slab write of a committed exit: `slot` gets `src`.
+pub const RestoreRow = extern struct {
+    slot: u32,
+    src: RestoreSrc,
+};
+
+/// The sunk store kinds a committed exit applies (`appliesAtExit`).
+pub const RestoreStoreOp = enum(u8) {
+    /// `srcs` = table, 0-based index, value.
+    astore,
+    /// `srcs` = the value cell's address, value (an `hstore`'s `href` or a
+    /// `ustore`'s `uref`).
+    cell,
+    /// `srcs` = table, 0-based row, 1-based column, value.
+    gstore,
+};
+
+/// One sunk store a committed exit applies before its rows.
+pub const RestoreStore = extern struct {
+    op: RestoreStoreOp,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    srcs: [4]RestoreSrc,
+};
+
+/// One committed exit: its exit record and the spans of its stores
+/// (`ExitRestoreDesc.store_refs`) and rows. Rows run in order; the rows
+/// that read the slab come first (`nativegen_restore.build`).
+pub const RestoreExit = extern struct {
+    exit_instr: u32,
+    snap: u32,
+    rows_begin: u32,
+    rows_len: u32,
+    stores_begin: u32,
+    stores_len: u32,
+};
+
+/// Doc 89 §6.2 (Phase 2): what `restoreExit` needs to make the slab the
+/// tier-0 state at a committed exit's resume pc. Heap-allocated before
+/// `lower` bakes its address into the page's exit tail, owned by the
+/// `CompiledTrace` and freed with it.
+pub const ExitRestoreDesc = struct {
+    /// Sorted by `exit_instr`.
+    exits: []RestoreExit = &.{},
+    rows: []RestoreRow = &.{},
+    /// Indices into `stores`, one span per exit.
+    store_refs: []u32 = &.{},
+    stores: []RestoreStore = &.{},
+    konst: []u64 = &.{},
+    /// How many times each exit restored, parallel to `exits`. Counted by
+    /// `restoreExit` itself (doc 89 Phase 0's per-kind firing counts).
+    /// Diagnostic only: nothing tiers on it.
+    fired: []u64 = &.{},
+
+    pub fn destroy(self: *ExitRestoreDesc, gpa: std.mem.Allocator) void {
+        gpa.free(self.fired);
+        gpa.free(self.exits);
+        gpa.free(self.rows);
+        gpa.free(self.store_refs);
+        gpa.free(self.stores);
+        gpa.free(self.konst);
+        gpa.destroy(self);
+    }
+
+    /// The entry of exit `exit_instr`, or null when it does not commit.
+    pub fn find(self: *const ExitRestoreDesc, exit_instr: u32) ?*const RestoreExit {
+        return &self.exits[self.indexOf(exit_instr) orelse return null];
+    }
+
+    /// The index in `exits` of exit `exit_instr`, or null when it does not
+    /// commit.
+    pub fn indexOf(self: *const ExitRestoreDesc, exit_instr: u32) ?usize {
+        var lo: usize = 0;
+        var hi: usize = self.exits.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const e = self.exits[mid].exit_instr;
+            if (e == exit_instr) return mid;
+            if (e < exit_instr) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    pub fn bytes(self: *const ExitRestoreDesc) usize {
+        return self.exits.len * @sizeOf(RestoreExit) + self.rows.len * @sizeOf(RestoreRow) +
+            self.store_refs.len * @sizeOf(u32) + self.stores.len * @sizeOf(RestoreStore) +
+            self.konst.len * @sizeOf(u64) + self.fired.len * @sizeOf(u64);
+    }
+
+    /// Restores across every exit of the page.
+    pub fn firedTotal(self: *const ExitRestoreDesc) u64 {
+        var n: u64 = 0;
+        for (self.fired) |f| n +|= f;
+        return n;
+    }
+};
+
+/// Doc 89 §6.2: the registers the restore trampoline saves, in its push
+/// order (`nativegen_mcode.ensureRestoreTrampoline`): the fourteen
+/// allocatable XMMs (low 64 bits) at the lowest addresses, then the nine
+/// allocatable GPRs, the last one pushed first.
+pub const ExitRegs = extern struct {
+    /// xmm2 .. xmm15.
+    xmm: [14]u64,
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbp: u64,
+
+    /// The saved value of GPR number `reg`. Only allocatable registers are
+    /// saved; `nativegen_restore.build` never names another.
+    pub fn gpr(self: *const ExitRegs, reg: u32) u64 {
+        return switch (reg) {
+            5 => self.rbp,
+            8 => self.r8,
+            9 => self.r9,
+            10 => self.r10,
+            11 => self.r11,
+            12 => self.r12,
+            13 => self.r13,
+            14 => self.r14,
+            15 => self.r15,
+            else => unreachable,
+        };
+    }
+};
+
 /// A compiled trace: an executable page whose entry is
 /// `fn(tags: [*]u8, payloads: [*]u64, result: *NativeResult) callconv(.c) void` —
 /// the SoA register file's two base pointers (tags in rdi, payloads in rsi), plus
@@ -722,6 +886,10 @@ pub const CompiledTrace = struct {
     /// P1, so nothing may target a proven entry from these yet. Owned; freed
     /// in `deinit`.
     facts: ?slab_facts.PageFacts = null,
+    /// Doc 89 §6.2 (Phase 2): a committed page's restore descriptor, whose
+    /// address its exit tail bakes. Null on every other page. Owned; freed
+    /// in `deinit`.
+    restore: ?*ExitRestoreDesc = null,
 
     pub const EntryFn = fn ([*]u8, [*]u64, *NativeResult) callconv(.c) void;
     /// The shared frameless trampoline's C-ABI type: SoA lanes + result out-param,
@@ -963,6 +1131,11 @@ pub const CompiledTrace = struct {
                     (term_kind == .precise_error));
                 if (term_kind == .precise_deopt or term_kind == .precise_error)
                     std.debug.assert(result.snapshot_id >= 1);
+                // Doc 89 §6.2: a committed exit's tail stamps `.committed`,
+                // appends its own kind, and `restoreExit` stamps the record.
+                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.committed)) ==
+                    (term_kind == .committed));
+                if (term_kind == .committed) std.debug.assert(result.snapshot_id >= 1);
                 // Doc 56 Phases 4–5: the exit adapter stamps `.exit_side`
                 // then appends its own kind; it resets the reason to
                 // `.normal` only when it jumps into an armed child, so the
@@ -1039,6 +1212,7 @@ pub const CompiledTrace = struct {
         if (self.exit_side_metadata_cells.len > 0) self.gpa.free(self.exit_side_metadata_cells);
         for (self.exit_adapters.items) |*ad| ad.deinit();
         self.exit_adapters.deinit(self.gpa);
+        if (self.restore) |d| d.destroy(self.gpa);
         self.* = undefined;
     }
 

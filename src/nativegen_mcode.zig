@@ -179,6 +179,10 @@ pub const McodeArena = struct {
     /// until first use.
     trampoline_entry: ?usize = null,
     trampoline_exit: ?usize = null,
+    /// Doc 89 §6.2: the shared restore trampoline every committed exit tail
+    /// jumps to (`ensureRestoreTrampoline`). Permanent like the trampoline
+    /// above; `null` until the first committed compile.
+    restore_trampoline: ?usize = null,
 
     pub fn init(gpa: std.mem.Allocator) McodeArena {
         return .{ .gpa = gpa };
@@ -233,6 +237,63 @@ pub const McodeArena = struct {
         self.trampoline_exit = base + a.labels.items[exit_lbl.id].?;
         return .{ .entry = base, .shared_exit = self.trampoline_exit.? };
     }
+
+    /// Doc 89 §6.2: lazily emit (once) and return the shared restore
+    /// trampoline. A committed exit tail enters it by `jmp` with the page's
+    /// `ExitRestoreDesc` in rax, the body's frame at rsp (`rsp % 16 == 8`)
+    /// and the ABI registers reloaded (rdi = tags, rsi = payloads, rdx =
+    /// result). It saves the allocatable GPRs (rbp, r8–r15) and XMMs
+    /// (xmm2–xmm15) in `ExitRegs` order, calls `restore_fn`
+    /// (`nativegen_restore.restoreExit`: tags, payloads, result, desc, regs,
+    /// spill), drops the save area and jumps to `shared_exit`, which tears
+    /// down the frame the main trampoline built. Ensures the main trampoline
+    /// first. `restore_fn` is the same for every caller, so the first one
+    /// wins.
+    pub fn ensureRestoreTrampoline(self: *McodeArena, restore_fn: usize) (MapError || std.mem.Allocator.Error)!usize {
+        if (self.restore_trampoline) |r| return r;
+        const tr = try self.ensureTrampoline();
+
+        var a = x64.Assembler.init(self.gpa);
+        defer a.deinit();
+        // Nine pushes (72 B) take rsp % 16 from 8 to 0; the 112-byte XMM area
+        // keeps it there for the call. The last push is the lowest GPR word,
+        // so memory reads xmm2..15, r15, r14, …, r8, rbp (`ExitRegs`).
+        try a.push(.rbp);
+        try a.push(.r8);
+        try a.push(.r9);
+        try a.push(.r10);
+        try a.push(.r11);
+        try a.push(.r12);
+        try a.push(.r13);
+        try a.push(.r14);
+        try a.push(.r15);
+        try a.subRegImm32(.rsp, XMM_SAVE_BYTES);
+        inline for (2..16) |x| {
+            try a.movsdMemReg(.rsp, @intCast((x - 2) * 8), @enumFromInt(x));
+        }
+        try a.movRegReg(.rcx, .rax); // desc
+        try a.movRegReg(.r8, .rsp); // regs
+        try a.movRegReg(.r9, .rsp);
+        try a.addRegImm32(.r9, RESTORE_FRAME_BYTES); // spill = the body's rsp
+        try a.movRegImm64(.rax, @bitCast(@as(u64, restore_fn)));
+        try a.callReg(.rax);
+        try a.addRegImm32(.rsp, RESTORE_FRAME_BYTES);
+        try a.movRegImm64(.rax, @bitCast(@as(u64, tr.shared_exit)));
+        try a.jmpReg(.rax);
+        try a.resolve();
+
+        // Permanent like the main trampoline: never freed, address stable.
+        const page = try self.alloc(a.code.items);
+        const base = @intFromPtr(page.code.ptr);
+        self.restore_trampoline = base;
+        return base;
+    }
+
+    /// The restore trampoline's XMM save area (xmm2..xmm15, 8 bytes each).
+    pub const XMM_SAVE_BYTES: i32 = 14 * 8;
+    /// Everything the restore trampoline puts below the body's frame: the
+    /// XMM area plus nine saved GPRs (`nativegen_restore.FRAME_BYTES`).
+    pub const RESTORE_FRAME_BYTES: i32 = XMM_SAVE_BYTES + 9 * 8;
 
     pub fn deinit(self: *McodeArena) void {
         if (comptime is_x64_linux) {

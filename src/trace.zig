@@ -5395,6 +5395,20 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
                 any_commit_refused = true;
             }
             try w.writeAll(if (any_commit_refused) "\n" else " none\n");
+            // Doc 89 §6.2: the native restores, from the live pages' own
+            // counters (a retired page's are gone with it).
+            var pages: usize = 0;
+            var restores: u64 = 0;
+            var desc_bytes: usize = 0;
+            for (ts.registry.cache.items) |t| switch (t.native) {
+                .compiled => |*cc| if (cc.restore) |d| {
+                    pages += 1;
+                    restores +|= d.firedTotal();
+                    desc_bytes += d.bytes();
+                },
+                else => {},
+            };
+            try w.print("    committed native:     pages={d} restores={d} desc bytes={d}\n", .{ pages, restores, desc_bytes });
         }
         // Doc 56 Phase 3: the tier-1a exit-side path.
         try w.print("    exit side:            wants={d} records={d} binds={d} (by chain {d}) giveups={d} hops={d} chained={d} retries={d} miss-giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_chain_binds, ts.exit_side_giveups, ts.exit_side_hops, ts.exit_side_chains, ts.exit_side_retries, ts.exit_side_miss_giveups });

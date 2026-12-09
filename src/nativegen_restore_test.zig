@@ -1,0 +1,117 @@
+//! Doc 89 §6.2 (Phase 2): `restoreExit` over hand-built descriptors. The
+//! compile-time half (`build`) and the native trampoline are pinned end to
+//! end by the committed-exit parity tests (`interp_committed_test.zig`).
+
+const std = @import("std");
+const testing = std.testing;
+const value = @import("value.zig");
+const layout = @import("nativegen_layout.zig");
+const artifact = @import("nativegen_artifact.zig");
+const restore = @import("nativegen_restore.zig");
+
+const Value = value.Value;
+const NativeResult = artifact.NativeResult;
+const ExitRestoreDesc = artifact.ExitRestoreDesc;
+const ExitRegs = artifact.ExitRegs;
+const RestoreRow = artifact.RestoreRow;
+const RestoreExit = artifact.RestoreExit;
+const RestoreStore = artifact.RestoreStore;
+
+fn zeroRegs() ExitRegs {
+    return std.mem.zeroes(ExitRegs);
+}
+
+test "restoreExit writes every place kind and stamps the record" {
+    var tags: [8]u8 = @splat(layout.TAG_NIL);
+    var payloads: [8]u64 = @splat(0);
+    // Slot 6 holds an invariant entry value the copy row reads.
+    tags[6] = layout.TAG_BOOL;
+    payloads[6] = 1;
+    // Slot 7 is a slab-resident value (a prologue-only home).
+    tags[7] = layout.TAG_INT;
+    payloads[7] = 77;
+
+    var regs = zeroRegs();
+    regs.r12 = 12;
+    regs.rbp = 5;
+    regs.xmm[3] = @bitCast(@as(f64, 2.5)); // xmm5
+    const spill = [_]u64{ 100, 101, 102 };
+    var konst = [_]u64{@bitCast(@as(i64, -3))};
+
+    var rows = [_]RestoreRow{
+        .{ .slot = 0, .src = .{ .place = .copy, .aux = 6 } },
+        .{ .slot = 1, .src = .{ .place = .payload, .tag = layout.TAG_INT, .aux = 7 } },
+        .{ .slot = 2, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 12 } },
+        .{ .slot = 3, .src = .{ .place = .xmm, .tag = layout.TAG_FLOAT, .aux = 5 } },
+        .{ .slot = 4, .src = .{ .place = .spill, .tag = layout.TAG_INT, .aux = 2 } },
+        .{ .slot = 5, .src = .{ .place = .konst, .tag = layout.TAG_INT, .aux = 0 } },
+        // Overwrites the slot the slab-reading rows already read.
+        .{ .slot = 7, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 5 } },
+    };
+    var exits = [_]RestoreExit{
+        .{ .exit_instr = 3, .snap = 1, .rows_begin = 0, .rows_len = 0, .stores_begin = 0, .stores_len = 0 },
+        .{ .exit_instr = 9, .snap = 4, .rows_begin = 0, .rows_len = rows.len, .stores_begin = 0, .stores_len = 0 },
+    };
+    var fired = [_]u64{ 0, 0 };
+    const desc: ExitRestoreDesc = .{ .exits = &exits, .rows = &rows, .konst = &konst, .fired = &fired };
+
+    var result = std.mem.zeroes(NativeResult);
+    result.exit_instr = 9;
+    result.runtime_error = 0xdead;
+    restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
+
+    try testing.expectEqual(@as(u32, 4), result.snapshot_id);
+    try testing.expectEqualSlices(u64, &.{ 0, 1 }, &fired);
+    try testing.expectEqual(@as(u32, 0), result.runtime_error);
+    try testing.expectEqual(layout.TAG_BOOL, tags[0]);
+    try testing.expectEqual(@as(u64, 1), payloads[0]);
+    try testing.expectEqual(@as(u64, 77), payloads[1]);
+    try testing.expectEqual(@as(u64, 12), payloads[2]);
+    try testing.expectEqual(layout.TAG_FLOAT, tags[3]);
+    try testing.expectEqual(@as(f64, 2.5), @as(f64, @bitCast(payloads[3])));
+    try testing.expectEqual(@as(u64, 102), payloads[4]);
+    try testing.expectEqual(@as(i64, -3), @as(i64, @bitCast(payloads[5])));
+    try testing.expectEqual(@as(u64, 5), payloads[7]);
+}
+
+test "restoreExit applies a cell store before its rows, tag and payload only" {
+    var tags: [2]u8 = @splat(layout.TAG_NIL);
+    var payloads: [2]u64 = @splat(0);
+    var cell: Value = Value.int(1);
+    // The store's address is a seed slot's payload; a later row overwrites
+    // that slot, which must not disturb the store.
+    payloads[1] = @intFromPtr(&cell);
+    var regs = zeroRegs();
+    regs.r9 = 42;
+    var stores = [_]RestoreStore{.{ .op = .cell, .srcs = .{
+        .{ .place = .payload, .aux = 1 },
+        .{ .place = .reg, .tag = layout.TAG_INT, .aux = 9 },
+        .{ .place = .konst, .aux = 0 },
+        .{ .place = .konst, .aux = 0 },
+    } }};
+    var store_refs = [_]u32{0};
+    var rows = [_]RestoreRow{.{ .slot = 1, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 9 } }};
+    var exits = [_]RestoreExit{.{ .exit_instr = 2, .snap = 1, .rows_begin = 0, .rows_len = 1, .stores_begin = 0, .stores_len = 1 }};
+    var fired = [_]u64{0};
+    const desc: ExitRestoreDesc = .{ .exits = &exits, .rows = &rows, .store_refs = &store_refs, .stores = &stores, .fired = &fired };
+    var result = std.mem.zeroes(NativeResult);
+    result.exit_instr = 2;
+    const spill = [_]u64{0};
+    restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
+    try testing.expect(cell.isInt());
+    try testing.expectEqual(@as(i64, 42), cell.asInt());
+    try testing.expectEqual(@as(u64, 42), payloads[1]);
+}
+
+test "ExitRestoreDesc.find is a binary search over exit_instr" {
+    var exits = [_]RestoreExit{
+        .{ .exit_instr = 1, .snap = 1, .rows_begin = 0, .rows_len = 0, .stores_begin = 0, .stores_len = 0 },
+        .{ .exit_instr = 5, .snap = 2, .rows_begin = 0, .rows_len = 0, .stores_begin = 0, .stores_len = 0 },
+        .{ .exit_instr = 8, .snap = 3, .rows_begin = 0, .rows_len = 0, .stores_begin = 0, .stores_len = 0 },
+    };
+    const desc: ExitRestoreDesc = .{ .exits = &exits };
+    try testing.expectEqual(@as(u32, 2), desc.find(5).?.snap);
+    try testing.expectEqual(@as(u32, 3), desc.find(8).?.snap);
+    try testing.expect(desc.find(4) == null);
+    try testing.expect(desc.find(9) == null);
+}

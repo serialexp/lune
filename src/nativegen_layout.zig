@@ -263,6 +263,15 @@ pub fn intLaneWidth(aux: i32) u8 {
     return if (aux == I8_LANE or aux == U8_LANE) 1 else if (aux == I16_LANE) 2 else if (aux == I32_LANE) 4 else if (aux == I64_LANE) 8 else unreachable;
 }
 
+/// Does native lowering range-check a `guard_fits` on lane `aux` (and so
+/// side-exit in the body)? Only the narrow int lanes (i8/i16/i32/u8) can
+/// overflow: i64 holds every int, and the f64 and bool lanes are proven by
+/// kind, so their `guard_fits` is a tier-1a-only guard that emits nothing.
+/// Shared by the lowering and `opMayExitInBody`'s inventory.
+pub fn fitsGuardExits(aux: i32) bool {
+    return laneKind(aux) == .int and intLaneWidth(aux) < 8;
+}
+
 /// True when SSA ref `r` is a `.konst` whose value statically fits the lane named
 /// by `aux`. A *constant* int-lane array store needs no runtime `guard_fits`: the
 /// recorder only emits the store when the value fit the lane (`recArraySet`'s

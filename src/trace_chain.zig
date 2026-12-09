@@ -2103,6 +2103,9 @@ pub fn replayLedgerFrom(
             // Doc 45 D6: precise exits are always terminal — never armed,
             // never fused, never chain members.
             .precise_deopt, .precise_error => @panic("replayLedger: precise row in a chain ledger"),
+            // Doc 89 §6.2: a committed exit returns to the runtime through no
+            // slot, and nothing chains into a committed page until Phase 4.
+            .committed => @panic("replayLedger: committed row in a chain ledger"),
             // Doc 77: the laps the back-edge committed before it saw the
             // request, like a deopt's.
             .interrupt => local,
@@ -2189,6 +2192,9 @@ pub fn replayLedgerFrom(
             // Doc 45 D6: precise exits are always terminal and never armed —
             // this row kind cannot reach a chain ledger.
             .precise_deopt, .precise_error => @panic("replayLedger: precise row in a chain ledger"),
+            // Doc 89 §6.2: a committed exit is terminal and a committed page
+            // is never a chain member until Phase 4.
+            .committed => @panic("replayLedger: committed row in a chain ledger"),
             .exit_side => {
                 // Doc 56 Phase 5: an exit adapter made the slab coherent at
                 // the exit's resume pc `P`, wrote this row, and then jumped
