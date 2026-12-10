@@ -717,7 +717,11 @@ its old contract, so no trace ever mixes the two.
   past `hotexit + tryside` (mutation-checked against the commit-time
   DONE latch). The `tryside`-th attempt's `local + 1` needs no test of its
   own: both `.exit_side` consumers charge it without reading the state.
-  Still open from the accounting list: silent emission, and a
+  From the route list, indirect firings never give a wanted own-record
+  exit up and one direct firing after many does not either
+  (`expectIndirectNeverStrikes`, mutation-checked against `noteTakenExit`
+  counting every route as an attempt); the rest of the route list needs
+  admission. Still open from the accounting list: silent emission, and a
   productive exit-side cycle through an own-record exit promoting to
   silent.
 - [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The

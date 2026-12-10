@@ -1182,3 +1182,41 @@ test "doc 89 §6.15 item 5: a budget exit keeps §6.7's charge on every committe
     inline for (.{ CommittedConsumer.direct, .ledger, .glue }) |c|
         try expectProgramTuned(budget_exit_src, "18893\t4000\t3999\n", .{ .committed_exits = true, .inspect = expectBudgetKeepsCommittedCharge(c) });
 }
+
+/// Doc 89 §6.15 item 4 (review round 11): with the exit's adapter
+/// published, only a firing that could take it is an attempt. Committed
+/// firings on every consumer and runs of the resume action never strike,
+/// however many, and one direct firing after them spends one attempt
+/// without giving the exit up. Without an adapter (tier 1a) the consumers
+/// still never strike; the resume action's runs do (the round-11 tests).
+fn expectIndirectNeverStrikes(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+    const t = found.t;
+    const e = found.e;
+    t.exit_counts[e] = ts.config.hotexit - 1;
+    _ = try firedForward(vm, .direct, t, e, 0);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    const published = switch (t.native) {
+        .compiled => |*cc| cc.exitSidePublished(e),
+        else => false,
+    };
+    if (mode == .record_execute_native and nativegen.is_x64_linux) try testing.expect(published);
+
+    const consumers = [_]CommittedConsumer{ .direct, .ledger, .glue };
+    for (0..@as(usize, ts.config.tryside) * 4) |k| {
+        _ = try firedForward(vm, consumers[k % 3], t, e, k % 3);
+        if (published) try testing.expect(ts.chargeResumeAttempt(t, e));
+        try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+        try testing.expectEqual(@as(u8, 0), t.exit_side_attempts[e]);
+    }
+    if (!published) return;
+    ts.noteTakenExit(t, e, 1, .native_direct);
+    try testing.expectEqual(@as(u8, 1), t.exit_side_attempts[e]);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+}
+
+test "doc 89 §6.15 item 4: indirect firings never give a wanted own-record exit up" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectIndirectNeverStrikes });
+}
