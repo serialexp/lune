@@ -721,9 +721,17 @@ its old contract, so no trace ever mixes the two.
   exit up and one direct firing after many does not either
   (`expectIndirectNeverStrikes`, mutation-checked against `noteTakenExit`
   counting every route as an attempt); the rest of the route list needs
-  admission. Still open from the accounting list: silent emission, and a
-  productive exit-side cycle through an own-record exit promoting to
-  silent.
+  admission. A productive exit-side cycle through an own-record exit
+  (the armed edge asserted `usesOwnRecord`) promotes to silent and runs
+  silent hops. Failure paths, all with an entry_replay continuation
+  bound to a committed parent's own-record exit (binding needs no
+  admission): the child refusing its entry after the adapter jumped in
+  (disarmed, slab coherent at `P` on every leg, gc-stress included), and
+  rowed bursts yielding at `LEDGER_CAP` on the child's `.link` after an
+  adapter hop. Still open: silent emission's barren run, the
+  `linked_completed` clause of the promotion test, a silent prefix
+  ending in the exit, a seed decline, retiring either end,
+  replacement at `P`, and the execution-log replay parity leg.
 - [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
   committed loop-done leaves `loop_done_linked` for the exit side (Shape
   A glue included), and `.link` continuations are admitted in the same

@@ -1220,3 +1220,103 @@ fn expectIndirectNeverStrikes(vm: *Vm, mode: TraceMode) !void {
 test "doc 89 §6.15 item 4: indirect firings never give a wanted own-record exit up" {
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectIndirectNeverStrikes });
 }
+
+/// On the native leg a bound continuation refused its entry after its
+/// committed parent's own-record exit jumped into it, and the arm came
+/// down (`drainPendingExitSideDisarm`).
+fn expectOwnRecordChildRefused(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    try testing.expect(vm.trace.exit_side_disarms > 0);
+    var served: usize = 0;
+    for (vm.trace.registry.cache.items) |t| {
+        if (t.code.deopt_mode != .committed) continue;
+        for (t.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e < t.exit_side.len and t.exitSideAt(e) != .none and trace_link.ownRecordExit(t, e)) served += 1;
+        }
+    }
+    try testing.expect(served > 0);
+}
+
+test "doc 89 §6.15 failure path: a bound child refusing its entry leaves the slab coherent at P" {
+    // `x` changes type between outer passes and only the continuation at
+    // `P` reads it, so the committed parent's armed own-record exit jumps
+    // into a child whose entry guard fails. Its prologue failure rolls back
+    // to `P` (the parent's record), and tier 0 finishes the iteration: the
+    // output on every leg, the gc-stress legs included, proves the slab
+    // and its collector mask were coherent there.
+    try expectProgramTuned(
+        \\local s, c, x = 0, 0, 1
+        \\for j = 1, 3 do
+        \\  if j == 2 then x = 0.5 end
+        \\  if j == 3 then x = 2 end
+        \\  for i = 1, 3000 do
+        \\    c = c + i
+        \\    if i % 4 == 0 then
+        \\      c = 0
+        \\      if x < 1 then s = s + 2 else s = s + 1 end
+        \\    else
+        \\      s = s + c
+        \\    end
+        \\  end
+        \\end
+        \\print(s, c)
+    , "20248500\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordChildRefused });
+}
+
+/// The armed exit-side link whose parent is a committed trace and whose
+/// exit attaches from its own record, or null.
+fn ownRecordExitSideArm(vm: *Vm) ?trace_mod.NativeLink {
+    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+        if (l.kind != .exit_side or l.parent.code.deopt_mode != .committed) continue;
+        if (exit_attach.usesOwnRecord(&l.parent.code, l.slot_index)) return l;
+    }
+    return null;
+}
+
+/// A loop whose own-record branch exit is bound to a continuation at `P`
+/// that links back: the cycle parent exit → child → `.link` → parent.
+const own_record_cycle_src =
+    \\local s, c = 0, 0
+    \\for i = 1, 3000 do
+    \\  c = c + i
+    \\  if i % 4 == 0 then
+    \\    c = 0
+    \\    s = s + 1
+    \\  else
+    \\    s = s + c
+    \\  end
+    \\end
+    \\print(s, c)
+;
+
+fn expectOwnRecordCycleSilent(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    _ = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
+    try testing.expect(vm.trace.registry.native_physical.silent_promotions > 0);
+    try testing.expect(vm.trace.silent_hops_total > 0);
+}
+
+fn expectOwnRecordCycleRowed(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    _ = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
+    try testing.expectEqual(@as(u64, 0), vm.trace.silent_hops_total);
+    try testing.expect(vm.trace.exit_side_fused > trace_exec.LEDGER_CAP);
+}
+
+test "doc 89 §6.15: a productive exit-side cycle through an own-record exit promotes to silent" {
+    // The cycle's region is armable and its exit-side edge is the committed
+    // parent's own-record exit, not a merged one; the silent set runs it.
+    try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordCycleSilent });
+}
+
+test "doc 89 §6.15 failure path: rowed bursts through an own-record exit yield at the ledger cap coherently" {
+    // Without silent promotion every burst of the cycle writes rows and
+    // stops at `LEDGER_CAP`: row 31 is the child's `.link` right after an
+    // adapter hop (a jit-debug run of this leg showed 540 such yields), and
+    // each resumes tier 0 on a coherent slab.
+    try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .silent_promotion = false, .inspect = expectOwnRecordCycleRowed });
+}
