@@ -1350,3 +1350,132 @@ test "doc 89 §6.15 item 5: silent emission credits a zero-lap own-record exit-s
         \\print(s, c)
     , "167169000\t0\n", .{ .committed_exits = true, .inspect = expectZeroLapCycleNotBarren });
 }
+
+/// What one run of `replay_src` leaves: its output, its effect log, and the
+/// tiering decisions an effect-log replay must reproduce.
+const TierRun = struct {
+    out: [128]u8 = undefined,
+    out_len: usize = 0,
+    log: []interp.Effect = &.{},
+    traces: usize = 0,
+    committed_exits: u64 = 0,
+    binds: u64 = 0,
+    hops: u64 = 0,
+    native_hops: u64 = 0,
+    silent_hops: u64 = 0,
+    own_record_served: usize = 0,
+
+    fn deinit(self: *TierRun, gpa: std.mem.Allocator) void {
+        gpa.free(self.log);
+    }
+
+    fn output(self: *const TierRun) []const u8 {
+        return self.out[0..self.out_len];
+    }
+};
+
+const FixedSeed = struct {
+    value: u64,
+    fn seed(ctx: *anyopaque) u64 {
+        const self: *FixedSeed = @ptrCast(@alignCast(ctx));
+        return self.value;
+    }
+};
+
+/// The modulus comes from the seed, so the run's branch pattern, and with
+/// it every tiering decision, is a function of the effect log.
+const replay_src =
+    \\math.randomseed()
+    \\local k = math.random(3, 5)
+    \\local s, c = 0, 0
+    \\for i = 1, 3000 do
+    \\  c = c + i
+    \\  if i % k == 0 then
+    \\    c = 0
+    \\    s = s + 1
+    \\  else
+    \\    s = s + c
+    \\  end
+    \\end
+    \\print(k, s, c)
+;
+
+fn tierRun(gpa: std.mem.Allocator, effect: interp.EffectMode, preload: []const interp.Effect, seed: ?*FixedSeed, native: bool, stress: bool) !TierRun {
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    const compiler = @import("compiler.zig");
+    const io = @import("io.zig");
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, replay_src, &diags);
+    defer tree.deinit();
+
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var run: TierRun = .{};
+    var sink = io.Writer.fixed(&run.out);
+    vm.out = &sink;
+    vm.heap.setGcStress(stress);
+    vm.trace.config.enabled = true;
+    vm.trace.config.execute = true;
+    vm.trace.config.optimize = true;
+    vm.trace.config.native_codegen = native;
+    vm.trace.config.hotloop = 4;
+    vm.trace.config.committed_exits = true;
+    vm.effect_mode = effect;
+    if (seed) |s| vm.random_seed_source = .{ .ctx = s, .seed = &FixedSeed.seed };
+    if (preload.len > 0) try vm.effect_log.entries.appendSlice(gpa, preload);
+
+    var chunk = try compiler.compile(gpa, vm.heap, replay_src, tree.root, &diags);
+    defer chunk.deinit();
+    _ = try vm.run(chunk.proto);
+
+    const ts = &vm.trace;
+    run.out_len = sink.buffered().len;
+    run.log = try gpa.dupe(interp.Effect, vm.effect_log.entries.items);
+    run.traces = ts.registry.cache.items.len;
+    run.committed_exits = ts.committed_exits;
+    run.binds = ts.exit_side_binds;
+    run.hops = ts.exit_side_hops;
+    run.native_hops = ts.exit_side_native_hops;
+    run.silent_hops = ts.silent_hops_total;
+    for (ts.registry.cache.items) |t| {
+        if (t.code.deopt_mode != .committed) continue;
+        for (t.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e < t.exit_side.len and t.exitSideAt(e) == .attached and trace_link.ownRecordExit(t, e)) run.own_record_served += 1;
+        }
+    }
+    return run;
+}
+
+test "doc 89 §6.15 parity: an effect-log replay of a run that binds an own-record exit tiers identically" {
+    // Deterministic replay (doc 02): feeding a run's effect log back must
+    // reproduce its output and every tiering decision, here a committed
+    // parent's own-record exit bound to a continuation and its hops.
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |native| {
+        if (native and !nativegen.is_x64_linux) continue;
+        for ([_]bool{ false, true }) |stress| {
+            var seed: FixedSeed = .{ .value = 0x5eed_0089 };
+            var rec = try tierRun(gpa, .record, &.{}, &seed, native, stress);
+            defer rec.deinit(gpa);
+            var rep = try tierRun(gpa, .replay, rec.log, null, native, stress);
+            defer rep.deinit(gpa);
+
+            try testing.expect(rec.log.len > 0);
+            try testing.expect(rec.binds > 0);
+            try testing.expect(rec.own_record_served > 0);
+            if (native) try testing.expect(rec.native_hops > 0);
+            try testing.expectEqualStrings(rec.output(), rep.output());
+            try testing.expectEqual(rec.log.len, rep.log.len);
+            try testing.expectEqual(rec.traces, rep.traces);
+            try testing.expectEqual(rec.committed_exits, rep.committed_exits);
+            try testing.expectEqual(rec.binds, rep.binds);
+            try testing.expectEqual(rec.hops, rep.hops);
+            try testing.expectEqual(rec.native_hops, rep.native_hops);
+            try testing.expectEqual(rec.silent_hops, rep.silent_hops);
+            try testing.expectEqual(rec.own_record_served, rep.own_record_served);
+        }
+    }
+}

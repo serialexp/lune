@@ -733,8 +733,12 @@ its old contract, so no trace ever mixes the two.
   silently with no barren exhaustion (mutation-checked against the
   `.exit_side` site charging `local`). Still open: the
   `linked_completed` clause of the promotion test, a silent prefix
-  ending in the exit, a seed decline, retiring either end,
-  replacement at `P`, and the execution-log replay parity leg.
+  ending in the exit, a seed decline, retiring either end, and
+  replacement at `P`. Parity: the matrix legs (tier 1a, native, each
+  with and without gc-stress) run every program above; an effect-log
+  replay of a run that binds an own-record exit reproduces its output
+  and every tiering counter on tier 1a and native, with and without
+  gc-stress.
 - [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
   committed loop-done leaves `loop_done_linked` for the exit side (Shape
   A glue included), and `.link` continuations are admitted in the same
