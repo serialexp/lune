@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1, 4b-2, 4c landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4: committed exits arm at their record's pc; the loop lane's lean committed arm)
+Last updated: 2026-12-10 (Phase 4: committed exits arm at their record's pc; the loop lane's lean committed arm; merged exits keep off the anchor-entry arms, measured)
 
 ## Implementation status
 
@@ -442,6 +442,21 @@ its old contract, so no trace ever mixes the two.
   switch off: −3.08% geomean; pcall_faults +1.7% is the only row above
   off, about 135 instructions per exit of restore, receipt and arming
   against a three-trip loop whose replayed final trip is cheaper.
+- [x] **Phase 4 — merged exits keep off the anchor-entry arms (measured,
+  plan reversed).** The plan gave a committed parent's merged exits
+  (`TraceCode.exitReplaysEntry`: no work past the iteration start) the
+  anchor-entry arms an entry-replay trace's exits take. Built and
+  measured, it restored the off mode's arm set exactly (only sibling
+  handoffs moved: grid_matmul and grid_matmul_f64 3, nsieve and
+  nsieve-bit-fp 1, repack 3), and every row it changed got worse against
+  the previous switch-on board: grid_matmul(_f64) +2.7% instructions and
+  +50% code, repack +10.7%; nsieve's arm never fires, since the entry
+  patch takes its entries. The handoffs (on repack, a same-anchor chain
+  t0 → t2 → t4 on one `guard_append` exit) displace the exit-side
+  adapters, the P-entry side traces this design converges on, and
+  Phase 8 deletes sibling handoff anyway. So `arm` keeps refusing every
+  anchor-entry kind out of a committed parent (§6.13; the refusal test
+  stands), and only the predicate landed.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -452,10 +467,8 @@ its old contract, so no trace ever mixes the two.
   4a (merged snapshots), 4b-1 (arms into committed traces), 4b-2
   (committed loop-done linking) and 4c (glue into committed roots)
   landed above. Next: the row still above switch off
-  (pcall_faults); a committed
-  parent's merged exits take the anchor-entry arms (sibling handoff,
-  ordinary guard, region bridge) an entry-replay trace's exits take.
-  What the anchor-entry arms gave committed traces comes back as P-entry
+  (pcall_faults). (Merged exits taking the anchor-entry arms was
+  dropped, measured; see Done.) What the anchor-entry arms gave committed traces comes back as P-entry
   linking (§6.13): the composite bridge as root linking at P == header,
   the dispatcher sibling trial on P-state. The legacy taken-exit route,
   prime/replay side, M1 and the `.ordinary_header` walk no longer serve
@@ -1059,6 +1072,13 @@ Phase 4 then gives committed traces back what
 those arms bought, as P-entry linking: the composite bridge becomes root
 linking at the header, and the dispatcher sibling trial runs from
 P-state.
+
+Follow-up (Phase 4, measured): a merged exit (no work past the
+iteration start) leaves the homes in the entry state, so the
+anchor-entry kinds would be sound on it, and the plan briefly gave them
+back. They cost more than the exit-side adapters they displace
+(grid_matmul +2.7%, repack +10.7%), so committed parents keep refusing
+them on every exit.
 
 ## 7. Stores (D3)
 

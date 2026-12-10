@@ -1007,7 +1007,24 @@ pub const TraceCode = struct {
     /// store inventory nor its `R[a+3]` skip (doc 61 §5) applies.
     pub fn committedLoopDoneLinked(self: *const TraceCode, instr_idx: usize) bool {
         return self.deopt_mode == .committed and self.isNumericForLoopDoneGuard(instr_idx) and
-            self.instrs[instr_idx].snap != 0 and exit_attach.exitWork(self, instr_idx) > 0;
+            !self.exitReplaysEntry(instr_idx);
+    }
+
+    /// Doc 89 §6.6: does exit `instr_idx` resume through entry replay, tier
+    /// 0 re-running the iteration from the anchor with the entry state in
+    /// the homes? Every exit of an `entry_replay` page does. On a committed
+    /// page, an exit merged to the iteration start (`snap == 0`) or with no
+    /// work past it does; every other exit restores its own record
+    /// (`nativegen_alloc.committedExit`). A precise page's exits restore
+    /// their snapshots. A committed page's replaying exits still take no
+    /// anchor-entry arm (§6.13): measured, the sibling handoffs they would
+    /// take displace the exit-side adapters and cost more (doc 89 Phase 4).
+    pub fn exitReplaysEntry(self: *const TraceCode, instr_idx: usize) bool {
+        return switch (self.deopt_mode) {
+            .entry_replay => true,
+            .precise => false,
+            .committed => exit_attach.exitWork(self, instr_idx) == 0,
+        };
     }
 
     /// Does the native page emit a linked loop-done branch at guard

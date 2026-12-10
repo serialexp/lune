@@ -822,8 +822,7 @@ fn extendExitSideLiveness(gpa: std.mem.Allocator, t: *const Trace, last_use: []u
 /// the restore descriptor; they must agree, or a restore reads a recycled
 /// place.
 pub fn committedExit(t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, i: usize) bool {
-    if (t.deopt_mode != .committed) return false;
-    if (t.instrs[i].snap == 0 or exit_attach.exitWork(t, i) == 0) return false;
+    if (t.deopt_mode != .committed or t.exitReplaysEntry(i)) return false;
     return opMayExitInBody(t, kinds, slots, slot_id_of_ref, i);
 }
 

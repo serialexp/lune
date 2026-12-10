@@ -3201,8 +3201,9 @@ pub fn driveBurstCore(
             // run here. End the burst chargeless at the inner's anchor — the
             // slab is coherent there — and let the dispatcher enter it, whose
             // dedicated arms own those exits (the seed decline's shape below).
-            // A fused result is native-only and neither mode compiles into a
-            // link slot, so it never names such an inner.
+            // A fused result never names such an inner: a `.link` arm into
+            // a committed root fuses only from a dispatcher span
+            // (`driveSeedLedger`), and nothing arms into a precise one.
             if (inner.code.deopt_mode != .entry_replay) {
                 std.debug.assert(fused_inner == null);
                 return .{ .completed = linked_completed, .resume_pc = inner_pc };

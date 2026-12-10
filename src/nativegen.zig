@@ -3384,7 +3384,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // to the runtime. Every exit lowering emits is in
             // `opMayExitInBody`'s inventory, so each one with work past the
             // iteration start has a descriptor entry.
-            if (t.deopt_mode == .committed and t.instrs[ei].snap != 0 and exit_attach.exitWork(t, ei) > 0) {
+            if (t.deopt_mode == .committed and !t.exitReplaysEntry(ei)) {
                 std.debug.assert(ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
                 std.debug.assert(restore_tail.?.desc.find(@intCast(ei)) != null);
                 if (isNumericForLoopDoneGuard(t, ei)) {
