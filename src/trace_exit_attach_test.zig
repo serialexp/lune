@@ -721,3 +721,177 @@ test "doc 56 attach: the resume classes of the ops the rules lean on" {
     try testing.expectEqual(attach.ResumeClass.neutral, attach.resumeClass(.smatch));
     try testing.expectEqual(attach.ResumeClass.neutral, attach.resumeClass(.guard_bounds));
 }
+
+/// Doc 89 §6.15: the fixture as a committed page whose exits keep their
+/// bytecode's record (`committedCode`'s assignment), read as one view.
+fn committedView(f: *Fixture) TraceCode {
+    var c = f.code();
+    c.deopt_mode = .committed;
+    return c;
+}
+
+/// The verdict for `idx` of the committed view, asserting the memo agrees
+/// with the oracle and the uncached `resumePc` with the memo's `P`.
+fn ownVerdict(f: *Fixture, idx: usize) !Verdict {
+    const c = committedView(f);
+    const v = attach.classify(&c, idx);
+    var memo = committedView(f);
+    memo.buildExitFacts(testing.allocator);
+    defer if (memo.exit_facts.len != 0) testing.allocator.free(memo.exit_facts);
+    try testing.expect(memo.exit_facts_built);
+    try expectFactsAgree(&c, &memo, idx);
+    try testing.expectEqual(attach.resumePc(&c, idx), memo.exitResumePc(idx));
+    return v;
+}
+
+/// `f` with pc 6 turned into the back-edge of an inner loop headed at pc 5,
+/// and exit `E_LATE` re-sourced to that `for_loop`'s test: `op` at ordinal 6,
+/// restoring record `snaps[3]` (resume pc `at`, `post`).
+fn innerForTest(f: *Fixture, op: trace_ir.IrOp, at: u32, post: bool) void {
+    f.guest[6] = Instr.opAx(.for_loop, 0, -2);
+    _ = committedCode(f);
+    f.instrs[E_LATE].op = op;
+    f.instrs[E_LATE].ord = 6;
+    f.instrs[E_LATE].snap = 4;
+    f.snaps[3].resume_pc = at;
+    f.snaps[3].post = post;
+    const g = f.guardAt(E_LATE);
+    g.source_pc = 6;
+    g.role = .loop_done;
+}
+
+test "doc 89 §6.15: a committed exit that restores its own record attaches from it, at its record's pc" {
+    var f: Fixture = .{};
+    f.init();
+    // The branch's record resumes at its not-taken successor (pc 6), as the
+    // recorder retargets it: the same `P` doc 56 gives the exit.
+    f.snaps[0].resume_pc = 6;
+    f.snaps[0].post = true;
+    _ = committedCode(&f);
+    const c = committedView(&f);
+    for ([_]usize{ E_BRANCH, E_ADD, E_BOUNDS, E_LATE }) |e| {
+        try testing.expect(attach.usesOwnRecord(&c, e));
+        try testing.expectEqual(c.instrs[e].snap, c.exitSideSnapIdx(e).?);
+    }
+    try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, E_BRANCH));
+    try testing.expectEqual(@as(?u32, 6), attach.resumePc(&c, E_BRANCH));
+    // Every other exit's `P` is its record's pc.
+    for ([_]usize{ E_ADD, E_BOUNDS, E_LATE }) |e| {
+        try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, e));
+        try testing.expectEqual(@as(?u32, f.snaps[c.instrs[e].snap - 1].resume_pc), attach.resumePc(&c, e));
+    }
+    // A record at the branch itself (a boundary record) names pc 2, where
+    // doc 56's rules would resume at the not-taken target: the record wins.
+    f.snaps[0].resume_pc = 2;
+    f.snaps[0].post = false;
+    try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, E_BRANCH));
+    try testing.expectEqual(@as(?u32, 2), attach.resumePc(&c, E_BRANCH));
+}
+
+test "doc 89 §6.15: a for_loop test's continuing post record attaches at its own loop's header" {
+    var f: Fixture = .{};
+    f.init();
+    // The inner loop's "loop again" exit: a `guard_false` whose post record
+    // resumes at the inner header (pc 5), which is not the anchor.
+    innerForTest(&f, .guard_false, 5, true);
+    try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, E_LATE));
+    const c = committedView(&f);
+    try testing.expectEqual(@as(?u32, 5), attach.resumePc(&c, E_LATE));
+    try expectAllMemoEqual(&f);
+}
+
+test "doc 89 §6.15: a header record refuses unless it is a for_loop test continuing its own loop" {
+    var f: Fixture = .{};
+    f.init();
+    // A boundary record AT a loop header: pc 5's type guard, once pc 5
+    // heads the inner loop.
+    f.guest[6] = Instr.opAx(.for_loop, 0, -2);
+    _ = committedCode(&f);
+    try testing.expectEqual(@as(u32, 5), f.snaps[f.instrs[E_LATE].snap - 1].resume_pc);
+    try testing.expectEqual(Verdict.resume_header, try ownVerdict(&f, E_LATE));
+    // The loop test's own record not resuming past it is no continuing
+    // exit: rule 3 refuses it as a loop-done before rule 8 looks at `P`.
+    f = .{};
+    f.init();
+    innerForTest(&f, .guard_false, 5, false);
+    try testing.expectEqual(Verdict.loop_done, try ownVerdict(&f, E_LATE));
+
+    // A branch's post record at a loop header: the inner one, and the
+    // trace's own anchor.
+    for ([_]u32{ 5, 1 }) |header| {
+        f = .{};
+        f.init();
+        f.guest[6] = Instr.opAx(.for_loop, 0, -2);
+        _ = committedCode(&f);
+        f.snaps[0].resume_pc = header;
+        f.snaps[0].post = true;
+        try testing.expectEqual(Verdict.resume_header, try ownVerdict(&f, E_BRANCH));
+    }
+
+    // The anchor loop's own `for_loop` test continuing at the anchor: a
+    // root is never its own parent's child.
+    f = .{};
+    f.init();
+    _ = committedCode(&f);
+    f.instrs[E_LATE].op = .guard_false;
+    f.instrs[E_LATE].ord = 6;
+    f.instrs[E_LATE].snap = 4;
+    f.snaps[3] = .{ .resume_pc = 1, .slots_begin = 3, .slots_len = 1, .register_count = 6, .post = true };
+    f.guardAt(E_LATE).source_pc = 7;
+    f.guardAt(E_LATE).role = .loop_done;
+    try testing.expectEqual(Verdict.resume_header, try ownVerdict(&f, E_LATE));
+}
+
+test "doc 89 §6.15: the loop-done polarity of a numeric for still refuses" {
+    var f: Fixture = .{};
+    f.init();
+    // `guard_true` on the inner `for_loop`: its exit leaves the loop, at
+    // the pc past the back-edge.
+    innerForTest(&f, .guard_true, 7, true);
+    try testing.expectEqual(Verdict.loop_done, try ownVerdict(&f, E_LATE));
+    // The role alone refuses too, whatever the record names.
+    f.guardAt(E_LATE).source_pc = 5;
+    try testing.expectEqual(Verdict.loop_done, try ownVerdict(&f, E_LATE));
+}
+
+test "doc 89 §6.15: an own record from an inlined frame or a mid-trip loop test copy refuses" {
+    var f: Fixture = .{};
+    f.init();
+    _ = committedCode(&f);
+    try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, E_LATE));
+    f.guardAt(E_LATE).inline_depth = 1;
+    try testing.expectEqual(Verdict.inlined, try ownVerdict(&f, E_LATE));
+    f.guardAt(E_LATE).inline_depth = 0;
+    f.guardAt(E_LATE).source_proto_id = PROTO_ID + 1;
+    try testing.expectEqual(Verdict.inlined, try ownVerdict(&f, E_LATE));
+    f.guardAt(E_LATE).source_proto_id = PROTO_ID;
+    f.guardAt(E_LATE).role = .loop_test_copy;
+    try testing.expectEqual(Verdict.loop_test_copy, try ownVerdict(&f, E_LATE));
+}
+
+test "doc 89 §6.15: a merged exit keeps doc 56's ordinal rules and gains no own-record admission" {
+    var f: Fixture = .{};
+    f.init();
+    // The continuing `for_loop` test the own record admits ...
+    innerForTest(&f, .guard_false, 5, true);
+    try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, E_LATE));
+    // ... merged (`snap == 0`) uses the ordinal record, which ordinal 6
+    // does not have.
+    f.instrs[E_LATE].snap = 0;
+    const c = committedView(&f);
+    try testing.expect(!attach.usesOwnRecord(&c, E_LATE));
+    try testing.expectEqual(c.exitSnapIdx(E_LATE), c.exitSideSnapIdx(E_LATE));
+    try testing.expect(try ownVerdict(&f, E_LATE) != Verdict.attachable);
+
+    // A merged exit with an ordinal record classifies as on an
+    // entry-replay page, `P` included.
+    f = .{};
+    f.init();
+    _ = committedCode(&f);
+    f.instrs[E_BRANCH].snap = 0;
+    const m = committedView(&f);
+    try testing.expect(!attach.usesOwnRecord(&m, E_BRANCH));
+    const replay = f.code();
+    try testing.expectEqual(attach.classify(&replay, E_BRANCH), try ownVerdict(&f, E_BRANCH));
+    try testing.expectEqual(attach.resumePc(&replay, E_BRANCH), attach.resumePc(&m, E_BRANCH));
+}
