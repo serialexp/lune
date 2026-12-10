@@ -2,9 +2,29 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## An exit-side continuation cannot close on a root that has not settled (noted 2026-12-11)
+
+- [ ] A root's exit that goes wanted soon after the root commits records
+      a continuation at `P` whose `.link` back to the root is refused
+      (`loop-lane refuse: ... unsettled fast_block=1`). The recording
+      carries on through the loop instead, aborts at the `for_loop` with
+      `loop_unroll` (ir_len ~230), and the record gate strikes `P`; the
+      wanted exit's next `tryside` firings find `P` barred and it gives
+      up, waiting for a commit at `P` that nothing requests. Seen with a
+      float twin root (`s` a float in pass 2 of item 9's twin test, whose
+      branch fires every 4th iteration): the twin's exit never got a
+      continuation. Making the exit cold for the root's first 5000
+      iterations let it link. Either the continuation should stop (link
+      or abort early) at the unsettled root's anchor rather than unroll,
+      or the gate strike should not cost the wanted exit its tries.
+
 ## An exit-side exit whose continuation retires is never served again (noted 2026-12-11)
 
-- [ ] Retiring the bound continuation of an attached exit
+- [x] **Resolved by doc 89 §6.15 item 9 (2026-12-11):** `removeTraces`
+      revives every exit a doomed trace served at its resume point
+      (`reviveExitsServedByDoomed`), so the exit re-heats and binds a
+      surviving twin or a new recording at `P`.
+      Retiring the bound continuation of an attached exit
       (`removeTraces`: const-swept, widen eviction) leaves the parent's
       exit `.attached` with its counter DONE-latched. Its firings miss the
       chain until `tryside` misses give it up, and it then waits in

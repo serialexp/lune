@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–7 landed (`.link` admission held for increment 2); committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 1's tests, increment 2 and Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–7 and 9 landed (`.link` admission held for increment 2); committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 1's tests, increment 2 and Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12.
 Owner: Bart + agents
-Last updated: 2026-12-11 (§6.15 items 1–7 landed; review rounds 10–11 approved)
+Last updated: 2026-12-11 (§6.15 item 9 landed; review round 12 approved)
 
 ## Implementation status
 
@@ -661,6 +661,45 @@ its old contract, so no trace ever mixes the two.
   +1.59% (1.18M instructions: per-trace setup), records_script −1.30%.
   euler14-bit under `--jit-no-exit-side-native` +0.60% (+62.9% before
   round 11's correction).
+- [x] **Phase 8 — §6.15 item 9: retiring an exit's server unbinds the
+  exit (replacement at `P`).** `removeTraces` step 3, after
+  `dropExecLogsOfDoomed` and before `unpublishLogical`, runs
+  `reviveExitsServedByDoomed` (trace_link): an O(D) early out unless a
+  doomed trace `servesExits`, then every surviving parent with
+  `side_children > 0` and every waiting given-up exit whose resume
+  point a doomed trace served (`exitSideTarget` at `P`, or at `H`
+  behind the marker at `P`) goes back to `.none`: adapter unpublished,
+  entry cleared directly, latch and counts reset, waiting entry
+  removed, `side_children` kept (`maxside` bounds re-binds). Counted in
+  `exit_side_retire_revivals` and the `RetireWork.exit_side` step. The
+  teardown treats an `.exit_side` link, proof or set edge whose parent
+  exit is no longer `.attached` as orphaned
+  (`orphanedExitSide`, trace_native_registry), at once or at the
+  release point. Tests (`interp_committed_test`, a `retire(n)` native
+  that retires through `removeTraces` between outer passes and checks
+  the batch's effect on the spot): committed and entry-replay parents
+  re-bind a new continuation; retiring the parent, or parent and child
+  in one batch, revives nothing; a root at `H` behind the marker
+  retires and the exit re-binds the surviving composite at `P` through
+  a chain, no recording; the composite at `P` retires and the exit's
+  arm into the surviving root is torn down and re-made; several doomed
+  servers of one exit revive it once; a given-up waiting exit revives;
+  under a suspension the revival is in the batch and the teardown waits
+  for the release, and inside a lease no region rebuild runs before it;
+  at `maxside` the revived exit stays `.none`; a surviving float twin
+  that does not fit is replaced by a recording at `P`; an effect-log
+  replay of a retiring run reproduces every tiering counter, the
+  revival included. Mutation-checked: the revival call removed (five
+  tests fail), `orphanedExitSide` false (the at-`P` test), the entry
+  cleared through `setExitSideEntry` (the lease test), the `maxside`
+  gate lifted (the `maxside` test). `bench_retire` roots carry an
+  attached exit bound to their continuation; `work` stays linear (×4.0
+  per ×4 N in every row) and the 20% rows revive exactly their doomed
+  continuations (25/100/400); `expectLinearTeardown` bounds the step by
+  `d + t`. Gates: `just test`; hashgate 210/210 Release + Debug. Board
+  against HEAD (65ee05c), 70 rows: instruction geomean −0.007%, every
+  row within ±0.02% but proc_pipe −0.44% and proc_capture −0.07%, code
+  size unchanged.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -742,20 +781,14 @@ its old contract, so no trace ever mixes the two.
   5 the cycle's bursts stop right after the adapter
   (`silent_exit_side_ends`, a new counter) and tier 0 resumes at `P` on
   every leg (mutation-checked against such a burst resuming at the
-  parent's anchor). Still open: replacement at `P`, designed as §6.15
-  item 9 (review round 12, both approve). A seed decline: a small
+  parent's anchor). Replacement at `P` is §6.15 item 9 (Done). A seed decline: a small
   program cannot make a bound continuation decline after the jump (a
   hash decline still runs it on tier 1a), so hand-made rows on a real
   armed own-record cycle pin the grammar: the adapter row then the
   child's hash or capacity decline resumes at `P` with the parent's
   laps, no strike, and the arm kept. Retiring
-  either end mid-run (`removeTraces`, from a test native between outer
-  passes): after the continuation retires, the parent's exit falls back
-  to its restore (committed exits keep firing); after the parent
-  retires, a new parent binds the surviving continuation. Replacement
-  at `P` does not happen today: an exit whose continuation retired gives
-  up and waits for a commit at `P` that nothing requests (TODO.md);
-  item 9 revives it at the retirement.
+  either end mid-run: item 9's tests (Done) replaced the first version,
+  which pinned the restore fallback.
   Parity: the matrix legs (tier 1a, native, each
   with and without gc-stress) run every program above; an effect-log
   replay of a run that binds an own-record exit reproduces its output
@@ -1893,7 +1926,8 @@ record", which becomes this amendment's core.
    - the `link_terminal` writeback (§6.13) is a different mechanism and
      stays.
 9. **Retiring an exit's server unbinds the exit (replacement at `P`;
-   implementation finding, 2026-12-11; proposed, for review).** An
+   implementation finding, 2026-12-11; approved in round 12, landed
+   2026-12-11, see Done).** An
    attached exit is bound to a resume point, not to a trace:
    `bindExitSide` sets `.attached`, DONE-latches the exit's counter and
    counts the child against `maxside`, and `exit_side_entry` names the

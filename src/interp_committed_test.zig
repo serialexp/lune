@@ -1351,8 +1351,8 @@ test "doc 89 §6.15 item 5: silent emission credits a zero-lap own-record exit-s
     , "167169000\t0\n", .{ .committed_exits = true, .inspect = expectZeroLapCycleNotBarren });
 }
 
-/// What one run of `replay_src` leaves: its output, its effect log, and the
-/// tiering decisions an effect-log replay must reproduce.
+/// What one `tierRun` leaves: its output, its effect log, and the tiering
+/// decisions an effect-log replay must reproduce.
 const TierRun = struct {
     out: [128]u8 = undefined,
     out_len: usize = 0,
@@ -1364,6 +1364,9 @@ const TierRun = struct {
     native_hops: u64 = 0,
     silent_hops: u64 = 0,
     own_record_served: usize = 0,
+    records: u64 = 0,
+    retired: u64 = 0,
+    retire_revivals: u64 = 0,
 
     fn deinit(self: *TierRun, gpa: std.mem.Allocator) void {
         gpa.free(self.log);
@@ -1400,14 +1403,14 @@ const replay_src =
     \\print(k, s, c)
 ;
 
-fn tierRun(gpa: std.mem.Allocator, effect: interp.EffectMode, preload: []const interp.Effect, seed: ?*FixedSeed, native: bool, stress: bool) !TierRun {
+fn tierRun(gpa: std.mem.Allocator, src: [:0]const u8, setup: ?*const fn (*Vm) anyerror!void, effect: interp.EffectMode, preload: []const interp.Effect, seed: ?*FixedSeed, native: bool, stress: bool) !TierRun {
     const parser = @import("parser.zig");
     const diag = @import("diag.zig");
     const compiler = @import("compiler.zig");
     const io = @import("io.zig");
     var diags = diag.Diagnostics.init(gpa);
     defer diags.deinit();
-    var tree = try parser.parse(gpa, replay_src, &diags);
+    var tree = try parser.parse(gpa, src, &diags);
     defer tree.deinit();
 
     var vm = try Vm.init(gpa);
@@ -1425,8 +1428,9 @@ fn tierRun(gpa: std.mem.Allocator, effect: interp.EffectMode, preload: []const i
     vm.effect_mode = effect;
     if (seed) |s| vm.random_seed_source = .{ .ctx = s, .seed = &FixedSeed.seed };
     if (preload.len > 0) try vm.effect_log.entries.appendSlice(gpa, preload);
+    if (setup) |s| try s(&vm);
 
-    var chunk = try compiler.compile(gpa, vm.heap, replay_src, tree.root, &diags);
+    var chunk = try compiler.compile(gpa, vm.heap, src, tree.root, &diags);
     defer chunk.deinit();
     _ = try vm.run(chunk.proto);
 
@@ -1439,6 +1443,9 @@ fn tierRun(gpa: std.mem.Allocator, effect: interp.EffectMode, preload: []const i
     run.hops = ts.exit_side_hops;
     run.native_hops = ts.exit_side_native_hops;
     run.silent_hops = ts.silent_hops_total;
+    run.records = ts.exit_side_records;
+    run.retired = ts.retired_traces;
+    run.retire_revivals = ts.exit_side_retire_revivals;
     for (ts.registry.cache.items) |t| {
         if (t.code.deopt_mode != .committed) continue;
         for (t.code.instrs, 0..) |_, i| {
@@ -1458,9 +1465,9 @@ test "doc 89 §6.15 parity: an effect-log replay of a run that binds an own-reco
         if (native and !nativegen.is_x64_linux) continue;
         for ([_]bool{ false, true }) |stress| {
             var seed: FixedSeed = .{ .value = 0x5eed_0089 };
-            var rec = try tierRun(gpa, .record, &.{}, &seed, native, stress);
+            var rec = try tierRun(gpa, replay_src, null, .record, &.{}, &seed, native, stress);
             defer rec.deinit(gpa);
-            var rep = try tierRun(gpa, .replay, rec.log, null, native, stress);
+            var rep = try tierRun(gpa, replay_src, null, .replay, rec.log, null, native, stress);
             defer rep.deinit(gpa);
 
             try testing.expect(rec.log.len > 0);
@@ -1480,31 +1487,223 @@ test "doc 89 §6.15 parity: an effect-log replay of a run that binds an own-reco
     }
 }
 
-/// The counters when `retire_end` retired its trace (null: it found no
-/// armed link). Per thread: the matrix legs of one test run in sequence.
-threadlocal var retired_at: ?struct { committed_exits: u64, binds: u64 } = null;
+/// Doc 89 §6.15 item 9 (replacement at `P`): the first attached exit-side
+/// exit in cache order, glue seeds aside. Found from the exit states, never
+/// the armed links, so tier 1a finds it too.
+const BoundExit = struct { parent: *trace_mod.Trace, exit: u32 };
 
-/// Doc 89 §6.15 failure path: `retire_end(n)` retires one end of the armed
-/// exit-side link out of a committed parent's own-record exit (1 = the
-/// child at `P`, 2 = the parent) through `TraceState.removeTraces`, the
-/// runtime's own retirement. A no-op where no such link is armed.
-fn installRetireEnd(vm: *Vm) !void {
+fn boundExitSide(ts: *trace_mod.TraceState) ?BoundExit {
+    for (ts.registry.cache.items) |t| {
+        for (t.exit_side, 0..) |st, i| {
+            const e: u32 = @intCast(i);
+            if (st != .attached or t.code.isGlueSeed(e)) continue;
+            return .{ .parent = t, .exit = e };
+        }
+    }
+    return null;
+}
+
+/// Where a server of a bound exit sits: at its resume pc `P` (a
+/// continuation, or a root anchored there), at the header behind the
+/// `.loop` marker at `P`, or either.
+const ServerAt = enum { any, p, header };
+
+/// The traces in the anchor index that statically serve `b`
+/// (`exitSideTarget`), the ones the retirement's logical step looks for.
+fn serversOf(ts: *trace_mod.TraceState, b: BoundExit, at: ServerAt, out: []*trace_mod.Trace) []*trace_mod.Trace {
+    const proto = b.parent.code.anchor.proto;
+    const p = b.parent.code.exitResumePc(b.exit).?;
+    var pcs: [2]u32 = .{ p, p };
+    var npcs: usize = 1;
+    if (p < proto.code.len and proto.code[p].op == .loop) {
+        if (@import("bytecode.zig").loopHeaderOf(proto.code[p], p)) |h| if (h != p) {
+            pcs[1] = h;
+            npcs = 2;
+        };
+    }
+    var n: usize = 0;
+    for (pcs[0..npcs], 0..) |pc, k| {
+        const kind: ServerAt = if (k == 0) .p else .header;
+        if (at != .any and at != kind) continue;
+        var it = ts.registry.tracesAt(.{ .proto = proto, .pc = pc, .proto_id = proto.id });
+        while (it.next()) |t| {
+            if (trace_link.exitSideTarget(b.parent, b.exit, t) == null or n == out.len) continue;
+            out[n] = t;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+fn armedExitSide(ts: *trace_mod.TraceState, b: BoundExit) bool {
+    return armedExitSideChild(ts, b.parent.id, b.exit) != null;
+}
+
+fn armedExitSideChild(ts: *trace_mod.TraceState, parent_id: u32, exit: u32) ?*trace_mod.Trace {
+    for (ts.registry.native_physical.armedLinks()) |l| {
+        if (l.kind == .exit_side and l.parent.id == parent_id and l.slot_index == exit) return l.child;
+    }
+    return null;
+}
+
+fn exitSideEdgePromoted(ts: *trace_mod.TraceState, b: BoundExit) bool {
+    for (ts.registry.native_physical.promotedSets()) |set| {
+        for (set.edges) |edge| {
+            if (edge.arm_kind == .exit_side and edge.parent == b.parent and edge.exit == b.exit) return true;
+        }
+    }
+    return false;
+}
+
+fn waitingFor(ts: *trace_mod.TraceState, b: BoundExit) bool {
+    for (ts.exit_side_waiting.items) |w| {
+        if (w.exit.trace_id == b.parent.id and w.exit.exit_instr == b.exit) return true;
+    }
+    return false;
+}
+
+/// What `retire(n)` retires around the bound exit, through
+/// `TraceState.removeTraces`, the runtime's own retirement.
+const RetireWhat = enum(u8) {
+    /// Every trace serving the exit's resume point, in one batch.
+    servers = 1,
+    /// The parent.
+    parent = 2,
+    /// The parent and its servers in one batch.
+    both = 3,
+    /// The servers at the header behind the marker at `P` (roots).
+    header = 4,
+    /// The servers at `P` itself.
+    at_p = 5,
+    /// The exit gives up first (`tryside` misfits), then its servers go.
+    gave_up = 6,
+    /// `servers` under a suspension.
+    suspended = 7,
+    /// `servers` under a suspension inside an entry lease.
+    leased = 8,
+    /// Only the oldest server (lowest id), so later twins survive.
+    oldest = 9,
+};
+
+/// The counters when `retire` ran (null: it found no bound exit). Per
+/// thread: the matrix legs of one test run in sequence.
+const RetireMark = struct {
+    parent_id: u32,
+    exit: u32,
+    /// The anchor pc of the child the exit was armed to, if armed.
+    armed_child_pc: ?u32,
+    binds: u64,
+    chain_binds: u64,
+    records: u64,
+    native_hops: u64,
+    side_children: u32,
+    was_armed: bool,
+    /// How many servers the bound exit had (`serversOf`, any anchor).
+    servers: usize,
+    /// Exits the batch revived (the bound one and any other its doomed
+    /// traces served).
+    revived: u64 = 0,
+};
+threadlocal var retire_mark: ?RetireMark = null;
+
+/// Doc 89 §6.15 item 9: `retire(n)` (`RetireWhat`) retires traces around
+/// the first bound exit-side exit and checks the batch's effect on the
+/// spot. Unless its parent went with the batch, the exit is revived:
+/// back to `.none` with its latch, counts and bound entry
+/// cleared, `side_children` kept, no exit-side arm or promoted edge left
+/// once the teardown ran, and no waiting entry. A no-op where nothing is
+/// bound.
+fn installRetire(vm: *Vm) !void {
+    const Value = @import("value.zig").Value;
     const retire = struct {
-        fn call(ctx: *anyopaque, args: []const @import("value.zig").Value) anyerror!@import("value.zig").Value {
+        fn call(ctx: *anyopaque, args: []const Value) anyerror!Value {
             const v: *Vm = @ptrCast(@alignCast(ctx));
-            const Value = @import("value.zig").Value;
-            const l = ownRecordExitSideArm(v) orelse return Value.nil();
-            const doomed = if (args[0].asInt() == 1) l.child else l.parent;
-            retired_at = .{ .committed_exits = v.trace.committed_exits, .binds = v.trace.exit_side_binds };
-            v.trace.removeTraces(&.{doomed});
+            const ts = &v.trace;
+            const what: RetireWhat = @enumFromInt(@as(u8, @intCast(args[0].asInt())));
+            const b = boundExitSide(ts) orelse return Value.nil();
+            var buf: [8]*trace_mod.Trace = undefined;
+            const at: ServerAt = switch (what) {
+                .header => .header,
+                .at_p => .p,
+                else => .any,
+            };
+            const servers = serversOf(ts, b, at, buf[1..]);
+            if (servers.len == 0) return error.TestNoServer;
+            if (what == .oldest) {
+                for (servers) |*s| if (s.*.id < servers[0].id) std.mem.swap(*trace_mod.Trace, s, &servers[0]);
+            }
+            const parent_goes = what == .parent or what == .both;
+            const doomed: []*trace_mod.Trace = switch (what) {
+                .parent => buf[0..1],
+                .both => buf[0 .. servers.len + 1],
+                .oldest => buf[1..2],
+                else => buf[1 .. servers.len + 1],
+            };
+            buf[0] = b.parent;
+            const e = b.exit;
+            retire_mark = .{
+                .parent_id = b.parent.id,
+                .exit = e,
+                .armed_child_pc = if (armedExitSideChild(ts, b.parent.id, e)) |c| c.code.anchor.pc else null,
+                .binds = ts.exit_side_binds,
+                .chain_binds = ts.exit_side_chain_binds,
+                .records = ts.exit_side_records,
+                .native_hops = ts.exit_side_native_hops,
+                .side_children = b.parent.side_children,
+                .was_armed = armedExitSide(ts, b),
+                .servers = servers.len,
+            };
+            if (what == .gave_up) {
+                for (0..ts.config.tryside) |_| ts.noteExitSideChain(b.parent, e, .misfit, true);
+                if (b.parent.exitSideAt(e) != .gave_up or !waitingFor(ts, b)) return error.TestNotWaiting;
+            }
+            const revivals0 = ts.exit_side_retire_revivals;
+            const rebuilds0 = ts.region_rebuilds;
+            switch (what) {
+                .suspended => {
+                    ts.raiseSuspend();
+                    ts.removeTraces(doomed);
+                    if (retire_mark.?.was_armed and !armedExitSide(ts, b)) return error.TestTeardownNotDeferred;
+                    ts.lowerSuspend();
+                },
+                .leased => {
+                    ts.raiseLease();
+                    ts.raiseSuspend();
+                    const requested = ts.pending_region_rebuild;
+                    ts.removeTraces(doomed);
+                    // A drain tail inside the lease would act on a request.
+                    if (!requested and ts.pending_region_rebuild) return error.TestRebuildRequested;
+                    ts.lowerSuspend();
+                    if (retire_mark.?.was_armed and !armedExitSide(ts, b)) return error.TestTeardownNotDeferred;
+                    if (ts.region_rebuilds != rebuilds0) return error.TestRebuildBeforeTeardown;
+                    ts.lowerLease();
+                    if (ts.region_rebuilds == rebuilds0) return error.TestNoRebuildAtRelease;
+                },
+                else => ts.removeTraces(doomed),
+            }
+            if (parent_goes) {
+                if (ts.exit_side_retire_revivals != revivals0) return error.TestRevivedDoomedParent;
+                return Value.nil();
+            }
+            const p = b.parent;
+            if (ts.exit_side_retire_revivals == revivals0) return error.TestNotRevived;
+            retire_mark.?.revived = ts.exit_side_retire_revivals - revivals0;
+            if (p.exitSideAt(e) != .none) return error.TestNotNone;
+            if (p.exit_counts[e] != 0 or p.exit_side_misses[e] != 0 or p.exit_side_attempts[e] != 0) return error.TestCountsKept;
+            if (p.exit_side_entry[e] != trace_mod.Trace.NO_EXIT_SIDE_ENTRY) return error.TestEntryKept;
+            if (p.side_children != retire_mark.?.side_children) return error.TestChildrenChanged;
+            if (armedExitSide(ts, b) or exitSideEdgePromoted(ts, b)) return error.TestOrphanedArm;
+            if (waitingFor(ts, b)) return error.TestStillWaiting;
             return Value.nil();
         }
     }.call;
-    const native = try vm.heap.newNative(&retire, "retire_end");
-    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("retire_end"), @import("value.zig").Value.heap(&native.header));
+    const native = try vm.heap.newNative(&retire, "retire");
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("retire"), Value.heap(&native.header));
 }
 
-fn retireEndSrc(comptime which: []const u8) [:0]const u8 {
+/// A branch exit bound to a continuation at `P` that links back, run in
+/// three passes with `retire(which)` after the first.
+fn retireCycleSrc(comptime which: []const u8) [:0]const u8 {
     return
     \\local s, c = 0, 0
     \\for j = 1, 3 do
@@ -1517,7 +1716,7 @@ fn retireEndSrc(comptime which: []const u8) [:0]const u8 {
     \\      s = s + c
     \\    end
     \\  end
-    \\  if j == 1 then retire_end(
+    \\  if j == 1 then retire(
     ++ which ++
         \\) end
         \\end
@@ -1525,29 +1724,251 @@ fn retireEndSrc(comptime which: []const u8) [:0]const u8 {
     ;
 }
 
-/// On the native leg the retirement ran (the link was armed after the
-/// first pass), and the remaining passes restored the exit at `P` again;
-/// after the parent's retirement a new parent bound the exit as well.
-fn expectRetiredEnd(comptime parent: bool) fn (*Vm, TraceMode) anyerror!void {
+/// After the retirement the exit side served the exit again: a new bind,
+/// and on the native leg, exit-side hops through it. `committed` asks the
+/// committed legs' `expectCommittedFired` too.
+fn expectReplaced(comptime committed: bool) fn (*Vm, TraceMode) anyerror!void {
     return struct {
         fn inspect(vm: *Vm, mode: TraceMode) !void {
-            defer retired_at = null;
-            try expectCommittedFired(vm, mode);
-            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
-            const at = retired_at orelse return error.TestNothingRetired;
+            defer retire_mark = null;
+            if (committed) try expectCommittedFired(vm, mode);
+            if (mode != .record_execute and mode != .record_execute_native) return;
+            if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+            const m = retire_mark orelse return error.TestNothingRetired;
             try testing.expect(vm.trace.retired_traces > 0);
-            try testing.expect(vm.trace.committed_exits > at.committed_exits);
-            if (parent) try testing.expect(vm.trace.exit_side_binds > at.binds);
+            try testing.expect(vm.trace.exit_side_binds > m.binds);
+            if (mode == .record_execute_native) try testing.expect(vm.trace.exit_side_native_hops > m.native_hops);
         }
     }.inspect;
 }
 
-test "doc 89 §6.15 failure path: retiring the bound continuation falls back to the parent's restore" {
-    try expectProgramTuned(retireEndSrc("1"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetireEnd, .inspect = expectRetiredEnd(false) });
+/// A `while` exit of a `for` root resumes at the `.loop` marker in front of
+/// the `while` (doc 64 §13): bound first to a composite continuation at the
+/// marker `P`, then to the `while` root at the header `H` (and armed to it
+/// natively). Two passes, `retire(which)` between them.
+fn retireMarkerSrc(comptime which: []const u8) [:0]const u8 {
+    return
+    \\local s = 0
+    \\for k = 1, 2 do
+    \\  for i = 1, 20000 do
+    \\    local j = i
+    \\    while j >= 2000 do j = j - 2000 end
+    \\    s = s + j
+    \\  end
+    \\  if k == 1 then retire(
+    ++ which ++
+        \\) end
+        \\end
+        \\print(s)
+    ;
 }
 
-test "doc 89 §6.15 failure path: retiring the committed parent leaves its continuation to serve the next parent" {
-    try expectProgramTuned(retireEndSrc("2"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetireEnd, .inspect = expectRetiredEnd(true) });
+/// The retired root's exit re-binds the surviving composite at `P`
+/// through a chain, with no exit-side recording.
+fn expectRebindsSurvivor(vm: *Vm, mode: TraceMode) !void {
+    defer retire_mark = null;
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const m = retire_mark orelse return error.TestNothingRetired;
+    try testing.expect(vm.trace.exit_side_chain_binds > m.chain_binds);
+    try testing.expectEqual(m.records, vm.trace.exit_side_records);
+}
+
+/// Natively the exit was armed to the root at `H`, a survivor, when the
+/// composite at `P` retired: the arm went with the batch (checked in
+/// `retire`), and the revived exit is armed to a root again.
+fn expectRearmedToRoot(vm: *Vm, mode: TraceMode) !void {
+    defer retire_mark = null;
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const m = retire_mark orelse return error.TestNothingRetired;
+    try testing.expect(vm.trace.exit_side_binds > m.binds);
+    if (mode != .record_execute_native) return;
+    const header = m.armed_child_pc orelse return error.TestNotArmedAtRetire;
+    const child = armedExitSideChild(&vm.trace, m.parent_id, m.exit) orelse return error.TestNotRearmed;
+    try testing.expectEqual(header, child.code.anchor.pc);
+    try testing.expect(child.code.instrs[child.code.instrs.len - 1].op == .loop);
+}
+
+/// Both servers of the bound exit (the composite at `P`, the root at `H`)
+/// went in one batch, and the exit was revived once: the composite's own
+/// exit, also bound at `P`, went with its trace.
+fn expectRevivedOnce(vm: *Vm, mode: TraceMode) !void {
+    if (mode == .record_execute or mode == .record_execute_native) {
+        if (mode != .record_execute_native or nativegen.is_x64_linux) {
+            const m = retire_mark orelse return error.TestNothingRetired;
+            try testing.expect(m.servers >= 2);
+            try testing.expectEqual(@as(u64, 1), m.revived);
+        }
+    }
+    try expectReplaced(false)(vm, mode);
+}
+
+test "doc 89 §6.15 item 9: several doomed servers of one exit in one batch revive it once" {
+    try util.expectProgramTuned(retireMarkerSrc("1"), "39980000\n", .{ .setup = installRetire, .inspect = expectRevivedOnce });
+}
+
+test "doc 89 §6.15 item 9: retiring the root behind the marker revives the exit, which re-binds the surviving continuation" {
+    try util.expectProgramTuned(retireMarkerSrc("4"), "39980000\n", .{ .setup = installRetire, .inspect = expectRebindsSurvivor });
+}
+
+test "doc 89 §6.15 item 9: retiring the continuation at P tears down the exit's arm into the surviving root" {
+    try util.expectProgramTuned(retireMarkerSrc("5"), "39980000\n", .{ .setup = installRetire, .inspect = expectRearmedToRoot });
+}
+
+test "doc 89 §6.15 item 9: a revived exit bound behind a marker requests no region rebuild inside a lease" {
+    try util.expectProgramTuned(retireMarkerSrc("8"), "39980000\n", .{ .setup = installRetire, .inspect = expectReplaced(false) });
+}
+
+test "doc 89 §6.15 item 9: retiring a committed parent's bound continuation revives the exit, which binds a new one" {
+    try expectProgramTuned(retireCycleSrc("1"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectReplaced(true) });
+}
+
+test "doc 89 §6.15 item 9: retiring an entry-replay parent's bound continuation revives the exit, which binds a new one" {
+    try expectProgramTuned(retireCycleSrc("1"), "2249250\t0\n", .{ .committed_exits = false, .setup = installRetire, .inspect = expectReplaced(false) });
+}
+
+test "doc 89 §6.15 item 9: retiring the parent revives nothing, and a new parent binds the surviving continuation" {
+    try expectProgramTuned(retireCycleSrc("2"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectReplaced(true) });
+}
+
+test "doc 89 §6.15 item 9: retiring the parent with its continuation in one batch revives nothing" {
+    try expectProgramTuned(retireCycleSrc("3"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectReplaced(true) });
+}
+
+test "doc 89 §6.15 item 9: a given-up exit waiting at P revives when its server retires" {
+    try expectProgramTuned(retireCycleSrc("6"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectReplaced(true) });
+}
+
+test "doc 89 §6.15 item 9: under a suspension the exit revives in the batch and the teardown waits for the release" {
+    try expectProgramTuned(retireCycleSrc("7"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectReplaced(true) });
+}
+
+test "doc 89 §6.15 item 9: under a suspension inside a lease no region rebuild runs before the teardown" {
+    try expectProgramTuned(retireCycleSrc("8"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectReplaced(true) });
+}
+
+/// Two passes record twins at `P`: the int continuation, then (with `s` a
+/// float in pass 2) a float root whose exit misfits it and records a float
+/// continuation there. `retire(9)` after pass 2 retires the oldest server,
+/// the int one; pass 3 is int again. The exit stays cold for the first
+/// half of each pass, so the float root has settled before its exit
+/// records a continuation that links back to it.
+const retire_twin_src =
+    \\local total = 0
+    \\for j = 1, 3 do
+    \\  local s, c = 0, 0
+    \\  if j == 2 then s = 0.5 end
+    \\  for i = 1, 10000 do
+    \\    c = c + i
+    \\    if i > 5000 and i % 64 == 0 then
+    \\      c = 0
+    \\      s = s + 1
+    \\    else
+    \\      s = s + c
+    \\    end
+    \\  end
+    \\  total = total + s
+    \\  if j == 2 then retire(9) end
+    \\end
+    \\print(total)
+;
+
+/// The revived int exit's surviving float twin at `P` does not fit it, so
+/// an exit-side recording at `P` replaces the retired server.
+fn expectTwinReplacedByRecording(vm: *Vm, mode: TraceMode) !void {
+    defer retire_mark = null;
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const m = retire_mark orelse return error.TestNothingRetired;
+    try testing.expect(m.servers >= 2);
+    try testing.expect(vm.trace.exit_side_records > m.records);
+    try testing.expect(vm.trace.exit_side_binds > m.binds);
+}
+
+test "doc 89 §6.15 item 9: a surviving twin that does not fit is replaced by a recording at P" {
+    try expectProgramTuned(retire_twin_src, "68124903162.5\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectTwinReplacedByRecording });
+}
+
+/// `replay_src`'s seed-dependent branch in `retireCycleSrc`'s three passes,
+/// with every server of the bound exit retired after the first.
+const retire_replay_src =
+    \\math.randomseed()
+    \\local k = math.random(3, 5)
+    \\local s, c = 0, 0
+    \\for j = 1, 3 do
+    \\  for i = 1, 1000 do
+    \\    c = c + i
+    \\    if i % k == 0 then
+    \\      c = 0
+    \\      s = s + 1
+    \\    else
+    \\      s = s + c
+    \\    end
+    \\  end
+    \\  if j == 1 then retire(1) end
+    \\end
+    \\print(k, s, c)
+;
+
+test "doc 89 §6.15 item 9 parity: an effect-log replay of a run that retires and revives tiers identically" {
+    // Deterministic replay (doc 02): the retirement, the revival it causes
+    // and the re-bind after it are all functions of the effect log.
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |native| {
+        if (native and !nativegen.is_x64_linux) continue;
+        for ([_]bool{ false, true }) |stress| {
+            defer retire_mark = null;
+            var seed: FixedSeed = .{ .value = 0x5eed_0089 };
+            var rec = try tierRun(gpa, retire_replay_src, installRetire, .record, &.{}, &seed, native, stress);
+            defer rec.deinit(gpa);
+            var rep = try tierRun(gpa, retire_replay_src, installRetire, .replay, rec.log, null, native, stress);
+            defer rep.deinit(gpa);
+
+            try testing.expect(rec.log.len > 0);
+            try testing.expect(rec.retire_revivals > 0);
+            try testing.expect(rec.binds >= 2);
+            if (native) try testing.expect(rec.native_hops > 0);
+            try testing.expectEqualStrings(rec.output(), rep.output());
+            try testing.expectEqual(rec.log.len, rep.log.len);
+            try testing.expectEqual(rec.traces, rep.traces);
+            try testing.expectEqual(rec.committed_exits, rep.committed_exits);
+            try testing.expectEqual(rec.retired, rep.retired);
+            try testing.expectEqual(rec.retire_revivals, rep.retire_revivals);
+            try testing.expectEqual(rec.records, rep.records);
+            try testing.expectEqual(rec.binds, rep.binds);
+            try testing.expectEqual(rec.hops, rep.hops);
+            try testing.expectEqual(rec.native_hops, rep.native_hops);
+            try testing.expectEqual(rec.silent_hops, rep.silent_hops);
+        }
+    }
+}
+
+/// `maxside = 1`: the bound exit's parent is at the cap when its
+/// continuation retires.
+fn installRetireAtMaxside(vm: *Vm) anyerror!void {
+    vm.trace.config.maxside = 1;
+    try installRetire(vm);
+}
+
+/// The revived exit of a parent at `maxside` stays `.none`: nothing binds
+/// or arms it again, and its lifetime child count is what it was.
+fn expectStaysNoneAtMaxside(vm: *Vm, mode: TraceMode) !void {
+    defer retire_mark = null;
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const m = retire_mark orelse return error.TestNothingRetired;
+    try testing.expectEqual(vm.trace.config.maxside, m.side_children);
+    const parent = for (vm.trace.registry.cache.items) |t| {
+        if (t.id == m.parent_id) break t;
+    } else return error.TestParentGone;
+    if (parent.exitSideAt(m.exit) != .none) return error.TestNotNone;
+    try testing.expectEqual(m.side_children, parent.side_children);
+    try testing.expect(armedExitSideChild(&vm.trace, m.parent_id, m.exit) == null);
+}
+
+test "doc 89 §6.15 item 9: at maxside the revived exit stays none and binds nothing" {
+    try expectProgramTuned(retireCycleSrc("1"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetireAtMaxside, .inspect = expectStaysNoneAtMaxside });
 }
 
 /// Doc 89 §6.15 failure path, the seed decline: on a real armed exit-side

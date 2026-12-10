@@ -21,7 +21,12 @@
 //! - `per-trace`: the pre-batch shape, `removeTrace` once per doomed trace
 //!   (one rebuild each — Θ(doomed × R(T))), for contrast;
 //! - `work`: the items the batch's teardown steps visited
-//!   (`TraceRegistry.retire_work`), which must grow linearly with N.
+//!   (`TraceRegistry.retire_work`), which must grow linearly with N;
+//! - `revived`: exit-side exits the batch revived (doc 89 §6.15 item 9).
+//!   Every root's loop-done exit is an attached exit-side exit bound to
+//!   its continuation, so a batch that dooms a continuation and keeps its
+//!   root (the 20% rows) revives that exit, and every batch pays the
+//!   `exit_side` step's scan.
 //!
 //! Two tables: `plain` traces are IR only; `native` traces are compiled to
 //! code pages, linked root → continuation → next root, and every root has an
@@ -74,6 +79,7 @@ const Sample = struct {
     retired: u64,
     rebuilds: u64,
     work: u64,
+    revived: u64,
 };
 
 /// `plain`: IR-only traces. `native`: every trace compiled to a code page,
@@ -106,10 +112,22 @@ const native_root = [_]IrInstr{
 };
 const native_root_exit: u32 = 5;
 
-fn ownedCode(gpa: std.mem.Allocator, anchor: trace.AnchorKey, instrs: []const IrInstr, prov: ExitProvEntry, konst: Value) !trace.TraceCode {
+/// A root's exit `exit`, attachable with resume pc `p` (its loop-done edge
+/// into the continuation's anchor).
+const SideExit = struct { exit: u32, p: u32 };
+
+fn ownedCode(gpa: std.mem.Allocator, anchor: trace.AnchorKey, instrs: []const IrInstr, prov: ExitProvEntry, konst: Value, side: ?SideExit) !trace.TraceCode {
     const heap_consts = try gpa.alloc(u32, 1);
     heap_consts[0] = 0;
+    var facts: []trace.ExitFacts = &.{};
+    if (side) |s| {
+        facts = try gpa.alloc(trace.ExitFacts, instrs.len);
+        @memset(facts, .{});
+        facts[s.exit] = .{ .attachable = true, .resume_pc = s.p };
+    }
     return .{
+        .exit_facts = facts,
+        .exit_facts_built = side != null,
         .anchor = anchor,
         .instrs = try gpa.dupe(IrInstr, instrs),
         .consts = try gpa.dupe(Value, &.{konst}),
@@ -118,6 +136,23 @@ fn ownedCode(gpa: std.mem.Allocator, anchor: trace.AnchorKey, instrs: []const Ir
         .entry_guards = try gpa.alloc(trace.EntryGuard, 0),
         .exit_prov = try gpa.dupe(ExitProvEntry, &.{prov}),
     };
+}
+
+/// Bind `root`'s exit `s.exit` to the continuation at `s.p`, as a commit
+/// that attaches it would: `.attached`, entry `P`, one child.
+fn attachExitSide(gpa: std.mem.Allocator, root: *Trace, s: SideExit) !void {
+    const n = root.code.instrs.len;
+    root.exit_side = try gpa.alloc(trace.ExitSide, n);
+    @memset(root.exit_side, .none);
+    root.exit_side_misses = try gpa.alloc(u8, n);
+    @memset(root.exit_side_misses, 0);
+    root.exit_side_entry = try gpa.alloc(u32, n);
+    @memset(root.exit_side_entry, Trace.NO_EXIT_SIDE_ENTRY);
+    root.exit_side_attempts = try gpa.alloc(u8, n);
+    @memset(root.exit_side_attempts, 0);
+    root.exit_side[s.exit] = .attached;
+    root.exit_side_entry[s.exit] = s.p;
+    root.side_children = 1;
 }
 
 /// `doom_every`: 0 = nothing doomed, 1 = everything, 10 = every tenth trace.
@@ -153,7 +188,9 @@ fn measureOnce(gpa: std.mem.Allocator, io: std.Io, k: usize, doom_every: usize, 
             const konst = try vm.heap.internValue(name);
             const dies = doom_every != 0 and idx % doom_every == 0;
             if (dies) doomed += 1 else try vm.globals.set(vm.gpa, konst, Value.boolean(true));
-            const root_prov: ExitProvEntry = .{ .index = if (shape == .native) native_root_exit else 0, .prov = .{ .guard = .{ .source_proto_id = 0, .source_pc = fl, .role = .loop_done, .operand = .none } } };
+            const root_exit: u32 = if (shape == .native) native_root_exit else 0;
+            const side: SideExit = .{ .exit = root_exit, .p = fl + 1 };
+            const root_prov: ExitProvEntry = .{ .index = root_exit, .prov = .{ .guard = .{ .source_proto_id = 0, .source_pc = fl, .role = .loop_done, .operand = .none } } };
             const code = if (half == 0)
                 try ownedCode(gpa, .{ .proto = proto, .pc = header, .proto_id = proto.id }, switch (shape) {
                     .plain => &.{
@@ -161,12 +198,13 @@ fn measureOnce(gpa: std.mem.Allocator, io: std.Io, k: usize, doom_every: usize, 
                         .{ .op = .loop },
                     },
                     .native => &native_root,
-                }, root_prov, konst)
+                }, root_prov, konst, side)
             else
                 try ownedCode(gpa, .{ .proto = proto, .pc = fl + 1, .proto_id = proto.id }, &.{
                     .{ .op = .link, .aux = @intCast(next_header) },
-                }, .{ .index = 0, .prov = .{ .link_terminal = .{ .source_proto_id = proto.id, .source_pc = fl + 1, .inline_depth = 0 } } }, konst);
+                }, .{ .index = 0, .prov = .{ .link_terminal = .{ .source_proto_id = proto.id, .source_pc = fl + 1, .inline_depth = 0 } } }, konst, null);
             traces[idx] = try publish(&vm, code, shape);
+            if (half == 0) try attachExitSide(vm.trace.gpa, traces[idx], side);
             idx += 1;
         }
     }
@@ -190,6 +228,7 @@ fn measureOnce(gpa: std.mem.Allocator, io: std.Io, k: usize, doom_every: usize, 
     const r1 = now(io);
 
     const retired0 = ts.retired_traces;
+    const revived0 = ts.exit_side_retire_revivals;
     const rebuilds0 = ts.region_rebuilds;
     const work0 = totalWork(ts.registry.retire_work);
     var op_ns: u64 = undefined;
@@ -225,7 +264,7 @@ fn measureOnce(gpa: std.mem.Allocator, io: std.Io, k: usize, doom_every: usize, 
     ts.rebuildEdgeCache();
     ts.rebuildRegions();
     const s1 = now(io);
-    return .{ .r_ns = @intCast(r1 - r0), .r_surv_ns = @intCast(s1 - s0), .op_ns = op_ns, .retired = retired, .rebuilds = rebuilds, .work = work };
+    return .{ .r_ns = @intCast(r1 - r0), .r_surv_ns = @intCast(s1 - s0), .op_ns = op_ns, .retired = retired, .rebuilds = rebuilds, .work = work, .revived = ts.exit_side_retire_revivals - revived0 };
 }
 
 /// Items visited over every retirement step (`TraceRegistry.retire_work`).
@@ -235,10 +274,10 @@ fn totalWork(w: trace.RetireWork) u64 {
     return sum;
 }
 
-const Best = struct { r_ns: u64, r_surv_ns: u64, op_ns: u64, retired: u64, rebuilds: u64, work: u64 };
+const Best = struct { r_ns: u64, r_surv_ns: u64, op_ns: u64, retired: u64, rebuilds: u64, work: u64, revived: u64 };
 
 fn measure(gpa: std.mem.Allocator, io: std.Io, k: usize, doom_every: usize, mode: Mode, shape: Shape) !Best {
-    var best: Best = .{ .r_ns = std.math.maxInt(u64), .r_surv_ns = std.math.maxInt(u64), .op_ns = std.math.maxInt(u64), .retired = 0, .rebuilds = 0, .work = 0 };
+    var best: Best = .{ .r_ns = std.math.maxInt(u64), .r_surv_ns = std.math.maxInt(u64), .op_ns = std.math.maxInt(u64), .retired = 0, .rebuilds = 0, .work = 0, .revived = 0 };
     for (0..reps) |_| {
         const s = try measureOnce(gpa, io, k, doom_every, mode, shape);
         best.r_ns = @min(best.r_ns, s.r_ns);
@@ -247,6 +286,7 @@ fn measure(gpa: std.mem.Allocator, io: std.Io, k: usize, doom_every: usize, mode
         best.retired = s.retired;
         best.rebuilds = s.rebuilds;
         best.work = s.work;
+        best.revived = s.revived;
     }
     return best;
 }
@@ -265,14 +305,14 @@ fn table(gpa: std.mem.Allocator, io: std.Io, shape: Shape) !void {
         \\
         \\trace retirement at a collection, {s} traces (doc 61 Phase Q; best of {d})
         \\
-        \\{s: >6} {s: >7} {s: >12} {s: >12} {s: >12} {s: >12} {s: >12} {s: >14} {s: >8} {s: >9} {s: >8}
+        \\{s: >6} {s: >7} {s: >12} {s: >12} {s: >12} {s: >12} {s: >12} {s: >14} {s: >8} {s: >9} {s: >8} {s: >8}
         \\
-    , .{ @tagName(shape), reps, "N", "doomed", "R(T)", "R(surv)", "gc base", "collect", "teardown", "per-trace", "retired", "rebuilds", "work" });
+    , .{ @tagName(shape), reps, "N", "doomed", "R(T)", "R(surv)", "gc base", "collect", "teardown", "per-trace", "retired", "rebuilds", "work", "revived" });
     const ns = [_]usize{ 250, 1000, 4000 };
     for (ns) |n| {
         const k = n / 2;
         const base = try measure(gpa, io, k, 0, .collect, shape);
-        for ([_]usize{ 10, 1 }) |every| {
+        for ([_]usize{ 10, 5, 1 }) |every| {
             const batch = try measure(gpa, io, k, every, .collect, shape);
             // The per-trace contrast is Θ(doomed × R(T)); run it on the 10%
             // rows only, where it stays affordable at N = 4000.
@@ -281,9 +321,13 @@ fn table(gpa: std.mem.Allocator, io: std.Io, shape: Shape) !void {
             const per_txt = if (per) |p| std.fmt.bufPrint(&per_buf, "{d:.1} us", .{us(p.op_ns)}) catch "?" else "-";
             // Signed: at small N the residual is within run-to-run noise.
             const teardown = us(batch.op_ns) - us(base.op_ns) - us(batch.r_surv_ns);
-            mahina.io.print("{d: >6} {s: >7} {d: >9.1} us {d: >9.1} us {d: >9.1} us {d: >9.1} us {d: >9.1} us {s: >14} {d: >8} {d: >9} {d: >8}\n", .{
+            mahina.io.print("{d: >6} {s: >7} {d: >9.1} us {d: >9.1} us {d: >9.1} us {d: >9.1} us {d: >9.1} us {s: >14} {d: >8} {d: >9} {d: >8} {d: >8}\n", .{
                 n,
-                if (every == 1) "100%" else "10%",
+                switch (every) {
+                    1 => "100%",
+                    5 => "20%",
+                    else => "10%",
+                },
                 us(batch.r_ns),
                 us(batch.r_surv_ns),
                 us(base.op_ns),
@@ -293,6 +337,7 @@ fn table(gpa: std.mem.Allocator, io: std.Io, shape: Shape) !void {
                 batch.retired,
                 batch.rebuilds,
                 batch.work,
+                batch.revived,
             });
         }
     }

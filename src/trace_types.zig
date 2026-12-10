@@ -386,6 +386,10 @@ pub const RetireStep = enum {
     provenance_edges,
     /// Execution logs scanned.
     exec_logs,
+    /// Doc 89 §6.15 item 9: doomed traces, cached traces, exit-side states,
+    /// anchor candidates and waiting entries visited while reviving exits
+    /// whose server retired.
+    exit_side,
     /// Parked-proof edges scanned.
     parked_proofs,
     /// Promoted-set edges scanned or torn down.

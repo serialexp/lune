@@ -123,6 +123,17 @@ pub const NativeLink = struct {
     /// is safe while the registry must not change shape.
     condemned: bool = false,
 };
+/// Doc 89 §6.15 item 9: an `.exit_side` arm or edge whose parent exit is
+/// no longer `.attached`. The batch retirement's logical step revives an
+/// exit whose server retired (`reviveExitsServedByDoomed`) even when the
+/// exit is armed to a surviving twin, so the teardown treats such an arm
+/// like one with a doomed end. Every other way off `.attached` disarms
+/// first, and `.wanted`/`.gave_up` exits are never armed, so outside a
+/// batch this is always false.
+pub fn orphanedExitSide(kind: ArmKind, parent: *const Trace, exit: u32) bool {
+    return kind == .exit_side and parent.exitSideAt(exit) != .attached;
+}
+
 pub const PromotedEdge = struct {
     parent: *Trace,
     /// The logical exit every ledger row carries.
@@ -765,14 +776,14 @@ pub const NativePhysicalRegistry = struct {
     }
     /// Batch form of `dropParkedProofsTouching` (doc 61 §7.1 item 5 step 3):
     /// one pass over the parked proofs, testing each edge's endpoints
-    /// against the `Trace.doomed` bit.
+    /// against the `Trace.doomed` bit (and `orphanedExitSide`).
     pub fn dropParkedProofsTouchingDoomed(self: *NativePhysicalRegistry, work: *RetireWork) void {
         var i = self.parked_proofs.items.len;
         while (i > 0) {
             i -= 1;
             for (self.parked_proofs.items[i].edges) |edge| {
                 work.getPtr(.parked_proofs).* += 1;
-                if (edge.parent.doomed or edge.child.doomed) {
+                if (edge.parent.doomed or edge.child.doomed or orphanedExitSide(edge.arm_kind, edge.parent, edge.exit)) {
                     self.gpa.free(self.parked_proofs.items[i].edges);
                     _ = self.parked_proofs.swapRemove(i);
                     break;
@@ -898,7 +909,7 @@ pub const NativePhysicalRegistry = struct {
             var touches = false;
             for (self.promoted_sets.items[i].edges) |edge| {
                 work.getPtr(.promoted_sets).* += 1;
-                if (edge.parent.doomed or edge.child.doomed) {
+                if (edge.parent.doomed or edge.child.doomed or orphanedExitSide(edge.arm_kind, edge.parent, edge.exit)) {
                     touches = true;
                     break;
                 }
@@ -1062,7 +1073,7 @@ pub const NativePhysicalRegistry = struct {
         var w: usize = 0;
         for (self.armed_links.items) |link| {
             work.getPtr(.armed_links).* += 1;
-            if (!link.child.doomed and !link.parent.doomed) {
+            if (!link.child.doomed and !link.parent.doomed and !orphanedExitSide(link.kind, link.parent, link.slot_index)) {
                 self.armed_links.items[w] = link;
                 w += 1;
                 continue;

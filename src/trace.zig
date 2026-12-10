@@ -83,6 +83,8 @@ pub const InputSeed = trace_code.InputSeed;
 pub const UPVALUE_CELL_ANCHOR = trace_code.UPVALUE_CELL_ANCHOR;
 pub const FUNC_HEAD_PC = trace_code.FUNC_HEAD_PC;
 pub const CONT_PC_BIT = trace_code.CONT_PC_BIT;
+pub const ExitFacts = trace_code.ExitFacts;
+pub const ExitSide = exit_attach.ExitSide;
 
 /// Doc 44: a hot function head waiting for the dispatch prologue to arm a
 /// `.head` recording at the callee's pc 0. See `TraceState.onCallEntry` /
@@ -1484,6 +1486,10 @@ pub const TraceState = struct {
     /// Doc 64 §10 step 2 (2d): given-up exits returned to `.none` because a
     /// trace committed at their resume pc.
     exit_side_revivals: u64 = 0,
+    /// Doc 89 §6.15 item 9: attached or waiting exits returned to `.none`
+    /// because a trace that served their resume pc retired
+    /// (`reviveExitsServedByDoomed`).
+    exit_side_retire_revivals: u64 = 0,
     /// Doc 64 §10 step 3: routed exit-side firings served by the loop root
     /// behind the `.loop` marker at their resume pc (`exitSideRootServes`).
     exit_side_root_routes: u64 = 0,
@@ -5618,7 +5624,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
         }
         // Doc 56 Phase 3: the tier-1a exit-side path.
         try w.print("    exit side:            wants={d} records={d} binds={d} (by chain {d}) giveups={d} hops={d} chained={d} retries={d} miss-giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_chain_binds, ts.exit_side_giveups, ts.exit_side_hops, ts.exit_side_chains, ts.exit_side_retries, ts.exit_side_miss_giveups });
-        try w.print("    exit-side chain ends: natural stops={d} revivals={d}\n", .{ ts.exit_side_natural_stops, ts.exit_side_revivals });
+        try w.print("    exit-side chain ends: natural stops={d} revivals={d} retire revivals={d}\n", .{ ts.exit_side_natural_stops, ts.exit_side_revivals, ts.exit_side_retire_revivals });
         try w.print("    exit-side loop roots: routes={d} entries={d} retargets={d}\n", .{ ts.exit_side_root_routes, ts.exit_side_root_entries, ts.exit_side_root_retargets });
         try w.print("    exit-side committed:  routes={d}\n", .{ts.exit_side_committed_routes});
         // Doc 56 Phase 4: native exit adapters.

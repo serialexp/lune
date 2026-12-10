@@ -752,6 +752,9 @@ fn expectLinearTeardown(n: usize) !void {
     try testing.expectEqual(@as(u64, d), w.of(.mark));
     try testing.expectEqual(@as(u64, e), w.of(.provenance_edges));
     try testing.expectEqual(@as(u64, 0), w.of(.exec_logs));
+    // Doc 89 §6.15 item 9: the early out over the batch, then at most one
+    // visit per cache trace (no parent here holds exit-side arrays).
+    try testing.expect(w.of(.exit_side) >= d and w.of(.exit_side) <= d + t);
     try testing.expect(w.of(.parked_proofs) <= p);
     try testing.expect(w.of(.promoted_sets) <= 3 * s);
     try testing.expectEqual(@as(u64, l), w.of(.armed_links));

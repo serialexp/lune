@@ -1173,11 +1173,103 @@ fn awaitExitSideRevival(self: *TraceState, parent: *const Trace, exit_instr: u32
 /// The latch's job — never record from this exit again — is kept by the
 /// revival's own bound: one revival per commit that can serve the exit.
 fn reviveExitSide(self: *TraceState, parent: *Trace, e: u32) void {
+    resetExitSide(parent, e);
+    self.exit_side_revivals +|= 1;
+}
+
+/// Return exit `e` of `parent` to a fresh `.none`: its miss, hotness and
+/// attempt counts restart (the DONE latch included).
+fn resetExitSide(parent: *Trace, e: u32) void {
     parent.exit_side[e] = .none;
     if (e < parent.exit_side_misses.len) parent.exit_side_misses[e] = 0;
     if (e < parent.exit_counts.len) parent.exit_counts[e] = 0;
     resetExitSideAttempts(parent, e);
-    self.exit_side_revivals +|= 1;
+}
+
+/// Doc 89 §6.15 item 9 (replacement at `P`): `removeTraces`' logical step.
+/// Every exit of a surviving trace, glue seeds aside, that is `.attached`,
+/// or `.gave_up` and waiting, and whose resume point a doomed trace served
+/// (`doomedServesExit`) returns to `.none`: it re-heats, and its first
+/// wanted firing chains into a continuation at `P` or records one there.
+/// LuaJIT never strands an exit this way (a side trace dies with its root);
+/// this is its `trace_unpatch` for a single retired server. A surviving
+/// trace that also fits `P` does not keep the exit attached: the test is
+/// static, so it cannot tell the server from a twin of other entry types,
+/// and a twin that fits re-binds through the chain. The exit's arm, proofs
+/// and sets go with the batch teardown (`orphanedExitSide`); unpublishing
+/// the adapter here sends its firings to the restore until then. The entry
+/// is cleared directly: `setExitSideEntry`'s region-rebuild request could
+/// run before a suspended batch's teardown, and the batch rebuilds the
+/// regions itself. `side_children` keeps counting the retired child, so
+/// `maxside` bounds the re-binds too. Deterministic: the batch, the anchor
+/// index and the exit states, never the armed links.
+/// Cost: O(D) when no doomed trace serves exits, else
+/// O(T + Σ IR(parents) + (A + W)·k), k the traces at an anchor.
+fn reviveExitsServedByDoomed(self: *TraceState, doomed: []const *Trace) void {
+    const work = self.registry.retire_work.getPtr(.exit_side);
+    work.* += doomed.len;
+    for (doomed) |d| {
+        if (servesExits(d)) break;
+    } else return;
+    for (self.registry.cache.items) |parent| {
+        work.* += 1;
+        if (parent.doomed or parent.side_children == 0) continue;
+        for (parent.exit_side, 0..) |s, i| {
+            work.* += 1;
+            if (s != .attached) continue;
+            const e: u32 = @intCast(i);
+            if (parent.code.isGlueSeed(e) or !doomedServesExit(self, parent, e)) continue;
+            reviveRetiredServer(self, parent, e);
+        }
+    }
+    var i: usize = 0;
+    while (i < self.exit_side_waiting.items.len) {
+        work.* += 1;
+        const w = self.exit_side_waiting.items[i];
+        const parent = self.traceById(w.exit.trace_id) orelse {
+            i += 1;
+            continue;
+        };
+        const e = w.exit.exit_instr;
+        if (parent.doomed or parent.exitSideAt(e) != .gave_up or parent.code.isGlueSeed(e) or
+            !doomedServesExit(self, parent, e))
+        {
+            i += 1;
+            continue;
+        }
+        _ = self.exit_side_waiting.swapRemove(i);
+        reviveRetiredServer(self, parent, e);
+    }
+}
+
+/// Whether a doomed trace at exit `e`'s resume pc `P`, or at the header
+/// behind the `.loop` marker at `P`, can serve it (`exitSideTarget`). The
+/// doomed traces are still in the anchor index during the logical step.
+fn doomedServesExit(self: *TraceState, parent: *const Trace, e: u32) bool {
+    const proto = parent.code.anchor.proto;
+    const p = parent.code.exitResumePc(e) orelse return false;
+    if (doomedServerAt(self, parent, e, p)) return true;
+    const h = markerHeaderAt(proto, p) orelse return false;
+    return h != p and doomedServerAt(self, parent, e, h);
+}
+
+fn doomedServerAt(self: *TraceState, parent: *const Trace, e: u32, pc: u32) bool {
+    const proto = parent.code.anchor.proto;
+    const work = self.registry.retire_work.getPtr(.exit_side);
+    var it = self.registry.tracesAt(.{ .proto = proto, .pc = pc, .proto_id = proto.id });
+    while (it.next()) |t| {
+        work.* += 1;
+        if (t.doomed and exitSideTarget(parent, e, t) != null) return true;
+    }
+    return false;
+}
+
+fn reviveRetiredServer(self: *TraceState, parent: *Trace, e: u32) void {
+    unpublishExitAdapter(parent, e);
+    if (e < parent.exit_side_entry.len) parent.exit_side_entry[e] = Trace.NO_EXIT_SIDE_ENTRY;
+    resetExitSide(parent, e);
+    self.exit_side_retire_revivals +|= 1;
+    self.dbg("exit-side: trace={d} exit={d} revived: a trace serving its resume pc retired", .{ parent.id, e });
 }
 
 /// Doc 89 §6.15 item 4: clear exit `e`'s attempt count, wherever its
@@ -3570,6 +3662,7 @@ pub fn removeTraces(self: *TraceState, doomed: []const *Trace) void {
     retireProvenanceEdgesTouchingDoomed(self);
     dropWantsFromDoomed(self);
     dropExecLogsOfDoomed(self);
+    reviveExitsServedByDoomed(self, doomed);
     // Steps 3 (physical) and 4. Doc 63 §5.10: under a suspension (a host
     // call a trace made is running guest code) the physical half is queued
     // wholesale: the suspended trace's episode state is live and the link
