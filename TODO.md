@@ -1715,6 +1715,13 @@ Seam share elsewhere: fft 21%, nsieve 16%, sparse 14%, lu 11%.
       a normal run (the glue census counts them) and 54 times under
       `--jit-stats`, which then reports 83.9% of iterations as "tier-0,
       has-trace" and runs 1,376 M instructions against 697 M.
+      2026-12-10, the census half done: `--jit-counters` prints the event
+      counters and live-trace census (`trace.writeJitCounters`) without
+      coverage, and `tools/jit_board.py` reads its census columns
+      (snap_b, attach, compile_kc, in_place) from it. Found when
+      globals_script's switch-on snapshot bytes read +16.9% under
+      `--jit-stats` (25 vs 28 live traces) and +6.9% on the real machine
+      (26 and 26). The coverage split itself still runs unpatched.
 - [ ] **A permanently gated anchor keeps paying for each new strike.**
       Once a dispatch gate reaches `max_strikes`, `isGated` holds for
       good, yet every further region-decay strike on that owner still runs

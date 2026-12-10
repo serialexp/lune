@@ -16,19 +16,21 @@ Columns (one row per @bench program, discovered through bench/run.py):
     rsp_ops   instructions with an `rsp`-based memory operand (objdump of the
               `--dump-native` hex): spill/reload traffic, the proxy for
               register pressure (doc 89 B2)
-    snap_b    exit snapshot bytes (`--jit-stats` "exit snapshots: bytes=")
+    snap_b    exit snapshot bytes (`--jit-counters` "exit snapshots: bytes=")
     attach    exits attachable today (`exit attach: attachable=`)
     refused   the census of refused exits, `reason:n,...` (`none` if none)
-    compile_kc  TSC kilocycles spent in native compiles, from one `--jit-stats`
+    compile_kc  TSC kilocycles spent in native compiles, from one `--jit-counters`
               run ("native compiles: ... cycles:"); 0 off x86-64. Compile
               time is wall-clock-like, so compare it on a quiet machine
               (doc 89 §8's 10% budget on the largest traces)
     in_place  carried slots updated in their homes over all carried slots,
-              `n/m`, both deopt modes summed (`--jit-stats` "in-place ...")
+              `n/m`, both deopt modes summed (`--jit-counters` "in-place ...")
     kept_by   why the rest copy at the back edge, `reason:n,...` (`none`)
 
 Instructions are the number that gates (doc 89 §8); cycles are recorded for
-context. Runs from each program's own directory, like run.py and hashgate.
+context. The census columns come from `--jit-counters`, not `--jit-stats`:
+coverage turns entry patching off, so a `--jit-stats` run can record other
+traces than the timed runs. Runs from each program's own directory, like run.py and hashgate.
 Assumes a ReleaseFast binary: `just release` first (or pass --mahina).
 """
 
@@ -130,7 +132,7 @@ def measure(mahina, bench, reps, extra):
     dump = run_text(mahina, bench, [*base, "--dump-native"])
     sizes = [int(n) for n in COMPILED_RE.findall(dump)]
     rsp_ops = rsp_operand_count(native_bytes(dump))
-    stats = run_text(mahina, bench, [*base, "--jit-stats"])
+    stats = run_text(mahina, bench, [*base, "--jit-counters"])
     snap = SNAP_RE.search(stats)
     att = ATTACH_RE.search(stats)
     comp = COMPILE_RE.search(stats)

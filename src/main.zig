@@ -111,6 +111,11 @@ const usage =
     \\  --jit-stats          imply --trace + --jit-coverage and print the FULL JIT
     \\                       stats block to stderr after the run: event counters + the
     \\                       native-vs-tier-0 coverage split + a per-anchor table.
+    \\  --jit-counters       imply --trace and print the event counters and the
+    \\                       live-trace census (--jit-stats's first half) without
+    \\                       coverage accounting, which turns entry patching off and
+    \\                       so changes tiering: the numbers of the machine the
+    \\                       benchmarks time.
     \\  --jit-no-exit-side-native  native traces take NO exit adapters (doc 56
     \\                       Phase 4 ablation): a hot attachable exit falls back to
     \\                       the coarse deopt instead of resuming mid-iteration in
@@ -248,6 +253,11 @@ const TraceOpts = struct {
     /// + coverage split + per-anchor table) to stderr. Implies `--trace` +
     /// `coverage`; combine with `--jit-native` to measure the native path.
     jit_stats: bool = false,
+    /// `--jit-counters`: after the run, print the event counters and the
+    /// live-trace census (`trace.writeJitCounters`) to stderr. Implies
+    /// `--trace`, NOT `coverage`: coverage turns entry patching off and so
+    /// runs a different machine. Subsumed by `--jit-stats`.
+    jit_counters: bool = false,
     /// `--system <groups>`: the interface groups `enableSystem` installs, and
     /// whether the clock and seed sources are wired (doc 65 §5.2).
     system: mahina.system.Groups = .all,
@@ -368,6 +378,10 @@ pub fn main(init: std.process.Init) u8 {
             topts.execute = true;
             topts.coverage = true;
             topts.jit_stats = true;
+        } else if (std.mem.eql(u8, arg, "--jit-counters")) {
+            topts.enabled = true;
+            topts.execute = true;
+            topts.jit_counters = true;
         } else if (std.mem.eql(u8, arg, "--trace-hotguard")) {
             topts.enabled = true;
             const val = it.next() orelse {
@@ -972,6 +986,12 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     if (topts.jit_stats) {
         const w = mahina.io.stderrWriter();
         mahina.trace.writeJitStats(w, &vm.trace, true) catch {};
+        w.flush() catch {};
+    } else if (topts.jit_counters) {
+        const w = mahina.io.stderrWriter();
+        w.writeAll("mahina: JIT counters\n") catch {};
+        mahina.trace.writeJitCounters(w, &vm.trace) catch {};
+        if (topts.jit_coverage) mahina.trace.writeJitStats(w, &vm.trace, false) catch {};
         w.flush() catch {};
     } else if (topts.jit_coverage) {
         const w = mahina.io.stderrWriter();

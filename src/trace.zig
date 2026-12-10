@@ -5179,15 +5179,6 @@ const CoverageRow = struct {
     interp_cycles: u64,
 };
 
-/// Render the JIT stats report to `w` (stderr, via `--jit-coverage`/`--jit-stats`).
-/// Reads only — never mutates `ts`. `full = false` prints just the one-line coverage
-/// summary (for `--jit-coverage`); `full = true` prints the whole block: the event
-/// counters, the aggregate native-vs-tier-0 split by BOTH iterations and time, and a
-/// per-anchor table. Iteration% flatters the JIT (a traced iteration is ~10-20×
-/// cheaper than a tier-0 one), so the time split — present only on x86_64, where
-/// `readCycles` returns a real TSC — is the one to trust. Requires `ts.config.coverage`
-/// to have been on during the run, else the counts are all zero (the event counters
-/// are always live).
 /// Doc 89 Phase 4: the committed exits that restored most often, each with
 /// its resume pc `P` and the trace anchored there, if any (a loop root at
 /// `P`, else a continuation at `P`). A hot exit with a trace at `P` is a
@@ -5228,38 +5219,33 @@ fn writeHotCommittedExits(w: *io.Writer, ts: *const TraceState) io.Writer.Error!
     }
 }
 
+/// Render the JIT stats report to `w` (stderr, via `--jit-coverage`/`--jit-stats`).
+/// Reads only — never mutates `ts`. `full = false` prints just the one-line coverage
+/// summary (for `--jit-coverage`); `full = true` prints the whole block: the event
+/// counters (`writeJitCounters`), the aggregate native-vs-tier-0 split by BOTH
+/// iterations and time, and a per-anchor table (`writeJitCoverage`). Iteration%
+/// flatters the JIT (a traced iteration is ~10-20× cheaper than a tier-0 one), so the
+/// time split — present only on x86_64, where `readCycles` returns a real TSC — is the
+/// one to trust. Requires `ts.config.coverage` to have been on during the run, else the
+/// coverage counts are all zero (the event counters are always live).
 pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer.Error!void {
-    const traced = ts.iters_traced;
-    const covered_interp = ts.iters_tier0_covered;
-    const uncovered = ts.iters_tier0_uncovered;
-    const total = traced +| covered_interp +| uncovered;
-    // "covered by a trace" = a compiled trace exists at the anchor = ran-as-trace
-    // plus fell-back-despite-a-trace.
-    const covered = traced +| covered_interp;
-
-    // Time attribution (TSC cycles). `run` is the whole-run denominator so the three
-    // loop classes plus `other` (straight-line / non-loop code) partition it.
-    const c_traced = ts.cycles_traced;
-    const c_cov = ts.cycles_tier0_covered;
-    const c_unc = ts.cycles_tier0_uncovered;
-    const c_loop = c_traced +| c_cov +| c_unc;
-    const run = ts.run_cycles;
-    const has_time = run > 0;
-    // Clamp: TSC skew across the per-region brackets can make the loop sum slightly
-    // exceed the single outer bracket; never report negative "other".
-    const c_other = if (run > c_loop) run - c_loop else 0;
-
     if (!full) {
+        const traced = ts.iters_traced;
+        const covered_interp = ts.iters_tier0_covered;
+        const total = traced +| covered_interp +| ts.iters_tier0_uncovered;
+        const c_traced = ts.cycles_traced;
+        const c_cov = ts.cycles_tier0_covered;
+        const run = ts.run_cycles;
         // One-liner for --jit-coverage. `fallback` = the smell: had a trace, ran
         // tier-0. The time fragment is what de-misleads the iteration percentages.
         try w.print(
             "mahina: jit coverage — iters: traced {d:.1}% / fallback {d:.1}%",
             .{ pctOf(traced, total), pctOf(covered_interp, total) },
         );
-        if (has_time) {
+        if (run > 0) {
             try w.print(
                 "  |  time: traced {d:.1}% / tier-0 {d:.1}% (covered-fallback {d:.1}%)\n",
-                .{ pctOf(c_traced, run), pctOf(c_cov +| c_unc, run), pctOf(c_cov, run) },
+                .{ pctOf(c_traced, run), pctOf(c_cov +| ts.cycles_tier0_uncovered, run), pctOf(c_cov, run) },
             );
         } else {
             try w.writeAll("  (time: n/a on this target)\n");
@@ -5268,6 +5254,15 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
     }
 
     try w.writeAll("mahina: JIT stats\n");
+    try writeJitCounters(w, ts);
+    try writeJitCoverage(w, ts);
+}
+
+/// The event counters and the static census of the live traces (`--jit-counters`,
+/// and the first half of `--jit-stats`). None of it needs `config.coverage`, which
+/// turns entry patching off and so runs a different machine (TODO.md): a run that
+/// wants these numbers for the machine the board times asks for them alone.
+pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!void {
     try w.writeAll("  event counters:\n");
     try w.print("    trace entries:        {d} (native bodies: {d})\n", .{ ts.entries, ts.native_entries });
     try w.print("    native compiles:      {d} (bails: {d}; cycles: {d})\n", .{ ts.native_compiles, ts.native_compile_bails, ts.native_compile_cycles });
@@ -5512,6 +5507,30 @@ pub fn writeJitStats(w: *io.Writer, ts: *const TraceState, full: bool) io.Writer
         // Doc 56 Phase 5: the adapter's direct jump into the child.
         try w.print("    exit-side arms:       armed={d} fused hops={d} yields={d} disarmed (child prologue)={d} burst skips={d}\n", .{ ts.exit_side_arms, ts.exit_side_fused, ts.exit_side_yields, ts.exit_side_disarms, ts.exit_side_burst_skips });
     }
+}
+
+/// The coverage half of `--jit-stats`: the native-vs-tier-0 split by iterations and
+/// by time, and the per-anchor table. Zero unless `config.coverage` was on.
+fn writeJitCoverage(w: *io.Writer, ts: *const TraceState) io.Writer.Error!void {
+    const traced = ts.iters_traced;
+    const covered_interp = ts.iters_tier0_covered;
+    const uncovered = ts.iters_tier0_uncovered;
+    const total = traced +| covered_interp +| uncovered;
+    // "covered by a trace" = a compiled trace exists at the anchor = ran-as-trace
+    // plus fell-back-despite-a-trace.
+    const covered = traced +| covered_interp;
+
+    // Time attribution (TSC cycles). `run` is the whole-run denominator so the three
+    // loop classes plus `other` (straight-line / non-loop code) partition it.
+    const c_traced = ts.cycles_traced;
+    const c_cov = ts.cycles_tier0_covered;
+    const c_unc = ts.cycles_tier0_uncovered;
+    const c_loop = c_traced +| c_cov +| c_unc;
+    const run = ts.run_cycles;
+    const has_time = run > 0;
+    // Clamp: TSC skew across the per-region brackets can make the loop sum slightly
+    // exceed the single outer bracket; never report negative "other".
+    const c_other = if (run > c_loop) run - c_loop else 0;
 
     try w.writeAll("  coverage by loop iterations (count — flatters the JIT):\n");
     try w.print("    traced (ran as trace):  {d:>12}  ({d:.1}%)\n", .{ traced, pctOf(traced, total) });

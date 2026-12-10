@@ -10742,3 +10742,35 @@ test "inline native seed prologue: upvalue, global, callee_global, hash_cell hit
         }
     }.inspect });
 }
+
+test "--jit-counters: the counters print without coverage, and --jit-stats is them plus coverage" {
+    // `config.coverage` turns entry patching off, so it changes tiering; the
+    // counters and the live-trace census need none of it (the board reads
+    // them from a run without it). `writeJitStats` is the header, the very
+    // same counters, then the coverage half.
+    try util.expectProgramTuned(
+        \\local s = 0
+        \\for i = 1, 200 do s = s + i end
+        \\print(s)
+    , "20100\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(!vm.trace.config.coverage);
+            var cbuf: [16384]u8 = undefined;
+            var cw = io.Writer.fixed(&cbuf);
+            try trace.writeJitCounters(&cw, &vm.trace);
+            const counters = cw.buffered();
+            try testing.expect(std.mem.startsWith(u8, counters, "  event counters:\n"));
+            try testing.expect(std.mem.indexOf(u8, counters, "exit snapshots:") != null);
+            try testing.expect(std.mem.indexOf(u8, counters, "coverage by") == null);
+            var sbuf: [32768]u8 = undefined;
+            var sw = io.Writer.fixed(&sbuf);
+            try trace.writeJitStats(&sw, &vm.trace, true);
+            const stats = sw.buffered();
+            const header = "mahina: JIT stats\n";
+            try testing.expect(std.mem.startsWith(u8, stats, header));
+            try testing.expect(std.mem.startsWith(u8, stats[header.len..], counters));
+            try testing.expect(std.mem.startsWith(u8, stats[header.len + counters.len ..], "  coverage by loop iterations"));
+        }
+    }.inspect });
+}
