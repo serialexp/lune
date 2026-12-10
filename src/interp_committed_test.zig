@@ -171,14 +171,15 @@ test "doc 89: a linked burst ends before a committed inner root" {
     // grammar, so it must end at the inner's anchor and let the dispatcher
     // enter the committed root (it once ran it in the burst and replayed a
     // committed exit's iteration: 21 instead of 16). The continuation itself
-    // is `.link`-tailed, so it stays entry-replay with a shape refusal.
+    // stays entry-replay with a shape refusal (Phase 8 converts it).
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             try expectCommittedFired(vm, mode);
             if (mode == .off or mode == .record_only) return;
             for (vm.trace.registry.cache.items) |t| {
                 if (t.code.deopt_mode != .entry_replay) continue;
-                try testing.expectEqual(@as(?exit_attach.CommitRefusal, .trace_shape), t.code.commit_refusal);
+                const why = t.code.commit_refusal orelse return error.TestExpectedRefusal;
+                try testing.expect(why == .cont or why == .not_loop_closed);
             }
         }
     };

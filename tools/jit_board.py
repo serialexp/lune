@@ -26,6 +26,9 @@ Columns (one row per @bench program, discovered through bench/run.py):
     in_place  carried slots updated in their homes over all carried slots,
               `n/m`, both deopt modes summed (`--jit-counters` "in-place ...")
     kept_by   why the rest copy at the back edge, `reason:n,...` (`none`)
+    committed traces on doc 89's committed contract over all traces, `n/m`
+              (`--jit-counters` "committed: traces="; `-` with the switch off)
+    c_refused why the rest are not, `reason:n,...` (`none`)
 
 Instructions are the number that gates (doc 89 §8); cycles are recorded for
 context. The census columns come from `--jit-counters`, not `--jit-stats`:
@@ -45,7 +48,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MAHINA = os.path.join(ROOT, "zig-out", "bin", "mahina")
-COLUMNS = ["name", "instr", "cycles", "code", "traces", "rsp_ops", "snap_b", "attach", "refused", "compile_kc", "in_place", "kept_by"]
+COLUMNS = ["name", "instr", "cycles", "code", "traces", "rsp_ops", "snap_b", "attach", "refused", "compile_kc", "in_place", "kept_by", "committed", "c_refused"]
 
 COMPILED_RE = re.compile(r"^trace #\d+: compiled, (\d+) bytes of x86-64", re.MULTILINE)
 HEX_RE = re.compile(r"^  [0-9a-f]{4,}: ((?:[0-9a-f]{2} ?)+)$")
@@ -54,6 +57,7 @@ SNAP_RE = re.compile(r"exit snapshots:\s+traces=\d+ snaps=\d+ slots=\d+ bytes=(\
 ATTACH_RE = re.compile(r"exit attach:\s+attachable=(\d+) .*?refused: (.*)$", re.MULTILINE)
 COMPILE_RE = re.compile(r"native compiles:\s+\d+ \(bails: \d+; cycles: (\d+)\)")
 IN_PLACE_RE = re.compile(r"in-place (?:ordinary|committed):\s+(\d+)/(\d+); kept by: (.*)$", re.MULTILINE)
+COMMITTED_RE = re.compile(r"committed:\s+traces=(\d+)/(\d+) .*?; refused: (.*)$", re.MULTILINE)
 
 
 def in_place_census(stats):
@@ -140,6 +144,10 @@ def measure(mahina, bench, reps, extra):
     if att and att.group(2).strip() != "none":
         refused = ",".join(p.replace("=", ":") for p in att.group(2).split())
     in_place, kept_by = in_place_census(stats)
+    com = COMMITTED_RE.search(stats)
+    c_refused = "-"
+    if com:
+        c_refused = ",".join(p.replace("=", ":") for p in com.group(3).split())
     return {
         "name": bench.name, "instr": instr, "cycles": cycles,
         "code": sum(sizes), "traces": len(sizes), "rsp_ops": rsp_ops,
@@ -147,6 +155,8 @@ def measure(mahina, bench, reps, extra):
         "attach": int(att.group(1)) if att else 0, "refused": refused,
         "compile_kc": int(comp.group(1)) // 1000 if comp else 0,
         "in_place": in_place, "kept_by": kept_by,
+        "committed": f"{com.group(1)}/{com.group(2)}" if com else "-",
+        "c_refused": c_refused,
     }
 
 

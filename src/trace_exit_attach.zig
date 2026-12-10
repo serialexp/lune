@@ -694,9 +694,18 @@ pub fn ancestorChainReachesGlueTarget(pops: []const trace_code.GluePop) bool {
 /// Doc 89 §6.1: why a trace or one of its exits cannot take the committed
 /// contract. Reported by `--jit-stats` ("committed:") and pinned by tests.
 pub const CommitRefusal = enum(u8) {
-    /// Precise, glue, not loop-anchored, or not closed by `.loop` (a head,
-    /// continuation or link trace) — until Phases 8–9.
-    trace_shape,
+    /// The trace shape (`commitShapeRefusal`), in the order it is checked.
+    /// Doc 45 precise (until Phase 8).
+    precise,
+    /// A glue trace (until Phase 9).
+    glue,
+    /// A function-head trace (until Phase 8).
+    head,
+    /// A continuation trace (until Phase 8).
+    cont,
+    /// Loop-anchored but not closed by `.loop`: a `.link`- or
+    /// `.terminal`-tailed recording (until Phase 8).
+    not_loop_closed,
     /// A body exit with no snapshot of its own: inside an inlined frame, a
     /// snapshot budget or OOM drop, or a bytecode with no eligible boundary.
     no_snapshot,
@@ -712,10 +721,23 @@ pub const CommitRefusal = enum(u8) {
 
 /// Doc 89 §6.1: the trace-level half of `commitEligible`.
 pub fn commitShapeOk(code: *const TraceCode) bool {
+    return commitShapeRefusal(code) == null;
+}
+
+/// Doc 89 §6.1: why the trace's shape keeps it off the committed contract,
+/// or null when the shape commits. Split by shape so the census (`--jit-stats`
+/// "committed:") shows which phase each refused trace waits for.
+pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
+    if (code.deopt_mode == .precise) return .precise;
+    if (code.isGlue()) return .glue;
+    switch (trace_code.anchorKind(code.anchor.pc)) {
+        .head => return .head,
+        .cont => return .cont,
+        .loop => {},
+    }
     const n = code.instrs.len;
-    if (n == 0 or code.instrs[n - 1].op != .loop) return false;
-    if (code.deopt_mode == .precise or code.isGlue()) return false;
-    return trace_code.anchorKind(code.anchor.pc) == .loop;
+    if (n == 0 or code.instrs[n - 1].op != .loop) return .not_loop_closed;
+    return null;
 }
 
 /// Doc 89 §6.1: whether exit site `gi` can restore the guest state at its
@@ -755,7 +777,7 @@ fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusa
 /// O(n + exits × deferred effects), like `fillFacts`. An OOM refuses
 /// (`no_snapshot`): conversion is an optimization, never required.
 pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefusal {
-    if (!commitShapeOk(code)) return .trace_shape;
+    if (commitShapeRefusal(code)) |why| return why;
     var n_eff: usize = 0;
     for (code.instrs) |ins| n_eff += @intFromBool(resumeClass(ins.op) != .neutral);
     const effects = gpa.alloc(u32, n_eff) catch return .no_snapshot;

@@ -2468,6 +2468,21 @@ pub const TraceState = struct {
         }
     }
 
+    /// One line per native run consumed by the dispatcher: the entered
+    /// trace, the exit reason and every ledger row (owner, exit, kind,
+    /// outcome, cumulative count), so a burst's path is visible without
+    /// guessing from receipts.
+    pub fn dbgDumpBurst(self: *TraceState, entered: *const Trace, result: trace_exec.ExecResult) void {
+        if (comptime jitdbg.enabled) {
+            if (!self.config.debug_log) return;
+            jitdbg.log("burst: entered t={d} pc={d} reason={s} final=t{d} exit={d} completed={d} rows={d}", .{ entered.id, entered.code.anchor.pc, @tagName(result.exit_reason), result.final_trace_id, result.exit_instr, result.completed, result.ledger_len });
+            const n = @min(result.ledger_len, self.ledger_scratch.len);
+            for (self.ledger_scratch[0..n], 0..) |row, i| {
+                jitdbg.log("  row {d}: t{d} exit={d} kind={s} outcome={s} cum={d}", .{ i, row.id, row.exit, @tagName(row.kind), @tagName(row.outcome), row.cum });
+            }
+        }
+    }
+
     pub fn dbgDumpGuardFailures(self: *TraceState) void {
         if (comptime jitdbg.enabled) {
             if (!self.config.debug_log) return;
@@ -5457,9 +5472,9 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
                     n_ordinary += 1;
                     if (t.code.commit_refusal) |why| by_refusal.getPtr(why).* += 1;
                 },
-                .precise => {},
+                .precise => by_refusal.getPtr(.precise).* += 1,
             };
-            try w.print("    committed:            traces={d}/{d} exits={d} (fused {d}) entry-merged={d}/{d}; refused:", .{ n_committed, n_committed + n_ordinary, ts.committed_exits, ts.committed_exits_fused, n_merged, n_sites });
+            try w.print("    committed:            traces={d}/{d} exits={d} (fused {d}) entry-merged={d}/{d}; refused:", .{ n_committed, n_committed + n_ordinary + by_refusal.get(.precise), ts.committed_exits, ts.committed_exits_fused, n_merged, n_sites });
             var any_commit_refused = false;
             for (std.enums.values(exit_attach.CommitRefusal)) |why| {
                 if (by_refusal.get(why) == 0) continue;
