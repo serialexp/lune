@@ -697,11 +697,19 @@ its old contract, so no trace ever mixes the two.
   `R[a+3]`, ascending, descending and float step). Today no `for` exit
   has an own-record adapter: the loop-done polarity stays on
   `loop_done_linked`, the continuing one lives in continuations, and an
-  outer peeled trace's adapted exits are merged. Done so far: the
-  attach facts (`trace_exit_attach_test`, 46a8787) and branch-exit state
+  outer peeled trace's adapted exits are merged. The raw-header root
+  entry has the same dependency: no board program reaches
+  `exit_side_root_entries` with admission off. Done so far: the attach
+  facts (`trace_exit_attach_test`, 46a8787); branch-exit state
   equivalence with a carried slot dead at `P` and with carried aliases
-  (`expectOwnRecordBothPaths`; the Phase 2 programs cover spills, slab
-  copies and constants).
+  (`expectOwnRecordBothPaths`, 13c396c; the Phase 2 programs cover
+  spills, slab copies and constants); the receipt half of the accounting
+  rule (`trace_gate_test`: a forward-charged `.committed` firing and an
+  `.exit_side` firing leave identical selection, legacy and region state
+  at `local == 0` and `local > 0`, unqualified, qualified and regionless).
+  Still open from the accounting list: the per-consumer classification
+  at the `hotexit` and `tryside` boundaries, `replayLedger`, the glue
+  burst and silent emission.
 - [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
   committed loop-done leaves `loop_done_linked` for the exit side (Shape
   A glue included), and `.link` continuations are admitted in the same

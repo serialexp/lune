@@ -514,6 +514,141 @@ test "doc 89 §6.7: a committed exit's receipt reads like its entry-replay twin 
     try testing.expectEqual(@as(u32, 0), state.region_policy.region_profit.get(key).?.barren_run);
 }
 
+/// Doc 89 §6.15 item 5 (round 10): one state fed a materializing own-record
+/// exit's firings, either as `.committed` rows charged by the forward rule
+/// or as `.exit_side` rows. Region `rid` owns exit 0 of trace 9.
+const ForwardTwin = struct {
+    state: TraceState,
+    code: [6]Instr = .{ Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil), Instr.op0(.load_nil) },
+    proto: Proto = undefined,
+    instrs: [2]IrInstr = .{ .{ .op = .slot_load, .aux = 0 }, .{ .op = .loop } },
+    t: Trace = undefined,
+
+    const rid: RegionId = @enumFromInt(6);
+    const key: RegionKey = .{ .region_id = rid, .activation = 3 };
+
+    fn init(self: *ForwardTwin, gpa: std.mem.Allocator, with_region: bool) !void {
+        self.* = .{ .state = TraceState.init(gpa) };
+        self.proto = .{ .id = 64, .code = &self.code, .name = "forward_twin", .num_registers = 1 };
+        self.t = .{
+            .code = .{
+                .anchor = .{ .proto = &self.proto, .pc = 1, .proto_id = self.proto.id },
+                .instrs = &self.instrs,
+                .consts = &.{},
+                .entry_slots = &.{},
+                .entry_guards = &.{},
+                .deopt_mode = .committed,
+            },
+            .id = 9,
+        };
+        try self.state.registry.attach(&self.t);
+        if (!with_region) return;
+        try self.state.region_policy.region_defs.put(gpa, rid, .{
+            .members = try gpa.dupe(StructuralEdgeId, &.{}),
+            .member_points = try gpa.dupe(ProgramPoint, &.{
+                .{ .proto_id = 64, .source_pc = 0 },
+                .{ .proto_id = 64, .source_pc = 1 },
+            }),
+            .owner = .{ .proto = &self.proto, .pc = 0, .proto_id = self.proto.id },
+            .classifier = .{ .kind = .self_loop, .member_count = 1 },
+            .armable = true,
+        });
+        try self.state.region_policy.source_exit_regions.put(gpa, .{ .trace_id = 9, .exit_instr = 0 }, try gpa.dupe(RegionId, &.{rid}));
+        self.state.setRegionContext(1, 3);
+        _ = self.state.accountRegionProfit(.{ .trace_id = 9, .exit_instr = 0 }, 1, .deferred); // open
+    }
+
+    fn deinit(self: *ForwardTwin) void {
+        self.state.registry.detachAll(); // stack-backed trace: never destroy()
+        self.state.deinit();
+    }
+
+    /// One firing after `local` laps: the committed consumer's receipt
+    /// under the forward rule, or the `.exit_side` consumer's
+    /// (`consumeExitSide`: `local + 1` done, region work alike).
+    fn fire(self: *ForwardTwin, local: usize, as_exit_side: bool) void {
+        if (as_exit_side) {
+            self.state.onSideExitReceipt(&self.t, local + 1, 0, local + 1, .deferred, .entered);
+        } else {
+            self.state.onCommittedExitReceipt(&self.t, local, 0, false, true);
+        }
+    }
+
+    fn qualify(self: *ForwardTwin) void {
+        _ = self.state.accountRegionProfit(.{ .trace_id = 9, .exit_instr = 0 }, self.state.config.min_useful, .deferred);
+    }
+};
+
+fn expectTwinsAgree(a: *ForwardTwin, b: *ForwardTwin) !void {
+    try testing.expectEqual(a.state.penalty.get(a.t.code.anchor), b.state.penalty.get(b.t.code.anchor));
+    try testing.expectEqual(a.state.isGated(a.t.code.anchor), b.state.isGated(b.t.code.anchor));
+    try testing.expectEqual(a.t.hit_count, b.t.hit_count);
+    try testing.expectEqual(a.t.consec_refusals, b.t.consec_refusals);
+    const ra = a.state.region_policy.region_profit.get(ForwardTwin.key);
+    const rb = b.state.region_policy.region_profit.get(ForwardTwin.key);
+    try testing.expectEqual(ra == null, rb == null);
+    if (ra) |x| {
+        const y = rb.?;
+        try testing.expectEqual(x.outer_traversals, y.outer_traversals);
+        try testing.expectEqual(x.barren_run, y.barren_run);
+        try testing.expectEqual(x.useful_window_seen, y.useful_window_seen);
+        try testing.expectEqual(x.useful_streak, y.useful_streak);
+        try testing.expectEqual(x.frozen, y.frozen);
+    }
+}
+
+test "doc 89 §6.15 item 5: a forward-charged committed firing reads exactly like the exit-side firing" {
+    // Publishing an adapter turns an own-record exit's `.committed` firings
+    // into `.exit_side` ones; the evidence must not change (round 7 finding
+    // 6, round 10). Twin states, one per row kind, fed the same firings at
+    // `local == 0` and `local > 0`, unqualified then qualified, and with no
+    // region at all.
+    const gpa = testing.allocator;
+    for ([_]bool{ true, false }) |with_region| {
+        var committed: ForwardTwin = undefined;
+        try committed.init(gpa, with_region);
+        defer committed.deinit();
+        var exit_side: ForwardTwin = undefined;
+        try exit_side.init(gpa, with_region);
+        defer exit_side.deinit();
+
+        const locals = [_]usize{ 0, 0, 3, 0, 1 };
+        for (locals) |local| {
+            committed.fire(local, false);
+            exit_side.fire(local, true);
+            try expectTwinsAgree(&committed, &exit_side);
+        }
+        if (with_region) {
+            committed.qualify();
+            exit_side.qualify();
+            try expectTwinsAgree(&committed, &exit_side);
+            for (locals) |local| {
+                committed.fire(local, false);
+                exit_side.fire(local, true);
+                try expectTwinsAgree(&committed, &exit_side);
+            }
+            // The forward rule credits the interrupted iteration: no
+            // barren run builds up from `local == 0` firings.
+            try testing.expectEqual(@as(u32, 0), committed.state.region_policy.region_profit.get(ForwardTwin.key).?.barren_run);
+        }
+    }
+}
+
+test "doc 89 §6.15 item 5: without the forward rule a zero-lap committed firing is barren" {
+    // The contrast the rule exists for: §6.7's charge credits whole laps
+    // only, so the same `local == 0` firings advance a qualified region's
+    // barren run.
+    const gpa = testing.allocator;
+    var twin: ForwardTwin = undefined;
+    try twin.init(gpa, true);
+    defer twin.deinit();
+    twin.qualify();
+    const barren0 = twin.state.region_policy.region_profit.get(ForwardTwin.key).?.barren_run;
+    twin.state.onCommittedExitReceipt(&twin.t, 0, 0, true, false);
+    twin.state.onCommittedExitReceipt(&twin.t, 0, 0, true, false);
+    try testing.expectEqual(barren0 + 2, twin.state.region_policy.region_profit.get(ForwardTwin.key).?.barren_run);
+}
+
 test "A-vii-e.1 observer fast path: built on open, survive verdicts match the slow predicate, cleared on close" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
