@@ -4305,10 +4305,7 @@ pub const TraceState = struct {
                 self.rec.context.anchor_recurses = self.protoRecursesNatively(self.rec.anchor.proto);
         }
         if (target) |dest| {
-            const inner = self.findLoopTrace(proto, dest);
-            self.rec.context.inner_root = inner != null;
-            self.rec.context.inner_root_peeled = if (inner) |t| t.code.peeled else false;
-            self.rec.context.inner_root_guards = if (inner) |t| t.code.entry_guards else &.{};
+            self.collectInnerRoots(proto, dest, &self.rec.context);
             self.rec.context.loop_traced = self.hasTrace(.{ .proto = proto, .pc = dest, .proto_id = proto.id });
             const leaves = if (self.lleave_count.get(.{ .proto = proto, .pc = dest, .proto_id = proto.id })) |st| st.count else 0;
             const fails = self.unroll_fail.get(self.rec.anchor) orelse 0;
@@ -4318,6 +4315,33 @@ pub const TraceState = struct {
         self.syncRecordingBit();
         self.consumeRecordingAbort();
         if (self.rec.close_requested) self.closeTrace(regs);
+    }
+
+    /// The `.loop` roots at `(proto, pc)` for the recorder's
+    /// `InstructionContext.inner_roots`: most hits first, ties in cache order
+    /// (the order `findLoopTrace` picks its one root by), and past
+    /// `max_inner_roots` the least-hit ones left out. Runs once per recorded
+    /// loop instruction, allocation-free.
+    fn collectInnerRoots(self: *const TraceState, proto: *const Proto, pc: u32, ctx: *RecordingSession.InstructionContext) void {
+        const max = RecordingSession.max_inner_roots;
+        var hits: [max]u64 = undefined;
+        var n: usize = 0;
+        var it = self.registry.tracesAt(.{ .proto = proto, .pc = pc, .proto_id = proto.id });
+        while (it.next()) |t| {
+            if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
+            var i = n;
+            while (i > 0 and hits[i - 1] < t.hit_count) : (i -= 1) {}
+            if (i == max) continue;
+            var j = @min(n, max - 1);
+            while (j > i) : (j -= 1) {
+                hits[j] = hits[j - 1];
+                ctx.inner_roots[j] = ctx.inner_roots[j - 1];
+            }
+            hits[i] = t.hit_count;
+            ctx.inner_roots[i] = .{ .guards = t.code.entry_guards, .peeled = t.code.peeled };
+            n = @min(n + 1, max);
+        }
+        ctx.inner_root_count = @intCast(n);
     }
 
     /// Doc 44 D11: the unconditional "successful Lua entry" tick, shared by

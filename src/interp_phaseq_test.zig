@@ -873,8 +873,8 @@ fn armPeelRecording(vm: *Vm, proto: *const Proto, inner: *const trace.Trace) !vo
     try vm.trace.rec.reset(vm.trace.gpa, .{ .proto = proto, .pc = 0, .proto_id = proto.id }, 8);
     vm.trace.rec.kind = .side;
     vm.trace.syncRecordingBit();
-    vm.trace.rec.context.inner_root = true;
-    vm.trace.rec.context.inner_root_guards = inner.code.entry_guards;
+    vm.trace.rec.context.inner_roots[0] = .{ .guards = inner.code.entry_guards, .peeled = inner.code.peeled };
+    vm.trace.rec.context.inner_root_count = 1;
 }
 
 test "phase Q: an inner root retired mid-peel leaves the peel valid, and it closes .link from its own contract" {
