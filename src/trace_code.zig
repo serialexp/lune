@@ -1011,21 +1011,6 @@ pub const TraceCode = struct {
             self.loopDoneFlushSupported(instr_idx);
     }
 
-    /// Doc 89 §6.13 (Phase 4): does a committed page emit the linked
-    /// loop-done branch at guard `instr_idx`? It does wherever the guard
-    /// restores its own post-loop record (`snap != 0` and work past the
-    /// iteration start, exactly the exits the page's restore descriptor
-    /// covers): the branch runs that record's compiled restore
-    /// (`nativegen_restore.emitCompiledRestore`) and leaves through the
-    /// guard's slot. A loop-done guard merged to the iteration start (§6.6)
-    /// is an ordinary loop-done deopt and never links. The record names
-    /// every slot live at the post-loop pc, so neither the legacy flush's
-    /// store inventory nor its `R[a+3]` skip (doc 61 §5) applies.
-    pub fn committedLoopDoneLinked(self: *const TraceCode, instr_idx: usize) bool {
-        return self.deopt_mode == .committed and self.isNumericForLoopDoneGuard(instr_idx) and
-            !self.exitReplaysEntry(instr_idx);
-    }
-
     /// Doc 89 §6.6: does exit `instr_idx` resume through entry replay, tier
     /// 0 re-running the iteration from the anchor with the entry state in
     /// the homes? Every exit of an `entry_replay` page does. On a committed
@@ -1071,15 +1056,13 @@ pub const TraceCode = struct {
     }
 
     /// Does the native page emit a linked loop-done branch at guard
-    /// `instr_idx`, whichever flush it runs: the committed restore on a
-    /// committed page, the legacy flush otherwise. Every reader that must
-    /// know whether a linked-mode native run committed the final iteration
-    /// at that guard asks this.
+    /// `instr_idx`? Only an entry-replay page does (the legacy flush): a
+    /// committed one restores its own post-loop record and returns, and the
+    /// exit side takes it past the loop (doc 89 §6.15 item 8). Every reader
+    /// that must know whether a linked-mode native run committed the final
+    /// iteration at that guard asks this.
     pub fn nativeLinkedLoopDone(self: *const TraceCode, instr_idx: usize) bool {
-        return if (self.deopt_mode == .committed)
-            self.committedLoopDoneLinked(instr_idx)
-        else
-            self.linkedLoopDoneEmitted(instr_idx);
+        return self.deopt_mode != .committed and self.linkedLoopDoneEmitted(instr_idx);
     }
 
     /// Is guard `instr_idx` a numeric-`for` loop-done guard: a `guard_true`

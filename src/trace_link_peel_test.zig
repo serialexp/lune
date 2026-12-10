@@ -67,10 +67,11 @@ test "doc 47 inc-A: continuation link-peel promotes int→float accumulator, lin
     var chunk = try runNativeForTrace(&vm, gpa, source, &nsink);
     defer chunk.deinit();
 
-    // The loop-done link fusion counter should be nonzero — the linked burst
+    // The inner's loop-done fuses into the continuation — the linked burst
     // is running, which means the link entry succeeded (no perpetual
-    // prologue_fail).
-    try testing.expect(vm.trace.native_loopdone_link_fused > 0);
+    // prologue_fail). Doc 89 §6.15 item 8: the committed inner's loop-done
+    // leaves through its exit side, not a `.loop_done_linked` slot.
+    try testing.expect(vm.trace.exit_side_fused > 0);
 }
 
 // ---------------------------------------------------------------------------

@@ -278,6 +278,9 @@ test "2c-E (doc 17): loop-done inner→continuation arm fires and closes the nat
     const gpa = testing.allocator;
     var native_vm = try Vm.init(gpa);
     defer native_vm.deinit();
+    // Pins the entry-replay loop-done link; a committed loop-done takes its
+    // exit side instead (doc 89 §6.15 item 8, covered by the 2c-F tests).
+    native_vm.trace.config.committed_exits = false;
     var native_buf: [64]u8 = undefined;
     var native = io.Writer.fixed(&native_buf);
     var native_chunk = try runNativeForTrace(&native_vm, gpa, source, &native);
@@ -414,9 +417,10 @@ test "2c-F (doc 17): a fresh top-level run disarms the prior epoch's LIVE armed 
     var chunk = try runNativeForTrace(&vm, gpa, source, &phaseA);
     defer chunk.deinit();
     try testing.expectEqualStrings(tier0.buffered(), phaseA.buffered());
-    // The cycle is live: it was armed and fused …
-    try testing.expect(vm.trace.native_loopdone_link_arms > 0);
-    try testing.expect(vm.trace.native_loopdone_link_fused > 0);
+    // The cycle is live: it was armed and fused (doc 89 §6.15 item 8: the
+    // committed inner's loop-done leaves through its exit side) …
+    try testing.expect(vm.trace.exit_side_arms > 0);
+    try testing.expect(vm.trace.exit_side_fused > 0);
     // … and nothing disarmed within the epoch (the negative control).
     try testing.expectEqual(@as(u64, 0), vm.trace.registry.native_physical.native_link_disarms);
 
@@ -477,9 +481,10 @@ test "2c-F (doc 17): a hot armed cycle inside a repeatedly-called function stays
     // Byte-identical to tier-0 …
     try testing.expectEqualStrings(t0.buffered(), n.buffered());
     // … with the cycle genuinely armed AND fused (so the re-entries above really did
-    // exercise the live fused handoff, not a degraded ping-pong).
-    try testing.expect(vm.trace.native_loopdone_link_arms > 0);
-    try testing.expect(vm.trace.native_loopdone_link_fused > 0);
+    // exercise the live fused handoff, not a degraded ping-pong). Doc 89 §6.15
+    // item 8: the committed inner's loop-done leaves through its exit side.
+    try testing.expect(vm.trace.exit_side_arms > 0);
+    try testing.expect(vm.trace.exit_side_fused > 0);
 }
 
 // Like `runNativeForTrace` but also flips on JIT coverage accounting so the

@@ -3702,15 +3702,21 @@ const LinkedFor = struct {
     }
 
     /// Doc 89: a committed loop-done restores its record, which writes
-    /// `R[a+3]` whenever the proto is not maskable, so it links whatever
+    /// `R[a+3]` whenever the proto is not maskable, and its exit side
+    /// carries it into the post-loop continuation (§6.15 item 8) whatever
     /// the proto (under `gc_stress` nothing links).
     fn linkedCommitted(vm: *interp.Vm, mode: util.TraceMode) anyerror!void {
-        if (mode == .record_execute_native and !vm.heap.gc_stress) try std.testing.expect(vm.trace.native_loopdone_link_fused > 0);
+        if (mode == .record_execute_native and !vm.heap.gc_stress) {
+            try std.testing.expect(vm.trace.exit_side_fused > 0);
+            try std.testing.expectEqual(@as(u64, 0), vm.trace.native_loopdone_link_fused);
+        }
     }
 };
 
+// Pins the entry-replay linked flush; a committed loop-done takes its exit
+// side instead (doc 89 §6.15 item 8).
 test "doc 61 §5 site 5: a linked loop-done over a maskable proto leaves R[a+3] to the scrub" {
-    try util.expectProgramTuned(linkedForProbeSource(""), "2040\t0\t5\n", .{ .hotloop = (trace.TraceConfig{}).hotloop, .setup = &RegProbe.install, .inspect = &LinkedFor.linked });
+    try util.expectProgramTuned(linkedForProbeSource(""), "2040\t0\t5\n", .{ .hotloop = (trace.TraceConfig{}).hotloop, .committed_exits = false, .setup = &RegProbe.install, .inspect = &LinkedFor.linked });
 }
 
 test "doc 61 §5 site 5: a loop-done over a non-maskable proto declines the flush and keeps R[a+3]" {

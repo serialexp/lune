@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–7 and 9 landed (`.link` admission held for increment 2); committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2 (with increment 1's tests that need admission) and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open).
 Owner: Bart + agents
-Last updated: 2026-12-11 (§6.15 item 9 landed; review round 12 approved)
+Last updated: 2026-12-11 (§6.15 item 8 and `.link` admission landed; review round 13)
 
 ## Implementation status
 
@@ -769,6 +769,45 @@ its old contract, so no trace ever mixes the two.
   against HEAD (65ee05c), 70 rows: instruction geomean −0.007%, every
   row within ±0.02% but proc_pipe −0.44% and proc_capture −0.07%, code
   size unchanged.
+- [x] **Phase 8 — §6.15 increment 2's behaviour: item 8 and `.link`
+  admission.** As item 8's "As built" describes: the committed loop-done
+  attaches on the exit side at its post record (rule 3, Shape A glue
+  through `isGlueAttachableLoopExit`), heats like any committed exit,
+  and every committed half of `loop_done_linked` is gone (the
+  `committedLoopDoneLinked` predicate, the page's linked branch and its
+  compiled restore and fact shape, `chainAtCommittedLoopDone`, the
+  §6.13 arm, the glue burst's committed arm); `arm` asserts it,
+  `replayLedger` panics on it. `.link` continuations commit
+  (`commitShapeRefusal`). Served = `linked_trace orelse
+  committed_progress`; the frozen credit fold; `ExitLocMap.built`. Tests:
+  the Phase 4, 4b and glue tests assert `.exit_side` arms from committed
+  loop-dones (`committedLoopDoneExitSideArms`); the progress binding
+  (`expectProgressBinds`, tier 1a); the attach facts for the anchor and
+  inner loop-done and the glue arm; the fold against per-window
+  crediting; the built empty map; G6 and the A-viii lanes cycle pinned
+  to entry replay. Gates: `just test`; hashgate 210/210 Release + Debug.
+  Board against HEAD (3d45391), 70 rows: instruction geomean −1.369%;
+  nsieve-bit-fp −25.04%, sieve_int −13.40%, nsieve −12.22%,
+  exit_pressure −10.68%, repack −10.06%, globals_script −8.98%,
+  nsieve-bit −5.15%, meta_ops −3.22%; above zero: scimark-sparse +1.85%
+  and scimark-fft +1.66%, then records_script +0.56%, resident_alternate
+  +0.24%, scimark-lu +0.19%, scimark-sor +0.18%, the rest under +0.1%.
+  sparse and fft pay the adapter hop: each inner-loop completion now
+  leaves through the exit's adapter into the continuation, where the
+  page's linked branch ran before (sparse 2 → 6.0M hops, about 5.5
+  instructions each; fft 1.24M → 3.27M, about 8). Register inheritance
+  (Defer, below) removes that hop's restore. scimark-lu (27k → 438k
+  hops) and resident_alternate (+20k, one per outer pass) pay the same
+  hop: +0.19% and +0.24%, which misses the increment's "no worse than
+  increment 1" for the Phase 4b rows (Outstanding). fft's residency: native
+  89.7% → 89.4% of iterations, while its tier-0 iterations fell (7.88M
+  → 6.87M); the native iterations it is a share of changed with the new
+  trace shapes, so the tier-0 count is the one that shows dispatch is
+  not starved. Code size falls or holds on every row (nsieve
+  −22.1%, exit_pressure −69.3%); snapshot bytes grow on the newly
+  committed rows (nsieve +26.3%, continuation records) and fall on the
+  largest traces (globals_script −5.1%, ray unchanged); compile time on
+  ray −8.7%, globals_script −4.8%. Review round 13 (§12).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -794,17 +833,25 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
-  committed loop-done leaves `loop_done_linked` for the exit side (Shape
-  A glue included), and `.link` continuations are admitted in the same
-  increment (admitting them first cost nsieve-bit-fp +17.5%; Done
-  bullet above). Increment 1's admission acceptance (scimark-fft and
-  nsieve-bit-fp within 2% of admission off, fft residency) moves here,
-  and so do increment 1's tests that need admission or item 8: a
-  continuation's "loop again" exit, the native chain consumer, state
-  equivalence for numeric `for` exits (both polarities, `R[a]` and
-  `R[a+3]`, ascending, descending and float step), the raw-header root
-  entry (`exit_side_root_entries`), and the rest of the route list.
+- [ ] **Increment 2's Phase 4b miss: scimark-lu +0.19%, resident_alternate
+  +0.24%.** Acceptance said "no worse than increment 1". Both pay the
+  exit-side adapter hop per loop-done where the page's linked branch ran
+  before (Done bullet). A cheaper hop is a general lever (every
+  exit-side firing pays it): register inheritance (Defer, below) or a
+  compiled adapter restore shared with the page. Revisit with either.
+- [ ] **Phase 8 — §6.15 increment 2's test list (round 13, finding 7).**
+  The behaviour landed (Done). Increment 1's tests that need admission
+  or item 8: a continuation's "loop again" exit, the native chain
+  consumer, state equivalence for numeric `for` exits (both
+  polarities, `R[a]` and `R[a+3]`, ascending, descending and float
+  step), the raw-header root entry (`exit_side_root_entries`, the root
+  executing its body on tier 1a and native), and the rest of the route
+  list. Then "Tests, increment 2": the opposite-polarity sibling, a
+  numeric helper loop returning through glue, mixed entry-replay and
+  committed chains, a promoted silent cycle through the new edge, with
+  each fusion attributed to its edge. `expectProgressBinds` gains its
+  native leg (the prologue refusal, then a fitting twin). Round 13
+  closes when both reviewers approve the list.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -1930,6 +1977,85 @@ record", which becomes this amendment's core.
    - entry-replay pages keep `loop_done_linked` until Phase 11 deletes it;
    - the `link_terminal` writeback (§6.13) is a different mechanism and
      stays.
+
+   **As built (2026-12-11, implementation finding; review round 13).**
+   The list above landed as written. Glue binds through the exit side's
+   glue target (`maybeArmGlueWithSrc`); the glue burst's committed
+   loop-done arms what `armAtCommittedResume` arms; the native page
+   emits no committed linked loop-done branch, so its compiled restore
+   and fact shape (`nativegen_restore`, `nativegen_factbuild`) went with
+   it; `hasNativeLoopDoneLink` answers false for a committed page, so it
+   dispatches in ordinary mode; `replayLedger` panics on a
+   `loop_done_linked` row from a committed owner; and `arm` asserts no
+   committed parent asks for `loop_done_linked` (refused in release, as
+   before). Measuring it turned up four more changes:
+   - **The loop-done's continuation binds by its progress.** On a
+     committed page the loop-done restores its post record at `P`, and
+     `maybeArmContinuation` records a `.link` continuation there exactly
+     as before. That continuation is the exit's server: it is anchored
+     at the exit's `P`, and the exit's record is its entry state. Once
+     the exit heats, `routeExitSide` runs it through `driveChain`
+     (`.at_resume_pc`), and `linked_trace` is set only when a candidate
+     runs to its `.link`. A committed continuation usually leaves mid-body
+     through a committed guard of its own instead, so `exitSideChainOutcome` scored the firing `.misfit`, and
+     after `tryside` such firings the exit side recorded a twin at `P`
+     (nsieve +9.6% instructions in the first cut). A prototype served the exit when the candidate's link fitted
+     (`ld_fit`); both reviewers rejected it: it keyed on the trace kind,
+     not on what the exit got, and doc 56 R4 counts a firing served only
+     by what ran. Kept instead: `driveChain` returns
+     `committed_progress` when the candidate it ran made progress, and
+     `routeExitSide` treats `linked_trace orelse committed_progress` as
+     served. The rule is about the firing (something ran past `P`), not
+     about the trace, and it binds the continuation without a second
+     recording (`expectProgressBinds`: one server at each bound root
+     exit's `P`). A native candidate whose prologue rejects the entry
+     slot types makes no progress, so on native the exit still binds a
+     twin that fits; that is the binding working, not a gap.
+   - **Region credit folds a frozen window in O(1).** An `.exit_side` hop
+     credits `local + 1` to `region_work`, where the old linked loop-done
+     credited the hop alone. `nextCreditWindow` handled one `min_useful`
+     window per call, and `creditRegionWork` looped, so a frozen
+     accumulator paid O(work / n) per credit: `drainSilentResult` grew
+     from 5% to 12% of nsieve's cycles. Every whole window of a frozen
+     accumulator is full, so none strikes or unfreezes it, and each
+     verdict is a `.recover` of the owner or none. The first recovery can
+     empty the gates, after which a window takes the gates-empty branch;
+     that branch charges the same counters, and recovering again is a
+     no-op. So the policy decides once and adds the other `k - 1`
+     windows' flushes, flushed work and useful streak in one step. The
+     test "the frozen fold leaves exactly what per-window crediting
+     leaves" keeps the per-window code as its reference and compares the
+     two on the owner gated alone, beside an unrelated gate and ungated,
+     with no definition, across qualification and freezing in one
+     credit, with a remainder, and at saturation. An unfrozen
+     accumulator still takes one window per call, since a window can
+     qualify, freeze or strike it.
+   - **An empty exit map is still a map.** `ExitLocMap` gains `built`.
+     The adapter refused `no_map` on a built map with no entries (a
+     trace with no live exit locations), which a committed continuation
+     with nothing live at `P` hits; it now refuses only an unbuilt map.
+   - **Tests that pinned `loop_done_linked` on committed pages.** The
+     Phase 4, Phase 4b and glue tests now assert committed loop-dones
+     reach their continuation or glue through `.exit_side` arms
+     (`committedLoopDoneExitSideArms`, which fails on any committed
+     `.loop_done_linked` arm) with `exit_side_fused > 0` and no
+     loop-done link fused. Tests about entry-replay mechanics (G6, the
+     A-viii lanes cycle) set `committed_exits = false`, as doc 56's own
+     tests do for its legacy route. The retire twin program changed so
+     its twin is a different shape at `P`, not a copy of the bound
+     continuation.
+
+   Codex also recommended a guarded numeric-`for` step-and-test entry at
+   the loop's back-edge, so a root could be entered at its header from
+   the loop-continuing exit. Antigravity judged it unsound against the
+   root's entry contract. Not built: the measured regression was the
+   region drain, not the entry point, and the loop-continuing polarity
+   already attaches through rule 8's header `P`.
+
+   Measured against HEAD (3d45391), instructions, `--jit-native`:
+   nsieve −12.22%, nsieve-bit −5.30%, nsieve-bit-fp −24.96%,
+   spectral-norm −0.75%. The board and the gates are in increment 2's
+   Done bullet.
 9. **Retiring an exit's server unbinds the exit (replacement at `P`;
    implementation finding, 2026-12-11; approved in round 12, landed
    2026-12-11, see Done).** An
@@ -2072,6 +2198,7 @@ child at the ordinary entry, so the loop-done slot is never taken. Item
 8 is what moves that exit onto the exit side, so admission lands with
 it. Increment 1 is items 1–7 with admission off, gated by the "both
 increments" acceptance; its admission acceptance moves to increment 2.
+Increment 2 as built: item 8's "As built" paragraph.
 
 **Acceptance.**
 - Both increments:
@@ -2100,7 +2227,11 @@ increments" acceptance; its admission acceptance moves to increment 2.
   - a `for_loop` continuing `post` header record attaches;
   - a boundary header record refuses, and so does a branch's `post`
     record at a loop header, including the trace's own;
-  - the `guard_true` loop-done refusal holds;
+  - the `guard_true` loop-done refusal holds (since item 8, on the
+    entry-replay view and for a `loop_done` role that is not the
+    numeric `for`'s own loop-done; a committed loop-done attaches at its
+    post record, pinned by "item 8: the anchor loop's own loop-done
+    attaches at its post-loop record");
   - `inlined` and `loop_test_copy` refuse;
   - a merged exit keeps its ordinal eligibility and gains no own-record
     admission;
@@ -2536,3 +2667,29 @@ batch), both added. Antigravity CHANGES REQUESTED:
 |---|---|---|
 | 11 | With no survivor predicate, an exit armed to a surviving child revives while its `.exit_side` link, slot, proofs and sets survive the teardown, which only tests doomed endpoints; the re-published adapter would then jump through the stale slot (Antigravity, major) | Accepted: the teardown treats an `.exit_side` link or edge on a non-attached exit like a doomed one ("Physical half") |
 | 12 | `giveUpWanted` is not reached from a receipt under a suspension, so it is no precedent for the step-3 write (Antigravity, nit) | Accepted: the clause is dropped |
+
+Antigravity approved after findings 11–12.
+
+### Round 13 (2026-12-11, §6.15 item 8 as built): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Before building, both were consulted on the regression the first cut
+showed (nsieve +9.6%: a twin recorded at the loop-done's `P`). Codex
+recommended `.link` admission, binding on committed progress and a
+guarded numeric-`for` step-and-test root entry; Antigravity recommended
+`.link` admission, dropping the `ld_fit` prototype and an O(1) frozen
+credit fold, and judged the step entry unsound. Taken: admission,
+`ld_fit` dropped, committed-progress binding, the fold; not the step
+entry (item 8, "As built"). The review of the result found the runtime
+sound (the progress rule against doc 56 R4, the fold's equivalence, no
+committed path left to `loop_done_linked`, no second owner at `P`) and
+asked for:
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | The inner `for` loop-done fixture encodes source pc 5 (`aux`), so it never exercises the numeric-`for` admission (Codex, P2) | Accepted: encoded at the inner `for_loop`, asserted `isNumericForLoopDoneGuard`, attaches at its post record; a non-`for` `loop_done` role keeps its refusal |
+| 2 | The fold test has no region definition, so it cannot see a lost recovery; compare against per-window crediting (Codex P2, Antigravity minor) | Accepted: the per-window code kept as the test's reference, driven as `creditRegionWork` drives it, over ten cases; mutation-checked |
+| 3 | The fold rationale says gates cannot change while frozen; the first recovery can clear them (Codex) | Accepted: code comment and item 8 reworded |
+| 4 | Item 8 says the exit is anchored at `P`, the outcome `none`, and that the candidate path sets no `linked_trace`; it does when the candidate reaches its `.link` (Antigravity) | Accepted: reworded |
+| 5 | Stale comment on `consumeCommittedExit` (link mode) (Antigravity, nit) | Accepted |
+| 6 | No unit test for `isGlueAttachableLoopExit`'s `for_loop` arm, nor for an adapter from a built empty map (Antigravity, minor) | Accepted: both added, mutation-checked |
+| 7 | The admission-dependent tests deferred from increment 1 and increment 2's own list are missing; `expectProgressBinds` skips the native leg (Codex, Antigravity, blocking) | Accepted: the "Tests, increment 2" bullet, the next unit; the behaviour lands first, as increment 1's did |

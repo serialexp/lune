@@ -92,7 +92,7 @@ fn row(gpa: std.mem.Allocator, io: std.Io, s: usize) !void {
     for (0..reps) |_| {
         if (built) |*f| f.deinit(gpa);
         const t0 = now(io);
-        built = factbuild.build(gpa, &t, kinds, &alloc.?, null);
+        built = factbuild.build(gpa, &t, kinds, &alloc.?);
         best_build = @min(best_build, now(io) - t0);
     }
 

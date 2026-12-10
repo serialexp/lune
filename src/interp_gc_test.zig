@@ -176,10 +176,14 @@ const LoopDone = struct {
     }
 
     /// Doc 89: a committed loop-done restores its record, which writes the
-    /// dead slot whenever the proto is not maskable, so it links whatever
+    /// dead slot whenever the proto is not maskable, and its exit side
+    /// carries it into the post-loop continuation (§6.15 item 8) whatever
     /// the proto (under `gc_stress` nothing links).
     fn linkedCommitted(vm: *Vm, mode: util.TraceMode) anyerror!void {
-        if (mode == .record_execute_native and !vm.heap.gc_stress) try testing.expect(vm.trace.native_loopdone_link_fused > 0);
+        if (mode == .record_execute_native and !vm.heap.gc_stress) {
+            try testing.expect(vm.trace.exit_side_fused > 0);
+            try testing.expectEqual(@as(u64, 0), vm.trace.native_loopdone_link_fused);
+        }
     }
 };
 
@@ -187,8 +191,10 @@ const LoopDone = struct {
 // completion is never linked.
 const cli_hotloop = (trace.TraceConfig{}).hotloop;
 
+// Pins the entry-replay linked flush; a committed loop-done takes its exit
+// side instead (doc 89 §6.15 item 8).
 test "doc 61 §8: a linked numeric-for whose body leaves a dead string agrees in every tier" {
-    try expectProgramByGc(linkedForSource(""), "2040\ntable: 0x14b8\n", "2040\ntable: 0x194a\n", .{ .hotloop = cli_hotloop, .inspect = &LoopDone.linked });
+    try expectProgramByGc(linkedForSource(""), "2040\ntable: 0x14b8\n", "2040\ntable: 0x194a\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .inspect = &LoopDone.linked });
 }
 
 test "doc 61 §8: the same linked numeric-for over a non-maskable proto declines the flush and agrees" {

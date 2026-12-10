@@ -25,6 +25,18 @@ const trace_exec = @import("trace_exec.zig");
 const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
 
+/// Doc 89 §6.15 item 8: the live `.exit_side` arms out of a committed
+/// numeric-for loop-done (the exit that took a `.loop_done_linked` slot
+/// before item 8).
+fn committedLoopDoneExitSideArms(vm: *Vm) !usize {
+    var n: usize = 0;
+    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+        if (l.kind == .loop_done_linked and l.parent.code.deopt_mode == .committed) return error.TestUnexpectedResult;
+        if (l.kind == .exit_side and l.parent.code.deopt_mode == .committed and l.parent.code.isNumericForLoopDoneGuard(l.slot_index)) n += 1;
+    }
+    return n;
+}
+
 test "doc 89: every op native lowering can exit at is an IR exit site" {
     // A committed trace gives every `isExitSiteOp` exit a record; an op that
     // could exit natively without being one would have no restore.
@@ -172,17 +184,25 @@ test "doc 89: a linked burst ends before a committed inner root" {
     // committed. The burst consumes its inner's exits with entry-replay
     // grammar, so it must end at the inner's anchor and let the dispatcher
     // enter the committed root (it once ran it in the burst and replayed a
-    // committed exit's iteration: 21 instead of 16). The continuation itself
-    // stays entry-replay with a shape refusal (Phase 8 converts it).
+    // committed exit's iteration: 21 instead of 16). Since §6.15 item 8 the
+    // continuation, a `.link`-tailed loop recording, commits too; only a
+    // one-shot shape stays entry-replay.
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             try expectCommittedFired(vm, mode);
             if (mode == .off or mode == .record_only) return;
+            var links: usize = 0;
             for (vm.trace.registry.cache.items) |t| {
+                const n = t.code.instrs.len;
+                if (n != 0 and t.code.instrs[n - 1].op == .link and !t.code.isGlue()) {
+                    try testing.expectEqual(DeoptMode.committed, t.code.deopt_mode);
+                    links += 1;
+                }
                 if (t.code.deopt_mode != .entry_replay) continue;
                 const why = t.code.commit_refusal orelse return error.TestExpectedRefusal;
                 try testing.expect(why == .cont or why == .not_loop_closed);
             }
+            if (mode == .record_execute or mode == .record_execute_native) try testing.expect(links > 0);
         }
     };
     try expectProgramTuned(
@@ -482,13 +502,15 @@ test "doc 89 §6.13 (Phase 4b): a continuation links into a committed root" {
     // tier-0 lap. The span used to end in the root's committed loop-done
     // row; since the committed loop-done links (doc 89 §6.13, Phase 4) the
     // root's loop-done exit arms into the glue that returns to the caller,
-    // and the spans run on through it.
+    // and the spans run on through it. Since §6.15 item 8 that arm is the
+    // loop-done's exit side, not a `.loop_done_linked` slot.
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
             const ts = &vm.trace;
-            testing.expect(ts.native_link_arms > 0 and ts.native_loopdone_link_arms > 0 and ts.native_loopdone_link_fused > 0) catch |e| {
-                std.debug.print("committed exits={d} fused={d} link arms={d} loop-done arms={d} fused={d}\n", .{ ts.committed_exits, ts.committed_exits_fused, ts.native_link_arms, ts.native_loopdone_link_arms, ts.native_loopdone_link_fused });
+            const ld = try committedLoopDoneExitSideArms(vm);
+            testing.expect(ts.native_link_arms > 0 and ld > 0 and ts.exit_side_fused > 0 and ts.native_loopdone_link_fused == 0) catch |e| {
+                std.debug.print("committed exits={d} fused={d} link arms={d} loop-done exit-side arms={d} exit-side fused={d} loop-done fused={d}\n", .{ ts.committed_exits, ts.committed_exits_fused, ts.native_link_arms, ld, ts.exit_side_fused, ts.native_loopdone_link_fused });
                 return e;
             };
         }
@@ -512,22 +534,20 @@ test "doc 89 §6.13 (Phase 4b): a continuation links into a committed root" {
 
 test "doc 89 §6.13 (Phase 4): a committed inner loop's loop-done links to its continuation" {
     // The inner `for` commits; its loop-done exit restores the post-loop
-    // record. Phase 4 lets that exit arm a continuation at the post-loop
-    // pc: the page's linked branch runs the record's compiled restore
-    // (`emitCompiledRestore`) and leaves through the guard's slot. Before,
+    // record. Phase 4 let that exit arm a continuation at the post-loop
+    // pc through a `.loop_done_linked` slot and a compiled restore. Since
+    // §6.15 item 8 the exit attaches on its exit side instead: its adapter
+    // writes the record and jumps into the continuation. Before Phase 4,
     // every outer iteration left the page through the restore trampoline
     // and tier 0 ran the outer body. The second program carries a float
     // across the loop-done exit, so a row restores from an XMM home.
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
-            var linked: usize = 0;
-            for (vm.trace.registry.native_physical.armedLinks()) |l| {
-                if (l.kind == .loop_done_linked and l.parent.code.deopt_mode == .committed) linked += 1;
-            }
+            const linked = try committedLoopDoneExitSideArms(vm);
             const ts = &vm.trace;
-            testing.expect(linked > 0 and ts.native_loopdone_link_fused > 0) catch |e| {
-                std.debug.print("committed loop-done arms={d} loop-done arms={d} fused={d}\n", .{ linked, ts.native_loopdone_link_arms, ts.native_loopdone_link_fused });
+            testing.expect(linked > 0 and ts.exit_side_fused > 0 and ts.native_loopdone_link_fused == 0) catch |e| {
+                std.debug.print("committed loop-done exit-side arms={d} exit-side fused={d} loop-done fused={d}\n", .{ linked, ts.exit_side_fused, ts.native_loopdone_link_fused });
                 return e;
             };
         }
@@ -573,8 +593,11 @@ test "doc 89 §6.13 (Phase 4): glue returning into a caller links into the next 
                 if (l.kind == .link_terminal and l.parent.code.isGlue() and l.child.code.deopt_mode == .committed) linked += 1;
             }
             const ts = &vm.trace;
-            testing.expect(linked > 0 and ts.native_loopdone_link_fused > 0) catch |e| {
-                std.debug.print("glue->committed arms={d} link arms={d} loop-done fused={d}\n", .{ linked, ts.native_link_arms, ts.native_loopdone_link_fused });
+            // Each helper's committed loop-done carries on into the glue
+            // through its exit side (§6.15 item 8).
+            const ld = try committedLoopDoneExitSideArms(vm);
+            testing.expect(linked > 0 and ld > 0 and ts.exit_side_fused > 0) catch |e| {
+                std.debug.print("glue->committed arms={d} link arms={d} loop-done exit-side arms={d} exit-side fused={d}\n", .{ linked, ts.native_link_arms, ld, ts.exit_side_fused });
                 return e;
             };
         }
@@ -1853,7 +1876,10 @@ test "doc 89 §6.15 item 9: under a suspension inside a lease no region rebuild 
 /// continuation there. `retire(9)` after pass 2 retires the oldest server,
 /// the int one; pass 3 is int again. The exit stays cold for the first
 /// half of each pass, so the float root has settled before its exit
-/// records a continuation that links back to it.
+/// records a continuation that links back to it. The continuation's first
+/// op at `P` reads `s`, so the int twin refuses the float state before it
+/// commits anything: a misfit, not a committed prefix that serves the exit
+/// (§6.15 item 8, where `.link` continuations commit).
 const retire_twin_src =
     \\local total = 0
     \\for j = 1, 3 do
@@ -1861,9 +1887,9 @@ const retire_twin_src =
     \\  if j == 2 then s = 0.5 end
     \\  for i = 1, 10000 do
     \\    c = c + i
-    \\    if i > 5000 and i % 64 == 0 then
-    \\      c = 0
+    \\    if i > 5000 then
     \\      s = s + 1
+    \\      if i % 64 == 0 then c = 0 end
     \\    else
     \\      s = s + c
     \\    end
@@ -1887,7 +1913,64 @@ fn expectTwinReplacedByRecording(vm: *Vm, mode: TraceMode) !void {
 }
 
 test "doc 89 §6.15 item 9: a surviving twin that does not fit is replaced by a recording at P" {
-    try expectProgramTuned(retire_twin_src, "68124903162.5\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectTwinReplacedByRecording });
+    try expectProgramTuned(retire_twin_src, "62537520000.5\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectTwinReplacedByRecording });
+}
+
+/// Doc 89 §6.15 item 8: a committed continuation that runs part of the
+/// iteration and leaves through its own later exit served the exit it was
+/// chained from (`committed_progress`). Pass 2's float root chains its
+/// branch exit into the int continuation at `P`: the continuation commits
+/// the int prefix (`i % 64`, the branch) and leaves at its `s` type guard.
+/// The exit binds it rather than recording a float twin at `P`, and the
+/// continuation's own guard exit grows the float tail (LuaJIT's side trace
+/// of a side trace). Tier 1a only: a native entry checks every entry slot's
+/// type in its prologue, so there the chain refuses before any progress
+/// (`prologue_fail`) and the float twin records, as LuaJIT records a side
+/// trace for a type its target does not take.
+fn expectProgressBinds(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute) return;
+    const ts = &vm.trace;
+    try testing.expect(ts.exit_side_chain_binds > 0);
+    // Every bound exit of a loop root has one server at its `P`: no twin.
+    var roots: usize = 0;
+    var bound: usize = 0;
+    for (ts.registry.cache.items) |t| {
+        if (t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
+        roots += 1;
+        for (t.exit_side, 0..) |st, e| {
+            if (st != .attached) continue;
+            const p = t.code.exitResumePc(e) orelse continue;
+            var at_p: usize = 0;
+            for (ts.registry.cache.items) |s| {
+                if (s.code.anchor.proto == t.code.anchor.proto and s.code.anchor.pc == p) at_p += 1;
+            }
+            try testing.expectEqual(@as(usize, 1), at_p);
+            bound += 1;
+        }
+    }
+    try testing.expect(roots >= 2); // the int root and the float root
+    try testing.expect(bound >= 2); // both roots' branch exits
+}
+
+test "doc 89 §6.15 item 8: a committed continuation's progress serves the exit, so no twin records at P" {
+    try expectProgramTuned(
+        \\local total = 0
+        \\for j = 1, 3 do
+        \\  local s, c = 0, 0
+        \\  if j == 2 then s = 0.5 end
+        \\  for i = 1, 10000 do
+        \\    c = c + i
+        \\    if i > 5000 and i % 64 == 0 then
+        \\      c = 0
+        \\      s = s + 1
+        \\    else
+        \\      s = s + c
+        \\    end
+        \\  end
+        \\  total = total + s
+        \\end
+        \\print(total)
+    , "68124903162.5\n", .{ .committed_exits = true, .inspect = expectProgressBinds });
 }
 
 /// `replay_src`'s seed-dependent branch in `retireCycleSrc`'s three passes,

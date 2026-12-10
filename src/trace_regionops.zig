@@ -137,7 +137,8 @@ pub inline fn accountLegacyThrash(self: *TraceState, t: *Trace, completed: usize
     if (exit_instr != std.math.maxInt(u32) and exit_instr < t.code.instrs.len) {
         // (1) A numeric `for`'s FINAL test — unchanged since task #62. Its
         // completion is served by the loop-done machinery (the linked
-        // materialization / continuation), so it never strikes. A doc 57
+        // materialization / continuation on an entry-replay page, the exit
+        // side on a committed one, doc 89 §6.15 item 8), so it never strikes. A doc 57
         // mid-trip copy is not a final test and still strikes, as before.
         if (isLoopDoneGuardIndex(t, exit_instr)) return;
         // (2) A `while`/`repeat` loop's own test, unrolled copies included (a
@@ -1167,7 +1168,9 @@ pub fn provenanceEdgeVerdict(
         // Invariant: `suffix_max` is the maximum cum over `entries[k+1..]`,
         // and `suffix_commits` is whether any row in `entries[k+1..]` is a
         // committing kind — progress `cum` cannot see (a one-trip loop's
-        // `loop_done_linked`, a continuation's `link_terminal`).
+        // `loop_done_linked` on an entry-replay page — a committed one's is
+        // `.exit_side`, doc 89 §6.15 item 8 — or a continuation's
+        // `link_terminal`).
         row: {
             const e = entries[k];
             if (e.id != edge.parent_id or e.exit != edge.exit_instr or

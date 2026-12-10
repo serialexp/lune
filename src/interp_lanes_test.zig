@@ -250,6 +250,10 @@ fn runOuterCycle(gpa: std.mem.Allocator, window_open: bool) !OuterCycleRun {
     vm.trace.config.native_codegen = true;
     vm.trace.config.hotloop = 4;
     vm.trace.config.hotguard = 3; // close the cross-anchor cycle inside a short run
+    // The outer cycle closes through A-vii's region bridge and a
+    // `.loop_done_linked` slot, both entry-replay arms: committed traces
+    // serve those edges on their exit sides (doc 89 §6.15 item 8).
+    vm.trace.config.committed_exits = false;
     vm.setRecordSafepointLines(window_open);
 
     var chunk = try compiler.compile(gpa, vm.heap, aviii_outer_cycle_source, tree.root, &diags);

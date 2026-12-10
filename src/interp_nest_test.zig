@@ -121,9 +121,14 @@ test "doc 64 steps 2 and 5: the `while` exit of nsieve-bit-fp's `for k` stays at
     var sink = io.Writer.fixed(&buf);
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
-            _ = mode;
             try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_giveups);
             try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_miss_giveups);
+            // The `for k` step continuation's loop-done restores nothing:
+            // its exit location map is built but empty, and its adapter
+            // is built from it (doc 89 §6.15 item 8; `ExitLocMap.built`).
+            const nativegen = @import("nativegen.zig");
+            if (mode == .record_execute_native and nativegen.is_x64_linux)
+                try testing.expectEqual(@as(u64, 0), vm.trace.exit_adapter_refusals[@intFromEnum(nativegen.adapter.Refusal.no_map)]);
         }
     };
     try util.runCapturedTuned(gpa, nsieve_bit_fp_src, &sink, false, .record_execute_native, .{

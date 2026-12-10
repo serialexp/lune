@@ -31,9 +31,6 @@ const Alloc = ngalloc.Alloc;
 const Fact = facts.Fact;
 const PageFacts = facts.PageFacts;
 const ExitShape = facts.ExitShape;
-const ExitRestoreDesc = artifact.ExitRestoreDesc;
-const RestoreRow = artifact.RestoreRow;
-const layout = @import("nativegen_layout.zig");
 const Value = value.Value;
 
 /// Doc 67 §5.3: the most a page's tables may occupy.
@@ -43,21 +40,15 @@ pub const Error = error{
     OutOfMemory,
     Overflow,
     OverBudget,
-    /// A committed page links a loop-done exit but was given no restore
-    /// descriptor to read its writes from.
-    NoRestore,
 };
 
 /// The page's tables, or null when building them failed (fail-closed).
-/// `restore` is a committed page's restore descriptor (null otherwise): a
-/// committed page's linked loop-done exit writes its record's rows, not
-/// the legacy flush's φ writebacks (doc 89 §6.13).
-pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc, restore: ?*const ExitRestoreDesc) ?PageFacts {
-    return buildChecked(gpa, t, kinds, alloc, restore, BUDGET_BYTES) catch null;
+pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) ?PageFacts {
+    return buildChecked(gpa, t, kinds, alloc, BUDGET_BYTES) catch null;
 }
 
 /// `build` with the failure kept and the budget given, for tests.
-pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc, restore: ?*const ExitRestoreDesc, budget: usize) Error!PageFacts {
+pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc, budget: usize) Error!PageFacts {
     // Pass 1: the armable exits and an upper bound on the facts.
     var nexits: usize = 0;
     const entry_bound = try entryBound(t, kinds, alloc);
@@ -66,9 +57,7 @@ pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var it = ExitIterator.init(t);
         while (it.next()) |x| {
             var counter: GenCounter = .{ .t = t };
-            if (try restoreRows(t, restore, x)) |rows| {
-                counter.n = rowGenCount(rows);
-            } else try boundary.forEachExitWrite(t, kinds, alloc, x.shape, x.exit_instr, &counter);
+            try boundary.forEachExitWrite(t, kinds, alloc, x.shape, x.exit_instr, &counter);
             bound = try std.math.add(usize, bound, try std.math.add(usize, entry_bound, counter.n));
             nexits += 1;
         }
@@ -92,20 +81,14 @@ pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     defer writes.deinit(gpa);
     var killed: std.ArrayList(u16) = .empty;
     defer killed.deinit(gpa);
-    var sorted_rows: std.ArrayList(RestoreRow) = .empty;
-    defer sorted_rows.deinit(gpa);
 
     var it = ExitIterator.init(t);
     var xi: usize = 0;
     while (it.next()) |x| : (xi += 1) {
         const start = cursor;
-        if (try restoreRows(t, restore, x)) |rows| {
-            cursor += try transferRows(gpa, entry, rows, restore.?.konst, &killed, &sorted_rows, buf[cursor..]);
-        } else {
-            writes.clearRetainingCapacity();
-            try boundary.forEachExitWrite(t, kinds, alloc, x.shape, x.exit_instr, WriteCollector{ .gpa = gpa, .list = &writes });
-            cursor += try transfer(gpa, t, entry, writes.items, &killed, buf[cursor..]);
-        }
+        writes.clearRetainingCapacity();
+        try boundary.forEachExitWrite(t, kinds, alloc, x.shape, x.exit_instr, WriteCollector{ .gpa = gpa, .list = &writes });
+        cursor += try transfer(gpa, t, entry, writes.items, &killed, buf[cursor..]);
         const list = facts.canonicalize(buf[start..cursor]);
         cursor = start + list.len;
         exits[xi] = .{
@@ -193,81 +176,6 @@ const WriteCollector = struct {
         try self.list.append(self.gpa, w);
     }
 };
-
-/// Doc 89 §6.13: the slab writes of a committed page's linked loop-done
-/// exit are its restore rows (`nativegen_restore.emitCompiledRestore`),
-/// or null when exit `x` writes what `boundary.forEachExitWrite` lists.
-fn restoreRows(t: *const Trace, restore: ?*const ExitRestoreDesc, x: ExitIterator.Exit) Error!?[]const RestoreRow {
-    if (x.shape != .loop_done_linked or t.deopt_mode != .committed) return null;
-    const d = restore orelse return error.NoRestore;
-    const e = d.find(@intCast(x.exit_instr)) orelse return error.NoRestore;
-    return d.rows[e.rows_begin..][0..e.rows_len];
-}
-
-/// What `transferRows` generates for `rows`: a tag per row that is not a
-/// copy, plus an exact value per scalar constant.
-fn rowGenCount(rows: []const RestoreRow) usize {
-    var n: usize = 0;
-    for (rows) |r| {
-        if (r.src.place == .copy) continue;
-        n += 1;
-        if (r.src.place == .konst and scalarTag(r.src.tag)) n += 1;
-    }
-    return n;
-}
-
-/// `transfer` for a write list given as restore rows. A copy row moves a
-/// tag no fact names, so it only kills. `out` has room for `entry` plus
-/// `rowGenCount(rows_in)`. Public for its unit test.
-pub fn transferRows(
-    gpa: std.mem.Allocator,
-    entry: []const Fact,
-    rows_in: []const RestoreRow,
-    konst: []const u64,
-    killed: *std.ArrayList(u16),
-    sorted: *std.ArrayList(RestoreRow),
-    out: []Fact,
-) Error!usize {
-    killed.clearRetainingCapacity();
-    for (rows_in) |r| try killed.append(gpa, @intCast(r.slot));
-    std.mem.sort(u16, killed.items, {}, std.sort.asc(u16));
-    // Ordered by slot with ties in row order, as `transfer` orders writes.
-    sorted.clearRetainingCapacity();
-    try sorted.appendSlice(gpa, rows_in);
-    const rows = sorted.items;
-    std.mem.sort(RestoreRow, rows, {}, struct {
-        fn lt(_: void, lhs: RestoreRow, rhs: RestoreRow) bool {
-            return lhs.slot < rhs.slot;
-        }
-    }.lt);
-
-    var n: usize = 0;
-    for (entry) |f| {
-        if (inSorted(killed.items, f.a)) continue;
-        if (f.kind == .nov and !f.b_const and inSorted(killed.items, f.b)) continue;
-        out[n] = f;
-        n += 1;
-    }
-    for (rows, 0..) |r, i| {
-        // A slot written twice keeps only its last write's facts (the sort
-        // is stable).
-        if (i + 1 < rows.len and rows[i + 1].slot == r.slot) continue;
-        if (r.src.place == .copy) continue;
-        const slot: u16 = @intCast(r.slot);
-        out[n] = Fact.tag(slot, r.src.tag);
-        n += 1;
-        if (r.src.place == .konst and scalarTag(r.src.tag)) {
-            out[n] = Fact.exact(slot, .{ .tag = @enumFromInt(r.src.tag), .payload = .{ .bits = konst[r.src.aux] } });
-            n += 1;
-        }
-    }
-    return n;
-}
-
-/// The tags `exactOf` proves a constant's value for.
-fn scalarTag(tag: u8) bool {
-    return tag == layout.TAG_INT or tag == layout.TAG_FLOAT or tag == layout.TAG_BOOL or tag == layout.TAG_NIL;
-}
 
 /// The number of entry facts before canonicalization: what `entryFacts`
 /// writes.

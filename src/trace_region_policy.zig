@@ -152,16 +152,34 @@ pub const RegionPolicy = struct {
         clear_members: bool,
     };
 
-    /// One bounded decision per full window; no action queue grows with work.
-    /// Caller applies each decision before requesting the next window.
+    /// One bounded decision per full window, or per run of full windows once
+    /// the accumulator is frozen; no action queue grows with work. Caller
+    /// applies each decision before requesting the next window.
     pub fn nextCreditWindow(self: *RegionPolicy, key: RegionKey, accum: *RegionAccum, n: u64, freeze_windows: u64, gates_empty: bool) ?CreditDecision {
         if (n == 0 or accum.outer_traversals - accum.window_base < n) return null;
-        if (accum.frozen and gates_empty) {
-            self.region_profit_flushes +|= 1;
-            self.region_profit_flushed_work +|= n;
-            accum.useful_streak +|= 1;
-            accum.window_base += n;
-            return .{ .window = .none, .clear_members = false };
+        if (accum.frozen) {
+            // Every whole window of a frozen accumulator is full, so none
+            // strikes and none unfreezes it; each one's verdict is a
+            // `.recover` of the owner, or none. The first recovery can
+            // empty the gates, so the later windows would take the
+            // gates-empty branch, which charges the same counters, and a
+            // second recovery is a no-op either way (removing a penalty or
+            // gate that is gone). So fold the run in one step, the counters
+            // exactly as `k` single windows leave them, and a credit costs
+            // O(1) rather than O(work / n). Pinned against the per-window
+            // loop by "the frozen fold leaves exactly what per-window
+            // crediting leaves".
+            const k = (accum.outer_traversals - accum.window_base) / n;
+            const window: WindowDecision = if (gates_empty) blk: {
+                self.region_profit_flushes +|= 1;
+                self.region_profit_flushed_work +|= n;
+                break :blk .none;
+            } else self.flushWindow(key, n, n);
+            self.region_profit_flushes +|= k - 1;
+            self.region_profit_flushed_work +|= (k - 1) * n;
+            accum.useful_streak +|= std.math.lossyCast(u32, k);
+            accum.window_base += k * n;
+            return .{ .window = window, .clear_members = false };
         }
         const window = self.flushWindow(key, n, n);
         const qualify = !accum.useful_window_seen;
@@ -756,6 +774,166 @@ test "policy credits bounded windows and qualification without allocation" {
     try std.testing.expectEqual(@as(u64, 1), accum.barren_run);
     RegionPolicy.beginCredit(&accum, 1);
     try std.testing.expectEqual(@as(u64, 0), accum.barren_run);
+}
+
+/// The gates a test credit runs against: the owner's penalty/gate, which a
+/// `.recover` of the owner removes (as `applyWindowDecision` does), and an
+/// unrelated anchor's, which nothing here removes.
+const FoldGates = struct {
+    owner: types.AnchorKey,
+    owner_gated: bool,
+    unrelated_gated: bool,
+    removals: u32 = 0,
+    clears: u32 = 0,
+
+    fn empty(self: *const FoldGates) bool {
+        return !self.owner_gated and !self.unrelated_gated;
+    }
+
+    fn apply(self: *FoldGates, d: RegionPolicy.CreditDecision) void {
+        if (d.clear_members) self.clears += 1;
+        switch (d.window) {
+            .recover => |k| if (k.pc == self.owner.pc and self.owner_gated) {
+                self.owner_gated = false;
+                self.removals += 1;
+            },
+            .none => {},
+            .strike => unreachable, // a full window never strikes
+        }
+    }
+};
+
+/// `nextCreditWindow` as it was before the frozen fold: one window per call,
+/// the gates-pending frozen case falling through to the unfrozen path.
+fn perWindowCreditWindow(self: *RegionPolicy, key: RegionKey, accum: *RegionAccum, n: u64, freeze_windows: u64, gates_empty: bool) ?RegionPolicy.CreditDecision {
+    if (n == 0 or accum.outer_traversals - accum.window_base < n) return null;
+    if (accum.frozen and gates_empty) {
+        self.region_profit_flushes +|= 1;
+        self.region_profit_flushed_work +|= n;
+        accum.useful_streak +|= 1;
+        accum.window_base += n;
+        return .{ .window = .none, .clear_members = false };
+    }
+    const window = self.flushWindow(key, n, n);
+    const qualify = !accum.useful_window_seen;
+    if (qualify) {
+        self.act_cache_gen = 0;
+        self.act_cache = null;
+    }
+    accum.useful_window_seen = true;
+    accum.window_base += n;
+    accum.useful_streak +|= 1;
+    if (accum.useful_streak >= freeze_windows) accum.frozen = true;
+    return .{ .window = window, .clear_members = qualify };
+}
+
+/// One credit as `creditRegionWork` drives it: each decision applied before
+/// the next window is asked for, the gates re-read every time.
+fn foldCredit(comptime next: anytype, policy: *RegionPolicy, key: RegionKey, accum: *RegionAccum, gates: *FoldGates, work: usize, n: u64, freeze_windows: u64) u32 {
+    RegionPolicy.beginCredit(accum, work);
+    var calls: u32 = 0;
+    while (next(policy, key, accum, n, freeze_windows, gates.empty())) |d| {
+        calls += 1;
+        gates.apply(d);
+    }
+    return calls;
+}
+
+test "policy: the frozen fold leaves exactly what per-window crediting leaves" {
+    const gpa = std.testing.allocator;
+    var proto: @import("bytecode.zig").Proto = undefined; // identity only; never dereferenced
+    const owner: types.AnchorKey = .{ .proto = &proto, .pc = 5, .proto_id = proto.id };
+    const Case = struct {
+        with_def: bool,
+        owner_gated: bool,
+        unrelated_gated: bool,
+        /// Starts frozen (`useful_window_seen`, as every frozen accumulator
+        /// is), or unqualified, so the credit qualifies and freezes midway.
+        frozen: bool,
+        streak: u32,
+        flushes: u64,
+        work: usize,
+    };
+    const max32 = std.math.maxInt(u32);
+    const max64 = std.math.maxInt(u64);
+    const cases = [_]Case{
+        // Only the owner gated: the first window recovers it and empties
+        // the gates, the rest take the gates-empty path.
+        .{ .with_def = true, .owner_gated = true, .unrelated_gated = false, .frozen = true, .streak = 2, .flushes = 0, .work = 4 * 1000 + 3 },
+        // An unrelated gate stays: every window recovers the owner again.
+        .{ .with_def = true, .owner_gated = true, .unrelated_gated = true, .frozen = true, .streak = 2, .flushes = 0, .work = 4 * 1000 + 3 },
+        .{ .with_def = true, .owner_gated = false, .unrelated_gated = true, .frozen = true, .streak = 2, .flushes = 0, .work = 4 * 9 },
+        .{ .with_def = true, .owner_gated = false, .unrelated_gated = false, .frozen = true, .streak = 2, .flushes = 0, .work = 4 * 9 + 1 },
+        // No definition: nothing to recover.
+        .{ .with_def = false, .owner_gated = true, .unrelated_gated = true, .frozen = true, .streak = 2, .flushes = 0, .work = 4 * 50 },
+        // Qualifies, freezes after three windows, folds the rest.
+        .{ .with_def = true, .owner_gated = true, .unrelated_gated = true, .frozen = false, .streak = 0, .flushes = 0, .work = 4 * 10 + 2 },
+        .{ .with_def = true, .owner_gated = true, .unrelated_gated = false, .frozen = false, .streak = 0, .flushes = 0, .work = 4 * 10 + 2 },
+        // A single window, and less than one.
+        .{ .with_def = true, .owner_gated = true, .unrelated_gated = false, .frozen = true, .streak = 2, .flushes = 0, .work = 4 },
+        .{ .with_def = true, .owner_gated = true, .unrelated_gated = false, .frozen = true, .streak = 2, .flushes = 0, .work = 3 },
+        // Saturation: the streak and the diagnostic counters.
+        .{ .with_def = true, .owner_gated = false, .unrelated_gated = true, .frozen = true, .streak = max32 - 2, .flushes = max64 - 5, .work = 4 * 1000 },
+    };
+    for (cases) |cs| {
+        var a: RegionPolicy = .{};
+        defer a.deinit(gpa);
+        var b: RegionPolicy = .{};
+        defer b.deinit(gpa);
+        const id: RegionId = @enumFromInt(1);
+        if (cs.with_def) {
+            try a.region_defs.put(gpa, id, testDefinition(owner));
+            try b.region_defs.put(gpa, id, testDefinition(owner));
+        }
+        a.region_profit_flushes = cs.flushes;
+        b.region_profit_flushes = cs.flushes;
+        a.region_profit_flushed_work = cs.flushes;
+        b.region_profit_flushed_work = cs.flushes;
+        const key: RegionKey = .{ .region_id = id, .activation = 2 };
+        const start: RegionAccum = .{ .root_frame_depth = 1, .root_call_seq = 2, .frozen = cs.frozen, .useful_window_seen = cs.frozen, .useful_streak = cs.streak };
+        var fa = start;
+        var fb = start;
+        var ga: FoldGates = .{ .owner = owner, .owner_gated = cs.owner_gated, .unrelated_gated = cs.unrelated_gated };
+        var gb = ga;
+        const folded_calls = foldCredit(RegionPolicy.nextCreditWindow, &a, key, &fa, &ga, cs.work, 4, 3);
+        const window_calls = foldCredit(perWindowCreditWindow, &b, key, &fb, &gb, cs.work, 4, 3);
+        try std.testing.expectEqual(fb, fa);
+        try std.testing.expectEqual(b.region_profit_flushes, a.region_profit_flushes);
+        try std.testing.expectEqual(b.region_profit_flushed_work, a.region_profit_flushed_work);
+        try std.testing.expectEqual(gb.owner_gated, ga.owner_gated);
+        try std.testing.expectEqual(gb.removals, ga.removals);
+        try std.testing.expectEqual(gb.clears, ga.clears);
+        // The remainder stays for the next credit.
+        try std.testing.expectEqual(@as(u64, cs.work % 4), fa.outer_traversals - fa.window_base);
+        // Frozen windows cost one call however many there are.
+        const unfrozen: u32 = if (cs.frozen) 0 else 3;
+        const whole: u32 = @intCast(cs.work / 4);
+        try std.testing.expectEqual(whole, window_calls);
+        try std.testing.expectEqual(if (whole > unfrozen) unfrozen + 1 else whole, folded_calls);
+    }
+}
+
+test "policy folds a frozen accumulator's whole windows into one decision" {
+    var policy: RegionPolicy = .{};
+    defer policy.deinit(std.testing.allocator);
+    const key: RegionKey = .{ .region_id = @enumFromInt(1), .activation = 2 };
+    var accum: RegionAccum = .{ .root_frame_depth = 1, .root_call_seq = 2, .frozen = true, .useful_window_seen = true, .useful_streak = 2 };
+    RegionPolicy.beginCredit(&accum, 4 * 1000 + 3);
+    const d = policy.nextCreditWindow(key, &accum, 4, 2, true).?;
+    try std.testing.expect(d.window == .none);
+    try std.testing.expect(!d.clear_members);
+    try std.testing.expect(policy.nextCreditWindow(key, &accum, 4, 2, true) == null);
+    try std.testing.expectEqual(@as(u64, 4000), accum.window_base);
+    try std.testing.expectEqual(@as(u64, 1002), accum.useful_streak);
+    try std.testing.expectEqual(@as(u64, 1000), policy.region_profit_flushes);
+    try std.testing.expectEqual(@as(u64, 4000), policy.region_profit_flushed_work);
+    // Gates pending: still one decision for the run, the same counters.
+    RegionPolicy.beginCredit(&accum, 4 * 7);
+    const g = policy.nextCreditWindow(key, &accum, 4, 2, false).?;
+    try std.testing.expect(g.window == .none); // no def for the region: nothing to recover
+    try std.testing.expect(policy.nextCreditWindow(key, &accum, 4, 2, false) == null);
+    try std.testing.expectEqual(@as(u64, 1007), policy.region_profit_flushes);
+    try std.testing.expectEqual(@as(u64, 4028), policy.region_profit_flushed_work);
 }
 
 fn testDefinition(owner: types.AnchorKey) RegionDef {

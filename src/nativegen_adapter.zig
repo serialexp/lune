@@ -64,7 +64,7 @@ pub const Refusal = enum(u8) {
     /// The page has no exit-side stub for this exit: compiled without the
     /// option, not frameless, or the exit is not attachable.
     no_stub,
-    /// No exit snapshot, or an empty exit location map.
+    /// No exit snapshot, or no exit location map (`ExitLocMap.built`).
     no_map,
     /// A value the adapter reads is not held at the exit (its life ended
     /// before it, it is placed after it, or it has no place at all).
@@ -107,7 +107,7 @@ pub const Built = union(enum) {
 pub fn build(gpa: std.mem.Allocator, arena: *McodeArena, t: *const Trace, trace_id: u32, map: *const ExitLocMap, gi: usize, target: *const usize, metadata_cell: ?*usize) std.mem.Allocator.Error!Built {
     if (comptime !mcode.is_x64_linux) return .{ .refused = .{ .why = .no_stub } };
     const si = t.exitSideSnapIdx(gi) orelse return .{ .refused = .{ .why = .no_map } };
-    if (map.values.len == 0) return .{ .refused = .{ .why = .no_map } };
+    if (!map.built) return .{ .refused = .{ .why = .no_map } };
     const tr = arena.ensureTrampoline() catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = .{ .why = .emit } },

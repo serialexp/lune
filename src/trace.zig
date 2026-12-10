@@ -1597,12 +1597,15 @@ pub const TraceState = struct {
     /// `C`'s `ordinary_entry`, closing the native `C↔I` cycle. Bumped only by
     /// `armLoopDoneLink` (the single shared fail-closed arm helper). `> 0` is the
     /// "the I→C arm actually happened" signal for the E2 differential tests.
+    /// Entry-replay pages only: a committed loop-done attaches on its exit
+    /// side (`exit_side_arms`, doc 89 §6.15 item 8).
     native_loopdone_link_arms: u64 = 0,
     /// 2.3c-2e (2c-E, doc 17): count of fused `I.loop_done_linked → C` edges DRAINED
     /// by `replayLedger`'s NON-last `.loop_done_linked` arm — i.e. the arm above
     /// actually took effect and a native run fused straight from an inner loop-done
     /// into its continuation without Zig re-entry. Distinct from the arm counter (an
     /// arm can happen without ever firing); `> 0` proves the fused edge is exercised.
+    /// Entry-replay pages only (doc 89 §6.15 item 8; see `exit_side_fused`).
     native_loopdone_link_fused: u64 = 0,
     /// 2c-F (2c-E, doc 17): count of armed slots RESET by `disarmAllLinks` when the
     /// dispatcher opens an observation/suspend/replay window over a VM that already
@@ -5500,7 +5503,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
                 else => continue,
             };
             const m = &c.exit_locs;
-            if (m.values.len == 0) continue;
+            if (!m.built) continue;
             n_mapped += 1;
             n_values += m.values.len;
             n_carried += m.carried.len;

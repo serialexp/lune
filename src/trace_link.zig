@@ -91,6 +91,10 @@ pub inline fn hasNativeLoopDoneLink(self: *const TraceState, failed: *Trace, pro
     // discipline), BEFORE the memo, so both entry paths structurally
     // select ordinary mode for one-shot anchors.
     if (trace_mod.anchorKind(failed.code.anchor.pc) != .loop) return false;
+    // Doc 89 §6.15 item 8: a committed page never links a loop-done (its
+    // exit restores the post-loop record and the exit side takes it on), so
+    // linked mode buys it nothing. Fixed at commit, so before the memo.
+    if (failed.code.deopt_mode == .committed) return false;
     // Memoized under `cache_gen` (see `Trace.ldl_memo_*`): the answer only
     // changes when the trace cache does (`nextTraceExcluding` reads it), and
     // this runs once per native dispatch.
@@ -3014,19 +3018,19 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // ordinary `.deopt` rows). A linked entry still needs every loop-done
     // guard to restore its own record (`linked_loop_done_ok`, below).
     const child_ok = child.code.deopt_mode != .precise;
+    // Doc 89 §6.15 item 8: every caller leaves a committed loop-done to the
+    // exit side, so a committed parent never asks for `.loop_done_linked`;
+    // the switch below refuses it in release all the same.
+    if (std.debug.runtime_safety) std.debug.assert(!(kind == .loop_done_linked and parent.code.deopt_mode == .committed));
     if (parent.code.deopt_mode != .entry_replay or !child_ok) {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,
             .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
                 (parent.code.deopt_mode != .precise or nativegen.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
+            // Doc 89 §6.15 item 8: a committed loop-done takes the exit side
+            // past the loop (`.exit_side` above), never `.loop_done_linked`,
+            // which stays an entry-replay arm (the `else` below).
             .exit_side => parent.code.deopt_mode == .committed and child_ok,
-            // Doc 89 §6.13 (Phase 4): a committed loop-done guard that
-            // restores its own post-loop record leaves through its slot in
-            // link mode (`committedLoopDoneLinked`), with the slab coherent
-            // at the post-loop pc exactly as the legacy linked flush leaves
-            // it — a P-entry target, checked below like any loop-done arm.
-            .loop_done_linked => parent.code.deopt_mode == .committed and child_ok and
-                parent.code.committedLoopDoneLinked(slot_index),
             // Doc 89 §6.13 (Phase 8): a `.link` terminal is not an exit.
             // The committed continuation finished its body, wrote back its
             // slot-bound values and enters the inner root at its entry with
@@ -3303,6 +3307,8 @@ pub fn armLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, safe_to
     // the call sites and must no-op silently.
     if (guard_idx == std.math.maxInt(u32) or guard_idx >= inner.code.instrs.len) return;
     if (!isLoopDoneGuardIndex(inner, guard_idx)) return;
+    // Doc 89 §6.15 item 8: a committed loop-done is the exit side's.
+    if (inner.code.deopt_mode == .committed) return;
     const post_pc = guardExitPc(inner.code.instrs[guard_idx]) orelse return;
     // B-4 (§B4.3 D3'): the arm target is CANONICAL — resolved positionally
     // at `post_pc` through the shared selector, never taken from whatever
@@ -3327,6 +3333,9 @@ pub fn armGlueLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, pos
     if (!glue.code.isGlue()) return;
     if (guard_idx == std.math.maxInt(u32) or guard_idx >= inner.code.instrs.len) return;
     if (!isLoopDoneGuardIndex(inner, guard_idx)) return;
+    // Doc 89 §6.15 item 8: a committed loop-done is the exit side's (its
+    // glue target binds through `maybeArmGlueWithSrc`).
+    if (inner.code.deopt_mode == .committed) return;
     if (glue.code.anchor.proto != inner.code.anchor.proto or glue.code.anchor.pc != post_pc) return;
     if (glue.code.instrs.len == 0 or glue.code.instrs[glue.code.instrs.len - 1].op != .link) return;
     _ = self.nativeFor(glue) orelse return;
@@ -3454,6 +3463,8 @@ pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) v
 
 pub fn armLoopDoneLinkTo(self: *TraceState, inner: *Trace, guard_idx: u32, post_pc: u32, cont: *Trace) void {
     if (cont.code.isGlue()) return;
+    // Doc 89 §6.15 item 8: a committed loop-done is the exit side's.
+    if (inner.code.deopt_mode == .committed) return;
     // Continuation eligibility (P-G): a `.link` trace anchored exactly at
     // the guard's post-loop PC in the same proto — the shape `replayLedger`'s
     // `.loop_done_linked` successor validation release-panics on, so anything

@@ -27,10 +27,10 @@ const ExitLoc = artifact.ExitLoc;
 const ExitLocMap = artifact.ExitLocMap;
 const CarriedHome = artifact.CarriedHome;
 
-/// Build the map for a compiled ordinary trace. Returns an empty map when
-/// there is nothing to describe (precise or peeled traces, which have no
-/// exit snapshots by construction, or a trace whose snapshots all went
-/// away). Errors only on allocation failure; the caller treats that as
+/// Build the map for a compiled ordinary trace. Returns an unbuilt map
+/// (`built` false) when there is nothing to describe (precise or peeled
+/// traces, which have no exit snapshots by construction, or a trace whose
+/// snapshots all went away). Errors only on allocation failure; the caller treats that as
 /// "no map" (fail-soft, like the snapshots themselves).
 pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) std.mem.Allocator.Error!ExitLocMap {
     const n = t.instrs.len;
@@ -78,7 +78,7 @@ pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc
         values[vi] = valueRow(t, kinds, alloc, r);
         vi += 1;
     }
-    return .{ .values = values, .carried = carried, .frame_words = frameWords(kinds, alloc) };
+    return .{ .values = values, .carried = carried, .frame_words = frameWords(kinds, alloc), .built = true };
 }
 
 /// The body's frame in spill words: the allocator's cells plus one

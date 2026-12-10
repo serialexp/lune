@@ -8413,8 +8413,8 @@ pub const Vm = struct {
         if (committedRoutes(ct, exit_instr)) return .{ .pc = p, .routes = true };
         // The caller resumes at the record's pc in `.full` when this armed a
         // recording, whose prologue starts it. For a numeric `for`, once
-        // that trace exists the page runs in link mode and the guard leaves
-        // through its linked branch instead. A loop-done arms only on a
+        // that trace exists the exit heats into the exit side's resume
+        // action, which binds it (§6.15 item 8). A loop-done arms only on a
         // productive exit (`completed > 0`), the entry-replay arm's
         // contract (`maybeArmContinuation`): a loop that ends on the trip
         // it entered is usually the trace's first run, straight after
@@ -8428,34 +8428,6 @@ pub const Vm = struct {
     /// the exit takes the exit-side resume action there. Packed into one
     /// word, so it comes back in a register, not through a stack slot.
     const CommittedResume = packed struct(u64) { pc: u32, routes: bool, _: u31 = 0 };
-
-    /// Doc 89 (tier 1a): the tier-1a twin of a native committed loop-done's
-    /// links (§6.13). Committed numeric-`for` loop-done `result.exit_instr`
-    /// of `ct` restored its record at the post-loop pc `p`. Chain to the
-    /// `.link` continuation there, as `consumeEntryResult`'s productive arm
-    /// does after flushing an entry-replay loop-done, else run a Shape A
-    /// glue trace at `p` (`tryRunGlueTier1a`'s twin, nothing to flush).
-    /// Null when neither ran: tier 0 resumes at `p`.
-    noinline fn chainAtCommittedLoopDone(
-        self: *Vm,
-        comptime mode: ExecMode,
-        ct: *trace.Trace,
-        result: trace_exec.ExecResult,
-        proto: *const Proto,
-        trace_regs: RegWindow,
-        base: usize,
-        safe_to_arm: bool,
-        p: u32,
-    ) ?EntryDirective {
-        if (!ct.code.isNumericForLoopDoneGuard(result.exit_instr)) return null;
-        if (trace.guardExitPc(ct.code.instrs[result.exit_instr]) != p) return null;
-        if (self.trace.driveChain(ct, result, proto, trace_regs, .ir, .{ .at_resume_pc = p }, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
-            if (self.resumeChainCommitted(mode, .ir, chain, proto, trace_regs, base, safe_to_arm)) |d| return d;
-            return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, chain.resume_pc orelse p);
-        }
-        const sel = self.selectRunnableGlue(proto, p, safe_to_arm) orelse return null;
-        return self.execGlueFlushed(sel.gct, sel.slot_bound, proto, p);
-    }
 
     /// Doc 89 §6.13 (Phase 4): exit `exit` of committed `owner` restored its
     /// record and the slab is coherent at the record's resume pc `p`. Arm
@@ -8485,15 +8457,9 @@ pub const Vm = struct {
         if (owner.code.anchor.proto != proto or exit >= owner.code.instrs.len) return;
         if (loop_done) {
             // A committed loop-done restored its own post-loop record, so
-            // the slab is coherent at `p` exactly as a linked loop-done
-            // would leave it. When a `.link` continuation already sits
-            // there, link the slot to it (`committedLoopDoneLinked` gates
-            // the kind in `arm`), as the entry-replay chain does after
-            // running the continuation — otherwise the post-loop body stays
-            // tier 0 for good, because `maybeArmContinuation` below only
-            // records where no trace exists yet.
-            const safe_to_arm = self.suspend_ctl == null and !self.record_safepoint_lines;
-            if (owner.code.committedLoopDoneLinked(exit)) ts.armLoopDoneLink(owner, exit, safe_to_arm);
+            // the slab is coherent at `p`. A continuation already sitting
+            // there is the exit side's to serve (§6.15 item 8: the exit
+            // attaches on its own record); record one where none exists.
             ts.maybeArmContinuation(owner, exit, proto);
         }
         if (ts.pending_exit_anchor != null or !owner.code.isGlueSeed(exit)) return;
@@ -8868,9 +8834,6 @@ pub const Vm = struct {
             if (self.trace.pending_exit_anchor != null) {
                 if (mode == .fast) return .{ .switch_mode_at = resume_pc };
                 return .{ .resume_tier0 = resume_pc };
-            }
-            if (!ran_native) {
-                if (self.chainAtCommittedLoopDone(mode, ct, result, proto, trace_regs, base, safe_to_arm, resume_pc)) |d| return d;
             }
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = resume_pc };
@@ -10720,13 +10683,12 @@ pub const Vm = struct {
                         };
                     }
                 }
-                if (last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
-                    if (std.debug.runtime_safety) std.debug.assert(trace.guardExitPc(last_owner.code.instrs[last.exit]) == p);
-                    self.armGlueAfterLoopDone(last_owner, last.exit, p, safe_to_arm);
-                } else if (self.depth >= 2) {
-                    // A `while`/`repeat` test whose continuation returns:
-                    // record its glue here. Once committed, the glue
-                    // revives the exit's exit-side route, which links it.
+                if (self.depth >= 2) {
+                    // A numeric `for`'s loop-done, or a `while`/`repeat` test
+                    // whose continuation returns: record its glue here. Once
+                    // committed, the glue revives the exit's exit-side route,
+                    // which links it (§6.15 item 8: a loop-done no longer
+                    // links through `.loop_done_linked`).
                     self.armAtCommittedResume(last_owner, last.exit, last_owner.code.anchor.proto, p, true);
                 }
                 return .{ .resume_frame_motion = p };

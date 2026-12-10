@@ -406,9 +406,10 @@ fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
 /// effect refuses the commit, and the adapter applies `appliesAtExit`'s sunk
 /// stores as `restoreExit` does), so what remains is rule 3's provenance
 /// (complete, depth 0, the anchor proto, not a mid-trip copy), rule 9 and
-/// the back-edge reach. Rule 3's `loop_done` refusal keeps only the
-/// polarity the committed loop-done link serves (a numeric `for`'s
-/// `guard_true`, `committedLoopDoneLinked`); rule 8 admits a header `P` only
+/// the back-edge reach. Rule 3 admits both polarities of a numeric `for`
+/// test (item 8): the loop-done `guard_true` attaches at its `post` record
+/// past the loop, and any other `loop_done`-role guard stays refused; rule
+/// 8 admits a header `P` only
 /// for a `for_loop` test whose `post` record resumes at its own loop's header
 /// (the loop-continuing polarity), when that header is not the parent's own
 /// anchor (a root is never its own parent's child). A branch's `post` record
@@ -428,7 +429,7 @@ fn attachOwnRecord(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     if (p >= proto.code.len or gp.source_pc >= proto.code.len) return .{ .refused = .resume_mismatch };
     const src = proto.code[gp.source_pc];
     const for_continue = src.op == .for_loop and rec.post and bytecode.loopHeaderOf(src, gp.source_pc) == p;
-    if ((gp.role == .loop_done or code.isNumericForLoopDoneGuard(idx)) and !for_continue)
+    if (gp.role == .loop_done and !for_continue and !code.isNumericForLoopDoneGuard(idx))
         return .{ .refused = .loop_done };
     if (isMultretConsumer(proto.code[p])) return .{ .refused = .multret_consumer };
     if (isLoopHeader(proto, p, ctx.headers)) {
@@ -448,7 +449,10 @@ fn attachOwnRecord(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
 ///  - a `while`/`repeat` own-loop-test exit whose `p` lies strictly outside
 ///    the loop's static extent and can reach a `ret`;
 ///  - a generic-`for` (`tfor_loop`) non-nil type guard at `p == src_pc` whose
-///    post-loop fallthrough `p + 1` has no enclosing back-edge and reaches a `ret`.
+///    post-loop fallthrough `p + 1` has no enclosing back-edge and reaches a `ret`;
+///  - doc 89 §6.15 item 8: a committed numeric `for`'s loop-done exit that
+///    restores its own `post` record at the fall-through `p == src_pc + 1`,
+///    with no enclosing back-edge from `p` and a `ret` reachable.
 /// Random mid-body branches that jump to `ret` stay refused (`.no_back_edge`).
 pub fn isGlueAttachableLoopExit(code: *const TraceCode, idx: usize, p: u32) bool {
     if (trace_code.anchorKind(code.anchor.pc) != .loop) return false;
@@ -465,7 +469,12 @@ pub fn isGlueAttachableLoopExit(code: *const TraceCode, idx: usize, p: u32) bool
         if (continuationReachesEnclosingBackEdge(proto, post_pc, header)) return false;
         return continuationReachesReturn(proto, post_pc);
     }
-    if (src.op == .for_loop) return false;
+    if (src.op == .for_loop) {
+        if (code.deopt_mode != .committed or !code.isNumericForLoopDoneGuard(idx) or !usesOwnRecord(code, idx)) return false;
+        if (bytecode.loopHeaderOf(src, src_pc) != header or p != src_pc + 1) return false;
+        if (continuationReachesEnclosingBackEdge(proto, p, header)) return false;
+        return continuationReachesReturn(proto, p);
+    }
     if (!code.isOwnLoopTest(idx)) return false;
     const ext = bytecode.loopExtentFor(proto, header) orelse return false;
     if (p >= ext.start and p <= ext.end) return false;
@@ -765,8 +774,9 @@ pub const CommitRefusal = enum(u8) {
     head,
     /// A continuation trace (until Phase 8).
     cont,
-    /// Loop-anchored but not closed by `.loop`: a `.link`- or
-    /// `.terminal`-tailed recording (until Phase 8).
+    /// Loop-anchored but closed by neither `.loop` nor `.link`: a
+    /// `.terminal`-tailed recording (until Phase 8). A `.link` tail commits
+    /// since §6.15 item 8.
     not_loop_closed,
     /// A body exit with no snapshot of its own: inside an inlined frame, a
     /// snapshot budget or OOM drop, or a bytecode with no eligible boundary.
@@ -798,17 +808,15 @@ pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
         .loop => {},
     }
     const n = code.instrs.len;
-    // Doc 89 Phase 8: a `.link` continuation stays off the contract until
-    // its exits can be served without sibling handoff (§6.15). Committed,
-    // its exits that resume at its own anchor or at an enclosing loop's
-    // header reach no child, where entry replay hands them to a
-    // same-anchor sibling (scimark-fft 4.85× instructions: `for a`'s
-    // "loop again" exit of the continuation at its `for_loop`). §6.15
-    // items 1–7 serve those exits from their own records; admission lands
-    // with item 8: an exit-side arm enters its child at the ordinary entry,
-    // so a committed continuation's loop-done cannot take its armed
-    // `loop_done_linked` slot (nsieve-bit-fp +17.5% instructions).
-    if (n == 0 or code.instrs[n - 1].op != .loop) return .not_loop_closed;
+    // Doc 89 Phase 8 (§6.15 item 8): a `.link` continuation commits; its
+    // exits that resume at its own anchor or at an enclosing loop's header
+    // are served from their own records (items 1–7), and its loop-dones
+    // attach on the exit side like any other committed exit.
+    if (n == 0) return .not_loop_closed;
+    switch (code.instrs[n - 1].op) {
+        .loop, .link => {},
+        else => return .not_loop_closed,
+    }
     return null;
 }
 

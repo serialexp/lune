@@ -92,7 +92,7 @@ fn copyMap(map: *const ExitLocMap) !ExitLocMap {
     const values = try gpa.dupe(ExitLoc, map.values);
     errdefer gpa.free(values);
     const carried: []nativegen.CarriedHome = if (map.carried.len == 0) &.{} else try gpa.dupe(nativegen.CarriedHome, map.carried);
-    return .{ .values = values, .carried = carried, .frame_words = map.frame_words };
+    return .{ .values = values, .carried = carried, .frame_words = map.frame_words, .built = map.built };
 }
 
 test "doc 56 Phase 4 adapter: a rebuild from the stored map reproduces the published adapter" {
@@ -135,8 +135,18 @@ test "doc 56 Phase 4 adapter: every refusal reason fires on the map shape that c
             const arena = &vm.trace.registry.mcode_arena;
             const target = &ct.slots[ct.exitSideSlot(gi).?];
 
-            // no_map: an empty map (a precise/peeled/snapshot-less trace's).
+            // no_map: an unbuilt map (a precise/peeled/snapshot-less trace's).
             try expectRefused(.no_map, try adapter.build(gpa, arena, t, id, &ExitLocMap{}, gi, target, null));
+            // Doc 89 §6.15 item 8: a built map with no entries (a trace
+            // with nothing live at its exits) is still a map, whatever the
+            // exit then needs from it.
+            switch (try adapter.build(gpa, arena, t, id, &ExitLocMap{ .built = true, .frame_words = ct.exit_locs.frame_words }, gi, target, null)) {
+                .adapter => |ad| {
+                    var owned = ad;
+                    owned.deinit();
+                },
+                .refused => |r| try testing.expect(r.why != .no_map),
+            }
 
             // no_stub: publishing an exit the page has no stub for.
             const past: u32 = @intCast(ct.exit_side_cells.len);

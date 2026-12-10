@@ -611,7 +611,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // Doc 87 Phase 2: glue traces use caller-base slot numbering and run an
     // entry wall at `ordinary_entry`, so doc 67's proven-entry skip never
     // applies to edges touching a glue trace.
-    const page_facts = if (t.isGlue()) null else factbuild.build(gpa, t, kinds, xalloc, restore_desc);
+    const page_facts = if (t.isGlue()) null else factbuild.build(gpa, t, kinds, xalloc);
     keep_exit_side_cells = true;
     keep_restore = true;
     keep_ret_cont_keys = true;
@@ -3271,16 +3271,14 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // resolves directly to `shared_exit`.
     var linked_loop_done_ok = true;
     // Doc 89 §6.2: a committed page's exits with work past the iteration
-    // start share one tail into the restore trampoline. Doc 89 §6.13
-    // (Phase 4): a loop-done guard whose record does work also gets the
-    // linked branch (`committedLoopDoneLinked`): in link mode it runs the
-    // record's compiled restore and leaves through its own slot with a
-    // `.loop_done_linked` row, as the legacy flush does; otherwise it
-    // restores through the trampoline and ends the burst with a terminal
-    // `.committed` row, which `replayLedger` consumes (Phase 4b). A
-    // loop-done guard merged to the iteration start (§6.6) is an ordinary
-    // loop-done deopt, which a linked fusion cannot model: the branch below
-    // then clears `linked_loop_done_ok`.
+    // start share one tail into the restore trampoline, and end the burst
+    // with a terminal `.committed` row (`replayLedger` consumes it). Doc 89
+    // §6.15 item 8: that includes a loop-done guard whose record does work.
+    // It restores its own post-loop record like any other committed exit,
+    // and the exit side, not a linked branch, takes it into the code past
+    // the loop. A loop-done guard merged to the iteration start (§6.6) is an
+    // ordinary loop-done deopt, which a linked fusion cannot model: the
+    // branch below then clears `linked_loop_done_ok`.
     const committed_tail: ?x64.Label = if (restore_tail != null) try a.label() else null;
     var committed_stubs: usize = 0;
     for (exit_labels, 0..) |maybe_l, ei| {
@@ -3368,8 +3366,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // in `slots[ei]`) wins: the exit takes the ordinary path it was
             // armed for. Touches only rax, rcx and the flags, all dead at a
             // coarse guard exit (rcx is outside `ALLOC_ORDER`; the bridge
-            // stub below uses it too). Attachable exits are never loop-done
-            // guards, so `slots[ei]` is always the ordinary cell here.
+            // stub below uses it too). An attachable loop-done guard is a
+            // committed one (§6.15 item 8), whose slot no arm takes: it
+            // stays `shared_exit`, so the compare above falls through.
             if (exit_side_cells.len != 0 and t.exitAttachable(ei)) {
                 const ordinary = try a.label();
                 if (shared_exit) |se| if (slotAddr(slots, ei)) |sa| {
@@ -3394,11 +3393,6 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             if (t.deopt_mode == .committed and !t.exitReplaysEntry(ei)) {
                 std.debug.assert(ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
                 std.debug.assert(restore_tail.?.desc.find(@intCast(ei)) != null);
-                if (isNumericForLoopDoneGuard(t, ei)) {
-                    std.debug.assert(t.committedLoopDoneLinked(ei));
-                    try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "linked_loop_done"), 0);
-                    try a.jcc(.ne, try nativeLinkedLoopDoneLabel(a, linked_loop_done_labels, ei));
-                }
                 committed_stubs += 1;
                 try a.jmp(committed_tail.?);
                 continue;
@@ -3532,12 +3526,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     for (linked_loop_done_labels, 0..) |maybe_l, ei| {
         if (maybe_l) |l| {
             a.bind(l);
-            // Doc 89 §6.13: a committed page restores the guard's own
-            // post-loop record, compiled from its descriptor entry.
-            if (t.deopt_mode == .committed)
-                try ngrestore.emitCompiledRestore(a, t, kinds, xalloc, restore_tail.?.desc, ei)
-            else
-                try emitLinkedLoopDoneSnapshot(a, t, kinds, xalloc, ei);
+            // Doc 89 §6.15 item 8: only an entry-replay page links a
+            // loop-done; a committed one restores its record and returns.
+            std.debug.assert(t.deopt_mode != .committed);
+            try emitLinkedLoopDoneSnapshot(a, t, kinds, xalloc, ei);
             try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
             if (shared_exit != null) try emitSilentSite(a, silent_emissions, metadata_cells, ei, .loop_done_linked);
             // 2.3c-2a: record this loop-done transition (chain source I→C once 2.3c-2c

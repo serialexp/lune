@@ -366,6 +366,10 @@ test "doc 56 Phase 2: bit-reverse's while-exit is attachable and resumes after t
                 if (p == br.target and p >= 1 and proto.code[p - 1].op == .jmp and
                     @as(i64, p) + proto.code[p - 1].aux < p)
                     after_while += 1;
+            } else if (c.deopt_mode == .committed and c.isNumericForLoopDoneGuard(e)) {
+                // Doc 89 §6.15 item 8: a committed numeric `for`'s loop-done
+                // resumes at its own post-loop record, past the `for_loop`.
+                try testing.expectEqual(b + 1, p);
             } else {
                 // Every other exit re-executes its own bytecode.
                 try testing.expectEqual(b, p);
@@ -1821,7 +1825,10 @@ test "doc 58 §4.8: fft_transform's multi-root repeat cycle elects its first loo
             var found = false;
             var it = ts.region_policy.region_defs.valueIterator();
             while (it.next()) |def| {
-                if (def.classifier.kind != .cross_trace_cycle or def.classifier.member_count != 5) continue;
+                // The repeat body's whole cycle: five members, six since
+                // `.link` continuations commit (doc 89 §6.15 item 8: the
+                // `for a` loop-done's continuation is its own member).
+                if (def.classifier.kind != .cross_trace_cycle or def.classifier.member_count < 5) continue;
                 found = true;
                 try testing.expect(def.armable);
                 try testing.expect(def.fallback_owner);
@@ -1978,8 +1985,11 @@ test "doc 56 G6 follow-up: a cycle whose ledger cap lands on its region bridge y
             try testing.expect(ts.registry.native_physical.silent_promotions > 0);
         }
     };
+    // The region bridge is an entry-replay arm: committed traces close
+    // this cycle on their exit sides (doc 89 §6.15 item 8).
     try expectProgramTuned(nsieve_src, "4160\n", .{
         .hotloop = (@import("trace.zig").TraceConfig{}).hotloop,
+        .committed_exits = false,
         .inspect = Inspect.run,
     });
 }

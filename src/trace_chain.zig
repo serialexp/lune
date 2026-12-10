@@ -1894,9 +1894,10 @@ pub fn consumeCommittedRow(
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(e.exit));
     self.accountCommittedLedgerRow(owner, local, e.exit, worked, forward, region_consumed);
     // Doc 89 §6.15 item 4: a committed row never took an adapter (that
-    // firing writes an `.exit_side` row), so it is never an attempt.
-    if (!isLoopDoneGuardIndex(owner, e.exit))
-        self.noteTakenExit(owner, e.exit, local, .legacy);
+    // firing writes an `.exit_side` row), so it is never an attempt. Item
+    // 8: a numeric `for`'s loop-done heats like any other exit, so it can
+    // become wanted and bind its post-loop continuation.
+    self.noteTakenExit(owner, e.exit, local, .legacy);
     return p;
 }
 
@@ -1959,8 +1960,7 @@ pub fn consumeCommittedExit(
     self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
     self.committed_exits +|= 1;
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(exit_instr));
-    if (!isLoopDoneGuardIndex(owner, exit_instr))
-        self.noteTakenExit(owner, exit_instr, completed, .legacy);
+    self.noteTakenExit(owner, exit_instr, completed, .legacy);
     self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
     if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
     return @intCast(rec.resume_pc);
@@ -2607,6 +2607,10 @@ pub fn replayLedgerFrom(
                 // must be an inner root and the exit must be a loop-done guard.
                 if (!(e.reason == .normal and ends_loop and isLoopDoneGuardIndex(owner, e.exit)))
                     @panic("replayLedger: loop_done_linked entry is not a linked inner loop-done");
+                // Doc 89 §6.15 item 8: a committed loop-done leaves through
+                // its exit side, never through a linked loop-done slot.
+                if (owner.code.deopt_mode == .committed)
+                    @panic("replayLedger: loop_done_linked row from a committed owner");
                 // The loop-done guard's post-loop PC: where regs are coherent after
                 // the final iteration committed LINKED. Compute BEFORE accounting so
                 // the resume is always the continuation anchor (P1a fix: an inner-seed
@@ -3616,6 +3620,10 @@ pub fn driveBurstCore(
             if (tier == .ir) {
                 if (!committed_exit and !irinterp.flushNumericForLoopDone(&inner.code, regs, ibuf, iresult.exit_instr)) break;
             } else if (!inner.code.nativeLinkedLoopDone(iresult.exit_instr)) break;
+            // Doc 89 §6.15 item 8: a committed loop-done heats on this route
+            // too (item 3), as `consumeCommittedExit` charges every other
+            // committed exit above. The hand-off below serves it either way.
+            if (committed_exit) self.noteTakenExit(inner, iresult.exit_instr, inner_local, .legacy);
             // Hole B (doc 16, Phase 3): hand the ping-pong to the continuation
             // anchored at the inner's post-loop PC. When the burst was seeded
             // by a prime-side entry ramp (anchored at the outer header), swap

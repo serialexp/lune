@@ -1450,7 +1450,11 @@ fn assertRegionGateExercised(vm: *Vm, mode: TraceMode) anyerror!void {
         }
     }
     try testing.expect(armable >= 1);
-    try testing.expect(live_members >= 1);
+    // A region that went resident is quiet and leaves the receipt maps (doc
+    // 88 §7.3), so its members are no longer indexed: residency is the
+    // stronger proof that the gate ran (the native leg closes this cycle on
+    // committed exit sides and promotes it, doc 89 §6.15 item 8).
+    try testing.expect(live_members >= 1 or vm.trace.registry.native_physical.resident_set_count > 0);
     try testing.expect(vm.trace.region_policy.region_profit_flushes >= 1);
 }
 

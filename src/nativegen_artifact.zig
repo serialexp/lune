@@ -539,6 +539,13 @@ pub const ExitLocMap = struct {
     /// (`boxedTagSpill`). Words from here up to `SPILL_MAX` are free at every
     /// exit, so an exit adapter stages constants there.
     frame_words: u32 = 0,
+    /// Whether `exitloc.build` described this page. A built map can hold no
+    /// rows at all (no exit of the trace restores, stores or flushes a
+    /// value: a bare `for` step's loop-done), which an exit adapter serves;
+    /// an unbuilt one (a precise, peeled or snapshot-less trace, or a build
+    /// that ran out of memory) describes nothing, so no adapter is built
+    /// from it.
+    built: bool = false,
 
     pub fn deinit(self: *ExitLocMap, gpa: std.mem.Allocator) void {
         if (self.values.len != 0) gpa.free(self.values);

@@ -842,16 +842,62 @@ test "doc 89 §6.15: a header record refuses unless it is a for_loop test contin
     try testing.expectEqual(Verdict.resume_header, try ownVerdict(&f, E_LATE));
 }
 
-test "doc 89 §6.15: the loop-done polarity of a numeric for still refuses" {
+test "doc 89 §6.15 item 8: an inner numeric for's loop-done attaches at its post record; any other loop-done role refuses" {
     var f: Fixture = .{};
     f.init();
-    // `guard_true` on the inner `for_loop`: its exit leaves the loop, at
-    // the pc past the back-edge.
+    // `guard_true` on the inner `for_loop` (pc 6): its exit leaves the loop
+    // and restores its `post` record at the pc past the back-edge.
     innerForTest(&f, .guard_true, 7, true);
+    f.instrs[E_LATE].aux = 7; // exit pc: source pc 6, the inner `for_loop`
+    const c = committedView(&f);
+    try testing.expect(c.isNumericForLoopDoneGuard(E_LATE));
+    try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, E_LATE));
+    try testing.expectEqual(@as(?u32, 7), attach.resumePc(&c, E_LATE));
+    // Not glue: an inner loop's loop-done is not the anchor loop's, and
+    // its `P` (the anchor's back-edge) is still inside the anchor loop.
+    try testing.expect(!attach.isGlueAttachableLoopExit(&c, E_LATE, 7));
+    // A `loop_done` role on a guard that is no numeric `for`'s loop-done
+    // (its exit pc names pc 5's add) keeps the refusal.
+    f.instrs[E_LATE].aux = 6;
+    const other = committedView(&f);
+    try testing.expect(!other.isNumericForLoopDoneGuard(E_LATE));
     try testing.expectEqual(Verdict.loop_done, try ownVerdict(&f, E_LATE));
     // The role alone refuses too, whatever the record names.
     f.guardAt(E_LATE).source_pc = 5;
     try testing.expectEqual(Verdict.loop_done, try ownVerdict(&f, E_LATE));
+}
+
+test "doc 89 §6.15 item 8: the anchor loop's own loop-done attaches at its post-loop record" {
+    var f: Fixture = .{};
+    f.init();
+    // `guard_true` on the anchor loop's `for_loop` (pc 7, header pc 1): its
+    // exit leaves the loop and restores its `post` record past the back-edge.
+    _ = committedCode(&f);
+    f.instrs[E_LATE].op = .guard_true;
+    f.instrs[E_LATE].aux = 8; // exit pc: source pc 7
+    f.instrs[E_LATE].ord = 6;
+    f.instrs[E_LATE].snap = 4;
+    f.snaps[3].resume_pc = 8;
+    f.snaps[3].post = true;
+    const g = f.guardAt(E_LATE);
+    g.source_pc = 7;
+    g.role = .loop_done;
+    try testing.expectEqual(Verdict.attachable, try ownVerdict(&f, E_LATE));
+    const c = committedView(&f);
+    try testing.expect(c.isNumericForLoopDoneGuard(E_LATE));
+    try testing.expectEqual(@as(?u32, 8), attach.resumePc(&c, E_LATE));
+    // Shape A glue: `P` reaches the `ret` with no enclosing back-edge, so
+    // the exit is glue-attachable, at its post-loop pc only.
+    try testing.expect(attach.isGlueAttachableLoopExit(&c, E_LATE, 8));
+    try testing.expect(!attach.isGlueAttachableLoopExit(&c, E_LATE, 7));
+    // On an entry-replay page the same exit, through its ordinal record,
+    // keeps the loop-done refusal: the linked loop-done slot owns it, and
+    // its glue too.
+    f.by_ord[6] = 4;
+    const ord = f.code();
+    try testing.expect(ord.exitSnapIdx(E_LATE) != null);
+    try testing.expectEqual(Verdict.loop_done, attach.classify(&ord, E_LATE));
+    try testing.expect(!attach.isGlueAttachableLoopExit(&ord, E_LATE, 8));
 }
 
 test "doc 89 §6.15: an own record from an inlined frame or a mid-trip loop test copy refuses" {
