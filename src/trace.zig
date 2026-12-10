@@ -1623,6 +1623,11 @@ pub const TraceState = struct {
     silent_budget_exhaustions: u64 = 0,
     silent_barren_exhaustions: u64 = 0,
     silent_suffix_drains: u64 = 0,
+    /// Doc 89 §6.15: silent bursts whose final transition was an exit-side
+    /// edge. The adapter made the slab coherent at the exit's resume pc `P`
+    /// before the epilogue, so tier 0 (a rowless budget or barren stop) or
+    /// the reporting suffix (the child's rows) carries on from `P`.
+    silent_exit_side_ends: u64 = 0,
     silent_hops_total: u64 = 0,
     /// One-call staging for sibling provenance. Silent prefix evidence is
     /// merged with the reporting suffix before one final verdict is applied.
@@ -2458,7 +2463,7 @@ pub const TraceState = struct {
             jitdbg.log("  B-3 seam rows: bridge-free-closed={d} rest={d} total={d}", .{
                 self.dbg_promotable_cycle_rows, self.dbg_other_replay_rows, replay_total,
             });
-            jitdbg.log("  silent: candidates={d} spanning-residents={d} parked-residents={d} promotions={d} parked-reuses={d} demotions={d} bursts={d} transitions={d} hops={d} budget={d} barren={d} suffix={d}", .{
+            jitdbg.log("  silent: candidates={d} spanning-residents={d} parked-residents={d} promotions={d} parked-reuses={d} demotions={d} bursts={d} transitions={d} hops={d} budget={d} barren={d} suffix={d} exit-side-ends={d}", .{
                 self.silent_promotion_candidates,               self.silent_spanning_residents,
                 self.silent_parked_residents,
                 self.registry.native_physical.silent_promotions,
@@ -2466,7 +2471,7 @@ pub const TraceState = struct {
                 self.registry.native_physical.silent_demotions, self.silent_bursts_drained,
                 self.silent_transitions_total,                  self.silent_hops_total,
                 self.silent_budget_exhaustions,                 self.silent_barren_exhaustions,
-                self.silent_suffix_drains,
+                self.silent_suffix_drains,                      self.silent_exit_side_ends,
             });
             jitdbg.log("  region maps: profit count={d} cap={d} source={d} dest={d} arrival={d} defs={d}", .{
                 self.region_policy.region_profit.count(),

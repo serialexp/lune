@@ -1599,3 +1599,75 @@ fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
 test "doc 89 §6.15 failure path: a bound continuation's seed decline after the adapter resumes at P" {
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordSeedDeclineReplay });
 }
+
+/// Doc 89 §6.15, the promotion test's `linked_completed` clause: on a real
+/// armed exit-side link out of a committed parent's own-record exit, the
+/// adapter row credits `linked_completed` with the parent's laps only, and
+/// the interrupted iteration's `+1` arrives once, through the child's
+/// closing `.link` (`linkClosesIteration`). The `+1` of the forward charge
+/// stays in selection and region work. Hand-made rows, as in the seed
+/// decline test: the child's `.link` is the last row (`safe_to_arm` off,
+/// so the walk arms nothing) and hands the inner loop back to the caller.
+fn expectOwnRecordLinkedCompleted(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    const l = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
+    const parent = l.parent;
+    const child = l.child;
+    const ei = l.slot_index;
+    try testing.expectEqual(parent.code.exitResumePc(ei).?, child.code.anchor.pc);
+    const last: u32 = @intCast(child.code.instrs.len - 1);
+    try testing.expect(child.code.instrs[last].op == .link);
+    try testing.expect(child.code.linkClosesIteration());
+    const Entry = trace_exec.LedgerEntry;
+    for ([_]u32{ 0, 3 }) |laps| {
+        const rows = [_]Entry{
+            .{ .cum = laps, .id = parent.id, .exit = ei, .reason = .exit_side, .kind = .exit_side, .outcome = .normal },
+            .{ .cum = laps, .id = child.id, .exit = last, .reason = .normal, .kind = .link_terminal, .outcome = .normal },
+        };
+        const hops0 = ts.exit_side_hops;
+        const links0 = ts.native_link_exits;
+        var lc: usize = 0;
+        var rpc: u32 = 999;
+        var hops: usize = 0;
+        switch (ts.replayLedger(&rows, parent, parent.code.anchor.pc, parent.code.anchor.proto, &lc, &rpc, &hops, 8, .dispatcher_root, false, null)) {
+            .run_inner_from => |owner| try testing.expect(owner == child),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(usize, laps) + 1, lc);
+        try testing.expectEqual(@as(u32, @intCast(child.code.instrs[last].aux)), rpc);
+        try testing.expectEqual(hops0 + 1, ts.exit_side_hops);
+        try testing.expectEqual(links0 + 1, ts.native_link_exits);
+    }
+}
+
+test "doc 89 §6.15: an own-record exit-side hop credits linked_completed once, through the child's .link" {
+    try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordLinkedCompleted });
+}
+
+/// Doc 89 §6.15 failure path, a silent prefix ending in the exit: with a
+/// small odd silent budget the two-edge cycle's bursts stop right after
+/// the own-record exit's adapter, with the child's jump suppressed (an
+/// even budget stops them on the child's `.link` instead). Tier 0 resumes
+/// at `P` from the slab the adapter left; the output on every leg,
+/// gc-stress included, says it is coherent there.
+fn silentBudget(comptime n: usize) fn (*Vm) anyerror!void {
+    return struct {
+        fn setup(vm: *Vm) anyerror!void {
+            vm.trace.config.silent_budget = n;
+        }
+    }.setup;
+}
+
+fn expectSilentPrefixEndsInExit(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    _ = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
+    try testing.expect(vm.trace.silent_budget_exhaustions > 0);
+    try testing.expect(vm.trace.silent_exit_side_ends > 0);
+}
+
+test "doc 89 §6.15 failure path: a silent prefix ending in an own-record exit resumes at P" {
+    try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .setup = silentBudget(5), .inspect = expectSilentPrefixEndsInExit });
+}

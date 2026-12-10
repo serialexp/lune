@@ -731,9 +731,18 @@ its old contract, so no trace ever mixes the two.
   adapter hop. Silent emission credits a zero-lap own-record exit-side
   hop `local + 1`: a cycle whose exit fires on every first lap runs
   silently with no barren exhaustion (mutation-checked against the
-  `.exit_side` site charging `local`). Still open: the
-  `linked_completed` clause of the promotion test, a silent prefix
-  ending in the exit, and replacement at `P`. A seed decline: a small
+  `.exit_side` site charging `local`). The promotion test's
+  `linked_completed` clause: hand-made rows on the real cycle (adapter
+  row, then the child's closing `.link`) leave `linked_completed` at the
+  parent's laps plus one, at zero and three laps (mutation-checked
+  against the adapter row crediting `local + 1`); the silent `.exit_side`
+  site never writes `rbx`, and the `.link` count carries the `+1`, read
+  from the code rather than tested, since a drained `completed` reaches
+  no counter. A silent prefix ending in the exit: with `silent_budget`
+  5 the cycle's bursts stop right after the adapter
+  (`silent_exit_side_ends`, a new counter) and tier 0 resumes at `P` on
+  every leg (mutation-checked against such a burst resuming at the
+  parent's anchor). Still open: replacement at `P`. A seed decline: a small
   program cannot make a bound continuation decline after the jump (a
   hash decline still runs it on tier 1a), so hand-made rows on a real
   armed own-record cycle pin the grammar: the adapter row then the

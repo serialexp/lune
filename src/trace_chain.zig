@@ -1410,6 +1410,7 @@ pub fn driveSilentBurst(
     // credit that used to live here misattributed under mixed firing.
 
     const last_edge = last_set.edges[last_phase];
+    if (last_edge.arm_kind == .exit_side) self.silent_exit_side_ends +|= 1;
     if (result.silent_cum > std.math.maxInt(usize))
         @panic("driveSilentBurst: silent cumulative count exceeds usize");
     if (result.ledger_len > 0) {
@@ -1510,6 +1511,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
     const last_set = last_owner.set;
     const last_phase = last_owner.phase;
     const last_edge = last_set.edges[last_phase];
+    if (last_edge.arm_kind == .exit_side) self.silent_exit_side_ends +|= 1;
     const phys = &self.registry.native_physical;
     const touched = phys.collectTouched(result.silent_touched);
     for (touched.sets) |si| {
