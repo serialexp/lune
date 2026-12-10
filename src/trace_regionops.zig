@@ -251,8 +251,18 @@ pub inline fn accountLedgerRow(self: *TraceState, t: *Trace, completed: usize, e
 /// iteration's committed work (`worked`: `committedExitWorked`), so a
 /// mid-iteration exit after a partial iteration is productive. Shared by
 /// the direct consumer (`onCommittedExitReceipt`) and `replayLedger`'s
-/// committed row.
-pub inline fn accountCommittedLedgerRow(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, worked: bool, region_consumed: bool) void {
+/// committed row. Doc 89 §6.15 item 5: a `forward` firing
+/// (`TraceState.committedRoutes`) is charged as doc 56 charges an
+/// `.exit_side` row, `completed + 1`.
+/// The rare `forward` charge of `accountCommittedLedgerRow`, out of line:
+/// only a wanted or attached own-record exit reached without its adapter
+/// takes it, and inlined it would weigh on every committed firing.
+noinline fn accountForwardCommittedRow(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, region_consumed: bool) void {
+    self.accountLedgerRow(t, completed + 1, exit_instr, region_consumed, .entered);
+}
+
+pub inline fn accountCommittedLedgerRow(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, worked: bool, forward: bool, region_consumed: bool) void {
+    if (forward) return accountForwardCommittedRow(self, t, completed, exit_instr, region_consumed);
     self.accountTraceRun(t, completed);
     if (!region_consumed) {
         self.accountLegacyThrash(t, completed + @intFromBool(worked), exit_instr, .entered);

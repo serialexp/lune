@@ -181,6 +181,15 @@ pub const TraceRecord = struct {
     /// neither), indexed like it. Owned; freed in `destroy`; never
     /// serialized.
     exit_side_misses: []u8 = &.{},
+    /// Doc 89 §6.15 item 4: per exit, the firings of a WANTED own-record
+    /// exit (`trace_exit_attach.usesOwnRecord`) that could have taken its
+    /// adapter and did not bind a child. Such an exit heats on every route
+    /// (a chain or burst reaches it as often as a direct run does), so its
+    /// give-up counts attempts, not firings: at `tryside` it gives up.
+    /// Reset wherever `exit_counts` and `exit_side_misses` are (bind,
+    /// give-up, revival). Allocated with `exit_side` (all four or none),
+    /// indexed like it. Owned; freed in `destroy`; never serialized.
+    exit_side_attempts: []u8 = &.{},
     /// Doc 64 §10 step 3: per exit, the entry pc of the child an ATTACHED
     /// exit is bound to (`exitSideTarget`'s `entry_pc`: `P` for a
     /// continuation, the header for a loop root behind the marker at `P`),
@@ -272,6 +281,7 @@ pub const TraceRecord = struct {
         if (self.exit_counts.len != 0) gpa.free(self.exit_counts); // hotexit counters
         if (self.exit_side.len != 0) gpa.free(self.exit_side);
         if (self.exit_side_misses.len != 0) gpa.free(self.exit_side_misses);
+        if (self.exit_side_attempts.len != 0) gpa.free(self.exit_side_attempts);
         if (self.exit_side_entry.len != 0) gpa.free(self.exit_side_entry);
         gpa.destroy(self);
     }

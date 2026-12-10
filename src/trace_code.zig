@@ -879,6 +879,18 @@ pub const TraceCode = struct {
         return si;
     }
 
+    /// Doc 89 §6.15: the record an attachable exit's state comes from: the
+    /// exit's own record on a committed page when it restores one
+    /// (`exit_attach.usesOwnRecord`), else the ordinal boundary record
+    /// (`exitSnapIdx`). Every reader that restores or describes an
+    /// attachable exit's state (the adapter and its liveness, the tier-1a
+    /// materializer, the snapshot-write probe, the census) reads this, so
+    /// they agree with the `P` `exitResumePc` names.
+    pub fn exitSideSnapIdx(self: *const TraceCode, instr_idx: usize) ?trace_ir.SnapIdx {
+        if (exit_attach.usesOwnRecord(self, instr_idx)) return self.instrs[instr_idx].snap;
+        return self.exitSnapIdx(instr_idx);
+    }
+
     /// Compute `exit_facts` once, at commit, from the final code: each
     /// fact's oracle below, the attachability and resume pc through
     /// `trace_exit_attach.fillFacts`. FAIL-SOFT: on OOM the table stays

@@ -201,7 +201,7 @@ fn applySunkStore(t: *const Trace, p: trace_ir.IrInstr, refs: anytype) void {
 /// exit snapshot's slots (every captured ref precedes the guard — finalize's
 /// `refsDefinedAt` — so `values[ref]` is this iteration's value).
 fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize) void {
-    materializeExitRecord(t, regs, values, gi, t.exitSnapIdx(gi).?); // attachable implies a snapshot
+    materializeExitRecord(t, regs, values, gi, t.exitSideSnapIdx(gi).?); // attachable implies a snapshot
 }
 
 /// Doc 56 §4.1 / doc 89 D3, tier-1a: apply exit `gi`'s deferred stores, then

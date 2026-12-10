@@ -313,17 +313,47 @@ pub const ChainResult = struct {
     /// and stays a misfit, so §4.8.3 R4 still retires a child that does
     /// not fit.
     committed_progress: ?*Trace = null,
-    /// Doc 56 Phase 5: a ledger replay ended on an UNARMED exit adapter's
-    /// row (the exit is wanted, or attached but not armed): the slab is
-    /// coherent at `resume_pc` (the exit's resume pc) and the row's receipt
-    /// is already charged. The dispatcher runs the routing half of the
-    /// exit-side consumer for it (chain, bind, arm, or ask for a recording).
-    exit_side: ?ExitSideTerminal = null,
+    /// The exit that ended the chain when the dispatcher owes it an exit-side
+    /// action. One field, not two optionals: a chain ends one way, and the
+    /// pair kept `ChainResult` past the size LLVM still copies inline (every
+    /// return then paid a `memcpy` call).
+    end_exit: EndExit = .none,
     /// Doc 87 Phase 1: when a linked burst ends on a numeric-`for` loop-done
     /// exit with no same-proto continuation, report the exiting trace and guard
     /// so the dispatcher can arm or run a Shape A glue trace (slab is already
     /// coherent at `post_pc`!).
     glue_exit: ?struct { trace: *const Trace, exit_instr: u32, post_pc: u32 } = null,
+
+    pub const EndExit = union(enum) {
+        none,
+        /// Doc 89 §6.15 item 4: the committed exit that ended the chain, its
+        /// own record restored, so the slab is coherent at `resume_pc`. The
+        /// dispatcher runs the exit's resume action for it
+        /// (`Vm.resumeCommitted`): an own-record exit that is wanted or
+        /// attached is served at `P` before tier 0 resumes there.
+        committed: CommittedTerminal,
+        /// Doc 56 Phase 5: a ledger replay ended on an UNARMED exit
+        /// adapter's row (the exit is wanted, or attached but not armed):
+        /// the slab is coherent at `resume_pc` (the exit's resume pc) and
+        /// the row's receipt is already charged. The dispatcher runs the
+        /// routing half of the exit-side consumer for it (chain, bind, arm,
+        /// or ask for a recording).
+        exit_side: ExitSideTerminal,
+    };
+
+    pub inline fn committedExit(self: *const ChainResult) ?CommittedTerminal {
+        return switch (self.end_exit) {
+            .committed => |term| term,
+            else => null,
+        };
+    }
+
+    pub inline fn exitSide(self: *const ChainResult) ?ExitSideTerminal {
+        return switch (self.end_exit) {
+            .exit_side => |es| es,
+            else => null,
+        };
+    }
 };
 
 /// Doc 64 §10 step 2 (2d): a given-up exit waiting for a trace to commit at
@@ -334,6 +364,10 @@ pub const ExitSideWaiter = struct { proto_id: u32, pc: u32, exit: ExitKey };
 /// work its row committed (the parent's laps plus the interrupted
 /// iteration, as `consumeExitSide`'s `completed + 1`).
 pub const ExitSideTerminal = struct { trace: *Trace, exit: u32, done: usize };
+
+/// Doc 89 §6.15 item 4: a committed exit that ended a chain or ledger, its
+/// record restored, after `completed` whole laps of `trace`.
+pub const CommittedTerminal = struct { trace: *Trace, exit: u32, completed: usize };
 
 /// The execution tier a chain drive uses for the candidate traces it enters.
 /// Chosen at each dispatcher call site (comptime), NOT per-candidate:
@@ -1453,6 +1487,14 @@ pub const TraceState = struct {
     /// Doc 64 §10 step 3: routed exit-side firings served by the loop root
     /// behind the `.loop` marker at their resume pc (`exitSideRootServes`).
     exit_side_root_routes: u64 = 0,
+    /// Doc 89 §6.15 item 4: of those, the ones whose root sits at a raw loop
+    /// header and was entered directly (`EntryDirective.enter_loop_at`).
+    exit_side_root_entries: u64 = 0,
+    /// Doc 89 §6.15 item 4: committed own-record firings that took the
+    /// exit-side resume action on a route without an adapter
+    /// (`Vm.resumeCommitted`, and each chained one `Vm.routeExitSide`
+    /// serves in turn). Direct adapter firings are `exit_side_hops`.
+    exit_side_committed_routes: u64 = 0,
     /// Doc 64 §10 step 3: exit-side arms released from a continuation at
     /// `P` because a loop root committed behind the marker there.
     exit_side_root_retargets: u64 = 0,
@@ -3167,13 +3209,35 @@ pub const TraceState = struct {
     /// zero-progress exit. Iteration coverage (`accountTraceRun`) and region
     /// work count only whole iterations. The bit decides only a lap-less
     /// receipt, so the consumers ask for it only when `completed == 0`.
-    pub fn onCommittedExitReceipt(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, worked: bool) void {
+    /// `forward` (§6.15 item 5, `committedRoutes`) selects doc 56's charge
+    /// instead: `completed + 1` for region work and selection alike.
+    pub fn onCommittedExitReceipt(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, worked: bool, forward: bool) void {
         std.debug.assert(t.code.deopt_mode == .committed and exit_instr < t.code.instrs.len);
         const key: ExitKey = .{ .trace_id = t.id, .exit_instr = exit_instr };
         const region_live = self.region_policy.regionContext() != null and
             !self.region_policy.receiptsInert();
-        const consumed = region_live and self.accountRegionProfit(key, completed, .deferred);
-        self.accountCommittedLedgerRow(t, completed, exit_instr, worked, consumed);
+        const consumed = region_live and self.accountRegionProfit(key, committedRowWork(completed, forward), .deferred);
+        self.accountCommittedLedgerRow(t, completed, exit_instr, worked, forward, consumed);
+    }
+
+    /// Doc 89 §6.15 item 5 (corrected, review round 10): is a committed
+    /// firing of exit `exit_instr` of `t` charged by doc 56's forward rule,
+    /// the interrupted iteration committed forward at `P` (`local + 1`),
+    /// rather than §6.7's whole laps? True for an own-record exit whose exit
+    /// side materializes, the condition under which the resume action
+    /// routes it to a continuation, so publishing the adapter does not
+    /// change the charge: its `.exit_side` firings take doc 56's rule
+    /// unconditionally. Each consumer reads it once per firing, before
+    /// `noteTakenExit` can move the exit side, and feeds that one answer to
+    /// the region, selection and barren charges.
+    pub inline fn committedRoutes(t: *const Trace, exit_instr: u32) bool {
+        return t.exitSideAt(exit_instr).materializes() and TraceState.ownRecordExit(t, exit_instr);
+    }
+
+    /// The region work of a committed row after `local` laps under the rule
+    /// `forward` (`committedRoutes`) picks.
+    pub inline fn committedRowWork(local: usize, forward: bool) usize {
+        return local + @intFromBool(forward);
     }
 
     /// Remove `anchor`'s dispatch gate (doc 31 D2 clear-on-productive).
@@ -3391,6 +3455,8 @@ pub const TraceState = struct {
     pub const armExitSide = trace_link_mod.armExitSide;
     pub const ordinaryArmLive = trace_link_mod.ordinaryArmLive;
     pub const noteExitSideChain = trace_link_mod.noteExitSideChain;
+    pub const chargeResumeAttempt = trace_link_mod.chargeResumeAttempt;
+    pub const ownRecordExit = trace_link_mod.ownRecordExit;
     pub const exitSideChainOutcome = trace_link_mod.exitSideChainOutcome;
     pub const reviveExitSideAt = trace_link_mod.reviveExitSideAt;
     pub const exitSideTarget = trace_link_mod.exitSideTarget;
@@ -4821,7 +4887,7 @@ pub const TraceState = struct {
         if (parent.exitSideAt(src.exit_instr) == .wanted) {
             if (parent.code.exitResumePc(src.exit_instr)) |p| {
                 if (child.code.anchor.proto == parent.code.anchor.proto and child.code.anchor.pc == p) {
-                    const has_snap_writes = if (parent.code.exitSnapIdx(src.exit_instr)) |si|
+                    const has_snap_writes = if (parent.code.exitSideSnapIdx(src.exit_instr)) |si|
                         parent.code.exit_snapshots[si - 1].slots_len != 0
                     else
                         false;
@@ -4926,8 +4992,9 @@ pub const TraceState = struct {
         errdefer if (t.exit_counts.len != 0) self.gpa.free(t.exit_counts);
         // Doc 56 Phase 3: the per-exit exit-side state, only for traces that
         // can use it. Fail-soft like `exit_counts`.
-        // §4.8.3 R4: the miss counters come with it, and (doc 64 step 3)
-        // the bound entries (all three or none).
+        // §4.8.3 R4: the miss counters come with it, (doc 64 step 3) the
+        // bound entries and (doc 89 §6.15) the attempt counters (all four
+        // or none).
         if (t.code.anyExitAttachable()) alloc: {
             const n = t.code.instrs.len;
             const sides = self.gpa.alloc(exit_attach.ExitSide, n) catch break :alloc;
@@ -4940,17 +5007,26 @@ pub const TraceState = struct {
                 self.gpa.free(misses);
                 break :alloc;
             };
+            const attempts = self.gpa.alloc(u8, n) catch {
+                self.gpa.free(sides);
+                self.gpa.free(misses);
+                self.gpa.free(entries);
+                break :alloc;
+            };
             @memset(sides, .none);
             @memset(misses, 0);
             @memset(entries, Trace.NO_EXIT_SIDE_ENTRY);
+            @memset(attempts, 0);
             t.exit_side = sides;
             t.exit_side_misses = misses;
             t.exit_side_entry = entries;
+            t.exit_side_attempts = attempts;
         }
         errdefer if (t.exit_side.len != 0) {
             self.gpa.free(t.exit_side);
             self.gpa.free(t.exit_side_misses);
             self.gpa.free(t.exit_side_entry);
+            self.gpa.free(t.exit_side_attempts);
         };
         try self.registry.publish(t);
         if (t.code.isGlue()) {
@@ -5418,7 +5494,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
             n_carried += m.carried.len;
             map_bytes += m.bytes();
             for (0..t.code.instrs.len) |ei| {
-                const si = t.code.exitSnapIdx(ei) orelse continue;
+                const si = t.code.exitSideSnapIdx(ei) orelse continue;
                 const s = t.code.exit_snapshots[si - 1];
                 for (t.code.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
                     if (m.at(ss.ref, ei) != null) held += 1 else lost += 1;
@@ -5435,7 +5511,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
         var att_lost: usize = 0;
         for (ts.registry.cache.items) |t| {
             for (0..t.code.instrs.len) |ei| {
-                const si = t.code.exitSnapIdx(ei) orelse continue;
+                const si = t.code.exitSideSnapIdx(ei) orelse continue;
                 const v = exit_attach.classify(&t.code, ei);
                 std.debug.assert((v == .attachable) == t.code.exitAttachable(ei));
                 by_verdict.getPtr(v).* += 1;
@@ -5537,7 +5613,8 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
         // Doc 56 Phase 3: the tier-1a exit-side path.
         try w.print("    exit side:            wants={d} records={d} binds={d} (by chain {d}) giveups={d} hops={d} chained={d} retries={d} miss-giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_chain_binds, ts.exit_side_giveups, ts.exit_side_hops, ts.exit_side_chains, ts.exit_side_retries, ts.exit_side_miss_giveups });
         try w.print("    exit-side chain ends: natural stops={d} revivals={d}\n", .{ ts.exit_side_natural_stops, ts.exit_side_revivals });
-        try w.print("    exit-side loop roots: routes={d} retargets={d}\n", .{ ts.exit_side_root_routes, ts.exit_side_root_retargets });
+        try w.print("    exit-side loop roots: routes={d} entries={d} retargets={d}\n", .{ ts.exit_side_root_routes, ts.exit_side_root_entries, ts.exit_side_root_retargets });
+        try w.print("    exit-side committed:  routes={d}\n", .{ts.exit_side_committed_routes});
         // Doc 56 Phase 4: native exit adapters.
         try w.print("    exit adapters:        built={d} native hops={d}; refused:", .{ ts.exit_adapter_builds, ts.exit_side_native_hops });
         var any_adapter_refused = false;

@@ -979,11 +979,17 @@ test "doc 47 convergence: grow-then-reuse commits an append continuation, then t
     // `guard_append` exit is attachable, and doc 56's exit-side route serves
     // it with a child that starts AT the exit — LuaJIT's side-trace shape —
     // before the sibling's evidence accrues. The next test pins that form.
+    //
+    // Committed exits OFF too (doc 89 §6.15): a committed continuation's
+    // `guard_append` exit restores its own record mid-iteration, which a
+    // same-anchor sibling cannot take over (it needs the anchor's entry
+    // state), so only entry-replay pages keep this form, until Phase 11.
     const source = sparse_grow_reuse_src;
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
     vm.trace.config.exit_side_native = false;
+    vm.trace.config.committed_exits = false;
     var nbuf: [64]u8 = undefined;
     var nsink = io.Writer.fixed(&nbuf);
     var chunk = try runNativeForTrace(&vm, gpa, source, &nsink);
@@ -1313,12 +1319,18 @@ test "executor: a branchy low-yield loop stays UNGATED under clear-on-productive
     // iterations are shared between dispatcher entries (55 at n=200) and
     // chained hops (44); together they cover ~one per even iteration, as the
     // entries alone did before exit-side.
+    // Doc 89 §6.15 item 4: the root commits its exits, so the branch exit's
+    // firings inside the child's bursts (no adapter there) take the same
+    // resume action and chain into the child too, instead of resuming tier
+    // 0 at its resume pc: every routed firing but the recording one chains,
+    // direct (`exit_side_hops`) or not (`exit_side_committed_routes`).
     try testing.expectEqual(@as(usize, 0), vm.trace.gate.count());
     try testing.expectEqual(@as(usize, 0), vm.trace.penalty.count());
     try testing.expectEqual(@as(u64, 1), vm.trace.exit_side_wants);
     try testing.expectEqual(@as(u64, 1), vm.trace.exit_side_binds);
     try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_giveups);
-    try testing.expectEqual(vm.trace.exit_side_hops, vm.trace.exit_side_chains + 1);
+    try testing.expect(vm.trace.exit_side_committed_routes > 0);
+    try testing.expectEqual(vm.trace.exit_side_hops + vm.trace.exit_side_committed_routes, vm.trace.exit_side_chains + 1);
     try testing.expect(vm.trace.entries + vm.trace.exit_side_chains > 80);
 }
 

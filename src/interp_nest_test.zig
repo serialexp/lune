@@ -293,13 +293,13 @@ test "doc 64 step 2: natural stops never give an exit up; misfits do, and the ne
 
             // Natural stops are neutral, however many.
             const stops0 = ts.exit_side_natural_stops;
-            for (0..2 * @as(usize, tryside)) |_| ts.noteExitSideChain(parent, e, .natural_stop);
+            for (0..2 * @as(usize, tryside)) |_| ts.noteExitSideChain(parent, e, .natural_stop, true);
             try testing.expect(parent.exitSideAt(e) == .attached);
             try testing.expectEqual(stops0 + 2 * @as(u64, tryside), ts.exit_side_natural_stops);
 
             // `tryside` misfits give it up and file it under `P`.
             const waiting0 = ts.exit_side_waiting.items.len;
-            for (0..tryside) |_| ts.noteExitSideChain(parent, e, .misfit);
+            for (0..tryside) |_| ts.noteExitSideChain(parent, e, .misfit, true);
             try testing.expect(parent.exitSideAt(e) == .gave_up);
             try testing.expectEqual(waiting0 + 1, ts.exit_side_waiting.items.len);
 
@@ -358,7 +358,7 @@ test "doc 64 2d: a revived exit re-heats even when its give-up DONE-latched the 
             } else return error.TestUnexpectedResult;
             const parent = found.parent;
             const e = found.exit;
-            for (0..ts.config.tryside) |_| ts.noteExitSideChain(parent, e, .misfit);
+            for (0..ts.config.tryside) |_| ts.noteExitSideChain(parent, e, .misfit, true);
             try testing.expect(parent.exitSideAt(e) == .gave_up);
             // What a give-up at commit leaves behind.
             parent.exit_counts[e] = trace.Trace.EXIT_COUNT_DONE;

@@ -970,7 +970,7 @@ fn checkExitSideReplay(vm: *Vm, mode: TraceMode) !void {
         };
         try testing.expectEqual(p, r.resume_pc.?);
         try testing.expectEqual(@as(usize, 4), r.completed);
-        const es = r.exit_side orelse return error.TestNoExitSideTerminal;
+        const es = r.exitSide() orelse return error.TestNoExitSideTerminal;
         try testing.expectEqual(parent, es.trace);
         try testing.expectEqual(ei, es.exit);
         try testing.expectEqual(@as(usize, 5), es.done);
@@ -1000,7 +1000,7 @@ fn checkExitSideReplay(vm: *Vm, mode: TraceMode) !void {
             else => return error.TestUnexpectedResult,
         };
         try testing.expectEqual(p, r.resume_pc.?);
-        try testing.expect(r.exit_side == null);
+        try testing.expect(r.exitSide() == null);
         // 16 closed iterations, plus 16 adapter rows of 3 laps each; the
         // yielded row's own iteration is left to the dispatcher.
         try testing.expectEqual(@as(usize, 16 + 16 * 3), r.completed);
@@ -1060,7 +1060,7 @@ fn checkExitSideReplay(vm: *Vm, mode: TraceMode) !void {
             else => return error.TestUnexpectedResult,
         };
         try testing.expectEqual(p, rr.resume_pc.?);
-        try testing.expect(rr.exit_side == null);
+        try testing.expect(rr.exitSide() == null);
         try testing.expectEqual(@as(usize, 16 + 16 * 2), rr.completed);
         try testing.expectEqual(yields0 + 1, ts.exit_side_yields);
     }
@@ -1080,7 +1080,7 @@ fn checkExitSideReplay(vm: *Vm, mode: TraceMode) !void {
         };
         try testing.expectEqual(p, r.resume_pc.?);
         try testing.expectEqual(@as(usize, 4), r.completed);
-        try testing.expect(r.exit_side == null);
+        try testing.expect(r.exitSide() == null);
         try testing.expect(ts.pending_exit_side_disarm == null);
     }
     // (e) The child refuses its entry: same resume, and the arm is disarmed
@@ -1430,7 +1430,7 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
             else => return error.TestUnexpectedResult,
         };
         try testing.expectEqual(p, rr.resume_pc.?);
-        try testing.expect(rr.exit_side == null);
+        try testing.expect(rr.exitSide() == null);
         try testing.expectEqual(@as(usize, 4 + 4 * 2), rr.completed);
         try testing.expectEqual(hops0 + 4, ts.exit_side_hops);
         try testing.expectEqual(fused0 + 3, ts.exit_side_fused);
@@ -1462,7 +1462,7 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
         const d = ts.drainSilentResult(r, .dispatcher_root, proto, &lc, &rpc, &hops, 8, false, st.regs()) orelse
             return error.TestNotDrained;
         switch (d) {
-            .return_result => |x| try testing.expect(x.exit_side == null),
+            .return_result => |x| try testing.expect(x.exitSide() == null),
             .run_inner_from, .run_continuation => {},
             .break_burst => return error.TestUnexpectedResult,
         }
@@ -1500,7 +1500,7 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
             else => return error.TestUnexpectedResult,
         };
         try testing.expectEqual(p, rr.resume_pc.?);
-        const es = rr.exit_side orelse return error.TestNoExitSideTerminal;
+        const es = rr.exitSide() orelse return error.TestNoExitSideTerminal;
         try testing.expectEqual(parent, es.trace);
         try testing.expectEqual(ei, es.exit);
         try testing.expectEqual(@as(usize, 3), es.done);

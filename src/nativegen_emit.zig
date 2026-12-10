@@ -2073,6 +2073,8 @@ pub fn emitSilentEpilogue(a: *x64.Assembler, kind: SilentSiteKind, metadata_cell
             try a.incMemQword(.rdx, @offsetOf(NativeResult, "cur_zero_run"));
             try a.jmp(zero_done);
         },
+        // Doc 89 §6.15 item 5 (corrected, round 10): an armed exit
+        // materializes, so an own-record exit is charged this way too.
         .exit_side => {
             // Doc 56 §4.8.2 item 4, the `.exit_side` replay row byte for
             // byte: the parent's laps plus the interrupted iteration,

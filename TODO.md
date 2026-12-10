@@ -2,6 +2,19 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## GC due-count assertion trips intermittently under a REPL interrupt (noted 2026-12-11)
+
+- [ ] `repl` test "[REQ-51.1] [REQ-51.2] [REQ-51.3] session: an interrupted
+      line is reported, and the session and its locals carry on" aborted
+      once in a full `just test` (shard 0/4) on
+      `std.debug.assert(due == self.dueFromInputs())` in
+      `Gc.shouldCollect` (gc.zig ~1246), reached from `execImpl`'s
+      chain entry via `runLine`. Three isolated reruns passed. Likely an
+      interrupt landing between two updates of the due count's inputs,
+      or a timing-dependent path that changes them without recomputing
+      `due`. Seen while gating doc 89 §6.15 round 11, which does not
+      touch GC accounting.
+
 ## A skipped collection lets traces run while it is due (noted 2026-12-10)
 
 - [ ] `Vm.collect` skips its cycle when `beginCollect` cannot reserve the

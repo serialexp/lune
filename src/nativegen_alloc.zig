@@ -807,7 +807,7 @@ fn extendExitSideLiveness(gpa: std.mem.Allocator, t: *const Trace, last_use: []u
     for (0..t.instrs.len) |gi| {
         if (!t.exitAttachable(gi)) continue;
         const ext: ExitNeedExtender = .{ .t = t, .gi = gi, .last_use = last_use };
-        const si = t.exitSnapIdx(gi).?; // attachable implies a snapshot
+        const si = t.exitSideSnapIdx(gi).?; // attachable implies a snapshot
         const s = t.exit_snapshots[si - 1];
         for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| ext.need(ss.ref);
         exit_attach.forEachStoreRead(t, gi, stores, ext);

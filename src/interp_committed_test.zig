@@ -433,7 +433,11 @@ test "doc 89 §6.13: a committed parent takes no arm that enters at the anchor" 
     // The arm funnel refuses every anchor-entry kind out of a committed
     // page; frame transitions (`ret_cont`, `call_head`) and a committed
     // page's exit adapter (`expectRestoredAndAdapted`) are P-entry arms.
-    // Arms INTO a committed page are Phase 4b's (the next test).
+    // Arms INTO a committed page are Phase 4b's (the next test). A
+    // committed `.link` continuation's terminal `.link` is not an exit
+    // (§6.13, Phase 8): its `link_terminal` arm enters the inner root with
+    // that root's entry state, so it is not probed (a successful probe
+    // would write the slot).
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             try expectNativeRestored(vm, mode);
@@ -448,6 +452,7 @@ test "doc 89 §6.13: a committed parent takes no arm that enters at the anchor" 
                     // `arm` refuses before writing anything, so probing it
                     // leaves every slot as the run left it.
                     for (0..p.code.instrs.len) |ei| for (kinds) |kind| {
+                        if (kind == .link_terminal and ei + 1 == p.code.instrs.len and p.code.instrs[ei].op == .link) continue;
                         try testing.expect(!try trace_link.armNativeLink(&vm.trace, p, @intCast(ei), c, kind));
                         checked += 1;
                     };
@@ -916,4 +921,40 @@ test "doc 89 §6.6: a guard before the iteration's first effect resumes at the i
             try testing.expect(seen > 0);
         }
     }.f });
+}
+
+/// A wanted own-record exit whose continuation never binds (`#{c, c}`
+/// aborts its recording) gives up after `tryside` attempts on every
+/// executing leg, so the resume action runs a bounded number of times.
+fn expectUnboundExitGivesUp(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    try expectCommittedFired(vm, mode);
+    const ts = &vm.trace;
+    try testing.expectEqual(@as(u64, 0), ts.exit_side_binds);
+    try testing.expect(ts.exit_side_giveups >= 1);
+    try testing.expect(ts.exit_side_committed_routes <= ts.config.tryside);
+}
+
+const unbound_exit_src =
+    \\local s, c = 0, 0
+    \\for i = 1, 300 do
+    \\  c = c + 1
+    \\  if i % 3 == 0 then s = s + #{c, c} else s = s - 1 end
+    \\  c = c + 2
+    \\end
+    \\print(s, c)
+;
+
+test "doc 89 §6.15 round 11: a wanted exit whose child never binds gives up when its page has adapters" {
+    // The adapter is published, so each firing that could take it is an
+    // attempt; the `tryside`-th gives the exit up.
+    try expectProgramTuned(unbound_exit_src, "0\t900\n", .{ .committed_exits = true, .inspect = expectUnboundExitGivesUp });
+}
+
+test "doc 89 §6.15 round 11: a wanted exit whose page has no adapters gives up on resume-action runs" {
+    // With no adapter published (tier 1a, or a native page built without
+    // exit adapters), the resume action is the exit's only service, so each
+    // run of it is the attempt (`chargeResumeAttempt`). Before round 11 such
+    // an exit stayed wanted for good and every firing ran the action.
+    try expectProgramTuned(unbound_exit_src, "0\t900\n", .{ .committed_exits = true, .exit_side_native = false, .inspect = expectUnboundExitGivesUp });
 }

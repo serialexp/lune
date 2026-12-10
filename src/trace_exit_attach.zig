@@ -345,12 +345,30 @@ pub fn classify(code: *const TraceCode, idx: usize) Verdict {
 }
 
 /// The resume pc of an attachable exit; null for every other instruction.
+/// The uncached form of `TraceCode.exitResumePc`: it resolves through
+/// `attachWith`, as the commit-time facts do, so the two never disagree
+/// (doc 89 §6.15: an own-record exit's `P` is its record's pc, not
+/// `resumeOf`'s).
 pub fn resumePc(code: *const TraceCode, idx: usize) ?u32 {
-    if (!code.exitAttachable(idx)) return null;
-    return switch (resumeOf(code, idx)) {
+    return switch (attachWith(code, idx, .{})) {
         .pc => |p| p,
-        .refused => unreachable, // attachable implies it resolved
+        .refused => null,
     };
+}
+
+/// Doc 89 §6.15: whether exit `idx` of `code` attaches from its OWN record
+/// rather than the boundary record at `B`: a side exit of a committed page
+/// that restores its own record (`exitRestoresRecord`). The record already
+/// leaves the slab coherent at its pc on every route, so that pc is the
+/// exit's `P`, and the adapter restores the same record
+/// (`TraceCode.exitSideSnapIdx`). A merged exit (`snap == 0`) keeps the
+/// ordinal record and doc 56's rules.
+pub fn usesOwnRecord(code: *const TraceCode, idx: usize) bool {
+    if (code.deopt_mode != .committed or idx >= code.instrs.len) return false;
+    const ins = code.instrs[idx];
+    if (!trace_ir.isSideExitInstr(ins)) return false;
+    if (ins.snap == 0 or ins.snap > code.exit_snapshots.len) return false;
+    return exitRestoresRecord(code, idx);
 }
 
 fn classifyWith(code: *const TraceCode, idx: usize, ctx: Ctx) Verdict {
@@ -365,6 +383,7 @@ fn classifyWith(code: *const TraceCode, idx: usize, ctx: Ctx) Verdict {
 fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     if (code.deopt_mode == .precise or code.peeled or trace_code.anchorKind(code.anchor.pc) != .loop)
         return .{ .refused = .trace_shape };
+    if (usesOwnRecord(code, idx)) return attachOwnRecord(code, idx, ctx);
     if (code.exitSnapIdx(idx) == null) return .{ .refused = .no_snapshot };
     const p = switch (resumeOf(code, idx)) {
         .pc => |p| p,
@@ -375,6 +394,49 @@ fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     const proto = code.anchor.proto;
     if (isMultretConsumer(proto.code[p])) return .{ .refused = .multret_consumer };
     if (isLoopHeader(proto, p, ctx.headers)) return .{ .refused = .resume_header };
+    if (!continuationReachesEnclosingBackEdge(proto, p, code.anchor.pc) and
+        !isGlueAttachableLoopExit(code, idx, p))
+        return .{ .refused = .no_back_edge };
+    return .{ .pc = p };
+}
+
+/// Doc 89 §6.15 item 2: attachability of a committed exit from its own
+/// record (`usesOwnRecord`). `P` is the record's resume pc. Commit
+/// eligibility settled rules 4–7 for it (the record is exact at `P`: an own
+/// effect refuses the commit, and the adapter applies `appliesAtExit`'s sunk
+/// stores as `restoreExit` does), so what remains is rule 3's provenance
+/// (complete, depth 0, the anchor proto, not a mid-trip copy), rule 9 and
+/// the back-edge reach. Rule 3's `loop_done` refusal keeps only the
+/// polarity the committed loop-done link serves (a numeric `for`'s
+/// `guard_true`, `committedLoopDoneLinked`); rule 8 admits a header `P` only
+/// for a `for_loop` test whose `post` record resumes at its own loop's header
+/// (the loop-continuing polarity), when that header is not the parent's own
+/// anchor (a root is never its own parent's child). A branch's `post` record
+/// at a header stays refused: narrowing rule 8 for those cost nsieve-bit-fp
+/// +16% instructions.
+fn attachOwnRecord(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
+    if (!code.exit_prov_complete) return .{ .refused = .no_provenance };
+    const gp = switch (code.provAt(@intCast(idx)) orelse return .{ .refused = .no_provenance }) {
+        .guard => |g| g,
+        .link_terminal => return .{ .refused = .no_provenance },
+    };
+    const proto = code.anchor.proto;
+    if (gp.inline_depth != 0 or gp.source_proto_id != proto.id) return .{ .refused = .inlined };
+    if (gp.role == .loop_test_copy) return .{ .refused = .loop_test_copy };
+    const rec = code.exit_snapshots[code.instrs[idx].snap - 1];
+    const p = rec.resume_pc;
+    if (p >= proto.code.len or gp.source_pc >= proto.code.len) return .{ .refused = .resume_mismatch };
+    const src = proto.code[gp.source_pc];
+    const for_continue = src.op == .for_loop and rec.post and bytecode.loopHeaderOf(src, gp.source_pc) == p;
+    if ((gp.role == .loop_done or code.isNumericForLoopDoneGuard(idx)) and !for_continue)
+        return .{ .refused = .loop_done };
+    if (isMultretConsumer(proto.code[p])) return .{ .refused = .multret_consumer };
+    if (isLoopHeader(proto, p, ctx.headers)) {
+        if (!for_continue or p == code.anchor.pc) return .{ .refused = .resume_header };
+        // The test's own `for_loop` jumps back to `P`: the back-edge is
+        // reached by construction.
+        return .{ .pc = p };
+    }
     if (!continuationReachesEnclosingBackEdge(proto, p, code.anchor.pc) and
         !isGlueAttachableLoopExit(code, idx, p))
         return .{ .refused = .no_back_edge };
@@ -741,7 +803,11 @@ pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
     // its exits that resume at its own anchor or at an enclosing loop's
     // header reach no child, where entry replay hands them to a
     // same-anchor sibling (scimark-fft 4.85× instructions: `for a`'s
-    // "loop again" exit of the continuation at its `for_loop`).
+    // "loop again" exit of the continuation at its `for_loop`). §6.15
+    // items 1–7 serve those exits from their own records; admission lands
+    // with item 8: an exit-side arm enters its child at the ordinary entry,
+    // so a committed continuation's loop-done cannot take its armed
+    // `loop_done_linked` slot (nsieve-bit-fp +17.5% instructions).
     if (n == 0 or code.instrs[n - 1].op != .loop) return .not_loop_closed;
     return null;
 }

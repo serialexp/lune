@@ -53,6 +53,7 @@ const ProvenanceAction = trace_mod.ProvenanceAction;
 const ExitProvenance = trace_mod.ExitProvenance;
 const NativeSeedCtx = trace_mod.NativeSeedCtx;
 const ChainResult = trace_mod.ChainResult;
+const CommittedTerminal = trace_mod.CommittedTerminal;
 const ChainTier = trace_mod.ChainTier;
 const ArmKind = trace_mod.ArmKind;
 const ExitMaterialization = trace_mod.ExitMaterialization;
@@ -627,7 +628,8 @@ pub fn driveChain(
         // above, so the committed row here is `sct`'s own and the only one.
         if (sresult.exit_reason == .committed) {
             if (tier == .native_only) std.debug.assert(sresult.final_trace_id == sct.id and sresult.ledger_len == 1);
-            const p = self.consumeCommittedExit(sct, sresult.exit_instr, sresult.snapshot_id, sresult.completed, .legacy);
+            const p = self.consumeCommittedExit(sct, sresult.exit_instr, sresult.snapshot_id, sresult.completed);
+            const term: CommittedTerminal = .{ .trace = sct, .exit = sresult.exit_instr, .completed = sresult.completed };
             const progress: ?*Trace = if (sresult.completed > 0 or
                 trace_exit_attach.committedExitWorked(&sct.code, sresult.exit_instr)) sct else null;
             // A continuation that made progress fit the loop-done exit as
@@ -647,6 +649,7 @@ pub fn driveChain(
                     .resume_pc = p,
                     .glue_exit = .{ .trace = sct, .exit_instr = sresult.exit_instr, .post_pc = p },
                     .committed_progress = progress,
+                    .end_exit = .{ .committed = term },
                 };
             }
             return .{
@@ -654,6 +657,7 @@ pub fn driveChain(
                 .resume_pc = p,
                 .terminal = .{ .trace_id = sct.id, .exit_instr = sresult.exit_instr },
                 .committed_progress = progress,
+                .end_exit = .{ .committed = term },
             };
         }
         // Not a completed link run.
@@ -1859,12 +1863,16 @@ noinline fn settleNativeCallProvenanceFull(
 /// (`Vm.consumeGlueBurst`) — so the row's contract, hotness and
 /// accounting live in one place. `local` is the owner's completed laps;
 /// `region_consumed` says the caller already charged the region receipt.
+/// `forward` is the row's charge rule (`TraceState.committedRoutes`), read
+/// by the caller before this consumes the row, and the same answer its
+/// region receipt used.
 pub fn consumeCommittedRow(
     self: *TraceState,
     owner: *Trace,
     e: trace_exec.LedgerEntry,
     is_last: bool,
     local: usize,
+    forward: bool,
     region_consumed: bool,
 ) u32 {
     if (!(is_last and e.reason == .committed and e.outcome == .normal and
@@ -1878,13 +1886,15 @@ pub fn consumeCommittedRow(
     // The progress bit decides only a lap-less receipt; asked only then.
     const worked = local == 0 and trace_exit_attach.committedExitWorked(&owner.code, e.exit);
     const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
-    self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} worked={}", .{ owner.id, e.exit, snap, p, local, worked });
+    self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} worked={} forward={}", .{ owner.id, e.exit, snap, p, local, worked, forward });
     self.committed_exits +|= 1;
     self.committed_exits_fused +|= 1;
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(e.exit));
-    self.accountCommittedLedgerRow(owner, local, e.exit, worked, region_consumed);
+    self.accountCommittedLedgerRow(owner, local, e.exit, worked, forward, region_consumed);
+    // Doc 89 §6.15 item 4: a committed row never took an adapter (that
+    // firing writes an `.exit_side` row), so it is never an attempt.
     if (!isLoopDoneGuardIndex(owner, e.exit))
-        self.noteTakenExit(owner, e.exit, local, if (self.exitSideNative()) .native_direct else .legacy);
+        self.noteTakenExit(owner, e.exit, local, .legacy);
     return p;
 }
 
@@ -1894,18 +1904,17 @@ pub fn consumeCommittedRow(
 /// mid-iteration. The run is a direct entry (`Vm.consumeCommittedExit`,
 /// either tier), a chain candidate (`driveChain`, either tier) or a tier-1a
 /// burst trace (`driveBurstCore`); its executor or its page's exit tail
-/// wrote the record. `route` is the one `noteTakenExit` charges: a direct
-/// entry's (`Vm.committedExitRoute`), or `.legacy` for a chain or burst,
-/// whose run never takes an exit adapter (doc 56 Phase 4: `exit_side_ok`
-/// is the dispatcher's direct entry only), so its firings must not drive a
-/// wanted exit toward giving up.
+/// wrote the record. Doc 89 §6.15 item 4: the firing is never an attempt
+/// (`noteTakenExit`'s `.legacy`): an exit that could take its adapter took
+/// it and reached `Vm.consumeExitSide` instead, so a committed firing is
+/// one no adapter served, on whatever route. An own-record exit still
+/// heats from it, and only attempts give it up.
 pub fn consumeCommittedExit(
     self: *TraceState,
     owner: *Trace,
     exit_instr: u32,
     snapshot_id: u32,
     completed: usize,
-    route: TraceState.ExitRoute,
 ) u32 {
     std.debug.assert(owner.code.deopt_mode == .committed);
     std.debug.assert(exit_instr < owner.code.instrs.len);
@@ -1921,12 +1930,15 @@ pub fn consumeCommittedExit(
     const rec = owner.code.exit_snapshots[snapshot_id - 1];
     // The progress bit decides only a lap-less receipt; asked only then.
     const worked = completed == 0 and trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
-    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked });
+    // §6.15 item 5: the charge rule, read before `noteTakenExit` can make
+    // the exit wanted (review round 10).
+    const forward = TraceState.committedRoutes(owner, exit_instr);
+    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
     self.committed_exits +|= 1;
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(exit_instr));
     if (!isLoopDoneGuardIndex(owner, exit_instr))
-        self.noteTakenExit(owner, exit_instr, completed, route);
-    self.onCommittedExitReceipt(owner, completed, exit_instr, worked);
+        self.noteTakenExit(owner, exit_instr, completed, .legacy);
+    self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
     if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
     return @intCast(rec.resume_pc);
 }
@@ -2244,6 +2256,9 @@ pub fn replayLedgerFrom(
             ordinary_guard_entry.?.source_local
         else
             row_local;
+        // Doc 89 §6.15 item 5: a committed row's charge rule, read once
+        // before its arm below consumes it (review round 10).
+        const committed_forward = e.kind == .committed and TraceState.committedRoutes(owner, e.exit);
         const region_work: usize = switch (e.kind) {
             .loop_done_linked => 1,
             .deopt => local,
@@ -2260,13 +2275,15 @@ pub fn replayLedgerFrom(
             // never fused, never chain members.
             .precise_deopt, .precise_error => @panic("replayLedger: precise row in a chain ledger"),
             // Doc 89 §6.7: the owner's completed laps. The failing iteration's
-            // committed work is progress for the thrash machine only.
-            .committed => local,
+            // committed work is progress for the thrash machine only. §6.15
+            // item 5: doc 56's `local + 1` for an exit a continuation serves.
+            .committed => TraceState.committedRowWork(local, committed_forward),
             // Doc 77: the laps the back-edge committed before it saw the
             // request, like a deopt's.
             .interrupt => local,
             // Doc 56 §4.8: the parent's completed laps plus the interrupted
-            // iteration, committed forward at `P` and never re-run.
+            // iteration, committed forward at `P` and never re-run (an
+            // own-record exit too: doc 89 §6.15 item 5).
             .exit_side => local + 1,
         };
 
@@ -2364,12 +2381,13 @@ pub fn replayLedgerFrom(
             // spans cold forever (exit_pressure: 16k fused committed exits,
             // none ever wanted).
             .committed => {
-                const p = self.consumeCommittedRow(owner, e, is_last, local, region_consumed);
+                const p = self.consumeCommittedRow(owner, e, is_last, local, committed_forward, region_consumed);
                 linked_completed.* += local;
                 resume_pc.* = p;
                 return .{ .return_result = .{
                     .completed = linked_completed.*,
                     .resume_pc = p,
+                    .end_exit = .{ .committed = .{ .trace = owner, .exit = e.exit, .completed = local } },
                 } };
             },
             .exit_side => {
@@ -2406,7 +2424,7 @@ pub fn replayLedgerFrom(
                     return .{ .return_result = .{
                         .completed = linked_completed.*,
                         .resume_pc = p,
-                        .exit_side = if (e.outcome == .yielded) null else .{ .trace = owner, .exit = e.exit, .done = local + 1 },
+                        .end_exit = if (e.outcome == .yielded) .none else .{ .exit_side = .{ .trace = owner, .exit = e.exit, .done = local + 1 } },
                     } };
                 }
                 const succ = self.traceById(entries[k + 1].id) orelse
@@ -3536,10 +3554,11 @@ pub fn driveBurstCore(
             // zero-progress strike (§6.7).
             const committed_exit = tier == .ir and iresult.exit_reason == .committed;
             if (committed_exit and !(loop_done and committedRecordResumesPast(inner, iresult))) {
-                const p = self.consumeCommittedExit(inner, iresult.exit_instr, iresult.snapshot_id, inner_local, .legacy);
+                const p = self.consumeCommittedExit(inner, iresult.exit_instr, iresult.snapshot_id, inner_local);
                 return .{
                     .completed = if (linked_completed > 0) linked_completed else inner_local,
                     .resume_pc = p,
+                    .end_exit = .{ .committed = .{ .trace = inner, .exit = iresult.exit_instr, .completed = inner_local } },
                 };
             }
             const inner_guard = inner.code.instrs[iresult.exit_instr];
@@ -3777,7 +3796,8 @@ pub fn driveBurstCore(
             // Doc 89: a committed continuation's exit restored its record,
             // as `driveChain`'s candidate arm consumes it.
             if (cresult.exit_reason == .committed) {
-                const p = self.consumeCommittedExit(current_link, cresult.exit_instr, cresult.snapshot_id, cresult.completed, .legacy);
+                const p = self.consumeCommittedExit(current_link, cresult.exit_instr, cresult.snapshot_id, cresult.completed);
+                const term: CommittedTerminal = .{ .trace = current_link, .exit = cresult.exit_instr, .completed = cresult.completed };
                 if (current_link.code.linkClosesIteration() and
                     current_link.code.isNumericForLoopDoneGuard(cresult.exit_instr) and
                     current_link.code.isGlueSeed(cresult.exit_instr) and
@@ -3787,9 +3807,10 @@ pub fn driveBurstCore(
                         .completed = linked_completed + 1,
                         .resume_pc = p,
                         .glue_exit = .{ .trace = current_link, .exit_instr = cresult.exit_instr, .post_pc = p },
+                        .end_exit = .{ .committed = term },
                     };
                 }
-                return .{ .completed = linked_completed + cresult.completed, .resume_pc = p };
+                return .{ .completed = linked_completed + cresult.completed, .resume_pc = p, .end_exit = .{ .committed = term } };
             }
             if (cresult.completed > 0) {
                 self.onSideExitReceipt(current_link, cresult.completed, cresult.exit_instr, cresult.completed, .deferred, .entered);

@@ -27,6 +27,7 @@ const arr = @import("array.zig");
 const function = @import("function.zig");
 const CompositeWalk = @import("trace_code.zig").CompositeWalk;
 const trace_region = @import("trace_region.zig");
+const trace_exit_attach = @import("trace_exit_attach.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
 const Instr = bytecode.Instr;
@@ -552,7 +553,14 @@ pub fn noteTakenExit(self: *TraceState, t: *Trace, exit_instr: u32, completed: u
     // eviction restarts the exit cold (codex review of 84c86bc).
     if (c.* < Trace.EXIT_COUNT_DONE - 1) c.* += 1;
     if (c.* < self.config.hotexit) return;
-    if (route != .legacy and routeExitSide(self, t, exit_instr, c.*)) return;
+    // Doc 89 §6.15 item 4: an own-record exit heats on every route, a chain
+    // or burst included (its record leaves the slab coherent at `P` there
+    // too); only a firing that could take its adapter is an attempt.
+    // A given-up exit routes nothing (`routeExitSide`), so its firings skip
+    // the own-record decode: a hot one fires on every entry.
+    const attempt = route != .legacy;
+    if (t.exitSideAt(exit_instr) != .gave_up and (attempt or ownRecordExit(t, exit_instr)) and
+        routeExitSide(self, t, exit_instr, c.*, attempt)) return;
     // Doc 58 §4.3 (review r3 finding 1): a loop's own test feeds ONLY
     // exit-side. Falling through would reach the `completed == 0` same-anchor
     // side want below, which unpatches the entry and records a pass that can
@@ -655,6 +663,70 @@ pub const ExitRoute = enum {
     native_direct,
 };
 
+/// Doc 89 §6.15: whether exit `exit_instr` of `t` attaches from its own
+/// committed record (`trace_exit_attach.usesOwnRecord`). The memoised
+/// attachability fact goes first, so a non-attachable exit pays no decode.
+pub fn ownRecordExit(t: *const Trace, exit_instr: u32) bool {
+    return t.exit_side.len != 0 and t.code.exitAttachable(exit_instr) and
+        trace_exit_attach.usesOwnRecord(&t.code, exit_instr);
+}
+
+/// Whether exit `exit_instr` of `t` has its adapter published on a native
+/// page: only then can a firing take it.
+fn adapterPublished(t: *const Trace, exit_instr: u32) bool {
+    return switch (t.native) {
+        .compiled => |*c| c.exitSidePublished(exit_instr),
+        .unattempted, .unsupported => false,
+    };
+}
+
+/// Doc 89 §6.15 item 4 (correction, review round 11): an attempt is a
+/// firing the exit side was offered. With the exit's adapter published,
+/// that is a firing that could take it (`attempt`), and an indirect one
+/// (served by the resume action) never strikes. With none published (a
+/// tier-1a trace, a page without exit adapters, or a page whose adapter
+/// build was refused) the resume action is the exit's only service, on
+/// every route, so each run of it is the attempt. This says which firings
+/// of `t`'s own-record exit, inside that service, count.
+fn ownRecordStrikes(t: *const Trace, exit_instr: u32, attempt: bool) bool {
+    return attempt or !adapterPublished(t, exit_instr);
+}
+
+/// Doc 89 §6.15 item 4 (correction, review round 11): charge one run of the
+/// resume action (`Vm.routeExitSide` with `attempt` false) to own-record
+/// exit `exit_instr` of `t`, when no adapter is published for it: that run
+/// is the attempt (`ownRecordStrikes`), charged where the service is
+/// offered, so a firing the action never reaches (a routing hop limit, a
+/// burst that ends in another frame) is not charged. False when this
+/// attempt gave a wanted exit up: the caller then resumes at `P` unserved,
+/// as the `tryside`-th attempt does on the adapter path.
+pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
+    if (std.debug.runtime_safety) std.debug.assert(ownRecordExit(t, exit_instr));
+    if (t.exitSideAt(exit_instr) != .wanted or adapterPublished(t, exit_instr)) return true;
+    return !spendExitSideAttempt(self, t, exit_instr);
+}
+
+/// Advance wanted own-record exit `exit_instr`'s attempt count and give it
+/// up at `tryside`. True when it gave up.
+fn spendExitSideAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
+    if (exit_instr >= t.exit_side_attempts.len) return false;
+    const a = &t.exit_side_attempts[exit_instr];
+    a.* +|= 1;
+    if (a.* < self.config.tryside) return false;
+    giveUpWanted(self, t, exit_instr, a.*);
+    return true;
+}
+
+/// `.wanted → .gave_up` for exit `exit_instr` of `t` after `firings`.
+fn giveUpWanted(self: *TraceState, t: *Trace, exit_instr: u32, firings: u8) void {
+    t.exit_side[exit_instr] = .gave_up;
+    unpublishExitAdapter(t, exit_instr);
+    resetExitSideAttempts(t, exit_instr);
+    self.exit_side_giveups +|= 1;
+    self.dbg("exit-side: trace={d} exit={d} gave up after {d} firings", .{ t.id, exit_instr, firings });
+    awaitExitSideRevival(self, t, exit_instr);
+}
+
 /// Doc 56 Phase 4: whether native pages carry the exit-side stub.
 pub fn exitSideNative(self: *const TraceState) bool {
     return self.config.exit_side and self.config.exit_side_native;
@@ -718,19 +790,28 @@ fn unpublishExitAdapter(t: *Trace, exit_instr: u32) void {
 /// wanted exit's native firings always materialize), `.wanted → .gave_up`
 /// unpublishes it. A page compiled later publishes its wanted and attached
 /// exits in `nativeFor`.
-fn routeExitSide(self: *TraceState, t: *Trace, exit_instr: u32, count: u8) bool {
+///
+/// Doc 89 §6.15 item 4: an own-record exit (`ownRecordExit`) reaches here
+/// from every route and gives up on ATTEMPTS, counted in
+/// `exit_side_attempts`, never on firings. An attempt is a firing the exit
+/// side was offered: with the exit's adapter published, a firing that could
+/// take it (`attempt`), so an indirect firing (a chain or burst, where no
+/// adapter runs) never strikes; with none published, each run of the
+/// resume action, charged by `chargeResumeAttempt` (review round 11).
+fn routeExitSide(self: *TraceState, t: *Trace, exit_instr: u32, count: u8, attempt: bool) bool {
     if (!self.config.exit_side or exit_instr >= t.exit_side.len) return false;
     const s = &t.exit_side[exit_instr];
     switch (s.*) {
         .gave_up => return false,
         .attached => return true,
         .wanted => {
-            if (count >= self.config.hotexit +| self.config.tryside) {
-                s.* = .gave_up;
-                unpublishExitAdapter(t, exit_instr);
-                self.exit_side_giveups +|= 1;
-                self.dbg("exit-side: trace={d} exit={d} gave up after {d} firings", .{ t.id, exit_instr, count });
-                awaitExitSideRevival(self, t, exit_instr);
+            // An own-record exit's attempt is a firing that could take its
+            // adapter; without one published, the resume action charges
+            // its own runs instead (`chargeResumeAttempt`).
+            if (ownRecordExit(t, exit_instr)) {
+                if (attempt) _ = spendExitSideAttempt(self, t, exit_instr);
+            } else if (count >= self.config.hotexit +| self.config.tryside) {
+                giveUpWanted(self, t, exit_instr, count);
             }
             return true;
         },
@@ -781,6 +862,7 @@ pub fn bindExitSide(self: *TraceState, parent: *Trace, exit_instr: u32, via: Exi
     if (s.* != .wanted) return;
     s.* = .attached;
     if (exit_instr < parent.exit_counts.len) parent.exit_counts[exit_instr] = Trace.EXIT_COUNT_DONE;
+    resetExitSideAttempts(parent, exit_instr);
     parent.side_children +|= 1;
     self.exit_side_binds +|= 1;
     if (via == .chain) self.exit_side_chain_binds +|= 1;
@@ -1025,7 +1107,13 @@ pub fn chainEndsEnclosingLoop(parent: *const Trace, exit_instr: u32, t: *const T
 /// gives up: its exit-side arm is disarmed, the adapter unpublished, the
 /// state set to `.gave_up`, and its DONE latch cleared so today's routes see
 /// it again once it re-heats. Deterministic: a pure function of receipts.
-pub fn noteExitSideChain(self: *TraceState, parent: *Trace, exit_instr: u32, outcome: ChainOutcome) void {
+///
+/// Doc 89 §6.15 item 4: `attempt` is the firing's origin. An own-record
+/// exit's firing from a chain or burst (`!attempt`) is routed too, and its
+/// misfit does not strike while the exit's adapter is published: only a
+/// firing that could take it does. With none published, every misfit
+/// strikes (`ownRecordStrikes`, review round 11).
+pub fn noteExitSideChain(self: *TraceState, parent: *Trace, exit_instr: u32, outcome: ChainOutcome, attempt: bool) void {
     if (parent.exitSideAt(exit_instr) != .attached) return;
     if (exit_instr >= parent.exit_side_misses.len) return;
     const m = &parent.exit_side_misses[exit_instr];
@@ -1040,6 +1128,7 @@ pub fn noteExitSideChain(self: *TraceState, parent: *Trace, exit_instr: u32, out
         },
         .misfit => {},
     }
+    if (!ownRecordStrikes(parent, exit_instr, attempt) and ownRecordExit(parent, exit_instr)) return;
     m.* +|= 1;
     if (m.* < self.config.tryside) return;
     for (self.registry.native_physical.armedLinks(), 0..) |l, i| {
@@ -1053,6 +1142,7 @@ pub fn noteExitSideChain(self: *TraceState, parent: *Trace, exit_instr: u32, out
     setExitSideEntry(self, parent, exit_instr, null);
     m.* = 0;
     if (exit_instr < parent.exit_counts.len) parent.exit_counts[exit_instr] = 0;
+    resetExitSideAttempts(parent, exit_instr);
     self.exit_side_giveups +|= 1;
     self.exit_side_miss_giveups +|= 1;
     self.dbg("exit-side: trace={d} exit={d} gave up after {d} unlinked chains", .{ parent.id, exit_instr, self.config.tryside });
@@ -1086,25 +1176,33 @@ fn reviveExitSide(self: *TraceState, parent: *Trace, e: u32) void {
     parent.exit_side[e] = .none;
     if (e < parent.exit_side_misses.len) parent.exit_side_misses[e] = 0;
     if (e < parent.exit_counts.len) parent.exit_counts[e] = 0;
+    resetExitSideAttempts(parent, e);
     self.exit_side_revivals +|= 1;
 }
 
-/// The resume pc `P` a just-committed `t` can serve exits at, if any: its
-/// anchor for a `.link` continuation, or (doc 64 step 3) the `.loop` marker
-/// in front of a loop root's header.
-fn servedResumePc(t: *const Trace) ?u32 {
+/// Doc 89 §6.15 item 4: clear exit `e`'s attempt count, wherever its
+/// `exit_counts` and `exit_side_misses` restart.
+fn resetExitSideAttempts(t: *Trace, e: u32) void {
+    if (e < t.exit_side_attempts.len) t.exit_side_attempts[e] = 0;
+}
+
+/// Whether a just-committed `t` can serve exits at all: a `.link`
+/// continuation or a `.loop` root. Which exits it serves is
+/// `exitSideTarget`'s to say, per exit: a continuation at its anchor, a
+/// root behind the `.loop` marker in front of its header (doc 64 step 3),
+/// or (doc 89 §6.15) a root anchored AT the exit's resume pc.
+fn servesExits(t: *const Trace) bool {
     const n = t.code.instrs.len;
-    if (n == 0) return null;
-    const pc = t.code.anchor.pc;
+    if (n == 0) return false;
     return switch (t.code.instrs[n - 1].op) {
-        .link => pc,
-        .loop => if (pc != 0 and markerHeaderAt(t.code.anchor.proto, pc - 1) == pc) pc - 1 else null,
-        else => null,
+        .link, .loop => true,
+        else => false,
     };
 }
 
 /// Doc 64 §10 steps 2–3 (2d, Codex's form): `t` just committed and can
-/// serve exits at resume pc `P` (`servedResumePc`).
+/// serve exits (`servesExits`); each exit's resume pc `P` is matched by
+/// `exitSideTarget`.
 ///  - Every given-up exit waiting at `P` that `t` fits (`exitSideTarget`)
 ///    returns to `.none` — new evidence that a child can now serve it — and
 ///    re-heats through `hotexit` like a fresh exit. Each such entry is
@@ -1140,7 +1238,7 @@ pub fn reviveExitSideForAnchor(self: *TraceState, anchor: AnchorKey) void {
 }
 
 pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
-    const pc = servedResumePc(t) orelse return;
+    if (!servesExits(t)) return;
     const proto_id = t.code.anchor.proto.id;
     var i: usize = 0;
     while (i < self.exit_side_waiting.items.len) {
@@ -1150,20 +1248,27 @@ pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
             continue;
         };
         const e = w.exit.exit_instr;
-        if (w.proto_id != proto_id or w.pc != pc or exitSideTarget(parent, e, t) == null) {
+        // `exitSideTarget` checks the exit's resume pc itself, so a root
+        // serves exits waiting at its marker and at its raw header alike.
+        if (w.proto_id != proto_id or exitSideTarget(parent, e, t) == null) {
             i += 1;
             continue;
         }
         _ = self.exit_side_waiting.swapRemove(i);
         if (parent.exitSideAt(e) != .gave_up) continue;
         reviveExitSide(self, parent, e);
-        self.dbg("exit-side: trace={d} exit={d} revived by t={d} at pc={d}", .{ parent.id, e, t.id, pc });
+        self.dbg("exit-side: trace={d} exit={d} revived by t={d} at pc={d}", .{ parent.id, e, t.id, w.pc });
     }
-    if (t.code.anchor.pc == pc) return; // a continuation: nothing to retarget
+    // Only a root retargets: a continuation does not displace another. The
+    // anchor alone cannot tell them apart (a root anchored AT `P`, §6.15).
+    if (t.code.instrs[t.code.instrs.len - 1].op != .loop) return;
     var k: usize = 0;
     while (k < self.registry.native_physical.armedLinks().len) {
         const l = self.registry.native_physical.armedLinks()[k];
-        if (l.kind != .exit_side or l.child == t or l.child.code.anchor.pc != pc or
+        // Retarget only an exit armed to a `.link` continuation at its own
+        // resume pc, never one armed to another root.
+        if (l.kind != .exit_side or l.child == t or !isLinkContinuation(l.child) or
+            l.parent.code.exitResumePc(l.slot_index) != l.child.code.anchor.pc or
             exitSideTarget(l.parent, l.slot_index, t) == null)
         {
             k += 1;
@@ -1173,6 +1278,11 @@ pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
         self.disarmLinkAt(k); // swapRemove: re-test index k
         self.exit_side_root_retargets +|= 1;
     }
+}
+
+fn isLinkContinuation(t: *const Trace) bool {
+    const n = t.code.instrs.len;
+    return n != 0 and t.code.instrs[n - 1].op == .link;
 }
 
 /// Doc 56 Phase 5: apply the disarm a replayed child prologue failure
@@ -3985,7 +4095,7 @@ pub fn nativeFor(self: *TraceState, t: *Trace) ?*const nativegen.CompiledTrace {
                     const m = &t.native.compiled.exit_locs;
                     self.dbg("exit-loc: trace={d} values={d} carried={d} bytes={d}", .{ t.id, m.values.len, m.carried.len, m.bytes() });
                     for (0..t.code.instrs.len) |ei| {
-                        const si = t.code.exitSnapIdx(ei) orelse continue;
+                        const si = t.code.exitSideSnapIdx(ei) orelse continue;
                         const s = t.code.exit_snapshots[si - 1];
                         var held: usize = 0;
                         for (t.code.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
@@ -3995,10 +4105,7 @@ pub fn nativeFor(self: *TraceState, t: *Trace) ?*const nativegen.CompiledTrace {
                         // resume pc (-1 when its provenance does not resolve).
                         const exit_attach = @import("trace_exit_attach.zig");
                         const verdict = exit_attach.classify(&t.code, ei);
-                        const rpc: i64 = switch (exit_attach.resumeOf(&t.code, ei)) {
-                            .pc => |p| p,
-                            .refused => -1,
-                        };
+                        const rpc: i64 = if (t.code.exitResumePc(ei)) |p| p else -1;
                         self.dbg("exit-loc:   exit={d} ord={d} snap={d} held={d}/{d} attach={s} resume={d}", .{ ei, t.code.instrs[ei].ord, si, held, s.slots_len, @tagName(verdict), rpc });
                     }
                 };

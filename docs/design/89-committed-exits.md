@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7 and the Phase 8 groundwork landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–7 landed (`.link` admission held for increment 2); committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 1's tests, increment 2 and Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11.
 Owner: Bart + agents
-Last updated: 2026-12-10 (§6.15 amendment approved, review rounds 6–9; increment 1 next)
+Last updated: 2026-12-11 (§6.15 items 1–7 landed; review rounds 10–11 approved)
 
 ## Implementation status
 
@@ -628,6 +628,39 @@ its old contract, so no trace ever mixes the two.
   `arm` takes a committed `.link` terminal as a P-entry `link_terminal`.
   Gates: `just test`; hashgate 210/210 Release + Debug. Instruction
   counts match HEAD (feca91f): nsieve-bit-fp 1111M, scimark-fft 1017M.
+- [x] **Phase 8 — §6.15 items 1–7 (increment 1's behaviour; `.link`
+  admission held).** Committed own-record exits ride doc 56's exit side:
+  the own record is the exit-side snapshot and decides attachability;
+  wanted/attached/gave-up lifecycle with raw-header root entry; hotness
+  from every route; the resume action (`Vm.routeExitSide`, up to
+  `committed_route_hops` = 8 chained committed exits) serves a
+  materializing exit at `P` on every consumer (direct, chain, burst,
+  ledger, loop lane) before it records; the charge is keyed on the exit
+  (item 5's correction, round 10). `ChainResult.end_exit` is one union
+  (`none`/`committed`/`exit_side`). Give-up counts attempts, a firing the
+  exit side was offered (item 4's correction, round 11): with the
+  exit's adapter published, firings that could take it; with none, each
+  run of the resume action (`chargeResumeAttempt`). The firing that gives
+  up resumes at `P` unserved on every route (`Vm.routeExitSide` asserts
+  every served exit materializes), which also fixed doc 56's
+  `hotexit + tryside` firing. Admission stays off
+  (`commitShapeRefusal` keeps `.not_loop_closed`): admitted, a committed
+  continuation's loop-done cannot take its armed `loop_done_linked` slot,
+  because the exit-side arm enters the child at its ordinary entry
+  (nsieve-bit-fp +17.5% instructions), so admission moves to increment 2
+  with item 8. Hot-path codegen kept at HEAD by an inline
+  `consumeEntryResult`, a register-returned `CommittedResume`
+  (`packed struct(u64)`) and an out-of-line `resumeCommittedRouted`.
+  Tests: the two round-11 tests (`interp_committed_test`: an exit whose
+  continuation never binds gives up within `tryside` resume-action runs,
+  with and without adapters; both fail with the fix removed), and the
+  existing doc 56 tests updated to the committed route. Gates: `just
+  test`, jit-debug suite, hashgate 210/210 Release + Debug. Board against
+  HEAD (8d1aeea), 70 rows: instruction geomean +0.050%; largest
+  nsieve-bit-fp +0.77%, euler14-bit +0.59%, while_shortcircuit_probe
+  +1.59% (1.18M instructions: per-trace setup), records_script −1.30%.
+  euler14-bit under `--jit-no-exit-side-native` +0.60% (+62.9% before
+  round 11's correction).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -653,15 +686,19 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Phase 8 — continuation exits without sibling handoff (§6.15),
-  increment 1.** Committed own-record exits on doc 56's exit side:
-  `exitSideSnapIdx`, attachability from the own record, lifecycle for
-  raw-header roots, hotness from every route with attempt-only give-up,
-  serve-then-record at every consumer, the committed accounting rule for
-  exit-side rows; then admit `.link` continuations. Design approved
-  (review rounds 6–9, §12).
-- [ ] **Phase 8 — §6.15 increment 2.** The committed loop-done leaves
-  `loop_done_linked` for the exit side (Shape A glue included).
+- [ ] **Phase 8 — §6.15 increment 1's test list.** The behaviour landed
+  (Done) with only the round-11 tests new. Still to write, per "Tests,
+  increment 1": the `trace_exit_attach_test` facts, adapter-vs-restore
+  state equivalence, the route tests in `interp_committed_test`, the
+  accounting tests (round 10's list), the failure paths and the parity
+  legs. Tests that need `.link` admission (a continuation's "loop again"
+  exit, the native chain consumer) land with increment 2.
+- [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
+  committed loop-done leaves `loop_done_linked` for the exit side (Shape
+  A glue included), and `.link` continuations are admitted in the same
+  increment (admitting them first cost nsieve-bit-fp +17.5%; Done
+  bullet above). Increment 1's admission acceptance (scimark-fft and
+  nsieve-bit-fp within 2% of admission off, fft residency) moves here.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -1606,6 +1643,53 @@ record", which becomes this amendment's core.
    `noteExitSideChain`'s misfit count for attached exits takes the same
    origin, so an indirect misfit does not strike either. This replaces
    the groundwork's blanket `ExitRoute.legacy` for these exits.
+
+   **Correction (2026-12-11, implementation finding; for review).** An
+   exit whose trace runs a native page *without exit adapters*
+   (`exit_side_native` off, the doc 56 Phase 4 ablation) has no firing
+   that could take an adapter, so under the rule above it never makes an
+   attempt: once wanted, it stays wanted, and every firing runs the
+   resume action for good (euler14-bit under `--jit-no-exit-side-native`:
+   +63% instructions, the same exit recorded six times). For such a
+   trace the resume action is the exit's only service on every route,
+   direct or indirect, so every firing counts as an attempt (and every
+   misfit as a miss). After the fix the ablation is +0.60% vs HEAD.
+
+   **Round 11 (review of the correction).** Keying on the configuration
+   missed two cases with the same shape: `nativeFor` keeps a wanted or
+   attached exit's state when the late adapter build is refused, and a
+   tier-1a trace reached only by chains never has a direct run. So the
+   rule is stated per exit, on one principle: *an attempt is a firing the
+   exit side was offered.* With the exit's adapter published, that is a
+   firing that could take it, and an indirect firing never strikes (the
+   rule above, unchanged). With none published (a tier-1a trace, a page
+   without exit adapters, a refused build), the resume action is the
+   exit's only service on every route, so each run of it is the attempt,
+   charged where the action is offered (`chargeResumeAttempt`, at the top
+   of each pass of `Vm.routeExitSide`), not at `noteTakenExit`. A firing
+   the action never reaches (the `committed_route_hops` limit, a glue
+   burst that ends in another frame) is not charged. The `tryside`-th run
+   gives the exit up and resumes at `P` unserved, as the `tryside`-th
+   adapter attempt does. An attached exit's misfits strike on the same
+   terms (`ownRecordStrikes` in `noteExitSideChain`).
+
+   Confirmation round (Codex): the `tryside`-th *direct* attempt gave up
+   in its receipt (`noteTakenExit`) and then ran the service anyway, so a
+   `.gave_up` exit could be entered, bound or armed. The same held for
+   doc 56's `hotexit + tryside` give-up firing. `Vm.routeExitSide` now
+   resumes at `P` unserved on any pass whose exit is not offered (a direct
+   firing whose receipt gave up, or a resume-action run the charge
+   refused), and asserts that every served exit materializes. Both round
+   11 tests tripped that assertion before the fix.
+
+   Residual, by decision: an exit whose adapter is published but whose
+   firings all arrive where no adapter can run (every entry of its trace
+   is a chain or burst with `exit_side_ok` off, e.g. under a tier-1a
+   parent, or with `safe_to_arm` off) still never strikes. Antigravity
+   asked to address or document it, and Codex asked to keep the
+   indirect-firing protection. It stays documented here: the adapter
+   exists, so these firings are exactly the indirect ones the rule
+   protects.
 5. **Accounting: one rule per firing, whatever served it.** A `.committed`
    row with `local == 0` credits no region work (trace_chain ~2262); an
    `.exit_side` row credits one (~2268, and silent emission
@@ -1621,6 +1705,91 @@ record", which becomes this amendment's core.
    resetting it as an entry-replay `.exit_side` row does (nativegen_emit
    ~2076). A test compares the same exit's charges before and after its
    adapter is published.
+
+   **Correction (2026-12-11, implementation finding; for review).** The
+   committed rule at the `.exit_side` row makes a productive exit-side
+   cycle read as barren. In such a cycle the root fails its branch exit
+   after `local` laps (0 on most firings), the adapter enters the bound
+   child, and the child's `.link` closes the iteration back into the
+   root. Doc 56 credits that iteration once, at the `.exit_side` row
+   (`local + 1`); the child's `.link_terminal` row credits no region
+   work by design, so the iteration is never credited twice. Under the
+   committed rule the exit row credits `local`, 0, and nothing else
+   credits the iteration: a cycle that completes one iteration per hop
+   reads as zero region work, advances the barren run, and never
+   promotes to silent. The doc 56 tests "an exit-side cycle runs silent,
+   keyed by cell" and "a flipped branch's exit-side cycle promotes" fail
+   on exactly this once the rule is in. §6.7's "region work counts
+   whole iterations" was written for a committed row that resumes tier
+   0. It does not fit an exit whose continuation completes the
+   iteration.
+
+   The corrected rule keys the charge on the exit, not on the row kind,
+   so publishing an adapter still does not change the evidence (round 7
+   finding 6). An own-record exit whose exit side materializes
+   (`.wanted` or `.attached`, the condition under which the resume
+   action of item 4 routes it, `committedRoutes`) is charged by doc 56's
+   rule on every row and receipt, `.exit_side` and `.committed` alike,
+   on every consumer (direct, replay, reporting ledger, glue burst,
+   silent): region and selection work `local + 1`, the interrupted
+   iteration committed forward at `P`. That includes a wanted exit that
+   no child serves yet, whose remainder tier 0 finishes, as doc 56
+   charges it. Every other committed exit keeps §6.7's rule. For the
+   thrash machine the two rules agree where it matters: an own-record
+   exit on an unpeeled trace always has work (`committedExitWorked`
+   asserts it, and peeled traces are refused attachment), so its
+   progress is never zero under either; only region work, selection
+   work and the barren run differ. Silent emission therefore needs no
+   `committed_rule` variant: every silent `.exit_side` site is armed, so
+   its exit materializes and charges doc 56's way. The accounting test
+   becomes: the same firing of a materializing own-record exit charges
+   identical region work, selection work and barren-run state whether it
+   wrote a `.committed` or an `.exit_side` row; and a productive
+   exit-side cycle through an own-record exit promotes to silent.
+
+   **When the state is read (review round 10).** Each firing is
+   classified once, at the firing, before anything its consumption does
+   can change the exit side (`noteTakenExit` moves `.none → .wanted` at
+   `hotexit` and `.wanted → .gave_up` at `tryside`), and that one
+   classification feeds its region, selection and barren charges:
+   - an `.exit_side` row or direct `.exit_side` firing materialized by
+     construction (both consumers assert it), so it always takes doc
+     56's charge, with no state read at all. The `tryside`-th attempt,
+     which gives the exit up while it is consumed, is still charged
+     `local + 1`;
+   - a `.committed` row or firing reads `committedRoutes` before
+     `noteTakenExit`, on every consumer. The `hotexit`-th firing, which
+     makes the exit wanted, is charged §6.7's way; the next is charged
+     doc 56's way. No adapter exists while the exit is `.none`, so that
+     firing could only ever be `.committed`, and adapter publication
+     still changes nothing.
+   Between a native firing and its ledger replay the state cannot
+   change: native code never writes it, and the only replay arm that
+   can (`consumeCommittedRow`'s `noteTakenExit`) is the last row. One
+   predicate (`TraceState.committedRoutes`) and one charge helper serve
+   all consumers.
+
+   The `+1` is doc 56's forward-credit convention, not proof that the
+   iteration completed: the child can decline, the ledger can yield
+   before entering it, tier 0 can raise before reaching the back-edge,
+   and a wanted exit whose recordings keep aborting stays wanted on
+   indirect firings, crediting each one. None of these can spin
+   silently: a wanted exit is never armed, so never promoted, and its
+   `.committed` row always ends the ledger. The `+1` stays out of
+   `linked_completed`, which the child's closing `.link` already
+   credits.
+
+   Rejected alternatives:
+   - Keep the committed rule at the exit row and credit the iteration
+     at the child's closing `.link` when the exit side entered it. The
+     silent `.link_terminal` site does not know how it was entered, so
+     a per-entry flag would have to ride through the adapter, and a
+     `.link` row closed after a sibling or the loop's own back-edge
+     would have to tell the cases apart: more state for the same number.
+   - Key on `usesOwnRecord` alone, `local + 1` whatever the exit side's
+     state. That changes Phases 1 to 7's accounting for every committed
+     exit, including ones no continuation serves. The rule above
+     confines the change to the exits doc 56 already charged this way.
 6. **Native chain calls still need the committed consumer.** Native
    chain candidates run with `exit_side_ok == 0` (`runCapturingLedger`,
    nativegen_artifact ~964), so a chained committed continuation still
@@ -1660,6 +1829,15 @@ record", which becomes this amendment's core.
 
 1. Items 1 to 7, then admit `.link` continuations.
 2. Item 8.
+
+**Reordered (2026-12-11, implementation finding).** Admission moved to
+increment 2. With items 1–7 in, admitting `.link` continuations cost
+nsieve-bit-fp +17.5% instructions: a committed continuation's loop-done
+exit is linked by `loop_done_linked`, but its exit-side arm enters the
+child at the ordinary entry, so the loop-done slot is never taken. Item
+8 is what moves that exit onto the exit side, so admission lands with
+it. Increment 1 is items 1–7 with admission off, gated by the "both
+increments" acceptance; its admission acceptance moves to increment 2.
 
 **Acceptance.**
 - Both increments:
@@ -1716,7 +1894,20 @@ record", which becomes this amendment's core.
   - no sibling handoff is taken;
   - the native chain consumer serves a chained committed continuation.
 - Accounting: the same exit's region work and barren-run state before
-  and after adapter publication are equal.
+  and after adapter publication are equal. Corrected (round 10):
+  - for a materializing own-record exit at `local == 0` and
+    `local > 0`, a `.committed` and an `.exit_side` firing charge the
+    same region work, selection work, qualifying rows and barren state,
+    on the direct consumers, `replayLedger` and the glue burst;
+  - the `hotexit`-th firing charges §6.7's way on every consumer, the
+    next one doc 56's;
+  - the `tryside`-th attempt charges `local + 1` on the direct and the
+    ledger consumers, and the following `.committed` firing (now
+    `.gave_up`) §6.7's way;
+  - `.none`, `.gave_up` and budget own-record exits keep §6.7's charge;
+  - a productive exit-side cycle through an own-record exit (asserted
+    `usesOwnRecord`, not merged) promotes to silent; no extra
+    `linked_completed` credit.
 - Failure paths:
   - the bound child's prologue fails or its seed declines, and the slab
     stays coherent at `P` with the right GC mask;
@@ -2049,3 +2240,38 @@ Both confirmed every round-7 finding resolved.
 
 Codex confirmed both round-8 majors resolved and found nothing new. With
 Antigravity's round-8 APPROVE, §6.15 is approved by both.
+
+### Round 10 (2026-12-11, item 5 correction): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Implementing item 5 broke two doc 56 promotion tests: under the
+committed rule a productive exit-side cycle read as barren. The
+correction (item 5's "Correction" paragraph) keys the charge on the
+exit's exit-side state. Both reviewers agreed with the rule, the
+double-counting and thrash analysis and both rejected alternatives, and
+both raised the same finding.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | The state is mutable and consumers read it on opposite sides of `noteTakenExit`: the `hotexit`-th `.committed` firing and the `tryside`-th `.exit_side` attempt would be charged differently by direct and ledger consumers (Codex, Antigravity, major) | Accepted: one classification per firing, before any transition; `.exit_side` unconditionally doc 56's; `.committed` reads `committedRoutes` before `noteTakenExit` ("When the state is read") |
+| 2 | The `+1` is a forward-credit convention, not proof of completion; say so, and keep it out of `linked_completed` (Codex, minor) | Accepted |
+| 3 | Tests for both transition boundaries, row-kind parity across consumers, unchanged non-materializing exits, an own-record-asserted promotion (Codex, Antigravity, minor) | Accepted, the accounting test bullet |
+
+Follow-up: with the classification fixed before any transition and the
+`+1` stated as a forward-credit convention, both reviewers APPROVE.
+
+### Round 11 (2026-12-11, item 4 correction): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED, then both APPROVE
+
+Implementing item 4 under `--jit-no-exit-side-native` left a wanted
+own-record exit wanted for good (euler14-bit +63% instructions): no
+firing could take an adapter, so none was an attempt. The first
+correction keyed the fix on the configuration.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | Keying on the configuration misses a refused late adapter build (`nativeFor` keeps the state) and a tier-1a trace reached only by chains; state the rule per exit (Codex, Antigravity, major) | Accepted: an attempt is a firing the exit side was offered. Adapter published: a firing that could take it. None: each run of the resume action, charged where it is offered (`chargeResumeAttempt`); unreached firings are not charged |
+| 2 | Keep the indirect-firing protection for exits with a published adapter (Codex) | Accepted |
+| 3 | An exit with a published adapter whose firings are all indirect never strikes: address or document it (Antigravity) | Documented as a residual by decision (item 4): those firings are exactly the indirect ones finding 2 protects |
+| 4 | Confirmation round: the `tryside`-th direct attempt gives up in its receipt, then is served anyway (root entry, chain, bind, arm on a `.gave_up` exit); doc 56's `hotexit + tryside` firing too (Codex, P2) | Accepted: `Vm.routeExitSide` resumes at `P` unserved when the exit is not offered and asserts every served exit materializes; both round-11 tests tripped the assertion before the fix |
+| 5 | Stale comments on trace_link `routeExitSide`, `noteExitSideChain` and interp `resumeCommitted` (Antigravity, nit) | Accepted |
+
+Antigravity approved after findings 1–3; Codex approved after finding 4.

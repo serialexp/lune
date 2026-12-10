@@ -6655,6 +6655,10 @@ pub const Vm = struct {
         /// Doc 45 D5: relay of `EntryDirective.raise_at` — a precise
         /// trace's effect error to park at its bytecode (see that variant).
         raise_at: RaiseAt,
+        /// Doc 89 §6.15 item 4: relay of `EntryDirective.enter_loop_at`,
+        /// its frame motion (if any) already applied, so it carries none:
+        /// the back-edge handler then needs no frame reload on its path.
+        enter_loop_at: LoopEntry,
     };
 
     /// Doc 42 §4.4: the back-edge trampoline. Jump handlers musttail here on a
@@ -6711,6 +6715,7 @@ pub const Vm = struct {
                         st.frame.pc = r.pc;
                         return parkErr(st, r.err);
                     },
+                    .enter_loop_at => |e| return tailEnterLoop(mode, st, e, vm),
                 }
             }
         }.h;
@@ -6752,7 +6757,39 @@ pub const Vm = struct {
         raise_at: RaiseAt,
         /// `raise_at` after native frame motion: reload the top frame first.
         raise_frame_motion_at: RaiseAt,
+        /// Doc 89 §6.15 item 4: a committed exit's resume action selected a
+        /// loop root anchored at a raw loop header (a numeric `for` body,
+        /// no `.loop` marker in front of it). The slab is coherent at the
+        /// header; tier 0 enters the loop there through the dispatcher's
+        /// back-edge entry (`enterLoopAt`), as the loop's own back-edge
+        /// would, instead of running a body first.
+        enter_loop_at: EnterLoopAt,
     };
+
+    /// `EntryDirective.enter_loop_at`: the loop's `header` and its back-edge
+    /// instruction (`back_edge`, a `for_loop`/`tfor_loop`), which the entry's
+    /// trip gating reads; `motion`: the native run moved frames, so reload
+    /// the top frame first. Pcs as `u32` (bytecode pcs are, `LoopExtent`):
+    /// the payload must not widen `EntryDirective`, which every native
+    /// entry returns by value.
+    const EnterLoopAt = struct { header: u32, back_edge: u32, motion: bool = false };
+
+    /// A loop to enter at its `header` through `backEdgeHandler`, with its
+    /// canonical back-edge instruction at `back_edge`.
+    const LoopEntry = struct { header: u32, back_edge: u32 };
+
+    /// Act on `EntryDirective.enter_loop_at` from a handler: reload the top
+    /// frame after frame motion, then enter the loop (`tailEnterLoop`).
+    inline fn enterLoopAt(comptime mode: ExecMode, st: *ExecState, e: EnterLoopAt, vm: *Vm) HandlerResult {
+        if (e.motion) reloadTopFrame(st);
+        return tailEnterLoop(mode, st, .{ .header = e.header, .back_edge = e.back_edge }, vm);
+    }
+
+    /// Enter loop `e` at its header through `backEdgeHandler`, presenting
+    /// the canonical back-edge instruction, as the loop's own back-edge does.
+    inline fn tailEnterLoop(comptime mode: ExecMode, st: *ExecState, e: LoopEntry, vm: *Vm) HandlerResult {
+        return @call(.always_tail, backEdgeHandler(mode), .{ st, e.header, &st.proto.code[e.back_edge], vm, st.regs.tags, st.regs.payloads });
+    }
 
     /// The resume a `.terminal` completion hands tier 0: at `term.aux`, with
     /// a `ret_close`'s closes done for `return_closed_interp` (doc 77 §8).
@@ -7750,7 +7787,7 @@ pub const Vm = struct {
         ts.dbg("exit-side hop: trace={d} exit={d} state={s} tier={s} resume pc={d} completed={d}", .{ ct.id, ei, @tagName(ct.exitSideAt(ei)), @tagName(tier), p, result.completed });
         ts.noteTakenExit(ct, ei, done, if (tier == .native_only) .native_direct else .tier1a_direct);
         ts.onSideExitReceipt(ct, done, ei, done, .deferred, .entered);
-        return self.routeExitSide(mode, tier, ct, result, proto, regs, base, safe_to_arm);
+        return self.routeExitSide(mode, tier, ct, result, proto, regs, base, safe_to_arm, true);
     }
 
     /// Doc 56 Phase 5: an UNARMED exit adapter ended a replayed native
@@ -7771,8 +7808,77 @@ pub const Vm = struct {
         std.debug.assert(es.trace.exitSideAt(es.exit).materializes());
         ts.dbg("exit-side hop: trace={d} exit={d} state={s} tier=native_ledger resume pc={d} done={d}", .{ es.trace.id, es.exit, @tagName(es.trace.exitSideAt(es.exit)), es.trace.code.exitResumePc(es.exit).?, es.done });
         ts.noteTakenExit(es.trace, es.exit, es.done, .native_direct);
-        return self.routeExitSide(mode, .native_only, es.trace, .{ .completed = es.done -| 1, .exit_instr = es.exit }, proto, regs, base, safe_to_arm);
+        return self.routeExitSide(mode, .native_only, es.trace, .{ .completed = es.done -| 1, .exit_instr = es.exit }, proto, regs, base, safe_to_arm, true);
     }
+
+    /// Doc 89 §6.15 item 4: whether committed exit `exit` of `owner` takes
+    /// the exit-side resume action: an own-record exit that is wanted or
+    /// attached. Its record left the slab coherent at `P` on whatever route
+    /// it fired, so the action serves it there. The state test goes first:
+    /// most committed exits are `.none` and pay nothing more.
+    const committedRoutes = trace.TraceState.committedRoutes;
+
+    /// Doc 89 §6.15 item 4: the resume action for committed exit `term`,
+    /// whose record left the slab coherent at its resume pc, reached on a
+    /// route that took no adapter (a chain, a burst, a ledger span, or a
+    /// direct run without one). Null when the exit does not take the action
+    /// (`committedRoutes`) or belongs to another frame's proto; the caller
+    /// then resumes as before. Never an adapter attempt; without a published
+    /// adapter, `routeExitSide` charges the run itself (review round 11).
+    /// Inline: every committed firing asks, and almost every answer is the
+    /// state test's no; only a routed exit pays the call.
+    inline fn resumeCommitted(
+        self: *Vm,
+        comptime mode: ExecMode,
+        comptime tier: trace.ChainTier,
+        term: trace.CommittedTerminal,
+        proto: *const Proto,
+        regs: RegWindow,
+        base: usize,
+        safe_to_arm: bool,
+    ) ?EntryDirective {
+        if (term.trace.code.anchor.proto != proto or !committedRoutes(term.trace, term.exit)) return null;
+        return self.resumeCommittedRouted(mode, tier, term, proto, regs, base, safe_to_arm);
+    }
+
+    /// The routed half of `resumeCommitted`, out of line. It always yields
+    /// a directive: returning one, not an optional, keeps the inline gate's
+    /// null path free of the optional's stack slot on every committed firing.
+    noinline fn resumeCommittedRouted(
+        self: *Vm,
+        comptime mode: ExecMode,
+        comptime tier: trace.ChainTier,
+        term: trace.CommittedTerminal,
+        proto: *const Proto,
+        regs: RegWindow,
+        base: usize,
+        safe_to_arm: bool,
+    ) EntryDirective {
+        self.trace.exit_side_committed_routes +|= 1;
+        return self.routeExitSide(mode, tier, term.trace, .{ .completed = term.completed, .exit_instr = term.exit }, proto, regs, base, safe_to_arm, false);
+    }
+
+    /// Doc 89 §6.15 item 4: the resume action for a dispatcher chain that
+    /// ended in a committed exit (`ChainResult.committedExit`); null
+    /// otherwise, or when that exit does not take the action.
+    inline fn resumeChainCommitted(
+        self: *Vm,
+        comptime mode: ExecMode,
+        comptime tier: trace.ChainTier,
+        chain: trace.ChainResult,
+        proto: *const Proto,
+        regs: RegWindow,
+        base: usize,
+        safe_to_arm: bool,
+    ) ?EntryDirective {
+        const term = chain.committedExit() orelse return null;
+        return self.resumeCommitted(mode, tier, term, proto, regs, base, safe_to_arm);
+    }
+
+    /// Doc 89 §6.15 item 4: how many chained committed exits one routing
+    /// serves in a row (`routeExitSide`) before tier 0 resumes. The bound
+    /// of the burst cores' `max_hops`: tier 0 gets its safepoints back.
+    const committed_route_hops = 8;
 
     /// Doc 56 Phase 5: the routing half of `consumeExitSide` — everything
     /// after the receipt. Also run for an exit whose unarmed adapter ended a
@@ -7791,97 +7897,163 @@ pub const Vm = struct {
     /// `.exit_side` materialization — the slab is coherent at `P` or later,
     /// never back at the header — so a missing pc there is a broken
     /// invariant, not a default.
+    ///
+    /// Doc 89 §6.15 item 4: this is also the resume action of a committed
+    /// own-record exit reached on any route (`resumeCommitted`): serve at
+    /// `P` (a root, entered directly at a raw header; glue; the
+    /// continuations), and only when nothing serves, record. `attempt` is
+    /// the firing's origin (`noteExitSideChain`). A chain that ends in
+    /// another such committed exit is served in turn, up to
+    /// `committed_route_hops`.
     fn routeExitSide(
         self: *Vm,
         comptime mode: ExecMode,
         comptime tier: trace.ChainTier,
-        ct: *trace.Trace,
-        result: trace_exec.ExecResult,
+        ct_in: *trace.Trace,
+        result_in: trace_exec.ExecResult,
         proto: *const Proto,
         regs: RegWindow,
         base: usize,
         safe_to_arm: bool,
+        attempt_in: bool,
     ) EntryDirective {
         const ts = &self.trace;
-        const ei = result.exit_instr;
-        const p = ct.code.exitResumePc(ei).?;
-        const anchor_pc: usize = ct.code.anchor.pc;
-        // Doc 64 §10 step 3 (3b): a loop root behind the `.loop` marker at
-        // `P` whose entry types the slab satisfies serves the exit, ahead of
-        // any continuation at `P`. Bind (and natively arm) the exit to it,
-        // then resume tier-0 at `P`: the marker's entry patch enters the
-        // root there, through its ordinary entry and entry checks.
-        if (ts.exitSideRootServes(ct, ei, regs)) |root| {
-            ts.exit_side_root_routes +|= 1;
-            ts.noteExitSideChain(ct, ei, .served);
-            ts.bindExitSide(ct, ei, .root, root);
-            ts.setExitSideEntry(ct, ei, root);
-            if (tier == .native_only) ts.armExitSide(ct, ei, root, safe_to_arm);
-            if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
-            return .{ .resume_tier0 = p };
-        }
-        // Doc 87 Phase 5a: a `while`/`repeat`/generic-`for` exit that has no
-        // enclosing back-edge and reaches `ret` is served by a Shape A glue
-        // trace anchored at `p` (bound and armed on the exit-side cell).
-        if (ct.code.isGlueSeed(ei)) {
-            if (self.depth >= 2) {
-                if (self.selectRunnableGlue(proto, p, safe_to_arm)) |sel| {
-                    ts.noteExitSideChain(ct, ei, .served);
-                    ts.bindExitSide(ct, ei, .chain, sel.gct);
-                    ts.setExitSideEntry(ct, ei, sel.gct);
-                    if (tier == .native_only) {
-                        ts.armExitSide(ct, ei, sel.gct, safe_to_arm);
-                        ts.armGlueTerminalLink(sel.gct, safe_to_arm);
+        var ct = ct_in;
+        var result = result_in;
+        // Doc 89 §6.15 item 4: the firing's origin. Only the first exit can
+        // be an attempt; a chained committed exit served below never is.
+        var attempt = attempt_in;
+        var hops: u32 = 0;
+        while (true) : (hops += 1) {
+            const ei = result.exit_instr;
+            const p = ct.code.exitResumePc(ei).?;
+            const anchor_pc: usize = ct.code.anchor.pc;
+            // The firing that gives the exit up resumes at `P` unserved:
+            // nothing binds, enters or arms a `.gave_up` exit. A direct
+            // firing (`attempt`) was charged by its receipt
+            // (`noteTakenExit`), which may have given up. Doc 89 §6.15
+            // item 4 (review round 11): without a published adapter, this
+            // run of the resume action is the exit's attempt, charged here,
+            // where it is offered; the `tryside`-th gives up.
+            const offered = if (attempt) ct.exitSideAt(ei) != .gave_up else ts.chargeResumeAttempt(ct, ei);
+            if (!offered) {
+                if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
+                return .{ .resume_tier0 = p };
+            }
+            std.debug.assert(ct.exitSideAt(ei).materializes());
+            // Doc 64 §10 step 3 (3b): a loop root behind the `.loop` marker at
+            // `P` whose entry types the slab satisfies serves the exit, ahead of
+            // any continuation at `P`. Bind (and natively arm) the exit to it,
+            // then resume tier-0 at `P`: the marker's entry patch enters the
+            // root there, through its ordinary entry and entry checks.
+            if (ts.exitSideRootServes(ct, ei, regs)) |root| {
+                ts.exit_side_root_routes +|= 1;
+                ts.noteExitSideChain(ct, ei, .served, attempt);
+                ts.bindExitSide(ct, ei, .root, root);
+                ts.setExitSideEntry(ct, ei, root);
+                if (tier == .native_only) ts.armExitSide(ct, ei, root, safe_to_arm);
+                // Doc 89 §6.15 item 4: a root anchored at a raw loop header
+                // (a numeric `for` body) has no marker in front of it, so
+                // tier 0 resuming at `P` would run a whole body before any
+                // back-edge offers the root. Enter it now, through the
+                // dispatcher's back-edge entry at its header, as the loop's
+                // own back-edge would.
+                if (root.code.anchor.pc == p) {
+                    if (bytecode.loopExtentFor(proto, p)) |ext| {
+                        ts.exit_side_root_entries +|= 1;
+                        return .{ .enter_loop_at = .{ .header = @intCast(p), .back_edge = ext.back_edge_pc } };
                     }
-                    return self.execGlueFlushed(sel.gct, sel.slot_bound, proto, p);
                 }
-                if (ct.exitSideAt(ei) == .wanted or ct.exitSideAt(ei) == .attached) {
-                    const src: ?trace.ExitKey = if (ct.exitSideAt(ei) == .wanted)
-                        .{ .trace_id = ct.id, .exit_instr = ei }
-                    else
-                        null;
-                    self.maybeArmGlueWithSrc(ct, ei, proto, src);
-                    if (ts.pending_exit_anchor != null) {
-                        if (mode == .fast) return .{ .switch_mode_at = p };
-                        return .{ .resume_tier0 = p };
+                if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
+                return .{ .resume_tier0 = p };
+            }
+            // Doc 87 Phase 5a: a `while`/`repeat`/generic-`for` exit that has no
+            // enclosing back-edge and reaches `ret` is served by a Shape A glue
+            // trace anchored at `p` (bound and armed on the exit-side cell).
+            if (ct.code.isGlueSeed(ei)) {
+                if (self.depth >= 2) {
+                    if (self.selectRunnableGlue(proto, p, safe_to_arm)) |sel| {
+                        ts.noteExitSideChain(ct, ei, .served, attempt);
+                        ts.bindExitSide(ct, ei, .chain, sel.gct);
+                        ts.setExitSideEntry(ct, ei, sel.gct);
+                        if (tier == .native_only) {
+                            ts.armExitSide(ct, ei, sel.gct, safe_to_arm);
+                            ts.armGlueTerminalLink(sel.gct, safe_to_arm);
+                        }
+                        return self.execGlueFlushed(sel.gct, sel.slot_bound, proto, p);
+                    }
+                    if (ct.exitSideAt(ei) == .wanted or ct.exitSideAt(ei) == .attached) {
+                        const src: ?trace.ExitKey = if (ct.exitSideAt(ei) == .wanted)
+                            .{ .trace_id = ct.id, .exit_instr = ei }
+                        else
+                            null;
+                        self.maybeArmGlueWithSrc(ct, ei, proto, src);
+                        if (ts.pending_exit_anchor != null) {
+                            if (mode == .fast) return .{ .switch_mode_at = p };
+                            return .{ .resume_tier0 = p };
+                        }
                     }
                 }
+                if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
+                return .{ .resume_tier0 = p };
+            }
+            const chained = ts.driveChain(ct, result, proto, regs, tier, .{ .at_resume_pc = p }, &.{}, safe_to_arm, self.unicode_version_pinned);
+            // §4.8.3 R4: an attached exit whose chain keeps missing gives up;
+            // doc 64 §10 step 2: a chain that ran into the end of an enclosing
+            // loop is no miss.
+            ts.noteExitSideChain(ct, ei, ts.exitSideChainOutcome(ct, ei, chained), attempt);
+            if (chained) |chain| {
+                // Doc 89 Phase 8: a committed candidate that made progress
+                // served the exit like one that ran to its `.link`; its
+                // committed record set the chain's resume pc.
+                const served = chain.linked_trace orelse chain.committed_progress;
+                if (served) |child| {
+                    ts.exit_side_chains +|= 1;
+                    ts.bindExitSide(ct, ei, .chain, child);
+                    ts.setExitSideEntry(ct, ei, child);
+                    if (tier == .native_only) ts.armExitSide(ct, ei, child, safe_to_arm);
+                }
+                // A LINKED chain without a resume pc resumes at the loop
+                // header, `ct`'s anchor (`ChainResult`'s convention). One that
+                // did not link always publishes one under `.exit_side`
+                // materialization — the slab is coherent at `P` or later,
+                // never back at the header — so a missing pc there is a broken
+                // invariant, not a default.
+                const rpc: usize = chain.resume_pc orelse if (served != null)
+                    anchor_pc
+                else
+                    @panic("routeExitSide: an exit-side chain that did not link left no resume pc");
+                // Doc 89 §6.15 item 4: the chain ended in another committed
+                // exit that takes the resume action: serve it here too, up to
+                // `committed_route_hops` in a row.
+                // A chain that neither served this exit nor left `P` falls
+                // through to its recording request instead.
+                if (chain.committedExit()) |term| {
+                    if ((served != null or rpc != p) and hops + 1 < committed_route_hops and
+                        term.trace.code.anchor.proto == proto and committedRoutes(term.trace, term.exit))
+                    {
+                        ct = term.trace;
+                        result = .{ .completed = term.completed, .exit_instr = term.exit };
+                        attempt = false;
+                        ts.exit_side_committed_routes +|= 1;
+                        continue;
+                    }
+                }
+                // No continuation ran to its `.link` but one deopted before
+                // it, resuming at `P` (its receipt charged): a wanted exit
+                // records a sibling below. A native one can also deopt
+                // through an armed handoff into a same-anchor sibling that
+                // carries the run on elsewhere: honour the chain's resume,
+                // and record nothing — tier-0 is no longer at `P`.
+                if (served != null or rpc != p) return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, rpc);
+            }
+            if (ct.exitSideAt(ei) == .wanted and ts.maybeArmExitSide(ct, ei, proto, p, base)) {
+                if (mode == .fast) return .{ .switch_mode_at = p };
+                return .{ .resume_tier0 = p };
             }
             if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
             return .{ .resume_tier0 = p };
         }
-        const chained = ts.driveChain(ct, result, proto, regs, tier, .{ .at_resume_pc = p }, &.{}, safe_to_arm, self.unicode_version_pinned);
-        // §4.8.3 R4: an attached exit whose chain keeps missing gives up;
-        // doc 64 §10 step 2: a chain that ran into the end of an enclosing
-        // loop is no miss.
-        ts.noteExitSideChain(ct, ei, ts.exitSideChainOutcome(ct, ei, chained));
-        if (chained) |chain| {
-            // Doc 89 Phase 8: a committed candidate that made progress
-            // served the exit like one that ran to its `.link`; its
-            // committed record set the chain's resume pc.
-            if (chain.linked_trace orelse chain.committed_progress) |child| {
-                ts.exit_side_chains +|= 1;
-                ts.bindExitSide(ct, ei, .chain, child);
-                ts.setExitSideEntry(ct, ei, child);
-                if (tier == .native_only) ts.armExitSide(ct, ei, child, safe_to_arm);
-                return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, chain.resume_pc orelse anchor_pc);
-            }
-            // No continuation ran to its `.link`. One that deopted before it
-            // resumes at `P` (its receipt charged), and a wanted exit records
-            // a sibling below. But a native one can also deopt through an
-            // armed handoff into a same-anchor sibling that carries the run
-            // on elsewhere: honour the chain's resume, and record nothing —
-            // tier-0 is no longer at `P`.
-            const rpc = chain.resume_pc orelse
-                @panic("routeExitSide: an exit-side chain that did not link left no resume pc");
-            if (rpc != p) return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, rpc);
-        }
-        if (ct.exitSideAt(ei) == .wanted and ts.maybeArmExitSide(ct, ei, proto, p, base)) {
-            if (mode == .fast) return .{ .switch_mode_at = p };
-            return .{ .resume_tier0 = p };
-        }
-        if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
-        return .{ .resume_tier0 = p };
     }
 
     /// Trace stitching (doc 44): a `.terminal(call_interp)` completed; tier-0
@@ -7951,7 +8123,7 @@ pub const Vm = struct {
             // adapter's (an unpromoted adapter takes its reporting
             // path under silence). The slab is coherent at `pc`, its
             // resume pc; route it exactly as the ledger branch does.
-            if (chain.exit_side) |es| {
+            if (chain.exitSide()) |es| {
                 const d = self.consumeExitSideTerminal(mode, es, proto, regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
                 return d;
@@ -7959,7 +8131,7 @@ pub const Vm = struct {
             // Doc 89 Phase 4b: a silent burst that ended in a committed
             // root's exit; as the ledger branch below.
             if (result.exit_reason == .committed) {
-                return self.resumeAfterCommittedSpan(mode, wctx, result, proto, @intCast(pc));
+                return self.resumeAfterCommittedSpan(mode, wctx, result, chain, proto, regs, base, safe_to_arm, @intCast(pc));
             }
             const armed_side = self.trace.consumeSideTraceWantAtResume(proto, @intCast(pc));
             const armed_cont = !armed_side and self.maybeArmContinuationAfterDispatcherBurst(result, proto, @intCast(pc));
@@ -8226,20 +8398,19 @@ pub const Vm = struct {
     /// Doc 89 D3: validate and account a `.committed` exit `exit_instr` of
     /// `ct` whose restore wrote record `snapshot_id` after `completed`
     /// iterations (`consumeEntryResult`'s arm, and the loop lane's lean
-    /// committed arm), returning the record's resume pc. Outlined: it must
-    /// not perturb the codegen of the hot entry consumers it would
-    /// otherwise inline into.
-    noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, exit_instr: u32, snapshot_id: u32, completed: usize, ran_native: bool) u32 {
+    /// committed arm), returning the record's resume pc and whether the
+    /// exit now takes the exit-side resume action (`committedRoutes`, read
+    /// after the receipt). Outlined: it must not perturb the codegen of the
+    /// hot entry consumers it would otherwise inline into; the answer rides
+    /// back with the pc so they need not read the exit's state again.
+    noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, exit_instr: u32, snapshot_id: u32, completed: usize) CommittedResume {
         std.debug.assert(ct.code.anchor.proto == proto);
         std.debug.assert(ct.code.exit_snapshots[snapshot_id - 1].register_count == proto.num_registers);
-        // The route of a direct run, as the ordinary exit arm picks it.
-        const route: trace.TraceState.ExitRoute = if (!ran_native)
-            .tier1a_direct
-        else if (self.trace.exitSideNative())
-            .native_direct
-        else
-            .legacy;
-        const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed, route);
+        const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed);
+        // Doc 89 §6.15 item 4: an exit that takes the exit-side resume
+        // action arms nothing here; the caller runs the action
+        // (`resumeCommittedRouted`), which records only when nothing serves `P`.
+        if (committedRoutes(ct, exit_instr)) return .{ .pc = p, .routes = true };
         // The caller resumes at the record's pc in `.full` when this armed a
         // recording, whose prologue starts it. For a numeric `for`, once
         // that trace exists the page runs in link mode and the guard leaves
@@ -8250,8 +8421,13 @@ pub const Vm = struct {
         // recording, when the state the post-loop code reads is still
         // being built (an array the calibration row has yet to grow).
         self.armAtCommittedResume(ct, exit_instr, proto, p, completed > 0);
-        return p;
+        return .{ .pc = p, .routes = false };
     }
+
+    /// `consumeCommittedExit`'s answer: the record's resume pc, and whether
+    /// the exit takes the exit-side resume action there. Packed into one
+    /// word, so it comes back in a register, not through a stack slot.
+    const CommittedResume = packed struct(u64) { pc: u32, routes: bool, _: u31 = 0 };
 
     /// Doc 89 (tier 1a): the tier-1a twin of a native committed loop-done's
     /// links (§6.13). Committed numeric-`for` loop-done `result.exit_instr`
@@ -8267,12 +8443,14 @@ pub const Vm = struct {
         result: trace_exec.ExecResult,
         proto: *const Proto,
         trace_regs: RegWindow,
+        base: usize,
         safe_to_arm: bool,
         p: u32,
     ) ?EntryDirective {
         if (!ct.code.isNumericForLoopDoneGuard(result.exit_instr)) return null;
         if (trace.guardExitPc(ct.code.instrs[result.exit_instr]) != p) return null;
         if (self.trace.driveChain(ct, result, proto, trace_regs, .ir, .{ .at_resume_pc = p }, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
+            if (self.resumeChainCommitted(mode, .ir, chain, proto, trace_regs, base, safe_to_arm)) |d| return d;
             return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, chain.resume_pc orelse p);
         }
         const sel = self.selectRunnableGlue(proto, p, safe_to_arm) orelse return null;
@@ -8337,7 +8515,11 @@ pub const Vm = struct {
         comptime mode: ExecMode,
         wctx: *TrialWalkCtx,
         result: trace_exec.ExecResult,
+        chain: trace.ChainResult,
         proto: *const Proto,
+        regs: RegWindow,
+        base: usize,
+        safe_to_arm: bool,
         p: u32,
     ) EntryDirective {
         const ts = &self.trace;
@@ -8345,6 +8527,14 @@ pub const Vm = struct {
         const last = ts.ledger_scratch[result.ledger_len - 1];
         std.debug.assert(last.kind == .committed);
         const owner = ts.traceById(last.id) orelse @panic("committed span: last row owner did not resolve");
+        // Doc 89 §6.15 item 4: the exit-side resume action first.
+        if (chain.committedExit()) |term| {
+            std.debug.assert(term.trace == owner and term.exit == last.exit);
+            if (self.resumeCommitted(mode, .native_only, term, proto, regs, base, safe_to_arm)) |d| {
+                wctx.dead.retire(ts);
+                return d;
+            }
+        }
         self.armAtCommittedResume(owner, last.exit, proto, p, true);
         wctx.dead.retire(ts);
         if (ts.pending_exit_anchor != null) {
@@ -8367,7 +8557,9 @@ pub const Vm = struct {
     /// Its own function so the loop lane, which runs the page itself, can
     /// hand over a result its lean arm does not take (`finishLoopLane`,
     /// doc 87 §5.6); `enterSelectedTrace` inlines it.
-    fn consumeEntryResult(
+    /// `inline`: its one caller (`finishLoopLane`) runs it per native loop
+    /// entry, and out of line it copies `ExecResult` by value on every one.
+    inline fn consumeEntryResult(
         self: *Vm,
         comptime mode: ExecMode,
         ct: *trace.Trace,
@@ -8656,7 +8848,21 @@ pub const Vm = struct {
             }
             // `local_done`, not the raw `result.completed`: a peeled native
             // page's run-once iteration is counted only by `localCompleted`.
-            const resume_pc = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, local_done, ran_native);
+            const committed = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, local_done);
+            const resume_pc = committed.pc;
+            // Doc 89 §6.15 item 4: an own-record exit that is wanted or
+            // attached and took no adapter (the firing that made it wanted,
+            // or a native page without one) takes the exit-side resume
+            // action: serve `P`, else record there.
+            if (committed.routes) {
+                const term: trace.CommittedTerminal = .{ .trace = ct, .exit = result.exit_instr, .completed = local_done };
+                const d = if (ran_native)
+                    self.resumeCommittedRouted(mode, .native_only, term, proto, trace_regs, base, safe_to_arm)
+                else
+                    self.resumeCommittedRouted(mode, .ir, term, proto, trace_regs, base, safe_to_arm);
+                wctx.dead.retire(&self.trace);
+                return d;
+            }
             wctx.dead.retire(&self.trace);
             // A recording armed at `resume_pc` starts from a `.full` prologue.
             if (self.trace.pending_exit_anchor != null) {
@@ -8664,7 +8870,7 @@ pub const Vm = struct {
                 return .{ .resume_tier0 = resume_pc };
             }
             if (!ran_native) {
-                if (self.chainAtCommittedLoopDone(mode, ct, result, proto, trace_regs, safe_to_arm, resume_pc)) |d| return d;
+                if (self.chainAtCommittedLoopDone(mode, ct, result, proto, trace_regs, base, safe_to_arm, resume_pc)) |d| return d;
             }
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = resume_pc };
@@ -8850,7 +9056,7 @@ pub const Vm = struct {
             if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
             // Doc 56 Phase 5: the span ended on an unarmed exit
             // adapter; the slab is coherent at `pc` (its resume pc).
-            if (chain.exit_side) |es| {
+            if (chain.exitSide()) |es| {
                 const d = self.consumeExitSideTerminal(mode, es, proto, regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
                 return d;
@@ -8859,7 +9065,7 @@ pub const Vm = struct {
             // mid-iteration at its record's pc. Exactly the direct
             // committed arm's steering: no anchor-keyed arming.
             if (result.exit_reason == .committed) {
-                return self.resumeAfterCommittedSpan(mode, wctx, result, proto, @intCast(pc));
+                return self.resumeAfterCommittedSpan(mode, wctx, result, chain, proto, regs, base, safe_to_arm, @intCast(pc));
             }
             // Side-trace precision: if this burst's terminal
             // crossed the hotguard threshold, arm the recording
@@ -9033,8 +9239,9 @@ pub const Vm = struct {
             if (ran_native and ran_native_link_mode) {
                 if (self.trace.driveChain(final, result, proto, trace_regs, .native_only, .native_numeric_for_done, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
                     if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
+                    const served = self.resumeChainCommitted(mode, .native_only, chain, proto, trace_regs, base, safe_to_arm);
                     wctx.dead.retire(&self.trace);
-                    return .{ .resume_tier0 = pc };
+                    return served orelse .{ .resume_tier0 = pc };
                 }
                 if (self.tryRunGlueNative(mode, final, result, proto, regs, safe_to_arm)) |d| {
                     wctx.dead.retire(&self.trace);
@@ -9060,8 +9267,9 @@ pub const Vm = struct {
             } else if (!ran_native) {
                 if (self.trace.driveChain(final, result, proto, trace_regs, .ir, .{ .ir_numeric_for_done = buf }, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
                     if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
+                    const served = self.resumeChainCommitted(mode, .ir, chain, proto, trace_regs, base, safe_to_arm);
                     wctx.dead.retire(&self.trace);
-                    return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
+                    return served orelse self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
                 }
                 if (self.tryRunGlueTier1a(final, result, proto, trace_regs, buf, safe_to_arm)) |d| {
                     wctx.dead.retire(&self.trace);
@@ -9115,14 +9323,16 @@ pub const Vm = struct {
                 if (ran_native) {
                     if (self.trace.driveChain(final, result, proto, regs, .native_only, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                         if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
+                        const served = self.resumeChainCommitted(mode, .native_only, chain, proto, regs, base, safe_to_arm);
                         wctx.dead.retire(&self.trace);
-                        return .{ .resume_tier0 = pc };
+                        return served orelse .{ .resume_tier0 = pc };
                     }
                 } else {
                     if (self.trace.driveChain(final, result, proto, regs, .ir, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                         if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
+                        const served = self.resumeChainCommitted(mode, .ir, chain, proto, regs, base, safe_to_arm);
                         wctx.dead.retire(&self.trace);
-                        return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
+                        return served orelse self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
                     }
                 }
             }
@@ -9200,14 +9410,16 @@ pub const Vm = struct {
         if (ran_native) {
             if (self.trace.driveChain(final, result, proto, regs, .native_only, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                 if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
+                const served = self.resumeChainCommitted(mode, .native_only, chain, proto, regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
-                return .{ .resume_tier0 = pc };
+                return served orelse .{ .resume_tier0 = pc };
             }
         } else {
             if (self.trace.driveChain(final, result, proto, regs, .ir, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                 if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
+                const served = self.resumeChainCommitted(mode, .ir, chain, proto, regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
-                return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
+                return served orelse self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
             }
         }
         return .next_candidate;
@@ -10407,8 +10619,12 @@ pub const Vm = struct {
                         ts.accountLedgerRow(owner, 0, std.math.maxInt(u32), consumed, .entry_refusal);
                     },
                     .committed => {
-                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, seg_local, dest) else false;
-                        committed_resume = ts.consumeCommittedRow(owner, row, i + 1 == ledger.len, seg_local, consumed);
+                        // Doc 89 §6.15 item 5: the charge rule, read once
+                        // before the row is consumed (review round 10).
+                        const forward = trace.TraceState.committedRoutes(owner, row.exit);
+                        const work = trace.TraceState.committedRowWork(seg_local, forward);
+                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, work, dest) else false;
+                        committed_resume = ts.consumeCommittedRow(owner, row, i + 1 == ledger.len, seg_local, forward, consumed);
                     },
                     else => if (seg_local > 0) {
                         ts.accountTraceRun(owner, seg_local);
@@ -10494,6 +10710,23 @@ pub const Vm = struct {
             // returning to the caller begins, as after a `.deopt` loop-done.
             .committed => {
                 const p = committed_resume orelse @panic("glue burst: committed row was not consumed");
+                // Doc 89 §6.15 item 4: the exit-side resume action first, on
+                // the frame the burst left on top, as the `.exit_side` arm
+                // below routes. Its glue arm owns the `depth >= 2` test.
+                if (last.outcome != .yielded) {
+                    const cur_frame = &self.frames[self.depth - 1];
+                    const cur_proto = last_owner.code.anchor.proto;
+                    const cur_regs = self.frameWindow(cur_frame.base, cur_proto.num_registers);
+                    const term: trace.CommittedTerminal = .{ .trace = last_owner, .exit = last.exit, .completed = last_local };
+                    if (self.resumeCommitted(mode, .native_only, term, cur_proto, cur_regs, cur_frame.base, safe_to_arm)) |d| {
+                        return switch (d) {
+                            .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
+                            .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
+                            .enter_loop_at => |e| .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge, .motion = true } },
+                            else => d,
+                        };
+                    }
+                }
                 if (last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
                     if (std.debug.runtime_safety) std.debug.assert(trace.guardExitPc(last_owner.code.instrs[last.exit]) == p);
                     self.armGlueAfterLoopDone(last_owner, last.exit, p, safe_to_arm);
@@ -10523,6 +10756,7 @@ pub const Vm = struct {
                 return switch (d) {
                     .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
                     .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
+                    .enter_loop_at => |e| .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge, .motion = true } },
                     else => d,
                 };
             },
@@ -10541,6 +10775,7 @@ pub const Vm = struct {
                     return switch (d) {
                         .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
                         .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
+                        .enter_loop_at => |e| .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge, .motion = true } },
                         else => d,
                     };
                 }
@@ -10715,7 +10950,7 @@ pub const Vm = struct {
         nt.enterRaw(regs, &nr, link_mode, ts.silentStaging(), exit_side_ok);
         const local_done = self.loopLaneLeanDone(ct, nt, &nr, link_mode) orelse {
             if (self.loopLaneLeanCommitted(ct, &nr))
-                return self.loopLaneCommittedExit(mode, patch, ct, nt, &nr, exit_side_ok, outer, proto);
+                return self.loopLaneCommittedExit(mode, patch, ct, nt, &nr, exit_side_ok, outer, proto, regs, base);
             return self.finishLoopLane(mode, patch, slot, ct, nt, &nr, link_mode, exit_side_ok, outer, closure, proto, regs, base, pc);
         };
         const ei = nr.exit_instr;
@@ -10837,6 +11072,8 @@ pub const Vm = struct {
         exit_side_ok: bool,
         outer: ?*trace.Trace,
         proto: *const Proto,
+        regs: RegWindow,
+        base: usize,
     ) EntryDirective {
         const ts = &self.trace;
         if (std.debug.runtime_safety) {
@@ -10853,7 +11090,19 @@ pub const Vm = struct {
         // (`entry_rbx == 0`), so any other page's raw count is its own.
         const local = if (nt.peeled) nt.localCompleted(nr) else nr.completed;
         if (std.debug.runtime_safety) std.debug.assert(local == nt.localCompleted(nr));
-        const resume_pc = self.consumeCommittedExit(ct, proto, nr.exit_instr, nr.snapshot_id, local, true);
+        const committed = self.consumeCommittedExit(ct, proto, nr.exit_instr, nr.snapshot_id, local);
+        const resume_pc = committed.pc;
+        // Doc 89 §6.15 item 4: the exit-side resume action, as the
+        // dispatcher's committed arm runs it (`resumeCommitted`). Its own
+        // return, so the common arm below never carries the routed
+        // directive through a stack slot on every committed firing. `ct` is
+        // the entered trace, so its proto is `proto`.
+        if (committed.routes) {
+            const safe_to_arm = self.suspend_ctl == null and !self.record_safepoint_lines;
+            const d = self.resumeCommittedRouted(mode, .native_only, .{ .trace = ct, .exit = nr.exit_instr, .completed = local }, proto, regs, base, safe_to_arm);
+            self.leaveLoopLane(patch, outer);
+            return d;
+        }
         // A recording armed at `resume_pc` starts from a `.full` prologue.
         var directive: EntryDirective = .{ .resume_tier0 = resume_pc };
         if (ts.pending_exit_anchor != null) {
@@ -10861,11 +11110,19 @@ pub const Vm = struct {
         } else if (mode == .full and self.runFastPath()) {
             directive = .{ .switch_mode_at = resume_pc };
         }
+        self.leaveLoopLane(patch, outer);
+        return directive;
+    }
+
+    /// The loop lane's committed arm's settlement: the `executing` borrow
+    /// and the entry lease back, then `finishPatchedWalk`'s strike reset and
+    /// drain for a loop patch whose entry did not decline.
+    inline fn leaveLoopLane(self: *Vm, patch: *trace.EntryPatch, outer: ?*trace.Trace) void {
+        const ts = &self.trace;
         ts.executing = outer;
         ts.lowerLease();
         if (patch.live) patch.strikes = 0;
         if (ts.registry.entry_registry.entry_patch_dirty != 0) ts.drainEntryPatchWork();
-        return directive;
     }
 
     /// Safe builds: the lean committed test against the decoded result the
@@ -12083,6 +12340,7 @@ pub const Vm = struct {
                 st.frame.pc = r.pc;
                 return parkErr(st, r.err);
             },
+            .enter_loop_at => |e| return enterLoopAt(mode, st, e, vm),
         }
     }
 
@@ -12177,6 +12435,7 @@ pub const Vm = struct {
                         st.frame.pc = r.pc;
                         return parkErr(st, r.err);
                     },
+                    .enter_loop_at => |e| return enterLoopAt(mode, st, e, vm),
                 }
             }
         }.h;
@@ -12281,6 +12540,7 @@ pub const Vm = struct {
                         st.frame.pc = r.pc;
                         return parkErr(st, r.err);
                     },
+                    .enter_loop_at => |e| return enterLoopAt(mode, st, e, vm),
                 }
             }
         }.h;
@@ -12371,6 +12631,7 @@ pub const Vm = struct {
                         st.frame.pc = r.pc;
                         return parkErr(st, r.err);
                     },
+                    .enter_loop_at => |e| return enterLoopAt(mode, st, e, vm),
                 }
             }
         }.h;
@@ -14429,6 +14690,10 @@ pub const Vm = struct {
                         // Doc 45 D5: relay the precise effect error to the
                         // trampoline (which parks it — never a retry).
                         .raise_at => |r| return .{ .raise_at = r },
+                        .enter_loop_at => |e| {
+                            if (e.motion) reloadTopFrame(st);
+                            return .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge } };
+                        },
                     }
                 }
                 // Retire traces the walk found permanently dead (lane widened
