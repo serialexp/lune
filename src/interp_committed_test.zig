@@ -1320,3 +1320,33 @@ test "doc 89 §6.15 failure path: rowed bursts through an own-record exit yield 
     // each resumes tier 0 on a coherent slab.
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .silent_promotion = false, .inspect = expectOwnRecordCycleRowed });
 }
+
+/// After the flip the parent's own-record exit fires on every first lap
+/// (`local == 0`), so only the interrupted iteration's forward credit
+/// keeps the silent cycle out of a barren run.
+fn expectZeroLapCycleNotBarren(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    _ = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
+    try testing.expect(vm.trace.registry.native_physical.silent_promotions > 0);
+    try testing.expect(vm.trace.silent_hops_total > 1000);
+    try testing.expectEqual(@as(u64, 0), vm.trace.silent_barren_exhaustions);
+}
+
+test "doc 89 §6.15 item 5: silent emission credits a zero-lap own-record exit-side hop forward" {
+    // Doc 56's `.exit_side` site, byte for byte the replay row: region work
+    // `local + 1`, never zero, so the cycle's barren run resets each lap.
+    try expectProgramTuned(
+        \\local s, c = 0, 0
+        \\for i = 1, 3000 do
+        \\  c = c + i
+        \\  if i > 1000 then
+        \\    c = 0
+        \\    s = s + 1
+        \\  else
+        \\    s = s + c
+        \\  end
+        \\end
+        \\print(s, c)
+    , "167169000\t0\n", .{ .committed_exits = true, .inspect = expectZeroLapCycleNotBarren });
+}

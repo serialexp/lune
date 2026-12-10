@@ -728,7 +728,10 @@ its old contract, so no trace ever mixes the two.
   admission): the child refusing its entry after the adapter jumped in
   (disarmed, slab coherent at `P` on every leg, gc-stress included), and
   rowed bursts yielding at `LEDGER_CAP` on the child's `.link` after an
-  adapter hop. Still open: silent emission's barren run, the
+  adapter hop. Silent emission credits a zero-lap own-record exit-side
+  hop `local + 1`: a cycle whose exit fires on every first lap runs
+  silently with no barren exhaustion (mutation-checked against the
+  `.exit_side` site charging `local`). Still open: the
   `linked_completed` clause of the promotion test, a silent prefix
   ending in the exit, a seed decline, retiring either end,
   replacement at `P`, and the execution-log replay parity leg.
