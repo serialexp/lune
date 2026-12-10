@@ -1518,6 +1518,12 @@ pub const TraceState = struct {
     /// cannot tell it from a run-once-region exit). Counted in Safe builds
     /// only (`notePeeledFirstSteadyExit`).
     peeled_first_steady_exits: u64 = 0,
+    /// Doc 89 Phase 7 diagnostic: the subset of `committed_exits` taken at a
+    /// lazily placed `guard_gc` (`TraceCode.isBudgetExit`) that restored its
+    /// own record, so the bytecodes before the first allocation stayed
+    /// committed. The witness its regression tests need; no tiering path
+    /// reads it. Counted in Safe builds only.
+    committed_budget_exits: u64 = 0,
     /// Part S: how many sibling-handoff slots were armed / actually fired natively.
     sibling_handoff_arms: u64 = 0,
     sibling_handoff_fused: u64 = 0,
@@ -3135,7 +3141,8 @@ pub const TraceState = struct {
     /// so a mid-iteration exit after a partial iteration is productive for
     /// the thrash machine, while one with neither strikes like any
     /// zero-progress exit. Iteration coverage (`accountTraceRun`) and region
-    /// work count only whole iterations.
+    /// work count only whole iterations. The bit decides only a lap-less
+    /// receipt, so the consumers ask for it only when `completed == 0`.
     pub fn onCommittedExitReceipt(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, worked: bool) void {
         std.debug.assert(t.code.deopt_mode == .committed and exit_instr < t.code.instrs.len);
         const key: ExitKey = .{ .trace_id = t.id, .exit_instr = exit_instr };
@@ -4884,6 +4891,12 @@ pub const TraceState = struct {
         errdefer t.code.deinit(self.gpa);
         if (self.gpa.alloc(u8, t.code.instrs.len)) |counts| {
             @memset(counts, 0);
+            // Doc 89 Phase 7 / doc 24 D3: a budget exit is never hot-exit
+            // evidence. Latched served at birth, LuaJIT's `SNAPCOUNT_DONE`,
+            // so `noteTakenExit`'s first test drops it at no cost.
+            for (counts, 0..) |*c, i| {
+                if (t.code.isBudgetExit(i)) c.* = Trace.EXIT_COUNT_DONE;
+            }
             t.exit_counts = counts;
         } else |_| {}
         errdefer if (t.exit_counts.len != 0) self.gpa.free(t.exit_counts);

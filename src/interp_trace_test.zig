@@ -709,6 +709,158 @@ test "doc 24 c4: threshold bouncing across real GC cycles — heap schedule and 
     if (@import("nativegen.zig").is_x64_linux)
         try testing.expect(vm.trace.native_entries > 0);
 }
+/// Doc 89 Phase 7: a loop whose store and carried update precede its first
+/// allocation, so its lazily placed `guard_gc` follows the iteration's first
+/// snapshot point and keeps its own record (`mergeEntryExits` cannot point
+/// it at the iteration start).
+const BUDGET_AFTER_STORE =
+    \\local t = {0, 0, 0, 0, 0, 0, 0, 0}
+    \\local rev = string.reverse
+    \\local u = 0
+    \\for i = 1, 4000 do
+    \\  t[i % 8 + 1] = i
+    \\  u = u + 1
+    \\  local s = tostring(i)
+    \\  u = u + #rev(s)
+    \\end
+    \\print(u, t[1], t[8])
+;
+
+/// The allocating trace's `guard_gc` index, after checking that it restores
+/// its own record: the shape the Phase 7 tests exist for.
+fn assertBudgetGuardCommits(vm: *Vm) !usize {
+    for (vm.trace.registry.cache.items) |t| {
+        if (t.code.alloc_bound == 0) continue;
+        try testing.expect(t.code.deopt_mode == .committed);
+        for (t.code.instrs, 0..) |ins, gi| {
+            if (ins.op != .guard_gc) continue;
+            try testing.expect(t.code.isBudgetExit(gi));
+            try testing.expect(!t.code.exitReplaysEntry(gi));
+            // Never hot-exit evidence (`noteTakenExit`): latched served at
+            // commit, however often it fired.
+            if (gi < t.exit_counts.len) try testing.expectEqual(trace.Trace.EXIT_COUNT_DONE, t.exit_counts[gi]);
+            return gi;
+        }
+    }
+    return error.TestExpectedEqual;
+}
+
+test "doc 89 Phase 7: a lazy guard_gc after a store commits the prefix; heap schedule identical across tiers" {
+    // Each crossing of `next_gc` fails the guard mid-iteration, after the
+    // iteration's store and carried update. The exit restores the guard's
+    // record (the store applied once, `u` advanced once) and tier-0 resumes
+    // at the allocating bytecode, collecting where a tier-0-only run does.
+    const gpa = testing.allocator;
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    const native_ok = @import("nativegen.zig").is_x64_linux;
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, BUDGET_AFTER_STORE, &diags);
+    defer tree.deinit();
+
+    const Run = struct { out: [64]u8 = undefined, len: usize = 0, objs: usize = 0, next_gc: usize = 0, next_id: u64 = 0, collections: u64 = 0 };
+    // Tier-0, tier-1a, native.
+    var runs: [3]Run = .{ .{}, .{}, .{} };
+    for (&runs, 0..) |*r, mode| {
+        if (mode == 2 and !native_ok) {
+            r.* = runs[0];
+            continue;
+        }
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        if (mode != 0) {
+            vm.trace.config.enabled = true;
+            vm.trace.config.execute = true;
+            vm.trace.config.optimize = true;
+            vm.trace.config.native_codegen = mode == 2;
+            vm.trace.config.hotloop = 4;
+        }
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try compiler.compile(gpa, vm.heap, BUDGET_AFTER_STORE, tree.root, &diags);
+        defer chunk.deinit();
+        try testing.expect(!diags.hasErrors());
+        _ = try vm.run(chunk.proto);
+        r.len = sink.buffered().len;
+        @memcpy(r.out[0..r.len], sink.buffered());
+        r.objs = vm.heap.object_count;
+        r.next_gc = vm.heap.next_gc;
+        r.next_id = vm.heap.next_obj_id;
+        r.collections = vm.heap.collections;
+        if (mode != 0) {
+            _ = try assertBudgetGuardCommits(&vm);
+            // Load-bearing: the budget guard failed mid-iteration and its
+            // record was restored, on this tier.
+            try testing.expect(vm.trace.committed_budget_exits > 0);
+            if (mode == 2) try testing.expect(vm.trace.native_entries > 0);
+        }
+    }
+    try testing.expect(runs[0].collections > 2);
+    for (runs[1..]) |r| {
+        try testing.expectEqualStrings(runs[0].out[0..runs[0].len], r.out[0..r.len]);
+        try testing.expectEqual(runs[0].collections, r.collections);
+        try testing.expectEqual(runs[0].objs, r.objs);
+        try testing.expectEqual(runs[0].next_gc, r.next_gc);
+        try testing.expectEqual(runs[0].next_id, r.next_id);
+    }
+}
+
+test "doc 89 Phase 7: under gc_stress a committed budget exit strikes, so the anchor gates instead of turnstiling" {
+    // Every entry fails the budget guard after the store, and its restore
+    // commits that prefix. Counted as progress, each firing would clear the
+    // anchor's penalty and the dispatcher would enter the trace on every
+    // iteration (`committedExitWorked` says a budget exit never is).
+    const gpa = testing.allocator;
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    const native_ok = @import("nativegen.zig").is_x64_linux;
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, BUDGET_AFTER_STORE, &diags);
+    defer tree.deinit();
+
+    var truth: [64]u8 = undefined;
+    var truth_len: usize = 0;
+    {
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try compiler.compile(gpa, vm.heap, BUDGET_AFTER_STORE, tree.root, &diags);
+        defer chunk.deinit();
+        try testing.expect(!diags.hasErrors());
+        _ = try vm.run(chunk.proto);
+        truth_len = sink.buffered().len;
+        @memcpy(truth[0..truth_len], sink.buffered());
+    }
+    for ([_]bool{ false, true }) |native| {
+        if (native and !native_ok) continue;
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        vm.heap.setGcStress(true);
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        vm.trace.config.native_codegen = native;
+        vm.trace.config.hotloop = 4;
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try compiler.compile(gpa, vm.heap, BUDGET_AFTER_STORE, tree.root, &diags);
+        defer chunk.deinit();
+        try testing.expect(!diags.hasErrors());
+        _ = try vm.run(chunk.proto);
+        try testing.expectEqualStrings(truth[0..truth_len], sink.buffered());
+        _ = try assertBudgetGuardCommits(&vm);
+        try testing.expect(vm.trace.committed_budget_exits > 0);
+        // 13 entries before the anchor gates (tier-1a); counting the budget
+        // exit as progress, 3992 of the 4000 iterations entered the trace.
+        try testing.expect(vm.trace.entries < 100);
+    }
+}
 
 test "doc 25: a % / // loop runs NATIVELY end-to-end — mod no longer poisons native entry" {
     // The inversion of the arc-B vacuity trap: before doc 25, ONE `%` in a

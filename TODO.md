@@ -2,6 +2,21 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## A skipped collection lets traces run while it is due (noted 2026-12-10)
+
+- [ ] `Vm.collect` skips its cycle when `beginCollect` cannot reserve the
+      worklist (genuine allocator OOM, interp.zig ~4703), and tier-0 then
+      retries at every later safepoint. A trace entered meanwhile skips
+      those retries: a non-allocating trace for whole bursts, an
+      allocating one up to its lazy `guard_gc` (doc 89 D8). If the skipped
+      bytecodes drop a string's last root, the eventual collection frees
+      it where tier-0 alone would have kept it, and a later intern can
+      take a different id. Found by Codex reviewing doc 89 Phase 7 (from
+      the source, not reproduced). Only under allocator OOM, which no gate
+      exercises deterministically. A fix would keep trace entry out while
+      a skipped collection is pending (not under `gc_stress`, where the
+      count is always due), on every entry route.
+
 ## JIT: in-place carried updates vs the bottom loop test (noted 2026-12-09)
 
 - [x] **win-2 (in-place carried update) never fires on real loops.**

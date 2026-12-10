@@ -1040,6 +1040,16 @@ pub const TraceCode = struct {
         return self.peeled and idx > self.peel_marker;
     }
 
+    /// Doc 89 Phase 7 / doc 24 D3: is exit `idx` the allocation-budget guard
+    /// (`guard_gc`)? Its failure says a collection is (nearly) due, which
+    /// only tier-0 serves, not that the trace took another path: it is never
+    /// progress for the thrash machine (`exit_attach.committedExitWorked`),
+    /// and never hot-exit or side-trace evidence (`noteTakenExit`), as
+    /// LuaJIT never patches its GC exit to a side trace. O(1).
+    pub inline fn isBudgetExit(self: *const TraceCode, idx: usize) bool {
+        return idx < self.instrs.len and self.instrs[idx].op == .guard_gc;
+    }
+
     /// Doc 89 §6.14: a peeled trace's last iteration-1 ordinal, which its
     /// marker carries (the recorder emits it inside the back-edge bytecode
     /// that ends iteration 1). O(1).

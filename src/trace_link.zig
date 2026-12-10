@@ -539,6 +539,12 @@ pub fn clearPendingExitAnchor(self: *TraceState) void {
 pub fn noteTakenExit(self: *TraceState, t: *Trace, exit_instr: u32, completed: usize, route: ExitRoute) void {
     if (exit_instr >= t.exit_counts.len) return; // hand-built / fail-soft commit
     const c = &t.exit_counts[exit_instr];
+    // Doc 24 D3 / doc 89 Phase 7: a budget failure is tier-0's to serve (it
+    // collects), not a path the trace missed. A side trace at its resume pc
+    // would fail the same budget, and a same-anchor sibling is the same
+    // loop again, so its counter is latched DONE at commit (LuaJIT never
+    // patches its GC exit, `lj_asm_patchexit`) and the test below drops it.
+    if (std.debug.runtime_safety) std.debug.assert(!t.code.isBudgetExit(exit_instr) or c.* == Trace.EXIT_COUNT_DONE);
     if (c.* == Trace.EXIT_COUNT_DONE) return;
     // Count EVERY non-DONE taken exit (Pall: `trace_hotside` increments
     // unconditionally) — capacity must suppress ARMING only, never
@@ -601,7 +607,6 @@ pub fn noteTakenExit(self: *TraceState, t: *Trace, exit_instr: u32, completed: u
     // of a walk that could consume it raises it again. Same rule as
     // `fileRetContArm`.
     if (trace_mod.anchorKind(t.code.anchor.pc) != .loop) {
-        if (t.code.deopt_mode == .precise and t.code.instrs[exit_instr].op == .guard_gc) return;
         if (self.wants_head_sibling) |standing| {
             if (standing.proto == t.code.anchor.proto and standing.pc == t.code.anchor.pc) return;
         }

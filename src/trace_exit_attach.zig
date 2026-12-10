@@ -795,7 +795,18 @@ pub fn exitWork(code: *const TraceCode, gi: usize) u32 {
 /// work count; only a peeled trace's body exit at the steady iteration's
 /// first bytecode can restore with none. O(1) without a load of the
 /// exit's record on every committed exit of an unpeeled trace.
+///
+/// Phase 7: a budget exit (`TraceCode.isBudgetExit`) is not progress,
+/// though its restore commits the bytecodes before the first allocation.
+/// Under `gc_stress`, or near a threshold only tier-0's collection
+/// clears, every entry ends there; counted as progress, each firing would
+/// clear the anchor's penalty and the trace would turnstile instead of
+/// gating, as doc 24 D3 has budget failures do. A committed trace is
+/// ordinary, and an ordinary trace has a `guard_gc` exactly when it
+/// allocates (finalize), so `alloc_bound` screens the rest without loading
+/// the exit's instruction.
 pub inline fn committedExitWorked(code: *const TraceCode, gi: usize) bool {
+    if (code.alloc_bound != 0 and code.isBudgetExit(gi)) return false;
     if (!code.peeled) {
         if (std.debug.runtime_safety) std.debug.assert(exitWork(code, gi) > 0);
         return true;

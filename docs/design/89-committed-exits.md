@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–6 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 7–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–7 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 6: peeled traces commit)
+Last updated: 2026-12-10 (Phase 7: `guard_gc` stays lazy, D8; budget exits are never progress or hot-exit evidence)
 
 ## Implementation status
 
@@ -571,6 +571,39 @@ its old contract, so no trace ever mixes the two.
   euler14-bit +0.79% (457.96M → 461.56M, 300k committed exits, about 12
   instructions each for the progress bit's `peeled` test and its
   register shuffle); pcall_faults +0.12%.
+- [x] **Phase 7 — `guard_gc` placement (D8).** Planned as "`guard_gc`
+  at iteration top for every trace"; settled instead as: the guard stays
+  where the recorder places it, before the first allocation, because
+  committed exits make that placement sound (D8 has the argument and the
+  second opinions). What Phase 7 built is the two policy holes the
+  reviewers found in the lazy placement, both with the same cause: a
+  budget exit is tier-0's to serve, not a path the trace missed.
+  `TraceCode.isBudgetExit` names it. (1) Progress: a lazy guard after the
+  iteration's first snapshot point keeps its own record, so its exit had
+  `work > 0`. Under `gc_stress` every entry ended there, and each firing
+  cleared the anchor's penalty: 3992 of 4000 iterations entered the
+  trace. `committedExitWorked` now says a budget exit is never progress
+  (screened by `alloc_bound`, so a non-allocating trace loads no
+  instruction), and the consumers ask for the bit only on a lap-less
+  receipt, the one it decides; the anchor now gates after 13 entries.
+  (2) Evidence: a loop trace's budget exit with no completed lap reached
+  `noteTakenExit`'s same-anchor side want, unpatching the entry and
+  recording a sibling of the same loop. Its counter is now latched
+  `EXIT_COUNT_DONE` at commit (LuaJIT's `SNAPCOUNT_DONE`, as it never
+  patches its GC exit), so the existing first test drops it at no cost;
+  this subsumes the precise-head-only check. Witness:
+  `committed_budget_exits` (Safe builds). Tests (`interp_trace_test`):
+  a loop whose store and carried update precede the allocation keeps the
+  tier-0 collection count, `object_count`, `next_gc` and `next_obj_id` on
+  tier-1a and native, with budget exits restoring their record; under
+  `gc_stress` on both tiers it matches tier-0's output, gates within 100
+  entries and leaves the guard's counter latched. Each assert fails with
+  its fix removed. Gates: `just test`; both hashgates 210/210 Release +
+  Debug. Board against HEAD (d3abf3d): instruction geomean −0.055%;
+  str_gmatch −0.83% (4 traces → 1: the side traces recorded at its budget
+  exits are gone, code −75%); euler14-bit +0.13% (461.56M → 462.16M, 300k
+  committed exits, about 2 instructions each for the receipt's runtime
+  `completed > 0` test, which the old constant-true bit had folded away).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -596,8 +629,6 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Phase 7 — `guard_gc` at iteration top** for every trace, as
-  precise traces already do (trace_recorder.zig ~1741).
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -611,7 +642,14 @@ its old contract, so no trace ever mixes the two.
   exactly when its record resumes past the bytecode, and then the
   bytecode's own sunk stores apply at it too (`appliesAtExit` takes only
   earlier ordinals today). `CommitRefusal.own_effect` becomes "own effect
-  before a boundary record" then.
+  before a boundary record" then. From Phase 7 (D8): precise traces keep
+  their eager `guard_gc` until a host call has a guard before it
+  (`ensureAllocGuard` in `recHostCall`, `aux == 0` legal with host sites).
+  A host call can allocate or collect before the first `emitAlloc`, so
+  "nothing allocates before a lazy guard" does not hold for precise
+  bodies until then. The four dispatcher `head_walk_fail` sites
+  (interp.zig ~7122, ~7397, ~7697, ~8692) drop their `deopt_mode !=
+  .precise` qualifier, so no budget exit is handoff evidence.
 - [ ] **Phase 9 — frames.** Per-exit frame deltas (pops and pushes),
   restore through the dispatcher, call sequence, multret top, coroutines
   (§6.12).
@@ -1059,6 +1097,12 @@ update. The ordinal records (`exit_snap_by_ord`) are untouched, so doc
   `done = completed + 1` (interp.zig ~7748) is not used for committed
   rows.
 
+  Follow-up, Phase 7 (D8): `guard_gc` stays before the first allocation
+  rather than at the iteration top, so its exit can carry work. A budget
+  exit is still never progress, wherever it sits
+  (`committedExitWorked`), so the `gc_stress` turnstile retires as this
+  rule intends.
+
 ### 6.8 Same-bytecode effects (Phase 5)
 
 An exit after an effect of its own bytecode cannot resume at that
@@ -1407,6 +1451,34 @@ store model, 11 deletes the old path.
   does not reopen D1: in the end state these exits restore the entry
   record like any other committed exit, and what tier-0 re-runs is pure.
 
+- **D8 — `guard_gc` stays lazy (Phase 7).** Settled by Claude as
+  tiebreaker, 2026-12-10, after Bart asked for second opinions; it
+  replaces round 1 finding #12's disposition ("Phase 7, before Phase
+  10"). Under entry replay the finding held: inline stores before a lazy
+  guard would be replayed by its header exit. Committed exits remove that
+  reason. Nothing allocates before the guard (`emitAlloc` places it), so
+  no collection is due earlier in the iteration than in tier-0. Its exit
+  restores its own record (`mergeEntryExits` keeps it there once a store
+  or carried producer precedes it), so earlier bytecodes' effects, sunk
+  now and inline from Phase 10, are committed once, never replayed. An
+  effect of its own bytecode cannot precede it: `assertGuardsFirst`
+  covers it through `isExitSiteOp`, and Phase 10 keeps guards-first for
+  every guard. Moving it to the top would cost a re-record per
+  allocating anchor (a memo through every recording start path) or a
+  ref-renumbering pass at finalize, since the recorder cannot know at the
+  top whether the body allocates. LuaJIT's placement does not carry
+  over: it assembles backward, so its GC check's step count is free at
+  the loop and head snapshots, and the check runs a GC step on trace,
+  where mahina's guard exits to tier-0. Codex and Antigravity both
+  recommended keeping it lazy. Antigravity found the progress and
+  hot-exit holes Phase 7 fixed; both raised the Phase 8 obligation
+  for precise host calls (Phase 8's bullet). Codex added that the proof
+  assumes no collection is due at entry, which a `collect()` that skips
+  its cycle on worklist-reservation OOM breaks. That case is a genuine
+  allocator OOM and not specific to this placement: a non-allocating
+  trace already runs whole bursts while such a collection is due. It is
+  recorded in TODO.md.
+
 ## 11. References
 
 - Doc 02 (determinism), doc 17 (exit patching, Part S), doc 45 (precise
@@ -1446,6 +1518,9 @@ were accepted; none were rejected.
 | 17 | The `rbx == entry_rbx` skip belongs to the peeled phase (Antigravity, minor) | Accepted: Phase 6 |
 | 18 | Budget too strict for Phases 1–2; add compile time and metadata memory (both, minor) | Accepted: §8 |
 | 19 | Parity must cover heap effects, errors, resume pc, frames and the ledger (Codex, minor) | Accepted: §6.11 |
+
+Follow-up to #12, 2026-12-10: Phase 7 found committed exits had removed
+the reason for it, and the guard stays lazy (D8).
 
 ### Round 2 (2026-12-09): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
 

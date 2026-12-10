@@ -1855,11 +1855,13 @@ pub fn consumeCommittedRow(
         @panic("committed row names an exit without its own record");
     if (!trace_exit_attach.exitRestoresRecord(&owner.code, e.exit))
         @panic("committed row names an exit that replays the iteration");
-    const worked = trace_exit_attach.committedExitWorked(&owner.code, e.exit);
+    // The progress bit decides only a lap-less receipt; asked only then.
+    const worked = local == 0 and trace_exit_attach.committedExitWorked(&owner.code, e.exit);
     const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
     self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} worked={}", .{ owner.id, e.exit, snap, p, local, worked });
     self.committed_exits +|= 1;
     self.committed_exits_fused +|= 1;
+    if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(e.exit));
     self.accountCommittedLedgerRow(owner, local, e.exit, worked, region_consumed);
     if (!isLoopDoneGuardIndex(owner, e.exit))
         self.noteTakenExit(owner, e.exit, local, if (self.exitSideNative()) .native_direct else .legacy);
@@ -1893,9 +1895,11 @@ pub fn consumeCommittedExit(
         std.debug.assert(trace_exit_attach.exitRestoresRecord(&owner.code, exit_instr));
     }
     const rec = owner.code.exit_snapshots[snapshot_id - 1];
-    const worked = trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
+    // The progress bit decides only a lap-less receipt; asked only then.
+    const worked = completed == 0 and trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
     self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked });
     self.committed_exits +|= 1;
+    if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(exit_instr));
     if (!isLoopDoneGuardIndex(owner, exit_instr)) {
         // The route of a direct run, as the ordinary exit arm picks it.
         const route: TraceState.ExitRoute = if (!ran_native)
