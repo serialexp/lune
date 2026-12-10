@@ -6827,6 +6827,7 @@ const LoopLaneRun = struct {
     for_prep_patched: u64 = 0,
     lane_entries: u64 = 0,
     lane_lean: u64 = 0,
+    lane_lean_committed: u64 = 0,
     traces: usize = 0,
     /// Per trace: id, anchor pc, instruction count, native state, hit
     /// count, and the sum of its per-exit counts.
@@ -6872,6 +6873,7 @@ fn loopLaneRun(source: [:0]const u8, comptime tune: fn (*Vm) void) !LoopLaneRun 
     run.for_prep_patched = vm.trace.for_prep_patched;
     run.lane_entries = vm.trace.loop_lane_entries;
     run.lane_lean = vm.trace.loop_lane_lean;
+    run.lane_lean_committed = vm.trace.loop_lane_lean_committed;
     const cache = vm.trace.registry.cache.items;
     run.traces = cache.len;
     try testing.expect(cache.len <= run.rows.len / 6);
@@ -6985,6 +6987,98 @@ test "loop lane (doc 87 §5.6): an exec log, coverage, a held .full dispatch and
     }
 }
 
+/// The programs of the loop lane differentials below: what a loop visit
+/// can end in.
+const loop_lane_differential_sources = [_][:0]const u8{
+    loop_lane_for_source,
+    loop_lane_while_source,
+    // Trip counts from 0 to 22, so some visits never enter the body
+    // and some run one iteration.
+    \\local function tri(n)
+    \\  local s = 0
+    \\  for i = 1, n do s = s + i end
+    \\  return s
+    \\end
+    \\local a, b = {}, {}
+    \\local acc = 0
+    \\for round = 1, 300 do
+    \\  if a ~= b then acc = acc + tri((round * 7) % 23) end
+    \\end
+    \\print(acc)
+    ,
+    // A branch in the body that goes one way on one iteration of
+    // each visit, at a position that moves between visits: side
+    // exits in the middle of a visit, and the siblings and handoffs
+    // that follow. (Written without `==`: see `loopLaneRun`.)
+    \\local function mix(n, k)
+    \\  local s = 0
+    \\  for i = 1, n do
+    \\    if i < k then s = s - 1 elseif i > k then s = s - 2 else s = s + i end
+    \\  end
+    \\  return s
+    \\end
+    \\local a, b = {}, {}
+    \\local acc = 0
+    \\for round = 1, 300 do
+    \\  if a ~= b then acc = acc + mix(12, round % 12 + 1) end
+    \\end
+    \\print(acc)
+    ,
+    // A nested loop: the outer loop of the helper is entered from
+    // tier 0, the inner one from the outer's trace or its exits.
+    \\local function grid(n)
+    \\  local s = 0
+    \\  for i = 1, n do
+    \\    for j = 1, 12 do s = s + j * i end
+    \\  end
+    \\  return s
+    \\end
+    \\local a, b = {}, {}
+    \\local acc = 0
+    \\for round = 1, 200 do
+    \\  if a ~= b then acc = acc + grid(4) end
+    \\end
+    \\print(acc)
+    ,
+    // A generic `for` over a closure iterator (the kind that
+    // records), whose patched entry is `.jloop`'s.
+    \\local function upto(n)
+    \\  local i = 0
+    \\  return function()
+    \\    i = i + 1
+    \\    if i <= n then return i end
+    \\  end
+    \\end
+    \\local function total(n)
+    \\  local s = 0
+    \\  for v in upto(n) do s = s + v end
+    \\  return s
+    \\end
+    \\local a, b = {}, {}
+    \\local acc = 0
+    \\for round = 1, 200 do
+    \\  if a ~= b then acc = acc + total(12) end
+    \\end
+    \\print(acc)
+    ,
+    // A `repeat` loop.
+    \\local function halve(n)
+    \\  local steps = 0
+    \\  repeat
+    \\    n = n // 2
+    \\    steps = steps + 1
+    \\  until n < 1
+    \\  return steps
+    \\end
+    \\local a, b = {}, {}
+    \\local acc = 0
+    \\for round = 1, 200 do
+    \\  if a ~= b then acc = acc + halve(100000 + round) end
+    \\end
+    \\print(acc)
+    ,
+};
+
 test "loop lane (doc 87 §5.6): the lane and the long form leave the same output, entries and traces" {
     // Each program runs twice, with the lane and with `loop_lane` off, and
     // must leave the same output, entry counters and trace cache (ids,
@@ -6996,96 +7090,7 @@ test "loop lane (doc 87 §5.6): the lane and the long form leave the same output
     // a loop root gets its patched entry (and so the lane) from a receipt
     // that completes `min_useful` of them.
     if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
-    const sources = [_][:0]const u8{
-        loop_lane_for_source,
-        loop_lane_while_source,
-        // Trip counts from 0 to 22, so some visits never enter the body
-        // and some run one iteration.
-        \\local function tri(n)
-        \\  local s = 0
-        \\  for i = 1, n do s = s + i end
-        \\  return s
-        \\end
-        \\local a, b = {}, {}
-        \\local acc = 0
-        \\for round = 1, 300 do
-        \\  if a ~= b then acc = acc + tri((round * 7) % 23) end
-        \\end
-        \\print(acc)
-        ,
-        // A branch in the body that goes one way on one iteration of
-        // each visit, at a position that moves between visits: side
-        // exits in the middle of a visit, and the siblings and handoffs
-        // that follow. (Written without `==`: see `loopLaneRun`.)
-        \\local function mix(n, k)
-        \\  local s = 0
-        \\  for i = 1, n do
-        \\    if i < k then s = s - 1 elseif i > k then s = s - 2 else s = s + i end
-        \\  end
-        \\  return s
-        \\end
-        \\local a, b = {}, {}
-        \\local acc = 0
-        \\for round = 1, 300 do
-        \\  if a ~= b then acc = acc + mix(12, round % 12 + 1) end
-        \\end
-        \\print(acc)
-        ,
-        // A nested loop: the outer loop of the helper is entered from
-        // tier 0, the inner one from the outer's trace or its exits.
-        \\local function grid(n)
-        \\  local s = 0
-        \\  for i = 1, n do
-        \\    for j = 1, 12 do s = s + j * i end
-        \\  end
-        \\  return s
-        \\end
-        \\local a, b = {}, {}
-        \\local acc = 0
-        \\for round = 1, 200 do
-        \\  if a ~= b then acc = acc + grid(4) end
-        \\end
-        \\print(acc)
-        ,
-        // A generic `for` over a closure iterator (the kind that
-        // records), whose patched entry is `.jloop`'s.
-        \\local function upto(n)
-        \\  local i = 0
-        \\  return function()
-        \\    i = i + 1
-        \\    if i <= n then return i end
-        \\  end
-        \\end
-        \\local function total(n)
-        \\  local s = 0
-        \\  for v in upto(n) do s = s + v end
-        \\  return s
-        \\end
-        \\local a, b = {}, {}
-        \\local acc = 0
-        \\for round = 1, 200 do
-        \\  if a ~= b then acc = acc + total(12) end
-        \\end
-        \\print(acc)
-        ,
-        // A `repeat` loop.
-        \\local function halve(n)
-        \\  local steps = 0
-        \\  repeat
-        \\    n = n // 2
-        \\    steps = steps + 1
-        \\  until n < 1
-        \\  return steps
-        \\end
-        \\local a, b = {}, {}
-        \\local acc = 0
-        \\for round = 1, 200 do
-        \\  if a ~= b then acc = acc + halve(100000 + round) end
-        \\end
-        \\print(acc)
-        ,
-    };
-    for (sources, 0..) |source, i| {
+    for (loop_lane_differential_sources, 0..) |source, i| {
         const lane = try loopLaneRun(source, struct {
             fn tune(_: *Vm) void {}
         }.tune);
@@ -7099,6 +7104,49 @@ test "loop lane (doc 87 §5.6): the lane and the long form leave the same output
             return e;
         };
     }
+}
+
+test "loop lane (doc 89 Phase 4): committed exits leave a visit through the lean committed arm" {
+    // With committed exits a `while` loop's failing test restores its
+    // record, and the lane's lean committed arm consumes it: the entered
+    // trace's own committed exit, a single row, nothing to settle.
+    if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    const run = try loopLaneRun(loop_lane_while_source, struct {
+        fn tune(vm: *Vm) void {
+            vm.trace.config.committed_exits = true;
+        }
+    }.tune);
+    try testing.expectEqualStrings("48000\n", run.output());
+    try testing.expect(run.lane_entries >= 350);
+    try testing.expect(run.lane_lean_committed >= 350);
+    try testing.expectEqual(@as(u64, 0), run.lane_lean);
+}
+
+test "loop lane (doc 89 Phase 4): with committed exits the lane and the long form leave the same run" {
+    // The differential above with the switch on: the lean committed arm
+    // takes exactly the long form's steps, so output, entry counters and
+    // the trace cache (receipts and per-exit counts included) agree.
+    if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    var any_committed = false;
+    for (loop_lane_differential_sources, 0..) |source, i| {
+        const lane = try loopLaneRun(source, struct {
+            fn tune(vm: *Vm) void {
+                vm.trace.config.committed_exits = true;
+            }
+        }.tune);
+        const long = try loopLaneRun(source, struct {
+            fn tune(vm: *Vm) void {
+                vm.trace.config.committed_exits = true;
+                vm.trace.config.loop_lane = false;
+            }
+        }.tune);
+        if (lane.lane_lean_committed > 0) any_committed = true;
+        expectSameLoopLaneRun(&long, &lane) catch |e| {
+            std.debug.print("committed loop lane differential: program {d} (lane entries {d}, lean committed {d})\n", .{ i, lane.lane_entries, lane.lane_lean_committed });
+            return e;
+        };
+    }
+    try testing.expect(any_committed);
 }
 
 /// `lane` (the lane on) and `long` (`loop_lane` off) are the same run.

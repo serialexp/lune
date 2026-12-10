@@ -8220,36 +8220,26 @@ pub const Vm = struct {
         }
     }
 
-    /// The exit grammar of one trace entry: everything `enterSelectedTrace`
-    /// does with a run's result once the outcomes that end before it are
-    /// out of the way (`consumeNativeEntryHead`, and the seed-hash decline's
-    /// tier-1a rerun). `result` is a native run's (`ran_native`, its ledger
-    /// rows in `ledger_scratch`) or a tier-1a run's, whose value frame is
-    /// `buf`. `pc_in` is the entry pc: where tier 0 resumes unless a chain
-    /// or a snapshot says otherwise. The caller holds the entry lease and
-    /// the `executing` borrow.
-    ///
-    /// Its own function so the loop lane, which runs the page itself, can
-    /// hand over a result its lean arm does not take (`finishLoopLane`,
-    /// doc 87 §5.6); `enterSelectedTrace` inlines it.
-    /// Doc 89 D3 (Phase 1): validate and account a tier-1a `.committed`
-    /// exit of `ct` (see `consumeEntryResult`'s arm), returning the record's
-    /// resume pc. Outlined: a cold path that must not perturb the codegen of
-    /// the hot entry consumers it would otherwise inline into.
-    noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, result: trace_exec.ExecResult, ran_native: bool) u32 {
+    /// Doc 89 D3: validate and account a `.committed` exit `exit_instr` of
+    /// `ct` whose restore wrote record `snapshot_id` after `completed`
+    /// iterations (`consumeEntryResult`'s arm, and the loop lane's lean
+    /// committed arm), returning the record's resume pc. Outlined: it must
+    /// not perturb the codegen of the hot entry consumers it would
+    /// otherwise inline into.
+    noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, exit_instr: u32, snapshot_id: u32, completed: usize, ran_native: bool) u32 {
         std.debug.assert(ct.code.deopt_mode == .committed);
-        std.debug.assert(result.exit_instr < ct.code.instrs.len);
-        std.debug.assert(result.snapshot_id == ct.code.instrs[result.exit_instr].snap);
-        std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.exit_snapshots.len);
-        const rec = ct.code.exit_snapshots[result.snapshot_id - 1];
+        std.debug.assert(exit_instr < ct.code.instrs.len);
+        std.debug.assert(snapshot_id == ct.code.instrs[exit_instr].snap);
+        std.debug.assert(snapshot_id >= 1 and snapshot_id <= ct.code.exit_snapshots.len);
+        const rec = ct.code.exit_snapshots[snapshot_id - 1];
         std.debug.assert(rec.register_count == proto.num_registers);
         std.debug.assert(rec.resume_pc < proto.code.len);
-        const work = trace_exit_attach.exitWork(&ct.code, result.exit_instr);
+        const work = trace_exit_attach.exitWork(&ct.code, exit_instr);
         std.debug.assert(work > 0);
-        const done: usize = result.completed;
-        self.trace.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} work={d}", .{ ct.id, result.exit_instr, result.snapshot_id, rec.resume_pc, done, work });
+        const done = completed;
+        self.trace.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} work={d}", .{ ct.id, exit_instr, snapshot_id, rec.resume_pc, done, work });
         self.trace.committed_exits +|= 1;
-        if (!trace.isLoopDoneGuardIndex(ct, result.exit_instr)) {
+        if (!trace.isLoopDoneGuardIndex(ct, exit_instr)) {
             // The route of a direct run, as the ordinary exit arm picks it.
             const route: trace.TraceState.ExitRoute = if (!ran_native)
                 .tier1a_direct
@@ -8257,14 +8247,14 @@ pub const Vm = struct {
                 .native_direct
             else
                 .legacy;
-            self.trace.noteTakenExit(ct, result.exit_instr, done, route);
+            self.trace.noteTakenExit(ct, exit_instr, done, route);
         }
-        self.trace.onCommittedExitReceipt(ct, done, result.exit_instr, work);
+        self.trace.onCommittedExitReceipt(ct, done, exit_instr, work);
         // The caller resumes at the record's pc in `.full` when this armed a
         // recording, whose prologue starts it. For a numeric `for`, once
         // that trace exists the page runs in link mode and the guard leaves
         // through its linked branch instead.
-        self.armAtCommittedResume(ct, result.exit_instr, proto, @intCast(rec.resume_pc));
+        self.armAtCommittedResume(ct, exit_instr, proto, @intCast(rec.resume_pc));
         return @intCast(rec.resume_pc);
     }
 
@@ -8281,16 +8271,17 @@ pub const Vm = struct {
     /// (a `break`, a type guard) seed neither — two memoised fact bits
     /// decide that without a call frame.
     inline fn armAtCommittedResume(self: *Vm, owner: *trace.Trace, exit: u32, proto: *const Proto, p: u32) void {
-        if (!owner.code.isNumericForLoopDoneGuard(exit) and !owner.code.isGlueSeed(exit)) return;
-        self.armAtCommittedResumeSlow(owner, exit, proto, p);
+        const loop_done = owner.code.isNumericForLoopDoneGuard(exit);
+        if (!loop_done and !owner.code.isGlueSeed(exit)) return;
+        self.armAtCommittedResumeSlow(owner, exit, loop_done, proto, p);
     }
 
-    fn armAtCommittedResumeSlow(self: *Vm, owner: *trace.Trace, exit: u32, proto: *const Proto, p: u32) void {
+    fn armAtCommittedResumeSlow(self: *Vm, owner: *trace.Trace, exit: u32, loop_done: bool, proto: *const Proto, p: u32) void {
         const ts = &self.trace;
         if (owner.code.anchor.proto != proto or exit >= owner.code.instrs.len) return;
-        if (trace.isLoopDoneGuardIndex(owner, exit)) ts.maybeArmContinuation(owner, exit, proto);
+        if (loop_done) ts.maybeArmContinuation(owner, exit, proto);
         if (ts.pending_exit_anchor != null or !owner.code.isGlueSeed(exit)) return;
-        const seed_pc: ?u32 = if (owner.code.isNumericForLoopDoneGuard(exit))
+        const seed_pc: ?u32 = if (loop_done)
             trace.guardExitPc(owner.code.instrs[exit])
         else
             owner.code.exitResumePc(exit);
@@ -8326,6 +8317,18 @@ pub const Vm = struct {
         return .{ .resume_tier0 = p };
     }
 
+    /// The exit grammar of one trace entry: everything `enterSelectedTrace`
+    /// does with a run's result once the outcomes that end before it are
+    /// out of the way (`consumeNativeEntryHead`, and the seed-hash decline's
+    /// tier-1a rerun). `result` is a native run's (`ran_native`, its ledger
+    /// rows in `ledger_scratch`) or a tier-1a run's, whose value frame is
+    /// `buf`. `pc_in` is the entry pc: where tier 0 resumes unless a chain
+    /// or a snapshot says otherwise. The caller holds the entry lease and
+    /// the `executing` borrow.
+    ///
+    /// Its own function so the loop lane, which runs the page itself, can
+    /// hand over a result its lean arm does not take (`finishLoopLane`,
+    /// doc 87 §5.6); `enterSelectedTrace` inlines it.
     fn consumeEntryResult(
         self: *Vm,
         comptime mode: ExecMode,
@@ -8612,7 +8615,7 @@ pub const Vm = struct {
                 std.debug.assert(self.trace.ledger_scratch[0].id == result.final_trace_id);
                 std.debug.assert(self.trace.ledger_scratch[0].exit == result.exit_instr);
             }
-            const resume_pc = self.consumeCommittedExit(ct, proto, result, ran_native);
+            const resume_pc = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, result.completed, ran_native);
             wctx.dead.retire(&self.trace);
             // A recording armed at `resume_pc` starts from a `.full` prologue.
             if (self.trace.pending_exit_anchor != null) {
@@ -10650,8 +10653,11 @@ pub const Vm = struct {
         const exit_side_ok = ts.exitSideNative();
         var nr: nativegen.NativeResult = undefined;
         nt.enterRaw(regs, &nr, link_mode, ts.silentStaging(), exit_side_ok);
-        const local_done = self.loopLaneLeanDone(ct, nt, &nr, link_mode) orelse
+        const local_done = self.loopLaneLeanDone(ct, nt, &nr, link_mode) orelse {
+            if (self.loopLaneLeanCommitted(ct, &nr))
+                return self.loopLaneCommittedExit(mode, patch, ct, nt, &nr, exit_side_ok, outer, proto);
             return self.finishLoopLane(mode, patch, slot, ct, nt, &nr, link_mode, exit_side_ok, outer, closure, proto, regs, base, pc);
+        };
         const ei = nr.exit_instr;
         if (std.debug.runtime_safety) {
             self.assertLoopLaneLean(ct, nt, &nr, exit_side_ok, local_done);
@@ -10732,6 +10738,89 @@ pub const Vm = struct {
         // A standing prime-side want is consumed on the productive path.
         if (ts.wants_prime_side != null) return null;
         return local_done;
+    }
+
+    /// Doc 89 Phase 4: the lean test for a committed exit of the entered
+    /// trace itself, asked of the raw result like `loopLaneLeanDone`. When
+    /// it holds, `finishLoopLane` would take only `consumeEntryResult`'s
+    /// committed arm; each line is the branch of the shared consumers it
+    /// decides.
+    inline fn loopLaneLeanCommitted(self: *Vm, ct: *const trace.Trace, nr: *const nativegen.NativeResult) bool {
+        const ts = &self.trace;
+        // `consumeNativeEntryHead`: no pushed descent, no silent burst, and
+        // the exit's own row only (a fused span ending in a committed root
+        // replays its prefix through `driveDispatcherLedger`).
+        if (nr.pushed_frames != 0 or nr.silent_active != 0 or nr.ledger_len != 1) return false;
+        if (nr.exit_reason != @intFromEnum(trace_exec.ExitReason.committed)) return false;
+        // The final trace is the entered one, still published.
+        if (nr.final_trace_id != ct.id or ct.doomed) return false;
+        // The settlement: nothing to capture, nothing deferred.
+        return ts.nativeCallCapturesNothing() and ts.settlementHeadIdle();
+    }
+
+    /// Doc 89 Phase 4: the loop lane's lean committed arm. The page's exit
+    /// tail appended the exit's `.committed` row and `restoreExit` wrote its
+    /// record, so the slab is coherent at the record's resume pc. These are
+    /// the steps `finishLoopLane` takes for such a result (`loopLaneLeanCommitted`):
+    /// the settlement of a call that captured nothing, `consumeEntryResult`'s
+    /// head and its committed arm, then `finishPatchedWalk`'s tail for a
+    /// loop patch whose entry did not decline. With committed exits the
+    /// norm (D6), this is the loop lane's common exit, as the loop-done arm
+    /// is for entry replay.
+    fn loopLaneCommittedExit(
+        self: *Vm,
+        comptime mode: ExecMode,
+        patch: *trace.EntryPatch,
+        ct: *trace.Trace,
+        nt: *const nativegen.CompiledTrace,
+        nr: *const nativegen.NativeResult,
+        exit_side_ok: bool,
+        outer: ?*trace.Trace,
+        proto: *const Proto,
+    ) EntryDirective {
+        const ts = &self.trace;
+        if (std.debug.runtime_safety) {
+            self.assertLoopLaneLeanCommitted(ct, nt, nr, exit_side_ok);
+            ts.loop_lane_lean_committed +%= 1;
+        }
+        var captured: trace.TraceState.NativeCallProvenance = undefined;
+        captured.len = 0;
+        ts.settleNativeCallProvenance(&captured, true);
+        ts.drainProvenanceArms(true);
+        ts.last_exit_instr = nr.exit_instr;
+        const resume_pc = self.consumeCommittedExit(ct, proto, nr.exit_instr, nr.snapshot_id, nr.completed, true);
+        // A recording armed at `resume_pc` starts from a `.full` prologue.
+        var directive: EntryDirective = .{ .resume_tier0 = resume_pc };
+        if (ts.pending_exit_anchor != null) {
+            if (mode == .fast) directive = .{ .switch_mode_at = resume_pc };
+        } else if (mode == .full and self.runFastPath()) {
+            directive = .{ .switch_mode_at = resume_pc };
+        }
+        ts.executing = outer;
+        ts.lowerLease();
+        if (patch.live) patch.strikes = 0;
+        if (ts.registry.entry_registry.entry_patch_dirty != 0) ts.drainEntryPatchWork();
+        return directive;
+    }
+
+    /// Safe builds: the lean committed test against the decoded result the
+    /// shared consumers read, and against the tests of theirs it stands for.
+    fn assertLoopLaneLeanCommitted(
+        self: *Vm,
+        ct: *trace.Trace,
+        nt: *const nativegen.CompiledTrace,
+        nr: *const nativegen.NativeResult,
+        exit_side_ok: bool,
+    ) void {
+        var row: [1]trace_exec.LedgerEntry = undefined;
+        const r = nt.decodeRaw(nr, &row, exit_side_ok);
+        std.debug.assert(r.pushed_frames == 0 and r.silent_active == 0 and r.ledger_len == 1);
+        std.debug.assert(r.exit_reason == .committed and r.final_trace_id == ct.id);
+        std.debug.assert(row[0].kind == .committed and row[0].outcome == .normal);
+        std.debug.assert(row[0].id == ct.id and row[0].exit == r.exit_instr);
+        std.debug.assert(self.trace.traceById(ct.id) == ct);
+        std.debug.assert(ct.code.deopt_mode == .committed);
+        std.debug.assert(r.exit_instr < ct.code.instrs.len and ct.code.instrs[r.exit_instr].op != .terminal);
     }
 
     /// Safe builds: the lean test against the decoded result the shared

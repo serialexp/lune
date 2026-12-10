@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1, 4b-2, 4c landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4c follow-ups: revived exits re-heat; committed exits arm at their record's pc)
+Last updated: 2026-12-10 (Phase 4: committed exits arm at their record's pc; the loop lane's lean committed arm)
 
 ## Implementation status
 
@@ -424,6 +424,24 @@ its old contract, so no trace ever mixes the two.
   exit's executed arming path is the old one's, and moving dead code
   moves the row by as much). Switch on against switch off: −3.2%
   geomean; the only row above off is pcall_faults (+3.5%).
+- [x] **Phase 4 — the loop lane's lean committed arm.** A committed exit
+  of a loop visit entered through the loop lane (doc 87 §5.6) always fell
+  to `finishLoopLane`'s full decode, consumers and walk tail, while entry
+  replay's loop-done exit took the lane's lean arm. `loopLaneLeanCommitted`
+  asks the raw result whether the long form would take only
+  `consumeEntryResult`'s committed arm (one `.committed` row of the entered
+  trace, no descent, no silence, nothing to settle), and
+  `loopLaneCommittedExit` takes exactly those steps. `consumeCommittedExit`
+  takes the exit's scalars instead of a decoded result. Safe builds check
+  the test against the decoded result and count the arm
+  (`loop_lane_lean_committed`). Tests: `interp_trace_test` (committed
+  exits leave a visit through the lean committed arm; the lane/long-form
+  differential over every loop-lane program with the switch on). Board,
+  switch on against the previous on: euler14-bit −8.8%, pcall_faults
+  −1.7%, every other row flat (process rows aside). Switch on against
+  switch off: −3.08% geomean; pcall_faults +1.7% is the only row above
+  off, about 135 instructions per exit of restore, receipt and arming
+  against a three-trip loop whose replayed final trip is cheaper.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.

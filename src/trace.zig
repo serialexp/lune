@@ -1300,6 +1300,10 @@ pub const TraceState = struct {
     /// numeric `for` that ran to its end); the rest went to the shared
     /// consumer. Safe builds only.
     loop_lane_lean: u64 = 0,
+    /// Doc 89 Phase 4: loop-lane entries consumed by the lane's lean
+    /// committed arm (the entered trace's own committed exit). Safe builds
+    /// only.
+    loop_lane_lean_committed: u64 = 0,
     /// Re-entry penalty per anchor: a low-yield trace entry bumps it, a
     /// productive one clears it (doc 31 D2); at `config.max_penalty` the anchor
     /// is gated off with a doubling cooldown (`onSideExit` → `gateAnchor`).
