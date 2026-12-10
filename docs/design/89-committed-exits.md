@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–4 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–5 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 6–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4 done: tier-1a chains committed traces; switch on; three no-effect items deferred, measured)
+Last updated: 2026-12-10 (Phase 5: the same-bytecode effect inventory; guards first asserted)
 
 ## Implementation status
 
@@ -512,6 +512,32 @@ its old contract, so no trace ever mixes the two.
   stays within 10% (euler14-bit's +83.7% is 2 traces against 1, −8%
   per trace); compile time and snapshot bytes on ray (+4.4%, +7.9%)
   and globals_script (−0.7%, +6.9%) stay within 10%.
+- [x] **Phase 5 — same-bytecode effects: the inventory (§6.8).** Every
+  site where an exit could follow an effect of its own bytecode, by
+  recorder path:
+  - **Guards first already:** the append (`arraySetShape` emits
+    `guard_append` and `guard_fits` before `astore_append`).
+  - **Sunk below every guard:** the flush stores (`astore`, `hstore`,
+    `gstore`, `ustore`) and `sgm_setpos`, through `pending_stores`.
+  - **Precise only** (an ordinary recording aborts `needs_precise` or
+    `host_barrier`): `tnew`, `tset`, `tclone`, `tfreeze`, `tsetmt`,
+    `tinsert`, `tremove`, `tmove`, `tsort`, `sencode`, `call_host`.
+    Precise traces do not commit until Phase 8, which owns them.
+  - **Structural:** a peeled trace's slot φ (Phase 6).
+
+  So no ordinary recording of a shape that can commit has an own-effect
+  exit, and none keeps replay for one. Safe builds now assert it at every
+  finalize (`assertGuardsFirst`: `commitShapeOk` traces only), and the
+  whole suite plus both hashgates' Debug runs hold it. A `--jit-debug`
+  probe at finalize prints every own-effect site of every ordinary trace
+  (`own-effect: … bc=… shape_ok=…`). Across the 70 board programs it
+  found 3, all one peeled trace's φ (scimark-fft, `shape_ok=false`).
+  `ownEffectOf` names the effect (`trace_exit_attach_test`). Deviation:
+  `CommitRefusal.own_effect` stays, as the fail-closed check for the
+  shapes Phases 6 and 8 convert. The post-effect records it gives way to
+  belong to Phase 8's precise ops, and the φ to Phase 6 (both moved
+  there). No release code changed (the check is Safe-only, the probe
+  comptime-off), so the board is unchanged.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -537,11 +563,12 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Phase 5 — same-bytecode effects.** Guards before effects within
-  a bytecode, or a post-effect snapshot (§6.8); the `own_effect` refusal
-  goes.
 - [ ] **Phase 6 — peeled traces.** Pre-roll and body snapshots commit;
-  the `rbx == entry_rbx` skip goes.
+  the `rbx == entry_rbx` skip goes. Moved here from Phase 5: a peeled
+  trace's slot φ carries a body ordinal and sits before that bytecode's
+  guards (the board's one own-effect site, §6.8 follow-up), and the Q6
+  scan counts `.structural` as an effect; the φ is not a guest effect, so
+  the scan must skip it before peeled traces can commit.
 - [ ] **Phase 7 — `guard_gc` at iteration top** for every trace, as
   precise traces already do (trace_recorder.zig ~1741).
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
@@ -549,6 +576,15 @@ its old contract, so no trace ever mixes the two.
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
   deleted only now. Moved here from Phase 2: the `raise` outcome
   (`strFailure` and the helper statuses), alongside `.precise_error`.
+  Moved here from Phase 5: the post-effect records. Every effect op but
+  the append is recorded only in precise mode, and each exits through
+  its doc 45 per-op snapshot (`call_host`'s epoch guard already through
+  a coherent record at `B + 1`). When those snapshots become committed
+  records, an exit an effect of its own bytecode precedes is legal
+  exactly when its record resumes past the bytecode, and then the
+  bytecode's own sunk stores apply at it too (`appliesAtExit` takes only
+  earlier ordinals today). `CommitRefusal.own_effect` becomes "own effect
+  before a boundary record" then.
 - [ ] **Phase 9 — frames.** Per-exit frame deltas (pops and pushes),
   restore through the dispatcher, call sequence, multret top, coroutines
   (§6.12).

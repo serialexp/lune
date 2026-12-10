@@ -327,6 +327,24 @@ test "doc 56 attach (Q6): an effect of the guard's own bytecode before it refuse
     }
 }
 
+test "doc 89 Phase 5: ownEffectOf names the first effect of the exit's own bytecode before it" {
+    var f: Fixture = .{};
+    f.init();
+    var c = f.code();
+    try testing.expectEqual(@as(?usize, null), attach.ownEffectOf(&c, E_LATE));
+    // pc 5 stores inline before its own guard: that store.
+    f.instrs[10] = .{ .op = .astore, .a = 8, .b = 6, .ord = 5 };
+    c = f.code();
+    try testing.expectEqual(@as(?usize, 10), attach.ownEffectOf(&c, E_LATE));
+    // An earlier bytecode's store, or a neutral producer of its own, is none.
+    f.instrs[10].ord = 3;
+    c = f.code();
+    try testing.expectEqual(@as(?usize, null), attach.ownEffectOf(&c, E_LATE));
+    f.instrs[10] = .{ .op = .tostr_int, .a = 6, .ord = 5 };
+    c = f.code();
+    try testing.expectEqual(@as(?usize, null), attach.ownEffectOf(&c, E_LATE));
+}
+
 test "doc 56 attach: an earlier bytecode's sunk store must be one the flush models" {
     var f: Fixture = .{};
     f.init();

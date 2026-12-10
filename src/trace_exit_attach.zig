@@ -462,6 +462,18 @@ pub fn resumeOf(code: *const TraceCode, idx: usize) Resolved {
 /// Rule 6 (Q6): an instruction of the guard's own bytecode, before it,
 /// that is not `.neutral`. Ordinals are per bytecode execution on the
 /// recorded path, so an unrolled copy of the same bytecode never matches.
+/// Doc 89 Phase 5: the first effect of exit `idx`'s own bytecode that runs
+/// before it (what makes `ownEffect` hold), or null. The oracle scan; the
+/// `--jit-debug` own-effect census reports it per site.
+pub fn ownEffectOf(code: *const TraceCode, idx: usize) ?usize {
+    const o = code.instrs[idx].ord;
+    if (o == 0) return null;
+    for (code.instrs[0..idx], 0..) |ins, e| {
+        if (ins.ord == o and resumeClass(ins.op) != .neutral) return e;
+    }
+    return null;
+}
+
 fn ownEffect(code: *const TraceCode, idx: usize, ctx: Ctx) bool {
     const o = code.instrs[idx].ord;
     if (ctx.effects) |effects| {

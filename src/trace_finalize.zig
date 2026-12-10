@@ -19,6 +19,7 @@ const EntryGuardType = code_mod.EntryGuardType;
 const InputSeed = code_mod.InputSeed;
 const trace_snapshot = @import("trace_snapshot.zig");
 const trace_exit_attach = @import("trace_exit_attach.zig");
+const jitdbg = @import("jitdbg.zig");
 pub const RecordingCandidate = @import("trace_candidate.zig").RecordingCandidate;
 
 pub const Options = struct {
@@ -566,7 +567,11 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     };
     // Doc 89 §6.1: convert the whole trace or none of it. Before the memos
     // below, which must see the final snapshot store.
-    if (!rec.precise) settleCommitted(gpa, &code, options.committed_exits);
+    if (!rec.precise) {
+        if (comptime jitdbg.enabled) ownEffectCensus(rec, &code);
+        if (std.debug.runtime_safety) assertGuardsFirst(&code);
+        settleCommitted(gpa, &code, options.committed_exits);
+    }
     // First: every classifier below asks it per guard.
     code.buildFrameMemo(gpa);
     buildBridgeCandMemo(gpa, &code);
@@ -619,6 +624,38 @@ pub fn exitSnapshotsValid(
 /// store compacted back to the ordinal records, so an ineligible trace is
 /// what it was without the switch. The compaction is fail-soft: on OOM the
 /// unnamed records stay (valid, merely unused).
+/// Doc 89 Phase 5's inventory (`--jit-debug`): one line per exit site an
+/// effect of its own bytecode precedes, with both ops, the bytecode and
+/// whether the trace's shape would otherwise let it commit.
+fn ownEffectCensus(rec: anytype, code: *const TraceCode) void {
+    const shape_ok = trace_exit_attach.commitShapeOk(code);
+    for (code.instrs, 0..) |ins, gi| {
+        if (!ir.isExitSiteOp(ins.op) or ins.ord == 0) continue;
+        const e = trace_exit_attach.ownEffectOf(code, gi) orelse continue;
+        const pp: ?types.ProgramPoint = if (ins.ord < code.src_by_ord.len) code.src_by_ord[ins.ord] else null;
+        const proto = code.anchor.proto;
+        const bc: []const u8 = if (pp) |p| (if (p.proto_id == proto.id and p.source_pc < proto.code.len) @tagName(proto.code[p.source_pc].op) else "inlined") else "?";
+        rec.dbg("own-effect: anchor={d} exit=%{d} {s} after=%{d} {s} ord={d} bc={s} shape_ok={}", .{ code.anchor.pc, gi, @tagName(ins.op), e, @tagName(code.instrs[e].op), ins.ord, bc, shape_ok });
+    }
+}
+
+/// Doc 89 §6.8 (Phase 5): LuaJIT's invariant that every guard of a bytecode
+/// precedes its effect holds for every ordinary recording of a shape that
+/// can commit. The recorder emits an append's guards before the append,
+/// sinks every flush store and `sgm_setpos` below the guards, and records
+/// the other effect ops only in precise mode, so no exit of such a trace
+/// follows an effect of its own bytecode (`ownEffectOf`) and
+/// `CommitRefusal.own_effect` cannot fire on it. Safe builds check it on
+/// every finalize; the shapes it skips (peeled, head/continuation, glue)
+/// convert in Phases 6 and 8.
+fn assertGuardsFirst(code: *const TraceCode) void {
+    if (!trace_exit_attach.commitShapeOk(code)) return;
+    for (code.instrs, 0..) |ins, gi| {
+        if (!ir.isExitSiteOp(ins.op) or ins.ord == 0) continue;
+        std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
+    }
+}
+
 fn settleCommitted(gpa: std.mem.Allocator, code: *TraceCode, on: bool) void {
     std.debug.assert(code.deopt_mode == .entry_replay);
     if (on) {
