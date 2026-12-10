@@ -1136,3 +1136,49 @@ test "doc 89 §6.15 item 5: replayLedger classifies a committed row before it mo
 test "doc 89 §6.15 item 5: the glue burst classifies a committed row before it moves the exit side" {
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectConsumerClassifies(.glue) });
 }
+
+/// Doc 89 Phase 7 / §6.15 item 5: a budget exit is latched served at
+/// commit, so no firing on any consumer moves it off `.none`, and every one
+/// keeps §6.7's charge (never progress: `committedExitWorked`).
+fn expectBudgetKeepsCommittedCharge(comptime c: CommittedConsumer) fn (*Vm, TraceMode) anyerror!void {
+    return struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            const found: struct { t: *trace_mod.Trace, e: u32 } = blk: for (vm.trace.registry.cache.items) |t| {
+                if (t.code.deopt_mode != .committed or t.code.alloc_bound == 0) continue;
+                for (t.code.instrs, 0..) |_, i| {
+                    if (t.code.isBudgetExit(i)) break :blk .{ .t = t, .e = @intCast(i) };
+                }
+            } else return error.TestNoBudgetExit;
+            const t = found.t;
+            const e = found.e;
+            try testing.expect(exit_attach.exitRestoresRecord(&t.code, e));
+            const n = @as(usize, vm.trace.config.hotexit) + vm.trace.config.tryside + 2;
+            for (0..n) |k| {
+                try testing.expect(!try firedForward(vm, c, t, e, k % 3));
+                try testing.expectEqual(exit_attach.ExitSide.none, t.exitSideAt(e));
+            }
+            try testing.expectEqual(trace_mod.Trace.EXIT_COUNT_DONE, t.exit_counts[e]);
+        }
+    }.inspect;
+}
+
+/// Phase 7's shape: the store and carried update precede the first
+/// allocation, so the lazily placed `guard_gc` keeps its own record.
+const budget_exit_src =
+    \\local t = {0, 0, 0, 0, 0, 0, 0, 0}
+    \\local rev = string.reverse
+    \\local u = 0
+    \\for i = 1, 4000 do
+    \\  t[i % 8 + 1] = i
+    \\  u = u + 1
+    \\  local s = tostring(i)
+    \\  u = u + #rev(s)
+    \\end
+    \\print(u, t[1], t[8])
+;
+
+test "doc 89 §6.15 item 5: a budget exit keeps §6.7's charge on every committed consumer" {
+    inline for (.{ CommittedConsumer.direct, .ledger, .glue }) |c|
+        try expectProgramTuned(budget_exit_src, "18893\t4000\t3999\n", .{ .committed_exits = true, .inspect = expectBudgetKeepsCommittedCharge(c) });
+}

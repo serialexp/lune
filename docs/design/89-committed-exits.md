@@ -713,7 +713,9 @@ its old contract, so no trace ever mixes the two.
   ones doc 56's, and a given-up exit's §6.7's again
   (`interp_committed_test`, `expectConsumerClassifies`; mutation-checked
   against a direct read after `noteTakenExit` and a ledger charge moved
-  after it). The `tryside`-th attempt's `local + 1` needs no test of its
+  after it); a budget own-record exit keeps §6.7's charge on all three
+  past `hotexit + tryside` (mutation-checked against the commit-time
+  DONE latch). The `tryside`-th attempt's `local + 1` needs no test of its
   own: both `.exit_side` consumers charge it without reading the state.
   Still open from the accounting list: silent emission, and a
   productive exit-side cycle through an own-record exit promoting to
