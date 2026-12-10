@@ -170,7 +170,18 @@ pub fn valueRow(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, ref: 
         if (s.coalesced and s.store_ref > 0) out.live_until = @intCast(s.store_ref - 1);
         return out;
     }
-    // Any other non-transient value (a φ, …) has no place the map can name.
+    // An internal φ (doc 39's steady state, E2's accumulator) has a computed
+    // home that only the back-edge move updates, so from the φ on it holds
+    // the trip's value at every exit of the body.
+    if (ins.op == .phi and ins.aux == trace_ir.PHI_INTERNAL) {
+        switch (alloc.loc[ref]) {
+            .reg, .xmm, .spill => setPlace(&out, alloc.exitLoc(alloc.loc[ref])),
+            else => {},
+        }
+        return out;
+    }
+    // Any other non-transient value (a slot-bound φ, …) has no place the map
+    // can name.
     if (!ngalloc.isTransient(ins.op)) return out;
     // Nor does a const-key aref: it is an immediate (`prove.arefConstIdx`).
     if (alloc.arefImm(ref) != null) return out;

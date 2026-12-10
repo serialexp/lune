@@ -292,14 +292,15 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // Doc 56 §4.2: take ownership of the ordinary recording's sparse exit
     // snapshots BEFORE `tropt`, which roots the refs of the snapshots an exit
     // still uses, remaps them in place, and drops the rest.
-    // Fail-soft metadata: precise traces (own snapshots), peeled traces
-    // (deferred), an overflowed ordinal space, or an OOM all leave the trace
-    // with none — every exit then stays anchor-coherent only.
+    // Fail-soft metadata: precise traces (own snapshots), a peel whose body
+    // records are not exact on every trip (doc 89 §6.14, `records_ok`), an
+    // overflowed ordinal space, or an OOM all leave the trace with none —
+    // every exit then stays anchor-coherent only.
     var exit_owned: ?trace_snapshot.Builder.Owned = null;
     var exit_by_ord: []ir.SnapIdx = &.{};
     errdefer if (exit_owned) |o| o.deinit(gpa);
     errdefer if (exit_by_ord.len != 0) gpa.free(exit_by_ord);
-    if (glue_meta == null and !rec.precise and rec.peel == null and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
+    if (glue_meta == null and !rec.precise and (if (rec.peel) |p| p.records_ok else true) and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
         if (rec.snap_builder.finalize(gpa)) |o| {
             if (gpa.dupe(ir.SnapIdx, rec.exit_snap_by_ord.items)) |m| {
                 exit_owned = o;
@@ -549,6 +550,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         .requires_unicode_pin = requires_unicode_pin,
         .unrolled_while = rec.unrolled_while,
         .peeled = rec.peel != null,
+        .peel_marker = if (rec.peel != null) peelMarker(fields.instrs) else 0,
         .instunrolled = rec.unroll_used,
         .for_alias = if (rec.entry_state == .for_alias) code_mod.ForAlias.ofAnchor(rec.anchor) else null,
         // Doc 45 D2: snapshot ownership moves to the code (freed by its
@@ -579,6 +581,13 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // loop-done and own-loop-test shape), once, from the final code.
     code.buildExitFacts(gpa);
     return RecordingCandidate.init(code, rec.side_src);
+}
+
+/// Doc 89 §6.14: a peeled trace's `preheader` marker index (peeled traces
+/// skip `tropt`, so the marker is the recorder's own and the only one).
+fn peelMarker(instrs: []const IrInstr) u32 {
+    for (instrs, 0..) |ins, i| if (ins.op == .preheader) return @intCast(i);
+    unreachable; // `rec.peel` set ⇒ the marker was emitted
 }
 
 /// Doc 56 §4.2: an ordinary trace's exit snapshots, checked in the COMMITTED

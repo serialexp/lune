@@ -98,9 +98,10 @@ pub const BuildError = std.mem.Allocator.Error || error{
 /// exit restores natively (every exit is an entry-replay exit).
 pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) BuildError!?*ExitRestoreDesc {
     std.debug.assert(t.deopt_mode == .committed);
-    // `commitVerdict` refuses peeled and glue traces (rule 1), so no
-    // steady-φ carried slot and no boxed pass-through ever reaches here.
-    std.debug.assert(!t.peeled and !t.isGlue());
+    // `commitVerdict` refuses glue traces (rule 1), so no boxed
+    // pass-through ever reaches here. A peeled trace's steady-φ slots flush
+    // from their steady homes, as the deopt flush does (§6.14).
+    std.debug.assert(!t.isGlue());
     var b: Builder = .{ .gpa = gpa, .t = t, .kinds = kinds, .alloc = alloc };
     defer b.deinitScratch();
     const ok = b.run() catch |e| {
@@ -454,9 +455,13 @@ const Builder = struct {
         }
         // The carried homes the exit writes (§6.4 steps 2–3) come before its
         // own slots (with distinct slots the order only matters for the
-        // slab-reading group below).
+        // slab-reading group below). A peeled trace's pre-roll exit writes
+        // none (§6.14): every home still holds its entry value, which the
+        // slab has, and the steady homes are not seeded yet.
         var carried_rows: usize = 0;
+        const pre_roll = t.peeled and !t.isPeelBodyExit(gi);
         for (self.carried.items, self.carried_src.items) |c, src| {
+            if (pre_roll) break;
             const s = self.alloc.slots[src];
             if (!ngalloc.carriedHomeRow(t, si, @intCast(c.slot), s.load_ref)) continue;
             std.debug.assert(std.mem.indexOfScalar(u32, self.named.items, c.slot) == null);

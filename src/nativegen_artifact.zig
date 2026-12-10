@@ -880,6 +880,11 @@ pub const CompiledTrace = struct {
     /// `local_completed` whenever local progress is nonzero — mirroring
     /// irinterp's `completed += 1 + (peeled and completed == 0)` at `.loop`.
     peeled: bool = false,
+    /// Doc 89 §6.14: the `preheader` marker index of a peeled trace
+    /// (`TraceCode.peel_marker`). A committed exit past it before the first
+    /// back-edge commits iteration 1 with its record, so it reports one
+    /// completed iteration, as irinterp does.
+    peel_marker: u32 = 0,
     /// Doc 56 §4.2 (Phase 1): where each value an exit may need lives in
     /// this body (see `ExitLocMap`). Read when an exit adapter is built.
     /// Owned; freed in `deinit` via `gpa`.
@@ -1114,7 +1119,12 @@ pub const CompiledTrace = struct {
         // them), so the raw/adjusted split never crosses a chain boundary.
         // Zero local progress stays zero: an exit before the first
         // back-edge replays both partial iterations on tier-0.
-        return if (self.peeled and raw > 0) raw + 1 else raw;
+        if (!self.peeled) return raw;
+        if (raw > 0) return raw + 1;
+        // Doc 89 §6.14: a committed body exit on the second trip restored
+        // iteration 1 with its record.
+        if (result.exit_reason == @intFromEnum(trace_exec.ExitReason.committed) and result.exit_instr > self.peel_marker) return 1;
+        return 0;
     }
 
     /// Safe builds: the tripwire every native result passes before it is

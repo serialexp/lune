@@ -1853,14 +1853,14 @@ pub fn consumeCommittedRow(
     const snap = owner.code.instrs[e.exit].snap;
     if (snap == 0 or snap > owner.code.exit_snapshots.len)
         @panic("committed row names an exit without its own record");
-    const work = trace_exit_attach.exitWork(&owner.code, e.exit);
-    if (work == 0)
-        @panic("committed row names an exit with no work past the iteration start");
+    if (!trace_exit_attach.exitRestoresRecord(&owner.code, e.exit))
+        @panic("committed row names an exit that replays the iteration");
+    const worked = trace_exit_attach.committedExitWorked(&owner.code, e.exit);
     const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
-    self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} work={d}", .{ owner.id, e.exit, snap, p, local, work });
+    self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} worked={}", .{ owner.id, e.exit, snap, p, local, worked });
     self.committed_exits +|= 1;
     self.committed_exits_fused +|= 1;
-    self.accountCommittedLedgerRow(owner, local, e.exit, work, region_consumed);
+    self.accountCommittedLedgerRow(owner, local, e.exit, worked, region_consumed);
     if (!isLoopDoneGuardIndex(owner, e.exit))
         self.noteTakenExit(owner, e.exit, local, if (self.exitSideNative()) .native_direct else .legacy);
     return p;
@@ -1883,13 +1883,18 @@ pub fn consumeCommittedExit(
 ) u32 {
     std.debug.assert(owner.code.deopt_mode == .committed);
     std.debug.assert(exit_instr < owner.code.instrs.len);
-    std.debug.assert(snapshot_id == owner.code.instrs[exit_instr].snap);
-    std.debug.assert(snapshot_id >= 1 and snapshot_id <= owner.code.exit_snapshots.len);
+    // Safe-only: every committed exit passes here, and ReleaseFast still
+    // evaluates an assert whose operand LLVM cannot prove pure (the
+    // classifier walks `exitWork` and the peel facts).
+    if (std.debug.runtime_safety) {
+        std.debug.assert(snapshot_id == owner.code.instrs[exit_instr].snap);
+        std.debug.assert(snapshot_id >= 1 and snapshot_id <= owner.code.exit_snapshots.len);
+        std.debug.assert(owner.code.exit_snapshots[snapshot_id - 1].resume_pc < owner.code.anchor.proto.code.len);
+        std.debug.assert(trace_exit_attach.exitRestoresRecord(&owner.code, exit_instr));
+    }
     const rec = owner.code.exit_snapshots[snapshot_id - 1];
-    std.debug.assert(rec.resume_pc < owner.code.anchor.proto.code.len);
-    const work = trace_exit_attach.exitWork(&owner.code, exit_instr);
-    std.debug.assert(work > 0);
-    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} work={d}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, work });
+    const worked = trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
+    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked });
     self.committed_exits +|= 1;
     if (!isLoopDoneGuardIndex(owner, exit_instr)) {
         // The route of a direct run, as the ordinary exit arm picks it.
@@ -1901,8 +1906,22 @@ pub fn consumeCommittedExit(
             .legacy;
         self.noteTakenExit(owner, exit_instr, completed, route);
     }
-    self.onCommittedExitReceipt(owner, completed, exit_instr, work);
+    self.onCommittedExitReceipt(owner, completed, exit_instr, worked);
+    if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
     return @intCast(rec.resume_pc);
+}
+
+/// Doc 40 phase 0's witness (`TraceState.peeled_first_steady_exits`): exit
+/// `exit_instr` of `t`, after `local` completions, left a peeled trace's
+/// steady region before its first back-edge. A replaying exit reports zero
+/// completions there; a committed one (doc 89 §6.14) reports the run-once
+/// iteration. Asked by the dispatcher's replaying-exit path and by
+/// `consumeCommittedExit`, which every committed exit passes, in Safe
+/// builds only: it is a test witness on the per-exit path. O(1).
+pub fn notePeeledFirstSteadyExit(self: *TraceState, t: *const Trace, exit_instr: u32, local: usize) void {
+    if (!t.code.peeled or exit_instr >= t.code.instrs.len or !t.code.isPeelBodyExit(exit_instr)) return;
+    if (local != @intFromBool(!t.code.exitReplaysEntry(exit_instr))) return;
+    self.peeled_first_steady_exits +|= 1;
 }
 
 pub fn replayLedger(

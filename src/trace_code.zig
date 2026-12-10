@@ -589,6 +589,10 @@ pub const TraceCode = struct {
     /// The first completed back-edge accounts for TWO guest iterations. A
     /// zero-progress exit must leave carried boxes at the original entry state.
     peeled: bool = false,
+    /// Doc 89 §6.14: a peeled trace's `preheader` marker index: an exit past
+    /// it belongs to the steady body. The marker carries iteration 1's last
+    /// ordinal (`peelOrd`); ordinals run on across it. 0 when not peeled.
+    peel_marker: u32 = 0,
     /// Doc 57 P3: extra source iterations an instability unroll added to the
     /// loop body (0 = one iteration per trip). Each copy of the loop's own
     /// test left mid-trip carries `GuardRole.loop_test_copy`
@@ -1014,7 +1018,8 @@ pub const TraceCode = struct {
     /// 0 re-running the iteration from the anchor with the entry state in
     /// the homes? Every exit of an `entry_replay` page does. On a committed
     /// page, an exit merged to the iteration start (`snap == 0`) or with no
-    /// work past it does; every other exit restores its own record
+    /// work past it does (`exit_attach.exitRestoresRecord`: a peeled trace's
+    /// body exits never do, §6.14); every other exit restores its own record
     /// (`nativegen_alloc.committedExit`). A precise page's exits restore
     /// their snapshots. A committed page's replaying exits still take no
     /// anchor-entry arm (§6.13): measured, the sibling handoffs they would
@@ -1023,8 +1028,24 @@ pub const TraceCode = struct {
         return switch (self.deopt_mode) {
             .entry_replay => true,
             .precise => false,
-            .committed => exit_attach.exitWork(self, instr_idx) == 0,
+            .committed => !exit_attach.exitRestoresRecord(self, instr_idx),
         };
+    }
+
+    /// Doc 89 §6.14: is exit `idx` in a peeled trace's steady body (past
+    /// the `preheader` marker that ends the run-once guest iteration)? False
+    /// on every other trace (an unpeeled trace's `preheader`, if any, is an
+    /// LICM boundary, not a guest iteration). O(1).
+    pub inline fn isPeelBodyExit(self: *const TraceCode, idx: usize) bool {
+        return self.peeled and idx > self.peel_marker;
+    }
+
+    /// Doc 89 §6.14: a peeled trace's last iteration-1 ordinal, which its
+    /// marker carries (the recorder emits it inside the back-edge bytecode
+    /// that ends iteration 1). O(1).
+    pub inline fn peelOrd(self: *const TraceCode) u16 {
+        std.debug.assert(self.peeled);
+        return self.instrs[self.peel_marker].ord;
     }
 
     /// Does the native page emit a linked loop-done branch at guard
@@ -1224,20 +1245,6 @@ pub const TraceCode = struct {
     /// True iff this trace is a Shape A cross-frame glue trace (doc 87).
     pub inline fn isGlue(self: *const TraceCode) bool {
         return self.glue != null;
-    }
-
-    /// Doc 39: is exit `idx` in a PEELED trace's steady region — past the
-    /// `.preheader` marker that ends the run-once guest iteration? False on an
-    /// unpeeled trace (its `.preheader`, if any, is an LICM boundary, not a
-    /// guest iteration). A linear scan: asked only on the rare zero-completion
-    /// exit of a peeled trace, which replays the whole iteration in tier-0
-    /// anyway.
-    pub fn isSteadyRegionExit(self: *const TraceCode, idx: usize) bool {
-        if (!self.peeled or idx >= self.instrs.len) return false;
-        for (self.instrs[0..idx]) |ins| {
-            if (ins.op == .preheader) return true;
-        }
-        return false;
     }
 
     pub fn classifyBridgeCandidate(self: *const TraceCode, instr_idx: usize) bool {

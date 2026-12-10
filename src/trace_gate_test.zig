@@ -482,9 +482,9 @@ test "doc 89 §6.7: a committed exit's receipt reads like its entry-replay twin 
     try testing.expect(!state.region_policy.region_profit.get(key).?.useful_window_seen);
     state.onSideExitReceipt(&replay, 0, 0, 0, .deferred, .entered);
     try testing.expectEqual(@as(u32, 1), state.penalty.get(anchor).?);
-    state.onCommittedExitReceipt(&committed, 0, 0, 5);
+    state.onCommittedExitReceipt(&committed, 0, 0, true);
     try testing.expectEqual(@as(?u32, null), state.penalty.get(anchor));
-    state.onCommittedExitReceipt(&committed, 0, 0, 0);
+    state.onCommittedExitReceipt(&committed, 0, 0, false);
     try testing.expectEqual(@as(u32, 1), state.penalty.get(anchor).?);
     try testing.expectEqual(@as(u64, 1), state.region_policy.region_profit.get(key).?.outer_traversals);
 
@@ -500,7 +500,7 @@ test "doc 89 §6.7: a committed exit's receipt reads like its entry-replay twin 
     // not credited as traversals, and neither strikes legacy.
     state.onSideExitReceipt(&replay, 0, 0, 0, .deferred, .entered);
     try testing.expectEqual(barren0 + 1, state.region_policy.region_profit.get(key).?.barren_run);
-    state.onCommittedExitReceipt(&committed, 0, 0, 5);
+    state.onCommittedExitReceipt(&committed, 0, 0, true);
     try testing.expectEqual(barren0 + 2, state.region_policy.region_profit.get(key).?.barren_run);
     try testing.expectEqual(traversals, state.region_policy.region_profit.get(key).?.outer_traversals);
     try testing.expectEqual(@as(?u32, null), state.penalty.get(anchor));
@@ -509,7 +509,7 @@ test "doc 89 §6.7: a committed exit's receipt reads like its entry-replay twin 
     state.onSideExitReceipt(&replay, 2, 0, 2, .deferred, .entered);
     try testing.expectEqual(traversals + 2, state.region_policy.region_profit.get(key).?.outer_traversals);
     try testing.expectEqual(@as(u32, 0), state.region_policy.region_profit.get(key).?.barren_run);
-    state.onCommittedExitReceipt(&committed, 2, 0, 5);
+    state.onCommittedExitReceipt(&committed, 2, 0, true);
     try testing.expectEqual(traversals + 4, state.region_policy.region_profit.get(key).?.outer_traversals);
     try testing.expectEqual(@as(u32, 0), state.region_policy.region_profit.get(key).?.barren_run);
 }

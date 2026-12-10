@@ -1509,12 +1509,15 @@ pub const TraceState = struct {
     /// can prove THIS arm fires; `> 0` is the "skip→ramp arm actually happened" signal.
     native_source_link_arms: u64 = 0,
     /// Doc 40 phase 0 (doc 58 B2 review): dispatcher exits of a PEELED trace
-    /// from its steady region with ZERO local completions — the run-once
-    /// iteration ran but no back-edge committed, so the coarse deopt must
-    /// replay from the entry state. Witness only: `> 0` is the "that exit was
+    /// from its steady region before its first back-edge — the run-once
+    /// iteration ran but no back-edge committed. An entry-replay trace
+    /// replays both iterations from the entry state (zero completions); a
+    /// committed one (doc 89 §6.14) restores the exit's record and reports
+    /// the run-once iteration. Witness only: `> 0` is the "that exit was
     /// actually taken" signal its regression test needs (the output alone
-    /// cannot tell it from a run-once-region exit).
-    peeled_steady_zero_exits: u64 = 0,
+    /// cannot tell it from a run-once-region exit). Counted in Safe builds
+    /// only (`notePeeledFirstSteadyExit`).
+    peeled_first_steady_exits: u64 = 0,
     /// Part S: how many sibling-handoff slots were armed / actually fired natively.
     sibling_handoff_arms: u64 = 0,
     sibling_handoff_fused: u64 = 0,
@@ -3127,18 +3130,19 @@ pub const TraceState = struct {
 
     /// Doc 89 §6.7: the receipt of a committed exit. Coherence is not
     /// progress, but committed work is: the row's progress is `completed`
-    /// iterations plus the exit's `work` (bytecodes of the failing iteration
-    /// its restore committed), so a mid-iteration exit after a partial
-    /// iteration is productive for the thrash machine, while one with zero of
-    /// both strikes like any zero-progress exit. Iteration coverage
-    /// (`accountTraceRun`) and region work count only whole iterations.
-    pub fn onCommittedExitReceipt(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, work: u32) void {
+    /// iterations plus one when the exit's restore committed bytecodes of
+    /// the failing iteration (`worked`: `exit_attach.committedExitWorked`),
+    /// so a mid-iteration exit after a partial iteration is productive for
+    /// the thrash machine, while one with neither strikes like any
+    /// zero-progress exit. Iteration coverage (`accountTraceRun`) and region
+    /// work count only whole iterations.
+    pub fn onCommittedExitReceipt(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, worked: bool) void {
         std.debug.assert(t.code.deopt_mode == .committed and exit_instr < t.code.instrs.len);
         const key: ExitKey = .{ .trace_id = t.id, .exit_instr = exit_instr };
         const region_live = self.region_policy.regionContext() != null and
             !self.region_policy.receiptsInert();
         const consumed = region_live and self.accountRegionProfit(key, completed, .deferred);
-        self.accountCommittedLedgerRow(t, completed, exit_instr, work, consumed);
+        self.accountCommittedLedgerRow(t, completed, exit_instr, worked, consumed);
     }
 
     /// Remove `anchor`'s dispatch gate (doc 31 D2 clear-on-productive).
@@ -3324,6 +3328,7 @@ pub const TraceState = struct {
     pub const replayLedger = trace_chain_mod.replayLedger;
     pub const consumeCommittedRow = trace_chain_mod.consumeCommittedRow;
     pub const consumeCommittedExit = trace_chain_mod.consumeCommittedExit;
+    pub const notePeeledFirstSteadyExit = trace_chain_mod.notePeeledFirstSteadyExit;
     pub const replayLedgerSuffix = trace_chain_mod.replayLedgerSuffix;
     pub const replayLedgerFrom = trace_chain_mod.replayLedgerFrom;
     pub const runLinkedBurst = trace_chain_mod.runLinkedBurst;

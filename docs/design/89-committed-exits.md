@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–5 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 6–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–6 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 7–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 5: the same-bytecode effect inventory; guards first asserted)
+Last updated: 2026-12-10 (Phase 6: peeled traces commit)
 
 ## Implementation status
 
@@ -538,6 +538,39 @@ its old contract, so no trace ever mixes the two.
   belong to Phase 8's precise ops, and the φ to Phase 6 (both moved
   there). No release code changed (the check is Safe-only, the probe
   comptime-off), so the board is unchanged.
+- [x] **Phase 6 — peeled traces (§6.14).** Pre-roll and body records
+  commit. As built: the own-effect scan counts only guest effects
+  (`isGuestEffect`), so the lazy φ no longer refuses; `commitShapeOk`
+  accepts peeled traces; `TraceCode.peel_marker` (set at finalize) gives
+  O(1) `isPeelBodyExit`/`peelOrd`, which also replaced the linear
+  `isSteadyRegionExit`; body exits count work from the steady
+  iteration's first ordinal and always restore their record
+  (`exitRestoresRecord`); pre-roll exits merge as before. A body record
+  names the slot's internal φ, creating it ahead of the exit as a read
+  would (`peelRecordRef`/`peelPhi`); post records and slots written
+  before capture keep the iteration-1 binding under `finishPeel`'s
+  fail-closed check (`PeelState.records_ok`). Natively: pre-roll exits
+  write no carried home, internal φs get exit places (`valueRow`), and a
+  committed peeled page drops the runtime `rbx == entry_rbx` compare (it
+  stays for entry-replay peeled pages until Phase 11). Two bugs found on
+  the way, both fixed and pinned: the native committed consumers passed
+  the raw `result.completed` (a peeled page's run-once iteration exists
+  only in `localCompleted`), now the local count; and the receipt's
+  `work > 0`, which ReleaseFast had folded to a constant through the
+  `exitWork > 0` assert, became a real `exitWork` per committed exit once
+  that invariant widened. It is now a bool (`committedExitWorked`: O(1)
+  on unpeeled traces) and the per-exit asserts are Safe-only. Tests:
+  `trace_exit_attach_test` (peeled classification, merge, the
+  zero-work body exit), `interp_native_test` (doc 39/40 programs commit
+  their peeled traces; the doc 40 phase 0 program in both modes, whose
+  witness `peeled_first_steady_exits` now requires the exact
+  first-trip completion count on every executing leg). Gates: `just
+  test`; both hashgates 210/210 Release + Debug. Board against HEAD
+  (16a543b): instruction geomean +0.04%; scimark-fft −0.002%
+  (1017.27M → 1017.25M, checksum unchanged, its peeled trace commits);
+  euler14-bit +0.79% (457.96M → 461.56M, 300k committed exits, about 12
+  instructions each for the progress bit's `peeled` test and its
+  register shuffle); pcall_faults +0.12%.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -563,12 +596,6 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Phase 6 — peeled traces.** Pre-roll and body snapshots commit;
-  the `rbx == entry_rbx` skip goes. Moved here from Phase 5: a peeled
-  trace's slot φ carries a body ordinal and sits before that bytecode's
-  guards (the board's one own-effect site, §6.8 follow-up), and the Q6
-  scan counts `.structural` as an effect; the φ is not a guest effect, so
-  the scan must skip it before peeled traces can commit.
 - [ ] **Phase 7 — `guard_gc` at iteration top** for every trace, as
   precise traces already do (trace_recorder.zig ~1741).
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
@@ -1175,6 +1202,75 @@ anchor-entry kinds would be sound on it, and the plan briefly gave them
 back. They cost more than the exit-side adapters they displace
 (grid_matmul +2.7%, repack +10.7%), so committed parents keep refusing
 them on every exit.
+
+### 6.14 Peeled traces (Phase 6)
+
+A peeled trace (doc 39) records two guest iterations: a run-once pass
+with the entry types (the pre-roll), the `preheader` marker, then the
+steady body that loops. It is register-only (`peelAdmissibleOp`: no
+stores, no allocations, no `guard_gc`). Before Phase 6 it kept no exit
+records: every exit replayed from the header, and an exit before the
+first back-edge left the slab untouched (the native flush is skipped at
+`rbx == entry_rbx`), so tier 0 replayed both iterations. One trace on
+the board peels (scimark-fft), so this phase is for the model, which
+Phase 11 needs, and not for the board.
+
+- **Records in both passes.** The recorder captures records as for any
+  ordinary recording. A pre-roll record names the iteration-1 bindings
+  since the trace's entry, which is exact. A body record must not name
+  an iteration-1 binding of a carried slot: from the third trip on, the
+  slot holds the previous trip's value. LuaJIT's loop copy of the
+  snapshot names the PHI (`loop_subst_snap`), and so does mahina: a body
+  record that captures a slot the body has not touched yet creates the
+  slot's internal φ, as a read would (`peelRecordRef` → `peelPhi`), and
+  names it. The φ must precede the exit, since tier-1a gives an internal
+  φ its init when the first body pass reaches it; `commitExitSnap` runs
+  inside `emit`, before the exit is appended, so it does. A slot the
+  body never writes then carries `b = a`, exact on every trip. Doc 39's
+  own test program needs this: its branch exit records `x` before the
+  body reads it. Where no φ can be named, the record keeps the
+  iteration-1 binding, which is exact while the body leaves the slot
+  alone, and `finishPeel` checks that: a post record (`addPostExitSnap`
+  builds it after its exit, too late to place a φ ahead of it) and a
+  slot the current bytecode wrote before its record was captured. When
+  the body does replace such a slot, and when a φ only records created
+  has a carried type that flips (the stability check would abort the
+  peel; the φ becomes an inert `b = a` carry instead, and only a φ a
+  body read consumed aborts, as before), the recording keeps no records
+  (`PeelState.records_ok` false) and the trace stays entry replay.
+- **Q6.** A lazy internal φ carries the ordinal of the bytecode that
+  first read the slot and can precede that bytecode's guards. It is
+  trace structure, not a guest effect, so the own-effect scan counts only
+  `flush_store` and `effect` rows.
+- **Work and accounting.** Ordinals run on across the marker, which
+  carries the last iteration-1 ordinal. `TraceCode.peel_marker` (the
+  marker's index, set at finalize; `isPeelBodyExit` and `peelOrd` read
+  it in O(1)) marks where the second iteration starts, and a body exit's
+  work counts from there. Every body exit restores its record, even one with
+  no work past the second iteration's start (whose record resumes at the
+  header). On the second trip the homes do not hold that iteration's
+  start state: carried homes still hold the entry values, and the
+  steady homes the deopt flush boxes are not seeded until the marker. So
+  the classifier is `exit_attach.exitRestoresRecord`, not `work > 0`. A
+  committed body exit before the first back-edge reports one completed
+  iteration (iteration 1, which its restore commits); the first back-edge
+  still counts two. Natively that +1 exists only in
+  `CompiledTrace.localCompleted` (`result.completed` stays the raw `rbx`
+  delta), so every native consumer of a committed exit passes the local
+  count, never `result.completed`. Merged entry exits (§6.6) stay in the
+  pre-roll.
+- **Restore.** Tier-1a's registers hold the entry state until the first
+  back-edge, and the last back-edge's state after it, the same contract
+  as any trace, so `materializeExitRecord` does not change. Natively, a
+  pre-roll exit writes no carried home: every home still holds its entry
+  value, which the slab already has, and the steady homes are not seeded
+  yet. A body exit writes a steady-φ slot from its steady home, the
+  deopt flush's rule.
+- **The `rbx == entry_rbx` skip.** On a committed peeled page only the
+  pre-roll reaches the entry-replay exit (body exits all restore), so
+  `deopt_exit` and its silent duplicate skip the flush statically. The
+  runtime compare stays for peeled traces that do not commit, until
+  Phase 11.
 
 ## 7. Stores (D3)
 

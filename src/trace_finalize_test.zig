@@ -17,7 +17,7 @@ const Scratch = struct {
     lane_pins: std.ArrayListUnmanaged(code.LanePin) = .empty,
     pending_stores: std.ArrayListUnmanaged(struct { op: ir.IrOp, aref: ir.Ref, value: ir.Ref, lane_ord: i32, ord: u16 = 0 }) = .empty,
     reg_map: []const struct { state: enum { undef, input, def }, ref: ir.Ref } = &.{},
-    peel: ?struct { slots: []const struct { phi_ref: ?ir.Ref } } = null,
+    peel: ?struct { slots: []const struct { phi_ref: ?ir.Ref }, records_ok: bool = true } = null,
     guard_gc_ref: ?ir.Ref = null,
     alloc_count: u32 = 0,
     anchor_num_registers: u16 = 1,
@@ -235,7 +235,7 @@ test "doc 56 finalize: a snapshot naming a ref at or after its exit drops them a
     try std.testing.expectEqual(ir.IrOp.loop, c.instrs[c.instrs.len - 1].op);
 }
 
-test "doc 56 finalize: precise, peeled and ordinal-overflowed recordings attach no exit snapshots" {
+test "doc 56 finalize: ordinal-overflowed and snapshot-less recordings attach no exit snapshots" {
     const gpa = std.testing.allocator;
     const proto = exitProto();
     for (0..2) |case| {

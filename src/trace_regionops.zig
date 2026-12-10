@@ -248,13 +248,14 @@ pub inline fn accountLedgerRow(self: *TraceState, t: *Trace, completed: usize, e
 /// Doc 89 §6.7: the selection receipt of a committed exit whose region
 /// receipt is already accounted (`region_consumed`). Iteration coverage
 /// counts whole laps; the thrash machine also counts the failing
-/// iteration's committed `work`, so a mid-iteration exit after a partial
-/// iteration is productive. Shared by the direct consumer
-/// (`onCommittedExitReceipt`) and `replayLedger`'s committed row.
-pub inline fn accountCommittedLedgerRow(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, work: u32, region_consumed: bool) void {
+/// iteration's committed work (`worked`: `committedExitWorked`), so a
+/// mid-iteration exit after a partial iteration is productive. Shared by
+/// the direct consumer (`onCommittedExitReceipt`) and `replayLedger`'s
+/// committed row.
+pub inline fn accountCommittedLedgerRow(self: *TraceState, t: *Trace, completed: usize, exit_instr: u32, worked: bool, region_consumed: bool) void {
     self.accountTraceRun(t, completed);
     if (!region_consumed) {
-        self.accountLegacyThrash(t, completed + @intFromBool(work > 0), exit_instr, .entered);
+        self.accountLegacyThrash(t, completed + @intFromBool(worked), exit_instr, .entered);
     } else {
         accountCandidateCharge(t, .entered);
     }

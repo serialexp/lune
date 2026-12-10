@@ -2070,7 +2070,8 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
         // bytecodes' sunk stores, then the record's slots. An exit with no
         // such work (`exitWork == 0`: an entry-state exit, or the first
         // bytecode's own pre-state) IS the entry-replay exit and stays
-        // `.normal`. `.terminal`/`.link`/`.loop` are completions, not exits.
+        // `.normal` (`exitRestoresRecord`; a peeled body exit always
+        // restores). `.terminal`/`.link`/`.loop` are completions, not exits.
         const gi = out.exit_instr;
         const ins = t.instrs[gi];
         switch (ins.op) {
@@ -2078,8 +2079,11 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
             else => {
                 std.debug.assert(out.exit_reason == .normal and runtime_error == 0);
                 std.debug.assert(trace_ir.isExitSiteOp(ins.op));
-                if (exit_attach.exitWork(t, gi) > 0) {
+                if (exit_attach.exitRestoresRecord(t, gi)) {
                     materializeExitRecord(t, regs, values, gi, ins.snap);
+                    // §6.14: a peeled body exit before the first back-edge
+                    // commits iteration 1 with its record.
+                    if (out.completed == 0 and t.isPeelBodyExit(gi)) out.completed = 1;
                     out.exit_reason = .committed;
                     out.snapshot_id = ins.snap;
                     out.activation_base = ctx.activation_base;

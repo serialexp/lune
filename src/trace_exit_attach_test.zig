@@ -605,6 +605,113 @@ test "doc 89 §6.6: an exit past a carried slot's producer keeps its record, so 
     }
 }
 
+/// Doc 89 §6.14: the fixture guest's loop recorded as a PEELED trace —
+/// iteration 1 (ordinals 1..7) behind the `preheader` marker, which carries
+/// iteration 1's last ordinal, then the steady body (ordinals 8..) against
+/// the slot φ. No guest effect anywhere: only the carried slot's producer
+/// (instruction 10) bounds the merge.
+const PeelFixture = struct {
+    guest: [9]Instr = guestCode(),
+    proto: bytecode.Proto = undefined,
+    instrs: [14]I = .{
+        .{ .op = .slot_load, .aux = 0 }, // 0: i
+        .{ .op = .slot_load, .aux = 1 }, // 1: n
+        .{ .op = .lt, .a = 0, .b = 1, .ord = 1 }, // 2        pc 1, iteration 1
+        .{ .op = .guard_true, .a = 2, .aux = 3, .ord = 2, .snap = 1 }, // 3  pre-roll exit
+        .{ .op = .konst, .aux = 0, .ord = 3 }, // 4
+        .{ .op = .add, .a = 0, .b = 4, .ord = 3 }, // 5        pc 3
+        .{ .op = .guard_int, .a = 5, .aux = 4, .ord = 3, .snap = 2 }, // 6  pre-roll exit
+        .{ .op = .preheader, .ord = 7 }, // 7: iteration 1 ends at ordinal 7
+        .{ .op = .lt, .a = 5, .b = 1, .ord = 8 }, // 8        pc 1, iteration 2
+        .{ .op = .guard_true, .a = 8, .aux = 3, .ord = 9, .snap = 3 }, // 9  body exit
+        .{ .op = .add, .a = 5, .b = 4, .ord = 10 }, // 10      pc 3
+        .{ .op = .guard_int, .a = 10, .aux = 4, .ord = 10, .snap = 4 }, // 11  body exit
+        .{ .op = .phi, .b = 10, .aux = 0 }, // 12
+        .{ .op = .loop }, // 13
+    },
+    consts: [1]Value = .{Value.int(1)},
+    snaps: [4]trace_snapshot.Snapshot = .{
+        .{ .resume_pc = 2, .slots_begin = 0, .slots_len = 0, .register_count = 6 },
+        .{ .resume_pc = 3, .slots_begin = 0, .slots_len = 0, .register_count = 6 },
+        .{ .resume_pc = 2, .slots_begin = 0, .slots_len = 0, .register_count = 6 },
+        .{ .resume_pc = 3, .slots_begin = 0, .slots_len = 0, .register_count = 6 },
+    },
+
+    const PRE_BRANCH = 3;
+    const PRE_ADD = 6;
+    const BODY_BRANCH = 9;
+    const BODY_ADD = 11;
+
+    fn code(self: *PeelFixture) TraceCode {
+        self.proto = .{ .code = &self.guest, .name = "exit-attach-peel", .id = PROTO_ID };
+        return .{
+            .anchor = .{ .proto = &self.proto, .pc = 1, .proto_id = self.proto.id },
+            .instrs = &self.instrs,
+            .consts = &self.consts,
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_snapshots = &self.snaps,
+            .exit_snapshot_slots = &.{},
+            .deopt_mode = .committed,
+            .peeled = true,
+            .peel_marker = 7,
+        };
+    }
+};
+
+test "doc 89 §6.14: a peeled trace commits; body exits count from iteration 2 and always restore their record" {
+    var f: PeelFixture = .{};
+    var c = f.code();
+    try testing.expect(attach.commitShapeOk(&c));
+    try testing.expectEqual(@as(u16, 7), c.peelOrd());
+    try testing.expect(!c.isPeelBodyExit(PeelFixture.PRE_BRANCH));
+    try testing.expect(!c.isPeelBodyExit(PeelFixture.PRE_ADD));
+    try testing.expect(c.isPeelBodyExit(PeelFixture.BODY_BRANCH));
+    try testing.expect(c.isPeelBodyExit(PeelFixture.BODY_ADD));
+    // Pre-roll exits count from the trace's first ordinal, body exits from
+    // the steady iteration's (the marker's ordinal + 1).
+    try testing.expectEqual(@as(u32, 1), attach.exitWork(&c, PeelFixture.PRE_BRANCH));
+    try testing.expectEqual(@as(u32, 2), attach.exitWork(&c, PeelFixture.PRE_ADD));
+    try testing.expectEqual(@as(u32, 1), attach.exitWork(&c, PeelFixture.BODY_BRANCH));
+    try testing.expectEqual(@as(u32, 2), attach.exitWork(&c, PeelFixture.BODY_ADD));
+    for ([_]usize{ PeelFixture.PRE_BRANCH, PeelFixture.PRE_ADD, PeelFixture.BODY_BRANCH, PeelFixture.BODY_ADD }) |e| {
+        try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitEligible(&c, e));
+    }
+
+    // Both pre-roll exits precede the producer and every snapshot point:
+    // they merge and replay iteration 1 from the entry state. The body's
+    // branch precedes the producer too, but the homes do not hold the
+    // steady iteration's start state there, so it keeps its record.
+    try testing.expectEqual(@as(u32, 2), attach.mergeEntryExits(&c));
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 0), c.instrs[PeelFixture.PRE_BRANCH].snap);
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 0), c.instrs[PeelFixture.PRE_ADD].snap);
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 3), c.instrs[PeelFixture.BODY_BRANCH].snap);
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 4), c.instrs[PeelFixture.BODY_ADD].snap);
+    try testing.expect(c.exitReplaysEntry(PeelFixture.PRE_BRANCH));
+    try testing.expect(c.exitReplaysEntry(PeelFixture.PRE_ADD));
+    try testing.expect(!c.exitReplaysEntry(PeelFixture.BODY_BRANCH));
+    try testing.expect(!c.exitReplaysEntry(PeelFixture.BODY_ADD));
+}
+
+test "doc 89 §6.14: a body exit at the steady iteration's first bytecode does no work yet still restores its record" {
+    var f: PeelFixture = .{};
+    // The body branch moved to the steady iteration's first ordinal.
+    f.instrs[PeelFixture.BODY_BRANCH].ord = 8;
+    var c = f.code();
+    try testing.expectEqual(@as(u32, 0), attach.exitWork(&c, PeelFixture.BODY_BRANCH));
+    try testing.expect(attach.exitRestoresRecord(&c, PeelFixture.BODY_BRANCH));
+    // The receipt's progress bit: no work, so only the run-once iteration
+    // (its `completed`) counts; the body's add did work.
+    try testing.expect(!attach.committedExitWorked(&c, PeelFixture.BODY_BRANCH));
+    try testing.expect(attach.committedExitWorked(&c, PeelFixture.BODY_ADD));
+    _ = attach.mergeEntryExits(&c);
+    try testing.expect(!c.exitReplaysEntry(PeelFixture.BODY_BRANCH));
+    // Unpeeled, the same ordinal counts from the trace's first bytecode.
+    var u = f.code();
+    u.peeled = false;
+    try testing.expectEqual(@as(u32, 7), attach.exitWork(&u, PeelFixture.BODY_BRANCH));
+}
+
 test "doc 56 attach: the resume classes of the ops the rules lean on" {
     try testing.expectEqual(attach.ResumeClass.flush_store, attach.resumeClass(.astore));
     try testing.expectEqual(attach.ResumeClass.flush_store, attach.resumeClass(.ustore));

@@ -2422,7 +2422,18 @@ test "doc 39: recurring int-entry/float-body while root peels, compiles, and sta
         \\local s = 0
         \\for m = 1, 8 do s = s + kernel() end
         \\print(s)
-    , "132\n", .{ .hotloop = 5, .inspect = &assertPeelCommitted });
+    , "132\n", .{ .hotloop = 5, .inspect = &assertPeelCommittedExits });
+}
+
+/// Doc 89 §6.14: `assertPeelCommitted`, plus the peeled trace runs with
+/// committed exits — its records survived `finishPeel` and every exit site
+/// passed `commitVerdict`.
+fn assertPeelCommittedExits(vm: *Vm, mode: TraceMode) anyerror!void {
+    try assertPeelCommitted(vm, mode);
+    if (mode == .off) return;
+    for (vm.trace.registry.cache.items) |tr| {
+        if (tr.code.peeled) try testing.expect(tr.code.deopt_mode == .committed);
+    }
 }
 
 test "doc 39: zero-completion deopt leaves the boxes untouched (tier-0 replays iterations 1-2)" {
@@ -2524,31 +2535,59 @@ test "doc 40 phase 0: a peeled while root exiting at zero completions replays it
     // zero-completion exit takes the coarse deopt, which for a peeled trace
     // replays from the entry state (`rbx == entry_rbx`). B2 review: the bound
     // was 6, which with the condition at the end fails in the RUN-ONCE region
-    // instead; `assertPeeledSteadyZeroExit` now pins that the steady-region
+    // instead; `assertPeeledFirstSteadyExit` now pins that the steady-region
     // exit is really taken.
-    try expectProgramTuned(
-        \\local s = 0
-        \\for m = 1, 12 do
-        \\  local bound = (m == 7) and 7 or 14
-        \\  local x = 0
-        \\  local i = 1
-        \\  while i < bound do
-        \\    if i >= 5 then x = x + 0.5 else x = x + 1 end
-        \\    i = i + 1
-        \\  end
-        \\  s = s + x
-        \\end
-        \\print(s)
-    , "98.5\n", .{ .hotloop = 5, .inspect = &assertPeeledSteadyZeroExit });
+    //
+    // Doc 89 §6.14: this run has committed exits off, so it pins the
+    // entry-replay path above. The committed twin below covers the default.
+    try expectProgramTuned(PEEL_FIRST_STEADY_EXIT, "98.5\n", .{
+        .hotloop = 5,
+        .committed_exits = false,
+        .inspect = &assertPeeledFirstSteadyExit,
+    });
 }
 
-/// `assertPeelCommitted`, plus: every executing leg took at least one
-/// zero-completion exit from the peeled trace's STEADY region (the
-/// dispatcher's `peeled_steady_zero_exits` witness).
-fn assertPeeledSteadyZeroExit(vm: *Vm, mode: TraceMode) anyerror!void {
+test "doc 89 §6.14: a committed peeled trace's first steady-region exit restores its record" {
+    // The doc 40 phase 0 program with committed exits (the default). The
+    // m == 7 instance's steady-region condition exit no longer replays both
+    // iterations: it restores its own record (x == 5, i == 7, resuming at
+    // the post-loop pc) and reports the run-once iteration as completed.
+    // The witness counts only an exit reporting exactly that one completion,
+    // and it must fire on the tier-1a leg and the native leg alike.
+    try expectProgramTuned(PEEL_FIRST_STEADY_EXIT, "98.5\n", .{
+        .hotloop = 5,
+        .inspect = &assertPeeledFirstSteadyExitCommitted,
+    });
+}
+
+const PEEL_FIRST_STEADY_EXIT =
+    \\local s = 0
+    \\for m = 1, 12 do
+    \\  local bound = (m == 7) and 7 or 14
+    \\  local x = 0
+    \\  local i = 1
+    \\  while i < bound do
+    \\    if i >= 5 then x = x + 0.5 else x = x + 1 end
+    \\    i = i + 1
+    \\  end
+    \\  s = s + x
+    \\end
+    \\print(s)
+;
+
+/// `assertPeelCommitted`, plus: every executing leg took at least one exit
+/// from the peeled trace's STEADY region before its first back-edge (the
+/// dispatcher's `peeled_first_steady_exits` witness).
+fn assertPeeledFirstSteadyExit(vm: *Vm, mode: TraceMode) anyerror!void {
     try assertPeelCommitted(vm, mode);
     if (mode == .off or mode == .record_only) return;
-    try testing.expect(vm.trace.peeled_steady_zero_exits > 0);
+    try testing.expect(vm.trace.peeled_first_steady_exits > 0);
+}
+
+/// `assertPeeledFirstSteadyExit` on a trace that commits its exits.
+fn assertPeeledFirstSteadyExitCommitted(vm: *Vm, mode: TraceMode) anyerror!void {
+    try assertPeelCommittedExits(vm, mode);
+    try assertPeeledFirstSteadyExit(vm, mode);
 }
 
 /// Doc 40 Phase 1: no cached trace may be a native `.unsupported` verdict.

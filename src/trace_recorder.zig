@@ -345,6 +345,14 @@ pub const PeelSlot = struct {
     /// The internal φ (aux == PHI_INTERNAL) carrying this slot's steady state,
     /// created lazily at the first body read. Its `b` is patched at close.
     phi_ref: ?Ref = null,
+    /// Doc 89 §6.14: a body-pass exit record named this slot's iteration-1
+    /// binding (`ref`), having no φ to name (`peelRecordRef`). Exact only
+    /// if the body leaves the slot alone; `finishPeel` checks it.
+    record_named: bool = false,
+    /// A body READ consumed `phi_ref`. A φ only a record created (no read)
+    /// whose carried type flips is dropped with the records rather than
+    /// aborting the peel (`finishPeel`).
+    phi_read: bool = false,
 };
 
 /// Doc 47 increment A: deferred link close state for continuation-scoped peeling.
@@ -420,6 +428,11 @@ pub const PeelState = struct {
     /// Per-slot marker snapshot, length `anchor_num_registers` (gpa-owned;
     /// freed by `Recorder.reset`/`deinit`).
     slots: []PeelSlot,
+    /// Doc 89 §6.14: every body-pass exit record is exact on every trip
+    /// (cleared by `finishPeel` when one names an iteration-1 binding the
+    /// body later replaces). False keeps the trace's exits on entry replay:
+    /// `finalize` then commits it with no exit records.
+    records_ok: bool = true,
 };
 
 /// Key for interning constants in the recorder's const pool. Built from the tag
@@ -1724,7 +1737,7 @@ pub const RecordingSession = struct {
                 const slot: usize = wi * 64 + @ctz(m);
                 const s = if (self.exit_undo_stamp[slot] == self.exit_seq) self.exit_undo_prev[slot] else self.reg_map[slot];
                 if (s.state != .def) continue;
-                self.snap_scratch[len] = .{ .slot = @intCast(slot), .ref = s.ref };
+                self.snap_scratch[len] = .{ .slot = @intCast(slot), .ref = try self.peelRecordRef(slot, s.ref, true) };
                 len += 1;
             }
         }
@@ -1767,7 +1780,9 @@ pub const RecordingSession = struct {
                 }
                 const s = self.reg_map[slot];
                 if (s.state != .def) continue;
-                self.snap_scratch[len] = .{ .slot = @intCast(slot), .ref = s.ref };
+                // The exit is already in the stream: a φ created now would
+                // follow it (`peelRecordRef`).
+                self.snap_scratch[len] = .{ .slot = @intCast(slot), .ref = try self.peelRecordRef(slot, s.ref, false) };
                 len += 1;
             }
         }
@@ -1775,6 +1790,59 @@ pub const RecordingSession = struct {
             error.SnapshotLimit => 0,
             error.OutOfMemory => error.OutOfMemory,
         };
+    }
+
+    /// Doc 89 §6.14: the ref an exit record names for anchor-window slot
+    /// `slot`, whose boundary binding is `ref`. Outside a peel's body pass
+    /// that is `ref`. Inside it, a slot still bound to its iteration-1 value
+    /// holds that value only on the second trip: from the third on it holds
+    /// the previous trip's. That is the slot's internal φ, so the record
+    /// names it, creating it as a body read would (`refOfAbs`) when the
+    /// body has not touched the slot yet. This is LuaJIT's discipline: a
+    /// snapshot taken in the loop body names the PHI, never the pre-roll
+    /// ref.
+    ///
+    /// The φ must precede the exit: tier-1a gives an internal φ its init
+    /// when the first body pass reaches it (`irinterp`'s `completed == 0`
+    /// arm), so a φ after the exit would be unset when that exit restores.
+    /// `commitExitSnap` runs inside `emit`, before the exit is appended,
+    /// and passes `may_create`. A post record (`addPostExitSnap`) is built
+    /// after its exit, and a slot this bytecode already wrote (`rebound`
+    /// with no φ) has no φ to name: both keep the iteration-1 binding,
+    /// which is exact while the body leaves the slot alone (then the slot
+    /// is constant from iteration 1 on), and `finishPeel` checks that.
+    fn peelRecordRef(self: *RecordingSession, slot: usize, ref: Ref, may_create: bool) std.mem.Allocator.Error!Ref {
+        const p = &(self.peel orelse return ref);
+        if (slot >= p.slots.len) return ref;
+        const ps = &p.slots[slot];
+        if (ps.state != .def or ps.ref != ref) return ref;
+        if (ps.rebound or !may_create) {
+            ps.record_named = true;
+            return ref;
+        }
+        return self.peelPhi(slot, ps);
+    }
+
+    /// Doc 39: create anchor-window slot `abs`'s internal φ (`a` = its
+    /// iteration-1 ref, `b` patched by `finishPeel`) and rebind the slot to
+    /// it. Not a write (no `noteSlotWrite`): no body bytecode has written
+    /// the slot yet (`!rebound`), so the φ IS its value at the current
+    /// bytecode's boundary on every trip. The slot is `.def` already, so
+    /// its def bit is set.
+    fn peelPhi(self: *RecordingSession, abs: usize, ps: *PeelSlot) std.mem.Allocator.Error!Ref {
+        std.debug.assert(!ps.rebound and ps.state == .def);
+        const phi_ref = try self.emit(.{
+            .op = .phi,
+            .a = ps.ref,
+            .b = 0, // patched by finishPeel
+            .aux = PHI_INTERNAL,
+            .ty = self.instrs.items[@intCast(ps.ref)].ty,
+        });
+        ps.rebound = true;
+        ps.phi_ref = phi_ref;
+        const s = &self.reg_map[abs];
+        s.* = .{ .ref = phi_ref, .state = .def, .entry_kind = s.entry_kind };
+        return phi_ref;
     }
 
     /// Doc 45 D2: emit a PRECISE recording's entry prologue — force the full
@@ -2404,18 +2472,13 @@ pub const RecordingSession = struct {
                 if (abs < self.anchor_num_registers) {
                     const ps = &p.slots[abs];
                     if (!ps.rebound and ps.state == .def) {
-                        const phi_ref = try self.emit(.{
-                            .op = .phi,
-                            .a = ps.ref,
-                            .b = 0, // patched by finishPeel
-                            .aux = PHI_INTERNAL,
-                            .ty = self.instrs.items[@intCast(ps.ref)].ty,
-                        });
-                        ps.rebound = true;
-                        ps.phi_ref = phi_ref;
-                        self.noteSlotWrite(abs); // doc 56 §4.2: boundary binding
-                        s.* = .{ .ref = phi_ref, .state = .def, .entry_kind = s.entry_kind };
-                        return phi_ref;
+                        ps.phi_read = true;
+                        return self.peelPhi(abs, ps);
+                    }
+                    // A φ an earlier exit record created (doc 89 §6.14) is
+                    // read now: from here on it is a genuine carried value.
+                    if (ps.phi_ref) |pr| {
+                        if (s.ref == pr) ps.phi_read = true;
                     }
                 }
             }
@@ -10760,8 +10823,30 @@ pub const RecordingSession = struct {
             // Stability recheck against the φ's carried type (stamped from the
             // iteration-1 def at creation): a mismatch is a genuine
             // per-iteration flip-flop — uncompilable before the peel, stays so.
-            if (rec.instrs.items[@intCast(b)].ty != phi_ins.ty) return false;
+            // Doc 89 §6.14: unless only exit records named the φ (no body
+            // read): then the records go (the trace keeps entry replay, as
+            // before records named φs) and the φ becomes an inert constant
+            // carry that nothing reads.
+            if (rec.instrs.items[@intCast(b)].ty != phi_ins.ty) {
+                if (ps.phi_read) return false;
+                p.records_ok = false;
+                phi_ins.b = phi_ins.a;
+                continue;
+            }
             phi_ins.b = b;
+        }
+        // Doc 89 §6.14: a body record that named a slot's iteration-1
+        // binding is exact only if the body never replaced it (its final
+        // binding is still that, or the internal φ, a constant carry when
+        // nothing wrote it). Otherwise from the third trip on the slot holds
+        // the previous trip's value, which the record cannot name: keep no
+        // records (LuaJIT would give the slot a PHI).
+        for (p.slots, rec.reg_map[0..p.slots.len]) |ps, s| {
+            if (!ps.record_named) continue;
+            if (s.ref == ps.ref) continue;
+            if (ps.phi_ref) |pr| if (s.ref == pr) continue;
+            p.records_ok = false;
+            break;
         }
         self.peel_notice = .{ .close = .{ .anchor_pc = self.anchor.pc, .begin = p.mark_len, .end = rec.instrs.items.len } };
         return true;

@@ -107,9 +107,10 @@ pub const ResumeClass = enum {
     flush_store,
     /// Any other effect.
     effect,
-    /// Trace structure (φ rows, markers, terminals). Never between a
-    /// guard and its own bytecode's start in a well-formed body; treated
-    /// as an effect by the Q6 scan and skipped by the store scan.
+    /// Trace structure (φ rows, markers, terminals). Not a guest effect:
+    /// skipped by the Q6 scan and the store scan. A peeled trace's lazy
+    /// internal φ (doc 39) sits among its first reader's rows, before that
+    /// bytecode's guards (doc 89 §6.14).
     structural,
 };
 
@@ -460,8 +461,10 @@ pub fn resumeOf(code: *const TraceCode, idx: usize) Resolved {
 }
 
 /// Rule 6 (Q6): an instruction of the guard's own bytecode, before it,
-/// that is not `.neutral`. Ordinals are per bytecode execution on the
-/// recorded path, so an unrolled copy of the same bytecode never matches.
+/// that is a guest effect (`resumeClass` `.flush_store` or `.effect`; a
+/// `.structural` row is trace shape). Ordinals are per bytecode execution
+/// on the recorded path, so an unrolled copy of the same bytecode never
+/// matches.
 /// Doc 89 Phase 5: the first effect of exit `idx`'s own bytecode that runs
 /// before it (what makes `ownEffect` hold), or null. The oracle scan; the
 /// `--jit-debug` own-effect census reports it per site.
@@ -469,9 +472,16 @@ pub fn ownEffectOf(code: *const TraceCode, idx: usize) ?usize {
     const o = code.instrs[idx].ord;
     if (o == 0) return null;
     for (code.instrs[0..idx], 0..) |ins, e| {
-        if (ins.ord == o and resumeClass(ins.op) != .neutral) return e;
+        if (ins.ord == o and isGuestEffect(ins.op)) return e;
     }
     return null;
+}
+
+fn isGuestEffect(op: IrOp) bool {
+    return switch (resumeClass(op)) {
+        .flush_store, .effect => true,
+        .neutral, .structural => false,
+    };
 }
 
 fn ownEffect(code: *const TraceCode, idx: usize, ctx: Ctx) bool {
@@ -479,12 +489,12 @@ fn ownEffect(code: *const TraceCode, idx: usize, ctx: Ctx) bool {
     if (ctx.effects) |effects| {
         for (effects) |e| {
             if (e >= idx) break;
-            if (code.instrs[e].ord == o) return true;
+            if (code.instrs[e].ord == o and isGuestEffect(code.instrs[e].op)) return true;
         }
         return false;
     }
     for (code.instrs[0..idx]) |ins| {
-        if (ins.ord == o and resumeClass(ins.op) != .neutral) return true;
+        if (ins.ord == o and isGuestEffect(ins.op)) return true;
     }
     return false;
 }
@@ -684,8 +694,8 @@ pub fn ancestorChainReachesGlueTarget(pops: []const trace_code.GluePop) bool {
 /// Doc 89 §6.1: why a trace or one of its exits cannot take the committed
 /// contract. Reported by `--jit-stats` ("committed:") and pinned by tests.
 pub const CommitRefusal = enum(u8) {
-    /// Precise, peeled, glue, not loop-anchored, or not closed by `.loop`
-    /// (a head, continuation or link trace) — until Phases 6–9.
+    /// Precise, glue, not loop-anchored, or not closed by `.loop` (a head,
+    /// continuation or link trace) — until Phases 8–9.
     trace_shape,
     /// A body exit with no snapshot of its own: inside an inlined frame, a
     /// snapshot budget or OOM drop, or a bytecode with no eligible boundary.
@@ -704,7 +714,7 @@ pub const CommitRefusal = enum(u8) {
 pub fn commitShapeOk(code: *const TraceCode) bool {
     const n = code.instrs.len;
     if (n == 0 or code.instrs[n - 1].op != .loop) return false;
-    if (code.deopt_mode == .precise or code.peeled or code.isGlue()) return false;
+    if (code.deopt_mode == .precise or code.isGlue()) return false;
     return trace_code.anchorKind(code.anchor.pc) == .loop;
 }
 
@@ -767,12 +777,43 @@ pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefu
 /// exit's restore commits — the ones before its own (its ordinal is one-
 /// based from the iteration's first bytecode), plus its own when the record
 /// resumes past it. 0 for an entry-state exit. With `completed`, this is the
-/// exit's progress: zero of both strikes like any zero-progress exit.
+/// exit's progress: zero of both strikes like any zero-progress exit. A
+/// peeled trace's body exit counts from the second iteration's first
+/// bytecode (§6.14: iteration 1 is a completed iteration of its own).
 pub fn exitWork(code: *const TraceCode, gi: usize) u32 {
     const ins = code.instrs[gi];
     if (ins.snap == 0 or ins.ord == 0) return 0;
     const post = code.exit_snapshots[ins.snap - 1].post;
-    return @as(u32, ins.ord - 1) + @intFromBool(post);
+    const first: u16 = if (code.isPeelBodyExit(gi)) code.peelOrd() + 1 else 1;
+    return @as(u32, ins.ord -| first) + @intFromBool(post);
+}
+
+/// Doc 89 §6.7 / §6.14: whether committed exit `gi` (one that restores its
+/// record, `exitRestoresRecord`) committed bytecodes of the failing
+/// iteration (`exitWork > 0`), the receipt's progress bit. Every such exit
+/// of an unpeeled trace did by construction, so it answers without the
+/// work count; only a peeled trace's body exit at the steady iteration's
+/// first bytecode can restore with none. O(1) without a load of the
+/// exit's record on every committed exit of an unpeeled trace.
+pub inline fn committedExitWorked(code: *const TraceCode, gi: usize) bool {
+    if (!code.peeled) {
+        if (std.debug.runtime_safety) std.debug.assert(exitWork(code, gi) > 0);
+        return true;
+    }
+    return exitWork(code, gi) > 0;
+}
+
+/// Doc 89 §6.6 / §6.14: whether exit `gi` of a committed trace restores its
+/// own record rather than replaying the iteration from the anchor: it names
+/// a record, and that record does work past the iteration start or belongs
+/// to a peeled trace's body. A body exit on a peeled trace's second trip
+/// cannot replay, since the homes do not hold that trip's start state
+/// there (iteration 1 is never written back before the first back-edge).
+/// The one classifier for every tier and consumer (`exitReplaysEntry`).
+pub fn exitRestoresRecord(code: *const TraceCode, gi: usize) bool {
+    const ins = code.instrs[gi];
+    if (ins.snap == 0 or ins.ord == 0) return false;
+    return exitWork(code, gi) > 0 or code.isPeelBodyExit(gi);
 }
 
 /// Doc 89 §6.6: where the iteration passes its first SNAPSHOT POINT, past
@@ -849,6 +890,8 @@ pub fn mergeEntryExits(code: *TraceCode) u32 {
     for (code.instrs, 0..) |*ins, i| {
         if (!trace_ir.isExitSiteOp(ins.op) or ins.snap == 0 or ins.ord == 0) continue;
         if (ins.ord > sp.ord or i >= sp.producer) continue;
+        // §6.14: a peeled body exit always restores its record.
+        if (code.isPeelBodyExit(i)) continue;
         if (code.exit_snapshots[ins.snap - 1].post) continue;
         ins.snap = 0;
         merged += 1;

@@ -8631,7 +8631,9 @@ pub const Vm = struct {
                 std.debug.assert(self.trace.ledger_scratch[0].id == result.final_trace_id);
                 std.debug.assert(self.trace.ledger_scratch[0].exit == result.exit_instr);
             }
-            const resume_pc = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, result.completed, ran_native);
+            // `local_done`, not the raw `result.completed`: a peeled native
+            // page's run-once iteration is counted only by `localCompleted`.
+            const resume_pc = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, local_done, ran_native);
             wctx.dead.retire(&self.trace);
             // A recording armed at `resume_pc` starts from a `.full` prologue.
             if (self.trace.pending_exit_anchor != null) {
@@ -8887,9 +8889,8 @@ pub const Vm = struct {
         const any_loop_done = exit_ok and
             (numeric_for_done or trace.isOwnLoopTestIndex(final, result.exit_instr));
         const count_exit = exit_ok and !numeric_for_done;
-        if (exit_ok and local_done == 0 and !linked_one_trip and
-            final.code.isSteadyRegionExit(result.exit_instr))
-            self.trace.peeled_steady_zero_exits +|= 1;
+        if (std.debug.runtime_safety and exit_ok and !linked_one_trip)
+            self.trace.notePeeledFirstSteadyExit(final, result.exit_instr, local_done);
         if (count_exit) {
             // Doc 56 Phases 3–4: a direct run may take the exit-side
             // route — tier-1a always (its executor honours the exit-side
@@ -10807,7 +10808,12 @@ pub const Vm = struct {
         ts.settleNativeCallProvenance(&captured, true);
         ts.drainProvenanceArms(true);
         ts.last_exit_instr = nr.exit_instr;
-        const resume_pc = self.consumeCommittedExit(ct, proto, nr.exit_instr, nr.snapshot_id, nr.completed, true);
+        // The local count: a peeled page's run-once iteration is counted
+        // only by `localCompleted` (doc 89 §6.14). A lean entry is direct
+        // (`entry_rbx == 0`), so any other page's raw count is its own.
+        const local = if (nt.peeled) nt.localCompleted(nr) else nr.completed;
+        if (std.debug.runtime_safety) std.debug.assert(local == nt.localCompleted(nr));
+        const resume_pc = self.consumeCommittedExit(ct, proto, nr.exit_instr, nr.snapshot_id, local, true);
         // A recording armed at `resume_pc` starts from a `.full` prologue.
         var directive: EntryDirective = .{ .resume_tier0 = resume_pc };
         if (ts.pending_exit_anchor != null) {

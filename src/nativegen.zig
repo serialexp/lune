@@ -639,6 +639,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
             break :hhs false;
         },
         .peeled = t.peeled,
+        .peel_marker = t.peel_marker,
         .exit_locs = exit_locs,
         .facts = page_facts,
         .exit_side_cells = exit_side_cells,
@@ -843,6 +844,12 @@ const SilentSiteEmission = struct {
 
 /// Emit `ei`'s silent check and record it. Called at the exact point where the
 /// kind's state materialization is complete and its reporting path begins.
+/// Doc 89 §6.14: a committed peeled page, whose entry-replay exit only the
+/// pre-roll reaches (its homes hold the entry state; nothing to flush).
+fn peeledCommitted(t: *const Trace) bool {
+    return t.peeled and t.deopt_mode == .committed;
+}
+
 fn emitSilentSite(a: *x64.Assembler, silent_emissions: []?SilentSiteEmission, metadata_cells: []usize, ei: usize, kind: SilentSiteKind) !void {
     const silent = try a.label();
     const check_off = try emitSilentCheck(a, &metadata_cells[ei], silent);
@@ -3591,15 +3598,19 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // rbx > 0 and local completions are `rbx − entry_rbx`. rax is free here —
     // the mini-stubs staged `exit_target` in MEMORY precisely because this
     // flush block clobbers rax.
+    // Doc 89 §6.14: on a COMMITTED peeled page only the pre-roll reaches
+    // this block (every body exit restores its record), so the homes still
+    // hold the entry state the slab has, and the steady homes are not seeded:
+    // the flush is skipped statically.
     var skip_flush: ?x64.Label = null;
-    if (t.peeled) {
+    if (t.peeled and t.deopt_mode != .committed) {
         const l = try a.label();
         try a.movRegMem(.rax, .rdx, @offsetOf(NativeResult, "entry_rbx"));
         try a.cmpRegReg(.rbx, .rax);
         try a.jcc(.e, l);
         skip_flush = l;
     }
-    if (!t.isGlue()) try emitCarriedHomesFlush(a, t, kinds, xalloc);
+    if (!t.isGlue() and !peeledCommitted(t)) try emitCarriedHomesFlush(a, t, kinds, xalloc);
     if (skip_flush) |l| a.bind(l);
     try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
     // 2.3c-2a: record this ordinary / loop-done-ordinary transition. The mini-stub wrote
@@ -3798,14 +3809,14 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // the shared `deopt_exit` block above — this is its silent
                 // duplicate and must stay semantically identical.
                 var silent_skip: ?x64.Label = null;
-                if (t.peeled) {
+                if (t.peeled and t.deopt_mode != .committed) {
                     const l = try a.label();
                     try a.movRegMem(.rax, .rdx, @offsetOf(NativeResult, "entry_rbx"));
                     try a.cmpRegReg(.rbx, .rax);
                     try a.jcc(.e, l);
                     silent_skip = l;
                 }
-                try emitCarriedHomesFlush(a, t, kinds, xalloc);
+                if (!peeledCommitted(t)) try emitCarriedHomesFlush(a, t, kinds, xalloc);
                 if (silent_skip) |l| a.bind(l);
                 try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
             }
