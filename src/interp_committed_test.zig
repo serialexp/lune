@@ -1549,3 +1549,53 @@ test "doc 89 §6.15 failure path: retiring the bound continuation falls back to 
 test "doc 89 §6.15 failure path: retiring the committed parent leaves its continuation to serve the next parent" {
     try expectProgramTuned(retireEndSrc("2"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetireEnd, .inspect = expectRetiredEnd(true) });
 }
+
+/// Doc 89 §6.15 failure path, the seed decline: on a real armed exit-side
+/// link out of a committed parent's own-record exit, a ledger whose
+/// adapter row is followed by the child's seed decline (hash or capacity)
+/// resumes at `P` with the parent's laps, charges nothing to the child
+/// and leaves the arm in place (a decline is an entry condition, never a
+/// refusal of the exit's state). A small program cannot make a bound
+/// continuation decline after the jump, so the rows are hand-made, as doc
+/// 56's replay grammar tests do.
+fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    const l = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
+    const parent = l.parent;
+    const child = l.child;
+    const ei = l.slot_index;
+    const p = parent.code.exitResumePc(ei).?;
+    try testing.expectEqual(p, child.code.anchor.pc);
+    const Entry = trace_exec.LedgerEntry;
+    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline }) |kind| {
+        const reason: trace_exec.ExitReason = if (kind == .seed_hash_decline) .seed_hash_decline else .seed_capacity_decline;
+        const rows = [_]Entry{
+            .{ .cum = 3, .id = parent.id, .exit = ei, .reason = .exit_side, .kind = .exit_side, .outcome = .normal },
+            .{ .cum = 3, .id = child.id, .exit = std.math.maxInt(u32), .reason = reason, .kind = kind, .outcome = .normal },
+        };
+        const hash0 = ts.seed_hash_declines;
+        const cap0 = ts.seed_capacity_declines;
+        const refusals0 = child.consec_refusals;
+        var lc: usize = 0;
+        var rpc: u32 = 999;
+        var hops: usize = 0;
+        const r = switch (ts.replayLedger(&rows, parent, parent.code.anchor.pc, parent.code.anchor.proto, &lc, &rpc, &hops, 8, .dispatcher_root, false, null)) {
+            .return_result => |x| x,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(p, r.resume_pc.?);
+        try testing.expectEqual(@as(usize, 3), r.completed);
+        try testing.expect(r.exitSide() == null);
+        try testing.expectEqual(hash0 + @intFromBool(kind == .seed_hash_decline), ts.seed_hash_declines);
+        try testing.expectEqual(cap0 + @intFromBool(kind == .seed_capacity_decline), ts.seed_capacity_declines);
+        try testing.expectEqual(refusals0, child.consec_refusals);
+        try testing.expect(ts.pending_exit_side_disarm == null);
+        try testing.expect(ts.hasArmedExitSide(parent, ei, child));
+    }
+}
+
+test "doc 89 §6.15 failure path: a bound continuation's seed decline after the adapter resumes at P" {
+    try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordSeedDeclineReplay });
+}

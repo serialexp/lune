@@ -733,7 +733,12 @@ its old contract, so no trace ever mixes the two.
   silently with no barren exhaustion (mutation-checked against the
   `.exit_side` site charging `local`). Still open: the
   `linked_completed` clause of the promotion test, a silent prefix
-  ending in the exit, a seed decline, and replacement at `P`. Retiring
+  ending in the exit, and replacement at `P`. A seed decline: a small
+  program cannot make a bound continuation decline after the jump (a
+  hash decline still runs it on tier 1a), so hand-made rows on a real
+  armed own-record cycle pin the grammar: the adapter row then the
+  child's hash or capacity decline resumes at `P` with the parent's
+  laps, no strike, and the arm kept. Retiring
   either end mid-run (`removeTraces`, from a test native between outer
   passes): after the continuation retires, the parent's exit falls back
   to its restore (committed exits keep firing); after the parent
