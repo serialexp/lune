@@ -571,6 +571,34 @@ test "doc 24 c4: observation blackout — an armed safepoint recorder keeps allo
     try testing.expectEqual(@as(u64, 0), vm.trace.entries);
 }
 
+test "doc 24 c4: a linked loop-done whose continuation the blackout skips resumes past the loop" {
+    // The inner root runs in link mode because a `.link` continuation sits
+    // at its post-loop pc, so its loop-done exit commits the final trip
+    // there (`native_flushed_to_post`). The continuation allocates
+    // (`tostring`), and an armed safepoint recorder keeps allocating
+    // traces out of the chain, so nothing runs it. Tier 0 must resume at
+    // the post-loop pc; at the loop header it would run the finished
+    // loop's body again (it once did: c counted far past 15000). Both exit
+    // contracts take the same route.
+    const Setup = struct {
+        fn blackout(vm: *Vm) anyerror!void {
+            vm.setRecordSafepointLines(true);
+        }
+    };
+    const source =
+        \\local c = 0
+        \\local acc = 0
+        \\for round = 1, 300 do
+        \\  for i = 1, 50 do c = c + 1 end
+        \\  acc = acc + #tostring(c)
+        \\end
+        \\print(c, acc)
+    ;
+    inline for (.{ true, false }) |committed| {
+        try util.expectProgramTuned(source, "15000\t1281\n", .{ .setup = Setup.blackout, .committed_exits = committed });
+    }
+}
+
 test "doc 80 §3: big strings built on trace charge their bytes on the tier-0 collection schedule" {
     // `rep`/`reverse` of a 2.4-8.4 KB string on trace: each distinct result
     // charges 9-32 pacing units, so collections come every few dozen

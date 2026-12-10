@@ -8362,6 +8362,7 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) EntryDirective {
         var pc = pc_in;
+        if (ran_native) self.trace.dbgDumpBurst(ct, result);
         // B-2b: `tryArmSiblingHandoff` is entry-sited above,
         // before lazy native compilation. This post-receipt
         // safe point lets a provenance edge publish as soon as
@@ -9016,6 +9017,23 @@ pub const Vm = struct {
                 if (self.tryRunGlueNative(mode, final, result, proto, regs, safe_to_arm)) |d| {
                     wctx.dead.retire(&self.trace);
                     return d;
+                }
+                // The page committed the final trip to the post-loop pc
+                // (`native_flushed_to_post`) and nothing ran there: the
+                // chain can skip the continuation that put the page in link
+                // mode (an allocating one under the observation blackout, a
+                // precise one). Tier 0 resumes at that pc; the loop header
+                // would run the finished loop's body again.
+                if (native_flushed_to_post) {
+                    const post_pc: usize = trace.guardExitPc(final.code.instrs[result.exit_instr]) orelse
+                        @panic("linked loop-done without a post-loop pc");
+                    wctx.dead.retire(&self.trace);
+                    if (self.trace.pending_exit_anchor != null) {
+                        if (mode == .fast) return .{ .switch_mode_at = post_pc };
+                        return .{ .resume_tier0 = post_pc };
+                    }
+                    if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = post_pc };
+                    return .{ .resume_tier0 = post_pc };
                 }
             } else if (!ran_native) {
                 if (self.trace.driveChain(final, result, proto, trace_regs, .ir, .{ .ir_numeric_for_done = buf }, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
