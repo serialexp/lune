@@ -742,7 +742,8 @@ its old contract, so no trace ever mixes the two.
   5 the cycle's bursts stop right after the adapter
   (`silent_exit_side_ends`, a new counter) and tier 0 resumes at `P` on
   every leg (mutation-checked against such a burst resuming at the
-  parent's anchor). Still open: replacement at `P`. A seed decline: a small
+  parent's anchor). Still open: replacement at `P`, designed as §6.15
+  item 9 (review round 12, both approve). A seed decline: a small
   program cannot make a bound continuation decline after the jump (a
   hash decline still runs it on tier 1a), so hand-made rows on a real
   armed own-record cycle pin the grammar: the adapter row then the
@@ -753,7 +754,8 @@ its old contract, so no trace ever mixes the two.
   to its restore (committed exits keep firing); after the parent
   retires, a new parent binds the surviving continuation. Replacement
   at `P` does not happen today: an exit whose continuation retired gives
-  up and waits for a commit at `P` that nothing requests (TODO.md).
+  up and waits for a commit at `P` that nothing requests (TODO.md);
+  item 9 revives it at the retirement.
   Parity: the matrix legs (tier 1a, native, each
   with and without gc-stress) run every program above; an effect-log
   replay of a run that binds an own-record exit reproduces its output
@@ -1890,6 +1892,133 @@ record", which becomes this amendment's core.
    - entry-replay pages keep `loop_done_linked` until Phase 11 deletes it;
    - the `link_terminal` writeback (§6.13) is a different mechanism and
      stays.
+9. **Retiring an exit's server unbinds the exit (replacement at `P`;
+   implementation finding, 2026-12-11; proposed, for review).** An
+   attached exit is bound to a resume point, not to a trace:
+   `bindExitSide` sets `.attached`, DONE-latches the exit's counter and
+   counts the child against `maxside`, and `exit_side_entry` names the
+   entry pc. Retiring the trace that serves it (`removeTraces`: the
+   collector's dead constants, widen eviction) leaves all of that in
+   place. The exit's firings still materialize at `P` and chain into
+   nothing; after `tryside` misfits it gives up into
+   `exit_side_waiting`, where only a commit at `P` revives it, and
+   nothing requests one (`P` is mid-body, and only a wanted exit asks for
+   a recording there). The exit is served by its restore for the rest of
+   the run. Increment 1's retire test pins that fallback; this item
+   replaces it. It is not specific to committed pages: an entry-replay
+   parent's exit loses its continuation the same way.
+
+   LuaJIT never reaches this state: it flushes root traces
+   (`trace_flushroot`, lj_trace.c:235), and a side trace dies only with
+   its root, so a live parent's exit never points at a dead child. What
+   it does for the flushed root is `trace_unpatch`: the anchor's
+   bytecode is restored and its hotcount restarts, so the loop re-heats
+   and records again. mahina retires single traces, so the exit needs
+   its own unpatch. Revised after review round 12 (§12):
+   - **When.** In `removeTraces` step 3, the logical step, next to
+     `dropWantsFromDoomed`: the doomed traces are marked and still in the
+     anchor index (`unpublishLogical` runs after it), and the step runs
+     under a suspension too (doc 63 §5.10 defers the physical half).
+   - **Which exits.** An exit `e` of a surviving trace `parent`, not a
+     glue seed, whose resume point a doomed trace served: some doomed
+     `d` among the traces at `P`, or at the header `H` behind the
+     `.loop` marker at `P`, passes `exitSideTarget(parent, e, d)`. Two
+     states qualify:
+     - `.attached` (the candidates: traces with `side_children > 0`,
+       the only ones that can hold an attached exit);
+     - `.gave_up` and waiting at `P` (`exit_side_waiting`): its misfit
+       evidence was about the traces at `P`, and one of them is gone.
+     A surviving trace at `P` that also passes `exitSideTarget` does not
+     keep the exit attached: the test is static (anchor and terminal,
+     not entry types), so it cannot tell the int continuation that
+     served the exit from a float twin that never would. The revived
+     exit's first wanted firing chains at `P` before it asks for a
+     recording, so a twin that fits binds again at the cost of
+     `hotexit` restored firings, and one that does not is replaced by a
+     recording. Glue seeds are skipped: an attached glue exit records
+     new glue itself when no glue at `P` runs (interp ~7985). A doomed
+     parent's exits go with it.
+   - **What.** The exit returns to `.none`, as `reviveExitSide` does:
+     adapter unpublished, DONE latch, misses and attempts cleared, a
+     waiting entry removed. `exit_side_entry` is cleared directly, not
+     through `setExitSideEntry`, whose region-rebuild request could run
+     `rebuildRegions` before a suspended batch's teardown (a lease
+     inside a suspension keeps `releaseDeferredRetire` waiting while a
+     drain tail runs `drainPendingRegionRebuild`). The batch rebuilds
+     the regions itself, at step 7 or at the release point.
+     `side_children` is not decremented: like LuaJIT's `nchild`, it
+     counts children ever made, so `maxside` also bounds how often one
+     parent's exits are revived and re-bound. Counted in
+     `exit_side_retire_revivals` only (`exit_side_revivals` stays the
+     commit-driven count).
+   - **Then.** The exit re-heats through `hotexit` like a fresh one and
+     becomes wanted. Its first wanted firing materializes at `P` and
+     either chains into a continuation there (a twin, or a widen
+     eviction's replacement; the chain binds it) or requests a recording
+     at `P` (`maybeArmExitSide`), whose commit binds it. A parent at
+     `maxside` keeps the exit `.none` and on today's routes.
+   - **Physical half.** The exit may be armed to the doomed server or,
+     since any doomed static server revives it, to a surviving one (an
+     int twin armed while the float twin retires; a root at `H` armed
+     while a continuation at `P` retires). Either way the batch teardown
+     (`tearDownDoomedLinks`: `dropParkedProofsTouchingDoomed`,
+     `demoteSetsTouchingDoomed`, `resetLinksTouchingDoomed`, at once or
+     at the release point) treats an `.exit_side` link or edge whose
+     parent exit is no longer `.attached` like one with a doomed end:
+     its proofs drop, its sets demote and its slot resets. That
+     predicate names exactly the links the revival orphaned, because
+     every other way off `.attached` disarms first (`noteExitSideChain`)
+     and `.wanted` and `.gave_up` exits are never armed. It is one more
+     test per link or edge the teardown already visits. One write in
+     step 3 is physical: unpublishing the adapter clears the exit's
+     exit-side cell on the parent's page. That is deliberate and safe
+     under a suspension: it only sends the exit back to its ordinary
+     restore, so a resumed parent reaches neither child through it until
+     the teardown resets the slot.
+   - **Bounds.** One revival per retirement of a serving trace, and
+     retirements are bounded by commits, so the exit is never revived
+     periodically. Deterministic: a function of the batch and the cache
+     (the anchor index and the exit states, never the armed links,
+     which tier 1a does not have).
+   - **Cost.** An O(D) early out when no doomed trace can serve an exit
+     (`servesExits`). Otherwise one pass over the cache for traces with
+     `side_children > 0`, their exit-side arrays (one byte per IR
+     instruction), and per attached exit the traces at `P` and at `H`
+     (at most `max_traces_per_anchor` each); the waiting list likewise.
+     O(T + Σ IR(parents) + (A + W)·k), never O(A·D). Counted in a new
+     `RetireWork` step, `exit_side`, and `bench_retire` gains attached
+     exits at its scale.
+   - **Tests.**
+     - The retire test, on every leg (the victim found from the exit
+       states and the anchor index, not the armed links, so tier 1a
+       retires too), for a committed own-record parent and an
+       entry-replay parent: after the bound continuation retires, the
+       exit is revived once, its state, counters and entry are reset,
+       it binds a new continuation at `P`, and on the native legs runs
+       it through the exit side again; the cycle's promoted set is
+       demoted by the retirement. Output fixed on every leg.
+     - Retiring the parent, and the parent with the child in one batch,
+       revives nothing.
+     - A loop root behind a `.loop` marker (`H != P`) retires: the exit
+       revives and binds again.
+     - A surviving twin at `P` that fits: the exit revives and re-binds
+       the twin through a chain, without a recording; with the exit
+       armed to the surviving twin while the other retires, the arm is
+       torn down and re-made.
+     - A surviving twin that does not fit: the exit revives and a
+       recording at `P` replaces the retired server.
+     - Several doomed static servers of one surviving exit in one batch:
+       exactly one revival.
+     - A given-up exit waiting at `P` whose server retires revives.
+     - `maxside`: at the cap, the revived exit stays `.none`, nothing
+       re-binds, and `side_children` is unchanged.
+     - Under a suspension and under a suspension with a lease: the
+       revival happens in the batch, the teardown waits for the release
+       point, and no region rebuild runs before it.
+     - Replay: an effect-log replay of a run that retires and revives
+       reproduces every tiering counter, the revival and the re-bind
+       included.
+     - `RetireWork.exit_side` grows linearly in `bench_retire`.
 
 **Increments.** Each is measured and committed alone:
 
@@ -2341,3 +2470,30 @@ correction keyed the fix on the configuration.
 | 5 | Stale comments on trace_link `routeExitSide`, `noteExitSideChain` and interp `resumeCommitted` (Antigravity, nit) | Accepted |
 
 Antigravity approved after findings 1–3; Codex approved after finding 4.
+
+### Round 12 (2026-12-11, §6.15 item 9, replacement at `P`): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+The draft revived an attached exit whose server retired unless a
+surviving trace at `P` passed `exitSideTarget`.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | A survivor passing the static `exitSideTarget` does not prove it serves the exit (an int exit, a float twin): the exit stays attached, misfits and strands again (Codex, Antigravity, major) | Accepted: any doomed server revives the exit; a fitting twin re-binds through the wanted exit's first chain |
+| 2 | The survivor search reads `P` and `H` while `exitSideRoot` reads `H` behind a marker, else `P`, and the chain at `P` accepts only `.link` continuations (Codex, major) | Moot with finding 1: no survivor predicate remains |
+| 3 | The cost is O(A·D), not linear; scanning the exit-side array is O(IR); count it and benchmark it (Codex, Antigravity, major) | Accepted: doomed servers found through the anchor index at `P` and `H` (step 3 precedes `unpublishLogical`), an O(D) early out, a `RetireWork.exit_side` step and `bench_retire` coverage |
+| 4 | `setExitSideEntry(null)` requests a region rebuild that a lease inside a suspension lets run before the deferred teardown (Antigravity, blocker) | Accepted: the entry is cleared directly; the batch rebuilds the regions itself |
+| 5 | A loop root at `H` retiring while a continuation at `P` survives leaves `exit_side_entry` at `H` (Antigravity, major) | Moot with finding 1: the exit revives and the entry is cleared |
+| 6 | Tests: tier-1a legs (the victim was found through armed links), entry-replay parents, roots behind markers, twins, suspension and leases, `maxside`, promoted sets, batches with several doomed traces, replay with retirement (Codex, Antigravity, major) | Accepted, the "Tests" bullet |
+| 7 | Unpublishing the adapter in step 3 is a physical write under a suspension (Antigravity, minor) | Accepted, documented as a deliberate exception ("Physical half") |
+| 8 | A given-up exit waiting at `P` strands the same way when its misfitting server retires (Antigravity, minor) | Accepted: it revives too |
+| 9 | Glue exits re-record while attached; cover or exclude them (Codex) | Excluded: glue seeds are skipped |
+| 10 | Which revival counter counts (Antigravity, nit) | `exit_side_retire_revivals` only |
+
+Confirmation round: Codex APPROVE, asking for two explicit tests (an
+incompatible surviving twin; several doomed servers of one exit in one
+batch), both added. Antigravity CHANGES REQUESTED:
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 11 | With no survivor predicate, an exit armed to a surviving child revives while its `.exit_side` link, slot, proofs and sets survive the teardown, which only tests doomed endpoints; the re-published adapter would then jump through the stale slot (Antigravity, major) | Accepted: the teardown treats an `.exit_side` link or edge on a non-attached exit like a doomed one ("Physical half") |
+| 12 | `giveUpWanted` is not reached from a receipt under a suspension, so it is no precedent for the step-3 write (Antigravity, nit) | Accepted: the clause is dropped |
