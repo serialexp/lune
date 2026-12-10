@@ -10618,14 +10618,7 @@ pub const Vm = struct {
                         const consumed = if (allow_region) ts.accountRegionProfit(null, 0, dest) else false;
                         ts.accountLedgerRow(owner, 0, std.math.maxInt(u32), consumed, .entry_refusal);
                     },
-                    .committed => {
-                        // Doc 89 §6.15 item 5: the charge rule, read once
-                        // before the row is consumed (review round 10).
-                        const forward = trace.TraceState.committedRoutes(owner, row.exit);
-                        const work = trace.TraceState.committedRowWork(seg_local, forward);
-                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, work, dest) else false;
-                        committed_resume = ts.consumeCommittedRow(owner, row, i + 1 == ledger.len, seg_local, forward, consumed);
-                    },
+                    .committed => committed_resume = ts.consumeGlueCommittedRow(owner, row, i + 1 == ledger.len, seg_local, allow_region, dest),
                     else => if (seg_local > 0) {
                         ts.accountTraceRun(owner, seg_local);
                         trace.TraceState.accountCandidateCharge(owner, .entered);

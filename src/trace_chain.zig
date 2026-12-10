@@ -1860,7 +1860,7 @@ noinline fn settleNativeCallProvenanceFull(
 /// `shared_exit`, so the row is always the last and the slab is coherent
 /// at `P`, mid-iteration. Every ledger walk that can reach a committed
 /// root ends here — `replayLedger` and the glue burst's own walk
-/// (`Vm.consumeGlueBurst`) — so the row's contract, hotness and
+/// (`consumeGlueCommittedRow`) — so the row's contract, hotness and
 /// accounting live in one place. `local` is the owner's completed laps;
 /// `region_consumed` says the caller already charged the region receipt.
 /// `forward` is the row's charge rule (`TraceState.committedRoutes`), read
@@ -1896,6 +1896,27 @@ pub fn consumeCommittedRow(
     if (!isLoopDoneGuardIndex(owner, e.exit))
         self.noteTakenExit(owner, e.exit, local, .legacy);
     return p;
+}
+
+/// The glue burst's `.committed` row (`Vm.consumeGlueBurst`): classify the
+/// firing once, before `consumeCommittedRow` can move the exit side
+/// (§6.15 item 5, review round 10), charge its region receipt with that
+/// classification's work when the burst's frame context allows one
+/// (`allow_region`), and consume the row. `replayLedger` makes the same
+/// three steps around its shared region receipt.
+pub fn consumeGlueCommittedRow(
+    self: *TraceState,
+    owner: *Trace,
+    e: trace_exec.LedgerEntry,
+    is_last: bool,
+    local: usize,
+    allow_region: bool,
+    dest: RegionDestination,
+) u32 {
+    const forward = TraceState.committedRoutes(owner, e.exit);
+    const key: ExitKey = .{ .trace_id = e.id, .exit_instr = e.exit };
+    const consumed = allow_region and self.accountRegionProfit(key, TraceState.committedRowWork(local, forward), dest);
+    return self.consumeCommittedRow(owner, e, is_last, local, forward, consumed);
 }
 
 /// Doc 89 D3: validate and account committed exit `exit_instr` of `owner`,

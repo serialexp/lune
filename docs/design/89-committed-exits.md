@@ -707,9 +707,17 @@ its old contract, so no trace ever mixes the two.
   rule (`trace_gate_test`: a forward-charged `.committed` firing and an
   `.exit_side` firing leave identical selection, legacy and region state
   at `local == 0` and `local > 0`, unqualified, qualified and regionless).
-  Still open from the accounting list: the per-consumer classification
-  at the `hotexit` and `tryside` boundaries, `replayLedger`, the glue
-  burst and silent emission.
+  The classification half: each `.committed` consumer (the direct one,
+  `replayLedger`, the glue burst through `consumeGlueCommittedRow`)
+  charges a cold firing and the `hotexit`-th one §6.7's way, the next
+  ones doc 56's, and a given-up exit's §6.7's again
+  (`interp_committed_test`, `expectConsumerClassifies`; mutation-checked
+  against a direct read after `noteTakenExit` and a ledger charge moved
+  after it). The `tryside`-th attempt's `local + 1` needs no test of its
+  own: both `.exit_side` consumers charge it without reading the state.
+  Still open from the accounting list: silent emission, and a
+  productive exit-side cycle through an own-record exit promoting to
+  silent.
 - [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
   committed loop-done leaves `loop_done_linked` for the exit side (Shape
   A glue included), and `.link` continuations are admitted in the same

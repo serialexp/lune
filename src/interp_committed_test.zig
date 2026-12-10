@@ -20,6 +20,8 @@ const trace_link = @import("trace_link.zig");
 const ArmKind = @import("trace.zig").ArmKind;
 const TraceCode = @import("trace_code.zig").TraceCode;
 const DeoptMode = @import("trace_snapshot.zig").DeoptMode;
+const trace_mod = @import("trace.zig");
+const trace_exec = @import("trace_exec.zig");
 const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
 
@@ -1016,3 +1018,121 @@ test "doc 89 §6.15: an own-record exit restores carried aliases alike on both p
     , "926960\t45150\t45150\n", .{ .committed_exits = true, .inspect = expectOwnRecordBothPaths });
 }
 
+
+/// Doc 89 §6.15 item 5 (review round 10): the consumers of a `.committed`
+/// firing. Each classifies the firing once (`committedRoutes`), before its
+/// own `noteTakenExit` can move the exit side, and charges that one answer.
+const CommittedConsumer = enum { direct, ledger, glue };
+
+/// A cold own-record exit of a committed trace: attachable, not a budget
+/// exit, still `.none`.
+fn coldOwnRecordExit(vm: *Vm) ?struct { t: *trace_mod.Trace, e: u32 } {
+    for (vm.trace.registry.cache.items) |t| {
+        if (t.code.deopt_mode != .committed) continue;
+        for (t.code.instrs, 0..) |ins, i| {
+            const e: u32 = @intCast(i);
+            if (!trace_ir.isSideExitGuardOp(ins.op) or t.code.isBudgetExit(e)) continue;
+            if (!trace_link.ownRecordExit(t, e) or t.exitSideAt(e) != .none) continue;
+            if (t.exit_counts[e] == trace_mod.Trace.EXIT_COUNT_DONE) continue;
+            return .{ .t = t, .e = e };
+        }
+    }
+    return null;
+}
+
+/// One `.committed` firing of exit `e` of `t` after `local` laps, through
+/// consumer `c`. True when it was charged doc 56's way (`local + 1`): with
+/// `min_useful` at `local + 1`, only that charge counts a hit. The firing
+/// must resume at the exit's own record.
+fn firedForward(vm: *Vm, c: CommittedConsumer, t: *trace_mod.Trace, e: u32, local: usize) !bool {
+    const ts = &vm.trace;
+    const snap = t.code.instrs[e].snap;
+    const p: u32 = @intCast(t.code.exit_snapshots[snap - 1].resume_pc);
+    const row: trace_exec.LedgerEntry = .{ .cum = local, .id = t.id, .exit = e, .reason = .committed, .kind = .committed, .outcome = .normal };
+    const min0 = ts.config.min_useful;
+    defer ts.config.min_useful = min0;
+    ts.config.min_useful = @intCast(local + 1);
+    const hits0 = t.hit_count;
+    const resumed: u32 = switch (c) {
+        .direct => ts.consumeCommittedExit(t, e, snap, local),
+        .glue => ts.consumeGlueCommittedRow(t, row, true, local, true, .deferred),
+        .ledger => blk: {
+            const rows = [_]trace_exec.LedgerEntry{row};
+            var lc: usize = 0;
+            var rpc: u32 = 999;
+            var hops: usize = 0;
+            switch (ts.replayLedger(&rows, t, t.code.anchor.pc, t.code.anchor.proto, &lc, &rpc, &hops, 8, .dispatcher_root, false, null)) {
+                .return_result => |r| {
+                    try testing.expectEqual(local, r.completed);
+                    break :blk r.resume_pc.?;
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        },
+    };
+    try testing.expectEqual(p, resumed);
+    return t.hit_count != hits0;
+}
+
+/// Drives one cold own-record exit through `c` across both boundaries:
+/// a cold firing and the `hotexit`-th (which wants the exit) charge
+/// §6.7's way, the next ones doc 56's, and a given-up exit's §6.7's again.
+fn expectConsumerClassifies(comptime c: CommittedConsumer) fn (*Vm, TraceMode) anyerror!void {
+    return struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+            const t = found.t;
+            const e = found.e;
+            const hot = vm.trace.config.hotexit;
+
+            t.exit_counts[e] = 0;
+            try testing.expect(!try firedForward(vm, c, t, e, 0));
+            try testing.expect(!try firedForward(vm, c, t, e, 2));
+            try testing.expectEqual(exit_attach.ExitSide.none, t.exitSideAt(e));
+
+            // The `hotexit`-th firing wants the exit while it is consumed;
+            // it was classified before, so it keeps §6.7's charge.
+            t.exit_counts[e] = hot - 1;
+            try testing.expect(!try firedForward(vm, c, t, e, 0));
+            try testing.expect(t.exitSideAt(e).materializes());
+            try testing.expect(try firedForward(vm, c, t, e, 0));
+            try testing.expect(try firedForward(vm, c, t, e, 2));
+            try testing.expect(t.exitSideAt(e).materializes());
+
+            // Given up (the give-up itself is pinned by the round-11
+            // tests): §6.7's charge again.
+            t.exit_side[e] = .gave_up;
+            try testing.expect(!try firedForward(vm, c, t, e, 0));
+            try testing.expect(!try firedForward(vm, c, t, e, 2));
+        }
+    }.inspect;
+}
+
+/// The carried-slot program above with exits kept cold (`hotexit` past
+/// the loop's firings), so the probe owns every transition.
+const cold_exit_src =
+    \\local s, c = 0, 0
+    \\for i = 1, 300 do
+    \\  c = c + i
+    \\  if i % 4 == 0 then
+    \\    c = 0
+    \\    s = s + 1
+    \\  else
+    \\    s = s + c
+    \\  end
+    \\end
+    \\print(s, c)
+;
+
+test "doc 89 §6.15 item 5: the direct consumer classifies a committed firing before it moves the exit side" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectConsumerClassifies(.direct) });
+}
+
+test "doc 89 §6.15 item 5: replayLedger classifies a committed row before it moves the exit side" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectConsumerClassifies(.ledger) });
+}
+
+test "doc 89 §6.15 item 5: the glue burst classifies a committed row before it moves the exit side" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectConsumerClassifies(.glue) });
+}

@@ -3422,6 +3422,7 @@ pub const TraceState = struct {
     pub const nativeCallCapturesNothing = trace_chain_mod.nativeCallCapturesNothing;
     pub const replayLedger = trace_chain_mod.replayLedger;
     pub const consumeCommittedRow = trace_chain_mod.consumeCommittedRow;
+    pub const consumeGlueCommittedRow = trace_chain_mod.consumeGlueCommittedRow;
     pub const consumeCommittedExit = trace_chain_mod.consumeCommittedExit;
     pub const notePeeledFirstSteadyExit = trace_chain_mod.notePeeledFirstSteadyExit;
     pub const replayLedgerSuffix = trace_chain_mod.replayLedgerSuffix;
