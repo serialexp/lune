@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1, 4b-2, 4c landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4c landed: glue links into committed loop roots)
+Last updated: 2026-12-10 (Phase 4c follow-ups: revived exits re-heat; committed exits arm at their record's pc)
 
 ## Implementation status
 
@@ -404,6 +404,26 @@ its old contract, so no trace ever mixes the two.
   off: −2.72% geomean; scimark-fft −1.2% (was +20.0%). Rows still above
   off: globals +13.0%, pcall_faults +2.6%. Switch off unchanged
   (+0.02%, process rows only).
+- [x] **Phase 4c follow-up — committed exits arm at their record's pc.**
+  globals_script's `reap` while exit (t1 e23 → pc 27) never armed its
+  glue with the switch on: entry replay arms it in `consumeEntryResult`'s
+  productive arm, but the committed arms armed only a numeric `for`'s
+  loop-done. `armAtCommittedResume` now arms at every committed exit what
+  tier 0 arms on reaching the record's pc: a numeric `for`'s post-loop
+  continuation, else a glue recording at a glue seed (a `while`/`repeat`
+  test whose continuation returns included) whose seed pc is the
+  record's pc. It runs on the direct committed arm, at both dispatcher
+  span ends (`resumeAfterCommittedSpan`) and at a glue burst's committed
+  end. An inline filter on the two memoised fact bits keeps the
+  per-exit cost off exits that seed nothing (euler14-bit's hot `break`
+  exit fires 300k times; an out-of-line call cost it +2.4%, the filter
+  +0.18%). Test: `interp_committed_test` (a committed while loop's exit
+  arms glue at its record's pc; fails with the non-numeric arm
+  disabled). Board, switch on against the 4c follow-up on: −0.54%
+  geomean; globals −11.9%, pcall_faults +0.9% (codegen placement: the
+  exit's executed arming path is the old one's, and moving dead code
+  moves the row by as much). Switch on against switch off: −3.2%
+  geomean; the only row above off is pcall_faults (+3.5%).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -413,8 +433,8 @@ its old contract, so no trace ever mixes the two.
 - [ ] **Phase 4 — linking parity for committed traces; switch on.**
   4a (merged snapshots), 4b-1 (arms into committed traces), 4b-2
   (committed loop-done linking) and 4c (glue into committed roots)
-  landed above. Next: the rows still above switch off (globals,
-  pcall_faults); a committed
+  landed above. Next: the row still above switch off
+  (pcall_faults); a committed
   parent's merged exits take the anchor-entry arms (sibling handoff,
   ordinary guard, region bridge) an entry-replay trace's exits take.
   What the anchor-entry arms gave committed traces comes back as P-entry

@@ -7956,11 +7956,7 @@ pub const Vm = struct {
             // Doc 89 Phase 4b: a silent burst that ended in a committed
             // root's exit; as the ledger branch below.
             if (result.exit_reason == .committed) {
-                wctx.dead.retire(&self.trace);
-                if (mode == .full and self.runFastPath()) {
-                    return .{ .switch_mode_at = pc };
-                }
-                return .{ .resume_tier0 = pc };
+                return self.resumeAfterCommittedSpan(mode, wctx, result, proto, @intCast(pc));
             }
             const armed_side = self.trace.consumeSideTraceWantAtResume(proto, @intCast(pc));
             const armed_cont = !armed_side and self.maybeArmContinuationAfterDispatcherBurst(result, proto, @intCast(pc));
@@ -8264,19 +8260,70 @@ pub const Vm = struct {
             self.trace.noteTakenExit(ct, result.exit_instr, done, route);
         }
         self.trace.onCommittedExitReceipt(ct, done, result.exit_instr, work);
-        if (trace.isLoopDoneGuardIndex(ct, result.exit_instr)) {
-            // Doc 89 §6.13 (Phase 4): a numeric `for` ran to completion and
-            // its record put the slab at the post-loop pc, which is where a
-            // continuation (or glue) recording begins: arm it there, as the
-            // entry-replay loop-done exit does after tier 0 replays the
-            // final trip (`consumeEntryResult`'s productive arm). The
-            // caller resumes there in `.full`, whose prologue starts it.
-            // Once that trace exists the page runs in link mode and the
-            // guard leaves through its linked branch instead.
-            self.trace.maybeArmContinuation(ct, result.exit_instr, proto);
-            if (self.trace.pending_exit_anchor == null) self.maybeArmGlueHere(ct, result.exit_instr, proto);
-        }
+        // The caller resumes at the record's pc in `.full` when this armed a
+        // recording, whose prologue starts it. For a numeric `for`, once
+        // that trace exists the page runs in link mode and the guard leaves
+        // through its linked branch instead.
+        self.armAtCommittedResume(ct, result.exit_instr, proto, @intCast(rec.resume_pc));
         return @intCast(rec.resume_pc);
+    }
+
+    /// Doc 89 §6.13 (Phase 4): exit `exit` of committed `owner` restored its
+    /// record and the slab is coherent at the record's resume pc `p`. Arm
+    /// what tier 0 arms on reaching that pc after an entry-replay exit
+    /// (`consumeEntryResult`'s productive arm): a numeric `for`'s post-loop
+    /// continuation, else a Shape A glue recording at a glue seed — a
+    /// numeric `for`'s loop-done, or a `while`/`repeat` test whose
+    /// continuation returns (`isGlueSeed`). A recording starts from the
+    /// slab as it stands, so glue arms only when its seed pc is `p`.
+    ///
+    /// Inline filter: this runs on every committed exit, and most exits
+    /// (a `break`, a type guard) seed neither — two memoised fact bits
+    /// decide that without a call frame.
+    inline fn armAtCommittedResume(self: *Vm, owner: *trace.Trace, exit: u32, proto: *const Proto, p: u32) void {
+        if (!owner.code.isNumericForLoopDoneGuard(exit) and !owner.code.isGlueSeed(exit)) return;
+        self.armAtCommittedResumeSlow(owner, exit, proto, p);
+    }
+
+    fn armAtCommittedResumeSlow(self: *Vm, owner: *trace.Trace, exit: u32, proto: *const Proto, p: u32) void {
+        const ts = &self.trace;
+        if (owner.code.anchor.proto != proto or exit >= owner.code.instrs.len) return;
+        if (trace.isLoopDoneGuardIndex(owner, exit)) ts.maybeArmContinuation(owner, exit, proto);
+        if (ts.pending_exit_anchor != null or !owner.code.isGlueSeed(exit)) return;
+        const seed_pc: ?u32 = if (owner.code.isNumericForLoopDoneGuard(exit))
+            trace.guardExitPc(owner.code.instrs[exit])
+        else
+            owner.code.exitResumePc(exit);
+        if (seed_pc != p) return;
+        self.maybeArmGlueHere(owner, exit, proto);
+    }
+
+    /// Doc 89 Phase 4b: a dispatcher span (ledger or silent suffix) ended
+    /// in a committed root's exit; its walk (`consumeCommittedRow`) left
+    /// the slab coherent at the record's pc `p`. Arm there what the direct
+    /// committed arm arms (`armAtCommittedResume`) and resume in `.full`
+    /// when that armed a recording, as the direct arm does.
+    fn resumeAfterCommittedSpan(
+        self: *Vm,
+        comptime mode: ExecMode,
+        wctx: *TrialWalkCtx,
+        result: trace_exec.ExecResult,
+        proto: *const Proto,
+        p: u32,
+    ) EntryDirective {
+        const ts = &self.trace;
+        std.debug.assert(result.ledger_len > 0);
+        const last = ts.ledger_scratch[result.ledger_len - 1];
+        std.debug.assert(last.kind == .committed);
+        const owner = ts.traceById(last.id) orelse @panic("committed span: last row owner did not resolve");
+        self.armAtCommittedResume(owner, last.exit, proto, p);
+        wctx.dead.retire(ts);
+        if (ts.pending_exit_anchor != null) {
+            if (mode == .fast) return .{ .switch_mode_at = p };
+            return .{ .resume_tier0 = p };
+        }
+        if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
+        return .{ .resume_tier0 = p };
     }
 
     fn consumeEntryResult(
@@ -8765,11 +8812,7 @@ pub const Vm = struct {
             // mid-iteration at its record's pc. Exactly the direct
             // committed arm's steering: no anchor-keyed arming.
             if (result.exit_reason == .committed) {
-                wctx.dead.retire(&self.trace);
-                if (mode == .full and self.runFastPath()) {
-                    return .{ .switch_mode_at = pc };
-                }
-                return .{ .resume_tier0 = pc };
+                return self.resumeAfterCommittedSpan(mode, wctx, result, proto, @intCast(pc));
             }
             // Side-trace precision: if this burst's terminal
             // crossed the hotguard threshold, arm the recording
@@ -10391,6 +10434,11 @@ pub const Vm = struct {
                 if (last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
                     if (std.debug.runtime_safety) std.debug.assert(trace.guardExitPc(last_owner.code.instrs[last.exit]) == p);
                     self.armGlueAfterLoopDone(last_owner, last.exit, p, safe_to_arm);
+                } else if (self.depth >= 2) {
+                    // A `while`/`repeat` test whose continuation returns:
+                    // record its glue here. Once committed, the glue
+                    // revives the exit's exit-side route, which links it.
+                    self.armAtCommittedResume(last_owner, last.exit, last_owner.code.anchor.proto, p);
                 }
                 return .{ .resume_frame_motion = p };
             },

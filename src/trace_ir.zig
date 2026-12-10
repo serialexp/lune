@@ -1174,7 +1174,7 @@ pub const IrInstr = struct {
 /// target), NOT the source-opcode index — for the latter use `guardSourcePc`.
 /// Returns the PC for the six PC-carrying guards (which may legitimately be 0);
 /// callers treat 0 as "no usable PC" since no loop-body guard sits at PC 0.
-pub fn guardExitPc(ins: IrInstr) ?u32 {
+pub inline fn guardExitPc(ins: IrInstr) ?u32 {
     return switch (ins.op) {
         .guard_int, .guard_float, .guard_number, .guard_true, .guard_false, .int_of_float, .alen => @intCast(ins.aux),
         .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool => @intCast(ins.aux),

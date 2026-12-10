@@ -1167,7 +1167,7 @@ pub const TraceCode = struct {
     /// Doc 87 Phase 1: can guard `idx` seed a Shape A glue recording at its
     /// post-loop exit pc — a numeric `for` loop-done guard with NO enclosing
     /// back-edge in this proto whose post-loop code can reach a `ret`?
-    pub fn isGlueSeed(self: *const TraceCode, idx: usize) bool {
+    pub inline fn isGlueSeed(self: *const TraceCode, idx: usize) bool {
         if (!self.exit_facts_built) return !self.computeContinuationSeed(idx) and self.computeGlueSeed(idx);
         return idx < self.exit_facts.len and self.exit_facts[idx].glue_seed;
     }

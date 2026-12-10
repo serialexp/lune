@@ -636,6 +636,142 @@ test "doc 89 §6.13 (Phase 4): a glue burst that ends in a committed root's exit
     , "179993479\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
 
+test "doc 89 §6.13 (Phase 4): a committed while loop's exit arms glue at its record's pc" {
+    // bench/globals_script's `reap`: its `while` test exit is a glue seed
+    // (the continuation returns to `tick`). The first glue recordings at
+    // the exit abort and its exit-side route gives up; with entry replay
+    // every later firing re-armed the glue as tier 0 replayed to the
+    // post-loop pc, until one committed and revived the route. A
+    // committed exit lands at that pc itself, and none of its consumers
+    // armed glue there, so `reap`'s exit never linked again (+13% on the
+    // row against switch off).
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            var reap_glue = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.isGlue() and std.mem.eql(u8, t.code.anchor.proto.name, "reap")) reap_glue = true;
+            }
+            testing.expect(reap_glue and vm.trace.committed_exits > 0) catch |e| {
+                std.debug.print("glue recordings={d} committed exits={d}\n", .{ vm.trace.glue_stats.recordings, vm.trace.committed_exits });
+                return e;
+            };
+        }
+    };
+    try expectProgramTuned(
+        \\TICKS = 1000
+        \\WIDTH = 640
+        \\HEIGHT = 480
+        \\MAX_ENTITIES = 48
+        \\PROBES = 6
+        \\REACH = 24
+        \\
+        \\seed = 42
+        \\frame = 0
+        \\spawned = 0
+        \\removed = 0
+        \\bounces = 0
+        \\hits = 0
+        \\score = 0
+        \\entities = {}
+        \\
+        \\function rand(n)
+        \\    seed = (seed * 16807) % 2147483647
+        \\    return seed % n
+        \\end
+        \\
+        \\function spawn()
+        \\    entities[#entities + 1] = {
+        \\        x = rand(WIDTH),
+        \\        y = rand(HEIGHT),
+        \\        dx = rand(9) - 4,
+        \\        dy = rand(9) - 4,
+        \\        hp = 2 + rand(4),
+        \\    }
+        \\    spawned = spawned + 1
+        \\end
+        \\
+        \\function clamp(v, lo, hi)
+        \\    return math.max(lo, math.min(hi, v))
+        \\end
+        \\
+        \\function bounce(e)
+        \\    bounces = bounces + 1
+        \\    e.hp = e.hp - 1
+        \\end
+        \\
+        \\function move(e)
+        \\    e.x = e.x + e.dx
+        \\    e.y = e.y + e.dy
+        \\    if e.x < 0 or e.x >= WIDTH then
+        \\        e.dx = -e.dx
+        \\        e.x = clamp(e.x, 0, WIDTH - 1)
+        \\        bounce(e)
+        \\    end
+        \\    if e.y < 0 or e.y >= HEIGHT then
+        \\        e.dy = -e.dy
+        \\        e.y = clamp(e.y, 0, HEIGHT - 1)
+        \\        bounce(e)
+        \\    end
+        \\end
+        \\
+        \\function near(a, b)
+        \\    return math.abs(a.x - b.x) + math.abs(a.y - b.y) < REACH
+        \\end
+        \\
+        \\function collide()
+        \\    local n = #entities
+        \\    if n < 2 then
+        \\        return
+        \\    end
+        \\    for _ = 1, PROBES do
+        \\        local a = entities[rand(n) + 1]
+        \\        local b = entities[rand(n) + 1]
+        \\        if a ~= b and near(a, b) then
+        \\            hits = hits + 1
+        \\            a.hp = a.hp - 1
+        \\            score = (score + frame * 7 + math.floor(a.x / 3)) % 1000000007
+        \\        end
+        \\    end
+        \\end
+        \\
+        \\function reap()
+        \\    local i = 1
+        \\    while i <= #entities do
+        \\        if entities[i].hp <= 0 then
+        \\            entities[i] = entities[#entities]
+        \\            entities[#entities] = nil
+        \\            removed = removed + 1
+        \\        else
+        \\            i = i + 1
+        \\        end
+        \\    end
+        \\end
+        \\
+        \\function tick()
+        \\    frame = frame + 1
+        \\    if #entities < MAX_ENTITIES and rand(3) == 0 then
+        \\        spawn()
+        \\    end
+        \\    for i = 1, #entities do
+        \\        move(entities[i])
+        \\    end
+        \\    collide()
+        \\    reap()
+        \\end
+        \\
+        \\for _ = 1, TICKS do
+        \\    tick()
+        \\end
+        \\
+        \\local pos = 0
+        \\for i = 1, #entities do
+        \\    pos = (pos + entities[i].x * 31 + entities[i].y) % 1000000007
+        \\end
+        \\print(frame, spawned, removed, bounces, hits, score, pos)
+    , "1000\t157\t110\t387\t25\t81070\t496628\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
+
 test "doc 89: with the switch off no trace is committed and no exit names a record" {
     const Inspect = struct {
         fn run(vm: *Vm, _: TraceMode) !void {
