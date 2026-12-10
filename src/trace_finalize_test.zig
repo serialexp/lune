@@ -53,6 +53,10 @@ const Scratch = struct {
         inline for (.{ "instrs", "consts", "entry_slots", "input_seeds", "exit_prov", "rec_path", "pending_stores", "lane_pins", "exit_snap_by_ord", "src_by_ord", "host_sites" }) |field|
             @field(self, field).deinit(gpa);
     }
+
+    /// finalize's jitdbg probes (`-Djit-debug`, doc 89 Phase 5's
+    /// own-effect census); the fixture prints nothing.
+    pub fn dbg(_: *const Scratch, comptime _: []const u8, _: anytype) void {}
 };
 
 test "finalize owns code independently and excludes synthetic fingerprint slots" {
