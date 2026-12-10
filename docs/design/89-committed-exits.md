@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7 and the Phase 8 groundwork landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 8 groundwork landed; `.link` continuations wait on §6.15)
+Last updated: 2026-12-10 (§6.15 amendment approved, review rounds 6–9; increment 1 next)
 
 ## Implementation status
 
@@ -653,12 +653,15 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Phase 8 — continuation exits without sibling handoff (§6.15).**
-  Converting `.link` continuations (`commitShapeRefusal` admitting
-  `.link`) costs scimark-fft 4.85× instructions: exits that entry replay
-  hands to a same-anchor sibling reach no child once committed. Needs a
-  design amendment, reviewed by Codex and Antigravity, before the
-  conversion lands.
+- [ ] **Phase 8 — continuation exits without sibling handoff (§6.15),
+  increment 1.** Committed own-record exits on doc 56's exit side:
+  `exitSideSnapIdx`, attachability from the own record, lifecycle for
+  raw-header roots, hotness from every route with attempt-only give-up,
+  serve-then-record at every consumer, the committed accounting rule for
+  exit-side rows; then admit `.link` continuations. Design approved
+  (review rounds 6–9, §12).
+- [ ] **Phase 8 — §6.15 increment 2.** The committed loop-done leaves
+  `loop_done_linked` for the exit side (Shape A glue included).
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -1396,8 +1399,344 @@ pc, and that needs:
   +16% instructions, by making attachable header exits that tier 0
   served well. The narrowing is for these shapes only.
 
-The amendment's design goes through review before `.link` continuations
-convert.
+**Proposed design (for review, 2026-12-10).** The trace dump of
+scimark-fft (`--dump-traces`, 20 cycles; the bytecode does not depend
+on the count) names the actors. Two `.link` continuations sit at the
+`for a` loop's `for_loop` (`:97`). One recorded the test with the loop
+ending: it links to the outer `repeat` body's first loop (`-> 15`), and
+its exit (`%010 guard_false`) is "loop again". The other recorded it
+with the loop continuing: it runs the body `:52..` to the inner loop's
+`for_prep` and links to the inner root (`-> 71`), and its exit is the
+loop ending. `:51` is the `for a` loop's `for_prep`, with a continuation
+of its own; `:52` is the header, and nothing is anchored there. Under
+entry replay each continuation's test exit resumes at `:97` and hands
+off to the other. Committed, the "loop again" exit restores its `post`
+record at `:52`.
+
+A first draft generalised the committed loop-done link
+(`loop_done_linked`) to both polarities of a numeric `for` test. Review
+round 6 rejected it (§12): that branch runs only in legacy linked mode,
+and its ledger, silent and cursor accounting assume a loop root that
+completed an iteration. The design below is the one both reviewers
+proposed.
+
+**One route for committed exits: doc 56's exit side, from the exit's
+own record.** A committed exit that restores its own record
+(`exitRestoresRecord`) already leaves the slab coherent at that
+record's pc. Doc 56's exit-side route (wanted → record a continuation
+at `P` → bind → adapter in the slot) already serves `.link` and
+`.loop` parents, and takes its adapter in every native entry mode
+(nativegen ~3373; it does not depend on `linked_loop_done`). It selects
+`.link` continuations and loop roots at `P` (`exitSideTarget`,
+`exitSideRoot`). What it lacks on a committed page is to read the
+exit's own record instead of the boundary record at `B`. That is the
+deferred Phase 4 item "committed-page adapters read the exit's own
+record", which becomes this amendment's core.
+
+1. **One accessor.** `TraceCode.exitSideSnapIdx(gi)`:
+   - On a committed page, for a side-exit instruction
+     (`trace_ir.isSideExitInstr`, the gate `exitSnapIdx` has, which
+     keeps out `guard_gc` and fallible helpers) that restores its own
+     record, it returns `ins.snap`, bounds-checked.
+   - Otherwise it returns `exitSnapIdx(gi)`, the ordinal record, as
+     today.
+
+   A merged exit (`snap == 0`) keeps the ordinal record and its current
+   doc 56 eligibility, and gains no own-record admission.
+
+   Readers that switch to it are the ones that restore or describe an
+   attachable exit's state:
+   - the adapter builder (`nativegen_adapter.build`);
+   - the tier-1a materializer (`irinterp` ~204);
+   - adapter liveness (`nativegen_alloc` ~810);
+   - the snapshot-write probe (`trace.zig` ~4824);
+   - the `--jit-stats` exit census (`trace.zig` ~5421, ~5438);
+   - `trace_link` ~3988.
+
+   Readers that stay on `exitSnapIdx`:
+   - `--dump-traces` (`trace.zig` ~5155), which prints the own record
+     already;
+   - `bridgeMatchesExitSnapshot` (`trace_code` ~1339), which is
+     entry-replay only.
+
+   `exitResumePc` keeps its single source, the commit-time fact. The
+   fact's resolver (`attachWith`) and the uncached fallback
+   (`exit_attach.resumePc`, used when facts are not built) both resolve
+   through the same own-record path, so they never disagree. Today an
+   attachable committed exit already resumes at the same effective pc
+   either way: `irinterp` ~2063 asserts the own record's pc equals `P`.
+   The records themselves differ: a branch exit's own record is a `post`
+   record at the successor that shares the boundary record's slot vector
+   (`retargetBranchExit`, trace_recorder ~5420). The adapter today
+   decides carried homes from the ordinal record's pc
+   (`carriedHomeRow`'s `liveIn(rec.resume_pc, …)`). The page's restore
+   and liveness decide them from `ins.snap`. That is a latent mismatch
+   when a carried slot is live at `B` and dead at `P`, and switching the
+   adapter to the accessor removes it. A test pins state equivalence
+   (below), not just the pc.
+2. **Attachability from the own record** (`attachWith` on a committed
+   page, for an exit that restores its own record): `P` is the record's
+   resume pc.
+
+   Some rules are settled by the record or by commit eligibility
+   (`commitEligibleWith`, trace_exit_attach ~760), and no longer apply:
+   - rule 4 (`B` mismatch);
+   - rule 5 (branch fix-up: the `post` record names the successor);
+   - rules 6 and 7: an own effect refuses the commit, and the adapter
+     applies `appliesAtExit`'s sunk stores exactly as `restoreExit` does
+     until Phase 10.
+
+   These rules stay:
+   - rule 1 (shape; a peeled trace stays out, doc 56 finding 5);
+   - rule 2 (a snapshot);
+   - rule 3's complete-provenance check, `inlined` (depth 0, the anchor
+     proto) and `loop_test_copy`;
+   - rule 9 (multret);
+   - the back-edge reach from `P` (`no_back_edge`).
+
+   Changed:
+   - **rule 3's `loop_done` refusal** applies in increment 1 only to the
+     polarity the committed loop-done link serves: the `guard_true`
+     numeric `for` test of a loop-anchored trace
+     (`committedLoopDoneLinked`).
+   - **rule 8** (`resume_header`) admits a header `P` only for a
+     `for_loop`-sourced test exit whose `post` record resumes at its
+     loop's header (the loop-continuing polarity), and only when `P` is
+     not the parent's own anchor. A loop root is never its own parent's
+     child (`exitSideTarget`), so such an exit could only cycle through
+     wanted, record and give up. Everything else at a header stays
+     refused. That includes a branch's `post` record at a loop header:
+     every `branch_cond` exit is `post` (`retargetBranchExit`), and
+     narrowing rule 8 for those cost nsieve-bit-fp +16% (measured
+     above). The admitted shape is the one tier 0 serves badly: resuming
+     at the header, it runs a whole body before any back-edge offers a
+     trace (fft's 1.0M bodies).
+3. **Targets and selection are doc 56's.** At a header `P`,
+   `exitSideTarget` accepts a `.link` continuation anchored at `P`, or a
+   loop root at `P`: anchored at `P` or behind a marker there, not the
+   parent's own anchor, not peeled, not precise. `exitSideRoot` ranks
+   roots (most hits, then lowest id) and offers them before
+   continuations (doc 64 §9). `driveChain(.at_resume_pc)` walks the
+   continuations.
+
+   A continuation recorded at fft's `:52` records the body to the inner
+   `for_prep`, and `recForPrepLink` closes it with `.link -> 71`. That
+   is the trace the sibling handoff ran, now reached from the exit, and
+   it is LuaJIT's side trace from the `FORL` exit's snapshot. Recording
+   on demand is doc 56's: `maybeArmExitSide` records at `P` while the
+   anchor has room (`max_traces_per_anchor`). `maybeArmContinuation` is
+   not involved, so its `completed > 0` gate, its `guard_true`-only seed
+   and its "any trace here" suppression do not apply.
+
+   **Lifecycle matches selection.** Revival and retargeting
+   (`servedResumePc`, `reviveExitSideAt`, trace_link ~1095, ~1162) must
+   recognise every shape `exitSideTarget` accepts. Today they see a root
+   only behind a `.loop` marker. They also take `anchor.pc == served_pc`
+   as proof the newcomer is a continuation, which a root anchored at `P`
+   breaks. A root that commits at `P` after an exit bound a continuation
+   there, or after it gave up, revives or retargets that exit like any
+   other target. Matching asks `exitSideTarget` for each waiting exit
+   rather than comparing one served pc. A root behind a marker at
+   `pc - 1` serves exits waiting at either pc. Retargeting disarms only
+   `.link` continuations, never another root at `P`.
+4. **Hotness from every route, give-up only from attempts.** Today:
+   - one counter (`exit_counts`) both heats an exit and, at
+     `hotexit + tryside`, gives a wanted exit up (`routeExitSide`);
+   - chain and burst firings pass `.legacy`, which skips the exit-side
+     route;
+   - `consumeCommittedRow` passes `.native_direct` for ledger firings
+     even inside a seed span or burst, where `exit_side_ok == 0` and no
+     adapter can run (trace_chain ~1886; compare
+     `dispatcherTerminalRoute` ~3920).
+
+   A continuation is mostly reached inside a chain or burst (fft's
+   `:97` continuation is entered from the inner root's linked
+   loop-done), so its exit would never become wanted. If indirect
+   firings went on advancing the shared counter, the first direct firing
+   after them would give the exit up at once.
+
+   For a committed exit that restores its own record:
+   - **Origin.** Every consumer passes the firing's true origin: an
+     *attempt* when the firing could take the adapter (a native run with
+     `exit_side_ok`, or the tier-1a direct route), otherwise *indirect*.
+     The chain result and the ledger terminal carry it (`ChainResult`
+     gains the committed terminal: owner, exit, resume pc, origin).
+   - **Two counters.** Hotness (`exit_counts`) counts every firing and
+     moves `.none → .wanted` at `hotexit`, publishing the adapter. A
+     separate per-exit attempt count, advanced only by attempts while
+     `.wanted`, gives up at `tryside`. Indirect firings never strike. A
+     committed exit resumes at `P` on every route, so a doc 56
+     materializing firing is not needed for the recording at `P`.
+   - **One resume action: serve, then record.** The restored state at
+     `P` goes through doc 56's target selection before anything is
+     recorded, as the materialized direct route does today
+     (`Vm.routeExitSide`, interp ~7814–7879). That means: offer a root at
+     `P` (entered as below), then try the continuations at `P`
+     (`driveChain(.at_resume_pc)`), and bind the one that serves. Only
+     when none serves does a `.wanted` exit request a recording at `P`
+     (`maybeArmExitSide`, with the frame's base). It reuses the
+     restored state and the firing's one charge: nothing restores or
+     charges twice. Otherwise a wanted exit whose anchor is full of
+     fitting children would ask to record, be refused, and never be
+     served, and indirect firings would never end that by giving up.
+     `armAtCommittedResume` becomes this action, and every consumer
+     calls it: direct, chained, burst, silent drain, the glue burst
+     (whose `depth >= 2` guard moves inside the glue arm, so a burst
+     returning to the top frame still serves its exit), and the three
+     native `driveChain` returns that resume tier 0 directly today
+     (interp ~9034, ~9116, ~9201). Each switches to `.full` when the
+     action armed a recording.
+   - **A root at a raw header is entered, not just bound.** Behind a
+     `.loop` marker, resuming tier 0 at `P` reaches the marker, which
+     offers the root. A numeric `for` header has no such operation: the
+     root is offered at its `for_loop` and `for_prep`, not at the body
+     (trace_link ~3619, interp ~11887). Resuming tier 0 at `:52`
+     therefore bypasses it, which is the very gap this section closes.
+     So the action enters a selected root at a raw-header `P` directly,
+     on both tiers. Natively, the bound adapter jumps into it, and the
+     first firing enters through the dispatcher's root entry, whose
+     contract (slab coherent at the anchor) the restored state meets.
+     Tier 1a executes it through the same dispatcher entry. The marker
+     shape keeps resuming at `P`.
+   - **Counter lifecycle.** The attempt count resets wherever
+     `exit_counts` and `exit_side_misses` do: bind (`bindExitSide`),
+     give-up (`routeExitSide`, `noteExitSideChain`) and revival
+     (`reviveExitSide`).
+
+   `noteExitSideChain`'s misfit count for attached exits takes the same
+   origin, so an indirect misfit does not strike either. This replaces
+   the groundwork's blanket `ExitRoute.legacy` for these exits.
+5. **Accounting: one rule per firing, whatever served it.** A `.committed`
+   row with `local == 0` credits no region work (trace_chain ~2262); an
+   `.exit_side` row credits one (~2268, and silent emission
+   independently, nativegen_emit ~2076). Publishing an adapter must not
+   change the evidence the same committed firing produces. An
+   `.exit_side` row of a committed own-record exit is charged by the
+   committed rule: §6.7's progress, `completed` and the exit's `work`.
+   One helper serves replay, the reporting ledger, the direct
+   `.exit_side` consumer (interp ~7749), the glue burst's `.exit_side` arm
+   (~10396) and silent emission. In silent emission, a committed
+   own-record `.exit_side` row with `local == 0` and no work advances the
+   barren run (`cur_zero_run`, unless `barren_exempt`) instead of
+   resetting it as an entry-replay `.exit_side` row does (nativegen_emit
+   ~2076). A test compares the same exit's charges before and after its
+   adapter is published.
+6. **Native chain calls still need the committed consumer.** Native
+   chain candidates run with `exit_side_ok == 0` (`runCapturingLedger`,
+   nativegen_artifact ~964), so a chained committed continuation still
+   returns through its generic restore. The groundwork's native
+   committed `.link` candidate consumer (trace_chain ~628) and the
+   committed `.link_terminal` arm (§6.13) are live once `.link`
+   continuations commit. They stay, with tests.
+7. **Shape (a), the own-anchor exit, stays on this route.** Doc 56 binds
+   it to the continuation itself (`P` = its anchor, a `.link` at `P`).
+   Measured best: nsieve-bit-fp +1.8% instructions. The remaining cost
+   is one ledger row per hop in a region that fails owner election: doc
+   47 Increment B (Rule Z-8, layer 2), not an arming gap.
+8. **Increment 2: the committed loop-done leaves `loop_done_linked`.**
+   With items 1 to 7 in place, a committed `guard_true` loop-done exit
+   has two linkers: `loop_done_linked`, which runs only in legacy linked
+   mode, and the exit side at its post-loop `P`. Increment 2 moves
+   committed pages onto the exit side:
+   - rule 3 admits that polarity;
+   - Shape A glue: `isGlueAttachableLoopExit` admits a committed
+     `for_loop` loop-done exit whose post-loop pc reaches a `ret` with no
+     enclosing back-edge. Today it refuses `for_loop` (trace_exit_attach
+     ~406). The glue binding and arm (`armGlueLoopDoneLink`) move to the
+     exit side's glue target;
+   - the committed loop-done hotness exclusions go (`isLoopDoneGuardIndex`
+     in `consumeCommittedRow` ~1886 and `consumeCommittedExit` ~1927),
+     so the exit can become wanted;
+   - the committed half of `loop_done_linked` is deleted:
+     `committedLoopDoneLinked`, the §6.13 arm, `armAtCommittedResumeSlow`'s
+     loop-done arm, `chainAtCommittedLoopDone` (interp ~8263), the glue
+     burst's committed arm (~10497), and the committed cases in
+     `trace_regionops` ~142 and replay;
+   - entry-replay pages keep `loop_done_linked` until Phase 11 deletes it;
+   - the `link_terminal` writeback (§6.13) is a different mechanism and
+     stays.
+
+**Increments.** Each is measured and committed alone:
+
+1. Items 1 to 7, then admit `.link` continuations.
+2. Item 8.
+
+**Acceptance.**
+- Both increments:
+  - `just test`;
+  - hashgate 210/210 on Release and Debug;
+  - no board row more than +2% instructions against the same tree
+    before the increment, unless explained in the Done bullet. An
+    unexplained row blocks the increment;
+  - the board geomean not worse;
+  - code size and compile time per row within §8's budgets.
+- Increment 1:
+  - `.link` continuations admitted;
+  - scimark-fft and nsieve-bit-fp within 2% instructions of the same
+    tree with admission off;
+  - scimark-fft's `--jit-stats` native residency no lower than with
+    admission off.
+- Increment 2:
+  - nsieve, scimark-lu, resident_alternate and the other Phase 4b rows
+    the committed loop-done link fixed: no worse than increment 1;
+  - globals_script and the glue rows (doc 87): no worse;
+  - no committed page arms `loop_done_linked` (a debug assert in
+    `armNativeLink`).
+
+**Tests, increment 1.**
+- `trace_exit_attach_test` (the facts):
+  - a `for_loop` continuing `post` header record attaches;
+  - a boundary header record refuses, and so does a branch's `post`
+    record at a loop header, including the trace's own;
+  - the `guard_true` loop-done refusal holds;
+  - `inlined` and `loop_test_copy` refuse;
+  - a merged exit keeps its ordinal eligibility and gains no own-record
+    admission;
+  - an attachable committed exit keeps its `P`;
+  - the uncached `resumePc` agrees with the facts.
+- State equivalence: for each attachable committed exit of a set of
+  programs, the adapter's restored state equals `restoreExit`'s. The
+  set includes branch exits with a carried slot live at `B` and dead at
+  `P`, spills, slab copies and carried aliases. Both `for` polarities
+  check `R[a]` and `R[a+3]`, over ascending, descending and float-step
+  loops.
+- `interp_committed_test` (the route):
+  - a continuation's "loop again" exit becomes wanted when reached only
+    inside a burst or chain, records a continuation at the header,
+    binds it and runs it natively;
+  - indirect firings never give it up, and one direct firing after many
+    indirect ones does not either;
+  - a root at the header is preferred over a continuation, and it runs:
+    on tier 1a and natively, the root executes the body; binding and
+    route counters alone do not pass;
+  - an exit reached only indirectly, whose anchor is full of fitting
+    children, is served by a cached child without another recording;
+  - a root committing after a continuation is bound, and after the exit
+    gave up, revives or retargets it;
+  - no sibling handoff is taken;
+  - the native chain consumer serves a chained committed continuation.
+- Accounting: the same exit's region work and barren-run state before
+  and after adapter publication are equal.
+- Failure paths:
+  - the bound child's prologue fails or its seed declines, and the slab
+    stays coherent at `P` with the right GC mask;
+  - a silent prefix ends in the exit;
+  - a ledger-cap yield;
+  - retiring either end (`resetLinksTouching`, set demotion) falls back
+    to restore;
+  - replacement at the same `P`.
+- Parity: tier 1a against native (the hashgate legs), `gc_stress`, and
+  execution-log replay of a run that binds such an exit.
+
+**Tests, increment 2.**
+- A committed loop-done reaches:
+  - a `.link` continuation through the exit side;
+  - a Shape A glue trace through the exit side;
+  - neither through `loop_done_linked`.
+- The opposite-polarity sibling's loop-ending exit takes the same route.
+- A numeric helper loop returning through glue.
+- Mixed entry-replay and committed chains.
+- A promoted silent cycle through the new edge.
 
 ## 7. Stores (D3)
 
@@ -1655,3 +1994,58 @@ in `tropt` must gate snapshot rooting as well, not only `hoist[i]`
 
 Codex confirmed the round-4 finding resolved and found nothing new.
 With Antigravity's round-4 APPROVE, the design is approved by both.
+
+### Round 6 (2026-12-10, §6.15 first draft): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+The first draft generalised `loop_done_linked` to both polarities of a
+numeric `for` test. Both reviewers found the same blockers and proposed
+the same alternative: one committed route, doc 56's exit side reading
+the exit's own record. §6.15 was redrafted on that basis.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | The linked loop-done branch runs only when `linked_loop_done != 0`; `ordinary_entry` clears it, so a continuation's new branch never runs, and dropping the gate sends unarmed exits down a linked row (Codex, Antigravity, blocker) | Accepted: the draft's branch is dropped; the exit-side adapter sits in the exit's own slot and is taken in every entry mode |
+| 2 | Ledger replay panics on a `.link` owner and on a `.loop` successor; region work, `linked_completed`, hops and silent `loop_done_count` would credit completions the exit did not make (Codex, Antigravity, blocker) | Accepted: the exit side has its own row kind and accounting; `loop_done_linked` is untouched in increment 1 and leaves committed pages in increment 2 |
+| 3 | A root successor corrupts the chain cursor (`cursor.cont`, `link_pc`) and its prologue-fail fallback pc (Codex, blocker) | Accepted by the same move: exit-side targets are entered through the adapter, which the route already supports for roots |
+| 4 | Recording on demand is unreachable: `completed > 0`, the `guard_true`-only seed, and chain or burst exits never reaching the resume arm (Codex, Antigravity, major/blocker) | Accepted: recording goes through `maybeArmExitSide`; every route charges hotness for a committed own-record exit (§6.15 item 3) |
+| 5 | No shared selector for a root and a continuation at one `P`; `resolveLoopDoneCont` and `.at_resume_pc` filter roots (Codex, Antigravity, major) | Accepted: `exitSideTarget`/`exitSideRoot` are the one matcher, roots offered first as doc 64 §9 already orders them |
+| 6 | Many `guardExitPc` readers beyond the three named (Codex, Antigravity, major) | Accepted: nothing reads `guardExitPc` for the new exits; the record pc reaches consumers through `exitResumePc` and `exitSideSnapIdx`, whose readers §6.15 item 1 lists |
+| 7 | The draft conflated `.link` terminals with `anchorKind` (Codex, Antigravity, minor/major) | Accepted: the redraft does not touch `anchorKind` gates |
+| 8 | Acceptance misses failure paths, lifecycle, values, parity, per-row ceilings and residency (Codex, Antigravity, major/minor) | Accepted: §6.15's acceptance and tests list them |
+| 9 | Two P-entry linkers on committed pages is narrower than LuaJIT's one side-trace route (Antigravity, major; Codex, the same as its closing recommendation) | Accepted: increment 2 moves the committed loop-done onto the exit side |
+
+### Round 7 (2026-12-10, §6.15 redraft): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Both confirmed the redraft's direction and that round 6's mode, cursor
+and `anchorKind` findings are resolved. Their new findings overlapped;
+all were accepted and folded into §6.15.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | `exitSideSnapIdx` must keep `isSideExitInstr` and bounds, or `guard_gc` and fallible helpers join (Antigravity, major) | Accepted, item 1 |
+| 2 | Rule 8 gated on `post` alone admits every branch exit at a header (all branch records are `post`), own header included (Antigravity, major) | Accepted: `for_loop` continuing polarity only, `P` not the own anchor (item 2) |
+| 3 | One shared counter both heats and gives up; indirect firings would exhaust it; `consumeCommittedRow` mislabels burst firings `.native_direct`; native `driveChain` returns bypass the resume arm; `noteExitSideChain` misfits take no route (Codex, Antigravity, major) | Accepted: true origin, two counters, one resume action at every consumer (item 4) |
+| 4 | Native chain calls run with `exit_side_ok == 0`, so the committed chain consumer and committed `.link_terminal` arm are needed, not dead (Codex, major) | Accepted, item 6 |
+| 5 | Revival and retargeting do not recognise a root anchored at `P` (Codex, major) | Accepted, item 3's lifecycle paragraph |
+| 6 | `.committed` and `.exit_side` rows credit region work differently for the same firing (Codex, major) | Accepted: the committed rule for both, one helper (item 5) |
+| 7 | Increment 2 loses numeric-`for` Shape A glue, keeps two hotness exclusions, misses several sites, and has no acceptance or tests (Codex, Antigravity, major) | Accepted, item 8 and its acceptance and tests |
+| 8 | The record-agreement claim is about the pc only; branch own records differ in metadata, and the adapter's carried-home decision reads the ordinal record's pc (Codex, Antigravity, minor) | Accepted: reworded, the latent mismatch named, and a state-equivalence test added |
+| 9 | Test list: the loop-ending sibling belongs to increment 2; a merged exit keeps ordinal eligibility; add failure-path, GC-stress, replay and indirect-heating tests; reader-list nits; the uncached `resumePc` path (Codex, Antigravity, minor) | Accepted, the tests lists and item 1 |
+
+### Round 8 (2026-12-10): Antigravity APPROVE, Codex CHANGES REQUESTED
+
+Both confirmed every round-7 finding resolved.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | The resume action requests a recording without first serving an existing target; a full anchor of fitting children then starves an indirectly reached exit forever (Codex, major) | Accepted: serve, then record (item 4), with a test |
+| 2 | A root anchored at a raw numeric `for` header is bound but never entered: tier 0 resuming at the body bypasses its `for_loop`/`for_prep` offers, and `.at_resume_pc` excludes roots (Codex, major) | Accepted: the action enters it directly on both tiers (item 4); the test asserts it runs |
+| 3 | The glue burst's `depth >= 2` guard would skip the new action at the top frame (Antigravity, minor) | Accepted, item 4 |
+| 4 | Silent emission's barren run and the direct and glue-burst `.exit_side` sites must share the committed rule (Antigravity, minor) | Accepted, item 5 |
+| 5 | Revival matching for a marker root at `pc - 1`; retargeting must not disarm a root (Antigravity, minor) | Accepted, item 3 |
+| 6 | Reset the attempt count with the other counters (Codex, Antigravity, minor) | Accepted, item 4 |
+
+### Round 9 (2026-12-10): Codex APPROVE
+
+Codex confirmed both round-8 majors resolved and found nothing new. With
+Antigravity's round-8 APPROVE, §6.15 is approved by both.
