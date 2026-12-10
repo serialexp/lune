@@ -174,6 +174,13 @@ const LoopDone = struct {
     fn declined(vm: *Vm, mode: util.TraceMode) anyerror!void {
         if (mode == .record_execute_native) try testing.expectEqual(@as(u64, 0), vm.trace.native_loopdone_link_fused);
     }
+
+    /// Doc 89: a committed loop-done restores its record, which writes the
+    /// dead slot whenever the proto is not maskable, so it links whatever
+    /// the proto (under `gc_stress` nothing links).
+    fn linkedCommitted(vm: *Vm, mode: util.TraceMode) anyerror!void {
+        if (mode == .record_execute_native and !vm.heap.gc_stress) try testing.expect(vm.trace.native_loopdone_link_fused > 0);
+    }
 };
 
 // The CLI's recording threshold: at the harness default the inner loop's
@@ -185,7 +192,11 @@ test "doc 61 §8: a linked numeric-for whose body leaves a dead string agrees in
 }
 
 test "doc 61 §8: the same linked numeric-for over a non-maskable proto declines the flush and agrees" {
-    try expectProgramByGc(linkedForSource("unmask(f)\n"), "2040\ntable: 0x14ba\n", "2040\ntable: 0x194c\n", .{ .hotloop = cli_hotloop, .setup = &util.installUnmask, .inspect = &LoopDone.declined });
+    try expectProgramByGc(linkedForSource("unmask(f)\n"), "2040\ntable: 0x14ba\n", "2040\ntable: 0x194c\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .setup = &util.installUnmask, .inspect = &LoopDone.declined });
+}
+
+test "doc 89: a committed loop-done over a non-maskable proto links, and every tier agrees" {
+    try expectProgramByGc(linkedForSource("unmask(f)\n"), "2040\ntable: 0x14ba\n", "2040\ntable: 0x194c\n", .{ .hotloop = cli_hotloop, .setup = &util.installUnmask, .inspect = &LoopDone.linkedCommitted });
 }
 
 /// The native leg reached the chain's call A: a linked burst ran the inner
@@ -254,7 +265,7 @@ fn ranAllocatingTrace(vm: *Vm, mode: util.TraceMode) anyerror!void {
     if (mode != .record_execute_noopt and mode != .record_execute and mode != .record_execute_native) return;
     var allocating = false;
     for (vm.trace.registry.cache.items) |t| {
-        if (t.code.alloc_bound > 0 and t.code.deopt_mode == .entry_replay) allocating = true;
+        if (t.code.alloc_bound > 0 and t.code.deopt_mode != .precise) allocating = true;
     }
     try testing.expect(allocating);
     try testing.expect(vm.trace.entries > 0);

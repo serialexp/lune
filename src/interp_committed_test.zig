@@ -347,7 +347,7 @@ test "doc 89 §6.5: a committed loop updates its carried slots in place across t
         }
     };
     try expectProgramTuned(src, out, .{ .committed_exits = true, .inspect = Inspect.on });
-    try expectProgramTuned(src, out, .{ .inspect = Inspect.off });
+    try expectProgramTuned(src, out, .{ .committed_exits = false, .inspect = Inspect.off });
 }
 
 test "doc 89 §6.5: a slot whose new value is computed before an exit that still needs the old one stays in its home" {
@@ -791,7 +791,7 @@ test "doc 89: with the switch off no trace is committed and no exit names a reco
         \\  c = c + 2
         \\end
         \\print(s, c)
-    , "27090\t900\n", .{ .inspect = Inspect.run });
+    , "27090\t900\n", .{ .committed_exits = false, .inspect = Inspect.run });
 }
 
 test "doc 89 §6.10: a committed trace round-trips its mode, every resume pc and every snapshot ref" {

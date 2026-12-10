@@ -7850,7 +7850,7 @@ pub const Vm = struct {
             if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
             return .{ .resume_tier0 = p };
         }
-        const chained = ts.driveChain(ct, result, proto, regs, tier, .{ .exit_side = p }, &.{}, safe_to_arm, self.unicode_version_pinned);
+        const chained = ts.driveChain(ct, result, proto, regs, tier, .{ .at_resume_pc = p }, &.{}, safe_to_arm, self.unicode_version_pinned);
         // §4.8.3 R4: an attached exit whose chain keeps missing gives up;
         // doc 64 §10 step 2: a chain that ran into the end of an enclosing
         // loop is no miss.
@@ -8227,35 +8227,46 @@ pub const Vm = struct {
     /// not perturb the codegen of the hot entry consumers it would
     /// otherwise inline into.
     noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, exit_instr: u32, snapshot_id: u32, completed: usize, ran_native: bool) u32 {
-        std.debug.assert(ct.code.deopt_mode == .committed);
-        std.debug.assert(exit_instr < ct.code.instrs.len);
-        std.debug.assert(snapshot_id == ct.code.instrs[exit_instr].snap);
-        std.debug.assert(snapshot_id >= 1 and snapshot_id <= ct.code.exit_snapshots.len);
-        const rec = ct.code.exit_snapshots[snapshot_id - 1];
-        std.debug.assert(rec.register_count == proto.num_registers);
-        std.debug.assert(rec.resume_pc < proto.code.len);
-        const work = trace_exit_attach.exitWork(&ct.code, exit_instr);
-        std.debug.assert(work > 0);
-        const done = completed;
-        self.trace.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} work={d}", .{ ct.id, exit_instr, snapshot_id, rec.resume_pc, done, work });
-        self.trace.committed_exits +|= 1;
-        if (!trace.isLoopDoneGuardIndex(ct, exit_instr)) {
-            // The route of a direct run, as the ordinary exit arm picks it.
-            const route: trace.TraceState.ExitRoute = if (!ran_native)
-                .tier1a_direct
-            else if (self.trace.exitSideNative())
-                .native_direct
-            else
-                .legacy;
-            self.trace.noteTakenExit(ct, exit_instr, done, route);
-        }
-        self.trace.onCommittedExitReceipt(ct, done, exit_instr, work);
+        std.debug.assert(ct.code.anchor.proto == proto);
+        std.debug.assert(ct.code.exit_snapshots[snapshot_id - 1].register_count == proto.num_registers);
+        const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed, ran_native);
         // The caller resumes at the record's pc in `.full` when this armed a
         // recording, whose prologue starts it. For a numeric `for`, once
         // that trace exists the page runs in link mode and the guard leaves
-        // through its linked branch instead.
-        self.armAtCommittedResume(ct, exit_instr, proto, @intCast(rec.resume_pc));
-        return @intCast(rec.resume_pc);
+        // through its linked branch instead. A loop-done arms only on a
+        // productive exit (`completed > 0`), the entry-replay arm's
+        // contract (`maybeArmContinuation`): a loop that ends on the trip
+        // it entered is usually the trace's first run, straight after
+        // recording, when the state the post-loop code reads is still
+        // being built (an array the calibration row has yet to grow).
+        self.armAtCommittedResume(ct, exit_instr, proto, p, completed > 0);
+        return p;
+    }
+
+    /// Doc 89 (tier 1a): the tier-1a twin of a native committed loop-done's
+    /// links (§6.13). Committed numeric-`for` loop-done `result.exit_instr`
+    /// of `ct` restored its record at the post-loop pc `p`. Chain to the
+    /// `.link` continuation there, as `consumeEntryResult`'s productive arm
+    /// does after flushing an entry-replay loop-done, else run a Shape A
+    /// glue trace at `p` (`tryRunGlueTier1a`'s twin, nothing to flush).
+    /// Null when neither ran: tier 0 resumes at `p`.
+    noinline fn chainAtCommittedLoopDone(
+        self: *Vm,
+        comptime mode: ExecMode,
+        ct: *trace.Trace,
+        result: trace_exec.ExecResult,
+        proto: *const Proto,
+        trace_regs: RegWindow,
+        safe_to_arm: bool,
+        p: u32,
+    ) ?EntryDirective {
+        if (!ct.code.isNumericForLoopDoneGuard(result.exit_instr)) return null;
+        if (trace.guardExitPc(ct.code.instrs[result.exit_instr]) != p) return null;
+        if (self.trace.driveChain(ct, result, proto, trace_regs, .ir, .{ .at_resume_pc = p }, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
+            return self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, chain.resume_pc orelse p);
+        }
+        const sel = self.selectRunnableGlue(proto, p, safe_to_arm) orelse return null;
+        return self.execGlueFlushed(sel.gct, sel.slot_bound, proto, p);
     }
 
     /// Doc 89 §6.13 (Phase 4): exit `exit` of committed `owner` restored its
@@ -8270,9 +8281,14 @@ pub const Vm = struct {
     /// Inline filter: this runs on every committed exit, and most exits
     /// (a `break`, a type guard) seed neither — two memoised fact bits
     /// decide that without a call frame.
-    inline fn armAtCommittedResume(self: *Vm, owner: *trace.Trace, exit: u32, proto: *const Proto, p: u32) void {
+    ///
+    /// `productive`: the exit followed at least one whole trip (a
+    /// dispatcher span always has); a numeric `for`'s loop-done arms
+    /// nothing otherwise.
+    inline fn armAtCommittedResume(self: *Vm, owner: *trace.Trace, exit: u32, proto: *const Proto, p: u32, productive: bool) void {
         const loop_done = owner.code.isNumericForLoopDoneGuard(exit);
         if (!loop_done and !owner.code.isGlueSeed(exit)) return;
+        if (loop_done and !productive) return;
         self.armAtCommittedResumeSlow(owner, exit, loop_done, proto, p);
     }
 
@@ -8307,7 +8323,7 @@ pub const Vm = struct {
         const last = ts.ledger_scratch[result.ledger_len - 1];
         std.debug.assert(last.kind == .committed);
         const owner = ts.traceById(last.id) orelse @panic("committed span: last row owner did not resolve");
-        self.armAtCommittedResume(owner, last.exit, proto, p);
+        self.armAtCommittedResume(owner, last.exit, proto, p, true);
         wctx.dead.retire(ts);
         if (ts.pending_exit_anchor != null) {
             if (mode == .fast) return .{ .switch_mode_at = p };
@@ -8621,6 +8637,9 @@ pub const Vm = struct {
             if (self.trace.pending_exit_anchor != null) {
                 if (mode == .fast) return .{ .switch_mode_at = resume_pc };
                 return .{ .resume_tier0 = resume_pc };
+            }
+            if (!ran_native) {
+                if (self.chainAtCommittedLoopDone(mode, ct, result, proto, trace_regs, safe_to_arm, resume_pc)) |d| return d;
             }
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = resume_pc };
@@ -10441,7 +10460,7 @@ pub const Vm = struct {
                     // A `while`/`repeat` test whose continuation returns:
                     // record its glue here. Once committed, the glue
                     // revives the exit's exit-side route, which links it.
-                    self.armAtCommittedResume(last_owner, last.exit, last_owner.code.anchor.proto, p);
+                    self.armAtCommittedResume(last_owner, last.exit, last_owner.code.anchor.proto, p, true);
                 }
                 return .{ .resume_frame_motion = p };
             },

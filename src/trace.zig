@@ -355,12 +355,13 @@ pub const ExitMaterialization = union(enum) {
     ordinary_header,
     ir_numeric_for_done: []Value,
     native_numeric_for_done,
-    /// Doc 56 Phases 3–4: an exit-side exit. The executor (tier-1a) or the
-    /// exit adapter (native) already made the slab coherent at the exit's
-    /// resume pc `P` (the payload), so the chain walks `.link` continuations
-    /// at `P` and a zero-progress candidate resumes tier-0 at `P`, never at
-    /// the anchor.
-    exit_side: u32,
+    /// The failed trace's exit already left the slab coherent at its resume
+    /// pc `P` (the payload): a doc 56 exit-side exit (the tier-1a executor
+    /// or a native exit adapter materialized it), or a doc 89 committed
+    /// exit (its restore wrote the record, whose pc is `P`). The chain walks
+    /// `.link` continuations at `P`, and a zero-progress candidate resumes
+    /// tier-0 at `P`, never at the anchor.
+    at_resume_pc: u32,
 };
 
 /// Doc 20 (patched trace entry): one registry slot binding a `.jfor_loop` or
@@ -691,9 +692,9 @@ pub const TraceConfig = struct {
     /// `DeoptMode.committed` when every exit of it is commit-eligible
     /// (`trace_exit_attach.commitEligible`): every exit then restores the
     /// guest state at its own resume pc and nothing replays the iteration.
-    /// Off by default while doc 89 Phases 1–2 build the contract; Phase 3
-    /// turns it on and Phase 11 deletes the switch with entry replay.
-    committed_exits: bool = false,
+    /// On by default since doc 89 Phase 4 (D6); `--jit-no-committed-exits`
+    /// turns it off. Phase 11 deletes the switch with entry replay.
+    committed_exits: bool = true,
     /// Doc 87 §5.6: a loop patch's entry takes the loop lane
     /// (`Vm.enterLoopLane`) when the lane admits it. Off
     /// (`--jit-no-loop-lane`), every entry goes through
@@ -3322,6 +3323,7 @@ pub const TraceState = struct {
     pub const nativeCallCapturesNothing = trace_chain_mod.nativeCallCapturesNothing;
     pub const replayLedger = trace_chain_mod.replayLedger;
     pub const consumeCommittedRow = trace_chain_mod.consumeCommittedRow;
+    pub const consumeCommittedExit = trace_chain_mod.consumeCommittedExit;
     pub const replayLedgerSuffix = trace_chain_mod.replayLedgerSuffix;
     pub const replayLedgerFrom = trace_chain_mod.replayLedgerFrom;
     pub const runLinkedBurst = trace_chain_mod.runLinkedBurst;

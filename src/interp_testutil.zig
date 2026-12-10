@@ -104,8 +104,9 @@ pub const CapturedOpts = struct {
     /// vs silent comparisons); null keeps the default.
     silent_promotion: ?bool = null,
     /// Doc 89: `Config.committed_exits` (eligible traces restore each exit
-    /// at its own resume pc instead of replaying the iteration).
-    committed_exits: bool = false,
+    /// at its own resume pc instead of replaying the iteration); null keeps
+    /// the default (on).
+    committed_exits: ?bool = null,
     /// Runs on each leg's configured VM before the program: install
     /// test-only natives or globals.
     setup: ?*const fn (*Vm) anyerror!void = null,
@@ -162,7 +163,7 @@ fn configureLeg(vm: *Vm, sink: *io.Writer, stress: bool, mode: TraceMode, opts: 
     if (opts.minstitch) |n| vm.trace.config.minstitch = n;
     vm.trace.config.trace_host_calls = opts.trace_host_calls;
     if (opts.silent_promotion) |on| vm.trace.config.silent_promotion_enabled = on;
-    vm.trace.config.committed_exits = opts.committed_exits;
+    if (opts.committed_exits) |on| vm.trace.config.committed_exits = on;
     if (opts.setup) |setup| try setup(vm);
 }
 

@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–3 landed (switch off); Phase 4 in progress (4a, 4b-1, 4b-2, 4c landed); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–4 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 5–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 4: committed exits arm at their record's pc; the loop lane's lean committed arm; merged exits keep off the anchor-entry arms, measured)
+Last updated: 2026-12-10 (Phase 4 done: tier-1a chains committed traces; switch on; three no-effect items deferred, measured)
 
 ## Implementation status
 
@@ -457,26 +457,86 @@ its old contract, so no trace ever mixes the two.
   Phase 8 deletes sibling handoff anyway. So `arm` keeps refusing every
   anchor-entry kind out of a committed parent (§6.13; the refusal test
   stands), and only the predicate landed.
+- [x] **Phase 4 — tier-1a chains committed traces (extended beyond the
+  plan).** Bart, 2026-12-10: build it before the switch-on. Tier-1a
+  linking runs through `driveChain`, the burst (`driveBurstCore`) and
+  glue (`execGlueFlushed`), and all three skipped committed traces, so
+  with the switch on every tier-1a loop nest went back through tier 0
+  at each committed exit (26 test failures on the first switch-on run,
+  every tier-1a nested-loop and glue test among them). As built:
+  `driveChain` admits a committed sibling on the IR tier (native still
+  skips it, below) and consumes its `.committed` exit through
+  `TraceState.consumeCommittedExit`, resuming at the record's pc; a
+  link-closing numeric-`for` loop-done whose record resumes past the
+  loop (`committedRecordResumesPast`) seeds glue there, as the legacy
+  flush did. The burst admits a committed inner root on the IR tier,
+  and both of its calls consume a committed exit the same way. The
+  dispatcher's committed arm, on tier-1a, chains at a committed
+  loop-done (`Vm.chainAtCommittedLoopDone`: `driveChain` into the
+  continuation, else the runnable glue at the record's pc).
+  `ExitMaterialization.exit_side` is now `.at_resume_pc`, which covers
+  both doc 56's exit-side exits and committed exits. Some loop-done
+  records do not resume at the post-loop pc (a numeric `for` over mixed
+  index/limit/step types); the predicate sends those through the
+  ordinary committed path, which the type-mix test caught. Tests:
+  `interp_gc_test` and `interp_semantics_test` (a committed loop-done
+  over a non-maskable proto links on every tier, and its record keeps
+  `R[a+3]`), and the existing tier-1a nest and glue suites, now on
+  committed traces.
+- [x] **Phase 4 — switch on (D6).** Bart, 2026-12-10 ("Flip now").
+  `Config.committed_exits` defaults to true; `--jit-no-committed-exits`
+  (CLI, `hashgate --flag`, `jit_board --flag`) turns it off. A committed
+  loop-done arms its continuation or glue only on a productive exit
+  (`completed > 0`), the contract `maybeArmContinuation` states for
+  entry replay. The first switch-on armed at the trace's first run,
+  while doc 47's calibration row was still growing `vy` from empty, so
+  the recording aborted on the intended near-grow abort and the anchor
+  was struck for the rest of the run. Tests that pin an entry-replay
+  mechanism run with the switch off and say why, mostly §6.13's
+  anchor-entry arms: doc 56 R1 and Phase 6 (d), A-viii's live
+  ordinary/sibling edge, nsieve's prime chain, the loop-lane lean-arm
+  tests, the loop-done flush declines. Doc 56 Phase 1 and Phase 6 and
+  doc 58 §4.5 run both models: a committed trace's in-place update ends
+  its carried home's life at the update, and a slab coherent at P is
+  checked on the slots live there (`R[a+3]` is dead before `for_loop`).
+  Gates: `just test`; `just hashgate` and
+  `just hashgate --flag=--jit-no-committed-exits` 210/210 on Release
+  and Debug. Board, on against off: geomean −3.05% instructions over
+  70 rows; while_shortcircuit_probe −32.7%, euler14-bit −35.8%,
+  pi_leibniz −25.8%, loop_ring −12.3%, repack −10.8%, field_hash −9.0%,
+  grid_matmul(_f64) −7.7%/−7.8%, loop_ring_16 −7.2%, nsieve −5.5%.
+  Rows above off: pcall_faults +2.06% (about 135 instructions per exit
+  of restore, receipt and arming against a three-trip loop whose
+  replayed final trip is cheaper; the explained row the §8 budget
+  allows), nbody +0.18%, every other row within +0.2%. Code per trace
+  stays within 10% (euler14-bit's +83.7% is 2 traces against 1, −8%
+  per trace); compile time and snapshot bytes on ray (+4.4%, +7.9%)
+  and globals_script (−0.7%, +6.9%) stay within 10%.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
 
 ### Outstanding
 
-- [ ] **Phase 4 — linking parity for committed traces; switch on.**
-  4a (merged snapshots), 4b-1 (arms into committed traces), 4b-2
-  (committed loop-done linking) and 4c (glue into committed roots)
-  landed above. Next: the row still above switch off
-  (pcall_faults). (Merged exits taking the anchor-entry arms was
-  dropped, measured; see Done.) What the anchor-entry arms gave committed traces comes back as P-entry
+- [ ] **Defer — the three Phase 4 items with no board effect at the
+  switch-on** (Bart, 2026-12-10). Re-measured at each later phase, and
+  built when a row shows one:
+  - committed-page adapters read the exit's own record, not the
+    boundary record (from Phase 3): 0 `not_held` refusals across the
+    board, so no adapter fails closed today;
+  - silent promotion of adapter cycles out of a committed page (from
+    Phase 2): resident_alternate and the other adapter-cycle rows are
+    already at switch-off parity;
+  - `driveChain`'s committed skip on the native tier: tier-1a chains
+    committed siblings now (Done), native still skips them; measured
+    before the switch-on, the skip's cost was tier-1a only.
+
+  What the anchor-entry arms gave entry-replay traces stays on P-entry
   linking (§6.13): the composite bridge as root linking at P == header,
-  the dispatcher sibling trial on P-state. The legacy taken-exit route,
-  prime/replay side, M1 and the `.ordinary_header` walk no longer serve
-  committed traces. Moved here from Phase 2: silent promotion of adapter
-  cycles out of a committed page. Moved here from Phase 3: committed-page
-  adapters read the exit's own record, not the boundary record, so an
-  in-place update never makes one fail closed. The switch turns on at the end of this phase,
-  and the performance budget gates from there (§8, D6).
+  the dispatcher sibling trial on P-state.
+- [ ] **pcall_faults +2.06% against switch off.** The one row above off:
+  per-exit restore, receipt and arming on a three-trip loop. Revisit
+  with B1 (a compiled restore) or when Phase 8 changes host-call exits.
 - [ ] **Phase 5 — same-bytecode effects.** Guards before effects within
   a bytecode, or a post-effect snapshot (§6.8); the `own_effect` refusal
   goes.
@@ -1195,6 +1255,15 @@ store model, 11 deletes the old path.
   of restore cost. Phase 3's budget (no geomean regression against
   Phase 0) cannot hold without them, so Phase 3 lands switch off and
   Phase 4 ends by turning it on.
+
+  Follow-up, 2026-12-10: the switch is on. Bart chose to flip once the
+  budget passed ("Flip now") rather than build first the three Phase 4
+  items that measured no board effect; they are deferred with their
+  measurements in the checklist. He had tier-1a chaining of committed
+  traces built first ("Build it now"), since without it every tier-1a
+  loop nest fell back to tier 0 at each committed exit. On against off
+  at the switch-on: geomean −3.05% instructions, pcall_faults +2.06% the
+  only row above +0.2%.
 
 - **D7 — merged snapshots before the iteration's first snapshot point.**
   Claude, 2026-12-10, from Phase 4's nsieve diagnosis. LuaJIT's

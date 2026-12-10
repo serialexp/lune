@@ -708,7 +708,7 @@ pub const RecordingSession = struct {
         /// Doc 89: `Config.committed_exits`. An ordinary recording then gives
         /// every exit-site op its own exit snapshot (`IrInstr.snap`), and
         /// finalize converts the trace when every exit is eligible.
-        committed_exits: bool = false,
+        committed_exits: bool = true,
     };
     /// `upval_open`: for a `get_upval` whose resolved cell is OPEN, its `loc.open`
     /// absolute slab index; null for `get_global`, a closed cell, or any other
@@ -3814,7 +3814,10 @@ pub const RecordingSession = struct {
         const vval = regs.get(f.val);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
         if (f.tab_in == null and self.globalsStoreBars(vtab)) return self.abort(.aliased_input); // doc 43 P0b
-        const idx = keyIndexOf(vkey) orelse return self.abort(.bad_type);
+        const idx = keyIndexOf(vkey) orelse {
+            self.dbg("bad_type arraySet key: isInt={} isFloat={} isNil={} pc={d}", .{ vkey.isInt(), vkey.isFloat(), vkey.isNil(), self.cur_pc });
+            return self.abort(.bad_type);
+        };
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
         // A metatable (doc 77 §5.3): a store to an absent key could fire
         // `__newindex`, and the append path below stores to exactly such a key
@@ -3918,6 +3921,7 @@ pub const RecordingSession = struct {
             const near_grow = can_pack_append and idx >= 0 and idx <= @as(i64, @intCast(@max(tbl.array.asize * 2, 64)));
             if (self.precise or !near_grow)
                 return self.recPreciseTset(regs, f, if (live_value_lane) .nyi_opcode else .bad_type);
+            self.dbg("bad_type arraySet grow: idx={d} asize={d} lane={d} hash={d} pc={d}", .{ idx, tbl.array.asize, @intFromEnum(lane), tbl.hash.count(), self.cur_pc });
             return self.abort(.bad_type);
         }
         // `.value`-lane store (doc 32): the type-erased lane holds full 16-byte

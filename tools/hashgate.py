@@ -98,7 +98,7 @@ BR = _load_bench_runner()
 
 
 # Extra CLI flags appended to every run (`--flag`). A JIT mode that must not
-# change output (doc 89's `--jit-committed-exits`) gates against the same refs.
+# change output (doc 89's `--jit-no-committed-exits`) gates against the same refs.
 EXTRA_FLAGS = []
 
 
@@ -218,7 +218,7 @@ def main():
                          "(repeatable; use it for a safety-checked Debug build)")
     ap.add_argument("--flag", action="append", default=[], metavar="FLAG",
                     help="extra CLI flag for every run, gated against the same "
-                         "refs (repeatable; e.g. --flag=--jit-committed-exits); "
+                         "refs (repeatable; e.g. --flag=--jit-no-committed-exits); "
                          "refused with --generate")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2),
                     help="parallel program runs (timing is never measured here)")

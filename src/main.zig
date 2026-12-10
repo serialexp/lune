@@ -120,9 +120,10 @@ const usage =
     \\                       Phase 4 ablation): a hot attachable exit falls back to
     \\                       the coarse deopt instead of resuming mid-iteration in
     \\                       a side trace. On by default since doc 58 B2.
-    \\  --jit-committed-exits  doc 89: a trace whose every exit is eligible restores
-    \\                       each exit's state at its own resume pc instead of
-    \\                       replaying the iteration (off while Phases 1–2 build it).
+    \\  --jit-no-committed-exits  doc 89 ablation: no trace commits its exits;
+    \\                       every exit replays the iteration from the anchor
+    \\                       (entry replay) instead of restoring the state at its
+    \\                       own resume pc. Committed exits are on by default.
     \\  --jit-no-loop-lane   a loop entered from tier 0 takes the long entry form
     \\                       and never the loop lane (doc 87 §5.6). The two make
     \\                       the same tiering decisions; the switch is for
@@ -221,9 +222,9 @@ const TraceOpts = struct {
     /// `--jit-no-exit-side-native` clears it: doc 56 Phase 4 — native pages
     /// take exit adapters (`Config.exit_side_native`). On by default (doc 58 B2).
     exit_side_native: bool = true,
-    /// `--jit-committed-exits` sets it: doc 89 committed exits
-    /// (`Config.committed_exits`). Off until doc 89 Phase 3.
-    committed_exits: bool = false,
+    /// `--jit-no-committed-exits` clears it: doc 89 committed exits
+    /// (`Config.committed_exits`). On by default since doc 89 Phase 4.
+    committed_exits: bool = true,
     /// `--jit-no-loop-lane` clears it: doc 87 §5.6, loop patches enter
     /// through the loop lane (`Config.loop_lane`). A bisecting switch.
     loop_lane: bool = true,
@@ -369,8 +370,8 @@ pub fn main(init: std.process.Init) u8 {
             topts.jit_coverage = true;
         } else if (std.mem.eql(u8, arg, "--jit-no-exit-side-native")) {
             topts.exit_side_native = false;
-        } else if (std.mem.eql(u8, arg, "--jit-committed-exits")) {
-            topts.committed_exits = true;
+        } else if (std.mem.eql(u8, arg, "--jit-no-committed-exits")) {
+            topts.committed_exits = false;
         } else if (std.mem.eql(u8, arg, "--jit-no-loop-lane")) {
             topts.loop_lane = false;
         } else if (std.mem.eql(u8, arg, "--jit-stats")) {

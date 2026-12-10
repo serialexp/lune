@@ -117,6 +117,11 @@ const Recorded = struct {
     chunk: compiler.Chunk,
 
     fn init(gpa: std.mem.Allocator, source: [:0]const u8, expected: []const u8) !Recorded {
+        return initExits(gpa, source, expected, true);
+    }
+
+    /// `committed_exits`: doc 89's switch (`Config.committed_exits`).
+    fn initExits(gpa: std.mem.Allocator, source: [:0]const u8, expected: []const u8, committed_exits: bool) !Recorded {
         const parser = @import("parser.zig");
         const diag = @import("diag.zig");
         const vm = try gpa.create(Vm);
@@ -131,6 +136,7 @@ const Recorded = struct {
         vm.trace.config.execute = false;
         vm.trace.config.optimize = true;
         vm.trace.config.hotloop = 4;
+        vm.trace.config.committed_exits = committed_exits;
         var buf: [256]u8 = undefined;
         var sink = io.Writer.fixed(&buf);
         vm.out = &sink;
@@ -215,10 +221,16 @@ test "doc 56 Phase 1: a compiled trace maps every exit-snapshot value, carried h
         \\end
         \\print(acc)
     ;
-    var rec = try Recorded.init(gpa, source, "1520\n");
-    defer rec.deinit();
-    const vm = rec.vm;
+    // Both exit models: entry replay pins every carried home for the whole
+    // body; a committed trace may update one in place (doc 89 §6.5, win 2).
+    for ([_]bool{ false, true }) |committed| {
+        var rec = try Recorded.initExits(gpa, source, "1520\n", committed);
+        defer rec.deinit();
+        try checkExitLocMap(rec.vm);
+    }
+}
 
+fn checkExitLocMap(vm: *Vm) !void {
     var saw_map = false;
     for (vm.trace.registry.cache.items) |t| {
         const c = &t.code;
@@ -239,7 +251,15 @@ test "doc 56 Phase 1: a compiled trace maps every exit-snapshot value, carried h
             const row = m.find(h.ref) orelse return error.CarriedHomeUnmapped;
             try testing.expectEqual(trace_ir.IrOp.slot_load, c.instrs[h.ref].op);
             try testing.expect(row.tag != .none and row.tag != .konst);
-            try testing.expectEqual(nativegen.ExitLoc.LIVE_WHOLE_BODY, row.live_until);
+            // An entry-replay exit re-runs the iteration from the entry
+            // values, so the home holds its entry value all body long. A
+            // committed trace's in-place update ends that at the update
+            // (`valueRow`: `store_ref - 1`), which lies inside the body.
+            if (c.deopt_mode == .committed and row.live_until != nativegen.ExitLoc.LIVE_WHOLE_BODY) {
+                try testing.expect(row.live_until + 1 < c.instrs.len);
+            } else {
+                try testing.expectEqual(nativegen.ExitLoc.LIVE_WHOLE_BODY, row.live_until);
+            }
         }
         // Every sunk store below an exit has its operands mapped.
         var first_exit: ?usize = null;
@@ -869,8 +889,11 @@ const LoopAtP = struct {
     /// The slab must be coherent at `P` of iteration `k` (a multiple of
     /// 3, reached by the child closing i = 3 and the loop running on):
     /// `t[1]` updated through `k`, `s` through `k - 1`. The same walk in
-    /// plain f64 arithmetic gives the exact bits.
-    fn expectAtP(self: *LoopAtP, k: i64) !void {
+    /// plain f64 arithmetic gives the exact bits. Coherent means every
+    /// slot bytecode-live at `P`: the visible index copy r5 is dead there
+    /// (`for_loop` rewrites it before anything reads it), so a committed
+    /// exit's record need not hold it, and it is checked only when live.
+    fn expectAtP(self: *LoopAtP, k: i64, proto: *const bytecode.Proto, p: u32) !void {
         var t1 = t_at_p;
         var s: f64 = 0.0;
         s += t1; // the child closes i = 3
@@ -881,7 +904,7 @@ const LoopAtP = struct {
         }
         t1 += @floatFromInt(k);
         try testing.expectEqual(@as(u64, @intCast(k)), self.pays[2]);
-        try testing.expectEqual(@as(u64, @intCast(k)), self.pays[5]);
+        if (proto.reg_live.liveIn(p, 5)) try testing.expectEqual(@as(u64, @intCast(k)), self.pays[5]);
         try testing.expectEqual(@as(u64, @bitCast(s)), self.pays[1]);
         try testing.expectEqual(@as(u64, @bitCast(t1)), self.tbl.get(value.Value.int(1)).payload.bits);
     }
@@ -1024,7 +1047,7 @@ fn checkExitSideReplay(vm: *Vm, mode: TraceMode) !void {
 
         // The slab is coherent at `P` of i = 51 (the 16th exit: i = 6, 9,
         // …, 51), with that iteration's sunk `t[1]` store applied.
-        try st.expectAtP(51);
+        try st.expectAtP(51, proto, p);
 
         // Its replay: 16 closed iterations (i = 3 … 48 by the child's
         // links) plus 16 × 2 parent laps; i = 51 is left to tier-0 at `P`.
@@ -1379,7 +1402,7 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
         try testing.expect(r.silent_active != 0);
         try testing.expectEqual(@as(u64, 8), r.silent_transitions);
         try testing.expectEqual(trace_exec.ExitReason.normal, r.exit_reason);
-        try st.expectAtP(15);
+        try st.expectAtP(15, proto, p);
 
         // The summary image, as the epilogues wrote it: four firings each;
         // the adapter's carries the replay row's `local + 1` = 3 per firing.
@@ -1465,7 +1488,7 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
         try testing.expect(r.silent_active != 0);
         try testing.expectEqual(@as(u32, 1), r.ledger_len);
         try testing.expectEqual(trace_exec.ExitReason.exit_side, r.exit_reason);
-        try st.expectAtP(6);
+        try st.expectAtP(6, proto, p);
         @memcpy(ts.ledger_scratch[0..r.ledger_len], ledger[0..r.ledger_len]);
         var lc: usize = 0;
         var rpc: u32 = 999;
@@ -1486,8 +1509,10 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
     }
 
     // (d) Keying by cell: one exit with an ordinary arm AND an exit-side
-    // arm is two cells, two data cells, one set.
-    {
+    // arm is two cells, two data cells, one set. The ordinary arm re-enters
+    // the parent's anchor, which a committed exit never takes (doc 89
+    // §6.13), so (d) runs on the entry-replay leg.
+    if (parent.code.deopt_mode != .committed) {
         try testing.expect(try ts.armNativeLink(parent, ei, parent, .ordinary_guard));
         const og_edge = ts.promotedEdgeFromLink(.{ .parent = parent, .slot_index = ei, .child = parent, .kind = .ordinary_guard }) orelse
             return error.TestOrdinaryEdgeRefused;
@@ -1550,6 +1575,7 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
 
 test "doc 56 Phase 6: an exit-side cycle runs silent, keyed by cell" {
     try expectProgramTuned(exit_side_replay_src, "1530000\t45150.5\n", .{ .exit_side_native = true, .inspect = checkSilentExitSide });
+    try expectProgramTuned(exit_side_replay_src, "1530000\t45150.5\n", .{ .exit_side_native = true, .committed_exits = false, .inspect = checkSilentExitSide });
 }
 
 // Doc 56 Phase 6: a branch that flips for good (`boolC`, TODO.md). After
@@ -1639,7 +1665,10 @@ test "doc 56 Phase 6: fft bit-reverse's exit-side cycle mints armable" {
 }
 
 test "doc 56 §4.8.3 R1: a live ordinary arm wins over a published exit adapter" {
-    try expectProgramTuned(exit_side_replay_src, "1530000\t45150.5\n", .{ .exit_side_native = true, .inspect = checkOrdinaryArmFirst });
+    // Entry replay: the fixture's `.ordinary_guard` arm re-enters the
+    // parent's own anchor, which a committed exit (resuming at its record's
+    // pc) never takes (doc 89 §6.13).
+    try expectProgramTuned(exit_side_replay_src, "1530000\t45150.5\n", .{ .exit_side_native = true, .committed_exits = false, .inspect = checkOrdinaryArmFirst });
 }
 
 /// Doc 58 B2 review, blocker 1 (`bench/while_shortcircuit_probe.lua`). The

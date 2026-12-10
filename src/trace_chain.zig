@@ -270,7 +270,7 @@ pub fn driveChain(
     // refuses. Arm-only: steering below is unaffected this deopt.
     // Doc 56 Phase 4: never for an exit-side exit — the composite bridge
     // assumes the anchor-coherent exit, and this exit resumed at `P`.
-    if (tier == .native_only and materialization != .exit_side) self.maybeArmCompositeExit(failed, exit_instr, safe_to_arm);
+    if (tier == .native_only and materialization != .at_resume_pc) self.maybeArmCompositeExit(failed, exit_instr, safe_to_arm);
     const walk_pc = switch (materialization) {
         // Coherent-anchor chaining (doc 16): after an *ordinary* guard deopt the
         // registers are coherent at the failed trace's **anchor**, not the
@@ -282,9 +282,9 @@ pub fn driveChain(
         // `visited` set) keeps us from re-running the failed trace or any
         // sibling the cold walk already tried this back-edge.
         .ordinary_header => failed.code.anchor.pc,
-        // Doc 56 Phases 3–4: the executor (tier-1a) or the exit adapter
-        // (native) materialized at the exit's resume pc.
-        .exit_side => |p| p,
+        // Doc 56 Phases 3–4 and doc 89: the exit left the slab coherent at
+        // its resume pc.
+        .at_resume_pc => |p| p,
         // Numeric-for loop-done materializations chain to a `.link` continuation
         // living at the guard's *exit* PC (a real post-loop bytecode pc). Resolve
         // it through the op-gated accessor so an array-guard lane ordinal is never
@@ -353,10 +353,13 @@ pub fn driveChain(
         // it has no `.precise_resume` consumer, and a precise page's
         // restore-then-resume contract cannot ride a burst. Precise traces
         // are only ever entered through `enterSelectedTrace`, whose
-        // dedicated arms own their exits. Doc 89 Phase 1: the same holds for
-        // a committed page (`.committed` rows have no chain consumer until
-        // Phase 4).
-        if (sct.code.deopt_mode != .entry_replay) continue;
+        // dedicated arms own their exits.
+        if (sct.code.deopt_mode == .precise) continue;
+        // Doc 89: a committed candidate's exits restore mid-iteration state.
+        // Tier 1a consumes them below (its executor writes the record and the
+        // walk resumes at the record's pc). The native walk leaves committed
+        // pages to the dispatcher and the arms into them (§6.13).
+        if (tier == .native_only and sct.code.deopt_mode == .committed) continue;
         if (sct.code.isGlue()) continue;
         // Doc 26 D1 tripwire, chain half: see `enterSelectedTrace`.
         if (sct.code.requires_unicode_pin) std.debug.assert(unicode_pinned);
@@ -366,7 +369,7 @@ pub fn driveChain(
         // valid hand-off. Neither is one at an exit-side resume pc (doc 56):
         // only a continuation carries the "coherent at its raw pc" entry
         // contract.
-        if ((loop_done_values != null or materialization == .exit_side) and !is_link) continue;
+        if ((loop_done_values != null or materialization == .at_resume_pc) and !is_link) continue;
         if (tier == .native_only and !is_link) continue;
         // A candidate with synthetic inputs needs per-entry seeding. B-iii
         // (doc 22 §B.3): the TIER-1A walk seeds it right here via the episode
@@ -542,9 +545,9 @@ pub fn driveChain(
             if (loop_done_values) |vals| {
                 if (!irinterp.flushNumericForLoopDone(&failed.code, regs, vals, exit_instr)) return null;
                 flushed_resume_pc = walk_pc;
-            } else if (materialization == .exit_side) {
-                // Doc 56: likewise, the executor already committed the
-                // interrupted iteration up to `P`.
+            } else if (materialization == .at_resume_pc) {
+                // Doc 56 and doc 89: likewise, the failed trace's exit
+                // already committed the interrupted iteration up to `P`.
                 flushed_resume_pc = walk_pc;
             }
             sresult = irinterp.executeCtx(.{ .heap = self.exec_heap }, &sct.code, regs, sbuf);
@@ -607,6 +610,32 @@ pub fn driveChain(
             return burst;
         }
 
+        // Doc 89 (tier 1a): a committed candidate failed a guard whose record
+        // does work past its iteration start. The executor restored that
+        // record, so the slab is coherent at the record's pc, mid-iteration:
+        // neither the walk pc nor the candidate's anchor. A numeric-`for`
+        // loop-done that closes the candidate's iteration and seeds glue
+        // goes to the glue consumer like the flushed twin below; any other
+        // exit resumes tier 0 at its pc.
+        if (tier == .ir and sresult.exit_reason == .committed) {
+            const p = self.consumeCommittedExit(sct, sresult.exit_instr, sresult.snapshot_id, sresult.completed, false);
+            if (is_link and sct.code.linkClosesIteration() and
+                sct.code.isNumericForLoopDoneGuard(sresult.exit_instr) and
+                sct.code.isGlueSeed(sresult.exit_instr) and
+                committedRecordResumesPast(sct, sresult))
+            {
+                return .{
+                    .completed = 1,
+                    .resume_pc = p,
+                    .glue_exit = .{ .trace = sct, .exit_instr = sresult.exit_instr, .post_pc = p },
+                };
+            }
+            return .{
+                .completed = sresult.completed,
+                .resume_pc = p,
+                .terminal = .{ .trace_id = sct.id, .exit_instr = sresult.exit_instr },
+            };
+        }
         // Not a completed link run.
         // A-vii-d.1 (review blocker 4, gap 2): composite deopts on nsieve
         // surface HERE — inside the chain-run, on the chained trace `sct` —
@@ -644,7 +673,7 @@ pub fn driveChain(
             const own_exit = sresult.exit_reason == .normal and
                 (tier == .ir or (sresult.final_trace_id == sct.id and sresult.ledger_len <= 1));
             const terminal: ?ExitKey = if (own_exit) .{ .trace_id = sct.id, .exit_instr = sresult.exit_instr } else null;
-            if (materialization == .exit_side and candidateLeftEntryState(sct, sresult, tier)) {
+            if (materialization == .at_resume_pc and candidateLeftEntryState(sct, sresult, tier)) {
                 self.exit_side_retries +|= 1;
                 retry_terminal = terminal;
                 continue;
@@ -662,7 +691,7 @@ pub fn driveChain(
     // slab as it found it (R2 retries) still reports the last one's exit, so
     // the router can tell a loop that ended from a misfit. It routes exactly
     // like `null`: coherent at `P`, nothing linked.
-    if (materialization == .exit_side) {
+    if (materialization == .at_resume_pc) {
         if (retry_terminal) |term| return .{ .completed = 0, .resume_pc = walk_pc, .terminal = term };
     }
     return null;
@@ -1835,6 +1864,45 @@ pub fn consumeCommittedRow(
     if (!isLoopDoneGuardIndex(owner, e.exit))
         self.noteTakenExit(owner, e.exit, local, if (self.exitSideNative()) .native_direct else .legacy);
     return p;
+}
+
+/// Doc 89 D3: validate and account committed exit `exit_instr` of `owner`,
+/// whose run restored record `snapshot_id` after `completed` laps, and
+/// return the record's resume pc `P`; the slab is coherent there,
+/// mid-iteration. The run is a direct entry (`Vm.consumeCommittedExit`,
+/// either tier) or, on tier 1a, a chain candidate or burst trace
+/// (`driveChain`, `driveBurstCore`), whose executor wrote the record.
+/// `ran_native` picks the direct route `noteTakenExit` charges.
+pub fn consumeCommittedExit(
+    self: *TraceState,
+    owner: *Trace,
+    exit_instr: u32,
+    snapshot_id: u32,
+    completed: usize,
+    ran_native: bool,
+) u32 {
+    std.debug.assert(owner.code.deopt_mode == .committed);
+    std.debug.assert(exit_instr < owner.code.instrs.len);
+    std.debug.assert(snapshot_id == owner.code.instrs[exit_instr].snap);
+    std.debug.assert(snapshot_id >= 1 and snapshot_id <= owner.code.exit_snapshots.len);
+    const rec = owner.code.exit_snapshots[snapshot_id - 1];
+    std.debug.assert(rec.resume_pc < owner.code.anchor.proto.code.len);
+    const work = trace_exit_attach.exitWork(&owner.code, exit_instr);
+    std.debug.assert(work > 0);
+    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} work={d}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, work });
+    self.committed_exits +|= 1;
+    if (!isLoopDoneGuardIndex(owner, exit_instr)) {
+        // The route of a direct run, as the ordinary exit arm picks it.
+        const route: TraceState.ExitRoute = if (!ran_native)
+            .tier1a_direct
+        else if (self.exitSideNative())
+            .native_direct
+        else
+            .legacy;
+        self.noteTakenExit(owner, exit_instr, completed, route);
+    }
+    self.onCommittedExitReceipt(owner, completed, exit_instr, work);
+    return @intCast(rec.resume_pc);
 }
 
 pub fn replayLedger(
@@ -3195,16 +3263,19 @@ pub fn driveBurstCore(
             } else {
                 inner = self.findLoopTrace(proto, inner_pc) orelse break;
             }
-            // Doc 89 Phase 1 (and doc 45 D6 for precise): the burst consumes
-            // its inner's exits with entry-replay grammar, so a committed or
-            // precise inner (whose exits restore mid-iteration state) is never
-            // run here. End the burst chargeless at the inner's anchor — the
-            // slab is coherent there — and let the dispatcher enter it, whose
-            // dedicated arms own those exits (the seed decline's shape below).
-            // A fused result never names such an inner: a `.link` arm into
-            // a committed root fuses only from a dispatcher span
+            // Doc 45 D6: a precise inner (whose exits restore mid-iteration
+            // state) is never run here, and doc 89: neither is a committed
+            // one on the native tier, whose pages the dispatcher and the arms
+            // into them own (§6.13). Tier 1a runs a committed inner and
+            // consumes its exits below. End the burst chargeless at the
+            // inner's anchor — the slab is coherent there — and let the
+            // dispatcher enter it (the seed decline's shape below). A fused
+            // result never names such an inner: a `.link` arm into a
+            // committed root fuses only from a dispatcher span
             // (`driveSeedLedger`), and nothing arms into a precise one.
-            if (inner.code.deopt_mode != .entry_replay) {
+            if (inner.code.deopt_mode == .precise or
+                (tier == .native_only and inner.code.deopt_mode == .committed))
+            {
                 std.debug.assert(fused_inner == null);
                 return .{ .completed = linked_completed, .resume_pc = inner_pc };
             }
@@ -3389,8 +3460,6 @@ pub fn driveBurstCore(
             else
                 iresult.completed;
 
-            const inner_guard = inner.code.instrs[iresult.exit_instr];
-            const inner_exit_pc = guardExitPc(inner_guard) orelse break;
             // The inner root reached its numeric loop-done ⟺ its exit PC
             // follows a `for_loop` (mode-invariant static bytecode; the same
             // discriminator `isSourceBranchGuardExit` uses inverted). This
@@ -3411,6 +3480,30 @@ pub fn driveBurstCore(
                 src.op == .for_loop and !inner.code.isLoopTestCopy(iresult.exit_instr)
             else
                 false;
+            // Doc 89 (tier 1a): a committed inner's exit with work past its
+            // iteration start restored its record (`irinterp`), so the slab
+            // stands at the record's pc. A loop-done whose record resumes at
+            // its post-loop pc holds the linked loop-done's state there: the
+            // hand-off below takes it with no flush owed. Any other such exit
+            // stops where its record resumes (mid-iteration, or a loop-done
+            // that re-runs its test), so the burst ends there, whatever its
+            // exit's kind; its committed work is progress, not a
+            // zero-progress strike (§6.7).
+            const committed_exit = tier == .ir and iresult.exit_reason == .committed;
+            if (committed_exit and !(loop_done and committedRecordResumesPast(inner, iresult))) {
+                const p = self.consumeCommittedExit(inner, iresult.exit_instr, iresult.snapshot_id, inner_local, false);
+                return .{
+                    .completed = if (linked_completed > 0) linked_completed else inner_local,
+                    .resume_pc = p,
+                };
+            }
+            const inner_guard = inner.code.instrs[iresult.exit_instr];
+            const inner_exit_pc = guardExitPc(inner_guard) orelse {
+                // A committed loop-done is a `for_loop` guard, which names
+                // its exit pc.
+                std.debug.assert(!committed_exit);
+                break;
+            };
             const post_pc: u32 = inner_exit_pc;
             if (!loop_done) {
                 if (inner_local > 0) {
@@ -3434,7 +3527,7 @@ pub fn driveBurstCore(
             // Either decline ends the burst at the inner header, where
             // `resume_pc` stands on every hop.
             if (tier == .ir) {
-                if (!irinterp.flushNumericForLoopDone(&inner.code, regs, ibuf, iresult.exit_instr)) break;
+                if (!committed_exit and !irinterp.flushNumericForLoopDone(&inner.code, regs, ibuf, iresult.exit_instr)) break;
             } else if (!inner.code.nativeLinkedLoopDone(iresult.exit_instr)) break;
             // Hole B (doc 16, Phase 3): hand the ping-pong to the continuation
             // anchored at the inner's post-loop PC. When the burst was seeded
@@ -3636,6 +3729,23 @@ pub fn driveBurstCore(
                 if (current_link.code.linkClosesIteration()) linked_completed += 1;
                 continue;
             }
+            // Doc 89: a committed continuation's exit restored its record,
+            // as `driveChain`'s candidate arm consumes it.
+            if (cresult.exit_reason == .committed) {
+                const p = self.consumeCommittedExit(current_link, cresult.exit_instr, cresult.snapshot_id, cresult.completed, false);
+                if (current_link.code.linkClosesIteration() and
+                    current_link.code.isNumericForLoopDoneGuard(cresult.exit_instr) and
+                    current_link.code.isGlueSeed(cresult.exit_instr) and
+                    committedRecordResumesPast(current_link, cresult))
+                {
+                    return .{
+                        .completed = linked_completed + 1,
+                        .resume_pc = p,
+                        .glue_exit = .{ .trace = current_link, .exit_instr = cresult.exit_instr, .post_pc = p },
+                    };
+                }
+                return .{ .completed = linked_completed + cresult.completed, .resume_pc = p };
+            }
             if (cresult.completed > 0) {
                 self.onSideExitReceipt(current_link, cresult.completed, cresult.exit_instr, cresult.completed, .deferred, .entered);
                 return .{ .completed = linked_completed + cresult.completed, .resume_pc = resume_pc };
@@ -3692,6 +3802,17 @@ pub fn driveBurstCore(
     // A burst that committed nothing hasn't advanced `resume_pc` past its
     // initial inner-root PC, so this is the coherent resume target.
     return .{ .completed = 0, .resume_pc = resume_pc };
+}
+
+/// Doc 89 (tier 1a): did committed exit `r` of `t` restore a record that
+/// resumes at its guard's exit pc — for a numeric-`for` loop-done, the
+/// post-loop pc, where the linked loop-done's state stands? A record can
+/// instead resume at the `for_loop` itself (its test re-runs), which no
+/// post-loop consumer may take.
+fn committedRecordResumesPast(t: *const Trace, r: trace_exec.ExecResult) bool {
+    std.debug.assert(r.exit_reason == .committed);
+    const exit_pc = guardExitPc(t.code.instrs[r.exit_instr]) orelse return false;
+    return t.code.exit_snapshots[r.snapshot_id - 1].resume_pc == exit_pc;
 }
 
 /// Doc 89 Phase 4b: whether `row`'s owner is a committed trace.

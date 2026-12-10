@@ -5,7 +5,7 @@ traffic and exit-snapshot census under `--jit-native` (doc 89 Phase 0).
     tools/jit_board.py --out base.tsv                 # measure the corpus
     tools/jit_board.py --out new.tsv --filter scimark # a subset
     tools/jit_board.py --compare base.tsv new.tsv     # per-row deltas + geomean
-    tools/jit_board.py --out on.tsv --flag=--jit-committed-exits  # a switch on
+    tools/jit_board.py --out off.tsv --flag=--jit-no-committed-exits  # a switch off
 
 Columns (one row per @bench program, discovered through bench/run.py):
 
@@ -206,7 +206,7 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--mahina", default=os.environ.get("MAHINA", DEFAULT_MAHINA))
     ap.add_argument("--flag", action="append", default=[],
-                    help="extra mahina flag for every run (repeatable), e.g. --flag=--jit-committed-exits")
+                    help="extra mahina flag for every run (repeatable), e.g. --flag=--jit-no-committed-exits")
     args = ap.parse_args()
     if args.compare:
         compare(*args.compare)

@@ -663,6 +663,9 @@ test "coherent-state chaining (doc 16, Phase 2): nsieve prime path chains, not t
         // exit is attachable and doc 56's exit-side route serves it first —
         // that default path is `interp_exit_side_test`'s nsieve coverage.
         native_vm.trace.config.exit_side_native = false;
+        // Doc 89 §6.13: the prime-side chain enters at the anchor, which
+        // serves entry-replay traces only.
+        native_vm.trace.config.committed_exits = false;
         native_vm.out = &native;
         var chunk = try compiler.compile(gpa, native_vm.heap, source, tree.root, &diags);
         defer chunk.deinit();
@@ -1224,6 +1227,9 @@ test "doc 58 §4.5: a while root's zero-completion own-test exits are exempt onl
     // `.low_trip_while` gate stood in front of, and the legacy machine must
     // strike — and here gate — the anchor (B2 review: the policy was keyed on
     // the own test unconditionally, which left it with no protection).
+    // Both of those are entry replay's: the exit threw its iteration away.
+    // A committed root keeps it, so its unserved exits are productive (doc
+    // 89 §6.7) and nothing gates the anchor.
     const gpa = testing.allocator;
     const source =
         \\local s = 0
@@ -1235,12 +1241,15 @@ test "doc 58 §4.5: a while root's zero-completion own-test exits are exempt onl
         \\end
         \\print(s)
     ;
-    inline for (.{ true, false }) |served| {
+    inline for (.{ .{ true, false }, .{ false, false }, .{ false, true } }) |case| {
+        const served = case[0];
+        const committed = case[1];
         var vm = try Vm.init(gpa);
         defer vm.deinit();
         // Decomposition mode, as above: keep the `while` its own root.
         vm.trace.config.unroll_fail_flip = 0;
         vm.trace.config.exit_side_native = served;
+        vm.trace.config.committed_exits = committed;
         var jit_buf: [64]u8 = undefined;
         var jit = io.Writer.fixed(&jit_buf);
         var chunk = try runNativeForTrace(&vm, gpa, source, &jit);
@@ -1255,6 +1264,9 @@ test "doc 58 §4.5: a while root's zero-completion own-test exits are exempt onl
             try testing.expect(vm.trace.exit_side_binds >= 1);
             try testing.expect(!vm.trace.gate.contains(key));
             try testing.expectEqual(@as(u32, 0), vm.trace.penalty.get(key) orelse 0);
+        } else if (committed) {
+            try testing.expect(vm.trace.committed_exits >= 1);
+            try testing.expect(!vm.trace.gate.contains(key));
         } else {
             try testing.expect(vm.trace.gate.contains(key));
         }

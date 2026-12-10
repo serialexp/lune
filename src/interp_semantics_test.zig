@@ -3700,6 +3700,13 @@ const LinkedFor = struct {
     fn declined(vm: *interp.Vm, mode: util.TraceMode) anyerror!void {
         if (mode == .record_execute_native) try std.testing.expectEqual(@as(u64, 0), vm.trace.native_loopdone_link_fused);
     }
+
+    /// Doc 89: a committed loop-done restores its record, which writes
+    /// `R[a+3]` whenever the proto is not maskable, so it links whatever
+    /// the proto (under `gc_stress` nothing links).
+    fn linkedCommitted(vm: *interp.Vm, mode: util.TraceMode) anyerror!void {
+        if (mode == .record_execute_native and !vm.heap.gc_stress) try std.testing.expect(vm.trace.native_loopdone_link_fused > 0);
+    }
 };
 
 test "doc 61 §5 site 5: a linked loop-done over a maskable proto leaves R[a+3] to the scrub" {
@@ -3707,7 +3714,11 @@ test "doc 61 §5 site 5: a linked loop-done over a maskable proto leaves R[a+3] 
 }
 
 test "doc 61 §5 site 5: a loop-done over a non-maskable proto declines the flush and keeps R[a+3]" {
-    try util.expectProgramTuned(linkedForProbeSource("unmask(f)\n"), "2040\t5\t0\n", .{ .hotloop = (trace.TraceConfig{}).hotloop, .setup = &RegProbe.install, .inspect = &LinkedFor.declined });
+    try util.expectProgramTuned(linkedForProbeSource("unmask(f)\n"), "2040\t5\t0\n", .{ .hotloop = (trace.TraceConfig{}).hotloop, .committed_exits = false, .setup = &RegProbe.install, .inspect = &LinkedFor.declined });
+}
+
+test "doc 89: a committed loop-done over a non-maskable proto links, and its record keeps R[a+3]" {
+    try util.expectProgramTuned(linkedForProbeSource("unmask(f)\n"), "2040\t5\t0\n", .{ .hotloop = (trace.TraceConfig{}).hotloop, .setup = &RegProbe.install, .inspect = &LinkedFor.linkedCommitted });
 }
 
 /// A host `__index` that removes the only reference to itself (its table's

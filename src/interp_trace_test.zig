@@ -2910,10 +2910,11 @@ test "recorder: an allocating loop writes back no string temporary dead at its h
 
     try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
     const t = vm.trace.registry.cache.items[0];
-    // An ordinary allocating trace, not a precise one (which keeps every φ
-    // because it loads every slot at entry).
+    // An ordinary allocating trace (committed, or entry replay), not a
+    // precise one (which keeps every φ because it loads every slot at
+    // entry).
     try testing.expect(t.code.alloc_bound > 0);
-    try testing.expectEqual(trace_snapshot.DeoptMode.entry_replay, t.code.deopt_mode);
+    try testing.expect(t.code.deopt_mode != .precise);
     var slots: std.ArrayList(u16) = .empty;
     defer slots.deinit(gpa);
     try writeOnlyPhiSlots(t, &slots, gpa);
@@ -6931,9 +6932,12 @@ test "loop lane (doc 87 §5.6): a settled loop visit from tier 0 enters through 
     // the witness is the lane's own counters: once the helper's loop trace
     // is committed, every visit enters through the lane, and a numeric
     // `for` that runs to its end is consumed by the lean arm.
+    // Entry replay's lean arm: doc 89's below.
     if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
     const run = try loopLaneRun(loop_lane_for_source, struct {
-        fn tune(_: *Vm) void {}
+        fn tune(vm: *Vm) void {
+            vm.trace.config.committed_exits = false;
+        }
     }.tune);
     try testing.expectEqualStrings("54400\n", run.output());
     try testing.expect(run.lane_entries >= 350);
@@ -6946,7 +6950,9 @@ test "loop lane (doc 87 §5.6): a while loop enters through the lane and leaves 
     // consumer every other entry uses.
     if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
     const run = try loopLaneRun(loop_lane_while_source, struct {
-        fn tune(_: *Vm) void {}
+        fn tune(vm: *Vm) void {
+            vm.trace.config.committed_exits = false;
+        }
     }.tune);
     try testing.expectEqualStrings("48000\n", run.output());
     try testing.expect(run.lane_entries >= 350);
@@ -7090,12 +7096,16 @@ test "loop lane (doc 87 §5.6): the lane and the long form leave the same output
     // a loop root gets its patched entry (and so the lane) from a receipt
     // that completes `min_useful` of them.
     if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    // Entry replay; doc 89's twin is below.
     for (loop_lane_differential_sources, 0..) |source, i| {
         const lane = try loopLaneRun(source, struct {
-            fn tune(_: *Vm) void {}
+            fn tune(vm: *Vm) void {
+                vm.trace.config.committed_exits = false;
+            }
         }.tune);
         const long = try loopLaneRun(source, struct {
             fn tune(vm: *Vm) void {
+                vm.trace.config.committed_exits = false;
                 vm.trace.config.loop_lane = false;
             }
         }.tune);
@@ -7107,19 +7117,22 @@ test "loop lane (doc 87 §5.6): the lane and the long form leave the same output
 }
 
 test "loop lane (doc 89 Phase 4): committed exits leave a visit through the lean committed arm" {
-    // With committed exits a `while` loop's failing test restores its
-    // record, and the lane's lean committed arm consumes it: the entered
-    // trace's own committed exit, a single row, nothing to settle.
+    // With committed exits a `while` loop's failing test, and a numeric
+    // `for`'s loop-done, restores its record, and the lane's lean
+    // committed arm consumes it: the entered trace's own committed exit, a
+    // single row, nothing to settle.
     if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
-    const run = try loopLaneRun(loop_lane_while_source, struct {
-        fn tune(vm: *Vm) void {
-            vm.trace.config.committed_exits = true;
-        }
-    }.tune);
-    try testing.expectEqualStrings("48000\n", run.output());
-    try testing.expect(run.lane_entries >= 350);
-    try testing.expect(run.lane_lean_committed >= 350);
-    try testing.expectEqual(@as(u64, 0), run.lane_lean);
+    inline for (.{ .{ loop_lane_while_source, "48000\n" }, .{ loop_lane_for_source, "54400\n" } }) |case| {
+        const run = try loopLaneRun(case[0], struct {
+            fn tune(vm: *Vm) void {
+                vm.trace.config.committed_exits = true;
+            }
+        }.tune);
+        try testing.expectEqualStrings(case[1], run.output());
+        try testing.expect(run.lane_entries >= 350);
+        try testing.expect(run.lane_lean_committed >= 350);
+        try testing.expectEqual(@as(u64, 0), run.lane_lean);
+    }
 }
 
 test "loop lane (doc 89 Phase 4): with committed exits the lane and the long form leave the same run" {

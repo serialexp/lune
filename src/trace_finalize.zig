@@ -26,7 +26,7 @@ pub const Options = struct {
     /// Doc 89: `Config.committed_exits`. A trace every exit of which is
     /// commit-eligible gets `DeoptMode.committed`; any other keeps its
     /// mode, and its exits' own records are dropped.
-    committed_exits: bool = false,
+    committed_exits: bool = true,
 };
 
 /// Words in the widest liveness row: `Proto.num_registers` is a `u16`.

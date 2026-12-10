@@ -440,6 +440,10 @@ test "A-viii (doc 17 §A8 step 8): opening the window MID-EPOCH over a live arme
     // exit-side route reshapes the region and the bridge arms once. The
     // teardown invariant itself, (2), holds either way.
     vm.trace.config.exit_side_native = false;
+    // Likewise measured under entry replay: the captured cycle's ordinary /
+    // sibling-handoff edge re-enters an anchor, which a committed exit
+    // (resuming at its record's pc) never takes (doc 89 §6.13).
+    vm.trace.config.committed_exits = false;
 
     const native = try vm.heap.newNative(aviiiProbe, "aviii_probe");
     try vm.globals.set(gpa, try vm.heap.internValue("aviii_probe"), Value.heap(&native.header));
