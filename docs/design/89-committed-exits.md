@@ -691,8 +691,17 @@ its old contract, so no trace ever mixes the two.
   increment 1": the `trace_exit_attach_test` facts, adapter-vs-restore
   state equivalence, the route tests in `interp_committed_test`, the
   accounting tests (round 10's list), the failure paths and the parity
-  legs. Tests that need `.link` admission (a continuation's "loop again"
-  exit, the native chain consumer) land with increment 2.
+  legs. Tests that need `.link` admission or item 8 land with increment
+  2: a continuation's "loop again" exit, the native chain consumer, and
+  state equivalence for numeric `for` exits (both polarities, `R[a]` and
+  `R[a+3]`, ascending, descending and float step). Today no `for` exit
+  has an own-record adapter: the loop-done polarity stays on
+  `loop_done_linked`, the continuing one lives in continuations, and an
+  outer peeled trace's adapted exits are merged. Done so far: the
+  attach facts (`trace_exit_attach_test`, 46a8787) and branch-exit state
+  equivalence with a carried slot dead at `P` and with carried aliases
+  (`expectOwnRecordBothPaths`; the Phase 2 programs cover spills, slab
+  copies and constants).
 - [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
   committed loop-done leaves `loop_done_linked` for the exit side (Shape
   A glue included), and `.link` continuations are admitted in the same

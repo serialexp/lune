@@ -958,3 +958,61 @@ test "doc 89 §6.15 round 11: a wanted exit whose page has no adapters gives up 
     // an exit stayed wanted for good and every firing ran the action.
     try expectProgramTuned(unbound_exit_src, "0\t900\n", .{ .committed_exits = true, .exit_side_native = false, .inspect = expectUnboundExitGivesUp });
 }
+
+/// Doc 89 §6.15 (state equivalence): on the native leg some committed page
+/// has an exit that restores its own record (`usesOwnRecord`), carries a
+/// built adapter, and restored generically before the adapter took over,
+/// so the output pins both paths' state at `P` for that one exit. Both
+/// read the same record: the adapter's (`exitSideSnapIdx`) is the one
+/// `restoreExit` names.
+fn expectOwnRecordBothPaths(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    try testing.expect(vm.trace.exit_side_native_hops > 0);
+    var both: usize = 0;
+    for (vm.trace.registry.cache.items) |t| switch (t.native) {
+        .compiled => |*cc| if (t.code.deopt_mode == .committed) {
+            const d = cc.restore orelse continue;
+            for (cc.exit_adapters.items) |ad| {
+                if (!exit_attach.usesOwnRecord(&t.code, ad.exit)) continue;
+                const ri = d.indexOf(ad.exit) orelse continue;
+                try testing.expectEqual(@as(u32, t.code.exitSideSnapIdx(ad.exit).?), d.exits[ri].snap);
+                both += @intFromBool(d.fired[ri] > 0);
+            }
+        },
+        else => {},
+    };
+    try testing.expect(both > 0);
+}
+
+test "doc 89 §6.15: an own-record exit with a carried slot live at the branch and dead at P restores and adapts alike" {
+    // `c` is updated before the branch and overwritten in the taken arm:
+    // the exit's record need not restore it, both paths must agree on `s`.
+    try expectProgramTuned(
+        \\local s, c = 0, 0
+        \\for i = 1, 300 do
+        \\  c = c + i
+        \\  if i % 4 == 0 then
+        \\    c = 0
+        \\    s = s + 1
+        \\  else
+        \\    s = s + c
+        \\  end
+        \\end
+        \\print(s, c)
+    , "67425\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordBothPaths });
+}
+
+test "doc 89 §6.15: an own-record exit restores carried aliases alike on both paths" {
+    // `b = a` makes two carried slots hold one value at the exit.
+    try expectProgramTuned(
+        \\local a, b, s = 0, 0, 0
+        \\for i = 1, 300 do
+        \\  a = a + i
+        \\  b = a
+        \\  if i % 5 == 0 then s = s + b else s = s - a + b - 1 end
+        \\end
+        \\print(s, a, b)
+    , "926960\t45150\t45150\n", .{ .committed_exits = true, .inspect = expectOwnRecordBothPaths });
+}
+
