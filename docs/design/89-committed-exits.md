@@ -733,8 +733,14 @@ its old contract, so no trace ever mixes the two.
   silently with no barren exhaustion (mutation-checked against the
   `.exit_side` site charging `local`). Still open: the
   `linked_completed` clause of the promotion test, a silent prefix
-  ending in the exit, a seed decline, retiring either end, and
-  replacement at `P`. Parity: the matrix legs (tier 1a, native, each
+  ending in the exit, a seed decline, and replacement at `P`. Retiring
+  either end mid-run (`removeTraces`, from a test native between outer
+  passes): after the continuation retires, the parent's exit falls back
+  to its restore (committed exits keep firing); after the parent
+  retires, a new parent binds the surviving continuation. Replacement
+  at `P` does not happen today: an exit whose continuation retired gives
+  up and waits for a commit at `P` that nothing requests (TODO.md).
+  Parity: the matrix legs (tier 1a, native, each
   with and without gc-stress) run every program above; an effect-log
   replay of a run that binds an own-record exit reproduces its output
   and every tiering counter on tier 1a and native, with and without

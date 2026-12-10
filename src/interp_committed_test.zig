@@ -1479,3 +1479,73 @@ test "doc 89 §6.15 parity: an effect-log replay of a run that binds an own-reco
         }
     }
 }
+
+/// The counters when `retire_end` retired its trace (null: it found no
+/// armed link). Per thread: the matrix legs of one test run in sequence.
+threadlocal var retired_at: ?struct { committed_exits: u64, binds: u64 } = null;
+
+/// Doc 89 §6.15 failure path: `retire_end(n)` retires one end of the armed
+/// exit-side link out of a committed parent's own-record exit (1 = the
+/// child at `P`, 2 = the parent) through `TraceState.removeTraces`, the
+/// runtime's own retirement. A no-op where no such link is armed.
+fn installRetireEnd(vm: *Vm) !void {
+    const retire = struct {
+        fn call(ctx: *anyopaque, args: []const @import("value.zig").Value) anyerror!@import("value.zig").Value {
+            const v: *Vm = @ptrCast(@alignCast(ctx));
+            const Value = @import("value.zig").Value;
+            const l = ownRecordExitSideArm(v) orelse return Value.nil();
+            const doomed = if (args[0].asInt() == 1) l.child else l.parent;
+            retired_at = .{ .committed_exits = v.trace.committed_exits, .binds = v.trace.exit_side_binds };
+            v.trace.removeTraces(&.{doomed});
+            return Value.nil();
+        }
+    }.call;
+    const native = try vm.heap.newNative(&retire, "retire_end");
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("retire_end"), @import("value.zig").Value.heap(&native.header));
+}
+
+fn retireEndSrc(comptime which: []const u8) [:0]const u8 {
+    return
+    \\local s, c = 0, 0
+    \\for j = 1, 3 do
+    \\  for i = 1, 1000 do
+    \\    c = c + i
+    \\    if i % 4 == 0 then
+    \\      c = 0
+    \\      s = s + 1
+    \\    else
+    \\      s = s + c
+    \\    end
+    \\  end
+    \\  if j == 1 then retire_end(
+    ++ which ++
+        \\) end
+        \\end
+        \\print(s, c)
+    ;
+}
+
+/// On the native leg the retirement ran (the link was armed after the
+/// first pass), and the remaining passes restored the exit at `P` again;
+/// after the parent's retirement a new parent bound the exit as well.
+fn expectRetiredEnd(comptime parent: bool) fn (*Vm, TraceMode) anyerror!void {
+    return struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            defer retired_at = null;
+            try expectCommittedFired(vm, mode);
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            const at = retired_at orelse return error.TestNothingRetired;
+            try testing.expect(vm.trace.retired_traces > 0);
+            try testing.expect(vm.trace.committed_exits > at.committed_exits);
+            if (parent) try testing.expect(vm.trace.exit_side_binds > at.binds);
+        }
+    }.inspect;
+}
+
+test "doc 89 §6.15 failure path: retiring the bound continuation falls back to the parent's restore" {
+    try expectProgramTuned(retireEndSrc("1"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetireEnd, .inspect = expectRetiredEnd(false) });
+}
+
+test "doc 89 §6.15 failure path: retiring the committed parent leaves its continuation to serve the next parent" {
+    try expectProgramTuned(retireEndSrc("2"), "2249250\t0\n", .{ .committed_exits = true, .setup = installRetireEnd, .inspect = expectRetiredEnd(true) });
+}

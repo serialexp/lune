@@ -2,6 +2,22 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## An exit-side exit whose continuation retires is never served again (noted 2026-12-11)
+
+- [ ] Retiring the bound continuation of an attached exit
+      (`removeTraces`: const-swept, widen eviction) leaves the parent's
+      exit `.attached` with its counter DONE-latched. Its firings miss the
+      chain until `tryside` misses give it up, and it then waits in
+      `exit_side_waiting` for a commit at `P`. Nothing requests one: `P`
+      is mid-body, not a loop anchor, and only a wanted exit asks for a
+      recording there (`maybeArmExitSide`). The exit falls back to the
+      plain restore for the rest of the run. Pinned (the fallback, not the
+      gap) by doc 89's "retiring the bound continuation falls back to the
+      parent's restore" test. LuaJIT unpatches the exit and its hotcount
+      restarts; the analogue is reviving the exit (`reviveExitSide`) when
+      its child retires, so it re-heats and records a new continuation.
+      Doc 56/64 territory; needs its own small design note.
+
 ## GC due-count assertion trips intermittently under a REPL interrupt (noted 2026-12-11)
 
 - [ ] `repl` test "[REQ-51.1] [REQ-51.2] [REQ-51.3] session: an interrupted
