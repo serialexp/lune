@@ -1151,6 +1151,44 @@ test "doc 33: max consecutive refusals are tracked but do not suppress selection
     try testing.expect(!state.isGated(refused.code.anchor));
 }
 
+test "doc 89 §6.15 item 8: a .link enters the most-hit sibling root its live state fits" {
+    // Sibling roots at one header: an int root with more hits and a float
+    // one. A committed root checks its entry types only where its body
+    // reaches them on tier 1a, so the untyped pick would run a float state
+    // through the int root. The `.link` resolution picks by contract.
+    var state = TraceState.init(testing.allocator);
+    defer state.deinit();
+    var code = [_]Instr{Instr.op0(.load_nil)};
+    const proto = Proto{ .code = &code, .name = "siblings", .num_registers = 2 };
+    const anchor: AnchorKey = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+    var loop_tail = [_]IrInstr{.{ .op = .loop }};
+    var int_guards = [_]trace.EntryGuard{.{ .slot = 1, .ty = .int }};
+    var float_guards = [_]trace.EntryGuard{.{ .slot = 1, .ty = .float }};
+    var int_root: Trace = .{ .code = .{ .anchor = anchor, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &int_guards }, .id = 1, .hit_count = 50 };
+    var float_root: Trace = .{ .code = .{ .anchor = anchor, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &float_guards }, .id = 2, .hit_count = 5 };
+    try state.registry.attach(&int_root);
+    try state.registry.attach(&float_root);
+    defer state.registry.detachAll();
+
+    var tags = [_]u8{ 0, 0 };
+    var payloads = [_]u64{ 0, 0 };
+    const regs = RegWindow.of(&tags, &payloads);
+
+    regs.set(1, Value.float(0.5));
+    try testing.expectEqual(&float_root, state.findFittingLoopTrace(&proto, 0, regs).?);
+    try testing.expectEqual(&int_root, state.findLoopTrace(&proto, 0).?); // the untyped pick
+    regs.set(1, Value.int(3));
+    try testing.expectEqual(&int_root, state.findFittingLoopTrace(&proto, 0, regs).?);
+    // No sibling fits: the untyped pick, as before.
+    regs.set(1, Value.nil());
+    try testing.expectEqual(&int_root, state.findFittingLoopTrace(&proto, 0, regs).?);
+    // A lone root is the pick whatever the state.
+    state.registry.detachAll();
+    try state.registry.attach(&float_root);
+    regs.set(1, Value.int(3));
+    try testing.expectEqual(&float_root, state.findFittingLoopTrace(&proto, 0, regs).?);
+}
+
 test "doc 33: a body entry resets the refusal streak" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);

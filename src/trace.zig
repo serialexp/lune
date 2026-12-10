@@ -2821,6 +2821,41 @@ pub const TraceState = struct {
         return best;
     }
 
+    /// The root a `.link` at `(proto, pc)` enters with the live state `regs`:
+    /// the highest-hit `.loop` root (ties in cache order, as `findLoopTrace`)
+    /// whose entry contract `regs` satisfies, or `findLoopTrace`'s pick when
+    /// none does. Sibling roots at one header (an int and a float
+    /// specialisation of one loop) each guard their own types, and a
+    /// committed root on tier 1a checks them only where the body reaches
+    /// them, so an untyped pick can run a float state through the int root's
+    /// prefix and out its exits into int-only children. The recorder closes
+    /// a `.link` only when some root fits (`RecordingSession.linkableInnerRoot`);
+    /// this is the runtime half of that contract, and the native prologue
+    /// enforces the same one. The types only choose among siblings: a lone
+    /// root, or siblings none of which fits, get the untyped pick, so the
+    /// check runs only where it can change the answer.
+    pub fn findFittingLoopTrace(self: *const TraceState, proto: *const Proto, pc: u32, regs: RegWindow) ?*Trace {
+        const anchor: AnchorKey = .{ .proto = proto, .pc = pc, .proto_id = proto.id };
+        var any: ?*Trace = null;
+        var roots: usize = 0;
+        var it = self.registry.tracesAt(anchor);
+        while (it.next()) |t| {
+            if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
+            roots += 1;
+            if (any == null or t.hit_count > any.?.hit_count) any = t;
+        }
+        if (roots <= 1) return any;
+        var best: ?*Trace = null;
+        it = self.registry.tracesAt(anchor);
+        while (it.next()) |t| {
+            if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
+            // Only a root that would replace `best` needs its contract read.
+            if (best != null and t.hit_count <= best.?.hit_count) continue;
+            if (trace_recorder_mod.entryGuardsMatch(t.code.entry_guards, regs)) best = t;
+        }
+        return best orelse any;
+    }
+
     /// Highest-hit cached `.link` trace at `(proto, pc)` — i.e. a continuation
     /// (doc 15) or a prime side-trace (doc 16). This is the ping-pong *driver*
     /// the linked burst hands control to after an inner-root loop-done: it is

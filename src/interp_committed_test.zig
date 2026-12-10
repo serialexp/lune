@@ -1916,6 +1916,63 @@ test "doc 89 §6.15 item 9: a surviving twin that does not fit is replaced by a 
     try expectProgramTuned(retire_twin_src, "62537520000.5\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectTwinReplacedByRecording });
 }
 
+/// Sibling roots at one header: pass 1 records the int root and its
+/// branch exit's continuation; pass 2's float `s` records a float root and
+/// a float continuation that links back to the header, which only the
+/// float root's contract fits (`linkableInnerRoot`). The int root guards
+/// `s` only past its branch, so on tier 1a an untyped `.link` pick ran the
+/// float state through its prefix and out its branch exit into the int
+/// continuation: misfits until the int root's exit gave up, and pass 3 (int
+/// again) lost it. The `.link` resolves to the root the state fits
+/// (`findFittingLoopTrace`), so no exit gives up on either tier.
+const sibling_twin_src =
+    \\local total = 0
+    \\for j = 1, 3 do
+    \\  local s, c = 0, 0
+    \\  if j == 2 then s = 0.5 end
+    \\  for i = 1, 10000 do
+    \\    c = c + i
+    \\    if i % 4 == 0 then
+    \\      c = 0
+    \\      s = s + 1
+    \\    else
+    \\      s = s + c
+    \\    end
+    \\  end
+    \\  total = total + s
+    \\end
+    \\print(total)
+;
+
+fn expectSiblingLinkFits(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
+    try testing.expect(ts.exit_side_binds >= 2);
+    // Two roots at the header, and a continuation `.link`ed back to it.
+    var roots: usize = 0;
+    var links: usize = 0;
+    var header: ?u32 = null;
+    for (ts.registry.cache.items) |t| {
+        const term = t.code.instrs[t.code.instrs.len - 1];
+        if (term.op == .loop) {
+            if (header) |h| try testing.expectEqual(h, t.code.anchor.pc) else header = t.code.anchor.pc;
+            roots += 1;
+        }
+    }
+    for (ts.registry.cache.items) |t| {
+        const term = t.code.instrs[t.code.instrs.len - 1];
+        if (term.op == .link and term.aux == header.?) links += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), roots);
+    try testing.expect(links >= 2);
+}
+
+test "doc 89 §6.15 item 8: a .link at a header with sibling roots enters the root its state fits" {
+    try expectProgramTuned(sibling_twin_src, "224992500.5\n", .{ .committed_exits = true, .inspect = expectSiblingLinkFits });
+}
+
 /// Doc 89 §6.15 item 8: a committed continuation that runs part of the
 /// iteration and leaves through its own later exit served the exit it was
 /// chained from (`committed_progress`). Pass 2's float root chains its
