@@ -1,6 +1,6 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–7 and 9 landed (`.link` admission held for increment 2); committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 1's tests, increment 2 and Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–7 and 9 landed (`.link` admission held for increment 2); committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2 (with increment 1's tests that need admission) and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12.
 Owner: Bart + agents
 Last updated: 2026-12-11 (§6.15 item 9 landed; review round 12 approved)
 
@@ -661,6 +661,75 @@ its old contract, so no trace ever mixes the two.
   +1.59% (1.18M instructions: per-trace setup), records_script −1.30%.
   euler14-bit under `--jit-no-exit-side-native` +0.60% (+62.9% before
   round 11's correction).
+- [x] **Phase 8 — §6.15 increment 1's test list.** The behaviour landed
+  (Done) with only the round-11 tests new. Written since, per "Tests,
+  increment 1": the `trace_exit_attach_test` facts, adapter-vs-restore
+  state equivalence, the route tests in `interp_committed_test`, the
+  accounting tests (round 10's list), the failure paths and the parity
+  legs, each as far as it goes without admission. Tests that need `.link` admission or item 8 land with increment
+  2 (its bullet carries them): a continuation's "loop again" exit, the native chain consumer, and
+  state equivalence for numeric `for` exits (both polarities, `R[a]` and
+  `R[a+3]`, ascending, descending and float step). Today no `for` exit
+  has an own-record adapter: the loop-done polarity stays on
+  `loop_done_linked`, the continuing one lives in continuations, and an
+  outer peeled trace's adapted exits are merged. The raw-header root
+  entry has the same dependency: no board program reaches
+  `exit_side_root_entries` with admission off. Done so far: the attach
+  facts (`trace_exit_attach_test`, 46a8787); branch-exit state
+  equivalence with a carried slot dead at `P` and with carried aliases
+  (`expectOwnRecordBothPaths`, 13c396c; the Phase 2 programs cover
+  spills, slab copies and constants); the receipt half of the accounting
+  rule (`trace_gate_test`: a forward-charged `.committed` firing and an
+  `.exit_side` firing leave identical selection, legacy and region state
+  at `local == 0` and `local > 0`, unqualified, qualified and regionless).
+  The classification half: each `.committed` consumer (the direct one,
+  `replayLedger`, the glue burst through `consumeGlueCommittedRow`)
+  charges a cold firing and the `hotexit`-th one §6.7's way, the next
+  ones doc 56's, and a given-up exit's §6.7's again
+  (`interp_committed_test`, `expectConsumerClassifies`; mutation-checked
+  against a direct read after `noteTakenExit` and a ledger charge moved
+  after it); a budget own-record exit keeps §6.7's charge on all three
+  past `hotexit + tryside` (mutation-checked against the commit-time
+  DONE latch). The `tryside`-th attempt's `local + 1` needs no test of its
+  own: both `.exit_side` consumers charge it without reading the state.
+  From the route list, indirect firings never give a wanted own-record
+  exit up and one direct firing after many does not either
+  (`expectIndirectNeverStrikes`, mutation-checked against `noteTakenExit`
+  counting every route as an attempt); the rest of the route list needs
+  admission. A productive exit-side cycle through an own-record exit
+  (the armed edge asserted `usesOwnRecord`) promotes to silent and runs
+  silent hops. Failure paths, all with an entry_replay continuation
+  bound to a committed parent's own-record exit (binding needs no
+  admission): the child refusing its entry after the adapter jumped in
+  (disarmed, slab coherent at `P` on every leg, gc-stress included), and
+  rowed bursts yielding at `LEDGER_CAP` on the child's `.link` after an
+  adapter hop. Silent emission credits a zero-lap own-record exit-side
+  hop `local + 1`: a cycle whose exit fires on every first lap runs
+  silently with no barren exhaustion (mutation-checked against the
+  `.exit_side` site charging `local`). The promotion test's
+  `linked_completed` clause: hand-made rows on the real cycle (adapter
+  row, then the child's closing `.link`) leave `linked_completed` at the
+  parent's laps plus one, at zero and three laps (mutation-checked
+  against the adapter row crediting `local + 1`); the silent `.exit_side`
+  site never writes `rbx`, and the `.link` count carries the `+1`, read
+  from the code rather than tested, since a drained `completed` reaches
+  no counter. A silent prefix ending in the exit: with `silent_budget`
+  5 the cycle's bursts stop right after the adapter
+  (`silent_exit_side_ends`, a new counter) and tier 0 resumes at `P` on
+  every leg (mutation-checked against such a burst resuming at the
+  parent's anchor). Replacement at `P` is §6.15 item 9 (Done). A seed decline: a small
+  program cannot make a bound continuation decline after the jump (a
+  hash decline still runs it on tier 1a), so hand-made rows on a real
+  armed own-record cycle pin the grammar: the adapter row then the
+  child's hash or capacity decline resumes at `P` with the parent's
+  laps, no strike, and the arm kept. Retiring
+  either end mid-run: item 9's tests (Done) replaced the first version,
+  which pinned the restore fallback.
+  Parity: the matrix legs (tier 1a, native, each
+  with and without gc-stress) run every program above; an effect-log
+  replay of a run that binds an own-record exit reproduces its output
+  and every tiering counter on tier 1a and native, with and without
+  gc-stress.
 - [x] **Phase 8 — §6.15 item 9: retiring an exit's server unbinds the
   exit (replacement at `P`).** `removeTraces` step 3, after
   `dropExecLogsOfDoomed` and before `unpublishLogical`, runs
@@ -725,81 +794,17 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Phase 8 — §6.15 increment 1's test list.** The behaviour landed
-  (Done) with only the round-11 tests new. Still to write, per "Tests,
-  increment 1": the `trace_exit_attach_test` facts, adapter-vs-restore
-  state equivalence, the route tests in `interp_committed_test`, the
-  accounting tests (round 10's list), the failure paths and the parity
-  legs. Tests that need `.link` admission or item 8 land with increment
-  2: a continuation's "loop again" exit, the native chain consumer, and
-  state equivalence for numeric `for` exits (both polarities, `R[a]` and
-  `R[a+3]`, ascending, descending and float step). Today no `for` exit
-  has an own-record adapter: the loop-done polarity stays on
-  `loop_done_linked`, the continuing one lives in continuations, and an
-  outer peeled trace's adapted exits are merged. The raw-header root
-  entry has the same dependency: no board program reaches
-  `exit_side_root_entries` with admission off. Done so far: the attach
-  facts (`trace_exit_attach_test`, 46a8787); branch-exit state
-  equivalence with a carried slot dead at `P` and with carried aliases
-  (`expectOwnRecordBothPaths`, 13c396c; the Phase 2 programs cover
-  spills, slab copies and constants); the receipt half of the accounting
-  rule (`trace_gate_test`: a forward-charged `.committed` firing and an
-  `.exit_side` firing leave identical selection, legacy and region state
-  at `local == 0` and `local > 0`, unqualified, qualified and regionless).
-  The classification half: each `.committed` consumer (the direct one,
-  `replayLedger`, the glue burst through `consumeGlueCommittedRow`)
-  charges a cold firing and the `hotexit`-th one §6.7's way, the next
-  ones doc 56's, and a given-up exit's §6.7's again
-  (`interp_committed_test`, `expectConsumerClassifies`; mutation-checked
-  against a direct read after `noteTakenExit` and a ledger charge moved
-  after it); a budget own-record exit keeps §6.7's charge on all three
-  past `hotexit + tryside` (mutation-checked against the commit-time
-  DONE latch). The `tryside`-th attempt's `local + 1` needs no test of its
-  own: both `.exit_side` consumers charge it without reading the state.
-  From the route list, indirect firings never give a wanted own-record
-  exit up and one direct firing after many does not either
-  (`expectIndirectNeverStrikes`, mutation-checked against `noteTakenExit`
-  counting every route as an attempt); the rest of the route list needs
-  admission. A productive exit-side cycle through an own-record exit
-  (the armed edge asserted `usesOwnRecord`) promotes to silent and runs
-  silent hops. Failure paths, all with an entry_replay continuation
-  bound to a committed parent's own-record exit (binding needs no
-  admission): the child refusing its entry after the adapter jumped in
-  (disarmed, slab coherent at `P` on every leg, gc-stress included), and
-  rowed bursts yielding at `LEDGER_CAP` on the child's `.link` after an
-  adapter hop. Silent emission credits a zero-lap own-record exit-side
-  hop `local + 1`: a cycle whose exit fires on every first lap runs
-  silently with no barren exhaustion (mutation-checked against the
-  `.exit_side` site charging `local`). The promotion test's
-  `linked_completed` clause: hand-made rows on the real cycle (adapter
-  row, then the child's closing `.link`) leave `linked_completed` at the
-  parent's laps plus one, at zero and three laps (mutation-checked
-  against the adapter row crediting `local + 1`); the silent `.exit_side`
-  site never writes `rbx`, and the `.link` count carries the `+1`, read
-  from the code rather than tested, since a drained `completed` reaches
-  no counter. A silent prefix ending in the exit: with `silent_budget`
-  5 the cycle's bursts stop right after the adapter
-  (`silent_exit_side_ends`, a new counter) and tier 0 resumes at `P` on
-  every leg (mutation-checked against such a burst resuming at the
-  parent's anchor). Replacement at `P` is §6.15 item 9 (Done). A seed decline: a small
-  program cannot make a bound continuation decline after the jump (a
-  hash decline still runs it on tier 1a), so hand-made rows on a real
-  armed own-record cycle pin the grammar: the adapter row then the
-  child's hash or capacity decline resumes at `P` with the parent's
-  laps, no strike, and the arm kept. Retiring
-  either end mid-run: item 9's tests (Done) replaced the first version,
-  which pinned the restore fallback.
-  Parity: the matrix legs (tier 1a, native, each
-  with and without gc-stress) run every program above; an effect-log
-  replay of a run that binds an own-record exit reproduces its output
-  and every tiering counter on tier 1a and native, with and without
-  gc-stress.
 - [ ] **Phase 8 — §6.15 increment 2: item 8 and `.link` admission.** The
   committed loop-done leaves `loop_done_linked` for the exit side (Shape
   A glue included), and `.link` continuations are admitted in the same
   increment (admitting them first cost nsieve-bit-fp +17.5%; Done
   bullet above). Increment 1's admission acceptance (scimark-fft and
-  nsieve-bit-fp within 2% of admission off, fft residency) moves here.
+  nsieve-bit-fp within 2% of admission off, fft residency) moves here,
+  and so do increment 1's tests that need admission or item 8: a
+  continuation's "loop again" exit, the native chain consumer, state
+  equivalence for numeric `for` exits (both polarities, `R[a]` and
+  `R[a+3]`, ascending, descending and float step), the raw-header root
+  entry (`exit_side_root_entries`), and the rest of the route list.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
