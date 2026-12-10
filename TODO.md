@@ -4,7 +4,16 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 ## An exit-side continuation cannot close on a root that has not settled (noted 2026-12-11)
 
-- [ ] A root's exit that goes wanted soon after the root commits records
+- [x] **Resolved (2026-12-11, b38a933 + 8b220e1):** the abort was not the
+      unsettled refusal below but the recorder seeing only the most-hit
+      root at the header. The continuation's float state fit the
+      less-hit float twin, so it could not link, unrolled the loop and
+      aborted with `loop_unroll`. The recorder now links into any sibling
+      root that fits (`linkableInnerRoot`), and the runtime enters the
+      root the state fits (`findFittingLoopTrace`). The repro shapes
+      (item 9's twin without its cold half, `prog_bind`) record no aborts
+      and give up no exit on either tier. Original note:
+      A root's exit that goes wanted soon after the root commits records
       a continuation at `P` whose `.link` back to the root is refused
       (`loop-lane refuse: ... unsettled fast_block=1`). The recording
       carries on through the loop instead, aborts at the `for_loop` with
