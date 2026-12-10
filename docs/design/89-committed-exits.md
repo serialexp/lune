@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7 landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
+Status: partial — Phases 0–7 and the Phase 8 groundwork landed; committed exits are on by default (`--jit-no-committed-exits` turns them off); Phases 8–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12).
 Owner: Bart + agents
-Last updated: 2026-12-10 (Phase 7: `guard_gc` stays lazy, D8; budget exits are never progress or hot-exit evidence)
+Last updated: 2026-12-10 (Phase 8 groundwork landed; `.link` continuations wait on §6.15)
 
 ## Implementation status
 
@@ -604,6 +604,30 @@ its old contract, so no trace ever mixes the two.
   exits are gone, code −75%); euler14-bit +0.13% (461.56M → 462.16M, 300k
   committed exits, about 2 instructions each for the receipt's runtime
   `completed > 0` test, which the old constant-true bit had folded away).
+- [x] **Phase 8 groundwork — committed exits on chains, bursts and
+  exit-side routes (extended beyond the plan).** Built while converting
+  `.link` continuations (first slice of Phase 8). That conversion is held
+  back (§6.15); what is live without it:
+  - a chain or burst run's committed exit charges the `.legacy` route
+    (`consumeCommittedExit` takes the `ExitRoute`; only the dispatcher's
+    direct entry takes adapters, so those firings must not push a wanted
+    exit toward giving up);
+  - a committed chain candidate that made progress (laps or `work`)
+    serves the exit like a run to `.link` (`ChainResult.committed_progress`,
+    `exitSideChainOutcome` `.served`, the router binds it);
+  - a committed loop-done links its slot to the `.link` continuation
+    already at its post pc (`armAtCommittedResumeSlow` →
+    `armLoopDoneLink`). `maybeArmContinuation` records only where no
+    trace is, so without it the post-loop body stayed tier 0;
+  - `exitSideTarget` serves a loop root anchored AT `P` (a numeric `for`'s
+    back-edge pc), `noteExitSideCommit` binds whatever `exitSideTarget`
+    accepts, and `armExitSide` compiles every child (`stubEnterable`
+    never compiles).
+  Dormant until §6.15 admits `.link` continuations: the native chain
+  consumes a committed `.link` candidate's exit at its record's pc, and
+  `arm` takes a committed `.link` terminal as a P-entry `link_terminal`.
+  Gates: `just test`; hashgate 210/210 Release + Debug. Instruction
+  counts match HEAD (feca91f): nsieve-bit-fp 1111M, scimark-fft 1017M.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -629,6 +653,12 @@ its old contract, so no trace ever mixes the two.
 - [ ] **pcall_faults +2.06% against switch off.** The one row above off:
   per-exit restore, receipt and arming on a three-trip loop. Revisit
   with B1 (a compiled restore) or when Phase 8 changes host-call exits.
+- [ ] **Phase 8 — continuation exits without sibling handoff (§6.15).**
+  Converting `.link` continuations (`commitShapeRefusal` admitting
+  `.link`) costs scimark-fft 4.85× instructions: exits that entry replay
+  hands to a same-anchor sibling reach no child once committed. Needs a
+  design amendment, reviewed by Codex and Antigravity, before the
+  conversion lands.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -1315,6 +1345,59 @@ Phase 11 needs, and not for the board.
   `deopt_exit` and its silent duplicate skip the flush statically. The
   runtime compare stays for peeled traces that do not commit, until
   Phase 11.
+
+### 6.15 Continuation exits without sibling handoff (Phase 8 finding)
+
+Found converting `.link` continuations, the first slice of Phase 8
+(2026-12-10). Review round 1's finding #13 (Antigravity) warned that
+deleting sibling handoff before head/continuation traces convert would
+leave their exits unserved; its disposition moved the deletion to Phase 8
+but did not say what serves them. Converting continuations shows two
+shapes that entry replay serves through the anchor and a committed
+continuation does not:
+
+- **An exit that resumes at the continuation's own anchor.**
+  nsieve-bit-fp's continuation at the `while` body (`main:41`) records
+  one trip; its "loop again" guard restores the next trip at pc 41.
+  Doc 56's `.link`-at-`P` shape binds the exit to the continuation
+  itself, so each further trip is a trace-to-trace hop. Measured against
+  refusing that binding (new verdict, tier 0 resumes and the inner loop
+  gets its own root): binding is better (refusing: scimark-sparse 6×,
+  nbody +38% wall-clock), because after a committed exit the inner loop's
+  root recording sees one back-edge where entry replay gave it two, and
+  needs about twelve backed-off retries to close. Bound, the hops write a
+  ledger row each until silent promotion, which fails on the enclosing
+  closed SCC (`armable=false`, doc 47 Increment B).
+- **A numeric `for` test recorded with the loop-done polarity.**
+  scimark-fft's continuation at the `for a` loop's `for_loop` (`:97`)
+  recorded the loop ending; its exit is "loop again" and its record
+  resumes at the body, the loop header (`:52`, §6.6's opposite
+  polarity). Rule 3 refuses it (`loop_done`, the role ignores polarity),
+  and its `B` is the continuation's own anchor. Nothing serves it: 1.0M
+  committed exits resume tier 0 at `:52`, which runs the `for a` body
+  until the inner root takes over. Tier 0 never takes the `:97 → :52`
+  back-edge (the continuation runs it natively), so no root is recorded
+  at `:52` either. Entry replay handed this exit to a same-anchor sibling
+  that recorded the other polarity.
+
+LuaJIT serves both with a side trace started from the exit's snapshot:
+the second from the body with the index updated (`lj_record.c` ~566),
+recording the body and linking into the inner loop's root. Our
+equivalent is doc 56's exit-side continuation at the committed record's
+pc, and that needs:
+
+- attachability on the committed record (`P` = its resume pc) for these
+  two shapes, where doc 56's rules read the ordinal record at `B`;
+- an adapter (and the chain) that restores the committed record before
+  entering the child, where doc 56's adapter materializes the ordinal
+  record;
+- a header `P`. Narrowing rule 8 to "not the trace's own header" for
+  every exit was measured and refused: alone it costs nsieve-bit-fp
+  +16% instructions, by making attachable header exits that tier 0
+  served well. The narrowing is for these shapes only.
+
+The amendment's design goes through review before `.link` continuations
+convert.
 
 ## 7. Stores (D3)
 

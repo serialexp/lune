@@ -736,6 +736,12 @@ pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
         .loop => {},
     }
     const n = code.instrs.len;
+    // Doc 89 Phase 8: a `.link` continuation stays off the contract until
+    // its exits can be served without sibling handoff (§6.15). Committed,
+    // its exits that resume at its own anchor or at an enclosing loop's
+    // header reach no child, where entry replay hands them to a
+    // same-anchor sibling (scimark-fft 4.85× instructions: `for a`'s
+    // "loop again" exit of the continuation at its `for_loop`).
     if (n == 0 or code.instrs[n - 1].op != .loop) return .not_loop_closed;
     return null;
 }

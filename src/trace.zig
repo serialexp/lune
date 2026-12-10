@@ -304,6 +304,15 @@ pub const ChainResult = struct {
     /// from a misfit (`exitSideChainOutcome`). Null for every other shape,
     /// which the router counts as a misfit, as before.
     terminal: ?ExitKey = null,
+    /// Doc 89 Phase 8: the committed candidate whose own committed exit
+    /// ended the chain having made progress (doc 89 §6.7: completed laps or
+    /// the exit's `work`). Its entry fit what the chain brought and the
+    /// slab moved forward, so it served the exit as surely as a run to
+    /// `.link` (`linked_trace`): the exit-side router binds and arms a
+    /// wanted exit to it. A zero-progress committed exit leaves this null
+    /// and stays a misfit, so §4.8.3 R4 still retires a child that does
+    /// not fit.
+    committed_progress: ?*Trace = null,
     /// Doc 56 Phase 5: a ledger replay ended on an UNARMED exit adapter's
     /// row (the exit is wanted, or attached but not armed): the slab is
     /// coherent at `resume_pc` (the exit's resume pc) and the row's receipt

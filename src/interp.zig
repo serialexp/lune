@@ -7856,7 +7856,10 @@ pub const Vm = struct {
         // loop is no miss.
         ts.noteExitSideChain(ct, ei, ts.exitSideChainOutcome(ct, ei, chained));
         if (chained) |chain| {
-            if (chain.linked_trace) |child| {
+            // Doc 89 Phase 8: a committed candidate that made progress
+            // served the exit like one that ran to its `.link`; its
+            // committed record set the chain's resume pc.
+            if (chain.linked_trace orelse chain.committed_progress) |child| {
                 ts.exit_side_chains +|= 1;
                 ts.bindExitSide(ct, ei, .chain, child);
                 ts.setExitSideEntry(ct, ei, child);
@@ -8229,7 +8232,14 @@ pub const Vm = struct {
     noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, exit_instr: u32, snapshot_id: u32, completed: usize, ran_native: bool) u32 {
         std.debug.assert(ct.code.anchor.proto == proto);
         std.debug.assert(ct.code.exit_snapshots[snapshot_id - 1].register_count == proto.num_registers);
-        const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed, ran_native);
+        // The route of a direct run, as the ordinary exit arm picks it.
+        const route: trace.TraceState.ExitRoute = if (!ran_native)
+            .tier1a_direct
+        else if (self.trace.exitSideNative())
+            .native_direct
+        else
+            .legacy;
+        const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed, route);
         // The caller resumes at the record's pc in `.full` when this armed a
         // recording, whose prologue starts it. For a numeric `for`, once
         // that trace exists the page runs in link mode and the guard leaves
@@ -8295,7 +8305,19 @@ pub const Vm = struct {
     fn armAtCommittedResumeSlow(self: *Vm, owner: *trace.Trace, exit: u32, loop_done: bool, proto: *const Proto, p: u32) void {
         const ts = &self.trace;
         if (owner.code.anchor.proto != proto or exit >= owner.code.instrs.len) return;
-        if (loop_done) ts.maybeArmContinuation(owner, exit, proto);
+        if (loop_done) {
+            // A committed loop-done restored its own post-loop record, so
+            // the slab is coherent at `p` exactly as a linked loop-done
+            // would leave it. When a `.link` continuation already sits
+            // there, link the slot to it (`committedLoopDoneLinked` gates
+            // the kind in `arm`), as the entry-replay chain does after
+            // running the continuation — otherwise the post-loop body stays
+            // tier 0 for good, because `maybeArmContinuation` below only
+            // records where no trace exists yet.
+            const safe_to_arm = self.suspend_ctl == null and !self.record_safepoint_lines;
+            if (owner.code.committedLoopDoneLinked(exit)) ts.armLoopDoneLink(owner, exit, safe_to_arm);
+            ts.maybeArmContinuation(owner, exit, proto);
+        }
         if (ts.pending_exit_anchor != null or !owner.code.isGlueSeed(exit)) return;
         const seed_pc: ?u32 = if (loop_done)
             trace.guardExitPc(owner.code.instrs[exit])

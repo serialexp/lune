@@ -418,8 +418,9 @@ pub fn maybeArmExitSide(self: *TraceState, parent: *const Trace, exit_instr: u32
 
 /// Doc 56 Phase 3: a recording requested by wanted exit `src` just
 /// committed as `child`. A `.link` continuation at the exit's resume pc
-/// serves the exit from now on: bind it. Anything else cannot be chained at
-/// `P` (the walk takes `.link` continuations only), so the exit gives up.
+/// serves the exit from now on: bind it. So does (doc 89 Phase 8) a loop
+/// root the recording closed at that pc (`exitSideTarget`). Anything else
+/// cannot serve `P`, so the exit gives up.
 /// Either way the caller's DONE latch follows, as for any cross-anchor side
 /// trace. A no-op unless the exit is still wanted and `child` sits at its
 /// resume pc (a legacy-route child of the same exit, recorded off a native
@@ -428,14 +429,13 @@ pub fn noteExitSideCommit(self: *TraceState, parent: *Trace, exit_instr: u32, ch
     if (parent.exitSideAt(exit_instr) != .wanted) return;
     const p = parent.code.exitResumePc(exit_instr) orelse return;
     if (child.code.anchor.proto != parent.code.anchor.proto or child.code.anchor.pc != p) return;
-    const n = child.code.instrs.len;
-    if (n != 0 and child.code.instrs[n - 1].op == .link) {
+    if (exitSideTarget(parent, exit_instr, child) != null) {
         self.bindExitSide(parent, exit_instr, .commit, child);
     } else {
         parent.exit_side[exit_instr] = .gave_up;
         unpublishExitAdapter(parent, exit_instr);
         self.exit_side_giveups +|= 1;
-        self.dbg("exit-side: trace={d} exit={d} gave up (child t={d} is not a .link continuation)", .{ parent.id, exit_instr, child.id });
+        self.dbg("exit-side: trace={d} exit={d} gave up (child t={d} cannot serve its resume pc)", .{ parent.id, exit_instr, child.id });
         awaitExitSideRevival(self, parent, exit_instr);
     }
 }
@@ -834,8 +834,13 @@ pub const ExitSideBind = enum { chain, commit, root };
 pub fn armExitSide(self: *TraceState, parent: *Trace, exit_instr: u32, child: *Trace, safe_to_arm: bool) void {
     if (!safe_to_arm) return;
     if (parent.exitSideAt(exit_instr) != .attached) return;
+    // `arm`'s `stubEnterable` never compiles. A bound child may have no
+    // other way in: a glue trace, or (doc 89 Phase 8) a loop root the
+    // exit-side recording closed at a `for_loop` back-edge, which no
+    // dispatcher entry ever reaches. Compile it here, as the chain walk
+    // does for the continuations it enters.
+    _ = self.nativeFor(child) orelse return;
     if (child.code.isGlue()) {
-        _ = self.nativeFor(child) orelse return;
         for (self.registry.native_physical.armedLinks()) |l| {
             if (l.parent == parent and l.slot_index == exit_instr and l.kind == .exit_side) {
                 if (l.child == child) return;
@@ -866,24 +871,29 @@ pub fn armExitSide(self: *TraceState, parent: *Trace, exit_instr: u32, child: *T
 pub const ExitSideTarget = struct { resume_pc: u32, entry_pc: u32 };
 
 /// Doc 64 §10 step 3: can `child` serve exit `exit_instr` of `parent`, and
-/// where does it enter? Two shapes:
+/// where does it enter? Three shapes:
 ///  - a `.link` continuation anchored at `P` (doc 56), entered at `P`;
 ///  - a loop root (`.loop` terminal) at the header of the `.loop` marker at
-///    `P`, entered at the header — never `parent`'s own anchor (that is a
-///    sibling, not a child), never peeled (its entry guards are the types
-///    of its run-once iteration, doc 56 review finding 5), never precise.
-/// Null otherwise. Static: the caller checks entry types and enterability.
+///    `P`, entered at the header;
+///  - doc 89 Phase 8: a loop root anchored AT `P`, entered at `P`. A
+///    committed continuation's exit can resume at a numeric `for`'s
+///    back-edge (nsieve's "next i is composite" exit resumes at the outer
+///    `for_loop`), and the exit-side recording there closes a loop at that
+///    pc. Its entry contract is the slab coherent at its anchor, which is
+///    exactly what the exit leaves.
+/// A root is never `parent`'s own anchor (that is a sibling, not a child),
+/// never peeled (its entry guards are the types of its run-once iteration,
+/// doc 56 review finding 5), never precise. Null otherwise. Static: the
+/// caller checks entry types and enterability.
 pub fn exitSideTarget(parent: *const Trace, exit_instr: u32, child: *const Trace) ?ExitSideTarget {
     const proto = parent.code.anchor.proto;
     if (child.code.anchor.proto != proto) return null;
     const p = parent.code.exitResumePc(exit_instr) orelse return null;
     const n = child.code.instrs.len;
     if (n == 0) return null;
-    if (child.code.anchor.pc == p) {
-        if (child.code.instrs[n - 1].op != .link) return null;
+    if (child.code.anchor.pc == p and child.code.instrs[n - 1].op == .link)
         return .{ .resume_pc = p, .entry_pc = p };
-    }
-    const h = markerHeaderAt(proto, p) orelse return null;
+    const h = if (child.code.anchor.pc == p) p else markerHeaderAt(proto, p) orelse return null;
     if (child.code.anchor.pc != h or h == parent.code.anchor.pc) return null;
     // Doc 89 Phase 4b: a committed root serves the route too (its entry
     // contract is the anchor's); a precise one never links.
@@ -899,15 +909,18 @@ fn markerHeaderAt(proto: *const Proto, pc: u32) ?u32 {
 }
 
 /// Doc 64 §10 step 3: the loop root that serves exit `exit_instr` of
-/// `parent` behind the `.loop` marker at its resume pc, if any. The same
-/// pick as `nextTraceExcluding`: most hits, then lowest id.
+/// `parent` behind the `.loop` marker at its resume pc, or (doc 89 Phase
+/// 8) anchored at the resume pc itself, if any. The same pick as
+/// `nextTraceExcluding`: most hits, then lowest id. A `.link`
+/// continuation at the resume pc is the chain's to run, not a root.
 pub fn exitSideRoot(self: *const TraceState, parent: *const Trace, exit_instr: u32) ?*Trace {
     const proto = parent.code.anchor.proto;
     const p = parent.code.exitResumePc(exit_instr) orelse return null;
-    const h = markerHeaderAt(proto, p) orelse return null;
+    const h = markerHeaderAt(proto, p) orelse p;
     var best: ?*Trace = null;
     var it = self.registry.tracesAt(.{ .proto = proto, .pc = h, .proto_id = proto.id });
     while (it.next()) |t| {
+        if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
         if (exitSideTarget(parent, exit_instr, t) == null) continue;
         if (best) |b| {
             if (t.hit_count < b.hit_count or (t.hit_count == b.hit_count and t.id > b.id)) continue;
@@ -948,7 +961,7 @@ pub const ChainOutcome = enum {
 /// `exit_instr` of `parent` (null when no candidate ran).
 pub fn exitSideChainOutcome(self: *const TraceState, parent: *const Trace, exit_instr: u32, chained: ?trace_mod.ChainResult) ChainOutcome {
     const c = chained orelse return .misfit;
-    if (c.linked_trace != null or c.glue_exit != null) return .served;
+    if (c.linked_trace != null or c.glue_exit != null or c.committed_progress != null) return .served;
     const term = c.terminal orelse {
         self.dbg("exit-side outcome: trace={d} exit={d} misfit (no single-candidate terminal)", .{ parent.id, exit_instr });
         return .misfit;
@@ -2812,6 +2825,15 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
             // it — a P-entry target, checked below like any loop-done arm.
             .loop_done_linked => parent.code.deopt_mode == .committed and child_ok and
                 parent.code.committedLoopDoneLinked(slot_index),
+            // Doc 89 §6.13 (Phase 8): a `.link` terminal is not an exit.
+            // The committed continuation finished its body, wrote back its
+            // slot-bound values and enters the inner root at its entry with
+            // the root's full entry state — a P-entry target whose P is the
+            // root's anchor. Its guard exits stay refused below this switch
+            // like every committed parent's anchor-entry kinds, and so does
+            // every other slot: only the `.link` terminal itself qualifies.
+            .link_terminal => parent.code.deopt_mode == .committed and child_ok and
+                slot_index + 1 == parent.code.instrs.len and parent.code.instrs[slot_index].op == .link,
             else => false,
         };
         if (!one_shot_frame_ok) return false;
