@@ -2,6 +2,22 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## A seeded input's type is in no trace's entry contract (noted 2026-12-11)
+
+`entry_guards` leave seeded slots out (`trace_finalize.zig` ~384), so
+the dispatcher's typed walk, the glue lookup and (after doc 89 §6.15's
+contract amendment) the native glue chain never tell apart two
+siblings that differ only in the type of a global or upvalue they
+seed. A trace specialised to an int global keeps being picked after
+the global turns float, fails its seed-slot tag guard to
+`prologue_fail` every entry, and its presence stops a float sibling
+from recording at the same anchor. Loop roots are affected as well as
+glue. The fix is a seed-aware contract: the predicate of each seeded
+slot, checked against its source (the global's hash cell, the
+upvalue) without seeding, in the same lookups that read
+`matchesFingerprint`. Found by Codex in doc 89's round 14, second
+pass (§12, row 19).
+
 ## An exit-side continuation cannot close on a root that has not settled (noted 2026-12-11)
 
 - [x] **Resolved (2026-12-11, b38a933 + 8b220e1):** the abort was not the

@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open).
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14.
 Owner: Bart + agents
-Last updated: 2026-12-11 (§6.15 item 8 and `.link` admission landed; review round 13)
+Last updated: 2026-12-11 (sibling roots at one header; the link-contract amendment approved in round 14)
 
 ## Implementation status
 
@@ -808,6 +808,64 @@ its old contract, so no trace ever mixes the two.
   committed rows (nsieve +26.3%, continuation records) and fall on the
   largest traces (globals_script −5.1%, ray unchanged); compile time on
   ray −8.7%, globals_script −4.8%. Review round 13 (§12).
+- [x] **Phase 8 — sibling roots at one header: a `.link` runs the root
+  its state fits and arms the root its close validated** (b38a933,
+  8b220e1, 997f8cc, 8bdb6fe; board vs 411e655 +0.007% instructions,
+  exit_pressure +0.30% from the hop top's fit read; found by `expectProgressBinds`'s native leg,
+  35e7848). An anchor can hold sibling roots (an int and a float
+  specialisation of one loop). The recorder used to resolve only the
+  most-hit root at a header (`findLoopTrace`), so a continuation whose
+  float state fit only the float twin could not link. It unrolled the
+  loop to `loop_unroll`, the record gate struck `P`, and the wanted exit
+  gave up (on 411e655 the twin program, `sibling_twin_src` in
+  `interp_committed_test.zig`, gave up an exit on both tiers; TODO.md's
+  "unsettled root" note was this). The recorder now keeps the header's
+  `.loop` roots, most hits first (`InstructionContext.inner_roots`, at
+  most 8). Back-edge and marker closes (`recForLoop`, `recLoopLink`,
+  `tryGlueCloseAtLoop`) link only into a non-peeled root whose entry
+  contract the state satisfies (`linkableInnerRoot`); the glue
+  `for_prep` close takes any root that fits; doc 47's peel promotes
+  only when no root takes the first trip (`peelContract`). Two closes
+  stay speculative, as before: a `for_prep` whose first trip fits no
+  root and promotes toward none links anyway, and the peel rewind
+  re-closes without a fit. Each close records the root it validated
+  (`TraceCode.link_root`, LuaJIT's `T->link`; null for the two
+  speculative closes).
+  The runtime splits the pick as doc 17 §B4.7 D1′ does. The RUN pick
+  at the hop top is `findFittingLoopTrace`: the most-hit root the live
+  state fits, in one pass that reads a contract only for a root that
+  would replace the best so far, and none it does not fit; with roots
+  but none fitting, the burst ends chargeless at the header for the
+  dispatcher's typed walk (`matchesFingerprint`). The ARM pick never
+  reads live state: `linkArmRoot` is the recorded root while it lives
+  at the header, else `findLoopTrace`; every arm funnel takes it (the
+  replay `.link` arm, the native burst's call-A arm, which arms only
+  when the root it ran is that root, `armGlueTerminalLink` among its
+  eligible roots, the glue burst's `.link_terminal`). An arm keyed on live
+  state (8b220e1 as first committed) flips a slot between siblings as
+  int and float states alternate; an untyped stable arm, measured as
+  the alternative, left the twin program at 91.2% native and 2,497
+  replay walks (23 with the recorded root). The exit-side root pick
+  takes the most-hit sibling that both serves the exit and fits
+  (`exitSideRootServes`), not only the most-hit root. Without the
+  recorded root, a helper loop called through glue in int, float, int
+  phases armed the float phase's glue into the int root, whose
+  prologue refused every call: 1,025 native entries; 40 with it.
+  Tests: the recorder's sibling cases with the recorded id; the peel
+  with a sibling fit; `collectInnerRoots` order, ties and cap; the run
+  pick (fit, no fit, lone root); the arm pick (recorded root over a
+  more-hit sibling, a foreign id, a retired root); the twin program on
+  both tiers (mutating the hop top back to `findLoopTrace` fails it);
+  the glue program (each glue armed to its recorded root, both types
+  armed; mutating the glue arm to the untyped pick fails it); and
+  `expectProgressBinds`'s native leg, which inspects each bound exit's
+  armed child against the root's contract. The twin program: tier 1a
+  traced iterations 87.5% (411e655) → 93.5%, native 99.3% → 99.5%. The
+  context grows `Vm` by 176 bytes, `link_root` by 16 more
+  (`offsets_x64.inc`).
+  Board vs 411e655: code identical on 70/70 rows, geomean −0.036%
+  instructions (8b220e1); 997f8cc vs 8b220e1 −0.011%, code identical;
+  hashgate 210/210 Release + Debug. Review round 14 (§12).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -849,9 +907,20 @@ its old contract, so no trace ever mixes the two.
   list. Then "Tests, increment 2": the opposite-polarity sibling, a
   numeric helper loop returning through glue, mixed entry-replay and
   committed chains, a promoted silent cycle through the new edge, with
-  each fusion attributed to its edge. `expectProgressBinds` gains its
-  native leg (the prologue refusal, then a fitting twin). Round 13
-  closes when both reviewers approve the list.
+  each fusion attributed to its edge. (`expectProgressBinds`'s native
+  leg landed with the sibling-root fix, Done.) Round 13 closes when both
+  reviewers approve the list.
+- [ ] **Phase 8 — a `.link` carries its root's contract** (review round
+  14 amendment, §6.15 "Sibling roots at one header"). A close that
+  validates a root guards that root's entry types on the slots the
+  linking trace passes through, so one continuation or one shared glue
+  stops serving int and float states with an int-validated arm
+  (`pass.lua` and Codex's shared-call-site glue: 1,021 native entries).
+  Five parts: the transfer at the close, tier 1a refusing before the
+  body, typed glue lookup, native glue chaining on a contract miss, and
+  the hop top trusting the carried `link_root`. Approved in round 14's
+  fourth pass (Codex) and fifth (Antigravity), §12 rows 9–33; the
+  seeded-input gap it leaves is in TODO.md.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -2011,6 +2080,13 @@ record", which becomes this amendment's core.
      exit's `P`). A native candidate whose prologue rejects the entry
      slot types makes no progress, so on native the exit still binds a
      twin that fits; that is the binding working, not a gap.
+     Correction (2026-12-11): on native that twin could not finish
+     recording when this was written. Its recording saw only the
+     most-hit (int) root at the header, so its link close found no root
+     its float state fit; it unrolled to `loop_unroll`, and the exit
+     gave up. It binds
+     since the sibling-root fix (Done: "sibling roots at one header"),
+     and `expectProgressBinds`'s native leg pins it.
    - **Region credit folds a frozen window in O(1).** An `.exit_side` hop
      credits `local + 1` to `region_work`, where the old linked loop-done
      credited the hop alone. `nextCreditWindow` handled one `min_useful`
@@ -2293,6 +2369,236 @@ Increment 2 as built: item 8's "As built" paragraph.
 - A numeric helper loop returning through glue.
 - Mixed entry-replay and committed chains.
 - A promoted silent cycle through the new edge.
+
+**Sibling roots at one header (review round 14 amendment).** An anchor
+can hold sibling `.loop` roots, an int and a float specialisation of
+one loop. Three rules keep the recorder, the run and the arms agreeing
+on which one a `.link` means.
+
+- *Close.* A back-edge or marker close links only into a non-peeled
+  root whose entry contract the state satisfies, any sibling, not only
+  the most-hit one (`linkableInnerRoot`); a `for_prep` close into any
+  root that takes the first trip; the peel promotes only when none
+  does. The close records the root it validated
+  (`TraceCode.link_root`, LuaJIT's `T->link`). The `for_prep` close
+  whose first trip fits no root and promotes toward none, and the peel
+  rewind's re-close, stay speculative and record none.
+- *Arm.* Every funnel that arms a `.link` terminal (the replay arm,
+  the native burst's call-A arm, `armGlueTerminalLink`, the glue
+  burst's `.link_terminal`) arms `linkArmRoot`: the recorded root
+  while it lives at the header, else `findLoopTrace`. The pick is a
+  pure function of the code and the cache, as doc 17 §B4.7 D1′ asks of
+  an arm pick, so a slot never flips between siblings as int and float
+  states alternate; a run that diverges from it leaves the slot alone.
+- *Run.* The native burst's hop top runs the most-hit root the live
+  state fits (`findFittingLoopTrace`), as the tier-0 dispatcher's walk
+  does (`matchesFingerprint`), and none it does not: with roots at the
+  header but none fitting, the burst ends chargeless at the header and
+  the dispatcher enters one or warms a new specialisation. Tier 1a
+  checks a committed root's types only where its body reaches them, so
+  an untyped run pick ran the state through a root's prefix and out an
+  exit into children recorded for other types.
+
+*The link carries its root's contract.* A trace that passes a slot
+through unchanged accepts any type in it, so one continuation (or one
+glue, at one call site) serves an int state and a float state alike,
+and its stable arm names the int root it was validated against. The
+float state then fails that root's prologue on every pass: a loop over
+int, float, int phases that links through one continuation or one
+shared glue ran 1,021 native entries (`pass.lua`, Codex's glue repro)
+where the all-int run takes about 20. LuaJIT never meets this: a side
+trace starts from its parent exit's snapshot with every slot typed
+(`lj_snap_replay`, `IRSLOAD_INHERIT`), so the float root's exit gets
+its own side trace. mahina shares continuations by `(proto, P)` and
+glue by `(proto, post_pc)` across parents, so the equivalent is that a
+link names its type contract and the shared trace splits by type. The
+first draft of this paragraph (guard each pass-through slot at the
+close, deduped through `guarded_refs`) was rejected in round 14's
+confirmation (§12, rows 9–14), the second and third in later passes
+(rows 15–31); the design below is the fourth.
+
+1. *Transfer at the close.* A close that validated a root (one that
+   records `link_root`) visits every guard `g` of that root's entry
+   contract and resolves the destination slot's current SSA ref
+   through the current frame's `base_off`. The ref is one of three
+   things, and each is handled by a rule that native can compile
+   (`nativegen_prove` discharges a body `guard_int`/`guard_float` only
+   on a value already proven that type, so a type guard can only ever
+   live in the prologue):
+   - *An entry `slot_load`* (a slot the trace has not written; at
+     inline depth ≥ 1 `recCall` forwards the caller argument's ref, so
+     this is the caller's own load when the argument was one). If a
+     guard on it already implies `g`, nothing is emitted; otherwise
+     the close emits the concrete guard for the value it observed,
+     which finalize turns into an entry guard. Implication: `guard_int`
+     implies `.int` and `.number`, `guard_float` `.float` and
+     `.number`, `guard_is_true`/`guard_is_false` the pin and
+     `.boolean`, `guard_bool` `.boolean` only, `guard_is_nil` `.nil`, `guard_table` with or
+     without `GUARD_TABLE_ANY_META` `.table`, `guard_string` `.string`.
+     The emitted predicate always implies `g` and adds nothing outside
+     it but the observed specialisation: `.number` becomes `guard_int`
+     or `guard_float` by the observed value (never `guard_number`, which
+     native does not compile), `.table` becomes `guard_table` with
+     `GUARD_TABLE_ANY_META`, so no metatable restriction is added. The check reads a
+     per-ref strongest-guard map the recorder keeps for every guard it
+     emits on a `slot_load` (`guard_table` and `guard_string`
+     included), beside the presence-only `guarded_refs`, whose callers
+     are unchanged.
+   - *A konst*: checked statically; it holds, since the close
+     validated it.
+   - *A computed value*: its statically proven result type (typed
+     integer or float arithmetic, a typed array or hash load, a
+     compare for `.boolean`) implies `g`, and nothing is emitted; or
+     `g` is a value pin over a proven boolean, and the close emits the
+     body `guard_is_true`/`guard_is_false` (native compiles those on a
+     computed boolean, `nativegen_prove`, as a real compare); or the
+     type is unproven (a boxed call result, say) or a numeric
+     refinement native cannot discharge, and the close *refuses* the
+     link.
+   The close first classifies every guard of the contract and only then
+   emits, so a refused close leaves no guard behind. A refused close
+   takes its site's existing no-root outcome and counts
+   `link_contract_refusals`: the back-edge sites (`recForLoop`'s glue
+   pop and side closes, `tryGlueCloseAtLoop`, `recLoopLink`) unroll
+   (`noteLoopIteration`), `recGlueForPrepClose` and the peel's pending
+   close abort, and `recForPrepLink` emits its speculative `.link` with
+   no `link_root`, which runs only fitting roots (call A) and is the
+   one place the old prologue refusal can remain.
+   A doc 47 peel's pending close transfers from the post-body refs it
+   closes with. The two speculative closes (no `link_root`) transfer
+   nothing. The finalize filter that admits entry guards compares
+   against the glue-rebased window (`actual_anchor_nreg`), not the
+   anchor proto's register count. Cost: one walk of the root's entry
+   contract per validated close, amortised linear; the strongest-guard
+   map reuses the recorder's scratch and the emitted guards and loads
+   go through the recorder's normal budget and OOM handling.
+2. *Tier 1a refuses before the body.* Every tier-1a entry of a trace
+   that native would enter through its prologue checks
+   `matchesFingerprint` after the inputs it needs are materialised and
+   seeded and before the body, treating a miss as `prologue_fail`:
+   `driveChain`'s candidates, the burst's call B continuation (call A
+   already runs only a fitting root), and glue (`execGlueFlushed`
+   already does). Without it a guard hoisted to the entry would run
+   after the body on tier 1a: an entry-replay continuation would redo
+   its prefix, and a committed one would restore a late record and
+   report `committed_progress`, binding the int continuation to the
+   float root's exit instead of recording the twin. A refusal before
+   the body leaves the slab as it was, so `driveChain` tries the next
+   candidate at the same pc under every materialization, not only
+   `.at_resume_pc` (today a numeric-`for` loop-done walk ends at its
+   first refusal). The loop-done flush runs lazily, at the first
+   eligible candidate and at most once per walk; a walk that flushed
+   and then ran out of candidates returns
+   `.{ .completed = 0, .resume_pc = walk_pc }` instead of `null`, so its
+   caller (interp ~9231) resumes past the loop rather than replaying
+   the header over post-loop registers.
+3. *Glue splits by type.* A glue matches a live call only when its
+   pops match, its ancestor window is valid, and its entry contract
+   fits that window. Validity is checked per candidate before any slot
+   is read, since sibling glues at one `(proto, post_pc)` may pop
+   different depths: the depth covers the pops, each popped frame sits
+   at its parent's base plus the pop's shift (the native wall's
+   adjacency check), and `ancestor.base + actual_anchor_nreg` is within
+   the slab's capacity. The fingerprint is then read at the ancestor's
+   base (seeded slots are not in the contract). Every glue lookup takes
+   the live slab and applies this match: `hasMatchingGlueForPops`
+   (through `GlueArmCtx`, which gains the slab), `selectRunnableGlue`,
+   `maybeArmGlueAfterDispatcherBurst`, `armGlueAfterLoopDone`,
+   `consumeGlueBurst`'s chain arm and `tryRunGlueNative`. Where the
+   window is not yet coherent the fingerprint waits for it:
+   `tryRunGlueTier1a` checks that some glue passes pops and validity,
+   flushes the loop's final iteration, then picks the most-hit valid
+   sibling that fits (all of them are reconsidered, not one
+   pre-selected winner). With none it resumes tier 0 at `post_pc` over
+   the flushed slab, offering a recording there (`maybeArmGlueHere`),
+   and gains the `mode` parameter so a recording armed in `.fast`
+   returns `switch_mode_at = post_pc`, as `finishChainGlueExit` does.
+   At a site whose slab is not yet flushed (the unflushed `.deopt`
+   loop-done paths: interp ~9127, `enterLoopLane`,
+   `maybeArmGlueAfterDispatcherBurst` and `consumeGlueBurst` through
+   `armGlueAfterLoopDone` on `.deopt`) both the lookup and the
+   recording admission match on pops and validity only, since the
+   callee slots still hold the header's values. The loop-done arm such
+   a site makes is therefore the stable, untyped pick, and a state of
+   another type reaches its sibling through the native chain (part 4);
+   the type split is admitted at the coherent sites that follow a flush
+   (`.loop_done_linked`, `tryRunGlueNative`, `consumeGlueBurst`'s
+   `prologue_fail` arm, `finishChainGlueExit`, `tryRunGlueTier1a` after
+   its flush, `armAtCommittedResumeSlow`). A float state at a call site whose only glue
+   is int-typed therefore records a float sibling there, bounded by
+   `max_traces_per_anchor` as before.
+4. *Native glue chains type misses.* Today a glue's prologue runs the
+   entry wall (`emitInlineGlueEnter`: the caller-pin walk, the shape
+   walls, then the shift of `rdi`/`rsi` down to the ancestor's base),
+   then `emitAbiPark`, the seed prologue, the hoisted tag guards and
+   the heap subtype checks, and every failure after the caller-pin
+   walk goes to `prologue_fail`. A glue's *contract checks* move to
+   right after the caller-pin walk, before the shape walls (so a
+   sibling's silence or glue-gate decline cannot shadow a fitting
+   sibling behind it): for every unseeded `EntryGuard`, the full
+   predicate (the tag; for `.table` and `.string` the object header's
+   type as well; for a value pin the payload), read from the unshifted
+   `rdi`/`rsi` at `slot - total_pop_shift`. A miss takes the
+   `glue_caller_next` tail dispatch a caller-pin miss takes, with
+   `rdi`/`rsi`/`rdx`/`rbx` untouched as that path requires. The checks
+   outside the contract (array lanes, metatables, identity, carried
+   pins the contract does not list) stay where they are and still
+   fail to `prologue_fail`. `noteGluePrologueDecline`, which accounts
+   declines for `--jit-stats`, is reordered to the native wall order
+   (depth, the caller-pin walk, the contract, then the shape walls it
+   now checks first as `blocked`) and attributes a contract miss to
+   `fingerprint`, not `blackout`. `armGlueCallerChain` chains siblings that
+   differ by type as it chains those that differ by caller. A
+   loop-done exit's arm into a glue stays the one it first took; a
+   state of another type reaches the sibling through the chain, never
+   by re-arming the exit (doc 17 §B4.7 D1′ again). The chain bound
+   (`MAX_GLUE_CALLER_CHAIN`) holds. *Not covered:* a seeded input's
+   type follows a global or upvalue, and siblings can differ there
+   (an int glue and a float glue over one global), but seeded slots
+   are in no trace's contract, so neither lookup nor the chain sees
+   them. That is pre-existing and shared by every seeded trace, loop
+   roots included; TODO.md carries it.
+5. *The run pick trusts a carried contract.* The hop top runs the
+   link's recorded root without reading its contract iff the link has
+   a `link_root` and that id resolves to a live `.loop` root at the
+   header (by id, never through `linkArmRoot`'s fallback, and never
+   because a root is the only one left). Part 1 makes that sound: the
+   state reached the link through the contract's guards. Otherwise the
+   run pick is `findFittingLoopTrace` as now. Fused results still
+   resolve by the id that actually ran. This returns the exit_pressure
+   cost 8bdb6fe added (+0.30% instructions).
+
+Budget: the board within ±0.1% instructions after part 5; `pass.lua`
+and the glue repro at about the all-int entry count on both tiers; a
+wide-contract benchmark (a loop root with 32 typed slots linked from a
+pass-through continuation) records within 5% of the narrow one per
+close.
+Tests:
+- the two repros on both tiers: entries, one continuation or glue per
+  type, each armed to its validated root, and the armed-slot invariant;
+- native glue chaining on a type miss: int ↔ float, table ↔ string,
+  and a carried true ↔ false pin;
+- the typed glue lookup's validity checks: a near-capacity call, and a
+  live frame layout that differs from the recorded one;
+- `tryRunGlueTier1a` when the loop's final iteration changes a guarded
+  callee slot's type, and with two cached siblings whose lower-hit one
+  is the fit; a sibling recording armed from it in `.fast` mode starts;
+- each predicate mapping: `.number` lowered by the observed type,
+  `.table` keeping metatables, value pins over a compare, and a weaker
+  existing guard not suppressing a stronger one;
+- a slot the trace never read; a computed value that implies the
+  contract (no guard), a computed boolean under a value pin (a body
+  guard), and a boxed one (the site's no-root outcome, no stray
+  guard, the counter);
+- a peel close; a speculative close (no transfer);
+- tier 1a refusing a misfitting continuation before its body (no
+  `committed_progress`), through `driveChain` and through call B;
+- a numeric-`for` loop-done walk retrying past a refusal, flushing
+  once; one whose every candidate refuses resumes past the loop with
+  the final iteration's effects kept;
+- RUN ≠ ARM at call A: a retired `link_root` and a speculative link
+  both fall back to the fitting pick, and two overlapping roots whose
+  hit ranking changes keep the recorded one.
 
 ## 7. Stores (D3)
 
@@ -2693,3 +2999,74 @@ asked for:
 | 5 | Stale comment on `consumeCommittedExit` (link mode) (Antigravity, nit) | Accepted |
 | 6 | No unit test for `isGlueAttachableLoopExit`'s `for_loop` arm, nor for an adapter from a built empty map (Antigravity, minor) | Accepted: both added, mutation-checked |
 | 7 | The admission-dependent tests deferred from increment 1 and increment 2's own list are missing; `expectProgressBinds` skips the native leg (Codex, Antigravity, blocking) | Accepted: the "Tests, increment 2" bullet, the next unit; the behaviour lands first, as increment 1's did |
+
+### Round 14 (2026-12-11, sibling roots at one header): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Reviewed b38a933, 8b220e1 and 35e7848 (the recorder keeps every root at
+a header; the runtime runs and armed the root the live state fits). Both
+found the recorder and the run pick sound (the insertion sort keeps
+ties in cache order, its element 0 is `findLoopTrace`'s pick, O(8 ×
+traces at the anchor), no allocation, no new nondeterministic input).
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | Glue still arms the most-hit root: `armGlueTerminalLink` and the glue burst's `.link_terminal` (`nextTraceExcluding`, which is not even filtered to `.loop` roots). A helper loop called in int, float, int phases: 1,021 native entries against 19 all-int (Codex, Antigravity, major) | Accepted: both take the root the glue's close validated (`link_root`); the repro is a test, 1,025 → 40 entries |
+| 2 | The replay `.link` arm re-picks from live registers, so alternating int/float states re-arm one slot between siblings, each change dropping proofs and demoting promoted sets: doc 17 §B4.7's convergence hazard (Codex, major) | Accepted: ARM and RUN split as in D1′. The close records the root it validated (`TraceCode.link_root`, LuaJIT's `T->link`); every arm funnel takes it (`linkArmRoot`), the run pick stays fitting. An untyped stable arm was measured and rejected (twin program 91.2% native, 2,497 replay walks) |
+| 3 | `exitSideRootServes` checks the fit of the most-hit root alone, missing a fitting sibling (Antigravity, major) | Accepted: the most-hit root that serves the exit and fits; `exitSideRoot` folded into it |
+| 4 | The no-fit fallback and the lone-root shortcut enter a root the state does not fit; on tier 1a a committed root checks lazily, so its prefix runs. Return null, and check a lone committed root on tier 1a (Antigravity, major; Codex: not a wrong-result defect, but the code must not claim a fit) | First rejected on the claim that the tier-0 dispatcher's walk enters the same root untyped; the confirmation round showed it does not (it skips a candidate failing `matchesFingerprint`). Accepted: the run pick returns only a fitting root, and with none the burst ends chargeless at the header for the dispatcher (§6.15, "Sibling roots at one header") |
+| 5 | The recorder skips peeled roots at back-edge closes; the run pick does not, so it can enter a peeled root from a back-edge `.link` and the arm refuses it (Antigravity, minor) | Pre-existing (`findLoopTrace` never filtered them). The arm now names the validated, non-peeled root; the run pick enters a peeled root only when the live state satisfies its entry contract, which keeps every guard |
+| 6 | "Every link close asks `linkableInnerRoot`" is false: a `for_prep` close with no promotable root, and the peel rewind, link without a fit; the correction should say the twin could not finish recording (Codex, minor) | Accepted: the Done bullet names the back-edge policy and the two speculative closes (which record no root); the correction reworded |
+| 7 | Tests: `collectInnerRoots` ties and cap, `peelContract` with a fitting sibling, the arm under alternating states and after its root retires; `expectProgressBinds` should inspect the armed child, not count traces at `P` (Codex, Antigravity, minor) | Accepted, all added |
+| 8 | The Done bullet omits 35e7848, points at "the program below" that is not there, and its native figure needs its baseline (Antigravity, nit) | Accepted |
+
+Confirmation round (2026-12-11, fixes 1–8 and the contract amendment's
+first draft): both reviewers approve fixes 1–8 as landed (997f8cc,
+8bdb6fe) and request changes to the amendment.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 9 | Glue has no typed sibling selection: `hasMatchingGlueForPops` blocks a float twin from recording, `findMatchingGlueTrace` and `selectRunnableGlue` pick untyped, the exit-side glue dispatch binds before its fingerprint check; natively a type miss goes to `prologue_fail`, not `glue_caller_next`, and the type checks run after `emitInlineGlueEnter` shifts `rdi`/`rsi` (Codex, Antigravity, blocker) | Accepted: amendment parts 3 and 4 |
+| 10 | Tier 1a checks a guard at the close after the body: `driveChain`'s IR paths and call B never check `matchesFingerprint`, so a committed continuation would report `committed_progress` and bind wrongly (Codex, blocker) | Accepted: part 2 |
+| 11 | Dedup by ref presence lets a weaker guard suppress a stronger one; `.table` needs `GUARD_TABLE_ALLOW_META`; `.number` lowers to `guard_number`, which native does not compile; `guard_table`/`guard_string` are not in `guarded_refs`; a compare does not prove a value pin (Codex, Antigravity, major) | Accepted: part 1's implication rules and concrete lowering |
+| 12 | Guard the actual source ref; a polymorphic load is computed, not an entry load, and needs a body guard; a peel's pending close transfers from post-body refs; callee-window refs are seeded `.def`; seeded slot loads leave `entry_guards`, and finalize's filter should use the rebased window (Codex, Antigravity, major) | Accepted: part 1 |
+| 13 | All seven validated close sites, not only the back edge; the speculative closes transfer nothing (Codex, minor) | Accepted: part 1 |
+| 14 | Tests: RUN ≠ ARM at call A, the chargeless no-fit burst result, wide-contract cost (Codex, Antigravity, minor) | The no-fit burst test landed in 8bdb6fe; the rest are in the amendment's test list and budget |
+
+Second pass (the amendment's second draft): both CHANGES REQUESTED.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 15 | Moving the hoisted tag loop does not move the whole contract: `.table` and `.string` share `TAG_HEAP` and are told apart only by the later header checks; `entryPin` omits carried pins (Codex, Antigravity, major) | Accepted: part 4 checks each unseeded `EntryGuard`'s full predicate before the shift |
+| 16 | Type checks after the shape walls let a sibling's silence decline shadow a fitting sibling (Antigravity, minor) | Accepted: the contract checks follow the caller-pin walk, before the shape walls |
+| 17 | Typed lookup reads slots before adjacency and capacity are checked; five lookup sites, not one; `GlueArmCtx` has no slab (Codex, Antigravity, major) | Accepted: part 3's per-candidate validity and site list |
+| 18 | `tryRunGlueTier1a` selects before flushing the loop's final iteration, so a fingerprint would read stale slots (Antigravity, blocker) | Accepted: select, flush, then fit (part 3) |
+| 19 | Seeded inputs can differ between siblings, so "every sibling would refuse alike" is false (Codex, major) | Accepted as a correction; the gap is pre-existing and shared by every seeded trace, so it is named as not covered and carried in TODO.md rather than widened into this amendment |
+| 20 | Part 5: fit is not ranking, and "the only root" is unsound after a retirement or for a speculative link (Codex, Antigravity, major) | Accepted: the exact-id rule |
+| 21 | `driveChain` ends a numeric-`for` loop-done walk at its first refusal (Antigravity, major) | Accepted: a pre-body refusal continues the walk under every materialization; one flush per walk (part 2) |
+| 22 | Native cannot compile a body type guard on an unproven value, so "a body guard at the close" for a computed ref would bail the whole trace (Antigravity, minor) | Accepted: a computed ref is proven by its static type or the close does not link (part 1) |
+| 23 | The flag is `GUARD_TABLE_ANY_META`; `recCall` forwards the argument's ref, which need not be a `slot_load` (Codex, Antigravity, nit) | Accepted |
+| 24 | "O(contract) with no allocation" overstated; IR refusal must check after materialization and seeding (Codex, minor) | Accepted: parts 1 and 2 |
+| 25 | Tests: call-A RUN ≠ ARM, wide contracts, a computed-value test that actually discriminates, both tier-1a refusal sites, findings 18 and 21 (Codex, Antigravity, minor) | Accepted: the test list and budget |
+
+Third pass (the third draft): both CHANGES REQUESTED; Codex found no
+further issue in parts 4 and 5, Antigravity checked them sound.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 26 | A loop-done walk that flushed and then exhausts its candidates returns `null`, and its caller replays the header over post-loop registers; an eager flush would also flush with no eligible candidate (Codex, Antigravity, blocker) | Accepted: lazy once-per-walk flush and a post-loop result (part 2) |
+| 27 | Post-flush fitting must reconsider every sibling, not the pre-selected winner (Codex, major) | Accepted (part 3) |
+| 28 | Unflushed `.deopt` loop-done sites call `maybeArmGlueHere` before the flush, so a typed admission would read the header's values; `tryRunGlueTier1a` needs `mode` to start a recording it arms (Antigravity, major) | Accepted: admission there is untyped, the split is admitted after the flush; `mode` added (part 3) |
+| 29 | "Ends the way a close with no fitting root ends" is not one outcome: sites unroll, abort or emit a speculative link; guards must not be emitted before the refusal is known (Codex, Antigravity, major) | Accepted: classify then emit, per-site outcomes named (part 1) |
+| 30 | A value pin over a computed boolean is expressible as a body guard (Codex, minor); `.nil` missing from the implications (Antigravity, nit) | Accepted (part 1) |
+| 31 | `noteGluePrologueDecline` would attribute a contract miss to `blackout` (Antigravity, minor) | Accepted (part 4) |
+
+Fourth pass: Codex APPROVED (one nit: the `.number` lowering does
+narrow, soundly; reworded). Antigravity CHANGES REQUESTED:
+
+| # | Finding | Disposition |
+|---|---|---|
+| 32 | The unflushed `.deopt` sites also run the typed lookup (`findMatchingGlueTrace` in `maybeArmGlueAfterDispatcherBurst` and `armGlueAfterLoopDone`), so a stale header type misses an existing fitting glue and leaves the exit unarmed (major) | Accepted: lookup and admission there are both untyped; the arm is the stable pick and the native chain splits by type (part 3) |
+| 33 | `noteGluePrologueDecline` checks `blocked` before the caller-pin walk, unlike the native wall (minor) | Accepted: reordered to the native order (part 4) |
+
+Fifth pass: Antigravity APPROVED (rows 32–33 resolved, nothing new).
+The amendment is approved by both.
