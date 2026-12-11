@@ -1566,6 +1566,37 @@ test "doc 89 §6.15 item 4: an exit that resumes at a raw for header enters the 
     , "10000\n", .{ .committed_exits = true, .inspect = expectRawHeaderRootEntered });
 }
 
+test "doc 89 §6.15: numeric for exits leave the loop state every tier resumes from, for each step shape" {
+    // One nest run over an ascending and a descending integer range, an
+    // ascending and a descending float range and a one-trip range. The
+    // branch in the body flips on a counter whose period changes halfway,
+    // so branch exits of both polarities, loop-done exits and loop-again
+    // exits all fire with the control slots (`R[a]`, the limit, the step
+    // and the visible `R[a+3]`) mid-range, and whatever resumes there
+    // (tier 0, a continuation, a sibling root) reads them. A slot restored
+    // one step off shows in the sums.
+    try expectProgramTuned(
+        \\local function run(lo, hi, step, flip)
+        \\  local s, c = 0, 0
+        \\  for r = 1, 300 do
+        \\    local cut = flip
+        \\    if r > 150 then cut = flip + 2 end
+        \\    for i = lo, hi, step do
+        \\      c = c + 1
+        \\      if c % cut == 0 then s = s + i * 3 else s = s + i end
+        \\    end
+        \\    s = s + r
+        \\  end
+        \\  return s, c
+        \\end
+        \\print(run(1, 9, 1, 5))
+        \\print(run(9, 1, -1, 4))
+        \\print(run(0.5, 4.75, 0.25, 7))
+        \\print(run(3, -2.5, -0.5, 3))
+        \\print(run(1, 1, 1, 2))
+    , "63278\t2700\n63816\t2700\n63523\t5400\n45930\t3600\n45676\t300\n", .{ .committed_exits = true, .inspect = expectCommittedFired });
+}
+
 /// Doc 89 §6.15 increment 2 (and review round 18): a loop nest whose inner
 /// root and loop-done continuation form a cycle that every burst leaves
 /// through the enclosing loop's committed exit. The bursts are short (one
