@@ -27,6 +27,10 @@ transferred contract guards added ~2,000 exit rows there (+21M). Fix
 direction: incremental topology (rebuild only the components a commit
 touches) or a cached per-trace exit summary that `topologyView` reuses
 across rebuilds. Measure against `exit_pressure` and `resident_*`.
+`bench/wide_contract.lua` (added with doc 89 §6.15 part 5) shows the
+per-trace form of it: with 300 one-nest protos (`32 300 200`),
+`topologyView` plus `build` are 54% of the run, and at `2 60 1000` the
+JIT run costs 203M instructions against tier 0's 106M.
 
 ## A seeded input's type is in no trace's entry contract (noted 2026-12-11)
 

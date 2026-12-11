@@ -2981,10 +2981,21 @@ pub const TraceState = struct {
     /// (doc 17 §B4.7 D1′: the arm pick is stable; `findFittingLoopTrace`
     /// is the run pick).
     pub fn linkArmRoot(self: *const TraceState, link: *const Trace, proto: *const Proto, pc: u32) ?*Trace {
-        if (link.code.link_root) |id| {
-            if (self.traceById(id)) |t| if (isInnerLoopRoot(t, proto, pc)) return t;
-        }
-        return self.findLoopTrace(proto, pc);
+        return self.linkRecordedRoot(link, proto, pc) orelse self.findLoopTrace(proto, pc);
+    }
+
+    /// The root `link`'s close validated (`TraceCode.link_root`), while it
+    /// is still a live `.loop` root at `(proto, pc)`; null for a
+    /// speculative close or a retired root. Resolved by id only. A state
+    /// that ran `link` to its `.link` terminal fits this root's entry
+    /// contract: the close put every fact of it the trace does not itself
+    /// establish into `link`'s own guards (doc 89 §6.15 link contract
+    /// part 1). So the hop top runs it without reading the contract again
+    /// (part 5); any other root needs `findFittingLoopTrace`.
+    pub fn linkRecordedRoot(self: *const TraceState, link: *const Trace, proto: *const Proto, pc: u32) ?*Trace {
+        const id = link.code.link_root orelse return null;
+        const t = self.traceById(id) orelse return null;
+        return if (isInnerLoopRoot(t, proto, pc)) t else null;
     }
 
     /// Highest-hit cached `.link` trace at `(proto, pc)` — i.e. a continuation

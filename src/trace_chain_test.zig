@@ -160,6 +160,62 @@ test "doc 89 §6.15 item 8 (round 14): a burst whose state fits no root at the h
     try testing.expect(state.penalty.contains(seed.code.anchor));
 }
 
+test "doc 89 §6.15 link contract part 5: the hop top runs the root the link's close validated, and the fitting pick without one" {
+    // Two int roots at the header that the same state fits: `by_one` has
+    // the hits, `by_two` is the one the `.link` recorded. They leave
+    // different counters behind, so r0 says which one ran.
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    const nil_op = Instr.op0(.load_nil);
+    const code = [_]Instr{ nil_op, nil_op, nil_op, nil_op, nil_op, nil_op, nil_op, nil_op };
+    const proto = Proto{ .code = &code, .name = "recorded", .num_registers = 2 };
+    const header: trace.AnchorKey = .{ .proto = &proto, .pc = 5, .proto_id = proto.id };
+    const body = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 }, // %0: r0 (counter)
+        .{ .op = .slot_load, .aux = 1 }, // %1: r1 (limit)
+        .{ .op = .guard_int, .a = 0, .aux = 5 }, // %2
+        .{ .op = .guard_int, .a = 1, .aux = 5 }, // %3
+        .{ .op = .konst, .aux = 0 }, // %4: the step
+        .{ .op = .add, .a = 0, .b = 4 }, // %5
+        .{ .op = .lt, .a = 5, .b = 1 }, // %6
+        .{ .op = .guard_true, .a = 6, .aux = 5 }, // %7
+        .{ .op = .phi, .a = 0, .b = 5, .aux = 0, .ty = .int }, // %8
+        .{ .op = .loop }, // %9
+    };
+    var entry = [_]u16{ 0, 1 };
+    var guards = [_]trace.EntryGuard{ .{ .slot = 0, .ty = .int }, .{ .slot = 1, .ty = .int } };
+    const one = [_]Value{Value.int(1)};
+    const two = [_]Value{Value.int(2)};
+    var link_tail = [_]IrInstr{.{ .op = .link, .aux = 5 }};
+    var seed: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id }, .instrs = &link_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .link_root = 3 }, .id = 1 };
+    var by_one: Trace = .{ .code = .{ .anchor = header, .instrs = @constCast(&body), .consts = @constCast(&one), .entry_slots = &entry, .entry_guards = &guards }, .id = 2, .hit_count = 50 };
+    var by_two: Trace = .{ .code = .{ .anchor = header, .instrs = @constCast(&body), .consts = @constCast(&two), .entry_slots = &entry, .entry_guards = &guards }, .id = 3, .hit_count = 5 };
+    try state.registry.attach(&seed);
+    try state.registry.attach(&by_one);
+    try state.registry.attach(&by_two);
+    defer state.registry.detachAll();
+
+    const Run = struct {
+        fn counter(st: *TraceState, s: *Trace, p: *const Proto) i64 {
+            var regs = [_]Value{ Value.int(0), Value.int(4) };
+            var tr_regs = TestRegs{ .regs = &regs };
+            _ = st.runLinkedBurst(s, .{ .completed = 0, .exit_instr = 0 }, false, undefined, .ir, .ordinary_header, p, tr_regs.view(), false);
+            tr_regs.commit();
+            return regs[0].asInt();
+        }
+    };
+    // The recorded root, although its sibling has ten times the hits.
+    try testing.expectEqual(@as(i64, 2), Run.counter(&state, &seed, &proto));
+    // A speculative close: the most-hit root the state fits.
+    seed.code.link_root = null;
+    try testing.expectEqual(@as(i64, 3), Run.counter(&state, &seed, &proto));
+    // The recorded root retired: the fitting pick again.
+    seed.code.link_root = 3;
+    try testing.expect(state.registry.detach(&by_two));
+    try testing.expectEqual(@as(i64, 3), Run.counter(&state, &seed, &proto));
+}
+
 test "driveChain (doc 44 D1): a head-anchored trace never chains — kind check fires before the sentinel becomes a walk pc" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);

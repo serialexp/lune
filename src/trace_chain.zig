@@ -3379,19 +3379,28 @@ pub fn driveBurstCore(
                 if (!isInnerLoopRoot(inner, proto, inner_pc))
                     @panic("driveChain: fused final trace is not the expected inner root");
             } else {
-                // RUN pick: the root the live state fits
-                // (`findFittingLoopTrace`). The `.link`'s arm keeps the root
-                // its close validated (`linkArmRoot`); a run that diverges
-                // from it leaves the slot alone (doc 17 §B4.7 D1′).
+                // RUN pick. The state reached this point through
+                // `current_link`'s `.link` terminal, so the root its close
+                // validated fits it without a second read of the contract
+                // (`linkRecordedRoot`, doc 89 §6.15 link contract part 5).
+                // A speculative close or a retired root has none, and the
+                // pick is the root the live state fits
+                // (`findFittingLoopTrace`); a run that diverges from the
+                // armed root leaves the slot alone (doc 17 §B4.7 D1′).
                 // No root at all: the zero-progress tail below, as before.
                 // Roots, but none the state fits: end the burst chargeless at
                 // the header (coherent there, as for a precise inner below)
                 // and let the dispatcher's typed walk enter one or warm a new
                 // specialisation; the seed is not to blame for the types.
-                inner = self.findFittingLoopTrace(proto, inner_pc, regs) orelse {
-                    if (self.findLoopTrace(proto, inner_pc) == null) break;
-                    return .{ .completed = linked_completed, .resume_pc = inner_pc };
-                };
+                if (self.linkRecordedRoot(current_link, proto, inner_pc)) |recorded| {
+                    if (std.debug.runtime_safety) std.debug.assert(recorded.code.matchesFingerprint(regs));
+                    inner = recorded;
+                } else {
+                    inner = self.findFittingLoopTrace(proto, inner_pc, regs) orelse {
+                        if (self.findLoopTrace(proto, inner_pc) == null) break;
+                        return .{ .completed = linked_completed, .resume_pc = inner_pc };
+                    };
+                }
             }
             // Doc 45 D6: a precise inner (whose exits restore mid-iteration
             // state) is never run here, and doc 89: neither is a committed

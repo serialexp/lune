@@ -1235,6 +1235,43 @@ test "doc 89 §6.15 item 8 (round 14): a .link arms to the root its close valida
     try testing.expectEqual(&int_root, state.linkArmRoot(&link, &proto, 0).?);
 }
 
+test "doc 89 §6.15 link contract part 5: a .link's recorded root resolves by id alone, and only while it is a root of that header" {
+    // The hop top trusts this root without reading its contract, so there
+    // is no fallback in it: a speculative close, an id at another header
+    // and a retired root all yield null (the run pick then goes by
+    // contract), never the cache's untyped pick.
+    var state = TraceState.init(testing.allocator);
+    defer state.deinit();
+    var code = [_]Instr{ Instr.op0(.load_nil), Instr.op0(.load_nil) };
+    const proto = Proto{ .code = &code, .name = "recorded", .num_registers = 2 };
+    const header: AnchorKey = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+    const elsewhere: AnchorKey = .{ .proto = &proto, .pc = 1, .proto_id = proto.id };
+    var loop_tail = [_]IrInstr{.{ .op = .loop }};
+    var link_tail = [_]IrInstr{.{ .op = .link }};
+    var hot_root: Trace = .{ .code = .{ .anchor = header, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 1, .hit_count = 50 };
+    var recorded: Trace = .{ .code = .{ .anchor = header, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 2, .hit_count = 5 };
+    var other_root: Trace = .{ .code = .{ .anchor = elsewhere, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 3, .hit_count = 500 };
+    var link: Trace = .{ .code = .{ .anchor = elsewhere, .instrs = &link_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .link_root = 2 }, .id = 4 };
+    try state.registry.attach(&hot_root);
+    try state.registry.attach(&recorded);
+    try state.registry.attach(&other_root);
+    try state.registry.attach(&link);
+    defer state.registry.detachAll();
+
+    const none: ?*Trace = null;
+    try testing.expectEqual(&recorded, state.linkRecordedRoot(&link, &proto, 0).?);
+    link.code.link_root = null;
+    try testing.expectEqual(none, state.linkRecordedRoot(&link, &proto, 0));
+    link.code.link_root = 3;
+    try testing.expectEqual(none, state.linkRecordedRoot(&link, &proto, 0));
+    // A `.link` trace's id is not a root.
+    link.code.link_root = 4;
+    try testing.expectEqual(none, state.linkRecordedRoot(&link, &proto, 1));
+    link.code.link_root = 2;
+    try testing.expect(state.registry.detach(&recorded));
+    try testing.expectEqual(none, state.linkRecordedRoot(&link, &proto, 0));
+}
+
 test "doc 89 §6.15 item 8: collectInnerRoots keeps the most-hit loop roots, ties in cache order, up to the cap" {
     var state = TraceState.init(testing.allocator);
     defer state.deinit();

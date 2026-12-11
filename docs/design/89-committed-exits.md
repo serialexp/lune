@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3 and 4; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16.
 Owner: Bart + agents
-Last updated: 2026-12-11 (link contract part 4, round 16 correction: the glue wall reports a motion decline)
+Last updated: 2026-12-11 (link contract part 5 landed: the hop top trusts a recorded root; budget measured)
 
 ## Implementation status
 
@@ -962,7 +962,11 @@ its old contract, so no trace ever mixes the two.
     −0.061% against part 3, −0.186% against 8bdb6fe. Round 16
     correction: the wall reports a motion decline itself
     (`glue_motion_held`); board −0.010% against part 4 as first built.
-  - [ ] Part 5.
+  - [x] Part 5, the hop top trusts a recorded root (2026-12-11):
+    `linkRecordedRoot`, no contract read at the hop top when the link's
+    close validated a live root (§6.15 link contract item 5 "As
+    built"). exit_pressure −0.32%. Budget measured: board −0.132%
+    against 8bdb6fe; `bench/wide_contract.lua` added.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -2817,6 +2821,50 @@ confirmation (§12, rows 9–14), the second and third in later passes
    run pick is `findFittingLoopTrace` as now. Fused results still
    resolve by the id that actually ran. This returns the exit_pressure
    cost 8bdb6fe added (+0.30% instructions).
+
+   *As built (2026-12-11).* `TraceState.linkRecordedRoot` resolves a
+   link's `link_root` by id and returns it only while it is a `.loop`
+   root at that header; `linkArmRoot` is that or the untyped pick.
+   `driveBurstCore`'s hop top takes the recorded root and reads no
+   contract; without one it runs `findFittingLoopTrace` as before. A
+   Safe build asserts the trusted root's contract against the live
+   window at that point, so the whole suite and the hashgate's Debug
+   leg witness part 1's claim (neither fired). exit_pressure −0.32%
+   instructions against the round 16 tree; no other row moves. Tests:
+   `linkRecordedRoot`'s four answers (recorded, speculative, an id at
+   another header or naming a `.link`, retired), and a burst over two
+   int roots the same state fits, where the recorded one runs although
+   its sibling has ten times the hits, and the most-hit one runs after
+   a speculative close or the recorded root's retirement. Both fail
+   under their mutation (the hop top never trusting; the lookup falling
+   back to the untyped pick).
+
+   *The budget, measured after part 5 (2026-12-11).*
+   - Board against 8bdb6fe: geomean −0.132% instructions. Rows outside
+     ±0.1%: exit_pressure +1.60% (part 1's transferred guards and part
+     1b's stubs, less this part's −0.32%), while_shortcircuit_probe
+     +0.74%, loop_ring_16 +0.18%, globals_script +0.13%, sieve_int
+     +0.13%; faster: resident_phase −3.49%, resident_many −3.24%,
+     scimark-sparse −2.30%, nsieve-bit-fp −0.99%, scimark-fft −0.82%,
+     resident_alternate −0.63%, records_script −0.58%, scimark-lu
+     −0.45%, recursive-fib −0.37%, and six more under 0.3%. proc_pipe
+     and proc_capture are subprocess noise. The geomean meets the
+     budget; exit_pressure's row does not, and its cost is the
+     topology rebuild's (TODO.md), which every guard a trace gains
+     pays again.
+   - Repros, mixed-type against all-int, native entries: `pass.lua` 36,
+     the glue repro 33, int ↔ float / table ↔ string / pin 42 against
+     36 all-int. Tier 1a enters once per call in both (2,000 against
+     2,000).
+   - The wide-contract benchmark is `bench/wide_contract.lua` (W typed
+     locals read by a loop root, a pass-through continuation, M nests;
+     a board row at W=32, M=60). At W=32 and M=300 the transfer's only
+     visible symbol is 0.09% of the run (`perf`), so a close does not
+     notice the contract's width. What the row does show is the cost
+     of each further trace: `topologyView` and
+     `trace_region_topology_build.build` are 54% of that run, and at
+     W=2, M=60 the JIT run costs 203M instructions against tier 0's
+     106M. That is TODO.md's topology entry, not this contract.
 
 Budget: the board within ±0.1% instructions after part 5; `pass.lua`
 and the glue repro at about the all-int entry count on both tiers; a
