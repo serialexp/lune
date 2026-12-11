@@ -1025,6 +1025,127 @@ pub const GlueArmCtx = struct {
     frame_ctl_ok: bool,
     open_upvals: bool,
     exit_src: ?ExitKey = null,
+    /// Doc 89 §6.15 link contract part 3: the whole register file, and
+    /// whether the recording admission matches a glue's entry contract
+    /// against it (`GlueMatch`).
+    slab: RegWindow,
+    match: GlueMatch,
+};
+
+/// Doc 89 §6.15 link contract part 3: how a glue lookup matches a live call.
+pub const GlueMatch = enum {
+    /// The callee's slots still hold the loop header's values (an unflushed
+    /// `.deopt` loop-done): pops and validity only. The pick is the stable,
+    /// untyped one; a state of another type reaches its sibling through the
+    /// native chain.
+    untyped,
+    /// The slab is coherent at the glue's anchor: its entry contract must
+    /// fit the window at the ancestor's base as well.
+    typed,
+};
+
+/// Doc 89 §6.15 link contract part 3: the live call a glue lookup matches:
+/// the frames below the callee (up to `MAX_GLUE_POPS`), each frame's base,
+/// and the whole register file. `TraceState.findGlue` takes either form
+/// and reads a frame only when a candidate's pops reach it.
+pub const LiveCall = struct {
+    pub const LivePop = struct {
+        parent_proto: *const bytecode.Proto,
+        parent_resume_pc: u32,
+        ret_dest: u16,
+        ret_count: u16,
+    };
+
+    /// From the interpreter's frame stack, top last. The walls a run needs
+    /// (frame control, open upvalues, ...) are the run path's to check.
+    pub fn fromFrames(frames: anytype, callee_nreg: u16, slab: RegWindow) FrameCall(@TypeOf(frames)) {
+        return .{ .frames = frames, .callee_nreg = callee_nreg, .slab = slab };
+    }
+
+    /// From pops a caller already collected (`GlueArmCtx`), whose frames
+    /// are adjacent by construction: each parent sits `shift` below.
+    pub fn fromPops(pops: []const trace_code.GluePop, callee_base: usize, callee_nreg: u16, slab: RegWindow) PopsCall {
+        return .{ .pops = pops, .callee_base = callee_base, .callee_nreg = callee_nreg, .slab = slab };
+    }
+
+    /// A live call read off a frame stack (`Frames` a slice of frames).
+    pub fn FrameCall(comptime Frames: type) type {
+        return struct {
+            frames: Frames,
+            /// The callee's register count (`GlueMeta.entrySlotBound`'s argument).
+            callee_nreg: u16,
+            slab: RegWindow,
+
+            /// Frames below the callee a glue may pop.
+            pub inline fn count(self: *const @This()) usize {
+                return @min(trace_code.MAX_GLUE_POPS, self.frames.len -| 1);
+            }
+
+            /// The `i`th pop: the frame `i` levels below the callee
+            /// returning into its parent. `i < count()`.
+            pub inline fn pop(self: *const @This(), i: usize) LivePop {
+                const depth = self.frames.len;
+                const f = &self.frames[depth - 1 - i];
+                const p = &self.frames[depth - 2 - i];
+                return .{
+                    .parent_proto = p.closure.proto,
+                    .parent_resume_pc = @intCast(p.pc),
+                    .ret_dest = f.ret_dest,
+                    .ret_count = f.ret_count,
+                };
+            }
+
+            /// The base of the frame `i` levels below the callee (`0` is
+            /// the callee, `i` the ancestor of an `i`-pop glue). `i <= count()`.
+            pub inline fn base(self: *const @This(), i: usize) usize {
+                return self.frames[self.frames.len - 1 - i].base;
+            }
+        };
+    }
+
+    /// A live call from collected pops.
+    pub const PopsCall = struct {
+        pops: []const trace_code.GluePop,
+        callee_base: usize,
+        callee_nreg: u16,
+        slab: RegWindow,
+
+        pub inline fn count(self: *const PopsCall) usize {
+            return self.pops.len;
+        }
+
+        pub inline fn pop(self: *const PopsCall, i: usize) LivePop {
+            const p = self.pops[i];
+            return .{
+                .parent_proto = p.parent_proto,
+                .parent_resume_pc = p.parent_resume_pc,
+                .ret_dest = p.ret_dest,
+                .ret_count = p.ret_count,
+            };
+        }
+
+        pub inline fn base(self: *const PopsCall, i: usize) usize {
+            var b = self.callee_base;
+            for (self.pops[0..i]) |p| b -= p.shift;
+            return b;
+        }
+    };
+};
+
+/// Doc 89 §6.15 link contract part 3: the furthest check a glue at the
+/// looked-up pc failed, when none matched (the run path's decline counter).
+/// `blackout` is an allocating glue skipped under the doc 24 D8
+/// observation blackout, checked before the contract because it is cheaper.
+pub const GlueMiss = enum(u8) { none_at_pc, caller, adjacency, capacity, blackout, fingerprint };
+
+pub const GlueLookup = struct {
+    glue: ?*Trace = null,
+    miss: GlueMiss = .none_at_pc,
+
+    /// A candidate reached check `m`.
+    pub inline fn reach(self: *GlueLookup, m: GlueMiss) void {
+        if (@intFromEnum(m) > @intFromEnum(self.miss)) self.miss = m;
+    }
 };
 
 /// Doc 87 Phase 1: `--jit-stats` counters for Shape A glue traces.
@@ -3499,7 +3620,7 @@ pub const TraceState = struct {
     pub const maybeArmGlue = trace_link_mod.maybeArmGlue;
     pub const maybeStartContinuation = trace_link_mod.maybeStartContinuation;
     pub const maybeStartContinuationWithSeq = trace_link_mod.maybeStartContinuationWithSeq;
-    pub const findMatchingGlueTrace = trace_link_mod.findMatchingGlueTrace;
+    pub const findGlue = trace_link_mod.findGlue;
     pub const hasAnyGlueTraceAt = trace_link_mod.hasAnyGlueTraceAt;
     pub const maybeStartReplaySide = trace_link_mod.maybeStartReplaySide;
     pub const clearPendingExitAnchor = trace_link_mod.clearPendingExitAnchor;

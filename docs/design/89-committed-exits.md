@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b and 2; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2 and 3; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
 Owner: Bart + agents
-Last updated: 2026-12-11 (link contract part 2 landed: tier 1a refuses a misfitting candidate before its body)
+Last updated: 2026-12-11 (link contract part 3 landed: glue split by type)
 
 ## Implementation status
 
@@ -950,7 +950,12 @@ its old contract, so no trace ever mixes the two.
     refusal; a flushed walk with no candidate left returns the post-loop
     result (§6.15 link contract part 2 "As built"). Board +0.015%
     against part 1b, process-spawn rows only.
-  - [ ] Parts 3–5.
+  - [x] Part 3, glue split by type (2026-12-11): one `findGlue` lookup
+    checks pops, ancestor validity and (typed, at the coherent sites)
+    the entry contract. A float state at an int glue's call site records
+    a float sibling (§6.15 link contract part 3 "As built"). Board
+    −0.034% against part 2.
+  - [ ] Parts 4–5.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -2609,6 +2614,69 @@ confirmation (§12, rows 9–14), the second and third in later passes
    its flush, `armAtCommittedResumeSlow`). A float state at a call site whose only glue
    is int-typed therefore records a float sibling there, bounded by
    `max_traces_per_anchor` as before.
+   *As built (2026-12-11).* One lookup, `TraceState.findGlue(proto,
+   post_pc, live, match, blackout)`, replaces `findMatchingGlueTrace`
+   and `hasMatchingGlueForPops`. `GlueMatch` is `.untyped` or `.typed`.
+   The live call is a `LiveCall.FrameCall` read off the frame stack, or
+   a `LiveCall.PopsCall` built from `GlueArmCtx`'s collected pops (the
+   context gains the slab and the match). `findGlue` takes either one
+   generically and reads a frame only when a candidate's pops reach it.
+   An eager copy of four frames per lookup measured +0.3% on
+   globals_script. The capacity check uses `entrySlotBound(callee_nreg)`
+   rather than `actual_anchor_nreg`, because it is the window every run
+   reads: `execGlueFlushed`'s seed window and the native wall's bound,
+   which covers the pushed target frame as well. On a miss,
+   `GlueLookup.miss` names the furthest check a candidate reached, and
+   `selectRunnableGlue` charges that check's decline counter. Its own
+   adjacency and capacity walls are gone.
+   Three corrections came from measuring. All three are behaviour-
+   preserving in the board's counters, and each is general:
+   - A run lookup (`selectRunnableGlue`) passes the doc 24 D8 blackout,
+     so `findGlue` skips an allocating glue before reading its contract
+     (miss `.blackout`, ranked before `.fingerprint`). A non-allocating
+     sibling can then serve the call; before, the most-hit glue was
+     picked and declined.
+   - `consumeGlueBurst`'s `prologue_fail` arm searches for a sibling
+     only when the decline was not the motion permission.
+     `noteGluePrologueDecline` returns that (`motion_held`). The
+     prologue refused before it read any state, and a type sibling with
+     the same pops gets the same verdict. resident_phase takes 319,824
+     such declines, and the typed search on each cost +1.6%. Part 4
+     checks the contract before the motion wall, so a motion decline
+     there means the glue fit, and the skip still holds.
+   - The lookup and run paths take `GlueMeta` by pointer (`findGlue`,
+     `selectRunnableGlue`, `execGlueFlushed`, the seed context,
+     `noteGluePrologueDecline`, `armGlueTerminalLink`, and the
+     `flushLimit`/`entrySlotBound` receivers). Copying it by value
+     stalled the first field read on store forwarding.
+   `execGlueFlushed`'s own contract check became a Safe-build assertion,
+   since every caller selects through a typed lookup on the same slab.
+   Repros: `codex_glue.lua` now records two glues, with 0 fingerprint
+   declines and 33 native entries. Before, it recorded one glue, took
+   991 fingerprint declines on tier 1a and 1,021 native entries.
+   `pass.lua` stays at 36 native and 351 tier-1a entries.
+   Board against part 2: geomean −0.034% (resident_many −1.30%,
+   resident_phase −1.37%, records_script −0.13%, globals_script +0.19%,
+   proc_capture +0.25%). globals_script pays about 28 instructions per
+   tier-1a glue run (82,589 runs) for the validity checks. Against
+   8bdb6fe: −0.125%. `just hashgate` 210/210 on both builds.
+   Tests:
+   - `trace_chain_test.zig`, "findGlue (… part 3)": a typed lookup
+     picks the sibling the state fits and an untyped one the most-hit;
+     a skewed frame layout, a window one slot past the register file
+     and another caller pc are misses with their named check, and
+     `fromPops` agrees with `fromFrames`; under the blackout an
+     allocating glue is skipped for a non-allocating sibling, and is
+     the miss when alone.
+   - `interp_glue_test.zig`, "link contract part 3": the float/int
+     call-site program, on both legs. With committed exits it reaches
+     the glue through the exit-side glue seed. With them off, it
+     reaches the glue through `tryRunGlueTier1a`, which no committed
+     program does.
+   Each mutation fails at least one of these tests: no typed check
+   (the end-to-end test also trips the new assertion), no adjacency,
+   no capacity (an out-of-bounds read), no blackout skip,
+   `tryRunGlueTier1a` selecting untyped, and admitting untyped.
 4. *Native glue chains type misses.* Today a glue's prologue runs the
    entry wall (`emitInlineGlueEnter`: the caller-pin walk, the shape
    walls, then the shift of `rdi`/`rsi` down to the ancestor's base),

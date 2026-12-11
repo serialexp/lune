@@ -17,6 +17,7 @@ const execlog = @import("execlog.zig");
 const nativegen = @import("nativegen.zig");
 const irinterp = @import("irinterp.zig");
 const trace_ir = @import("trace_ir.zig");
+const trace_code = @import("trace_code.zig");
 const jitdbg = @import("jitdbg.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
@@ -1269,6 +1270,164 @@ test "runLinkedBurst tier 1a (doc 89 §6.15 part 2): call B refuses a continuati
     try testing.expectEqual(@as(?u32, 1), chained.resume_pc);
     tr_regs.commit();
     try testing.expect(regs[1].isBool());
+}
+
+// ---------------------------------------------------------------------------
+// Doc 89 §6.15 link contract part 3: the glue lookup matches pops, then the
+// ancestor window's validity, then (typed) the glue's entry contract.
+// ---------------------------------------------------------------------------
+
+const PartThree = struct {
+    const caller_code = [_]Instr{.{ .op = .ret, .a = 0, .b = 0, .c = 0 }};
+    const callee_code = [_]Instr{ .{ .op = .ret, .a = 0, .b = 0, .c = 0 }, .{ .op = .ret, .a = 0, .b = 0, .c = 0 } };
+    const caller = Proto{ .code = @constCast(&caller_code), .name = "caller", .num_registers = 3 };
+    const callee = Proto{ .code = @constCast(&callee_code), .name = "callee", .num_registers = 2 };
+    const post_pc: u32 = 1;
+    const resume_pc: u32 = 5;
+    // Ancestor-relative: the callee's slot 0 sits past the caller's 3.
+    const callee_slot0: u16 = 3;
+    const link_only = [_]IrInstr{.{ .op = .link, .aux = 0 }};
+
+    const FakeClosure = struct { proto: *const Proto };
+    const FakeFrame = struct { closure: FakeClosure, pc: usize, base: usize, ret_dest: u16 = 0, ret_count: u16 = 1 };
+
+    fn meta() trace_code.GlueMeta {
+        var gm: trace_code.GlueMeta = .{ .total_pop_shift = 3, .target_base_shift = 0, .target_proto = &caller };
+        gm.pops[0] = .{ .parent_proto = &caller, .parent_resume_pc = resume_pc, .ret_dest = 0, .ret_count = 1, .shift = 3 };
+        gm.pop_count = 1;
+        return gm;
+    }
+
+    fn glue(id: u32, hits: u64, guards: []const trace.EntryGuard) Trace {
+        return .{
+            .code = .{
+                .anchor = .{ .proto = &callee, .pc = post_pc, .proto_id = callee.id },
+                .instrs = @constCast(&link_only),
+                .consts = &.{},
+                .entry_slots = &.{},
+                .entry_guards = @constCast(guards),
+                .glue = meta(),
+            },
+            .id = id,
+            .hit_count = hits,
+        };
+    }
+
+    /// A caller frame at base 10 resuming at `pc`, and the callee on top at
+    /// `callee_base` (10 + 3 when adjacent).
+    fn frames(pc: usize, callee_base: usize) [2]FakeFrame {
+        return .{
+            .{ .closure = .{ .proto = &caller }, .pc = pc, .base = 10 },
+            .{ .closure = .{ .proto = &callee }, .pc = post_pc, .base = callee_base },
+        };
+    }
+};
+
+test "findGlue (doc 89 §6.15 part 3): a typed lookup picks the sibling the state fits, an untyped one the most-hit" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    const int_g = [_]trace.EntryGuard{.{ .slot = PartThree.callee_slot0, .ty = .int }};
+    const float_g = [_]trace.EntryGuard{.{ .slot = PartThree.callee_slot0, .ty = .float }};
+    var int_glue = PartThree.glue(1, 1, &int_g);
+    var float_glue = PartThree.glue(2, 100, &float_g);
+    try state.registry.attach(&int_glue);
+    try state.registry.attach(&float_glue);
+    defer state.registry.detachAll();
+
+    var regs: [32]Value = @splat(Value.nil());
+    regs[13] = Value.int(1);
+    var tr = TestRegs{ .regs = &regs };
+    const fr = PartThree.frames(PartThree.resume_pc, 13);
+    const live = trace.LiveCall.fromFrames(fr[0..], PartThree.callee.num_registers, tr.view());
+
+    try testing.expectEqual(&int_glue, state.findGlue(&PartThree.callee, PartThree.post_pc, &live, .typed, false).glue.?);
+    try testing.expectEqual(&float_glue, state.findGlue(&PartThree.callee, PartThree.post_pc, &live, .untyped, false).glue.?);
+
+    // A state neither sibling fits: no match, and the miss names the contract.
+    regs[13] = Value.boolean(true);
+    const live_bool = trace.LiveCall.fromFrames(fr[0..], PartThree.callee.num_registers, tr.view());
+    const none = state.findGlue(&PartThree.callee, PartThree.post_pc, &live_bool, .typed, false);
+    try testing.expect(none.glue == null);
+    try testing.expectEqual(trace.GlueMiss.fingerprint, none.miss);
+}
+
+test "findGlue (doc 89 §6.15 part 3): a live frame layout unlike the recorded one, or a window past the register file, is no match" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var g = PartThree.glue(1, 1, &.{});
+    try state.registry.attach(&g);
+    defer state.registry.detachAll();
+
+    var regs: [32]Value = @splat(Value.nil());
+    var tr = TestRegs{ .regs = &regs };
+
+    // The callee sits one slot further from its caller than the pop's shift.
+    const skewed = PartThree.frames(PartThree.resume_pc, 14);
+    const live_skewed = trace.LiveCall.fromFrames(skewed[0..], PartThree.callee.num_registers, tr.view());
+    for ([_]trace.GlueMatch{ .typed, .untyped }) |m| {
+        const r = state.findGlue(&PartThree.callee, PartThree.post_pc, &live_skewed, m, false);
+        try testing.expect(r.glue == null);
+        try testing.expectEqual(trace.GlueMiss.adjacency, r.miss);
+    }
+
+    // Near capacity: the ancestor's window (base 10, `entrySlotBound` 5)
+    // ends one slot past a 14-slot register file; at 15 it fits.
+    const fr = PartThree.frames(PartThree.resume_pc, 13);
+    const near = trace.LiveCall.fromFrames(fr[0..], PartThree.callee.num_registers, tr.view().sub(0, 14));
+    for ([_]trace.GlueMatch{ .typed, .untyped }) |m| {
+        const r = state.findGlue(&PartThree.callee, PartThree.post_pc, &near, m, false);
+        try testing.expect(r.glue == null);
+        try testing.expectEqual(trace.GlueMiss.capacity, r.miss);
+    }
+    const fits = trace.LiveCall.fromFrames(fr[0..], PartThree.callee.num_registers, tr.view().sub(0, 15));
+    try testing.expectEqual(&g, state.findGlue(&PartThree.callee, PartThree.post_pc, &fits, .typed, false).glue.?);
+
+    // Another caller pc: the pops do not match.
+    const other = PartThree.frames(PartThree.resume_pc + 1, 13);
+    const live_other = trace.LiveCall.fromFrames(other[0..], PartThree.callee.num_registers, tr.view());
+    const r = state.findGlue(&PartThree.callee, PartThree.post_pc, &live_other, .typed, false);
+    try testing.expect(r.glue == null);
+    try testing.expectEqual(trace.GlueMiss.caller, r.miss);
+
+    // The collected-pops form agrees with the frames form.
+    const pops = [_]trace.GluePop{PartThree.meta().pops[0]};
+    const from_pops = trace.LiveCall.fromPops(&pops, 13, PartThree.callee.num_registers, tr.view());
+    try testing.expectEqual(&g, state.findGlue(&PartThree.callee, PartThree.post_pc, &from_pops, .typed, false).glue.?);
+}
+
+test "findGlue (doc 89 §6.15 part 3): under the observation blackout an allocating glue is skipped, so a non-allocating sibling serves the call" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    // Both siblings take any state; the most-hit one allocates.
+    var plain = PartThree.glue(1, 1, &.{});
+    var allocating = PartThree.glue(2, 100, &.{});
+    allocating.code.alloc_bound = 1;
+    try state.registry.attach(&plain);
+    try state.registry.attach(&allocating);
+    defer state.registry.detachAll();
+
+    var regs: [32]Value = @splat(Value.nil());
+    var tr = TestRegs{ .regs = &regs };
+    const fr = PartThree.frames(PartThree.resume_pc, 13);
+    const live = trace.LiveCall.fromFrames(fr[0..], PartThree.callee.num_registers, tr.view());
+
+    for ([_]trace.GlueMatch{ .typed, .untyped }) |m| {
+        try testing.expectEqual(&allocating, state.findGlue(&PartThree.callee, PartThree.post_pc, &live, m, false).glue.?);
+        try testing.expectEqual(&plain, state.findGlue(&PartThree.callee, PartThree.post_pc, &live, m, true).glue.?);
+    }
+
+    // With only the allocating one left, the blackout is the miss.
+    state.registry.detachAll();
+    try state.registry.attach(&allocating);
+    const r = state.findGlue(&PartThree.callee, PartThree.post_pc, &live, .typed, true);
+    try testing.expect(r.glue == null);
+    try testing.expectEqual(trace.GlueMiss.blackout, r.miss);
 }
 
 test "noteRetContTransition (B1', task 27): a hot owner displaces a stale request under a different key" {

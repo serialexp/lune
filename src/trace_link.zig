@@ -216,75 +216,73 @@ pub const continuationReachesEnclosingBackEdge = @import("trace_exit_attach.zig"
 /// first instruction is the outer body. A no-op (one optional read) when
 /// nothing is pending — the common case. On allocator OOM the arm is dropped
 /// (recording simply doesn't start; tier-0 is unaffected).
-/// Doc 87 Phase 1/5b: highest-hit cached glue trace at `(proto, post_pc)` whose
-/// full pop-chain caller pin (`pops[0..pop_count]`) matches the live `frames`.
-pub fn findMatchingGlueTrace(
+/// Doc 87 Phase 1/5b, doc 89 §6.15 link contract part 3: the highest-hit
+/// cached glue trace at `(proto, post_pc)` that matches the live call. A
+/// glue matches when its pops match (caller proto, resume pc, return
+/// wiring), its ancestor window is valid, and, for a `.typed` match, its
+/// entry contract fits that window. Validity comes first, since sibling
+/// glues can pop different depths: each popped frame sits at its parent's
+/// base plus the pop's shift (the native wall's adjacency check), and the
+/// ancestor's window (`entrySlotBound`, the window every run reads) lies
+/// inside the register file. The contract is read at the ancestor's base;
+/// seeded slots are in no contract. One pass over the traces at the pc.
+/// `blackout` (a run under the doc 24 D8 observation blackout) skips
+/// allocating glues before their contract is read, so a run that cannot
+/// take one pays no contract check for it and a non-allocating sibling
+/// still serves the call.
+pub fn findGlue(
     self: *const TraceState,
     proto: *const Proto,
     post_pc: u32,
-    frames: anytype,
-) ?*Trace {
-    const depth = frames.len;
-    if (depth < 2) return null;
-    var best: ?*Trace = null;
+    /// A `LiveCall.FrameCall` or `LiveCall.PopsCall`.
+    live: anytype,
+    match: trace_mod.GlueMatch,
+    blackout: bool,
+) trace_mod.GlueLookup {
+    var out: trace_mod.GlueLookup = .{};
     var best_hits: u64 = 0;
     var it = self.registry.tracesAt(.{ .proto = proto, .pc = post_pc, .proto_id = proto.id });
     while (it.next()) |t| {
-        const gm = t.code.glue orelse continue;
-        if (depth < @as(usize, gm.pop_count) + 1) continue;
+        // By pointer: a copy of the whole `GlueMeta` per candidate costs a
+        // store-forwarding stall on the first field read.
+        const gm: *const @import("trace_code.zig").GlueMeta = if (t.code.glue) |*g| g else continue;
+        out.reach(.caller);
+        if (gm.pop_count > live.count()) continue;
         var matched = true;
+        var adjacent = true;
         var pi: usize = 0;
         while (pi < gm.pop_count) : (pi += 1) {
-            const f = frames[depth - 1 - pi];
-            const p = frames[depth - 2 - pi];
-            const pop = gm.pops[pi];
-            if (p.closure.proto != pop.parent_proto or
-                @as(u32, @intCast(p.pc)) != pop.parent_resume_pc or
-                f.ret_dest != pop.ret_dest or
-                f.ret_count != pop.ret_count)
+            const pop = &gm.pops[pi];
+            const lp = live.pop(pi);
+            if (lp.parent_proto != pop.parent_proto or
+                lp.parent_resume_pc != pop.parent_resume_pc or
+                lp.ret_dest != pop.ret_dest or
+                lp.ret_count != pop.ret_count)
             {
                 matched = false;
                 break;
             }
+            if (live.base(pi) != live.base(pi + 1) + pop.shift) adjacent = false;
         }
         if (!matched) continue;
-        if (best == null or t.hit_count > best_hits) {
-            best = t;
+        out.reach(.adjacency);
+        if (!adjacent) continue;
+        out.reach(.capacity);
+        const ancestor_base = live.base(gm.pop_count);
+        const bound: usize = gm.entrySlotBound(live.callee_nreg);
+        if (ancestor_base + bound > live.slab.len()) continue;
+        out.reach(.blackout);
+        if (blackout and t.code.alloc_bound > 0) continue;
+        if (match == .typed) {
+            out.reach(.fingerprint);
+            if (!t.code.matchesFingerprint(live.slab.sub(ancestor_base, bound))) continue;
+        }
+        if (out.glue == null or t.hit_count > best_hits) {
+            out.glue = t;
             best_hits = t.hit_count;
         }
     }
-    return best;
-}
-
-/// Check whether any cached glue trace at `(proto, post_pc)` already matches
-/// the live pop chain `pops[0..pop_count]`.
-fn hasMatchingGlueForPops(
-    self: *const TraceState,
-    proto: *const Proto,
-    post_pc: u32,
-    pops: []const trace_mod.GluePop,
-) bool {
-    var it = self.registry.tracesAt(.{ .proto = proto, .pc = post_pc, .proto_id = proto.id });
-    while (it.next()) |t| {
-        const gm = t.code.glue orelse continue;
-        if (gm.pop_count > pops.len) continue;
-        var matched = true;
-        var pi: usize = 0;
-        while (pi < gm.pop_count) : (pi += 1) {
-            const a = gm.pops[pi];
-            const b = pops[pi];
-            if (a.parent_proto != b.parent_proto or
-                a.parent_resume_pc != b.parent_resume_pc or
-                a.ret_dest != b.ret_dest or
-                a.ret_count != b.ret_count)
-            {
-                matched = false;
-                break;
-            }
-        }
-        if (matched) return true;
-    }
-    return false;
+    return out;
 }
 
 /// Doc 87 Phase 1: whether any glue trace (for any caller) is cached at `(proto, post_pc)`.
@@ -320,7 +318,12 @@ pub fn maybeArmGlue(
     else
         failed.code.exitResumePc(exit_instr) orelse return;
     const key = AnchorKey{ .proto = proto, .pc = cont_pc, .proto_id = proto.id };
-    if (hasMatchingGlueForPops(self, proto, cont_pc, pops)) return;
+    // Doc 89 §6.15 link contract part 3: a glue that matches this call
+    // (typed where the slab is coherent) already serves it. A float state
+    // at a call site whose only glue is int-typed records a float sibling,
+    // bounded by `max_traces_per_anchor` below.
+    const live = trace_mod.LiveCall.fromPops(pops, ctx.callee_base, proto.num_registers, ctx.slab);
+    if (findGlue(self, proto, cont_pc, &live, ctx.match, false).glue != null) return;
     if (self.countTracesAt(key) >= self.config.max_traces_per_anchor) return;
     if (self.recordingBarred(key)) return;
     self.glue_stats.wants +|= 1;
@@ -3417,7 +3420,7 @@ fn armGlueCallerChain(self: *TraceState, head: *Trace, glue: *Trace) bool {
 /// to the target proto's compiled loop root (`linked_entry`).
 pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) void {
     if (!safe_to_arm) return;
-    const gm = glue.code.glue orelse return;
+    const gm = if (glue.code.glue) |*g| g else return;
     if (glue.code.instrs.len == 0) return;
     const slot: u32 = @intCast(glue.code.instrs.len - 1);
     const link_ins = glue.code.instrs[slot];

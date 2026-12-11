@@ -22,6 +22,18 @@ fn expectParity(
     source: [:0]const u8,
     inspect: ?*const fn (*Vm, TraceMode) anyerror!void,
 ) !void {
+    return expectParityCommitted(source, inspect, (trace.TraceConfig{}).committed_exits);
+}
+
+/// `expectParity` with doc 89's committed exits set: off, a numeric `for`
+/// loop-done exit stays an entry-replay one and reaches the post-loop glue
+/// through `tryRunGlueTier1a` / `tryRunGlueNative` rather than the
+/// exit-side glue seed.
+fn expectParityCommitted(
+    source: [:0]const u8,
+    inspect: ?*const fn (*Vm, TraceMode) anyerror!void,
+    committed_exits: bool,
+) !void {
     const gpa = testing.allocator;
     var buf0: [4096]u8 = undefined;
     var w0 = io.Writer.fixed(&buf0);
@@ -32,6 +44,7 @@ fn expectParity(
         var wm = io.Writer.fixed(&buf_m);
         try util.runCapturedTuned(gpa, source, &wm, false, mode, .{
             .hotloop = 4,
+            .committed_exits = committed_exits,
             .inspect = inspect,
         });
         try testing.expectEqualStrings(w0.buffered(), wm.buffered());
@@ -238,6 +251,58 @@ test "doc 87 phase 1: second caller of same helper mismatches pin and records si
         }
     };
     try expectParity(src, S.check);
+}
+
+test "doc 89 §6.15 link contract part 3: a float state at a call site whose only glue is int-typed records a float sibling" {
+    // The helper's post-loop glue reads `s`, int while the caller passes
+    // 0 and float while it passes 0.5. The typed lookup records a float
+    // sibling at the same call site and serves each state with its own;
+    // the untyped one recorded only the int glue, and every float call
+    // declined at its contract (991 declines on tier 1a, 1,021 native
+    // entries in `codex_glue.lua`).
+    const src =
+        \\local function f(x)
+        \\  local s = x
+        \\  for i = 1, 64 do
+        \\    s = s + i
+        \\  end
+        \\  return 1
+        \\end
+        \\local total = 0
+        \\for j = 1, 3 do
+        \\  local seed = 0
+        \\  if j == 2 then
+        \\    seed = 0.5
+        \\  end
+        \\  for r = 1, 300 do
+        \\    total = total + f(seed)
+        \\  end
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            _ = mode;
+            var int_glues: usize = 0;
+            var float_glues: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.isGlue()) continue;
+                for (t.code.entry_guards) |g| {
+                    if (g.ty == .int) int_glues += 1;
+                    if (g.ty == .float) float_glues += 1;
+                }
+            }
+            try testing.expect(int_glues >= 1);
+            try testing.expect(float_glues >= 1);
+            try testing.expect(vm.trace.glue_stats.declines.fingerprint <= 2);
+            // All but the warm-up calls of each state cross a glue.
+            try testing.expect(vm.trace.glue_stats.hits >= 800);
+        }
+    };
+    // Committed, the loop-done exit reaches the glue through the
+    // exit-side glue seed; entry-replay, through the loop-done paths.
+    try expectParity(src, S.check);
+    try expectParityCommitted(src, S.check, false);
 }
 
 test "doc 87 phase 1: mid-glue guard failure coarse-deopts cleanly to post_pc" {

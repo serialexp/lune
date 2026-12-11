@@ -76,6 +76,14 @@ pub const RegWindow = struct {
         return .{ .tags = self.tags - k, .payloads = self.payloads - k, .n = n };
     }
 
+    /// The `n` registers starting `k` slots into this window: a frame's
+    /// window cut out of the whole register file (a glue's ancestor window,
+    /// doc 89 §6.15 link contract part 3).
+    pub inline fn sub(self: RegWindow, k: usize, n: usize) RegWindow {
+        std.debug.assert(k + n <= self.n);
+        return .{ .tags = self.tags + k, .payloads = self.payloads + k, .n = n };
+    }
+
     // ---- direct lane accessors (the hot arms; no `Value` materialization) ----
 
     /// The tag of `R[slot]` without building a `Value`.

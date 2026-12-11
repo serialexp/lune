@@ -570,12 +570,12 @@ pub const GlueMeta = struct {
     }
 
     /// Upper bound on slots flushed by `.phi` writebacks (ancestor-base-relative).
-    pub inline fn flushLimit(self: GlueMeta) u16 {
+    pub inline fn flushLimit(self: *const GlueMeta) u16 {
         return self.target_base_shift + self.target_proto.num_registers;
     }
 
     /// Upper bound on slots addressed across initial callee and pushed target frames.
-    pub inline fn entrySlotBound(self: GlueMeta, initial_callee_nreg: u16) u16 {
+    pub inline fn entrySlotBound(self: *const GlueMeta, initial_callee_nreg: u16) u16 {
         return @max(self.total_pop_shift + initial_callee_nreg, self.flushLimit());
     }
 };
