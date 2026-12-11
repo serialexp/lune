@@ -914,7 +914,8 @@ its old contract, so no trace ever mixes the two.
   edge (42447b5, `expectCommittedNestSilent`) and a continuation's
   "loop again" exit recording and binding at the raw header (61d981b,
   `expectLoopAgainExitServed`). Both needed a runtime fix first (§12
-  Round 18). Still open: the raw-header root entry, the native chain
+  Round 18). Then the raw-header root entry on both tiers
+  (`expectRawHeaderRootEntered`). Still open: the native chain
   consumer, numeric `for` state equivalence, the rest of the route
   list, the opposite-polarity sibling, the helper loop through glue,
   mixed chains.

@@ -1516,6 +1516,56 @@ test "doc 89 §6.15: a continuation's loop-again exit records and binds a contin
     , "588200\n", .{ .committed_exits = true, .inspect = expectLoopAgainExitServed });
 }
 
+/// Doc 89 §6.15 item 4: a committed exit whose record resumes at a raw
+/// numeric-`for` header where a fitting loop root sits. The inner root's
+/// loop-done continuation runs the outer back-edge and the next trip's
+/// first inner iteration; when `m` changes, that iteration's branch guard
+/// fails and its record resumes at the inner loop's raw header, the
+/// root's own anchor. The resume action binds the exit to the root and
+/// enters it at once through the dispatcher's back-edge entry
+/// (`exit_side_root_entries`), on tier 1a and native. Entering a trip
+/// early, late or twice would change the printed sum, which every leg
+/// must agree on.
+fn expectRawHeaderRootEntered(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    try expectCommittedFired(vm, mode);
+    const ts = &vm.trace;
+    testing.expect(ts.exit_side_root_routes >= 1 and ts.exit_side_root_entries >= 1) catch |err| {
+        std.debug.print("raw-header root: routes={d} entries={d} wants={d} binds={d}\n", .{ ts.exit_side_root_routes, ts.exit_side_root_entries, ts.exit_side_wants, ts.exit_side_binds });
+        return err;
+    };
+    // The bound exit names a loop root at its own resume pc, a raw header.
+    var bound = false;
+    for (ts.registry.cache.items) |parent| {
+        if (parent.code.deopt_mode != .committed) continue;
+        for (parent.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
+            const p = parent.code.exitResumePc(e) orelse continue;
+            if (bytecode.loopExtentFor(parent.code.anchor.proto, p) == null) continue;
+            for (ts.registry.cache.items) |root| {
+                if (root.code.anchor.proto != parent.code.anchor.proto or root.code.anchor.pc != p) continue;
+                if (root.code.instrs[root.code.instrs.len - 1].op == .loop) bound = true;
+            }
+        }
+    }
+    try testing.expect(bound);
+}
+
+test "doc 89 §6.15 item 4: an exit that resumes at a raw for header enters the loop root there, on both tiers" {
+    try expectProgramTuned(
+        \\local s = 0
+        \\for r = 1, 900 do
+        \\  local m = 8
+        \\  if r > 400 then m = 4 end
+        \\  for i = 1, 8 do
+        \\    if i % m ~= 0 then s = s + 1 else s = s + 3 end
+        \\  end
+        \\end
+        \\print(s)
+    , "10000\n", .{ .committed_exits = true, .inspect = expectRawHeaderRootEntered });
+}
+
 /// Doc 89 §6.15 increment 2 (and review round 18): a loop nest whose inner
 /// root and loop-done continuation form a cycle that every burst leaves
 /// through the enclosing loop's committed exit. The bursts are short (one
