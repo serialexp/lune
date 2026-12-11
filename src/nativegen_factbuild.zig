@@ -2,9 +2,12 @@
 //! descriptions in `nativegen_boundary.zig`, while `kinds` and the
 //! allocation are alive.
 //!
-//! The entry list is what the prologue checks: each [RV-1] tag, each
-//! invariant pin, each entry-hoisted `for` guard. An armable exit's list is
-//! the transfer of §5.1,
+//! The entry list is what the prologue checks: each [RV-1] tag and each
+//! invariant pin (doc 89 §6.15 part 1b dropped doc 67's entry-hoisted `for`
+//! guards: §4.2 never moved them into the prologue, so listing them claimed
+//! checks nothing ran). The need list `R` is the entry list's facts on the
+//! slots a proven entry skips (`boundary.Skippable`). An armable exit's list
+//! is the transfer of §5.1,
 //!
 //!     F(P, e) = gen(e) ∪ { f ∈ E(P) : no slot f mentions is in W(e) },
 //!
@@ -43,16 +46,19 @@ pub const Error = error{
 };
 
 /// The page's tables, or null when building them failed (fail-closed).
-pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) ?PageFacts {
-    return buildChecked(gpa, t, kinds, alloc, BUDGET_BYTES) catch null;
+pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc, skippable: boundary.Skippable) ?PageFacts {
+    return buildChecked(gpa, t, kinds, alloc, skippable, BUDGET_BYTES) catch null;
 }
 
 /// `build` with the failure kept and the budget given, for tests.
-pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc, budget: usize) Error!PageFacts {
+pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc, skippable: boundary.Skippable, budget: usize) Error!PageFacts {
     // Pass 1: the armable exits and an upper bound on the facts.
     var nexits: usize = 0;
-    const entry_bound = try entryBound(t, kinds, alloc);
-    var bound: usize = entry_bound;
+    const entry_bound = entryBound(alloc);
+    // The need list shares the entry list when every checked slot is
+    // skippable, and otherwise follows it.
+    const need_separate = !allSkippable(alloc, skippable);
+    var bound: usize = if (need_separate) try std.math.mul(usize, entry_bound, 2) else entry_bound;
     {
         var it = ExitIterator.init(t);
         while (it.next()) |x| {
@@ -73,9 +79,20 @@ pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     const exits = try gpa.alloc(PageFacts.ExitRow, nexits);
     errdefer gpa.free(exits);
 
-    const entry_len = entryFacts(t, kinds, alloc, buf[0..entry_bound]);
+    const entry_len = entryFacts(alloc, buf[0..entry_bound]);
     const entry = buf[0..entry_len];
     var cursor: usize = entry_len;
+    var need_start: usize = 0;
+    var need_len: usize = entry_len;
+    if (need_separate) {
+        need_start = cursor;
+        for (entry) |f| {
+            if (!skippable.slot(f.a)) continue;
+            buf[cursor] = f;
+            cursor += 1;
+        }
+        need_len = cursor - need_start;
+    }
 
     var writes: std.ArrayList(boundary.Write) = .empty;
     defer writes.deinit(gpa);
@@ -101,7 +118,7 @@ pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     std.debug.assert(xi == nexits);
 
     buf = try gpa.realloc(buf, cursor);
-    return .{ .facts = buf, .entry_len = @intCast(entry_len), .exits = exits };
+    return .{ .facts = buf, .entry_len = @intCast(entry_len), .need_start = @intCast(need_start), .need_len = @intCast(need_len), .exits = exits };
 }
 
 /// The armable exits, in `PageFacts.exits` order: the carried contract
@@ -178,22 +195,29 @@ const WriteCollector = struct {
 };
 
 /// The number of entry facts before canonicalization: what `entryFacts`
-/// writes.
-fn entryBound(t: *const Trace, kinds: []const Kind, alloc: *const Alloc) Error!usize {
+/// writes. At most two per slot, so it cannot overflow.
+fn entryBound(alloc: *const Alloc) usize {
     var n: usize = 0;
     for (alloc.slots) |s| {
         if (boundary.entryTag(s) != null) n += 1;
         if (boundary.entryPin(s) != null) n += 1;
     }
-    for (0..t.instrs.len) |i| {
-        if (boundary.entryGuardHoisted(t, kinds, alloc, i) != null) n = try std.math.add(usize, n, 1);
-    }
     return n;
 }
 
+/// Whether every slot the prologue checks is skippable, so the need list is
+/// the entry list itself.
+fn allSkippable(alloc: *const Alloc, skippable: boundary.Skippable) bool {
+    for (alloc.slots) |s| {
+        if (boundary.entryTag(s) != null and !skippable.slot(s.slot)) return false;
+    }
+    return true;
+}
+
 /// Write the page's entry facts into `out` (sized by `entryBound`) and
-/// return the canonical length.
-fn entryFacts(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, out: []Fact) usize {
+/// return the canonical length: exactly the checks `nativegen.emitEntryChecks`
+/// emits, from the same `entryTag`/`entryPin` calls.
+fn entryFacts(alloc: *const Alloc, out: []Fact) usize {
     var n: usize = 0;
     for (alloc.slots) |s| {
         if (boundary.entryTag(s)) |tag| {
@@ -204,22 +228,6 @@ fn entryFacts(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, out: []
             out[n] = Fact.pin(s.slot, p);
             n += 1;
         }
-    }
-    for (0..t.instrs.len) |i| {
-        const g = boundary.entryGuardHoisted(t, kinds, alloc, i) orelse continue;
-        out[n] = switch (g.op) {
-            .guard_step_up => Fact.stepUp(g.a.slot),
-            .guard_step_down => Fact.stepDown(g.a.slot),
-            .guard_for_nov => switch (g.a) {
-                .slot => |x| switch (g.b.?) {
-                    .slot => |y| Fact.novSlots(x, y),
-                    .int => |k| Fact.novConst(x, k),
-                },
-                .int => |k| Fact.novConst(g.b.?.slot, k),
-            },
-            else => unreachable,
-        };
-        n += 1;
     }
     // §5.1: the `.loop` back-edge writes the `write_only` slots, and a `for`
     // alias is never read, so no entry fact may be about either.

@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1 and 1b; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
 Owner: Bart + agents
-Last updated: 2026-12-11 (link contract part 1 landed: the transfer at the close)
+Last updated: 2026-12-11 (link contract part 1b landed: a native hop skips the checks its parent proved)
 
 ## Implementation status
 
@@ -931,9 +931,17 @@ its old contract, so no trace ever mixes the two.
     loop-done continuation never gets a typed twin, because
     `maybeArmContinuation` refuses when `hasTrace(key)`. Needs its own
     design and review ("part 6").
-  - [ ] The second copy of the root's tag checks on a native `.link`
-    hop (§6.15 part 1 "As built": board +0.241% from part 1 alone, over
-    the ±0.1% budget).
+  - [x] Part 1b, the second copy of the root's tag checks on a native
+    `.link` hop (2026-12-11, round 15): proven stubs, the need list and
+    the arm funnel (§6.15 part 1b "As built"). Board −0.346% against
+    part 1, −0.106% against 8bdb6fe.
+  - [ ] Part 1b's remaining tests (§6.15 part 1b "As built": prologue
+    order, refusal priority, capacity, heap structure through a proven
+    entry, a three-page chain, a promoted cycle of proven links).
+  - [ ] exit_pressure +1.91% and while_shortcircuit_probe +0.70%
+    against 8bdb6fe, from part 1's contract checks on dispatcher
+    entries (every exit_pressure arm is proven). Parts 2–5 change those
+    entries; measure again after them.
   - [ ] Parts 2–5.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
@@ -2630,6 +2638,216 @@ Tests:
   both fall back to the fitting pick, and two overlapping roots whose
   hit ranking changes keep the recorded one.
 
+**Part 1b: a native hop skips the checks its parent proved** (approved
+2026-12-11, review round 15). Part 1 left a second
+copy of the root's tag checks on every native `.link` hop (part 1's
+"As built"). Doc 67 built the machinery to remove such copies and was
+parked (2026-10-22) because its dry run proved none of the hot arms.
+Two things changed. Part 1 puts the root's contract into the linking
+trace's own entry checks, so the parent's exit now proves the root's
+tags (exit_pressure's dry run: 65 of 65 `.link_terminal` arms, was 2).
+And the remaining misses are two exclusions this part lifts or
+narrows: a seeded child, and facts the prologue never checks.
+nsieve-bit-fp's 8 `.link_terminal` misses under `-Djit-debug`
+(`proven-miss:`) are all "child seeds", and the facts named are a
+seeded slot's tag and a `step_up`. Part 1b is doc 67 P1 and P2 without
+doc 67 §4.2: no guard moves into the prologue.
+
+1. *Entry facts are exactly the prologue's checks.* `E(P)` is the
+   [RV-1] tag rows and the invariant pins (`boundary.entryTag`,
+   `entryPin`), over every slot, seeded ones included (they are
+   checked after the seed, so they hold when the body starts).
+   `entryFacts` stops listing `entryGuardHoisted` facts: no prologue
+   checks a step or overflow guard today (§4.2 never landed), and a
+   fact list that claims a check nothing runs would make `F(P, e)`
+   unsound as soon as something trusts it. `entryGuardHoisted` stays,
+   unused, for doc 67 if it is ever unparked. The exit lists keep the
+   §5.1 transfer unchanged.
+2. *The skippable requirement.* A slot is *skippable* on a page when
+   no active seed writes it (`t.inputs[i].slot`) and, on a seeded
+   page, it is below the anchor proto's register count, which only the
+   seed's capacity check makes safe to read above. One predicate,
+   `boundary.entrySkippable(t, seed_plan, nregs, slot)`, beside
+   `entryTag`/`entryPin`, decides it for both `lower` and `factbuild`.
+   `nregs` is passed in, read from the anchor proto only on the
+   production path (`arena != null`), since hand-built self-framed test
+   pages leave `anchor` undefined and get no stubs; there a seeded page
+   has no skippable slot, so its order is today's. A page's proven
+   requirement `R(c)` is the part of `E(c)` on skippable slots, stored
+   beside the entry list in `PageFacts` (one more list; for an unseeded
+   page it is the entry list itself). `buildChecked`'s pre-count and
+   `BUDGET_BYTES` include it. A glue page has no tables and no proven
+   stubs.
+3. *Prologue order.* Today: glue entry wall, `emitAbiPark`, seed
+   prologue, all [RV-1] checks, `snapshotBoxedTags`, home loads, heap
+   structure checks. New, for every non-glue page: the checks on
+   skippable slots first, then the label `proven`, then `emitAbiPark`,
+   the seed prologue, the remaining checks (the other slots'),
+   `snapshotBoxedTags`, homes and heap checks, unchanged. The order
+   does not depend on whether the fact tables built (they are built
+   after `lower`); a page whose tables failed has stubs that no arm
+   targets. Glue pages keep today's order (part 4 reorders their
+   contract checks separately). The moved checks are sound before the
+   park and the seed: they read `rdi`/`rsi` in place and use no cell;
+   the park only stores registers to cells; the seed writes only
+   active seed slots, which are not skippable; the moved checks read
+   only slots below the register count, which every frame push already
+   guarantees fit the slab (`base + num_registers <= regCapacity()`);
+   and `prologue_fail` reads `rdx`/`rbx` only (glue's wall already
+   reaches it before the park).
+   *Refusal priority changes, deliberately.* On a seeded page an entry
+   that fails both a moved check and its seed now ends
+   `prologue_fail`, not `seed_hash_decline` or
+   `seed_capacity_decline`. Keeping seed-first priority would need
+   either a second copy of the seed prologue in the proven path or a
+   per-entry flag test on every seeded entry; both cost more than they
+   protect. Neither outcome commits guest execution (a seed decline
+   may have written dead scratch slots), and both are functions of the
+   VM state, so this is deterministic. The type miss is the more basic
+   refusal: this trace does not fit the state, so re-selecting it (the
+   hash rerun a seed decline routes to, the dispatcher's H1 downgrade)
+   would refuse again (part 2); another walk candidate may still fit,
+   and `prologue_fail` continues the walk to it.
+   A declined entry also no longer pays the seed. Tests cover the
+   simultaneous failures (below).
+4. *Proven stubs.* Beside `linked_entry` and `ordinary_entry`, every
+   non-glue page with `shared_exit` gets `linked_proven_entry` (preset
+   `linked_loop_done = 1`) and `ordinary_proven_entry` (preset 0).
+   Each stores `entry_rbx` (what `body_entry` does first) and jumps to
+   `proven`. A seeded page's proven entry runs the park, the seed and
+   the remaining checks, so `stubEnterability` answers for a proven
+   stub exactly as for the checked stub of the same entry kind.
+5. *The arm funnel.* One function, `linkTarget(kind, child_c,
+   proven) ?usize`, derives a slot's target: the proven stub when
+   `proven`, else today's checked stub; null when that entry is
+   missing. `armNativeLink`, silent promotion (`trace_link.zig` ~1945)
+   and the identical re-arm and invalidation compares
+   (`trace_native_registry.zig` ~1449, ~1478) all use it. `proven` is
+   `provenKind(kind) and child_c has a proven stub and proves(F(parent,
+   e), R(child))`, with `provenKind` the kinds `ArmKind.provenShape`
+   names (`.link_terminal`, `.ordinary_guard`, `.sibling_handoff`,
+   `.loop_done_linked`, `.region_bridge`); frame motion, exit-side
+   adapters and glue dispatch keep their checked targets (doc 67 §7).
+   `NativeLink` records `proven` as written. Identical republication:
+   when the record has the same child and kind and
+   `linkTarget(kind, child_c, l.proven)` (null is a mismatch) equals
+   the slot, it is unchanged and `proves` does not run. Anything else,
+   including a child recompiled under the same `*Trace` (new stub
+   addresses, possibly no tables), is a changed relation: `proves` runs
+   once, `l.proven` is updated, and a failed proof falls back to the
+   checked stub rather than declining. `.sibling_handoff` keeps its
+   exclusion from the unchanged path (its latch accounting).
+   `proven_dry_run` becomes the live counter: arms, and arms that took
+   a proven stub, per kind, in `--jit-stats`; `dbgProvenMiss` reports
+   against `R(child)` and drops the "child seeds" reason.
+   `hasArmedExitSide` and the ordinary-arm test against `shared_exit`
+   are unchanged (exit-side arms are excluded; a proven target is not
+   `shared_exit`).
+6. *Soundness.* As doc 67 §6, per activation of a page `P`: a checked
+   entry ran every check of `E(P)`; a proven-stub entry skipped only
+   `R(P)`, which the arming exit's `F` proved when it jumped, and ran
+   the rest. So `E(P)` holds when the body starts, and the body writes
+   the slab only in exit materialization, which `exitWrites` lists. The
+   heap structure checks always run. Determinism: the decision is a
+   function of the two compiled pages and the arm event.
+
+Cost: nothing per hop on a checked arm; on a proven arm the hop runs
+the two stub stores and a jump instead of `R(child)`'s checks. Compile
+time: the fact tables already exist; `proves` binary-searches the
+exit's list for each required fact (O(|R| log |F|), plus the `exact`
+lookups), once per changed relation. Budget: the board against 8bdb6fe
+recovers part 1's +0.241% (within ±0.1%), nsieve-bit-fp's `.link` arms
+into its root take the proven stub, and no row moves past ±0.1% on its
+own account.
+
+Tests, part 1b:
+- the prologue order: a seeded and an unseeded page under
+  `--dump-native`, `proven` after the skippable checks and before the
+  park; a glue page unchanged;
+- selection, for `.link_terminal`, `.ordinary_guard`,
+  `.loop_done_linked`, `.region_bridge` and `.sibling_handoff`: a
+  parent whose exit proves every `R(child)` fact arms the proven stub,
+  including when it leaves the child's seeded slots unproven; one
+  leaving a skippable slot unproven, or with a pin mismatch, keeps the
+  checked one; the excluded kinds (`.exit_side`, `.ret_cont`,
+  `.call_head`, `.glue_caller_next`) and glue endpoints always keep
+  the checked target;
+- a seeded child entered through its proven stub re-seeds and checks
+  its seeded slots: a global changing type between hops declines;
+- refusal priority: a seeded page failing a moved check and its seed at
+  once ends `prologue_fail` without seeding, through a direct entry and
+  a fused hop, with the routing and the counters that follow;
+- capacity: a valid frame whose synthetic seed slots exceed the slab,
+  through the checked and the proven entry (`seed_capacity_decline`);
+- heap structure: a proven entry whose table lane, metatable or
+  subtype check fails still ends `prologue_fail`;
+- facts: an unhoisted `guard_step_up` or `guard_for_nov` appears in
+  neither `E(P)` nor `F(P, e)`, and its body guard still exits
+  (`nativegen_factbuild_test.zig`'s expectations of those facts
+  change);
+- chains: proven parent → proven child → proven grandchild, with the
+  values compared against tier 0 and native without proven arms;
+- consumers: silent promotion promotes a cycle of proven links;
+  identical republication keeps the slot and does not re-run `proves`
+  (counter); identical `.sibling_handoff` republication keeps its latch
+  balanced; a child recompiled under the same `*Trace`, with and
+  without tables, re-runs `proves` and falls back to checked when
+  needed; re-arm to a different child, disarm and retirement reset the
+  record;
+- a mutation check: forcing `proves` true on an arm whose exit writes a
+  slot with another type gives a wrong result or a crash in the
+  selection test, so the test sees the check.
+
+*As built (2026-12-11).* The predicate is `boundary.Skippable`
+(`init(t, seed_plan, production)`, then `slot(s)`) rather than a
+free function taking `nregs`; `lower` (`emitEntryChecks`, once for the
+skippable part before `proven:` and once for the rest after the seed)
+and `factbuild.build` construct it from the same arguments. The
+counters are `ProvenArms` (`attempts`, `arms`, `proven` per kind;
+`--jit-stats` "proven arms:"). One consumer the design missed: silent
+promotion does not only derive a target at promotion, it rebuilds
+`NativeLink` values from `PromotedEdge`s when it re-validates a set
+(`promoteSet`, resident re-validation) and in `noteMembershipGrowth`.
+Those literals had no `proven`, so their recomputed target was the
+checked stub, which no longer matched a proven slot, and 49 tests lost
+their silent promotion. `PromotedEdge` now carries `proven`, the
+parked-proof compare includes it, and `noteMembershipGrowth` (and the
+exit-side test that built edges the same way) reads the live record
+through `NativePhysicalRegistry.linkAtCell` instead of building one.
+
+Measured: the dry run's misses are gone (nsieve-bit-fp 8/8
+`.link_terminal` arms proven, nsieve 4/4, exit_pressure 65/65). Board
+(instructions) against part 1 (9aaf6cf + fa80ab8): geomean −0.346%,
+nsieve-bit-fp −3.78%, proc_pipe −2.75%, resident_alternate −2.52%,
+scimark-fft −2.46%, scimark-sparse −2.30%, resident_phase −2.30%; no
+row worse. Against 8bdb6fe: −0.106%, so part 1's +0.241% is recovered
+in full. Two rows stay above 8bdb6fe on part 1's account:
+exit_pressure +1.91% (every one of its 65 arms is proven; the residue
+is part 1's contract checks on its 13,325 dispatcher entries) and
+while_shortcircuit_probe +0.70%. `just hashgate` 210/210.
+
+Tests landed: the facts (`nativegen_factbuild_test.zig`: hoisted
+guards in no list, the need list skipping seeded slots and slots above
+the frame); selection for the five proven kinds, a seeded slot left
+unproven, an exit without a list, an unproven tag, a child without a
+proven stub or tables, and the excluded kinds `.ret_cont`,
+`.call_head`, `.exit_side`, `.glue_caller_next`; identical
+republication keeping its decision (an ordinary arm and a
+`.sibling_handoff`), a recompiled child with and without tables,
+tables appearing on the same stubs, retirement
+(`trace_native_registry.zig`, "part 1b"); end to end, a continuation's
+`.link` entering a seeded root proven while the global changes type,
+and a `.link` from a parent that never touches a slot its root checks
+(`interp_trace_test.zig`). Forcing `proves` true fails the
+"cannot prove" selection test; making seeded slots skippable fails
+the facts test. Neither end-to-end program is sensitive to those
+mutations: once the root's input changes type the `.link` re-arms to
+the sibling root its close validates, so no leg reaches an unsound
+skip. Still open from the list: the prologue order under
+`--dump-native`, refusal priority, capacity and heap-structure
+failures through a proven entry, a three-page proven chain, and a
+promoted silent cycle asserted to consist of proven links.
+
 ## 7. Stores (D3)
 
 Through Phases 1–9 stores stay sunk and restore applies the ones that
@@ -3100,3 +3318,26 @@ narrow, soundly; reworded). Antigravity CHANGES REQUESTED:
 
 Fifth pass: Antigravity APPROVED (rows 32–33 resolved, nothing new).
 The amendment is approved by both.
+
+### Round 15 (2026-12-11, §6.15 part 1b): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED; second pass both APPROVE
+
+Part 1b removes the second copy of the root's checks that part 1 left
+on a native `.link` hop. The approach is doc 67 P1 and P2, narrowed to
+tag and pin facts and extended to seeded children. Bart's question
+(narrow fix now, unpark doc 67, or parts 2–5 first) went unanswered,
+and the narrow fix was taken as the default. Both reviewers found the
+reordered prologue sound before the park and the seed, found no
+missed consumer of a slot's target, and agreed that dropping the
+`entryGuardHoisted` facts from `E` is necessary.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | Moving the checks ahead of the seed changes refusal priority: a double failure ends `prologue_fail`, not a seed decline, and the two route differently (Codex, major) | Adopted deliberately, with the reasoning in item 3. Seed-first priority would need a second seed copy or a per-entry flag. Tests cover simultaneous failures, direct and fused. Antigravity checked every consumer in the second pass and found the change sound |
+| 2 | The identical-republication shortcut must compare the derived target, not only child and kind: a child recompiled under the same `*Trace` gets new stubs and maybe no tables (Antigravity, major) | Accepted: `linkTarget` with null as a mismatch; a changed relation re-runs `proves` and falls back to checked (item 5) |
+| 3 | The selection test contradicted `R(c)`: an unproven seeded slot must still arm proven (Codex, Antigravity, major/minor) | Accepted |
+| 4 | Self-framed seeded test pages leave `anchor` undefined (Antigravity, minor) | Accepted: `nregs` only on the production path (item 2) |
+| 5 | The tables are built after `lower`, so "a page without tables keeps today's order" is unbuildable; `R` must count in the budget; `dbgProvenMiss` still reports "child seeds" (Antigravity, minor) | Accepted: the order is unconditional on non-glue pages; budget and probe updated |
+| 6 | Tests: capacity overflow, a heap-structure failure on a proven entry, step/nov facts leaving `E`, identical `.sibling_handoff` latch, a recompiled child, excluded kinds (Codex, Antigravity, minor) | Accepted: the test list |
+| 7 | `proves` is a binary search, not a merge (Codex, minor) | Accepted: the cost line |
+| 8 | One skippable-slot predicate for `lower` and `factbuild` (Antigravity, nit) | Accepted: `boundary.entrySkippable` |
+| 9 | "Leaves the slab untouched" is too strong; another walk candidate may fit (Codex, Antigravity, minor/nit) | Accepted: reworded |

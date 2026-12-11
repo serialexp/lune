@@ -63,26 +63,41 @@ pub const ArmKind = enum {
     }
 };
 
-/// Doc 67 P0: the proven-entry dry run. Per arm kind, how often the funnel
-/// ran, how many arms it published, and how many of those a proven entry
-/// could have taken: the parent exit's facts prove the child's entry facts
-/// and the child is unseeded. Nothing targets a proven entry yet.
-pub const ProvenDryRun = struct {
+/// Doc 89 §6.15 part 1b (doc 67 P2): per arm kind, how often the funnel
+/// ran, how many arms it published (changed relations), and how many of
+/// those took the child's proven entry.
+pub const ProvenArms = struct {
     attempts: std.EnumArray(ArmKind, u64) = .initFill(0),
     arms: std.EnumArray(ArmKind, u64) = .initFill(0),
-    eligible: std.EnumArray(ArmKind, u64) = .initFill(0),
+    proven: std.EnumArray(ArmKind, u64) = .initFill(0),
 };
 
-/// Doc 67 §6: whether arm `kind` from `parent`'s exit `slot_index` into
-/// `child` may target the child's proven entry. False when either page has
-/// no fact tables, the exit has none, or the child seeds at entry.
+/// Doc 89 §6.15 part 1b: whether arm `kind` from `parent`'s exit
+/// `slot_index` into `child` may target the child's proven entry: the kind
+/// has a write contract (`provenShape`), the child has a proven stub, and
+/// the parent exit's facts prove the child's need list `R`. False when
+/// either page has no fact tables or the exit has none.
 pub fn provenEligible(kind: ArmKind, parent: *const nativegen.CompiledTrace, slot_index: u32, child: *const nativegen.CompiledTrace) bool {
     const shape = kind.provenShape() orelse return false;
-    if (child.seed_plan.nonEmpty()) return false;
+    if (linkTarget(kind, child, true) == null) return false;
     const pf = parent.facts orelse return false;
     const cf = child.facts orelse return false;
     const have = pf.exitFacts(shape, slot_index) orelse return false;
-    return slab_facts.proves(have, cf.entry());
+    return slab_facts.proves(have, cf.need());
+}
+
+/// Doc 89 §6.15 part 1b: the address an arm of `kind` into `child` writes
+/// into its slot: the proven twin when `proven`, else the checked stub
+/// (`.link_terminal` enters linked, every other kind ordinary). Null when
+/// that stub is missing. The one derivation the registry's arm, its
+/// identical-republication compare and silent promotion all use, so a
+/// slot's target always agrees with its record's `proven`.
+pub fn linkTarget(kind: ArmKind, child: *const nativegen.CompiledTrace, proven: bool) ?usize {
+    if (proven) {
+        std.debug.assert(kind.provenShape() != null);
+        return if (kind == .link_terminal) child.linked_proven_entry else child.ordinary_proven_entry;
+    }
+    return if (kind == .link_terminal) child.linked_entry else child.ordinary_entry;
 }
 pub const NativeLink = struct {
     parent: *Trace,
@@ -122,6 +137,10 @@ pub const NativeLink = struct {
     /// request came mid-replay-walk. Nothing in the walk reads it, so marking
     /// is safe while the registry must not change shape.
     condemned: bool = false,
+    /// Doc 89 §6.15 part 1b: the slot holds the child's proven twin
+    /// (`linkTarget(kind, child, true)`), written only when the parent
+    /// exit's facts proved the child's need list.
+    proven: bool = false,
 };
 /// Doc 89 §6.15 item 9: an `.exit_side` arm or edge whose parent exit is
 /// no longer `.attached`. The batch retirement's logical step revives an
@@ -148,6 +167,10 @@ pub const PromotedEdge = struct {
     /// handoff and an exit-side arm at once, so ownership, the duplicate
     /// test and parked-proof invalidation key on `(parent, cell)`.
     cell: u32,
+    /// Doc 89 §6.15 part 1b: the arm's record put the child's proven twin
+    /// in the cell (`NativeLink.proven`). Re-validation derives the target
+    /// from it, so it must travel with the edge.
+    proven: bool = false,
 };
 /// Doc 56 Phase 6: the promotion ownership key — one physical cell, one
 /// owner.
@@ -447,7 +470,7 @@ pub const NativePhysicalRegistry = struct {
     disuse_clock: u64 = 0,
     disuse_next_check: u64 = std.math.maxInt(u64),
     silent_promotions: u64 = 0,
-    proven_dry_run: ProvenDryRun = .{},
+    proven_arms: ProvenArms = .{},
     silent_demotions: u64 = 0,
     silent_demotion_reasons: PromotionDemotions = .{},
     native_link_disarms: u64 = 0,
@@ -463,6 +486,15 @@ pub const NativePhysicalRegistry = struct {
     }
     pub fn armedLinks(self: *const NativePhysicalRegistry) []const NativeLink {
         return self.armed_links.items;
+    }
+    /// The live record of the arm in `parent`'s physical cell `cell`, if
+    /// any (at most one exists, `publishValidatedLinkImpl`).
+    pub fn linkAtCell(self: *const NativePhysicalRegistry, parent: *const Trace, cell: u32) ?NativeLink {
+        for (self.armed_links.items) |l| {
+            const physical = if (l.physical_slot == std.math.maxInt(u32)) l.slot_index else l.physical_slot;
+            if (l.parent == parent and physical == cell) return l;
+        }
+        return null;
     }
     /// Replay-barrier bracket (A-vii-d.1): while a ledger walk is in flight,
     /// destructive link mutation is deferred or panics (every guard in this
@@ -1333,28 +1365,27 @@ pub const NativePhysicalRegistry = struct {
     }
     pub const ArmOutcome = enum { declined, unchanged, changed };
     pub fn publishValidatedLink(self: *NativePhysicalRegistry, request: ArmRequest) !ArmOutcome {
-        const outcome = try self.publishValidatedLinkImpl(request);
-        // Doc 67 P0 dry run. An unchanged republication reuses the decision
-        // made when the relation changed, so `proves` runs only on a change.
-        self.proven_dry_run.attempts.getPtr(request.kind).* +|= 1;
+        var proven = false;
+        const outcome = try self.publishValidatedLinkImpl(request, &proven);
+        // An unchanged republication reuses the decision made when the
+        // relation changed, so `proves` runs only on a change.
+        self.proven_arms.attempts.getPtr(request.kind).* +|= 1;
         if (outcome == .changed) {
-            self.proven_dry_run.arms.getPtr(request.kind).* +|= 1;
-            const parent_c = &request.parent.native.compiled;
-            const child_c = &request.child.native.compiled;
-            if (provenEligible(request.kind, parent_c, request.slot_index, child_c)) {
-                self.proven_dry_run.eligible.getPtr(request.kind).* +|= 1;
-            } else self.dbgProvenMiss(request, parent_c, child_c);
+            self.proven_arms.arms.getPtr(request.kind).* +|= 1;
+            if (proven) {
+                self.proven_arms.proven.getPtr(request.kind).* +|= 1;
+            } else self.dbgProvenMiss(request, &request.parent.native.compiled, &request.child.native.compiled);
         }
         return outcome;
     }
-    /// Doc 67 P0: why a published arm could not have taken a proven entry.
+    /// Doc 67 P0: why a published arm did not take a proven entry.
     fn dbgProvenMiss(self: *const NativePhysicalRegistry, request: ArmRequest, parent_c: *const nativegen.CompiledTrace, child_c: *const nativegen.CompiledTrace) void {
         const jitdbg = @import("jitdbg.zig");
         if (comptime !jitdbg.enabled) return;
         if (!self.debug_log) return;
         const shape = request.kind.provenShape() orelse return;
-        const why: []const u8 = if (child_c.seed_plan.nonEmpty()) "child seeds" else if (parent_c.facts == null) "parent has no tables" else if (child_c.facts == null) "child has no tables" else if (parent_c.facts.?.exitFacts(shape, request.slot_index) == null) "exit has no list" else "unproven";
-        const miss: ?slab_facts.Fact = if (parent_c.facts) |pf| if (child_c.facts) |cf| if (pf.exitFacts(shape, request.slot_index)) |have| slab_facts.firstUnproven(have, cf.entry()) else null else null else null;
+        const why: []const u8 = if (linkTarget(request.kind, child_c, true) == null) "child has no proven stub" else if (parent_c.facts == null) "parent has no tables" else if (child_c.facts == null) "child has no tables" else if (parent_c.facts.?.exitFacts(shape, request.slot_index) == null) "exit has no list" else "unproven";
+        const miss: ?slab_facts.Fact = if (parent_c.facts) |pf| if (child_c.facts) |cf| if (pf.exitFacts(shape, request.slot_index)) |have| slab_facts.firstUnproven(have, cf.need()) else null else null else null;
         if (miss) |f| {
             // Of the child's unproven facts, how many are about slots the
             // parent's exit list does not mention at all (untouched by the
@@ -1362,7 +1393,7 @@ pub const NativePhysicalRegistry = struct {
             var unproven: usize = 0;
             var untouched: usize = 0;
             const have = parent_c.facts.?.exitFacts(shape, request.slot_index).?;
-            for (child_c.facts.?.entry()) |need| {
+            for (child_c.facts.?.need()) |need| {
                 if (slab_facts.proves(have, &.{need})) continue;
                 unproven += 1;
                 var seen = false;
@@ -1378,7 +1409,7 @@ pub const NativePhysicalRegistry = struct {
             request.parent.id, request.slot_index, @tagName(request.kind), request.child.id, why,
         });
     }
-    fn publishValidatedLinkImpl(self: *NativePhysicalRegistry, request: ArmRequest) !ArmOutcome {
+    fn publishValidatedLinkImpl(self: *NativePhysicalRegistry, request: ArmRequest, proven_out: *bool) !ArmOutcome {
         const parent = request.parent;
         const child = request.child;
         const kind = request.kind;
@@ -1418,104 +1449,113 @@ pub const NativePhysicalRegistry = struct {
             .compiled => |*cc| cc,
             else => return .declined,
         };
-        const target = switch (kind) {
-            .link_terminal => child_c.linked_entry orelse return .declined,
-            .region_bridge => child_c.ordinary_entry orelse @panic("armNativeLink(.region_bridge): child has no ordinary_entry"),
-            else => child_c.ordinary_entry orelse return .declined,
-        };
         // A re-arm of this exact slot supersedes any prior child it pointed at.
         // Mutate the existing record IN PLACE (no allocation) — the earlier
         // remove-then-append ordering could OOM after dropping the old record,
         // stranding the slot armed-but-untracked (2.3a review BUG-1). Because at
         // most one record exists per (parent, slot_index) — this loop guarantees
         // it — the first match is the only match.
-        for (self.armed_links.items) |*l| {
+        const existing: ?*NativeLink = for (self.armed_links.items) |*l| {
             const existing_physical = if (l.physical_slot == std.math.maxInt(u32)) l.slot_index else l.physical_slot;
-            if (l.parent == parent and existing_physical == physical_slot) {
-                // B-3d.1 R6 (doc 17 §B3.18, the convergent round-2 MAJOR): an
-                // IDENTICAL re-publication — same child, same kind, same slot
-                // target — is a no-op on the physical state and must not reach
-                // `prepareSlotMutation`, whose owned-exit demotion would tear a
-                // live promoted set down for a re-arm that changes nothing (the
-                // forced-yield `is_last` convergence arms re-publish exactly such
-                // relations). The target compare is load-bearing: a recompiled
-                // child has a NEW `ordinary_entry`, so its re-arm takes the full
-                // path below and correctly demotes. `.sibling_handoff` is
-                // EXCLUDED: `publishSiblingArm` increments the parent latch after
-                // every true return, balanced by `clearSiblingLatch` below —
-                // short-circuiting the clear would leak the latch +1 per
-                // identical republication (the codex post-landing blocker this
-                // branch's comment memorializes).
-                if (l.child == child and l.kind == kind and c.slots[physical_slot] == target and
-                    kind != .sibling_handoff)
-                {
-                    // Refresh proof metadata within the publication owner, including
-                    // convergence re-arms that leave physical code unchanged.
-                    if (request.region != null) {
-                        if (l.region_id != region_id or l.armed_gen != armed_gen) {
-                            l.bridge_edge = null;
-                            l.bridge_edge_gen = 0;
-                        }
-                        l.region_id = region_id;
-                        l.armed_gen = armed_gen;
+            if (l.parent == parent and existing_physical == physical_slot) break l;
+        } else null;
+        // Doc 89 §6.15 part 1b: an identical republication keeps the
+        // decision its record made; only a changed relation (another child,
+        // kind, or a child recompiled under the same `*Trace`, whose stubs
+        // moved) runs `proves` again.
+        const reuse: ?bool = if (existing) |l|
+            if (l.child == child and l.kind == kind and linkTarget(kind, child_c, l.proven) == c.slots[physical_slot]) l.proven else null
+        else
+            null;
+        const proven = reuse orelse provenEligible(kind, c, slot_index, child_c);
+        proven_out.* = proven;
+        const target = linkTarget(kind, child_c, proven) orelse
+            if (kind == .region_bridge) @panic("armNativeLink(.region_bridge): child has no ordinary_entry") else return .declined;
+        if (existing) |l| {
+            // B-3d.1 R6 (doc 17 §B3.18, the convergent round-2 MAJOR): an
+            // IDENTICAL re-publication — same child, same kind, same slot
+            // target — is a no-op on the physical state and must not reach
+            // `prepareSlotMutation`, whose owned-exit demotion would tear a
+            // live promoted set down for a re-arm that changes nothing (the
+            // forced-yield `is_last` convergence arms re-publish exactly such
+            // relations). The target compare is load-bearing: a recompiled
+            // child has a NEW `ordinary_entry`, so its re-arm takes the full
+            // path below and correctly demotes. `.sibling_handoff` is
+            // EXCLUDED: `publishSiblingArm` increments the parent latch after
+            // every true return, balanced by `clearSiblingLatch` below —
+            // short-circuiting the clear would leak the latch +1 per
+            // identical republication (the codex post-landing blocker this
+            // branch's comment memorializes).
+            if (l.child == child and l.kind == kind and c.slots[physical_slot] == target and
+                kind != .sibling_handoff)
+            {
+                // Refresh proof metadata within the publication owner, including
+                // convergence re-arms that leave physical code unchanged.
+                if (request.region != null) {
+                    if (l.region_id != region_id or l.armed_gen != armed_gen) {
+                        l.bridge_edge = null;
+                        l.bridge_edge_gen = 0;
                     }
-                    // P2 amendment: the short-circuit skips `commitSlotMutation`,
-                    // so the published rowless gate byte must already agree with
-                    // the recomputed relation (this branch excludes
-                    // `.sibling_handoff`, so the relation is always false and
-                    // the gate must read 0). Assert instead of trusting it.
-                    if (physical_slot < c.slot_rowless_ok.len)
-                        std.debug.assert((c.slot_rowless_ok[physical_slot] != 0) ==
-                            rowlessOkFor(kind, parent, child));
-                    self.dbg("arm (identical re-arm short-circuit): parent id={d} pc={d} slot={d} kind={s}", .{
-                        parent.id, parent.code.anchor.pc, slot_index, @tagName(kind),
-                    });
-                    return .unchanged;
+                    l.region_id = region_id;
+                    l.armed_gen = armed_gen;
                 }
-                // Convergence sites re-publish an identical relation on every
-                // terminal observation. Keep that from breaking the consecutive
-                // detection streak; a changed relation invalidates the candidate.
-                if (l.child != child or l.kind != kind or c.slots[physical_slot] != target)
-                    self.invalidatePromotionEvidence();
-                const prepared = self.prepareSlotMutation(parent, physical_slot, .rearm) catch return .declined;
-                // A re-arm can displace a provenance-published sibling arm with
-                // a different kind/child — re-open publication so the drain can
-                // re-evaluate the surviving edges at the next safe point. And
-                // when the OLD record was a `.sibling_handoff`, its parent-side
-                // latch must be released here exactly as on removal (codex
-                // post-landing blocker: without this, sibling_arms leaks +1 on
-                // every displace→republish cycle and the watch fast-reject
-                // stops being exact). `publishSiblingArm` re-increments if the
-                // new kind is again a sibling handoff.
-                if (l.kind == .sibling_handoff or kind == .sibling_handoff)
-                    self.provenance_invalidated = true;
-                if (l.kind == .sibling_handoff)
-                    clearSiblingLatch(l.*);
-                l.child = child;
-                l.kind = kind;
-                l.physical_slot = physical_slot;
-                l.region_id = region_id;
-                l.armed_gen = armed_gen;
-                l.bridge_edge = null; // drop the replay memo with the old child
-                l.bridge_edge_gen = 0;
-                self.commitSlotMutation(prepared, target, rowlessOkFor(kind, parent, child));
-                self.dbg("arm (re-arm): parent id={d} pc={d} slot={d} -> child id={d} pc={d} kind={s}", .{
-                    parent.id, parent.code.anchor.pc, slot_index, child.id, child.code.anchor.pc, @tagName(kind),
+                // P2 amendment: the short-circuit skips `commitSlotMutation`,
+                // so the published rowless gate byte must already agree with
+                // the recomputed relation (this branch excludes
+                // `.sibling_handoff`, so the relation is always false and
+                // the gate must read 0). Assert instead of trusting it.
+                if (physical_slot < c.slot_rowless_ok.len)
+                    std.debug.assert((c.slot_rowless_ok[physical_slot] != 0) ==
+                        rowlessOkFor(kind, parent, child));
+                self.dbg("arm (identical re-arm short-circuit): parent id={d} pc={d} slot={d} kind={s}", .{
+                    parent.id, parent.code.anchor.pc, slot_index, @tagName(kind),
                 });
-
-                return .changed;
+                return .unchanged;
             }
+            // Convergence sites re-publish an identical relation on every
+            // terminal observation. Keep that from breaking the consecutive
+            // detection streak; a changed relation invalidates the candidate.
+            if (l.child != child or l.kind != kind or c.slots[physical_slot] != target)
+                self.invalidatePromotionEvidence();
+            const prepared = self.prepareSlotMutation(parent, physical_slot, .rearm) catch return .declined;
+            // A re-arm can displace a provenance-published sibling arm with
+            // a different kind/child — re-open publication so the drain can
+            // re-evaluate the surviving edges at the next safe point. And
+            // when the OLD record was a `.sibling_handoff`, its parent-side
+            // latch must be released here exactly as on removal (codex
+            // post-landing blocker: without this, sibling_arms leaks +1 on
+            // every displace→republish cycle and the watch fast-reject
+            // stops being exact). `publishSiblingArm` re-increments if the
+            // new kind is again a sibling handoff.
+            if (l.kind == .sibling_handoff or kind == .sibling_handoff)
+                self.provenance_invalidated = true;
+            if (l.kind == .sibling_handoff)
+                clearSiblingLatch(l.*);
+            l.child = child;
+            l.kind = kind;
+            l.physical_slot = physical_slot;
+            l.region_id = region_id;
+            l.armed_gen = armed_gen;
+            l.bridge_edge = null; // drop the replay memo with the old child
+            l.bridge_edge_gen = 0;
+            l.proven = proven;
+            self.commitSlotMutation(prepared, target, rowlessOkFor(kind, parent, child));
+            self.dbg("arm (re-arm): parent id={d} pc={d} slot={d} -> child id={d} pc={d} kind={s} proven={}", .{
+                parent.id, parent.code.anchor.pc, slot_index, child.id, child.code.anchor.pc, @tagName(kind), proven,
+            });
+
+            return .changed;
         }
         // Fresh slot: append the record BEFORE writing the slot, so a failed append
         // leaves the slot at its prior `shared_exit` value with no dangling record.
         self.invalidatePromotionEvidence();
         const prepared = self.prepareSlotMutation(parent, physical_slot, .arm) catch return .declined;
-        try self.armed_links.append(self.gpa, .{ .parent = parent, .slot_index = slot_index, .physical_slot = physical_slot, .child = child, .kind = kind, .region_id = region_id, .armed_gen = armed_gen });
+        try self.armed_links.append(self.gpa, .{ .parent = parent, .slot_index = slot_index, .physical_slot = physical_slot, .child = child, .kind = kind, .region_id = region_id, .armed_gen = armed_gen, .proven = proven });
         if (kind == .ret_cont) c.ret_cont_keys[physical_slot - ir_slots] = slot_index;
         if (self.armed_links.items.len > self.native_link_peak) self.native_link_peak = self.armed_links.items.len;
         self.commitSlotMutation(prepared, target, rowlessOkFor(kind, parent, child));
-        self.dbg("arm: parent id={d} pc={d} slot={d} -> child id={d} pc={d} kind={s}", .{
-            parent.id, parent.code.anchor.pc, slot_index, child.id, child.code.anchor.pc, @tagName(kind),
+        self.dbg("arm: parent id={d} pc={d} slot={d} -> child id={d} pc={d} kind={s} proven={}", .{
+            parent.id, parent.code.anchor.pc, slot_index, child.id, child.code.anchor.pc, @tagName(kind), proven,
         });
 
         return .changed;
@@ -1715,4 +1755,190 @@ test "native owner bridge memo requires exact relation and proof" {
     try std.testing.expectEqual(@as(u32, 0), registry.armedLinks()[0].bridge_edge_gen);
     try std.testing.expect(registry.memoizeBridgeEdge(&parent, 3, &child, proof, edge, 4));
     try std.testing.expectEqual(@as(u32, 4), registry.armedLinks()[0].bridge_edge_gen);
+}
+
+/// Doc 89 §6.15 part 1b test harness: a parent page with exit tables for
+/// every proven shape and a child page with checked and proven stubs. No
+/// executable code is needed: an arm only writes data cells.
+const ProvenHarness = struct {
+    const n = 5;
+    const GLUE_NEXT: u32 = n + nativegen.NATIVE_TRANSITION_SLOTS + n;
+    const T_INT: u8 = @intFromEnum(@import("value.zig").Tag.int);
+    proto: @import("bytecode.zig").Proto = .{ .code = &.{} },
+    instrs: [n]@import("trace_ir.zig").IrInstr = @splat(.{ .op = .terminal }),
+    // The ordinary cells, the transition cells, the exit-side cells, then
+    // one glue caller-next cell.
+    slots: [n + nativegen.NATIVE_TRANSITION_SLOTS + n + 1]usize = @splat(0),
+    keys: [nativegen.RET_CONT_SLOTS]u32 = @splat(std.math.maxInt(u32)),
+    exit_side_cells: [n]usize = @splat(0),
+    // One list per shape, each `tag(0) == int`: carried (every ordinary
+    // exit), writeback at exit 0, loop_done_linked at 2, region_bridge at 3.
+    parent_facts: [4]slab_facts.Fact = @splat(slab_facts.Fact.tag(0, T_INT)),
+    parent_rows: [4]slab_facts.PageFacts.ExitRow = .{
+        .{ .shape = .carried, .exit_instr = slab_facts.PageFacts.CARRIED_EXIT, .start = 0, .len = 1 },
+        .{ .shape = .writeback, .exit_instr = 0, .start = 1, .len = 1 },
+        .{ .shape = .loop_done_linked, .exit_instr = 2, .start = 2, .len = 1 },
+        .{ .shape = .region_bridge, .exit_instr = 3, .start = 3, .len = 1 },
+    },
+    // The child checks slots 0 and 1; slot 1 is seeded, so its proven
+    // entry skips only slot 0's check and needs only that.
+    child_facts: [3]slab_facts.Fact = .{ slab_facts.Fact.tag(0, T_INT), slab_facts.Fact.tag(1, T_INT), slab_facts.Fact.tag(0, T_INT) },
+    parent: Trace = undefined,
+    child: Trace = undefined,
+
+    fn init(self: *ProvenHarness) void {
+        const anchor: trace_code.TraceCode = .{ .anchor = .{ .proto = &self.proto, .pc = 0, .proto_id = self.proto.id }, .instrs = &self.instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+        self.parent = .{ .id = 100, .code = anchor, .native = .{ .compiled = .{
+            .page = undefined,
+            .gpa = std.testing.allocator,
+            .slots = &self.slots,
+            .ret_cont_keys = &self.keys,
+            .exit_side_cells = &self.exit_side_cells,
+            .glue_caller_next_slot = GLUE_NEXT,
+            .facts = .{ .facts = &self.parent_facts, .entry_len = 0, .exits = &self.parent_rows },
+        } } };
+        var child_code = anchor;
+        child_code.instrs = &.{};
+        self.child = .{ .id = 101, .code = child_code, .native = .{ .compiled = .{
+            .page = undefined,
+            .gpa = std.testing.allocator,
+            .linked_entry = 0xA1,
+            .ordinary_entry = 0xA2,
+            .linked_proven_entry = 0xB1,
+            .ordinary_proven_entry = 0xB2,
+            .facts = .{ .facts = &self.child_facts, .entry_len = 2, .need_start = 2, .need_len = 1, .exits = &.{} },
+        } } };
+    }
+
+    fn arm(self: *ProvenHarness, registry: *NativePhysicalRegistry, kind: ArmKind, slot_index: u32) !NativePhysicalRegistry.ArmOutcome {
+        return registry.publishValidatedLink(.{ .parent = &self.parent, .child = &self.child, .slot_index = slot_index, .kind = kind });
+    }
+};
+
+test "doc 89 §6.15 part 1b: an arm whose exit proves the child's need list takes the proven stub, per kind" {
+    var arena = nativegen.McodeArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = NativePhysicalRegistry.init(std.testing.allocator);
+    defer registry.deinit(&arena);
+    var h: ProvenHarness = .{};
+    h.init();
+    // The child's seeded slot 1 is in its entry list but not its need
+    // list, and no parent list mentions it: the arm is still proven.
+    try std.testing.expect(try h.arm(&registry, .link_terminal, 0) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xB1), h.slots[0]);
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 1) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xB2), h.slots[1]);
+    try std.testing.expect(try h.arm(&registry, .loop_done_linked, 2) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xB2), h.slots[2]);
+    try std.testing.expect(try h.arm(&registry, .region_bridge, 3) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xB2), h.slots[3]);
+    try std.testing.expect(try h.arm(&registry, .sibling_handoff, 4) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xB2), h.slots[4]);
+    // Frame motion, exit adapters and glue dispatch never take a proven
+    // entry, even with every table there.
+    try std.testing.expect(try h.arm(&registry, .ret_cont, 1000) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA2), h.slots[ProvenHarness.n]);
+    try std.testing.expect(try h.arm(&registry, .call_head, 0) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA2), h.slots[ProvenHarness.n + nativegen.RET_CONT_SLOTS]);
+    try std.testing.expect(try h.arm(&registry, .exit_side, 1) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA2), h.slots[h.parent.native.compiled.exitSideSlot(1).?]);
+    try std.testing.expect(try h.arm(&registry, .glue_caller_next, 0) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA2), h.slots[ProvenHarness.GLUE_NEXT]);
+    for (registry.armedLinks()) |l| {
+        const want = l.kind.provenShape() != null;
+        try std.testing.expectEqual(want, l.proven);
+        try std.testing.expectEqual(l.parent.native.compiled.slots[l.physical_slot], linkTarget(l.kind, &l.child.native.compiled, l.proven).?);
+    }
+    inline for (.{ .link_terminal, .ordinary_guard, .loop_done_linked, .region_bridge, .sibling_handoff }) |k|
+        try std.testing.expectEqual(@as(u64, 1), registry.proven_arms.proven.get(k));
+    try std.testing.expectEqual(@as(u64, 0), registry.proven_arms.proven.get(.ret_cont));
+    try std.testing.expectEqual(@as(u64, 1), registry.proven_arms.arms.get(.ret_cont));
+}
+
+test "doc 89 §6.15 part 1b: an arm the exit cannot prove takes the checked stub" {
+    var arena = nativegen.McodeArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = NativePhysicalRegistry.init(std.testing.allocator);
+    defer registry.deinit(&arena);
+    var h: ProvenHarness = .{};
+    h.init();
+    // An exit with no list of its shape proves nothing: the writeback
+    // table exists only for exit 0.
+    try std.testing.expect(try h.arm(&registry, .link_terminal, 1) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA1), h.slots[1]);
+    // The carried list says slot 0 holds a float: unproven.
+    h.parent_facts[0] = slab_facts.Fact.tag(0, ProvenHarness.T_INT + 1);
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 2) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA2), h.slots[2]);
+    h.parent_facts[0] = slab_facts.Fact.tag(0, ProvenHarness.T_INT);
+    // A child without a proven stub, or without tables, is entered checked.
+    h.child.native.compiled.ordinary_proven_entry = null;
+    try std.testing.expect(try h.arm(&registry, .sibling_handoff, 3) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA2), h.slots[3]);
+    h.child.native.compiled.ordinary_proven_entry = 0xB2;
+    h.child.native.compiled.facts = null;
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 4) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xA2), h.slots[4]);
+    for (registry.armedLinks()) |l| try std.testing.expect(!l.proven);
+    try std.testing.expectEqual(@as(u64, 0), registry.proven_arms.proven.get(.ordinary_guard));
+    try std.testing.expectEqual(@as(u64, 2), registry.proven_arms.arms.get(.ordinary_guard));
+}
+
+test "doc 89 §6.15 part 1b: an identical republication keeps its decision; a recompiled child decides again" {
+    var arena = nativegen.McodeArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = NativePhysicalRegistry.init(std.testing.allocator);
+    defer registry.deinit(&arena);
+    var h: ProvenHarness = .{};
+    h.init();
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 1) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xB2), h.slots[1]);
+    // The parent's table no longer proves the need list, but the relation
+    // is identical: the record's decision stands and nothing is written.
+    h.parent_facts[0] = slab_facts.Fact.tag(0, ProvenHarness.T_INT + 1);
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 1) == .unchanged);
+    try std.testing.expectEqual(@as(usize, 0xB2), h.slots[1]);
+    try std.testing.expect(registry.linkAtCell(&h.parent, 1).?.proven);
+    // The child recompiles under the same `*Trace` without tables: its
+    // stubs moved, so the relation changed and the arm falls back.
+    h.child.native.compiled.ordinary_entry = 0xC2;
+    h.child.native.compiled.ordinary_proven_entry = 0xD2;
+    const child_facts = h.child.native.compiled.facts;
+    h.child.native.compiled.facts = null;
+    h.parent_facts[0] = slab_facts.Fact.tag(0, ProvenHarness.T_INT);
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 1) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xC2), h.slots[1]);
+    try std.testing.expect(!registry.linkAtCell(&h.parent, 1).?.proven);
+    // Tables appearing on the same stubs is no change: the checked
+    // decision stands too.
+    h.child.native.compiled.facts = child_facts;
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 1) == .unchanged);
+    try std.testing.expectEqual(@as(usize, 0xC2), h.slots[1]);
+    // A recompile with tables decides proven again.
+    h.child.native.compiled.ordinary_entry = 0xE2;
+    h.child.native.compiled.ordinary_proven_entry = 0xF2;
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 1) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xF2), h.slots[1]);
+    try std.testing.expect(registry.linkAtCell(&h.parent, 1).?.proven);
+    try std.testing.expectEqual(@as(u64, 5), registry.proven_arms.attempts.get(.ordinary_guard));
+    try std.testing.expectEqual(@as(u64, 3), registry.proven_arms.arms.get(.ordinary_guard));
+    try std.testing.expectEqual(@as(u64, 2), registry.proven_arms.proven.get(.ordinary_guard));
+
+    // `.sibling_handoff` never takes the unchanged short-circuit (its
+    // latch), but its identical republication still keeps the decision.
+    try std.testing.expect(try h.arm(&registry, .sibling_handoff, 4) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xF2), h.slots[4]);
+    h.parent_facts[0] = slab_facts.Fact.tag(0, ProvenHarness.T_INT + 1);
+    try std.testing.expect(try h.arm(&registry, .sibling_handoff, 4) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xF2), h.slots[4]);
+    try std.testing.expect(registry.linkAtCell(&h.parent, 4).?.proven);
+    // Retiring the child resets both cells and drops the records; the
+    // next arm decides afresh (now unproven: the table says float).
+    registry.resetLinksTouching(&arena, &h.child);
+    try std.testing.expectEqual(@as(usize, 0), h.slots[1]);
+    try std.testing.expectEqual(@as(usize, 0), h.slots[4]);
+    try std.testing.expectEqual(@as(usize, 0), registry.armedLinks().len);
+    try std.testing.expect(try h.arm(&registry, .ordinary_guard, 1) == .changed);
+    try std.testing.expectEqual(@as(usize, 0xE2), h.slots[1]);
+    try std.testing.expect(!registry.linkAtCell(&h.parent, 1).?.proven);
 }

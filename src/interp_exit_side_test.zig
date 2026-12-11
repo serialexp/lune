@@ -1377,7 +1377,10 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
     try testing.expectEqual(es_cell, es_edge.cell);
     try testing.expectEqual(ei, es_edge.exit);
     try testing.expectEqual(p, es_edge.resume_pc);
-    const link_edge = ts.promotedEdgeFromLink(.{ .parent = child, .slot_index = link_exit, .child = parent, .kind = .link_terminal }) orelse
+    // The live record, which says whether the arm took the parent's proven
+    // entry (doc 89 §6.15 part 1b).
+    const link_rec = ts.registry.native_physical.linkAtCell(child, link_exit) orelse return error.TestLinkEdgeRefused;
+    const link_edge = ts.promotedEdgeFromLink(link_rec) orelse
         return error.TestLinkEdgeRefused;
     try testing.expectEqual(link_exit, link_edge.cell);
     const min_useful = ts.config.min_useful;
@@ -1518,7 +1521,8 @@ fn checkSilentExitSide(vm: *Vm, mode: TraceMode) !void {
     // §6.13), so (d) runs on the entry-replay leg.
     if (parent.code.deopt_mode != .committed) {
         try testing.expect(try ts.armNativeLink(parent, ei, parent, .ordinary_guard));
-        const og_edge = ts.promotedEdgeFromLink(.{ .parent = parent, .slot_index = ei, .child = parent, .kind = .ordinary_guard }) orelse
+        const og_rec = ts.registry.native_physical.linkAtCell(parent, ei) orelse return error.TestOrdinaryEdgeRefused;
+        const og_edge = ts.promotedEdgeFromLink(og_rec) orelse
             return error.TestOrdinaryEdgeRefused;
         try testing.expectEqual(ei, og_edge.cell);
         const es2 = ts.promotedEdgeFromLink(.{ .parent = parent, .slot_index = ei, .child = child, .kind = .exit_side }).?;

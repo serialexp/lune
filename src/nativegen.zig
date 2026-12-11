@@ -537,28 +537,16 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // Resolve the secondary-entry stubs' absolute addresses (base + byte offset). Both
     // live in the same mapped `page`, so they are freed with it — no extra owner.
     const base = @intFromPtr(page.code.ptr);
-    const linked_entry: ?usize = if (entry_stubs.linked_entry) |off| blk: {
-        if (off >= page.code.len) {
-            var invalid_page = page;
-            invalid_page.deinit();
-            if (silent_sites.len > 0) gpa.free(silent_sites);
-            if (metadata_cells.len > 0) gpa.free(metadata_cells);
-            if (slots.len > 0) gpa.free(slots);
-            return null;
-        }
-        break :blk base + off;
-    } else null;
-    const ordinary_entry: ?usize = if (entry_stubs.ordinary_entry) |off| blk: {
-        if (off >= page.code.len) {
-            var invalid_page = page;
-            invalid_page.deinit();
-            if (silent_sites.len > 0) gpa.free(silent_sites);
-            if (metadata_cells.len > 0) gpa.free(metadata_cells);
-            if (slots.len > 0) gpa.free(slots);
-            return null;
-        }
-        break :blk base + off;
-    } else null;
+    const stub_addrs = resolveEntryStubs(entry_stubs, base, page.code.len) catch {
+        var invalid_page = page;
+        invalid_page.deinit();
+        if (silent_sites.len > 0) gpa.free(silent_sites);
+        if (metadata_cells.len > 0) gpa.free(metadata_cells);
+        if (slots.len > 0) gpa.free(slots);
+        return null;
+    };
+    const linked_entry = stub_addrs.linked_entry;
+    const ordinary_entry = stub_addrs.ordinary_entry;
     const glue_caller_next_slot: ?u32 = if (arena != null and t.isGlue())
         @intCast(n + NATIVE_TRANSITION_SLOTS + exit_side_cells.len)
     else
@@ -590,6 +578,9 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // increment arms a slot to them.
     std.debug.assert((arena != null) == (linked_entry != null));
     std.debug.assert((linked_entry != null) == (ordinary_entry != null));
+    // Part 1b: every non-glue production page has both proven twins.
+    std.debug.assert((stub_addrs.linked_proven_entry != null) == (linked_entry != null and !t.isGlue()));
+    std.debug.assert((stub_addrs.linked_proven_entry != null) == (stub_addrs.ordinary_proven_entry != null));
     // Doc 22 §B.4: the plan (source of truth for "this page seeds at entry") and
     // the emitted prologue must agree. This used to be release-asserted over in
     // `stubEnterable`, described there as witnessed by "two independent facts".
@@ -611,7 +602,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // Doc 87 Phase 2: glue traces use caller-base slot numbering and run an
     // entry wall at `ordinary_entry`, so doc 67's proven-entry skip never
     // applies to edges touching a glue trace.
-    const page_facts = if (t.isGlue()) null else factbuild.build(gpa, t, kinds, xalloc);
+    const page_facts = if (t.isGlue()) null else factbuild.build(gpa, t, kinds, xalloc, boundary.Skippable.init(t, seed_plan, arena != null));
     keep_exit_side_cells = true;
     keep_restore = true;
     keep_ret_cont_keys = true;
@@ -627,6 +618,8 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         .gpa = gpa,
         .linked_entry = linked_entry,
         .ordinary_entry = ordinary_entry,
+        .linked_proven_entry = stub_addrs.linked_proven_entry,
+        .ordinary_proven_entry = stub_addrs.ordinary_proven_entry,
         .silent_sites = silent_sites,
         .metadata_cells = metadata_cells,
         .seed_plan = seed_plan,
@@ -648,6 +641,30 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         .glue_prologue_fail = glue_prologue_fail,
         .restore = restore_desc,
         .in_place = alloc.inPlaceCensus(),
+    };
+}
+
+/// The secondary entry stubs' absolute addresses: `base` plus each byte
+/// offset `lower` recorded. An offset outside the page is a lowering bug,
+/// reported as an error so the caller frees what it built.
+fn resolveEntryStubs(stubs: EntryStubs, base: usize, len: usize) error{InvalidStub}!struct {
+    linked_entry: ?usize,
+    ordinary_entry: ?usize,
+    linked_proven_entry: ?usize,
+    ordinary_proven_entry: ?usize,
+} {
+    const at = struct {
+        fn f(off: ?usize, b: usize, n: usize) error{InvalidStub}!?usize {
+            const o = off orelse return null;
+            if (o >= n) return error.InvalidStub;
+            return b + o;
+        }
+    }.f;
+    return .{
+        .linked_entry = try at(stubs.linked_entry, base, len),
+        .ordinary_entry = try at(stubs.ordinary_entry, base, len),
+        .linked_proven_entry = try at(stubs.linked_proven_entry, base, len),
+        .ordinary_proven_entry = try at(stubs.ordinary_proven_entry, base, len),
     };
 }
 
@@ -740,7 +757,7 @@ const computeSeedPlan = ngalloc.computeSeedPlan;
 // ---------------------------------------------------------------------------
 
 const emit = @import("nativegen_emit.zig");
-const boundary = @import("nativegen_boundary.zig");
+pub const boundary = @import("nativegen_boundary.zig");
 const ngrestore = @import("nativegen_restore.zig");
 const exit_attach = @import("trace_exit_attach.zig");
 pub const factbuild = @import("nativegen_factbuild.zig");
@@ -821,6 +838,9 @@ const emitCarriedHomesFlush = emit.emitCarriedHomesFlush;
 const EntryStubs = struct {
     linked_entry: ?usize = null,
     ordinary_entry: ?usize = null,
+    /// Doc 89 §6.15 part 1b: the proven twins, on non-glue production pages.
+    linked_proven_entry: ?usize = null,
+    ordinary_proven_entry: ?usize = null,
     prologue_fail: ?usize = null,
     /// Doc 22 §B.4: whether `lower` actually emitted the seed prologue at
     /// `body_entry`. Recorded from emission itself (`seed_hash_exit != null`),
@@ -957,6 +977,27 @@ fn emitPreciseSnapshotFlush(a: *x64.Assembler, t: *const Trace, kinds: []const K
     return stores;
 }
 
+/// [RV-1] Hoisted type guards (all before any home load → no home is live if
+/// one fails). A failure returns 0 without touching regs[]. An int slot
+/// checks TAG_INT; a `.ptr` (table) slot checks TAG_HEAP (its table type and
+/// lane are verified after the pointer is loaded). Which slots are checked,
+/// and against what, is `boundary.entryTag` / `entryPin`, the calls the
+/// entry facts come from. `skippable_part` picks the slots `skippable`
+/// admits (doc 89 §6.15 part 1b) or the rest.
+fn emitEntryChecks(a: *x64.Assembler, alloc: *const Alloc, skippable: boundary.Skippable, skippable_part: bool, prologue_fail: x64.Label) !void {
+    for (alloc.slots) |s| {
+        const tag = boundary.entryTag(s) orelse continue;
+        if (skippable.slot(s.slot) != skippable_part) continue;
+        // tag lane: `tags[slot]` at rdi+slot (scale-1, free).
+        try a.cmpByteMemImm(.rdi, @as(i32, s.slot), tag);
+        try a.jcc(.ne, prologue_fail);
+        if (boundary.entryPin(s)) |p| {
+            try a.cmpQwordMemImm8(.rsi, @as(i32, s.slot) * 8, @intFromBool(p));
+            try a.jcc(.ne, prologue_fail);
+        }
+    }
+}
+
 /// Lower a proven trace to machine code (cut-2). ABI: rdi = tags base, rsi = payloads
 /// base (the SoA register file's two lanes), rdx = native result out-param, rbx =
 /// committed counter, rax/rcx = scratch. A `.loop` trace may give rdi/rsi/rdx to body
@@ -1063,6 +1104,18 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, prologue_fail, miss_label);
     }
 
+    // Doc 89 §6.15 part 1b: the entry checks on skippable slots run first,
+    // then `proven`, where a proven stub (an arm whose parent exit proved
+    // exactly these checks) joins. They read `rdi`/`rsi` in place and touch
+    // no cell, so they may precede the park, and no seed writes their slots.
+    // A failure here declines before the seed runs. The checks on the other
+    // slots (a seeded page's seed slots and the slots above its frame) stay
+    // after the seed, below.
+    const skippable = boundary.Skippable.init(t, seed_plan, shared_exit != null);
+    try emitEntryChecks(a, alloc, skippable, true, prologue_fail);
+    const proven = try a.label();
+    a.bind(proven);
+
     // Doc 63 (register pressure, item 3): the ABI registers this trace gave
     // to body values go to their cells; the prologue below still reads them
     // in place (only transients take them, and it runs before any of those
@@ -1112,22 +1165,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         seed_capacity_exit = cap_l;
     }
 
-    // [RV-1] Hoisted type guards (all first → no home is live if one fails), then the
-    // hoisted slot loads. A guard failure here returns 0 without touching regs[].
-    // An int slot checks TAG_INT; a `.ptr` (table) slot checks TAG_HEAP (its
-    // table-type + lane are verified below, after the pointer is loaded).
-    // Which slots are checked, and against what, is `boundary.entryTag` /
-    // `entryPin` — the entry facts doc 67 publishes come from the same calls.
-    for (alloc.slots) |s| {
-        const tag = boundary.entryTag(s) orelse continue;
-        // tag lane: `tags[slot]` at rdi+slot (scale-1, free).
-        try a.cmpByteMemImm(.rdi, @as(i32, s.slot), tag);
-        try a.jcc(.ne, prologue_fail);
-        if (boundary.entryPin(s)) |p| {
-            try a.cmpQwordMemImm8(.rsi, @as(i32, s.slot) * 8, @intFromBool(p));
-            try a.jcc(.ne, prologue_fail);
-        }
-    }
+    // [RV-1] the entry checks on the slots that are not skippable (part 1b:
+    // after the seed that writes them), then the hoisted slot loads.
+    try emitEntryChecks(a, alloc, skippable, false, prologue_fail);
     // Boxed tags are immutable source state for the whole one-shot body. Taking
     // this snapshot only after every hoisted guard passed preserves the strict
     // prologue-failure contract: failed entry leaves regs[] byte-identical.
@@ -3853,6 +3893,29 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         try a.movMemImm32(.rdx, @offsetOf(NativeResult, "linked_loop_done"), 0);
         try a.jmp(body_entry);
         stubs.ordinary_entry = a.labelOffset(ordinary_entry);
+
+        // Doc 89 §6.15 part 1b: the PROVEN twins of the two stubs above. An
+        // arm targets one only when its parent exit's facts prove every
+        // check on this page's skippable slots (`R`), so the twin presets
+        // the same flag, stores `entry_rbx` (the first thing `body_entry`
+        // does), and joins at `proven`, after those checks: the park, the
+        // seed, the remaining checks and the heap structure checks all
+        // still run. A glue page has no tables, so nothing could arm one.
+        if (!t.isGlue()) {
+            const linked_proven = try a.label();
+            a.bind(linked_proven);
+            try a.movMemImm32(.rdx, @offsetOf(NativeResult, "linked_loop_done"), 1);
+            try a.movMemReg(.rdx, @offsetOf(NativeResult, "entry_rbx"), .rbx);
+            try a.jmp(proven);
+            stubs.linked_proven_entry = a.labelOffset(linked_proven);
+
+            const ordinary_proven = try a.label();
+            a.bind(ordinary_proven);
+            try a.movMemImm32(.rdx, @offsetOf(NativeResult, "linked_loop_done"), 0);
+            try a.movMemReg(.rdx, @offsetOf(NativeResult, "entry_rbx"), .rbx);
+            try a.jmp(proven);
+            stubs.ordinary_proven_entry = a.labelOffset(ordinary_proven);
+        }
     }
     return stubs;
 }

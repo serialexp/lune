@@ -25,6 +25,7 @@ const bytecode = mahina.bytecode;
 const trace = mahina.trace;
 const nativegen = mahina.nativegen;
 const factbuild = nativegen.factbuild;
+const boundary = nativegen.boundary;
 const slab_facts = nativegen.slab_facts;
 const Value = value.Value;
 const I = trace.IrInstr;
@@ -92,7 +93,7 @@ fn row(gpa: std.mem.Allocator, io: std.Io, s: usize) !void {
     for (0..reps) |_| {
         if (built) |*f| f.deinit(gpa);
         const t0 = now(io);
-        built = factbuild.build(gpa, &t, kinds, &alloc.?);
+        built = factbuild.build(gpa, &t, kinds, &alloc.?, boundary.Skippable.init(&t, .{}, true));
         best_build = @min(best_build, now(io) - t0);
     }
 

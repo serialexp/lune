@@ -120,6 +120,12 @@ pub const ExitShape = enum(u8) {
 pub const PageFacts = struct {
     facts: []Fact,
     entry_len: u32,
+    /// Doc 89 §6.15 part 1b: the need list `R`, the entry facts on the
+    /// slots a proven entry skips. It is the entry list itself
+    /// (`need_start == 0`, `need_len == entry_len`) when every checked slot
+    /// is skippable, and otherwise its own canonical list after it.
+    need_start: u32 = 0,
+    need_len: u32 = 0,
     /// Sorted by `(shape, exit_instr)`. A `.carried` row has `exit_instr`
     /// `CARRIED_EXIT`: one list serves every ordinary exit.
     exits: []ExitRow,
@@ -141,6 +147,11 @@ pub const PageFacts = struct {
     /// What the page's prologue checks.
     pub fn entry(self: *const PageFacts) []const Fact {
         return self.facts[0..self.entry_len];
+    }
+
+    /// What a proven entry skips, so what an arm into it must prove.
+    pub fn need(self: *const PageFacts) []const Fact {
+        return self.facts[self.need_start..][0..self.need_len];
     }
 
     /// What the slab satisfies when exit `exit_instr`, taken with write

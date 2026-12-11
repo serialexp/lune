@@ -858,6 +858,15 @@ pub const CompiledTrace = struct {
     /// on the same builds as `linked_entry` (frameless production only). Points into
     /// the same owned `page`; no separate free. INERT until 2.3c-2 arms a slot to it.
     ordinary_entry: ?usize = null,
+    /// Doc 89 §6.15 part 1b: the PROVEN twins of `linked_entry` and
+    /// `ordinary_entry`. Each presets the same flag and joins the prologue
+    /// after the checks on this page's skippable slots (`R`, the facts
+    /// `PageFacts.need` lists), so an arm targets one only when its parent
+    /// exit's facts prove all of `R` (`trace_native_registry.linkTarget`).
+    /// Present on every non-glue production page; null on glue and
+    /// self-framed pages.
+    linked_proven_entry: ?usize = null,
+    ordinary_proven_entry: ?usize = null,
     /// Silent-site descriptors (doc 55 §2d) and stable per-exit metadata pointer
     /// cells. A cell stays zero, and its epilogue unreachable, until B-3b promotion
     /// publishes it.

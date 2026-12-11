@@ -45,7 +45,7 @@ const Analyzed = struct {
     }
 
     fn facts(self: *const Analyzed, t: *const Trace) !PageFacts {
-        return factbuild.buildChecked(testing.allocator, t, self.kinds, &self.alloc, factbuild.BUDGET_BYTES);
+        return factbuild.buildChecked(testing.allocator, t, self.kinds, &self.alloc, boundary.Skippable.init(t, .{}, true), factbuild.BUDGET_BYTES);
     }
 };
 
@@ -128,7 +128,7 @@ var nov_instrs = [_]I{
     .{ .op = .link },
 };
 
-test "facts: a write to either nov operand kills the nov fact" {
+test "facts: an unhoisted for_nov guard is no entry fact, so no exit carries it" {
     const t = Trace{
         .anchor = .{ .proto = &oneshot_proto, .pc = trace_code.FUNC_HEAD_PC, .proto_id = oneshot_proto.id },
         .instrs = &nov_instrs,
@@ -140,7 +140,13 @@ test "facts: a write to either nov operand kills the nov fact" {
     defer an.deinit();
     var pf = try an.facts(&t);
     defer pf.deinit(testing.allocator);
-    try expectFacts(&.{ Fact.tag(0, INT), Fact.tag(1, INT), Fact.novSlots(0, 1) }, pf.entry());
+    // Doc 89 §6.15 part 1b: the prologue checks only tags and pins; the
+    // `guard_for_nov` is a body guard, so it is no entry fact.
+    try expectFacts(&.{ Fact.tag(0, INT), Fact.tag(1, INT) }, pf.entry());
+    try expectFacts(pf.entry(), pf.need());
+    const carried = pf.exitFacts(.carried, 4).?;
+    try expectFacts(pf.entry(), carried);
+    try testing.expect(!slab_facts.proves(carried, &.{Fact.novSlots(0, 1)}));
     const wb = pf.exitFacts(.writeback, @intCast(nov_instrs.len - 1)).?;
     try expectFacts(&.{ Fact.tag(0, INT), Fact.tag(1, INT), Fact.exact(1, Value.int(5)) }, wb);
     // Slot 0's value is unknown, so the constant step alone decides nothing.
@@ -182,7 +188,7 @@ var loop_instrs = [_]I{
     .{ .op = .loop },
 };
 
-test "facts: entry-hoisted for guards, and the carried exit of a loop page" {
+test "facts: for guards stay body guards, and the carried exit of a loop page" {
     const t = Trace{
         .anchor = .{ .proto = &loop_proto, .pc = 0, .proto_id = loop_proto.id },
         .instrs = &loop_instrs,
@@ -198,11 +204,11 @@ test "facts: entry-hoisted for guards, and the carried exit of a loop page" {
 
     var pf = try an.facts(&t);
     defer pf.deinit(testing.allocator);
-    const entry = [_]Fact{
-        Fact.tag(0, INT),        Fact.tag(1, INT),        Fact.tag(2, INT),
-        Fact.stepUp(1),          Fact.novSlots(2, 1),     Fact.novConst(1, 7),
-    };
+    // `entryGuardHoisted` still admits guard 6, but nothing hoists it, so
+    // the entry list is the tag checks alone (doc 89 §6.15 part 1b).
+    const entry = [_]Fact{ Fact.tag(0, INT), Fact.tag(1, INT), Fact.tag(2, INT) };
     try expectFacts(&entry, pf.entry());
+    try testing.expect(!slab_facts.proves(pf.entry(), &.{Fact.stepUp(1)}));
     // The carried flush rewrites slot 0 with its home's tag and nothing
     // about its value; the invariant facts pass through.
     const carried = pf.exitFacts(.carried, 11).?;
@@ -214,11 +220,53 @@ test "facts: an over-budget page and an allocation failure both fail closed" {
     const t = oneshotTrace();
     var an = try Analyzed.init(&t);
     defer an.deinit();
-    try testing.expectError(error.OverBudget, factbuild.buildChecked(testing.allocator, &t, an.kinds, &an.alloc, 64));
+    try testing.expectError(error.OverBudget, factbuild.buildChecked(testing.allocator, &t, an.kinds, &an.alloc, boundary.Skippable.init(&t, .{}, true), 64));
     try std.testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator, tr: *const Trace, kinds: []const Kind, alloc: *const ngalloc.Alloc) !void {
-            var pf = try factbuild.buildChecked(gpa, tr, kinds, alloc, factbuild.BUDGET_BYTES);
+            var pf = try factbuild.buildChecked(gpa, tr, kinds, alloc, boundary.Skippable.init(tr, .{}, true), factbuild.BUDGET_BYTES);
             pf.deinit(gpa);
         }
     }.run, .{ &t, an.kinds, &an.alloc });
+}
+
+/// A seeded one-shot page: slot 0 a plain input, slot 1 written by an
+/// active seed, slot 5 above the proto's four registers.
+var seeded_instrs = [_]I{
+    .{ .op = .slot_load, .aux = 0 },
+    .{ .op = .guard_int, .a = 0 },
+    .{ .op = .slot_load, .aux = 1 },
+    .{ .op = .guard_int, .a = 2 },
+    .{ .op = .slot_load, .aux = 5 },
+    .{ .op = .guard_float, .a = 4 },
+    .{ .op = .link },
+};
+var seeded_inputs = [_]trace_code.InputSeed{.{ .kind = .global, .source = 0, .slot = 1 }};
+
+test "facts: a proven entry's need list skips seeded slots and slots above the frame (doc 89 §6.15 part 1b)" {
+    const t = Trace{
+        .anchor = .{ .proto = &oneshot_proto, .pc = trace_code.FUNC_HEAD_PC, .proto_id = oneshot_proto.id },
+        .instrs = &seeded_instrs,
+        .consts = &oneshot_consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .inputs = &seeded_inputs,
+    };
+    var an = try Analyzed.init(&t);
+    defer an.deinit();
+    var plan: artifact.SeedPlan = .{};
+    plan.activate(0);
+    const skip = boundary.Skippable.init(&t, plan, true);
+    try testing.expect(skip.slot(0));
+    try testing.expect(!skip.slot(1));
+    try testing.expect(!skip.slot(5));
+    var pf = try factbuild.buildChecked(testing.allocator, &t, an.kinds, &an.alloc, skip, factbuild.BUDGET_BYTES);
+    defer pf.deinit(testing.allocator);
+    try expectFacts(&.{ Fact.tag(0, INT), Fact.tag(1, INT), Fact.tag(5, FLOAT) }, pf.entry());
+    try expectFacts(&.{Fact.tag(0, INT)}, pf.need());
+    // The exit lists still transfer the whole entry list.
+    try testing.expect(slab_facts.proves(pf.exitFacts(.carried, 1).?, pf.entry()));
+    // An inactive plan seeds nothing: every slot is skippable. A self-framed
+    // seeded page (no anchor read) skips nothing.
+    try testing.expect(boundary.Skippable.init(&t, .{}, true).slot(5));
+    try testing.expect(!boundary.Skippable.init(&t, plan, false).slot(0));
 }

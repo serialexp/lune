@@ -890,6 +890,57 @@ test "doc 89 Phase 7: under gc_stress a committed budget exit strikes, so the an
     }
 }
 
+test "doc 89 §6.15 part 1b: a continuation's .link enters a seeded root proven, and the root's seeded check still refuses a changed global" {
+    // The inner loop reads the global `K` through a seeded slot; the outer
+    // continuation's `.link` re-enters it. The proven entry skips only the
+    // checks the parent proved, so when `K` turns into a float the seeded
+    // slot's check (never skipped) refuses and every leg prints the same.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            const reg = &vm.trace.registry.native_physical;
+            try testing.expect(reg.proven_arms.proven.get(.link_terminal) > 0);
+            var seeded_proven = false;
+            for (reg.armedLinks()) |l| {
+                if (l.proven and l.child.native == .compiled and l.child.native.compiled.seed_prologue) seeded_proven = true;
+            }
+            try testing.expect(seeded_proven);
+        }
+    };
+    try util.expectProgramTuned(
+        \\K = 3
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  for j = 1, 4 do
+        \\    s = s + K
+        \\  end
+        \\  s = s + 1
+        \\  if i == 150 then K = 0.5 end
+        \\end
+        \\print(s)
+    , "2400\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 §6.15 part 1b: a .link whose parent never touched a slot the root checks enters checked" {
+    // The continuation neither reads nor writes `x`, so its exit proves
+    // nothing about it and its `.link` into the int-`x` inner root takes the
+    // checked entry. Parity across the type change; the selection itself is
+    // pinned by the registry's part 1b tests (once `x` changes, the `.link`
+    // re-arms to the root its close validates, so no leg can reach a skip).
+    try util.expectProgramTuned(
+        \\local x = 1
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  for j = 1, 4 do
+        \\    s = s + x
+        \\  end
+        \\  s = s + 1
+        \\  if i == 150 then x = 0.5 end
+        \\end
+        \\print(s)
+    , "1200\n", .{});
+}
+
 test "doc 25: a % / // loop runs NATIVELY end-to-end — mod no longer poisons native entry" {
     // The inversion of the arc-B vacuity trap: before doc 25, ONE `%` in a
     // trace made the native safety net decline it entirely (no lowering →

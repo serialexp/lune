@@ -1942,11 +1942,8 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, al
         .ordinary_guard, .loop_done_linked, .sibling_handoff, .region_bridge, .ret_cont, .call_head, .exit_side, .glue_caller_next => .ordinary,
     }, link.child.code.anchor.proto);
     if (enterability != .ok and !((held != 0 or (allow_cross_proto_seed and self.liveEpisodeProto() != null)) and enterability == .no_episode)) return null;
-    const target = switch (link.kind) {
-        .link_terminal => child_compiled.linked_entry orelse return null,
-        .ordinary_guard, .loop_done_linked, .sibling_handoff, .ret_cont, .call_head, .exit_side, .glue_caller_next => child_compiled.ordinary_entry orelse return null,
-        .region_bridge => child_compiled.ordinary_entry orelse return null,
-    };
+    // Doc 89 §6.15 part 1b: the target the arm wrote, proven or checked.
+    const target = native_physical.linkTarget(link.kind, child_compiled, link.proven) orelse return null;
     if (resolved.slot.* != target) return null;
 
     const resume_pc: u32 = switch (link.kind) {
@@ -2002,6 +1999,7 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, al
         .arm_kind = link.kind,
         .resume_pc = resume_pc,
         .cell = cell,
+        .proven = link.proven,
     };
 }
 
@@ -2247,6 +2245,7 @@ pub fn promoteSet(self: *TraceState, edges: []const PromotedEdge, region_key: Re
             .slot_index = edge.exit,
             .child = edge.child,
             .kind = edge.arm_kind,
+            .proven = edge.proven,
         }, 0, allow_xproto) orelse return error.InvalidPromotionSet;
         if (validated.kind != edge.kind or validated.resume_pc != edge.resume_pc or
             validated.cell != edge.cell)
@@ -2329,6 +2328,7 @@ fn residentProof(self: *TraceState, edges: []const PromotedEdge, rid: RegionId, 
             .slot_index = edge.exit,
             .child = edge.child,
             .kind = edge.arm_kind,
+            .proven = edge.proven,
         }, if (held) |m| @intFromPtr(&m[phase]) else 0, def.caller_keyed) orelse return error.InvalidPromotionSet;
         if (validated.kind != edge.kind or validated.resume_pc != edge.resume_pc or
             validated.cell != edge.cell)
@@ -3196,13 +3196,12 @@ pub fn noteMembershipGrowth(self: *TraceState, parent: *Trace, slot_index: u32, 
     // edge can never be a candidate member, so it cannot outgrow a set. Same
     // per-edge core as candidacy below (§B3.18 R7: one membership predicate);
     // the bridge stamp is not required here because the trigger runs before
-    // `tryArmRegionBridge`'s restamp — see `edgeMemberOfRegion`.
-    const edge = self.promotedEdgeFromLink(.{
-        .parent = parent,
-        .slot_index = slot_index,
-        .child = child,
-        .kind = kind,
-    }) orelse return;
+    // `tryArmRegionBridge`'s restamp — see `edgeMemberOfRegion`. The edge is
+    // the record the arm just wrote, so its target (proven or checked, doc
+    // 89 §6.15 part 1b) is the one in the cell.
+    const link = self.registry.native_physical.linkAtCell(parent, cell) orelse return;
+    std.debug.assert(link.child == child and link.kind == kind and link.slot_index == slot_index);
+    const edge = self.promotedEdgeFromLink(link) orelse return;
     var i = self.registry.native_physical.promotedSets().len;
     while (i > 0) {
         i -= 1;
@@ -3231,7 +3230,7 @@ pub fn noteMembershipGrowth(self: *TraceState, parent: *Trace, slot_index: u32, 
             if (pe.parent.id == edge.parent.id and pe.exit == edge.exit and
                 pe.child.id == edge.child.id and pe.kind == edge.kind and
                 pe.arm_kind == edge.arm_kind and pe.resume_pc == edge.resume_pc and
-                pe.cell == edge.cell)
+                pe.cell == edge.cell and pe.proven == edge.proven)
             {
                 covered = true;
                 break;

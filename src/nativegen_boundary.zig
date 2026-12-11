@@ -74,6 +74,44 @@ pub fn entryPin(s: SlotInfo) ?bool {
     return s.pin;
 }
 
+/// Doc 89 §6.15 part 1b: which slots' entry checks a proven entry may skip.
+/// The prologue checks these first, binds `proven`, and only then parks,
+/// seeds and checks the rest; the fact builder lists their facts as the
+/// page's proven requirement `R`. A slot is skippable when no active seed
+/// writes it and, on a seeded page, it lies below the anchor proto's
+/// register count, the part of the frame every frame push already fits in
+/// the slab (a slot above it is safe to read only after the seed's
+/// capacity check). A glue page skips nothing: its entry wall shifts the
+/// slab bases first, and it has no proven stubs. A hand-built self-framed
+/// seeded page leaves `anchor` undefined, so it skips nothing either.
+pub const Skippable = struct {
+    t: *const Trace,
+    plan: artifact.SeedPlan,
+    /// On a seeded page, the first slot that is not skippable; 0 when the
+    /// page skips nothing; unused on an unseeded page.
+    seeded_limit: usize,
+    none: bool,
+
+    /// `production` is the frameless path (`shared_exit != null`), the only
+    /// one that reads `t.anchor`.
+    pub fn init(t: *const Trace, plan: artifact.SeedPlan, production: bool) Skippable {
+        if (t.isGlue()) return .{ .t = t, .plan = plan, .seeded_limit = 0, .none = true };
+        if (!plan.nonEmpty()) return .{ .t = t, .plan = plan, .seeded_limit = 0, .none = false };
+        if (!production) return .{ .t = t, .plan = plan, .seeded_limit = 0, .none = true };
+        return .{ .t = t, .plan = plan, .seeded_limit = t.anchor.proto.num_registers, .none = false };
+    }
+
+    pub fn slot(self: Skippable, s: u16) bool {
+        if (self.none) return false;
+        if (!self.plan.nonEmpty()) return true;
+        if (s >= self.seeded_limit) return false;
+        for (self.t.inputs, 0..) |seed, i| {
+            if (self.plan.isActive(i) and seed.slot == s) return false;
+        }
+        return true;
+    }
+};
+
 /// An operand of an entry-hoisted guard: a slab slot read at entry, or an
 /// int constant.
 pub const EntryOperand = union(enum) {
@@ -99,9 +137,12 @@ pub const EntryGuard = struct {
 /// (an `int_of_float` limit, an internal φ) keeps the guard in the body, and
 /// so does an all-constant guard, whose outcome no slab fact describes.
 ///
-/// The one predicate for every consumer: entry facts, prologue emission,
-/// body suppression and `opMayExitInBody`. They must agree, or a guard is
-/// checked nowhere or a fact is claimed that nothing checked.
+/// Not wired: doc 67 §4.2 was parked before the prologue emission, body
+/// suppression and `opMayExitInBody` used it, and doc 89 §6.15 part 1b took
+/// its facts out of the entry list, which may claim only checks the
+/// prologue runs. If §4.2 is ever built, those consumers and the entry
+/// facts must all call this one predicate, or a guard is checked nowhere or
+/// a fact is claimed that nothing checked.
 pub fn entryGuardHoisted(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, i: usize) ?EntryGuard {
     const ins = t.instrs[i];
     switch (ins.op) {

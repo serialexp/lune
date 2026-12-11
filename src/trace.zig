@@ -5482,15 +5482,16 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
     }
     try w.print("    bridge arm attempts:  {d} (pipeline runs; vs {d} arms)\n", .{ ts.native_region_bridge_arm_attempts, ts.native_region_bridge_arms });
     {
-        // Doc 67 P0: per arm kind, the arms a proven entry could have taken,
-        // of the arms published, of the funnel runs; then the fact tables.
-        const d = &ts.registry.native_physical.proven_dry_run;
-        try w.writeAll("    proven dry run:      ");
+        // Doc 89 §6.15 part 1b: per arm kind, the arms that took a proven
+        // entry, of the arms published, of the funnel runs; then the fact
+        // tables.
+        const d = &ts.registry.native_physical.proven_arms;
+        try w.writeAll("    proven arms:         ");
         for (std.enums.values(native_physical.ArmKind)) |k| {
             if (k.provenShape() == null) continue;
-            try w.print(" {s}={d}/{d}/{d}", .{ @tagName(k), d.eligible.get(k), d.arms.get(k), d.attempts.get(k) });
+            try w.print(" {s}={d}/{d}/{d}", .{ @tagName(k), d.proven.get(k), d.arms.get(k), d.attempts.get(k) });
         }
-        try w.writeAll(" (eligible/arms/attempts)\n");
+        try w.writeAll(" (proven/arms/attempts)\n");
         var n_pages: usize = 0;
         var n_tables: usize = 0;
         var n_entry: usize = 0;
