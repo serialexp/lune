@@ -1336,6 +1336,51 @@ test "doc 89 §6.15: a productive exit-side cycle through an own-record exit pro
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordCycleSilent });
 }
 
+/// Doc 89 §6.15 increment 2 (and review round 18): a loop nest whose inner
+/// root and loop-done continuation form a cycle that every burst leaves
+/// through the enclosing loop's committed exit. The bursts are short (one
+/// outer trip each), so only doc 52's recurrence evidence can promote the
+/// cycle, and its terminal row is `.committed`. The promoted set holds the
+/// committed loop-done's exit-side edge (item 8's edge).
+fn expectCommittedNestSilent(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    var loop_done_edges: usize = 0;
+    for (ts.registry.native_physical.promoted_sets.items) |set| {
+        if (!set.isResident()) continue;
+        for (set.edges) |edge| {
+            if (edge.arm_kind == .exit_side and edge.parent.code.deopt_mode == .committed and edge.parent.code.isNumericForLoopDoneGuard(edge.exit)) loop_done_edges += 1;
+        }
+    }
+    testing.expect(loop_done_edges > 0 and ts.silent_hops_total > 0) catch |e| {
+        std.debug.print("resident loop-done exit-side edges={d} silent hops={d} promotions={d}\n", .{ loop_done_edges, ts.silent_hops_total, ts.registry.native_physical.silent_promotions });
+        return e;
+    };
+}
+
+test "doc 89 §6.15 increment 2: a nest's cycle through the committed loop-done's exit side promotes on recurrence" {
+    try expectProgramTuned(
+        \\local t = {}
+        \\for i = 1, 16 do t[i] = i end
+        \\local s = 0
+        \\for r = 1, 400 do
+        \\  for i = 1, 16 do
+        \\    s = s + t[i]
+        \\  end
+        \\  for a = 1, 4 do
+        \\    local x = a
+        \\    for i = 1, 16 do
+        \\      x = x + t[i] * a
+        \\    end
+        \\    s = s + x
+        \\  end
+        \\  s = s % 1000003
+        \\end
+        \\print(s)
+    , "602400\n", .{ .committed_exits = true, .inspect = expectCommittedNestSilent });
+}
+
 test "doc 89 §6.15 failure path: rowed bursts through an own-record exit yield at the ledger cap coherently" {
     // Without silent promotion every burst of the cycle writes rows and
     // stops at `LEDGER_CAP`: row 31 is the child's `.link` right after an

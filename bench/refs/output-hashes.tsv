@@ -1,5 +1,5 @@
 # mahina frozen benchmark output digests — see tools/hashgate.py
-# generated from zig-out/bin/mahina at rev 696f6b2
+# generated from zig-out/bin/mahina at rev 2b69ce5
 # name	mode	argv	rc	sha256(stdout)
 array3d	jit	80	0	48752ee828b38c1ad373f80e83f62bc9394a1f02665eccff98db8159e39e4d54
 array3d	t0	80	0	48752ee828b38c1ad373f80e83f62bc9394a1f02665eccff98db8159e39e4d54
@@ -70,6 +70,9 @@ io_read_all_bin	trace	1000000	0	58b91a9ac77798a99aa0b71e99ce203c72f7dfd33d54e5fb
 io_write	jit	25000	0	10416d637d24b2816ca38cda4379a3957f39c5da168f566e034a4bcc64879df9
 io_write	t0	25000	0	10416d637d24b2816ca38cda4379a3957f39c5da168f566e034a4bcc64879df9
 io_write	trace	25000	0	10416d637d24b2816ca38cda4379a3957f39c5da168f566e034a4bcc64879df9
+loop_nest_seq	jit	60000	0	3cbaa2b662c9cd4becc7695b2455c0ffe862b66c1ac4756c43f8eb70cb76cd85
+loop_nest_seq	t0	60000	0	3cbaa2b662c9cd4becc7695b2455c0ffe862b66c1ac4756c43f8eb70cb76cd85
+loop_nest_seq	trace	60000	0	3cbaa2b662c9cd4becc7695b2455c0ffe862b66c1ac4756c43f8eb70cb76cd85
 loop_ring	jit	20000 64	0	2eca89f414dc6ffbcf4342d64eb5e5f0caac78d9d48f9290c3273207171caf2a
 loop_ring	t0	20000 64	0	2eca89f414dc6ffbcf4342d64eb5e5f0caac78d9d48f9290c3273207171caf2a
 loop_ring	trace	20000 64	0	2eca89f414dc6ffbcf4342d64eb5e5f0caac78d9d48f9290c3273207171caf2a

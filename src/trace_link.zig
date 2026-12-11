@@ -2729,7 +2729,13 @@ fn recurrenceSigStore(d: *RegionDef, entries: []const trace_exec.LedgerEntry) vo
 /// `kind == .deopt ∧ reason == .normal ∧ outcome == .normal` (the same
 /// predicate `noteDispatcherLedgerTerminal` keys on — `.normal` outcome
 /// alone is overloaded: prologue fails and seed declines are also
-/// `.normal`-outcome terminals). Membership then covers the NON-final rows
+/// `.normal`-outcome terminals), or its committed counterpart: a
+/// `.committed` row, the guard exit of a doc 89 committed trace, which is
+/// always final (the exit restored its record and left the page). Without
+/// it a committed nest's cycle never left the ledger: every burst out of it
+/// ends in the enclosing loop's committed exit (doc 89 review round 18,
+/// +29.5% instructions against entry replay on a three-loop nest).
+/// Membership then covers the NON-final rows
 /// (`detectPromotableSetMembers` with `member_rows = len - 1`); the terminal
 /// row additionally must not itself resolve to a candidate armed edge (an
 /// armed chain source with ledger room dispatches onward — a terminal that
@@ -2742,7 +2748,8 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
     if (self.region_policy.region_defs.count() == 0) return;
     const qualifies = entries.len >= 2 and entries.len < trace_exec.LEDGER_CAP and blk: {
         const term = entries[entries.len - 1];
-        break :blk term.kind == .deopt and term.reason == .normal and term.outcome == .normal;
+        const natural = (term.kind == .deopt and term.reason == .normal) or term.kind == .committed;
+        break :blk natural and term.outcome == .normal;
     };
     if (!qualifies) {
         resetRecurrenceStreaks(self);
