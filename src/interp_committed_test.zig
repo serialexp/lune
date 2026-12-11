@@ -1566,6 +1566,67 @@ test "doc 89 §6.15 item 4: an exit that resumes at a raw for header enters the 
     , "10000\n", .{ .committed_exits = true, .inspect = expectRawHeaderRootEntered });
 }
 
+/// Doc 89 §6.15 increment 2: the continuation after the innermost loop
+/// records the middle loop's `for` test continuing (the polarity a loop
+/// root records, in a trace that is no root of that loop), so its exit is
+/// the middle loop ending, with a record at the post-loop pc. It takes
+/// the route a root's committed loop-done takes: wanted, served by a
+/// `.link` continuation at that pc, bound, and on the native leg armed
+/// and run through its exit side.
+fn expectContinuationLoopDoneServed(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    try expectCommittedFired(vm, mode);
+    const ts = &vm.trace;
+    var served: ?struct { parent: *trace_mod.Trace, child: *trace_mod.Trace } = null;
+    for (ts.registry.cache.items) |parent| {
+        if (parent.code.deopt_mode != .committed) continue;
+        if (parent.code.instrs[parent.code.instrs.len - 1].op != .link) continue;
+        for (parent.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
+            if (!parent.code.isNumericForLoopDoneGuard(e)) continue;
+            const p = parent.code.exitResumePc(e) orelse continue;
+            for (ts.registry.cache.items) |child| {
+                if (child.code.anchor.proto != parent.code.anchor.proto or child.code.anchor.pc != p) continue;
+                if (child.code.instrs[child.code.instrs.len - 1].op == .link) served = .{ .parent = parent, .child = child };
+            }
+        }
+    }
+    const s = served orelse {
+        std.debug.print("no served continuation loop-done: wants={d} records={d} binds={d} giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups });
+        return error.TestNoContinuationLoopDone;
+    };
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    var armed = false;
+    for (ts.registry.native_physical.armedLinks()) |l| {
+        if (l.kind == .exit_side and l.parent == s.parent and l.child == s.child) armed = true;
+    }
+    try testing.expect(armed);
+    try testing.expect(ts.exit_side_fused > 0);
+}
+
+test "doc 89 §6.15 increment 2: a continuation's loop-ending for exit takes the exit side like a root's loop-done" {
+    try expectProgramTuned(
+        \\local t = {}
+        \\for i = 1, 16 do t[i] = i end
+        \\local s = 0
+        \\for r = 1, 900 do
+        \\  for i = 1, 16 do
+        \\    s = s + t[i]
+        \\  end
+        \\  for a = 1, 3 do
+        \\    local x = a
+        \\    for i = 1, 16 do
+        \\      x = x + t[i] * a
+        \\    end
+        \\    s = s + x
+        \\  end
+        \\  s = s % 1000003
+        \\end
+        \\print(s)
+    , "862200\n", .{ .committed_exits = true, .inspect = expectContinuationLoopDoneServed });
+}
+
 test "doc 89 §6.15: numeric for exits leave the loop state every tier resumes from, for each step shape" {
     // One nest run over an ascending and a descending integer range, an
     // ascending and a descending float range and a one-trip range. The

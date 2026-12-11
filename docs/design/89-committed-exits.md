@@ -918,9 +918,17 @@ its old contract, so no trace ever mixes the two.
   (`expectRawHeaderRootEntered`) and numeric `for` state equivalence
   end to end, over ascending, descending, float-step and one-trip
   ranges ("numeric for exits leave the loop state every tier resumes
-  from"). Still open: the native chain consumer, the rest of the route
-  list, the opposite-polarity sibling, the helper loop through glue,
-  mixed chains.
+  from"), and the opposite-polarity case: a continuation's
+  loop-ending `for` exit served through the exit side
+  (`expectContinuationLoopDoneServed`). Phase 4's tests already cover a
+  committed loop-done reaching a `.link` continuation and Shape A glue
+  ("a committed inner loop's loop-done links to its continuation",
+  "glue returning into a caller links into the next helper's committed
+  root", "a committed while loop's exit arms glue at its record's
+  pc"). Still open: the native chain consumer, the rest of the route
+  list (an anchor full of fitting children, a root committing after a
+  bind or a give-up, no sibling handoff), mixed entry-replay and
+  committed chains, and a per-edge attribution of each fusion.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
