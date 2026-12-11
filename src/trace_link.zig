@@ -353,7 +353,9 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
     self.pending_exit_src = null;
     // Doc 31 D1 (review B3): final eligibility check at the actual start —
     // the request may have been gated between creation and activation.
-    if (self.recordingBarred(key)) return;
+    // An exit-side request (`maybeArmExitSide`) answers to the dispatch gate
+    // only, as it did when it was made.
+    if (if (src != null and pg == null) self.isGated(key) else self.recordingBarred(key)) return;
     if (pg) |g| {
         if (call_seq) |seq| {
             if (seq != g.callee_call_seq) return;
@@ -392,16 +394,27 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
 /// `base` is the resuming frame's absolute slab base (R5-F1: the recorder's
 /// open-upvalue alias test must never see a stale base from an unrelated
 /// back-edge). Refused, returning false, while another recording or request
-/// is in flight, when `p` is barred, or when `p` already holds
+/// is in flight, when `p` is dispatch-gated, or when `p` already holds
 /// `max_traces_per_anchor` traces (a continuation there that did not fit is
 /// why we are recording a sibling). Deterministic.
+///
+/// The record gate at `p` does not refuse it (doc 89 review round 18). Its
+/// strikes come from any recording anchored at `p`: a root recording at a
+/// loop header that aborts at an inner `for_prep` (LINNER) strikes the
+/// header, and says nothing about a continuation from this exit, which
+/// links there. The cooldown counts tier-0 back-edges, which stop once
+/// the loop runs natively, so a struck header stayed barred while the
+/// exit spent its `tryside` attempts on refusals and gave up for good.
+/// What bounds this exit's recordings is its own attempt count, as
+/// LuaJIT bounds a side trace by `tryside` on the exit's snapshot and
+/// keeps the blacklist for root starts (`lj_trace.c`, `trace_abort`).
 pub fn maybeArmExitSide(self: *TraceState, parent: *const Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
     const key = AnchorKey{ .proto = proto, .pc = p, .proto_id = proto.id };
     const refusal: ?[]const u8 = if (self.rec.active)
         "recording active"
     else if (self.pending_exit_anchor != null or self.pending_replay_anchor != null)
         "another recording pending"
-    else if (self.recordingBarred(key))
+    else if (self.isGated(key))
         "anchor barred"
     else if (self.countTracesAt(key) >= self.config.max_traces_per_anchor)
         "anchor full"

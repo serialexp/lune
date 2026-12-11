@@ -823,8 +823,12 @@ test "phase Q: link peels end linked, one-trip, type-mismatched and rewound in e
         \\for i=1,4 do Av(u, w, 12) Av(w, u, 12) end
         \\print(string.format("%0.6f", u[1]))
     , "193.125\n25.125\n386.25\n11.822977\n", .{ .inspect = sumLinkPeels, .hotloop = (trace.TraceConfig{}).hotloop });
-    inline for (.{ .linked, .one_trip, .type_mismatch, .rewound }) |e|
-        try testing.expect(peel_ends.get(e) >= 1);
+    inline for (.{ .linked, .one_trip, .type_mismatch, .rewound }) |e| {
+        testing.expect(peel_ends.get(e) >= 1) catch |err| {
+            std.debug.print("link peel end {s}: none (setups={d})\n", .{ @tagName(e), peel_setups });
+            return err;
+        };
+    }
     // Every peel set up ended on one of the paths.
     var ended: u64 = 0;
     for (peel_ends.values) |n| ended += n;

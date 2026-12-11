@@ -1471,6 +1471,32 @@ test "doc 31 D1: record and dispatch gates escalate and expire independently" {
     try testing.expect(!state.isRecordGated(key2)); // record map untouched
 }
 
+test "doc 89 round 18: an exit-side recording's abort does not strike the record gate; any other continuation's does" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var code = [_]Instr{ Instr.op0(.load_nil), Instr.op0(.load_nil) };
+    const proto = Proto{ .code = &code, .name = "t", .num_registers = 1 };
+    const key: AnchorKey = .{ .proto = &proto, .pc = 1, .proto_id = proto.id };
+
+    // Requested by a wanted exit: bounded by the exit's `tryside`.
+    try state.rec.reset(gpa, key, 1);
+    state.rec.kind = .continuation;
+    state.rec.side_src = .{ .trace_id = 7, .exit_instr = 3 };
+    state.syncRecordingBit();
+    state.abort(.nyi_opcode);
+    try testing.expect(!state.rec.active);
+    try testing.expect(!state.record_gate.contains(key));
+
+    // A continuation no exit asked for answers to the gate and strikes it.
+    try state.rec.reset(gpa, key, 1);
+    state.rec.kind = .continuation;
+    state.syncRecordingBit();
+    state.abort(.nyi_opcode);
+    try testing.expect(state.isRecordGated(key));
+}
+
 test "doc 31: an aborted root recording retries after the record cooldown despite a stale hot counter" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);

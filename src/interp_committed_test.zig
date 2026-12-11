@@ -22,6 +22,7 @@ const TraceCode = @import("trace_code.zig").TraceCode;
 const DeoptMode = @import("trace_snapshot.zig").DeoptMode;
 const trace_mod = @import("trace.zig");
 const trace_exec = @import("trace_exec.zig");
+const bytecode = @import("bytecode.zig");
 const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
 
@@ -1334,6 +1335,75 @@ test "doc 89 §6.15: a productive exit-side cycle through an own-record exit pro
     // The cycle's region is armable and its exit-side edge is the committed
     // parent's own-record exit, not a merged one; the silent set runs it.
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordCycleSilent });
+}
+
+/// Doc 89 §6.15 ("Tests, increment 1", the route): a continuation that
+/// recorded a numeric `for` test with the loop ending has a "loop again"
+/// exit, whose record resumes at that loop's raw header. The continuation
+/// is entered only from the inner root's linked loop-done, so the exit
+/// fires only inside bursts and chains; it still becomes wanted, records a
+/// `.link` continuation at the header, binds it, and on the native leg
+/// runs it through its exit side. The header took record-gate strikes
+/// earlier, from the loop's own root recording aborting at the inner
+/// `for_prep` (LINNER); review round 18: those barred the exit's recording
+/// for good, and every later middle-loop trip left the page.
+fn expectLoopAgainExitServed(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    try expectCommittedFired(vm, mode);
+    const ts = &vm.trace;
+    var served: ?struct { parent: *trace_mod.Trace, exit: u32, child: *trace_mod.Trace } = null;
+    for (ts.registry.cache.items) |c| {
+        if (c.code.instrs[c.code.instrs.len - 1].op != .link) continue;
+        const p = c.code.anchor.pc;
+        // A raw numeric-`for` header.
+        if (bytecode.loopExtentFor(c.code.anchor.proto, p) == null) continue;
+        for (ts.registry.cache.items) |parent| {
+            if (parent.code.deopt_mode != .committed or parent.code.anchor.pc == p) continue;
+            for (parent.code.instrs, 0..) |_, i| {
+                const e: u32 = @intCast(i);
+                if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
+                if (!trace_link.ownRecordExit(parent, e)) continue;
+                if (parent.code.exitResumePc(e) != p) continue;
+                served = .{ .parent = parent, .exit = e, .child = c };
+            }
+        }
+    }
+    const s = served orelse {
+        std.debug.print("no attached loop-again exit: wants={d} records={d} binds={d} giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups });
+        return error.TestNoLoopAgainExit;
+    };
+    try testing.expect(ts.exit_side_records > 0);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    var armed = false;
+    for (ts.registry.native_physical.armedLinks()) |l| {
+        if (l.kind == .exit_side and l.parent == s.parent and l.child == s.child) armed = true;
+    }
+    try testing.expect(armed);
+    try testing.expect(ts.exit_side_fused > 0);
+}
+
+test "doc 89 §6.15: a continuation's loop-again exit records and binds a continuation at the raw header" {
+    try expectProgramTuned(
+        \\local t = {}
+        \\for i = 1, 16 do t[i] = i end
+        \\local s = 0
+        \\for r = 1, 900 do
+        \\  local n = 1
+        \\  if r > 400 then n = 3 end
+        \\  for i = 1, 16 do
+        \\    s = s + t[i]
+        \\  end
+        \\  for a = 1, n do
+        \\    local x = a
+        \\    for i = 1, 16 do
+        \\      x = x + t[i] * a
+        \\    end
+        \\    s = s + x
+        \\  end
+        \\  s = s % 1000003
+        \\end
+        \\print(s)
+    , "588200\n", .{ .committed_exits = true, .inspect = expectLoopAgainExitServed });
 }
 
 /// Doc 89 §6.15 increment 2 (and review round 18): a loop nest whose inner

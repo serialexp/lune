@@ -802,7 +802,38 @@ pub const RecordingSession = struct {
     /// More is no error: the rest are the least-hit ones, and a link they
     /// alone would fit falls back to unrolling, as with no root.
     pub const max_inner_roots = 8;
-    pub const AbortNotice = struct { reason: AbortReason, anchor: AnchorKey, kind: TraceKind, unrolled_while: bool, pc: u32, op: OpCode, ir_len: u32, force_ordinary: bool, glue_waiting_target: ?AnchorKey = null };
+    pub const AbortNotice = struct {
+        reason: AbortReason,
+        anchor: AnchorKey,
+        kind: TraceKind,
+        unrolled_while: bool,
+        pc: u32,
+        op: OpCode,
+        ir_len: u32,
+        force_ordinary: bool,
+        glue_waiting_target: ?AnchorKey = null,
+        /// The recording was requested by a wanted exit
+        /// (`trace_link.maybeArmExitSide`): a continuation that names its
+        /// source exit.
+        exit_side: bool = false,
+    };
+
+    /// The notice for aborting the recording in flight with `reason`. Reads
+    /// `side_src`, so it is taken before the abort clears it.
+    fn abortNotice(self: *const RecordingSession, reason: AbortReason) AbortNotice {
+        return .{
+            .reason = reason,
+            .anchor = self.anchor,
+            .kind = self.kind,
+            .unrolled_while = self.unrolled_while,
+            .pc = self.cur_pc,
+            .op = self.cur_op,
+            .ir_len = @intCast(self.instrs.items.len),
+            .force_ordinary = self.force_ordinary,
+            .glue_waiting_target = self.glue_untraced_for,
+            .exit_side = self.kind == .continuation and self.side_src != null,
+        };
+    }
     pub const PeelNotice = union(enum) { enter: struct { anchor_pc: u32, marker: usize }, close: struct { anchor_pc: u32, begin: usize, end: usize } };
     pub fn takePeelNotice(self: *RecordingSession) ?PeelNotice {
         const notice = self.peel_notice;
@@ -995,8 +1026,10 @@ pub const RecordingSession = struct {
     /// for hotexit-sourced recordings; on successful commit the parent's exit
     /// counter is latched `EXIT_COUNT_DONE` (Pall's `SNAPCOUNT_DONE` at
     /// lj_trace.c:535). Cleared by `reset` and consumed by `commit`; an abort
-    /// simply drops it (Pall retries the exit — `snap->count` stays hot — and
-    /// the abort's own `gateAnchor` backoff is our `penalty_pc` analog).
+    /// simply drops it (Pall retries the exit — `snap->count` stays hot). An
+    /// exit-side recording's abort strikes no gate: the exit's `tryside`
+    /// attempts bound it (`AbortNotice.exit_side`). Any other recording's
+    /// abort strikes the record gate, our `penalty_pc` analog.
     side_src: ?ExitKey = null,
     /// **Post-increment resume/exit PC** of the instruction currently being
     /// recorded (= its source-opcode PC + 1; the tier-0 fetch advances one
@@ -1325,7 +1358,7 @@ pub const RecordingSession = struct {
             self.rewindPeelAndCloseLink();
             return;
         }
-        self.abort_notice = .{ .reason = reason, .anchor = self.anchor, .kind = self.kind, .unrolled_while = self.unrolled_while, .pc = self.cur_pc, .op = self.cur_op, .ir_len = @intCast(self.instrs.items.len), .force_ordinary = self.force_ordinary, .glue_waiting_target = self.glue_untraced_for };
+        self.abort_notice = self.abortNotice(reason);
         self.abort_reason = reason;
         self.active = false;
         self.multret_top = null;
@@ -1446,7 +1479,7 @@ pub const RecordingSession = struct {
     /// The real abort — unconditionally kills the recording. Called when
     /// `rewindPeelAndCloseLink` itself fails (OOM on emit, etc.).
     fn realAbort(self: *RecordingSession, reason: AbortReason) void {
-        self.abort_notice = .{ .reason = reason, .anchor = self.anchor, .kind = self.kind, .unrolled_while = self.unrolled_while, .pc = self.cur_pc, .op = self.cur_op, .ir_len = @intCast(self.instrs.items.len), .force_ordinary = self.force_ordinary, .glue_waiting_target = self.glue_untraced_for };
+        self.abort_notice = self.abortNotice(reason);
         self.abort_reason = reason;
         self.active = false;
         self.multret_top = null;

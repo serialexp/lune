@@ -4997,7 +4997,13 @@ pub const TraceState = struct {
                 return;
             } else |_| {}
         }
-        self.gateRecordAnchor(notice.anchor, .record_abort);
+        // Doc 89 review round 18: an exit-side recording neither answers to
+        // the record gate (`maybeArmExitSide`) nor strikes it. Its aborts
+        // are bounded by the exit's own `tryside` attempts, and a strike
+        // here would bar the routes that take the exit over once it gives
+        // up, for a window that doubles with each of those attempts (LuaJIT
+        // penalizes root aborts only: `lj_trace.c`, `trace_abort`).
+        if (!notice.exit_side) self.gateRecordAnchor(notice.anchor, .record_abort);
         if (notice.kind == .glue) if (notice.glue_waiting_target) |target| {
             var exists = false;
             for (self.glue_waiting.items) |w| {

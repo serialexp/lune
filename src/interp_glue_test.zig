@@ -715,11 +715,15 @@ test "doc 89 §6.15 link contract part 4: a resident ring's rowless type miss re
 }
 
 test "doc 89 §6.15 link contract part 4: a decline at the motion permission runs no sibling search" {
-    // Each helper's sibling cycle goes resident, so its activation is open
-    // in the callee frame when the loop-done glue is reached and the
-    // region policy holds glue frame motion for the episode. The wall
-    // reports that itself (`glue_motion_held`): the decline read no state,
-    // so no typed sibling can do better and none is looked for.
+    // Each helper's loop and its exit-side continuations form a cycle
+    // whose region activation is open in the callee frame when the
+    // loop-done glue is reached, so the region policy holds glue frame
+    // motion for the episode. The activation is open only while an exit
+    // of the loop is unserved and each trip returns to the dispatcher, so
+    // every exit gets one recording attempt (`tryside = 1`) and the one
+    // whose attempt aborts gives up. The wall reports the hold itself
+    // (`glue_motion_held`): the decline read no state, so no typed
+    // sibling can do better and none is looked for.
     const body =
         \\(a)
         \\  local s = 0
@@ -751,11 +755,24 @@ test "doc 89 §6.15 link contract part 4: a decline at the motion permission run
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
             if (mode != .record_execute_native) return;
-            try testing.expect(vm.trace.glue_stats.declines.blackout >= 400);
-            try testing.expectEqual(@as(u64, 0), vm.trace.glue_stats.sibling_searches);
+            const gs = &vm.trace.glue_stats;
+            testing.expect(gs.declines.blackout >= 400 and gs.sibling_searches == 0) catch |e| {
+                std.debug.print("blackout declines={d} sibling searches={d} hits={d} arms={d}\n", .{ gs.declines.blackout, gs.sibling_searches, gs.hits, gs.arms });
+                return e;
+            };
+        }
+        fn oneAttempt(vm: *Vm) !void {
+            vm.trace.config.tryside = 1;
         }
     };
-    try expectParity(src, S.check);
+    const gpa = testing.allocator;
+    var buf0: [4096]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+    var buf1: [4096]u8 = undefined;
+    var w1 = io.Writer.fixed(&buf1);
+    try util.runCapturedTuned(gpa, src, &w1, false, .record_execute_native, .{ .hotloop = 4, .setup = S.oneAttempt, .inspect = S.check });
+    try testing.expectEqualStrings(w0.buffered(), w1.buffered());
 }
 
 test "doc 87 phase 4: multi-call cross-proto ring publishes resident across caller activations" {
