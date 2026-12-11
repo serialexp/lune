@@ -14,6 +14,21 @@ apart; it needs an end-to-end silent ring that reaches a 1R1C glue with
 ledger rows pending (doc 87 Phase 4), asserting the ledger and frames
 the burst leaves.
 
+## The burst's call B page after a sibling-continuation handover has no regression test (noted 2026-12-11)
+
+Doc 89 review round 17 (Codex): `driveBurstCore`'s three
+`.run_inner_from` arms replaced `current_link` without refreshing the
+compiled page, so after a fused `C1 → I → C2` span over two
+continuations at one pc and a scalar loop-done of the next inner, call
+B would run `C1`'s page while `replayLedger` expected `C2`'s rows (a
+panic, "first ledger owner is not the seed"). Fixed by resolving the
+page from the driver at call B. A Safe-build witness at that point
+never fired over `zig build test`, the hashgate's Debug leg and the
+doc 89 repros, so nothing in the corpus reaches the handover; the fix
+is by inspection. Wanted: a native test with two `.link` owners at one
+anchor, a terminal replay handover to the second, and an unarmed
+loop-done of the root it names.
+
 ## Region topology rebuilds cost about half of exit_pressure's instructions (noted 2026-12-11)
 
 Callgrind on `bench/exit_pressure.lua 20000` (x86_64_v3 ReleaseFast,

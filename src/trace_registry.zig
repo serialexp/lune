@@ -83,6 +83,10 @@ pub const TraceRegistry = struct {
     }
     /// Unpublished storage; caller prepares code, and owns its arrays until publish succeeds.
     pub fn allocate(self: *TraceRegistry) !*Trace {
+        // Ids are never reused: a `.link` names its root by id (doc 89
+        // §6.15 part 5), so a wrapped counter would alias a live trace.
+        // An exhausted id space refuses like an exhausted heap.
+        if (self.next_trace_id == std.math.maxInt(@TypeOf(self.next_trace_id))) return error.OutOfMemory;
         const t = try self.gpa.create(Trace);
         t.* = .{ .id = self.next_trace_id, .code = undefined };
         self.next_trace_id += 1;
@@ -342,6 +346,18 @@ test "registry failed publication keeps candidate ownership with caller" {
     try testing.expectError(error.OutOfMemory, registry.publish(t));
     try testing.expectEqual(generation, registry.cache_gen);
     try testing.expect(registry.traceById(t.id) == null);
+}
+
+test "registry: an exhausted id space refuses the allocation instead of reusing an id" {
+    const testing = std.testing;
+    var registry = TraceRegistry.init(testing.allocator);
+    defer registry.deinit();
+    registry.next_trace_id = std.math.maxInt(u32) - 1;
+    const last = try registry.allocate();
+    defer registry.discardAllocation(last);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32) - 1), last.id);
+    try testing.expectError(error.OutOfMemory, registry.allocate());
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), registry.next_trace_id);
 }
 
 test "registry clear ends promotion evidence even without armed links" {

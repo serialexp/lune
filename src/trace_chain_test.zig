@@ -207,7 +207,11 @@ test "doc 89 §6.15 link contract part 5: the hop top runs the root the link's c
     };
     // The recorded root, although its sibling has ten times the hits.
     try testing.expectEqual(@as(i64, 2), Run.counter(&state, &seed, &proto));
-    // A speculative close: the most-hit root the state fits.
+    // A speculative close: the most-hit root the state fits, which a
+    // hotter sibling of another type is not.
+    var float_guards = [_]trace.EntryGuard{ .{ .slot = 0, .ty = .float }, .{ .slot = 1, .ty = .float } };
+    var hot_float: Trace = .{ .code = .{ .anchor = header, .instrs = @constCast(&body), .consts = @constCast(&two), .entry_slots = &entry, .entry_guards = &float_guards }, .id = 4, .hit_count = 900 };
+    try state.registry.attach(&hot_float);
     seed.code.link_root = null;
     try testing.expectEqual(@as(i64, 3), Run.counter(&state, &seed, &proto));
     // The recorded root retired: the fitting pick again.

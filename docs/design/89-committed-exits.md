@@ -3636,3 +3636,19 @@ contract check on the unshifted window and the prologue's skips sound.
 | 4 | The `frame_ctl` check on `reg_top_pending` / `final_cut` cannot fire (Antigravity, low) | Accepted: removed |
 | 5 | Tests: a rowless silent contract miss must reach its sibling; a held decline must not search (Codex, Antigravity) | Accepted: both added and mutation-checked. The pending-row form of the held decline is still untested (TODO.md) |
 | 6 | Second pass: "a sibling with the same pops gets the same verdict" holds only for the universal part (Codex, minor) | Accepted: reworded as policy |
+
+### Round 17 (2026-12-11, §6.15 part 5 as built): Codex CHANGES REQUESTED; Antigravity unavailable
+
+Antigravity's quota was exhausted (resets in about 38 hours), so this
+round has one reviewer; its review is owed. Codex reviewed 2b6829a in a
+fresh thread and found the recorded-root pick sound: every path to call
+A's non-fused branch carries the owner of the `.link` terminal the
+state just left, with its entry checks run or proven; all seven
+recorder sites set `link_root` after a successful transfer; `.link`
+traces bypass `tropt` and finalize's dedupe keeps the IR guards.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | The three in-burst `.run_inner_from` arms replace `current_link` without refreshing `snt`; after a `C1 → I → C2` span and a scalar loop-done, call B runs `C1`'s page and the replay panics on the seed check. Present before this commit (Codex, high) | Accepted: call B resolves the page from the current driver, the one place it is entered. A Safe-build witness found no program in the corpus that reaches it, so there is no regression test (TODO.md) |
+| 2 | The tests pin the pick, not the handoff: add the native handover regression, a recorder-made link refusing a mismatching input on both tiers, and a hotter incompatible sibling under the fallback (Codex, medium) | Partly accepted: the hotter float sibling is added. The refusal before the body is parts 1b's and 2's tests. The handover regression is finding 1's open test |
+| 3 | Trace ids are a `u32` with no exhaustion check (Codex, low) | Accepted: `TraceRegistry.allocate` refuses with `error.OutOfMemory` once the counter reaches its maximum, so an id is never reused (aborted recordings consume ids without growing the id index, so the index does not bound them). Tested in `trace_registry.zig` |

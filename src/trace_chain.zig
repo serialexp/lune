@@ -3484,7 +3484,6 @@ pub fn driveBurstCore(
                     switch (call_a_directive) {
                         .run_continuation => |c| {
                             current_link = c;
-                            snt = self.nativeFor(c) orelse break :hop;
                             break :call_a;
                         },
                         .run_inner_from => |d| {
@@ -3535,7 +3534,6 @@ pub fn driveBurstCore(
                     switch (call_a_directive) {
                         .run_continuation => |c| {
                             current_link = c;
-                            snt = self.nativeFor(c) orelse break :hop;
                             break :call_a;
                         },
                         .run_inner_from => |d| {
@@ -3775,6 +3773,14 @@ pub fn driveBurstCore(
         // generalizes to the closed `C→I→C→…` cycle 2.3c-2c arms. Panics on an
         // unresolvable/mis-shaped fused id — the SAME hard invariant as before.
         if (tier == .native_only) {
+            // The page is the current driver's, resolved here and nowhere
+            // upstream: a `.run_inner_from` handover replaces the driver
+            // (a `C1 → I → C2` span over sibling continuations at one pc)
+            // and the next inner's scalar loop-done finds it already at
+            // its post-loop pc, so no swap runs between that handover and
+            // this entry. A stale page would run `C1` while the replay
+            // below expects `C2`'s rows (review round 17).
+            snt = self.nativeFor(current_link) orelse break :hop;
             self.prepareNativeEntry(); // B-3a global sweep hook: burst call B
             var cresult = snt.runCapturingLedger(regs, &self.ledger_scratch, self.silentStaging());
             while (true) {
