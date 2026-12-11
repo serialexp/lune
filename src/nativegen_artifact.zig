@@ -223,6 +223,13 @@ pub const NativeResult = extern struct {
     /// at the ABI tail (frozen-offset rule); zero-init, marshaled into
     /// `ExecResult.silent_touched`.
     silent_touched: u64,
+    /// Doc 89 §6.15 link contract part 4: 1 when a glue's entry wall
+    /// declined at the motion permission or the unicode pin (the walls that
+    /// read no state), 0 when it declined anywhere else. Written only by the
+    /// `prologue_fail` tails, so it costs no entry a store; read only when
+    /// `exit_reason` is `.prologue_fail`. Appended at the ABI tail
+    /// (frozen-offset rule); marshaled into `ExecResult.glue_motion_held`.
+    glue_motion_held: u8,
 };
 
 /// Host-staged bounds/state for a native call that may enter a promoted silent
@@ -1270,6 +1277,8 @@ pub const CompiledTrace = struct {
             .activation_base = result.activation_base,
             .activation_depth = result.activation_depth,
             .frame_motion_taken = result.frame_motion_taken != 0,
+            .glue_motion_held = result.exit_reason == @intFromEnum(trace_exec.ExitReason.prologue_fail) and
+                result.glue_motion_held != 0,
         };
     }
 

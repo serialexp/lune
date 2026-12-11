@@ -10667,6 +10667,7 @@ pub const Vm = struct {
                     // motion permission read no state, so the typed search
                     // for a sibling waits for a decline that did.
                     if (self.depth >= 2 and !motion_held) {
+                        ts.glue_stats.sibling_searches +|= 1;
                         if (self.findGlueHere(cur_proto, post_pc, .typed, false).glue) |gct| {
                             if (gct != last_owner) {
                                 if (prev_is_exit_side) {
@@ -10798,24 +10799,20 @@ pub const Vm = struct {
     /// Doc 87 Phase 3/4: cold-path attribution of an inline glue entry-wall
     /// decline (`prologue_fail`) into `glue_stats.declines.*`. Mirrors the
     /// exact wall order of `emitInlineGlueEnter` so `--jit-stats` stays
-    /// exact at zero hot-path cost: the motion permission's universal part,
-    /// depth, the per-pop walk, the entry contract (doc 89 §6.15 link
-    /// contract part 4), then the permission's shape-specific part and the
-    /// remaining walls. Returns whether the wall was the motion permission
-    /// (the region policy's hold on glue frame motion, or the unicode pin):
-    /// a type sibling with the same pops gets the same verdict, so the
-    /// caller's sibling search has nothing to find.
+    /// exact at zero hot-path cost. The motion permission and the unicode
+    /// pin are the wall's own report (`glue_motion_held`, doc 89 §6.15 link
+    /// contract part 4): they read the episode's latched `glue_ok` and the
+    /// ledger as the wall saw it, which the runtime can no longer recompute
+    /// (the decline appended a row, and the burst's consumers have moved
+    /// on). The rest are re-derived in the wall's order: depth, the per-pop
+    /// walk, the entry contract, then the remaining walls. Returns whether
+    /// the wall was the motion permission: a type sibling with the same pops
+    /// gets the same verdict, so the caller's sibling search has nothing to
+    /// find.
     noinline fn noteGluePrologueDecline(self: *Vm, gct: *trace.Trace, result: trace_exec.ExecResult) bool {
         const gm = if (gct.code.glue) |*g| g else return false;
         const gd = &self.trace.glue_stats.declines;
-        const perm: u8 = if (!self.reg_top_pending and self.final_cut == null and
-            !self.trace.config.record_exec_log and self.depth >= 2)
-            self.trace.region_policy.glueMotionPerm(self.depth, self.frames[self.depth - 2].call_seq)
-        else
-            0;
-        // The universal part: it refuses every shape, and the native wall
-        // checks it first.
-        if (perm == 0 or (result.silent_active != 0 and result.ledger_len != 0)) {
+        if (result.glue_motion_held) {
             gd.blackout +|= 1;
             return true;
         }
@@ -10859,19 +10856,8 @@ pub const Vm = struct {
                 return false;
             }
         }
-        // The shape-specific part (a 1R1C glue needs only the universal
-        // part), then the unicode pin.
-        const blocked = !gm.is1R1C() and (result.silent_active != 0 or perm < 2);
-        if (blocked or (gct.code.requires_unicode_pin and !self.unicode_version_pinned)) {
-            gd.blackout +|= 1;
-            return true;
-        }
         if (gm.push_count > gm.pop_count and self.depth + (gm.push_count - gm.pop_count) > max_call_depth) {
             gd.capacity +|= 1;
-            return false;
-        }
-        if (self.reg_top_pending or self.final_cut != null) {
-            gd.frame_ctl +|= 1;
             return false;
         }
         if (self.open_upvalue_ceiling > lowest_popped.base) {

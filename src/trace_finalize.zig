@@ -364,6 +364,11 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
 
     var entry_guards: std.ArrayListUnmanaged(EntryGuard) = .empty;
     errdefer entry_guards.deinit(gpa);
+    // One bit per `EntryGuardType` per window slot: the facts already
+    // listed, so the dedupe below is one probe per guard, not a scan.
+    const seen = try gpa.alloc(EntryGuardMask, actual_anchor_nreg);
+    defer gpa.free(seen);
+    @memset(seen, 0);
     for (fields.instrs, 0..) |ins, i| {
         const egt: ?EntryGuardType = switch (ins.op) {
             .guard_int => .int,
@@ -388,8 +393,13 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
                 // One entry per fact: a second guard of the same type on
                 // the slot (two consumers' guards on one load) adds no
                 // check, and the glue wall would pay for it twice.
-                if (slot < actual_anchor_nreg and !hasEntryGuard(entry_guards.items, slot, ty))
-                    try entry_guards.append(gpa, .{ .slot = slot, .ty = ty });
+                if (slot < actual_anchor_nreg) {
+                    const bit = entryGuardBit(ty);
+                    if (seen[slot] & bit == 0) {
+                        seen[slot] |= bit;
+                        try entry_guards.append(gpa, .{ .slot = slot, .ty = ty });
+                    }
+                }
             }
         }
     }
@@ -591,15 +601,19 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     return RecordingCandidate.init(code, rec.side_src);
 }
 
-/// Doc 89 §6.14: a peeled trace's `preheader` marker index (peeled traces
-/// skip `tropt`, so the marker is the recorder's own and the only one).
-fn hasEntryGuard(guards: []const EntryGuard, slot: u16, ty: EntryGuardType) bool {
-    for (guards) |g| {
-        if (g.slot == slot and g.ty == ty) return true;
-    }
-    return false;
+/// A set of `EntryGuardType`s, one bit each.
+const EntryGuardMask = u16;
+
+comptime {
+    std.debug.assert(std.enums.values(EntryGuardType).len <= @bitSizeOf(EntryGuardMask));
 }
 
+fn entryGuardBit(ty: EntryGuardType) EntryGuardMask {
+    return @as(EntryGuardMask, 1) << @intCast(@intFromEnum(ty));
+}
+
+/// Doc 89 §6.14: a peeled trace's `preheader` marker index (peeled traces
+/// skip `tropt`, so the marker is the recorder's own and the only one).
 fn peelMarker(instrs: []const IrInstr) u32 {
     for (instrs, 0..) |ins, i| if (ins.op == .preheader) return @intCast(i);
     unreachable; // `rec.peel` set ⇒ the marker was emitted

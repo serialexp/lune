@@ -660,6 +660,104 @@ test "doc 87 phase 4: caller-keyed cross-proto ring promotes to silent and colla
     try expectParity(src, S.check);
 }
 
+test "doc 89 §6.15 link contract part 4: a resident ring's rowless type miss records its sibling instead of blacking out" {
+    // The ring publishes a resident silent set on int state, then a later
+    // activation starts the caller's accumulator as a float: the burst is
+    // silent from its first hop, so the glue's contract miss is rowless.
+    // The decline's own ledger row must not read as the motion
+    // permission's pending-row hold (doc 89 §6.15 round 16), or the float
+    // sibling is never searched for or recorded.
+    const src =
+        \\local function sum(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local function weigh(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] * i end
+        \\  return s
+        \\end
+        \\local function run_ring(t, rounds, start)
+        \\  local acc = start
+        \\  for r = 1, rounds do
+        \\    acc = (acc + sum(t) + weigh(t)) % 1000000007
+        \\  end
+        \\  return acc
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local total = 0
+        \\for outer = 1, 16 do
+        \\  local start = 0
+        \\  if outer > 10 then start = 0.5 end
+        \\  total = (total + run_ring(data, 120, start)) % 1000000007
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.silent_parked_residents >= 1);
+            try testing.expectEqual(@as(u64, 0), vm.trace.glue_stats.declines.blackout);
+            var float_glue = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.isGlue()) continue;
+                for (t.code.entry_guards) |g| {
+                    if (g.ty == .float) float_glue = true;
+                }
+            }
+            try testing.expect(float_glue);
+            try testing.expect(vm.trace.glue_stats.hits >= 3500);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+test "doc 89 §6.15 link contract part 4: a decline at the motion permission runs no sibling search" {
+    // Each helper's sibling cycle goes resident, so its activation is open
+    // in the callee frame when the loop-done glue is reached and the
+    // region policy holds glue frame motion for the episode. The wall
+    // reports that itself (`glue_motion_held`): the decline read no state,
+    // so no typed sibling can do better and none is looked for.
+    const body =
+        \\(a)
+        \\  local s = 0
+        \\  for i = 1, #a do
+        \\    local v = a[i]
+        \\    local r = v % 3
+        \\    if r == 0 then
+        \\      s = s + v + 1
+        \\    elseif r == 1 then
+        \\      s = s + 2 * v
+        \\    else
+        \\      s = s + 1
+        \\    end
+        \\  end
+        \\  return s
+        \\end
+        \\
+    ;
+    const src = "local function c1" ++ body ++ "local function c2" ++ body ++
+        \\local data = {}
+        \\for i = 1, 48 do data[i] = (i * 7919) % 1000 end
+        \\local total = 0
+        \\for round = 1, 600 do
+        \\  total = (total + c1(data)) % 1000000007
+        \\  total = (total + c2(data)) % 1000000007
+        \\end
+        \\print(total)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            try testing.expect(vm.trace.glue_stats.declines.blackout >= 400);
+            try testing.expectEqual(@as(u64, 0), vm.trace.glue_stats.sibling_searches);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
 test "doc 87 phase 4: multi-call cross-proto ring publishes resident across caller activations" {
     const src =
         \\local function sum(t)

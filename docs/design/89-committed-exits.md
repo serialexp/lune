@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3 and 4; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3 and 4; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16.
 Owner: Bart + agents
-Last updated: 2026-12-11 (link contract part 4 landed: native glue chains type misses)
+Last updated: 2026-12-11 (link contract part 4, round 16 correction: the glue wall reports a motion decline)
 
 ## Implementation status
 
@@ -959,7 +959,9 @@ its old contract, so no trace ever mixes the two.
     wall checks the entry contract after the caller-pin walk and routes
     a miss to `glue_caller_next`; the motion permission's universal part
     declines first (§6.15 link contract part 4 "As built"). Board
-    −0.061% against part 3, −0.186% against 8bdb6fe.
+    −0.061% against part 3, −0.186% against 8bdb6fe. Round 16
+    correction: the wall reports a motion decline itself
+    (`glue_motion_held`); board −0.010% against part 4 as first built.
   - [ ] Part 5.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
@@ -2768,6 +2770,41 @@ confirmation (§12, rows 9–14), the second and third in later passes
    the universal `glue_ok` decline removed. Removing the universal
    silent-ledger decline fails no test. That 1R1C check had no test
    before either; TODO.md carries it.
+
+   *Correction (2026-12-11, review round 16).* As first built,
+   `noteGluePrologueDecline` re-derived the motion permission: it
+   recomputed `glueMotionPerm` and read `silent_active != 0 and
+   ledger_len != 0`. Both were wrong after the fact. The decline's own
+   `prologue_fail` row is in the ledger by then, so every decline of a
+   silent burst, a rowless contract miss included, read as motion held:
+   it was counted `blackout` and the typed sibling search was skipped,
+   so a resident ring whose state changed type never found or recorded
+   its sibling. And the recomputed permission is not the `glue_ok` the
+   episode latched. The wall now reports it: the universal part, the
+   non-1R1C remainder and the unicode pin jump to a second tail that
+   stamps `NativeResult.glue_motion_held = 1` and joins
+   `prologue_fail`'s, which stamps 0 (one byte store on each decline,
+   none on an entry). `decodeResult` carries it into `ExecResult` for
+   a `prologue_fail` result only, and `noteGluePrologueDecline` reads
+   it first and re-derives only the walls that follow from frame
+   state. The remainder and the pin run after the contract has read
+   the state; they still report motion held, because a type sibling
+   with the same pops meets the same verdict. The `frame_ctl` check on
+   `reg_top_pending` and `final_cut` is gone: `glue_ok` latches 0
+   under either, so the flag covers them. Finalize's dedupe is one
+   bit per `EntryGuardType` per window slot instead of a scan of the
+   list. `GlueStats.sibling_searches` (`--jit-stats`
+   `sibling-searches=`) counts the typed lookups a decline runs.
+   Tests: a ring that goes resident on int state and is then entered
+   with a float accumulator records a float glue with no `blackout`
+   decline (the old ledger read restored fails it), and two helpers
+   whose cycles go resident decline at least 400 times at the
+   permission with zero sibling searches (the motion tail stamping 0
+   fails it: 590 searches). The second reaches the wall through
+   `glue_ok == 0`; a pending row in a silent burst is still untested
+   (TODO.md). Board against part 4 as first built: geomean −0.010%
+   (resident_many −0.55%, resident_phase −0.58%: the decline path no
+   longer recomputes the permission). Hashgate 210/210.
 5. *The run pick trusts a carried contract.* The hop top runs the
    link's recorded root without reading its contract iff the link has
    a `link_root` and that id resolves to a live `.loop` root at the
@@ -3534,3 +3571,16 @@ missed consumer of a slot's target, and agreed that dropping the
 | 7 | `proves` is a binary search, not a merge (Codex, minor) | Accepted: the cost line |
 | 8 | One skippable-slot predicate for `lower` and `factbuild` (Antigravity, nit) | Accepted: `boundary.entrySkippable` |
 | 9 | "Leaves the slab untouched" is too strong; another walk candidate may fit (Codex, Antigravity, minor/nit) | Accepted: reworded |
+
+### Round 16 (2026-12-11, §6.15 part 4 as built): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+
+Both reviewed commit fa28ee7. Both found the wall's order, the
+contract check on the unshifted window and the prologue's skips sound.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | `noteGluePrologueDecline` reads `ledger_len != 0` after the decline appended its own row, so every silent decline counts as motion held and the sibling search never runs (Codex, Antigravity, major) | Accepted: the wall stamps `glue_motion_held` (part 4 "Correction") |
+| 2 | The recomputed `glueMotionPerm` can differ from the `glue_ok` the episode latched; the doc should say the remainder and the pin run after the contract read the state (Codex, major) | Accepted: same flag; the correction says so |
+| 3 | Finalize's dedupe is quadratic in the entry guards (Codex, minor) | Accepted: a per-slot bitmask |
+| 4 | The `frame_ctl` check on `reg_top_pending` / `final_cut` cannot fire (Antigravity, low) | Accepted: removed |
+| 5 | Tests: a rowless silent contract miss must reach its sibling; a held decline must not search (Codex, Antigravity) | Accepted: both added and mutation-checked. The pending-row form of the held decline is still untested (TODO.md) |

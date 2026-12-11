@@ -1094,6 +1094,11 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     const deopt_exit = try a.label();
     const prologue_fail = try a.label();
     const glue_caller_miss = try a.label();
+    // Doc 89 §6.15 link contract part 4: a glue wall's decline at the motion
+    // permission or the unicode pin; it stamps `glue_motion_held` and joins
+    // `prologue_fail`'s tail.
+    const glue_motion_decline = try a.label();
+    const prologue_fail_tail = try a.label();
 
     // Doc 87 Phase 3 / 5c: inline Shape A glue entry wall + caller-base pointer
     // shift. Must precede `emitAbiPark` and `seed_plan`: on caller-pin miss we
@@ -1103,7 +1108,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     if (t.glue) |gm| {
         const ctx = seed_ctx.?;
         const miss_label = if (shared_exit != null) glue_caller_miss else prologue_fail;
-        try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, seed_plan, prologue_fail, miss_label);
+        try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, seed_plan, prologue_fail, glue_motion_decline, miss_label);
     }
 
     // Doc 89 §6.15 part 1b: the entry checks on skippable slots run first,
@@ -3767,7 +3772,14 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&slots[next_slot]))));
         try a.jmpMem(.rax, 0);
     }
+    if (t.isGlue()) {
+        a.bind(glue_motion_decline);
+        try a.movByteMemImm(.rdx, @offsetOf(NativeResult, "glue_motion_held"), 1);
+        try a.jmp(prologue_fail_tail);
+    }
     a.bind(prologue_fail);
+    try a.movByteMemImm(.rdx, @offsetOf(NativeResult, "glue_motion_held"), 0);
+    a.bind(prologue_fail_tail);
     try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
     try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), -1);
     // 2.3c-0b: stamp the reason so a consumer distinguishes THIS (native prologue-fail,

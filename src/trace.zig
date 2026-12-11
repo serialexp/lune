@@ -1155,6 +1155,10 @@ pub const GlueStats = struct {
     arms: u64 = 0,
     runs: u64 = 0,
     hits: u64 = 0,
+    /// Typed sibling lookups after a native entry-wall decline (doc 89
+    /// §6.15 link contract part 3). A decline at the motion permission
+    /// read no state and runs none.
+    sibling_searches: u64 = 0,
     declines: struct {
         caller_mismatch: u64 = 0,
         adjacency: u64 = 0,
@@ -5595,10 +5599,11 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
     if (ts.glue_stats.wants != 0 or ts.glue_stats.recordings != 0 or ts.glue_stats.arms != 0 or ts.glue_stats.runs != 0) {
         const gs = ts.glue_stats;
         const gd = gs.declines;
-        try w.print("    glue (doc 87):        wants={d} recordings={d} arms={d} runs={d} hits={d} declines(caller={d} adj={d} upv={d} ctl={d} cap={d} seq={d} fp={d} seed={d} guard={d} blk={d})\n", .{
+        try w.print("    glue (doc 87):        wants={d} recordings={d} arms={d} runs={d} hits={d} declines(caller={d} adj={d} upv={d} ctl={d} cap={d} seq={d} fp={d} seed={d} guard={d} blk={d}) sibling-searches={d}\n", .{
             gs.wants, gs.recordings, gs.arms, gs.runs, gs.hits,
             gd.caller_mismatch, gd.adjacency, gd.open_upval, gd.frame_ctl,
             gd.capacity, gd.call_seq, gd.fingerprint, gd.seed, gd.guard_exit, gd.blackout,
+            gs.sibling_searches,
         });
     }
     try w.print("    bridge arm attempts:  {d} (pipeline runs; vs {d} arms)\n", .{ ts.native_region_bridge_arm_attempts, ts.native_region_bridge_arms });

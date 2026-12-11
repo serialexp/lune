@@ -1636,7 +1636,10 @@ pub fn emitInlineSelfRetPop(
 /// shape walls it checks the glue's entry contract (`boundary.GlueContract`);
 /// a miss goes to `caller_miss`, like a caller-pin miss. The motion
 /// permission's universal part (it refuses every shape) declines first,
-/// before the walk.
+/// before the walk. The motion permission and the unicode pin decline to
+/// `motion_decline`, which stamps `NativeResult.glue_motion_held` on its
+/// way to `prologue_fail`'s tail, so the runtime learns which wall refused
+/// without recomputing it.
 pub fn emitInlineGlueEnter(
     a: *x64.Assembler,
     ctx: *const trace_code.NativeSeedCtx,
@@ -1645,6 +1648,7 @@ pub fn emitInlineGlueEnter(
     gm: trace_code.GlueMeta,
     plan: artifact.SeedPlan,
     decline: x64.Label,
+    motion_decline: x64.Label,
     caller_miss: x64.Label,
 ) !void {
     const Ctx = trace_code.NativeSeedCtx;
@@ -1664,12 +1668,12 @@ pub fn emitInlineGlueEnter(
     // region declines here on every call. The shape-specific remainder
     // stays after the contract (Step 6).
     try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 0);
-    try a.jcc(.e, decline);
+    try a.jcc(.e, motion_decline);
     const not_silent = try a.label();
     try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
     try a.jcc(.e, not_silent);
     try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "ledger_len"), 0);
-    try a.jcc(.ne, decline);
+    try a.jcc(.ne, motion_decline);
     a.bind(not_silent);
     try a.movRegMem(.r8, .r9, @offsetOf(Ctx, "vm"));
     try a.movRegMem32(.rax, .r8, abi.vm_depth_off);
@@ -1754,13 +1758,13 @@ pub fn emitInlineGlueEnter(
     // glue needs, declined before the walk.
     if (!is_1r1c) {
         try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
-        try a.jcc(.ne, decline);
+        try a.jcc(.ne, motion_decline);
         try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 2);
-        try a.jcc(.ne, decline);
+        try a.jcc(.ne, motion_decline);
     }
     if (t.requires_unicode_pin) {
         try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "unicode_pinned"), 1);
-        try a.jcc(.ne, decline);
+        try a.jcc(.ne, motion_decline);
     }
     // Depth growth wall (`depth + net_growth <= max_call_depth`).
     if (gm.push_count > gm.pop_count) {

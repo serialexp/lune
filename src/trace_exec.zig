@@ -224,6 +224,11 @@ pub const ExecResult = struct {
     /// list carry the transition counts. Implies `pushed_frames > 0`
     /// (asserted at the marshal). Native only; tier-1a leaves it false.
     frame_motion_taken: bool = false,
+    /// Doc 89 §6.15 link contract part 4: a native glue's entry wall
+    /// declined (`.prologue_fail`) at the motion permission or the unicode
+    /// pin, which read no state, so every sibling with the same pops would
+    /// decline too. False for every other result. Native only.
+    glue_motion_held: bool = false,
 };
 
 /// 2.3c-2c (doc 17): which exit-materialization SITE appended a ledger entry —
