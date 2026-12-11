@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2 and 3; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3 and 4; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
 Owner: Bart + agents
-Last updated: 2026-12-11 (link contract part 3 landed: glue split by type)
+Last updated: 2026-12-11 (link contract part 4 landed: native glue chains type misses)
 
 ## Implementation status
 
@@ -955,7 +955,12 @@ its old contract, so no trace ever mixes the two.
     the entry contract. A float state at an int glue's call site records
     a float sibling (§6.15 link contract part 3 "As built"). Board
     −0.034% against part 2.
-  - [ ] Parts 4–5.
+  - [x] Part 4, native glue chains type misses (2026-12-11): the glue
+    wall checks the entry contract after the caller-pin walk and routes
+    a miss to `glue_caller_next`; the motion permission's universal part
+    declines first (§6.15 link contract part 4 "As built"). Board
+    −0.061% against part 3, −0.186% against 8bdb6fe.
+  - [ ] Part 5.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -2708,6 +2713,61 @@ confirmation (§12, rows 9–14), the second and third in later passes
    are in no trace's contract, so neither lookup nor the chain sees
    them. That is pre-existing and shared by every seeded trace, loop
    roots included; TODO.md carries it.
+   *As built (2026-12-11).* `boundary.GlueContract` (nativegen_boundary)
+   is the one predicate. It names the guards the wall checks (every
+   `EntryGuard` of a glue whose slot no active seed writes) and answers
+   for the prologue whether the wall already proved a slot's [RV-1] tag
+   and pin (`coversTag`) or its `.table`/`.string` header
+   (`coversObject`). `emitEntryChecks`, the `.ptr` table loop and the
+   string pin loop skip what it covers. Every entry of a glue page runs
+   the wall (a glue page has no proven stubs), so a skipped check is
+   never missing on any path. `emitContractCheck` emits the full
+   predicate with r11 as the only scratch. `GlueContract.fits` answers
+   the same question for the interpreter's decline attribution.
+   Three corrections came from measuring:
+   - The motion permission's universal part moved to the front of the
+     wall, ahead of the depth check, instead of staying after the
+     contract. It is the part that refuses every glue shape:
+     `glue_ok == 0`, or a silent burst whose ledger holds rows. No
+     sibling behind the glue could pass it, so it cannot shadow a
+     fitting one. A held region declines there on every call:
+     resident_many declines 47,868 times, and with the contract checks
+     ahead of the permission each decline cost +146 instructions
+     (+1.45% on the row). The shape-specific remainder (a non-1R1C
+     glue's `silent_active == 0` and `glue_ok == 2`) stays after the
+     contract. `noteGluePrologueDecline` follows the same order:
+     the universal part (`blackout`, motion held), depth, the walk, the
+     contract (`fingerprint`), the remainder and the unicode pin
+     (`blackout`, motion held), then the remaining walls. So a motion
+     decline still means the state was never read for that glue, and
+     part 3's skip of the typed search holds.
+   - Finalize lists each `(slot, type)` entry fact once. Two consumers'
+     guards on one load (loop_ring's caller reads and stores `data`)
+     had listed the table twice, and the wall checked it twice on every
+     entry.
+   - The prologue's `header.type == table` check on a `.ptr` slot is
+     skipped when the wall proved it. Each table guard in the contract
+     still costs one load the prologue repeats: the wall reads the
+     payload into r11 before the shift, and the home load follows it.
+   Repros, each a caller slot alternating type by phase at one call
+   site (`--jit-native`; 20 phases of 100 calls): int ↔ float, table ↔
+   string and a true ↔ false pin each go from 1,030 native entries and
+   1,000 `blackout` declines (the wall off) to 42 entries and 0
+   declines.
+   Board against part 3: geomean −0.061% (resident_many −0.41%,
+   resident_phase −0.43%, loop_ring_16 +0.17%, proc_pipe −3.78%,
+   which is subprocess noise and swings both ways). Against 8bdb6fe:
+   −0.186%. `just hashgate` 210/210 on both builds.
+   Tests (`interp_glue_test.zig`, "link contract part 4"): the three
+   phase programs (the pin one tests the flag after the call, so both
+   phases share the call site) on both tiers (no `blackout` decline, at most two
+   `fingerprint` declines, at least 1,900 hits, fewer than 100 native
+   entries) and loop_ring's shape (each entry fact listed once). Each
+   mutation fails at least one: the contract off, no header compare,
+   no pin compare, `fits` always true, finalize keeping duplicates, and
+   the universal `glue_ok` decline removed. Removing the universal
+   silent-ledger decline fails no test. That 1R1C check had no test
+   before either; TODO.md carries it.
 5. *The run pick trusts a carried contract.* The hop top runs the
    link's recorded root without reading its contract iff the link has
    a `link_root` and that id resolves to a live `.loop` root at the

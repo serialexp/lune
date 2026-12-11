@@ -984,10 +984,12 @@ fn emitPreciseSnapshotFlush(a: *x64.Assembler, t: *const Trace, kinds: []const K
 /// and against what, is `boundary.entryTag` / `entryPin`, the calls the
 /// entry facts come from. `skippable_part` picks the slots `skippable`
 /// admits (doc 89 §6.15 part 1b) or the rest.
-fn emitEntryChecks(a: *x64.Assembler, alloc: *const Alloc, skippable: boundary.Skippable, skippable_part: bool, prologue_fail: x64.Label) !void {
+fn emitEntryChecks(a: *x64.Assembler, alloc: *const Alloc, skippable: boundary.Skippable, skippable_part: bool, contract: boundary.GlueContract, prologue_fail: x64.Label) !void {
     for (alloc.slots) |s| {
         const tag = boundary.entryTag(s) orelse continue;
         if (skippable.slot(s.slot) != skippable_part) continue;
+        // Doc 89 §6.15 link contract part 4: a glue's entry wall checked it.
+        if (contract.coversTag(s)) continue;
         // tag lane: `tags[slot]` at rdi+slot (scale-1, free).
         try a.cmpByteMemImm(.rdi, @as(i32, s.slot), tag);
         try a.jcc(.ne, prologue_fail);
@@ -1101,7 +1103,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     if (t.glue) |gm| {
         const ctx = seed_ctx.?;
         const miss_label = if (shared_exit != null) glue_caller_miss else prologue_fail;
-        try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, prologue_fail, miss_label);
+        try emit.emitInlineGlueEnter(a, ctx, ctx.frame_abi.?, t, gm, seed_plan, prologue_fail, miss_label);
     }
 
     // Doc 89 §6.15 part 1b: the entry checks on skippable slots run first,
@@ -1112,7 +1114,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // slots (a seeded page's seed slots and the slots above its frame) stay
     // after the seed, below.
     const skippable = boundary.Skippable.init(t, seed_plan, shared_exit != null);
-    try emitEntryChecks(a, alloc, skippable, true, prologue_fail);
+    // Doc 89 §6.15 link contract part 4: what a glue's entry wall checked
+    // (every entry of a glue page runs the wall: it has no proven twins).
+    const contract = boundary.GlueContract.init(t, seed_plan);
+    try emitEntryChecks(a, alloc, skippable, true, contract, prologue_fail);
     const proven = try a.label();
     a.bind(proven);
 
@@ -1167,7 +1172,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
 
     // [RV-1] the entry checks on the slots that are not skippable (part 1b:
     // after the seed that writes them), then the hoisted slot loads.
-    try emitEntryChecks(a, alloc, skippable, false, prologue_fail);
+    try emitEntryChecks(a, alloc, skippable, false, contract, prologue_fail);
     // Boxed tags are immutable source state for the whole one-shot body. Taking
     // this snapshot only after every hoisted guard passed preserves the strict
     // prologue-failure contract: failed entry leaves regs[] byte-identical.
@@ -1213,8 +1218,11 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             },
             .xmm, .imm, .fk => unreachable, // a table is a GP value in a register or a cell
         };
-        try a.cmpByteMemImm(preg, HEADER_TYPE_OFF, TABLE_TYPE);
-        try a.jcc(.ne, prologue_fail);
+        // Doc 89 §6.15 link contract part 4: a glue's wall proved it.
+        if (!contract.coversObject(s.slot, .table)) {
+            try a.cmpByteMemImm(preg, HEADER_TYPE_OFF, TABLE_TYPE);
+            try a.jcc(.ne, prologue_fail);
+        }
         // [chunk 2a] The table must have NO metatable unless every guard on
         // it carries `GUARD_TABLE_ANY_META` (`s.meta_ok`, doc 77 §4.1). If
         // `setmetatable` added one between trace entries, the raw load/store
@@ -1341,6 +1349,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // or re-guards.
     for (alloc.slots) |s| {
         if (s.class.homeless() or !s.is_string) continue;
+        if (contract.coversObject(s.slot, .string)) continue; // part 4: the glue wall pinned it
         const preg = try refHomeBaseReg(a, s, .rax);
         try a.cmpByteMemImm(preg, HEADER_TYPE_OFF, STRING_TYPE);
         try a.jcc(.ne, prologue_fail);

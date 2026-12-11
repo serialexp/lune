@@ -2,6 +2,18 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## The 1R1C glue's silent-ledger decline has no test (noted 2026-12-11)
+
+A 1R1C glue entered during a silent burst whose ledger already holds
+rows must decline (`emitInlineGlueEnter`'s universal motion wall:
+`silent_active != 0 and ledger_len != 0`). Deleting that decline fails
+no test in `just test`, before doc 89 §6.15 part 4 moved it to the
+front of the wall and after. From outside, a decline there looks like
+a decline at any later wall, so a unit run of the page can't tell them
+apart; it needs an end-to-end silent ring that reaches a 1R1C glue with
+ledger rows pending (doc 87 Phase 4), asserting the ledger and frames
+the burst leaves.
+
 ## Region topology rebuilds cost about half of exit_pressure's instructions (noted 2026-12-11)
 
 Callgrind on `bench/exit_pressure.lua 20000` (x86_64_v3 ReleaseFast,

@@ -77,6 +77,7 @@ test "doc 87 phase 1: 1R1C loop ring (RC + RBC) records and hits glue traces" {
             try testing.expect(vm.trace.glue_stats.recordings >= 2);
             try testing.expect(vm.trace.glue_stats.hits >= 50);
             try testing.expect(vm.trace.glue_stats.declines.guard_exit >= 1);
+            try expectUniqueEntryGuards(vm);
             if (mode == .record_execute_native) {
                 try testing.expect(vm.trace.glue_stats.arms >= 4);
                 // Native ring executes up to 16 loops per entry (32-row ledger cap),
@@ -303,6 +304,147 @@ test "doc 89 §6.15 link contract part 3: a float state at a call site whose onl
     // exit-side glue seed; entry-replay, through the loop-done paths.
     try expectParity(src, S.check);
     try expectParityCommitted(src, S.check, false);
+}
+
+/// Doc 89 §6.15 link contract part 4: no trace lists one `(slot, type)`
+/// entry fact twice; a glue's wall would check it twice on every entry.
+fn expectUniqueEntryGuards(vm: *Vm) !void {
+    for (vm.trace.registry.cache.items) |t| {
+        const gs = t.code.entry_guards;
+        for (gs, 0..) |g, i| {
+            for (gs[i + 1 ..]) |h| {
+                try testing.expect(!(g.slot == h.slot and g.ty == h.ty));
+            }
+        }
+    }
+}
+
+test "doc 89 §6.15 link contract part 4: a slot guarded twice is one entry fact" {
+    // The caller's store into `data` guards the table a second time
+    // (`bench/loop_ring.lua`'s shape); the glue lists it once.
+    const src =
+        \\local data = {}
+        \\for i = 1, 16 do
+        \\  data[i] = i % 13
+        \\end
+        \\local function sum(t)
+        \\  local s = 0
+        \\  for i = 1, #t do
+        \\    s = s + t[i]
+        \\  end
+        \\  return s
+        \\end
+        \\local function weigh(t)
+        \\  local s = 0
+        \\  for i = 1, #t do
+        \\    s = s + t[i] * i
+        \\  end
+        \\  return s
+        \\end
+        \\local check = 0
+        \\for round = 1, 200 do
+        \\  check = (check * 31 + sum(data) + weigh(data)) % 1000000007
+        \\  data[round % 16 + 1] = round % 13
+        \\end
+        \\print(check)
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            _ = mode;
+            try testing.expect(vm.trace.glue_stats.recordings >= 2);
+            try expectUniqueEntryGuards(vm);
+        }
+    };
+    try expectParity(src, S.check);
+}
+
+/// Doc 89 §6.15 link contract part 4: a caller whose state alternates by
+/// phase between two types at one call site. The helper's loop trace is
+/// the same in every phase; the post-loop glue reads the caller's slot, so
+/// each phase needs its own typed glue behind the same caller pin.
+const PartFour = struct {
+    fn check(vm: *Vm, mode: TraceMode) !void {
+        var glues: usize = 0;
+        for (vm.trace.registry.cache.items) |t| {
+            if (t.code.isGlue()) glues += 1;
+        }
+        try testing.expect(glues >= 2);
+        try expectUniqueEntryGuards(vm);
+        // The wall routes a type miss to the sibling behind the same
+        // pin; without it, every call of one type's phases leaves the
+        // native glue at the shared entry checks and declines.
+        try testing.expectEqual(@as(u64, 0), vm.trace.glue_stats.declines.blackout);
+        try testing.expect(vm.trace.glue_stats.declines.fingerprint <= 2);
+        try testing.expect(vm.trace.glue_stats.hits >= 1900);
+        if (mode == .record_execute_native) try testing.expect(vm.trace.entries < 100);
+    }
+
+    fn run(comptime caller: []const u8) !void {
+        const src =
+            \\local function f(x)
+            \\  local s = x
+            \\  for i = 1, 64 do
+            \\    s = s + i
+            \\  end
+            \\  return 1
+            \\end
+            \\local total = 0
+            \\
+        ++ caller ++
+            \\print(total)
+        ;
+        try expectParity(src, check);
+    }
+};
+
+test "doc 89 §6.15 link contract part 4: an int/float caller slot chains to its typed glue natively" {
+    try PartFour.run(
+        \\for j = 1, 20 do
+        \\  local acc = 0
+        \\  if j % 2 == 0 then
+        \\    acc = 0.5
+        \\  end
+        \\  for r = 1, 100 do
+        \\    acc = acc + f(1)
+        \\  end
+        \\  total = total + acc
+        \\end
+        \\
+    );
+}
+
+test "doc 89 §6.15 link contract part 4: a table/string caller slot chains to its typed glue natively" {
+    try PartFour.run(
+        \\for j = 1, 20 do
+        \\  local acc = 0
+        \\  local o = {1, 2, 3}
+        \\  if j % 2 == 0 then
+        \\    o = "ab"
+        \\  end
+        \\  for r = 1, 100 do
+        \\    acc = acc + f(1) + #o
+        \\  end
+        \\  total = total + acc
+        \\end
+        \\
+    );
+}
+
+test "doc 89 §6.15 link contract part 4: a true/false caller pin chains to its pinned glue natively" {
+    try PartFour.run(
+        \\for j = 1, 20 do
+        \\  local acc = 0
+        \\  local flag = j % 2 == 0
+        \\  for r = 1, 100 do
+        \\    acc = acc + f(1)
+        \\    if flag then
+        \\      acc = acc + 2
+        \\    end
+        \\  end
+        \\  total = total + acc
+        \\end
+        \\
+    );
 }
 
 test "doc 87 phase 1: mid-glue guard failure coarse-deopts cleanly to post_pc" {

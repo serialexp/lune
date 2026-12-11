@@ -1632,12 +1632,18 @@ pub fn emitInlineSelfRetPop(
 /// room for `1R1C`). On any failure jumps straight to `decline` (`prologue_fail`)
 /// leaving `rdi`/`rsi`/`rdx`/`rbx` and all frames untouched; on pass shifts
 /// `rdi`/`rsi` from `callee_base` down to `caller_base`.
+/// Doc 89 §6.15 link contract part 4: between the caller-pin walk and the
+/// shape walls it checks the glue's entry contract (`boundary.GlueContract`);
+/// a miss goes to `caller_miss`, like a caller-pin miss. The motion
+/// permission's universal part (it refuses every shape) declines first,
+/// before the walk.
 pub fn emitInlineGlueEnter(
     a: *x64.Assembler,
     ctx: *const trace_code.NativeSeedCtx,
     abi: trace_code.FrameMotionAbi,
     t: *const Trace,
     gm: trace_code.GlueMeta,
+    plan: artifact.SeedPlan,
     decline: x64.Label,
     caller_miss: x64.Label,
 ) !void {
@@ -1651,6 +1657,20 @@ pub fn emitInlineGlueEnter(
     // shortfall can match a shallower sibling glue in `glue_caller_next`, so
     // it routes to `caller_miss` before any shape-specific wall runs.
     try a.movRegImm64(.r9, @bitCast(@as(u64, @intFromPtr(ctx))));
+    // Doc 89 §6.15 link contract part 4: the motion permission's universal
+    // part, which refuses every glue shape (`glue_ok == 0`, or a silent
+    // burst with rows in its ledger), declines before the walk and the
+    // contract: no sibling behind this one could pass it, and a held
+    // region declines here on every call. The shape-specific remainder
+    // stays after the contract (Step 6).
+    try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 0);
+    try a.jcc(.e, decline);
+    const not_silent = try a.label();
+    try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
+    try a.jcc(.e, not_silent);
+    try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "ledger_len"), 0);
+    try a.jcc(.ne, decline);
+    a.bind(not_silent);
     try a.movRegMem(.r8, .r9, @offsetOf(Ctx, "vm"));
     try a.movRegMem32(.rax, .r8, abi.vm_depth_off);
     try a.cmpRegImm32(.rax, @as(i32, gm.pop_count) + 1);
@@ -1712,27 +1732,29 @@ pub fn emitInlineGlueEnter(
             try a.movRegReg(.rax, .r10);
         }
     }
+    // Doc 89 §6.15 link contract part 4: the entry contract, after the walk
+    // proved this call's frame layout (each popped frame sits at its
+    // parent's base plus the pop's shift, so every contract slot lies in a
+    // live frame) and before the shape walls, so a sibling's silence or
+    // glue gate cannot shadow a fitting sibling behind it. Contract slots
+    // are ancestor-relative; read them from the unshifted `rdi`/`rsi` (the
+    // callee's base). r11 is the scratch: rax, r10, rcx, r8 and r9 carry the
+    // walk's results.
+    const contract = boundary.GlueContract.init(t, plan);
+    for (t.entry_guards) |g| {
+        if (!contract.checks(g)) continue;
+        try emitContractCheck(a, g.ty, @as(i32, g.slot) - @as(i32, gm.total_pop_shift), caller_miss);
+    }
     // Step 6: shape-specific walls checked AFTER caller-pin match so a
     // non-1R1C glue never blocks a 1R1C sibling behind it in `glue_caller_next`.
     // Silence blackout (non-1R1C requires non-silent; 1R1C participates in
-    // caller-keyed silent rings and resident callee sets, doc 87 Phase 4).
+    // caller-keyed silent rings and resident callee sets, doc 87 Phase 4),
+    // and the episode glue gate (1R1C allows glue_ok >= 1; other kRmC
+    // shapes require glue_ok == 2). The universal part of both, all a 1R1C
+    // glue needs, declined before the walk.
     if (!is_1r1c) {
         try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
         try a.jcc(.ne, decline);
-    } else {
-        const silent_ok = try a.label();
-        try a.cmpByteMemImm(.rdx, @offsetOf(NativeResult, "silent_active"), 0);
-        try a.jcc(.e, silent_ok);
-        try a.cmpQwordMemImm8(.rdx, @offsetOf(NativeResult, "ledger_len"), 0);
-        try a.jcc(.ne, decline);
-        a.bind(silent_ok);
-    }
-    // Episode glue gate (+ unicode pin when required): 1R1C allows glue_ok >= 1;
-    // other kRmC shapes require glue_ok == 2.
-    if (is_1r1c) {
-        try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 0);
-        try a.jcc(.e, decline);
-    } else {
         try a.cmpByteMemImm(.r9, @offsetOf(Ctx, "glue_ok"), 2);
         try a.jcc(.ne, decline);
     }
@@ -1769,6 +1791,47 @@ pub fn emitInlineGlueEnter(
     if (total_shift_i32 != 0) {
         try a.subRegImm32(.rdi, total_shift_i32);
         try a.subRegImm32(.rsi, total_shift_i32 * 8);
+    }
+}
+
+/// Doc 89 §6.15 link contract part 4: one entry-contract guard on the slab
+/// cell `disp` slots from `rdi`/`rsi`, the full predicate of
+/// `EntryGuardType.accepts`: the tag; for `.table`/`.string` the object
+/// header's type as well; for a value pin the canonical payload. A miss
+/// jumps to `miss`. Clobbers r11 only.
+fn emitContractCheck(a: *x64.Assembler, ty: trace_code.EntryGuardType, disp: i32, miss: x64.Label) !void {
+    switch (ty) {
+        .int, .float, .nil, .boolean => {
+            const tag: u8 = switch (ty) {
+                .int => TAG_INT,
+                .float => TAG_FLOAT,
+                .nil => TAG_NIL,
+                else => TAG_BOOL,
+            };
+            try a.cmpByteMemImm(.rdi, disp, tag);
+            try a.jcc(.ne, miss);
+        },
+        .number => {
+            const ok = try a.label();
+            try a.cmpByteMemImm(.rdi, disp, TAG_INT);
+            try a.jcc(.e, ok);
+            try a.cmpByteMemImm(.rdi, disp, TAG_FLOAT);
+            try a.jcc(.ne, miss);
+            a.bind(ok);
+        },
+        .table, .string => {
+            try a.cmpByteMemImm(.rdi, disp, TAG_HEAP);
+            try a.jcc(.ne, miss);
+            try a.movRegMem(.r11, .rsi, disp * 8);
+            try a.cmpByteMemImm(.r11, HEADER_TYPE_OFF, if (ty == .table) TABLE_TYPE else STRING_TYPE);
+            try a.jcc(.ne, miss);
+        },
+        .false_, .true_ => {
+            try a.cmpByteMemImm(.rdi, disp, TAG_BOOL);
+            try a.jcc(.ne, miss);
+            try a.cmpQwordMemImm8(.rsi, disp * 8, @intFromBool(ty == .true_));
+            try a.jcc(.ne, miss);
+        },
     }
 }
 

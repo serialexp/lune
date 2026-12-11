@@ -10798,12 +10798,14 @@ pub const Vm = struct {
     /// Doc 87 Phase 3/4: cold-path attribution of an inline glue entry-wall
     /// decline (`prologue_fail`) into `glue_stats.declines.*`. Mirrors the
     /// exact wall order of `emitInlineGlueEnter` so `--jit-stats` stays
-    /// exact at zero hot-path cost. Returns whether the wall was the motion
-    /// permission (the region policy's hold on glue frame motion, or the
-    /// unicode pin): the prologue refused before reading the state, and a
-    /// type sibling with the same pops gets the same verdict, so the
+    /// exact at zero hot-path cost: the motion permission's universal part,
+    /// depth, the per-pop walk, the entry contract (doc 89 §6.15 link
+    /// contract part 4), then the permission's shape-specific part and the
+    /// remaining walls. Returns whether the wall was the motion permission
+    /// (the region policy's hold on glue frame motion, or the unicode pin):
+    /// a type sibling with the same pops gets the same verdict, so the
     /// caller's sibling search has nothing to find.
-    noinline fn noteGluePrologueDecline(self: *Vm, gct: *const trace.Trace, result: trace_exec.ExecResult) bool {
+    noinline fn noteGluePrologueDecline(self: *Vm, gct: *trace.Trace, result: trace_exec.ExecResult) bool {
         const gm = if (gct.code.glue) |*g| g else return false;
         const gd = &self.trace.glue_stats.declines;
         const perm: u8 = if (!self.reg_top_pending and self.final_cut == null and
@@ -10811,24 +10813,14 @@ pub const Vm = struct {
             self.trace.region_policy.glueMotionPerm(self.depth, self.frames[self.depth - 2].call_seq)
         else
             0;
-        const blocked = if (gm.is1R1C())
-            (perm == 0 or (result.silent_active != 0 and result.ledger_len != 0))
-        else
-            (result.silent_active != 0 or perm < 2);
-        if (blocked or (gct.code.requires_unicode_pin and !self.unicode_version_pinned)) {
+        // The universal part: it refuses every shape, and the native wall
+        // checks it first.
+        if (perm == 0 or (result.silent_active != 0 and result.ledger_len != 0)) {
             gd.blackout +|= 1;
             return true;
         }
         if (self.depth < @as(usize, gm.pop_count) + 1) {
             gd.caller_mismatch +|= 1;
-            return false;
-        }
-        if (gm.push_count > gm.pop_count and self.depth + (gm.push_count - gm.pop_count) > max_call_depth) {
-            gd.capacity +|= 1;
-            return false;
-        }
-        if (self.reg_top_pending or self.final_cut != null) {
-            gd.frame_ctl +|= 1;
             return false;
         }
         var pi: usize = 0;
@@ -10857,6 +10849,31 @@ pub const Vm = struct {
         }
         const lowest_popped = &self.frames[self.depth - gm.pop_count];
         const ancestor = &self.frames[self.depth - 1 - gm.pop_count];
+        // The walk proved the layout, so every contract slot (below the
+        // pops' shift plus the callee's registers) lies in a live frame.
+        if (self.trace.nativeFor(gct)) |gnt| {
+            const contract = nativegen.boundary.GlueContract.init(&gct.code, gnt.seed_plan);
+            const window = self.frameWindow(ancestor.base, gm.total_pop_shift + gct.code.anchor.proto.num_registers);
+            if (!contract.fits(window)) {
+                gd.fingerprint +|= 1;
+                return false;
+            }
+        }
+        // The shape-specific part (a 1R1C glue needs only the universal
+        // part), then the unicode pin.
+        const blocked = !gm.is1R1C() and (result.silent_active != 0 or perm < 2);
+        if (blocked or (gct.code.requires_unicode_pin and !self.unicode_version_pinned)) {
+            gd.blackout +|= 1;
+            return true;
+        }
+        if (gm.push_count > gm.pop_count and self.depth + (gm.push_count - gm.pop_count) > max_call_depth) {
+            gd.capacity +|= 1;
+            return false;
+        }
+        if (self.reg_top_pending or self.final_cut != null) {
+            gd.frame_ctl +|= 1;
+            return false;
+        }
         if (self.open_upvalue_ceiling > lowest_popped.base) {
             gd.open_upval +|= 1;
             return false;

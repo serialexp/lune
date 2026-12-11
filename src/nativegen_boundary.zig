@@ -112,6 +112,88 @@ pub const Skippable = struct {
     }
 };
 
+/// Doc 89 §6.15 link contract part 4: a glue page's entry contract, which
+/// its entry wall (`emit.emitInlineGlueEnter`) checks right after the
+/// caller-pin walk, so a miss chains to the next sibling through
+/// `glue_caller_next` rather than declining. The contract is every
+/// `EntryGuard` on a slot no active seed writes. Finalize keeps only the
+/// glue's real window (the ancestor prefix, `total_pop_shift`, plus the
+/// callee's registers), so once the walk has proved each popped frame's
+/// adjacency every contract slot lies in a live frame. A later prologue
+/// check the wall already made is skipped (`coversTag`, `coversObject`);
+/// the rest (lanes, metatables, identity, a pin the contract does not
+/// list) stay where they are and still fail to `prologue_fail`. Inert on a
+/// page that is not a glue.
+pub const GlueContract = struct {
+    t: *const Trace,
+    plan: artifact.SeedPlan,
+    active: bool,
+
+    pub fn init(t: *const Trace, plan: artifact.SeedPlan) GlueContract {
+        return .{ .t = t, .plan = plan, .active = t.isGlue() };
+    }
+
+    /// Whether the wall checks guard `g`.
+    pub fn checks(self: GlueContract, g: trace_code.EntryGuard) bool {
+        if (!self.active) return false;
+        for (self.t.inputs, 0..) |seed, i| {
+            if (self.plan.isActive(i) and seed.slot == g.slot) return false;
+        }
+        return true;
+    }
+
+    /// Whether the wall's checks on slot `s` imply its [RV-1] tag check and,
+    /// for an invariant pin, the payload compare (`entryTag`, `entryPin`).
+    pub fn coversTag(self: GlueContract, s: SlotInfo) bool {
+        const tag = entryTag(s) orelse return false;
+        const pin = entryPin(s);
+        var tag_proved = false;
+        var pin_proved = pin == null;
+        for (self.t.entry_guards) |g| {
+            if (g.slot != s.slot or !self.checks(g)) continue;
+            if (guardTag(g.ty) == tag) tag_proved = true;
+            if (pin) |p| {
+                if ((g.ty == .true_ and p) or (g.ty == .false_ and !p)) pin_proved = true;
+            }
+        }
+        return tag_proved and pin_proved;
+    }
+
+    /// The wall's verdict on `regs` (a window based at the glue's common
+    /// ancestor): every checked guard accepts its slot. The interpreter's
+    /// decline attribution asks this, so it and the native wall agree on
+    /// which guards a decline could have failed.
+    pub fn fits(self: GlueContract, regs: anytype) bool {
+        for (self.t.entry_guards) |g| {
+            if (self.checks(g) and !g.ty.accepts(regs.get(g.slot))) return false;
+        }
+        return true;
+    }
+
+    /// Whether the wall proved slot `slot` holds an object of type `ty`
+    /// (`.table` or `.string`): the prologue's `header.type` check on it.
+    pub fn coversObject(self: GlueContract, slot: u16, ty: trace_code.EntryGuardType) bool {
+        std.debug.assert(ty == .table or ty == .string);
+        for (self.t.entry_guards) |g| {
+            if (g.slot == slot and g.ty == ty and self.checks(g)) return true;
+        }
+        return false;
+    }
+
+    /// The one tag an entry guard proves, or null for `.number` (either of
+    /// two).
+    fn guardTag(ty: trace_code.EntryGuardType) ?u8 {
+        return switch (ty) {
+            .int => layout.TAG_INT,
+            .float => layout.TAG_FLOAT,
+            .table, .string => layout.TAG_HEAP,
+            .nil => layout.TAG_NIL,
+            .false_, .true_, .boolean => layout.TAG_BOOL,
+            .number => null,
+        };
+    }
+};
+
 /// An operand of an entry-hoisted guard: a slab slot read at entry, or an
 /// int constant.
 pub const EntryOperand = union(enum) {

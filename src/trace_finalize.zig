@@ -385,7 +385,10 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
                 // (`actual_anchor_nreg`), which can sit below the recorded
                 // `anchor_num_registers`; only real window slots are entry
                 // state (doc 89 §6.15).
-                if (slot < actual_anchor_nreg)
+                // One entry per fact: a second guard of the same type on
+                // the slot (two consumers' guards on one load) adds no
+                // check, and the glue wall would pay for it twice.
+                if (slot < actual_anchor_nreg and !hasEntryGuard(entry_guards.items, slot, ty))
                     try entry_guards.append(gpa, .{ .slot = slot, .ty = ty });
             }
         }
@@ -590,6 +593,13 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
 
 /// Doc 89 §6.14: a peeled trace's `preheader` marker index (peeled traces
 /// skip `tropt`, so the marker is the recorder's own and the only one).
+fn hasEntryGuard(guards: []const EntryGuard, slot: u16, ty: EntryGuardType) bool {
+    for (guards) |g| {
+        if (g.slot == slot and g.ty == ty) return true;
+    }
+    return false;
+}
+
 fn peelMarker(instrs: []const IrInstr) u32 {
     for (instrs, 0..) |ins, i| if (ins.op == .preheader) return @intCast(i);
     unreachable; // `rec.peel` set ⇒ the marker was emitted
