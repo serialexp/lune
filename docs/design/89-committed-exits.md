@@ -1,6 +1,6 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18 (Codex only; Antigravity owes both rounds).
 Owner: Bart + agents
 Last updated: 2026-12-11 (round 18: a committed terminal is recurrence evidence; exit-side recordings leave the record gate alone)
 
@@ -3671,7 +3671,7 @@ traces bypass `tropt` and finalize's dedupe keeps the IR guards.
 | 2 | The tests pin the pick, not the handoff: add the native handover regression, a recorder-made link refusing a mismatching input on both tiers, and a hotter incompatible sibling under the fallback (Codex, medium) | Partly accepted: the hotter float sibling is added. The refusal before the body is parts 1b's and 2's tests. The handover regression is finding 1's open test |
 | 3 | Trace ids are a `u32` with no exhaustion check (Codex, low) | Accepted: `TraceRegistry.allocate` refuses with `error.OutOfMemory` once the counter reaches its maximum, so an id is never reused (aborted recordings consume ids without growing the id index, so the index does not bound them). Tested in `trace_registry.zig` |
 
-### Round 18 (2026-12-11, found writing increment 2's test list): Codex CHANGES REQUESTED; Antigravity unavailable
+### Round 18 (2026-12-11, found writing increment 2's test list): Codex CHANGES REQUESTED three times, then APPROVE (d35ff2b); Antigravity unavailable
 
 Two of the list's tests could not pass on the tree as it stood. Both
 gaps are in machinery older than this doc that committed exits now lean
