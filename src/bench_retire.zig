@@ -148,8 +148,8 @@ fn attachExitSide(gpa: std.mem.Allocator, root: *Trace, s: SideExit) !void {
     @memset(root.exit_side_misses, 0);
     root.exit_side_entry = try gpa.alloc(u32, n);
     @memset(root.exit_side_entry, Trace.NO_EXIT_SIDE_ENTRY);
-    root.exit_side_attempts = try gpa.alloc(u8, n);
-    @memset(root.exit_side_attempts, 0);
+    root.exit_side_budget = try gpa.alloc(trace.ExitSideBudget, n);
+    @memset(root.exit_side_budget, .{});
     root.exit_side[s.exit] = .attached;
     root.exit_side_entry[s.exit] = s.p;
     root.side_children = 1;

@@ -727,38 +727,34 @@ pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
 }
 
 /// Doc 89 review round 18 (Codex): the resume action's recording request
-/// for wanted exit `exit_instr` of `t` (`maybeArmExitSide`), charged when
-/// nothing else charged this firing. The recording strikes no gate if it
-/// aborts, so the exit's attempt count is what bounds it, and two kinds
-/// of firing reach here without having spent one:
-///   * an indirect firing (`attempt` false) of an own-record exit whose
-///     adapter is published (`chargeResumeAttempt` charges nothing);
-///   * any firing of an exit that is not own-record. Such an exit gives up
-///     on its hot count (`routeExitSide`), which saturates below
-///     `hotexit + tryside` for a large `hotexit` and stops moving once a
-///     child recorded elsewhere latches it done.
-/// For those the request itself is the attempt: at most `tryside` of them,
-/// counted with the exit's other attempts, then the exit gives up. The
-/// count moves only when a request is made, so an indirect firing that
-/// asks for nothing still never strikes. False when no recording was
+/// for wanted exit `exit_instr` of `t` (`maybeArmExitSide`), bounded by
+/// the exit's own count of them: at most `tryside` requests, then the exit
+/// gives up without asking. The recording strikes no gate if it aborts,
+/// so this count is its bound, and it is kept apart from the firing
+/// charges on purpose. Those miss some firings that still reach here: an
+/// indirect firing of an own-record exit whose adapter is published
+/// (`chargeResumeAttempt`), any firing whose hot count is latched done
+/// (`noteTakenExit` returns before the exit side), and an entry-replay
+/// exit whose give-up count saturates below `hotexit + tryside`. A firing
+/// that requests nothing moves nothing here. False when no recording was
 /// requested.
-pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize, attempt: bool) bool {
-    const charged = ownRecordExit(t, exit_instr) and ownRecordStrikes(t, exit_instr, attempt);
-    const uncharged = !charged and exit_instr < t.exit_side_attempts.len;
-    if (uncharged and t.exit_side_attempts[exit_instr] >= self.config.tryside) {
-        giveUpWanted(self, t, exit_instr, t.exit_side_attempts[exit_instr]);
+pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
+    if (exit_instr >= t.exit_side_budget.len) return false;
+    const requests = &t.exit_side_budget[exit_instr].requests;
+    if (requests.* >= self.config.tryside) {
+        giveUpWanted(self, t, exit_instr, requests.*);
         return false;
     }
     if (!maybeArmExitSide(self, t, exit_instr, proto, p, base)) return false;
-    if (uncharged) t.exit_side_attempts[exit_instr] +|= 1;
+    requests.* +|= 1;
     return true;
 }
 
 /// Advance wanted own-record exit `exit_instr`'s attempt count and give it
 /// up at `tryside`. True when it gave up.
 fn spendExitSideAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
-    if (exit_instr >= t.exit_side_attempts.len) return false;
-    const a = &t.exit_side_attempts[exit_instr];
+    if (exit_instr >= t.exit_side_budget.len) return false;
+    const a = &t.exit_side_budget[exit_instr].attempts;
     a.* +|= 1;
     if (a.* < self.config.tryside) return false;
     giveUpWanted(self, t, exit_instr, a.*);
@@ -841,7 +837,7 @@ fn unpublishExitAdapter(t: *Trace, exit_instr: u32) void {
 ///
 /// Doc 89 §6.15 item 4: an own-record exit (`ownRecordExit`) reaches here
 /// from every route and gives up on ATTEMPTS, counted in
-/// `exit_side_attempts`, never on firings. An attempt is a firing the exit
+/// `exit_side_budget`, never on firings. An attempt is a firing the exit
 /// side was offered: with the exit's adapter published, a firing that could
 /// take it (`attempt`), so an indirect firing (a chain or burst, where no
 /// adapter runs) never strikes; with none published, each run of the
@@ -1315,10 +1311,10 @@ fn reviveRetiredServer(self: *TraceState, parent: *Trace, e: u32) void {
     self.dbg("exit-side: trace={d} exit={d} revived: a trace serving its resume pc retired", .{ parent.id, e });
 }
 
-/// Doc 89 §6.15 item 4: clear exit `e`'s attempt count, wherever its
-/// `exit_counts` and `exit_side_misses` restart.
+/// Doc 89 §6.15 item 4: clear exit `e`'s attempt and request counts,
+/// wherever its `exit_counts` and `exit_side_misses` restart.
 fn resetExitSideAttempts(t: *Trace, e: u32) void {
-    if (e < t.exit_side_attempts.len) t.exit_side_attempts[e] = 0;
+    if (e < t.exit_side_budget.len) t.exit_side_budget[e] = .{};
 }
 
 /// Whether a just-committed `t` can serve exits at all: a `.link`

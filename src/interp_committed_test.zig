@@ -1233,11 +1233,11 @@ fn expectIndirectNeverStrikes(vm: *Vm, mode: TraceMode) !void {
         _ = try firedForward(vm, consumers[k % 3], t, e, k % 3);
         if (published) try testing.expect(ts.chargeResumeAttempt(t, e));
         try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
-        try testing.expectEqual(@as(u8, 0), t.exit_side_attempts[e]);
+        try testing.expectEqual(@as(u8, 0), t.exit_side_budget[e].attempts);
     }
     if (!published) return;
     ts.noteTakenExit(t, e, 1, .native_direct);
-    try testing.expectEqual(@as(u8, 1), t.exit_side_attempts[e]);
+    try testing.expectEqual(@as(u8, 1), t.exit_side_budget[e].attempts);
     try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
 }
 
@@ -1267,7 +1267,7 @@ fn expectIndirectRequestsBounded(vm: *Vm, mode: TraceMode) !void {
     for (0..@as(usize, ts.config.tryside) * 4) |_| {
         try testing.expect(ts.chargeResumeAttempt(t, e));
         if (t.exitSideAt(e) != .wanted) break;
-        if (!ts.requestExitSideRecording(t, e, proto, p, 0, false)) continue;
+        if (!ts.requestExitSideRecording(t, e, proto, p, 0)) continue;
         requests += 1;
         try testing.expect(!ts.isRecordGated(.{ .proto = proto, .pc = p, .proto_id = proto.id }));
         ts.clearPendingExitAnchor();
@@ -1279,6 +1279,39 @@ fn expectIndirectRequestsBounded(vm: *Vm, mode: TraceMode) !void {
 
 test "doc 89 round 18: an indirect firing's recording requests are bounded by the exit's attempts" {
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectIndirectRequestsBounded });
+}
+
+/// Doc 89 review round 18: a child recorded at another pc latches a wanted
+/// own-record exit's hot count done, so its direct firings' receipts return
+/// before the exit side and spend no attempt. Its recording requests are
+/// bounded all the same.
+fn expectLatchedDirectRequestsBounded(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+    const t = found.t;
+    const e = found.e;
+    t.exit_counts[e] = ts.config.hotexit - 1;
+    _ = try firedForward(vm, .direct, t, e, 0);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    t.exit_counts[e] = trace_mod.Trace.EXIT_COUNT_DONE;
+    const proto = t.code.anchor.proto;
+    const p = t.code.exitResumePc(e).?;
+    var requests: usize = 0;
+    for (0..@as(usize, ts.config.tryside) * 4) |_| {
+        ts.noteTakenExit(t, e, 1, .native_direct);
+        try testing.expectEqual(@as(u8, 0), t.exit_side_budget[e].attempts);
+        if (t.exitSideAt(e) != .wanted) break;
+        if (!ts.requestExitSideRecording(t, e, proto, p, 0)) continue;
+        requests += 1;
+        ts.clearPendingExitAnchor();
+    }
+    try testing.expectEqual(@as(usize, ts.config.tryside), requests);
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+}
+
+test "doc 89 round 18: a latched own-record exit's direct firings request a bounded number of recordings" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectLatchedDirectRequestsBounded });
 }
 
 /// Doc 89 review round 18: a wanted entry-replay exit gives up on its hot
@@ -1309,7 +1342,7 @@ fn expectLegacyRequestsBounded(vm: *Vm, mode: TraceMode) !void {
     var requests: usize = 0;
     for (0..@as(usize, ts.config.tryside) * 4) |_| {
         if (t.exitSideAt(e) != .wanted) break;
-        if (!ts.requestExitSideRecording(t, e, proto, found.p, 0, true)) continue;
+        if (!ts.requestExitSideRecording(t, e, proto, found.p, 0)) continue;
         requests += 1;
         ts.clearPendingExitAnchor();
     }
@@ -1904,7 +1937,7 @@ fn installRetire(vm: *Vm) !void {
             if (ts.exit_side_retire_revivals == revivals0) return error.TestNotRevived;
             retire_mark.?.revived = ts.exit_side_retire_revivals - revivals0;
             if (p.exitSideAt(e) != .none) return error.TestNotNone;
-            if (p.exit_counts[e] != 0 or p.exit_side_misses[e] != 0 or p.exit_side_attempts[e] != 0) return error.TestCountsKept;
+            if (p.exit_counts[e] != 0 or p.exit_side_misses[e] != 0 or p.exit_side_budget[e].attempts != 0 or p.exit_side_budget[e].requests != 0) return error.TestCountsKept;
             if (p.exit_side_entry[e] != trace_mod.Trace.NO_EXIT_SIDE_ENTRY) return error.TestEntryKept;
             if (p.side_children != retire_mark.?.side_children) return error.TestChildrenChanged;
             if (armedExitSide(ts, b) or exitSideEdgePromoted(ts, b)) return error.TestOrphanedArm;

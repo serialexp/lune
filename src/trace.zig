@@ -76,6 +76,7 @@ pub const TraceCode = trace_code.TraceCode;
 pub const TraceRecord = trace_record.TraceRecord;
 pub const Trace = TraceRecord;
 pub const EntryPatchState = trace_record.EntryPatchState;
+pub const ExitSideBudget = trace_record.ExitSideBudget;
 pub const EntryGuard = trace_code.EntryGuard;
 pub const LanePin = trace_code.LanePin;
 pub const InputKind = trace_code.InputKind;
@@ -5215,7 +5216,7 @@ pub const TraceState = struct {
         // Doc 56 Phase 3: the per-exit exit-side state, only for traces that
         // can use it. Fail-soft like `exit_counts`.
         // §4.8.3 R4: the miss counters come with it, (doc 64 step 3) the
-        // bound entries and (doc 89 §6.15) the attempt counters (all four
+        // bound entries and (doc 89 §6.15) the attempt and request counts (all four
         // or none).
         if (t.code.anyExitAttachable()) alloc: {
             const n = t.code.instrs.len;
@@ -5229,7 +5230,7 @@ pub const TraceState = struct {
                 self.gpa.free(misses);
                 break :alloc;
             };
-            const attempts = self.gpa.alloc(u8, n) catch {
+            const budgets = self.gpa.alloc(ExitSideBudget, n) catch {
                 self.gpa.free(sides);
                 self.gpa.free(misses);
                 self.gpa.free(entries);
@@ -5238,17 +5239,17 @@ pub const TraceState = struct {
             @memset(sides, .none);
             @memset(misses, 0);
             @memset(entries, Trace.NO_EXIT_SIDE_ENTRY);
-            @memset(attempts, 0);
+            @memset(budgets, .{});
             t.exit_side = sides;
             t.exit_side_misses = misses;
             t.exit_side_entry = entries;
-            t.exit_side_attempts = attempts;
+            t.exit_side_budget = budgets;
         }
         errdefer if (t.exit_side.len != 0) {
             self.gpa.free(t.exit_side);
             self.gpa.free(t.exit_side_misses);
             self.gpa.free(t.exit_side_entry);
-            self.gpa.free(t.exit_side_attempts);
+            self.gpa.free(t.exit_side_budget);
         };
         try self.registry.publish(t);
         if (t.code.isGlue()) {

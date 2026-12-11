@@ -8047,7 +8047,7 @@ pub const Vm = struct {
                 // and record nothing — tier-0 is no longer at `P`.
                 if (served != null or rpc != p) return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, rpc);
             }
-            if (ct.exitSideAt(ei) == .wanted and ts.requestExitSideRecording(ct, ei, proto, p, base, attempt)) {
+            if (ct.exitSideAt(ei) == .wanted and ts.requestExitSideRecording(ct, ei, proto, p, base)) {
                 if (mode == .fast) return .{ .switch_mode_at = p };
                 return .{ .resume_tier0 = p };
             }

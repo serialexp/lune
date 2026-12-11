@@ -29,6 +29,15 @@ pub const EntryPatchState = enum {
     suppressed_permanent,
 };
 
+/// One wanted exit's bounds on reaching a child (doc 89 §6.15 item 4 and
+/// review round 18), both capped at `tryside`.
+pub const ExitSideBudget = struct {
+    /// Firings the exit side was offered that bound no child.
+    attempts: u8 = 0,
+    /// Recordings the exit requested.
+    requests: u8 = 0,
+};
+
 /// A completed, cached trace: the recorded IR plus the entry/exit snapshots that
 /// connect it back to tier-0 register slots. The IR is immutable once
 /// committed; a trace leaves the cache only wholesale (`removeTrace` /
@@ -186,10 +195,13 @@ pub const TraceRecord = struct {
     /// adapter and did not bind a child. Such an exit heats on every route
     /// (a chain or burst reaches it as often as a direct run does), so its
     /// give-up counts attempts, not firings: at `tryside` it gives up.
+    /// Beside it (doc 89 review round 18), the recordings the exit has
+    /// requested (`trace_link.requestExitSideRecording`): at most `tryside`,
+    /// whatever charged or did not charge the firings that asked.
     /// Reset wherever `exit_counts` and `exit_side_misses` are (bind,
     /// give-up, revival). Allocated with `exit_side` (all four or none),
     /// indexed like it. Owned; freed in `destroy`; never serialized.
-    exit_side_attempts: []u8 = &.{},
+    exit_side_budget: []ExitSideBudget = &.{},
     /// Doc 64 §10 step 3: per exit, the entry pc of the child an ATTACHED
     /// exit is bound to (`exitSideTarget`'s `entry_pc`: `P` for a
     /// continuation, the header for a loop root behind the marker at `P`),
@@ -281,7 +293,7 @@ pub const TraceRecord = struct {
         if (self.exit_counts.len != 0) gpa.free(self.exit_counts); // hotexit counters
         if (self.exit_side.len != 0) gpa.free(self.exit_side);
         if (self.exit_side_misses.len != 0) gpa.free(self.exit_side_misses);
-        if (self.exit_side_attempts.len != 0) gpa.free(self.exit_side_attempts);
+        if (self.exit_side_budget.len != 0) gpa.free(self.exit_side_budget);
         if (self.exit_side_entry.len != 0) gpa.free(self.exit_side_entry);
         gpa.destroy(self);
     }
