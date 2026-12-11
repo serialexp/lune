@@ -3671,7 +3671,7 @@ traces bypass `tropt` and finalize's dedupe keeps the IR guards.
 | 2 | The tests pin the pick, not the handoff: add the native handover regression, a recorder-made link refusing a mismatching input on both tiers, and a hotter incompatible sibling under the fallback (Codex, medium) | Partly accepted: the hotter float sibling is added. The refusal before the body is parts 1b's and 2's tests. The handover regression is finding 1's open test |
 | 3 | Trace ids are a `u32` with no exhaustion check (Codex, low) | Accepted: `TraceRegistry.allocate` refuses with `error.OutOfMemory` once the counter reaches its maximum, so an id is never reused (aborted recordings consume ids without growing the id index, so the index does not bound them). Tested in `trace_registry.zig` |
 
-### Round 18 (2026-12-11, found writing increment 2's test list): review pending
+### Round 18 (2026-12-11, found writing increment 2's test list): Codex CHANGES REQUESTED; Antigravity unavailable
 
 Two of the list's tests could not pass on the tree as it stood. Both
 gaps are in machinery older than this doc that committed exits now lean
@@ -3687,3 +3687,13 @@ on, so they are deviations from docs 52 and 56 as written.
 The glue test "a decline at the motion permission runs no sibling
 search" relied on gap B to keep an exit unserved; it now sets
 `tryside = 1` to get one.
+
+Antigravity's quota is still exhausted (about 36 hours to its reset),
+so its review of this round and of round 17 is owed. Codex found A
+sound (a short normal `.committed` row only marks where the observed
+prefix ended; promotion still checks every prefix edge and revalidates
+before publishing) and B's other paths bounded.
+
+| # | Finding (reviewer) | Disposition |
+|---|---|---|
+| 1 | An indirect firing of an own-record exit whose adapter is published spends no attempt, yet its resume action can request a recording. With the gate strike gone, a recording that aborts there is retried on every visit, without bound (Codex, high) | Accepted: `requestExitSideRecording` charges the request itself when nothing else charged the firing, at most `tryside` of them, counted with the exit's direct attempts; the next gives the exit up. An indirect firing that requests nothing still never strikes. Test: "an indirect firing's recording requests are bounded by the exit's attempts". No board row moves |

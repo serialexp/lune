@@ -1245,6 +1245,42 @@ test "doc 89 §6.15 item 4: indirect firings never give a wanted own-record exit
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectIndirectNeverStrikes });
 }
 
+/// Doc 89 review round 18: with the exit's adapter published, an indirect
+/// firing's resume action spends no attempt, and an exit-side recording's
+/// abort strikes no gate. So each recording that action requests is the
+/// attempt: `tryside` requests, each dropped here as an abort drops it,
+/// and the next gives the exit up without asking.
+fn expectIndirectRequestsBounded(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+    const t = found.t;
+    const e = found.e;
+    t.exit_counts[e] = ts.config.hotexit - 1;
+    _ = try firedForward(vm, .direct, t, e, 0);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    try testing.expect(t.native.compiled.exitSidePublished(e));
+    const proto = t.code.anchor.proto;
+    const p = t.code.exitResumePc(e).?;
+    const giveups = ts.exit_side_giveups;
+    var requests: usize = 0;
+    for (0..@as(usize, ts.config.tryside) * 4) |_| {
+        try testing.expect(ts.chargeResumeAttempt(t, e));
+        if (t.exitSideAt(e) != .wanted) break;
+        if (!ts.requestExitSideRecording(t, e, proto, p, 0, false)) continue;
+        requests += 1;
+        try testing.expect(!ts.isRecordGated(.{ .proto = proto, .pc = p, .proto_id = proto.id }));
+        ts.clearPendingExitAnchor();
+    }
+    try testing.expectEqual(@as(usize, ts.config.tryside), requests);
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+    try testing.expectEqual(giveups + 1, ts.exit_side_giveups);
+}
+
+test "doc 89 round 18: an indirect firing's recording requests are bounded by the exit's attempts" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectIndirectRequestsBounded });
+}
+
 /// On the native leg a bound continuation refused its entry after its
 /// committed parent's own-record exit jumped into it, and the arm came
 /// down (`drainPendingExitSideDisarm`).

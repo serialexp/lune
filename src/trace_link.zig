@@ -726,6 +726,28 @@ pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
     return !spendExitSideAttempt(self, t, exit_instr);
 }
 
+/// Doc 89 review round 18 (Codex): the resume action's recording request
+/// for wanted exit `exit_instr` of `t` (`maybeArmExitSide`), charged when
+/// nothing else charged this firing. An indirect firing (`attempt` false)
+/// of an own-record exit whose adapter is published spends no attempt
+/// (`chargeResumeAttempt`), and the recording it asks for strikes no gate
+/// if it aborts, so the request itself is the attempt: at most `tryside`
+/// of them, counted with the exit's direct attempts, then the exit gives
+/// up. The count moves only when a request is made, so an indirect firing
+/// that asks for nothing still never strikes. False when no recording was
+/// requested.
+pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize, attempt: bool) bool {
+    const uncharged = !attempt and exit_instr < t.exit_side_attempts.len and
+        ownRecordExit(t, exit_instr) and adapterPublished(t, exit_instr);
+    if (uncharged and t.exit_side_attempts[exit_instr] >= self.config.tryside) {
+        giveUpWanted(self, t, exit_instr, t.exit_side_attempts[exit_instr]);
+        return false;
+    }
+    if (!maybeArmExitSide(self, t, exit_instr, proto, p, base)) return false;
+    if (uncharged) t.exit_side_attempts[exit_instr] +|= 1;
+    return true;
+}
+
 /// Advance wanted own-record exit `exit_instr`'s attempt count and give it
 /// up at `tryside`. True when it gave up.
 fn spendExitSideAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {

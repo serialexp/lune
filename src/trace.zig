@@ -3648,6 +3648,7 @@ pub const TraceState = struct {
     pub const ordinaryArmLive = trace_link_mod.ordinaryArmLive;
     pub const noteExitSideChain = trace_link_mod.noteExitSideChain;
     pub const chargeResumeAttempt = trace_link_mod.chargeResumeAttempt;
+    pub const requestExitSideRecording = trace_link_mod.requestExitSideRecording;
     pub const ownRecordExit = trace_link_mod.ownRecordExit;
     pub const exitSideChainOutcome = trace_link_mod.exitSideChainOutcome;
     pub const reviveExitSideAt = trace_link_mod.reviveExitSideAt;
