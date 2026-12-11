@@ -1152,11 +1152,11 @@ test "doc 33: max consecutive refusals are tracked but do not suppress selection
     try testing.expect(!state.isGated(refused.code.anchor));
 }
 
-test "doc 89 §6.15 item 8: a .link enters the most-hit sibling root its live state fits" {
+test "doc 89 §6.15 item 8: a .link runs the most-hit sibling root its live state fits, and none it does not" {
     // Sibling roots at one header: an int root with more hits and a float
     // one. A committed root checks its entry types only where its body
     // reaches them on tier 1a, so the untyped pick would run a float state
-    // through the int root. The `.link` resolution picks by contract.
+    // through the int root. The `.link`'s run pick goes by contract.
     var state = TraceState.init(testing.allocator);
     defer state.deinit();
     var code = [_]Instr{Instr.op0(.load_nil)};
@@ -1180,13 +1180,23 @@ test "doc 89 §6.15 item 8: a .link enters the most-hit sibling root its live st
     try testing.expectEqual(&int_root, state.findLoopTrace(&proto, 0).?); // the untyped pick
     regs.set(1, Value.int(3));
     try testing.expectEqual(&int_root, state.findFittingLoopTrace(&proto, 0, regs).?);
-    // No sibling fits: the untyped pick, as before.
+    // No sibling fits: no pick (the burst ends at the header and the
+    // dispatcher's typed walk takes over).
     regs.set(1, Value.nil());
+    try testing.expectEqual(@as(?*Trace, null), state.findFittingLoopTrace(&proto, 0, regs));
+    // Two fitting roots: the most-hit one; equal hits, the first in cache
+    // order (`findLoopTrace`'s tie rule).
+    var int_twin: Trace = .{ .code = .{ .anchor = anchor, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &int_guards }, .id = 3, .hit_count = 80 };
+    try state.registry.attach(&int_twin);
+    regs.set(1, Value.int(3));
+    try testing.expectEqual(&int_twin, state.findFittingLoopTrace(&proto, 0, regs).?);
+    int_twin.hit_count = 50;
     try testing.expectEqual(&int_root, state.findFittingLoopTrace(&proto, 0, regs).?);
-    // A lone root is the pick whatever the state.
+    // A lone root the state does not fit is no pick either.
     state.registry.detachAll();
     try state.registry.attach(&float_root);
-    regs.set(1, Value.int(3));
+    try testing.expectEqual(@as(?*Trace, null), state.findFittingLoopTrace(&proto, 0, regs));
+    regs.set(1, Value.float(1.5));
     try testing.expectEqual(&float_root, state.findFittingLoopTrace(&proto, 0, regs).?);
 }
 

@@ -1967,10 +1967,71 @@ fn expectSiblingLinkFits(vm: *Vm, mode: TraceMode) !void {
     }
     try testing.expectEqual(@as(usize, 2), roots);
     try testing.expect(links >= 2);
+    try expectLinkArmsStable(vm, mode);
+}
+
+/// Doc 89 §6.15 item 8 (round 14): every armed `.link_terminal` slot of a
+/// `.link` trace names the ARM pick, `linkArmRoot` (the root its close
+/// validated, while it lives), whichever funnel armed it and whatever
+/// state ran last (doc 17 §B4.7 D1′).
+fn expectLinkArmsStable(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    var checked: usize = 0;
+    for (ts.registry.native_physical.armedLinks()) |l| {
+        if (l.kind != .link_terminal) continue;
+        const parent = l.parent;
+        const term = parent.code.instrs[parent.code.instrs.len - 1];
+        if (term.op != .link or l.slot_index != parent.code.instrs.len - 1) continue;
+        const proto = if (parent.code.glue) |g| g.target_proto else parent.code.anchor.proto;
+        const want = ts.linkArmRoot(parent, proto, @intCast(term.aux)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(want.id, l.child.id);
+        checked += 1;
+    }
+    try testing.expect(checked > 0);
 }
 
 test "doc 89 §6.15 item 8: a .link at a header with sibling roots enters the root its state fits" {
     try expectProgramTuned(sibling_twin_src, "224992500.5\n", .{ .committed_exits = true, .inspect = expectSiblingLinkFits });
+}
+
+/// A continuation that never reads `s` passes it through, so the one
+/// recorded in the int phase also serves the float phase, and its arm
+/// stays the int root it was validated against. Every float pass then
+/// enters that root's prologue and refuses (1,021 native entries): the
+/// pass-through seam doc 89 §6.15's "The link carries its root's
+/// contract" removes. Pinned here: the output and the stable arms. It
+/// does not reach the native burst's call-A arm with RUN ≠ ARM (the
+/// refusal recovers through the replay path), so it does not
+/// discriminate that funnel.
+const pass_through_src =
+    \\local total = 0
+    \\for phase = 1, 3 do
+    \\  local s = 0
+    \\  if phase == 2 then
+    \\    s = 0.5
+    \\  end
+    \\  local cnt = 0
+    \\  for j = 1, 1000 do
+    \\    for i = 1, 50 do
+    \\      s = s + i
+    \\    end
+    \\    cnt = cnt + 1
+    \\  end
+    \\  total = total + s + cnt
+    \\end
+    \\print(total)
+;
+
+test "doc 89 §6.15 item 8 (round 14): a pass-through .link stays armed to the int root it validated" {
+    try expectProgramTuned(pass_through_src, "3828000.5\n", .{ .committed_exits = false, .inspect = expectLinkArmsStable });
+    try expectProgramTuned(pass_through_src, "3828000.5\n", .{ .committed_exits = true, .inspect = expectLinkArmsStable });
+}
+
+test "doc 89 §6.15 item 8 (round 14): entry-replay sibling roots keep each .link armed to its validated root" {
+    // Committed exits off: the roots are entry-replay, so the native burst
+    // runs them at the hop top and its scalar call-A path arms too.
+    try expectProgramTuned(sibling_twin_src, "224992500.5\n", .{ .committed_exits = false, .inspect = expectLinkArmsStable });
 }
 
 /// Doc 89 §6.15 item 8 (round 14, Codex's repro): one helper loop called

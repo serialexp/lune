@@ -2823,40 +2823,28 @@ pub const TraceState = struct {
 
     /// The root a `.link` at `(proto, pc)` RUNS with the live state `regs`:
     /// the highest-hit `.loop` root (ties in cache order, as `findLoopTrace`)
-    /// whose entry contract `regs` satisfies, or `findLoopTrace`'s pick when
-    /// none does. Sibling roots at one header (an int and a float
-    /// specialisation of one loop) each guard their own types, and a
-    /// committed root on tier 1a checks them only where the body reaches
-    /// them, so an untyped pick can run a float state through the int root's
-    /// prefix and out its exits into int-only children. Most link closes
-    /// validate their state against some root (`RecordingSession.link_root`);
-    /// the runtime state can still differ from the recorded one, so the run
-    /// picks again here. The fallback is not a fit: like doc 17 §B4.7 D1′'s
-    /// run pick it is "safe to attempt, never preferred" (the native prologue
-    /// refuses it; tier 1a bails at its first failing guard), and the tier-0
-    /// dispatcher would make the same untyped pick. A lone root skips the
-    /// check, so it runs only where it can change the answer. The ARM pick
-    /// is `linkArmRoot`, which never reads live state.
+    /// whose entry contract `regs` satisfies, or null when none does.
+    /// Sibling roots at one header (an int and a float specialisation of one
+    /// loop) each guard their own types, and a committed root on tier 1a
+    /// checks them only where the body reaches them, so a root the state
+    /// does not fit would run its prefix and leave through an exit into
+    /// children recorded for other types. Most link closes validate their
+    /// state against some root (`RecordingSession.link_root`), but the
+    /// runtime state can differ from the recorded one, so the run picks
+    /// again here, as the tier-0 dispatcher's loop walk does
+    /// (`matchesFingerprint`). On null the caller ends its burst at the
+    /// header and lets that walk enter a root or warm a new one. One pass;
+    /// a contract is read only for a root that would replace `best`. The
+    /// ARM pick is `linkArmRoot`, which never reads live state.
     pub fn findFittingLoopTrace(self: *const TraceState, proto: *const Proto, pc: u32, regs: RegWindow) ?*Trace {
-        const anchor: AnchorKey = .{ .proto = proto, .pc = pc, .proto_id = proto.id };
-        var any: ?*Trace = null;
-        var roots: usize = 0;
-        var it = self.registry.tracesAt(anchor);
-        while (it.next()) |t| {
-            if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
-            roots += 1;
-            if (any == null or t.hit_count > any.?.hit_count) any = t;
-        }
-        if (roots <= 1) return any;
         var best: ?*Trace = null;
-        it = self.registry.tracesAt(anchor);
+        var it = self.registry.tracesAt(.{ .proto = proto, .pc = pc, .proto_id = proto.id });
         while (it.next()) |t| {
             if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
-            // Only a root that would replace `best` needs its contract read.
             if (best != null and t.hit_count <= best.?.hit_count) continue;
-            if (trace_recorder_mod.entryGuardsMatch(t.code.entry_guards, regs)) best = t;
+            if (t.code.matchesFingerprint(regs)) best = t;
         }
-        return best orelse any;
+        return best;
     }
 
     /// The root a `.link` trace `link` ARMS its terminal slot to at

@@ -3360,7 +3360,15 @@ pub fn driveBurstCore(
                 // (`findFittingLoopTrace`). The `.link`'s arm keeps the root
                 // its close validated (`linkArmRoot`); a run that diverges
                 // from it leaves the slot alone (doc 17 §B4.7 D1′).
-                inner = self.findFittingLoopTrace(proto, inner_pc, regs) orelse break;
+                // No root at all: the zero-progress tail below, as before.
+                // Roots, but none the state fits: end the burst chargeless at
+                // the header (coherent there, as for a precise inner below)
+                // and let the dispatcher's typed walk enter one or warm a new
+                // specialisation; the seed is not to blame for the types.
+                inner = self.findFittingLoopTrace(proto, inner_pc, regs) orelse {
+                    if (self.findLoopTrace(proto, inner_pc) == null) break;
+                    return .{ .completed = linked_completed, .resume_pc = inner_pc };
+                };
             }
             // Doc 45 D6: a precise inner (whose exits restore mid-iteration
             // state) is never run here, and doc 89: neither is a committed
@@ -3692,14 +3700,23 @@ pub fn driveBurstCore(
             // `instrs.len - 1` (slots are indexed by IR instr index). Persisted via
             // `armNativeLink` (registers the P-E backlink so a retiring `inner`
             // resets the slot before its mcode is reused).
+            // Doc 89 §6.15 item 8 (round 14): the slot names the ARM pick, the
+            // root `current_link`'s close validated (`linkArmRoot`), not the
+            // `inner` this hop ran (the RUN pick, which follows the live
+            // state). A run that diverges from the arm leaves the slot alone
+            // (doc 17 §B4.7 D1′); arming the run pick flipped the slot between
+            // siblings as int and float states alternated.
             const arm_term = current_link.code.instrs[current_link.code.instrs.len - 1];
             if (tier == .native_only and safe_to_arm and
-                self.stubEnterable(inner, .linked, proto) and
                 arm_term.op == .link and @as(u32, @intCast(arm_term.aux)) == inner_pc)
             {
-                const slot: u32 = @intCast(current_link.code.instrs.len - 1);
-                if (self.armNativeLink(current_link, slot, inner, .link_terminal) catch false) {
-                    self.native_link_arms +|= 1;
+                if (self.linkArmRoot(current_link, proto, inner_pc)) |arm_root| {
+                    if (arm_root == inner and self.stubEnterable(inner, .linked, proto)) {
+                        const slot: u32 = @intCast(current_link.code.instrs.len - 1);
+                        if (self.armNativeLink(current_link, slot, inner, .link_terminal) catch false) {
+                            self.native_link_arms +|= 1;
+                        }
+                    }
                 }
             }
             // 2c-E site 1 (the REVERSE edge): arm `inner`'s loop-done slot →

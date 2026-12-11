@@ -121,6 +121,43 @@ test "driveChain ordinary_header: chains to a same-anchor sibling" {
     gpa.destroy(trace_b);
 }
 
+test "doc 89 §6.15 item 8 (round 14): a burst whose state fits no root at the header ends there without charging its seed" {
+    // A `.link` seed at pc 2 names the header at pc 5, which holds an int
+    // root only; the state carries a float. The hop top's run pick
+    // (`findFittingLoopTrace`) finds nothing: the burst resumes tier-0 at
+    // the header for the dispatcher's typed walk, and the seed is not
+    // struck for the types (the zero-progress tail would charge it).
+    // With no root at the header at all, the tail runs as before.
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    const nil_op = Instr.op0(.load_nil);
+    const code = [_]Instr{ nil_op, nil_op, nil_op, nil_op, nil_op, nil_op, nil_op, nil_op };
+    const proto = Proto{ .code = &code, .name = "nofit", .num_registers = 1 };
+    var link_tail = [_]IrInstr{.{ .op = .link, .aux = 5 }};
+    var loop_tail = [_]IrInstr{.{ .op = .loop }};
+    var int_guards = [_]trace.EntryGuard{.{ .slot = 0, .ty = .int }};
+    var seed: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id }, .instrs = &link_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 1 };
+    var int_root: Trace = .{ .code = .{ .anchor = .{ .proto = &proto, .pc = 5, .proto_id = proto.id }, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &int_guards }, .id = 2, .hit_count = 9 };
+    try state.registry.attach(&seed);
+    try state.registry.attach(&int_root);
+    defer state.registry.detachAll();
+
+    var regs = [_]Value{Value.float(0.5)};
+    var tr_regs = TestRegs{ .regs = &regs };
+    const no_fit = state.runLinkedBurst(&seed, .{ .completed = 0, .exit_instr = 0 }, false, undefined, .ir, .ordinary_header, &proto, tr_regs.view(), false);
+    try testing.expectEqual(@as(usize, 0), no_fit.completed);
+    try testing.expectEqual(@as(?u32, 5), no_fit.resume_pc);
+    try testing.expect(!state.penalty.contains(seed.code.anchor));
+
+    // No root at the header: the zero-progress tail charges the seed.
+    try testing.expect(state.registry.detach(&int_root));
+    const no_root = state.runLinkedBurst(&seed, .{ .completed = 0, .exit_instr = 0 }, false, undefined, .ir, .ordinary_header, &proto, tr_regs.view(), false);
+    try testing.expectEqual(@as(usize, 0), no_root.completed);
+    try testing.expectEqual(@as(?u32, 5), no_root.resume_pc);
+    try testing.expect(state.penalty.contains(seed.code.anchor));
+}
+
 test "driveChain (doc 44 D1): a head-anchored trace never chains — kind check fires before the sentinel becomes a walk pc" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);
