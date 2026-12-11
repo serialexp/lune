@@ -927,10 +927,15 @@ its old contract, so no trace ever mixes the two.
     (§6.15 part 1 "As built"). `pass.lua` 1,021 → 36 native entries.
     Test: "a pass-through .link carries its root's contract", committed
     exits on only.
-  - [ ] The committed-exits-off leg of that test. An entry-replay
-    loop-done continuation never gets a typed twin, because
-    `maybeArmContinuation` refuses when `hasTrace(key)`. Needs its own
-    design and review ("part 6").
+  - [ ] **Defer — the committed-exits-off leg of that test ("part
+    6").** An entry-replay loop-done continuation never gets a typed
+    twin, because `maybeArmContinuation` refuses when `hasTrace(key)`.
+    Not built (Claude, 2026-12-11, Rule Z-7): the gap is speed only
+    (the off leg re-enters through the dispatcher, whose pick reads the
+    fingerprint), it exists only with the switch off, and Phase 11
+    deletes entry replay and the switch. A typed twin for entry-replay
+    continuations would be new machinery inside the mode being removed.
+    Closes with Phase 11.
   - [x] Part 1b, the second copy of the root's tag checks on a native
     `.link` hop (2026-12-11, round 15): proven stubs, the need list and
     the arm funnel (§6.15 part 1b "As built"). Board −0.346% against
@@ -940,10 +945,15 @@ its old contract, so no trace ever mixes the two.
   - [ ] Part 1b's remaining tests: a three-page proven chain and a
     promoted cycle of proven links (§6.15 part 1b "As built": the
     harness's tiering does not form the CLI's shape).
-  - [ ] exit_pressure +1.91% and while_shortcircuit_probe +0.70%
-    against 8bdb6fe, from part 1's contract checks on dispatcher
-    entries (every exit_pressure arm is proven). Parts 2–5 change those
-    entries; measure again after them.
+  - [ ] exit_pressure and while_shortcircuit_probe against 8bdb6fe.
+    +1.91% and +0.70% after part 1b, from part 1's contract checks on
+    dispatcher entries (every exit_pressure arm is proven). Measured
+    again after part 5: +1.60% and +0.74%, with loop_ring_16 +0.18%,
+    globals_script +0.13% and sieve_int +0.13% also over the ±0.1%
+    per-row budget (geomean −0.132%). The contract transfer is 0.09% of
+    `wide_contract`; what is left on exit_pressure is region topology
+    rebuilds (TODO.md, about half its instructions), which sibling
+    roots multiply. Closes with that TODO.
   - [x] Part 2, tier 1a refusing before the body (2026-12-11):
     `driveChain`'s candidates and call B check the entry contract after
     seeding and flushing; the walk flushes once and continues past a
@@ -3637,7 +3647,7 @@ contract check on the unshifted window and the prologue's skips sound.
 | 5 | Tests: a rowless silent contract miss must reach its sibling; a held decline must not search (Codex, Antigravity) | Accepted: both added and mutation-checked. The pending-row form of the held decline is still untested (TODO.md) |
 | 6 | Second pass: "a sibling with the same pops gets the same verdict" holds only for the universal part (Codex, minor) | Accepted: reworded as policy |
 
-### Round 17 (2026-12-11, §6.15 part 5 as built): Codex CHANGES REQUESTED; Antigravity unavailable
+### Round 17 (2026-12-11, §6.15 part 5 as built): Codex CHANGES REQUESTED, then APPROVE (ebe760e); Antigravity unavailable
 
 Antigravity's quota was exhausted (resets in about 38 hours), so this
 round has one reviewer; its review is owed. Codex reviewed 2b6829a in a
