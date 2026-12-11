@@ -2788,8 +2788,11 @@ confirmation (§12, rows 9–14), the second and third in later passes
    a `prologue_fail` result only, and `noteGluePrologueDecline` reads
    it first and re-derives only the walls that follow from frame
    state. The remainder and the pin run after the contract has read
-   the state; they still report motion held, because a type sibling
-   with the same pops meets the same verdict. The `frame_ctl` check on
+   the state; they still report motion held, and skipping the search
+   after them is policy, not proof: the remainder depends on the
+   glue's push count and the pin on the individual trace, so a sibling
+   could in principle pass. Only the universal part guarantees every
+   sibling declines. The `frame_ctl` check on
    `reg_top_pending` and `final_cut` is gone: `glue_ok` latches 0
    under either, so the flag covers them. Finalize's dedupe is one
    bit per `EntryGuardType` per window slot instead of a scan of the
@@ -3572,7 +3575,7 @@ missed consumer of a slot's target, and agreed that dropping the
 | 8 | One skippable-slot predicate for `lower` and `factbuild` (Antigravity, nit) | Accepted: `boundary.entrySkippable` |
 | 9 | "Leaves the slab untouched" is too strong; another walk candidate may fit (Codex, Antigravity, minor/nit) | Accepted: reworded |
 
-### Round 16 (2026-12-11, §6.15 part 4 as built): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED
+### Round 16 (2026-12-11, §6.15 part 4 as built): Codex CHANGES REQUESTED, Antigravity CHANGES REQUESTED; second pass both APPROVE
 
 Both reviewed commit fa28ee7. Both found the wall's order, the
 contract check on the unshifted window and the prologue's skips sound.
@@ -3584,3 +3587,4 @@ contract check on the unshifted window and the prologue's skips sound.
 | 3 | Finalize's dedupe is quadratic in the entry guards (Codex, minor) | Accepted: a per-slot bitmask |
 | 4 | The `frame_ctl` check on `reg_top_pending` / `final_cut` cannot fire (Antigravity, low) | Accepted: removed |
 | 5 | Tests: a rowless silent contract miss must reach its sibling; a held decline must not search (Codex, Antigravity) | Accepted: both added and mutation-checked. The pending-row form of the held decline is still untested (TODO.md) |
+| 6 | Second pass: "a sibling with the same pops gets the same verdict" holds only for the universal part (Codex, minor) | Accepted: reworded as policy |

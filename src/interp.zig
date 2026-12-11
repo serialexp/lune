@@ -10806,9 +10806,10 @@ pub const Vm = struct {
     /// (the decline appended a row, and the burst's consumers have moved
     /// on). The rest are re-derived in the wall's order: depth, the per-pop
     /// walk, the entry contract, then the remaining walls. Returns whether
-    /// the wall was the motion permission: a type sibling with the same pops
-    /// gets the same verdict, so the caller's sibling search has nothing to
-    /// find.
+    /// the wall was the motion permission, after which the caller runs no
+    /// sibling search: at the universal part every sibling gets the same
+    /// verdict, and after the shape-specific part or the unicode pin the
+    /// skip is policy.
     noinline fn noteGluePrologueDecline(self: *Vm, gct: *trace.Trace, result: trace_exec.ExecResult) bool {
         const gm = if (gct.code.glue) |*g| g else return false;
         const gd = &self.trace.glue_stats.declines;
