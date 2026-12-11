@@ -14,6 +14,33 @@ apart; it needs an end-to-end silent ring that reaches a 1R1C glue with
 ledger rows pending (doc 87 Phase 4), asserting the ledger and frames
 the burst leaves.
 
+## Recurrence promotion loses to a burst that runs on past the region (noted 2026-12-11)
+
+Doc 89 review round 18, finding C. `tryRecurrencePromotion` takes a
+ledger as evidence only when every non-final row is a member of one
+region. A nest reached through an outer continuation produces such
+bursts only until that continuation binds; after it, the burst carries
+on through the outer traces and its shape never qualifies. The streak
+needs four identical bursts, so whether the nest's cycle goes silent is
+a race between the streak and the outer bind. Scratch repro (inner trip
+count 1, then 3 after 400 rounds, 900 rounds): committed exits 7.5M
+instructions against 5.99M with them off, the streak reaching 3 of 4
+before the shape changed to ten rows. Both modes have the race; which
+side wins differs. Wanted: evidence taken from the region's span of a
+longer burst, not only from a burst that is nothing else.
+
+## A continuation cannot start on a set_index into a growing table (noted 2026-12-11)
+
+Doc 89 review round 18, finding D. A continuation whose first
+instruction is `out[r] = sum` while `out` is still being appended to
+aborts with `nyi_opcode` at IR length 0 (phase Q's `f3`, anchor pc 28;
+globals_script's `reap:10`). The loop root's own body records the same
+store through `astore_append`. Since round 18 an exit-side recording
+retries on each firing, so such an exit spends its four `tryside`
+attempts back to back, gives up, and waits for the older routes:
+globals_script +1.23% instructions. Wanted: the reason the store is
+NYI at a continuation's start, and the append path there.
+
 ## The burst's call B page after a sibling-continuation handover has no regression test (noted 2026-12-11)
 
 Doc 89 review round 17 (Codex): `driveBurstCore`'s three

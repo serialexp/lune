@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18.
 Owner: Bart + agents
-Last updated: 2026-12-11 (link contract part 5 landed: the hop top trusts a recorded root; budget measured)
+Last updated: 2026-12-11 (round 18: a committed terminal is recurrence evidence; exit-side recordings leave the record gate alone)
 
 ## Implementation status
 
@@ -910,6 +910,14 @@ its old contract, so no trace ever mixes the two.
   each fusion attributed to its edge. (`expectProgressBinds`'s native
   leg landed with the sibling-root fix, Done.) Round 13 closes when both
   reviewers approve the list.
+  Landed so far (round 18): the promoted silent cycle through the new
+  edge (42447b5, `expectCommittedNestSilent`) and a continuation's
+  "loop again" exit recording and binding at the raw header (61d981b,
+  `expectLoopAgainExitServed`). Both needed a runtime fix first (§12
+  Round 18). Still open: the raw-header root entry, the native chain
+  consumer, numeric `for` state equivalence, the rest of the route
+  list, the opposite-polarity sibling, the helper loop through glue,
+  mixed chains.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -3662,3 +3670,20 @@ traces bypass `tropt` and finalize's dedupe keeps the IR guards.
 | 1 | The three in-burst `.run_inner_from` arms replace `current_link` without refreshing `snt`; after a `C1 → I → C2` span and a scalar loop-done, call B runs `C1`'s page and the replay panics on the seed check. Present before this commit (Codex, high) | Accepted: call B resolves the page from the current driver, the one place it is entered. A Safe-build witness found no program in the corpus that reaches it, so there is no regression test (TODO.md) |
 | 2 | The tests pin the pick, not the handoff: add the native handover regression, a recorder-made link refusing a mismatching input on both tiers, and a hotter incompatible sibling under the fallback (Codex, medium) | Partly accepted: the hotter float sibling is added. The refusal before the body is parts 1b's and 2's tests. The handover regression is finding 1's open test |
 | 3 | Trace ids are a `u32` with no exhaustion check (Codex, low) | Accepted: `TraceRegistry.allocate` refuses with `error.OutOfMemory` once the counter reaches its maximum, so an id is never reused (aborted recordings consume ids without growing the id index, so the index does not bound them). Tested in `trace_registry.zig` |
+
+### Round 18 (2026-12-11, found writing increment 2's test list): review pending
+
+Two of the list's tests could not pass on the tree as it stood. Both
+gaps are in machinery older than this doc that committed exits now lean
+on, so they are deviations from docs 52 and 56 as written.
+
+| # | Finding | Disposition |
+|---|---|---|
+| A | Doc 52's recurrence funnel (`tryRecurrencePromotion`) took a burst as evidence only when it ended in a `.deopt` row with reason `.normal`. A committed burst ends in a `.committed` row, whose reason is the exit's own, so a nest whose inner loop-done is committed never went silent | Fixed (42447b5): a `.committed` terminal with outcome `.normal` is a natural end. `bench/loop_nest_seq.lua` 447.9M → 344.0M instructions (entry replay: 345.9M); board geomean +0.061%, exit_pressure +0.30% the largest row |
+| B | A wanted exit's recording request was refused while the record gate barred its resume pc. A root recording that aborts at an inner `for_prep` strikes that header, and the cooldown counts tier-0 back-edges, which stop under native code: the exit spent its `tryside` attempts on refusals and gave up for good | Fixed (61d981b): exit-side requests answer to the dispatch gate only, and an exit-side recording's abort strikes no gate (LuaJIT: `trace_abort` penalizes `J->parent == 0` only). The second half was found by phase Q's link-peel test: with the strikes left in, four back-to-back aborts barred the routes that take an exit over after it gives up. records_script −20.44%, globals_script +1.23%, geomean −0.327% |
+| C | Recurrence evidence needs every non-final row to be a region member, so a burst that carries on past the region through other traces never qualifies. Whether a nest goes silent depends on its streak of four completing before the outer continuation binds | Open, TODO.md. Doc 52 behaviour in both modes |
+| D | A continuation whose first instruction is a `set_index` on a table still growing aborts at IR length 0 (`f3` in phase Q's test, `reap:10` in globals_script). With B each such exit now spends its four attempts back to back before the older routes take it over | Open, TODO.md: globals_script's +1.23% |
+
+The glue test "a decline at the motion permission runs no sibling
+search" relied on gap B to keep an exit unserved; it now sets
+`tryside = 1` to get one.
