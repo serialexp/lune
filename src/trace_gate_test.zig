@@ -24,6 +24,7 @@ const OpCode = bytecode.OpCode;
 const table_mod = @import("table.zig");
 const arr = @import("array.zig");
 const testing = std.testing;
+const trace_recorder = @import("trace_recorder.zig");
 
 const AnchorKey = trace.AnchorKey;
 const ExitKey = trace.ExitKey;
@@ -1187,6 +1188,73 @@ test "doc 89 §6.15 item 8: a .link enters the most-hit sibling root its live st
     try state.registry.attach(&float_root);
     regs.set(1, Value.int(3));
     try testing.expectEqual(&float_root, state.findFittingLoopTrace(&proto, 0, regs).?);
+}
+
+test "doc 89 §6.15 item 8 (round 14): a .link arms to the root its close validated while it lives" {
+    // The ARM pick never reads live state: it is the recorded root
+    // (`TraceCode.link_root`) even when a sibling has more hits, and the
+    // cache's untyped pick once that root is gone or names no root here.
+    var state = TraceState.init(testing.allocator);
+    defer state.deinit();
+    var code = [_]Instr{ Instr.op0(.load_nil), Instr.op0(.load_nil) };
+    const proto = Proto{ .code = &code, .name = "arm", .num_registers = 2 };
+    const header: AnchorKey = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+    const elsewhere: AnchorKey = .{ .proto = &proto, .pc = 1, .proto_id = proto.id };
+    var loop_tail = [_]IrInstr{.{ .op = .loop }};
+    var link_tail = [_]IrInstr{.{ .op = .link }};
+    var int_root: Trace = .{ .code = .{ .anchor = header, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 1, .hit_count = 50 };
+    var float_root: Trace = .{ .code = .{ .anchor = header, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 2, .hit_count = 5 };
+    // A loop root at another header: a recorded id that resolves to it is
+    // not a root of this header.
+    var other_root: Trace = .{ .code = .{ .anchor = elsewhere, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 3, .hit_count = 500 };
+    var link: Trace = .{ .code = .{ .anchor = elsewhere, .instrs = &link_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .link_root = 2 }, .id = 4 };
+    try state.registry.attach(&int_root);
+    try state.registry.attach(&float_root);
+    try state.registry.attach(&other_root);
+    try state.registry.attach(&link);
+    defer state.registry.detachAll();
+
+    try testing.expectEqual(&float_root, state.linkArmRoot(&link, &proto, 0).?);
+    link.code.link_root = null;
+    try testing.expectEqual(&int_root, state.linkArmRoot(&link, &proto, 0).?);
+    link.code.link_root = 3;
+    try testing.expectEqual(&int_root, state.linkArmRoot(&link, &proto, 0).?);
+    // The recorded root retired: the untyped pick.
+    link.code.link_root = 2;
+    try testing.expect(state.registry.detach(&float_root));
+    try testing.expectEqual(&int_root, state.linkArmRoot(&link, &proto, 0).?);
+}
+
+test "doc 89 §6.15 item 8: collectInnerRoots keeps the most-hit loop roots, ties in cache order, up to the cap" {
+    var state = TraceState.init(testing.allocator);
+    defer state.deinit();
+    var code = [_]Instr{Instr.op0(.load_nil)};
+    const proto = Proto{ .code = &code, .name = "roots", .num_registers = 1 };
+    const header: AnchorKey = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+    var loop_tail = [_]IrInstr{.{ .op = .loop }};
+    var link_tail = [_]IrInstr{.{ .op = .link }};
+    const max = trace_recorder.RecordingSession.max_inner_roots;
+    // Two more roots than the cap, and a `.link` trace at the header that is
+    // no root. Hits in cache order: 3, 7, 7, 1, 9, 3, 0, 5, 7, 2.
+    const hits = [_]u64{ 3, 7, 7, 1, 9, 3, 0, 5, 7, 2 };
+    comptime std.debug.assert(hits.len == max + 2);
+    var roots: [hits.len]Trace = undefined;
+    for (&roots, hits, 0..) |*t, h, i| {
+        t.* = .{ .code = .{ .anchor = header, .instrs = &loop_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = @intCast(i + 1), .hit_count = h };
+    }
+    var not_root: Trace = .{ .code = .{ .anchor = header, .instrs = &link_tail, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} }, .id = 50, .hit_count = 1000 };
+    try state.registry.attach(&roots[0]);
+    try state.registry.attach(&not_root);
+    for (roots[1..]) |*t| try state.registry.attach(t);
+    defer state.registry.detachAll();
+
+    var ctx: trace_recorder.RecordingSession.InstructionContext = .{};
+    state.collectInnerRoots(&proto, 0, &ctx);
+    // Most hits first, ties in cache order; the two least-hit (ids 7 and
+    // 4, hits 0 and 1) are left out.
+    const want = [_]u32{ 5, 2, 3, 9, 8, 1, 6, 10 };
+    try testing.expectEqual(@as(usize, max), ctx.innerRoots().len);
+    for (ctx.innerRoots(), want) |r, id| try testing.expectEqual(id, r.id);
 }
 
 test "doc 33: a body entry resets the refusal streak" {

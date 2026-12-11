@@ -2556,22 +2556,21 @@ pub fn replayLedgerFrom(
                     // 2c-E site 4 (arming convergence, `.link` edition): mirror
                     // site 3's terminal loop-done arm — a terminal `.link` means
                     // this C→I edge was NOT fused, so arm it now and the next
-                    // occurrence dispatches natively. Resolve the inner by the
-                    // SAME pick the hop top re-resolution uses — the root the
-                    // state that crossed the `.link` fits (`findFittingLoopTrace`;
-                    // the untyped `findLoopTrace` only for a replay without a
-                    // register window) — so the armed target is the sibling
-                    // selection would choose; every
+                    // occurrence dispatches natively. The ARM pick is the root
+                    // the close validated (`linkArmRoot`, doc 89 §6.15 item 8
+                    // round 14), a pure function of the code and the cache: an
+                    // arm keyed on whichever state crossed the `.link` flips
+                    // the slot between sibling roots as int and float states
+                    // alternate. The hop top's RUN pick stays the root the live
+                    // state fits (`findFittingLoopTrace`), and a run target
+                    // that diverges from the armed one leaves the slot alone
+                    // (doc 17 §B4.7 D1′). Every
                     // shape/eligibility gate lives in the fail-closed helper. On a
                     // forced yield the slot is already armed and the identical
                     // re-arm SHORT-CIRCUITS at the `armNativeLink` funnel (B-3d.1
                     // R6, doc 17 §B3.18): no slot mutation, and — decisive since
                     // B-3b — no demotion of a promoted set that owns this exit.
-                    const inner_pick = if (regs) |rw|
-                        self.findFittingLoopTrace(proto, owner_inner_pc, rw)
-                    else
-                        self.findLoopTrace(proto, owner_inner_pc);
-                    if (inner_pick) |pick| self.armLinkTerminal(owner, pick, safe_to_arm);
+                    if (self.linkArmRoot(owner, proto, owner_inner_pc)) |pick| self.armLinkTerminal(owner, pick, safe_to_arm);
                     resume_pc.* = owner_inner_pc;
                     return .{ .run_inner_from = owner };
                 }
@@ -3357,8 +3356,10 @@ pub fn driveBurstCore(
                 if (!isInnerLoopRoot(inner, proto, inner_pc))
                     @panic("driveChain: fused final trace is not the expected inner root");
             } else {
-                // The root the live state fits, as the `.link` arm below
-                // picks it (`findFittingLoopTrace`).
+                // RUN pick: the root the live state fits
+                // (`findFittingLoopTrace`). The `.link`'s arm keeps the root
+                // its close validated (`linkArmRoot`); a run that diverges
+                // from it leaves the slot alone (doc 17 §B4.7 D1′).
                 inner = self.findFittingLoopTrace(proto, inner_pc, regs) orelse break;
             }
             // Doc 45 D6: a precise inner (whose exits restore mid-iteration

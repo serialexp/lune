@@ -2821,19 +2821,22 @@ pub const TraceState = struct {
         return best;
     }
 
-    /// The root a `.link` at `(proto, pc)` enters with the live state `regs`:
+    /// The root a `.link` at `(proto, pc)` RUNS with the live state `regs`:
     /// the highest-hit `.loop` root (ties in cache order, as `findLoopTrace`)
     /// whose entry contract `regs` satisfies, or `findLoopTrace`'s pick when
     /// none does. Sibling roots at one header (an int and a float
     /// specialisation of one loop) each guard their own types, and a
     /// committed root on tier 1a checks them only where the body reaches
     /// them, so an untyped pick can run a float state through the int root's
-    /// prefix and out its exits into int-only children. The recorder closes
-    /// a `.link` only when some root fits (`RecordingSession.linkableInnerRoot`);
-    /// this is the runtime half of that contract, and the native prologue
-    /// enforces the same one. The types only choose among siblings: a lone
-    /// root, or siblings none of which fits, get the untyped pick, so the
-    /// check runs only where it can change the answer.
+    /// prefix and out its exits into int-only children. Most link closes
+    /// validate their state against some root (`RecordingSession.link_root`);
+    /// the runtime state can still differ from the recorded one, so the run
+    /// picks again here. The fallback is not a fit: like doc 17 §B4.7 D1′'s
+    /// run pick it is "safe to attempt, never preferred" (the native prologue
+    /// refuses it; tier 1a bails at its first failing guard), and the tier-0
+    /// dispatcher would make the same untyped pick. A lone root skips the
+    /// check, so it runs only where it can change the answer. The ARM pick
+    /// is `linkArmRoot`, which never reads live state.
     pub fn findFittingLoopTrace(self: *const TraceState, proto: *const Proto, pc: u32, regs: RegWindow) ?*Trace {
         const anchor: AnchorKey = .{ .proto = proto, .pc = pc, .proto_id = proto.id };
         var any: ?*Trace = null;
@@ -2854,6 +2857,21 @@ pub const TraceState = struct {
             if (trace_recorder_mod.entryGuardsMatch(t.code.entry_guards, regs)) best = t;
         }
         return best orelse any;
+    }
+
+    /// The root a `.link` trace `link` ARMS its terminal slot to at
+    /// `(proto, pc)`: the root its close validated (`TraceCode.link_root`,
+    /// LuaJIT's `T->link`) while that root lives at this header, else
+    /// `findLoopTrace`'s untyped pick. A pure function of the code and the
+    /// cache, never of the state that happened to exit, so re-arming the
+    /// same link short-circuits instead of flipping between siblings
+    /// (doc 17 §B4.7 D1′: the arm pick is stable; `findFittingLoopTrace`
+    /// is the run pick).
+    pub fn linkArmRoot(self: *const TraceState, link: *const Trace, proto: *const Proto, pc: u32) ?*Trace {
+        if (link.code.link_root) |id| {
+            if (self.traceById(id)) |t| if (isInnerLoopRoot(t, proto, pc)) return t;
+        }
+        return self.findLoopTrace(proto, pc);
     }
 
     /// Highest-hit cached `.link` trace at `(proto, pc)` — i.e. a continuation
@@ -3511,7 +3529,6 @@ pub const TraceState = struct {
     pub const reviveExitSideAt = trace_link_mod.reviveExitSideAt;
     pub const exitSideTarget = trace_link_mod.exitSideTarget;
     pub const setExitSideEntry = trace_link_mod.setExitSideEntry;
-    pub const exitSideRoot = trace_link_mod.exitSideRoot;
     pub const exitSideRootServes = trace_link_mod.exitSideRootServes;
     pub const drainPendingExitSideDisarm = trace_link_mod.drainPendingExitSideDisarm;
     pub const maybeArmExitSide = trace_link_mod.maybeArmExitSide;
@@ -4357,7 +4374,7 @@ pub const TraceState = struct {
     /// (the order `findLoopTrace` picks its one root by), and past
     /// `max_inner_roots` the least-hit ones left out. Runs once per recorded
     /// loop instruction, allocation-free.
-    fn collectInnerRoots(self: *const TraceState, proto: *const Proto, pc: u32, ctx: *RecordingSession.InstructionContext) void {
+    pub fn collectInnerRoots(self: *const TraceState, proto: *const Proto, pc: u32, ctx: *RecordingSession.InstructionContext) void {
         const max = RecordingSession.max_inner_roots;
         var hits: [max]u64 = undefined;
         var n: usize = 0;
@@ -4373,7 +4390,7 @@ pub const TraceState = struct {
                 ctx.inner_roots[j] = ctx.inner_roots[j - 1];
             }
             hits[i] = t.hit_count;
-            ctx.inner_roots[i] = .{ .guards = t.code.entry_guards, .peeled = t.code.peeled };
+            ctx.inner_roots[i] = .{ .id = t.id, .guards = t.code.entry_guards, .peeled = t.code.peeled };
             n = @min(n + 1, max);
         }
         ctx.inner_root_count = @intCast(n);

@@ -389,6 +389,9 @@ pub const PendingLinkClose = struct {
     /// the inner root's `Trace.code.entry_guards`: a collection between the
     /// peel's instructions can retire that trace (doc 61 §7.1 item 4).
     contract: []const trace_code.EntryGuard,
+    /// The id of the root `contract` was copied from: the `.link` close it
+    /// validates records it (`RecordingSession.link_root`).
+    root_id: u32,
 
     // --- Rewind state: saved at peel entry so that a mid-body abort can
     //     truncate back and emit the immediate `.link` close instead. ---
@@ -750,12 +753,13 @@ pub const RecordingSession = struct {
         /// `linkableInnerRoot`.
         ///
         /// An anchor can hold several sibling roots (an int and a float
-        /// specialisation of one loop), and the runtime enters whichever
-        /// fits the live types: an unarmed `.link` goes through the
-        /// dispatcher's selection, and its arm names the root that ran. So a
-        /// link may close into any root that fits, not only the most-hit one
-        /// (doc 89 §6.15 item 8: a float continuation of an int-first loop
-        /// otherwise unrolled to `loop_unroll`, and its exit gave up).
+        /// specialisation of one loop). A `.link` runs whichever root the
+        /// live types fit (`TraceState.findFittingLoopTrace`) and arms its
+        /// slot to the root its close validated (`link_root`,
+        /// `TraceState.linkArmRoot`). So a link may close into any root
+        /// that fits, not only the most-hit one (doc 89 §6.15 item 8: a
+        /// float continuation of an int-first loop otherwise unrolled to
+        /// `loop_unroll`, and its exit gave up).
         inner_roots: [max_inner_roots]InnerRoot = undefined,
         inner_root_count: u8 = 0,
         /// Set per `.call` instruction: the anchor proto already has a head
@@ -785,6 +789,9 @@ pub const RecordingSession = struct {
     };
     /// One loop root an `InstructionContext` names (`inner_roots`).
     pub const InnerRoot = struct {
+        /// The root's trace id: a `.link` this root validates records it
+        /// (`RecordingSession.link_root`).
+        id: u32,
         guards: []const trace_code.EntryGuard,
         /// Doc 56 Phase 3: a link close at a back-edge refuses a PEELED root:
         /// its entry guards are its run-once iteration's types (doc 56 review
@@ -897,6 +904,14 @@ pub const RecordingSession = struct {
     /// back-edge of a loop containing the anchor (`linkKindAt`). Meaningless
     /// while `link_target == null`; reset alongside it.
     link_kind: trace_ir.LinkKind = .inner_root,
+    /// The root a `.link` close validated its state against
+    /// (`InstructionContext.inner_roots`), by trace id; commit writes it to
+    /// `TraceCode.link_root`, which the `.link`'s arm targets while that root
+    /// lives (LuaJIT's `T->link`). Null when the close validated against no
+    /// root (a `for_prep` close whose state fits none and promotes toward
+    /// none, a peel rewind's re-close). Meaningless while `link_target ==
+    /// null`; reset alongside it.
+    link_root: ?u32 = null,
     /// Doc 87 Phase 1: Shape A cross-frame glue recording state. Seeded by
     /// `startGlueRecording` before instruction 0; `returned_to_caller` flips at
     /// the depth-0 `ret`; `glue_meta` is stamped at the `.link` close for
@@ -1387,6 +1402,10 @@ pub const RecordingSession = struct {
         self.setReg(a, rfirst);
         self.setReg(a + 3, rfirst);
         self.link_target = plc.inner_anchor_pc;
+        // The peel was opened because the first-trip state fit no root, and
+        // this re-close validates none: it names no root, so the arm falls
+        // back to the cache's pick (`TraceState.linkArmRoot`).
+        self.link_root = null;
         self.pending_link_provenance = .{ .link_terminal = .{
             .path = pathFromFrames(&self.frames, self.inline_depth),
             .inline_depth = self.inline_depth,
@@ -5502,34 +5521,35 @@ pub const RecordingSession = struct {
 
     /// A root at this instruction's loop header that a `.link` (or a glue
     /// close) at a back-edge may enter: not peeled, with entry guards
-    /// `entry` satisfies. Any sibling root will do; the runtime enters the
-    /// one that fits (`InstructionContext.inner_roots`).
-    fn linkableInnerRoot(self: *const RecordingSession, entry: anytype) bool {
+    /// `entry` satisfies, the most-hit such one. Any sibling root will do
+    /// (`InstructionContext.inner_roots`); the close records the one it
+    /// validated (`link_root`).
+    fn linkableInnerRoot(self: *const RecordingSession, entry: anytype) ?InnerRoot {
         for (self.context.innerRoots()) |r| {
-            if (!r.peeled and entryGuardsMatch(r.guards, entry)) return true;
+            if (!r.peeled and entryGuardsMatch(r.guards, entry)) return r;
         }
-        return false;
+        return null;
     }
 
-    /// Whether some root at the header, peeled or not, takes `entry` (a
-    /// `for_prep` enters at the loop's first trip, which is what a peeled
-    /// root's entry guards describe).
-    fn anyInnerRootFits(self: *const RecordingSession, entry: anytype) bool {
+    /// The most-hit root at the header, peeled or not, that takes `entry`
+    /// (a `for_prep` enters at the loop's first trip, which is what a
+    /// peeled root's entry guards describe), or null when none does.
+    fn anyInnerRootFits(self: *const RecordingSession, entry: anytype) ?InnerRoot {
         for (self.context.innerRoots()) |r| {
-            if (entryGuardsMatch(r.guards, entry)) return true;
+            if (entryGuardsMatch(r.guards, entry)) return r;
         }
-        return false;
+        return null;
     }
 
-    /// Doc 47 increment A: the entry guards a peel promotes toward at a
-    /// `for_prep` — the most-hit root whose mismatch with `entry` is
-    /// promotable — or null when some root already takes `entry` (the
-    /// `for_prep` links at once) or promotion reaches none.
-    fn peelContract(self: *const RecordingSession, entry: anytype) ?[]const trace_code.EntryGuard {
-        var promotable: ?[]const trace_code.EntryGuard = null;
+    /// Doc 47 increment A: the root a peel promotes toward at a `for_prep`
+    /// — the most-hit root whose mismatch with `entry` is promotable — or
+    /// null when some root already takes `entry` (the `for_prep` links at
+    /// once) or promotion reaches none.
+    fn peelContract(self: *const RecordingSession, entry: anytype) ?InnerRoot {
+        var promotable: ?InnerRoot = null;
         for (self.context.innerRoots()) |r| {
             if (entryGuardsMatch(r.guards, entry)) return null;
-            if (promotable == null and entryGuardsMismatchPromotable(r.guards, entry)) promotable = r.guards;
+            if (promotable == null and entryGuardsMismatchPromotable(r.guards, entry)) promotable = r;
         }
         return promotable;
     }
@@ -5812,12 +5832,13 @@ pub const RecordingSession = struct {
         // Doc 87 Phase 1/5b (kR0C): a `.glue` recording back in an ancestor
         // frame that reaches a traced numeric `for`'s back-edge closes as
         // `.glue_pop` directly into that ancestor loop root.
-        if (within and self.kind == .glue and self.glue_pops_used > 0 and
-            self.inline_depth == 0 and !self.precise and self.linkableInnerRoot(entry))
-        {
+        const glue_pop_root = if (within and self.kind == .glue and self.glue_pops_used > 0 and
+            self.inline_depth == 0 and !self.precise) self.linkableInnerRoot(entry) else null;
+        if (glue_pop_root) |root| {
             const ancestor_proto = self.glue_avail_pops[self.glue_pops_used - 1].parent_proto;
             const gm = self.buildGlueMeta(ancestor_proto) orelse return self.abort(.cross_frame);
             self.link_target = target;
+            self.link_root = root.id;
             self.link_kind = .glue_pop;
             self.glue_meta = gm;
             self.pending_link_provenance = .{ .link_terminal = .{
@@ -5829,11 +5850,11 @@ pub const RecordingSession = struct {
             self.close_requested = true;
             return;
         }
-        if (within and self.pending_link_close == null and (self.kind == .continuation or self.kind == .side) and
-            self.inline_depth == 0 and !self.precise and target != self.anchor.pc and
-            self.linkableInnerRoot(entry))
-        {
+        const side_root = if (within and self.pending_link_close == null and (self.kind == .continuation or self.kind == .side) and
+            self.inline_depth == 0 and !self.precise and target != self.anchor.pc) self.linkableInnerRoot(entry) else null;
+        if (side_root) |root| {
             self.link_target = target;
+            self.link_root = root.id;
             self.link_kind = self.linkKindAt(self.anchor.proto, target);
             self.pending_link_provenance = .{ .link_terminal = .{
                 .path = pathFromFrames(&self.frames, self.inline_depth),
@@ -5878,6 +5899,7 @@ pub const RecordingSession = struct {
                         // was already emitted above, and the stepped
                         // index/loop-var are published.
                         self.link_target = plc.inner_anchor_pc;
+                        self.link_root = plc.root_id;
                         self.pending_link_provenance = .{
                             .link_terminal = .{
                                 .path = pathFromFrames(&self.frames, self.inline_depth),
@@ -6075,7 +6097,8 @@ pub const RecordingSession = struct {
         // mismatch is promotable only when none does (`peelContract`).
         if (!self.precise and self.pending_link_close == null) {
             const entry: ForEntryView = .{ .regs = regs, .a = a, .next = arith.forFirstIndex(vinit, vstep) };
-            if (self.peelContract(entry)) |inner_guards| {
+            if (self.peelContract(entry)) |toward| {
+                const inner_guards = toward.guards;
                 // Promotable int→float mismatch: record the entry test (like
                 // zero-trip / inline_depth>0) and peel one inner iteration.
                 // Save rewind state BEFORE emitting any IR so that a mid-body
@@ -6102,6 +6125,7 @@ pub const RecordingSession = struct {
                     .inner_anchor_pc = inner_anchor,
                     .for_loop_pc = fl_pc,
                     .contract = contract,
+                    .root_id = toward.id,
                     .ir_rewind_len = rewind_ir,
                     .entry_slots_rewind_len = rewind_es,
                     .for_prep_slot = a,
@@ -6146,7 +6170,10 @@ pub const RecordingSession = struct {
         // op), and `inline_depth == 0` here (the guard at the top of this fn aborts any
         // inlined `for_prep`), so the path prefix is empty. Set together with
         // `link_target` so the commit-time ⇔ invariant holds by construction.
+        // The root the first-trip state fits names the arm's target; a close
+        // whose state fits none (and promotes toward none) names no root.
         self.link_target = inner_anchor;
+        self.link_root = if (self.anyInnerRootFits(ForEntryView{ .regs = regs, .a = a, .next = arith.forFirstIndex(vinit, vstep) })) |root| root.id else null;
         self.pending_link_provenance = .{ .link_terminal = .{
             .path = pathFromFrames(&self.frames, self.inline_depth),
             .inline_depth = self.inline_depth,
@@ -6240,11 +6267,12 @@ pub const RecordingSession = struct {
         if (@as(i64, @intCast(fl_pc)) + 1 + proto.code[fl_pc].aux != @as(i64, @intCast(inner_anchor)))
             return self.abort(.nyi_opcode);
         const entry: ForEntryView = .{ .regs = regs, .a = a, .next = arith.forFirstIndex(vinit, vstep) };
-        if (!self.anyInnerRootFits(entry)) return self.abort(.type_instability);
+        const root = self.anyInnerRootFits(entry) orelse return self.abort(.type_instability);
         const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, true);
         self.setReg(a, rfirst);
         self.setReg(a + 3, rfirst);
         self.link_target = inner_anchor;
+        self.link_root = root.id;
         self.link_kind = if (gm.push_count > 0) .glue_call else .glue_pop;
         self.glue_meta = gm;
         self.pending_link_provenance = .{ .link_terminal = .{
@@ -6276,9 +6304,10 @@ pub const RecordingSession = struct {
     /// caller (`inline_depth == 0`, `1R0C`) or a called helper (`inline_depth == 1`,
     /// `1R1C`). Returns true if the recording closed.
     fn tryGlueCloseAtLoop(self: *RecordingSession, proto: *const Proto, target: u32, entry_view: anytype) !bool {
-        if (!self.linkableInnerRoot(entry_view)) return false;
+        const root = self.linkableInnerRoot(entry_view) orelse return false;
         const gm = self.buildGlueMeta(proto) orelse return false;
         self.link_target = target;
+        self.link_root = root.id;
         self.link_kind = if (gm.push_count > 0) .glue_call else .glue_pop;
         self.glue_meta = gm;
         self.pending_link_provenance = .{ .link_terminal = .{
@@ -6415,11 +6444,12 @@ pub const RecordingSession = struct {
         // trip). Otherwise keep recording into the loop, as with no root.
         // Any sibling root at the header that fits will do
         // (`linkableInnerRoot`).
-        if (!self.linkableInnerRoot(regs)) return self.noteLoopIteration();
+        const root = self.linkableInnerRoot(regs) orelse return self.noteLoopIteration();
         // Close with a `.link` terminal to the inner while root. The φ writeback
         // in `commit()` ensures all modified slots are flushed; unmodified slots
         // remain coherent in the physical register file.
         self.link_target = target;
+        self.link_root = root.id;
         self.link_kind = self.linkKindAt(proto, target);
         self.pending_link_provenance = .{ .link_terminal = .{
             .path = pathFromFrames(&self.frames, self.inline_depth),
@@ -11113,6 +11143,7 @@ pub const RecordingSession = struct {
         self.multret_top = null; // doc 27 §3a: never inherit a stale shadow
         self.link_target = null;
         self.link_kind = .inner_root;
+        self.link_root = null;
         self.glue_avail_pop_count = 0;
         self.glue_reserved_shift = 0;
         self.glue_pops_used = 0;
@@ -11457,7 +11488,7 @@ test "doc 58 B2 review: a continuation links into a while root only under its en
         // A continuation anchored past the loop (the post-loop pc).
         try session.reset(testing.allocator, .{ .proto = &proto, .pc = 5, .proto_id = proto.id }, 2);
         session.kind = .continuation;
-        session.context.inner_roots[0] = .{ .guards = &guards, .peeled = cs.peeled };
+        session.context.inner_roots[0] = .{ .id = 1, .guards = &guards, .peeled = cs.peeled };
         session.context.inner_root_count = 1;
         regs.set(1, cs.slot1);
         try session.recLoopLink(marker, regs, &proto, header);
@@ -11483,21 +11514,22 @@ test "doc 89 §6.15 item 8: a link closes into any sibling root the live state f
     const int_guards = [_]trace_code.EntryGuard{.{ .slot = 1, .ty = .int }};
     const float_guards = [_]trace_code.EntryGuard{.{ .slot = 1, .ty = .float }};
     const R = RecordingSession.InnerRoot;
-    const int_root: R = .{ .guards = &int_guards, .peeled = false };
-    const both = [_]R{ int_root, .{ .guards = &float_guards, .peeled = false } };
-    const float_peeled = [_]R{ int_root, .{ .guards = &float_guards, .peeled = true } };
+    const int_root: R = .{ .id = 1, .guards = &int_guards, .peeled = false };
+    const both = [_]R{ int_root, .{ .id = 2, .guards = &float_guards, .peeled = false } };
+    const float_peeled = [_]R{ int_root, .{ .id = 2, .guards = &float_guards, .peeled = true } };
     const int_only = [_]R{int_root};
 
     var tags = [_]u8{ 0, 0 };
     var payloads = [_]u64{ 0, 0 };
     const regs = RegWindow.of(&tags, &payloads);
 
-    const Case = struct { roots: []const R, slot1: Value, links: bool };
+    // `root`: the id the close records (`link_root`), the arm's target.
+    const Case = struct { roots: []const R, slot1: Value, links: bool, root: ?u32 };
     const cases = [_]Case{
-        .{ .roots = &both, .slot1 = Value.float(0.5), .links = true }, // the second sibling
-        .{ .roots = &both, .slot1 = Value.int(8), .links = true }, // the most-hit one
-        .{ .roots = &float_peeled, .slot1 = Value.float(0.5), .links = false }, // only a peeled one fits
-        .{ .roots = &int_only, .slot1 = Value.float(0.5), .links = false }, // none fits
+        .{ .roots = &both, .slot1 = Value.float(0.5), .links = true, .root = 2 }, // the second sibling
+        .{ .roots = &both, .slot1 = Value.int(8), .links = true, .root = 1 }, // the most-hit one
+        .{ .roots = &float_peeled, .slot1 = Value.float(0.5), .links = false, .root = null }, // only a peeled one fits
+        .{ .roots = &int_only, .slot1 = Value.float(0.5), .links = false, .root = null }, // none fits
     };
     for (cases) |cs| {
         var session: RecordingSession = .{};
@@ -11510,8 +11542,48 @@ test "doc 89 §6.15 item 8: a link closes into any sibling root the live state f
         try session.recLoopLink(marker, regs, &proto, header);
         try testing.expectEqual(cs.links, session.close_requested);
         try testing.expectEqual(if (cs.links) @as(?u32, header) else null, session.link_target);
+        try testing.expectEqual(cs.root, session.link_root);
         // No link: the loop goes round, one unrolled iteration.
         try testing.expectEqual(@as(u8, if (cs.links) 0 else 1), session.loop_iterations);
+    }
+}
+
+test "doc 89 §6.15 item 8 (round 14): a for_prep peels only when no sibling root takes its first trip" {
+    // `peelContract`: a sibling that takes the state means the `for_prep`
+    // links at once (null), even when the most-hit root would promote; with
+    // none, the peel promotes toward the most-hit promotable root and the
+    // close it validates records that root's id.
+    const testing = std.testing;
+    const int_guards = [_]trace_code.EntryGuard{.{ .slot = 1, .ty = .int }};
+    const float_guards = [_]trace_code.EntryGuard{.{ .slot = 1, .ty = .float }};
+    const str_guards = [_]trace_code.EntryGuard{.{ .slot = 1, .ty = .string }};
+    const R = RecordingSession.InnerRoot;
+    const float_root: R = .{ .id = 1, .guards = &float_guards, .peeled = false };
+    const int_root: R = .{ .id = 2, .guards = &int_guards, .peeled = false };
+    const str_root: R = .{ .id = 3, .guards = &str_guards, .peeled = false };
+
+    var tags = [_]u8{ 0, 0 };
+    var payloads = [_]u64{ 0, 0 };
+    const regs = RegWindow.of(&tags, &payloads);
+
+    const Case = struct { roots: []const R, slot1: Value, toward: ?u32 };
+    const cases = [_]Case{
+        // The most-hit float root would promote an int, but the int sibling
+        // takes it: no peel.
+        .{ .roots = &.{ float_root, int_root }, .slot1 = Value.int(3), .toward = null },
+        .{ .roots = &.{ float_root, int_root }, .slot1 = Value.float(0.5), .toward = null },
+        // No sibling takes the int: promote toward the float root, past a
+        // root no promotion reaches.
+        .{ .roots = &.{ str_root, float_root }, .slot1 = Value.int(3), .toward = 1 },
+        .{ .roots = &.{str_root}, .slot1 = Value.int(3), .toward = null },
+    };
+    for (cases) |cs| {
+        var session: RecordingSession = .{};
+        for (cs.roots, 0..) |r, i| session.context.inner_roots[i] = r;
+        session.context.inner_root_count = @intCast(cs.roots.len);
+        regs.set(1, cs.slot1);
+        const got = session.peelContract(regs);
+        try testing.expectEqual(cs.toward, if (got) |r| r.id else null);
     }
 }
 
@@ -11545,7 +11617,7 @@ test "doc 56 G6-Q1(a): a side recording links into a for root at its back-edge, 
         defer session.deinit(testing.allocator);
         try session.reset(testing.allocator, .{ .proto = &proto, .pc = 6, .proto_id = proto.id }, 5);
         session.kind = cs.kind;
-        session.context.inner_roots[0] = .{ .guards = &.{}, .peeled = false };
+        session.context.inner_roots[0] = .{ .id = 1, .guards = &.{}, .peeled = false };
         session.context.inner_root_count = 1;
         // `pc` is the post-increment cursor, as in `recordInstr`.
         try session.recForLoop(g6_for_loop, regs, 6);

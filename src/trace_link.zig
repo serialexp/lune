@@ -994,12 +994,19 @@ fn markerHeaderAt(proto: *const Proto, pc: u32) ?u32 {
     return bytecode.loopHeaderOf(proto.code[pc], pc);
 }
 
-/// Doc 64 §10 step 3: the loop root that serves exit `exit_instr` of
-/// `parent` behind the `.loop` marker at its resume pc, or (doc 89 Phase
-/// 8) anchored at the resume pc itself, if any. The same pick as
-/// `nextTraceExcluding`: most hits, then lowest id. A `.link`
-/// continuation at the resume pc is the chain's to run, not a root.
-pub fn exitSideRoot(self: *const TraceState, parent: *const Trace, exit_instr: u32) ?*Trace {
+/// Doc 64 §10 step 3 (3b with 3a's runtime path): a routed firing of exit
+/// `exit_instr` of `parent`, materialized at its resume pc `P`, finds a
+/// loop root behind the `.loop` marker at `P`, or (doc 89 Phase 8)
+/// anchored at `P` itself, whose entry types the slab already satisfies.
+/// Among such roots the pick is `nextTraceExcluding`'s: most hits, then
+/// lowest id. Every sibling at the header is a candidate (doc 89 §6.15
+/// item 8, round 14): the most-hit one not fitting does not mean none
+/// does. The root is offered BEFORE any continuation at `P` (Codex, doc 64
+/// §9): a composite at `P` can mutate the slab before a later candidate
+/// runs. A `.link` continuation at `P` is the chain's to run, not a root.
+/// Null when no root fits; the caller then walks the continuations at `P`
+/// as before.
+pub fn exitSideRootServes(self: *const TraceState, parent: *const Trace, exit_instr: u32, regs: RegWindow) ?*Trace {
     const proto = parent.code.anchor.proto;
     const p = parent.code.exitResumePc(exit_instr) orelse return null;
     const h = markerHeaderAt(proto, p) orelse p;
@@ -1007,26 +1014,14 @@ pub fn exitSideRoot(self: *const TraceState, parent: *const Trace, exit_instr: u
     var it = self.registry.tracesAt(.{ .proto = proto, .pc = h, .proto_id = proto.id });
     while (it.next()) |t| {
         if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
-        if (exitSideTarget(parent, exit_instr, t) == null) continue;
         if (best) |b| {
             if (t.hit_count < b.hit_count or (t.hit_count == b.hit_count and t.id > b.id)) continue;
         }
+        if (exitSideTarget(parent, exit_instr, t) == null) continue;
+        if (!trace_recorder.entryGuardsMatch(t.code.entry_guards, regs)) continue;
         best = t;
     }
     return best;
-}
-
-/// Doc 64 §10 step 3 (3b with 3a's runtime path): a routed firing of exit
-/// `exit_instr` of `parent`, materialized at its resume pc `P`, finds a
-/// loop root behind the marker at `P` whose entry types the slab already
-/// satisfies. The root is offered BEFORE any continuation at `P` (Codex,
-/// doc 64 §9): a composite at `P` can mutate the slab before a later
-/// candidate runs. Null when there is no such root; the caller then walks
-/// the continuations at `P` as before.
-pub fn exitSideRootServes(self: *const TraceState, parent: *const Trace, exit_instr: u32, regs: RegWindow) ?*Trace {
-    const root = self.exitSideRoot(parent, exit_instr) orelse return null;
-    if (!trace_recorder.entryGuardsMatch(root.code.entry_guards, regs)) return null;
-    return root;
 }
 
 /// Doc 64 §10 step 2: how an exit-side chain at `P` ended.
@@ -3430,6 +3425,10 @@ pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) v
     if (link_ins.op != .link) return;
     const target_pc: u32 = @intCast(link_ins.aux);
     const target_proto = gm.target_proto;
+    // Doc 89 §6.15 item 8 (round 14): the root the glue's close validated
+    // (`TraceCode.link_root`) when it is eligible, else the most-hit
+    // eligible one. Arming stays a pure function of the code and the cache.
+    var recorded: ?*Trace = null;
     var best: ?*Trace = null;
     var best_hits: u64 = 0;
     var it = self.registry.tracesAt(.{ .proto = target_proto, .pc = target_pc, .proto_id = target_proto.id });
@@ -3445,12 +3444,13 @@ pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) v
         if (!nt.linked_loop_done_ok or nt.linked_entry == null) continue;
         const ent = self.stubEnterability(t, .linked, target_proto);
         if (ent != .ok and ent != .no_episode) continue;
+        if (glue.code.link_root == t.id) recorded = t;
         if (best == null or t.hit_count > best_hits) {
             best = t;
             best_hits = t.hit_count;
         }
     }
-    const target = best orelse return;
+    const target = recorded orelse best orelse return;
     for (self.registry.native_physical.armedLinks()) |l| {
         if (l.parent == glue and l.slot_index == slot and l.child == target and l.kind == .link_terminal) return;
     }

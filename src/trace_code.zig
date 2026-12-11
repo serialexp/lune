@@ -598,6 +598,14 @@ pub const TraceCode = struct {
     /// test left mid-trip carries `GuardRole.loop_test_copy`
     /// (`isLoopTestCopy`).
     instunrolled: u8 = 0,
+    /// Doc 89 §6.15 item 8 (round 14): the id of the sibling `.loop` root a
+    /// `.link` close validated its live state against (LuaJIT's `T->link`).
+    /// The link's ARM pick is this root while it lives
+    /// (`TraceState.linkArmRoot`), so arming is a pure function of the code
+    /// and the cache, never of whichever state happened to exit. Null when
+    /// the close validated no root (a peel rewind, a `for_prep` close whose
+    /// first trip fits none) and on every non-`.link` trace.
+    link_root: ?u32 = null,
     /// A numeric `for` root's visible variable entered bound to its index
     /// (`RecordingSession.bindEntry`): at every entry the two slots hold the
     /// same value. Native code keeps them in one home when the body also

@@ -10747,7 +10747,9 @@ pub const Vm = struct {
             .link_terminal => {
                 const target_pc: u32 = @intCast(last_owner.code.instrs[last.exit].aux);
                 if (last.outcome != .yielded and safe_to_arm) {
-                    if (ts.nextTraceExcluding(last_owner.code.anchor.proto, target_pc, &.{})) |inner| {
+                    // The root the `.link`'s close validated (`linkArmRoot`,
+                    // doc 89 §6.15 item 8 round 14): a stable arm pick.
+                    if (ts.linkArmRoot(last_owner, last_owner.code.anchor.proto, target_pc)) |inner| {
                         ts.armLinkTerminal(last_owner, inner, safe_to_arm);
                     }
                 }

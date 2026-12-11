@@ -1973,6 +1973,66 @@ test "doc 89 §6.15 item 8: a .link at a header with sibling roots enters the ro
     try expectProgramTuned(sibling_twin_src, "224992500.5\n", .{ .committed_exits = true, .inspect = expectSiblingLinkFits });
 }
 
+/// Doc 89 §6.15 item 8 (round 14, Codex's repro): one helper loop called
+/// through `.glue` in int, float, then int phases. Each phase's glue close
+/// validates the sibling root its state fits and records it
+/// (`TraceCode.link_root`), and the glue's terminal arms to that root
+/// (`armGlueTerminalLink`). An untyped arm (the most-hit root) sent the
+/// float phase's glue into the int root, whose prologue refused every call:
+/// 1,025 native entries against 40.
+fn expectGlueArmsRecordedRoot(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    var glues: usize = 0;
+    var int_armed = false;
+    var float_armed = false;
+    for (ts.registry.cache.items) |g| {
+        if (!g.code.isGlue()) continue;
+        glues += 1;
+        const want = g.code.link_root orelse return error.TestUnexpectedResult;
+        const slot: u32 = @intCast(g.code.instrs.len - 1);
+        var armed: ?*const trace_mod.Trace = null;
+        for (ts.registry.native_physical.armedLinks()) |l| {
+            if (l.parent == g and l.slot_index == slot and l.kind == .link_terminal) armed = l.child;
+        }
+        const child = armed orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(want, child.id);
+        for (child.code.entry_guards) |eg| switch (eg.ty) {
+            .int => int_armed = true,
+            .float => float_armed = true,
+            else => {},
+        };
+    }
+    try testing.expect(glues >= 2);
+    try testing.expect(int_armed and float_armed);
+    // A refusing arm costs a native entry per call (1,000 per phase); the
+    // fitting arms run each phase from one entry.
+    try testing.expect(ts.native_entries < 200);
+}
+
+test "doc 89 §6.15 item 8: a glue arms the sibling root its close validated" {
+    try expectProgramTuned(
+        \\local function f(x)
+        \\  local s = x
+        \\  for i = 1, 64 do
+        \\    s = s + x
+        \\  end
+        \\  return 1
+        \\end
+        \\local t = 0
+        \\for i = 1, 1000 do
+        \\  t = t + f(i)
+        \\end
+        \\for i = 1, 1000 do
+        \\  t = t + f(i + 0.5)
+        \\end
+        \\for i = 1, 1000 do
+        \\  t = t + f(i)
+        \\end
+        \\print(t)
+    , "3000\n", .{ .committed_exits = true, .inspect = expectGlueArmsRecordedRoot });
+}
+
 /// Doc 89 §6.15 item 8: a committed continuation that runs part of the
 /// iteration and leaves through its own later exit served the exit it was
 /// chained from (`committed_progress`). Pass 2's float root chains its
@@ -2012,6 +2072,18 @@ fn expectProgressBinds(vm: *Vm, mode: TraceMode) !void {
             if (native) {
                 try testing.expect(at_p == 1 or at_p == 2);
                 if (at_p == 2) twinned += 1;
+                // The exit's armed server takes the root's types: every
+                // slot both contracts guard agrees (`s` is the root's
+                // int or float, `c` int in both), so the float root's
+                // exit is served by its float twin, not the int server.
+                var armed: ?*const trace_mod.Trace = null;
+                for (ts.registry.native_physical.armedLinks()) |l| {
+                    if (l.parent == t and l.slot_index == e) armed = l.child;
+                }
+                const child = armed orelse return error.TestUnexpectedResult;
+                for (child.code.entry_guards) |cg| for (t.code.entry_guards) |pg| {
+                    if (cg.slot == pg.slot) try testing.expectEqual(pg.ty, cg.ty);
+                };
             } else try testing.expectEqual(@as(usize, 1), at_p);
             bound += 1;
         }
