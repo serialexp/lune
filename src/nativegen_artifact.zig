@@ -970,6 +970,19 @@ pub const CompiledTrace = struct {
         return self.runWithLinkedLoopDone(regs, true, null, .{}, false);
     }
 
+    /// Doc 89 §6.15 part 1b: run the page entered through one of its stubs
+    /// (`ordinary_entry`, `ordinary_proven_entry`, ...) instead of its body
+    /// entry, as an arm's jump enters it. The stub sets the mode itself.
+    /// Production pages only: a stub needs the shared trampoline's frame.
+    /// Tests use it to pin what each entry checks.
+    pub fn runFromStub(self: CompiledTrace, regs: RegWindow, stub: usize) trace_exec.ExecResult {
+        var result: NativeResult = undefined;
+        initResult(&result, false, .{}, false);
+        const f: *const TrampolineFn = @ptrFromInt(self.trampoline_entry.?);
+        f(regs.tags, regs.payloads, &result, @ptrFromInt(stub));
+        return self.decodeResult(&result, null, false);
+    }
+
     /// 2.3c-2b (doc 17): like `run` (ordinary mode, `linked_loop_done = 0`) but ALSO
     /// decodes the native per-transition ledger into `ledger_out[0..ledger_len]`, so
     /// `runLinkedBurst` replays each fused `C→I` hop the terminal-only scalar fields

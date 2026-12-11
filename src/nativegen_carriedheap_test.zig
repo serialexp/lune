@@ -872,6 +872,93 @@ test "nativegen(doc22 B-ii): SEED_CAPACITY_DECLINE — and any out-of-grammar re
     try testing.expectEqual(@as(usize, 0), rg.completed);
 }
 
+test "nativegen(doc 89 §6.15 part 1b): a proven entry skips only the skippable checks; the seed, its declines and the rest still run" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena = nativegen.McodeArena.init(gpa);
+    defer arena.deinit();
+
+    const kt = try table.Table.create(gpa);
+    defer kt.destroy(gpa);
+    try kt.set(gpa, Value.int(99), Value.int(7));
+
+    var consts = [_]Value{ Value.int(99), Value.int(1) };
+    var full: [SEEDED_RUN_LEN]I = undefined;
+    seededRunIr(&full);
+    var es = [_]u16{};
+    var ins = [_]trace.InputSeed{
+        .{ .kind = .hash_cell, .source = 0, .slot = 4, .table_reg = 0, .expected_count = 1 },
+    };
+    // A production page reads the anchor's register count: slots 0..3 are
+    // skippable, slot 4 is the seed's.
+    var code = [_]@import("bytecode.zig").Instr{@import("bytecode.zig").Instr.op0(.halt)};
+    var proto = @import("bytecode.zig").Proto{ .code = &code, .name = "p1b-seeded", .id = 910, .num_registers = 5 };
+    const tr = Trace{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .instrs = &full, .consts = &consts, .entry_slots = &es, .entry_guards = &.{}, .inputs = &ins };
+    var ct = nativegen.compileInto(gpa, &arena, &tr, 0, &env_seed_ctx, null) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    try testing.expect(ct.seed_plan.isActive(0));
+    const proven = ct.ordinary_proven_entry orelse return error.NoProvenStub;
+    try testing.expect(ct.linked_proven_entry != null);
+    // The need list names only skippable slots.
+    for (ct.facts.?.need()) |f| try testing.expect(f.a < 4);
+
+    const n = 5;
+    var tags: [n]u8 = undefined;
+    var pays: [n]u64 = undefined;
+    const cell = kt.fieldPtr(Value.int(99)).?;
+    const Leg = struct {
+        fn reset(t: *[n]u8, p: *[n]u64, ktab: *table.Table, i: Value) void {
+            const init = [n]Value{ Value.heap(&ktab.header), i, Value.int(4), Value.int(0), Value.int(0) };
+            for (init, 0..) |v, k| {
+                t[k] = @intFromEnum(v.tag);
+                p[k] = v.payload.bits;
+            }
+        }
+    };
+
+    // A state the checks accept: the proven entry seeds once and runs the
+    // loop exactly as the checked entry does.
+    Leg.reset(&tags, &pays, kt, Value.int(0));
+    seed_env = .{ .tags = &tags, .pays = &pays, .slot = 4, .cell_bits = @intFromPtr(cell) };
+    const checked_ok = ct.run(RegWindow.of(&tags, &pays));
+    const checked_acc = pays[3];
+    Leg.reset(&tags, &pays, kt, Value.int(0));
+    seed_env = .{ .tags = &tags, .pays = &pays, .slot = 4, .cell_bits = @intFromPtr(cell) };
+    const proven_ok = ct.runFromStub(RegWindow.of(&tags, &pays), proven);
+    try testing.expectEqual(@as(usize, 1), seed_env.calls);
+    try testing.expectEqual(checked_ok.completed, proven_ok.completed);
+    try testing.expectEqual(@as(usize, 4), proven_ok.completed);
+    try testing.expectEqual(checked_acc, pays[3]);
+
+    // A skippable slot of the wrong type: the checked entry refuses before
+    // the seed (the deliberate refusal priority: no seed call, even when
+    // the seed would decline too); the proven entry skipped that check,
+    // so it seeds and reaches the body, whose loop guard exits.
+    for ([_]u64{ trace.NativeSeedCtx.SEED_OK, trace.NativeSeedCtx.SEED_HASH_DECLINE, trace.NativeSeedCtx.SEED_CAPACITY_DECLINE }) |ret| {
+        Leg.reset(&tags, &pays, kt, Value.float(1.5));
+        seed_env = .{ .tags = &tags, .pays = &pays, .slot = 4, .cell_bits = @intFromPtr(cell), .ret = ret };
+        const r = ct.run(RegWindow.of(&tags, &pays));
+        try testing.expectEqual(trace_exec.ExitReason.prologue_fail, r.exit_reason);
+        try testing.expectEqual(@as(usize, 0), seed_env.calls);
+    }
+    Leg.reset(&tags, &pays, kt, Value.float(1.5));
+    seed_env = .{ .tags = &tags, .pays = &pays, .slot = 4, .cell_bits = @intFromPtr(cell) };
+    const skipped = ct.runFromStub(RegWindow.of(&tags, &pays), proven);
+    try testing.expectEqual(@as(usize, 1), seed_env.calls);
+    try testing.expectEqual(trace_exec.ExitReason.normal, skipped.exit_reason);
+    try testing.expectEqual(@as(usize, 0), skipped.completed);
+
+    // The seed's declines still end a proven entry, before the body.
+    inline for (.{ .{ trace.NativeSeedCtx.SEED_HASH_DECLINE, trace_exec.ExitReason.seed_hash_decline }, .{ trace.NativeSeedCtx.SEED_CAPACITY_DECLINE, trace_exec.ExitReason.seed_capacity_decline } }) |c| {
+        Leg.reset(&tags, &pays, kt, Value.int(0));
+        seed_env = .{ .ret = c[0] };
+        const r = ct.runFromStub(RegWindow.of(&tags, &pays), proven);
+        try testing.expectEqual(@as(usize, 1), seed_env.calls);
+        try testing.expectEqual(c[1], r.exit_reason);
+        try testing.expectEqual(@as(usize, 0), r.completed);
+    }
+}
+
 test "nativegen(doc22 B-v §B.6): redundant-seed deactivation — a STALE hash seed excluded by the plan never blocks native entry, its slot stays unwritten" {
     // §B.6 row 7 ("redundant-seed deactivation"): the carried-heap READ shape
     // carries a hash_cell seed whose `expected_count` (99) can NEVER validate

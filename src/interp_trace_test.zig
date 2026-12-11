@@ -892,9 +892,10 @@ test "doc 89 Phase 7: under gc_stress a committed budget exit strikes, so the an
 
 test "doc 89 §6.15 part 1b: a continuation's .link enters a seeded root proven, and the root's seeded check still refuses a changed global" {
     // The inner loop reads the global `K` through a seeded slot; the outer
-    // continuation's `.link` re-enters it. The proven entry skips only the
-    // checks the parent proved, so when `K` turns into a float the seeded
-    // slot's check (never skipped) refuses and every leg prints the same.
+    // continuation's `.link` re-enters it through the proven stub. A seeded
+    // slot is never in the need list (the facts test pins that), so its
+    // check runs after the seed on every entry; when `K` turns into a float
+    // every leg prints the same.
     const Inspect = struct {
         fn run(vm: *Vm, mode: util.TraceMode) !void {
             if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;

@@ -935,9 +935,11 @@ its old contract, so no trace ever mixes the two.
     `.link` hop (2026-12-11, round 15): proven stubs, the need list and
     the arm funnel (§6.15 part 1b "As built"). Board −0.346% against
     part 1, −0.106% against 8bdb6fe.
-  - [ ] Part 1b's remaining tests (§6.15 part 1b "As built": prologue
-    order, refusal priority, capacity, heap structure through a proven
-    entry, a three-page chain, a promoted cycle of proven links).
+  - [x] Part 1b's prologue-order, refusal-priority, seed-decline and
+    heap-structure tests through a proven stub (`runFromStub`).
+  - [ ] Part 1b's remaining tests: a three-page proven chain and a
+    promoted cycle of proven links (§6.15 part 1b "As built": the
+    harness's tiering does not form the CLI's shape).
   - [ ] exit_pressure +1.91% and while_shortcircuit_probe +0.70%
     against 8bdb6fe, from part 1's contract checks on dispatcher
     entries (every exit_pressure arm is proven). Parts 2–5 change those
@@ -2843,10 +2845,31 @@ and a `.link` from a parent that never touches a slot its root checks
 the facts test. Neither end-to-end program is sensitive to those
 mutations: once the root's input changes type the `.link` re-arms to
 the sibling root its close validates, so no leg reaches an unsound
-skip. Still open from the list: the prologue order under
-`--dump-native`, refusal priority, capacity and heap-structure
-failures through a proven entry, a three-page proven chain, and a
-promoted silent cycle asserted to consist of proven links.
+skip.
+
+Added after the first commit: `CompiledTrace.runFromStub` enters a
+page through one of its stubs, as an arm's jump does, so a native
+test can pin what each entry checks. With it,
+`nativegen_carriedheap_test.zig` covers the prologue order on a
+production seeded page (the proven entry seeds once and computes what
+the checked entry does; a wrong-typed skippable slot refuses the
+checked entry with no seed call, under every seed outcome, which is
+the deliberate refusal priority, while the proven entry seeds and
+reaches the body; both seed declines end a proven entry before the
+body), and `nativegen_arraywrite_test.zig` covers a heap structure
+check (a frozen table refuses through the proven stub). Making no
+slot skippable fails the first. Still open: a chain of three proven
+`.link` pages and a promoted silent cycle asserted to hold proven
+links. The test harness's tiering does not form the shape the CLI
+does: three sequential loops in one outer loop give the CLI a six-page
+native cycle with three proven `.link` hops (`--jit-stats`:
+`link_terminal=3/3`, output identical to tier 0, committed exits on
+and off), but only one in the harness's native leg. A `.link` page
+linking straight into another `.link` page did not occur in the
+programs tried. Under committed exits off, the loops' `loop_done_linked`
+arms stay checked: the third loop's exit list says nothing about `a`,
+which it never touches and the continuation checks (`proven-miss:
+unproven tag ... untouched=4`), as the design intends.
 
 ## 7. Stores (D3)
 

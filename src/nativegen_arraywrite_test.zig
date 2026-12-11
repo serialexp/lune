@@ -140,6 +140,46 @@ test "nativegen(doc 76): a store's table guard refuses a frozen table in the pro
     while (k <= K) : (k += 1) try testing.expect(t_f.getInt(k).asBool());
 }
 
+test "nativegen(doc 89 §6.15 part 1b): a proven entry still runs the heap structure checks" {
+    // The proven entry skips the table's tag check (a skippable slot), but
+    // the frozen-table check is a heap structure check: it runs on every
+    // entry, so a frozen table still refuses before anything is stored.
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena = nativegen.McodeArena.init(gpa);
+    defer arena.deinit();
+    const K: i64 = 24;
+    var full: [13]I = undefined;
+    var consts: [2]Value = undefined;
+    var es: [0]u16 = undefined;
+    var tr = boolWriteTrace(&full, &consts, &es);
+    full[1].aux = trace.GUARD_TABLE_WRITABLE;
+    var ct = nativegen.compileInto(gpa, &arena, &tr, 0, null, null) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    const proven = ct.ordinary_proven_entry orelse return error.NoProvenStub;
+
+    const t_f = try buildBoolTable(gpa, K);
+    defer t_f.destroy(gpa);
+    t_f.header.flags.readonly = true;
+    const tv = Value.heap(&t_f.header);
+    var tags = [_]u8{ @intFromEnum(tv.tag), @intFromEnum(Value.int(2).tag) };
+    var pays = [_]u64{ tv.payload.bits, Value.int(2).payload.bits };
+    const r = ct.runFromStub(RegWindow.of(&tags, &pays), proven);
+    try testing.expectEqual(@import("trace_exec.zig").ExitReason.prologue_fail, r.exit_reason);
+    try testing.expectEqual(@as(usize, 0), r.completed);
+    var k: i64 = 2;
+    while (k <= K) : (k += 1) try testing.expect(t_f.getInt(k).asBool());
+
+    // Writable, through the same stub: the run stores.
+    const t_w = try buildBoolTable(gpa, K);
+    defer t_w.destroy(gpa);
+    pays[0] = Value.heap(&t_w.header).payload.bits;
+    pays[1] = Value.int(2).payload.bits;
+    const w = ct.runFromStub(RegWindow.of(&tags, &pays), proven);
+    try testing.expect(w.completed > 0);
+    try testing.expect(!t_w.getInt(2).asBool());
+}
+
 test "nativegen: astore deopt-replay leaves a deterministic heap (idempotent re-run)" {
     if (comptime !is_x64_linux) return error.SkipZigTest;
     // The real C1 oracle: not native-vs-tier1a (they leave the SAME partial heap on
