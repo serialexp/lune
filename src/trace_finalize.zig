@@ -381,7 +381,11 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             const ref: u32 = @intCast(ins.a);
             if (ref < i and fields.instrs[ref].op == .slot_load) {
                 const slot: u16 = @intCast(fields.instrs[ref].aux);
-                if (slot < rec.anchor_num_registers)
+                // A glue's seed slots are rebased above its real window
+                // (`actual_anchor_nreg`), which can sit below the recorded
+                // `anchor_num_registers`; only real window slots are entry
+                // state (doc 89 §6.15).
+                if (slot < actual_anchor_nreg)
                     try entry_guards.append(gpa, .{ .slot = slot, .ty = ty });
             }
         }

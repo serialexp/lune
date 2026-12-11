@@ -2028,6 +2028,46 @@ test "doc 89 §6.15 item 8 (round 14): a pass-through .link stays armed to the i
     try expectProgramTuned(pass_through_src, "3828000.5\n", .{ .committed_exits = true, .inspect = expectLinkArmsStable });
 }
 
+/// Doc 89 §6.15 "The link carries its root's contract" (part 1): the
+/// continuation that passes `s` through now guards it at the close, so the
+/// float phase records its own continuation, linked and armed to the float
+/// root. Before the transfer one int-validated continuation served both
+/// phases and every float pass refused the int root's prologue (1,021
+/// native entries; 36 with the transfer).
+fn expectPassThroughCarriesContract(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    var int_link = false;
+    var float_link = false;
+    for (ts.registry.cache.items) |t| {
+        const term = t.code.instrs[t.code.instrs.len - 1];
+        if (term.op != .link) continue;
+        const root_id = t.code.link_root orelse continue;
+        var root: ?*const trace_mod.Trace = null;
+        for (ts.registry.cache.items) |r| {
+            if (r.id == root_id) root = r;
+        }
+        const r = root orelse continue;
+        // Links validated against each sibling root exist.
+        for (r.code.entry_guards) |rg| switch (rg.ty) {
+            .int => int_link = true,
+            .float => float_link = true,
+            else => {},
+        };
+    }
+    try testing.expect(int_link and float_link);
+    try expectLinkArmsStable(vm, mode);
+    try testing.expect(ts.native_entries < 100);
+}
+
+test "doc 89 §6.15 round 14: a pass-through .link carries its root's contract" {
+    // Committed exits only: with them off the loop-done continuation is
+    // armed by `maybeArmContinuation`, which records nothing at a pc that
+    // already has a trace, so the float twin never records (the amendment's
+    // part 6 adds that leg).
+    try expectProgramTuned(pass_through_src, "3828000.5\n", .{ .committed_exits = true, .inspect = expectPassThroughCarriesContract });
+}
+
 test "doc 89 §6.15 item 8 (round 14): entry-replay sibling roots keep each .link armed to its validated root" {
     // Committed exits off: the roots are entry-replay, so the native burst
     // runs them at the hop top and its scalar call-A path arms too.

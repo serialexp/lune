@@ -955,6 +955,12 @@ pub const RecordingSession = struct {
     /// life (`reset` keeps them). Diagnostics and tests.
     link_peel_setups: u64 = 0,
     link_peel_ends: std.EnumArray(LinkPeelEnd, u64) = .initFill(0),
+    /// Doc 89 §6.15 "The link carries its root's contract": closes that
+    /// validated a root but whose contract no guard can carry (an unproven
+    /// computed value in one of its slots), over the session's whole life.
+    link_contract_refusals: u64 = 0,
+    /// `transferLinkContract`'s per-close scratch (reused, never shrunk).
+    contract_scratch: std.ArrayListUnmanaged(ContractGuard) = .empty,
     /// Doc 44 P0: a `.head` recording's one-shot close. Set by the depth-0
     /// `ret` arm (`.return_interp`) or `recCall`'s depth-0 self-call arm
     /// (`.self_call_interp`) — always BEFORE tier-0 executes that
@@ -5531,6 +5537,188 @@ pub const RecordingSession = struct {
         return null;
     }
 
+    /// One guard a validated close still owes its root's contract
+    /// (`transferLinkContract`): `ref` is null for a slot the trace never
+    /// read (its `slot_load` is made at emission, at `abs`).
+    pub const ContractGuard = struct {
+        abs: usize,
+        ref: ?Ref,
+        op: IrOp,
+        aux: i32 = 0,
+        /// Set by the implication scan: an existing guard on `ref` already
+        /// proves the predicate, so nothing is emitted.
+        proven: bool = false,
+        /// Only an existing guard can prove it (a computed value whose type
+        /// does not): unproven after the scan refuses the close.
+        needs_proof: bool = false,
+        ty: trace_code.EntryGuardType,
+    };
+
+    /// Doc 89 §6.15 "The link carries its root's contract" (part 1). A close
+    /// that validated root `guards` against `view` makes the linking trace
+    /// carry that contract, so a state that reaches the `.link` satisfies the
+    /// root it arms (LuaJIT's side trace starts from a typed snapshot; mahina
+    /// shares continuations and glue across parents, so the shared trace
+    /// splits by type instead). Each guard's destination slot holds a konst
+    /// (checked here), an entry `slot_load` (guarded unless an existing guard
+    /// implies the predicate; finalize makes it an entry guard), or a
+    /// computed value (proven by its static type, a value pin over a proven
+    /// boolean becoming a body pin, else refused). Classification runs to
+    /// completion before anything is emitted, so a refusal (false) leaves no
+    /// guard behind; the caller then takes its site's no-root outcome.
+    fn transferLinkContract(self: *RecordingSession, guards: []const trace_code.EntryGuard, view: anytype) !bool {
+        const acts = &self.contract_scratch;
+        acts.clearRetainingCapacity();
+        for (guards) |g| {
+            const abs = self.base_off + g.slot;
+            if (abs >= self.reg_map.len) return false;
+            const v = view.get(g.slot);
+            // The close validated the contract against this view.
+            if (!g.ty.accepts(v)) return false;
+            const s = self.reg_map[abs];
+            if (s.state == .undef) {
+                if (abs >= self.anchor_num_registers) return false;
+                const low = lowerContractGuard(g.ty, v);
+                try acts.append(self.gpa, .{ .abs = abs, .ref = null, .op = low.op, .aux = low.aux, .ty = g.ty });
+                continue;
+            }
+            // A doc 39 peel φ not yet materialised: its steady type is not
+            // the iteration-1 ref's. Refuse rather than make the φ here.
+            if (self.peel) |*p| {
+                if (abs < self.anchor_num_registers and !p.slots[abs].rebound and p.slots[abs].state == .def) return false;
+            }
+            const ref = s.ref;
+            if (self.konstValueOf(ref)) |kv| {
+                if (!g.ty.accepts(kv)) return false;
+                continue;
+            }
+            const ins = self.instrs.items[@intCast(ref)];
+            if (ins.op == .slot_load) {
+                const low = lowerContractGuard(g.ty, v);
+                try acts.append(self.gpa, .{ .abs = abs, .ref = ref, .op = low.op, .aux = low.aux, .ty = g.ty });
+                continue;
+            }
+            switch (computedContract(ins, g.ty, self.boolTyped(ref))) {
+                .holds => {},
+                .pin => try acts.append(self.gpa, .{
+                    .abs = abs,
+                    .ref = ref,
+                    .op = if (g.ty == .true_) .guard_is_true else .guard_is_false,
+                    .ty = g.ty,
+                }),
+                .refuse => {
+                    // An existing guard may still prove it (a `guard_table`
+                    // on an `hload` result); the scan below decides.
+                    try acts.append(self.gpa, .{ .abs = abs, .ref = ref, .op = .guard_int, .ty = g.ty, .needs_proof = true });
+                },
+            }
+        }
+        if (acts.items.len == 0) return true;
+        // One pass over the IR marks every owed guard an existing guard on
+        // the same ref already proves: O(IR · log contract), no allocation.
+        std.sort.pdq(ContractGuard, acts.items, {}, struct {
+            fn lt(_: void, x: ContractGuard, y: ContractGuard) bool {
+                const xr: u64 = if (x.ref) |r| r else std.math.maxInt(u64);
+                const yr: u64 = if (y.ref) |r| r else std.math.maxInt(u64);
+                return xr < yr;
+            }
+        }.lt);
+        for (self.instrs.items) |gi| {
+            if (!isContractGuardOp(gi.op)) continue;
+            var lo: usize = 0;
+            var hi: usize = acts.items.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                const mr: u64 = if (acts.items[mid].ref) |r| r else std.math.maxInt(u64);
+                if (mr < gi.a) lo = mid + 1 else hi = mid;
+            }
+            while (lo < acts.items.len) : (lo += 1) {
+                const act = &acts.items[lo];
+                if (act.ref == null or act.ref.? != gi.a) break;
+                if (contractGuardImplies(gi.op, act.ty)) act.proven = true;
+            }
+        }
+        for (acts.items) |act| {
+            if (!act.proven and act.needs_proof) return false;
+        }
+        for (acts.items) |act| {
+            if (act.proven) continue;
+            const ref = act.ref orelse try self.refOfAbs(act.abs);
+            const gref = try self.emit(.{ .op = act.op, .a = ref, .aux = act.aux });
+            const gop = try self.guarded_refs.getOrPut(self.gpa, ref);
+            if (!gop.found_existing) gop.value_ptr.* = @intCast(gref);
+            switch (act.op) {
+                .guard_int => self.noteEntryKind(ref, .int),
+                .guard_float => self.noteEntryKind(ref, .float),
+                else => {},
+            }
+            self.stampProv(gref, .operand_type, .none, .neutral);
+        }
+        return true;
+    }
+
+    const ContractLowering = struct { op: IrOp, aux: i32 = 0 };
+
+    /// The guard a contract predicate becomes on an entry load: what `ty`
+    /// admits, specialised to the observed value only where `ty` has no
+    /// native guard of its own (`.number`: `guard_number` does not compile),
+    /// and never stricter otherwise (`.table` allows a metatable).
+    fn lowerContractGuard(ty: trace_code.EntryGuardType, v: Value) ContractLowering {
+        return switch (ty) {
+            .int => .{ .op = .guard_int },
+            .float => .{ .op = .guard_float },
+            .number => .{ .op = if (v.isInt()) .guard_int else .guard_float },
+            .table => .{ .op = .guard_table, .aux = GUARD_TABLE_ANY_META },
+            .string => .{ .op = .guard_string },
+            .nil => .{ .op = .guard_is_nil },
+            .false_ => .{ .op = .guard_is_false },
+            .true_ => .{ .op = .guard_is_true },
+            .boolean => .{ .op = .guard_bool },
+        };
+    }
+
+    const ComputedContract = enum { holds, pin, refuse };
+
+    /// Whether a computed value's static type proves contract predicate
+    /// `ty` (`holds`), proves it once a body value pin is added (`pin`: a
+    /// proven boolean under `.true_`/`.false_`, which native compiles as a
+    /// compare), or cannot (`refuse`). A peel φ copies its init's `ty`,
+    /// which proves nothing about the update, so it never holds.
+    fn computedContract(ins: IrInstr, ty: trace_code.EntryGuardType, bool_typed: bool) ComputedContract {
+        if (ins.op == .phi) return .refuse;
+        return switch (ty) {
+            .int => if (ins.ty == .int) .holds else .refuse,
+            .float => if (ins.ty == .float) .holds else .refuse,
+            .number => if (ins.ty == .int or ins.ty == .float) .holds else .refuse,
+            .boolean => if (bool_typed) .holds else .refuse,
+            .true_, .false_ => if (bool_typed) .pin else .refuse,
+            .table, .string, .nil => .refuse,
+        };
+    }
+
+    fn isContractGuardOp(op: IrOp) bool {
+        return switch (op) {
+            .guard_int, .guard_float, .guard_number, .guard_is_true, .guard_is_false, .guard_is_nil, .guard_bool, .guard_table, .guard_string => true,
+            else => false,
+        };
+    }
+
+    /// Does an existing guard `op` prove contract predicate `ty`?
+    fn contractGuardImplies(op: IrOp, ty: trace_code.EntryGuardType) bool {
+        return switch (op) {
+            .guard_int => ty == .int or ty == .number,
+            .guard_float => ty == .float or ty == .number,
+            .guard_number => ty == .number,
+            .guard_is_true => ty == .true_ or ty == .boolean,
+            .guard_is_false => ty == .false_ or ty == .boolean,
+            .guard_bool => ty == .boolean,
+            .guard_is_nil => ty == .nil,
+            .guard_table => ty == .table,
+            .guard_string => ty == .string,
+            else => false,
+        };
+    }
+
     /// The most-hit root at the header, peeled or not, that takes `entry`
     /// (a `for_prep` enters at the loop's first trip, which is what a
     /// peeled root's entry guards describe), or null when none does.
@@ -5834,7 +6022,10 @@ pub const RecordingSession = struct {
         // `.glue_pop` directly into that ancestor loop root.
         const glue_pop_root = if (within and self.kind == .glue and self.glue_pops_used > 0 and
             self.inline_depth == 0 and !self.precise) self.linkableInnerRoot(entry) else null;
-        if (glue_pop_root) |root| {
+        const glue_pop_carried = if (glue_pop_root) |root| try self.transferLinkContract(root.guards, entry) else false;
+        if (glue_pop_root != null and !glue_pop_carried) self.link_contract_refusals +|= 1;
+        if (glue_pop_carried) {
+            const root = glue_pop_root.?;
             const ancestor_proto = self.glue_avail_pops[self.glue_pops_used - 1].parent_proto;
             const gm = self.buildGlueMeta(ancestor_proto) orelse return self.abort(.cross_frame);
             self.link_target = target;
@@ -5852,7 +6043,10 @@ pub const RecordingSession = struct {
         }
         const side_root = if (within and self.pending_link_close == null and (self.kind == .continuation or self.kind == .side) and
             self.inline_depth == 0 and !self.precise and target != self.anchor.pc) self.linkableInnerRoot(entry) else null;
-        if (side_root) |root| {
+        const side_carried = if (side_root) |root| try self.transferLinkContract(root.guards, entry) else false;
+        if (side_root != null and !side_carried) self.link_contract_refusals +|= 1;
+        if (side_carried) {
+            const root = side_root.?;
             self.link_target = target;
             self.link_root = root.id;
             self.link_kind = self.linkKindAt(self.anchor.proto, target);
@@ -5893,11 +6087,14 @@ pub const RecordingSession = struct {
                     // guards using the CURRENT register state (types have
                     // been promoted by the inner body), as this `for_loop`
                     // leaves it.
-                    if (entryGuardsMatch(plc.contract, entry)) {
+                    const carried = entryGuardsMatch(plc.contract, entry) and
+                        try self.transferLinkContract(plc.contract, entry);
+                    if (carried) {
                         // Types now match. Close `.link` with the promoted
                         // state. The for_loop's `guard_true` (continue test)
                         // was already emitted above, and the stepped
-                        // index/loop-var are published.
+                        // index/loop-var are published; the contract was
+                        // carried from these post-body refs.
                         self.link_target = plc.inner_anchor_pc;
                         self.link_root = plc.root_id;
                         self.pending_link_provenance = .{
@@ -5916,6 +6113,8 @@ pub const RecordingSession = struct {
                         // link, eventual gate). Free the rewind state and
                         // clear BEFORE abort so the abort-rewind catch doesn't
                         // fire (the peel completed; rewind would be wrong).
+                        // A match no guard can carry ends the same way.
+                        if (entryGuardsMatch(plc.contract, entry)) self.link_contract_refusals +|= 1;
                         self.clearPendingLinkClose(.type_mismatch);
                         return self.abort(.type_instability);
                     }
@@ -6172,8 +6371,17 @@ pub const RecordingSession = struct {
         // `link_target` so the commit-time ⇔ invariant holds by construction.
         // The root the first-trip state fits names the arm's target; a close
         // whose state fits none (and promotes toward none) names no root.
+        // A fitting root whose contract no guard can carry leaves the
+        // close speculative (no `link_root`): it still links, and call A
+        // runs only a root the live state fits.
         self.link_target = inner_anchor;
-        self.link_root = if (self.anyInnerRootFits(ForEntryView{ .regs = regs, .a = a, .next = arith.forFirstIndex(vinit, vstep) })) |root| root.id else null;
+        const prep_view = ForEntryView{ .regs = regs, .a = a, .next = arith.forFirstIndex(vinit, vstep) };
+        self.link_root = null;
+        if (self.anyInnerRootFits(prep_view)) |root| {
+            if (try self.transferLinkContract(root.guards, prep_view)) {
+                self.link_root = root.id;
+            } else self.link_contract_refusals +|= 1;
+        }
         self.pending_link_provenance = .{ .link_terminal = .{
             .path = pathFromFrames(&self.frames, self.inline_depth),
             .inline_depth = self.inline_depth,
@@ -6271,6 +6479,10 @@ pub const RecordingSession = struct {
         const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, true);
         self.setReg(a, rfirst);
         self.setReg(a + 3, rfirst);
+        if (!try self.transferLinkContract(root.guards, entry)) {
+            self.link_contract_refusals +|= 1;
+            return self.abort(.type_instability);
+        }
         self.link_target = inner_anchor;
         self.link_root = root.id;
         self.link_kind = if (gm.push_count > 0) .glue_call else .glue_pop;
@@ -6306,6 +6518,10 @@ pub const RecordingSession = struct {
     fn tryGlueCloseAtLoop(self: *RecordingSession, proto: *const Proto, target: u32, entry_view: anytype) !bool {
         const root = self.linkableInnerRoot(entry_view) orelse return false;
         const gm = self.buildGlueMeta(proto) orelse return false;
+        if (!try self.transferLinkContract(root.guards, entry_view)) {
+            self.link_contract_refusals +|= 1;
+            return false;
+        }
         self.link_target = target;
         self.link_root = root.id;
         self.link_kind = if (gm.push_count > 0) .glue_call else .glue_pop;
@@ -6445,6 +6661,10 @@ pub const RecordingSession = struct {
         // Any sibling root at the header that fits will do
         // (`linkableInnerRoot`).
         const root = self.linkableInnerRoot(regs) orelse return self.noteLoopIteration();
+        if (!try self.transferLinkContract(root.guards, regs)) {
+            self.link_contract_refusals +|= 1;
+            return self.noteLoopIteration();
+        }
         // Close with a `.link` terminal to the inner while root. The φ writeback
         // in `commit()` ensures all modified slots are flushed; unmodified slots
         // remain coherent in the physical register file.
@@ -11109,6 +11329,7 @@ pub const RecordingSession = struct {
         self.guarded_refs.deinit(gpa);
         self.lane_pins.deinit(gpa);
         self.konst_map.deinit(gpa);
+        self.contract_scratch.deinit(gpa);
         if (self.reg_map.len != 0) gpa.free(self.reg_map);
         if (self.snap_scratch.len != 0) gpa.free(self.snap_scratch);
         if (self.snap_builder_init) self.snap_builder.deinit();
@@ -11585,6 +11806,101 @@ test "doc 89 §6.15 item 8 (round 14): a for_prep peels only when no sibling roo
         const got = session.peelContract(regs);
         try testing.expectEqual(cs.toward, if (got) |r| r.id else null);
     }
+}
+
+test "doc 89 §6.15 round 14: contract predicates lower and imply without weakening" {
+    const testing = std.testing;
+    const S = RecordingSession;
+    // `.number` lowers by the observed value (no native `guard_number`);
+    // `.table` allows a metatable; the rest map one to one.
+    try testing.expectEqual(IrOp.guard_int, S.lowerContractGuard(.number, Value.int(1)).op);
+    try testing.expectEqual(IrOp.guard_float, S.lowerContractGuard(.number, Value.float(0.5)).op);
+    const tl = S.lowerContractGuard(.table, Value.nil());
+    try testing.expectEqual(IrOp.guard_table, tl.op);
+    try testing.expectEqual(GUARD_TABLE_ANY_META, tl.aux);
+    try testing.expectEqual(IrOp.guard_is_true, S.lowerContractGuard(.true_, Value.boolean(true)).op);
+    try testing.expectEqual(IrOp.guard_bool, S.lowerContractGuard(.boolean, Value.boolean(false)).op);
+    try testing.expectEqual(IrOp.guard_is_nil, S.lowerContractGuard(.nil, Value.nil()).op);
+    // Implication: a weaker guard never proves a stronger predicate.
+    try testing.expect(S.contractGuardImplies(.guard_int, .number));
+    try testing.expect(!S.contractGuardImplies(.guard_number, .int));
+    try testing.expect(S.contractGuardImplies(.guard_is_true, .boolean));
+    try testing.expect(!S.contractGuardImplies(.guard_bool, .true_));
+    try testing.expect(S.contractGuardImplies(.guard_table, .table));
+    try testing.expect(!S.contractGuardImplies(.guard_table, .string));
+    // A computed value: its static type, or a body pin over a proven
+    // boolean; a φ proves nothing.
+    const add_int: IrInstr = .{ .op = .add, .ty = .int };
+    try testing.expectEqual(S.ComputedContract.holds, S.computedContract(add_int, .number, false));
+    try testing.expectEqual(S.ComputedContract.refuse, S.computedContract(add_int, .float, false));
+    try testing.expectEqual(S.ComputedContract.pin, S.computedContract(.{ .op = .lt, .ty = .boolean }, .true_, true));
+    try testing.expectEqual(S.ComputedContract.refuse, S.computedContract(.{ .op = .phi, .ty = .int }, .int, false));
+    try testing.expectEqual(S.ComputedContract.refuse, S.computedContract(.{ .op = .hload, .ty = .heap }, .table, false));
+}
+
+test "doc 89 §6.15 round 14: a validated close carries its root's contract, or refuses without a trace" {
+    const testing = std.testing;
+    const code = [_]Instr{Instr.op0(.ret)};
+    const proto = Proto{ .code = &code, .id = 1, .name = "c", .num_registers = 6 };
+    var tags = [_]u8{ 0, 0, 0, 0, 0, 0 };
+    var payloads = [_]u64{ 0, 0, 0, 0, 0, 0 };
+    const regs = RegWindow.of(&tags, &payloads);
+    regs.set(0, Value.int(1));
+    regs.set(1, Value.int(2));
+    regs.set(2, Value.boolean(true));
+    regs.set(3, Value.int(4));
+    regs.set(4, Value.float(0.5));
+    regs.set(5, Value.boolean(false));
+
+    var session: RecordingSession = .{};
+    defer session.deinit(testing.allocator);
+    try session.reset(testing.allocator, .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, 6);
+    // Slot 0 never read. Slot 1 an entry load already `guard_int`. Slot 2
+    // an entry load under the weaker `guard_bool`. Slot 3 a konst. Slot 4
+    // a float add. Slot 5 a compare.
+    const l1 = try session.refOf(1);
+    try session.guard(l1, .guard_int, .operand_type, .a);
+    const l2 = try session.refOf(2);
+    try session.guard(l2, .guard_bool, .operand_type, .a);
+    session.setReg(3, try session.konst(Value.int(4)));
+    session.setReg(4, try session.emit(.{ .op = .add, .a = l1, .b = l1, .ty = .float }));
+    const cmp = try session.emit(.{ .op = .lt, .a = l1, .b = l1, .ty = .boolean });
+    session.setReg(5, cmp);
+    const before = session.instrs.items.len;
+    const contract = [_]trace_code.EntryGuard{
+        .{ .slot = 0, .ty = .int },     .{ .slot = 1, .ty = .number },
+        .{ .slot = 2, .ty = .true_ },   .{ .slot = 3, .ty = .int },
+        .{ .slot = 4, .ty = .float },   .{ .slot = 5, .ty = .false_ },
+    };
+    try testing.expect(try session.transferLinkContract(&contract, regs));
+    // Emitted: slot 0's load and `guard_int`, slot 2's `guard_is_true`
+    // (the `guard_bool` does not imply it), slot 5's body `guard_is_false`.
+    const emitted = session.instrs.items[before..];
+    try testing.expectEqual(@as(usize, 4), emitted.len);
+    var load0: ?Ref = null;
+    for (emitted, before..) |ins, i| {
+        if (ins.op == .slot_load and ins.aux == 0) load0 = @intCast(i);
+    }
+    var saw_int = false;
+    var saw_true = false;
+    var saw_false = false;
+    for (emitted) |ins| {
+        if (ins.op == .guard_int and ins.a == load0.?) saw_int = true;
+        if (ins.op == .guard_is_true and ins.a == l2) saw_true = true;
+        if (ins.op == .guard_is_false and ins.a == cmp) saw_false = true;
+    }
+    try testing.expect(saw_int and saw_true and saw_false);
+
+    // A slot holding a value no guard can carry (an untyped computed
+    // value under `.int`) refuses the whole close, after slots that would
+    // have needed guards: nothing is emitted.
+    session.setReg(4, try session.emit(.{ .op = .add, .a = l1, .b = l1 }));
+    const before2 = session.instrs.items.len;
+    regs.set(4, Value.int(9));
+    const refused = [_]trace_code.EntryGuard{ .{ .slot = 2, .ty = .false_ }, .{ .slot = 4, .ty = .int } };
+    regs.set(2, Value.boolean(false));
+    try testing.expect(!try session.transferLinkContract(&refused, regs));
+    try testing.expectEqual(before2, session.instrs.items.len);
 }
 
 /// `for r0 = 1, 10 do <load_int r4> end` after a prologue, then `ret`:

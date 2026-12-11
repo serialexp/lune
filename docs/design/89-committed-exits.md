@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14.
 Owner: Bart + agents
-Last updated: 2026-12-11 (sibling roots at one header; the link-contract amendment approved in round 14)
+Last updated: 2026-12-11 (link contract part 1 landed: the transfer at the close)
 
 ## Implementation status
 
@@ -921,6 +921,20 @@ its old contract, so no trace ever mixes the two.
   the hop top trusting the carried `link_root`. Approved in round 14's
   fourth pass (Codex) and fifth (Antigravity), §12 rows 9–33; the
   seeded-input gap it leaves is in TODO.md.
+  - [x] Part 1, the transfer at the close (2026-12-11): all six
+    validated close sites, classify then emit, the finalize window
+    filter, and native `check_only` for the guard-only loads it leaves
+    (§6.15 part 1 "As built"). `pass.lua` 1,021 → 36 native entries.
+    Test: "a pass-through .link carries its root's contract", committed
+    exits on only.
+  - [ ] The committed-exits-off leg of that test. An entry-replay
+    loop-done continuation never gets a typed twin, because
+    `maybeArmContinuation` refuses when `hasTrace(key)`. Needs its own
+    design and review ("part 6").
+  - [ ] The second copy of the root's tag checks on a native `.link`
+    hop (§6.15 part 1 "As built": board +0.241% from part 1 alone, over
+    the ±0.1% budget).
+  - [ ] Parts 2–5.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -2472,6 +2486,22 @@ confirmation (§12, rows 9–14), the second and third in later passes
    contract per validated close, amortised linear; the strongest-guard
    map reuses the recorder's scratch and the emitted guards and loads
    go through the recorder's normal budget and OOM handling.
+   *As built (2026-12-11):* the implication check sorts the owed guards
+   by ref and makes one pass over the recorder's IR, binary-searching
+   each existing type guard's operand (O(IR · log contract), no map and
+   no allocation past the reused `contract_scratch`). A contract guard
+   over a slot the trace never touches leaves a load that nothing reads
+   but its own entry check. Native gives such a slot no register or
+   prologue load: `check_only` homes it in its own payload cell, the
+   way doc 57's `pin_only` already did for pins (`nativegen_alloc`,
+   `gatherReaders`, one pass over the IR for every slot). Measured cost
+   on the board against 8bdb6fe (part 1 alone): geomean +0.241%. The
+   rows are hot pass-through `.link` traces that now tag-check root
+   slots they never touch on every hop (nsieve-bit-fp +2.91%: nsieve:51
+   `.link -> 32`, 1.67M hops, +13 instructions a hop). A native `.link`
+   hop enters the root through `linked_entry` → `body_entry`, which
+   re-runs the root's own tag checks, so natively these are a second
+   copy that only routes. Removing that copy is open (Outstanding).
 2. *Tier 1a refuses before the body.* Every tier-1a entry of a trace
    that native would enter through its prologue checks
    `matchesFingerprint` after the inputs it needs are materialised and

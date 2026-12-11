@@ -2,6 +2,20 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Region topology rebuilds cost about half of exit_pressure's instructions (noted 2026-12-11)
+
+Callgrind on `bench/exit_pressure.lua 20000` (x86_64_v3 ReleaseFast,
+986M instructions): `trace_region_topology_build.build` 225M self,
+its block sort 143M, `trace_regionops.topologyView` 97M. That's 70
+rebuilds, each walking every exit row of every trace
+(`topologyView`'s `for (t.code.exit_prov, exits)` loop and the edge
+sort). The cost is O(rebuilds × total exits), so every guard any trace
+gains is paid again on each later rebuild. Doc 89 §6.15 part 1's
+transferred contract guards added ~2,000 exit rows there (+21M). Fix
+direction: incremental topology (rebuild only the components a commit
+touches) or a cached per-trace exit summary that `topologyView` reuses
+across rebuilds. Measure against `exit_pressure` and `resident_*`.
+
 ## A seeded input's type is in no trace's entry contract (noted 2026-12-11)
 
 `entry_guards` leave seeded slots out (`trace_finalize.zig` ~384), so
