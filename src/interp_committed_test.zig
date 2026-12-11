@@ -1281,6 +1281,47 @@ test "doc 89 round 18: an indirect firing's recording requests are bounded by th
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectIndirectRequestsBounded });
 }
 
+/// Doc 89 review round 18: a wanted entry-replay exit gives up on its hot
+/// count, which a child recorded at another pc latches done. Its recording
+/// requests are bounded all the same: `tryside` of them, each dropped here
+/// as an abort drops it, and the next gives the exit up.
+fn expectLegacyRequestsBounded(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const found: struct { t: *trace_mod.Trace, e: u32, p: u32 } = blk: for (ts.registry.cache.items) |t| {
+        if (t.code.deopt_mode == .committed) continue;
+        for (t.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e >= t.exit_side.len or t.exitSideAt(e) != .none or !t.code.exitAttachable(e)) continue;
+            if (trace_link.ownRecordExit(t, e)) continue;
+            const p = t.code.exitResumePc(e) orelse continue;
+            const proto = t.code.anchor.proto;
+            if (ts.countTracesAt(.{ .proto = proto, .pc = p, .proto_id = proto.id }) != 0) continue;
+            break :blk .{ .t = t, .e = e, .p = p };
+        }
+    } else return error.TestNoEntryReplayExit;
+    const t = found.t;
+    const e = found.e;
+    const proto = t.code.anchor.proto;
+    t.exit_side[e] = .wanted;
+    t.exit_counts[e] = trace_mod.Trace.EXIT_COUNT_DONE;
+    const giveups = ts.exit_side_giveups;
+    var requests: usize = 0;
+    for (0..@as(usize, ts.config.tryside) * 4) |_| {
+        if (t.exitSideAt(e) != .wanted) break;
+        if (!ts.requestExitSideRecording(t, e, proto, found.p, 0, true)) continue;
+        requests += 1;
+        ts.clearPendingExitAnchor();
+    }
+    try testing.expectEqual(@as(usize, ts.config.tryside), requests);
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+    try testing.expectEqual(giveups + 1, ts.exit_side_giveups);
+}
+
+test "doc 89 round 18: an entry-replay exit's recording requests are bounded by its attempts, not its hot count" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = false, .hotexit = 250, .inspect = expectLegacyRequestsBounded });
+}
+
 /// On the native leg a bound continuation refused its entry after its
 /// committed parent's own-record exit jumped into it, and the arm came
 /// down (`drainPendingExitSideDisarm`).

@@ -728,17 +728,23 @@ pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
 
 /// Doc 89 review round 18 (Codex): the resume action's recording request
 /// for wanted exit `exit_instr` of `t` (`maybeArmExitSide`), charged when
-/// nothing else charged this firing. An indirect firing (`attempt` false)
-/// of an own-record exit whose adapter is published spends no attempt
-/// (`chargeResumeAttempt`), and the recording it asks for strikes no gate
-/// if it aborts, so the request itself is the attempt: at most `tryside`
-/// of them, counted with the exit's direct attempts, then the exit gives
-/// up. The count moves only when a request is made, so an indirect firing
-/// that asks for nothing still never strikes. False when no recording was
+/// nothing else charged this firing. The recording strikes no gate if it
+/// aborts, so the exit's attempt count is what bounds it, and two kinds
+/// of firing reach here without having spent one:
+///   * an indirect firing (`attempt` false) of an own-record exit whose
+///     adapter is published (`chargeResumeAttempt` charges nothing);
+///   * any firing of an exit that is not own-record. Such an exit gives up
+///     on its hot count (`routeExitSide`), which saturates below
+///     `hotexit + tryside` for a large `hotexit` and stops moving once a
+///     child recorded elsewhere latches it done.
+/// For those the request itself is the attempt: at most `tryside` of them,
+/// counted with the exit's other attempts, then the exit gives up. The
+/// count moves only when a request is made, so an indirect firing that
+/// asks for nothing still never strikes. False when no recording was
 /// requested.
 pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize, attempt: bool) bool {
-    const uncharged = !attempt and exit_instr < t.exit_side_attempts.len and
-        ownRecordExit(t, exit_instr) and adapterPublished(t, exit_instr);
+    const charged = ownRecordExit(t, exit_instr) and ownRecordStrikes(t, exit_instr, attempt);
+    const uncharged = !charged and exit_instr < t.exit_side_attempts.len;
     if (uncharged and t.exit_side_attempts[exit_instr] >= self.config.tryside) {
         giveUpWanted(self, t, exit_instr, t.exit_side_attempts[exit_instr]);
         return false;
