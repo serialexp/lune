@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1 and 1b; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b and 2; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15.
 Owner: Bart + agents
-Last updated: 2026-12-11 (link contract part 1b landed: a native hop skips the checks its parent proved)
+Last updated: 2026-12-11 (link contract part 2 landed: tier 1a refuses a misfitting candidate before its body)
 
 ## Implementation status
 
@@ -944,7 +944,13 @@ its old contract, so no trace ever mixes the two.
     against 8bdb6fe, from part 1's contract checks on dispatcher
     entries (every exit_pressure arm is proven). Parts 2–5 change those
     entries; measure again after them.
-  - [ ] Parts 2–5.
+  - [x] Part 2, tier 1a refusing before the body (2026-12-11):
+    `driveChain`'s candidates and call B check the entry contract after
+    seeding and flushing; the walk flushes once and continues past a
+    refusal; a flushed walk with no candidate left returns the post-loop
+    result (§6.15 link contract part 2 "As built"). Board +0.015%
+    against part 1b, process-spawn rows only.
+  - [ ] Parts 3–5.
 - [ ] **Phase 8 — precise unification, head/continuation traces, host
   calls.** Doc 45 precise becomes `committed`; the coherent outcome
   (§6.9); head/cont traces commit; sibling handoff and head siblings are
@@ -2532,6 +2538,42 @@ confirmation (§12, rows 9–14), the second and third in later passes
    `.{ .completed = 0, .resume_pc = walk_pc }` instead of `null`, so its
    caller (interp ~9231) resumes past the loop rather than replaying
    the header over post-loop registers.
+   *As built (2026-12-11).* `driveChain`'s tier-1a arm flushes once
+   per walk (`walk_flushed`), checks `matchesFingerprint` after the
+   seed and the flush, and charges a miss as an `.entry_refusal`
+   receipt before trying the next candidate. Call B's miss sets the
+   tail's charge kind to `.entry_refusal` and ends the burst, as
+   native's `replayLedger` does for a `.link` owner's `prologue_fail`
+   row (`break_burst`), so both tiers charge alike. A walk that
+   flushed and found no candidate to run returns the post-loop result
+   with no `glue_exit`: before part 2 a flush was always followed by a
+   run, so that return never reached `tryRunGlueTier1a` either, and
+   part 3 rewrites the glue lookup. Board against part 1b: geomean
+   +0.015%. Only the two process-spawn rows moved (proc_pipe +1.15%,
+   proc_capture −0.10%), since the change touches tier 1a alone.
+   `just hashgate` 210/210 on both builds.
+   One existing test changed its expectation, as finding 10 intends.
+   "A committed continuation's progress serves the exit, so no twin
+   records at P" pinned the tier-1a binding this part removes: the int
+   continuation ran its committed int prefix for the float root's exit
+   and bound through `committed_progress`. Tier 1a now refuses it
+   before the body as native does, so a float twin records at `P` on
+   both tiers. The test is now "a continuation that refuses the exit's
+   types before its body leaves the exit to a twin at P", and its
+   inspection, renamed `expectRefusalBindsTwin` from
+   `expectProgressBinds`, holds both tiers to the native expectation
+   and checks on tier 1a that a server at `P` agrees with the root's
+   types. `committed_progress` itself keeps coverage: disabling it
+   fails three item 9 tests.
+   Tests (`trace_chain_test.zig`, "part 2"): a refused candidate hands
+   the next one the slab, flushed once (the failed trace's flush is
+   not idempotent, so a second flush shows in `r2`); a walk that every
+   candidate refuses resumes past the loop with the final iteration
+   kept; call B refuses a pass-through continuation that the inner's
+   flush no longer fits (without the check the burst spins its whole
+   hop budget). Each of the four mutations (no walk check, no call B
+   check, no post-loop result, a flush per candidate) fails at least
+   one of them.
 3. *Glue splits by type.* A glue matches a live call only when its
    pops match, its ancestor window is valid, and its entry contract
    fits that window. Validity is checked per candidate before any slot

@@ -317,6 +317,11 @@ pub fn driveChain(
     // Doc 64 §10 step 2: the exit of the last exit-side candidate retried
     // past (see the walk's tail).
     var retry_terminal: ?ExitKey = null;
+    // Doc 89 §6.15 link contract part 2: the tier-1a loop-done flush runs
+    // once per walk, at the first candidate that reaches the entry check,
+    // so a candidate refused before its body hands the next one the same
+    // flushed slab.
+    var walk_flushed = false;
     var st: ?*Trace = self.nextTraceExcluding(proto, walk_pc, visited[0..nvisited]);
     while (st) |sct| : (st = if (nvisited < visited.len)
         self.nextTraceExcluding(proto, walk_pc, visited[0..nvisited])
@@ -547,12 +552,26 @@ pub fn driveChain(
             const sbuf = self.valuesPush(sct.code.instrs.len) catch continue;
             ir_sbuf = sbuf;
             if (loop_done_values) |vals| {
-                if (!irinterp.flushNumericForLoopDone(&failed.code, regs, vals, exit_instr)) return null;
+                if (!walk_flushed) {
+                    if (!irinterp.flushNumericForLoopDone(&failed.code, regs, vals, exit_instr)) return null;
+                    walk_flushed = true;
+                }
                 flushed_resume_pc = walk_pc;
             } else if (materialization == .at_resume_pc) {
                 // Doc 56 and doc 89: likewise, the failed trace's exit
                 // already committed the interrupted iteration up to `P`.
                 flushed_resume_pc = walk_pc;
+            }
+            // Doc 89 §6.15 link contract part 2: native enters `sct`
+            // through its prologue, which checks the entry contract before
+            // the body; tier 1a checks the same contract here, over the
+            // materialised and seeded slab. A refusal ran nothing, so the
+            // slab is as this walk found it and the next candidate at
+            // `walk_pc` may be the one that fits, under every
+            // materialization.
+            if (!sct.code.matchesFingerprint(regs)) {
+                self.onSideExitReceipt(sct, 0, std.math.maxInt(u32), 0, .deferred, .entry_refusal);
+                continue;
             }
             sresult = irinterp.executeCtx(.{ .heap = self.exec_heap }, &sct.code, regs, sbuf);
         }
@@ -718,6 +737,10 @@ pub fn driveChain(
     if (materialization == .at_resume_pc) {
         if (retry_terminal) |term| return .{ .completed = 0, .resume_pc = walk_pc, .terminal = term };
     }
+    // Doc 89 §6.15 link contract part 2: the slab holds the loop's final
+    // iteration, so the caller resumes past the loop, never replays the
+    // header over post-loop registers.
+    if (walk_flushed) return .{ .completed = 0, .resume_pc = walk_pc };
     return null;
 }
 
@@ -3827,6 +3850,15 @@ pub fn driveBurstCore(
             // `start_at_continuation` on the IR tier would silently break.
             if (current_link.code.inputs.len != 0 and !self.seedForTier1a(current_link, proto))
                 return .{ .completed = linked_completed, .resume_pc = resume_pc };
+            // Doc 89 §6.15 link contract part 2: the continuation's entry
+            // contract, checked before its body as native's prologue checks
+            // it. A refusal ends the burst exactly as native's `.link`-owner
+            // `prologue_fail` row does (`replayLedger`: `break_burst` with
+            // `.entry_refusal`), so both tiers charge alike.
+            if (!current_link.code.matchesFingerprint(regs)) {
+                tail_charge_kind = .entry_refusal;
+                break;
+            }
             const cbuf = self.valuesPush(current_link.code.instrs.len) catch break;
             const cresult = irinterp.executeCtx(.{ .heap = self.exec_heap }, &current_link.code, regs, cbuf);
             if (cresult.exit_instr == current_link.code.instrs.len - 1) {

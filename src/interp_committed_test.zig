@@ -2137,26 +2137,25 @@ test "doc 89 §6.15 item 8: a glue arms the sibling root its close validated" {
 /// Doc 89 §6.15 item 8: a committed continuation that runs part of the
 /// iteration and leaves through its own later exit served the exit it was
 /// chained from (`committed_progress`). Pass 2's float root chains its
-/// branch exit into the int continuation at `P`: the continuation commits
-/// the int prefix (`i % 64`, the branch) and leaves at its `s` type guard.
-/// The exit binds it rather than recording a float twin at `P`, and the
-/// continuation's own guard exit grows the float tail (LuaJIT's side trace
-/// of a side trace). On native, an entry checks every entry slot's type in
-/// its prologue, so there the chain refuses before any progress
-/// (`prologue_fail`) and a float twin records at `P` and binds, as LuaJIT
-/// records a side trace for a type its target does not take. The twin
-/// links back into the float root (b38a933: before, it saw only the
-/// most-hit int root, unrolled to `loop_unroll` and its exit gave up).
-fn expectProgressBinds(vm: *Vm, mode: TraceMode) !void {
+/// branch exit into the int continuation at `P`, whose entry contract
+/// types `s` as an int. Both tiers check that contract before the body
+/// (native in the prologue, tier 1a since §6.15 link contract part 2), so
+/// the chain refuses before any progress and a float twin records at `P`
+/// and binds, as LuaJIT records a side trace for a type its target does
+/// not take. The twin links back into the float root (b38a933: before, it
+/// saw only the most-hit int root, unrolled to `loop_unroll` and its exit
+/// gave up). Before part 2, tier 1a ran the int continuation's committed
+/// int prefix, left at its `s` guard, and bound the int continuation to
+/// the float root's exit through that progress.
+fn expectRefusalBindsTwin(vm: *Vm, mode: TraceMode) !void {
     if (mode != .record_execute and mode != .record_execute_native) return;
     if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
     const native = mode == .record_execute_native;
     const ts = &vm.trace;
     try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
-    // Tier 1a: progress binds the int server, so every bound exit of a
-    // loop root has one server at its `P`. Native: a prologue refusal is
-    // no progress, so a `P` holds the int server and the float twin.
-    if (native) try testing.expectEqual(@as(u64, 0), ts.exit_side_chain_binds) else try testing.expect(ts.exit_side_chain_binds > 0);
+    // An entry refusal is no progress, so a `P` holds the int server and
+    // the float twin.
+    try testing.expectEqual(@as(u64, 0), ts.exit_side_chain_binds);
     var roots: usize = 0;
     var bound: usize = 0;
     var twinned: usize = 0;
@@ -2170,9 +2169,21 @@ fn expectProgressBinds(vm: *Vm, mode: TraceMode) !void {
             for (ts.registry.cache.items) |s| {
                 if (s.code.anchor.proto == t.code.anchor.proto and s.code.anchor.pc == p) at_p += 1;
             }
+            try testing.expect(at_p == 1 or at_p == 2);
+            if (at_p == 2) twinned += 1;
+            // A server at `P` takes the root's types: every slot both
+            // contracts guard agrees.
+            var fits = false;
+            for (ts.registry.cache.items) |s| {
+                if (s.code.anchor.proto != t.code.anchor.proto or s.code.anchor.pc != p) continue;
+                var agrees = true;
+                for (s.code.entry_guards) |cg| for (t.code.entry_guards) |pg| {
+                    if (cg.slot == pg.slot and cg.ty != pg.ty) agrees = false;
+                };
+                if (agrees) fits = true;
+            }
+            try testing.expect(fits);
             if (native) {
-                try testing.expect(at_p == 1 or at_p == 2);
-                if (at_p == 2) twinned += 1;
                 // The exit's armed server takes the root's types: every
                 // slot both contracts guard agrees (`s` is the root's
                 // int or float, `c` int in both), so the float root's
@@ -2185,16 +2196,16 @@ fn expectProgressBinds(vm: *Vm, mode: TraceMode) !void {
                 for (child.code.entry_guards) |cg| for (t.code.entry_guards) |pg| {
                     if (cg.slot == pg.slot) try testing.expectEqual(pg.ty, cg.ty);
                 };
-            } else try testing.expectEqual(@as(usize, 1), at_p);
+            }
             bound += 1;
         }
     }
     try testing.expect(roots >= 2); // the int root and the float root
     try testing.expect(bound >= 2); // both roots' branch exits
-    if (native) try testing.expect(twinned >= 2); // the float root's exits each bound a twin
+    try testing.expect(twinned >= 2); // the float root's exits each bound a twin
 }
 
-test "doc 89 §6.15 item 8: a committed continuation's progress serves the exit, so no twin records at P" {
+test "doc 89 §6.15 item 8: a continuation that refuses the exit's types before its body leaves the exit to a twin at P" {
     try expectProgramTuned(
         \\local total = 0
         \\for j = 1, 3 do
@@ -2212,7 +2223,7 @@ test "doc 89 §6.15 item 8: a committed continuation's progress serves the exit,
         \\  total = total + s
         \\end
         \\print(total)
-    , "68124903162.5\n", .{ .committed_exits = true, .inspect = expectProgressBinds });
+    , "68124903162.5\n", .{ .committed_exits = true, .inspect = expectRefusalBindsTwin });
 }
 
 /// `replay_src`'s seed-dependent branch in `retireCycleSrc`'s three passes,

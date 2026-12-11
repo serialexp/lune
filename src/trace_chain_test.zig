@@ -16,6 +16,7 @@ const tropt = @import("tropt.zig");
 const execlog = @import("execlog.zig");
 const nativegen = @import("nativegen.zig");
 const irinterp = @import("irinterp.zig");
+const trace_ir = @import("trace_ir.zig");
 const jitdbg = @import("jitdbg.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
@@ -1050,6 +1051,224 @@ test "driveChain ir_numeric_for_done: a longer candidate cannot invalidate the c
     for (vals) |v| try testing.expectEqual(sentinel, v.asInt());
 
     state.registry.detachAll();
+}
+
+// ---------------------------------------------------------------------------
+// Doc 89 §6.15 link contract part 2: tier 1a checks a candidate's entry
+// contract before its body, as native's prologue does. The harness below is a
+// numeric-`for` loop-done at pc 0 whose `.link` continuations sit at pc 1.
+// ---------------------------------------------------------------------------
+
+const PartTwo = struct {
+    const code = [_]Instr{
+        .{ .op = .for_loop, .a = 0, .b = 0, .c = 0 },
+        .{ .op = .ret, .a = 0, .b = 0, .c = 0 },
+    };
+    const live: [2]u64 = @splat(0);
+    const proto = Proto{ .code = @constCast(&code), .name = "part2", .num_registers = 4, .reg_live = .{ .words = 1, .bits = &live }, .maskable = true };
+
+    // The failed trace's flush is not idempotent, so a second flush shows:
+    // `r2 ← %3` reads the internal φ before `%3 ← %0` rotates it. Once:
+    // r2 = values[3]. Twice: r2 = values[0].
+    const failed_instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 }, // %0
+        .{ .op = .guard_true, .a = 0, .aux = 1 }, // %1: loop-done, exit pc 1
+        .{ .op = .phi, .a = 0, .b = 3, .aux = 2, .ty = .int }, // %2: r2 ← %3
+        .{ .op = .phi, .a = 0, .b = 0, .aux = trace_ir.PHI_INTERNAL, .ty = .int }, // %3 ← %0
+        .{ .op = .loop }, // %4
+    };
+    const first_flush: i64 = 222;
+    const second_flush: i64 = 111;
+
+    fn failed(entry: []u16) Trace {
+        return .{
+            .code = .{
+                .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+                .instrs = @constCast(&failed_instrs),
+                .consts = &.{},
+                .entry_slots = entry,
+                .entry_guards = &.{},
+            },
+            .id = 1,
+        };
+    }
+
+    /// A `.link` continuation at pc 1 whose entry contract types r1. Its
+    /// body fails its first guard, so a run that got past the entry check
+    /// ends at its own exit 1.
+    const cont_instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 2 }, // %0: r2, an int after the flush
+        .{ .op = .guard_float, .a = 0, .aux = 1 }, // %1: fails
+        .{ .op = .link, .aux = 0 }, // %2
+    };
+
+    fn cont(id: u32, hits: u64, guards: []const trace.EntryGuard, entry: []u16) Trace {
+        return .{
+            .code = .{
+                .anchor = .{ .proto = &proto, .pc = 1, .proto_id = proto.id },
+                .instrs = @constCast(&cont_instrs),
+                .consts = &.{},
+                .entry_slots = entry,
+                .entry_guards = @constCast(guards),
+            },
+            .id = id,
+            .hit_count = hits,
+        };
+    }
+
+    fn drive(state: *TraceState, f: *Trace, tr_regs: *TestRegs, vals: []Value) ?trace.ChainResult {
+        return state.driveChain(f, .{ .completed = 0, .exit_instr = 1 }, &proto, tr_regs.view(), .ir, .{ .ir_numeric_for_done = vals }, &.{}, false, false);
+    }
+
+    fn loopDoneValues(state: *TraceState) ![]Value {
+        const vals = try state.valuesPush(failed_instrs.len);
+        for (vals) |*v| v.* = Value.int(0);
+        vals[0] = Value.int(second_flush);
+        vals[3] = Value.int(first_flush);
+        return vals;
+    }
+};
+
+test "driveChain ir_numeric_for_done (doc 89 §6.15 part 2): a refused candidate hands the next one the slab, flushed once" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var entry_f = [_]u16{0};
+    var failed = PartTwo.failed(&entry_f);
+    // The hotter candidate wants r1 as a float and is refused before its
+    // body; the cooler one fits and runs to its own exit.
+    const float_r1 = [_]trace.EntryGuard{.{ .slot = 1, .ty = .float }};
+    const int_r1 = [_]trace.EntryGuard{.{ .slot = 1, .ty = .int }};
+    var entry_a = [_]u16{ 1, 2 };
+    var entry_b = [_]u16{ 1, 2 };
+    var misfit = PartTwo.cont(2, 100, &float_r1, &entry_a);
+    var fitting = PartTwo.cont(3, 10, &int_r1, &entry_b);
+    try state.registry.attach(&failed);
+    try state.registry.attach(&misfit);
+    try state.registry.attach(&fitting);
+    defer state.registry.detachAll();
+
+    const mark = state.valuesMark();
+    defer state.valuesRelease(mark);
+    const vals = try PartTwo.loopDoneValues(&state);
+
+    var regs = [_]Value{ Value.int(0), Value.int(7), Value.int(0), Value.int(0) };
+    var tr_regs = TestRegs{ .regs = &regs };
+    const chained = PartTwo.drive(&state, &failed, &tr_regs, vals) orelse return error.TestExpectedChain;
+
+    // The fitting candidate ran and exited at its own guard: before part 2
+    // the misfit ran its body and ended the walk at its exit.
+    try testing.expectEqual(@as(usize, 0), chained.completed);
+    try testing.expectEqual(@as(?u32, 1), chained.resume_pc);
+    const term = chained.terminal orelse return error.TestExpectedTerminal;
+    try testing.expectEqual(fitting.id, term.trace_id);
+    try testing.expectEqual(@as(u32, 1), term.exit_instr);
+    // The loop's final iteration was flushed exactly once.
+    tr_regs.commit();
+    try testing.expectEqual(PartTwo.first_flush, regs[2].asInt());
+    try testing.expectEqual(@as(u32, 1), misfit.consec_refusals);
+}
+
+test "driveChain ir_numeric_for_done (doc 89 §6.15 part 2): a walk every candidate refuses resumes past the loop" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var entry_f = [_]u16{0};
+    var failed = PartTwo.failed(&entry_f);
+    const float_r1 = [_]trace.EntryGuard{.{ .slot = 1, .ty = .float }};
+    const nil_r1 = [_]trace.EntryGuard{.{ .slot = 1, .ty = .nil }};
+    var entry_a = [_]u16{ 1, 2 };
+    var entry_b = [_]u16{ 1, 2 };
+    var a = PartTwo.cont(2, 100, &float_r1, &entry_a);
+    var b = PartTwo.cont(3, 10, &nil_r1, &entry_b);
+    try state.registry.attach(&failed);
+    try state.registry.attach(&a);
+    try state.registry.attach(&b);
+    defer state.registry.detachAll();
+
+    const mark = state.valuesMark();
+    defer state.valuesRelease(mark);
+    const vals = try PartTwo.loopDoneValues(&state);
+
+    var regs = [_]Value{ Value.int(0), Value.int(7), Value.int(0), Value.int(0) };
+    var tr_regs = TestRegs{ .regs = &regs };
+    // Not null: null would have the caller replay the loop header over a
+    // slab that already holds the final iteration.
+    const chained = PartTwo.drive(&state, &failed, &tr_regs, vals) orelse return error.TestExpectedChain;
+    try testing.expectEqual(@as(usize, 0), chained.completed);
+    try testing.expectEqual(@as(?u32, 1), chained.resume_pc);
+    try testing.expect(chained.terminal == null);
+    tr_regs.commit();
+    try testing.expectEqual(PartTwo.first_flush, regs[2].asInt());
+    try testing.expectEqual(@as(u32, 1), a.consec_refusals);
+    try testing.expectEqual(@as(u32, 1), b.consec_refusals);
+}
+
+test "runLinkedBurst tier 1a (doc 89 §6.15 part 2): call B refuses a continuation the inner's flush no longer fits" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var entry_f = [_]u16{0};
+    var failed = PartTwo.failed(&entry_f);
+
+    // The continuation's body never reads r1, as a pass-through `.link`
+    // carrying its root's contract does not: only the entry check sees r1.
+    const link_only = [_]IrInstr{.{ .op = .link, .aux = 0 }};
+    const int_r1 = [_]trace.EntryGuard{.{ .slot = 1, .ty = .int }};
+    var entry_c = [_]u16{1};
+    var cont = Trace{
+        .code = .{
+            .anchor = .{ .proto = &PartTwo.proto, .pc = 1, .proto_id = PartTwo.proto.id },
+            .instrs = @constCast(&link_only),
+            .consts = &.{},
+            .entry_slots = &entry_c,
+            .entry_guards = @constCast(&int_r1),
+        },
+        .id = 2,
+    };
+    // The inner root at pc 0 ends its loop at once (r0 is false) and its
+    // flush writes that false into r1.
+    const root_instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 }, // %0
+        .{ .op = .guard_true, .a = 0, .aux = 1 }, // %1: loop-done, exit pc 1
+        .{ .op = .phi, .a = 0, .b = 0, .aux = 1 }, // %2: r1 ← %0
+        .{ .op = .loop }, // %3
+    };
+    var entry_r = [_]u16{0};
+    var root = Trace{
+        .code = .{
+            .anchor = .{ .proto = &PartTwo.proto, .pc = 0, .proto_id = PartTwo.proto.id },
+            .instrs = @constCast(&root_instrs),
+            .consts = &.{},
+            .entry_slots = &entry_r,
+            .entry_guards = &.{},
+        },
+        .id = 3,
+    };
+    try state.registry.attach(&failed);
+    try state.registry.attach(&cont);
+    try state.registry.attach(&root);
+    defer state.registry.detachAll();
+
+    const mark = state.valuesMark();
+    defer state.valuesRelease(mark);
+    const vals = try PartTwo.loopDoneValues(&state);
+
+    var regs = [_]Value{ Value.boolean(false), Value.int(7), Value.int(0), Value.int(0) };
+    var tr_regs = TestRegs{ .regs = &regs };
+    const chained = PartTwo.drive(&state, &failed, &tr_regs, vals) orelse return error.TestExpectedChain;
+
+    // One hop: the continuation ran to its `.link`, the root ended its loop
+    // and flushed, and call B refused the continuation. Without the check
+    // call B ran it again and the burst spun its whole hop budget.
+    const one_hop: usize = @as(usize, @intFromBool(cont.code.linkClosesIteration())) + 1;
+    try testing.expectEqual(one_hop, chained.completed);
+    try testing.expectEqual(@as(?u32, 1), chained.resume_pc);
+    tr_regs.commit();
+    try testing.expect(regs[1].isBool());
 }
 
 test "noteRetContTransition (B1', task 27): a hot owner displaces a stale request under a different key" {
