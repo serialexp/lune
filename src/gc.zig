@@ -1243,12 +1243,19 @@ pub const Heap = struct {
     /// Whether a collection should run at the next safepoint.
     pub inline fn shouldCollect(self: *const Heap) bool {
         const due = self.gc_headroom <= 0;
-        std.debug.assert(due == self.dueFromInputs());
+        // The headroom never misses a synchronous reason to collect. It
+        // cannot be held to the interrupt flag: a request comes from
+        // another thread or a signal handler in two stores
+        // (`requestInterrupt`), so the flag can be set while the headroom
+        // is not yet zero, and the zeroing can land after `clearInterrupt`
+        // dropped the flag (a due headroom without a reason, which costs
+        // one early collection).
+        if (std.debug.runtime_safety and !due) std.debug.assert(!self.dueFromSyncInputs());
         return due;
     }
 
-    fn dueFromInputs(self: *const Heap) bool {
-        return self.gc_stress or self.interrupt_requested or self.object_count >= self.next_gc;
+    fn dueFromSyncInputs(self: *const Heap) bool {
+        return self.gc_stress or self.object_count >= self.next_gc;
     }
 
     /// Ask the running program to stop at its next safepoint. Async-signal-
