@@ -176,6 +176,15 @@ pub const SlotInfo = struct {
     /// (`Loc.slab`), or a frame cell the prologue fills when the trace gives
     /// rsi to body values.
     prologue_only: bool = false,
+    /// Doc 89 §6.15: an invariant int, float or bool slot whose load nothing
+    /// reads but its own entry checks, which the prologue runs in memory: the
+    /// tag guards and a value pin (`gatherReaders`). A `.link` that
+    /// carries its root's contract loads and type-guards slots the trace
+    /// never touches, which is the common source. It takes no register and
+    /// no load in any trace, looping or one-shot: its home is its own payload
+    /// cell (`Loc.slab`), which nothing writes, so exits read it there.
+    /// Never set together with `pin_only`, which covers a pinned bool or a nil.
+    check_only: bool = false,
     /// win 2: the store_ref transient was allocated *into* home, so the op updates the
     /// home in place and the back-edge shuffle move for this slot self-elides. Only set
     /// for `carried` slots passing the safety predicate (see `analyzeInner`).
@@ -1103,20 +1112,24 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     }
     // Doc 57: value pins on slot loads — record the pinned payload, and mark
     // an invariant pinned slot nothing else reads as home-less (`pin_only`).
-    for (slots.items) |*s| {
-        if (s.load_ref < 0) continue;
-        const lr: u16 = @intCast(s.load_ref);
-        for (t.instrs) |g| {
-            if (g.a != lr) continue;
-            switch (g.op) {
-                .guard_is_false => s.pin = false,
-                .guard_is_true => s.pin = true,
-                else => {},
+    // Doc 89 §6.15: an invariant scalar slot read only by its own entry
+    // checks is home-less too (`check_only`). One pass gathers every ref's
+    // readers (`Readers`), so this is O(IR + slots), not a scan per slot.
+    {
+        const readers = try gpa.alloc(Readers, n);
+        defer gpa.free(readers);
+        gatherReaders(t, readers);
+        for (slots.items) |*s| {
+            if (s.load_ref < 0) continue;
+            const r = readers[@intCast(s.load_ref)];
+            s.pin = r.pin;
+            if (s.class != .invariant) continue;
+            if (s.kind == .nil or (s.kind == .bool and s.pin != null)) {
+                s.pin_only = !r.value and !r.tag;
+            } else if (s.kind == .int or s.kind == .float or s.kind == .bool) {
+                s.check_only = !r.value;
             }
         }
-        if (s.class != .invariant) continue;
-        if (s.kind != .nil and !(s.kind == .bool and s.pin != null)) continue;
-        s.pin_only = !hasNonPinReader(t, lr);
     }
     // Doc 39: peeled-trace steady-φ association. For every carried slot of a
     // peeled trace, connect the slot to its internal (steady-state) φ via the
@@ -1499,7 +1512,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     if (home_reads.on()) {
         pending_table = try .initEmpty(gpa, slots.items.len);
         for (slots.items, 0..) |*s, sid| {
-            if (s.class != .invariant or s.kind == .none or s.pin_only or s.load_ref < 0) continue;
+            if (s.class != .invariant or s.kind == .none or s.pin_only or s.check_only or s.load_ref < 0) continue;
             if (!home_reads.prologueOnly(@intCast(s.load_ref))) continue;
             if (s.kind == .ptr) pending_table.set(sid) else s.prologue_only = true;
         }
@@ -1562,6 +1575,11 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         // current), and pinning a home would burn a register per dead slot.
         if (s.kind == .none) continue;
         if (s.pin_only) continue; // doc 57: checked in memory, never read
+        if (s.check_only) {
+            // Doc 89 §6.15: checked in memory, read only by exits.
+            s.home = .{ .slab = s.slot };
+            continue;
+        }
         if (s.kind == .float) {
             // Float home: draw from the XMM pool, else a shared 8-byte spill cell.
             if (pickRegFrom(&free_xmm, &XMM_ALLOC_ORDER) orelse
@@ -2513,22 +2531,58 @@ fn isFlagsCompare(t: *const Trace, kinds: []const Kind, last_use: []const u32, n
     return last_use[i] == i + 1 and !named[i];
 }
 
-/// Doc 57: true iff some instruction reads `ref` other than a value pin on it
-/// — an operand read, a φ naming it, an href's operands, or a ternary op's
-/// `aux` ref (the `markBodyReads` reader set). Decides `pin_only`.
-fn hasNonPinReader(t: *const Trace, ref: u16) bool {
+/// Who reads one ref, by the checks an invariant slot's prologue can run in
+/// memory (`gatherReaders`).
+const Readers = struct {
+    /// The payload the last value pin (`guard_is_false`/`guard_is_true`)
+    /// on the ref demands, or null.
+    pin: ?bool = null,
+    /// A tag guard reads it (`guard_int`, `guard_float`, `guard_bool`).
+    tag: bool = false,
+    /// Anything else reads it: an operand read other than a value pin or a
+    /// tag guard, a φ naming it, an href's operands, or a ternary op's `aux`
+    /// ref (the `markBodyReads` reader set). `guard_is_nil` counts as a pin.
+    value: bool = false,
+};
+
+/// Fill `out` (one entry per instruction) in one pass over the IR. Decides
+/// the doc 57 pin (`pin_only`: no `value` or `tag` reader) and doc 89
+/// §6.15's `check_only` (no `value` reader).
+fn gatherReaders(t: *const Trace, out: []Readers) void {
+    std.debug.assert(out.len == t.instrs.len);
+    @memset(out, .{});
+    const n = out.len;
     for (t.instrs) |ins| {
         const reads = operandReads(ins);
-        const is_pin = ins.op == .guard_is_nil or ins.op == .guard_is_false or ins.op == .guard_is_true;
-        if (reads.a and ins.a == ref and !is_pin) return true;
-        if (reads.b and ins.b == ref) return true;
+        if (reads.a and ins.a < n) {
+            const r = &out[ins.a];
+            switch (ins.op) {
+                .guard_is_false => r.pin = false,
+                .guard_is_true => r.pin = true,
+                .guard_is_nil => {},
+                .guard_int, .guard_float, .guard_bool => r.tag = true,
+                else => r.value = true,
+            }
+        }
+        if (reads.b and ins.b < n) out[ins.b].value = true;
         // A slot-bound φ's `a` is metadata (0 = no steady association), so
         // only its writeback `b` reads; an internal φ also reads its init `a`.
-        if (ins.op == .phi and (ins.b == ref or (ins.aux == trace.PHI_INTERNAL and ins.a == ref))) return true;
-        if (ins.op == .href and (ins.a == ref or ins.b == ref)) return true;
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset or ins.op == .tinsert or ins.op == .tmove) and ins.aux == ref) return true;
+        if (ins.op == .phi) {
+            if (ins.b < n) out[ins.b].value = true;
+            if (ins.aux == trace.PHI_INTERNAL and ins.a < n) out[ins.a].value = true;
+        }
+        if (ins.op == .href) {
+            if (ins.a < n) out[ins.a].value = true;
+            if (ins.b < n) out[ins.b].value = true;
+        }
+        switch (ins.op) {
+            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => {
+                const x = std.math.cast(usize, ins.aux) orelse continue;
+                if (x < n) out[x].value = true;
+            },
+            else => {},
+        }
     }
-    return false;
 }
 
 /// Doc 63 (register pressure, item 2): the refs some instruction reads from

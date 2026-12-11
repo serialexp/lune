@@ -78,6 +78,66 @@ test "doc 57 native: an invariant bool pin is prologue-only and home-less (pin_o
     try expectMatch(&t, &.{ Value.nil(), Value.int(0), Value.int(20) });
 }
 
+test "doc 89 §6.15 native: a slot only its tag guard reads is home-less (check_only)" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    // r0 is loaded and type-checked, and nothing else reads it: the shape a
+    // `.link` gets when it carries its root's contract over a slot it never
+    // touches. It takes no register and no load; its payload cell is its home.
+    for ([_]trace.IrOp{ .guard_int, .guard_float }) |op| {
+        var instrs = pin_true_instrs;
+        instrs[1].op = op;
+        var es = [_]u16{};
+        const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &one_const, .entry_slots = &es, .entry_guards = &.{} };
+
+        var kinds: [instrs.len]Kind = undefined;
+        var slot_of: [instrs.len]i32 = undefined;
+        var al = try analyzed(&t, &kinds, &slot_of);
+        defer al.deinit(testing.allocator);
+        const s = try slotInfo(&al, 0);
+        try testing.expectEqual(SlotClass.invariant, s.class);
+        try testing.expect(s.check_only);
+        try testing.expect(!s.pin_only);
+        try testing.expectEqual(ngalloc.Loc{ .slab = 0 }, s.home);
+
+        // The prologue still checks the tag: a value of the other type, or
+        // nil, fails it exactly as the oracle fails the guard.
+        try expectMatch(&t, &.{ Value.int(3), Value.int(0), Value.int(20) });
+        try expectMatch(&t, &.{ Value.float(2.5), Value.int(0), Value.int(20) });
+        try expectMatch(&t, &.{ Value.nil(), Value.int(0), Value.int(20) });
+    }
+}
+
+test "doc 89 §6.15 native: a tag-guarded slot something else reads keeps its home" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    // r0 is read by its guard and copied into r3 by a φ every iteration.
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: x
+        .{ .op = .guard_int, .a = 0 }, // 1
+        .{ .op = .slot_load, .aux = 1 }, // 2: i
+        .{ .op = .slot_load, .aux = 2 }, // 3: limit
+        .{ .op = .guard_int, .a = 2 }, // 4
+        .{ .op = .guard_int, .a = 3 }, // 5
+        .{ .op = .konst, .aux = 0 }, // 6: 1
+        .{ .op = .add, .a = 2, .b = 6 }, // 7
+        .{ .op = .le, .a = 7, .b = 3 }, // 8
+        .{ .op = .guard_true, .a = 8 }, // 9
+        .{ .op = .phi, .b = 7, .aux = 1 }, // 10
+        .{ .op = .phi, .b = 0, .aux = 3 }, // 11: r3 = x
+        .{ .op = .loop }, // 12
+    };
+    var es = [_]u16{};
+    const t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &one_const, .entry_slots = &es, .entry_guards = &.{} };
+
+    var kinds: [instrs.len]Kind = undefined;
+    var slot_of: [instrs.len]i32 = undefined;
+    var al = try analyzed(&t, &kinds, &slot_of);
+    defer al.deinit(testing.allocator);
+    try testing.expect(!(try slotInfo(&al, 0)).check_only);
+
+    try expectMatch(&t, &.{ Value.int(5), Value.int(0), Value.int(20), Value.int(7) });
+    try expectMatch(&t, &.{ Value.float(5.5), Value.int(0), Value.int(20), Value.int(7) });
+}
+
 test "doc 57 native: a nil pin checks the tag only" {
     if (comptime !is_x64_linux) return error.SkipZigTest;
     var instrs = pin_true_instrs;
