@@ -1,5 +1,5 @@
 # mahina frozen benchmark output digests — see tools/hashgate.py
-# generated from zig-out/bin/mahina at rev f1cf62c
+# generated from zig-out/bin/mahina at rev 696f6b2
 # name	mode	argv	rc	sha256(stdout)
 array3d	jit	80	0	48752ee828b38c1ad373f80e83f62bc9394a1f02665eccff98db8159e39e4d54
 array3d	t0	80	0	48752ee828b38c1ad373f80e83f62bc9394a1f02665eccff98db8159e39e4d54
@@ -211,3 +211,6 @@ tostring_meta	trace	200000	0	a9a480f90d3601d4dae915306d8c853789da92da11396d6c1ec
 while_shortcircuit_probe	jit	120	0	461144ccfd56ee3cf0f9a9d80e520c5b872166b23092d5fd838ecbdb46d64dab
 while_shortcircuit_probe	t0	120	0	461144ccfd56ee3cf0f9a9d80e520c5b872166b23092d5fd838ecbdb46d64dab
 while_shortcircuit_probe	trace	120	0	461144ccfd56ee3cf0f9a9d80e520c5b872166b23092d5fd838ecbdb46d64dab
+wide_contract	jit	32 60 1000	0	bf70e5cfa6942fc80735b76b7535a90dca4f91bd77c49a1bc180ce3a9d189ac1
+wide_contract	t0	32 60 1000	0	bf70e5cfa6942fc80735b76b7535a90dca4f91bd77c49a1bc180ce3a9d189ac1
+wide_contract	trace	32 60 1000	0	bf70e5cfa6942fc80735b76b7535a90dca4f91bd77c49a1bc180ce3a9d189ac1
