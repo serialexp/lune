@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b, 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (round 13's test-list review, confirmation pass: Codex approves; Claude asked for one more change, fixed since: the §6.2 fixtures walk the restore table, so every hot own-record exit needs its adapter and its fusions; open with the list annotated: root preference at a raw header, a firing after a set demotion; second confirmation pending)
+Last updated: 2026-12-12 (round 13's test-list review closed: Codex and Claude both approve 8701ac0; two list bullets stay annotated open, root preference at a raw header and a firing after a set demotion, with TODO.md entries)
 
 ## Implementation status
 
@@ -868,38 +868,7 @@ its old contract, so no trace ever mixes the two.
   Board vs 411e655: code identical on 70/70 rows, geomean −0.036%
   instructions (8b220e1); 997f8cc vs 8b220e1 −0.011%, code identical;
   hashgate 210/210 Release + Debug. Review round 14 (§12).
-- [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
-  REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
-  (folded in); round 5 Codex APPROVE. Dispositions in §12.
-
-### Outstanding
-
-- [ ] **Defer — the three Phase 4 items with no board effect at the
-  switch-on** (Bart, 2026-12-10). Re-measured at each later phase, and
-  built when a row shows one:
-  - committed-page adapters read the exit's own record, not the
-    boundary record (from Phase 3): 0 `not_held` refusals across the
-    board, so no adapter fails closed today;
-  - silent promotion of adapter cycles out of a committed page (from
-    Phase 2): resident_alternate and the other adapter-cycle rows are
-    already at switch-off parity;
-  - `driveChain`'s committed skip on the native tier: tier-1a chains
-    committed siblings now (Done), native still skips them; measured
-    before the switch-on, the skip's cost was tier-1a only.
-
-  What the anchor-entry arms gave entry-replay traces stays on P-entry
-  linking (§6.13): the composite bridge as root linking at P == header,
-  the dispatcher sibling trial on P-state.
-- [ ] **pcall_faults +2.06% against switch off.** The one row above off:
-  per-exit restore, receipt and arming on a three-trip loop. Revisit
-  with B1 (a compiled restore) or when Phase 8 changes host-call exits.
-- [ ] **Increment 2's Phase 4b miss: scimark-lu +0.19%, resident_alternate
-  +0.24%.** Acceptance said "no worse than increment 1". Both pay the
-  exit-side adapter hop per loop-done where the page's linked branch ran
-  before (Done bullet). A cheaper hop is a general lever (every
-  exit-side firing pays it): register inheritance (Defer, below) or a
-  compiled adapter restore shared with the page. Revisit with either.
-- [ ] **Phase 8 — §6.15 increment 2's test list (round 13, finding 7).**
+- [x] **Phase 8 — §6.15 increment 2's test list (round 13, finding 7).**
   The behaviour landed (Done). Increment 1's tests that need admission
   or item 8: a continuation's "loop again" exit, the native chain
   consumer, state equivalence for numeric `for` exits (both
@@ -981,7 +950,45 @@ its old contract, so no trace ever mixes the two.
   Medium fixed since (the §6.2 fixtures check every restored adapter
   exit, not any one). Confirmation pass (§12): Codex approves; Claude's
   Medium fixed since (the fixtures walk the restore table, so an exit
-  with no adapter at all fails too).
+  with no adapter at all fails too). Second confirmation (§12): Codex
+  and Claude both approve 8701ac0; round 13 is closed.
+- [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
+  REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
+  (folded in); round 5 Codex APPROVE. Dispositions in §12.
+
+### Outstanding
+
+- [ ] **Defer — the three Phase 4 items with no board effect at the
+  switch-on** (Bart, 2026-12-10). Re-measured at each later phase, and
+  built when a row shows one:
+  - committed-page adapters read the exit's own record, not the
+    boundary record (from Phase 3): 0 `not_held` refusals across the
+    board, so no adapter fails closed today;
+  - silent promotion of adapter cycles out of a committed page (from
+    Phase 2): resident_alternate and the other adapter-cycle rows are
+    already at switch-off parity;
+  - `driveChain`'s committed skip on the native tier: tier-1a chains
+    committed siblings now (Done), native still skips them; measured
+    before the switch-on, the skip's cost was tier-1a only.
+
+  What the anchor-entry arms gave entry-replay traces stays on P-entry
+  linking (§6.13): the composite bridge as root linking at P == header,
+  the dispatcher sibling trial on P-state.
+- [ ] **pcall_faults +2.06% against switch off.** The one row above off:
+  per-exit restore, receipt and arming on a three-trip loop. Revisit
+  with B1 (a compiled restore) or when Phase 8 changes host-call exits.
+- [ ] **Increment 2's Phase 4b miss: scimark-lu +0.19%, resident_alternate
+  +0.24%.** Acceptance said "no worse than increment 1". Both pay the
+  exit-side adapter hop per loop-done where the page's linked branch ran
+  before (Done bullet). A cheaper hop is a general lever (every
+  exit-side firing pays it): register inheritance (Defer, below) or a
+  compiled adapter restore shared with the page. Revisit with either.
+- [ ] **Round 13 follow-ups (TODO.md).** The test-list review closed with
+  two list bullets annotated open: a root preferred over a cached
+  continuation at a raw header, and a firing after a set demotion
+  ("Doc 89 round 13, test-list review: what is not covered"). Found on
+  the way and also there: an exit stays armed into a continuation whose
+  seed declines forever.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -3970,3 +3977,14 @@ sixth pass's Medium is half closed.
 | 1 (Claude Medium) | `expectRestoredAndAdapted` walks the page's built adapters, so an exit whose adapter build was refused, or that never bound, is skipped: refusing the publish for the grid-store fixture's exit 29 (799 generic restores, given up) left the test green on the other exit. Row 1 of the sixth pass claimed more than that | Fixed. The helper walks the page's restore table: every own-record exit with at least `hotexit` generic restores must have an adapter and its own fusions, and at least one must. Claude's mutation now fails the fixture ("exit 29: generic restores 799, fusions 0, gave_up"). The sixth pass's row 1 holds as of this commit |
 | 2 (Codex Low) | The region test's hit deltas compare zero with zero: no case charges a whole window | Fixed: a third `local` of `min_useful - 1` from the qualified start, where both row kinds must count one hit |
 | 3 (Codex, note) | An adapter with no fusions is legitimate in general (an exit that goes hot on its last firing, or publishes and never binds) | The all-exits rule lives in this helper only, for fixtures where every hot exit binds; Claude's dump shows each at exactly `hotexit` generic restores on both legs |
+
+### Round 13, the test list, second confirmation (2026-12-12): Codex APPROVE, Claude APPROVE
+
+Both got 8701ac0. Codex: approval stands. Claude: the Medium is closed
+(its publish-refusal mutation now fails the grid-store fixture; both
+native legs read the same counts for every exit of the eight fixtures),
+nothing blocks closing the round; three Lows, in TODO.md: the helper
+filters with the production predicate `ownRecordExit`, so pinning the
+number of hot exits per fixture would be tighter; `fired >= hotexit`
+could be `==`; the fusion half needs a Safe build. Round 13 is closed
+with two list bullets annotated open (TODO.md).

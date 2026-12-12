@@ -81,9 +81,9 @@ loop-done of the root it names.
 
 ## Doc 89 round 13, test-list review: what is not covered (noted 2026-12-12)
 
-Left open by the six passes of the Codex and Claude reviews of
-§6.15's test list (doc 89 §12, "Round 13, the test list" and its
-second to sixth passes):
+Left open when the Codex and Claude reviews of §6.15's test list
+closed (both approve 8701ac0; doc 89 §12, "Round 13, the test list",
+its second to sixth passes and two confirmations):
 
 - **A root preferred over an available continuation at a raw header.**
   The raw-header test shows the root ran (`witness.root_entry`), but no
@@ -122,7 +122,11 @@ second to sixth passes):
   native Safe leg (tier 1a has no per-edge count); no test pins that
   `Vm.consumeGlueBurst` passes the row's own laps to
   `consumeGlueExitSideRow`; the loop-done-into-glue test reads the
-  VM-wide `exit_side_fused`, not the edge's count.
+  VM-wide `exit_side_fused`, not the edge's count;
+  `expectRestoredAndAdapted` filters with the production predicate
+  `ownRecordExit` (pin the number of hot exits per fixture, 1 to 3) and
+  accepts `fired >= hotexit` where every fixture reads exactly
+  `hotexit`.
 
 ## An exit stays armed into a continuation whose seed declines forever (noted 2026-12-12)
 
