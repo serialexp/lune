@@ -81,28 +81,48 @@ loop-done of the root it names.
 
 ## Doc 89 round 13, test-list review: what is not covered (noted 2026-12-12)
 
-Left open by the Codex and Claude reviews of §6.15's test list (doc 89
-§12, "Round 13, the test list", finding 9). Each needs instrumentation
-of its own:
+Left open by the two passes of the Codex and Claude reviews of §6.15's
+test list (doc 89 §12, "Round 13, the test list" and its second pass):
 
-- The `tryside`-th attempt charged across the real transition (a firing
-  that crosses from the generic restore to the adapter), not by calling
-  `noteExitSideChain` in a loop.
-- The GC root mask after a prologue or seed decline of an exit-side
-  child.
+- **The collector mask at `P` after an exit-side child's prologue or
+  seed decline.** The refusal test ("a bound child refusing its entry
+  leaves the slab coherent at P") allocates nothing, so no collection
+  scans the frame the refusal left; its gc-stress legs prove nothing
+  about the mask. Tried 2026-12-12: an allocation in the taken arm
+  (`tostring(i)`, with a heap string live across the exit). Under
+  gc-stress the child's `guard_gc` then fails on every entry, the exit
+  misfits `tryside` times and gives up, so the refusal is never
+  reached; without gc-stress no collection lands at `P`. Needs a way to
+  force a collection on the prologue-fail path (a test hook, or a
+  Safe-build check of the frame's tags against the liveness mask there).
+- **A root preferred over an available continuation at a raw header.**
+  The raw-header test shows the root ran (`witness.root_entry`), but no
+  `.link` continuation exists at that pc in it, so "preferred over" is
+  not shown. A construction: sibling int and float states, so a
+  continuation at the header is cached when the root commits.
+- **A request that arms and is then dropped spends a request.**
+  `requestExitSideRecording` counts when `maybeArmExitSide` armed; the
+  recording can still be dropped at `maybeStartContinuationWithSeq`'s
+  last gate check. That is one of `tryside` requests spent on no
+  recording (Claude, second pass, finding 8). Bounded, so not a
+  stranding bug; fix by counting where the recording starts.
+- **The `tryside`-th attempt's charge is pinned through mirrors.** "the
+  tryside-th attempt charges local + 1 on the direct/ledger consumer"
+  drives `replayLedger`'s `.exit_side` row for real, but sends the
+  receipts of `Vm.consumeExitSide` and `consumeExitSideTerminal` itself
+  (both private to `interp.zig`), in their order. A firing that crosses
+  the transition inside one run is not observed.
 - Per-consumer `.exit_side` accounting: the deltas each of the five
   committed-route origins leaves in `accountTraceRun`.
 - A promoted set's own-record edge: its firing count in the set's
   summary, not just `silent_hops_total`.
-- The first generic restore of an exit after its child retired (the
-  retire tests check the state, not the next firing's restore).
 - `native_link_follow_count` also counts dispatcher follows, so "every
   fusion is an exit-side arm's or a link's" cannot tell a native link
   follow from a dispatcher one.
-- The native `.chain` origin (`resumeChainCommitted` after a dispatcher
-  `driveChain`): reachable on native only before the loop-done arm
-  exists or when arming is unsafe. The mixed-chain test pins `.chain`
-  on tier 1a and `.span` on native.
+- Low: the full-anchor test's second exit is shown bound and armed, not
+  fired indirectly; the aborting-recordings test reads `host_barrier`
+  abort records rather than the abort site; the ledger-cap test does
+  not pin the terminal row's kind.
 
 ## A float `for` with an integer limit never compiles natively (noted 2026-12-12)
 

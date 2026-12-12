@@ -744,8 +744,10 @@ pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
 /// spent none. The exit stays `.wanted`, so a cached child at `P` that
 /// fits a later firing still binds it, and the first request after the
 /// gate expires or a slot frees arms (review round 18: giving up on
-/// refusals stranded the exit, since neither event wakes a given-up
-/// one). False when no recording was requested.
+/// refusals stranded the exit, since a gate expiring wakes no given-up
+/// one and a cached child is never offered to one; a slot freeing at `P`
+/// revives it only when the retired trace statically served it,
+/// `reviveExitsServedByDoomed`). False when no recording was requested.
 pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
     if (exit_instr >= t.exit_side_budget.len) return false;
     const requests = &t.exit_side_budget[exit_instr].requests;

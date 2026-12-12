@@ -10947,7 +10947,6 @@ pub const Vm = struct {
         // Doc 26 D1 tripwire, as in the full path.
         if (ct.code.requires_unicode_pin) std.debug.assert(self.unicode_version_pinned);
         ts.entries +%= 1;
-        if (std.debug.runtime_safety) ts.witness.root_entry.enter(ct);
         if (self.trace.glue) |g| self.glueArrive(g, ct);
         // Doc 22 §B.1: the native page seeds itself from this ctx.
         self.prepareNativeEpisode(closure, proto, base);

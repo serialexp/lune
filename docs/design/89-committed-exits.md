@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (round 13's test-list review: Codex and Claude both asked for changes; the four High findings and the cheap mediums are fixed, refused-request counting is reverted, re-review pending)
+Last updated: 2026-12-12 (round 13's test-list review, second pass: Codex and Claude both asked for changes again; the three Highs and the mediums are fixed, two of the list's accounting and failure-path items are built, the collector-mask item is open with the reason; third pass pending)
 
 ## Implementation status
 
@@ -948,9 +948,14 @@ its old contract, so no trace ever mixes the two.
   armed child for that one exit), the raw-header root shown to run
   (`RootEntryWitness`), a give-up before a real root commit revived by
   it, per-leg origins in the chain-consumer test, slot-keyed arm checks
-  and child kinds. Open from that review: the items in TODO.md ("Doc 89
-  round 13, test-list review: what is not covered"). The fixed list
-  goes back to both reviewers.
+  and child kinds. Second pass (§12), fixed since: the per-shape exits
+  pinned to the loop the test names with their own restore counts, the
+  root witness crediting a completed lap, native `.chain` reached inside
+  an observation window, a dispatch-gate refusal, the `tryside`-th
+  attempt's charge, and the generic restores after a child's
+  retirement. Open: the collector mask after a child's decline and the
+  other items in TODO.md ("Doc 89 round 13, test-list review: what is
+  not covered"). The list goes back to both reviewers.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -3800,3 +3805,24 @@ Board against board-r19.tsv: no trace row's instruction count moved
 
 Found on the way, not doc 89's: a numeric `for` whose index is a float
 and whose limit is an integer never compiles natively (TODO.md).
+
+### Round 13, the test list, second pass (2026-12-12): Codex and Claude, both CHANGES REQUESTED
+
+Both got 1a86d75. Codex raised three Highs, Claude three Mediums and no
+High; they overlap on every High. No tie to break. Rows 2, 4 and 9 of
+the table above are corrected here rather than rewritten.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 (Codex High, Claude Medium) | The per-shape tests take any attached exit of the right polarity: nothing ties it to the loop whose shape the test names, and "restored generically" is not shown for that exit | Fixed. The exit must resume at the middle loop's header (loop again) or just past its back edge (loop done), found from the bytecode (`middleLoopHeader`), and its own generic restores are counted from the page's restore descriptor (`genericRestores`: 10 of about 1000 firings, the rest took the adapter). Declined: comparing the control slots at `P` for loop-done; they are dead at the post-loop pc, so no restore writes them and the output is the only state there is |
+| 2 (Codex High, Claude Low) | The witness counted an attempted entry at two call sites, not a run of the root; a declined entry passed | Fixed. `RootEntryWitness.enter` only names the candidate (a `.loop` root at the directive's header, at the one full entry site); `receipt`, called from `accountTraceRun`, credits `ran` when that trace completes at least one lap, and closes the window. Row 2's "first dispatcher entry" no longer describes it. Still open: a root preferred over an *available* continuation at the header (no `.link` trace exists at that pc in the test; TODO.md) |
+| 3 (Codex High, Claude Medium) | Native `.chain` is never reached, so `resumeChainCommitted`'s native half is untested; row 4 said so and left it | Fixed. The mixed-chain program runs again natively inside an observation window (`setRecordSafepointLines(true)`), where nothing arms and the dispatcher's `driveChain` carries every hop: `.chain` > 0 (34), `.span` 0, no armed link. Mutation: dropping the route in `resumeChainCommitted` fails it |
+| 4 (Codex Medium, Claude Medium) | The refused-request test covers a recording in flight and a full pc, not a dispatch gate | Fixed: a third leg gates the resume pc (`record_abort`), asks 2 × `tryside` times (`requests` stays 0, the exit `.wanted`), moves the tick to the gate's `retry_at`, and the next request arms. The doc comment of `requestExitSideRecording` no longer claims a freed slot revives a given-up exit in general (only `reviveExitsServedByDoomed` does) |
+| 5 (Codex Medium) | Row 9 called the uncovered items "not a route the list names"; the list (§6.15 "Tests", accounting and failure paths) does name them | Accepted; row 9's sentence is wrong. Built since: the `tryside`-th attempt ("the tryside-th attempt charges local + 1 on the direct consumer / the ledger consumer, and the given-up exit §6.7's way after"; mutation: charging `local` in `replayLedger`'s `.exit_side` arm fails the ledger one), and the restore after a retirement ("retiring a committed parent's bound continuation revives the exit, which restores generically until it binds a new one": at least `hotexit` generic restores of that exit after the batch). Not built: the collector mask after a child's decline. An allocating child fails its `guard_gc` on every gc-stress entry and gives the exit up before any refusal, and without gc-stress no collection lands at `P`; the existing refusal test's comment no longer claims the mask. Per-consumer deltas, promoted-edge firing counts and native-versus-dispatcher link follows stay open (TODO.md) |
+| 6 (Claude Low) | `installGiveUp` could pick a wanted exit; the revival test accepted any number of revivals; stale comments | Fixed: only an `.attached` exit is given up, exactly one revival and no new trace at `P` are asserted, comments corrected |
+| 7 (Claude Low) | A request that arms and is dropped at the recorder's last gate check still spends one of `tryside` requests | Open, TODO.md. Bounded, strands nothing |
+
+The first accounting test mirrors two private consumers
+(`Vm.consumeExitSide`, `consumeExitSideTerminal`): it sends their
+receipts in their order. Only the ledger row itself runs the real
+consumer (TODO.md).
