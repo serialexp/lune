@@ -92,21 +92,42 @@ fn expectNativeRestored(vm: *Vm, mode: TraceMode) !void {
     try testing.expect(restores > 0);
 }
 
-/// `expectNativeRestored`, and some committed page also carries a doc 56
-/// adapter: the exit's first firings restore generically, and once it is
-/// hot its exit-side child binds and later firings take the adapter. Both
-/// write the state at `P` by the same rule (§6.2), and the output pins both.
+/// `expectNativeRestored`, and one own-record exit of a committed page
+/// wrote its record both ways: its first firings restored generically
+/// (the exit's own `restoreExit` count), and once it was hot its exit-side
+/// child bound and later firings took its doc 56 adapter into that child
+/// (the edge's own fusion count, Safe-build witness). Both write the state
+/// at `P` by the same rule (§6.2), and the output pins both. A generic
+/// restore on one exit and an adapter emitted for another do not pass.
 fn expectRestoredAndAdapted(vm: *Vm, mode: TraceMode) !void {
     try expectNativeRestored(vm, mode);
     if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
-    var adapters: usize = 0;
+    var both: usize = 0;
     for (vm.trace.registry.cache.items) |t| switch (t.native) {
-        .compiled => |*cc| if (t.code.deopt_mode == .committed) {
-            adapters += cc.exit_adapters.items.len;
+        .compiled => |*cc| {
+            if (t.code.deopt_mode != .committed) continue;
+            const d = cc.restore orelse continue;
+            for (cc.exit_adapters.items) |ad| {
+                if (!trace_link.ownRecordExit(t, ad.exit)) continue;
+                const ri = d.indexOf(ad.exit) orelse continue;
+                if (d.fired[ri] == 0) continue;
+                if (std.debug.runtime_safety and vm.trace.witness.fusions.count(t.id, ad.exit) == 0) continue;
+                both += 1;
+            }
         },
         else => {},
     };
-    try testing.expect(adapters > 0);
+    testing.expect(both > 0) catch |err| {
+        for (vm.trace.registry.cache.items) |t| switch (t.native) {
+            .compiled => |*cc| for (cc.exit_adapters.items) |ad| {
+                const fired: u64 = if (cc.restore) |d| (if (d.indexOf(ad.exit)) |ri| d.fired[ri] else 0) else 0;
+                const fused: u64 = if (std.debug.runtime_safety) vm.trace.witness.fusions.count(t.id, ad.exit) else 0;
+                std.debug.print("trace {d} exit {d}: adapter, generic restores {d}, fusions {d}\n", .{ t.id, ad.exit, fired, fused });
+            },
+            else => {},
+        };
+        return err;
+    };
 }
 
 /// Whether the allocator updates carried slot `slot`'s home in place on
@@ -1139,6 +1160,9 @@ fn expectConsumerClassifies(comptime c: CommittedConsumer) fn (*Vm, TraceMode) a
             t.exit_counts[e] = 0;
             try testing.expect(!try firedForward(vm, c, t, e, 0));
             try testing.expect(!try firedForward(vm, c, t, e, 2));
+            // §6.7's charge is the whole laps, not less: two laps count
+            // at threshold 2.
+            try testing.expect(try firedAtThreshold(vm, c, t, e, 2, 2));
             try testing.expectEqual(exit_attach.ExitSide.none, t.exitSideAt(e));
 
             // The `hotexit`-th firing wants the exit while it is consumed;
@@ -1158,6 +1182,7 @@ fn expectConsumerClassifies(comptime c: CommittedConsumer) fn (*Vm, TraceMode) a
             t.exit_side[e] = .gave_up;
             try testing.expect(!try firedForward(vm, c, t, e, 0));
             try testing.expect(!try firedForward(vm, c, t, e, 2));
+            try testing.expect(try firedAtThreshold(vm, c, t, e, 2, 2));
         }
     }.inspect;
 }
@@ -1209,6 +1234,8 @@ fn expectBudgetKeepsCommittedCharge(comptime c: CommittedConsumer) fn (*Vm, Trac
             const n = @as(usize, vm.trace.config.hotexit) + vm.trace.config.tryside + 2;
             for (0..n) |k| {
                 try testing.expect(!try firedForward(vm, c, t, e, k % 3));
+                // Whole laps, not less.
+                if (k % 3 != 0) try testing.expect(try firedAtThreshold(vm, c, t, e, k % 3, k % 3));
                 try testing.expectEqual(exit_attach.ExitSide.none, t.exitSideAt(e));
             }
             try testing.expectEqual(trace_mod.Trace.EXIT_COUNT_DONE, t.exit_counts[e]);
@@ -1430,17 +1457,25 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
     if (ts.region_policy.region_profit.get(key) == null) return error.TestRegionNotOpen;
 
     const Seen = struct { accum: ?trace_mod.RegionAccum, flushes: u64, flushed_work: u64 };
-    for ([_]bool{ false, true }) |qualified| {
-        if (qualified) {
-            _ = ts.accountRegionProfit(exit_key, ts.config.min_useful, .deferred);
-            const a = ts.region_policy.region_profit.get(key) orelse return error.TestRegionClosed;
-            try testing.expect(a.useful_window_seen);
-        }
-        inline for (.{ CommittedConsumer.direct, .ledger, .glue }) |c| {
-            for ([_]usize{ 0, 2 }) |local| {
-                const slot = ts.region_policy.region_profit.getPtr(key) orelse return error.TestRegionClosed;
-                slot.barren_run = 2;
-                const start = slot.*;
+    // Every case starts from its own accumulator, a barren run of 2 in
+    // each: far from a window (`short`), one `local + 1` charge from
+    // completing the activation's first window (`boundary`: a charge of
+    // `local` would not qualify it), and already qualified.
+    const Start = enum { short, boundary, qualified };
+    const opened = ts.region_policy.region_profit.get(key).?;
+    const min_useful: u64 = ts.config.min_useful;
+    try testing.expect(min_useful > 3);
+    inline for (.{ CommittedConsumer.direct, .ledger, .glue }) |c| {
+        for ([_]usize{ 0, 2 }) |local| {
+            for ([_]Start{ .short, .boundary, .qualified }) |from| {
+                const work: u64 = local + 1;
+                var start = opened;
+                start.window_base = 0;
+                start.outer_traversals = if (from == .boundary) min_useful - work else 0;
+                start.useful_window_seen = from == .qualified;
+                start.useful_streak = 0;
+                start.frozen = false;
+                start.barren_run = 2;
                 var seen: [2]Seen = undefined;
                 for ([_]bool{ false, true }, 0..) |as_exit_side, k| {
                     try ts.region_policy.region_profit.put(gpa, key, start);
@@ -1453,16 +1488,85 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
                         .flushed_work = ts.region_policy.region_profit_flushed_work - flushed_work,
                     };
                 }
-                errdefer std.debug.print("{s} consumer, local {d}, qualified {}: committed {any}, exit-side {any}\n", .{ @tagName(c), local, qualified, seen[0], seen[1] });
+                errdefer std.debug.print("{s} consumer, local {d}, from {s}: committed {any}, exit-side {any}\n", .{ @tagName(c), local, @tagName(from), seen[0], seen[1] });
                 try testing.expect(std.meta.eql(seen[0], seen[1]));
-                // The region did see the firing: work credited, the barren
-                // run ended.
+                // The work is `local + 1`, the barren run ended, and the
+                // activation qualified exactly where that charge completes
+                // a window.
                 const after = seen[0].accum orelse return error.TestRegionClosed;
-                try testing.expect(!std.meta.eql(after, start));
+                try testing.expectEqual(start.outer_traversals + work, after.outer_traversals);
                 try testing.expectEqual(@as(u32, 0), after.barren_run);
+                try testing.expectEqual(from != .short, after.useful_window_seen);
             }
         }
     }
+}
+
+/// `Vm.ownLaps`, the root-entry witness's input, on hand-made results for
+/// a real trace: tier 1a's `completed`; a native entry's `completed` when
+/// it ended in the trace itself, else its first ledger row's count (none
+/// for a refused prologue or another trace's row); and nothing behind a
+/// silent prefix, whose counts are the whole set's.
+fn expectOwnLapsNeverOvercredits(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const t = for (ts.registry.cache.items) |x| {
+        if (x.code.deopt_mode == .committed) break x;
+    } else return error.TestNoCommittedTrace;
+    const none = std.math.maxInt(u32);
+    const row0 = ts.ledger_scratch[0];
+    defer ts.ledger_scratch[0] = row0;
+
+    var r: trace_exec.ExecResult = .{ .completed = 5, .exit_instr = none, .final_trace_id = t.id };
+    try testing.expectEqual(@as(usize, 5), Vm.ownLaps(ts, t, r, false));
+    try testing.expectEqual(@as(usize, 5), Vm.ownLaps(ts, t, r, true));
+    r.final_trace_id = t.id + 1;
+    try testing.expectEqual(@as(usize, 0), Vm.ownLaps(ts, t, r, true));
+    r.final_trace_id = t.id;
+    r.silent_active = 1;
+    r.silent_cum = 4;
+    try testing.expectEqual(@as(usize, 0), Vm.ownLaps(ts, t, r, true));
+
+    // Fused onward: the first row is the entered trace's first exit.
+    r = .{ .completed = 9, .exit_instr = none, .final_trace_id = t.id + 1, .ledger_len = 2 };
+    ts.ledger_scratch[0] = .{ .cum = 3, .id = t.id, .exit = 0, .reason = .committed, .kind = .committed, .outcome = .normal };
+    try testing.expectEqual(@as(usize, 3), Vm.ownLaps(ts, t, r, true));
+    r.silent_active = 1;
+    r.silent_cum = 2;
+    try testing.expectEqual(@as(usize, 0), Vm.ownLaps(ts, t, r, true));
+    r.silent_active = 0;
+    ts.ledger_scratch[0].id = t.id + 1;
+    try testing.expectEqual(@as(usize, 0), Vm.ownLaps(ts, t, r, true));
+    ts.ledger_scratch[0] = .{ .cum = 3, .id = t.id, .exit = none, .reason = .prologue_fail, .kind = .prologue_fail, .outcome = .normal };
+    try testing.expectEqual(@as(usize, 0), Vm.ownLaps(ts, t, r, true));
+}
+
+test "doc 89 round 13: the root-entry witness's lap count never credits another trace's laps or a silent set's" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectOwnLapsNeverOvercredits });
+}
+
+/// The glue burst's `.exit_side` row charges selection `local + 1`: a hit
+/// at that threshold, none one above (`consumeGlueExitSideRow`, with no
+/// region receipt so the legacy half decides).
+fn expectGlueExitSideSelectionCharge(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+    const t = found.t;
+    const e = found.e;
+    const min0 = ts.config.min_useful;
+    defer ts.config.min_useful = min0;
+    for ([_]usize{ 0, 0, 2, 2 }, [_]bool{ true, false, true, false }) |local, counts| {
+        const row: trace_exec.LedgerEntry = .{ .cum = local, .id = t.id, .exit = e, .reason = .exit_side, .kind = .exit_side, .outcome = .normal };
+        ts.config.min_useful = @intCast(local + 1 + @intFromBool(!counts));
+        const hits = t.hit_count;
+        ts.consumeGlueExitSideRow(t, row, local, false, .deferred);
+        try testing.expectEqual(hits + @intFromBool(counts), t.hit_count);
+    }
+}
+
+test "doc 89 §6.15 item 5: the glue burst charges an exit-side row local + 1 for selection" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectGlueExitSideSelectionCharge });
 }
 
 test "doc 89 §6.15 item 5: a live region reads a forward committed firing and the exit-side firing alike on every consumer" {
@@ -1749,12 +1853,13 @@ test "doc 89 §6.15 failure path: a bound child refusing its entry leaves the sl
 /// give-up did (that one disarms too). Under gc-stress every dispatch
 /// collects, so the probe saw the arm one dispatch earlier and knows the
 /// refused exit: the collection must find the top frame at that exit's `P`,
-/// with a heap value in a slot its record writes. Per thread; reset by
-/// `setup`.
+/// keep exactly the registers live into `P` (doc 61's mask, not the whole
+/// window), and among them a heap value in a slot the exit's record
+/// writes. Per thread; reset by `setup`.
 const RefusalCollections = struct {
     /// An armed own-record exit-side link of a committed parent: its
     /// identity, its `P`, and the slots its record writes.
-    const Armed = struct { parent: u32, exit: u32, p: u32, slots: [16]u16, n: usize };
+    const Armed = struct { parent: u32, exit: u32, proto: *const bytecode.Proto, p: u32, slots: [16]u16, n: usize };
     const ArmedSet = struct {
         items: [8]Armed = undefined,
         len: usize = 0,
@@ -1771,6 +1876,9 @@ const RefusalCollections = struct {
     threadlocal var at_p: u64 = 0;
     threadlocal var elsewhere: u64 = 0;
     threadlocal var heap_at_p: u64 = 0;
+    /// Of `at_p`, the collections whose keep-set for the frame was exactly
+    /// the live-in row of `P`, with at least one register dropped.
+    threadlocal var masked_at_p: u64 = 0;
     /// Diagnostics for a collection counted `elsewhere`: the `P` expected
     /// (-1: no armed exit came down) and the pc found.
     threadlocal var want_pc: i64 = -1;
@@ -1784,7 +1892,7 @@ const RefusalCollections = struct {
             if (set.len == set.items.len) break;
             const code = &l.parent.code;
             const rec = code.exit_snapshots[code.exitSideSnapIdx(l.slot_index).? - 1];
-            var a: Armed = .{ .parent = l.parent.id, .exit = l.slot_index, .p = code.exitResumePc(l.slot_index).?, .slots = undefined, .n = 0 };
+            var a: Armed = .{ .parent = l.parent.id, .exit = l.slot_index, .proto = code.anchor.proto, .p = code.exitResumePc(l.slot_index).?, .slots = undefined, .n = 0 };
             for (code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |s| {
                 if (a.n == a.slots.len) break;
                 a.slots[a.n] = s.slot;
@@ -1809,22 +1917,46 @@ const RefusalCollections = struct {
         const top = vm.depth - 1;
         const shape = vm.frameShape(top);
         got_pc = shape.pc;
-        // The exit that came down: armed at the last collection, not now.
-        const a = for (was.items[0..was.len]) |x| {
-            if (!armed.has(x)) break x;
-        } else {
+        // The exit that came down: armed at the last collection, not
+        // now. Exactly one, or the observation names no exit.
+        var down: ?Armed = null;
+        var n_down: usize = 0;
+        for (was.items[0..was.len]) |x| {
+            if (armed.has(x)) continue;
+            down = x;
+            n_down += 1;
+        }
+        const a = down orelse {
             elsewhere += 1;
             return;
         };
         want_pc = a.p;
-        if (shape.kind != .innermost or shape.pc != a.p) {
+        const proto = vm.frames[top].closure.proto;
+        if (n_down != 1 or proto != a.proto or shape.kind != .innermost or shape.pc != a.p) {
             elsewhere += 1;
             return;
         }
         at_p += 1;
+        // The keep-set this collection uses (`fillKeep`; `collect` fills
+        // it again): the frame's registers are kept exactly where `P`'s
+        // live-in row says, so the frame is masked at `P` and not scanned
+        // whole.
+        vm.fillKeep(vm.gc_keep);
         const base = vm.frames[top].base;
+        var exact = true;
+        var dropped: usize = 0;
+        for (0..proto.num_registers) |r| {
+            const bit = base + r;
+            const kept = (vm.gc_keep[bit / 64] >> @intCast(bit % 64)) & 1 != 0;
+            if (kept != proto.reg_live.liveIn(a.p, @intCast(r))) exact = false;
+            dropped += @intFromBool(!kept);
+        }
+        if (exact and dropped > 0) masked_at_p += 1;
+        // A slot the exit's record writes holds a heap value and is kept.
         for (a.slots[0..a.n]) |s| {
             if (vm.tags[base + s] != @intFromEnum(@import("value.zig").Tag.heap_ref)) continue;
+            const bit = base + s;
+            if ((vm.gc_keep[bit / 64] >> @intCast(bit % 64)) & 1 == 0) continue;
             heap_at_p += 1;
             break;
         }
@@ -1838,13 +1970,14 @@ const RefusalCollections = struct {
         at_p = 0;
         elsewhere = 0;
         heap_at_p = 0;
+        masked_at_p = 0;
     }
 
     fn inspect(vm: *Vm, mode: TraceMode) !void {
         try expectOwnRecordChildRefused(vm, mode);
         if (mode != .record_execute_native or !nativegen.is_x64_linux or !vm.heap.gc_stress) return;
-        testing.expect(at_p > 0 and elsewhere == 0 and heap_at_p == at_p) catch |err| {
-            std.debug.print("refusal collections: at P {d}, elsewhere {d} (want pc {d}, got {d}), with a heap slot {d}\n", .{ at_p, elsewhere, want_pc, got_pc, heap_at_p });
+        testing.expect(at_p > 0 and elsewhere == 0 and heap_at_p == at_p and masked_at_p == at_p) catch |err| {
+            std.debug.print("refusal collections: at P {d}, elsewhere {d} (want pc {d}, got {d}), with a kept heap slot {d}, masked exactly {d}\n", .{ at_p, elsewhere, want_pc, got_pc, heap_at_p, masked_at_p });
             return err;
         };
     }

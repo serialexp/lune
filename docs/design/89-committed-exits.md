@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (round 13's test-list review, fourth pass: Codex and Claude both asked for changes; fixed since: the root witness behind a silent prefix, the collection pinned to the refused exit's `P`, a native seed decline, the full-anchor exits on a continuation, region work and barren state compared with a live region; root preference at a raw header stays open, with the list annotated; fifth pass pending)
+Last updated: 2026-12-12 (round 13's test-list review, fifth pass: Codex and Claude both asked for changes, Mediums only; fixed since: the glue burst's exit-side selection charge, independent region starts with the qualifying boundary, the keep-set at `P` against the live-in row, the §6.2 fixtures pinned to one exit that both restored and fused, lower bounds on §6.7's charge, `Vm.ownLaps` tested; open with the list annotated: root preference at a raw header, a firing after a set demotion; sixth pass pending)
 
 ## Implementation status
 
@@ -970,7 +970,14 @@ its old contract, so no trace ever mixes the two.
   `TraceState.consumeGlueExitSideRow`). Open: a root preferred over a
   cached continuation at a raw header, and the other items in TODO.md
   ("Doc 89 round 13, test-list review: what is not covered"). The list
-  goes back to both reviewers.
+  goes back to both reviewers. Fifth pass (§12), fixed since: the glue
+  burst's `.exit_side` selection charge has its own test, the region
+  cases start independently and cross the qualifying boundary, the
+  refusal's collection compares its keep-set with `P`'s live-in row, the
+  §6.2 restore fixtures need one exit that both restored generically
+  and fused through its adapter, §6.7's charge has a lower bound, and
+  `Vm.ownLaps` is tested on hand-made results. Open, annotated: a firing
+  after a set demotion.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -2484,11 +2491,14 @@ Increment 2 as built: item 8's "As built" paragraph.
     for the replay's bookkeeping only, from hand-made rows; TODO.md.
     Fourth pass: the collection is pinned to the refused exit's `P`,
     and a hash seed decline runs natively behind the armed jump; the
-    hand-made rows stay for the capacity decline and the exact counts.);
+    hand-made rows stay for the capacity decline and the exact counts.
+    Fifth pass: that collection's keep-set for the frame is compared
+    with `P`'s live-in row.);
   - a silent prefix ends in the exit;
   - a ledger-cap yield;
   - retiring either end (`resetLinksTouching`, set demotion) falls back
-    to restore;
+    to restore. (Round 13, fifth pass: retirement is shown; no test
+    fires the exit after a set demotion with its arm gone; TODO.md.);
   - replacement at the same `P`.
 - Parity: tier 1a against native (the hashgate legs), `gc_stress`, and
   execution-log replay of a run that binds such an exit.
@@ -3906,3 +3916,25 @@ Layout: the Safe-build block of `offsets_x64.inc` moved again (the
 second fusion table and one count); the release block is unchanged.
 Board against the third pass (board-r23.tsv vs board-r22.tsv): no trace
 row moved (proc_pipe +2.85%, a process-spawning row).
+
+### Round 13, the test list, fifth pass (2026-12-12): Codex and Claude, both CHANGES REQUESTED
+
+Both got 8195b33. Codex: three Mediums, one Low. Claude: one Medium,
+four Lows. Both confirm the fourth pass's High (the witness behind a
+silent prefix), the full-anchor continuation leg, the native seed
+decline, the silent-fusion witness and the release behaviour of the
+production changes. No tiebreak was needed.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 (both, Medium) | The glue burst's `.exit_side` selection charge is pinned nowhere: the live region consumes every receipt, so the region test never reaches the legacy half. Claude changed `consumeGlueExitSideRow` to charge `local` and the whole suite passed | Fixed: "the glue burst charges an exit-side row local + 1 for selection" (no region receipt; a hit at threshold `local + 1`, none at `local + 2`). The same mutation now fails it |
+| 2 (Codex Medium) | The region test's cases shared one accumulator, so the glue consumer started already qualified, and nothing asserted the work delta or the qualifying boundary | Fixed. Each consumer, `local` and start gets its own accumulator: far from a window, one `local + 1` charge short of the first window (a charge of `local` would not qualify it), and already qualified. Asserted: both row kinds equal, the traversal delta is `local + 1`, the barren run ends, the activation qualifies exactly in the boundary and qualified cases |
+| 3 (Codex Medium) | The refusal's collection could scan the whole frame and pass; the probe took the first arm that disappeared and never checked the frame's proto | Fixed. At that collection the probe fills the keep-set (`Vm.fillKeep`) and requires the frame's registers kept exactly where `P`'s live-in row says, with at least one dropped, and the heap value the record wrote among the kept. Exactly one armed own-record exit may have come down, and the frame's proto must be its parent's |
+| 4 (Codex Medium) | The §6.2 fixtures (`expectRestoredAndAdapted`: spill, slab copy, pending stores) asked for a generic restore somewhere and an adapter somewhere | Fixed for every user of the helper: one own-record exit must have its own generic restores, an adapter, and a nonzero fusion count of its own. These programs have one hot branch exit, whose record carries the state the test names |
+| 5 (Codex Low) | Cold, given-up and budget firings only bound §6.7's charge from above | Fixed: two laps count at threshold 2 on every consumer in the three cases |
+| 6 (Claude Low) | The `Vm.ownLaps` fix has no test | Fixed: `ownLaps` is `pub` and tested on hand-made results (tier 1a, ended in the trace, another trace's terminal, first ledger row, another trace's row, a refused prologue, and a silent prefix with and without a ledger) |
+| 7 (Claude Low) | "Set demotion falls back to restore" has no direct test | Open, list annotated, TODO.md |
+| 8 (Claude Low) | The full-anchor continuation leg shows firing only on the native Safe leg, and drops `exit_side_records == 1` | Kept. Tier 1a has no per-edge count; there the evidence is the bind, the `.link` parent and the chain bind. One trace at `P` under the one-trace cap is what "without another recording" needs |
+| 9 (Claude Low) | `consumeGlueExitSideRow` always builds an exit key; the inline code passed none for an exit of `maxInt` | No change: an `.exit_side` row always names its exit, as `consumeGlueCommittedRow` assumes of a `.committed` one |
+
+No release code changed in this pass (`ownLaps` became `pub`).

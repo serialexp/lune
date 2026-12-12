@@ -8411,7 +8411,7 @@ pub const Vm = struct {
     /// Behind a silent prefix the counts are cumulative over the whole set
     /// (`silent_cum`) and `ct`'s share is not recoverable, so the entry
     /// credits nothing: the witness may under-count, never over-count.
-    fn ownLaps(ts: *const trace.TraceState, ct: *const trace.Trace, result: trace_exec.ExecResult, ran_native: bool) usize {
+    pub fn ownLaps(ts: *const trace.TraceState, ct: *const trace.Trace, result: trace_exec.ExecResult, ran_native: bool) usize {
         if (!ran_native) return result.completed;
         if (result.silent_active != 0) return 0;
         if (result.ledger_len == 0) return if (result.final_trace_id == ct.id) result.completed else 0;

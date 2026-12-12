@@ -81,9 +81,9 @@ loop-done of the root it names.
 
 ## Doc 89 round 13, test-list review: what is not covered (noted 2026-12-12)
 
-Left open by the four passes of the Codex and Claude reviews of
+Left open by the five passes of the Codex and Claude reviews of
 §6.15's test list (doc 89 §12, "Round 13, the test list" and its
-second, third and fourth passes):
+second to fifth passes):
 
 - **A root preferred over an available continuation at a raw header.**
   The raw-header test shows the root ran (`witness.root_entry`), but no
@@ -100,12 +100,22 @@ second, third and fourth passes):
   last gate check. That is one of `tryside` requests spent on no
   recording (Claude, second pass, finding 8). Bounded, so not a
   stranding bug; fix by counting where the recording starts.
+- **A firing after a set demotion.** The failure-path bullet "retiring
+  either end (`resetLinksTouching`, set demotion) falls back to restore"
+  is shown for retirement (`expectRetiredChildFallsBackToRestore`). For
+  demotion the silent-cycle test only ends with the set demoted when the
+  loop ends; nothing fires the own-record exit after a demotion that
+  also took its arm down and counts a generic restore (Claude, fifth
+  pass). Wanted: demote the promoted set mid-run (a region-defs
+  mutation, or a strike) and compare the exit's restore count after.
 - Low: the aborting-recordings test reads `host_barrier` abort records
   rather than the abort site; the ledger-cap test does not pin the
   terminal row's kind; no test pins the route `Vm.consumeExitSide`
   passes to `exitSideDirectReceipt`; the root-entry witness credits
   nothing behind a silent prefix (`Vm.ownLaps`), so a root that only
-  ever ran inside a promoted set would not answer its window.
+  ever ran inside a promoted set would not answer its window; the
+  full-anchor continuation leg shows the second exit firing only on the
+  native Safe leg (tier 1a has no per-edge count).
 
 ## An exit stays armed into a continuation whose seed declines forever (noted 2026-12-12)
 
