@@ -942,6 +942,101 @@ test "doc 89 §6.15 part 1b: a .link whose parent never touched a slot the root 
     , "1200\n", .{});
 }
 
+/// Doc 89 §6.15 part 1b: three sequential loops in one outer loop. Each
+/// loop's continuation ends in a `.link` into the next loop's root, so the
+/// native tier runs a six-page cycle whose three `.link` hops all enter
+/// proven. Recorded at the CLI's own `hotloop`: the harness's low threshold
+/// records the outer loop first and forms another shape.
+const PROVEN_CYCLE =
+    \\local a, b, c = 0, 0, 0
+    \\for i = 1, 3000 do
+    \\  for j = 1, 4 do a = a + j end
+    \\  for j = 1, 4 do b = b + a % 7 end
+    \\  for j = 1, 4 do c = c + b % 5 end
+    \\end
+    \\print(a, b, c)
+;
+
+/// The native leg of `PROVEN_CYCLE` holds exactly three `.link_terminal`
+/// arms, all proven, into three different roots, and each root's
+/// `.exit_side` arm reaches the next `.link`'s parent: one cycle through
+/// all six pages.
+/// With `silent`, a promoted set ran every one of the three hops.
+fn expectProvenCycle(vm: *Vm, mode: util.TraceMode, silent: bool) !void {
+    if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+    const native_registry = @import("trace_native_registry.zig");
+    const ts = &vm.trace;
+    const reg = &ts.registry.native_physical;
+    try testing.expectEqual(@as(u64, 3), reg.proven_arms.arms.get(.link_terminal));
+    try testing.expectEqual(@as(u64, 3), reg.proven_arms.proven.get(.link_terminal));
+    var links: [3]native_registry.NativeLink = undefined;
+    var n: usize = 0;
+    for (reg.armedLinks()) |l| {
+        if (l.kind != .link_terminal) continue;
+        try testing.expect(n < 3);
+        try testing.expect(l.proven);
+        try testing.expect(l.child.native == .compiled);
+        try testing.expectEqual(native_registry.linkTarget(.link_terminal, &l.child.native.compiled, true).?, l.parent.native.compiled.slots[l.physical_slot]);
+        for (links[0..n]) |seen| {
+            try testing.expect(seen.child != l.child);
+            try testing.expect(seen.parent != l.parent);
+        }
+        links[n] = l;
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    // Walk the cycle from the first link: root, its way out, the next link.
+    var at: usize = 0;
+    var visited: [3]bool = @splat(false);
+    for (0..3) |_| {
+        try testing.expect(!visited[at]);
+        visited[at] = true;
+        const root = links[at].child;
+        var next: ?usize = null;
+        for (reg.armedLinks()) |h| {
+            if (h.kind != .exit_side or h.parent != root) continue;
+            for (links[0..3], 0..) |cand, i| {
+                if (cand.parent == h.child) next = i;
+            }
+        }
+        at = next orelse return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(usize, 0), at);
+    if (!std.debug.runtime_safety) return;
+    try testing.expectEqual(@as(u64, 0), ts.witness.fusions.dropped);
+    for (links[0..3]) |l| {
+        const fused = ts.witness.fusions.count(l.parent.id, l.slot_index);
+        const in_set = ts.witness.silent_fusions.count(l.parent.id, l.slot_index);
+        // Nearly every one of the 3000 outer trips takes each hop natively.
+        try testing.expect(fused > 2500);
+        if (silent) try testing.expect(in_set > 2500) else try testing.expectEqual(@as(u64, 0), in_set);
+    }
+}
+
+test "doc 89 §6.15 part 1b: three proven .link hops close one native cycle, and a promoted silent set holds them" {
+    // Every leg prints tier 0's values; the tier-1a legs are the same traces
+    // with no proven entry (proven stubs exist only on native pages).
+    const Inspect = struct {
+        fn promoted(vm: *Vm, mode: util.TraceMode) !void {
+            try expectProvenCycle(vm, mode, true);
+        }
+        fn rowed(vm: *Vm, mode: util.TraceMode) !void {
+            try expectProvenCycle(vm, mode, false);
+        }
+    };
+    const hotloop = (trace.TraceConfig{}).hotloop;
+    const expected = "30000\t36016\t24036\n";
+    try util.expectProgramTuned(PROVEN_CYCLE, expected, .{ .inspect = Inspect.promoted, .hotloop = hotloop });
+    // The same cycle with promotion off: the proven hops fuse through rowed
+    // bursts, so the set is not what makes them proven.
+    try util.expectProgramTuned(PROVEN_CYCLE, expected, .{ .inspect = Inspect.rowed, .hotloop = hotloop, .silent_promotion = false });
+    // Committed exits off, values only: entry-patched roots leave the first
+    // two loops without a linked continuation, so one `.link` forms (three
+    // under `--jit-stats`, whose coverage accounting turns entry patching
+    // off; TODO.md).
+    try util.expectProgramTuned(PROVEN_CYCLE, expected, .{ .hotloop = hotloop, .committed_exits = false });
+}
+
 test "doc 25: a % / // loop runs NATIVELY end-to-end — mod no longer poisons native entry" {
     // The inversion of the arc-B vacuity trap: before doc 25, ONE `%` in a
     // trace made the native safety net decline it entirely (no lowering →

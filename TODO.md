@@ -128,6 +128,23 @@ its second to sixth passes and two confirmations):
   accepts `fired >= hotexit` where every fixture reads exactly
   `hotexit`.
 
+## `--jit-stats` changes the trace shape with committed exits off
+
+Found 2026-12-12 writing doc 89 part 1b's cycle test. Three sequential
+inner loops in one outer loop (`PROVEN_CYCLE` in
+`src/interp_trace_test.zig`), `--jit-no-committed-exits`: with coverage
+accounting on (`--jit-stats`, `config.coverage`) each loop's loop-done
+gets a `.loop_done_linked` continuation and three `.link` arms form;
+with it off only the third loop does (one `.loop_done_linked`, one
+`.link`), so the first two loops leave native code at every loop-done.
+Coverage turns entry patching and the fast dispatch path off
+(`trace_regionops.zig` ~1743, `interp.zig` ~6685, ~6959, ~10015), so
+the stats run measures a different program than the plain run, and the
+plain run is the slower shape. With committed exits on both form the
+same six-page cycle. Entry replay goes in doc 89 Phase 11; if this is
+still there then, find which entry-patched path skips the continuation
+request. Either way a stats flag should not change tiering.
+
 ## An exit stays armed into a continuation whose seed declines forever (noted 2026-12-12)
 
 A seed decline behind an armed exit-side jump is chargeless by design

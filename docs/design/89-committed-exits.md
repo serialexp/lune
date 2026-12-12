@@ -1,6 +1,6 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b, 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
 Last updated: 2026-12-12 (round 13's test-list review closed: Codex and Claude both approve 8701ac0; two list bullets stay annotated open, root preference at a raw header and a firing after a set demotion, with TODO.md entries)
 
@@ -1021,9 +1021,10 @@ its old contract, so no trace ever mixes the two.
     part 1, −0.106% against 8bdb6fe.
   - [x] Part 1b's prologue-order, refusal-priority, seed-decline and
     heap-structure tests through a proven stub (`runFromStub`).
-  - [ ] Part 1b's remaining tests: a three-page proven chain and a
-    promoted cycle of proven links (§6.15 part 1b "As built": the
-    harness's tiering does not form the CLI's shape).
+  - [x] Part 1b's remaining tests (2026-12-12): three proven `.link`
+    hops closing one six-page native cycle, and a promoted silent set
+    running each of them (`interp_trace_test.zig`, recorded at the CLI's
+    `hotloop`; §6.15 part 1b "As built", last paragraph).
   - [ ] exit_pressure and while_shortcircuit_probe against 8bdb6fe.
     +1.91% and +0.70% after part 1b, from part 1's contract checks on
     dispatcher entries (every exit_pressure arm is proven). Measured
@@ -3238,6 +3239,29 @@ programs tried. Under committed exits off, the loops' `loop_done_linked`
 arms stay checked: the third loop's exit list says nothing about `a`,
 which it never touches and the continuation checks (`proven-miss:
 unproven tag ... untouched=4`), as the design intends.
+
+Closed 2026-12-12. What differed was the recording threshold: the
+harness records at `hotloop = 4`, which takes the outer loop first, and
+at the CLI's 56 the harness's native leg forms the CLI's cycle. The test
+"three proven .link hops close one native cycle, and a promoted silent
+set holds them" runs that program at 56 on all ten legs and, on the
+native ones, requires exactly three `.link_terminal` arms, all proven,
+each cell holding its child's proven stub, into three different roots,
+with each root's `.exit_side` arm reaching the next link's parent (one
+cycle through six pages). In a Safe build each hop fused more than 2,500
+times of the 3,000 outer trips, inside a promoted set
+(`witness.silent_fusions`), and with promotion off the same three hops
+fuse through rowed bursts with no silent count. Mutations: a
+`PromotedEdge` that drops `proven` fails the silent count; `provenEligible`
+forced false fails the arm count. Two things the design's list asked for
+are not in it. "Native without proven arms" as a comparison leg: there is
+no switch for it; the tier-1a legs run the same traces with no proven
+entry, and tier 0 is the oracle. A `.link` page linking straight into
+another `.link` page: no program forms one (a `.link` targets a root).
+The committed-exits-off leg checks values only: without `--jit-stats`
+the first two loops get no linked continuation there, so one `.link`
+forms; the three seen earlier came from `--jit-stats`, whose coverage
+accounting turns entry patching off (TODO.md).
 
 ## 7. Stores (D3)
 
