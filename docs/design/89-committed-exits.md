@@ -1057,10 +1057,20 @@ its old contract, so no trace ever mixes the two.
     close validated a live root (§6.15 link contract item 5 "As
     built"). exit_pressure −0.32%. Budget measured: board −0.132%
     against 8bdb6fe; `bench/wide_contract.lua` added.
-- [ ] **Phase 8 — precise unification, head/continuation traces, host
-  calls.** Doc 45 precise becomes `committed`; the coherent outcome
-  (§6.9); head/cont traces commit; sibling handoff and head siblings are
-  deleted only now. Moved here from Phase 2: the `raise` outcome
+- [ ] **Phase 8 — one-shot traces commit (§6.16).** Head and
+  continuation traces take the committed contract; their hot own-record
+  exits ride the exit side into a doc 44 continuation trace at `P`;
+  merged exits keep the sibling walk and handoff. Design proposed
+  2026-12-12, in review.
+  - [ ] Increment 1: admission and the consumers' committed arms
+    (items 1–3), with their tests.
+  - [ ] Increment 2: the exit side from a one-shot parent (item 4) and
+    the merged-exit rules (items 6–7), with their tests and the board.
+  - [ ] Increment 3: loop-anchored `.terminal` tails (item 5).
+- [ ] **Phase 8 — precise unification, host calls.** Doc 45 precise
+  becomes `committed`; the coherent outcome (§6.9). Head/cont traces
+  commit under §6.16 (bullet above). Sibling handoff and head siblings
+  were to be deleted here; §6.16 item 6 moves that to Phase 11. Moved here from Phase 2: the `raise` outcome
   (`strFailure` and the helper statuses), alongside `.precise_error`.
   Moved here from Phase 5: the post-effect records. Every effect op but
   the append is recorded only in precise mode, and each exits through
@@ -1084,7 +1094,10 @@ its old contract, so no trace ever mixes the two.
 - [ ] **Phase 10 — inline stores and `lj_opt_mem`.** §7.
 - [ ] **Phase 11 — delete entry replay.** `entry_replay` and `precise`
   leave `DeoptMode` (the enum goes), `deopt_exit` goes, the switch goes,
-  doc 02's exit contract is reworded.
+  doc 02's exit contract is reworded. From §6.16 item 6: sibling handoff
+  and head siblings are deleted here, once no entry-replay trace is
+  left to use them, and the question of what serves a merged one-shot
+  exit (a same-anchor arm, or no merge) is settled then by measurement.
 - [ ] **Defer — register inheritance.** LuaJIT's `asm_head_side`: a side
   trace imports the parent's registers and the patched guard skips
   restore. Until then doc 56 adapters stay the native link path (D2). It
@@ -3262,6 +3275,196 @@ The committed-exits-off leg checks values only: without `--jit-stats`
 the first two loops get no linked continuation there, so one `.link`
 forms; the three seen earlier came from `--jit-stats`, whose coverage
 accounting turns entry patching off (TODO.md).
+
+### 6.16 One-shot traces commit (Phase 8)
+
+Proposed 2026-12-12, for review. §6.1 leaves function-head and
+continuation-anchor traces (doc 44's one-shot family, closed by a
+`.terminal`) on entry replay "until Phase 8", and the Phase 8 bullet
+says they commit and that sibling handoff and head siblings go. Neither
+says what a committed one-shot exit does or what serves it. This
+section does.
+
+**Where they stand.** Census over `bench/*.lua` (`--jit-stats`
+"committed:", 2026-12-12): 281 of 350 traces commit. Refused: `head` 14,
+`cont` 11 (this section), `glue` 21, `no_snapshot` 22 and
+`multret_consumer` 1 (Phase 9), `precise` 0 (`trace_host_calls` is off
+by default), `not_loop_closed` 0.
+
+An experiment (the shape check in `commitShapeRefusal` relaxed to admit
+a head or continuation anchor with a `.terminal` tail, nothing else
+changed, then reverted) shows what already holds and what does not:
+
+- tier 1a runs a branching head function and recursive `fib(24)` with
+  tier 0's output, restoring 74,978 own-record exits in `fib`
+  (`materializeExitRecord`, `exitWork`, `mergeEntryExits` and
+  `restoreExit` read no loop anchor);
+- the native tier runs the branching function, and panics on `fib` in
+  `consumeDescentTerminalRow` ("terminal row kind outside the head
+  grammar"): the head consumers have no committed arm;
+- no exit is ever wanted: `attachWith` refuses every one-shot parent
+  (`trace_shape`), so nothing serves a hot exit.
+
+**What entry replay gives a one-shot trace today** (doc 44 D8–D12). A
+failed guard leaves the registers at the entry pc, so the dispatcher
+tries the anchor's other traces (`.next_candidate`, the sibling walk in
+`finishPatchedWalk`), a hot failure asks for a sibling recorded from
+the entry on the activation that failed every candidate
+(`wants_head_sibling`), and a hot failing exit is patched to jump into
+the sibling that completes the call (`sibling_handoff`,
+`noteSiblingTerminal`). `fib` runs natively on that: the descender's
+`n < 2` exit hands off to the base-case sibling, whose return pops
+inline into the caller's continuation trace (347 dispatcher entries for
+`fib(24)`).
+
+**Design.**
+
+1. **Admission.** `commitShapeRefusal` admits a head or continuation
+   anchor whose last instruction is `.terminal`; `CommitRefusal.head`
+   and `.cont` go. Per-exit eligibility is unchanged, so a one-shot
+   trace with an exit inside an inlined frame stays entry replay
+   (`no_snapshot`, Phase 9), and a precise one stays precise (item 8).
+   The terminal is not an exit: its writeback and its frame motion
+   (`self_call_interp`'s push, `return_interp`'s pop, `ret_cont`,
+   `call_head`) do not change, as `.link` did not (§6.13).
+2. **Exit state.** An own-record exit restores its record at `P` in the
+   activation the trace ran in. After a native descent (D11) that is the
+   leaf activation, which is where the registers the page holds belong
+   and where entry replay resumes today. `completed` is 0 on every
+   one-shot exit; the exit's progress is its work (`exitWork > 0`).
+   A merged exit (§6.6: no snapshot point before it) and a prologue
+   failure leave the entry state, as today.
+3. **Consumers.** Each one-shot consumer gets the committed arm the
+   loop consumers have: receipt (`onCommittedExitReceipt`), then the
+   resume action at `P` (item 4), else tier 0 at `P`:
+   - tier 1a and the native full path (`consumeEntryResult`'s committed
+     arm has no anchor check and already runs);
+   - `enterHeadNativeQuiet`;
+   - `consumeHeadBurst` and `accountHeadIntermediateRow`: the head
+     ledger grammar gains a `.committed` terminal row and `.exit_side`
+     intermediate rows;
+   - `consumeDescentTerminalRow`: a `.committed` row resumes the leaf at
+     the record's pc, where a `.deopt` row resumes it at the entry pc.
+
+   An own-record exit ends the walk: no `.next_candidate`, no
+   `head_walk_fail` evidence, no `pending_descent_fail`, no head-sibling
+   want, and the entry patch's strike count resets (the exit made
+   progress). A merged exit keeps all of those (item 6).
+4. **Hot own-record exits ride the exit side, and their child is a doc
+   44 continuation trace at `P`.** A branch exit's record is `post` at
+   the other successor, so it is never merged: `fib`'s `n < 2` exit
+   restores at `return n`. What runs from there to the function's
+   return is exactly a `.cont` recording: it closes at a depth-0 `ret`
+   (`return_interp`, with the inline pop and `ret_cont`), a depth-0
+   self-call, a host call, or a traced loop's `for_loop`
+   (`backedge_interp`), and aborts on any other back-edge. So:
+   - **Attachability** (`attachOwnRecord`, one-shot parent): complete
+     provenance, depth 0, the anchor proto, not a multret consumer
+     (rules 3 and 9), and `P` is not a loop header (`resume_header`: the
+     loop's own root is offered there) and not the parent's own entry
+     pc. The back-edge reach (`no_back_edge`) does not apply: the child
+     closes at the function's terminal, not at a `.link`.
+   - **Request.** `requestExitSideRecording` for a one-shot parent sets
+     `pending_ret_anchor` (`resume_pc = P`, the frame's base and
+     `call_seq`), which `maybeStartCont` consumes at `P`'s prologue in
+     the same activation and records `.cont` at `contAnchorPc(P)`. The
+     per-exit request budget (`ExitSideBudget.requests`, round 18)
+     bounds it as it bounds a loop parent's.
+   - **Target.** `exitSideTarget` accepts, for a one-shot parent, a
+     `.terminal`-tailed trace anchored at `contAnchorPc(P)`, not
+     precise: `{ resume_pc = P, entry_pc = P }`. Its anchor comparisons
+     go through `entryPc`. Loop parents keep their three shapes and gain
+     none.
+   - **The child is an ordinary continuation anchor.** It takes a
+     `jcont` entry patch at `P`, so tier 0 reaching `P` on any path
+     enters it, it has the anchor's sibling population and gate, and a
+     later exit bound for `P` finds it (`reviveExitSideAt`). A `P` that
+     already is a post-call continuation anchor shares its traces.
+   - **Arm.** `arm` admits `.exit_side` from a committed one-shot
+     parent (today a one-shot parent carries only `sibling_handoff`,
+     `ret_cont` and `call_head`). The adapter restores the record and
+     jumps to the child's ordinary entry, as for a loop parent. The
+     child's own terminal does the frame motion.
+   - **Serving before recording** is §6.15 item 4's resume action:
+     at `P`, the continuation traces there are tried through the
+     one-shot entry (`oneShotGate`'s walk at the `jcont`), the one that
+     completes binds, and only a `.wanted` exit nothing serves requests
+     a recording.
+5. **Loop-anchored `.terminal` tails** (trace stitching: a loop root
+   that ends at a host call; `not_loop_closed`) stay refused in this
+   increment. None is on the board. They take the same consumers
+   (`enterHeadNativeQuiet` runs them) and convert in the increment
+   after this one, with their sibling walk left the loop grammar's.
+6. **Merged exits keep the sibling machinery, and its deletion moves to
+   Phase 11.** A merged exit's state is the entry state, and the
+   P-entry child of an exit at the entry is the anchor's own sibling:
+   there is no adapter alternative to offer, which is what moved loops
+   off anchor-entry arms (§6.13's follow-up). So for a committed
+   one-shot parent:
+   - a merged exit and a prologue failure return `.next_candidate`, feed
+     `head_walk_fail`, and may set the head-sibling want, as today;
+   - `arm` admits `sibling_handoff` from a committed one-shot parent on
+     a merged exit only (`snap == 0`), where today it admits it from any
+     pre-effect exit of an entry-replay parent. Loop parents keep
+     refusing it.
+
+   The Phase 8 bullet's "sibling handoff and head siblings are deleted
+   only now" cannot hold: entry-replay traces remain until Phase 9
+   converts the last shapes (glue, inlined frames, multret), and they
+   use both. Deletion moves to Phase 11 with entry replay. Whether
+   merged one-shot exits then keep a same-anchor arm or lose the merge
+   (LuaJIT has neither: every guard has its own snapshot, and a type
+   guard at the head exits to a side trace at pc 0) is decided there,
+   measured on the polymorphic-head rows (`call_two_shapes`).
+7. **Evidence that used to make siblings.** A branch exit of a head
+   used to produce a head sibling (recorded from pc 0) and a handoff.
+   Committed, it produces a continuation at `P` and an exit-side arm,
+   and the anchor keeps one head trace per entry shape. The entry-patch
+   retention rule (no retirement strikes while the anchor is below
+   sibling capacity) reads merged exits only.
+8. **Precise unification** (doc 45; `trace_host_calls`, off by default)
+   is the increment after items 1–7 and 5: `precise` becomes
+   `committed` with the coherent and `raise` outcomes (§6.9), the
+   post-effect records, the eager `guard_gc` rule and the four
+   `head_walk_fail` qualifiers the Phase 8 bullet lists. Nothing here
+   depends on it.
+
+**Budget.** The board (instructions) does not regress against the
+commit before this section's first change, per the §8 rules; the
+one-shot rows are named in the As-built note with their counts
+(`fib`-shaped recursion must keep its native descent: self-call pushes,
+self-ret pops and frame-link hits within 1% of today's).
+
+**Tests.**
+- admission: a head and a continuation trace commit; one with an
+  inlined-frame exit does not (`no_snapshot`); `commitShapeRefusal`'s
+  unit expectations change;
+- parity on all ten legs for: a head whose branch exit fires hot (both
+  polarities recorded first), a continuation whose branch exit fires
+  hot, recursion with a base case (`fib`), mutual recursion, a head
+  whose own-record exit follows a table store (the store is applied
+  once), a head whose exit resumes at a loop header (refused,
+  `resume_header`), and an exit after a native descent (the leaf
+  resumes at `P`, pinned by a function whose leaf path differs from its
+  entry path);
+- each consumer's committed arm, driven on its own: quiet, burst (a
+  `.committed` terminal after an `.exit_side` row), descent, full path,
+  tier 1a;
+- the exit side from a one-shot parent: wanted at `hotexit`, the
+  request records a `.cont` at `contAnchorPc(P)` in the same
+  activation, the commit binds, the native arm is `.exit_side` into the
+  child's ordinary entry, and fusions are counted
+  (`witness.fusions`); `tryside` gives up when the child aborts
+  (`cont_backedge`);
+- merged exits: the sibling walk, the head-sibling want and a
+  `sibling_handoff` arm on a merged exit of a committed head
+  (`call_two_shapes`'s shape); `arm` refuses `sibling_handoff` on an
+  own-record exit;
+- `fib(24)` natively: pushes, pops and frame-link hits against today's
+  counts, and dispatcher entries no more than today's;
+- mutations: resuming an own-record exit at the entry pc (wrong
+  output); treating an own-record exit as `.next_candidate` (a store
+  applied twice).
 
 ## 7. Stores (D3)
 
