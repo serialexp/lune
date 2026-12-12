@@ -714,6 +714,27 @@ fn ownRecordStrikes(t: *const Trace, exit_instr: u32, attempt: bool) bool {
     return attempt or !adapterPublished(t, exit_instr);
 }
 
+/// Doc 56 Phases 3–4: the receipts of a direct `.exit_side` exit of `ct`
+/// after `completed` whole laps (`Vm.consumeExitSide`). The firing is
+/// counted first (a wanted exit may give up on it), then charged as
+/// productive whatever that count did to the exit: `completed + 1`, the
+/// interrupted iteration being committed forward at the exit's resume pc,
+/// for selection and region work alike. Returns that charge.
+pub fn exitSideDirectReceipt(self: *TraceState, ct: *Trace, exit_instr: u32, completed: usize, route: ExitRoute) usize {
+    const done = completed + 1;
+    noteTakenExit(self, ct, exit_instr, done, route);
+    self.onSideExitReceipt(ct, done, exit_instr, done, .deferred, .entered);
+    return done;
+}
+
+/// Doc 56 Phase 5: the receipt left for an unarmed exit adapter's row that
+/// ended a replayed ledger (`Vm.consumeExitSideTerminal`). The replay
+/// charged the row (`replayLedger`); the hot count waits for the walk to
+/// end, because it can give the exit up.
+pub fn exitSideTerminalReceipt(self: *TraceState, es: trace_mod.ExitSideTerminal) void {
+    noteTakenExit(self, es.trace, es.exit, es.done, .native_direct);
+}
+
 /// Doc 89 §6.15 item 4 (correction, review round 11): charge one run of the
 /// resume action (`Vm.routeExitSide` with `attempt` false) to own-record
 /// exit `exit_instr` of `t`, when no adapter is published for it: that run

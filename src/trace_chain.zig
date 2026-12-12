@@ -1281,6 +1281,7 @@ pub fn driveSilentBurst(
                         self.native_link_exits +|= fires;
                         self.native_link_follow_count +|= followed;
                         self.link_follow_count +|= followed;
+                        if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
                         // Doc 56 §4.8.2 item 8: the twin of the replay's `.link`
                         // row credit — a `.link` that closes an iteration of its
                         // enclosing loop finished that iteration. Fires, not
@@ -1305,6 +1306,7 @@ pub fn driveSilentBurst(
                     self.exit_side_hops +|= fires;
                     self.exit_side_native_hops +|= fires;
                     self.exit_side_fused +|= followed;
+                    if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
                 },
                 .sibling_handoff => {
                     self.sibling_handoff_fused +|= followed;
@@ -1598,6 +1600,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
                         self.native_link_exits +|= fires;
                         self.native_link_follow_count +|= followed;
                         self.link_follow_count +|= followed;
+                        if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
                     }
                 },
                 .loop_done_linked => self.native_loopdone_link_fused +|= followed,
@@ -1606,6 +1609,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
                     self.exit_side_hops +|= fires;
                     self.exit_side_native_hops +|= fires;
                     self.exit_side_fused +|= followed;
+                    if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
                 },
                 .sibling_handoff => {
                     self.sibling_handoff_fused +|= followed;
@@ -2489,6 +2493,7 @@ pub fn replayLedgerFrom(
                 const target = TraceState.exitSideTarget(owner, e.exit, succ) orelse
                     @panic("replayLedger: exit_side successor does not serve the exit");
                 self.exit_side_fused +|= 1;
+                if (std.debug.runtime_safety) self.witness.fusions.note(owner.id, e.exit, 1);
                 applyEdgeCursorTransition(cursor, .exit_side, owner, succ, e.exit, target.entry_pc, local, resume_pc);
             },
             .region_bridge => {
@@ -2624,6 +2629,7 @@ pub fn replayLedgerFrom(
                 // accounting-exact with the unfused decomposition.
                 self.native_link_follow_count +|= 1;
                 self.link_follow_count +|= 1;
+                if (std.debug.runtime_safety) self.witness.fusions.note(owner.id, e.exit, 1);
                 // Advance the link cursor; the `.link` marker itself takes no
                 // `onSideExit` (only the bodies that commit iterations do).
                 applyEdgeCursorTransition(cursor, .link_terminal, owner, succ, e.exit, owner_inner_pc, local, resume_pc);

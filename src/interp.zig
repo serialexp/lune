@@ -7786,10 +7786,8 @@ pub const Vm = struct {
         const p = ct.code.exitResumePc(ei).?;
         ts.exit_side_hops +|= 1;
         if (tier == .native_only) ts.exit_side_native_hops +|= 1;
-        const done = result.completed + 1;
         ts.dbg("exit-side hop: trace={d} exit={d} state={s} tier={s} resume pc={d} completed={d}", .{ ct.id, ei, @tagName(ct.exitSideAt(ei)), @tagName(tier), p, result.completed });
-        ts.noteTakenExit(ct, ei, done, if (tier == .native_only) .native_direct else .tier1a_direct);
-        ts.onSideExitReceipt(ct, done, ei, done, .deferred, .entered);
+        _ = ts.exitSideDirectReceipt(ct, ei, result.completed, if (tier == .native_only) .native_direct else .tier1a_direct);
         return self.routeExitSide(mode, tier, ct, result, proto, regs, base, safe_to_arm, true);
     }
 
@@ -7810,7 +7808,7 @@ pub const Vm = struct {
         const ts = &self.trace;
         std.debug.assert(es.trace.exitSideAt(es.exit).materializes());
         ts.dbg("exit-side hop: trace={d} exit={d} state={s} tier=native_ledger resume pc={d} done={d}", .{ es.trace.id, es.exit, @tagName(es.trace.exitSideAt(es.exit)), es.trace.code.exitResumePc(es.exit).?, es.done });
-        ts.noteTakenExit(es.trace, es.exit, es.done, .native_direct);
+        ts.exitSideTerminalReceipt(es);
         return self.routeExitSide(mode, .native_only, es.trace, .{ .completed = es.done -| 1, .exit_instr = es.exit }, proto, regs, base, safe_to_arm, true);
     }
 
@@ -8266,7 +8264,6 @@ pub const Vm = struct {
         {
             defer if (buf_live) self.trace.valuesRelease(values_mark);
             self.trace.entries +%= 1;
-            if (std.debug.runtime_safety) self.trace.witness.root_entry.enter(ct);
             if (self.trace.glue) |g| self.glueArrive(g, ct);
             // JIT coverage time attribution (gated): open the
             // trace-exec region. `last_hop_tsc` marks the first
@@ -8366,6 +8363,7 @@ pub const Vm = struct {
                 }
                 break :blk irinterp.executeCtx(ir_ctx, &ct.code, trace_regs, buf);
             };
+            if (std.debug.runtime_safety) self.trace.witness.root_entry.entered(ct, ownLaps(&self.trace, ct, result, ran_native));
             if (ran_native) {
                 if (self.consumeNativeEntryHead(mode, ct, proto, regs, base, pc, wctx, result, safe_to_arm)) |d| return d;
             }
@@ -8398,9 +8396,23 @@ pub const Vm = struct {
                 result = irinterp.executeCtx(ir_ctx, &ct.code, trace_regs, buf);
                 ran_native = false;
                 ran_native_link_mode = false;
+                if (std.debug.runtime_safety) self.trace.witness.root_entry.entered(ct, ownLaps(&self.trace, ct, result, false));
             }
             return @call(.always_inline, consumeEntryResult, .{ self, mode, ct, proto, regs, trace_regs, base, pc, wctx, result, ran_native, ran_native_link_mode, buf, safe_to_arm });
         }
+    }
+
+    /// Safe-build witness input (`RootEntryWitness.entered`): the whole
+    /// laps `ct`'s own loop closed in the direct entry that returned
+    /// `result`, before its first exit. Tier 1a runs one trace, so that is
+    /// `completed`. A native entry may have fused onward: the first ledger
+    /// row is `ct`'s first exit and carries the lap count there (0 for a
+    /// refused prologue); with no ledger, the entry ended in `ct` itself.
+    fn ownLaps(ts: *const trace.TraceState, ct: *const trace.Trace, result: trace_exec.ExecResult, ran_native: bool) usize {
+        if (!ran_native) return result.completed;
+        if (result.ledger_len == 0) return if (result.final_trace_id == ct.id) result.completed else 0;
+        const first = ts.ledger_scratch[0];
+        return if (first.id == ct.id and first.kind != .prologue_fail) first.cum else 0;
     }
 
     /// Doc 89 D3: validate and account a `.committed` exit `exit_instr` of

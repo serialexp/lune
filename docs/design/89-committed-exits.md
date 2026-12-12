@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (round 13's test-list review, second pass: Codex and Claude both asked for changes again; the three Highs and the mediums are fixed, two of the list's accounting and failure-path items are built, the collector-mask item is open with the reason; third pass pending)
+Last updated: 2026-12-12 (round 13's test-list review, third pass: Codex and Claude both asked for changes; the witness High, the adapter-firing, direct-consumer, collector-mask and fusion-attribution findings are fixed; root preference at a raw header and a native seed decline are open, with the list annotated; fourth pass pending)
 
 ## Implementation status
 
@@ -953,9 +953,14 @@ its old contract, so no trace ever mixes the two.
   root witness crediting a completed lap, native `.chain` reached inside
   an observation window, a dispatch-gate refusal, the `tryside`-th
   attempt's charge, and the generic restores after a child's
-  retirement. Open: the collector mask after a child's decline and the
-  other items in TODO.md ("Doc 89 round 13, test-list review: what is
-  not covered"). The list goes back to both reviewers.
+  retirement. Third pass (§12), fixed since: the root witness fed from
+  the execution's own laps, per-edge fusion counts (`EdgeFusionWitness`)
+  in the per-shape, silent-cycle and attribution tests, the direct
+  `tryside` test through the shared receipt code, and a collection at
+  `P` after a child's refusal. Open: a root preferred over a cached
+  continuation at a raw header, a native seed decline, and the other
+  items in TODO.md ("Doc 89 round 13, test-list review: what is not
+  covered"). The list goes back to both reviewers.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -2420,7 +2425,10 @@ Increment 2 as built: item 8's "As built" paragraph.
   set includes branch exits with a carried slot live at `B` and dead at
   `P`, spills, slab copies and carried aliases. Both `for` polarities
   check `R[a]` and `R[a+3]`, over ascending, descending and float-step
-  loops.
+  loops. (Round 13, third pass: "equal" means the state live at `P`.
+  Loop-again leaves both control slots live there; loop-done leaves
+  them dead, so its tests pin the exit, its restores and its fusions,
+  and the printed sums.)
 - `interp_committed_test` (the route):
   - a continuation's "loop again" exit becomes wanted when reached only
     inside a burst or chain, records a continuation at the header,
@@ -2429,7 +2437,11 @@ Increment 2 as built: item 8's "As built" paragraph.
     indirect ones does not either;
   - a root at the header is preferred over a continuation, and it runs:
     on tier 1a and natively, the root executes the body; binding and
-    route counters alone do not pass;
+    route counters alone do not pass. (Round 13, third pass: "it runs"
+    is shown at a raw `for` header; "preferred over a continuation that
+    is there" is shown behind a `.loop` marker, by the retarget test.
+    No program is known that caches a fitting continuation at a raw
+    header that also has a fitting root; TODO.md.);
   - an exit reached only indirectly, whose anchor is full of fitting
     children, is served by a cached child without another recording;
   - a root committing after a continuation is bound, and after the exit
@@ -2453,7 +2465,10 @@ Increment 2 as built: item 8's "As built" paragraph.
     `linked_completed` credit.
 - Failure paths:
   - the bound child's prologue fails or its seed declines, and the slab
-    stays coherent at `P` with the right GC mask;
+    stays coherent at `P` with the right GC mask. (Round 13, third
+    pass: the prologue failure runs natively, with a collection at `P`
+    over heap references the parent carried. The seed decline is shown
+    for the replay's bookkeeping only, from hand-made rows; TODO.md.);
   - a silent prefix ends in the exit;
   - a ledger-cap yield;
   - retiring either end (`resetLinksTouching`, set demotion) falls back
@@ -3825,4 +3840,26 @@ the table above are corrected here rather than rewritten.
 The first accounting test mirrors two private consumers
 (`Vm.consumeExitSide`, `consumeExitSideTerminal`): it sends their
 receipts in their order. Only the ledger row itself runs the real
-consumer (TODO.md).
+consumer (TODO.md). (Replaced in the third pass, below.)
+
+### Round 13, the test list, third pass (2026-12-12): Codex and Claude, both CHANGES REQUESTED
+
+Both got cdda388. Codex: one High, four Mediums. Claude: no High, three
+Mediums, four Lows. Two findings needed a tiebreak (4 and 7 below).
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 (Codex High, Claude Low) | `RootEntryWitness` read `accountTraceRun`, whose count carries forward credit (`completed + 1` on an `.exit_side` or forward `.committed` row, 1 for a zero-lap loop-done link), so a root that closed no lap could count; a lap-less receipt closed the window before the walk's next candidate; the candidate could outlive a declined entry | Fixed. One hook, at the dispatcher's entry site, fed from the execution's own result (`Vm.ownLaps`): tier 1a's `completed`, or the first ledger row of a native entry (the entered trace's first exit, 0 for a refused prologue). A loop root at the header with at least one lap answers the window; anything else leaves it open. No candidate is remembered, and no receipt is read. The seed-decline rerun reports again. The test still reads 491 of 491 and 1 of 1 |
+| 2 (Codex Medium) | The per-shape tests infer that the adapter ran: few generic restores and a VM-wide hop count pass if the parent stops running after warm-up | Fixed. `EdgeFusionWitness` (Safe builds; no storage in a release build) counts native fusions per edge where the VM-wide counters are bumped. The loop-again exit fused 989 times beside its 10 generic restores (1000 firings), the loop-done exit 887 beside 10 (900); the tests ask for 900 and 800. Both also assert the exit's source pc is the middle loop's back edge. Codex agreed with leaving loop-done's dead control slots out; the list's wording now says "state live at `P`" |
+| 3 (both, Medium) | The direct `tryside` test supplied `local + 1` itself, so `Vm.consumeExitSide` could change and leave it green; a hit threshold accepts an overcharge | Fixed. The receipt halves moved to `TraceState.exitSideDirectReceipt` (takes the run's whole laps, returns the charge) and `exitSideTerminalReceipt`; `Vm.consumeExitSide` and `consumeExitSideTerminal` call them, and so does the test. Each `local` runs twice: a hit at threshold `local + 1`, none at `local + 2` |
+| 4 (Codex Medium, Claude Medium) | The collector mask after a refusal is promised by the list and was left open; an allocating child is not the only construction | Fixed: "a collection at P right after a bound child's refusal scans a coherent frame". Two tables are swapped every trip, so the parent's page carries heap references and its exit record writes them home; under gc-stress every dispatch collects, and a collect probe counts the collection at the first safepoint after the refusal's disarm (1 on the gc-stress native leg). The refusal arm then reads through the swapped table |
+| 5 (Codex Medium, Claude Low) | "A root is preferred over a continuation" is shown only where no continuation exists | Tiebreak: open, with the list annotated. The marker case is shown (the retarget test binds a continuation, then the root commits and takes the exit). At a raw header I found no program that caches a fitting continuation beside a fitting root: in the test the exit is a continuation's loop-again exit of a loop whose root already exists, so the root serves it from its first routed firing and nothing is ever recorded at the header. Claude accepts it open if the list says so; Codex wanted it built and gave no construction. TODO.md |
+| 6 (Claude Medium) | The seed-decline half of the failure path is hand-made ledger rows; no child declines a seed natively after the jump | Open, list annotated, TODO.md |
+| 7 (Codex Medium) | Remaining gaps: `.committed` against `.exit_side` charges on the named consumers; the full-anchor test's second exit reached indirectly; a receipt tying a promoted edge to its firings; a native `.link` fusion told from a dispatcher follow | Partly fixed. The promoted own-record edge's own fusion count is asserted in the silent-cycle test (2231 of 2250 firings; 2000 asked), and the fusion-attribution test sums `EdgeFusionWitness` per armed edge: exit-side and `.link` fusions both nonzero, dispatcher follows not counted. Selection charges are pinned on the three `.committed` consumers (a hit at threshold `local + 1`) and the two `.exit_side` ones (also none at `local + 2`); region work and barren state are not compared directly, and the full-anchor second exit is not fired indirectly (TODO.md). Tiebreak: Codex itself rates the arm-then-cancel request, the abort site and the yielded row's kind as follow-ups |
+| 8 (Claude Low) | The dispatch-gate leg never asked again after the cooldown | Fixed: the first request after `retry_at` arms and is the first one counted; the full-anchor leg then refuses without spending and the next request is the second |
+| 9 (Claude Low) | The native `.chain` leg infers its tier | Kept: `native_entries > 0` with no armed link and `.span == 0` leaves `resumeChainCommitted`'s native half as the only source of `.chain` there (Codex verified the call site) |
+
+Layout: the witnesses' Safe-build storage grew (`offsets_x64.inc`, the
+runtime-safety block); the release block is back at its values from
+before the round (the fusion table is `void` there and the root witness
+lost its candidate pointer).

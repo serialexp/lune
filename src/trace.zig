@@ -1169,6 +1169,8 @@ pub const GlueLookup = struct {
 /// what happened instead of inferring it. No tiering path reads any.
 pub const SafeWitnesses = struct {
     root_entry: RootEntryWitness = .{},
+    /// No storage outside a Safe build: only its writers and tests name it.
+    fusions: if (std.debug.runtime_safety) EdgeFusionWitness else void = if (std.debug.runtime_safety) .{} else {},
     /// Dispatcher ledgers that came back full (`LEDGER_CAP` rows) with a
     /// `.yielded` terminal: a burst an armed jump ended at the ledger cap
     /// (`noteDispatcherLedgerTerminal`).
@@ -1177,44 +1179,81 @@ pub const SafeWitnesses = struct {
 
 /// Doc 89 §6.15 item 4, Safe builds only: did an
 /// `EntryDirective.enter_loop_at` run a loop root at its header? The
-/// directive's consumer opens the window (`Vm.tailEnterLoop`); a
-/// dispatcher entry of a loop root at that header inside the back-edge
-/// epilogue it tail-calls names the candidate (`enter`; other candidates
-/// of the walk leave the window open); the candidate's own run receipt
-/// answers it (`receipt`), and only a run that completed an iteration
-/// counts, so a prologue or seed refusal does not. The epilogue's return
-/// closes the window, so a root entered only after tier 0 ran a body does
-/// not count either. Tests read `ran`; no tiering path reads any of it.
+/// directive's consumer opens the window (`Vm.tailEnterLoop`); the
+/// dispatcher's entry site inside the back-edge epilogue it tail-calls
+/// reports each trace it ran with that trace's own whole laps (`entered`),
+/// taken from the execution's result and not from any receipt, since
+/// receipts carry forward credit (`completed + 1`). A loop root at the
+/// header that closed at least one lap answers the window; a refused or
+/// lap-less entry, and any other trace, leave it open for the walk's next
+/// candidate. The epilogue's return closes it, so a root entered only
+/// after tier 0 ran a body does not count. Tests read `ran`; no tiering
+/// path reads any of it.
 pub const RootEntryWitness = struct {
     proto: ?*const Proto = null,
     header: u32 = 0,
-    /// The root entered inside the window, until its receipt.
-    entered: ?*const Trace = null,
     ran: u64 = 0,
 
     pub fn open(self: *RootEntryWitness, proto: *const Proto, header: u32) void {
         self.proto = proto;
         self.header = header;
-        self.entered = null;
     }
 
     pub fn close(self: *RootEntryWitness) void {
         self.proto = null;
-        self.entered = null;
     }
 
-    /// The dispatcher is entering `ct`.
-    pub fn enter(self: *RootEntryWitness, ct: *const Trace) void {
+    /// The dispatcher entered `ct` and its own loop closed `laps` laps
+    /// before its first exit.
+    pub fn entered(self: *RootEntryWitness, ct: *const Trace, laps: usize) void {
         const proto = self.proto orelse return;
         const a = ct.code.anchor;
-        if (a.proto == proto and a.pc == self.header and ct.code.instrs[ct.code.instrs.len - 1].op == .loop) self.entered = ct;
+        if (laps == 0 or a.proto != proto or a.pc != self.header) return;
+        if (ct.code.instrs[ct.code.instrs.len - 1].op != .loop) return;
+        self.ran +%= 1;
+        self.close();
+    }
+};
+
+/// Safe builds only: native fusions split by the edge that fused, for the
+/// first `CAP` edges that do. An edge is a trace and one of its slots: an
+/// exit whose armed adapter jumped into its child (`exit_side_fused`), or
+/// a `.link` terminal whose armed slot jumped into its root. Counted where
+/// native code took the jump: a replayed `.exit_side` or `.link_terminal`
+/// row that is not last, and a promoted set's edge summary. A dispatcher
+/// following a `.link` (`driveChain`) is not a fusion and is not counted,
+/// which `native_link_follow_count` cannot say. Tests read `count`; no
+/// tiering path reads any of it.
+pub const EdgeFusionWitness = struct {
+    pub const CAP = 64;
+    keys: [CAP]ExitKey = undefined,
+    counts: [CAP]u64 = undefined,
+    len: usize = 0,
+    /// Fusions of edges past the table's capacity.
+    dropped: u64 = 0,
+
+    pub fn note(self: *EdgeFusionWitness, trace_id: u32, exit: u32, n: u64) void {
+        if (n == 0) return;
+        for (self.keys[0..self.len], self.counts[0..self.len]) |k, *c| {
+            if (k.trace_id == trace_id and k.exit_instr == exit) {
+                c.* +|= n;
+                return;
+            }
+        }
+        if (self.len == CAP) {
+            self.dropped +|= n;
+            return;
+        }
+        self.keys[self.len] = .{ .trace_id = trace_id, .exit_instr = exit };
+        self.counts[self.len] = n;
+        self.len += 1;
     }
 
-    /// `t`'s run reported `completed` iterations (`accountTraceRun`).
-    pub fn receipt(self: *RootEntryWitness, t: *const Trace, completed: usize) void {
-        if (self.entered != t) return;
-        if (completed > 0) self.ran +%= 1;
-        self.close();
+    pub fn count(self: *const EdgeFusionWitness, trace_id: u32, exit: u32) u64 {
+        for (self.keys[0..self.len], self.counts[0..self.len]) |k, c| {
+            if (k.trace_id == trace_id and k.exit_instr == exit) return c;
+        }
+        return 0;
     }
 };
 
@@ -3727,6 +3766,8 @@ pub const TraceState = struct {
     pub const ordinaryArmLive = trace_link_mod.ordinaryArmLive;
     pub const noteExitSideChain = trace_link_mod.noteExitSideChain;
     pub const chargeResumeAttempt = trace_link_mod.chargeResumeAttempt;
+    pub const exitSideDirectReceipt = trace_link_mod.exitSideDirectReceipt;
+    pub const exitSideTerminalReceipt = trace_link_mod.exitSideTerminalReceipt;
     pub const requestExitSideRecording = trace_link_mod.requestExitSideRecording;
     pub const ownRecordExit = trace_link_mod.ownRecordExit;
     pub const exitSideChainOutcome = trace_link_mod.exitSideChainOutcome;

@@ -1711,7 +1711,6 @@ pub inline fn setRegionContext(self: *TraceState, depth: u32, call_seq: u64) voi
 /// transition stream therefore still produces the same `hit_count` ordering
 /// inputs; only the separate gate consumes normalized region windows.
 pub inline fn accountTraceRun(self: *TraceState, t: *Trace, completed: usize) void {
-    if (std.debug.runtime_safety) self.witness.root_entry.receipt(t, completed);
     const key = t.code.anchor;
     // JIT coverage (gated): this is the single per-trace-commit hook — every
     // trace run (tier-1a/1b, direct dispatch or a `driveChain` hop) reaches here
