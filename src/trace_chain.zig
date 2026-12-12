@@ -1281,7 +1281,7 @@ pub fn driveSilentBurst(
                         self.native_link_exits +|= fires;
                         self.native_link_follow_count +|= followed;
                         self.link_follow_count +|= followed;
-                        if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
+                        if (std.debug.runtime_safety) self.witness.noteSilentFusion(edge.parent.id, edge.exit, followed);
                         // Doc 56 §4.8.2 item 8: the twin of the replay's `.link`
                         // row credit — a `.link` that closes an iteration of its
                         // enclosing loop finished that iteration. Fires, not
@@ -1306,7 +1306,7 @@ pub fn driveSilentBurst(
                     self.exit_side_hops +|= fires;
                     self.exit_side_native_hops +|= fires;
                     self.exit_side_fused +|= followed;
-                    if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
+                    if (std.debug.runtime_safety) self.witness.noteSilentFusion(edge.parent.id, edge.exit, followed);
                 },
                 .sibling_handoff => {
                     self.sibling_handoff_fused +|= followed;
@@ -1600,7 +1600,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
                         self.native_link_exits +|= fires;
                         self.native_link_follow_count +|= followed;
                         self.link_follow_count +|= followed;
-                        if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
+                        if (std.debug.runtime_safety) self.witness.noteSilentFusion(edge.parent.id, edge.exit, followed);
                     }
                 },
                 .loop_done_linked => self.native_loopdone_link_fused +|= followed,
@@ -1609,7 +1609,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
                     self.exit_side_hops +|= fires;
                     self.exit_side_native_hops +|= fires;
                     self.exit_side_fused +|= followed;
-                    if (std.debug.runtime_safety) self.witness.fusions.note(edge.parent.id, edge.exit, followed);
+                    if (std.debug.runtime_safety) self.witness.noteSilentFusion(edge.parent.id, edge.exit, followed);
                 },
                 .sibling_handoff => {
                     self.sibling_handoff_fused +|= followed;
@@ -1947,6 +1947,25 @@ pub fn consumeGlueCommittedRow(
     const key: ExitKey = .{ .trace_id = e.id, .exit_instr = e.exit };
     const consumed = allow_region and self.accountRegionProfit(key, TraceState.committedRowWork(local, forward), dest);
     return self.consumeCommittedRow(owner, e, is_last, local, forward, consumed);
+}
+
+/// The glue burst's `.exit_side` row (`Vm.consumeGlueBurst`): the adapter
+/// committed the interrupted iteration forward, so the row is `local + 1`
+/// of work, for the region receipt (when the burst's frame context allows
+/// one) and for selection alike. `consumeGlueCommittedRow` charges a
+/// forward `.committed` row the same.
+pub inline fn consumeGlueExitSideRow(
+    self: *TraceState,
+    owner: *Trace,
+    e: trace_exec.LedgerEntry,
+    local: usize,
+    allow_region: bool,
+    dest: RegionDestination,
+) void {
+    const done = local + 1;
+    const key: ExitKey = .{ .trace_id = e.id, .exit_instr = e.exit };
+    const consumed = allow_region and self.accountRegionProfit(key, done, dest);
+    self.accountLedgerRow(owner, done, e.exit, consumed, .entered);
 }
 
 /// Doc 89 D3: validate and account committed exit `exit_instr` of `owner`,
@@ -3168,6 +3187,7 @@ pub fn replayLedgerFrom(
                 // validation as the bridged prologue-fail; zero-progress,
                 // resume there — never at a stale `link_pc`.
                 if (entered_via_bridge or entered_via_handoff or entered_via_exit_side) {
+                    if (std.debug.runtime_safety and entered_via_exit_side) self.witness.exit_side_seed_declines +%= 1;
                     if (!(ends_link or ends_loop))
                         @panic("replayLedger: bridged successor seed-decline on a non-body owner shape");
                     if (resume_pc.* != owner.code.anchor.pc)

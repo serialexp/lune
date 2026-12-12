@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (round 13's test-list review, third pass: Codex and Claude both asked for changes; the witness High, the adapter-firing, direct-consumer, collector-mask and fusion-attribution findings are fixed; root preference at a raw header and a native seed decline are open, with the list annotated; fourth pass pending)
+Last updated: 2026-12-12 (round 13's test-list review, fourth pass: Codex and Claude both asked for changes; fixed since: the root witness behind a silent prefix, the collection pinned to the refused exit's `P`, a native seed decline, the full-anchor exits on a continuation, region work and barren state compared with a live region; root preference at a raw header stays open, with the list annotated; fifth pass pending)
 
 ## Implementation status
 
@@ -719,7 +719,9 @@ its old contract, so no trace ever mixes the two.
   every leg (mutation-checked against such a burst resuming at the
   parent's anchor). Replacement at `P` is §6.15 item 9 (Done). A seed decline: a small
   program cannot make a bound continuation decline after the jump (a
-  hash decline still runs it on tier 1a), so hand-made rows on a real
+  hash decline still runs it on tier 1a; corrected in round 13's fourth
+  pass, §12: a shape drift under the armed exit does, and a native test
+  now runs it), so hand-made rows on a real
   armed own-record cycle pin the grammar: the adapter row then the
   child's hash or capacity decline resumes at `P` with the parent's
   laps, no strike, and the arm kept. Retiring
@@ -957,10 +959,18 @@ its old contract, so no trace ever mixes the two.
   the execution's own laps, per-edge fusion counts (`EdgeFusionWitness`)
   in the per-shape, silent-cycle and attribution tests, the direct
   `tryside` test through the shared receipt code, and a collection at
-  `P` after a child's refusal. Open: a root preferred over a cached
-  continuation at a raw header, a native seed decline, and the other
-  items in TODO.md ("Doc 89 round 13, test-list review: what is not
-  covered"). The list goes back to both reviewers.
+  `P` after a child's refusal. Fourth pass (§12), fixed since: the root
+  witness credits nothing behind a silent prefix, the refusal's
+  collection is pinned to the refused exit's `P` with a heap value in a
+  slot its record writes, a continuation's seed declines natively
+  behind the armed jump, the full-anchor exits also run on a `.link`
+  continuation with per-slot fusion counts, and a live region reads a
+  forward `.committed` firing and the `.exit_side` one alike on the
+  three consumers (the glue burst's `.exit_side` arm moved to
+  `TraceState.consumeGlueExitSideRow`). Open: a root preferred over a
+  cached continuation at a raw header, and the other items in TODO.md
+  ("Doc 89 round 13, test-list review: what is not covered"). The list
+  goes back to both reviewers.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -2453,7 +2463,10 @@ Increment 2 as built: item 8's "As built" paragraph.
   - for a materializing own-record exit at `local == 0` and
     `local > 0`, a `.committed` and an `.exit_side` firing charge the
     same region work, selection work, qualifying rows and barren state,
-    on the direct consumers, `replayLedger` and the glue burst;
+    on the direct consumers, `replayLedger` and the glue burst. (Round
+    13, fourth pass: the region half is compared with a live activation
+    that owns the exit, accumulator and flush counts, from a nonzero
+    barren run, before and after it qualifies.);
   - the `hotexit`-th firing charges §6.7's way on every consumer, the
     next one doc 56's;
   - the `tryside`-th attempt charges `local + 1` on the direct and the
@@ -2468,7 +2481,10 @@ Increment 2 as built: item 8's "As built" paragraph.
     stays coherent at `P` with the right GC mask. (Round 13, third
     pass: the prologue failure runs natively, with a collection at `P`
     over heap references the parent carried. The seed decline is shown
-    for the replay's bookkeeping only, from hand-made rows; TODO.md.);
+    for the replay's bookkeeping only, from hand-made rows; TODO.md.
+    Fourth pass: the collection is pinned to the refused exit's `P`,
+    and a hash seed decline runs natively behind the armed jump; the
+    hand-made rows stay for the capacity decline and the exact counts.);
   - a silent prefix ends in the exit;
   - a ledger-cap yield;
   - retiring either end (`resetLinksTouching`, set demotion) falls back
@@ -3862,4 +3878,31 @@ Mediums, four Lows. Two findings needed a tiebreak (4 and 7 below).
 Layout: the witnesses' Safe-build storage grew (`offsets_x64.inc`, the
 runtime-safety block); the release block is back at its values from
 before the round (the fusion table is `void` there and the root witness
-lost its candidate pointer).
+lost its candidate pointer). (Fourth pass, correction: back at
+1a86d75's values, the first pass of this review, with
+`TRACE_FAST_BLOCK` at 11500; before the round it was 7372.)
+
+### Round 13, the test list, fourth pass (2026-12-12): Codex and Claude, both CHANGES REQUESTED
+
+Both got 3901f78. Codex: one High, three Mediums. Claude: no High, two
+Mediums, five Lows. No finding needed a tiebreak; where they disagreed
+(the seed decline) the stricter reading was built.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 (Codex High, Claude Low) | `Vm.ownLaps` over-credits behind a silent prefix: the first ledger row's `cum`, and `completed` with no ledger, include the set's cumulative count (`silent_cum`) | Fixed. A result with a silent prefix credits nothing: the root's share of a set's laps is not recoverable, so the witness may under-count and never over-counts (TODO.md, low) |
+| 2 (Codex Medium, Claude Low) | The refusal test's collect probe took any move of `exit_side_disarms` (an attached-miss give-up moves it too) and never looked at the collecting frame | Fixed. The probe tracks every armed own-record exit at each collection; on a disarm with no miss give-up it finds the one that came down and requires the top frame to be innermost at that exit's `P`, with a heap value in a slot its record writes. Any other collection after a refusal fails the test. Building it showed why the pin matters: two exits are armed in that program, at pcs 39 and 30, and the refused one is 30 |
+| 3 (Codex Medium, Claude Medium) | Region work, qualifying rows and barren state of `.committed` against `.exit_side` were equal only by being untouched: no fixture had a live region | Fixed: "a live region reads a forward committed firing and the exit-side firing alike on every consumer". A live activation of a region that owns the real exit (`ForwardTwin`'s setup on the VM's trace); each consumer fires both row kinds from one saved accumulator with a barren run of 2, at `local` 0 and 2, before and after qualifying; accumulators and flush counts must be equal and the barren run must end. The glue burst's `.exit_side` arm moved to `TraceState.consumeGlueExitSideRow` so the test runs it. Mutation-checked: charging the region `local` on the direct receipt or on the glue row fails it |
+| 4 (Codex Medium) | The full-anchor test's second exit is shown bound and armed, never fired indirectly | Fixed with Codex's construction: an inner loop ahead of the conditional puts both exits on a `.link` continuation (asserted), still one trace at the shared `P` under the one-trace cap, a chain bind, no give-up, and each slot's own fusion count nonzero. The original program keeps its leg, with the per-slot fusion counts added |
+| 5 (Claude Medium; Codex accepted it open) | No continuation declines a seed natively after the jump | Built, with Claude's program: the continuation reads `t.v` through a seeded shape and `t.w = 5` drifts it under the armed exit. Hash declines counted, a Safe-build witness that the decline came behind the `.exit_side` row (`exit_side_seed_declines`), no disarm, no give-up, the exit still armed into the seeded child. The run also confirmed Claude's side observation: after the drift every firing declines for the rest of the run and nothing re-records (TODO.md, "An exit stays armed into a continuation whose seed declines forever") |
+| 6 (Claude Low) | `firedForward` accepts an overcharge on the `.committed` consumers | Fixed: the forward firings also count nothing at threshold `local + 2` |
+| 7 (Claude Low) | The silent-cycle test never shows the promoted set held the own-record edge | Fixed, differently: the set is demoted when the loop ends, so membership cannot be read after the run. `SafeWitnesses.silent_fusions` counts the fusions a set's summaries reported, per edge; the test asks for a nonzero count on the own-record edge |
+| 8 (Claude Low) | Wording: the layout note above; a stale comment on `TraceState.witness`; the route `Vm.consumeExitSide` passes is unpinned | The two wordings corrected; the route is in TODO.md's low list |
+
+Both reviewers accept the raw-header root preference as open with the
+list annotated.
+
+Layout: the Safe-build block of `offsets_x64.inc` moved again (the
+second fusion table and one count); the release block is unchanged.
+Board against the third pass (board-r23.tsv vs board-r22.tsv): no trace
+row moved (proc_pipe +2.85%, a process-spawning row).

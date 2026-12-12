@@ -1085,13 +1085,23 @@ fn coldOwnRecordExit(vm: *Vm) ?struct { t: *trace_mod.Trace, e: u32 } {
 /// `min_useful` at `local + 1`, only that charge counts a hit. The firing
 /// must resume at the exit's own record.
 fn firedForward(vm: *Vm, c: CommittedConsumer, t: *trace_mod.Trace, e: u32, local: usize) !bool {
+    return firedAtThreshold(vm, c, t, e, local, local + 1);
+}
+
+/// The same firing with `min_useful` one higher: true only for a charge
+/// above `local + 1`, which no rule makes.
+fn firedOvercharged(vm: *Vm, c: CommittedConsumer, t: *trace_mod.Trace, e: u32, local: usize) !bool {
+    return firedAtThreshold(vm, c, t, e, local, local + 2);
+}
+
+fn firedAtThreshold(vm: *Vm, c: CommittedConsumer, t: *trace_mod.Trace, e: u32, local: usize, min_useful: usize) !bool {
     const ts = &vm.trace;
     const snap = t.code.instrs[e].snap;
     const p: u32 = @intCast(t.code.exit_snapshots[snap - 1].resume_pc);
     const row: trace_exec.LedgerEntry = .{ .cum = local, .id = t.id, .exit = e, .reason = .committed, .kind = .committed, .outcome = .normal };
     const min0 = ts.config.min_useful;
     defer ts.config.min_useful = min0;
-    ts.config.min_useful = @intCast(local + 1);
+    ts.config.min_useful = @intCast(min_useful);
     const hits0 = t.hit_count;
     const resumed: u32 = switch (c) {
         .direct => ts.consumeCommittedExit(t, e, snap, local),
@@ -1138,6 +1148,9 @@ fn expectConsumerClassifies(comptime c: CommittedConsumer) fn (*Vm, TraceMode) a
             try testing.expect(t.exitSideAt(e).materializes());
             try testing.expect(try firedForward(vm, c, t, e, 0));
             try testing.expect(try firedForward(vm, c, t, e, 2));
+            // Exactly `local + 1`: nothing counts one threshold up.
+            try testing.expect(!try firedOvercharged(vm, c, t, e, 0));
+            try testing.expect(!try firedOvercharged(vm, c, t, e, 2));
             try testing.expect(t.exitSideAt(e).materializes());
 
             // Given up (the give-up itself is pinned by the round-11
@@ -1345,6 +1358,115 @@ test "doc 89 §6.15 item 5: the tryside-th attempt charges local + 1 on the dire
 
 test "doc 89 §6.15 item 5: the tryside-th attempt charges local + 1 on the ledger consumer, and the given-up exit §6.7's way after" {
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectLastAttemptChargesForward(.ledger) });
+}
+
+/// One `.committed` firing of wanted exit `e` of `t` after `local` laps
+/// through consumer `c`, or the `.exit_side` firing the same consumer sees
+/// once the exit's adapter is published, each through the production
+/// receipt code. The exit is put back to wanted with no attempt spent
+/// first, so every committed firing is a forward one.
+fn fireRowKind(vm: *Vm, c: CommittedConsumer, t: *trace_mod.Trace, e: u32, local: usize, as_exit_side: bool) !void {
+    const ts = &vm.trace;
+    t.exit_side[e] = .wanted;
+    t.exit_side_budget[e] = .{};
+    const kind: trace_exec.LedgerKind = if (as_exit_side) .exit_side else .committed;
+    const reason: trace_exec.ExitReason = if (as_exit_side) .exit_side else .committed;
+    const row: trace_exec.LedgerEntry = .{ .cum = local, .id = t.id, .exit = e, .reason = reason, .kind = kind, .outcome = .normal };
+    switch (c) {
+        .direct => if (as_exit_side) {
+            _ = ts.exitSideDirectReceipt(t, e, local, .native_direct);
+        } else {
+            _ = ts.consumeCommittedExit(t, e, t.code.instrs[e].snap, local);
+        },
+        .glue => if (as_exit_side)
+            ts.consumeGlueExitSideRow(t, row, local, true, .deferred)
+        else {
+            _ = ts.consumeGlueCommittedRow(t, row, true, local, true, .deferred);
+        },
+        .ledger => {
+            const rows = [_]trace_exec.LedgerEntry{row};
+            var lc: usize = 0;
+            var rpc: u32 = 999;
+            var hops: usize = 0;
+            switch (ts.replayLedger(&rows, t, t.code.anchor.pc, t.code.anchor.proto, &lc, &rpc, &hops, 8, .dispatcher_root, false, null)) {
+                .return_result => |r| if (r.exitSide()) |es| ts.exitSideTerminalReceipt(es),
+                else => return error.TestUnexpectedResult,
+            }
+        },
+    }
+}
+
+/// Doc 89 §6.15 item 5 (round 13 test list): with a live region that owns
+/// the exit, a forward `.committed` firing and the `.exit_side` firing it
+/// becomes leave the region's accumulator and its flush counts identical,
+/// on each consumer, at `local` 0 and 2, before and after the activation
+/// qualifies, starting from a nonzero barren run. A consumer that charged
+/// the region `local` and selection `local + 1` would differ here.
+fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const gpa = testing.allocator;
+    const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+    const t = found.t;
+    const e = found.e;
+    const exit_key: trace_mod.ExitKey = .{ .trace_id = t.id, .exit_instr = e };
+    if (ts.region_policy.source_exit_regions.contains(exit_key)) return error.TestExitAlreadyClassified;
+    const proto = t.code.anchor.proto;
+
+    // A live activation of a region that owns the exit (`ForwardTwin`'s
+    // setup, `trace_gate_test.zig`, on the real trace).
+    const rid: trace_mod.RegionId = @enumFromInt(4000);
+    const key: trace_mod.RegionKey = .{ .region_id = rid, .activation = 3 };
+    try ts.region_policy.region_defs.put(gpa, rid, .{
+        .members = try gpa.dupe(trace_mod.StructuralEdgeId, &.{}),
+        .member_points = try gpa.dupe(trace_mod.ProgramPoint, &.{.{ .proto_id = proto.id, .source_pc = t.code.anchor.pc }}),
+        .owner = .{ .proto = proto, .pc = t.code.anchor.pc, .proto_id = proto.id },
+        .classifier = .{ .kind = .self_loop, .member_count = 1 },
+        .armable = true,
+    });
+    try ts.region_policy.source_exit_regions.put(gpa, exit_key, try gpa.dupe(trace_mod.RegionId, &.{rid}));
+    ts.setRegionContext(1, 3);
+    _ = ts.accountRegionProfit(exit_key, 1, .deferred);
+    if (ts.region_policy.region_profit.get(key) == null) return error.TestRegionNotOpen;
+
+    const Seen = struct { accum: ?trace_mod.RegionAccum, flushes: u64, flushed_work: u64 };
+    for ([_]bool{ false, true }) |qualified| {
+        if (qualified) {
+            _ = ts.accountRegionProfit(exit_key, ts.config.min_useful, .deferred);
+            const a = ts.region_policy.region_profit.get(key) orelse return error.TestRegionClosed;
+            try testing.expect(a.useful_window_seen);
+        }
+        inline for (.{ CommittedConsumer.direct, .ledger, .glue }) |c| {
+            for ([_]usize{ 0, 2 }) |local| {
+                const slot = ts.region_policy.region_profit.getPtr(key) orelse return error.TestRegionClosed;
+                slot.barren_run = 2;
+                const start = slot.*;
+                var seen: [2]Seen = undefined;
+                for ([_]bool{ false, true }, 0..) |as_exit_side, k| {
+                    try ts.region_policy.region_profit.put(gpa, key, start);
+                    const flushes = ts.region_policy.region_profit_flushes;
+                    const flushed_work = ts.region_policy.region_profit_flushed_work;
+                    try fireRowKind(vm, c, t, e, local, as_exit_side);
+                    seen[k] = .{
+                        .accum = ts.region_policy.region_profit.get(key),
+                        .flushes = ts.region_policy.region_profit_flushes - flushes,
+                        .flushed_work = ts.region_policy.region_profit_flushed_work - flushed_work,
+                    };
+                }
+                errdefer std.debug.print("{s} consumer, local {d}, qualified {}: committed {any}, exit-side {any}\n", .{ @tagName(c), local, qualified, seen[0], seen[1] });
+                try testing.expect(std.meta.eql(seen[0], seen[1]));
+                // The region did see the firing: work credited, the barren
+                // run ended.
+                const after = seen[0].accum orelse return error.TestRegionClosed;
+                try testing.expect(!std.meta.eql(after, start));
+                try testing.expectEqual(@as(u32, 0), after.barren_run);
+            }
+        }
+    }
+}
+
+test "doc 89 §6.15 item 5: a live region reads a forward committed firing and the exit-side firing alike on every consumer" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectRegionWorkAlikeAcrossRowKinds });
 }
 
 /// Doc 89 review round 18: with the exit's adapter published, an indirect
@@ -1622,31 +1744,109 @@ test "doc 89 §6.15 failure path: a bound child refusing its entry leaves the sl
     , "20248500\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordChildRefused });
 }
 
-/// Collections that ran at the first tier-0 safepoint after an exit-side
-/// child's refusal was drained (`exit_side_disarms` moved since the last
-/// collection). Under gc-stress every dispatch collects, so that safepoint
-/// is the refused exit's resume pc. Per thread; reset by `setup`.
+/// The first collection after an exit-side child's refusal was drained:
+/// `exit_side_disarms` moved since the last collection and no attached-miss
+/// give-up did (that one disarms too). Under gc-stress every dispatch
+/// collects, so the probe saw the arm one dispatch earlier and knows the
+/// refused exit: the collection must find the top frame at that exit's `P`,
+/// with a heap value in a slot its record writes. Per thread; reset by
+/// `setup`.
 const RefusalCollections = struct {
+    /// An armed own-record exit-side link of a committed parent: its
+    /// identity, its `P`, and the slots its record writes.
+    const Armed = struct { parent: u32, exit: u32, p: u32, slots: [16]u16, n: usize };
+    const ArmedSet = struct {
+        items: [8]Armed = undefined,
+        len: usize = 0,
+
+        fn has(self: *const ArmedSet, a: Armed) bool {
+            for (self.items[0..self.len]) |x| if (x.parent == a.parent and x.exit == a.exit) return true;
+            return false;
+        }
+    };
+
     threadlocal var disarms_seen: u64 = 0;
-    threadlocal var after_refusal: u64 = 0;
+    threadlocal var miss_giveups_seen: u64 = 0;
+    threadlocal var armed: ArmedSet = .{};
+    threadlocal var at_p: u64 = 0;
+    threadlocal var elsewhere: u64 = 0;
+    threadlocal var heap_at_p: u64 = 0;
+    /// Diagnostics for a collection counted `elsewhere`: the `P` expected
+    /// (-1: no armed exit came down) and the pc found.
+    threadlocal var want_pc: i64 = -1;
+    threadlocal var got_pc: usize = 0;
+
+    fn armedNow(vm: *Vm) ArmedSet {
+        var set: ArmedSet = .{};
+        for (vm.trace.registry.native_physical.armedLinks()) |l| {
+            if (l.kind != .exit_side or l.parent.code.deopt_mode != .committed) continue;
+            if (!exit_attach.usesOwnRecord(&l.parent.code, l.slot_index)) continue;
+            if (set.len == set.items.len) break;
+            const code = &l.parent.code;
+            const rec = code.exit_snapshots[code.exitSideSnapIdx(l.slot_index).? - 1];
+            var a: Armed = .{ .parent = l.parent.id, .exit = l.slot_index, .p = code.exitResumePc(l.slot_index).?, .slots = undefined, .n = 0 };
+            for (code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |s| {
+                if (a.n == a.slots.len) break;
+                a.slots[a.n] = s.slot;
+                a.n += 1;
+            }
+            set.items[set.len] = a;
+            set.len += 1;
+        }
+        return set;
+    }
 
     fn probe(vm: *Vm) void {
-        const d = vm.trace.exit_side_disarms;
-        if (d == disarms_seen) return;
+        const ts = &vm.trace;
+        const d = ts.exit_side_disarms;
+        const g = ts.exit_side_miss_giveups;
+        const was = armed;
+        const refusal = d != disarms_seen and g == miss_giveups_seen;
         disarms_seen = d;
-        after_refusal += 1;
+        miss_giveups_seen = g;
+        armed = armedNow(vm);
+        if (!refusal) return;
+        const top = vm.depth - 1;
+        const shape = vm.frameShape(top);
+        got_pc = shape.pc;
+        // The exit that came down: armed at the last collection, not now.
+        const a = for (was.items[0..was.len]) |x| {
+            if (!armed.has(x)) break x;
+        } else {
+            elsewhere += 1;
+            return;
+        };
+        want_pc = a.p;
+        if (shape.kind != .innermost or shape.pc != a.p) {
+            elsewhere += 1;
+            return;
+        }
+        at_p += 1;
+        const base = vm.frames[top].base;
+        for (a.slots[0..a.n]) |s| {
+            if (vm.tags[base + s] != @intFromEnum(@import("value.zig").Tag.heap_ref)) continue;
+            heap_at_p += 1;
+            break;
+        }
     }
 
     fn setup(vm: *Vm) !void {
         _ = vm;
         disarms_seen = 0;
-        after_refusal = 0;
+        miss_giveups_seen = 0;
+        armed = .{};
+        at_p = 0;
+        elsewhere = 0;
+        heap_at_p = 0;
     }
 
     fn inspect(vm: *Vm, mode: TraceMode) !void {
         try expectOwnRecordChildRefused(vm, mode);
         if (mode != .record_execute_native or !nativegen.is_x64_linux or !vm.heap.gc_stress) return;
-        try testing.expect(after_refusal > 0);
+        testing.expect(at_p > 0 and elsewhere == 0 and heap_at_p == at_p) catch |err| {
+            std.debug.print("refusal collections: at P {d}, elsewhere {d} (want pc {d}, got {d}), with a heap slot {d}\n", .{ at_p, elsewhere, want_pc, got_pc, heap_at_p });
+            return err;
+        };
     }
 };
 
@@ -1713,8 +1913,16 @@ fn expectOwnRecordCycleSilent(vm: *Vm, mode: TraceMode) !void {
     const l = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
     try testing.expect(vm.trace.registry.native_physical.silent_promotions > 0);
     try testing.expect(vm.trace.silent_hops_total > 0);
-    // The own-record edge itself fused, by its own count: rowed until the
-    // set promoted, then through the set's summaries.
+    // The promoted set holds the own-record edge itself.
+    // (The set is demoted when the loop ends, so its own count of silent
+    // fusions is the evidence: Safe-build witness.)
+    if (std.debug.runtime_safety) {
+        const w = &vm.trace.witness.silent_fusions;
+        try testing.expectEqual(@as(u64, 0), w.dropped);
+        try testing.expect(w.count(l.parent.id, l.slot_index) > 0);
+    }
+    // And that edge fused, by its own count: rowed until the set
+    // promoted, then through the set's summaries.
     try expectExitFused(vm, l.parent, l.slot_index, 2000);
 }
 
@@ -2239,6 +2447,17 @@ test "doc 89 §6.15 increment 2: every fusion in a committed nest is an exit-sid
 /// binds it. Were the cached child not offered, the exit would stay wanted
 /// and unbound, every request refused at the full anchor.
 fn expectFullAnchorServedByCachedChild(vm: *Vm, mode: TraceMode) !void {
+    return expectFullAnchorServed(vm, mode, false);
+}
+
+/// The same, with the two exits on a continuation (its last op is a
+/// `.link`), which runs only inside a burst: neither exit ever fires as a
+/// dispatcher entry's own terminal, so the cached bind is an indirect one.
+fn expectFullAnchorServedOnContinuation(vm: *Vm, mode: TraceMode) !void {
+    return expectFullAnchorServed(vm, mode, true);
+}
+
+fn expectFullAnchorServed(vm: *Vm, mode: TraceMode, on_continuation: bool) !void {
     if (mode != .record_execute and mode != .record_execute_native) return;
     if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
     const ts = &vm.trace;
@@ -2265,7 +2484,13 @@ fn expectFullAnchorServedByCachedChild(vm: *Vm, mode: TraceMode) !void {
         if (c.code.anchor.proto == s.parent.code.anchor.proto and c.code.anchor.pc == s.p) at_p += 1;
     }
     try testing.expectEqual(@as(usize, 1), at_p);
-    try testing.expectEqual(@as(u64, 1), ts.exit_side_records);
+    if (on_continuation) {
+        const last = s.parent.code.instrs[s.parent.code.instrs.len - 1].op;
+        testing.expect(last == .link) catch |err| {
+            std.debug.print("shared-P parent trace {d} at pc {d} ends in {s}; records={d} chain binds={d}\n", .{ s.parent.id, s.parent.code.anchor.pc, @tagName(last), ts.exit_side_records, ts.exit_side_chain_binds });
+            return err;
+        };
+    } else try testing.expectEqual(@as(u64, 1), ts.exit_side_records);
     try testing.expect(ts.exit_side_chain_binds >= 1);
     try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
     // Both exits are bound to that one child's entry, and on native both
@@ -2286,6 +2511,9 @@ fn expectFullAnchorServedByCachedChild(vm: *Vm, mode: TraceMode) !void {
             armed = true;
         }
         try testing.expect(armed);
+        // Each slot then fused into the cached child by its own count,
+        // the one bound without a recording included.
+        try expectExitFused(vm, s.parent, e, 1);
     }
     try testing.expect(bound >= 2);
 }
@@ -2308,6 +2536,24 @@ test "doc 89 §6.15: an exit whose resume pc is full of fitting children binds a
         \\end
         \\print(s, f)
     , "2573574\t0\n", .{ .committed_exits = true, .setup = S.oneTracePerAnchor, .inspect = expectFullAnchorServedByCachedChild });
+    // The same two exits on a continuation: an inner loop ahead of the
+    // conditional puts them on the trace that runs from the inner loop's
+    // exit to the outer back-edge, which the dispatcher never enters at its
+    // own anchor, so both fire only inside bursts.
+    try expectProgramTuned(
+        \\local s, f = 0, 0
+        \\for r = 1, 3000 do
+        \\  for i = 1, 16 do s = s + i end
+        \\  if r % 7 ~= 0 and f == 0 then
+        \\    s = s + r
+        \\  else
+        \\    s = s + 1
+        \\    f = (f + 1) % 3
+        \\  end
+        \\  s = s % 1000003
+        \\end
+        \\print(s, f)
+    , "981568\t0\n", .{ .committed_exits = true, .setup = S.oneTracePerAnchor, .inspect = expectFullAnchorServedOnContinuation });
 }
 
 /// Doc 89 §6.15 ("Tests, increment 1", the route): a root committing after
@@ -3592,9 +3838,9 @@ test "doc 89 §6.15 item 9: at maxside the revived exit stays none and binds not
 /// adapter row is followed by the child's seed decline (hash or capacity)
 /// resumes at `P` with the parent's laps, charges nothing to the child
 /// and leaves the arm in place (a decline is an entry condition, never a
-/// refusal of the exit's state). A small program cannot make a bound
-/// continuation decline after the jump, so the rows are hand-made, as doc
-/// 56's replay grammar tests do.
+/// refusal of the exit's state). The rows are hand-made, as doc 56's
+/// replay grammar tests do, to pin the exact accounting of both decline
+/// kinds; `expectOwnRecordSeedDeclined` runs the hash decline natively.
 fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
     try expectCommittedFired(vm, mode);
     if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
@@ -3635,6 +3881,50 @@ fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
 
 test "doc 89 §6.15 failure path: a bound continuation's seed decline after the adapter resumes at P" {
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordSeedDeclineReplay });
+}
+
+/// Native leg of the seed decline: the committed parent's own-record exit
+/// is armed into a continuation that seeds a table read, the table's shape
+/// then drifts, and the next jump's entry declines. The decline came
+/// behind the exit-side row (Safe-build witness), nothing was disarmed or
+/// given up, and the exit is still armed into that seeded child.
+fn expectOwnRecordSeedDeclined(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    errdefer {
+        std.debug.print("seed decline: hash={d} capacity={d} disarms={d} giveups={d} binds={d} arms={d} fused={d}\n", .{ ts.seed_hash_declines, ts.seed_capacity_declines, ts.exit_side_disarms, ts.exit_side_giveups, ts.exit_side_binds, ts.exit_side_arms, ts.exit_side_fused });
+        for (ts.registry.cache.items) |t| std.debug.print("  trace {d} at pc {d}: {s}, inputs {d}, last op {s}, native {s}\n", .{ t.id, t.code.anchor.pc, @tagName(t.code.deopt_mode), t.code.inputs.len, @tagName(t.code.instrs[t.code.instrs.len - 1].op), @tagName(t.native) });
+        for (ts.registry.native_physical.armedLinks()) |l| std.debug.print("  armed {s}: trace {d} exit {d} -> trace {d}\n", .{ @tagName(l.kind), l.parent.id, l.slot_index, l.child.id });
+    }
+    try testing.expect(ts.seed_hash_declines > 0);
+    if (std.debug.runtime_safety) try testing.expect(ts.witness.exit_side_seed_declines > 0);
+    try testing.expectEqual(@as(u64, 0), ts.exit_side_disarms);
+    try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
+    const l = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
+    try testing.expect(l.child.code.inputs.len != 0);
+}
+
+test "doc 89 §6.15 failure path: a bound continuation's seed declines natively after the adapter, and the exit stays armed" {
+    // The continuation at `P` reads `t.v` through a seeded shape; `t.w = 5`
+    // on the second outer trip changes the shape under the armed exit.
+    try expectProgramTuned(
+        \\local t = { v = 3 }
+        \\local s, c = 0, 0
+        \\for j = 1, 3 do
+        \\  if j == 2 then t.w = 5 end
+        \\  for i = 1, 3000 do
+        \\    c = c + i
+        \\    if i % 4 == 1 then
+        \\      c = 0
+        \\      s = s + t.v
+        \\    else
+        \\      s = s + c
+        \\    end
+        \\  end
+        \\end
+        \\print(s, c)
+    , "20265750\t8997\n", .{ .committed_exits = true, .inspect = expectOwnRecordSeedDeclined });
 }
 
 /// Doc 89 §6.15, the promotion test's `linked_completed` clause: on a real

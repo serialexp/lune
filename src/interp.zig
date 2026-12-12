@@ -8408,8 +8408,12 @@ pub const Vm = struct {
     /// `completed`. A native entry may have fused onward: the first ledger
     /// row is `ct`'s first exit and carries the lap count there (0 for a
     /// refused prologue); with no ledger, the entry ended in `ct` itself.
+    /// Behind a silent prefix the counts are cumulative over the whole set
+    /// (`silent_cum`) and `ct`'s share is not recoverable, so the entry
+    /// credits nothing: the witness may under-count, never over-count.
     fn ownLaps(ts: *const trace.TraceState, ct: *const trace.Trace, result: trace_exec.ExecResult, ran_native: bool) usize {
         if (!ran_native) return result.completed;
+        if (result.silent_active != 0) return 0;
         if (result.ledger_len == 0) return if (result.final_trace_id == ct.id) result.completed else 0;
         const first = ts.ledger_scratch[0];
         return if (first.id == ct.id and first.kind != .prologue_fail) first.cum else 0;
@@ -10621,11 +10625,7 @@ pub const Vm = struct {
                             ts.accountLedgerRow(owner, seg_local, row.exit, consumed, .entered);
                         }
                     },
-                    .exit_side => {
-                        const done_iters = seg_local + 1;
-                        const consumed = if (allow_region) ts.accountRegionProfit(exit_key, done_iters, dest) else false;
-                        ts.accountLedgerRow(owner, done_iters, row.exit, consumed, .entered);
-                    },
+                    .exit_side => ts.consumeGlueExitSideRow(owner, row, seg_local, allow_region, dest),
                     .link_terminal => {
                         const consumed = if (allow_region) ts.accountRegionProfit(exit_key, 0, dest) else false;
                         if (seg_local > 0) ts.accountLedgerRow(owner, seg_local, std.math.maxInt(u32), consumed, .entered);

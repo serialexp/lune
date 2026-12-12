@@ -81,17 +81,10 @@ loop-done of the root it names.
 
 ## Doc 89 round 13, test-list review: what is not covered (noted 2026-12-12)
 
-Left open by the three passes of the Codex and Claude reviews of
+Left open by the four passes of the Codex and Claude reviews of
 §6.15's test list (doc 89 §12, "Round 13, the test list" and its
-second and third passes):
+second, third and fourth passes):
 
-- **A native seed decline of an exit-side child.** "a bound
-  continuation's seed decline after the adapter resumes at P" feeds
-  hand-made rows to `replayLedger`: it pins the replay's bookkeeping
-  (resume pc, counters, the arm kept), not a native child declining a
-  seed after the adapter's jump. Wanted: a child with a hash-cell seed
-  input whose key is removed after the exit binds (Claude, third pass).
-  The prologue-failure half runs natively, with a collection at `P`.
 - **A root preferred over an available continuation at a raw header.**
   The raw-header test shows the root ran (`witness.root_entry`), but no
   `.link` continuation exists at that pc in it, so "preferred over" is
@@ -107,18 +100,32 @@ second and third passes):
   last gate check. That is one of `tryside` requests spent on no
   recording (Claude, second pass, finding 8). Bounded, so not a
   stranding bug; fix by counting where the recording starts.
-- **Region work and barren state of the two firing kinds are not
-  compared directly.** The list asks that a `.committed` and an
-  `.exit_side` firing of a materializing own-record exit charge the
-  same region work, selection work, qualifying rows and barren state.
-  Selection is pinned: a hit at threshold `local + 1` on the three
-  `.committed` consumers, and on the two `.exit_side` ones also none
-  at `local + 2`. The fixtures have no live region, so region work and
-  the barren run are equal only by being untouched.
-- Low: the full-anchor test's second exit is shown bound and armed, not
-  fired indirectly; the aborting-recordings test reads `host_barrier`
-  abort records rather than the abort site; the ledger-cap test does
-  not pin the terminal row's kind.
+- Low: the aborting-recordings test reads `host_barrier` abort records
+  rather than the abort site; the ledger-cap test does not pin the
+  terminal row's kind; no test pins the route `Vm.consumeExitSide`
+  passes to `exitSideDirectReceipt`; the root-entry witness credits
+  nothing behind a silent prefix (`Vm.ownLaps`), so a root that only
+  ever ran inside a promoted set would not answer its window.
+
+## An exit stays armed into a continuation whose seed declines forever (noted 2026-12-12)
+
+A seed decline behind an armed exit-side jump is chargeless by design
+(`replayLedger`: no receipt, no strike, the arm kept; doc 22 §B.2). When
+the decline is permanent (the seeded table's shape drifted for good),
+every later firing of the exit jumps, declines and resumes at `P` on
+tier 0: nothing gives the exit up, retires the stale child or records a
+replacement. Measured with the CLI on doc 89's seed-decline test program
+at 30000 inner trips (`local t = { v = 3 }`, the continuation reads
+`t.v`, `t.w = 5` on the second outer trip): 15021 "tier-0, has-trace"
+fallbacks, one per firing in the last two outer trips, and 20.1% of
+cycles native. A direct entry's hash decline gets the dispatcher's H1
+downgrade; the linked one gets nothing. Wanted: count consecutive seed
+declines per armed exit-side edge and, at a bound, disarm and return the
+exit to `.none` so it records a continuation for the new shape (the
+stale child then goes the way a misfit does). Found by the Claude
+reviewer, round 13 fourth pass; the test "a bound continuation's seed
+declines natively after the adapter, and the exit stays armed" pins the
+current behaviour and must change with the fix.
 
 ## A float `for` with an integer limit never compiles natively (noted 2026-12-12)
 

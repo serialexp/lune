@@ -1175,6 +1175,21 @@ pub const SafeWitnesses = struct {
     /// `.yielded` terminal: a burst an armed jump ended at the ledger cap
     /// (`noteDispatcherLedgerTerminal`).
     ledger_cap_yields: u64 = 0,
+    /// Seed declines of a continuation an armed exit-side jump entered
+    /// (`replayLedger`'s decline row behind an `.exit_side` row). No
+    /// storage outside a Safe build.
+    exit_side_seed_declines: if (std.debug.runtime_safety) u64 else void = if (std.debug.runtime_safety) 0 else {},
+    /// The share of `fusions` a promoted set's summaries reported: the
+    /// edge ran inside a silent set. A set is demoted when its activation
+    /// ends, so nothing after the run shows what it held. No storage
+    /// outside a Safe build.
+    silent_fusions: if (std.debug.runtime_safety) EdgeFusionWitness else void = if (std.debug.runtime_safety) .{} else {},
+
+    /// A silent drain's fusions of one edge. Safe builds only.
+    pub fn noteSilentFusion(self: *SafeWitnesses, trace_id: u32, exit: u32, n: u64) void {
+        self.fusions.note(trace_id, exit, n);
+        self.silent_fusions.note(trace_id, exit, n);
+    }
 };
 
 /// Doc 89 §6.15 item 4, Safe builds only: did an
@@ -1730,10 +1745,9 @@ pub const TraceState = struct {
     /// Doc 89 §6.15 item 4: of those, the ones whose root sits at a raw loop
     /// header and was entered directly (`EntryDirective.enter_loop_at`).
     exit_side_root_entries: u64 = 0,
-    /// Witnesses tests read; only a Safe build writes them. A plain
-    /// field in every build (a `void` one without runtime safety is no
-    /// gentler on the layout: either way the compiler moved `fast_block`
-    /// 4 KiB, `offsets_x64.inc`).
+    /// Witnesses tests read; only a Safe build writes them. Its tables
+    /// and Safe-only counts have no storage in a release build; what is
+    /// left there still moved `fast_block` (`offsets_x64.inc`).
     witness: SafeWitnesses = .{},
     /// Doc 89 §6.15 item 4: committed own-record firings that took the
     /// exit-side resume action on a route without an adapter
@@ -3732,6 +3746,7 @@ pub const TraceState = struct {
     pub const replayLedger = trace_chain_mod.replayLedger;
     pub const consumeCommittedRow = trace_chain_mod.consumeCommittedRow;
     pub const consumeGlueCommittedRow = trace_chain_mod.consumeGlueCommittedRow;
+    pub const consumeGlueExitSideRow = trace_chain_mod.consumeGlueExitSideRow;
     pub const consumeCommittedExit = trace_chain_mod.consumeCommittedExit;
     pub const notePeeledFirstSteadyExit = trace_chain_mod.notePeeledFirstSteadyExit;
     pub const replayLedgerSuffix = trace_chain_mod.replayLedgerSuffix;
