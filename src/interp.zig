@@ -7831,6 +7831,7 @@ pub const Vm = struct {
         self: *Vm,
         comptime mode: ExecMode,
         comptime tier: trace.ChainTier,
+        comptime origin: trace.CommittedRouteOrigin,
         term: trace.CommittedTerminal,
         proto: *const Proto,
         regs: RegWindow,
@@ -7838,7 +7839,7 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) ?EntryDirective {
         if (term.trace.code.anchor.proto != proto or !committedRoutes(term.trace, term.exit)) return null;
-        return self.resumeCommittedRouted(mode, tier, term, proto, regs, base, safe_to_arm);
+        return self.resumeCommittedRouted(mode, tier, origin, term, proto, regs, base, safe_to_arm);
     }
 
     /// The routed half of `resumeCommitted`, out of line. It always yields
@@ -7848,6 +7849,7 @@ pub const Vm = struct {
         self: *Vm,
         comptime mode: ExecMode,
         comptime tier: trace.ChainTier,
+        comptime origin: trace.CommittedRouteOrigin,
         term: trace.CommittedTerminal,
         proto: *const Proto,
         regs: RegWindow,
@@ -7855,6 +7857,7 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) EntryDirective {
         self.trace.exit_side_committed_routes +|= 1;
+        self.trace.exit_side_committed_route_origins.getPtr(origin).* +|= 1;
         return self.routeExitSide(mode, tier, term.trace, .{ .completed = term.completed, .exit_instr = term.exit }, proto, regs, base, safe_to_arm, false);
     }
 
@@ -7872,7 +7875,7 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) ?EntryDirective {
         const term = chain.committedExit() orelse return null;
-        return self.resumeCommitted(mode, tier, term, proto, regs, base, safe_to_arm);
+        return self.resumeCommitted(mode, tier, .chain, term, proto, regs, base, safe_to_arm);
     }
 
     /// Doc 89 §6.15 item 4: how many chained committed exits one routing
@@ -8036,6 +8039,7 @@ pub const Vm = struct {
                         result = .{ .completed = term.completed, .exit_instr = term.exit };
                         attempt = false;
                         ts.exit_side_committed_routes +|= 1;
+                        ts.exit_side_committed_route_origins.getPtr(.routed).* +|= 1;
                         continue;
                     }
                 }
@@ -8496,7 +8500,7 @@ pub const Vm = struct {
         // Doc 89 §6.15 item 4: the exit-side resume action first.
         if (chain.committedExit()) |term| {
             std.debug.assert(term.trace == owner and term.exit == last.exit);
-            if (self.resumeCommitted(mode, .native_only, term, proto, regs, base, safe_to_arm)) |d| {
+            if (self.resumeCommitted(mode, .native_only, .span, term, proto, regs, base, safe_to_arm)) |d| {
                 wctx.dead.retire(ts);
                 return d;
             }
@@ -8823,9 +8827,9 @@ pub const Vm = struct {
             if (committed.routes) {
                 const term: trace.CommittedTerminal = .{ .trace = ct, .exit = result.exit_instr, .completed = local_done };
                 const d = if (ran_native)
-                    self.resumeCommittedRouted(mode, .native_only, term, proto, trace_regs, base, safe_to_arm)
+                    self.resumeCommittedRouted(mode, .native_only, .direct, term, proto, trace_regs, base, safe_to_arm)
                 else
-                    self.resumeCommittedRouted(mode, .ir, term, proto, trace_regs, base, safe_to_arm);
+                    self.resumeCommittedRouted(mode, .ir, .direct, term, proto, trace_regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
                 return d;
             }
@@ -10711,7 +10715,7 @@ pub const Vm = struct {
                     const cur_proto = last_owner.code.anchor.proto;
                     const cur_regs = self.frameWindow(cur_frame.base, cur_proto.num_registers);
                     const term: trace.CommittedTerminal = .{ .trace = last_owner, .exit = last.exit, .completed = last_local };
-                    if (self.resumeCommitted(mode, .native_only, term, cur_proto, cur_regs, cur_frame.base, safe_to_arm)) |d| {
+                    if (self.resumeCommitted(mode, .native_only, .glue, term, cur_proto, cur_regs, cur_frame.base, safe_to_arm)) |d| {
                         return switch (d) {
                             .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
                             .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
@@ -11101,7 +11105,7 @@ pub const Vm = struct {
         // the entered trace, so its proto is `proto`.
         if (committed.routes) {
             const safe_to_arm = self.suspend_ctl == null and !self.record_safepoint_lines;
-            const d = self.resumeCommittedRouted(mode, .native_only, .{ .trace = ct, .exit = nr.exit_instr, .completed = local }, proto, regs, base, safe_to_arm);
+            const d = self.resumeCommittedRouted(mode, .native_only, .direct, .{ .trace = ct, .exit = nr.exit_instr, .completed = local }, proto, regs, base, safe_to_arm);
             self.leaveLoopLane(patch, outer);
             return d;
         }

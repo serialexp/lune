@@ -56,6 +56,46 @@ is by inspection. Wanted: a native test with two `.link` owners at one
 anchor, a terminal replay handover to the second, and an unarmed
 loop-done of the root it names.
 
+## Doc 89 rounds 17 and 18, the Claude review's open items (noted 2026-12-12)
+
+- **The part 5 chain test runs tier 1a only**
+  (`src/trace_chain_test.zig`, the recorded-root pick). The native hop
+  top trusting `linkRecordedRoot` is pinned only by the Safe-build
+  fingerprint assert there. Wanted: the same chain on the native tier.
+- **`driveBurstCore`'s `snt_in` parameter is dead on the native tier**
+  since ebe760e (call B resolves its page from the current driver before
+  every use). Ten call sites still resolve a page to pass it; their
+  `nativeFor(..) orelse` early returns are the only part still doing
+  work. Remove the parameter and keep the early returns, with a board
+  run (the burst core is hot).
+- **Aborting exit-side recordings are bounded per exit, not per resume
+  pc.** The reviewer's scratch program (three exits of one nest resuming
+  at one pc, each recording aborting `nyi_opcode` at a `for_prep`, IR
+  length 35) spent 4 recordings per exit and then 6 more record-gate
+  strikes from the older routes: 18 aborted recordings at one pc, where
+  the shared gate used to stop near 6. The aborts themselves are the
+  rootless `for_prep` gap below ("A continuation cannot record through a
+  rootless loop's"); fixing that removes them. If it stays, consider
+  letting an exit-side abort at `P` charge the other wanted exits that
+  resume at `P` with the same abort site.
+
+## A loop that calls a branching helper gets no post-loop continuation (noted 2026-12-12)
+
+Seen writing doc 89's mixed-chain test. In a nest whose inner loop body
+is `s = s + f(i)` with `f` holding a branch (`if x % 5 == 0 then return
+2 end return 1`), `f` is not inlined: it gets two head traces, and the
+inner root is entry-replay (`no_snapshot`). No continuation after the
+inner loop is ever recorded: `--dump-aborts` shows `cont_backedge` six
+times at the `.cont` anchor after the call (a host-call continuation
+reaching the inner back-edge, doc 44's designed v1 abort) and nothing
+at the post-loop pc, so every outer trip leaves native code at the
+inner loop-done. Same with `--jit-no-committed-exits`, so it is not doc
+89's. Not yet diagnosed: whether the loop-done continuation is never
+armed for this root or its recording is displaced by the `.cont`
+anchor's. Repro: the program above with the outer loop `for r = 1, 900`
+and `if r % 3 == 0 then s = s + 1 else s = s + 2 end` after the inner
+loop.
+
 ## Region topology rebuilds cost about half of exit_pressure's instructions (noted 2026-12-11)
 
 Callgrind on `bench/exit_pressure.lua 20000` (x86_64_v3 ReleaseFast,

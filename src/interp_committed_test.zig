@@ -1351,6 +1351,88 @@ fn expectLegacyRequestsBounded(vm: *Vm, mode: TraceMode) !void {
     try testing.expectEqual(giveups + 1, ts.exit_side_giveups);
 }
 
+/// Doc 89 review round 18 (the Claude pass), end to end, with a recording
+/// that really aborts. The `i % 7` exit binds a continuation that links
+/// back to the root; the `f > 0` exit fires on the trip after it and
+/// resumes into `pcall`, which no recording passes (`host_barrier`), so
+/// every recording it requests aborts, and no abort strikes a gate. It
+/// gives up after at most `tryside` of them. Here the exit's firings are
+/// charged as attempts too (they run in the dispatcher's own native call),
+/// so this does not tell the request count from the attempt count; the
+/// uncharged routes are pinned by the three tests above, and the request
+/// path is the only one there is (`maybeArmExitSide` is private to
+/// `trace_link.zig`).
+fn expectAbortingRequestsBounded(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    const tryside: u64 = ts.config.tryside;
+    const aborted = ts.exit_side_records - ts.exit_side_binds;
+    testing.expect(ts.exit_side_binds >= 1 and ts.exit_side_giveups >= 1 and aborted >= 1 and aborted <= tryside * ts.exit_side_giveups) catch |err| {
+        std.debug.print("aborting requests: wants={d} records={d} binds={d} giveups={d} revivals={d}+{d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups, ts.exit_side_revivals, ts.exit_side_retire_revivals });
+        return err;
+    };
+}
+
+test "doc 89 round 18: an exit fired only inside bursts whose recordings always abort gives up after tryside of them" {
+    try expectProgramTuned(
+        \\local s, f = 0, 0
+        \\for i = 1, 3000 do
+        \\  if f > 0 then
+        \\    f = f - 1
+        \\    local ok, v = pcall(math.floor, i + 0.5)
+        \\    s = s + v
+        \\  end
+        \\  if i % 7 == 0 then f = 1 end
+        \\  s = s + i
+        \\end
+        \\print(s, f)
+    , "5144570\t0\n", .{ .committed_exits = true, .inspect = expectAbortingRequestsBounded });
+}
+
+/// Doc 89 review round 18 (the Claude pass): a request the resume pc
+/// refuses because it is full counts against the exit like one that armed,
+/// so an exit that nothing at `P` serves gives up instead of asking on
+/// every firing; a request that only met another recording in flight does
+/// not count.
+fn expectRefusedRequestsGiveUp(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+    const t = found.t;
+    const e = found.e;
+    t.exit_counts[e] = ts.config.hotexit - 1;
+    _ = try firedForward(vm, .direct, t, e, 0);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    t.exit_counts[e] = trace_mod.Trace.EXIT_COUNT_DONE;
+    const proto = t.code.anchor.proto;
+    const p = t.code.exitResumePc(e).?;
+    const records0 = ts.exit_side_records;
+
+    // In flight: asked any number of times, nothing counts.
+    ts.setPendingReplayAnchor(.{ .proto = proto, .pc = t.code.anchor.pc, .proto_id = proto.id });
+    for (0..@as(usize, ts.config.tryside) * 2) |_| try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+    ts.setPendingReplayAnchor(null);
+    try testing.expectEqual(@as(u8, 0), t.exit_side_budget[e].requests);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+
+    // Full: `tryside` refusals, and the next request gives the exit up.
+    const cap0 = ts.config.max_traces_per_anchor;
+    defer ts.config.max_traces_per_anchor = cap0;
+    ts.config.max_traces_per_anchor = 0;
+    for (0..ts.config.tryside) |_| {
+        try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+        try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    }
+    try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+    try testing.expectEqual(records0, ts.exit_side_records);
+}
+
+test "doc 89 round 18: requests a full resume pc refuses give the exit up; ones that met a recording in flight do not count" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectRefusedRequestsGiveUp });
+}
+
 test "doc 89 round 18: an entry-replay exit's recording requests are bounded by its attempts, not its hot count" {
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = false, .hotexit = 250, .inspect = expectLegacyRequestsBounded });
 }
@@ -1656,6 +1738,238 @@ test "doc 89 §6.15: numeric for exits leave the loop state every tier resumes f
         \\print(run(3, -2.5, -0.5, 3))
         \\print(run(1, 1, 1, 2))
     , "63278\t2700\n63816\t2700\n63523\t5400\n45930\t3600\n45676\t300\n", .{ .committed_exits = true, .inspect = expectCommittedFired });
+}
+
+/// Doc 89 §6.15 ("Tests, increment 2", each fusion attributed to its edge):
+/// in a nest whose loop traces all commit, the native fusions are the
+/// exit-side arms' and the `.link` terminals'. No committed parent fuses
+/// through an arm that enters at an anchor: not `.loop_done_linked` (the
+/// loop-done attaches on its exit side, item 8), not a sibling handoff, an
+/// ordinary guard link or a region bridge.
+fn expectFusionsOnCommittedEdges(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    for (ts.registry.cache.items) |t| try testing.expectEqual(DeoptMode.committed, t.code.deopt_mode);
+    var exit_side_edges: usize = 0;
+    var link_edges: usize = 0;
+    for (ts.registry.native_physical.armedLinks()) |l| switch (l.kind) {
+        .exit_side => exit_side_edges += 1,
+        .link_terminal => link_edges += 1,
+        else => {
+            std.debug.print("unexpected arm out of a committed page: {s}\n", .{@tagName(l.kind)});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expect(exit_side_edges > 0 and link_edges > 0);
+    try testing.expect(ts.exit_side_fused > 0);
+    try testing.expect(ts.native_link_follow_count > 0);
+    try testing.expectEqual(@as(u64, 0), ts.native_loopdone_link_fused);
+    try testing.expectEqual(@as(u64, 0), ts.sibling_handoff_fused);
+    try testing.expectEqual(@as(u64, 0), ts.sibling_handoff_arms);
+    try testing.expectEqual(@as(u64, 0), ts.native_source_link_fused);
+    try testing.expectEqual(@as(u64, 0), ts.native_region_bridge_fused);
+}
+
+fn expectLoopDoneServedAndAttributed(vm: *Vm, mode: TraceMode) !void {
+    try expectContinuationLoopDoneServed(vm, mode);
+    try expectFusionsOnCommittedEdges(vm, mode);
+}
+
+test "doc 89 §6.15 increment 2: every fusion in a committed nest is an exit-side arm's or a link's" {
+    try expectProgramTuned(
+        \\local t = {}
+        \\for i = 1, 16 do t[i] = i end
+        \\local s = 0
+        \\for r = 1, 900 do
+        \\  for i = 1, 16 do
+        \\    s = s + t[i]
+        \\  end
+        \\  for a = 1, 3 do
+        \\    local x = a
+        \\    for i = 1, 16 do
+        \\      x = x + t[i] * a
+        \\    end
+        \\    s = s + x
+        \\  end
+        \\  s = s % 1000003
+        \\end
+        \\print(s)
+    , "862200\n", .{ .committed_exits = true, .inspect = expectLoopDoneServedAndAttributed });
+    // Sibling int and float roots at one header: the float state leaves the
+    // int root through its exits and their continuations, never through a
+    // handoff into the sibling.
+    try expectProgramTuned(sibling_twin_src, "224992500.5\n", .{ .committed_exits = true, .inspect = expectFusionsOnCommittedEdges });
+}
+
+/// Doc 89 §6.15 ("Tests, increment 1", the route): two exits of one trace
+/// resume at the same `P`, the `else` arm. The first to go hot records the
+/// continuation there. With one trace allowed per anchor, `P` is then full,
+/// so the second exit can record nothing; it fires only on the trips after
+/// the first exit's (`f ~= 0`), inside the burst its continuation's `.link`
+/// carries on. Its resume action finds the cached child, which fits, and
+/// binds it. Were the cached child not offered, the exit would spend its
+/// attempts on refused recordings and give up.
+fn expectFullAnchorServedByCachedChild(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    var shared: ?struct { parent: *trace_mod.Trace, p: usize } = null;
+    for (ts.registry.cache.items) |parent| {
+        if (parent.code.deopt_mode != .committed) continue;
+        var first: ?usize = null;
+        for (parent.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
+            if (!trace_link.ownRecordExit(parent, e)) continue;
+            const p = parent.code.exitResumePc(e) orelse continue;
+            if (first) |fp| {
+                if (fp == p) shared = .{ .parent = parent, .p = p };
+            } else first = p;
+        }
+    }
+    const s = shared orelse {
+        std.debug.print("no two attached exits at one P: wants={d} records={d} binds={d} chain binds={d} giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_chain_binds, ts.exit_side_giveups });
+        return error.TestNoSharedResumePc;
+    };
+    var at_p: usize = 0;
+    for (ts.registry.cache.items) |c| {
+        if (c.code.anchor.proto == s.parent.code.anchor.proto and c.code.anchor.pc == s.p) at_p += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), at_p);
+    try testing.expectEqual(@as(u64, 1), ts.exit_side_records);
+    try testing.expect(ts.exit_side_chain_binds >= 1);
+    try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
+}
+
+test "doc 89 §6.15: an exit whose resume pc is full of fitting children binds a cached one without recording" {
+    const S = struct {
+        fn oneTracePerAnchor(vm: *Vm) anyerror!void {
+            vm.trace.config.max_traces_per_anchor = 1;
+        }
+    };
+    try expectProgramTuned(
+        \\local s, f = 0, 0
+        \\for i = 1, 3000 do
+        \\  if i % 7 ~= 0 and f == 0 then
+        \\    s = s + i
+        \\  else
+        \\    s = s + 1
+        \\    f = (f + 1) % 3
+        \\  end
+        \\end
+        \\print(s, f)
+    , "2573574\t0\n", .{ .committed_exits = true, .setup = S.oneTracePerAnchor, .inspect = expectFullAnchorServedByCachedChild });
+}
+
+/// Doc 89 §6.15 ("Tests, increment 1", the route): a root committing after
+/// a continuation is bound retargets the exit, and one committing after
+/// the exit gave up revives it. Doc 64 §13's program: the `while` needs no
+/// trips at first, so the committed `for` root records without it and its
+/// own-record `while` exit resumes at the `.loop` marker; when trips start
+/// the exit binds a composite continuation there, and only later does the
+/// `while` get a root. That commit releases the composite's arm and the
+/// next firing binds the root. The give-up half is driven on the same
+/// exit: `tryside` misfits file it as waiting, and the root's commit hook
+/// returns it to `.none`.
+fn expectRootCommitRetargetsAndRevives(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    testing.expect(ts.exit_side_root_retargets >= 1 and ts.exit_side_root_routes >= 1) catch |err| {
+        std.debug.print("root retarget: retargets={d} root routes={d} binds={d}\n", .{ ts.exit_side_root_retargets, ts.exit_side_root_routes, ts.exit_side_binds });
+        return err;
+    };
+    var found: ?trace_mod.NativeLink = null;
+    for (ts.registry.native_physical.armedLinks()) |l| {
+        if (l.kind != .exit_side or l.parent.code.deopt_mode != .committed) continue;
+        if (l.child.code.instrs[l.child.code.instrs.len - 1].op != .loop) continue;
+        if (!trace_link.ownRecordExit(l.parent, l.slot_index)) continue;
+        found = l;
+    }
+    const l = found orelse return error.TestNoRootArm;
+    const parent = l.parent;
+    const e = l.slot_index;
+    const root = l.child;
+    // The root sits behind the marker the exit resumes at.
+    const p = parent.code.exitResumePc(e).?;
+    try testing.expectEqual(bytecode.OpCode.loop, root.code.anchor.proto.code[p].op);
+    try testing.expectEqual(p + 1, root.code.anchor.pc);
+
+    const waiting0 = ts.exit_side_waiting.items.len;
+    for (0..ts.config.tryside) |_| ts.noteExitSideChain(parent, e, .misfit, true);
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, parent.exitSideAt(e));
+    try testing.expectEqual(waiting0 + 1, ts.exit_side_waiting.items.len);
+    const revivals0 = ts.exit_side_revivals;
+    ts.reviveExitSideAt(root);
+    try testing.expectEqual(exit_attach.ExitSide.none, parent.exitSideAt(e));
+    try testing.expectEqual(revivals0 + 1, ts.exit_side_revivals);
+    try testing.expectEqual(waiting0, ts.exit_side_waiting.items.len);
+    try testing.expectEqual(@as(u8, 0), parent.exit_side_budget[e].requests);
+}
+
+test "doc 89 §6.15: a root committing behind the marker retargets a bound own-record exit and revives one that gave up" {
+    try expectProgramTuned(
+        \\local s = 0
+        \\for i = 1, 40000 do
+        \\  local j = i
+        \\  while j >= 4000 do j = j - 4000 end
+        \\  s = s + j
+        \\end
+        \\print(s)
+    , "79980000\n", .{ .committed_exits = true, .hotloop = 56, .inspect = expectRootCommitRetargetsAndRevives });
+}
+
+/// Doc 89 §6.15 ("Tests, increment 1" and "increment 2", mixed chains and
+/// the native chain consumer): the inner root inlines `f`, so its exits
+/// inside the inlined frame have no record and it stays entry-replay
+/// (`no_snapshot`). Its post-loop continuation is a `.link` trace and
+/// commits. The continuation runs as a chain candidate out of the root's
+/// loop-done, on tier 1a and as a native candidate; its branch exit (`r % 3`
+/// the other way) restores its record there, becomes wanted, and the chain
+/// consumer's resume action serves it: a child at `P` records, binds, and
+/// later firings chain into it.
+fn expectMixedChainServed(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    var root: ?*trace_mod.Trace = null;
+    for (ts.registry.cache.items) |t| {
+        if (t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
+        if (t.code.deopt_mode == .entry_replay and t.code.commit_refusal == exit_attach.CommitRefusal.no_snapshot) root = t;
+    }
+    const r = root orelse return error.TestNoEntryReplayRoot;
+    var served = false;
+    for (ts.registry.cache.items) |c| {
+        const term = c.code.instrs[c.code.instrs.len - 1];
+        if (term.op != .link or term.aux != r.code.anchor.pc or c.code.deopt_mode != .committed) continue;
+        for (c.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e < c.exit_side.len and c.exitSideAt(e) == .attached and trace_link.ownRecordExit(c, e)) served = true;
+        }
+    }
+    const o = &ts.exit_side_committed_route_origins;
+    testing.expect(served and o.get(.chain) + o.get(.routed) > 0) catch |e| {
+        std.debug.print("mixed chain: served={} routes direct={d} span={d} chain={d} glue={d} routed={d} wants={d} binds={d} giveups={d}\n", .{ served, o.get(.direct), o.get(.span), o.get(.chain), o.get(.glue), o.get(.routed), ts.exit_side_wants, ts.exit_side_binds, ts.exit_side_giveups });
+        return e;
+    };
+    try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
+    var sum: u64 = 0;
+    for (std.enums.values(trace_mod.CommittedRouteOrigin)) |k| sum += o.get(k);
+    try testing.expectEqual(ts.exit_side_committed_routes, sum);
+}
+
+test "doc 89 §6.15: a committed continuation chained out of an entry-replay root has its exit served by the chain consumer" {
+    try expectProgramTuned(
+        \\local function f(x) return x * 2 end
+        \\local s = 0
+        \\for r = 1, 900 do
+        \\  for i = 1, 16 do
+        \\    s = s + f(i)
+        \\  end
+        \\  if r % 3 == 0 then s = s + 1 else s = s + 2 end
+        \\  s = s % 1000003
+        \\end
+        \\print(s)
+    , "246300\n", .{ .committed_exits = true, .inspect = expectMixedChainServed });
 }
 
 /// Doc 89 §6.15 increment 2 (and review round 18): a loop nest whose inner

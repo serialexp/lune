@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18 (Codex only; Antigravity owes both rounds).
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-11 (round 18: a committed terminal is recurrence evidence; exit-side recordings leave the record gate alone)
+Last updated: 2026-12-12 (rounds 17 and 18: second review by Claude, both approved; increment 2's route tests landed)
 
 ## Implementation status
 
@@ -925,10 +925,25 @@ its old contract, so no trace ever mixes the two.
   ("a committed inner loop's loop-done links to its continuation",
   "glue returning into a caller links into the next helper's committed
   root", "a committed while loop's exit arms glue at its record's
-  pc"). Still open: the native chain consumer, the rest of the route
-  list (an anchor full of fitting children, a root committing after a
-  bind or a give-up, no sibling handoff), mixed entry-replay and
-  committed chains, and a per-edge attribution of each fusion.
+  pc"). The rest of the route list landed on 2026-12-12:
+  - the chain consumer serving a committed continuation's exit, on tier
+    1a and native, in a mixed chain (an entry-replay root that inlines a
+    call, a committed `.link` continuation): "a committed continuation
+    chained out of an entry-replay root has its exit served by the chain
+    consumer". It needed a way to tell the consumers apart:
+    `exit_side_committed_route_origins` (direct, span, chain, glue,
+    routed), printed by `--jit-stats`;
+  - an anchor full of fitting children: "an exit whose resume pc is full
+    of fitting children binds a cached one without recording";
+  - a root committing after a bind (retarget) and after a give-up
+    (revival): "a root committing behind the marker retargets a bound
+    own-record exit and revives one that gave up";
+  - no sibling handoff, and each fusion attributed to its edge: "every
+    fusion in a committed nest is an exit-side arm's or a link's" (a
+    nest, and sibling int and float roots at one header).
+  Mixed chains with glue (entry-replay) on either side of a committed
+  root are Phase 4's three tests above. The list is with the reviewers
+  (round 13's closing condition).
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -3710,3 +3725,38 @@ before publishing) and B's other paths bounded.
 | 1 | An indirect firing of an own-record exit whose adapter is published spends no attempt, yet its resume action can request a recording. With the gate strike gone, a recording that aborts there is retried on every visit, without bound (Codex, high) | Accepted: `requestExitSideRecording` charges the request itself when nothing else charged the firing, at most `tryside` of them, counted with the exit's direct attempts; the next gives the exit up. An indirect firing that requests nothing still never strikes. Test: "an indirect firing's recording requests are bounded by the exit's attempts". No board row moves |
 | 2 | Second pass: an entry-replay exit gives up on its hot count, which saturates below `hotexit + tryside` for a large `hotexit` and is latched done by a child recorded at another pc; its direct firings then request recordings without bound (Codex, high) | Accepted: the request budget covers every firing that did not spend an attempt, own-record or not. Test: "an entry-replay exit's recording requests are bounded by its attempts, not its hot count". No board row moves |
 | 3 | Third pass: a direct firing of an own-record exit whose hot count a child at another pc latched done returns from its receipt before the exit side, spends nothing, and is still taken as charged (Codex, high) | Accepted, and the approach of findings 1 and 2 dropped: inferring whether a firing was charged elsewhere missed a route three times. Each exit now counts the recordings it requested (`ExitSideBudget.requests`, beside its attempts) and gives up at `tryside` of them, whatever the firings were charged. Test: "a latched own-record exit's direct firings request a bounded number of recordings". No board row moves |
+
+### Rounds 17 and 18, second review (2026-12-12): Claude APPROVE on both
+
+Bart's decision (2026-12-12): Antigravity is out of quota, so Codex and
+a Claude reviewer (a fresh agent, given the commits and not the
+conclusions) carry the review rounds from here. The Claude reviewer
+read 2b6829a, ebe760e and round 18's five commits, ran the test filters
+and six scratch programs in seven modes each, and approved both rounds.
+Checked and found sound: the recorded root cannot be stale (the id
+index is nulled on every retire path, ids never repeat, committed IR is
+immutable and a page is compiled once); every route into call A
+carries the link the state just left; the call-B fix covers all three
+`.run_inner_from` arms; a `.committed` row is always final with a
+normal outcome, and the recurrence route is what promotes the nest
+(seen under `-Djit-debug`); `requests` is reset only on a transition
+out of `.wanted`, new wanted periods need a commit at the resume pc or
+a retirement, and nothing in the bound reads a clock, an address or a
+hash order.
+
+| # | Finding (Claude, all low) | Disposition |
+|---|---|---|
+| 17.1 | The call-B fix has no regression test | Known: round 17 finding 1, TODO.md |
+| 17.2 | The part 5 chain test runs tier 1a only; the native hop top is pinned by the Safe-build assert alone | Open, TODO.md |
+| 17.3 | The run pick now ignores hit counts: with two fitting roots at a header the hop stays on the recorded one even when the sibling is hotter. Unstated | Accepted as stated here: it is the point of part 5 (the close validated that root; the arm names it), and a state that fits both is served correctly by either |
+| 17.4 | `snt_in` is dead on the native tier since call B resolves its own page | Open, TODO.md (a ten-call-site cleanup of the burst core) |
+| 18.1 | The abort bound is per exit, not per resume pc: three exits resuming at one pc spent four doomed recordings each, and the older routes struck the record gate six more times, 18 aborts where the shared gate capped it near six | Accepted as the cost of the rule, which is LuaJIT's shape (`tryside` per snapshot). The aborts in the reviewer's program are the rootless `for_prep` gap already in TODO.md; the count is recorded there |
+| 18.2 | A request `maybeArmExitSide` refuses neither counts nor gives up: an exit whose resume pc is full of traces that do not fit stays `.wanted` and asks on every firing | Fixed: a refusal that lasts (the pc is dispatch-gated or full) counts against the exit like a request that armed; one that only met another recording in flight does not. Test: "requests a full resume pc refuses give the exit up; ones that met a recording in flight do not count". Board: no trace row moved (geomean +0.025%, all of it proc_pipe) |
+| 18.3 | Stale comment in the `needs_precise` block (it promises a gate strike an exit-side recording no longer takes); `commit_failure` still strikes the record gate for one | Comment fixed. The `commit_failure` strike stays, with its reason written down: a failed commit says the pc takes no trace now, which the glue and continuation routes there should hear |
+| 18.4 | The three "requests bounded" tests call `requestExitSideRecording` directly, so reverting the one production call site to `maybeArmExitSide` passes them; no test drives a real aborting recording | `maybeArmExitSide` is now private to `trace_link.zig`: the bounded request is the only way to ask, enforced by the compiler. Added "an exit fired only inside bursts whose recordings always abort gives up after tryside of them", a real `host_barrier` abort; it is not mutation-sensitive (that exit's firings are charged as attempts too) and says so |
+
+LuaJIT differences the reviewer asked to have stated: a give-up there
+is final (a stub is patched in), here a commit at the resume pc or a
+retirement revives the exit with a fresh budget; and after a give-up
+the gate-governed routes here still try the same pc, a second phase
+LuaJIT does not have.

@@ -372,6 +372,22 @@ pub const ExitSideTerminal = struct { trace: *Trace, exit: u32, done: usize };
 /// record restored, after `completed` whole laps of `trace`.
 pub const CommittedTerminal = struct { trace: *Trace, exit: u32, completed: usize };
 
+/// Doc 89 §6.15 item 4: which consumer of a `.committed` firing ran the
+/// exit-side resume action (`Vm.resumeCommitted`). Diagnostics only.
+pub const CommittedRouteOrigin = enum {
+    /// The dispatcher's own entry ended in the exit.
+    direct,
+    /// A native span's ledger ended in the exit (`resumeAfterCommittedSpan`).
+    span,
+    /// A dispatcher chain (`driveChain`) ended in the exit of a
+    /// continuation it ran.
+    chain,
+    /// A glue burst's ledger ended in the exit.
+    glue,
+    /// The chain `routeExitSide` ran to serve one exit ended in another.
+    routed,
+};
+
 /// The execution tier a chain drive uses for the candidate traces it enters.
 /// Chosen at each dispatcher call site (comptime), NOT per-candidate:
 ///   * `.ir`          — run candidates on the tier-1a IR interpreter. Used by the
@@ -1627,6 +1643,10 @@ pub const TraceState = struct {
     /// (`Vm.resumeCommitted`, and each chained one `Vm.routeExitSide`
     /// serves in turn). Direct adapter firings are `exit_side_hops`.
     exit_side_committed_routes: u64 = 0,
+    /// The same routes by the consumer that took the firing
+    /// (`CommittedRouteOrigin`); the entries sum to
+    /// `exit_side_committed_routes`.
+    exit_side_committed_route_origins: std.EnumArray(CommittedRouteOrigin, u64) = .initFill(0),
     /// Doc 64 §10 step 3: exit-side arms released from a continuation at
     /// `P` because a loop root committed behind the marker there.
     exit_side_root_retargets: u64 = 0,
@@ -3657,7 +3677,6 @@ pub const TraceState = struct {
     pub const setExitSideEntry = trace_link_mod.setExitSideEntry;
     pub const exitSideRootServes = trace_link_mod.exitSideRootServes;
     pub const drainPendingExitSideDisarm = trace_link_mod.drainPendingExitSideDisarm;
-    pub const maybeArmExitSide = trace_link_mod.maybeArmExitSide;
     pub const noteExitSideCommit = trace_link_mod.noteExitSideCommit;
     pub const noteHeadSiblingCompletion = trace_link_mod.noteHeadSiblingCompletion;
     pub const countGuardFailure = trace_link_mod.countGuardFailure;
@@ -4951,7 +4970,9 @@ pub const TraceState = struct {
                 // trace_link starters bypass `arm()` — the round-2 seam). A
                 // second non-penalized retry would repeat identically: fall
                 // through to the ordinary gate strike instead (fail-closed,
-                // never a livelock).
+                // never a livelock). An exit-side recording takes no strike
+                // below; its exit's request count bounds the repeats
+                // (`requestExitSideRecording`).
                 if (!gop.found_existing) {
                     gop.value_ptr.* = .{}; // A1': fresh memo, no probe requested yet
                     const threshold = switch (anchorKind(notice.anchor.pc)) {
@@ -5079,6 +5100,11 @@ pub const TraceState = struct {
                 @errorName(err),
                 self.rec.instrs.items.len,
             });
+            // Struck whichever route asked: a commit that failed (OOM, a
+            // finalize refusal) says this pc takes no trace now, which the
+            // glue and continuation routes there should hear too. An
+            // exit-side request does not read the record gate; its exit's
+            // request count bounds it.
             self.gateRecordAnchor(self.rec.anchor, .commit_failure);
         };
         // No terminal-state writes here: `finalize`'s defer clears `active` and
@@ -5839,7 +5865,9 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
         try w.print("    exit side:            wants={d} records={d} binds={d} (by chain {d}) giveups={d} hops={d} chained={d} retries={d} miss-giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_chain_binds, ts.exit_side_giveups, ts.exit_side_hops, ts.exit_side_chains, ts.exit_side_retries, ts.exit_side_miss_giveups });
         try w.print("    exit-side chain ends: natural stops={d} revivals={d} retire revivals={d}\n", .{ ts.exit_side_natural_stops, ts.exit_side_revivals, ts.exit_side_retire_revivals });
         try w.print("    exit-side loop roots: routes={d} entries={d} retargets={d}\n", .{ ts.exit_side_root_routes, ts.exit_side_root_entries, ts.exit_side_root_retargets });
-        try w.print("    exit-side committed:  routes={d}\n", .{ts.exit_side_committed_routes});
+        try w.print("    exit-side committed:  routes={d}", .{ts.exit_side_committed_routes});
+        for (std.enums.values(CommittedRouteOrigin)) |o| try w.print(" {s}={d}", .{ @tagName(o), ts.exit_side_committed_route_origins.get(o) });
+        try w.print("\n", .{});
         // Doc 56 Phase 4: native exit adapters.
         try w.print("    exit adapters:        built={d} native hops={d}; refused:", .{ ts.exit_adapter_builds, ts.exit_side_native_hops });
         var any_adapter_refused = false;
