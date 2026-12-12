@@ -81,9 +81,9 @@ loop-done of the root it names.
 
 ## Doc 89 round 13, test-list review: what is not covered (noted 2026-12-12)
 
-Left open by the five passes of the Codex and Claude reviews of
+Left open by the six passes of the Codex and Claude reviews of
 §6.15's test list (doc 89 §12, "Round 13, the test list" and its
-second to fifth passes):
+second to sixth passes):
 
 - **A root preferred over an available continuation at a raw header.**
   The raw-header test shows the root ran (`witness.root_entry`), but no
@@ -108,6 +108,10 @@ second to fifth passes):
   also took its arm down and counts a generic restore (Claude, fifth
   pass). Wanted: demote the promoted set mid-run (a region-defs
   mutation, or a strike) and compare the exit's restore count after.
+  The trigger must also unpublish the exit's adapter, as a server's
+  retirement does: demotion alone returns the edge to reporting
+  execution, and a disarmed jump can leave a published adapter that
+  reports an unarmed exit instead of restoring (Codex, sixth pass).
 - Low: the aborting-recordings test reads `host_barrier` abort records
   rather than the abort site; the ledger-cap test does not pin the
   terminal row's kind; no test pins the route `Vm.consumeExitSide`
@@ -115,7 +119,10 @@ second to fifth passes):
   nothing behind a silent prefix (`Vm.ownLaps`), so a root that only
   ever ran inside a promoted set would not answer its window; the
   full-anchor continuation leg shows the second exit firing only on the
-  native Safe leg (tier 1a has no per-edge count).
+  native Safe leg (tier 1a has no per-edge count); no test pins that
+  `Vm.consumeGlueBurst` passes the row's own laps to
+  `consumeGlueExitSideRow`; the loop-done-into-glue test reads the
+  VM-wide `exit_side_fused`, not the edge's count.
 
 ## An exit stays armed into a continuation whose seed declines forever (noted 2026-12-12)
 

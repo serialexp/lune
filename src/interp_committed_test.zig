@@ -92,17 +92,21 @@ fn expectNativeRestored(vm: *Vm, mode: TraceMode) !void {
     try testing.expect(restores > 0);
 }
 
-/// `expectNativeRestored`, and one own-record exit of a committed page
-/// wrote its record both ways: its first firings restored generically
-/// (the exit's own `restoreExit` count), and once it was hot its exit-side
-/// child bound and later firings took its doc 56 adapter into that child
-/// (the edge's own fusion count, Safe-build witness). Both write the state
-/// at `P` by the same rule (§6.2), and the output pins both. A generic
-/// restore on one exit and an adapter emitted for another do not pass.
+/// `expectNativeRestored`, and every own-record exit of a committed page
+/// that restored generically and has an adapter wrote its record both
+/// ways: its first firings restored generically (the exit's own
+/// `restoreExit` count), and once it was hot its exit-side child bound and
+/// later firings took its doc 56 adapter into that child (the edge's own
+/// fusion count, Safe-build witness). At least one exit did. Both write
+/// the state at `P` by the same rule (§6.2), and the output pins both. A
+/// generic restore on one exit and an adapter that ran on another do not
+/// pass: some of these programs have two or three such exits, and the one
+/// whose record carries the state the test names is among them.
 fn expectRestoredAndAdapted(vm: *Vm, mode: TraceMode) !void {
     try expectNativeRestored(vm, mode);
     if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
     var both: usize = 0;
+    var restored_only: usize = 0;
     for (vm.trace.registry.cache.items) |t| switch (t.native) {
         .compiled => |*cc| {
             if (t.code.deopt_mode != .committed) continue;
@@ -111,13 +115,16 @@ fn expectRestoredAndAdapted(vm: *Vm, mode: TraceMode) !void {
                 if (!trace_link.ownRecordExit(t, ad.exit)) continue;
                 const ri = d.indexOf(ad.exit) orelse continue;
                 if (d.fired[ri] == 0) continue;
-                if (std.debug.runtime_safety and vm.trace.witness.fusions.count(t.id, ad.exit) == 0) continue;
+                if (std.debug.runtime_safety and vm.trace.witness.fusions.count(t.id, ad.exit) == 0) {
+                    restored_only += 1;
+                    continue;
+                }
                 both += 1;
             }
         },
         else => {},
     };
-    testing.expect(both > 0) catch |err| {
+    testing.expect(both > 0 and restored_only == 0) catch |err| {
         for (vm.trace.registry.cache.items) |t| switch (t.native) {
             .compiled => |*cc| for (cc.exit_adapters.items) |ad| {
                 const fired: u64 = if (cc.restore) |d| (if (d.indexOf(ad.exit)) |ri| d.fired[ri] else 0) else 0;
@@ -1456,7 +1463,7 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
     _ = ts.accountRegionProfit(exit_key, 1, .deferred);
     if (ts.region_policy.region_profit.get(key) == null) return error.TestRegionNotOpen;
 
-    const Seen = struct { accum: ?trace_mod.RegionAccum, flushes: u64, flushed_work: u64 };
+    const Seen = struct { accum: ?trace_mod.RegionAccum, flushes: u64, flushed_work: u64, hits: u64 };
     // Every case starts from its own accumulator, a barren run of 2 in
     // each: far from a window (`short`), one `local + 1` charge from
     // completing the activation's first window (`boundary`: a charge of
@@ -1481,11 +1488,13 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
                     try ts.region_policy.region_profit.put(gpa, key, start);
                     const flushes = ts.region_policy.region_profit_flushes;
                     const flushed_work = ts.region_policy.region_profit_flushed_work;
+                    const hits = t.hit_count;
                     try fireRowKind(vm, c, t, e, local, as_exit_side);
                     seen[k] = .{
                         .accum = ts.region_policy.region_profit.get(key),
                         .flushes = ts.region_policy.region_profit_flushes - flushes,
                         .flushed_work = ts.region_policy.region_profit_flushed_work - flushed_work,
+                        .hits = t.hit_count - hits,
                     };
                 }
                 errdefer std.debug.print("{s} consumer, local {d}, from {s}: committed {any}, exit-side {any}\n", .{ @tagName(c), local, @tagName(from), seen[0], seen[1] });
@@ -1940,7 +1949,9 @@ const RefusalCollections = struct {
         // The keep-set this collection uses (`fillKeep`; `collect` fills
         // it again): the frame's registers are kept exactly where `P`'s
         // live-in row says, so the frame is masked at `P` and not scanned
-        // whole.
+        // whole. `fillKeep` reads the same row for a masked frame, so
+        // what this adds to the pc check above is that the frame is
+        // masked at all (`dropped`) and nothing else widened its bits.
         vm.fillKeep(vm.gc_keep);
         const base = vm.frames[top].base;
         var exact = true;
