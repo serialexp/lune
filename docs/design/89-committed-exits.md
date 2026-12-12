@@ -3491,70 +3491,93 @@ around, and that item 3 regresses `fib` on its own:
 - with branch exits on their own records and nothing serving them, the
   base-case sibling, its handoff and its 74,814 rowless hops are gone.
 
-What the first proposal missed is that an ordinary one-shot trace has no
-guest effect before its terminal. Its stores are sunk to the terminal's
-writeback, a real effect forces a precise recording (doc 45,
-`needs_precise`), and the native page classes a loaded and stored slot
-`.invariant` because a failed guard leaves the entry registers intact
-(`nativegen_alloc`). Every exit of such a trace is therefore
-entry-coherent, a branch exit included, and that is the property doc
-44's machine (sibling walk, head-sibling want, handoff, rowless hops,
-the D12a descent-bottom pairing) is built on. Committing at `P` gives
-that up to save tier 0 one function prefix, and then needs a second
-machine to get back what it gave up. So:
+What the first proposal missed is that every exit of an ordinary
+one-shot trace is exact under entry replay, a branch exit included, and
+that this is the property doc 44's machine (sibling walk, head-sibling
+want, handoff, rowless hops, the D12a descent-bottom pairing) is built
+on. The registers are untouched until the terminal (tier 1a writes them
+only there; the native page classes a loaded and stored slot
+`.invariant`, `nativegen_alloc`). What can run before an exit (second
+pass, finding F1) is:
+
+| Op | Emitted | Before an exit? | Why replay from the entry is exact |
+|---|---|---|---|
+| `astore`/`hstore`/`gstore`/`ustore` after a heap load | sunk below every guard | no | not executed at the exit |
+| the same with no earlier heap load in the trace | inline | yes | a pure write, idempotent (`trace_recorder` ~4092) |
+| `astore_append` | inline | yes | the replay overwrites in bounds (`trace_recorder` ~4013); `exitIsPreEffect` keeps such an exit off handoff |
+| `sgm_setpos` | sunk | no | not executed at the exit |
+| `tnew`, `tset`, `tclone`, `tfreeze`, `tinsert`, `tremove`, `tmove`, `tsort`, `tsetmt`, `sencode` | precise only (`needs_precise`) | not in an ordinary trace | |
+| `call_host` | loop-anchored precise only | not in a one-shot trace | |
+
+Committing at `P` gives that up to save tier 0 one function prefix, and
+then needs a second machine to get back what it gave up. So:
 
 R1. **Admission** is item 1's: a head or continuation anchor with a
-    `.terminal` tail passes `commitShapeRefusal`.
-R2. **On a one-shot trace every exit before the first real effect
-    merges.** `firstSnapshotPoint` for a one-shot trace counts only
-    `resumeClass == .effect` instructions. A sunk store (`.flush_store`)
-    is not a point: it has not happened at the exit, and a merged exit
-    applies nothing, which is what entry replay does with it today. A
-    `post` record is not a point either, and a `post` exit merges:
-    nothing of its bytecode's control transfer is visible in the
-    untouched slab. There are no slot φs, so no producer rule. Loop
-    traces keep §6.6's rule unchanged.
-R3. **Until precise unification, a one-shot trace with an exit that
-    does not merge does not commit** (`CommitRefusal.one_shot_record`).
-    No ordinary one-shot trace has one today (an exit after a real
-    effect would already be unsound under entry replay); the refusal
-    keeps that a checked fact, not an assumption. So in this increment
-    a committed one-shot trace has merged exits only, no restore table,
-    no exit-side state, and its behaviour on every tier is today's.
-R4. **The sibling machinery reads the exit, not the mode.** Every
-    one-shot site that asks "did this exit leave the entry state"
-    through `deopt_mode == .entry_replay`, or through `snap == 0`,
-    asks `exitReplaysEntry(gi)` (`!exitRestoresRecord`; review finding
-    J: a record with no work also replays the entry): the four
-    consumers, `noteTakenExit`'s one-shot route, `siblingHandoffEligible`,
-    `exitIsPreEffect`, `arm` (a committed one-shot parent arms
-    `sibling_handoff`, `ret_cont` and `call_head` as an entry-replay
-    one does; a committed loop parent keeps refusing the anchor-entry
-    kinds), the rowless gate, `headEpisodeQuiet`, the entry patch's
-    strike and retention rules, and the ledger terminal's accounting
-    (`noteDispatcherLedgerTerminal` returns early for committed rows
-    only when the exit restored a record).
+    `.terminal` tail passes `commitShapeRefusal`. One without it is
+    refused (`CommitRefusal.head`/`.cont` stay for that, fail closed).
+R2. **Every exit of a committed one-shot trace is merged.**
+    `mergeEntryExits` on a one-shot trace clears `snap` on every exit
+    site: no snapshot point, no producer rule (the writeback φ rows of
+    a one-shot trace update nothing before the terminal), `post`
+    records included. The per-exit record rules of `commitEligibleWith`
+    (`no_snapshot`, `own_effect`, the store rules, `multret_consumer`)
+    are about restoring a record and do not run for a one-shot trace:
+    none of its exits restores one. The records are then unnamed, and
+    the store is compacted back to the ordinal records as it is for a
+    trace that does not commit, so the page and its memory are what
+    they are today. Loop traces keep §6.6's rule unchanged.
+R3. **The exactness is checked, not assumed.** `commitVerdict` refuses
+    a one-shot trace (`CommitRefusal.one_shot_record`) when an
+    `.effect`-class instruction other than `astore_append` sits before
+    an exit site in instruction order: that is the table above as a
+    predicate, and a new inline effect the recorder learns to emit
+    fails it until someone decides. No trace recorded today is refused
+    by it. Such a trace keeps entry replay, which is what it would have
+    had.
+R4. **Nothing on the one-shot paths may read the mode where it means
+    the exit.** With R2 a committed one-shot exit is
+    `exitReplaysEntry` by construction, and the second pass found no
+    one-shot path that branches on the mode for a merged exit: `arm`
+    already admits a one-shot parent that is not entry replay for
+    `ret_cont`, `call_head` and `sibling_handoff`; the native stub
+    picks the ordinary deopt tail per exit (`nativegen` ~3447);
+    `nativegen_restore.build` returns null without own-record exits;
+    tier 1a returns `.normal`. So this is verification: each consumer
+    (`enterHeadNativeQuiet`, `consumeHeadBurst`, the descent consumers,
+    `consumeEntryResult`, `finishPatchedWalk`, the lane) gets a
+    Safe-build assert that a zero exit of a committed one-shot trace
+    replays the entry, and no new branch. `exitIsPreEffect` and
+    `siblingHandoffEligible` are not touched (finding F2: they ask
+    whether an inline effect precedes the exit, which merging does not
+    change; replacing them with `exitReplaysEntry` would make an exit
+    after an inline store handoff-eligible). `assertGuardsFirst` keeps
+    skipping one-shot shapes: it guards `own_effect`, which no merged
+    exit can hit.
 R5. **Own-record exits on one-shot traces arrive with precise
-    unification** (the next increment, item 8): a precise one-shot
-    trace's exits after an effect already resume at their snapshot's
-    pc, every head consumer already has that arm (`precise_resume`,
-    the `precise_deopt` row, `resume_tier0(snap.resume_pc)`), and no
-    side trace serves them (doc 45 suppresses `wants_side_trace`).
-    Unification renames those arms to the committed own-record ones;
-    R3's refusal goes then.
+    unification** (item 8), for precise traces only: their exits after
+    an effect already resume at their snapshot's pc, every head
+    consumer already has that arm (`precise_resume`, the
+    `precise_deopt` row, `resume_tier0(snap.resume_pc)`), and no side
+    trace serves them (doc 45 suppresses `wants_side_trace`).
+    Unification renames those arms to the committed own-record ones and
+    keeps their receipts striking as they do today (`onSideExitReceipt`;
+    a renamed committed receipt that always "worked" would never gate a
+    head whose exit fires on every call, finding G). Ordinary one-shot
+    traces stay all-merged, and R3's refusal stays, until R6.
 R6. **Serving a one-shot own-record exit (item 4) moves behind Phase
     9, as a prerequisite of Phase 10.** It is needed when stores stop
-    being sunk: an exit after a store can then not be entry-coherent,
-    and a hot one needs a child at `P`. It needs what the review
-    listed, and most of it is frame work that Phase 9 builds: a child
-    for a `P` that is a `ret` (a terminal-only page), an exit-side hop
-    that stays rowless inside a descent, the lane's `exit_side_ok`, the
-    head-burst grammar after an `.exit_side` row (never
-    `.next_candidate` once a record is restored), a source on the
-    pending anchor so the commit binds, the lifecycle sites that key on
-    a raw `P`, and a thrash rule for a head whose exit fires on every
-    call with no child. Item 4 stays as the sketch; those findings are
-    its requirements (§12 round 19, findings A–H).
+    being sunk and stop being replay-exact by construction: an exit
+    after a store can then not replay the entry, and a hot one needs a
+    child at `P`. It needs what the review listed, and most of it is
+    frame work that Phase 9 builds: a child for a `P` that is a `ret`
+    (a terminal-only page), an exit-side hop that stays rowless inside
+    a descent, the lane's `exit_side_ok`, the head-burst grammar after
+    an `.exit_side` row (never `.next_candidate` once a record is
+    restored), a source on the pending anchor so the commit binds, the
+    lifecycle sites that key on a raw `P`, the recording refusals, and
+    a thrash rule for a head whose exit fires on every call with no
+    child. Item 4 stays as the sketch; those findings are its
+    requirements (§12 round 19, findings A–H).
 R7. **Deletion of sibling handoff and head siblings moves to Phase 11**
     (item 6's conclusion stands; its "no adapter alternative" argument
     is replaced by the paragraph above: entry-coherent exits are what
@@ -3564,32 +3587,45 @@ Items 5 (loop-anchored `.terminal` tails) and 8 (precise unification)
 stand, in that order after this increment.
 
 **Budget (revised).** No behaviour changes, so the bar is equality, not
-"no regression": on `fib(24)`, a polymorphic head and the one-shot rows
-of the board, trace count, dispatcher entries, self-call pushes,
-self-ret pops, frame-link arms and hits, rowless sibling hits and
-`sibling_handoff` arms are the same numbers before and after, and no
-board row's instruction count moves beyond the layout noise of an
-unrelated commit.
+"no regression". Committed exits on against off also flips every loop
+trace, so that comparison isolates this change only on loop-free
+programs; the rest is compared before and after the change, with the
+switch on both times:
+
+- loop-free (`fib(24)`, mutual recursion), on against off, in a test:
+  trace count, dispatcher entries, self-call pushes, self-ret pops,
+  frame-link arms and hits, rowless sibling hits and `sibling_handoff`
+  arms are the same numbers;
+- before and after, by script: the whole `--jit-stats` event-counter
+  block of every `bench/*.lua` row with a one-shot trace is identical
+  but for the "committed:" census line and the lines derived from it,
+  and no board row's instruction count moves beyond what an unrelated
+  commit moves it.
 
 **Tests (revised).**
 - admission: a head and a continuation trace commit with every exit
-  merged (`entry-merged = n/n`), including a branch exit and an exit
-  after a sunk store; a one-shot trace with an inlined-frame exit does
-  not (`no_snapshot`); `commitShapeRefusal`'s unit expectations change;
-  a hand-built one-shot trace with an exit after a real effect is
-  refused `one_shot_record`;
-- `firstSnapshotPoint`: a loop trace's points are unchanged; a one-shot
-  trace's sunk store and `post` record are not points;
-- equality of the counters above on `fib`, mutual recursion and a
-  polymorphic head, committed exits on against off, in one test;
+  merged (`entry-merged = n/n`), including a branch exit, an exit after
+  a sunk store, an exit after a writeback φ's producer, an exit inside
+  an inlined frame and a `guard_gc`; a head anchor without a
+  `.terminal` tail is refused; `commitShapeRefusal`'s unit expectations
+  change; a hand-built one-shot trace with an exit after a `tset` is
+  refused `one_shot_record`, and one with an exit after an
+  `astore_append` commits;
+- loop traces: `mergeEntryExits` and `commitVerdict` give what they
+  gave (the existing tests);
+- the loop-free equality above, in one test;
 - the existing doc 44 tests (head and continuation recording, D8/D10
   siblings and wants, D11 descent, D12a pairing, D12c pops, stitching)
-  run with committed exits on and off and pass on both;
-- an exit after a sunk store on a committed head: tier 0 replays from
-  the entry and the store is applied once (all ten legs);
-- mutations: applying a sunk store at a merged one-shot exit (the store
-  lands twice); `arm` refusing `sibling_handoff` on a committed head
-  (`fib`'s rowless hops go to zero).
+  run with committed exits on, the default, and pass;
+- all ten legs: a head with an inline `astore_append` before a branch
+  exit (the append lands once, and the exit arms no handoff); a head
+  with an inline pure-write store before a branch (the same); a head
+  whose exit follows a sunk store (applied once);
+- a committed one-shot trace round-trips through serialization;
+- mutations: `arm` refusing `sibling_handoff` on a committed head
+  (`fib`'s rowless hops go to zero); `mergeEntryExits` leaving a
+  one-shot branch exit on its record (the Safe-build asserts of R4
+  fire).
 
 ## 7. Stores (D3)
 
@@ -4363,3 +4399,20 @@ the revision. Claude's findings:
 The reviewer also found `zig-out/bin/mahina` stale: it was the build of
 the admission experiment, left after the source was reverted. Rebuilt
 from the committed source at once.
+### Round 19, second pass (2026-12-12, §6.16 revised): Claude CHANGES REQUESTED; Codex unavailable again
+
+Codex's turn failed a second time on capacity (a fresh thread,
+01a26a99-ce90-7b32-866b-0f18a27e1219); it owes round 19. Claude's
+findings on the revision, all accepted and written into R1–R7:
+
+| # | Finding | Disposition |
+|---|---|---|
+| F1 (high) | The premise "no guest effect before the terminal" is false: a pure-write store with no earlier heap load and `astore_append` are emitted inline in ordinary one-shot traces (seen with `--dump-traces`). Replay is exact because those are idempotent | The premise is restated as the op table; the conclusion (every exit replays the entry exactly) stands |
+| F2 (high) | Replacing `exitIsPreEffect`/`siblingHandoffEligible` by `exitReplaysEntry` would make an exit after an inline store handoff-eligible | Neither is touched (R4) |
+| F3 (medium) | One-shot traces do carry writeback φ rows, so `firstSnapshotPoint`'s producer rule would keep an exit after a producer off the merge | A one-shot trace merges every exit; no point, no producer rule (R2) |
+| F4 (medium) | `commitEligibleWith` runs before the merge and would refuse one-shot traces R2 admits (`no_snapshot`, the store rules, `multret_consumer`) | The record rules do not run for a one-shot trace (R2); R3's check is by instruction index |
+| F5 (medium) | Dropping R3's refusal at precise unification would leave ordinary post-append exits on their own records with no server until R6; a renamed committed receipt stops striking | R5: precise traces only; receipts keep striking; R3 stays until R6 |
+| F6 (medium) | On against off also flips loop traces; missing tests | Budget and tests rewritten |
+| L1 | A merged-only trace keeps unnamed records | Compacted as for a trace that does not commit (R2) |
+| L2 | R4's list of sites | R4 is now verification with asserts, and names the lane |
+| L3 | R1 should fail closed | Done (R1) |
