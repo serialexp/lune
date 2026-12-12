@@ -1165,6 +1165,46 @@ pub const GlueLookup = struct {
     }
 };
 
+/// Counts and windows only a Safe build keeps, for tests to assert on
+/// what happened instead of inferring it. No tiering path reads any.
+pub const SafeWitnesses = struct {
+    root_entry: RootEntryWitness = .{},
+    /// Dispatcher ledgers that came back full (`LEDGER_CAP` rows) with a
+    /// `.yielded` terminal: a burst an armed jump ended at the ledger cap
+    /// (`noteDispatcherLedgerTerminal`).
+    ledger_cap_yields: u64 = 0,
+};
+
+/// Doc 89 §6.15 item 4, Safe builds only: did an
+/// `EntryDirective.enter_loop_at` run a loop root at its header? The
+/// directive's consumer opens the window (`Vm.tailEnterLoop`), the first
+/// dispatcher entry inside the back-edge epilogue it tail-calls answers
+/// it, and that epilogue's return closes it, so a root entered only after
+/// tier 0 ran a body does not count. Tests read `ran`; no tiering path
+/// reads any of it.
+pub const RootEntryWitness = struct {
+    proto: ?*const Proto = null,
+    header: u32 = 0,
+    ran: u64 = 0,
+
+    pub fn open(self: *RootEntryWitness, proto: *const Proto, header: u32) void {
+        self.proto = proto;
+        self.header = header;
+    }
+
+    pub fn close(self: *RootEntryWitness) void {
+        self.proto = null;
+    }
+
+    /// The dispatcher is entering `ct`.
+    pub fn enter(self: *RootEntryWitness, ct: *const Trace) void {
+        const proto = self.proto orelse return;
+        self.proto = null;
+        const a = ct.code.anchor;
+        if (a.proto == proto and a.pc == self.header and ct.code.instrs[ct.code.instrs.len - 1].op == .loop) self.ran +%= 1;
+    }
+};
+
 /// Doc 87 Phase 1: `--jit-stats` counters for Shape A glue traces.
 pub const GlueStats = struct {
     wants: u64 = 0,
@@ -1638,6 +1678,10 @@ pub const TraceState = struct {
     /// Doc 89 §6.15 item 4: of those, the ones whose root sits at a raw loop
     /// header and was entered directly (`EntryDirective.enter_loop_at`).
     exit_side_root_entries: u64 = 0,
+    /// Witnesses tests read; only a Safe build writes them. A plain
+    /// field in every build: one that is `void` without runtime safety
+    /// made the compiler reorder this struct and moved `fast_block` 4 KiB.
+    witness: SafeWitnesses = .{},
     /// Doc 89 §6.15 item 4: committed own-record firings that took the
     /// exit-side resume action on a route without an adapter
     /// (`Vm.resumeCommitted`, and each chained one `Vm.routeExitSide`

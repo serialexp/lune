@@ -79,6 +79,49 @@ loop-done of the root it names.
   letting an exit-side abort at `P` charge the other wanted exits that
   resume at `P` with the same abort site.
 
+## Doc 89 round 13, test-list review: what is not covered (noted 2026-12-12)
+
+Left open by the Codex and Claude reviews of §6.15's test list (doc 89
+§12, "Round 13, the test list", finding 9). Each needs instrumentation
+of its own:
+
+- The `tryside`-th attempt charged across the real transition (a firing
+  that crosses from the generic restore to the adapter), not by calling
+  `noteExitSideChain` in a loop.
+- The GC root mask after a prologue or seed decline of an exit-side
+  child.
+- Per-consumer `.exit_side` accounting: the deltas each of the five
+  committed-route origins leaves in `accountTraceRun`.
+- A promoted set's own-record edge: its firing count in the set's
+  summary, not just `silent_hops_total`.
+- The first generic restore of an exit after its child retired (the
+  retire tests check the state, not the next firing's restore).
+- `native_link_follow_count` also counts dispatcher follows, so "every
+  fusion is an exit-side arm's or a link's" cannot tell a native link
+  follow from a dispatcher one.
+- The native `.chain` origin (`resumeChainCommitted` after a dispatcher
+  `driveChain`): reachable on native only before the loop-done arm
+  exists or when arming is unsafe. The mixed-chain test pins `.chain`
+  on tier 1a and `.span` on native.
+
+## A float `for` with an integer limit never compiles natively (noted 2026-12-12)
+
+`for a = 0.5, 40, 0.5 do s = s + a end` (float start or step, integer
+limit) records and commits, but native lowering refuses it:
+`proveKinds fail-at ... op=le ty=boolean`, because the loop test
+compares the float index with the limit slot, which `for_prep` leaves
+an integer (`guard_int` on the limit, `le int float`). The loop runs on
+tier 1a for good; with `--jit-debug` the line is "native unsupported in
+proveKinds". Same for the test recorded in a continuation (a nest's
+middle loop `for a = 3, 2, -0.5`: the continuation at the post-inner
+pc cannot go native, the inner root's loop-done binds it, misfits four
+times and gives up). Not doc 89's. Two ways to close it: have
+`for_prep` store a float limit when the loop is a float loop (what Lua
+5.4's `forprep` does; the slot is hidden, so only limits beyond 2^53
+could tell), or lower a mixed int/float comparison in native. Found
+writing doc 89's per-step-shape tests, which use float limits for that
+reason.
+
 ## A loop that calls a branching helper gets no post-loop continuation (noted 2026-12-12)
 
 Seen writing doc 89's mixed-chain test. In a nest whose inner loop body

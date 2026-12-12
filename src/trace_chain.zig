@@ -4020,6 +4020,7 @@ pub fn noteDispatcherLedgerTerminal(
     self.dbgNoteBurst(entries);
     if (entries.len == 0) return;
     const term = entries[entries.len - 1];
+    if (std.debug.runtime_safety and entries.len == trace_exec.LEDGER_CAP and term.outcome == .yielded) self.witness.ledger_cap_yields +%= 1;
     const prev_cum = if (entries.len >= 2) entries[entries.len - 2].cum else first_prev_cum;
     const term_local = term.cum -| prev_cum;
     // A committed terminal (doc 89 Phase 4b) is charged by `replayLedger`'s

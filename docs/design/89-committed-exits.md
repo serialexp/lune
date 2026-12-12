@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (rounds 17 and 18: second review by Claude, both approved; increment 2's route tests landed)
+Last updated: 2026-12-12 (round 13's test-list review: Codex and Claude both asked for changes; the four High findings and the cheap mediums are fixed, refused-request counting is reverted, re-review pending)
 
 ## Implementation status
 
@@ -942,8 +942,15 @@ its old contract, so no trace ever mixes the two.
     fusion in a committed nest is an exit-side arm's or a link's" (a
     nest, and sibling int and float roots at one header).
   Mixed chains with glue (entry-replay) on either side of a committed
-  root are Phase 4's three tests above. The list is with the reviewers
-  (round 13's closing condition).
+  root are Phase 4's three tests above. Both reviewers asked for changes
+  (§12, "Round 13, the test list"); fixed since: per-shape tests for a
+  numeric `for`'s loop-again and loop-done exits (restore, adapter and
+  armed child for that one exit), the raw-header root shown to run
+  (`RootEntryWitness`), a give-up before a real root commit revived by
+  it, per-leg origins in the chain-consumer test, slot-keyed arm checks
+  and child kinds. Open from that review: the items in TODO.md ("Doc 89
+  round 13, test-list review: what is not covered"). The fixed list
+  goes back to both reviewers.
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -3751,7 +3758,7 @@ hash order.
 | 17.3 | The run pick now ignores hit counts: with two fitting roots at a header the hop stays on the recorded one even when the sibling is hotter. Unstated | Accepted as stated here: it is the point of part 5 (the close validated that root; the arm names it), and a state that fits both is served correctly by either |
 | 17.4 | `snt_in` is dead on the native tier since call B resolves its own page | Open, TODO.md (a ten-call-site cleanup of the burst core) |
 | 18.1 | The abort bound is per exit, not per resume pc: three exits resuming at one pc spent four doomed recordings each, and the older routes struck the record gate six more times, 18 aborts where the shared gate capped it near six | Accepted as the cost of the rule, which is LuaJIT's shape (`tryside` per snapshot). The aborts in the reviewer's program are the rootless `for_prep` gap already in TODO.md; the count is recorded there |
-| 18.2 | A request `maybeArmExitSide` refuses neither counts nor gives up: an exit whose resume pc is full of traces that do not fit stays `.wanted` and asks on every firing | Fixed: a refusal that lasts (the pc is dispatch-gated or full) counts against the exit like a request that armed; one that only met another recording in flight does not. Test: "requests a full resume pc refuses give the exit up; ones that met a recording in flight do not count". Board: no trace row moved (geomean +0.025%, all of it proc_pipe) |
+| 18.2 | A request `maybeArmExitSide` refuses neither counts nor gives up: an exit whose resume pc is full of traces that do not fit stays `.wanted` and asks on every firing | First fixed by counting a lasting refusal (231bb8d), then reverted on Codex's review of that change (next section, finding A): a refused request spends nothing. The exit stays `.wanted`, which costs one refused request per firing and keeps it eligible for a cached child that fits later and for the first request after the blocker clears. Test: "a refused recording request spends nothing, and the exit records once the blocker clears" |
 | 18.3 | Stale comment in the `needs_precise` block (it promises a gate strike an exit-side recording no longer takes); `commit_failure` still strikes the record gate for one | Comment fixed. The `commit_failure` strike stays, with its reason written down: a failed commit says the pc takes no trace now, which the glue and continuation routes there should hear |
 | 18.4 | The three "requests bounded" tests call `requestExitSideRecording` directly, so reverting the one production call site to `maybeArmExitSide` passes them; no test drives a real aborting recording | `maybeArmExitSide` is now private to `trace_link.zig`: the bounded request is the only way to ask, enforced by the compiler. Added "an exit fired only inside bursts whose recordings always abort gives up after tryside of them", a real `host_barrier` abort; it is not mutation-sensitive (that exit's firings are charged as attempts too) and says so |
 
@@ -3760,3 +3767,36 @@ is final (a stub is patched in), here a commit at the resume pc or a
 retirement revives the exit with a fresh budget; and after a give-up
 the gate-governed routes here still try the same pc, a second phase
 LuaJIT does not have.
+
+### Round 13, the test list (2026-12-12): Codex and Claude, both CHANGES REQUESTED
+
+Both reviewers got the test list as committed in 231bb8d; Codex also
+got the refusal-counting change of 18.2 (A below). They agreed on every
+finding either raised; no trade-off was left to break a tie on except
+A, where the second reviewer (Claude, 18.2) had asked for the change
+Codex rejected. Codex is right: giving up is only sound where something
+revives the exit, and nothing does for a refusal's causes.
+
+| # | Finding | Disposition |
+|---|---|---|
+| A (Codex, High) | Counting refused requests gives up exits nothing revives: a dispatch gate's cooldown spends the budget while the exit could never record; a slot freeing at `P` (a retirement of a trace that never served this exit) wakes no given-up exit; a cached child that starts to fit later is never offered | Accepted, reverted. `maybeArmExitSide` returns a bool again and a refusal spends nothing. The test asserts both refusal kinds leave `requests == 0` and `.wanted`, and that the next request after the blocker clears arms |
+| 1 (both, High) | The numeric-`for` state test asserts only `expectCommittedFired`: nothing shows a loop-done or a loop-again exit of each step shape restored, adapted and was served | Fixed. Four tests, one per shape (ascending and descending integer, ascending and descending float), each two runs: one trip then several (the continuation's loop-again exit) and several throughout (its loop-done exit). Each asserts the exit is attached with a `.link` child at its resume pc on every executing leg, and on native that this exit restored generically, has an adapter on the same record and its own slot is armed into that child (`expectExitRestoredThenArmed`). One program cannot hold both exits of one loop: the continuation records one polarity and the other is its exit. The five-shape output test stays |
+| 2 (both, High) | The raw-header root test reads counters bumped before the directive is consumed: nothing shows the root ran | Fixed. `RootEntryWitness` (Safe builds): the directive's consumer opens a window, the first dispatcher entry inside the back-edge epilogue it tail-calls answers it, the epilogue's return closes it. The test asserts every directive ran the root (491 of 491 on tier 1a, 1 of 1 on native), the bound entry is the header, and on native the exit's slot is armed into the root. Mutation: dropping the directive fails it ("expected 491, found 0") |
+| 3 (both, High) | The revival half drives `reviveExitSideAt` by hand after the root exists; no test gives an exit up before a real root commit | Fixed. "an own-record exit that gave up before the root behind its marker commits is revived by that commit and binds the root": a test native gives the exit up at trip 4040 (it fails if the root already exists), the program runs on, and the exit must end revived, bound to the root's header and, on native, armed into it. Mutation: skipping the commit-time `reviveExitSideAt` fails it |
+| 4 (both, High) | The chain-consumer test accepts any origin on any leg | Fixed. Per leg: tier 1a enters by `.chain` (34) and never `.span`; native enters by `.span` (1) and never `.chain`; both go on by `.routed`; `direct` and `glue` are 0; one exit wanted, bound, none given up; the origins sum to the routes. On native the `.chain` origin is reachable only before the loop-done arm exists or when arming is unsafe; no test reaches it there (TODO.md) |
+| 5 (both, Medium) | Arm checks match parent and child but not the slot; the loop-again parent is not required to be a continuation | Fixed in `expectLoopAgainExitServed`, `expectContinuationLoopDoneServed` and the full-anchor test: arms are keyed to `slot_index`, the loop-again parent must end in `.link`, both full-anchor exits must be bound to the one child's entry and armed into it |
+| 6 (Claude, Medium) | Phase 4's two loop-done tests accept any child kind | Fixed: the continuation test counts only arms into a non-glue `.link` trace, the glue test only arms into glue |
+| 7 (both, Medium) | The aborting-recordings test is named for burst-only firings, which it does not have, and does not show the gate untouched | Renamed ("an exit whose every recording aborts gives up within tryside of them, and no abort strikes a gate"); it now asserts no record-gate entry at the given-up exit's resume pc |
+| 8 (Codex, Medium) | The ledger-cap test infers the cap from a fusion count | Fixed: a Safe-build count of full ledgers with a `.yielded` terminal (`SafeWitnesses.ledger_cap_yields`) must be nonzero |
+| 9 (both, Medium/Low) | Not covered: the `tryside`-th attempt charged across the real transition; the GC mask after a prologue or seed decline; per-consumer `.exit_side` accounting deltas; a promoted set's edge firing counts; the first restore after a child's retirement; `native_link_follow_count` also counts dispatcher follows | Open, TODO.md. None is a route the list names; each needs its own instrumentation |
+
+The witnesses live in `TraceState.witness`, a plain field in every
+build that only a Safe build writes. Declaring it `void` without
+runtime safety made the compiler reorder the struct; as a plain field
+it still moved `fast_block` 4 KiB further into `TraceState`, in both
+layouts (`offsets_x64.inc`).
+Board against board-r19.tsv: no trace row's instruction count moved
+(geomean −0.082%, all of it `proc_pipe`).
+
+Found on the way, not doc 89's: a numeric `for` whose index is a float
+and whose limit is an integer never compiles natively (TODO.md).

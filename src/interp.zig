@@ -6703,7 +6703,9 @@ pub const Vm = struct {
                 // Doc 87 Phase 0: `pc` is the loop's header on every path
                 // here. An entry the epilogue makes takes the pass back.
                 if (vm.trace.glue) |g| vm.gluePassHeader(g, st.proto, pc);
-                switch (backEdgeEpilogue(mode, st, pc, instr)) {
+                const directive = backEdgeEpilogue(mode, st, pc, instr);
+                if (std.debug.runtime_safety) vm.trace.witness.root_entry.close();
+                switch (directive) {
                     .dispatch_at => |npc| return dispatchTail(mode, st, npc, vm),
                     .switch_mode_at => |npc| {
                         st.frame.pc = npc;
@@ -6788,6 +6790,7 @@ pub const Vm = struct {
     /// Enter loop `e` at its header through `backEdgeHandler`, presenting
     /// the canonical back-edge instruction, as the loop's own back-edge does.
     inline fn tailEnterLoop(comptime mode: ExecMode, st: *ExecState, e: LoopEntry, vm: *Vm) HandlerResult {
+        if (std.debug.runtime_safety) vm.trace.witness.root_entry.open(st.proto, e.header);
         return @call(.always_tail, backEdgeHandler(mode), .{ st, e.header, &st.proto.code[e.back_edge], vm, st.regs.tags, st.regs.payloads });
     }
 
@@ -8263,6 +8266,7 @@ pub const Vm = struct {
         {
             defer if (buf_live) self.trace.valuesRelease(values_mark);
             self.trace.entries +%= 1;
+            if (std.debug.runtime_safety) self.trace.witness.root_entry.enter(ct);
             if (self.trace.glue) |g| self.glueArrive(g, ct);
             // JIT coverage time attribution (gated): open the
             // trace-exec region. `last_hop_tsc` marks the first
@@ -10943,6 +10947,7 @@ pub const Vm = struct {
         // Doc 26 D1 tripwire, as in the full path.
         if (ct.code.requires_unicode_pin) std.debug.assert(self.unicode_version_pinned);
         ts.entries +%= 1;
+        if (std.debug.runtime_safety) ts.witness.root_entry.enter(ct);
         if (self.trace.glue) |g| self.glueArrive(g, ct);
         // Doc 22 §B.1: the native page seeds itself from this ctx.
         self.prepareNativeEpisode(closure, proto, base);

@@ -393,10 +393,10 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
 /// `maybeStartContinuation` starts the recording on its first instruction.
 /// `base` is the resuming frame's absolute slab base (R5-F1: the recorder's
 /// open-upvalue alias test must never see a stale base from an unrelated
-/// back-edge). `.busy` while another recording or request is in flight,
-/// which passes; `.refused` when `p` is dispatch-gated or already holds
+/// back-edge). Refused, returning false, while another recording or request
+/// is in flight, when `p` is dispatch-gated, or when `p` already holds
 /// `max_traces_per_anchor` traces (a continuation there that did not fit is
-/// why we are recording a sibling), which lasts. Deterministic.
+/// why we are recording a sibling). Deterministic.
 ///
 /// The record gate at `p` does not refuse it (doc 89 review round 18). Its
 /// strikes come from any recording anchored at `p`: a root recording at a
@@ -410,22 +410,21 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
 /// keeps the blacklist for root starts (`lj_trace.c`, `trace_abort`).
 /// Private: `requestExitSideRecording` is the one way to ask, so no
 /// caller can request a recording without that count.
-fn maybeArmExitSide(self: *TraceState, parent: *const Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) ExitSideRequest {
+fn maybeArmExitSide(self: *TraceState, parent: *const Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
     const key = AnchorKey{ .proto = proto, .pc = p, .proto_id = proto.id };
-    const Refusal = struct { why: []const u8, answer: ExitSideRequest };
-    const refusal: ?Refusal = if (self.rec.active)
-        .{ .why = "recording active", .answer = .busy }
+    const refusal: ?[]const u8 = if (self.rec.active)
+        "recording active"
     else if (self.pending_exit_anchor != null or self.pending_replay_anchor != null)
-        .{ .why = "another recording pending", .answer = .busy }
+        "another recording pending"
     else if (self.isGated(key))
-        .{ .why = "anchor barred", .answer = .refused }
+        "anchor barred"
     else if (self.countTracesAt(key) >= self.config.max_traces_per_anchor)
-        .{ .why = "anchor full", .answer = .refused }
+        "anchor full"
     else
         null;
-    if (refusal) |r| {
-        self.dbg("exit-side: trace={d} exit={d} record at pc={d} refused: {s}", .{ parent.id, exit_instr, p, r.why });
-        return r.answer;
+    if (refusal) |why| {
+        self.dbg("exit-side: trace={d} exit={d} record at pc={d} refused: {s}", .{ parent.id, exit_instr, p, why });
+        return false;
     }
     self.setPendingExitAnchor(key);
     self.pending_exit_src = .{ .trace_id = parent.id, .exit_instr = exit_instr };
@@ -437,20 +436,8 @@ fn maybeArmExitSide(self: *TraceState, parent: *const Trace, exit_instr: u32, pr
     self.pending_anchor_base = base;
     self.exit_side_records +|= 1;
     self.dbg("exit-side: trace={d} exit={d} record at pc={d}", .{ parent.id, exit_instr, p });
-    return .armed;
+    return true;
 }
-
-/// What `maybeArmExitSide` answered a recording request.
-const ExitSideRequest = enum {
-    /// A recording is pending at the exit's resume pc.
-    armed,
-    /// Another recording or request is in flight; the next firing may ask
-    /// again.
-    busy,
-    /// The resume pc takes no recording now: it is dispatch-gated, or full
-    /// of traces none of which served this firing.
-    refused,
-};
 
 /// Doc 56 Phase 3: a recording requested by wanted exit `src` just
 /// committed as `child`. A `.link` continuation at the exit's resume pc
@@ -750,13 +737,15 @@ pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
 /// indirect firing of an own-record exit whose adapter is published
 /// (`chargeResumeAttempt`), any firing whose hot count is latched done
 /// (`noteTakenExit` returns before the exit side), and an entry-replay
-/// exit whose give-up count saturates below `hotexit + tryside`. A request
-/// the resume pc refuses (gated, or full of traces that did not serve the
-/// firing) counts like one that armed: nothing clears either state from
-/// inside a loop that runs natively, and an exit left asking would stay
-/// `.wanted` for good (review round 18, the Claude pass). One that only met
-/// another recording in flight does not count. False when no recording was
-/// requested.
+/// exit whose give-up count saturates below `hotexit + tryside`. A firing
+/// that requests nothing moves nothing here, and neither does a request
+/// that is refused (another recording in flight, the resume pc
+/// dispatch-gated or full): the count bounds recordings, and a refusal
+/// spent none. The exit stays `.wanted`, so a cached child at `P` that
+/// fits a later firing still binds it, and the first request after the
+/// gate expires or a slot frees arms (review round 18: giving up on
+/// refusals stranded the exit, since neither event wakes a given-up
+/// one). False when no recording was requested.
 pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
     if (exit_instr >= t.exit_side_budget.len) return false;
     const requests = &t.exit_side_budget[exit_instr].requests;
@@ -764,17 +753,9 @@ pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, p
         giveUpWanted(self, t, exit_instr, requests.*);
         return false;
     }
-    switch (maybeArmExitSide(self, t, exit_instr, proto, p, base)) {
-        .armed => {
-            requests.* +|= 1;
-            return true;
-        },
-        .refused => {
-            requests.* +|= 1;
-            return false;
-        },
-        .busy => return false,
-    }
+    if (!maybeArmExitSide(self, t, exit_instr, proto, p, base)) return false;
+    requests.* +|= 1;
+    return true;
 }
 
 /// Advance wanted own-record exit `exit_instr`'s attempt count and give it

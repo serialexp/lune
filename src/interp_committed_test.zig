@@ -30,10 +30,26 @@ const TraceMode = util.TraceMode;
 /// numeric-for loop-done (the exit that took a `.loop_done_linked` slot
 /// before item 8).
 fn committedLoopDoneExitSideArms(vm: *Vm) !usize {
+    return committedLoopDoneExitSideArmsInto(vm, .any);
+}
+
+/// What a loop-done exit-side arm's child is: a `.link` continuation
+/// (not glue), or a glue trace.
+const ArmChild = enum { any, link_continuation, glue };
+
+/// `committedLoopDoneExitSideArms`, counting only arms into `child`.
+fn committedLoopDoneExitSideArmsInto(vm: *Vm, child: ArmChild) !usize {
     var n: usize = 0;
     for (vm.trace.registry.native_physical.armedLinks()) |l| {
         if (l.kind == .loop_done_linked and l.parent.code.deopt_mode == .committed) return error.TestUnexpectedResult;
-        if (l.kind == .exit_side and l.parent.code.deopt_mode == .committed and l.parent.code.isNumericForLoopDoneGuard(l.slot_index)) n += 1;
+        if (l.kind != .exit_side or l.parent.code.deopt_mode != .committed or !l.parent.code.isNumericForLoopDoneGuard(l.slot_index)) continue;
+        const c = &l.child.code;
+        const fits = switch (child) {
+            .any => true,
+            .link_continuation => !c.isGlue() and c.instrs[c.instrs.len - 1].op == .link,
+            .glue => c.isGlue(),
+        };
+        n += @intFromBool(fits);
     }
     return n;
 }
@@ -545,7 +561,7 @@ test "doc 89 §6.13 (Phase 4): a committed inner loop's loop-done links to its c
     const Inspect = struct {
         fn run(vm: *Vm, mode: TraceMode) !void {
             if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
-            const linked = try committedLoopDoneExitSideArms(vm);
+            const linked = try committedLoopDoneExitSideArmsInto(vm, .link_continuation);
             const ts = &vm.trace;
             testing.expect(linked > 0 and ts.exit_side_fused > 0 and ts.native_loopdone_link_fused == 0) catch |e| {
                 std.debug.print("committed loop-done exit-side arms={d} exit-side fused={d} loop-done fused={d}\n", .{ linked, ts.exit_side_fused, ts.native_loopdone_link_fused });
@@ -596,7 +612,7 @@ test "doc 89 §6.13 (Phase 4): glue returning into a caller links into the next 
             const ts = &vm.trace;
             // Each helper's committed loop-done carries on into the glue
             // through its exit side (§6.15 item 8).
-            const ld = try committedLoopDoneExitSideArms(vm);
+            const ld = try committedLoopDoneExitSideArmsInto(vm, .glue);
             testing.expect(linked > 0 and ld > 0 and ts.exit_side_fused > 0) catch |e| {
                 std.debug.print("glue->committed arms={d} link arms={d} loop-done exit-side arms={d} exit-side fused={d}\n", .{ linked, ts.native_link_arms, ld, ts.exit_side_fused });
                 return e;
@@ -1372,9 +1388,21 @@ fn expectAbortingRequestsBounded(vm: *Vm, mode: TraceMode) !void {
         std.debug.print("aborting requests: wants={d} records={d} binds={d} giveups={d} revivals={d}+{d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups, ts.exit_side_revivals, ts.exit_side_retire_revivals });
         return err;
     };
+    // No abort struck a gate at the given-up exit's resume pc.
+    var gave_up: usize = 0;
+    for (ts.registry.cache.items) |t| {
+        for (t.exit_side, 0..) |st, i| {
+            if (st != .gave_up) continue;
+            const p = t.code.exitResumePc(i) orelse continue;
+            const proto = t.code.anchor.proto;
+            try testing.expect(!ts.record_gate.contains(.{ .proto = proto, .pc = @intCast(p), .proto_id = proto.id }));
+            gave_up += 1;
+        }
+    }
+    try testing.expect(gave_up >= 1);
 }
 
-test "doc 89 round 18: an exit fired only inside bursts whose recordings always abort gives up after tryside of them" {
+test "doc 89 round 18: an exit whose every recording aborts gives up within tryside of them, and no abort strikes a gate" {
     try expectProgramTuned(
         \\local s, f = 0, 0
         \\for i = 1, 3000 do
@@ -1390,12 +1418,13 @@ test "doc 89 round 18: an exit fired only inside bursts whose recordings always 
     , "5144570\t0\n", .{ .committed_exits = true, .inspect = expectAbortingRequestsBounded });
 }
 
-/// Doc 89 review round 18 (the Claude pass): a request the resume pc
-/// refuses because it is full counts against the exit like one that armed,
-/// so an exit that nothing at `P` serves gives up instead of asking on
-/// every firing; a request that only met another recording in flight does
-/// not count.
-fn expectRefusedRequestsGiveUp(vm: *Vm, mode: TraceMode) !void {
+/// Doc 89 review round 18 (second reviews): a refused request spends
+/// nothing. However many times the exit asks while another recording is in
+/// flight or its resume pc is full, it stays `.wanted` with its count
+/// untouched, and the first request after the blocker clears arms. Giving
+/// up on refusals would strand it: a slot freeing at `P` or a gate
+/// expiring wakes no given-up exit.
+fn expectRefusedRequestsSpendNothing(vm: *Vm, mode: TraceMode) !void {
     if (!executes(mode)) return;
     const ts = &vm.trace;
     const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
@@ -1416,21 +1445,25 @@ fn expectRefusedRequestsGiveUp(vm: *Vm, mode: TraceMode) !void {
     try testing.expectEqual(@as(u8, 0), t.exit_side_budget[e].requests);
     try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
 
-    // Full: `tryside` refusals, and the next request gives the exit up.
+    // Full: the same.
     const cap0 = ts.config.max_traces_per_anchor;
-    defer ts.config.max_traces_per_anchor = cap0;
     ts.config.max_traces_per_anchor = 0;
-    for (0..ts.config.tryside) |_| {
-        try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
-        try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
-    }
-    try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
-    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+    for (0..@as(usize, ts.config.tryside) * 2) |_| try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+    try testing.expectEqual(@as(u8, 0), t.exit_side_budget[e].requests);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
     try testing.expectEqual(records0, ts.exit_side_records);
+
+    // The slot frees: the next request arms a recording at `P`.
+    ts.config.max_traces_per_anchor = cap0;
+    try testing.expect(ts.requestExitSideRecording(t, e, proto, p, 0));
+    try testing.expectEqual(@as(u8, 1), t.exit_side_budget[e].requests);
+    try testing.expectEqual(records0 + 1, ts.exit_side_records);
+    try testing.expectEqual(@as(?u32, p), if (ts.pending_exit_anchor) |k| k.pc else null);
+    ts.clearPendingExitAnchor();
 }
 
-test "doc 89 round 18: requests a full resume pc refuses give the exit up; ones that met a recording in flight do not count" {
-    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectRefusedRequestsGiveUp });
+test "doc 89 round 18: a refused recording request spends nothing, and the exit records once the blocker clears" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectRefusedRequestsSpendNothing });
 }
 
 test "doc 89 round 18: an entry-replay exit's recording requests are bounded by its attempts, not its hot count" {
@@ -1521,12 +1554,94 @@ fn expectOwnRecordCycleRowed(vm: *Vm, mode: TraceMode) !void {
     _ = ownRecordExitSideArm(vm) orelse return error.TestNoOwnRecordExitSideArm;
     try testing.expectEqual(@as(u64, 0), vm.trace.silent_hops_total);
     try testing.expect(vm.trace.exit_side_fused > trace_exec.LEDGER_CAP);
+    // Bursts really ended at the cap: full ledgers with a `.yielded`
+    // terminal row (Safe-build witness).
+    if (std.debug.runtime_safety) try testing.expect(vm.trace.witness.ledger_cap_yields > 0);
 }
 
 test "doc 89 §6.15: a productive exit-side cycle through an own-record exit promotes to silent" {
     // The cycle's region is armable and its exit-side edge is the committed
     // parent's own-record exit, not a merged one; the silent set runs it.
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .inspect = expectOwnRecordCycleSilent });
+}
+
+/// Native leg: own-record exit `e` of committed `parent` restored
+/// generically (`restoreExit` counted it), then got an adapter that reads
+/// the same record, and its own slot is armed into `child`. So both paths
+/// wrote the state at `P` for this one exit, and the output pins both.
+fn expectExitRestoredThenArmed(vm: *Vm, parent: *trace_mod.Trace, e: u32, child: *const trace_mod.Trace) !void {
+    try testing.expect(trace_link.ownRecordExit(parent, e));
+    const cc = switch (parent.native) {
+        .compiled => |*c| c,
+        else => return error.TestParentNotNative,
+    };
+    const d = cc.restore orelse return error.TestNoRestoreDesc;
+    const ri = d.indexOf(e) orelse return error.TestExitNotCommitted;
+    testing.expect(d.fired[ri] > 0) catch |err| {
+        std.debug.print("trace {d} exit {d}: no generic restore before the adapter\n", .{ parent.id, e });
+        return err;
+    };
+    try testing.expectEqual(@as(u32, parent.code.exitSideSnapIdx(e).?), d.exits[ri].snap);
+    var adapted = false;
+    for (cc.exit_adapters.items) |ad| adapted = adapted or ad.exit == e;
+    try testing.expect(adapted);
+    var armed = false;
+    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+        if (l.kind != .exit_side or l.parent != parent or l.slot_index != e) continue;
+        try testing.expectEqual(child, l.child);
+        armed = true;
+    }
+    try testing.expect(armed);
+}
+
+const ServedExit = struct { parent: *trace_mod.Trace, exit: u32, child: *trace_mod.Trace };
+
+/// An attached own-record exit of a committed trace that resumes at a raw
+/// numeric-`for` header other than its own anchor, where a `.link`
+/// continuation is anchored: a continuation's "loop again" exit.
+fn findLoopAgainExit(vm: *Vm) ?ServedExit {
+    const ts = &vm.trace;
+    var served: ?ServedExit = null;
+    for (ts.registry.cache.items) |c| {
+        if (c.code.instrs[c.code.instrs.len - 1].op != .link) continue;
+        const p = c.code.anchor.pc;
+        if (bytecode.loopExtentFor(c.code.anchor.proto, p) == null) continue;
+        for (ts.registry.cache.items) |parent| {
+            if (parent.code.deopt_mode != .committed or parent.code.anchor.pc == p) continue;
+            if (parent.code.anchor.proto != c.code.anchor.proto) continue;
+            for (parent.code.instrs, 0..) |_, i| {
+                const e: u32 = @intCast(i);
+                if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
+                if (!trace_link.ownRecordExit(parent, e)) continue;
+                if (parent.code.exitResumePc(e) != p) continue;
+                served = .{ .parent = parent, .exit = e, .child = c };
+            }
+        }
+    }
+    return served;
+}
+
+/// An attached numeric-`for` loop-done exit of a committed `.link`
+/// continuation (no root of that loop), with a `.link` continuation at
+/// its post-loop resume pc.
+fn findContinuationLoopDone(vm: *Vm) ?ServedExit {
+    const ts = &vm.trace;
+    var served: ?ServedExit = null;
+    for (ts.registry.cache.items) |parent| {
+        if (parent.code.deopt_mode != .committed) continue;
+        if (parent.code.instrs[parent.code.instrs.len - 1].op != .link) continue;
+        for (parent.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
+            if (!parent.code.isNumericForLoopDoneGuard(e)) continue;
+            const p = parent.code.exitResumePc(e) orelse continue;
+            for (ts.registry.cache.items) |child| {
+                if (child.code.anchor.proto != parent.code.anchor.proto or child.code.anchor.pc != p) continue;
+                if (child.code.instrs[child.code.instrs.len - 1].op == .link) served = .{ .parent = parent, .exit = e, .child = child };
+            }
+        }
+    }
+    return served;
 }
 
 /// Doc 89 §6.15 ("Tests, increment 1", the route): a continuation that
@@ -1543,34 +1658,16 @@ fn expectLoopAgainExitServed(vm: *Vm, mode: TraceMode) !void {
     if (!executes(mode)) return;
     try expectCommittedFired(vm, mode);
     const ts = &vm.trace;
-    var served: ?struct { parent: *trace_mod.Trace, exit: u32, child: *trace_mod.Trace } = null;
-    for (ts.registry.cache.items) |c| {
-        if (c.code.instrs[c.code.instrs.len - 1].op != .link) continue;
-        const p = c.code.anchor.pc;
-        // A raw numeric-`for` header.
-        if (bytecode.loopExtentFor(c.code.anchor.proto, p) == null) continue;
-        for (ts.registry.cache.items) |parent| {
-            if (parent.code.deopt_mode != .committed or parent.code.anchor.pc == p) continue;
-            for (parent.code.instrs, 0..) |_, i| {
-                const e: u32 = @intCast(i);
-                if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
-                if (!trace_link.ownRecordExit(parent, e)) continue;
-                if (parent.code.exitResumePc(e) != p) continue;
-                served = .{ .parent = parent, .exit = e, .child = c };
-            }
-        }
-    }
-    const s = served orelse {
+    const s = findLoopAgainExit(vm) orelse {
         std.debug.print("no attached loop-again exit: wants={d} records={d} binds={d} giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups });
         return error.TestNoLoopAgainExit;
     };
+    // The parent is a continuation, so the exit never fires at the
+    // dispatcher: only inside bursts and chains.
+    try testing.expectEqual(trace_mod.trace_ir.IrOp.link, s.parent.code.instrs[s.parent.code.instrs.len - 1].op);
     try testing.expect(ts.exit_side_records > 0);
     if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
-    var armed = false;
-    for (ts.registry.native_physical.armedLinks()) |l| {
-        if (l.kind == .exit_side and l.parent == s.parent and l.child == s.child) armed = true;
-    }
-    try testing.expect(armed);
+    try expectExitRestoredThenArmed(vm, s.parent, s.exit, s.child);
     try testing.expect(ts.exit_side_fused > 0);
 }
 
@@ -1616,8 +1713,12 @@ fn expectRawHeaderRootEntered(vm: *Vm, mode: TraceMode) !void {
         std.debug.print("raw-header root: routes={d} entries={d} wants={d} binds={d}\n", .{ ts.exit_side_root_routes, ts.exit_side_root_entries, ts.exit_side_wants, ts.exit_side_binds });
         return err;
     };
-    // The bound exit names a loop root at its own resume pc, a raw header.
-    var bound = false;
+    // Each directive ran the root at its header before tier 0 ran any of
+    // the loop's body (`RootEntryWitness`, Safe builds).
+    if (std.debug.runtime_safety) try testing.expectEqual(ts.exit_side_root_entries, ts.witness.root_entry.ran);
+    // The bound exit's entry is its own resume pc, a raw header, where a
+    // loop root is anchored; on native its slot is armed into that root.
+    var bound: usize = 0;
     for (ts.registry.cache.items) |parent| {
         if (parent.code.deopt_mode != .committed) continue;
         for (parent.code.instrs, 0..) |_, i| {
@@ -1625,13 +1726,28 @@ fn expectRawHeaderRootEntered(vm: *Vm, mode: TraceMode) !void {
             if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
             const p = parent.code.exitResumePc(e) orelse continue;
             if (bytecode.loopExtentFor(parent.code.anchor.proto, p) == null) continue;
-            for (ts.registry.cache.items) |root| {
-                if (root.code.anchor.proto != parent.code.anchor.proto or root.code.anchor.pc != p) continue;
-                if (root.code.instrs[root.code.instrs.len - 1].op == .loop) bound = true;
+            try testing.expectEqual(@as(u32, @intCast(p)), parent.exit_side_entry[e]);
+            if (mode == .record_execute_native and nativegen.is_x64_linux) {
+                var armed = false;
+                for (ts.registry.native_physical.armedLinks()) |l| {
+                    if (l.kind != .exit_side or l.parent != parent or l.slot_index != e) continue;
+                    try testing.expectEqual(p, l.child.code.anchor.pc);
+                    try testing.expectEqual(trace_mod.trace_ir.IrOp.loop, l.child.code.instrs[l.child.code.instrs.len - 1].op);
+                    armed = true;
+                }
+                try testing.expect(armed);
+            } else {
+                var root_at_p = false;
+                for (ts.registry.cache.items) |root| {
+                    if (root.code.anchor.proto != parent.code.anchor.proto or root.code.anchor.pc != p) continue;
+                    if (root.code.instrs[root.code.instrs.len - 1].op == .loop) root_at_p = true;
+                }
+                try testing.expect(root_at_p);
             }
+            bound += 1;
         }
     }
-    try testing.expect(bound);
+    try testing.expect(bound > 0);
 }
 
 test "doc 89 §6.15 item 4: an exit that resumes at a raw for header enters the loop root there, on both tiers" {
@@ -1659,31 +1775,12 @@ fn expectContinuationLoopDoneServed(vm: *Vm, mode: TraceMode) !void {
     if (!executes(mode)) return;
     try expectCommittedFired(vm, mode);
     const ts = &vm.trace;
-    var served: ?struct { parent: *trace_mod.Trace, child: *trace_mod.Trace } = null;
-    for (ts.registry.cache.items) |parent| {
-        if (parent.code.deopt_mode != .committed) continue;
-        if (parent.code.instrs[parent.code.instrs.len - 1].op != .link) continue;
-        for (parent.code.instrs, 0..) |_, i| {
-            const e: u32 = @intCast(i);
-            if (e >= parent.exit_side.len or parent.exitSideAt(e) != .attached) continue;
-            if (!parent.code.isNumericForLoopDoneGuard(e)) continue;
-            const p = parent.code.exitResumePc(e) orelse continue;
-            for (ts.registry.cache.items) |child| {
-                if (child.code.anchor.proto != parent.code.anchor.proto or child.code.anchor.pc != p) continue;
-                if (child.code.instrs[child.code.instrs.len - 1].op == .link) served = .{ .parent = parent, .child = child };
-            }
-        }
-    }
-    const s = served orelse {
+    const s = findContinuationLoopDone(vm) orelse {
         std.debug.print("no served continuation loop-done: wants={d} records={d} binds={d} giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups });
         return error.TestNoContinuationLoopDone;
     };
     if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
-    var armed = false;
-    for (ts.registry.native_physical.armedLinks()) |l| {
-        if (l.kind == .exit_side and l.parent == s.parent and l.child == s.child) armed = true;
-    }
-    try testing.expect(armed);
+    try expectExitRestoredThenArmed(vm, s.parent, s.exit, s.child);
     try testing.expect(ts.exit_side_fused > 0);
 }
 
@@ -1738,6 +1835,90 @@ test "doc 89 §6.15: numeric for exits leave the loop state every tier resumes f
         \\print(run(3, -2.5, -0.5, 3))
         \\print(run(1, 1, 1, 2))
     , "63278\t2700\n63816\t2700\n63523\t5400\n45930\t3600\n45676\t300\n", .{ .committed_exits = true, .inspect = expectCommittedFired });
+}
+
+/// Doc 89 §6.15 (numeric `for` state, per step shape): the middle loop
+/// `for a = lo, hi, step` runs one trip for the first 400 outer trips and
+/// several after. The continuation behind the inner loop recorded it
+/// ending, so its "loop again" exit starts firing at trip 401 with `a`,
+/// the limit and the step mid-range. On native the exit restored
+/// generically first and then through its adapter into an armed child
+/// (`expectExitRestoredThenArmed`): the control slots either path wrote
+/// are read by the child, and a slot one step off shows in the sum.
+fn expectForShapeLoopAgain(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    try expectCommittedFired(vm, mode);
+    const ts = &vm.trace;
+    const s = findLoopAgainExit(vm) orelse {
+        std.debug.print("no attached loop-again exit: wants={d} records={d} binds={d} giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups });
+        return error.TestNoLoopAgainExit;
+    };
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    try expectExitRestoredThenArmed(vm, s.parent, s.exit, s.child);
+    try testing.expect(ts.exit_side_native_hops > 0);
+}
+
+/// The other polarity: the middle loop runs several trips throughout, so
+/// the continuation behind the inner loop recorded it continuing and its
+/// exit is the loop ending, at the post-loop pc.
+fn expectForShapeLoopDone(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    try expectCommittedFired(vm, mode);
+    const ts = &vm.trace;
+    const s = findContinuationLoopDone(vm) orelse {
+        std.debug.print("no served continuation loop-done: wants={d} records={d} binds={d} giveups={d}\n", .{ ts.exit_side_wants, ts.exit_side_records, ts.exit_side_binds, ts.exit_side_giveups });
+        return error.TestNoContinuationLoopDone;
+    };
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    try expectExitRestoredThenArmed(vm, s.parent, s.exit, s.child);
+    try testing.expect(ts.exit_side_native_hops > 0);
+}
+
+fn forShapeProgram(comptime call: []const u8) [:0]const u8 {
+    return 
+    \\local function run(lo, hi1, hi2, step)
+    \\  local t = {}
+    \\  for i = 1, 16 do t[i] = i end
+    \\  local s = 0
+    \\  for r = 1, 900 do
+    \\    local hi = hi1
+    \\    if r > 400 then hi = hi2 end
+    \\    for i = 1, 16 do
+    \\      s = s + t[i]
+    \\    end
+    \\    for a = lo, hi, step do
+    \\      local x = a
+    \\      for i = 1, 16 do
+    \\        x = x + t[i] * a
+    \\      end
+    \\      s = s + x
+    \\    end
+    \\    s = s % 1000003
+    \\  end
+    \\  return s
+    \\end
+    \\
+    ++ "print(" ++ call ++ ")\n";
+}
+
+test "doc 89 §6.15: an ascending integer for's loop-again and loop-done exits restore, adapt and are served" {
+    try expectProgramTuned(forShapeProgram("run(1, 1, 3, 1)"), "588200\n", .{ .committed_exits = true, .inspect = expectForShapeLoopAgain });
+    try expectProgramTuned(forShapeProgram("run(1, 3, 3, 1)"), "862200\n", .{ .committed_exits = true, .inspect = expectForShapeLoopDone });
+}
+
+test "doc 89 §6.15: a descending integer for's loop-again and loop-done exits restore, adapt and are served" {
+    try expectProgramTuned(forShapeProgram("run(3, 3, 1, -1)"), "697800\n", .{ .committed_exits = true, .inspect = expectForShapeLoopAgain });
+    try expectProgramTuned(forShapeProgram("run(3, 1, 1, -1)"), "862200\n", .{ .committed_exits = true, .inspect = expectForShapeLoopDone });
+}
+
+test "doc 89 §6.15: an ascending float for's loop-again and loop-done exits restore, adapt and are served" {
+    try expectProgramTuned(forShapeProgram("run(0.5, 0.5, 1.0, 0.25)"), "303925\n", .{ .committed_exits = true, .inspect = expectForShapeLoopAgain });
+    try expectProgramTuned(forShapeProgram("run(0.5, 1.0, 1.0, 0.25)"), "399825\n", .{ .committed_exits = true, .inspect = expectForShapeLoopDone });
+}
+
+test "doc 89 §6.15: a descending float for's loop-again and loop-done exits restore, adapt and are served" {
+    try expectProgramTuned(forShapeProgram("run(3.0, 3.0, 2.0, -0.5)"), "800550\n", .{ .committed_exits = true, .inspect = expectForShapeLoopAgain });
+    try expectProgramTuned(forShapeProgram("run(3.0, 2.0, 2.0, -0.5)"), "47147\n", .{ .committed_exits = true, .inspect = expectForShapeLoopDone });
 }
 
 /// Doc 89 §6.15 ("Tests, increment 2", each fusion attributed to its edge):
@@ -1839,6 +2020,26 @@ fn expectFullAnchorServedByCachedChild(vm: *Vm, mode: TraceMode) !void {
     try testing.expectEqual(@as(u64, 1), ts.exit_side_records);
     try testing.expect(ts.exit_side_chain_binds >= 1);
     try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
+    // Both exits are bound to that one child's entry, and on native both
+    // slots are armed into it.
+    var bound: usize = 0;
+    for (s.parent.code.instrs, 0..) |_, i| {
+        const e: u32 = @intCast(i);
+        if (e >= s.parent.exit_side.len or s.parent.exitSideAt(e) != .attached) continue;
+        const rp = s.parent.code.exitResumePc(e) orelse continue;
+        if (rp != s.p) continue;
+        try testing.expectEqual(@as(u32, @intCast(s.p)), s.parent.exit_side_entry[e]);
+        bound += 1;
+        if (mode != .record_execute_native) continue;
+        var armed = false;
+        for (ts.registry.native_physical.armedLinks()) |l| {
+            if (l.kind != .exit_side or l.parent != s.parent or l.slot_index != e) continue;
+            try testing.expectEqual(s.p, l.child.code.anchor.pc);
+            armed = true;
+        }
+        try testing.expect(armed);
+    }
+    try testing.expect(bound >= 2);
 }
 
 test "doc 89 §6.15: an exit whose resume pc is full of fitting children binds a cached one without recording" {
@@ -1906,6 +2107,88 @@ fn expectRootCommitRetargetsAndRevives(vm: *Vm, mode: TraceMode) !void {
     try testing.expectEqual(@as(u8, 0), parent.exit_side_budget[e].requests);
 }
 
+/// What `giveup()` did (null: it found no exit to give up). Per thread:
+/// the matrix legs of one test run in sequence.
+const GiveUpMark = struct { parent_id: u32, exit: u32, revivals: u64 };
+threadlocal var giveup_mark: ?GiveUpMark = null;
+
+/// `giveup()`: the first committed own-record exit that is wanted or bound
+/// and resumes at a `.loop` marker gives up (`tryside` misfits) while no
+/// loop root sits behind that marker yet. A no-op where no such exit is.
+fn installGiveUp(vm: *Vm) !void {
+    const Value = @import("value.zig").Value;
+    const giveup = struct {
+        fn call(ctx: *anyopaque, _: []const Value) anyerror!Value {
+            const v: *Vm = @ptrCast(@alignCast(ctx));
+            const ts = &v.trace;
+            for (ts.registry.cache.items) |parent| {
+                if (parent.code.deopt_mode != .committed) continue;
+                for (parent.exit_side, 0..) |st, i| {
+                    const e: u32 = @intCast(i);
+                    if (st != .wanted and st != .attached) continue;
+                    if (!trace_link.ownRecordExit(parent, e)) continue;
+                    const p = parent.code.exitResumePc(e) orelse continue;
+                    const proto = parent.code.anchor.proto;
+                    if (proto.code[p].op != .loop) continue;
+                    for (ts.registry.cache.items) |t| {
+                        if (t.code.anchor.proto == proto and t.code.anchor.pc == p + 1 and t.code.instrs[t.code.instrs.len - 1].op == .loop) return error.TestRootAlreadyCommitted;
+                    }
+                    for (0..ts.config.tryside) |_| ts.noteExitSideChain(parent, e, .misfit, true);
+                    if (parent.exitSideAt(e) != .gave_up) return error.TestNotGivenUp;
+                    giveup_mark = .{ .parent_id = parent.id, .exit = e, .revivals = ts.exit_side_revivals };
+                    return Value.nil();
+                }
+            }
+            return Value.nil();
+        }
+    }.call;
+    const native = try vm.heap.newNative(&giveup, "giveup");
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("giveup"), Value.heap(&native.header));
+}
+
+/// The exit `giveup()` gave up was revived by the root's real commit
+/// behind its marker (`reviveExitSideAt`), fired again and ended bound to
+/// that root; on native its slot is armed into it.
+fn expectRevivedByRootCommit(vm: *Vm, mode: TraceMode) !void {
+    defer giveup_mark = null;
+    if (mode != .record_execute and mode != .record_execute_native) return;
+    if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    const m = giveup_mark orelse return error.TestNothingGaveUp;
+    try testing.expect(ts.exit_side_revivals > m.revivals);
+    var parent: ?*trace_mod.Trace = null;
+    for (ts.registry.cache.items) |t| {
+        if (t.id == m.parent_id) parent = t;
+    }
+    const par = parent orelse return error.TestParentGone;
+    try testing.expectEqual(exit_attach.ExitSide.attached, par.exitSideAt(m.exit));
+    const p = par.code.exitResumePc(m.exit).?;
+    try testing.expectEqual(@as(u32, @intCast(p + 1)), par.exit_side_entry[m.exit]);
+    try testing.expect(ts.exit_side_root_routes >= 1);
+    if (mode != .record_execute_native) return;
+    var armed = false;
+    for (ts.registry.native_physical.armedLinks()) |l| {
+        if (l.kind != .exit_side or l.parent != par or l.slot_index != m.exit) continue;
+        try testing.expectEqual(p + 1, l.child.code.anchor.pc);
+        try testing.expectEqual(trace_mod.trace_ir.IrOp.loop, l.child.code.instrs[l.child.code.instrs.len - 1].op);
+        armed = true;
+    }
+    try testing.expect(armed);
+}
+
+test "doc 89 §6.15: an own-record exit that gave up before the root behind its marker commits is revived by that commit and binds the root" {
+    try expectProgramTuned(
+        \\local s = 0
+        \\for i = 1, 40000 do
+        \\  local j = i
+        \\  while j >= 4000 do j = j - 4000 end
+        \\  s = s + j
+        \\  if i == 4040 then giveup() end
+        \\end
+        \\print(s)
+    , "79980000\n", .{ .committed_exits = true, .hotloop = 56, .setup = installGiveUp, .inspect = expectRevivedByRootCommit });
+}
+
 test "doc 89 §6.15: a root committing behind the marker retargets a bound own-record exit and revives one that gave up" {
     try expectProgramTuned(
         \\local s = 0
@@ -1922,11 +2205,16 @@ test "doc 89 §6.15: a root committing behind the marker retargets a bound own-r
 /// the native chain consumer): the inner root inlines `f`, so its exits
 /// inside the inlined frame have no record and it stays entry-replay
 /// (`no_snapshot`). Its post-loop continuation is a `.link` trace and
-/// commits. The continuation runs as a chain candidate out of the root's
-/// loop-done, on tier 1a and as a native candidate; its branch exit (`r % 3`
-/// the other way) restores its record there, becomes wanted, and the chain
-/// consumer's resume action serves it: a child at `P` records, binds, and
-/// later firings chain into it.
+/// commits. Its branch exit (`r % 3` the other way) is the program's only
+/// exit that becomes wanted, so every committed route counted is that
+/// exit's. It fires where the continuation runs: on tier 1a as the
+/// candidate of the dispatcher's chain out of the root's loop-done
+/// (`.chain`); natively at the end of the root's span, whose loop-done is
+/// armed into the continuation (`.span`). Each resume action runs the
+/// bound child and the chain it leads (child, root, continuation) until
+/// the exit fires again at that chain's end, and serves it in turn
+/// (`.routed`): there the continuation is a `driveChain` candidate on both
+/// tiers, native code on the native leg.
 fn expectMixedChainServed(vm: *Vm, mode: TraceMode) !void {
     if (mode != .record_execute and mode != .record_execute_native) return;
     if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
@@ -1937,20 +2225,24 @@ fn expectMixedChainServed(vm: *Vm, mode: TraceMode) !void {
         if (t.code.deopt_mode == .entry_replay and t.code.commit_refusal == exit_attach.CommitRefusal.no_snapshot) root = t;
     }
     const r = root orelse return error.TestNoEntryReplayRoot;
-    var served = false;
+    var served: usize = 0;
     for (ts.registry.cache.items) |c| {
         const term = c.code.instrs[c.code.instrs.len - 1];
         if (term.op != .link or term.aux != r.code.anchor.pc or c.code.deopt_mode != .committed) continue;
         for (c.code.instrs, 0..) |_, i| {
             const e: u32 = @intCast(i);
-            if (e < c.exit_side.len and c.exitSideAt(e) == .attached and trace_link.ownRecordExit(c, e)) served = true;
+            if (e < c.exit_side.len and c.exitSideAt(e) == .attached and trace_link.ownRecordExit(c, e)) served += 1;
         }
     }
     const o = &ts.exit_side_committed_route_origins;
-    testing.expect(served and o.get(.chain) + o.get(.routed) > 0) catch |e| {
-        std.debug.print("mixed chain: served={} routes direct={d} span={d} chain={d} glue={d} routed={d} wants={d} binds={d} giveups={d}\n", .{ served, o.get(.direct), o.get(.span), o.get(.chain), o.get(.glue), o.get(.routed), ts.exit_side_wants, ts.exit_side_binds, ts.exit_side_giveups });
+    const entered = if (mode == .record_execute) o.get(.chain) > 0 and o.get(.span) == 0 else o.get(.span) > 0;
+    testing.expect(served == 1 and entered and o.get(.routed) > 0 and o.get(.direct) == 0 and o.get(.glue) == 0) catch |e| {
+        std.debug.print("{s} mixed chain: served={d} routes direct={d} span={d} chain={d} glue={d} routed={d} wants={d} binds={d} giveups={d}\n", .{ @tagName(mode), served, o.get(.direct), o.get(.span), o.get(.chain), o.get(.glue), o.get(.routed), ts.exit_side_wants, ts.exit_side_binds, ts.exit_side_giveups });
         return e;
     };
+    // One wanted exit, bound once: the routes above are all its own.
+    try testing.expectEqual(@as(u64, 1), ts.exit_side_wants);
+    try testing.expectEqual(@as(u64, 1), ts.exit_side_binds);
     try testing.expectEqual(@as(u64, 0), ts.exit_side_giveups);
     var sum: u64 = 0;
     for (std.enums.values(trace_mod.CommittedRouteOrigin)) |k| sum += o.get(k);
