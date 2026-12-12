@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, and the link contract's parts 1, 1b, 2, 3, 4 and 5; committed exits are on by default (`--jit-no-committed-exits` turns them off); increment 2's test list and the rest of Phase 8, Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved, test list open); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (round 13's test-list review, sixth pass: Codex approves; Claude asked for one change, fixed since: the §6.2 fixtures need every restored adapter exit to have fused; open with the list annotated: root preference at a raw header, a firing after a set demotion; confirmation pass pending)
+Last updated: 2026-12-12 (round 13's test-list review, confirmation pass: Codex approves; Claude asked for one more change, fixed since: the §6.2 fixtures walk the restore table, so every hot own-record exit needs its adapter and its fusions; open with the list annotated: root preference at a raw header, a firing after a set demotion; second confirmation pending)
 
 ## Implementation status
 
@@ -979,7 +979,9 @@ its old contract, so no trace ever mixes the two.
   `Vm.ownLaps` is tested on hand-made results. Open, annotated: a firing
   after a set demotion. Sixth pass (§12): Codex approves; Claude's one
   Medium fixed since (the §6.2 fixtures check every restored adapter
-  exit, not any one).
+  exit, not any one). Confirmation pass (§12): Codex approves; Claude's
+  Medium fixed since (the fixtures walk the restore table, so an exit
+  with no adapter at all fails too).
 - [ ] **Phase 8 — a `.link` carries its root's contract** (review round
   14 amendment, §6.15 "Sibling roots at one header"). A close that
   validates a root guards that root's entry types on the slots the
@@ -3957,3 +3959,14 @@ row of the fifth pass held under its mutation runs.
 | 4 (Claude Low) | Nothing pins that `Vm.consumeGlueBurst` passes the row's own laps to `consumeGlueExitSideRow`; the loop-done-into-glue test reads the VM-wide fusion count; the fusion condition is skipped without runtime safety | TODO.md, low list. The last is true of every witness |
 | 5 (Codex Low) | A demotion fixture that expects a generic restore must also take the adapter down: demotion alone returns the edge to reporting execution, and a disarmed jump can leave a published adapter reporting an unarmed exit | Added to the TODO.md entry |
 | 6 (Codex Low) | The list says "execution-log replay"; the checklist and the fixture say effect-log replay | The list's parity bullet annotated |
+
+### Round 13, the test list, confirmation pass (2026-12-12): Codex APPROVE, Claude CHANGES REQUESTED
+
+Both got f504165. Codex: its approval stands; one Low. Claude: the
+sixth pass's Medium is half closed.
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 (Claude Medium) | `expectRestoredAndAdapted` walks the page's built adapters, so an exit whose adapter build was refused, or that never bound, is skipped: refusing the publish for the grid-store fixture's exit 29 (799 generic restores, given up) left the test green on the other exit. Row 1 of the sixth pass claimed more than that | Fixed. The helper walks the page's restore table: every own-record exit with at least `hotexit` generic restores must have an adapter and its own fusions, and at least one must. Claude's mutation now fails the fixture ("exit 29: generic restores 799, fusions 0, gave_up"). The sixth pass's row 1 holds as of this commit |
+| 2 (Codex Low) | The region test's hit deltas compare zero with zero: no case charges a whole window | Fixed: a third `local` of `min_useful - 1` from the qualified start, where both row kinds must count one hit |
+| 3 (Codex, note) | An adapter with no fusions is legitimate in general (an exit that goes hot on its last firing, or publishes and never binds) | The all-exits rule lives in this helper only, for fixtures where every hot exit binds; Claude's dump shows each at exactly `hotexit` generic restores on both legs |

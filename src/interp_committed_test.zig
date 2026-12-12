@@ -93,15 +93,15 @@ fn expectNativeRestored(vm: *Vm, mode: TraceMode) !void {
 }
 
 /// `expectNativeRestored`, and every own-record exit of a committed page
-/// that restored generically and has an adapter wrote its record both
-/// ways: its first firings restored generically (the exit's own
-/// `restoreExit` count), and once it was hot its exit-side child bound and
-/// later firings took its doc 56 adapter into that child (the edge's own
-/// fusion count, Safe-build witness). At least one exit did. Both write
-/// the state at `P` by the same rule (§6.2), and the output pins both. A
-/// generic restore on one exit and an adapter that ran on another do not
-/// pass: some of these programs have two or three such exits, and the one
-/// whose record carries the state the test names is among them.
+/// that went hot wrote its record both ways: its first `hotexit` firings
+/// restored generically (the exit's own `restoreExit` count), then its
+/// exit-side child bound, its doc 56 adapter was built, and later firings
+/// took it into that child (the edge's own fusion count, Safe-build
+/// witness). At least one exit did. Both write the state at `P` by the
+/// same rule (§6.2), and the output pins both. Some of these programs
+/// have two or three hot exits, and the one whose record carries the
+/// state the test names is among them: an exit whose adapter build was
+/// refused, or that never bound, fails here whatever the others did.
 fn expectRestoredAndAdapted(vm: *Vm, mode: TraceMode) !void {
     try expectNativeRestored(vm, mode);
     if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
@@ -111,25 +111,23 @@ fn expectRestoredAndAdapted(vm: *Vm, mode: TraceMode) !void {
         .compiled => |*cc| {
             if (t.code.deopt_mode != .committed) continue;
             const d = cc.restore orelse continue;
-            for (cc.exit_adapters.items) |ad| {
-                if (!trace_link.ownRecordExit(t, ad.exit)) continue;
-                const ri = d.indexOf(ad.exit) orelse continue;
-                if (d.fired[ri] == 0) continue;
-                if (std.debug.runtime_safety and vm.trace.witness.fusions.count(t.id, ad.exit) == 0) {
-                    restored_only += 1;
-                    continue;
-                }
-                both += 1;
+            for (d.exits, d.fired) |x, fired| {
+                if (!trace_link.ownRecordExit(t, x.exit_instr)) continue;
+                if (fired < vm.trace.config.hotexit) continue;
+                var adapted = false;
+                for (cc.exit_adapters.items) |ad| adapted = adapted or ad.exit == x.exit_instr;
+                const fused = !std.debug.runtime_safety or vm.trace.witness.fusions.count(t.id, x.exit_instr) != 0;
+                if (adapted and fused) both += 1 else restored_only += 1;
             }
         },
         else => {},
     };
     testing.expect(both > 0 and restored_only == 0) catch |err| {
         for (vm.trace.registry.cache.items) |t| switch (t.native) {
-            .compiled => |*cc| for (cc.exit_adapters.items) |ad| {
-                const fired: u64 = if (cc.restore) |d| (if (d.indexOf(ad.exit)) |ri| d.fired[ri] else 0) else 0;
-                const fused: u64 = if (std.debug.runtime_safety) vm.trace.witness.fusions.count(t.id, ad.exit) else 0;
-                std.debug.print("trace {d} exit {d}: adapter, generic restores {d}, fusions {d}\n", .{ t.id, ad.exit, fired, fused });
+            .compiled => |*cc| if (cc.restore) |d| for (d.exits, d.fired) |x, fired| {
+                if (fired == 0) continue;
+                const fused: u64 = if (std.debug.runtime_safety) vm.trace.witness.fusions.count(t.id, x.exit_instr) else 0;
+                std.debug.print("trace {d} exit {d}: generic restores {d}, fusions {d}, {s}\n", .{ t.id, x.exit_instr, fired, fused, @tagName(t.exitSideAt(x.exit_instr)) });
             },
             else => {},
         };
@@ -1473,9 +1471,12 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
     const min_useful: u64 = ts.config.min_useful;
     try testing.expect(min_useful > 3);
     inline for (.{ CommittedConsumer.direct, .ledger, .glue }) |c| {
-        for ([_]usize{ 0, 2 }) |local| {
+        // The last `local` charges a whole window by itself, so the hit
+        // both row kinds must count alike is a real one.
+        for ([_]usize{ 0, 2, @intCast(min_useful - 1) }) |local| {
             for ([_]Start{ .short, .boundary, .qualified }) |from| {
                 const work: u64 = local + 1;
+                if (work >= min_useful and from != .qualified) continue;
                 var start = opened;
                 start.window_base = 0;
                 start.outer_traversals = if (from == .boundary) min_useful - work else 0;
@@ -1506,6 +1507,7 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
                 try testing.expectEqual(start.outer_traversals + work, after.outer_traversals);
                 try testing.expectEqual(@as(u32, 0), after.barren_run);
                 try testing.expectEqual(from != .short, after.useful_window_seen);
+                try testing.expectEqual(@as(u64, @intFromBool(work >= min_useful)), seen[0].hits);
             }
         }
     }
