@@ -78,9 +78,10 @@ const usage =
     \\                       with --dump-traces to see unoptimized IR.
     \\  --jit-native         imply --trace and run hot traces as native x86-64
     \\                       machine code (tier-1b) when they compile; a loop whose
-    \\                       trace does not stays on tier-0. Output is identical to
-    \\                       a plain run. x86-64/Linux only; elsewhere it warns and
-    \\                       hot loops stay on tier-0 (use --trace for tier-1a).
+    \\                       trace does not stays on tier-0, bar the precise traces
+    \\                       only tier-1a can run. Output is identical to a plain
+    \\                       run. x86-64/Linux only; elsewhere it warns and no trace
+    \\                       compiles (use --trace for tier-1a).
     \\  --dump-native        imply --jit-native and print each trace's compiled
     \\                       machine code (or "unsupported") to stderr after the run.
     \\  --dump-traces        imply --trace and print every recorded trace's IR to
@@ -460,7 +461,8 @@ pub fn main(init: std.process.Init) u8 {
     // program output stays identical).
     if (topts.native_codegen and !mahina.nativegen.is_x64_linux) {
         mahina.io.eprint("mahina: warning: --jit-native: native code is x86-64 Linux only; " ++
-            "on {s}-{s} hot loops stay on the tier-0 interpreter (use --trace instead to run traces on tier 1a)\n", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag) });
+            "on {s}-{s} hot loops stay on the tier-0 interpreter, bar the precise traces only tier 1a can run " ++
+            "(use --trace instead to run every trace on tier 1a)\n", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag) });
     }
 
     // Everything below allocates, so the gpa choice happens exactly here: after

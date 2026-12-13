@@ -4582,8 +4582,10 @@ test "doc 89 §6.16 item 5: a stitched loop root commits with every exit merged,
             try testing.expect(on.stitched_roots > 0);
             // Without a native backend no trace has a page, and under
             // native a root without one is not entered.
-            if (mode != .record_execute_native or nativegen.is_x64_linux) try testing.expect(on.entries > 100);
-            if (p.src.ptr == STITCH_BRANCHY.ptr) try testing.expect(on.exit_wants > 0);
+            if (mode != .record_execute_native or nativegen.is_x64_linux) {
+                try testing.expect(on.entries > 100);
+                if (p.src.ptr == STITCH_BRANCHY.ptr) try testing.expect(on.exit_wants > 0);
+            }
             try testing.expectEqual(off, on);
         }
     }
