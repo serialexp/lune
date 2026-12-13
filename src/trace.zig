@@ -732,7 +732,7 @@ pub const TraceConfig = struct {
     /// Doc 56 (LuaJIT `JIT_P_tryside` = 4): once an attachable exit is wanted
     /// (at `hotexit`), how many further firings it gets to record or bind an
     /// exit-side child before it gives up and returns to today's routes.
-    tryside: u8 = 4,
+    tryside: u7 = 4,
     /// Doc 56 (LuaJIT `JIT_P_maxside` = 100): the most exit-side children one
     /// parent trace may bind; past it no exit of that trace becomes wanted.
     maxside: u32 = 100,

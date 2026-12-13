@@ -75,7 +75,7 @@ pub const CapturedOpts = struct {
     hotexit: ?u8 = null,
     /// Override `Config.tryside` (the attempts and recording requests a
     /// wanted exit gets before it gives up); null keeps the default.
-    tryside: ?u8 = null,
+    tryside: ?u7 = null,
     /// The loop-recording threshold. The harness default (4) records short
     /// test loops; pass `trace.Config`'s own default to reproduce the CLI's
     /// tiering order (arms land at different moments, which exercises
