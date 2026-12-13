@@ -14683,9 +14683,11 @@ pub const Vm = struct {
                         // skip is about entry-replay bodies tier-0 can
                         // replay for free; a precise body records effects
                         // tier-0 would re-execute from the anchor anyway.
-                        // Doc 89 Phase 1: a COMMITTED trace likewise runs
-                        // tier-1a only until Phase 2 compiles its restore.
-                        if (ct.code.deopt_mode == .entry_replay) {
+                        // A committed trace is skipped as an entry-replay
+                        // one is (it entered on tier 1a while Phase 1 had
+                        // no native restore; a stitched root whose page
+                        // bails ran 4.3x the instructions that way).
+                        if (ct.code.deopt_mode != .precise) {
                             saw_native_unsupported = true;
                             continue;
                         }

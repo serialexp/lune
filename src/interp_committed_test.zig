@@ -4364,8 +4364,11 @@ test "doc 89 §6.15 failure path: a silent prefix ending in an own-record exit r
 
 const trace_code_mod = @import("trace_code.zig");
 
+/// A trace that runs once per entry and ends at a `.terminal`: a head, a
+/// continuation, or (§6.16 item 5) a stitched loop root.
 fn isOneShot(c: *const TraceCode) bool {
-    return trace_code_mod.anchorKind(c.anchor.pc) != .loop;
+    std.debug.assert(c.endsInTerminal() or trace_code_mod.anchorKind(c.anchor.pc) == .loop);
+    return c.endsInTerminal();
 }
 
 /// §6.16 R1/R2 on a finished run: with the switch on every ordinary
@@ -4406,6 +4409,12 @@ const OneShotRun = struct {
     sibling_hits: u64 = 0,
     handoff_arms: usize = 0,
     armed: usize = 0,
+    stitched_roots: usize = 0,
+    exit_wants: u64 = 0,
+    exit_records: u64 = 0,
+    exit_binds: u64 = 0,
+    exit_giveups: u64 = 0,
+    exit_hops: u64 = 0,
 };
 
 var one_shot_run: OneShotRun = .{};
@@ -4426,12 +4435,19 @@ fn captureOneShotRun(vm: *Vm, mode: TraceMode) !void {
         .call_head_hits = ts.call_head_link_hits,
         .sibling_hits = ts.sibling_link_hits,
         .armed = ts.registry.native_physical.armedLinks().len,
+        .exit_wants = ts.exit_side_wants,
+        .exit_records = ts.exit_side_records,
+        .exit_binds = ts.exit_side_binds,
+        .exit_giveups = ts.exit_side_giveups,
+        .exit_hops = ts.exit_side_hops,
     };
     for (ts.registry.cache.items) |t| {
         r.snapshots += t.code.exit_snapshots.len;
         r.snapshot_slots += t.code.exit_snapshot_slots.len;
-        // A loop-free program records nothing but one-shot traces.
+        // A loop-free program records nothing but one-shot traces, and
+        // neither does a loop that only stitches around a host call.
         try testing.expect(isOneShot(&t.code));
+        r.stitched_roots += @intFromBool(trace_code_mod.anchorKind(t.code.anchor.pc) == .loop);
     }
     for (ts.registry.native_physical.armedLinks()) |l| r.handoff_arms += @intFromBool(l.kind == .sibling_handoff);
     try testing.expectEqual(@as(u64, 0), ts.committed_exits);
@@ -4439,10 +4455,14 @@ fn captureOneShotRun(vm: *Vm, mode: TraceMode) !void {
 }
 
 fn runOneShot(source: [:0]const u8, expected: []const u8, mode: TraceMode, on: bool) !OneShotRun {
+    return runOneShotTuned(source, expected, mode, .{ .committed_exits = on, .inspect = captureOneShotRun });
+}
+
+fn runOneShotTuned(source: [:0]const u8, expected: []const u8, mode: TraceMode, opts: util.CapturedOpts) !OneShotRun {
     var buf: [256]u8 = undefined;
     var sink = @import("io.zig").Writer.fixed(&buf);
     one_shot_run = .{};
-    try util.runCapturedTuned(testing.allocator, source, &sink, false, mode, .{ .committed_exits = on, .inspect = captureOneShotRun });
+    try util.runCapturedTuned(testing.allocator, source, &sink, false, mode, opts);
     try testing.expectEqualStrings(expected, sink.buffered());
     return one_shot_run;
 }
@@ -4498,6 +4518,120 @@ test "doc 89 §6.16: loop-free recursion runs the same one-shot machine with com
     try testing.expect(fib.ret_cont_hits > 1000 and fib.call_head_hits > 1000);
     try testing.expect(fib.sibling_hits > 1000);
     try testing.expect(fib.handoff_arms > 0);
+}
+
+// A numeric `for` around a host call the recorder cannot model: the loop
+// root ends at the call (`call_interp`) and a continuation runs from after
+// it to the back-edge (`backedge_interp`). The second has a branch that
+// fires hot on both sides and table stores ahead of the call.
+const STITCH_PLAIN =
+    \\local iotype = io.type
+    \\local function run(n)
+    \\  local t = { 1, 2, 3, 4 }
+    \\  local acc, x, y, z = 0, 0.5, 1.5, 2.5
+    \\  for i = 1, n do
+    \\    x = x * 0.5 + i * 0.25
+    \\    y = y * 0.25 + x * 0.5 + i
+    \\    z = z * 0.125 + y * 0.5 - x
+    \\    x = x * 0.999 + t[1] + t[2] * 0.5
+    \\    y = y * 0.998 + t[3] + t[4] * 0.25
+    \\    local r = iotype(t)
+    \\    acc = acc + (r == nil and #t or 0)
+    \\    x = x + acc * 0.001
+    \\    z = z - y * 0.0002 + x * 0.0003
+    \\  end
+    \\  return acc, x, y, z
+    \\end
+    \\print(run(600))
+;
+
+const STITCH_BRANCHY =
+    \\local iotype = io.type
+    \\local function run(n)
+    \\  local t = { 1, 2, 3, 4 }
+    \\  local acc, x, y, z, odd = 0, 0.5, 1.5, 2.5, 0
+    \\  for i = 1, n do
+    \\    x = x * 0.5 + i * 0.25
+    \\    y = y * 0.25 + x * 0.5 + i
+    \\    if i % 3 == 0 then odd = odd + 1 else z = z + 1 end
+    \\    t[1] = t[1] + 1
+    \\    x = x * 0.999 + t[1] + t[2] * 0.5
+    \\    if i % 7 == 0 then t[2] = t[2] + 2 end
+    \\    local r = iotype(t)
+    \\    acc = acc + (r == nil and #t or 0)
+    \\    x = x + acc * 0.001
+    \\    z = z - y * 0.0002 + x * 0.0003
+    \\  end
+    \\  return acc, odd, t[1], t[2], x, y, z
+    \\end
+    \\print(run(900))
+;
+
+test "doc 89 §6.16 item 5: a stitched loop root commits with every exit merged, and runs the same machine on and off" {
+    const programs = [_]struct { src: [:0]const u8, out: []const u8 }{
+        .{ .src = STITCH_PLAIN, .out = "2400\t307.6858281578561\t1004.4980868110698\t225.72154772609053\n" },
+        .{ .src = STITCH_BRANCHY, .out = "3600\t300\t901\t258\t2511.610425389444\t2185.5115460216207\t745.1811026967046\n" },
+    };
+    for (programs) |p| {
+        inline for (.{ TraceMode.record_execute, TraceMode.record_execute_native }) |mode| {
+            const off = try runOneShotTuned(p.src, p.out, mode, .{ .committed_exits = false, .hotloop = 4, .hotguard = 2, .minstitch = 0, .inspect = captureOneShotRun });
+            const on = try runOneShotTuned(p.src, p.out, mode, .{ .committed_exits = true, .hotloop = 4, .hotguard = 2, .minstitch = 0, .inspect = captureOneShotRun });
+            // `captureOneShotRun` checked each one committed (on) or not
+            // (off) with no exit naming a record.
+            try testing.expect(on.stitched_roots > 0);
+            try testing.expect(on.entries > 100);
+            try testing.expectEqual(off, on);
+        }
+    }
+}
+
+/// Under `--jit-native` a committed trace whose page does not compile is
+/// skipped by the anchor walk and its anchor gated, as an entry-replay one
+/// is: tier 1a ran this loop at 4.3 times tier 0's instructions when a
+/// committed trace still entered (a Phase 1 leftover). The fixture's root
+/// stitches at the host call and its page bails in `proveKinds` (TODO.md,
+/// "native bails that keep a committed trace off its anchor"); if that is
+/// fixed, another unsupported shape is needed here.
+fn expectUnsupportedCommittedSkipped(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    var unsupported: usize = 0;
+    for (ts.registry.cache.items) |t| {
+        if (t.native != .unsupported) continue;
+        try testing.expectEqual(DeoptMode.committed, t.code.deopt_mode);
+        unsupported += 1;
+    }
+    if (unsupported == 0) return error.TestFixtureCompilesNatively;
+    try testing.expectEqual(ts.registry.cache.items.len, unsupported);
+    try testing.expectEqual(@as(u64, 0), ts.entries);
+    try testing.expect(ts.dispatch_gates.get(.native_unsupported) > 0);
+}
+
+test "doc 89: a committed trace whose native page does not compile is skipped under native, not run on tier 1a" {
+    try expectProgramTuned(
+        \\local iotype = io.type
+        \\local function run(n)
+        \\  local s, k, x, y, z = "", 0, 0.5, 1.5, 2
+        \\  for i = 1, n do
+        \\    x = x * 0.5 + i * 0.25
+        \\    y = y * 0.25 + x * 0.5 + i
+        \\    z = (z * 3 + i) % 1000
+        \\    x = x + z * 0.001 + y * 0.002
+        \\    y = y - x * 0.003 + z * 0.004
+        \\    x = x * 0.999 + z * 0.5
+        \\    y = y * 0.998 + z * 0.25
+        \\    x = x - y * 0.01
+        \\    y = y - x * 0.01
+        \\    local r = iotype(z > 500 and s or i)
+        \\    if r == nil then k = k + 1 end
+        \\    x = x + k * 0.001
+        \\    y = y + x * 0.0001
+        \\  end
+        \\  return k, x, y, z
+        \\end
+        \\for rep = 1, 30 do run(200) end
+        \\print(run(4000))
+    , "4000\t2072.8517958461875\t6725.228656433289\t2\n", .{ .committed_exits = true, .hotloop = (trace_mod.TraceConfig{}).hotloop, .inspect = expectUnsupportedCommittedSkipped });
 }
 
 /// Whether some one-shot trace has an `op` instruction before (`before`)

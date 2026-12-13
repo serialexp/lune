@@ -2,6 +2,29 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Native bails that keep a committed trace off its anchor (noted 2026-12-14)
+
+Since doc 89 §6.16 increment 2 a committed trace whose native page does
+not compile is skipped at dispatch and its anchor gated
+(`native_unsupported`), as an entry-replay trace is; it used to enter on
+tier 1a under `--jit-native` (4.3x and 5.3x tier 0's instructions on the
+two programs below). Both bail in `proveKinds`
+(`[jit] native unsupported in proveKinds`, `-Djit-debug`), reason not
+looked into:
+
+- [ ] **A stitched loop root whose host-call argument is an `and`/`or`
+      select after a float `%`** (`iotype(z > 500 and s or i)` with
+      `z = (z * 3 + i) % 1000`; dropping the select or the `%` compiles).
+      The program is the fixture of "doc 89: a committed trace whose
+      native page does not compile is skipped under native" in
+      `interp_committed_test.zig`; when it compiles that test needs
+      another unsupported shape.
+- [ ] **The link-peel abort fixture's asking trace** (`peel_abort_store_src`
+      in `interp_exit_side_test.zig`: slots rotated through nil, boolean,
+      string and float in the outer loop). The "doc 47 A" peel-abort tests
+      inspect the tier 1a leg because of it; under native no peel opens,
+      so no test reaches a link-peel abort on a natively compiled trace.
+
 ## Doc 89 round 20, seventh pass: what was left open (noted 2026-12-13)
 
 - [ ] **A precise materializer refuses a window that permutes slab-homed

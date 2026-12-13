@@ -690,7 +690,7 @@ fn assertGuardsFirst(code: *const TraceCode) void {
     if (!trace_exit_attach.commitShapeOk(code)) return;
     // §6.16 R4: a one-shot trace merges every exit, so `own_effect` cannot
     // refuse it; `oneShotVerdict` is its effect rule.
-    if (code_mod.anchorKind(code.anchor.pc) != .loop) return;
+    if (code.endsInTerminal()) return;
     for (code.instrs, 0..) |ins, gi| {
         if (!ir.isExitSiteOp(ins.op) or ins.ord == 0) continue;
         std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
@@ -711,7 +711,7 @@ fn settleCommitted(gpa: std.mem.Allocator, code: *TraceCode, on: bool) void {
             // §6.16 R2: `mergeEntryExits` owns a one-shot trace's merge
             // (every exit site's name), and the store then compacts below
             // exactly as a refused trace's does.
-            if (code_mod.anchorKind(code.anchor.pc) == .loop) return;
+            if (!code.endsInTerminal()) return;
         }
     }
     if (code.deopt_mode != .committed) {

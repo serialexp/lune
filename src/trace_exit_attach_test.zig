@@ -796,10 +796,35 @@ test "doc 89 §6.16 R1: a one-shot anchor without a .terminal tail is refused, a
     f.instrs[15].op = .terminal;
     c.deopt_mode = .precise;
     try testing.expectEqual(@as(?attach.CommitRefusal, .precise), attach.commitShapeRefusal(&c));
-    // A loop anchor with a `.terminal` tail (trace stitching) waits for the
-    // next increment.
+}
+
+test "doc 89 §6.16 item 5: a loop anchor with a .terminal tail commits as a one-shot trace, every exit merged" {
+    var f: Fixture = .{};
+    f.init();
+    var c = oneShotCode(&f, 1);
+    try testing.expect(trace_code.anchorKind(c.anchor.pc) == .loop);
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitShapeRefusal(&c));
+    // The one-shot rules judge it, not the per-exit record rules: an exit
+    // with no record of its own does not refuse it (a loop trace's would,
+    // `no_snapshot`), and an exit after a non-replayable effect does.
+    f.instrs[E_ADD].snap = 0;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+    const saved = f.instrs[5].op;
+    f.instrs[5].op = .tset;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .one_shot_record), attach.commitVerdict(testing.allocator, &c));
+    f.instrs[5].op = saved;
+    // Every exit merges, a `post` branch exit included.
+    var named: u32 = 0;
+    for (f.instrs) |ins| named += @intFromBool(trace_ir.isExitSiteOp(ins.op) and ins.snap != 0);
+    try testing.expect(named != 0);
+    c.deopt_mode = .committed;
+    try testing.expectEqual(named, attach.mergeEntryExits(&c));
+    for (f.instrs) |ins| {
+        if (trace_ir.isExitSiteOp(ins.op)) try testing.expectEqual(@as(@TypeOf(ins.snap), 0), ins.snap);
+    }
+    // Closed by nothing at all, it stays refused.
     c.deopt_mode = .entry_replay;
-    c.anchor.pc = 1;
+    f.instrs[15].op = .konst;
     try testing.expectEqual(@as(?attach.CommitRefusal, .not_loop_closed), attach.commitShapeRefusal(&c));
 }
 
