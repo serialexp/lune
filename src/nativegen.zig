@@ -760,6 +760,7 @@ const emit = @import("nativegen_emit.zig");
 pub const boundary = @import("nativegen_boundary.zig");
 const ngrestore = @import("nativegen_restore.zig");
 const exit_attach = @import("trace_exit_attach.zig");
+const SnapshotSlot = @import("trace_snapshot.zig").SnapshotSlot;
 pub const factbuild = @import("nativegen_factbuild.zig");
 pub const slab_facts = @import("nativegen_facts.zig");
 const placeToReg = emit.placeToReg;
@@ -908,7 +909,20 @@ fn emitPreciseSnapshotFlush(a: *x64.Assembler, t: *const Trace, kinds: []const K
         std.debug.assert(rec.slots_len == 0);
         return 0;
     }
-    for (t.snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
+    const snap_slots = t.snapshot_slots[rec.slots_begin..][0..rec.slots_len];
+    // A value whose home is a slab cell (`Loc.slab`: an invariant slot that
+    // gave up its register) is read from the slab here, and the writes below
+    // go to the slab in snapshot order. A snapshot that writes such a cell
+    // before a later entry reads it (`t, u = u, t` over two such slots) would
+    // hand the later entry the new value. Nothing stages these writes, so
+    // that shape is refused: the trace runs on tier 1a.
+    for (snap_slots, 0..) |ss, si| {
+        const src = slabCellRead(t, kinds, alloc, ss) orelse continue;
+        for (snap_slots[0..si]) |earlier| {
+            if (earlier.slot == src and slabCellWritten(t, alloc, earlier)) return error.Unsupported;
+        }
+    }
+    for (snap_slots) |ss| {
         const ref: usize = ss.ref;
         const rins = t.instrs[ref];
         const k = kinds[ref];
@@ -975,6 +989,35 @@ fn emitPreciseSnapshotFlush(a: *x64.Assembler, t: *const Trace, kinds: []const K
         stores += 1;
     }
     return stores;
+}
+
+/// The slab cell `emitPreciseSnapshotFlush` reads to write snapshot entry
+/// `ss`, or null when it reads none: a register, a frame cell, a constant,
+/// or the entry's own cell (which it then does not write).
+fn slabCellRead(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, ss: SnapshotSlot) ?u16 {
+    const ref: usize = ss.ref;
+    if (t.instrs[ref].op != .slot_load) return null;
+    const sid = alloc.slot_id_of_ref[ref];
+    if (sid < 0) return null;
+    const s = alloc.slots[@intCast(sid)];
+    if (s.slot == ss.slot) return null;
+    if (kinds[ref] == .none) return s.slot; // the dead load's two-lane copy
+    if (s.pin_only) return null;
+    return switch (s.home) {
+        .slab => |cell| cell,
+        else => null,
+    };
+}
+
+/// Whether `emitPreciseSnapshotFlush` stores to entry `ss`'s cell: every
+/// entry but an invariant slot's own entry load, which it skips.
+fn slabCellWritten(t: *const Trace, alloc: *const Alloc, ss: SnapshotSlot) bool {
+    const ref: usize = ss.ref;
+    if (t.instrs[ref].op != .slot_load) return true;
+    const sid = alloc.slot_id_of_ref[ref];
+    if (sid < 0) return true;
+    const s = alloc.slots[@intCast(sid)];
+    return !(s.slot == ss.slot and s.class == .invariant);
 }
 
 /// [RV-1] Hoisted type guards (all before any home load → no home is live if

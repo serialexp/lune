@@ -3458,6 +3458,56 @@ test "doc 63 §5.10.7: a carried string whose write-back is a non-string heap lo
 
 const stralloc = @import("stralloc.zig");
 
+test "doc 45 D6: a precise snapshot that writes a slab cell a later entry reads is refused" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    // `a` and `b` are invariant ints nothing in the body reads, so their
+    // homes are their own slab cells. The exit at the `ffloor` restores a
+    // window; when that window holds them swapped, writing slot 0 from slot
+    // 1's cell and then slot 1 from slot 0's would hand slot 1 the value just
+    // written. The materializer writes in snapshot order and stages nothing,
+    // so the compile refuses that window. One that only reads slot 1's cell
+    // compiles.
+    const gpa = testing.allocator;
+    const Snapshot = @import("trace_snapshot.zig").Snapshot;
+    const SnapshotSlot = @import("trace_snapshot.zig").SnapshotSlot;
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: a
+        .{ .op = .slot_load, .aux = 1 }, // 1: b
+        .{ .op = .slot_load, .aux = 2 }, // 2: x
+        .{ .op = .slot_load, .aux = 3 }, // 3: acc
+        .{ .op = .guard_int, .a = 0, .snap = 1 }, // 4
+        .{ .op = .guard_int, .a = 1, .snap = 1 }, // 5
+        .{ .op = .guard_float, .a = 2, .snap = 1 }, // 6
+        .{ .op = .guard_int, .a = 3, .snap = 1 }, // 7
+        .{ .op = .ffloor, .a = 2, .snap = 2 }, // 8
+        .{ .op = .phi, .b = 8, .aux = 3 }, // acc ← floor(x)
+        .{ .op = .loop },
+    };
+    var snapshots = [_]Snapshot{
+        .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 4, .register_count = 4 },
+        .{ .resume_pc = 0, .slots_begin = 4, .slots_len = 4, .register_count = 4 },
+    };
+    const cases = [_]struct { slot1_ref: u16, compiles: bool }{
+        .{ .slot1_ref = 0, .compiles = false }, // a, b = b, a
+        .{ .slot1_ref = 1, .compiles = true }, // a = b
+    };
+    for (cases) |c| {
+        var snapshot_slots = [_]SnapshotSlot{
+            .{ .slot = 0, .ref = 0 }, .{ .slot = 1, .ref = 1 },          .{ .slot = 2, .ref = 2 }, .{ .slot = 3, .ref = 3 },
+            .{ .slot = 0, .ref = 1 }, .{ .slot = 1, .ref = c.slot1_ref }, .{ .slot = 2, .ref = 2 }, .{ .slot = 3, .ref = 3 },
+        };
+        var t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+        t.deopt_mode = .precise;
+        t.snapshots = &snapshots;
+        t.snapshot_slots = &snapshot_slots;
+        var arena = McodeArena.init(gpa);
+        defer arena.deinit();
+        var ct = compileInto(gpa, &arena, &t, 0, null, null);
+        defer if (ct) |*x| x.deinit();
+        try testing.expectEqual(c.compiles, ct != null);
+    }
+}
+
 test "doc 30 c5 (m02): post-sgmatch projection OOM — the deferred sgm_setpos left the cursor un-advanced, so replay yields the SAME token" {
     if (comptime !is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
