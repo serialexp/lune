@@ -2,6 +2,32 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## A store through a `_G` handle bars every global snapshot (noted 2026-12-13)
+
+`globalsStoreBars` is all-or-nothing: once a recording stores through a
+table that is the globals table when recorded (`_G.X = i`, or one
+reached by a `__newindex` hop or `box[1].X = i`), a read of ANY other
+global aborts `.aliased_input`, and the loop stays in tier 0 (Codex,
+doc 89 round 20: `box[1]["FUSED_X"] = i; total = total + FUSED_Y`, 0 of
+3000 iterations native; `FUSED_X = i` runs 2943). A constant string key
+can take `set_global`'s per-name rule instead (snapshotted name: abort
+`.global_mutable`; otherwise add to `global_store_keys` so later reads
+of that name load per iteration); only a computed key needs the coarse
+rule. The hop and fused forms were unchecked, and wrong, before 4bb94f3.
+
+## A raw table access keeps the "no metatable" guard (noted 2026-12-13)
+
+`metaAux` gives a `guard_table` the `ANY_META` bit only when the table
+has a metatable when recorded (doc 77 §4.1), raw accesses included
+(`rawget`/`rawset`, and the globals table's routed loads and
+`set_global` stores, which are raw). So a trace recorded before
+`setmetatable(_G, ...)` fails its first guard on every later entry, and
+nothing retires it: 99401 failed entries, 543 of 100000 iterations
+native on the reviewers' probe (results correct). A raw frame never
+consults the metatable and could always guard under `ANY_META`
+(`recPreciseTset` does). The other half is general: a trace whose entry
+guard fails every time is never retired or re-recorded.
+
 ## An alias guard on loop-invariant tables stays in the loop body (noted 2026-12-13)
 
 `storeClearOfGlobalSeeds` guards `handle ~= _G` before a store through
@@ -954,7 +980,8 @@ more than tier 0. Four causes, by pass:
       `pty_foreground_test` "[REQ-52.3] the terminal's Ctrl-C reaches the
       child that holds it" in a `zig build test -Djit-debug=true` run on a
       loaded machine (a board A/B and a ReleaseFast build ran beside it);
-      8 of 8 reruns on a quiet machine pass. `run` (`src/proc_host.zig`)
+      8 of 8 reruns on a quiet machine pass. Seen again 2026-12-13 in a
+      `just test` at load average ~9; the next run passed. `run` (`src/proc_host.zig`)
       calls `Interrupt.acquire` and `Foreground.take` after `start` has
       returned, so the child can run before either. The test waits for
       the child's "ready" and types Ctrl-C; when the child printed first,

@@ -792,9 +792,10 @@ pub const CommitRefusal = enum(u8) {
     multret_consumer,
     /// §6.16 R3: a one-shot trace with an exit after an effect that replay
     /// from the entry would repeat (`oneShotVerdict`). Recorded today only
-    /// by a head that steps a gmatch iterator behind another store (the
-    /// sunk `sgm_setpos` is an exit site, flushed in recorded order, so
-    /// after a store recorded before the step); until one-shot own-record
+    /// by a head that steps a gmatch iterator and has a store ahead of
+    /// the cursor store in the IR (the sunk `sgm_setpos` is an exit site,
+    /// flushed at the tail in recorded order: behind every inline store
+    /// and every store sunk before the step); until one-shot own-record
     /// exits are served (R6).
     one_shot_record,
 };

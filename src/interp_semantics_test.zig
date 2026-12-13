@@ -5173,9 +5173,9 @@ test "doc 81 §7: a field store through a handle that is `_G` on a later run doe
         \\
     ;
     try expectProgram(computed_key, "2\t1\n");
-    // A field named like a global function: the later call loads the
-    // function from the globals table (output only; that it still compiles
-    // is the board's to show).
+    // A field named like a global function, stored before the call reads
+    // the global (that the loop stays on trace is the next test but
+    // one's, "a field named like a global the loop reads").
     try expectProgram(
         \\local obj = { type = 0, n = 0 }
         \\local acc = 0
@@ -5526,28 +5526,26 @@ test "doc 81 §7: a routed global read and a recorded global store never consult
 }
 
 test "doc 30 §6: a hash load behind a gmatch step records (the cursor store cannot be a hash cell)" {
-    // The field named like the global routes `type` to a per-iteration
-    // hash load, recorded while the step's cursor store is pending.
+    // `cfg.k` is read while the step's cursor store is pending.
     const src =
         \\local step, state = string.rep("word ", 3000):gmatch("%w+")
-        \\local stat = { type = 0 }
+        \\local cfg = { k = 2 }
         \\local n = 0
         \\for i = 1, 3000 do
-        \\  stat.type = 1
         \\  local token = step(state)
-        \\  n = n + #type(token)
+        \\  n = n + #token + cfg.k
         \\end
-        \\print(n, stat.type)
+        \\print(n, state[3])
     ;
-    try expectProgram(src, "18000\t1\n");
+    try expectProgram(src, "18000\t14999\n");
     const gpa = testing.allocator;
     var vm = try interp.Vm.init(gpa);
     defer vm.deinit();
     var buf: [64]u8 = undefined;
     var sink = io.Writer.fixed(&buf);
-    var chunk = try util.runExecForTrace(&vm, gpa, src, &sink);
+    var chunk = try util.runNativeForTrace(&vm, gpa, src, &sink);
     defer chunk.deinit();
-    try testing.expectEqualStrings("18000\t1\n", sink.buffered());
+    try testing.expectEqualStrings("18000\t14999\n", sink.buffered());
     var found = false;
     for (vm.trace.registry.cache.items) |t| {
         var step = false;
@@ -5559,5 +5557,54 @@ test "doc 30 §6: a hash load behind a gmatch step records (the cursor store can
         if (load_after) found = true;
     }
     try testing.expect(found);
+    try expectRanOnTrace(&vm);
+}
+
+/// The run entered a trace, natively where the platform compiles one.
+fn expectRanOnTrace(vm: *interp.Vm) !void {
     try testing.expect(vm.trace.entries > 0);
+    if (@import("nativegen.zig").is_x64_linux) try testing.expect(vm.trace.native_entries > 0);
+}
+
+test "doc 81 §7: a field named like a global the loop reads keeps the loop on trace" {
+    // The store through `stat` is not guarded when recorded (`type` is not
+    // yet snapshotted); the read of `type` guards `stat ~= _G` and then
+    // snapshots as usual. Routing the read to a per-iteration load instead
+    // made it a heap load, sank the next store and aborted at `next`.
+    const src =
+        \\local stat = { type = 0, total = 0 }
+        \\local n = 0
+        \\for i = 1, 3000 do
+        \\  stat.type = i
+        \\  n = n + #type(i)
+        \\  stat.total = i
+        \\  local _, v = next(stat)
+        \\  n = n + v
+        \\end
+        \\print(n)
+    ;
+    var buf0: [64]u8 = undefined;
+    var s0 = io.Writer.fixed(&buf0);
+    try util.runOut(src, &s0);
+    try expectProgram(src, s0.buffered());
+    const gpa = testing.allocator;
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+    vm.trace.config.record_aborts = true;
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    var chunk = try util.runNativeForTrace(&vm, gpa, src, &sink);
+    defer chunk.deinit();
+    try testing.expectEqualStrings(s0.buffered(), sink.buffered());
+    try expectRanOnTrace(&vm);
+    try testing.expectEqual(@as(usize, 0), vm.trace.abort_log.items.len);
+    // The global stays an entry snapshot: no trace loads it from a table
+    // behind the `stat ~= _G` guard's `ne`.
+    var guarded = false;
+    for (vm.trace.registry.cache.items) |t| {
+        for (t.code.instrs) |ins| {
+            if (ins.op == .ne) guarded = true;
+        }
+    }
+    try testing.expect(guarded);
 }

@@ -459,6 +459,10 @@ pub fn objIdentity(h: *const object.GcHeader) ObjIdentity {
     return .{ .id = h.id, .addr = @intFromPtr(h) };
 }
 
+/// A constant-string-key store through table ref `tab` that no guard yet
+/// separates from the globals table (`RecordingSession.alias_stores`).
+pub const AliasStore = struct { key: ObjIdentity, tab: Ref };
+
 /// `konst_map`'s key: the pool identity plus, for a heap constant, its
 /// `GcHeader.id` (same reasoning as `ObjIdentity`). The optimizer keeps the
 /// plain `konstKey`: tropt runs with no collection inside it.
@@ -1219,10 +1223,11 @@ pub const RecordingSession = struct {
     global_store_keys: std.AutoHashMapUnmanaged(ObjIdentity, void) = .empty,
     /// Constant string keys this recording stored through a table that was
     /// not the globals table when recorded, with no guard that it is not
-    /// (`storeClearOfGlobalSeeds`). A table handle can be `_G` on a later
-    /// run, so a `get_global` of such a name recorded afterwards loads from
-    /// the globals table instead of snapshotting. Reset per recording.
-    alias_store_keys: std.AutoHashMapUnmanaged(ObjIdentity, void) = .empty,
+    /// (`storeClearOfGlobalSeeds`), each with the table's ref. A table
+    /// handle can be `_G` on a later run, so a `get_global` of such a name
+    /// recorded afterwards guards those tables before it snapshots
+    /// (`guardAliasStoresOf`). Reset per recording.
+    alias_stores: std.ArrayListUnmanaged(AliasStore) = .empty,
     /// The `.globals` seed's `slot_load`, once a `set_global` or a routed read
     /// needed the globals table on trace.
     globals_ref: ?Ref = null,
@@ -5016,10 +5021,10 @@ pub const RecordingSession = struct {
     /// sees a handle that IS `_G` at record time. So, before the store:
     ///   * a constant key this recording has snapshotted, or a computed
     ///     string key (any name): guard that the table is not `_G`;
-    ///   * a constant key not snapshotted: no guard, and the key is
-    ///     remembered so a later `get_global` of it loads from the globals
-    ///     table per iteration (`alias_store_keys`), where it reads the
-    ///     store back or forwards it like any other hash load.
+    ///   * a constant key not snapshotted: no guard here, and the key and
+    ///     the table are remembered (`alias_stores`) so a later
+    ///     `get_global` of that name guards the same thing before it
+    ///     snapshots (`guardAliasStoresOf`).
     /// A table built on trace is never `_G`. False after an abort.
     fn storeClearOfGlobalSeeds(self: *RecordingSession, rtab: Ref, vtab: Value, konst_key: ?Value) !bool {
         const gh = self.context.globals_header orelse return true;
@@ -5030,16 +5035,49 @@ pub const RecordingSession = struct {
             if (!isStringKey(k)) return true;
             const id = objIdentity(k.asHeap());
             if (!self.global_seed_keys.contains(id)) {
-                try self.alias_store_keys.put(self.gpa, id, {});
+                for (self.alias_stores.items) |s| {
+                    if (s.tab == rtab and std.meta.eql(s.key, id)) return true;
+                }
+                try self.alias_stores.append(self.gpa, .{ .key = id, .tab = rtab });
                 return true;
             }
         }
+        return self.guardNotGlobals(rtab);
+    }
+
+    /// Guard that table `rtab` is not the globals table. False after an
+    /// abort.
+    fn guardNotGlobals(self: *RecordingSession, rtab: Ref) !bool {
         const rg = (try self.globalsTableRef()) orelse return false;
         // Both operands proven tables, as the other alias guards' are: the
         // native compare needs the kind (the seed slot is untyped).
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rg, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
         try self.guardDistinctTables(rtab, rg);
+        return true;
+    }
+
+    /// The other half of `storeClearOfGlobalSeeds`: global `id` is about to
+    /// be snapshotted, and this recording has stored that name through
+    /// tables it did not guard. Guard them now. A run where one is `_G`
+    /// exits here, behind the store; that is sound because the store
+    /// preceded every read of the name in this recording (else the name
+    /// was snapshotted and the store guarded), so the replay from the
+    /// entry reads nothing the store changed before it repeats the store:
+    /// inline, it is a pure write and lands the same value; sunk, it has
+    /// not run. The snapshot itself is only used behind this guard. The
+    /// entries are dropped: a later store of the name finds it snapshotted.
+    fn guardAliasStoresOf(self: *RecordingSession, id: ObjIdentity) !bool {
+        var i: usize = 0;
+        while (i < self.alias_stores.items.len) {
+            const s = self.alias_stores.items[i];
+            if (!std.meta.eql(s.key, id)) {
+                i += 1;
+                continue;
+            }
+            if (!try self.guardNotGlobals(s.tab)) return false;
+            _ = self.alias_stores.orderedRemove(i);
+        }
         return true;
     }
 
@@ -10461,8 +10499,9 @@ pub const RecordingSession = struct {
             if (!name.isHeap()) return self.abort(.bad_type);
             const id = objIdentity(name.asHeap());
             const scalar = resolved.isInt() or resolved.isFloat() or resolved.isBool();
-            if (self.global_store_keys.contains(id) or self.alias_store_keys.contains(id) or (self.route_global_reads and scalar))
+            if (self.global_store_keys.contains(id) or (self.route_global_reads and scalar))
                 return self.recGlobalLoad(regs, dest, name);
+            if (!try self.guardAliasStoresOf(id)) return;
             try self.global_seed_keys.put(self.gpa, id, {});
         }
         // Doc 43 §3.2 (P0b): a global snapshot cannot coexist with a store
@@ -11495,7 +11534,7 @@ pub const RecordingSession = struct {
         self.snapshot_read_cells.deinit(gpa);
         self.global_seed_keys.deinit(gpa);
         self.global_store_keys.deinit(gpa);
-        self.alias_store_keys.deinit(gpa);
+        self.alias_stores.deinit(gpa);
         self.instrs.deinit(gpa);
         self.consts.deinit(gpa);
         self.entry_slots.deinit(gpa);
@@ -11577,7 +11616,7 @@ pub const RecordingSession = struct {
         self.snapshot_read_cells.clearRetainingCapacity();
         self.global_seed_keys.clearRetainingCapacity();
         self.global_store_keys.clearRetainingCapacity();
-        self.alias_store_keys.clearRetainingCapacity();
+        self.alias_stores.clearRetainingCapacity();
         self.globals_ref = null;
         self.string_mt_ref = null;
         self.route_global_reads = false; // doc 81 §7: arm() seeds the anchor memo after reset

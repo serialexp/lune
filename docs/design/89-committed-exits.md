@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; its confirmation of those is owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a confirmation of that is owed)
 
 ## Implementation status
 
@@ -1128,7 +1128,8 @@ its old contract, so no trace ever mixes the two.
     reviewed it (§12 round 20 and its confirmation; both CHANGES
     REQUESTED, fixed, the second time for recorder bugs that predate
     §6.16; four confirmation passes, the last with Claude approving
-    and Codex finding three more in the globals routing, fixed).
+    and Codex finding three more in the globals routing, fixed; a
+    fifth with no wrong result and one coverage regression, fixed).
     A confirmation of that last fix is owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
@@ -4637,3 +4638,30 @@ records" (output on ten legs, plus a trace holding an `hload` after
 its `sgmatch`). Dropping either `raw`, or the forwarder's skip, fails
 its test. `just test` green, hashgate 216/216 Release and Debug,
 board-r29.tsv against board-r28.tsv: no trace row moved.
+
+### Round 20, fifth confirmation (2026-12-13, 71b3e16): Claude APPROVE, Codex CHANGES REQUESTED (coverage only)
+
+Both found no wrong result: Codex's 16 probes and Claude's hand probes
+and fuzz match tier 0 in every mode, Codex's two reverted-fix findings
+included. What Codex still requested is coverage:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| C6 | Medium | c2eab50 routed a `get_global` to a per-iteration hash load once the recording had stored a same-named field (`stat.type = i` then `type(i)`). That load is a heap read: it sank the next store and `next(stat)` aborted `store_after_load`, 0 of 3000 iterations native where renaming the field gave 2943 | The read guards instead of routing: `alias_stores` keeps each unguarded store's key and table ref, and the `get_global` that snapshots the name emits `handle ~= _G` for them first (`guardAliasStoresOf`). The global stays an entry snapshot. The exit sits behind the store, which is sound because the store preceded every read of the name in the recording (argument at the function). 2943 of 3000 native |
+| C7 | Medium | A fused or hopped store that reaches a table that IS `_G` when recorded takes the coarse `globalsStoreBars` rule since 4bb94f3, so a read of any other global aborts | Not built; TODO.md. The plain `_G.X = i` handle has had that rule since doc 43, and the fused and hopped forms were wrong without it; a per-name rule for constant keys is the improvement for all three |
+| C8 | Low | A raw global store or routed load recorded with no metatable on `_G` keeps the "no metatable" `guard_table`, so `setmetatable(_G, ...)` afterwards fails every entry (also Claude; older than these commits) | Not built; TODO.md, with the general half (a trace whose entry guard always fails is never retired) |
+| C9 | Low | The coverage test asserted tier 1a execution only | `expectRanOnTrace` asserts a native entry on x64; the hash-load test reads a plain field now that the global is no longer a load |
+| — | Nit | `one_shot_record`'s comment (Claude): the rule is any store ahead of `sgm_setpos` in the IR | Corrected |
+
+Tests: "doc 81 §7: a field named like a global the loop reads keeps the
+loop on trace" (ten legs, no recording abort, a native entry). Dropping
+the read-side guard fails the store-then-read programs of the earlier
+`_G` test; routing instead of guarding fails the new one. All 231
+reviewer and session probe programs print tier 0's output in the four
+modes. `just test` green (one earlier run failed in
+`pty_foreground_test` REQ-52.3, a known load flake, TODO.md), hashgate
+216/216 Release and Debug. Board: board-r30.tsv against board-r29.tsv
+no trace row moved; against board-r25.tsv (before any recorder fix)
+geomean +0.026%, pairs_hash +0.50%, str_long_keys +0.40%, str_gmatch
++0.14%. `offsets_x64.inc` moved 8 bytes with the recorder field
+(`TRACE_FAST_BLOCK` 14244 and 11524).
