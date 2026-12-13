@@ -1566,10 +1566,12 @@ pub const TraceState = struct {
     /// peel (`AbortReason.link_peel`). The retry records with
     /// `no_link_peel` and closes the plain `.link` at the inner loop's
     /// `for_prep`, from a clean session: a peel is never unwound in place.
-    /// Cancelled without a gate strike and re-armed like `.needs_precise`.
-    /// Grows monotonically (a peel aborts on what the inner body holds,
-    /// which is lexical), bounded by the number of anchors that link into
-    /// an inner loop.
+    /// Cancelled without a gate strike; the exit that started the recording
+    /// starts the retry when it fires again. Grows monotonically and holds
+    /// for every later recording at the anchor, whatever aborted the peel
+    /// (a raise or an allocation limit included: the cost is the peel's
+    /// type promotion, never a result). Bounded by the number of anchors
+    /// that link into an inner loop.
     link_peel_memo: AnchorMap(void) = .empty,
     /// Doc 45 D2 (deterministic re-recording): anchors whose recording met a
     /// bytecode that needs per-instruction precise deopt (`new_table` today).
@@ -5023,8 +5025,8 @@ pub const TraceState = struct {
         self.assertTraceBitsInSync();
     }
     /// Kill the in-flight recording with `RecordingSession.cancel` semantics:
-    /// no peel rewind into a `.link` close (doc 61 §7.1 item 2). Otherwise the
-    /// same bookkeeping as `abort`.
+    /// a pending link peel is not blamed (doc 61 §7.1 item 2), so the reason
+    /// stays the caller's. Otherwise the same bookkeeping as `abort`.
     pub fn cancelRecording(self: *TraceState, reason: AbortReason) void {
         self.rec.cancel(reason);
         self.syncRecordingBit();
@@ -5080,14 +5082,16 @@ pub const TraceState = struct {
         // ungated infinite retry.
         // Doc 47 increment A: an abort inside a link peel is no evidence
         // against the anchor either: the same state closes a plain `.link`
-        // without the peel. Memoize and re-arm as `.needs_precise` does; a
-        // second `.link_peel` at a memoized anchor (a starter that bypassed
+        // without the peel. Memoize and return before the gate. No counter
+        // is rewound: only continuation and exit-side recordings peel, and
+        // those start when their exit fires again (`maybeArmContinuation`,
+        // the exit's request count), never from a hotness counter. A second
+        // `.link_peel` at a memoized anchor (a starter that bypassed
         // `startRecording`'s seed) takes the ordinary strike, never a
         // livelock.
         if (reason == .link_peel) {
             if (self.link_peel_memo.getOrPut(self.gpa, notice.anchor)) |gop| {
                 if (!gop.found_existing) {
-                    self.rearmUnpenalized(notice.anchor);
                     self.dbg("link-peel retry: anchor pc={d}", .{notice.anchor.pc});
                     return;
                 }
