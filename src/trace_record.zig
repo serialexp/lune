@@ -30,24 +30,32 @@ pub const EntryPatchState = enum {
 };
 
 /// One wanted exit's bounds on reaching a child (doc 89 §6.15 item 4 and
-/// review round 18), each capped at `tryside`. Five bits a count
-/// (`Config.tryside` is a `u5`) keep it at two bytes an exit: at three,
+/// review round 18), each capped at `tryside`. Four bits a count
+/// (`Config.tryside` is a `u4`) keep it at two bytes an exit: at three,
 /// repack ran 0.14% more instructions.
 pub const ExitSideBudget = packed struct(u16) {
     /// Firings the exit side was offered that bound no child.
-    attempts: u5 = 0,
+    attempts: u4 = 0,
     /// Recordings the exit requested.
-    requests: u5 = 0,
+    requests: u4 = 0,
     /// Nonzero while a retry is owed: a recording the exit requested ended
     /// `.link_peel` (`trace_link.oweExitSideRetry`), so its next request
     /// arms uncounted and the exit does not give up before it. The value
     /// is the refused arms the owed retry still outlives: `tryside` when
-    /// owed, one less per refusal, and at zero the limits apply again.
-    retry_left: u5 = 0,
-    _: u1 = 0,
+    /// owed, one less per refusal, and at zero nothing is owed any more.
+    retry_refusals: u4 = 0,
+    /// While a retry is owed, the firings it still keeps from giving the
+    /// exit up (a firing at the attempt or firing limit): `tryside` when
+    /// owed, one less per such firing; the one after them gives up.
+    retry_firings: u4 = 0,
 
     pub fn retryOwed(self: ExitSideBudget) bool {
-        return self.retry_left != 0;
+        return self.retry_refusals != 0;
+    }
+
+    pub fn dropRetry(self: *ExitSideBudget) void {
+        self.retry_refusals = 0;
+        self.retry_firings = 0;
     }
 };
 
