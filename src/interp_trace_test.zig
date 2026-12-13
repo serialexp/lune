@@ -8417,7 +8417,9 @@ test "doc 44 D4: a prefix before a forwarded call's results, and a forwarded win
 /// own bytecode: such a guard would exit through the bytecode's boundary
 /// record and tier 0 would run the effect again. At least one precise trace
 /// holding a `tset` was recorded, so the check saw the shape it is for (the
-/// stress legs are not held to that: they do not record every such loop).
+/// stress legs are not held to that: a collection frees `table.pack`'s key
+/// string, the recorder cannot fold it, and the pack loops are not recorded).
+/// It reads the `guard_*` ops, which is every exit a pin can emit.
 fn expectNoGuardAfterOwnEffect(vm: *Vm, mode: TraceMode) !void {
     if (mode == .off) return;
     var stores: usize = 0;
@@ -8445,35 +8447,79 @@ fn expectNoGuardAfterOwnEffect(vm: *Vm, mode: TraceMode) !void {
     if (!vm.heap.gc_stress) try testing.expect(stores > 0);
 }
 
+/// `mark()` for the test below: each call notes `precise_resumes`, so the
+/// test can tell which stretch of the program an exit fired in.
+const PackMarks = struct {
+    var at: [4]u64 = undefined;
+    var n: usize = 0;
+
+    fn call(ctx: *anyopaque, _: []const Value) anyerror!Value {
+        const v: *Vm = @ptrCast(@alignCast(ctx));
+        if (n < at.len) at[n] = v.trace.precise_resumes;
+        n += 1;
+        return Value.nil();
+    }
+
+    fn install(vm: *Vm) anyerror!void {
+        n = 0;
+        const native = try vm.heap.newNative(&call, "mark");
+        try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("mark"), Value.heap(&native.header));
+    }
+
+    /// The pins' own exits fired: between each pair of marks the program
+    /// only enters the compiled pack loop with an argument its pin refuses,
+    /// and a refusal leaves through the bytecode's record. Tier 1a runs
+    /// both pins in the body. A native page checks a closure's proto at its
+    /// entry, before the body, so only the table's pin is held to it there.
+    fn inspect(vm: *Vm, mode: TraceMode) anyerror!void {
+        try expectNoGuardAfterOwnEffect(vm, mode);
+        try testing.expectEqual(at.len, n);
+        if (vm.heap.gc_stress) return;
+        const tier1a = mode == .record_execute or mode == .record_execute_noopt;
+        const native = mode == .record_execute_native and @import("nativegen.zig").is_x64_linux;
+        if (tier1a) try testing.expect(at[1] > at[0]);
+        if (tier1a or native) try testing.expect(at[3] > at[2]);
+    }
+};
+
 test "doc 89 §6.17 P0: table.pack pins its arguments before the tnew, so a failing pin replays no allocation and object ids stay tier 0's" {
     // `x` is loop-invariant and first used by the pack, so its guard (the
-    // closure's proto, the table's metatable state) is the pin's own. The
-    // short calls enter the compiled trace with another closure, another
-    // metatable state: the pin fails on the first iteration and tier 0 runs
-    // the `table.pack`. With the `tnew` ahead of the pin each such entry
-    // left one table behind, and every later id was one higher: `m1` came
-    // out 10 or more ids late on the executing legs. A stress leg
-    // collects the pack's key string `"n"` between calls, and each
-    // re-interning takes an id, on every mode alike.
+    // closure's proto in `packf`, the table's metatable state in `packt`)
+    // is the pin's own. The short calls enter the compiled loop with
+    // another closure, another metatable state: the pin fails and tier 0
+    // runs the `table.pack`. With the `tnew` ahead of the pin each such
+    // exit left one table behind and every later id was one higher, so `m1`
+    // came out late on the executing legs. A stress leg collects the pack's
+    // key string `"n"` between calls, and each re-interning takes an id, on
+    // every mode alike.
     try util.expectProgramByGc(
         \\local function id(t) return tonumber(string.sub(tostring(t), 8)) end
         \\local function f1() end
         \\local function f2() end
         \\local mt = {}
-        \\local function run(n, x)
+        \\local function packf(n, x)
+        \\  local last
+        \\  for i = 1, n do last = table.pack(x) end
+        \\  return last
+        \\end
+        \\local function packt(n, x)
         \\  local last
         \\  for i = 1, n do last = table.pack(x) end
         \\  return last
         \\end
         \\local plain, meta = {}, setmetatable({}, mt)
         \\local m0 = {}
-        \\run(300, f1)
-        \\for k = 1, 5 do run(3, f2) end
-        \\run(300, plain)
-        \\for k = 1, 5 do run(3, meta) end
+        \\packf(300, f1)
+        \\mark()
+        \\for k = 1, 5 do packf(3, f2) end
+        \\mark()
+        \\packt(300, plain)
+        \\mark()
+        \\for k = 1, 5 do packt(3, meta) end
+        \\mark()
         \\local m1 = {}
         \\print(id(m1) - id(m0))
-    , "632\n", "1261\n", .{ .inspect = expectNoGuardAfterOwnEffect });
+    , "632\n", "1261\n", .{ .setup = PackMarks.install, .inspect = PackMarks.inspect });
 }
 
 test "doc 89 §6.17 P0: set_list pins every value before its first tset" {

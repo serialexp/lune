@@ -1057,7 +1057,8 @@ its old contract, so no trace ever mixes the two.
   ran `table.pack` again, and every later object id was one higher than
   tier 0's (shown on tier 1a with a closure argument, on both tiers with
   a metatable change). `pinOperandRun` pins the run first, for both
-  recorders. Two program tests (ids against tier 0; the recorded order),
+  recorders. Two program tests (ids against tier 0, with the closure
+  and the table pin each shown to have fired; the recorded order),
   both failing with the old order restored. `just test`, hashgate
   216/216 on both builds, board instructions unchanged on all 70
   deterministic rows (geomean -0.024%, the two `proc` rows).
