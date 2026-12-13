@@ -1195,7 +1195,11 @@ its old contract, so no trace ever mixes the two.
   bodies until then. The four dispatcher `head_walk_fail` sites
   (interp.zig ~7122, ~7397, ~7697, ~8692) drop their `deopt_mode !=
   .precise` qualifier, so no budget exit is handoff evidence.
-  Designed in §6.17 (2026-12-14, in review), three increments:
+  Designed in §6.17 (2026-12-14, in review), a fix and three
+  increments:
+  - [ ] P0, a precise bug: `table.pack` pins its arguments after the
+    `tnew`, so a pin's exit replays the allocation and shifts every
+    later object id; pins first, in `recTablePack` and `recSetList`.
   - [ ] P1, one record store and one restore: precise recordings build
     sparse records in `exit_snapshots`; tier 1a restores them with
     `materializeExitRecord`, native with the trampoline and
@@ -1209,8 +1213,8 @@ its old contract, so no trace ever mixes the two.
     committed outcomes; exclusions renamed, not lifted; no loop exit
     newly merged.
   - [ ] P3, one entry rule: lazy `guard_gc` with a guard before host
-    calls, no forced loads, the own-effect exemptions (post records,
-    re-execution-exact bytecodes), the four `head_walk_fail`
+    calls, no forced loads, one own-effect rule (post records and
+    raise-only exits outside it), the four `head_walk_fail`
     qualifiers.
   - [ ] Lift (after P3, measured alone): merging the pre-effect exits
     of an effect loop, by instruction index.
@@ -3850,10 +3854,24 @@ natively.
 modes already agree on which ops exit. What differs is the record, who
 restores it, and what the consumers allow.
 
-**Design.** Three increments (revised 2026-12-14 after round 22: the
-first draft had five, and split the record store from its native
-restore, which cannot stand alone). Each deletes the precise half of
-some rows of the table; none adds a second copy of anything.
+**Design.** A bug fix, then three increments (revised 2026-12-14 after
+round 22: the first draft had five, and split the record store from
+its native restore, which cannot stand alone). Each increment deletes
+the precise half of some rows of the table; none adds a second copy of
+anything.
+
+P0. **A bug precise has today** (found in round 22; fixed first, on its
+    own). `recTablePack` emits `tnew` and then pins each argument
+    (`pinAnyValRef`, a type guard on a slot not yet loaded). Such a
+    guard exits through the bytecode's boundary record, tier 0 runs
+    `table.pack` again, and the abandoned table has taken an object id
+    that `tostring` shows: every later id in the program is one higher
+    than tier 0's. The fix is the rule ordinary recordings already
+    keep (`own_effect`, guards first): the pins are emitted before the
+    `tnew`. `recSetList` has the same order (pins between its `tset`s);
+    replay is exact there (same keys and values into a bound table, no
+    allocation), and it takes the same reorder so that P3's rule needs
+    no exemption for it.
 
 P1. **One record store, one restore.** Records and the code that
     restores them are one contract (a sparse record is complete only
@@ -3882,7 +3900,14 @@ P1. **One record store, one restore.** Records and the code that
     - *Coherent for host ops.* `addCoherent` records go into the same
       builder, and `validateSparse` admits a coherent record with an
       empty vector; `hostPlacementValid` keeps deciding where one may
-      sit.
+      sit. `recHostCall` commits the boundary record `S_B` for
+      `guard_native` (`commitExitSnap`, as any exit site), and names
+      `C_B` for `call_host` and `C_B+1` for `guard_host_epoch` and the
+      `host_result`s through the override `cur_snap` is today (a
+      record `emit` stamps in place of the boundary's, set and cleared
+      by `recHostCall` and `pending_host`). `HostCallSite.preflush_snap`
+      goes: `guard_native.snap` is the preflush record, and
+      `hostRunLen` checks the op order alone.
     - *Mandatory.* The fail-soft paths of an ordinary recording are
       hard for a precise one, at the point the record is refused:
       `exit_snap_exhausted`, `exit_ord_overflow`, an inlined frame and
@@ -3894,10 +3919,17 @@ P1. **One record store, one restore.** Records and the code that
       then). Precise records such a proto today, so a precise boundary
       needs no liveness row: the record names every `.def` slot, as
       `commitExitSnap` already does for a non-maskable proto.
+      `exitBoundary`'s two other bails cannot occur (a precise
+      recording never inlines, so the frame and the register count are
+      the anchor's; `pc == 0` is a synthetic test drive), and are
+      asserted.
 
     *Tier 1a.* The precise tail and the host preflush call
-    `materializeExitRecord`. No sunk store exists, so only slots are
-    written. `.input` slots are current in `regs`: tier 1a writes the
+    `materializeExitRecord`. No sunk store exists, and the function
+    does not look for one: its scan of the instructions after the site
+    is skipped for a trace finalize found no sunk store in (a per-trace
+    fact), so a preflush costs its record's slots, not the body's
+    length per call. `.input` slots are current in `regs`: tier 1a writes the
     window at `.loop`, at the preflush and in `call_host`, and
     `host_result` reads it back.
 
@@ -3917,34 +3949,71 @@ P1. **One record store, one restore.** Records and the code that
       today), and the tail reports the raise.
     - *coherent*: a coherent record restores nothing, not even carried
       homes. Its window was made current by the preflush and then
-      written by the callback.
-    - *the host preflush* (`guard_native` on a pass) is the restore of
-      `S_B` run resumably: the trampoline's register save, `restoreExit`
-      over `S_B`'s descriptor, the registers back, and on into
-      `call_host`. It writes `S_B`'s rows and the carried-home rows, so
-      every slot tier 0 may read at `B` is in the window before the
-      callback can read it, collect, or fail. A slot dead at `B` is not
-      written, and the frame is masked there (doc 61's contract, the
-      one every committed exit has).
+      written by the callback. `carriedHomeRow` answers false for a
+      coherent record, so the in-place update gate, the descriptor and
+      the adapters still agree.
+    - *the host preflush* (`guard_native` on a pass) applies `S_B`'s
+      rows and carries on into `call_host`. It writes the record's
+      slots and the carried-home rows, so every slot tier 0 may read
+      at `B` is in the window before the callback can read it,
+      collect, or fail. A slot dead at `B` is not written, and the
+      frame is masked there (doc 61's contract, the one every
+      committed exit has). The exit trampoline cannot be reused as it
+      is (it is entered by a jump, assumes no return address, and ends
+      in `shared_exit`), and `restoreExit` is an exit (it reads
+      `result.exit_instr`, counts `fired`, writes `snapshot_id`, zeroes
+      `runtime_error`). So: a second trampoline entry that is called
+      and returns, saving and restoring the caller-saved registers
+      around the call; and the row-applying core of `restoreExit`
+      split out, taking the descriptor entry as an argument and
+      writing nothing but the window. A preflush stamps no exit
+      reason, no `completed`, no ledger row and no `fired` count: it
+      is not an exit, and `restores` in `--jit-stats` does not count
+      it.
     The restore machinery that keys on `deopt_mode == .committed`
-    (`build`'s assert, `committedExit`, `extendCommittedLiveness`,
-    `extendExitSideLiveness`'s skip, the in-place update gate,
-    nativegen.zig ~238 and ~3695) reads one predicate,
+    (`build`'s assert and its call at nativegen.zig ~310,
+    `committedExit`, `extendCommittedLiveness`, the in-place update
+    gate and `firstExit` (nativegen_alloc.zig ~2841), the stub choice
+    at nativegen.zig ~3490, and ~238, ~3695) reads one predicate,
     `TraceCode.restoresRecords()`: committed or precise in this
-    increment, the mode test again after P2. For a precise trace "this
-    exit restores its record" is `snap != 0`, not `exitWork > 0`
-    (below, P2). The pre-effect branch exit of a one-shot precise page
-    keeps its staged slot (`isPrecisePreEffectBranchExit`, reading
-    `exit_snapshots`).
+    increment, the mode test again after P2. The exclusions stay on
+    the mode (P2 renames them); the two that test
+    `exit_snapshots.len` and would flip now that a precise trace has
+    records (`nativegen_exitloc` ~37, `nativegen_factbuild` ~139: no
+    exit-location map, no exit lists) take the mode test explicitly.
+    For a precise trace "this exit restores its record" is `snap != 0`
+    minus one set, not `exitWork > 0` (below, P2). The set is the
+    pre-effect branch exits of a one-shot precise trace
+    (`isPrecisePreEffectBranchExit`): it moves to `trace_exit_attach`
+    as the one classifier (reading `exit_snapshots`), `committedExit`
+    and the descriptor exclude it, and the page keeps its staged slot
+    and `deopt_exit` for it. Tier 1a keeps restoring that record until
+    P2, as it does today.
 
-    Expected: outputs identical; the counter block identical apart
-    from the snapshot sizes; a page over the old store budget now
-    compiles (counted).
+    Expected: outputs identical. The counter block identical apart
+    from the snapshot sizes and the `committed native:` and `hot
+    committed exit` lines of `--jit-stats`, which now count precise
+    pages' descriptors and restores. A page over the old store budget
+    compiles (counted), and the D6 slab-permutation shape, refused by
+    the materializer, is restored through the descriptor's
+    `slab_moves`.
 P2. **One mode.** Finalize gives a precise recording `deopt_mode =
     .committed` and sets `TraceCode.inline_effects`: recorded with
     effects in guest order, so no sunk stores, and an exit after an
     effect is on its own record. `precise` leaves `DeoptMode`.
-    `--jit-no-committed-exits` does not apply to such a trace. The
+    `--jit-no-committed-exits` does not apply to such a trace, and
+    commit is mandatory for it: a refusal is a recording abort, never
+    a fall back to entry replay (`settleCommitted` clearing every
+    `snap` would replay inline effects). `commitVerdict`'s own-effect
+    rule does not run for it in this increment (P3 brings the rule
+    such a recording obeys); `validateSparse` and the mandatory-record
+    check do. The wire format takes one bump for the section, at P1
+    (`TraceCode.snapshots` leaves the schema) and again here:
+    `DeoptMode.precise`, `ExitReason.precise_resume`/`precise_error`
+    and `LedgerKind.precise_deopt`/`precise_error` are retired, their
+    numbers not reused, a file of an older version is refused by the
+    version check as any is, and `viz/src/gen/generated.ts` is
+    regenerated. The
     executor reports `.committed` for `.precise_resume` and the raise
     outcome for `.precise_error`; the `.precise_deopt` and
     `.precise_error` ledger rows become the committed row and its raise
@@ -3966,14 +4035,24 @@ P2. **One mode.** Finalize gives a precise recording `deopt_mode =
       `call_host`'s ordinal, and `guard_native` is neutral yet its
       record is the preflush's, so the rule would merge exits a call
       precedes. A one-shot `inline_effects` trace merges exactly
-      today's set (`isPrecisePreEffectBranchExit`: a branch guard at
-      the entry pc with no effect and no string allocation before it),
-      which keeps sibling handoff; R2's merge-all and R3 do not run
-      for it. Merging the pre-effect exits of an effect loop is a
+      P1's set (a branch guard at the entry pc with no effect and no
+      string allocation before it): finalize clears those exits'
+      `snap`, on both tiers. Native is unchanged by that (the staged
+      slot and `deopt_exit` it has today), and `arm`'s
+      `sibling_handoff` rule for such a parent becomes "the exit names
+      no record". Tier 1a changes: it restores these records and
+      reports `.precise_resume` today, and reports `.normal` at the
+      entry pc after, the head exit path native takes (which may ask
+      for a sibling recording). That is the one behaviour change of
+      P2, on the `--trace` leg only, and the two tiers agreeing is the
+      reason for it. R2's merge-all and R3 do not run for the trace.
+      Merging the pre-effect exits of an effect loop is a
       later lift: it turns restores into anchor exits, which moves
       counters and opens the anchor-entry consumers, so it is measured
       alone, with a rule by instruction index.
-    - *Failures.* `strFailure`'s mode test becomes `inline_effects`.
+    - *Failures.* `strFailure`'s mode test becomes `inline_effects`,
+      and so does native's choice of the raise stub (nativegen.zig
+      ~3441).
       An ordinary trace keeps discard-and-replay for a failed helper
       (tier 0 retries the bytecode and raises there), and glue and
       commit-refused traces have no record to raise at.
@@ -4006,8 +4085,9 @@ P2. **One mode.** Finalize gives a precise recording `deopt_mode =
     finds `rec.precise`, the outcome and reason names that were not
     part of the mode, and nothing else.
 
-    Expected: outputs and the counter block identical apart from the
-    census line and the renamed outcomes.
+    Expected: outputs identical; the counter block identical apart
+    from the census line, the renamed outcomes, and on tier 1a the
+    one-shot pre-effect exits above.
 P3. **The recorder's two entry rules become one.** Three changes,
     landed separately, each measured on the precise rows.
     - *`guard_gc`*: a precise recording takes the lazy guard, and
@@ -4022,22 +4102,28 @@ P3. **The recorder's two entry rules become one.** Three changes,
       sparse record does not need them. A load nothing reads is
       already kind `.none` natively, so what changes is the φ set, the
       fingerprint and which sibling a precise anchor records.
-    - *Own effects*: `own_effect` is not "an effect of the exit's own
-      bytecode precedes it" but that with two exemptions. (a) The
-      record resumes past the bytecode (`post`); the bytecode's own
-      stores then apply at it (`appliesAtExit` takes the exit's own
-      ordinal for a `post` record). `call_host`'s epoch guard is the
-      first user, through `C_B+1`. (b) The bytecode is
-      re-execution-exact: running it again from the boundary record,
-      after the effects that preceded the exit, gives tier 0's result.
-      That is what today's precise shapes with a mid-bytecode exit rely
-      on, each with its own argument: `table.pack` and the gmatch and
-      codes state builders (a `tnew`, then `tset`s into that table: the
-      abandoned table is unreachable), and the codes step's two `tset`s
-      (the first is repeated with the same key and value). The list is
-      a table by recorder site, and `ownEffectCensus` runs for
-      `inline_effects` recordings against it. A recording outside both
-      exemptions aborts.
+    - *Own effects*: one rule for every recording. An exit that
+      resumes at its bytecode's boundary may not follow an effect of
+      that bytecode (`own_effect`, as today). Two kinds of exit are
+      outside it. (a) One whose record resumes past the bytecode
+      (`post`); the bytecode's own stores then apply at it
+      (`appliesAtExit` takes the exit's own ordinal for a `post`
+      record). `call_host`'s epoch guard and the `host_result`s are
+      the first users, through `C_B+1`. (b) One that only raises: the
+      failure of an effect op itself (`tset`, `tnew`, `call_host`'s
+      status, a string helper in an `inline_effects` trace). Nothing
+      is run again, and the effects before it are the ones tier 0 had
+      made when it raised. That covers every precise shape with two
+      effects in one bytecode: the `tnew` and `tset`s of `table.pack`
+      and of the gmatch and codes state builders, `set_list`'s
+      `tset`s, and the codes step's two (`scodes_step` advances
+      nothing; the first `tset` moves the cursor, and the second can
+      only raise, so the bytecode is never run again against the
+      moved cursor). There is no "re-execution-exact" exemption (the
+      second draft had one: replay is not exact when an abandoned
+      allocation has taken an object id, P0). `ownEffectCensus` and
+      `assertGuardsFirst` run for `inline_effects` recordings, and a
+      recording that breaks the rule aborts.
     - The four `head_walk_fail` qualifiers (interp.zig, the head
       burst, `pending_descent_fail`, the quiet lane, the full path)
       drop their mode test: an exit that restored a record is never
@@ -4080,16 +4166,24 @@ instructions per host call before and after on one host-call program
   tbl_ops and a host-call loop (P1).
 - Whether dropping the forced loads changes which traces a precise
   anchor ends up with on the board (P3).
-- How many recordings each own-effect exemption admits, and whether
-  any falls outside both (`ownEffectCensus`, P3).
+- Whether any recorder site besides the two P0 reorders puts a
+  resuming exit after an own effect (`ownEffectCensus` over the test
+  suite and the board, P3; a hit is a recorder fix, not an exemption).
 - Whether any precise recording today holds an exit site the mandatory
   rule aborts (P1 counts the aborts by cause).
 
 **Tests.**
-- P1, records: every existing precise test passes unchanged (doc 45
+- P0: `table.pack(x)` in a loop where `x`'s type changes after the
+  trace is compiled, printing `tostring` of the packed table and of a
+  table made after it: ids equal tier 0's on all ten legs (they differ
+  today); the same for `{x, y}` with a value's type changing.
+- P1, records: every end-to-end precise test passes unchanged (doc 45
   groups in `interp_trace_test`, `interp_hosttrace_test`,
-  `capi_hosttrace_test`, `trace_finalize_test`,
-  `nativegen_lowering_test`, `traceser_test`); a precise candidate
+  `capi_hosttrace_test`); the hand-built fixtures that fill
+  `t.snapshots`, full-window vectors or `preflush_snap`
+  (`nativegen_lowering_test`, `trace_finalize_test`, `trace_snapshot`'s
+  own, `traceser_test`) are ported to sparse records, and the ones
+  that compile without an arena get one; a precise candidate
   with a record-less body exit site is refused; a coherent sparse
   record round-trips and validates only with an empty vector; a
   precise loop in a proto with no liveness table records and matches
@@ -4106,9 +4200,15 @@ instructions per host call before and after on one host-call program
   table) and a string helper OOM, each also as the trace's first
   bytecode (the raise must not become a replay); a one-shot head
   trace with a post-effect exit (the descriptor restore has not
-  served a `.terminal` page before); the D6 slab-permutation shape is
-  still refused; a page that needed more than 1,024 materializer
-  stores compiles.
+  served a `.terminal` page before); `local t = i + 1; host(); i = t`
+  with a coherent exit in iteration 2 or later (the old `i` is in the
+  window, the in-place update refused); a loop that preflushes N times
+  and ends normally leaves no ledger row, exit reason or `restores`
+  count from the preflushes; the D6 slab-permutation shape compiles
+  and matches tier 0 (the existing lowering test expects a refusal and
+  flips); a page that needed more than 1,024 materializer stores
+  compiles; a tier-1a preflush in a long body visits its record's
+  slots only (a counted scan, not a timing).
 - P2: the census shows no `precise`; an `inline_effects` loop is not
   chained into and not armed (the existing exclusion tests, renamed);
   a loop whose first bytecode is a host call runs the call once per
@@ -4116,16 +4216,21 @@ instructions per host call before and after on one host-call program
   loop whose first bytecode is a `tset` applies it once when a later
   exit of that bytecode fires; a one-shot effect head keeps sibling
   handoff on its pre-effect branch and resumes past an effect on its
-  record; a string OOM in an ordinary committed trace, at a merged
-  exit and in a commit-refused trace still replays; receipts strike
-  as before (the gate test); a trace round-trips with the fact; a
-  page-less `inline_effects` trace runs on tier 1a under native.
+  record, with tier 1a and native agreeing on the pre-effect exit's
+  reason, ledger kind and resume pc; a string OOM in an ordinary
+  committed trace, at a merged exit and in a commit-refused trace
+  still replays; receipts strike as before (the gate test); a trace
+  round-trips with the fact, and a file of the previous wire version
+  is refused; an `inline_effects` candidate the verdict refuses aborts
+  the recording; a page-less `inline_effects` trace runs on tier 1a
+  under native.
 - P3: a host call that collects before the first allocating op is
   guarded; a precise anchor without forced loads matches tier 0 on all
   ten legs; an epoch-guard exit resumes past the call with a slot the
-  bytecode rebinds applied once; a `tset` decline inside `table.pack`
-  re-executes the bytecode and matches tier 0; a hand-built recording
-  with an own-effect exit outside both exemptions aborts.
+  bytecode rebinds applied once; a raising `tset` inside `table.pack`,
+  `set_list` and the codes step raises with tier 0's state (the codes
+  cursor advanced once); a hand-built recording with a resuming exit
+  after an own effect aborts.
 - Mutations: dropping the carried-home rows from a precise restore (a
   stale loop counter); a preflush that writes only the record's slots
   (a lost object under collection); `exitWork > 0` as the restore
@@ -5305,3 +5410,17 @@ needs the same guard and the tier-0 claim should except precise traces
 | 10 | Low (Claude) | Restore machinery keyed on `.committed` needs "or precise" for one increment; the raise needs a second page tail; the descriptor restore has not served a `.terminal` page; exclusion sites not named; `assertGuardsFirst` skips precise; "entry guards the body never asked for" overstates the forced loads; the census said 3 of 11 | All taken: `restoresRecords()`, the tail, a one-shot parity test, the sites and a grep acceptance, the assert, the wording, 2 of 9 |
 
 The section went from five increments to three.
+
+Second pass (2c8c250), both CHANGES REQUESTED again.
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| 11 | High (Codex) | `table.pack` replay is not exact: `tnew` precedes the argument pins, and a replayed allocation takes an object id `tostring` shows. In precise today | A bug, fixed first (P0): pins before the `tnew` |
+| 12 | High (both) | The codes step is not re-execution-exact (the first `tset` moves the cursor); its second `tset` raises today and must keep doing so | The exemption is gone. Raise-only exits are outside `own_effect`; resuming ones obey it everywhere |
+| 13 | High (Claude) | `set_list` (pins between `tset`s) was missing from the exemption table: every constructor trace would abort | Reordered with P0; needs no exemption |
+| 14 | High (Claude) | The preflush cannot reuse the trampoline (jump-entered, ends in `shared_exit`) or `restoreExit` (exit bookkeeping) | A called trampoline entry and a row-applying core; a preflush stamps nothing |
+| 15 | High (Claude) | P2 left the verdict path open: `own_effect` would refuse host and `table.pack` traces and `settleCommitted` would fall back to entry replay | Commit is mandatory for `inline_effects`; a refusal aborts; the own-effect rule arrives in P3 |
+| 16 | Medium (both) | The one-shot pre-effect exit: merged on native, restored on tier 1a; P1 and P2 disagreed, and `arm` reads the predicate that clearing `snap` falsifies | One classifier in `trace_exit_attach`; P1 excludes the set from the descriptor; P2 clears `snap` on both tiers, restates `arm`'s rule, and declares the tier-1a change |
+| 17 | Medium (Codex) | `materializeExitRecord` scans the rest of the body for stores on every preflush | Skipped for a trace without sunk stores; a counted test |
+| 18 | Medium (Claude) | P1's counter claim (descriptor lines change); two tests that cannot hold (the D6 shape is restored, not refused; fixtures are ported); the wire format; `preflush_snap`; missing `restoresRecords()` sites and two exclusions that test `exit_snapshots.len`; where host ops get their record index; `carriedHomeRow` at a coherent record; two `exitBoundary` bails | All taken, in the text |
+
