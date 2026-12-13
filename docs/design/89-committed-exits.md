@@ -4824,3 +4824,16 @@ since (`requests` in seven bits, `Config.tryside` a `u7`): repack
 234,342,258, board-r36.tsv against board-r34.tsv geomean -0.001%, `just
 test` and hashgate 216/216 on both builds green. A confirmation by both
 reviewers is owed.
+
+Third confirmation (2026-12-14, b6c060e and f32d6c3): Claude APPROVE
+with three Lows, Codex CHANGES REQUESTED. Both raised the first two.
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| P1 | Medium | An owed retry whose every arm is refused (the resume pc gated for good, or full of misfitting traces) keeps the exit wanted with no bound, materializing on every firing; the Claude probe ran 100,000 firings with no give-up | The latch is a count, `ExitSideBudget.retry_left`: `tryside` when owed, one less per refused arm, and at zero the limits apply again. The budget stays a `u16` (three five-bit counts, `Config.tryside` a `u5`). The hand-driven test walks `tryside` refused firings and the give-up after them |
+| P2 | Low | The entry-replay clause in `routeExitSide` was unpinned: dropping it passed the suite | "doc 47 A: an entry-replay exit owed a link-peel retry outlives its firing count until the retry arms"; that mutant fails it now |
+| P3 | Low | The retry is consumed when it arms, not when the recording starts, so an arm dropped before it starts (an exec that unwinds, the gate re-check, OOM) loses it | Left as is: an ordinary counted request is spent the same way at its arm, and the window is one resumed instruction |
+
+`just test` green, hashgate 216/216 on both builds, board-r37.tsv against
+board-r36.tsv geomean -0.015% with only the process rows moving. A fourth
+confirmation is owed.
