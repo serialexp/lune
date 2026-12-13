@@ -3921,7 +3921,11 @@ P1. **One record store, one restore.** Records and the code that
       gives up on a large proto, and `exitBoundary` opens no boundary
       then). Precise records such a proto today, so a precise boundary
       needs no liveness row: the record names every `.def` slot, as
-      `commitExitSnap` already does for a non-maskable proto.
+      `commitExitSnap` already does for a non-maskable proto. The
+      check's domain is every `isExitSiteOp` instruction with an
+      ordinal (today: `requiresPreciseSnapshot` ops after the eager
+      `guard_gc`), and it runs before P2's one-shot merge clears a
+      name.
       `exitBoundary`'s two other bails cannot occur (a precise
       recording never inlines, so the frame and the register count are
       the anchor's; `pc == 0` is a synthetic test drive), and are
@@ -4065,6 +4069,21 @@ P2. **One mode.** Finalize gives a precise recording `deopt_mode =
       An ordinary trace keeps discard-and-replay for a failed helper
       (tier 0 retries the bytecode and raises there), and glue and
       commit-refused traces have no record to raise at.
+    - *Dispatcher arms.* The four precise consumers (interp.zig: the
+      head burst ~7197, the pushed descent ~7474, the quiet lane
+      ~7689, the full path ~8741) are keyed on the retired reasons and
+      rows. They stay, as the `inline_effects` branch of the
+      `.committed` reason and row and of the raise form, tested before
+      the ordinary committed arm, with their receipt, their
+      "`resume_pc` is the entry pc, so `.next_candidate`" rule and the
+      host-blacklist and lane-evict hooks. `consumeCommittedExit` is
+      never reached for such a trace, and the ordinary arm's assert
+      that no one-shot trace restores a record (~8846) becomes "a
+      one-shot trace that does is `inline_effects`". The raise form is
+      a reason and a row kind of its own under a mode-neutral name
+      (`ExitReason.raise`, `LedgerKind.raise`, new numbers in the
+      second wire bump); `runtime_error` alone never tells a raise
+      from a resume.
     - *Receipts* (R5). A record restored out of an `inline_effects`
       trace keeps the receipt it has today (`onSideExitReceipt`,
       striking), asks for no exit-side child and no side trace, and
@@ -4106,7 +4125,10 @@ P3. **The recorder's two entry rules become one.** Three changes,
       `call_host`); the `aux == 0` case then exists only with host
       sites (Phase 7, D8). Finalize's demand for a `guard_gc` in every
       precise trace relaxes to the ordinary one: exactly when the
-      trace allocates or holds a host site.
+      trace allocates or holds a host site. A precise trace with
+      neither loses the exit its `aux == 0` guard takes every
+      iteration under `gc_stress`, as ordinary traces have none: a
+      counter change on the stress legs, on both tiers at once.
       D8's proof leans on `assertGuardsFirst`, which skips precise
       today: it runs for an `inline_effects` recording too, asserting
       the guard precedes every effect and allocation of its own
@@ -4125,15 +4147,17 @@ P3. **The recorder's two entry rules become one.** Three changes,
       the first users, through `C_B+1`; until Phase 10 no
       `inline_effects` trace has a sunk store and `C_B+1` restores
       nothing, so the `appliesAtExit` half has nothing to apply and
-      its test waits for Phase 10. (b) One that only raises: a
-      non-`.ok` status of `tnew`, `tclone`, `tset` or `call_host`.
+      its test waits for Phase 10. (b) The exit of an op whose every
+      failing status raises: `tnew`, `tclone`, `tset`, `call_host`.
       Nothing is run again, and the effects before it are the ones
-      tier 0 had made when it raised. A decline resumes and is under
-      the rule: `tinsert`, `tremove`, `tmove` and `tsort`'s
-      `.decline`, `tfreeze` and `tsetmt`'s tier-1a failure, a string
-      helper's zero word (`string.char` out of range resumes so that
-      tier 0 raises the catchable error), and a helper's allocation
-      failure too unless no effect of its bytecode precedes it. Tier
+      tier 0 had made when it raised. The exemption is by op, because
+      the rule and its census see ops, not statuses: an op with any
+      resuming status is under the rule for all of them, its
+      allocation failure's raise included. Those are `tinsert`,
+      `tremove`, `tmove` and `tsort` (`.decline`), `tfreeze` and
+      `tsetmt` (tier 1a's failure), and the string helpers and
+      `sencode` (the zero word: `string.char` out of range resumes so
+      that tier 0 raises the catchable error). Tier
       1a's heapless and non-table fall-outs of `tnew`, `tset` and
       `tclone` resume as well and are asserted unreachable after an
       own effect. No recorder site breaks the rule once P0 has landed:
@@ -4143,11 +4167,14 @@ P3. **The recorder's two entry rules become one.** Three changes,
       `tset`s of `table.pack` and of the gmatch and codes state
       builders, `set_list`'s `tset`s, and the codes step's two, which
       are in-bounds value-lane stores behind `guard_bounds` and cannot
-      fail at all). One known gap in raise parity is older than this
-      section and stays in TODO.md: a constructor's `tnew` may
-      pre-size its array (the `set_list` hint), so an allocation
-      failure there raises at `new_table` where tier 0's raises at
-      `set_list`. There is no "re-execution-exact" exemption (the
+      fail at all). What a raise leaves behind under a failing
+      allocator is not claimed equal to tier 0's, and two gaps older
+      than this section stay in TODO.md: a constructor's `tnew` may
+      pre-size its array (the `set_list` hint), raising at `new_table`
+      where tier 0 raises at `set_list`; and a traced `set_list`
+      stores value by value, so a widening that fails on the second
+      store leaves the first in place, where tier 0 allocates for the
+      run before writing any. There is no "re-execution-exact" exemption (the
       second draft had one: replay is not exact when an abandoned
       allocation has taken an object id, P0). `ownEffectCensus` and
       `assertGuardsFirst` run for `inline_effects` recordings, and a
@@ -4205,7 +4232,10 @@ instructions per host call before and after on one host-call program
 
 **Tests.**
 - P0: `table.pack(x)` in a loop where `x`'s type changes after the
-  trace is compiled and nothing earlier in the iteration guards `x`,
+  trace is compiled and nothing earlier in the iteration guards `x`
+  (the type change must reach the pin's own guard, not fail the
+  page's entry check before the `tnew`: the test asserts that exit
+  fired, and fails with the old order restored),
   printing `tostring` of the packed table and of a
   table made after it: ids equal tier 0's on all ten legs (they differ
   today); the same for `{x, y}` with a value's type changing.
@@ -4230,8 +4260,9 @@ instructions per host call before and after on one host-call program
   collects while an object is held only in a carried home; a callback
   that mutates the window and then errors; a raise from each source
   there is (a failing allocator under a `tset` that grows the array or
-  inserts in the hash, a `tnew` OOM, a `call_host` returning an
-  error), each also as the trace's first bytecode (the raise must not
+  inserts in the hash, a `tnew` OOM, a string helper's OOM through its
+  failure word, a `call_host` returning an error), each also as the
+  trace's first bytecode (the raise must not
   become a replay; a frozen table is no such source, its
   `guard_table` resumes and tier 0 raises); a one-shot head
   trace with a post-effect exit (the descriptor restore has not
@@ -4264,7 +4295,9 @@ instructions per host call before and after on one host-call program
   guarded; a precise anchor without forced loads matches tier 0 on all
   ten legs; a precise trace with no allocation and no host site has no
   `guard_gc`; a raising `tset` inside `table.pack` and `set_list` (a
-  failing allocator) raises with tier 0's state; an exit in the
+  failing allocator) raises tier 0's error at tier 0's pc without
+  running the bytecode again (the table's partial contents are not
+  compared, above); an exit in the
   bytecode after a codes step sees the cursor advanced once; a
   `string.char` decline after an effect of an earlier bytecode still
   resumes and tier 0 raises; hand-built recordings with a guard, and
@@ -5486,4 +5519,17 @@ implementable and no other recorder site with P0's shape. Taken:
   constructor raises its array's allocation failure at `new_table`
   (Codex), and whether a host callback can freeze a table the trace
   allocated, whose `tset` carries no writable guard (Claude, unverified).
+
+Fourth pass (c7bdf45). Claude: **APPROVE** (P0 to P3 sound against the
+code, every third-pass item confirmed), with text fixes, taken: rule
+(b)'s exemption is by op, so a resuming op's allocation failure is
+under the rule too; P2 names the four dispatcher arms that consume an
+`inline_effects` trace's exits and the assert that changes; the raise
+form is named (`ExitReason.raise`, `LedgerKind.raise`); the domain of
+the mandatory-record check; the `gc_stress` counter change of the lazy
+guard. Codex: CHANGES REQUESTED on three test items, taken: the P0 test
+must witness the pin's own exit, a string helper's OOM as a first
+bytecode, and `set_list`'s value-by-value stores under a failing
+allocator (a second raise-parity gap, TODO.md; the state a raise leaves
+is no longer claimed equal).
 

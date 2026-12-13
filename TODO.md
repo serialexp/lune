@@ -5020,4 +5020,12 @@ The first two review items are fixed (doc 86 §14); these remain.
       (doc 63) between the allocation and the store can reach and freeze
       that table, the store goes through where tier 0 raises. Whether
       `guard_host_epoch` covers it was not checked.
+- [ ] **A traced `set_list` stores value by value, so a failed widening
+      leaves the earlier values in place** (doc 89 §6.17 round 22,
+      Codex, 2026-12-14). `{1, "x", nil}` traced without a `TnewHint`
+      can fail an allocation while widening on the second `tset`, with
+      the first value already stored; tier 0 (`ArrayPart.storeRun`)
+      allocates for the whole run before writing any. Only a failing
+      allocator shows it, and only to code that catches the error and
+      reads the table.
 
