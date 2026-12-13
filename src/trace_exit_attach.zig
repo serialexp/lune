@@ -791,8 +791,10 @@ pub const CommitRefusal = enum(u8) {
     /// The exit resumes at a multret consumer (until Phase 9).
     multret_consumer,
     /// §6.16 R3: a one-shot trace with an exit after an effect that replay
-    /// from the entry would repeat (`oneShotVerdict`). No ordinary recording
-    /// has one; until one-shot own-record exits are served (R6).
+    /// from the entry would repeat (`oneShotVerdict`). Recorded today only
+    /// by a head that steps a gmatch iterator after another store (its sunk
+    /// `sgm_setpos` is an exit site); until one-shot own-record exits are
+    /// served (R6).
     one_shot_record,
 };
 
@@ -889,16 +891,28 @@ pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefu
 /// apply: no exit restores a record. What must hold instead is that the
 /// replay is exact, which it is when nothing that ran before an exit is
 /// repeated wrongly by tier 0. The registers are written only at the
-/// terminal; a flush store before an exit is either sunk below every guard
-/// or a pure write the replay repeats with the same value; `astore_append`
-/// is overwritten in bounds by the replay (and `exitIsPreEffect` keeps its
-/// exits off the handoff). Every other `.effect`-class op is refused here,
-/// so an inline effect the recorder learns to emit fails closed. O(n).
+/// terminal. Two rules, both fail closed:
+///   * an exit site after an `.effect`-class op other than `astore_append`
+///     is refused (the replay overwrites an append in bounds, and
+///     `exitIsPreEffect` keeps its exits off the handoff);
+///   * an exit site that is itself a state effect (`sgm_setpos`: the sunk
+///     cursor store can fail on a bad layout) is refused after any store.
+///     A flush store before a GUARD is fine, because the recorder emits it
+///     inline only when it is a pure write the replay repeats with the same
+///     value, and sinks every other store below the last guard. The sunk
+///     block is where that argument stops: a read-modify-write may sit
+///     there, and an exit after it would replay it.
+/// O(n).
 fn oneShotVerdict(code: *const TraceCode) ?CommitRefusal {
     var effect = false;
+    var store = false;
     for (code.instrs) |ins| {
-        if (effect and trace_ir.isExitSiteOp(ins.op)) return .one_shot_record;
+        if (trace_ir.isExitSiteOp(ins.op)) {
+            if (effect) return .one_shot_record;
+            if (store and trace_ir.isStateEffectOp(ins.op)) return .one_shot_record;
+        }
         effect = effect or (resumeClass(ins.op) == .effect and ins.op != .astore_append);
+        store = store or trace_ir.isStateEffectOp(ins.op);
     }
     return null;
 }

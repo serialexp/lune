@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; review of the increment owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; Claude's review of it, round 20, fixed: R3 also refuses a sunk `sgm_setpos` after another store; Codex's review still owed)
 
 ## Implementation status
 
@@ -965,7 +965,10 @@ its old contract, so no trace ever mixes the two.
     count on 18 rows, which the counter diff below caught.
   - Refusal (R3): `oneShotVerdict` returns the new `one_shot_record`
     refusal when an exit site follows an `.effect` op other than
-    `astore_append`. No bench row and no scratch program produces it.
+    `astore_append`, or when an exit site that is itself a state effect
+    (the sunk `sgm_setpos`) follows any store (added after review, R3's
+    follow-up). No bench row produces it; a head that steps a gmatch
+    iterator after another store does, and has a test.
   - Reads (R4): no new branch in the consumers. `assertOneShotReplays`
     (Safe builds only) sits at the five one-shot consumer sites
     (`accountHeadIntermediateRow`, `consumeHeadBurst`'s deopt arm,
@@ -997,6 +1000,14 @@ its old contract, so no trace ever mixes the two.
     through the trace file). Mutations: `arm` refusing `sibling_handoff`
     on a committed one-shot parent fails the on/off equality; leaving
     `post` exits on their record panics in the Safe asserts.
+  - After review (2026-12-13, §12): R3's second rule; `mergeEntryExits`
+    as the merge's only owner, so the mutation "the merge leaves `post`
+    exits on their record" is a single edit and panics in the R4
+    asserts (run again); the `arm` assert; tests for the refusal end to
+    end (a sunk read-modify-write before an iterator step, two
+    iterators) and for a real `guard_gc` and an inlined callee's exits
+    in a committed head. Dropping the second rule fails the unit and
+    the program test.
   - Gates: `just test` green, hashgate 216/216 Release and Debug, board
     against board-r23.tsv: geomean instructions −0.079% over 72 rows, no
     row above +0.02%, code size and snapshot bytes +0.0 on every row
@@ -1113,9 +1124,10 @@ its old contract, so no trace ever mixes the two.
   second pass (Claude only; Codex was at capacity).
   Revised after review round 19: a one-shot trace's exits are all
   entry-coherent, so they all merge and the doc 44 machine stays (R1–R7).
-  - Increment 1 (R1–R4) landed 2026-12-13 (Done). Its review (Claude
-    confirmation of the corrected §6.16 and of the increment; Codex,
-    which was at capacity for round 19) is owed.
+  - Increment 1 (R1–R4) landed 2026-12-13 (Done). Claude reviewed it
+    (§12, CHANGES REQUESTED, fixed); Codex refused the review prompt
+    with a content flag after two capacity failures, so its review of
+    §6.16 and of the increment is still owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.
@@ -3583,6 +3595,22 @@ R3. **The exactness is checked, not assumed.** `commitVerdict` refuses
     fails it until someone decides. No trace recorded today is refused
     by it. Such a trace keeps entry replay, which is what it would have
     had.
+
+    Follow-up (review of increment 1, 2026-12-13): two things here were
+    wrong. A trace recorded today is refused: a head that steps two
+    gmatch iterators sinks two `sgm_setpos`, the second an exit site
+    after the first's effect. And the predicate missed a case: the sunk
+    `sgm_setpos` is the one store that can exit (bad layout), and after
+    a sunk read-modify-write (`t.n = t.n + 1` before the iterator step)
+    its exit would replay that store; a flush store is not
+    `.effect`-class, so the trace committed. `oneShotVerdict` now has a
+    second rule: an exit site that is itself a state effect is refused
+    after any store (`isStateEffectOp`). A store before a guard stays
+    admitted, on the recorder's discipline (inline only when a pure
+    write, sunk below the last guard otherwise). The refused traces run
+    exactly as before, and the hazard is the entry-replay one they had
+    before §6.16 (TODO.md: "A sunk `sgm_setpos` can exit after an
+    applied sunk store").
 R4. **Nothing on the one-shot paths may read the mode where it means
     the exit.** With R2 a committed one-shot exit is
     `exitReplaysEntry` by construction, and the second pass found no
@@ -3602,6 +3630,17 @@ R4. **Nothing on the one-shot paths may read the mode where it means
     after an inline store handoff-eligible). `assertGuardsFirst` keeps
     skipping one-shot shapes: it guards `own_effect`, which no merged
     exit can hit.
+
+    As built (2026-12-13): the asserts sit at the five places that read
+    a one-shot row or zero exit (`accountHeadIntermediateRow`,
+    `consumeHeadBurst`, `consumeDescentTerminalRow`,
+    `enterHeadNativeQuiet`, `consumeEntryResult`); `finishPatchedWalk`
+    and the lane reach those and have none of their own. Rowless
+    sibling hops write no row to check, so `arm` asserts at arm time
+    that a `sibling_handoff` slot of a committed one-shot parent
+    replays the entry. One place owns the merge: `mergeEntryExits`
+    clears the names, and `settleCommitted` clears them itself only for
+    a trace that does not commit.
 R5. **Own-record exits on one-shot traces arrive with precise
     unification** (item 8), for precise traces only: their exits after
     an effect already resume at their snapshot's pc, every head
@@ -4465,3 +4504,19 @@ findings on the revision, all accepted and written into R1–R7:
 | L1 | A merged-only trace keeps unnamed records | Compacted as for a trace that does not commit (R2) |
 | L2 | R4's list of sites | R4 is now verification with asserts, and names the lane |
 | L3 | R1 should fail closed | Done (R1) |
+
+### Round 20 (2026-12-13, §6.16 increment 1 as built, 36452a8): Claude CHANGES REQUESTED; Codex unavailable
+
+Codex's turn failed a third time, now on a content flag (thread
+01a26d19-6f4f-7bc2-8a93-1c4eb029dce4). Claude found no behaviour
+change against entry replay (19 scratch programs, five modes each) and
+no consumer that mistakes a committed one-shot trace for a loop trace.
+Its findings, all accepted:
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 (medium) | R3's predicate is inconsistent: two gmatch iterators in a head are refused (the doc said nothing recorded today is), and a sunk read-modify-write before a sunk `sgm_setpos` is not, though that exit would replay the store | `oneShotVerdict`'s second rule (an exit site that is a state effect, after any store); R3's follow-up; unit and program tests. The same shape under entry replay predates §6.16 and is in TODO.md |
+| 2 (low/medium) | The merge was done twice (`mergeEntryExits`, then `settleCommitted` cleared every name), so the claimed mutation was not a single edit | `settleCommitted` clears names only for a trace that does not commit; the single-edit mutation panics in the asserts |
+| 3 (low/medium) | Rowless sibling hops have no replay check | `arm` asserts it at arm time (a rowless hop has no row to check) |
+| 4 (low) | R4's list of assert sites differs from the code; two stale comments | R4's as-built note; `trace_code.zig` and `trace_link.zig` comments corrected |
+| 5 (low) | No end-to-end `one_shot_record` test, no real `guard_gc` or inlined-frame exit in the admission tests; the round trip compares lengths | The first two added. The round trip stays as it is: with every name zero and the ordinal records compared as slices, the lengths are what is left to compare |

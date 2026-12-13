@@ -3081,9 +3081,11 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // honor. Structurally unreachable today (precise never compiles to
     // native, and `.compiled` is required above), but the doc mandates the
     // predicate at the arm boundary explicitly. Doc 89 Phase 1: a committed
-    // parent (loop anchors only) is refused the same way until Phase 4 gives
-    // its exits link consumers. Doc 89 §6.13 (Phase 2): an exit adapter is
-    // a P-entry target, so a committed parent may arm one.
+    // loop parent is refused the same way until Phase 4 gives its exits link
+    // consumers. Doc 89 §6.13 (Phase 2): an exit adapter is a P-entry
+    // target, so a committed parent may arm one. Doc 89 §6.16: a committed
+    // one-shot parent keeps doc 44's kinds, as a precise one does; its
+    // handoff exits all replay the entry (asserted below).
     // Doc 89 §6.13 (Phase 4b): a committed CHILD is entered at its anchor
     // with the anchor's entry state, exactly like an entry-replay one; only
     // its exits differ, and every row they end a burst with now has a
@@ -3095,6 +3097,9 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // exit side, so a committed parent never asks for `.loop_done_linked`;
     // the switch below refuses it in release all the same.
     if (std.debug.runtime_safety) std.debug.assert(!(kind == .loop_done_linked and parent.code.deopt_mode == .committed));
+    if (std.debug.runtime_safety and kind == .sibling_handoff and parent.code.deopt_mode == .committed and
+        trace_mod.anchorKind(parent.code.anchor.pc) != .loop)
+        std.debug.assert(parent.code.exitReplaysEntry(slot_index));
     if (parent.code.deopt_mode != .entry_replay or !child_ok) {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,

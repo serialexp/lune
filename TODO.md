@@ -2,6 +2,25 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## A sunk `sgm_setpos` can exit after an applied sunk store (noted 2026-12-13)
+
+Doc 89 review round 20, finding 1. The deferred gmatch cursor store is
+the one sunk store that is an exit site (`sgmSetposRuntime` returns
+bad_layout when the state table is read-only or its slot 3 is no longer
+an in-lane int). When another sunk store precedes it in the flush block
+(`t.n = t.n + 1` before `it(st)`, or a second iterator's cursor store),
+that store is already applied when the exit fires, and entry replay
+runs the iteration again: a double increment, or a skipped match. This
+is the entry-replay contract's hazard and predates doc 89; loop traces
+have it too. The reviewer could not make the exit fire (outputs
+matched in every mode); it needs an earlier store of the same flush
+block to change the state's slot 3 or freeze the table, and whether the
+recorder admits such a store there is not established. Committed one-shot traces refuse the shape
+(`oneShotVerdict`). To close it for entry replay: verify every
+`sgm_setpos` precondition before the first sunk store is applied, or
+order the cursor stores first, with a test that forces the layout
+change.
+
 ## The 1R1C glue's silent-ledger decline has no test (noted 2026-12-11)
 
 A 1R1C glue entered during a silent burst whose ledger already holds

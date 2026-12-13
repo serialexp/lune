@@ -708,12 +708,15 @@ fn settleCommitted(gpa: std.mem.Allocator, code: *TraceCode, on: bool) void {
         if (code.commit_refusal == null) {
             code.deopt_mode = .committed;
             _ = trace_exit_attach.mergeEntryExits(code);
-            // §6.16 R2: a one-shot trace names no record once merged, so
-            // its store compacts below exactly as a refused trace's does.
+            // §6.16 R2: `mergeEntryExits` owns a one-shot trace's merge
+            // (every exit site's name), and the store then compacts below
+            // exactly as a refused trace's does.
             if (code_mod.anchorKind(code.anchor.pc) == .loop) return;
         }
     }
-    for (code.instrs) |*ins| ins.snap = 0;
+    if (code.deopt_mode != .committed) {
+        for (code.instrs) |*ins| ins.snap = 0;
+    }
     if (!any or code.exit_snapshots.len == 0) return;
     const o: trace_snapshot.Builder.Owned = .{ .snapshots = code.exit_snapshots, .snapshot_slots = code.exit_snapshot_slots };
     const c = (compactExitSnapshots(gpa, o, code.exit_snap_by_ord, code.instrs) catch return) orelse return;

@@ -4421,3 +4421,114 @@ test "doc 89 §6.16: a committed one-shot trace round-trips through the trace fi
     };
     try expectProgramTuned(ONE_SHOT_FIB, "17711\n", .{ .committed_exits = true, .inspect = Inspect.run });
 }
+
+/// How many one-shot traces a finished run refused with `one_shot_record`
+/// (they keep entry replay), checking that nothing else refused one.
+fn oneShotRecordRefusals(vm: *Vm) !usize {
+    var n: usize = 0;
+    for (vm.trace.registry.cache.items) |t| {
+        const c = &t.code;
+        if (!isOneShot(c)) continue;
+        if (c.commit_refusal) |why| {
+            try testing.expectEqual(exit_attach.CommitRefusal.one_shot_record, why);
+            try testing.expectEqual(DeoptMode.entry_replay, c.deopt_mode);
+            n += 1;
+        } else {
+            try testing.expectEqual(DeoptMode.committed, c.deopt_mode);
+        }
+        for (c.instrs) |ins| try testing.expectEqual(@as(trace_ir.SnapIdx, 0), ins.snap);
+    }
+    return n;
+}
+
+test "doc 89 §6.16 R3: a head whose sunk gmatch cursor store follows another store keeps entry replay" {
+    // `sgm_setpos` is the one sunk store that can exit. After a sunk
+    // read-modify-write, or after another iterator's cursor store, its exit
+    // would replay what was already applied, so the trace is refused and
+    // stays on entry replay; the program's result is the same on every leg.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .off or mode == .record_only) return;
+            if (!vm.trace.config.committed_exits) return;
+            try testing.expect(try oneShotRecordRefusals(vm) > 0);
+            try testing.expect(oneShotHas(vm, .sgm_setpos, false));
+        }
+    };
+    const rmw =
+        \\local s1 = string.rep("ab ", 800)
+        \\local it1, st1 = s1:gmatch("%a+")
+        \\local t = { n = 0 }
+        \\local function f(flag)
+        \\  t.n = t.n + 1
+        \\  local a = it1(st1)
+        \\  if flag then return #a end
+        \\  return #a + 1
+        \\end
+        \\local function drive(n, s)
+        \\  if n == 0 then return s end
+        \\  return drive(n - 1, s + f(n % 3 == 0))
+        \\end
+        \\print(drive(180, 0) + drive(170, 0), t.n, it1(st1))
+    ;
+    const two =
+        \\local s1 = string.rep("ab ", 400)
+        \\local s2 = string.rep("cd ", 400)
+        \\local it1, st1 = s1:gmatch("%a+")
+        \\local it2, st2 = s2:gmatch("%a+")
+        \\local function f(flag)
+        \\  local a = it1(st1)
+        \\  local b = it2(st2)
+        \\  if flag then return #a end
+        \\  return #a + #b
+        \\end
+        \\local function drive(n, s)
+        \\  if n == 0 then return s end
+        \\  return drive(n - 1, s + f(n % 3 == 0))
+        \\end
+        \\print(drive(180, 0) + drive(170, 0), it1(st1), it2(st2))
+    ;
+    inline for (.{ true, false }) |on| {
+        try expectProgramTuned(rmw, "934\t350\tab\n", .{ .committed_exits = on, .inspect = Inspect.run });
+        try expectProgramTuned(two, "1168\tab\tcd\n", .{ .committed_exits = on, .inspect = Inspect.run });
+    }
+}
+
+test "doc 89 §6.16: a head that allocates and inlines a callee commits with its budget and inlined exits merged" {
+    // A real `guard_gc` (the concatenation's budget exit) and exits recorded
+    // inside an inlined frame: `drive`'s head trace inlines `label`, so the
+    // concatenation and `label`'s guards appear in a trace anchored in
+    // another function. A loop trace with an inlined exit is refused
+    // `no_snapshot`; a one-shot trace restores no record.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .off or mode == .record_only) return;
+            try testing.expect(try expectOneShotMerged(vm) > 0);
+            try testing.expect(oneShotHas(vm, .guard_gc, true));
+            var protos: [2]?*const anyopaque = .{ null, null };
+            for (vm.trace.registry.cache.items) |t| {
+                var has = false;
+                for (t.code.instrs) |ins| has = has or ins.op == .sconcat;
+                if (!has) continue;
+                const p: *const anyopaque = @ptrCast(t.code.anchor.proto);
+                if (protos[0] == null) protos[0] = p else if (protos[0] != p) protos[1] = p;
+            }
+            // The concatenation was recorded under two functions' anchors.
+            try testing.expect(protos[1] != null);
+        }
+    };
+    const src =
+        \\local function label(k, flag)
+        \\  local s = "k" .. k
+        \\  if flag then return #s end
+        \\  return #s + 1
+        \\end
+        \\local function drive(n, s)
+        \\  if n == 0 then return s end
+        \\  return drive(n - 1, s + label(n, n % 3 == 0))
+        \\end
+        \\print(drive(150, 0) + drive(150, 0))
+    ;
+    inline for (.{ true, false }) |on| {
+        try expectProgramTuned(src, "1184\n", .{ .committed_exits = on, .inspect = Inspect.run });
+    }
+}

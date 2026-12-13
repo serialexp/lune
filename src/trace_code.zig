@@ -1026,9 +1026,11 @@ pub const TraceCode = struct {
     /// work past it does (`exit_attach.exitRestoresRecord`: a peeled trace's
     /// body exits never do, §6.14); every other exit restores its own record
     /// (`nativegen_alloc.committedExit`). A precise page's exits restore
-    /// their snapshots. A committed page's replaying exits still take no
-    /// anchor-entry arm (§6.13): measured, the sibling handoffs they would
-    /// take displace the exit-side adapters and cost more (doc 89 Phase 4).
+    /// their snapshots. A committed LOOP page's replaying exits still take
+    /// no anchor-entry arm (§6.13): measured, the sibling handoffs they
+    /// would take displace the exit-side adapters and cost more (doc 89
+    /// Phase 4). A committed one-shot page's exits all replay and keep doc
+    /// 44's arms (§6.16 R2/R4).
     pub fn exitReplaysEntry(self: *const TraceCode, instr_idx: usize) bool {
         return switch (self.deopt_mode) {
             .entry_replay => true,

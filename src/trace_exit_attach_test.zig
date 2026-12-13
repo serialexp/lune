@@ -827,6 +827,25 @@ test "doc 89 §6.16 R3: a one-shot trace with an exit after a non-replayable eff
     // completes.
     f.instrs[12].op = .tset;
     try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+    // The sunk block: `sgm_setpos` is a store that can exit. Alone, or
+    // first, its exit leaves nothing applied. After another store (a
+    // read-modify-write may be sunk there) its exit would replay that store.
+    const tail = [2]trace_ir.IrOp{ f.instrs[12].op, f.instrs[13].op };
+    const Case = struct { a: trace_ir.IrOp, b: trace_ir.IrOp, refused: bool };
+    for ([_]Case{
+        .{ .a = .konst, .b = .sgm_setpos, .refused = false },
+        .{ .a = .sgm_setpos, .b = .hstore, .refused = false },
+        .{ .a = .hstore, .b = .sgm_setpos, .refused = true },
+        .{ .a = .ustore, .b = .sgm_setpos, .refused = true },
+        .{ .a = .astore_append, .b = .sgm_setpos, .refused = true },
+        .{ .a = .sgm_setpos, .b = .sgm_setpos, .refused = true },
+    }) |case| {
+        f.instrs[12].op = case.a;
+        f.instrs[13].op = case.b;
+        const want: ?attach.CommitRefusal = if (case.refused) .one_shot_record else null;
+        try testing.expectEqual(want, attach.commitVerdict(testing.allocator, &c));
+    }
+    f.instrs[13].op = tail[1];
     // A loop recording is not judged by this rule.
     f.instrs[12].op = .add;
     f.instrs[5].op = .tset;
