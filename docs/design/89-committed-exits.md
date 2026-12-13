@@ -4837,3 +4837,15 @@ with three Lows, Codex CHANGES REQUESTED. Both raised the first two.
 `just test` green, hashgate 216/216 on both builds, board-r37.tsv against
 board-r36.tsv geomean -0.015% with only the process rows moving. A fourth
 confirmation is owed.
+
+Fourth confirmation (2026-12-14, 77805e7): both CHANGES REQUESTED.
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| Q1 | Medium (Claude) | `retry_left` moved only on a refused arm. A firing that ends before the request (`Vm.routeExitSide`: a chain at `P` that neither serves the exit nor leaves tier 0 at `P`) spends nothing, so such an exit stayed wanted for good; a probe ran 100,000 firings | Two countdowns, `retry_refusals` and `retry_firings`, each `tryside` when owed: a refused arm spends the first, a firing the latch keeps from giving up spends the second (`owedRetryOutlivesFiring`), and the retry is dropped when either runs out. They are separate because one firing can pass both sites: a single count would let the firing check spend the retry the same firing's request is about to use (`tryside` 1). Four bits a count, `Config.tryside` a `u4`, the budget still a `u16` |
+| Q2 | Low (Claude) | The entry-replay test did not pin the boundary of its clause (`retry_left > 1` passed it) | Both tests now walk `tryside` firings that never ask and the give-up on the next; five mutants fail them (either countdown not spent, the clause ignoring or never expiring the retry, the firing budget one short) |
+| Q3 | Medium (Codex) | Once the retry is dropped, a persistently blocked exit whose firings are indirect (no attempt charged) and whose arms are refused (no request charged) still stays wanted | Rejected as a finding against this change: that is the exit's state without any owed retry, and round 18 decided it (a refusal spends nothing, because giving up on refusals stranded the exit: no gate expiry or cached child revives a given-up one). The owed retry now adds nothing to it |
+
+`just test` green, hashgate 216/216 on both builds, board-r38.tsv against
+board-r36.tsv geomean -0.009% with only the process rows moving. A fifth
+confirmation is owed.
