@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; a confirmation of those is owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; a confirmation of those is owed)
 
 ## Implementation status
 
@@ -4733,3 +4733,47 @@ probe programs print tier 0's output in the four modes on the Release
 and Debug binaries. `just test` green, hashgate 216/216 Release and
 Debug. Board: board-r32.tsv against board-r31.tsv geomean +0.019%, every
 trace row within 0.01% (proc_pipe +1.36% is a process row).
+
+### Round 20, eighth pass (2026-12-13, 34d88a9 and e9d7ccb): Codex CHANGES REQUESTED, Claude CHANGES REQUESTED
+
+Both reviewers approved L4, L5 and L6 as built (Codex checked the M1
+accounting of sub-case (e)) and both rejected L1's fix with the same
+finding.
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| M1 | High | The link peel's in-place rewind (doc 47 increment A's fallback, which L1 made `closeTrace` use too) truncates the IR and restores the register map but keeps the discarded body's `pending_stores`, `guard_gc_ref` and `alloc_count` (and the constant and dedup maps, and inline frames). Finalize then read past the truncated IR: a Debug panic, a ReleaseFast crash (Codex: three programs; Claude: eight) | Bart decided (2026-12-13): re-record without the peel. The rewind is deleted. Any abort while a peel is pending ends the recording `AbortReason.link_peel`; the hub memoizes the anchor (`TraceState.link_peel_memo`) and re-arms it without a strike, as `.needs_precise` does (`rearmUnpenalized`); the retry's session starts with `no_link_peel` set and closes the plain `.link`. A second `.link_peel` at a memoized anchor is an ordinary strike. A collector cancel does not blame the peel. `snapshot.Builder.mark/truncate` went with the rewind |
+| M2 | Medium | Older, committed exits off: `panic: replayLedger: region_bridge edge is tombstoned`. A fallback-owner strike-out on a ledger row tombstones the region at once and defers its links' disarm to the end of the walk (`disarmCondemned`), and the row's own bridge validation then read `armable == false` | `validateRegionBridgeReceipt` accepts a non-armable def when the link is `condemned`, the state only a walk in flight leaves; `promotedEdgeFromLinkHeld` refuses a condemned link, so the promotion caller is as strict as before |
+| M3 | Low | `slabCellWritten`'s skip branch had no test | A third case in the D6 unit test; its mutant fails |
+| M4 | Low | Two of the seventh pass's tests detect their fault only through Safe-build asserts | Left: the release symptom is a crash at finalize, which the same tests reach on a ReleaseFast run of the programs; noted here |
+| M5 | Note | `recLoopLink` sets the link target with no pending-peel check (by reading) | `closeTrace` and the back-edge site abort a recording that arrives with a peel pending, which covers the arrival `recLoopLink` serves |
+
+Found by the sweep over every reviewer program in four modes, older and
+unrelated to the peel:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| M6 | High | Wrong result on tier 1a with committed exits off (`2072` for `2080`): `driveChain`'s walk seeded a continuation's global snapshot before it flushed the failed loop trace's final iteration, whose deferred store wrote that global through a `__newindex` hop that is `_G` on the later run. One outer iteration per burst read the store's predecessor | The tier-1a seed moves behind the loop-done flush, where the burst's later hops already had it |
+
+What the peel was worth, measured before deleting its fallback: a census
+over 72 bench programs (the new `link peels:` line of `--jit-counters`)
+found five setups, two ending `linked` (scimark-sparse) and three
+`rewound` (spectral-norm). After the change spectral-norm runs 146,488,727
+instructions against 146,713,062, nine traces in both, 27,679 bytes of
+code against 28,717.
+
+Tests: "doc 47 A: an abort inside a link peel cancels the recording, and
+the retry records no peel" (a deferred hash store and an allocation in the
+peeled body), the phase Q link-peel differential (now `aborted`, with
+`aborted == link_peel_memo.count()`; the mutant that drops the memo's seed
+fails it), "doc 48: a continuation whose link peel failed is re-recorded
+without it", "doc 45 D6: a precise head trace whose exit rotates
+slab-homed parameters restores all three" (Codex's program), "doc 64 §15:
+a region tombstoned inside a ledger walk still proves that walk's bridge
+rows", "doc 22 §B.3: a chained continuation's global seed is read after
+the loop's final store". Each fix's mutant fails its test. 809 reviewer
+and session programs print tier 0's output in four modes on the Release
+and Debug binaries. `just test` green, hashgate 216/216 Release and Debug.
+Board: board-r33.tsv against board-r32.tsv geomean +0.065% (proc_pipe
++5.20%, a process row); spectral-norm -0.15%, code -3.6%; no other trace
+row moved. `src/asm/offsets_x64.inc` moved with `TraceState`'s layout.

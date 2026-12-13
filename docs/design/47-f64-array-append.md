@@ -67,6 +67,12 @@ everything inside them is checked.
   (spectral's `get_upval aliased_input`) falls back to the plain `.link`
   close instead of killing the whole continuation recording (prevented an
   8× spectral regression).
+  Follow-up 2026-12-13 (doc 89 §12, round 20 eighth pass; Bart's
+  decision): the in-place fallback is gone. It kept the discarded body's
+  deferred stores and allocation guard in the session. An abort inside a
+  peel now ends the recording (`AbortReason.link_peel`), the anchor is
+  memoized and re-armed without a strike, and the retry records no peel
+  and closes the plain `.link` (spectral-norm: -0.15% instructions).
 
 - [x] **Increment B — closed-SCC owner election (this change).** The
   `{inner, post-inner continuation}` cycle minted `armable=false` forever, so

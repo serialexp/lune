@@ -4,16 +4,6 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 ## Doc 89 round 20, seventh pass: what was left open (noted 2026-12-13)
 
-- [ ] **An abort inside a link peel rewinds while its bytecode is still
-      being recorded.** `rewindPeelAndCloseLink` (`trace_recorder.zig`)
-      truncates the IR to the `.link` point and sets `close_requested`, but
-      the `recordInstr` arm that aborted keeps running until it returns:
-      `emit` and `setReg` have no guard, so anything it writes after the
-      abort lands behind the rewound state. Every abort site read so far
-      returns at once, and `closeTrace` now rewinds before it closes
-      (the two reviewer programs that reached it are tests), so no program
-      is known to get there. Either make `emit`/`setReg` refuse while
-      `close_requested` is set, or check each abort site.
 - [ ] **A precise materializer refuses a window that permutes slab-homed
       slots.** `emitPreciseSnapshotFlush` (`nativegen.zig`) writes in
       snapshot order and stages nothing, so a snapshot that writes a slab
