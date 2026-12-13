@@ -983,6 +983,9 @@ pub const RecordingSession = struct {
     link_contract_refusals: u64 = 0,
     /// `transferLinkContract`'s per-close scratch (reused, never shrunk).
     contract_scratch: std.ArrayListUnmanaged(ContractGuard) = .empty,
+    /// `pinOperandRun`'s refs, one per operand of a `set_list` or a
+    /// `table.pack` (reused, never shrunk).
+    pin_scratch: std.ArrayListUnmanaged(Ref) = .empty,
     /// Doc 44 P0: a `.head` recording's one-shot close. Set by the depth-0
     /// `ret` arm (`.return_interp`) or `recCall`'s depth-0 self-call arm
     /// (`.self_call_interp`) — always BEFORE tier-0 executes that
@@ -9036,6 +9039,25 @@ pub const RecordingSession = struct {
         return null;
     }
 
+    /// Pin the `n` operands `R[first ..]` (`pinAnyValRef`) and return their
+    /// refs, valid until the next call. Null when one cannot be pinned.
+    ///
+    /// Doc 89 §6.17 P0: a bytecode that stores a run of operands pins them
+    /// all here, before its first effect. A pin can emit a guard, and a
+    /// guard exits through the bytecode's boundary record, so tier 0 runs the
+    /// whole bytecode again: after a `tnew` that replays the allocation, and
+    /// the abandoned table has taken an object id `tostring` shows.
+    fn pinOperandRun(self: *RecordingSession, first: usize, n: usize, regs: RegWindow) !?[]const Ref {
+        self.pin_scratch.clearRetainingCapacity();
+        try self.pin_scratch.ensureTotalCapacity(self.gpa, n);
+        for (0..n) |idx| {
+            const slot: u16 = @intCast(first + idx);
+            const r = (try self.pinAnyValRef(.{ .reg = slot }, regs.get(slot), .none)) orelse return null;
+            self.pin_scratch.appendAssumeCapacity(r);
+        }
+        return self.pin_scratch.items;
+    }
+
     /// Doc 45 D3/D5: record a general table store `t[k] = v` via `IrOp.tset` in
     /// precise mode (handling growth, lane widening, hash inserts, heap values,
     /// and nil deletes). Promotes loop roots via `.needs_precise` when ordinary
@@ -9142,12 +9164,9 @@ pub const RecordingSession = struct {
             }
         }
         const k0: i64 = instr.aux;
-        idx = 0;
-        while (idx < n) : (idx += 1) {
-            const slot: u16 = @intCast(@as(usize, instr.a) + idx);
-            const v = regs.get(slot);
-            const rval = (try self.pinAnyValRef(.{ .reg = slot }, v, .none)) orelse return self.abort(.bad_type);
-            const rkey = try self.konst(Value.int(k0 + @as(i64, @intCast(idx))));
+        const rvals = (try self.pinOperandRun(instr.a, n, regs)) orelse return self.abort(.bad_type);
+        for (rvals, 0..) |rval, vi| {
+            const rkey = try self.konst(Value.int(k0 + @as(i64, @intCast(vi))));
             _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
         }
     }
@@ -9167,13 +9186,10 @@ pub const RecordingSession = struct {
             return self.abort(.host_barrier);
         }
         try self.guardBuiltinCallee(instr.a, .table_pack);
+        const rvals = (try self.pinOperandRun(@as(usize, instr.a) + 1, instr.b, regs)) orelse return self.abort(.bad_type);
         const rtab = try self.emitAlloc(.{ .op = .tnew, .ty = .heap });
-        idx = 0;
-        while (idx < instr.b) : (idx += 1) {
-            const slot: u16 = @intCast(@as(usize, instr.a) + 1 + idx);
-            const av = regs.get(slot);
-            const rval = (try self.pinAnyValRef(.{ .reg = slot }, av, .none)) orelse return self.abort(.bad_type);
-            const rkey = try self.konst(Value.int(@intCast(idx + 1)));
+        for (rvals, 0..) |rval, vi| {
+            const rkey = try self.konst(Value.int(@intCast(vi + 1)));
             _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
         }
         const rn = try self.konst(Value.int(@intCast(instr.b)));
@@ -11446,6 +11462,7 @@ pub const RecordingSession = struct {
         self.lane_pins.deinit(gpa);
         self.konst_map.deinit(gpa);
         self.contract_scratch.deinit(gpa);
+        self.pin_scratch.deinit(gpa);
         if (self.reg_map.len != 0) gpa.free(self.reg_map);
         if (self.snap_scratch.len != 0) gpa.free(self.snap_scratch);
         if (self.snap_builder_init) self.snap_builder.deinit();

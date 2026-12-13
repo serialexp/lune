@@ -8409,6 +8409,92 @@ test "doc 44 D4: a prefix before a forwarded call's results, and a forwarded win
 }
 
 // ---------------------------------------------------------------------------
+// Doc 89 §6.17 P0: a bytecode that stores a run of operands pins them all
+// before its first effect.
+// ---------------------------------------------------------------------------
+
+/// No guard of a precise trace follows a `tnew`, `tclone` or `tset` of its
+/// own bytecode: such a guard would exit through the bytecode's boundary
+/// record and tier 0 would run the effect again. At least one precise trace
+/// holding a `tset` was recorded, so the check saw the shape it is for (the
+/// stress legs are not held to that: they do not record every such loop).
+fn expectNoGuardAfterOwnEffect(vm: *Vm, mode: TraceMode) !void {
+    if (mode == .off) return;
+    var stores: usize = 0;
+    for (vm.trace.registry.cache.items) |t| {
+        if (t.code.deopt_mode != .precise) continue;
+        var pc: u32 = std.math.maxInt(u32);
+        var effect_seen = false;
+        for (t.code.instrs) |ins| {
+            if (ins.snap == 0) continue;
+            const at = t.code.snapshots[ins.snap - 1].resume_pc;
+            if (at != pc) {
+                pc = at;
+                effect_seen = false;
+            }
+            switch (ins.op) {
+                .tnew, .tclone => effect_seen = true,
+                .tset => {
+                    effect_seen = true;
+                    stores += 1;
+                },
+                else => if (effect_seen) try testing.expect(!std.mem.startsWith(u8, @tagName(ins.op), "guard_")),
+            }
+        }
+    }
+    if (!vm.heap.gc_stress) try testing.expect(stores > 0);
+}
+
+test "doc 89 §6.17 P0: table.pack pins its arguments before the tnew, so a failing pin replays no allocation and object ids stay tier 0's" {
+    // `x` is loop-invariant and first used by the pack, so its guard (the
+    // closure's proto, the table's metatable state) is the pin's own. The
+    // short calls enter the compiled trace with another closure, another
+    // metatable state: the pin fails on the first iteration and tier 0 runs
+    // the `table.pack`. With the `tnew` ahead of the pin each such entry
+    // left one table behind, and every later id was one higher: `m1` came
+    // out 10 or more ids late on the executing legs. A stress leg
+    // collects the pack's key string `"n"` between calls, and each
+    // re-interning takes an id, on every mode alike.
+    try util.expectProgramByGc(
+        \\local function id(t) return tonumber(string.sub(tostring(t), 8)) end
+        \\local function f1() end
+        \\local function f2() end
+        \\local mt = {}
+        \\local function run(n, x)
+        \\  local last
+        \\  for i = 1, n do last = table.pack(x) end
+        \\  return last
+        \\end
+        \\local plain, meta = {}, setmetatable({}, mt)
+        \\local m0 = {}
+        \\run(300, f1)
+        \\for k = 1, 5 do run(3, f2) end
+        \\run(300, plain)
+        \\for k = 1, 5 do run(3, meta) end
+        \\local m1 = {}
+        \\print(id(m1) - id(m0))
+    , "632\n", "1261\n", .{ .inspect = expectNoGuardAfterOwnEffect });
+}
+
+test "doc 89 §6.17 P0: set_list pins every value before its first tset" {
+    // Replay is exact here (the same keys and values into the table
+    // `new_table` made), so no output shows the order: the recorded trace
+    // does.
+    try util.expectProgramTuned(
+        \\local function f1() return 1 end
+        \\local function f2() return 2 end
+        \\local function run(n, x, y)
+        \\  local last
+        \\  for i = 1, n do last = { x, y, i } end
+        \\  return last[1]() * 100 + last[2]() * 10 + last[3]
+        \\end
+        \\local a = run(300, f1, f2)
+        \\for k = 1, 5 do a = a + run(3, f2, f1) end
+        \\print(a)
+    , "1485\n", .{ .inspect = expectNoGuardAfterOwnEffect });
+}
+
+// ---------------------------------------------------------------------------
 // Doc 45 D2: deterministic re-recording — the `.needs_precise` cancel/retry.
 // ---------------------------------------------------------------------------
 
