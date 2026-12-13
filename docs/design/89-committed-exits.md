@@ -4801,3 +4801,20 @@ match tier 0 in four modes on both binaries, board-r34.tsv against
 board-r33.tsv geomean -0.040% with no trace row moved.
 `src/asm/offsets_x64.inc` moved again (the abort notice names its exit).
 A confirmation of N1 and N2 by both reviewers is owed.
+
+Confirmation of N1 and N2 (2026-12-14, d939555): Claude APPROVE (the
+test fails without the refund; 1,020 fuzz programs clean). Codex CHANGES
+REQUESTED:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| O1 | Medium | The refund is approximate: an indirect firing with a published adapter charged no attempt, so the decrement hands back an earlier firing's; and with `tryside` 1 a direct firing after the abort still gives the exit up before the plain `.link` records | The refund is replaced by a latch, `ExitSideBudget.retry_owed` (`trace_link.oweExitSideRetry`): until the exit's next request arms, it does not give up on attempts (`spendExitSideAttempt`), firings (`routeExitSide`) or requests, and that arm is not counted. No count moves, a refused arm leaves the retry owed (as a refused request spends nothing), and the limits apply again once it has armed |
+| O2 | Low | The fixture exercises the firing limit only | "doc 47 A: an exit owed a link-peel retry asks once more at its limits, and gives up after it" drives one exit by hand at its attempt and request limits, through a refused arm, the uncounted arm and the give-up after it; four mutants fail it. The program test stays at `tryside` 2 (at 1 its exits give up before any peel opens) |
+| O3 | Low | No direct assertion that promotion rejects the tombstoned proof after a replay | "doc 64 §15: a bridge under a region tombstoned mid-walk proves replayed rows and nothing to promote" (trace_promotion_test.zig): `.replayed_row` proves, `.promotion` returns `RegionTombstoned`, twice over so a memo would show, `promotedEdgeFromLink` is null, and after the walk's sweep nothing is armed. The memo and the use mutants fail it |
+
+`just test` green, hashgate 216/216 Release and Debug, 1,824 probe
+programs (the reviewers' fuzz sets included) match tier 0 in four modes on
+the Release binary. Board: board-r35.tsv against board-r34.tsv geomean
++0.040%; repack +0.14% (234,670,485 against 234,341,753 instructions, the
+same seven traces and code bytes, repeatable), proc rows aside nothing
+else moved. A confirmation by both reviewers is owed.
