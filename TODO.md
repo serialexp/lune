@@ -5004,3 +5004,20 @@ The first two review items are fixed (doc 86 §14); these remain.
       inner loop traces while the outer loop (`tnew`, `insert(t,2,99)`,
       `remove(t,1)`, `concat`, `move`) stays tier-0. Unrolling bounded inner
       loops in precise mode would trace constructing outer loops end-to-end.
+- [ ] **A pre-sized constructor raises its array's allocation failure at
+      `new_table`, not `set_list`** (doc 89 §6.17 round 22, Codex,
+      2026-12-14). `recSetList` writes a `TnewHint` into the `tnew` of a
+      fresh constructor, so the traced `tnew` allocates the array before
+      the table is linked, where tier 0 links the table at `new_table`
+      and allocates the array at `set_list`. An array OOM therefore
+      parks at a different pc and can leave different object ids. Only a
+      failing allocator shows it.
+- [ ] **Check: can a host callback freeze a table the trace allocated?**
+      (doc 89 §6.17 round 22, Claude reviewer, unverified, 2026-12-14.)
+      A precise `tset` into a table that came from `tnew`/`tclone` in the
+      same trace skips the WRITABLE guard (`trace_recorder.zig` ~9076),
+      and `Table.set` has no readonly check. If a traced host call
+      (doc 63) between the allocation and the store can reach and freeze
+      that table, the store goes through where tier 0 raises. Whether
+      `guard_host_epoch` covers it was not checked.
+
