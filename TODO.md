@@ -2,6 +2,33 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Doc 89 round 20, seventh pass: what was left open (noted 2026-12-13)
+
+- [ ] **An abort inside a link peel rewinds while its bytecode is still
+      being recorded.** `rewindPeelAndCloseLink` (`trace_recorder.zig`)
+      truncates the IR to the `.link` point and sets `close_requested`, but
+      the `recordInstr` arm that aborted keeps running until it returns:
+      `emit` and `setReg` have no guard, so anything it writes after the
+      abort lands behind the rewound state. Every abort site read so far
+      returns at once, and `closeTrace` now rewinds before it closes
+      (the two reviewer programs that reached it are tests), so no program
+      is known to get there. Either make `emit`/`setReg` refuse while
+      `close_requested` is set, or check each abort site.
+- [ ] **A precise materializer refuses a window that permutes slab-homed
+      slots.** `emitPreciseSnapshotFlush` (`nativegen.zig`) writes in
+      snapshot order and stages nothing, so a snapshot that writes a slab
+      cell a later entry reads is refused and the trace runs on tier 1a
+      (`slabCellRead`; pinned by a hand-built trace in
+      `nativegen_lowering_test.zig`). No program tried produces that
+      window (six swap and rotation programs with a table constructor in
+      the loop, zero bails), so nothing is lost today. If one turns up,
+      stage the moves as the exit adapter does (`slabWritesCollide`).
+- [ ] **No directed test stages an exit adapter's typed write from a slab
+      home.** `nativegen_adapter.zig` stages a `.flush` whose location is
+      `Loc.slab` through one cell; the tests that stage (`staged_moves`)
+      only reach untyped copies. Needs a slot the trace type-checks but
+      never reads, permuted with another before a hot exit.
+
 ## A store through a `_G` handle bars every global snapshot (noted 2026-12-13)
 
 `globalsStoreBars` is all-or-nothing: once a recording stores through a

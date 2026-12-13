@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a confirmation of that is owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; a confirmation of those is owed)
 
 ## Implementation status
 
@@ -1132,7 +1132,10 @@ its old contract, so no trace ever mixes the two.
     fifth with no wrong result and one coverage regression, fixed; a
     sixth with Codex approving and Claude finding that a restore of
     permuted slab-resident slots lost values, natively and in the
-    exit adapter, fixed). A confirmation of that last fix is owed.
+    exit adapter, fixed; a seventh, Claude only, approving that and
+    finding five older faults around link peels, close-time guards,
+    the ledger replay and the precise materializer, fixed). A
+    confirmation of those is owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.
@@ -4699,3 +4702,34 @@ output in the four modes. `just test` green, hashgate 216/216 Release
 and Debug. Board: board-r31.tsv against board-r30.tsv geomean −0.006%,
 no trace row moved but while_shortcircuit_probe +0.15% (1,826
 instructions in a 1.2M-instruction run: two adapter builds).
+
+### Round 20, seventh pass (2026-12-13, 639267c and 82a7b54): Claude CHANGES REQUESTED, Codex unavailable
+
+Codex refused the confirmation prompt on a content flag (the fifth
+refusal on this thread). Claude approved the slab-move fix itself (about
+6,150 fuzz programs, the four mutations confirmed) and its fuzzing
+reached five older faults, none in the restore:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| L1 | High | Wrong result with committed exits on: an outer-loop pass peels one iteration of the inner loop it links into (doc 47 increment A), the recording reaches its own anchor inside that peel, and the close aborted into the peel's rewind after one more bytecode had recorded behind the `.link` state (`20 40` in tier 0, `40 20` traced) | `closeTrace` rewinds a pending peel before it closes, so the trace ends at the plain `.link`; an anchor arrival is never a peel's end |
+| L2 | Medium | The same arrival, when the close did not abort, committed a loop with the peel pending: finalize's `pending_link_close == null` assert in Debug | The same change |
+| L3 | Low | K6's comment ("the close that follows ends the recording") was not true on that path | True now for anchor arrivals. What an abort in the middle of a bytecode leaves behind the rewind is in TODO.md |
+| L4 | Medium | Debug panic in `assertGuardsFirst`: a continuation anchored at a loop's `for_loop` records the body and closes on arriving at its anchor by forward flow. The close's carried-type guards joined the ordinal of the body's last bytecode, an inline `v[5000] = i`, behind its store | `RecordingSession.anchorArrivalBoundary`: when the open ordinal holds a guest effect, the close opens the anchor bytecode's boundary first, so those guards resume at the anchor with the body applied. A back-edge arrival's ordinal has no effect and is unchanged |
+| L5 | Medium | Panic in `replayLedgerFrom` with committed exits off: a burst `.deopt` (an armed source-branch link into a ramp), `.exit_side` (the ramp left through an adapter with no child bound). The fused M1 production had no case for that successor | Sub-case (e): the delta window moves and the generic `.exit_side` arm bills the ramp's row, as it does for any trace entered at the shared anchor |
+| L6 | Low | By reading: `emitPreciseSnapshotFlush` writes snapshot slots in order and reads slab homes, the hazard K1 fixed elsewhere | Confirmed with a hand-built precise trace (it compiled). The materializer now refuses a window that writes a slab cell a later entry reads. No program tried produces one, so nothing is staged; TODO.md |
+| L7 | Nit | No directed test stages an adapter's typed write from a slab home | TODO.md |
+
+Tests: "doc 47 A: a link peel the recording reaches its anchor inside is
+closed as a plain link", "doc 47 A: a link peel left open at the
+recording's anchor does not reach finalize", "doc 56 §4.2: guards added
+when a trace closes at its anchor follow the body's last store", "doc 56
+Phase 5: a ramp that leaves through an exit adapter is replayed from its
+exit-side row" (the reviewer's four programs, committed exits on and
+off; three need the CLI's loop threshold, `cli_hotloop`), and "doc 45
+D6: a precise snapshot that writes a slab cell a later entry reads is
+refused". Each fix's mutant fails its test. All 698 reviewer and session
+probe programs print tier 0's output in the four modes on the Release
+and Debug binaries. `just test` green, hashgate 216/216 Release and
+Debug. Board: board-r32.tsv against board-r31.tsv geomean +0.019%, every
+trace row within 0.01% (proc_pipe +1.36% is a process row).
