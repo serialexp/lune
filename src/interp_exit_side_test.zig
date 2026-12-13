@@ -27,6 +27,11 @@ const util = @import("interp_testutil.zig");
 const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
 
+/// The CLI's loop-recording threshold. The harness default (4) arms traces
+/// in another order, so a ledger or recording shape found by a CLI run is
+/// reproduced with this.
+const cli_hotloop = (@import("trace.zig").TraceConfig{}).hotloop;
+
 /// The fft_bitreverse kernel (`bench/luajit/scimark_lib.lua:178`) at the
 /// bench's size, n = 1024. Smaller n does NOT reproduce the fft shape: at
 /// n <= 128 the outer loop still reaches ~40–50% traced, because there are
@@ -847,6 +852,111 @@ test "doc 56 Phase 4: an adapter restores slots that permute values the trace le
             \\print(rotate("left", "right", "mid", 3001))
             \\print(rotate(1, 2.5, true, 2999))
         , "4523257\tright\tleft\n4517244\t2.5\t1\n4514238.5\ttrue\tnil\n4523257\tright\tmid\tleft\n4517244\ttrue\t1\t2.5\n", .{ .exit_side_native = true, .committed_exits = committed, .inspect = Inspect.run });
+    }
+}
+
+test "doc 47 A: a link peel the recording reaches its anchor inside is closed as a plain link" {
+    // The outer-loop pass ends at the inner loop's header and peels one
+    // iteration of it (`pending_link_close`). The recording then reaches
+    // its own anchor while that peel is open, where a close used to finish
+    // the trace with the peel's partial body (`40 20` for `20 40`). The
+    // close now rewinds the peel and ends the trace at the plain `.link`.
+    // Recorded at the CLI's loop threshold, which is the tiering order that
+    // gets there.
+    for ([_]bool{ true, false }) |committed| {
+        try expectProgramTuned(
+            \\local v = {}
+            \\for i = 1, 5000 do v[i] = (i % 4 < 2) and i or i + 0.5 end
+            \\local function run(p2, p3, p4, p5, k, lim)
+            \\  local acc = 0
+            \\  for o = 1, k do
+            \\    p2, p3, p4, p5 = p3, p4, p5, p2
+            \\    for j = 1, 3 do
+            \\      if j > lim then acc = acc + 1 end
+            \\      p2, p4, p3 = p2, p3, p4
+            \\      if v[o] % 1 == 0 then acc = acc + 1 else acc = acc - 2 end
+            \\    end
+            \\  end
+            \\  return acc, p2, p3, p4, p5
+            \\end
+            \\print(run(20, 0.25, 40, 50, 497, 1))
+        , "253\t50\t20\t40\t0.25\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
+    }
+}
+
+test "doc 47 A: a link peel left open at the recording's anchor does not reach finalize" {
+    // As above, with a body whose close used to trip finalize's
+    // `pending_link_close == null` assert.
+    for ([_]bool{ true, false }) |committed| {
+        try expectProgramTuned(
+            \\local v = {}
+            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\local function run(p1, p2, p3, p4, p5, k, lim)
+            \\  local acc = 0
+            \\  for o = 1, k do
+            \\    p1, p2, p3 = nil, p1, p4
+            \\    for j = 1, 3 do
+            \\      if j > lim then acc = acc + 1 end
+            \\      p5, p2, p1 = p2, 2.5, p1
+            \\      acc = acc + v[o]
+            \\    end
+            \\  end
+            \\  return acc, p1, p2, p3, p4, p5
+            \\end
+            \\print(run(nil, nil, nil, 1, "right", 400, 1))
+            \\print(run(true, "mid", nil, true, "right", 3001, 150))
+        , "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
+    }
+}
+
+test "doc 56 §4.2: guards added when a trace closes at its anchor follow the body's last store" {
+    // The continuation anchored at the loop's `for_loop` records the body
+    // and closes on arriving back at it. The body's last bytecode stores
+    // `v[5000]` inline, and the close adds type guards for the rotated
+    // slots: without a boundary at the anchor they sat in the store's
+    // ordinal, behind its effect (`assertGuardsFirst`).
+    for ([_]bool{ true, false }) |committed| {
+        try expectProgramTuned(
+            \\local v = {}
+            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\local function run(p1, p2, p4, p5, k)
+            \\  for i = 1, k do
+            \\    p2, p5, p4, p1 = p1, p2, p5, p4
+            \\    v[5000] = i
+            \\  end
+            \\  return p1, p2, p4, p5
+            \\end
+            \\local a, b, c, d = run(2, 1, 7, nil, 1500)
+            \\print(a, b, c, d, v[5000])
+        , "2\t1\t7\tnil\t1500\n", .{ .exit_side_native = true, .committed_exits = committed });
+    }
+}
+
+test "doc 56 Phase 5: a ramp that leaves through an exit adapter is replayed from its exit-side row" {
+    // The outer-loop pass links into the inner loop's trace, whose
+    // source-branch exit is armed into it. With committed exits off, the
+    // pass can then leave through an adapter that has no bound child yet,
+    // so the burst ends `.deopt` (the armed link), `.exit_side`: a
+    // successor the ledger replay once had no case for and panicked on.
+    // Recorded at the CLI's loop threshold, whose arming order produces it.
+    for ([_]bool{ true, false }) |committed| {
+        try expectProgramTuned(
+            \\local v = {}
+            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\local function run(k, lim)
+            \\  local acc = 0
+            \\  for o = 1, k do
+            \\    for j = 1, 3 do
+            \\      if j > lim then acc = acc + 1 end
+            \\      if o % 3 == 0 then acc = acc + 2 end
+            \\    end
+            \\    acc = acc + v[o]
+            \\  end
+            \\  return acc
+            \\end
+            \\print(run(401, 10))
+            \\print(run(1500, 2))
+        , "81499\n1130625\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
     }
 }
 

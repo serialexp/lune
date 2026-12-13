@@ -48,6 +48,7 @@ const MAX_INLINE_DEPTH = @import("trace_types.zig").MAX_INLINE_DEPTH;
 const CallEdge = @import("trace_types.zig").CallEdge;
 const SlotStore = @import("trace_ir.zig").SlotStore;
 const trace_snapshot = @import("trace_snapshot.zig");
+const trace_exit_attach = @import("trace_exit_attach.zig");
 const bc_liveness = @import("bc_liveness.zig");
 pub const AbortReason = enum {
     /// An opcode the recorder does not yet model (tables, globals, concat, …).
@@ -1518,6 +1519,12 @@ pub const RecordingSession = struct {
         // to unroll (nothing was recorded in between).
         if (self.unroll_used != 0 and self.link_target == null and
             self.instrs.items.len == self.unroll_mark_len) return false;
+        if (self.link_target == null) {
+            self.anchorArrivalBoundary() catch {
+                self.abort(.alloc);
+                return false;
+            };
+        }
         if (self.peel) |*p| {
             if (self.instrs.items.len == p.mark_len) return false; // same arrival
             if (!self.finishPeel(p)) {
@@ -1559,6 +1566,31 @@ pub const RecordingSession = struct {
             }
         }
         return true;
+    }
+
+    /// Doc 89 §6.8: the guards a loop close emits (the carried loads' types,
+    /// a peel's) check the state at the anchor, after the last body
+    /// bytecode. Arriving by the loop's own back-edge they join that
+    /// bytecode's boundary, which has no effect of its own. Arriving by
+    /// forward flow (a continuation anchored at the loop's `for_loop`, whose
+    /// body ends in `v[n] = i`) the open boundary is the last body
+    /// bytecode's, and its effect would precede them: guards after an
+    /// effect of their own bytecode, which no committed trace may have.
+    /// Open the anchor bytecode's boundary for them instead: their exits
+    /// resume at the anchor with the body applied. No-op when the open
+    /// boundary holds no effect, which is every back-edge arrival and the
+    /// second close call of one arrival.
+    fn anchorArrivalBoundary(self: *RecordingSession) std.mem.Allocator.Error!void {
+        if (self.precise or self.inline_depth != 0 or self.cur_ord == 0) return;
+        var i = self.instrs.items.len;
+        const effect = while (i > 0) {
+            i -= 1;
+            const ins = self.instrs.items[i];
+            if (ins.ord != self.cur_ord) break false;
+            if (trace_exit_attach.isGuestEffect(ins.op)) break true;
+        } else false;
+        if (!effect) return;
+        try self.exitBoundary(self.anchor.proto, self.anchor.pc + 1);
     }
 
     /// Doc 57 P3: keep recording one more source iteration as more loop body

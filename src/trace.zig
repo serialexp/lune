@@ -5196,6 +5196,21 @@ pub const TraceState = struct {
     // pub for trace_recorder.zig (file-split pass)
     pub fn closeTrace(self: *TraceState, regs: RegWindow) void {
         defer self.assertTraceBitsInSync(); // success, failed close, failed commit
+        // Doc 47 increment A: a link peel ends inside `recordInstr`, at its
+        // inner loop's back-edge, which clears it before asking for the
+        // close. An anchor arrival while one is still pending (the
+        // recording's own anchor lies inside the peeled body) is not that
+        // end: the body recorded so far closes neither as this anchor's
+        // loop nor as the peel. Fall back to the immediate `.link` close,
+        // as any other abort inside a peel does, and commit that. (Closing
+        // anyway committed the loop with the peel pending, or, when the
+        // close itself aborted into the rewind, let one more bytecode
+        // record behind the `.link`'s state: its exits then resumed at a
+        // pc the rewound slot map does not describe.)
+        if (self.rec.pending_link_close != null) {
+            self.abort(.nyi_opcode);
+            if (!self.rec.close_requested) return;
+        }
         self.configureRecording();
         const ready = self.rec.close(regs);
         self.syncRecordingBit();

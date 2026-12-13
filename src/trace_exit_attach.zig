@@ -548,7 +548,7 @@ pub fn ownEffectOf(code: *const TraceCode, idx: usize) ?usize {
     return null;
 }
 
-fn isGuestEffect(op: IrOp) bool {
+pub fn isGuestEffect(op: IrOp) bool {
     return switch (resumeClass(op)) {
         .flush_store, .effect => true,
         .neutral, .structural => false,

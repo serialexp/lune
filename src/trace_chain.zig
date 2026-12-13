@@ -2948,6 +2948,20 @@ pub fn replayLedgerFrom(
                             .resume_pc = owner.code.anchor.pc,
                         } };
                     }
+                    // Sub-case (e) (doc 56 Phase 5): the ramp left through an
+                    // exit adapter, which made the slab coherent at that exit's
+                    // resume pc and wrote an `.exit_side` row: the last row
+                    // when the exit has no armed child yet (or the ledger was
+                    // full), else followed by the child's rows. The ramp ran
+                    // from the shared anchor like any entry, so the row is the
+                    // generic walk's (`.exit_side` below bills it and routes
+                    // or returns); only the delta window moves here, as in
+                    // (a). Before an adapter could be published on a ramp's
+                    // exit this row was always a `.deopt` (b).
+                    if (entries[k + 1].kind == .exit_side) {
+                        cursor.prev_cum = e.cum;
+                        continue;
+                    }
                     // Sub-case (a): the ramp reached its `.link` terminal. This is a
                     // coherent-anchor (prime-side) burst entry — charge the firing
                     // signal HERE, tied to confirmed M1 source-guard provenance (the
@@ -2958,7 +2972,7 @@ pub fn replayLedgerFrom(
                     // PC, and returns `run_inner_from(ramp)`. Any other successor kind
                     // is an unmodeled grammar → hard-stop.
                     if (entries[k + 1].kind != .link_terminal)
-                        @panic("replayLedger: fused M1 successor is not .link_terminal (a), .deopt (b), .prologue_fail (c), or seed-decline (d)");
+                        @panic("replayLedger: fused M1 successor is not .link_terminal (a), .deopt (b), .prologue_fail (c), seed-decline (d), or .exit_side (e)");
                     self.prime_side_chain_follows +|= 1;
                     cursor.prev_cum = e.cum;
                     continue;
