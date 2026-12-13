@@ -14,16 +14,16 @@ other `.alias_disambig` guards (`forwardArrayLoadRef`, the gmatch cursor
 ones). Hoisting a guard whose operands are invariant and whose exit is
 entry-coherent would take these back.
 
-## A hash load after a gmatch step aborts the recording (noted 2026-12-13)
+## An array load after a gmatch step aborts the recording (noted 2026-12-13)
 
-`forwardHashLoadRef` and `forwardArrayLoadRef` abort
-`.store_fwd_ambiguity` on any pending `sgm_setpos`, so a loop body that
-reads a field (`cfg.x`) or an array element after `it(st)` records
-nothing. A cursor store writes one array cell of the state: it cannot
-alias a hash cell at all, and an array load only needs the treatment a
-pending `astore` gets (key 3, the record-time identity, an inequality
-guard). Seen while fixing the stores that alias the cursor
-(`recBSGmatchIter`, `storeClearOfGmatchStates`); not measured.
+`forwardArrayLoadRef` aborts `.store_fwd_ambiguity` on any pending
+`sgm_setpos`, so a loop body that reads an array element after `it(st)`
+records nothing. A cursor store writes one array cell of the state, so
+an array load only needs the treatment a pending `astore` gets (key 3,
+the record-time identity, an inequality guard). The hash half
+(`forwardHashLoadRef`) is done: a hash load skips the cursor store.
+Seen while fixing the stores that alias the cursor (`recBSGmatchIter`,
+`storeClearOfGmatchStates`); not measured.
 
 ## The 1R1C glue's silent-ledger decline has no test (noted 2026-12-11)
 

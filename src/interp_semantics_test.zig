@@ -5316,7 +5316,7 @@ test "doc 81 §7: a store reached through a `__newindex` hop or a fused index is
     try expectProgram(hop_head, "1\t1\n102\t2\n");
 }
 
-test "doc 30 §6: a sunk store to a gmatch state's subject or pattern cell, and the observed-distinct guards" {
+test "doc 30 §6: a store to a gmatch state's subject or pattern cell, and the observed-distinct guards" {
     const Case = struct { what: []const u8, src: [:0]const u8, out: []const u8 };
     const cases = [_]Case{
         // The step reads cells 1 and 2 from the heap too: tier 0 raises on
@@ -5478,4 +5478,86 @@ test "doc 30 §6: a sunk store to a gmatch state's subject or pattern cell, and 
             return e;
         };
     }
+}
+
+// ---- Round 20, fourth confirmation: globals are raw, on trace as in tier 0 ----
+
+test "doc 81 §7: a routed global read and a recorded global store never consult the globals table's metatable" {
+    // `get_global` and `set_global` are raw in tier 0. The per-iteration
+    // load a store through a same-named field routes the read to must not
+    // follow `_G`'s `__index` on a miss.
+    try expectProgram(
+        \\RATE = nil
+        \\setmetatable(_G, { __index = { RATE = 7 } })
+        \\local obj = { RATE = 0 }
+        \\local result
+        \\for i = 1, 500 do
+        \\  obj.RATE = i
+        \\  result = RATE
+        \\end
+        \\print(result, obj.RATE)
+    , "nil\t500\n");
+    const head =
+        \\RATE = nil
+        \\setmetatable(_G, { __index = { RATE = 7 } })
+        \\local obj = { RATE = 0 }
+        \\local function f(t, v)
+        \\  t.RATE = v
+        \\  return RATE
+        \\end
+        \\
+    ++ comptime repeatLine("f(obj, 1)\n", 130) ++
+        \\print(f(obj, 500), obj.RATE)
+        \\
+    ;
+    try expectProgram(head, "nil\t500\n");
+    // Nor may an assignment to an absent global follow `__newindex`.
+    try expectProgram(
+        \\X = 0
+        \\local sink = {}
+        \\local globals, raw = _G, rawset
+        \\setmetatable(_G, { __newindex = sink })
+        \\for i = 1, 500 do
+        \\  raw(globals, "X", nil)
+        \\  X = i
+        \\end
+        \\print(X, sink.X)
+    , "500\tnil\n");
+}
+
+test "doc 30 §6: a hash load behind a gmatch step records (the cursor store cannot be a hash cell)" {
+    // The field named like the global routes `type` to a per-iteration
+    // hash load, recorded while the step's cursor store is pending.
+    const src =
+        \\local step, state = string.rep("word ", 3000):gmatch("%w+")
+        \\local stat = { type = 0 }
+        \\local n = 0
+        \\for i = 1, 3000 do
+        \\  stat.type = 1
+        \\  local token = step(state)
+        \\  n = n + #type(token)
+        \\end
+        \\print(n, stat.type)
+    ;
+    try expectProgram(src, "18000\t1\n");
+    const gpa = testing.allocator;
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    var chunk = try util.runExecForTrace(&vm, gpa, src, &sink);
+    defer chunk.deinit();
+    try testing.expectEqualStrings("18000\t1\n", sink.buffered());
+    var found = false;
+    for (vm.trace.registry.cache.items) |t| {
+        var step = false;
+        var load_after = false;
+        for (t.code.instrs) |ins| {
+            if (ins.op == .sgmatch) step = true;
+            if (ins.op == .hload and step) load_after = true;
+        }
+        if (load_after) found = true;
+    }
+    try testing.expect(found);
+    try testing.expect(vm.trace.entries > 0);
 }

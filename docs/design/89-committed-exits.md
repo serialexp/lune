@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Codex refused the prompt three times on a content flag, so its confirmation and Claude's of the last fix are owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; its confirmation of those is owed)
 
 ## Implementation status
 
@@ -1127,9 +1127,9 @@ its old contract, so no trace ever mixes the two.
   - Increment 1 (R1–R4) landed 2026-12-13 (Done). Claude and Codex
     reviewed it (§12 round 20 and its confirmation; both CHANGES
     REQUESTED, fixed, the second time for recorder bugs that predate
-    §6.16; Claude's second confirmation found two more, fixed).
-    Codex's confirmation of the recorder fixes, and Claude's of the
-    last two, are owed.
+    §6.16; four confirmation passes, the last with Claude approving
+    and Codex finding three more in the globals routing, fixed).
+    A confirmation of that last fix is owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.
@@ -4615,3 +4615,25 @@ Tests: two cases added to "doc 30 §6: a sunk store to a gmatch state's
 subject or pattern cell, and the observed-distinct guards" (restoring
 `k != 3` fails the first). `just test` green, hashgate 216/216 Release
 and Debug, board-r28.tsv against board-r27.tsv: no trace row moved.
+
+### Round 20, fourth confirmation (2026-12-13, c4616cd): Claude APPROVE, Codex CHANGES REQUESTED
+
+Codex answered a shorter prompt (thread 01a26da4). Claude approved the
+three recorder commits with comment nits (corrected: `one_shot_record`'s
+note on flush order, what `storeClearOfGmatchStates`'s completeness
+rests on, a test name). Codex reproduced three more, all in the
+globals routing:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| C3 | High | `recGlobalLoad`, which c2eab50 made reachable from a same-named field store, followed `_G`'s `__index` on a miss; tier 0's `get_global` is raw (`nil 500` against `7 500`) | The load's frame is `raw` |
+| C4 | High | `recSetGlobal` followed `_G`'s `__newindex` for an absent name; tier 0's `set_global` is raw. Older than these commits | The store's frame is `raw` |
+| C5 | Medium | The routed read is a hash load, and `forwardHashLoadRef` aborted on a pending `sgm_setpos`: a loop that stores `stat.type`, steps a gmatch iterator and calls `type` ran 0 of 3000 iterations natively | A cursor store writes one in-lane array cell, so the hash forwarder skips it, for every hash load behind a step (the hash half of a TODO.md entry; the array half stays there). 2943 of 3000 native |
+
+Tests: `interp_semantics_test` "doc 81 §7: a routed global read and a
+recorded global store never consult the globals table's metatable"
+(three programs) and "doc 30 §6: a hash load behind a gmatch step
+records" (output on ten legs, plus a trace holding an `hload` after
+its `sgmatch`). Dropping either `raw`, or the forwarder's skip, fails
+its test. `just test` green, hashgate 216/216 Release and Debug,
+board-r29.tsv against board-r28.tsv: no trace row moved.

@@ -3834,8 +3834,10 @@ pub const RecordingSession = struct {
                 // `astore_append` is emitted inline) can neither grow the array nor
                 // migrate a hash cell, and every recordable hash key is a string:
                 // NO alias, keep scanning. A closed-cell upvalue store (doc 43
-                // P5) likewise can never alias a table's hash cell.
-                .astore, .ustore => continue,
+                // P5) likewise can never alias a table's hash cell, and a
+                // gmatch cursor store writes one in-lane array cell of its
+                // state (`sgmSetposRuntime` exits on any other layout).
+                .astore, .ustore, .sgm_setpos => continue,
                 .hstore => {},
                 // Fail closed on any store op this classifier wasn't written for.
                 else => {
@@ -4209,8 +4211,14 @@ pub const RecordingSession = struct {
     /// half is in `recBSGmatchIter`.
     ///
     /// `sgmatch` is deliberately not one of `traceHasHeapLoad`'s reads: it
-    /// reads exactly these three cells of one table, so this guard is the
-    /// whole C1 rule for it, and a store elsewhere stays inline.
+    /// reads these three cells of one table (and that table's read-only
+    /// flag, lane and size), so this guard is the whole C1 rule for it and
+    /// a store elsewhere stays inline. That holds because the in-bounds
+    /// `astore` is ordinary mode's only inline writer of a `.value`-lane
+    /// array cell: appends are narrow-lane, and everything else that can
+    /// change a state (`tset`, insert/remove/move/sort, `set_list`, freeze,
+    /// `setmetatable`) is precise-only, where exits resume. An ordinary-
+    /// mode inline writer added later must come through here.
     fn storeClearOfGmatchStates(self: *RecordingSession, rtab: Ref, rkey: Ref, store_tab: *const object.GcHeader) !bool {
         if (self.intKonstRef(rkey)) |k| {
             if (k < 1 or k > 3) return true;
@@ -10603,6 +10611,8 @@ pub const RecordingSession = struct {
     /// Doc 81 §7: `get_global` as a per-iteration load from the globals
     /// table: `hashGetShape` rooted on the `.globals` seed, so a pending
     /// `set_global` of the same name forwards and an emitted one is read back.
+    /// A raw read, as tier 0's `get_global` is: a metatable on the globals
+    /// table is never consulted.
     fn recGlobalLoad(self: *RecordingSession, regs: RegWindow, dest: u16, name: Value) !void {
         const rtab = (try self.globalsTableRef()) orelse return;
         const gh = self.context.globals_header.?;
@@ -10612,6 +10622,7 @@ pub const RecordingSession = struct {
             .key = .{ .konst = name },
             .tab_od = .none,
             .key_od = .b,
+            .raw = true,
         });
     }
 
@@ -10635,6 +10646,8 @@ pub const RecordingSession = struct {
             .tab_od = .none,
             .key_od = .b,
             .val_od = .a,
+            // Tier 0's `set_global` is a raw store.
+            .raw = true,
             .own_global = true,
         });
         if (self.active) try self.global_store_keys.put(self.gpa, id, {});
