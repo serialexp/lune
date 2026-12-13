@@ -3795,6 +3795,7 @@ pub const TraceState = struct {
     pub const exitSideDirectReceipt = trace_link_mod.exitSideDirectReceipt;
     pub const exitSideTerminalReceipt = trace_link_mod.exitSideTerminalReceipt;
     pub const requestExitSideRecording = trace_link_mod.requestExitSideRecording;
+    pub const refundExitSideRequest = trace_link_mod.refundExitSideRequest;
     pub const ownRecordExit = trace_link_mod.ownRecordExit;
     pub const exitSideChainOutcome = trace_link_mod.exitSideChainOutcome;
     pub const reviveExitSideAt = trace_link_mod.reviveExitSideAt;
@@ -5085,13 +5086,17 @@ pub const TraceState = struct {
         // without the peel. Memoize and return before the gate. No counter
         // is rewound: only continuation and exit-side recordings peel, and
         // those start when their exit fires again (`maybeArmContinuation`,
-        // the exit's request count), never from a hotness counter. A second
-        // `.link_peel` at a memoized anchor (a starter that bypassed
-        // `startRecording`'s seed) takes the ordinary strike, never a
-        // livelock.
+        // `requestExitSideRecording`), never from a hotness counter. A
+        // wanted exit gets back what the requesting firing spent
+        // (`refundExitSideRequest`), or a peel that aborts on the exit's
+        // last request would leave it given up with the plain `.link`
+        // never recorded. A second `.link_peel` at a memoized anchor (a
+        // starter that bypassed `startRecording`'s seed) takes the ordinary
+        // strike, never a livelock.
         if (reason == .link_peel) {
             if (self.link_peel_memo.getOrPut(self.gpa, notice.anchor)) |gop| {
                 if (!gop.found_existing) {
+                    if (notice.exit_src) |src| self.refundExitSideRequest(src);
                     self.dbg("link-peel retry: anchor pc={d}", .{notice.anchor.pc});
                     return;
                 }
@@ -5164,7 +5169,7 @@ pub const TraceState = struct {
         // here would bar the routes that take the exit over once it gives
         // up, for a window that doubles with each of those attempts (LuaJIT
         // penalizes root aborts only: `lj_trace.c`, `trace_abort`).
-        if (!notice.exit_side) self.gateRecordAnchor(notice.anchor, .record_abort);
+        if (notice.exit_src == null) self.gateRecordAnchor(notice.anchor, .record_abort);
         if (notice.kind == .glue) if (notice.glue_waiting_target) |target| {
             var exists = false;
             for (self.glue_waiting.items) |w| {

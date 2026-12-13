@@ -909,6 +909,51 @@ test "doc 47 A: a link peel left open at the recording's anchor does not reach f
     }
 }
 
+/// The peeled inner body holds a deferred hash store, so the peel aborts.
+const peel_abort_store_src =
+    \\local audit = { n = 0 }
+    \\local v = {}
+    \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+    \\local function run(p1, p2, p3, p4, p5, k, lim)
+    \\  local acc = 0
+    \\  for o = 1, k do
+    \\    p1, p2, p3 = nil, p1, p4
+    \\    for j = 1, 3 do
+    \\      audit.n = audit.n + 1
+    \\      if j > lim then acc = acc + 1 end
+    \\      p5, p2, p1 = p2, 2.5, p1
+    \\      acc = acc + v[o]
+    \\    end
+    \\  end
+    \\  return acc, p1, p2, p3, p4, p5
+    \\end
+    \\print(run(nil, nil, nil, 1, "right", 400, 1))
+    \\print(run(true, "mid", nil, true, "right", 3001, 150))
+    \\print(audit.n)
+;
+const peel_abort_store_out = "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\n10203\n";
+
+test "doc 47 A: a link peel that aborts on its exit's last recording request is still retried" {
+    // With `tryside` 2 the exit that requests the peeling recording has one
+    // attempt left when the peel aborts. The abort is not the exit's
+    // failure: its request and attempt come back, the next firing asks
+    // again, and the plain `.link` continuation commits at the anchor.
+    // Without the refund that firing gives the exit up unserved.
+    const Inspect = struct {
+        var native_aborts: u64 = 0;
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            native_aborts += vm.trace.rec.link_peel_ends.get(.aborted);
+            var it = vm.trace.link_peel_memo.keyIterator();
+            while (it.next()) |key| try testing.expect(vm.trace.hasTrace(key.*));
+            try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_giveups);
+        }
+    };
+    Inspect.native_aborts = 0;
+    try expectProgramTuned(peel_abort_store_src, peel_abort_store_out, .{ .exit_side_native = true, .hotloop = cli_hotloop, .tryside = 2, .inspect = Inspect.run });
+    try testing.expect(Inspect.native_aborts != 0);
+}
+
 test "doc 47 A: an abort inside a link peel cancels the recording, and the retry records no peel" {
     // The peeled inner body holds a deferred hash store (first program) or
     // an allocation behind a `guard_gc` (second). The peel was once unwound
@@ -931,27 +976,7 @@ test "doc 47 A: an abort inside a link peel cancels the recording, and the retry
     };
     for ([_]bool{ true, false }) |committed| {
         Inspect.native_aborts = 0;
-        try expectProgramTuned(
-            \\local audit = { n = 0 }
-            \\local v = {}
-            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
-            \\local function run(p1, p2, p3, p4, p5, k, lim)
-            \\  local acc = 0
-            \\  for o = 1, k do
-            \\    p1, p2, p3 = nil, p1, p4
-            \\    for j = 1, 3 do
-            \\      audit.n = audit.n + 1
-            \\      if j > lim then acc = acc + 1 end
-            \\      p5, p2, p1 = p2, 2.5, p1
-            \\      acc = acc + v[o]
-            \\    end
-            \\  end
-            \\  return acc, p1, p2, p3, p4, p5
-            \\end
-            \\print(run(nil, nil, nil, 1, "right", 400, 1))
-            \\print(run(true, "mid", nil, true, "right", 3001, 150))
-            \\print(audit.n)
-        , "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\n10203\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop, .inspect = Inspect.run });
+        try expectProgramTuned(peel_abort_store_src, peel_abort_store_out, .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop, .inspect = Inspect.run });
         try testing.expect(!committed or Inspect.native_aborts != 0);
         Inspect.native_aborts = 0;
         try expectProgramTuned(

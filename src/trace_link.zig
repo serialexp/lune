@@ -781,6 +781,32 @@ pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, p
     return true;
 }
 
+/// Doc 47 increment A (doc 89 review round 20, eighth pass): the recording
+/// wanted exit `src` requested ended `.link_peel`, which is the peel's
+/// failure and no evidence against the exit; the hub retries the anchor
+/// without a peel at the exit's next firing. Give back what the requesting
+/// firing spent, so that firing can ask again instead of giving the exit
+/// up: its request, and its attempt (an own-record exit) or its firing (an
+/// entry-replay exit, which gives up on `exit_counts`). An own-record
+/// firing served by the resume action with the adapter published charged
+/// no attempt; the count saturates at zero and the refund happens once per
+/// memoized anchor, so the bound loosens by at most that. Nothing moves
+/// unless the exit is still wanted.
+pub fn refundExitSideRequest(self: *TraceState, src: ExitKey) void {
+    const t = self.traceById(src.trace_id) orelse return;
+    const e = src.exit_instr;
+    if (t.exitSideAt(e) != .wanted or e >= t.exit_side_budget.len) return;
+    const b = &t.exit_side_budget[e];
+    b.requests -|= 1;
+    if (ownRecordExit(t, e)) {
+        b.attempts -|= 1;
+    } else if (e < t.exit_counts.len) {
+        const c = &t.exit_counts[e];
+        if (c.* != Trace.EXIT_COUNT_DONE and c.* > self.config.hotexit) c.* -= 1;
+    }
+    self.dbg("exit-side: trace={d} exit={d} request refunded (link peel)", .{ t.id, e });
+}
+
 /// Advance wanted own-record exit `exit_instr`'s attempt count and give it
 /// up at `tryside`. True when it gave up.
 fn spendExitSideAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
@@ -1915,9 +1941,13 @@ pub const BridgeValidationError = error{
     SuccessorMismatch,
 };
 
+/// What a bridge proof is for: a row a native burst already ran
+/// (`replayLedger`), or an edge about to be published silently.
+pub const BridgeProofUse = enum { replayed_row, promotion };
+
 /// One authoritative proof for both reporting replay and silent promotion.
 /// Its result is static until either the slot relation or region_defs changes.
-pub fn validateRegionBridgeReceipt(self: *TraceState, owner: *Trace, exit: u32, succ: *Trace) BridgeValidationError!StructuralEdgeId {
+pub fn validateRegionBridgeReceipt(self: *TraceState, owner: *Trace, exit: u32, succ: *Trace, use: BridgeProofUse) BridgeValidationError!StructuralEdgeId {
     if (!owner.code.isBridgeCandidate(exit)) return error.NotComposite;
     var armed_link: ?*const NativeLink = null;
     for (self.registry.native_physical.armedLinks()) |*link| {
@@ -1940,8 +1970,9 @@ pub fn validateRegionBridgeReceipt(self: *TraceState, owner: *Trace, exit: u32, 
         // A region this ledger walk tombstoned (a window strike on an earlier
         // row, or on this one's own credit) still proves the rows the burst
         // already ran: its links stay armed, marked `condemned`, until the
-        // walk ends (`disarmCondemned`), and the def keeps its members.
-        if (!def.armable and !link.condemned) return error.RegionTombstoned;
+        // walk ends (`disarmCondemned`), and the def keeps its members. It
+        // proves nothing to publish.
+        if (!def.armable and !(use == .replayed_row and link.condemned)) return error.RegionTombstoned;
         var registered: ?StructuralEdgeId = null;
         for (def.members) |member| {
             if (member.anchor_proto_id != owner.code.anchor.proto.id or
@@ -1950,6 +1981,9 @@ pub fn validateRegionBridgeReceipt(self: *TraceState, owner: *Trace, exit: u32, 
             registered = member;
         }
         const resolved = registered orelse return error.EdgeMissing;
+        // A tombstoned def's proof is not memoized: the memo would answer
+        // a later `.promotion` without this def check.
+        if (!def.armable) break :memo resolved;
         if (!self.registry.native_physical.memoizeBridgeEdge(owner, exit, succ, .{
             .id = region_id,
             .generation = link.armed_gen,
@@ -1976,8 +2010,6 @@ pub fn promotedEdgeFromLink(self: *TraceState, link: NativeLink) ?PromotedEdge {
 /// another proto of the ring are enterable whenever a live episode exists.
 fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, allow_cross_proto_seed: bool) ?PromotedEdge {
     const kind = silentKindForArm(link.kind) orelse return null;
-    // A link whose disarm waits for the ledger walk in flight publishes nothing.
-    if (link.condemned) return null;
     const compiled = switch (link.parent.native) {
         .compiled => |*c| c,
         else => return null,
@@ -2066,7 +2098,7 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, al
             if (post_pc != link.child.code.anchor.pc) return null;
             break :blk post_pc;
         },
-        .region_bridge => (self.validateRegionBridgeReceipt(link.parent, link.slot_index, link.child) catch return null).succ_anchor_pc,
+        .region_bridge => (self.validateRegionBridgeReceipt(link.parent, link.slot_index, link.child, .promotion) catch return null).succ_anchor_pc,
     };
     return .{
         .parent = link.parent,

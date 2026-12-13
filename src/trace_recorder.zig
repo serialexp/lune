@@ -804,10 +804,10 @@ pub const RecordingSession = struct {
         ir_len: u32,
         force_ordinary: bool,
         glue_waiting_target: ?AnchorKey = null,
-        /// The recording was requested by a wanted exit
-        /// (`trace_link.maybeArmExitSide`): a continuation that names its
-        /// source exit.
-        exit_side: bool = false,
+        /// Set when the recording was requested by a wanted exit
+        /// (`trace_link.maybeArmExitSide`): the exit a continuation names
+        /// as its source.
+        exit_src: ?ExitKey = null,
     };
 
     /// The notice for aborting the recording in flight with `reason`. Reads
@@ -823,7 +823,7 @@ pub const RecordingSession = struct {
             .ir_len = @intCast(self.instrs.items.len),
             .force_ordinary = self.force_ordinary,
             .glue_waiting_target = self.glue_untraced_for,
-            .exit_side = self.kind == .continuation and self.side_src != null,
+            .exit_src = if (self.kind == .continuation) self.side_src else null,
         };
     }
     pub const PeelNotice = union(enum) { enter: struct { anchor_pc: u32, marker: usize }, close: struct { anchor_pc: u32, begin: usize, end: usize } };
@@ -1019,7 +1019,7 @@ pub const RecordingSession = struct {
     /// lj_trace.c:535). Cleared by `reset` and consumed by `commit`; an abort
     /// simply drops it (Pall retries the exit — `snap->count` stays hot). An
     /// exit-side recording's abort strikes no gate: the exit's `tryside`
-    /// attempts bound it (`AbortNotice.exit_side`). Any other recording's
+    /// attempts bound it (`AbortNotice.exit_src`). Any other recording's
     /// abort strikes the record gate, our `penalty_pc` analog.
     side_src: ?ExitKey = null,
     /// **Post-increment resume/exit PC** of the instruction currently being

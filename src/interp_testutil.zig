@@ -73,6 +73,9 @@ pub const CapturedOpts = struct {
     /// Override `Config.hotexit` (taken exits before a side trace is
     /// wanted); null keeps the default.
     hotexit: ?u8 = null,
+    /// Override `Config.tryside` (the attempts and recording requests a
+    /// wanted exit gets before it gives up); null keeps the default.
+    tryside: ?u8 = null,
     /// The loop-recording threshold. The harness default (4) records short
     /// test loops; pass `trace.Config`'s own default to reproduce the CLI's
     /// tiering order (arms land at different moments, which exercises
@@ -159,6 +162,7 @@ fn configureLeg(vm: *Vm, sink: *io.Writer, stress: bool, mode: TraceMode, opts: 
     vm.trace.config.record_aborts = opts.record_aborts;
     if (opts.hotguard) |hg| vm.trace.config.hotguard = hg;
     if (opts.hotexit) |he| vm.trace.config.hotexit = he;
+    if (opts.tryside) |ts| vm.trace.config.tryside = ts;
     if (opts.instunroll) |n| vm.trace.config.instunroll = n;
     if (opts.minstitch) |n| vm.trace.config.minstitch = n;
     vm.trace.config.trace_host_calls = opts.trace_host_calls;

@@ -2536,7 +2536,7 @@ pub fn replayLedgerFrom(
                 // def — never a global scan over historical `region_defs`,
                 // which could match a stale tombstoned region whose edge
                 // happens to share this (anchor, exit) shape.
-                const edge = self.validateRegionBridgeReceipt(owner, e.exit, succ) catch |err| switch (err) {
+                const edge = self.validateRegionBridgeReceipt(owner, e.exit, succ, .replayed_row) catch |err| switch (err) {
                     error.NotComposite => @panic("replayLedger: region_bridge exit is not a composite guard"),
                     error.WrongArmKind => @panic("replayLedger: region_bridge row matched a non-bridge armed link"),
                     error.NoArmedProvenance => @panic("replayLedger: region_bridge has no armed provenance"),
