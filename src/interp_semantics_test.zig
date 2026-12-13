@@ -5174,7 +5174,8 @@ test "doc 81 §7: a field store through a handle that is `_G` on a later run doe
     ;
     try expectProgram(computed_key, "2\t1\n");
     // A field named like a global function: the later call loads the
-    // function from the globals table and still traces.
+    // function from the globals table (output only; that it still compiles
+    // is the board's to show).
     try expectProgram(
         \\local obj = { type = 0, n = 0 }
         \\local acc = 0
@@ -5191,4 +5192,245 @@ test "doc 81 §7: a field store through a handle that is `_G` on a later run doe
         \\for i = 1, 300 do s = s + f(obj, i) end
         \\print(s)
     , "4501500\n1800\n");
+}
+
+// ---- Round 20 confirmation, second pass: the shapes the first fix skipped ----
+
+test "doc 81 §7: a store reached through a `__newindex` hop or a fused index is checked against the global snapshots" {
+    // `tab_in` carries the table of a hop and of `h[i][k] = v` as well as
+    // `set_global`'s, and only the last has checked its own name.
+    const Case = struct { what: []const u8, src: [:0]const u8, out: []const u8 };
+    const cases = [_]Case{
+        .{ .what = "hop target is `_G` on a later run, loop", .out = "0\t0\t1\n55\t10\n", .src = 
+        \\X = 0
+        \\Y = 5
+        \\local t = {}
+        \\for k, v in pairs(_G) do t[k] = v end
+        \\local mt = { __newindex = t }
+        \\local p = setmetatable({}, mt)
+        \\local function run(p, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    p.X = X + 1
+        \\    acc = acc + X
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run(p, 400), X, t.X)
+        \\mt.__newindex = _G
+        \\print(run(p, 10), X)
+        },
+        .{ .what = "fused index, mid table is `_G` on a later run", .out = "0\t0\t1\n55\t10\n", .src = 
+        \\X = 0
+        \\Y = 5
+        \\local t = {}
+        \\for k, v in pairs(_G) do t[k] = v end
+        \\local h = { t }
+        \\local function run(h, k, key)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    h[1][key] = X + 1
+        \\    acc = acc + X
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run(h, 400, "X"), X, t.X)
+        \\h[1] = _G
+        \\print(run(h, 10, "X"), X)
+        },
+        .{ .what = "hop, store first then read", .out = "2000\t5\t400\n55\t10\n", .src = 
+        \\X = 0
+        \\Y = 5
+        \\local t = {}
+        \\for k, v in pairs(_G) do t[k] = v end
+        \\local mt = { __newindex = t }
+        \\local p = setmetatable({}, mt)
+        \\local function run(p, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    p.Y = i
+        \\    acc = acc + Y
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run(p, 400), Y, t.Y)
+        \\mt.__newindex = _G
+        \\print(run(p, 10), Y)
+        },
+        .{ .what = "hop target is `_G` when recorded", .out = "80200\t400\n", .src = 
+        \\X = 0
+        \\local mt = { __newindex = _G }
+        \\local p = setmetatable({}, mt)
+        \\local function run(p, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    p.X = X + 1
+        \\    acc = acc + X
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run(p, 400), X)
+        },
+        .{ .what = "fused index, mid table is `_G` when recorded", .out = "80200\t400\n", .src = 
+        \\X = 0
+        \\local h = { _G }
+        \\local function run(h, k, key)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    h[1][key] = X + 1
+        \\    acc = acc + X
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run(h, 400, "X"), X)
+        },
+    };
+    for (cases) |c| {
+        expectProgram(c.src, c.out) catch |e| {
+            std.debug.print("global alias through tab_in case failed: {s}\n", .{c.what});
+            return e;
+        };
+    }
+    // The same in a function head.
+    const hop_head =
+        \\X = 0
+        \\Y = 5
+        \\local t = {}
+        \\for k, v in pairs(_G) do t[k] = v end
+        \\local mt = { __newindex = t }
+        \\local p = setmetatable({}, mt)
+        \\local function put(p, n)
+        \\  p.X = X + 1
+        \\  local y = X
+        \\  if n < 2 then return y end
+        \\  return y + 100
+        \\end
+        \\
+        \\
+    ++ comptime repeatLine("put(p, 1)\n", 130) ++
+        \\mt.__newindex = _G
+        \\print(put(p, 1), X)
+        \\print(put(p, 2), X)
+        \\
+    ;
+    try expectProgram(hop_head, "1\t1\n102\t2\n");
+}
+
+test "doc 30 §6: a sunk store to a gmatch state's subject or pattern cell, and the observed-distinct guards" {
+    const Case = struct { what: []const u8, src: [:0]const u8, out: []const u8 };
+    const cases = [_]Case{
+        // The step reads cells 1 and 2 from the heap too: tier 0 raises on
+        // the number in the pattern cell, before the step.
+        .{ .what = "sunk store to the pattern cell, loop", .out = "1092\t300\nfalse\n301\ttrue\t0.5\t1391\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local t = { n = 0, f = 0.5 }
+        \\local function g(u, state, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    t.n = t.n + 1
+        \\    u[2] = t.f
+        \\    local a = it(state)
+        \\    acc = acc + #a
+        \\  end
+        \\  return acc
+        \\end
+        \\local other = { "x", "y", 0.25 }
+        \\print(g(other, st, 300), t.n)
+        \\print((pcall(g, st, st, 5)))
+        \\print(t.n, st[1] == s, st[2], st[3])
+        },
+        .{ .what = "sunk store to the pattern cell, head", .out = "1526\t350\nfalse\n351\t0.5\t1641\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local t = { n = 0, f = 0.5 }
+        \\local other = { "x", "y", 0.25 }
+        \\local function f(u, state, flag)
+        \\  t.n = t.n + 1
+        \\  u[2] = t.f
+        \\  local a = it(state)
+        \\  if flag then return #a end
+        \\  return #a + 1
+        \\end
+        \\local function drive(n, acc)
+        \\  if n == 0 then return acc end
+        \\  return drive(n - 1, acc + f(other, st, n % 3 == 0))
+        \\end
+        \\print(drive(180, 0) + drive(170, 0), t.n)
+        \\print((pcall(f, st, st, true)))
+        \\print(t.n, st[2], st[3])
+        },
+        // Two steps on states observed distinct: the guard between the
+        // two pending cursor stores.
+        .{ .what = "two states that are one on a later run", .out = "2184\t1391\t1391\ntrue\t40\n1441\t1391\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local it2, st2 = s:gmatch("%w+")
+        \\local function g(a, b, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    local x = it(a)
+        \\    local y = it(b)
+        \\    acc = acc + #x + #y
+        \\  end
+        \\  return acc
+        \\end
+        \\print(g(st, st2, 300), st[3], st2[3])
+        \\print(pcall(g, st, st, 5))
+        \\print(st[3], st2[3])
+        },
+        // A store after the step through a table observed distinct from
+        // the state: the guard in `storeClearOfGmatchCursors`.
+        .{ .what = "store after the step, alias later, loop", .out = "1092\t1391\ntrue\t12\n0\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local other = { "x", "y", 1 }
+        \\local function g(u, state, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    local a = it(state)
+        \\    u[3] = 0
+        \\    acc = acc + #a
+        \\  end
+        \\  return acc
+        \\end
+        \\print(g(other, st, 300), st[3])
+        \\print(pcall(g, st, st, 5))
+        \\print(st[3])
+        },
+        .{ .what = "store after the step, alias later, head", .out = "1526\t1641\ntrue\t4\n0\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local other = { "x", "y", 1 }
+        \\local function f(u, state, flag)
+        \\  local a = it(state)
+        \\  u[3] = 0
+        \\  if flag then return #a end
+        \\  return #a + 1
+        \\end
+        \\local function drive(n, acc)
+        \\  if n == 0 then return acc end
+        \\  return drive(n - 1, acc + f(other, st, n % 3 == 0))
+        \\end
+        \\print(drive(180, 0) + drive(170, 0), st[3])
+        \\print(pcall(f, st, st, true))
+        \\print(st[3])
+        },
+    };
+    for (cases) |c| {
+        expectProgram(c.src, c.out) catch |e| {
+            std.debug.print("gmatch state alias case failed: {s}\n", .{c.what});
+            return e;
+        };
+    }
 }

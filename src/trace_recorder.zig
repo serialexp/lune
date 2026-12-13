@@ -3366,6 +3366,12 @@ pub const RecordingSession = struct {
         raw: bool = false,
         /// `__newindex` table hops taken to reach this table (doc 77 §6.2).
         hops: u8 = 0,
+        /// `set_global`'s own store: the table is the globals table by
+        /// construction and `recSetGlobal` has checked the name against the
+        /// snapshots. Every other store, including one whose table came
+        /// from a `__newindex` hop or a fused `a[i][k] = v` (`tab_in`),
+        /// goes through `globalsStoreBars` and `storeClearOfGlobalSeeds`.
+        own_global: bool = false,
         /// As `GetFrame.frame_proto`, for `set_index`/`set_field`.
         frame_proto: ?*const Proto = null,
     };
@@ -3749,8 +3755,7 @@ pub const RecordingSession = struct {
                 // "they differ" — guard it and ignore the keys entirely. If
                 // the refs collide on a later iteration, side-exit (sound in
                 // C1: no pending store has executed).
-                const cmp = try self.emit(.{ .op = .ne, .a = rtab, .b = addr.a, .ty = .boolean });
-                self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+                try self.guardDistinctTables(rtab, addr.a);
                 continue;
             }
             switch (self.classifyArrayKeyAlias(rkey, addr.b)) {
@@ -3870,8 +3875,7 @@ pub const RecordingSession = struct {
             }
             // Observed DISTINCT tables: guard the inequality (honest) and
             // keep scanning — the store can't touch our cell.
-            const cmp = try self.emit(.{ .op = .ne, .a = rtab, .b = addr.a, .ty = .boolean });
-            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+            try self.guardDistinctTables(rtab, addr.a);
             continue;
         }
         return .miss;
@@ -3968,7 +3972,7 @@ pub const RecordingSession = struct {
         const vkey = operandValue(regs, f.key);
         const vval = regs.get(f.val);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
-        if (f.tab_in == null and self.globalsStoreBars(vtab)) return self.abort(.aliased_input); // doc 43 P0b
+        if (!f.own_global and self.globalsStoreBars(vtab)) return self.abort(.aliased_input); // doc 43 P0b
         const idx = keyIndexOf(vkey) orelse {
             self.dbg("bad_type arraySet key: isInt={} isFloat={} isNil={} pc={d}", .{ vkey.isInt(), vkey.isFloat(), vkey.isNil(), self.cur_pc });
             return self.abort(.bad_type);
@@ -4185,6 +4189,14 @@ pub const RecordingSession = struct {
         }
     }
 
+    /// Guard that two table refs observed distinct stay distinct: the alias
+    /// specialization of a store against a read (or another store) that it
+    /// was not when recorded. The exit must precede every sunk store.
+    fn guardDistinctTables(self: *RecordingSession, a: Ref, b: Ref) !void {
+        const cmp = try self.emit(.{ .op = .ne, .a = a, .b = b, .ty = .boolean });
+        self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+    }
+
     /// Doc 30 §6: an in-bounds `.value`-lane store recorded after a gmatch
     /// step could be that step's cursor (the state's cell 3), whose advance
     /// is a pending `sgm_setpos` flushed after this store. Observed the same
@@ -4202,8 +4214,7 @@ pub const RecordingSession = struct {
                 self.abort(.store_fwd_ambiguity);
                 return false;
             }
-            const cmp = try self.emit(.{ .op = .ne, .a = rtab, .b = ps.aref, .ty = .boolean });
-            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+            try self.guardDistinctTables(rtab, ps.aref);
         }
         return true;
     }
@@ -4810,6 +4821,7 @@ pub const RecordingSession = struct {
         nf.tab_in = .{ .ref = next.ref, .value = Value.heap(&next.tbl.header) };
         nf.tab_od = .none;
         nf.hops = f.hops + 1;
+        nf.own_global = false;
         return self.setShape(regs, nf);
     }
 
@@ -5012,8 +5024,7 @@ pub const RecordingSession = struct {
         // native compare needs the kind (the seed slot is untyped).
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rg, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
-        const cmp = try self.emit(.{ .op = .ne, .a = rtab, .b = rg, .ty = .boolean });
-        self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+        try self.guardDistinctTables(rtab, rg);
         return true;
     }
 
@@ -5022,9 +5033,9 @@ pub const RecordingSession = struct {
         const vkey = operandValue(regs, f.key);
         const vval = regs.get(f.val);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
-        // A `set_global` (`tab_in`) checks its own key against the seeds
+        // A `set_global` checks its own key against the seeds
         // (`recSetGlobal`); a store through a `_G` handle keeps the coarse rule.
-        if (f.tab_in == null and self.globalsStoreBars(vtab)) return self.abort(.aliased_input);
+        if (!f.own_global and self.globalsStoreBars(vtab)) return self.abort(.aliased_input);
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
         // A metatable (doc 77 §5.3): an overwrite of a present key never
         // consults `__newindex`, and `guard_hash` exits if the key has gone,
@@ -5076,7 +5087,7 @@ pub const RecordingSession = struct {
             self.stampProv(try self.emit(.{ .op = .guard_string, .a = rkey }), .value_type, f.key_od, .neutral);
         }
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
-        if (f.tab_in == null and !try self.storeClearOfGlobalSeeds(rtab, vtab, if (is_konst_key) vkey else null)) return;
+        if (!f.own_global and !try self.storeClearOfGlobalSeeds(rtab, vtab, if (is_konst_key) vkey else null)) return;
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | metaAux(tbl) }), .container_type, f.tab_od, .neutral);
         const ref = if (self.lastUnmutatedHref(rtab, rkey)) |prev| prev else blk: {
             // Seed the cell pointer for native (H1) when the key is a constant;
@@ -7808,7 +7819,8 @@ pub const RecordingSession = struct {
         // trips this.
         //
         // The cursor is the state's array cell 3, and this step reads it
-        // from the heap. Every pending store that could be that cell must
+        // from the heap, with the subject and the pattern in cells 1 and
+        // 2. Every pending store that could be one of those cells must
         // therefore be ruled out here: a second step on the same table
         // under another register, and a sunk in-bounds store (`u[3] = v`)
         // whose table is this state. Observed the same table: abort (the
@@ -7830,20 +7842,21 @@ pub const RecordingSession = struct {
                 },
                 .astore => blk: {
                     // A narrow lane cannot be a state (`guard_lane` pins it;
-                    // the cursor is an in-lane `.value` int), and a constant
-                    // key other than 3 is another cell.
+                    // the cursor is an in-lane `.value` int). The step
+                    // reads the subject and the pattern from cells 1 and
+                    // 2 as well, so only a constant key outside 1..3 is
+                    // another cell.
                     if (ps.lane_ord != @intFromEnum(arr.Lane.value)) continue;
                     const addr = self.instrs.items[ps.aref];
                     if (self.intKonstRef(addr.b)) |k| {
-                        if (k != 3) continue;
+                        if (k < 1 or k > 3) continue;
                     }
                     if (addr.a == state_ref or ps.storedTo(stv.asHeap())) return self.abort(.store_fwd_ambiguity);
                     break :blk addr.a;
                 },
                 else => return self.abort(.store_fwd_ambiguity),
             };
-            const cmp = try self.emit(.{ .op = .ne, .a = state_ref, .b = other, .ty = .boolean });
-            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+            try self.guardDistinctTables(state_ref, other);
         }
         // Record-time state reads: census inputs only — every runtime
         // assumption is shim-verified per execution or guarded.
@@ -7877,7 +7890,7 @@ pub const RecordingSession = struct {
             const k3 = try self.konst(Value.int(3));
             _ = try self.emit(.{ .op = .tset, .a = state_ref, .b = k3, .aux = @intCast(np) });
         } else {
-            try self.pending_stores.append(self.gpa, .{ .op = .sgm_setpos, .aref = state_ref, .value = np, .lane_ord = 0, .tab_obj = objIdentity(stv.asHeap()), .key_idx = 3, .ord = self.cur_ord });
+            try self.pending_stores.append(self.gpa, .{ .op = .sgm_setpos, .aref = state_ref, .value = np, .lane_ord = 0, .tab_obj = objIdentity(stv.asHeap()), .ord = self.cur_ord });
         }
     }
 
@@ -9077,7 +9090,7 @@ pub const RecordingSession = struct {
         const vkey = operandValue(regs, f.key);
         const vval = regs.get(f.val);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(fallback_abort);
-        if (f.tab_in == null and self.globalsStoreBars(vtab)) return self.abort(.aliased_input);
+        if (!f.own_global and self.globalsStoreBars(vtab)) return self.abort(.aliased_input);
         if (vkey.isNil() or (vkey.isFloat() and std.math.isNan(vkey.asFloat()))) return self.abort(.bad_type);
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
         if (tbl.array.isGrid()) return self.abort(.bad_type);
@@ -9111,7 +9124,7 @@ pub const RecordingSession = struct {
         }
         const rkey = (try self.pinAnyValRef(f.key, vkey, f.key_od)) orelse return self.abort(.bad_type);
         const rval = (try self.pinAnyValRef(.{ .reg = f.val }, vval, f.val_od)) orelse return self.abort(.bad_type);
-        if (f.tab_in == null and isStringKey(vkey)) {
+        if (!f.own_global and isStringKey(vkey)) {
             const konst_key: ?Value = if (self.instrs.items[@intCast(rkey)].op == .konst) vkey else null;
             if (!try self.storeClearOfGlobalSeeds(rtab, vtab, konst_key)) return;
         }
@@ -10615,6 +10628,7 @@ pub const RecordingSession = struct {
             .tab_od = .none,
             .key_od = .b,
             .val_od = .a,
+            .own_global = true,
         });
         if (self.active) try self.global_store_keys.put(self.gpa, id, {});
     }

@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; a confirmation of those fixes is owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; Codex refused that prompt, so its confirmation and Claude's of the last fix are owed)
 
 ## Implementation status
 
@@ -1127,7 +1127,9 @@ its old contract, so no trace ever mixes the two.
   - Increment 1 (R1–R4) landed 2026-12-13 (Done). Claude and Codex
     reviewed it (§12 round 20 and its confirmation; both CHANGES
     REQUESTED, fixed, the second time for recorder bugs that predate
-    §6.16). Their confirmation of the recorder fixes is owed.
+    §6.16; Claude's second confirmation found two more, fixed).
+    Codex's confirmation of the recorder fixes, and Claude's of the
+    last two, are owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.
@@ -4561,3 +4563,32 @@ moved with the recorder's new field (`TRACE_FAST_BLOCK` 14236 and
 program test's `oneShotHas(.sgm_setpos)` check says less than the
 refusal count beside it, and `arm`'s assert does not bound-check
 `slot_index` (no fixture reaches it).
+
+### Round 20, second confirmation (2026-12-13, c2eab50): Claude CHANGES REQUESTED, Codex unavailable
+
+Codex refused the prompt on a content flag (the third such refusal
+this round); a reworded request is owed. Claude built c2eab50 and a
+shadow of its parent and ran each probe in the four modes on both.
+The fixes hold for the shapes they target. Two holes of the same
+kind, both older than §6.16 and both skipped by c2eab50's new code,
+still gave wrong results:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| K3 | High | `storeClearOfGlobalSeeds` and `globalsStoreBars` were gated on `f.tab_in == null`, meant as "not `set_global`'s own store". A `__newindex` table hop and a fused `h[i][k] = v` set `tab_in` too, so a store reaching `_G` through either skipped both checks (`p.X = X + 1` with `mt.__newindex = _G`: tier 0 `55 10`, on trace `0 1`) | `SetFrame.own_global`, set only by `recSetGlobal`, replaces the gate at all six sites; the hop clears it |
+| K4 | Medium | `recBSGmatchIter` treated a pending store with a constant key other than 3 as another cell, but `sgmatchCore` reads the subject and the pattern from cells 1 and 2 as well: a sunk `u[2] = v` through a table that is the state on a later run left the step matching a stale pattern | A constant key is another cell only outside 1..3 |
+| K5 | Low | The observed-distinct guard arms had no test; the fourth `_G` program's comment claimed coverage it does not assert | Tests below; comment corrected |
+| — | Nit | The `ne` + `guard_true` + `.alias_disambig` emission in five places; `key_idx = 3` on the `sgm_setpos` pending store never read | `guardDistinctTables`; field dropped |
+
+Not taken: the second step on one state aborts `.bad_type` where the
+other same-table cases abort `.store_fwd_ambiguity` (as before
+c2eab50; the reason feeds the abort census and nothing else differs).
+
+Tests: `interp_semantics_test` "doc 81 §7: a store reached through a
+`__newindex` hop or a fused index is checked against the global
+snapshots" (six programs) and "doc 30 §6: a sunk store to a gmatch
+state's subject or pattern cell, and the observed-distinct guards"
+(five programs). Restoring the `tab_in` gate fails the first,
+restoring `k != 3` fails the second. `just test` green, hashgate
+216/216 Release and Debug, board-r27.tsv against board-r26.tsv:
+instructions ±0.00% on every row (proc_pipe is its subprocess).
