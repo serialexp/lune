@@ -491,8 +491,8 @@ pub const PendingStore = struct {
     /// tables (all id 0) compare equal. The identity never enters the trace
     /// IR; it only picks between two guard emissions, and that choice is
     /// deterministic because object identity is replay-stable. Null for
-    /// non-table stores (`ustore`/`sgm_setpos`), which never reach the
-    /// identity arms.
+    /// `ustore`, which never reaches the identity arms. A `sgm_setpos`
+    /// carries its state table's (the cursor is that table's cell 3).
     tab_obj: ?ObjIdentity = null,
     /// Record-time integer index of an `astore` (doc 51 Fix A) — the
     /// observed truth for the loop-varying (`.may`) key arm. Unused for
@@ -1217,6 +1217,12 @@ pub const RecordingSession = struct {
     /// of one loads from the globals table (`recGlobalLoad`), so it sees the
     /// stored value.
     global_store_keys: std.AutoHashMapUnmanaged(ObjIdentity, void) = .empty,
+    /// Constant string keys this recording stored through a table that was
+    /// not the globals table when recorded, with no guard that it is not
+    /// (`storeClearOfGlobalSeeds`). A table handle can be `_G` on a later
+    /// run, so a `get_global` of such a name recorded afterwards loads from
+    /// the globals table instead of snapshotting. Reset per recording.
+    alias_store_keys: std.AutoHashMapUnmanaged(ObjIdentity, void) = .empty,
     /// The `.globals` seed's `slot_load`, once a `set_global` or a routed read
     /// needed the globals table on trace.
     globals_ref: ?Ref = null,
@@ -4112,6 +4118,7 @@ pub const RecordingSession = struct {
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = table_aux }), .container_type, f.tab_od, .neutral);
         try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
         const rkey = try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
+        if (lane == .value and !try self.storeClearOfGmatchCursors(rtab, rkey, vtab.asHeap())) return;
         const ref = try self.emit(.{ .op = .aref, .a = rtab, .b = rkey, .aux = lane_ord });
         self.stampProv(try self.emit(.{ .op = .guard_bounds, .a = ref }), .bounds, .none, .neutral);
         // Doc 77 §5.3: on a table with a metatable only an overwrite is
@@ -4176,6 +4183,29 @@ pub const RecordingSession = struct {
         } else {
             _ = try self.emit(.{ .op = .astore, .a = ref, .b = rval, .aux = lane_ord });
         }
+    }
+
+    /// Doc 30 §6: an in-bounds `.value`-lane store recorded after a gmatch
+    /// step could be that step's cursor (the state's cell 3), whose advance
+    /// is a pending `sgm_setpos` flushed after this store. Observed the same
+    /// table: abort (the flush would overwrite this store, or this store
+    /// would leave a layout the flush exits on). Observed distinct: guard
+    /// the inequality. A constant key other than 3 is another cell. False
+    /// after an abort. The other half is in `recBSGmatchIter`.
+    fn storeClearOfGmatchCursors(self: *RecordingSession, rtab: Ref, rkey: Ref, store_tab: *const object.GcHeader) !bool {
+        if (self.intKonstRef(rkey)) |k| {
+            if (k != 3) return true;
+        }
+        for (self.pending_stores.items) |ps| {
+            if (ps.op != .sgm_setpos) continue;
+            if (ps.aref == rtab or ps.storedTo(store_tab)) {
+                self.abort(.store_fwd_ambiguity);
+                return false;
+            }
+            const cmp = try self.emit(.{ .op = .ne, .a = rtab, .b = ps.aref, .ty = .boolean });
+            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+        }
+        return true;
     }
 
     /// Record `a[i][j]` (`get_index2`, `dst=a tab=b key1=c key2=aux`). On a
@@ -4951,6 +4981,42 @@ pub const RecordingSession = struct {
         return false;
     }
 
+    /// A store with a string key through a table handle that was not the
+    /// globals table when recorded can still be a global store on a later
+    /// run (the handle is `_G` then), and a `get_global` snapshot of that
+    /// name would be stale: on trace after the store, and on the replay of
+    /// an exit after it (`t.X = X + 1` run twice). `globalsStoreBars` only
+    /// sees a handle that IS `_G` at record time. So, before the store:
+    ///   * a constant key this recording has snapshotted, or a computed
+    ///     string key (any name): guard that the table is not `_G`;
+    ///   * a constant key not snapshotted: no guard, and the key is
+    ///     remembered so a later `get_global` of it loads from the globals
+    ///     table per iteration (`alias_store_keys`), where it reads the
+    ///     store back or forwards it like any other hash load.
+    /// A table built on trace is never `_G`. False after an abort.
+    fn storeClearOfGlobalSeeds(self: *RecordingSession, rtab: Ref, vtab: Value, konst_key: ?Value) !bool {
+        const gh = self.context.globals_header orelse return true;
+        if (vtab.asHeap() == gh) return true;
+        const tab_op = self.instrs.items[@intCast(rtab)].op;
+        if (tab_op == .tnew or tab_op == .tclone) return true;
+        if (konst_key) |k| {
+            if (!isStringKey(k)) return true;
+            const id = objIdentity(k.asHeap());
+            if (!self.global_seed_keys.contains(id)) {
+                try self.alias_store_keys.put(self.gpa, id, {});
+                return true;
+            }
+        }
+        const rg = (try self.globalsTableRef()) orelse return false;
+        // Both operands proven tables, as the other alias guards' are: the
+        // native compare needs the kind (the seed slot is untyped).
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rg, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
+        const cmp = try self.emit(.{ .op = .ne, .a = rtab, .b = rg, .ty = .boolean });
+        self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
+        return true;
+    }
+
     pub fn hashSetShape(self: *RecordingSession, regs: RegWindow, f: SetFrame) RecordError!void {
         const vtab = frameTabValue(regs, f.tab, f.tab_in);
         const vkey = operandValue(regs, f.key);
@@ -5010,6 +5076,7 @@ pub const RecordingSession = struct {
             self.stampProv(try self.emit(.{ .op = .guard_string, .a = rkey }), .value_type, f.key_od, .neutral);
         }
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
+        if (f.tab_in == null and !try self.storeClearOfGlobalSeeds(rtab, vtab, if (is_konst_key) vkey else null)) return;
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | metaAux(tbl) }), .container_type, f.tab_od, .neutral);
         const ref = if (self.lastUnmutatedHref(rtab, rkey)) |prev| prev else blk: {
             // Seed the cell pointer for native (H1) when the key is a constant;
@@ -7739,8 +7806,44 @@ pub const RecordingSession = struct {
         // state ref in one iteration would read a stale pos under the
         // deferred store. The for-in shape (one aux call per iteration) never
         // trips this.
+        //
+        // The cursor is the state's array cell 3, and this step reads it
+        // from the heap. Every pending store that could be that cell must
+        // therefore be ruled out here: a second step on the same table
+        // under another register, and a sunk in-bounds store (`u[3] = v`)
+        // whose table is this state. Observed the same table: abort (the
+        // step would read a stale cursor). Observed distinct: guard the
+        // inequality, as `forwardArrayLoadRef` does, so a run where they
+        // alias exits here, before any sunk store is applied. With the
+        // check in `arraySetShape` for a store recorded AFTER the step,
+        // nothing on trace can change cell 3 between `sgmatch` and the
+        // flushed `sgm_setpos`, which is what keeps that store's exit
+        // (`sgmSetposRuntime`) from firing after another sunk store.
         for (self.pending_stores.items) |ps| {
-            if (ps.op == .sgm_setpos and ps.aref == state_ref) return self.abort(.bad_type);
+            const other: Ref = switch (ps.op) {
+                // A hash overwrite or a closed-cell store cannot write an
+                // array cell.
+                .hstore, .ustore => continue,
+                .sgm_setpos => blk: {
+                    if (ps.aref == state_ref or ps.storedTo(stv.asHeap())) return self.abort(.bad_type);
+                    break :blk ps.aref;
+                },
+                .astore => blk: {
+                    // A narrow lane cannot be a state (`guard_lane` pins it;
+                    // the cursor is an in-lane `.value` int), and a constant
+                    // key other than 3 is another cell.
+                    if (ps.lane_ord != @intFromEnum(arr.Lane.value)) continue;
+                    const addr = self.instrs.items[ps.aref];
+                    if (self.intKonstRef(addr.b)) |k| {
+                        if (k != 3) continue;
+                    }
+                    if (addr.a == state_ref or ps.storedTo(stv.asHeap())) return self.abort(.store_fwd_ambiguity);
+                    break :blk addr.a;
+                },
+                else => return self.abort(.store_fwd_ambiguity),
+            };
+            const cmp = try self.emit(.{ .op = .ne, .a = state_ref, .b = other, .ty = .boolean });
+            self.stampProv(try self.emit(.{ .op = .guard_true, .a = cmp }), .alias_disambig, .none, .neutral);
         }
         // Record-time state reads: census inputs only — every runtime
         // assumption is shim-verified per execution or guarded.
@@ -7774,7 +7877,7 @@ pub const RecordingSession = struct {
             const k3 = try self.konst(Value.int(3));
             _ = try self.emit(.{ .op = .tset, .a = state_ref, .b = k3, .aux = @intCast(np) });
         } else {
-            try self.pending_stores.append(self.gpa, .{ .op = .sgm_setpos, .aref = state_ref, .value = np, .lane_ord = 0, .ord = self.cur_ord });
+            try self.pending_stores.append(self.gpa, .{ .op = .sgm_setpos, .aref = state_ref, .value = np, .lane_ord = 0, .tab_obj = objIdentity(stv.asHeap()), .key_idx = 3, .ord = self.cur_ord });
         }
     }
 
@@ -9008,6 +9111,10 @@ pub const RecordingSession = struct {
         }
         const rkey = (try self.pinAnyValRef(f.key, vkey, f.key_od)) orelse return self.abort(.bad_type);
         const rval = (try self.pinAnyValRef(.{ .reg = f.val }, vval, f.val_od)) orelse return self.abort(.bad_type);
+        if (f.tab_in == null and isStringKey(vkey)) {
+            const konst_key: ?Value = if (self.instrs.items[@intCast(rkey)].op == .konst) vkey else null;
+            if (!try self.storeClearOfGlobalSeeds(rtab, vtab, konst_key)) return;
+        }
         _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
     }
 
@@ -10326,7 +10433,7 @@ pub const RecordingSession = struct {
             if (!name.isHeap()) return self.abort(.bad_type);
             const id = objIdentity(name.asHeap());
             const scalar = resolved.isInt() or resolved.isFloat() or resolved.isBool();
-            if (self.global_store_keys.contains(id) or (self.route_global_reads and scalar))
+            if (self.global_store_keys.contains(id) or self.alias_store_keys.contains(id) or (self.route_global_reads and scalar))
                 return self.recGlobalLoad(regs, dest, name);
             try self.global_seed_keys.put(self.gpa, id, {});
         }
@@ -11354,6 +11461,7 @@ pub const RecordingSession = struct {
         self.snapshot_read_cells.deinit(gpa);
         self.global_seed_keys.deinit(gpa);
         self.global_store_keys.deinit(gpa);
+        self.alias_store_keys.deinit(gpa);
         self.instrs.deinit(gpa);
         self.consts.deinit(gpa);
         self.entry_slots.deinit(gpa);
@@ -11435,6 +11543,7 @@ pub const RecordingSession = struct {
         self.snapshot_read_cells.clearRetainingCapacity();
         self.global_seed_keys.clearRetainingCapacity();
         self.global_store_keys.clearRetainingCapacity();
+        self.alias_store_keys.clearRetainingCapacity();
         self.globals_ref = null;
         self.string_mt_ref = null;
         self.route_global_reads = false; // doc 81 §7: arm() seeds the anchor memo after reset

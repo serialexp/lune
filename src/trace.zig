@@ -2383,9 +2383,8 @@ pub const TraceState = struct {
     /// test (doc 56 §4.8.3 review 2: this list once named only four of
     /// `tropt.kindOf`'s `.astore` class and missed `ustore`, which the recorder
     /// emits INLINE when the trace has no heap load). `sgm_setpos` only enters
-    /// the IR through the pending-store sink, below every guard, so it cannot
-    /// precede an exit today, but the shared list names it anyway rather than
-    /// resting on that sinking discipline. Guards (which side-exit but mutate
+    /// the IR through the pending-store sink, below every guard; the one exit
+    /// it can precede is a second `sgm_setpos`, itself an exit site. Guards (which side-exit but mutate
     /// nothing) and `int_of_float` are deliberately fine. The doc-24 allocating
     /// producers (`tostr_*`, snew, `scap_str`) also fall through: they only
     /// intern (grow the heap), never mutate guest-visible state, so re-running

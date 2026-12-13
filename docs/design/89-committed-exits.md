@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; Claude's review of it, round 20, fixed: R3 also refuses a sunk `sgm_setpos` after another store; Codex's review still owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; a confirmation of those fixes is owed)
 
 ## Implementation status
 
@@ -1124,10 +1124,10 @@ its old contract, so no trace ever mixes the two.
   second pass (Claude only; Codex was at capacity).
   Revised after review round 19: a one-shot trace's exits are all
   entry-coherent, so they all merge and the doc 44 machine stays (R1–R7).
-  - Increment 1 (R1–R4) landed 2026-12-13 (Done). Claude reviewed it
-    (§12, CHANGES REQUESTED, fixed); Codex refused the review prompt
-    with a content flag after two capacity failures, so its review of
-    §6.16 and of the increment is still owed.
+  - Increment 1 (R1–R4) landed 2026-12-13 (Done). Claude and Codex
+    reviewed it (§12 round 20 and its confirmation; both CHANGES
+    REQUESTED, fixed, the second time for recorder bugs that predate
+    §6.16). Their confirmation of the recorder fixes is owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.
@@ -3609,8 +3609,12 @@ R3. **The exactness is checked, not assumed.** `commitVerdict` refuses
     admitted, on the recorder's discipline (inline only when a pure
     write, sunk below the last guard otherwise). The refused traces run
     exactly as before, and the hazard is the entry-replay one they had
-    before §6.16 (TODO.md: "A sunk `sgm_setpos` can exit after an
-    applied sunk store").
+    before §6.16. Round 20's confirmation pass reproduced it (a frozen
+    state; a store through a table that is the state on a later run),
+    with four more wrong results around the cursor cell and one around
+    a `_G` alias, all with committed exits off as well. They are fixed
+    in the recorder (§12, round 20 confirmation), which also makes the
+    `sgm_setpos` exit unreachable; the second rule stays, fail closed.
 R4. **Nothing on the one-shot paths may read the mode where it means
     the exit.** With R2 a committed one-shot exit is
     `exitReplaysEntry` by construction, and the second pass found no
@@ -4520,3 +4524,40 @@ Its findings, all accepted:
 | 3 (low/medium) | Rowless sibling hops have no replay check | `arm` asserts it at arm time (a rowless hop has no row to check) |
 | 4 (low) | R4's list of assert sites differs from the code; two stale comments | R4's as-built note; `trace_code.zig` and `trace_link.zig` comments corrected |
 | 5 (low) | No end-to-end `one_shot_record` test, no real `guard_gc` or inlined-frame exit in the admission tests; the round trip compares lengths | The first two added. The round trip stays as it is: with every name zero and the ordinal records compared as slices, the lengths are what is left to compare |
+
+### Round 20, confirmation (2026-12-13, 33ac6e7): Codex CHANGES REQUESTED, Claude CHANGES REQUESTED
+
+Codex answered this time (thread 01a26d3b-82eb-7b10-8dba-fc3e1704d63b).
+Both found §6.16's increment itself sound (no consumer mistakes a
+committed one-shot trace for a loop trace; compaction and the wire
+format are right; round 20's five findings are resolved). Both then
+reproduced wrong results that do not depend on §6.16: every one prints
+the same with `--jit-no-committed-exits`. They are bugs in the
+recorder's entry-replay discipline (docs 30 and 43), found here because
+R3 rests on that discipline. All accepted and fixed in the recorder:
+
+| # | Finding | Disposition |
+|---|---|---|
+| C1 (high) | `t.X = X + 1` through a handle that is `_G` only on a later run: the global read is an entry snapshot, the store is inline, and the replay of a later exit increments twice (tier 0 `2 1`, traced `2 2`) | `storeClearOfGlobalSeeds`: a string-keyed store through a handle that was not `_G` when recorded guards `handle ~= _G` when its key is a snapshotted name or is computed; otherwise the key is remembered and a later `get_global` of it loads from the globals table (`alias_store_keys`). Covers the reverse order too (store, then a stale snapshot on trace) |
+| C2 (high) | A state frozen after warm-up: `sgm_setpos` declines after the sunk `t.n` store was applied, and the replay increments again (131 against 132) | `sgmatchCore` exits on a read-only state, before any sunk store |
+| K1 (medium) | TODO.md said the `sgm_setpos` exit could not be made to fire; it can (a sunk store through another register that is the state at run time) | The entry is gone with the bug |
+| K2 (high) | Stores to the state's cursor cell are not coordinated with `sgmatch`/`sgm_setpos`: a sunk `st[3] = v` before the step (stale read), one state under two registers (both steps read one cursor), an inline `st[3] = 0` after the step (the flush overwrites it) | `recBSGmatchIter` rules out or guards every pending store that can be the cursor cell (a second step's, a `.value`-lane `astore` whose key is not a constant other than 3); `storeClearOfGmatchCursors` does the same for a store recorded after the step. Observed the same table: abort. Observed distinct: an inequality guard |
+| nits | `oneShotVerdict`'s pure-write sentence; the `one_shot_record` comment; `trace.zig`'s "cannot precede an exit"; an unused capture in the unit test | Corrected |
+
+Tests: `interp_semantics_test` "doc 30 §6: stores that alias a gmatch
+state's cursor" (six programs), "a state frozen after warm-up exits at
+the step", "doc 81 §7: a field store through a handle that is `_G` on a
+later run" (four programs), all ten legs each. Disabling each of the
+four fixes fails its test. `just test` green, hashgate 216/216 Release
+and Debug. Board against board-r25.tsv (board-r26.tsv): geomean
+instructions +0.080% over 72 rows; the rows that moved are the ones
+that store through a computed string key or step a gmatch iterator
+and now carry the guard: pairs_hash +0.50%, str_long_keys +0.40%,
+str_gmatch +0.14%. The guard's compare is hoisted, its `guard_true`
+and the globals seed's `guard_table` stay in the body (tropt hoists
+neither; TODO.md). The Safe and release blocks of `offsets_x64.inc`
+moved with the recorder's new field (`TRACE_FAST_BLOCK` 14236 and
+11516). Still open from Claude's list, low: the R3
+program test's `oneShotHas(.sgm_setpos)` check says less than the
+refusal count beside it, and `arm`'s assert does not bound-check
+`slot_index` (no fixture reaches it).

@@ -4966,3 +4966,229 @@ test "precise root: bounded inner for/while unrolling and variable trip-count de
 }
 
 
+
+// ---- A gmatch state's cursor and the stores that can alias it (doc 30 §6) ----
+//
+// The cursor is the state table's array cell 3. `sgmatch` reads it from the
+// heap and its advance is a deferred `sgm_setpos`, so every other store that
+// can be that cell has to be ruled out or guarded when it is recorded. Each
+// of these printed a wrong result on both trace tiers before the recorder
+// did that (found by doc 89's review round 20).
+
+test "doc 30 §6: stores that alias a gmatch state's cursor" {
+    const Case = struct { what: []const u8, src: [:0]const u8, out: []const u8 };
+    const cases = [_]Case{
+        .{ .what = "a sunk store to the state's cursor cell before the step", .out = "500\tw2\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 300 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local t = { x = 0 }
+        \\local acc = 0
+        \\for i = 1, 250 do
+        \\  st[3] = t.x
+        \\  local a = it(st)
+        \\  acc = acc + #a
+        \\end
+        \\print(acc, it(st))
+        },
+        .{ .what = "one state under two registers, stepped twice", .out = "2247\tw701\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local function f(s1, s2, flag)
+        \\  local a = it(s1)
+        \\  local b = it(s2)
+        \\  if flag then return #a end
+        \\  return #a + #b
+        \\end
+        \\local function drive(n, acc)
+        \\  if n == 0 then return acc end
+        \\  return drive(n - 1, acc + f(st, st, n % 3 == 0))
+        \\end
+        \\print(drive(180, 0) + drive(170, 0), it(st))
+        },
+        .{ .what = "an inline store to the cursor cell after the step, in a loop", .out = "500\tw1\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 300 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local acc = 0
+        \\for i = 1, 250 do
+        \\  local a = it(st)
+        \\  st[3] = 0
+        \\  acc = acc + #a
+        \\end
+        \\print(acc, it(st))
+        },
+        .{ .what = "the same in a function head", .out = "934\tw1\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 300 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local function f(flag)
+        \\  local a = it(st)
+        \\  st[3] = 0
+        \\  if flag then return #a end
+        \\  return #a + 1
+        \\end
+        \\local function drive(n, acc)
+        \\  if n == 0 then return acc end
+        \\  return drive(n - 1, acc + f(n % 3 == 0))
+        \\end
+        \\print(drive(180, 0) + drive(170, 0), it(st))
+        },
+        .{ .what = "a sunk store through a table that is the state only on a later run, in a loop", .out = "1092\t300\ntrue\t10\n305\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local t = { n = 0, f = 0.5 }
+        \\local function g(u, state, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    t.n = t.n + 1
+        \\    u[3] = t.f
+        \\    local a = it(state)
+        \\    acc = acc + #a
+        \\  end
+        \\  return acc
+        \\end
+        \\local other = { "x", "y", 0.25 }
+        \\print(g(other, st, 300), t.n)
+        \\print(pcall(g, st, st, 5))
+        \\print(t.n)
+        },
+        .{ .what = "the same in a function head", .out = "1526\t350\ntrue\t2\n351\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local t = { n = 0, f = 0.5 }
+        \\local other = { "x", "y", 0.25 }
+        \\local function f(u, state, flag)
+        \\  t.n = t.n + 1
+        \\  u[3] = t.f
+        \\  local a = it(state)
+        \\  if flag then return #a end
+        \\  return #a + 1
+        \\end
+        \\local function drive(n, acc)
+        \\  if n == 0 then return acc end
+        \\  return drive(n - 1, acc + f(other, st, n % 3 == 0))
+        \\end
+        \\print(drive(180, 0) + drive(170, 0), t.n)
+        \\print(pcall(f, st, st, true))
+        \\print(t.n)
+        },
+    };
+    for (cases) |c| {
+        expectProgram(c.src, c.out) catch |e| {
+            std.debug.print("gmatch cursor alias case failed: {s}\n", .{c.what});
+            return e;
+        };
+    }
+}
+
+/// `line` repeated `n` times: straight-line calls warm a function's head
+/// trace without a loop trace inlining it.
+fn repeatLine(comptime line: []const u8, comptime n: usize) *const [line.len * n]u8 {
+    var buf: [line.len * n]u8 = undefined;
+    for (0..n) |i| @memcpy(buf[i * line.len ..][0..line.len], line);
+    const out = buf;
+    return &out;
+}
+
+test "doc 30 §6: a state frozen after warm-up exits at the step, before the iteration's sunk stores" {
+    // Tier 0 raises at the cursor store. The trace's `sgm_setpos` is flushed
+    // after the sunk `t.n` store, so finding the frozen state there would
+    // replay the increment: `sgmatch` checks it instead.
+    const src =
+        \\local s1 = string.rep("ab ", 800)
+        \\local it, st = s1:gmatch("%a+")
+        \\local t = { n = 0 }
+        \\local function f()
+        \\  t.n = t.n + 1
+        \\  local a = it(st)
+        \\  return #a
+        \\end
+        \\
+    ++ comptime repeatLine("f()\n", 130) ++
+        \\table.freeze(st)
+        \\print(pcall(f), t.n)
+        \\
+    ;
+    try expectProgram(src, "false\t131\n");
+}
+
+// ---- A table handle that is `_G` only on a later run (doc 43 §3.2, doc 81 §7) ----
+
+test "doc 81 §7: a field store through a handle that is `_G` on a later run does not stale a global snapshot" {
+    const copy =
+        \\X = 0
+        \\Y = 5
+        \\local t = {}
+        \\for k, v in pairs(_G) do t[k] = v end
+        \\
+    ;
+    // The snapshot first, then the store: the replay of the branch exit
+    // would run `X + 1` against the stored value.
+    const seed_then_store = copy ++
+        \\local function put(t, n)
+        \\  t.X = X + 1
+        \\  if n < 2 then return 1 end
+        \\  return 2
+        \\end
+        \\
+    ++ comptime repeatLine("put(t, 1)\n", 130) ++
+        \\print(put(_G, 2), X)
+        \\
+    ;
+    try expectProgram(seed_then_store, "2\t1\n");
+    // The store first, then the read: a snapshot would be stale on trace.
+    const store_then_read = copy ++
+        \\local function put(t, n)
+        \\  t.Y = n
+        \\  local y = Y
+        \\  if n < 2 then return y end
+        \\  return y + 1
+        \\end
+        \\
+    ++ comptime repeatLine("put(t, 1)\n", 130) ++
+        \\print(put(_G, 1), put(_G, 7), Y)
+        \\
+    ;
+    try expectProgram(store_then_read, "1\t8\t7\n");
+    // A computed string key can be any name.
+    const computed_key = copy ++
+        \\local function put(t, k, n)
+        \\  t[k] = X + 1
+        \\  if n < 2 then return 1 end
+        \\  return 2
+        \\end
+        \\
+    ++ comptime repeatLine("put(t, 'X', 1)\n", 130) ++
+        \\print(put(_G, 'X', 2), X)
+        \\
+    ;
+    try expectProgram(computed_key, "2\t1\n");
+    // A field named like a global function: the later call loads the
+    // function from the globals table and still traces.
+    try expectProgram(
+        \\local obj = { type = 0, n = 0 }
+        \\local acc = 0
+        \\for i = 1, 3000 do
+        \\  obj.type = i
+        \\  if type(i) == "number" then acc = acc + obj.type end
+        \\end
+        \\print(acc)
+        \\local function f(o, v)
+        \\  o.type = v
+        \\  return #type(v)
+        \\end
+        \\local s = 0
+        \\for i = 1, 300 do s = s + f(obj, i) end
+        \\print(s)
+    , "4501500\n1800\n");
+}

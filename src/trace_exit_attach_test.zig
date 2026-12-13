@@ -830,7 +830,7 @@ test "doc 89 §6.16 R3: a one-shot trace with an exit after a non-replayable eff
     // The sunk block: `sgm_setpos` is a store that can exit. Alone, or
     // first, its exit leaves nothing applied. After another store (a
     // read-modify-write may be sunk there) its exit would replay that store.
-    const tail = [2]trace_ir.IrOp{ f.instrs[12].op, f.instrs[13].op };
+    const tail13 = f.instrs[13].op;
     const Case = struct { a: trace_ir.IrOp, b: trace_ir.IrOp, refused: bool };
     for ([_]Case{
         .{ .a = .konst, .b = .sgm_setpos, .refused = false },
@@ -845,7 +845,7 @@ test "doc 89 §6.16 R3: a one-shot trace with an exit after a non-replayable eff
         const want: ?attach.CommitRefusal = if (case.refused) .one_shot_record else null;
         try testing.expectEqual(want, attach.commitVerdict(testing.allocator, &c));
     }
-    f.instrs[13].op = tail[1];
+    f.instrs[13].op = tail13;
     // A loop recording is not judged by this rule.
     f.instrs[12].op = .add;
     f.instrs[5].op = .tset;

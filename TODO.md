@@ -2,24 +2,28 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
-## A sunk `sgm_setpos` can exit after an applied sunk store (noted 2026-12-13)
+## An alias guard on loop-invariant tables stays in the loop body (noted 2026-12-13)
 
-Doc 89 review round 20, finding 1. The deferred gmatch cursor store is
-the one sunk store that is an exit site (`sgmSetposRuntime` returns
-bad_layout when the state table is read-only or its slot 3 is no longer
-an in-lane int). When another sunk store precedes it in the flush block
-(`t.n = t.n + 1` before `it(st)`, or a second iterator's cursor store),
-that store is already applied when the exit fires, and entry replay
-runs the iteration again: a double increment, or a skipped match. This
-is the entry-replay contract's hazard and predates doc 89; loop traces
-have it too. The reviewer could not make the exit fire (outputs
-matched in every mode); it needs an earlier store of the same flush
-block to change the state's slot 3 or freeze the table, and whether the
-recorder admits such a store there is not established. Committed one-shot traces refuse the shape
-(`oneShotVerdict`). To close it for entry replay: verify every
-`sgm_setpos` precondition before the first sunk store is applied, or
-order the cursor stores first, with a test that forces the layout
-change.
+`storeClearOfGlobalSeeds` guards `handle ~= _G` before a store through
+a computed string key (or a constant key the recording snapshotted as
+a global). Both operands are loop-invariant in the usual loop, and
+tropt hoists the `ne` but leaves its `guard_true`, and the globals
+seed's `guard_table`, in the body: pairs_hash +0.50%, str_long_keys
++0.40% instructions (board-r26 against r25). The same holds for the
+other `.alias_disambig` guards (`forwardArrayLoadRef`, the gmatch cursor
+ones). Hoisting a guard whose operands are invariant and whose exit is
+entry-coherent would take these back.
+
+## A hash load after a gmatch step aborts the recording (noted 2026-12-13)
+
+`forwardHashLoadRef` and `forwardArrayLoadRef` abort
+`.store_fwd_ambiguity` on any pending `sgm_setpos`, so a loop body that
+reads a field (`cfg.x`) or an array element after `it(st)` records
+nothing. A cursor store writes one array cell of the state: it cannot
+alias a hash cell at all, and an array load only needs the treatment a
+pending `astore` gets (key 3, the record-time identity, an inequality
+guard). Seen while fixing the stores that alias the cursor
+(`recBSGmatchIter`, `storeClearOfGmatchCursors`); not measured.
 
 ## The 1R1C glue's silent-ledger decline has no test (noted 2026-12-11)
 

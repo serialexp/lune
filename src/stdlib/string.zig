@@ -1871,6 +1871,10 @@ pub fn sgmatchCore(heap: *gc.Heap, state: *Table, expected_pat: *const String) i
     // Tier-0 clamps a negative pos to 0; that shape is only reachable by a
     // user poking a hand-built state, so fail closed instead of mirroring.
     if (pos < 0) return MatchStatus.bad_layout;
+    // A frozen state (doc 76 §5): tier 0 raises at the cursor store. The
+    // deferred `sgm_setpos` would find that out only after the iteration's
+    // other sunk stores were applied, so the step itself exits.
+    if (state.isReadonly()) return MatchStatus.bad_layout;
     const s = sobj.bytes();
     const upos: usize = @intCast(pos);
     var ms = pattern.MatchState.init(s, expected_pat.bytes());

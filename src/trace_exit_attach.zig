@@ -792,8 +792,9 @@ pub const CommitRefusal = enum(u8) {
     multret_consumer,
     /// §6.16 R3: a one-shot trace with an exit after an effect that replay
     /// from the entry would repeat (`oneShotVerdict`). Recorded today only
-    /// by a head that steps a gmatch iterator after another store (its sunk
-    /// `sgm_setpos` is an exit site); until one-shot own-record exits are
+    /// by a head that steps a gmatch iterator and has another store, before
+    /// or after the step in source (the sunk `sgm_setpos` is an exit site,
+    /// flushed after the other store); until one-shot own-record exits are
     /// served (R6).
     one_shot_record,
 };
@@ -901,7 +902,10 @@ pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefu
 ///     inline only when it is a pure write the replay repeats with the same
 ///     value, and sinks every other store below the last guard. The sunk
 ///     block is where that argument stops: a read-modify-write may sit
-///     there, and an exit after it would replay it.
+///     there, and an exit after it would replay it. (The recorder also
+///     keeps that exit from firing: nothing on trace can change a state's
+///     cursor cell between `sgmatch` and the flush, `recBSGmatchIter`.
+///     This rule does not rest on it.)
 /// O(n).
 fn oneShotVerdict(code: *const TraceCode) ?CommitRefusal {
     var effect = false;
