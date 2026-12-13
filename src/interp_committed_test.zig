@@ -1843,6 +1843,68 @@ fn expectRefusedRequestsSpendNothing(vm: *Vm, mode: TraceMode) !void {
     ts.clearPendingExitAnchor();
 }
 
+/// Doc 47 increment A (doc 89 round 20, eighth pass): an exit whose
+/// recording ended `.link_peel` is owed one more. With its attempts and its
+/// requests both at their last, the next firing does not give it up, a
+/// refused arm keeps the retry owed, the arm that lands is not counted, and
+/// after it the limits apply again.
+fn expectOwedRetryOutlivesTheLimits(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const found = coldOwnRecordExit(vm) orelse return error.TestNoColdOwnRecordExit;
+    const t = found.t;
+    const e = found.e;
+    t.exit_counts[e] = ts.config.hotexit - 1;
+    _ = try firedForward(vm, .direct, t, e, 0);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    const proto = t.code.anchor.proto;
+    const p = t.code.exitResumePc(e).?;
+    const src: trace_mod.ExitKey = .{ .trace_id = t.id, .exit_instr = e };
+    const limit = ts.config.tryside;
+
+    // Not wanted: nothing is owed.
+    t.exit_side[e] = .gave_up;
+    ts.oweExitSideRetry(src);
+    try testing.expect(!t.exit_side_budget[e].retry_owed);
+    t.exit_side[e] = .wanted;
+
+    t.exit_side_budget[e] = .{ .attempts = limit - 1, .requests = limit };
+    ts.oweExitSideRetry(src);
+    try testing.expect(t.exit_side_budget[e].retry_owed);
+    // The firing that spends the last attempt asks instead of giving up.
+    ts.noteTakenExit(t, e, 1, .native_direct);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    try testing.expectEqual(limit, t.exit_side_budget[e].attempts);
+    // A refused arm leaves the retry owed.
+    const records0 = ts.exit_side_records;
+    ts.setPendingReplayAnchor(.{ .proto = proto, .pc = t.code.anchor.pc, .proto_id = proto.id });
+    try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+    ts.setPendingReplayAnchor(null);
+    try testing.expect(t.exit_side_budget[e].retry_owed);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    // The arm that lands is the retry: past the request limit, uncounted.
+    try testing.expect(ts.requestExitSideRecording(t, e, proto, p, 0));
+    try testing.expect(!t.exit_side_budget[e].retry_owed);
+    try testing.expectEqual(limit, t.exit_side_budget[e].requests);
+    try testing.expectEqual(records0 + 1, ts.exit_side_records);
+    ts.clearPendingExitAnchor();
+    // Nothing owed any more: the next request meets the limit.
+    try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+    try testing.expectEqual(records0 + 1, ts.exit_side_records);
+
+    // The attempt limit alone, after the retry was armed: the next firing
+    // gives up.
+    t.exit_side[e] = .wanted;
+    t.exit_side_budget[e] = .{ .attempts = limit - 1, .requests = 0 };
+    ts.noteTakenExit(t, e, 1, .native_direct);
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+}
+
+test "doc 47 A: an exit owed a link-peel retry asks once more at its limits, and gives up after it" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectOwedRetryOutlivesTheLimits });
+}
+
 test "doc 89 round 18: a refused recording request spends nothing, and the exit arms a recording once the blocker clears" {
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectRefusedRequestsSpendNothing });
 }

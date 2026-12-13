@@ -779,6 +779,64 @@ test "doc 61 Phase Q: every retirement step visits a linear amount of work, at t
     try expectLinearTeardown(16);
 }
 
+test "doc 64 §15: a bridge under a region tombstoned mid-walk proves replayed rows and nothing to promote" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [32]Instr = @splat(Instr.op0(.halt));
+    code[5] = Instr.opAx(.jmp_if_true, 0, 10);
+    code[6] = Instr.opAx(.for_loop, 0, 2);
+    const proto = Proto{ .id = 1715, .code = &code, .name = "b3-bridge-tomb", .num_registers = 4, .reg_live = .{ .words = 1, .bits = &all_dead_rows }, .maskable = true };
+    const bridge = try makeB3BridgeTrace(gpa, &state, &proto, 43, 20, 9);
+    const succ = try makeB3LinkTrace(gpa, &state, &proto, 44, 9, 20);
+    const rid: RegionId = @enumFromInt(1715);
+    try state.region_policy.region_defs.put(gpa, rid, .{
+        .members = try gpa.dupe(StructuralEdgeId, &.{.{
+            .anchor_proto_id = proto.id,
+            .anchor_pc = bridge.code.anchor.pc,
+            .exit = bridge.code.exit_prov[1].prov,
+            .succ_anchor_proto_id = proto.id,
+            .succ_anchor_pc = succ.code.anchor.pc,
+        }}),
+        .member_points = try gpa.dupe(ProgramPoint, &.{
+            .{ .proto_id = proto.id, .source_pc = bridge.code.anchor.pc },
+            .{ .proto_id = proto.id, .source_pc = succ.code.anchor.pc },
+        }),
+        .owner = bridge.code.anchor,
+        .classifier = .{ .kind = .cross_trace_cycle, .member_count = 2 },
+        .armable = true,
+        .bridges = try gpa.alloc(RegionBridgeDef, 0),
+    });
+    try testing.expect(try state.armNativeLink(bridge, 11, succ, .region_bridge));
+    const phys = &state.registry.native_physical;
+    for (phys.armed_links.items) |*link| if (link.kind == .region_bridge) {
+        link.region_id = rid;
+        link.armed_gen = state.region_policy.region_defs_gen;
+    };
+    const succ_pc = succ.code.anchor.pc;
+    try testing.expectEqual(succ_pc, (try state.validateRegionBridgeReceipt(bridge, 11, succ, .promotion)).succ_anchor_pc);
+
+    // A window strike inside a ledger walk: the def is tombstoned at once,
+    // the link stays armed and condemned until the walk ends.
+    phys.enterReplayWalk();
+    state.invalidateRegion(rid);
+    try testing.expectEqual(@as(usize, 1), phys.armed_links.items.len);
+    const condemned = phys.armed_links.items[0];
+    try testing.expect(condemned.condemned);
+    // Asked twice each: the replayed row's proof leaves no memo that could
+    // answer the promotion.
+    for (0..2) |_| {
+        try testing.expectEqual(succ_pc, (try state.validateRegionBridgeReceipt(bridge, 11, succ, .replayed_row)).succ_anchor_pc);
+        try testing.expectError(error.RegionTombstoned, state.validateRegionBridgeReceipt(bridge, 11, succ, .promotion));
+        try testing.expect(state.promotedEdgeFromLink(condemned) == null);
+    }
+    phys.exitReplayWalk();
+    state.applyPendingDisarms();
+    try testing.expectEqual(@as(usize, 0), phys.armed_links.items.len);
+    try testing.expectError(error.NoArmedProvenance, state.validateRegionBridgeReceipt(bridge, 11, succ, .replayed_row));
+}
+
 test "B-3b.4 region bridge promotes with frozen structural resume and rebuild demotes" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;

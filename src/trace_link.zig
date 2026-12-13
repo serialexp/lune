@@ -771,50 +771,45 @@ pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
 /// `reviveExitsServedByDoomed`). False when no recording was requested.
 pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
     if (exit_instr >= t.exit_side_budget.len) return false;
-    const requests = &t.exit_side_budget[exit_instr].requests;
-    if (requests.* >= self.config.tryside) {
-        giveUpWanted(self, t, exit_instr, requests.*);
+    const b = &t.exit_side_budget[exit_instr];
+    if (!b.retry_owed and b.requests >= self.config.tryside) {
+        giveUpWanted(self, t, exit_instr, b.requests);
         return false;
     }
     if (!maybeArmExitSide(self, t, exit_instr, proto, p, base)) return false;
-    requests.* +|= 1;
+    // An owed retry stands in for the request whose recording the link
+    // peel aborted, which was counted when it was made.
+    if (b.retry_owed) b.retry_owed = false else b.requests +|= 1;
     return true;
 }
 
 /// Doc 47 increment A (doc 89 review round 20, eighth pass): the recording
 /// wanted exit `src` requested ended `.link_peel`, which is the peel's
-/// failure and no evidence against the exit; the hub retries the anchor
-/// without a peel at the exit's next firing. Give back what the requesting
-/// firing spent, so that firing can ask again instead of giving the exit
-/// up: its request, and its attempt (an own-record exit) or its firing (an
-/// entry-replay exit, which gives up on `exit_counts`). An own-record
-/// firing served by the resume action with the adapter published charged
-/// no attempt; the count saturates at zero and the refund happens once per
-/// memoized anchor, so the bound loosens by at most that. Nothing moves
-/// unless the exit is still wanted.
-pub fn refundExitSideRequest(self: *TraceState, src: ExitKey) void {
+/// failure and no evidence against the exit; the anchor is memoized and the
+/// exit's next request records it without a peel. Until that request arms,
+/// the exit does not give up, whatever its attempts, firings or requests
+/// have reached (`ExitSideBudget.retry_owed`): the firing that would spend
+/// the last of them is the one that asks. No count moves, so nothing is
+/// handed back that was not spent. A refused arm leaves the retry owed,
+/// as a refused request spends nothing. Once per memoized anchor. Nothing
+/// happens unless the exit is still wanted.
+pub fn oweExitSideRetry(self: *TraceState, src: ExitKey) void {
     const t = self.traceById(src.trace_id) orelse return;
     const e = src.exit_instr;
     if (t.exitSideAt(e) != .wanted or e >= t.exit_side_budget.len) return;
-    const b = &t.exit_side_budget[e];
-    b.requests -|= 1;
-    if (ownRecordExit(t, e)) {
-        b.attempts -|= 1;
-    } else if (e < t.exit_counts.len) {
-        const c = &t.exit_counts[e];
-        if (c.* != Trace.EXIT_COUNT_DONE and c.* > self.config.hotexit) c.* -= 1;
-    }
-    self.dbg("exit-side: trace={d} exit={d} request refunded (link peel)", .{ t.id, e });
+    t.exit_side_budget[e].retry_owed = true;
+    self.dbg("exit-side: trace={d} exit={d} retry owed (link peel)", .{ t.id, e });
 }
 
 /// Advance wanted own-record exit `exit_instr`'s attempt count and give it
-/// up at `tryside`. True when it gave up.
+/// up at `tryside`, unless a retry is owed (`oweExitSideRetry`). True when
+/// it gave up.
 fn spendExitSideAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
     if (exit_instr >= t.exit_side_budget.len) return false;
-    const a = &t.exit_side_budget[exit_instr].attempts;
-    a.* +|= 1;
-    if (a.* < self.config.tryside) return false;
-    giveUpWanted(self, t, exit_instr, a.*);
+    const b = &t.exit_side_budget[exit_instr];
+    b.attempts +|= 1;
+    if (b.attempts < self.config.tryside or b.retry_owed) return false;
+    giveUpWanted(self, t, exit_instr, b.attempts);
     return true;
 }
 
@@ -911,7 +906,9 @@ fn routeExitSide(self: *TraceState, t: *Trace, exit_instr: u32, count: u8, attem
             // its own runs instead (`chargeResumeAttempt`).
             if (ownRecordExit(t, exit_instr)) {
                 if (attempt) _ = spendExitSideAttempt(self, t, exit_instr);
-            } else if (count >= self.config.hotexit +| self.config.tryside) {
+            } else if (count >= self.config.hotexit +| self.config.tryside and
+                !(exit_instr < t.exit_side_budget.len and t.exit_side_budget[exit_instr].retry_owed))
+            {
                 giveUpWanted(self, t, exit_instr, count);
             }
             return true;

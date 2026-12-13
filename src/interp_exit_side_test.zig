@@ -936,16 +936,18 @@ const peel_abort_store_out = "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\tt
 test "doc 47 A: a link peel that aborts on its exit's last recording request is still retried" {
     // With `tryside` 2 the exit that requests the peeling recording has one
     // attempt left when the peel aborts. The abort is not the exit's
-    // failure: its request and attempt come back, the next firing asks
-    // again, and the plain `.link` continuation commits at the anchor.
-    // Without the refund that firing gives the exit up unserved.
+    // failure: the exit is owed the retry (`oweExitSideRetry`), so the next
+    // firing asks again instead of giving up, and the plain `.link`
+    // continuation commits at the anchor. (At 1 this program's exits give
+    // up before any peel opens; the limits themselves are pinned on a
+    // hand-driven exit in interp_committed_test.zig.)
     const Inspect = struct {
         var native_aborts: u64 = 0;
         fn run(vm: *Vm, mode: TraceMode) !void {
             if (mode != .record_execute_native) return;
             native_aborts += vm.trace.rec.link_peel_ends.get(.aborted);
             var it = vm.trace.link_peel_memo.keyIterator();
-            while (it.next()) |key| try testing.expect(vm.trace.hasTrace(key.*));
+            while (it.next()) |key| if (!vm.trace.hasTrace(key.*)) return error.TestPeelRetryNeverCommitted;
             try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_giveups);
         }
     };

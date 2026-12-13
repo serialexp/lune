@@ -36,6 +36,10 @@ pub const ExitSideBudget = struct {
     attempts: u8 = 0,
     /// Recordings the exit requested.
     requests: u8 = 0,
+    /// A recording the exit requested ended `.link_peel`
+    /// (`trace_link.oweExitSideRetry`): the exit's next request arms
+    /// uncounted, and the exit does not give up before it.
+    retry_owed: bool = false,
 };
 
 /// A completed, cached trace: the recorded IR plus the entry/exit snapshots that
