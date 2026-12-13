@@ -4817,4 +4817,10 @@ programs (the reviewers' fuzz sets included) match tier 0 in four modes on
 the Release binary. Board: board-r35.tsv against board-r34.tsv geomean
 +0.040%; repack +0.14% (234,670,485 against 234,341,753 instructions, the
 same seven traces and code bytes, repeatable), proc rows aside nothing
-else moved. A confirmation by both reviewers is owed.
+else moved. The repack cost was the budget's size, not the latch: a build
+that never sets `retry_owed` ran the same count, and three bytes an exit
+instead of two was the difference. `ExitSideBudget` is a packed `u16`
+since (`requests` in seven bits, `Config.tryside` a `u7`): repack
+234,342,258, board-r36.tsv against board-r34.tsv geomean -0.001%, `just
+test` and hashgate 216/216 on both builds green. A confirmation by both
+reviewers is owed.
