@@ -1939,6 +1939,15 @@ fn expectOwedRetryOutlivesTheLimits(vm: *Vm, mode: TraceMode) !void {
     ts.noteTakenExit(t, e, 1, .native_direct);
     try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
     try testing.expectEqual(giveups0 + 2, ts.exit_side_giveups);
+
+    // A firing below the attempt limit spends none of the owed firings.
+    t.exit_side[e] = .wanted;
+    t.exit_side_budget[e] = .{};
+    ts.oweExitSideRetry(src);
+    ts.noteTakenExit(t, e, 1, .native_direct);
+    try testing.expectEqual(@as(u4, 1), t.exit_side_budget[e].attempts);
+    try testing.expectEqual(limit, t.exit_side_budget[e].retry_firings);
+    t.exit_side_budget[e] = .{};
 }
 
 test "doc 47 A: an exit owed a link-peel retry asks once more at its limits, and gives up after it" {
@@ -1992,6 +2001,15 @@ fn expectOwedRetryOutlivesTheFiringCount(vm: *Vm, mode: TraceMode) !void {
     }
     ts.noteTakenExit(t, e, 1, .native_direct);
     try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+
+    // A firing below the count spends none of the owed firings.
+    t.exit_side[e] = .wanted;
+    t.exit_counts[e] = ts.config.hotexit;
+    ts.oweExitSideRetry(.{ .trace_id = t.id, .exit_instr = e });
+    ts.noteTakenExit(t, e, 1, .native_direct);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    try testing.expectEqual(ts.config.tryside, t.exit_side_budget[e].retry_firings);
+    t.exit_side_budget[e] = .{};
 }
 
 test "doc 47 A: an entry-replay exit owed a link-peel retry outlives its firing count until the retry arms" {

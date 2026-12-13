@@ -806,9 +806,11 @@ pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, p
 /// the exit up (`owedRetryOutlivesFiring`), which need not be the same
 /// firings, since one can end before it asks (a chain at the resume pc
 /// that leaves elsewhere) and another asks without being charged. After
-/// either, the limits apply again, so a resume pc that stays gated or
-/// full, or firings that never ask, do not keep the exit wanted for good.
-/// Once per memoized anchor. Nothing happens unless the exit is still
+/// either, nothing is owed and the exit is where any wanted exit at its
+/// limits is: the owed retry keeps it wanted no longer than that. (A
+/// firing no limit sees, such as an indirect one with the adapter
+/// published, moves nothing, owed or not: round 18.) Once per memoized
+/// anchor. Nothing happens unless the exit is still
 /// wanted.
 pub fn oweExitSideRetry(self: *TraceState, src: ExitKey) void {
     const t = self.traceById(src.trace_id) orelse return;
