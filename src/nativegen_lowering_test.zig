@@ -3466,7 +3466,8 @@ test "doc 45 D6: a precise snapshot that writes a slab cell a later entry reads 
     // 1's cell and then slot 1 from slot 0's would hand slot 1 the value just
     // written. The materializer writes in snapshot order and stages nothing,
     // so the compile refuses that window. One that only reads slot 1's cell
-    // compiles.
+    // compiles, and so does one whose earlier entry is slot 0's own load,
+    // which the materializer skips instead of writing.
     const gpa = testing.allocator;
     const Snapshot = @import("trace_snapshot.zig").Snapshot;
     const SnapshotSlot = @import("trace_snapshot.zig").SnapshotSlot;
@@ -3487,14 +3488,15 @@ test "doc 45 D6: a precise snapshot that writes a slab cell a later entry reads 
         .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 4, .register_count = 4 },
         .{ .resume_pc = 0, .slots_begin = 4, .slots_len = 4, .register_count = 4 },
     };
-    const cases = [_]struct { slot1_ref: u16, compiles: bool }{
-        .{ .slot1_ref = 0, .compiles = false }, // a, b = b, a
-        .{ .slot1_ref = 1, .compiles = true }, // a = b
+    const cases = [_]struct { slot0_ref: u16, slot1_ref: u16, compiles: bool }{
+        .{ .slot0_ref = 1, .slot1_ref = 0, .compiles = false }, // a, b = b, a
+        .{ .slot0_ref = 1, .slot1_ref = 1, .compiles = true }, // a = b
+        .{ .slot0_ref = 0, .slot1_ref = 0, .compiles = true }, // b = a
     };
     for (cases) |c| {
         var snapshot_slots = [_]SnapshotSlot{
             .{ .slot = 0, .ref = 0 }, .{ .slot = 1, .ref = 1 },          .{ .slot = 2, .ref = 2 }, .{ .slot = 3, .ref = 3 },
-            .{ .slot = 0, .ref = 1 }, .{ .slot = 1, .ref = c.slot1_ref }, .{ .slot = 2, .ref = 2 }, .{ .slot = 3, .ref = 3 },
+            .{ .slot = 0, .ref = c.slot0_ref }, .{ .slot = 1, .ref = c.slot1_ref }, .{ .slot = 2, .ref = 2 }, .{ .slot = 3, .ref = 3 },
         };
         var t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
         t.deopt_mode = .precise;

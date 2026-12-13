@@ -413,8 +413,8 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     errdefer if (inputs_owned.len != 0) gpa.free(inputs_owned);
 
     // Doc 48: commit the recorder's lane pins against the COMMITTED index
-    // space. tropt compaction is an index-lifetime transition exactly like the
-    // peel rewind (codex round-1 blocker): a recorder `guard_ref` must be
+    // space. tropt compaction is an index-lifetime transition (codex
+    // round-1 blocker): a recorder `guard_ref` must be
     // remapped through `old_to_new`, and a pin whose guard was eliminated is
     // dropped. The dupe path has a null map (identity). Eviction metadata is
     // fail-soft: an OOM leaves the trace pinless, which only suppresses

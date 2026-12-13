@@ -1562,6 +1562,15 @@ pub const TraceState = struct {
     /// `route_global_reads`. Grows monotonically, bounded by the number of
     /// distinct global-storing loops.
     global_mutable_memo: AnchorMap(void) = .empty,
+    /// Doc 47 increment A: anchors where a recording aborted inside a link
+    /// peel (`AbortReason.link_peel`). The retry records with
+    /// `no_link_peel` and closes the plain `.link` at the inner loop's
+    /// `for_prep`, from a clean session: a peel is never unwound in place.
+    /// Cancelled without a gate strike and re-armed like `.needs_precise`.
+    /// Grows monotonically (a peel aborts on what the inner body holds,
+    /// which is lexical), bounded by the number of anchors that link into
+    /// an inner loop.
+    link_peel_memo: AnchorMap(void) = .empty,
     /// Doc 45 D2 (deterministic re-recording): anchors whose recording met a
     /// bytecode that needs per-instruction precise deopt (`new_table` today).
     /// The `.needs_precise` cancel memoizes here without a gate strike and
@@ -2896,6 +2905,7 @@ pub const TraceState = struct {
         self.unroll_fail.deinit(self.gpa);
         self.upvalue_mutable_memo.deinit(self.gpa);
         self.global_mutable_memo.deinit(self.gpa);
+        self.link_peel_memo.deinit(self.gpa);
         self.precise_anchor_memo.deinit(self.gpa);
         self.penalty.deinit(self.gpa);
         self.guard_failures.deinit(self.gpa);
@@ -4134,6 +4144,7 @@ pub const TraceState = struct {
         self.rec.start(self.gpa, key, num_registers, self.config.debug_log) catch return false;
         self.rec.route_upvalue_reads = self.upvalue_mutable_memo.contains(key);
         self.rec.route_global_reads = self.global_mutable_memo.contains(key);
+        self.rec.no_link_peel = self.link_peel_memo.contains(key);
         return true;
     }
 
@@ -4492,12 +4503,11 @@ pub const TraceState = struct {
             // Doc 47 increment A: a pending link peel only tolerates the target
             // inner `for_loop` back-edge. Any OTHER back-edge (a while-loop or
             // repeat-loop inside the peeled inner body) can't be modeled by the
-            // peel. Abort (which triggers the rewind-to-link fallback) and then
-            // check `close_requested` in case the rewind set it.
+            // peel: the recording ends `.link_peel` and is re-recorded
+            // without one.
             if (self.rec.pending_link_close) |plc| {
                 if (target_pc != plc.inner_anchor_pc) {
                     self.abort(.nyi_opcode);
-                    if (self.rec.close_requested) self.closeTrace(regs);
                     return;
                 }
             }
@@ -5068,6 +5078,21 @@ pub const TraceState = struct {
         // to `hotloop`, head/cont counters to `hotcall`. On memo OOM fall
         // through to the ordinary gate strike — fail-closed, never an
         // ungated infinite retry.
+        // Doc 47 increment A: an abort inside a link peel is no evidence
+        // against the anchor either: the same state closes a plain `.link`
+        // without the peel. Memoize and re-arm as `.needs_precise` does; a
+        // second `.link_peel` at a memoized anchor (a starter that bypassed
+        // `startRecording`'s seed) takes the ordinary strike, never a
+        // livelock.
+        if (reason == .link_peel) {
+            if (self.link_peel_memo.getOrPut(self.gpa, notice.anchor)) |gop| {
+                if (!gop.found_existing) {
+                    self.rearmUnpenalized(notice.anchor);
+                    self.dbg("link-peel retry: anchor pc={d}", .{notice.anchor.pc});
+                    return;
+                }
+            } else |_| {}
+        }
         if (reason == .needs_precise) {
             // A1' (task 27): an ordinary-PROBE session hitting construction is
             // the probe's expected failure mode, not new evidence — it takes
@@ -5088,11 +5113,7 @@ pub const TraceState = struct {
                 // (`requestExitSideRecording`).
                 if (!gop.found_existing) {
                     gop.value_ptr.* = .{}; // A1': fresh memo, no probe requested yet
-                    const threshold = switch (anchorKind(notice.anchor.pc)) {
-                        .loop => self.config.hotloop,
-                        .head, .cont => self.config.hotcall,
-                    };
-                    self.counters.put(self.gpa, notice.anchor, threshold -| 1) catch {};
+                    self.rearmUnpenalized(notice.anchor);
                     self.dbg("needs-precise retry: anchor pc={d}", .{notice.anchor.pc});
                     return;
                 }
@@ -5156,6 +5177,20 @@ pub const TraceState = struct {
         };
     }
 
+    /// Re-arm `anchor` for a retry that is not a strike: rewind its hotness
+    /// counter to threshold-minus-one, so the next back-edge, call or
+    /// return re-crosses it (the warming counter is past its one-shot
+    /// crossing; without the rewind the retry starves). The counter family
+    /// follows the anchor kind: back-edge counters warm to `hotloop`,
+    /// head and cont counters to `hotcall`.
+    fn rearmUnpenalized(self: *TraceState, anchor: AnchorKey) void {
+        const threshold = switch (anchorKind(anchor.pc)) {
+            .loop => self.config.hotloop,
+            .head, .cont => self.config.hotcall,
+        };
+        self.counters.put(self.gpa, anchor, threshold -| 1) catch {};
+    }
+
     /// Append-or-bump the abort diagnostic log (`--dump-aborts`). Deduped by
     /// `(anchor.pc, reason, op)` so a loop aborting on every back-edge is one row
     /// with a growing `count`, not millions. A linear scan is fine — distinct
@@ -5201,15 +5236,13 @@ pub const TraceState = struct {
         // close. An anchor arrival while one is still pending (the
         // recording's own anchor lies inside the peeled body) is not that
         // end: the body recorded so far closes neither as this anchor's
-        // loop nor as the peel. Fall back to the immediate `.link` close,
-        // as any other abort inside a peel does, and commit that. (Closing
-        // anyway committed the loop with the peel pending, or, when the
-        // close itself aborted into the rewind, let one more bytecode
-        // record behind the `.link`'s state: its exits then resumed at a
-        // pc the rewound slot map does not describe.)
+        // loop nor as the peel. It is an abort inside the peel like any
+        // other: the recording ends `.link_peel` and the retry closes the
+        // plain `.link`. (Closing anyway committed the loop with the peel
+        // pending.)
         if (self.rec.pending_link_close != null) {
             self.abort(.nyi_opcode);
-            if (!self.rec.close_requested) return;
+            return;
         }
         self.configureRecording();
         const ready = self.rec.close(regs);
@@ -6006,6 +6039,10 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
             any_adapter_refused = true;
         }
         try w.writeAll(if (any_adapter_refused) "\n" else " none\n");
+        // Doc 47 increment A: link peels opened, and how each ended.
+        try w.print("    link peels:           setups={d}; ends:", .{ts.rec.link_peel_setups});
+        for (std.enums.values(trace_recorder_mod.LinkPeelEnd)) |end| try w.print(" {s}={d}", .{ @tagName(end), ts.rec.link_peel_ends.get(end) });
+        try w.print("\n", .{});
         // Doc 56 Phase 5: the adapter's direct jump into the child.
         try w.print("    exit-side arms:       armed={d} fused hops={d} yields={d} disarmed (child prologue)={d} burst skips={d}\n", .{ ts.exit_side_arms, ts.exit_side_fused, ts.exit_side_yields, ts.exit_side_disarms, ts.exit_side_burst_skips });
     }

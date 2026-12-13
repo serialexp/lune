@@ -1937,7 +1937,11 @@ pub fn validateRegionBridgeReceipt(self: *TraceState, owner: *Trace, exit: u32, 
         const region_id = link.region_id orelse return error.NoRegionProvenance;
         const prov = owner.code.provAt(exit) orelse return error.NoExitProvenance;
         const def = self.region_policy.region_defs.getPtr(region_id) orelse return error.RegionMissing;
-        if (!def.armable) return error.RegionTombstoned;
+        // A region this ledger walk tombstoned (a window strike on an earlier
+        // row, or on this one's own credit) still proves the rows the burst
+        // already ran: its links stay armed, marked `condemned`, until the
+        // walk ends (`disarmCondemned`), and the def keeps its members.
+        if (!def.armable and !link.condemned) return error.RegionTombstoned;
         var registered: ?StructuralEdgeId = null;
         for (def.members) |member| {
             if (member.anchor_proto_id != owner.code.anchor.proto.id or
@@ -1972,6 +1976,8 @@ pub fn promotedEdgeFromLink(self: *TraceState, link: NativeLink) ?PromotedEdge {
 /// another proto of the ring are enterable whenever a live episode exists.
 fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, allow_cross_proto_seed: bool) ?PromotedEdge {
     const kind = silentKindForArm(link.kind) orelse return null;
+    // A link whose disarm waits for the ledger walk in flight publishes nothing.
+    if (link.condemned) return null;
     const compiled = switch (link.parent.native) {
         .compiled => |*c| c,
         else => return null,

@@ -366,14 +366,13 @@ test "doc 48: lane pins survive tropt compaction and preheader insertion (guard_
 // ---------------------------------------------------------------------------
 // Doc 48 §"guard-dedup peel-rewind staleness": the spectral cont shape. The
 // loop-done continuation records `y[i] = a` while `y` is still in its append
-// phase; a failed peel rewinds the IR, and the `guarded_refs` dedup map must
-// purge every entry whose GUARD was truncated (keyed on the guard's own
-// instruction index, always above the guarded ref's). The stale-map bug kept
-// the inner for_prep limit's slot_load marked "guarded" after its guard_num
-// was rewound away — the re-emit was suppressed, the committed cont carried a
-// silently-unguarded slot_load, and proveKinds rejected it: a permanently
-// tier-1a cont (3.3%-native spectral). The `A(i, j)` call is required — the
-// inlined-call shape is what forces the failed peel.
+// phase, and its link peel fails at the inlined `A(i, j)` call. The peel was
+// once unwound in place, and a `guarded_refs` entry whose guard had been
+// truncated left the committed cont with a silently-unguarded slot_load that
+// proveKinds rejected: a permanently tier-1a cont (3.3%-native spectral).
+// The failed peel now cancels the recording (`AbortReason.link_peel`) and
+// the retry records the plain `.link` from a clean session; what this pins
+// is the outcome, a cont that proves native.
 // ---------------------------------------------------------------------------
 
 const cont_peel_source =
@@ -395,7 +394,7 @@ const cont_peel_source =
     \\print(string.format("%0.9f", t[1] + t[N]))
 ;
 
-test "doc 48: peel-rewound guards are purged from the dedup map — the spectral cont proves native" {
+test "doc 48: a continuation whose link peel failed is re-recorded without it — the spectral cont proves native" {
     const gpa = testing.allocator;
     const parser = @import("parser.zig");
     const diag = @import("diag.zig");

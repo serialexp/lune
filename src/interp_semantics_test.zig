@@ -5196,6 +5196,41 @@ test "doc 81 §7: a field store through a handle that is `_G` on a later run doe
 
 // ---- Round 20 confirmation, second pass: the shapes the first fix skipped ----
 
+test "doc 22 §B.3: a chained continuation's global seed is read after the loop's final store" {
+    // The inner loop's trace stores `X` through a `__newindex` hop that is
+    // `_G` on the second run, and its deferred store sinks behind the loop
+    // test. With committed exits off, tier 1a's chain walk flushes that
+    // final store when the loop ends; it once seeded the continuation's
+    // snapshot of `X` first, so one outer iteration per burst read the
+    // twentieth store's predecessor (2072).
+    for ([_]bool{ true, false }) |committed| {
+        for ([_]u32{ 4, (@import("trace.zig").TraceConfig{}).hotloop }) |hotloop| {
+            try util.expectProgramTuned(
+                \\X = 0
+                \\Y = 5
+                \\local t = {}
+                \\for k, v in pairs(_G) do t[k] = v end
+                \\local mt = { __newindex = t }
+                \\local p = setmetatable({}, mt)
+                \\local function run(p, k)
+                \\  local acc = 0
+                \\  for i = 1, k do
+                \\    acc = acc + X
+                \\    for j = 1, 20 do
+                \\      p.X = i + j
+                \\    end
+                \\    acc = acc + X
+                \\  end
+                \\  return acc
+                \\end
+                \\print(run(p, 400), X, t.X)
+                \\mt.__newindex = _G
+                \\print(run(p, 30), X)
+            , "0\t0\t420\n2080\t50\n", .{ .committed_exits = committed, .hotloop = hotloop });
+        }
+    }
+}
+
 test "doc 81 §7: a store reached through a `__newindex` hop or a fused index is checked against the global snapshots" {
     // `tab_in` carries the table of a hop and of `h[i][k] = v` as well as
     // `set_global`'s, and only the last has checked its own name.
@@ -5645,4 +5680,31 @@ test "doc 81 §7: a global read guards every handle that stored its name, with c
     for ([_]bool{ true, false }) |committed| {
         try util.expectProgramTuned(src, s0.buffered(), .{ .committed_exits = committed });
     }
+}
+
+test "doc 45 D6: a precise head trace whose exit rotates slab-homed parameters restores all three" {
+    // `run`'s head trace is precise (the table constructor). `t`, `u` and
+    // `w` are parameters the body never reads, so their homes are their own
+    // slab cells, and the exit behind `take.value > 0` restores the rotated
+    // window. The materializer writes in snapshot order (it once printed
+    // `2.5 true 2.5 new`), so the compile refuses that window and the trace
+    // runs on tier 1a. The driver recurses so no loop trace inlines `run`.
+    try util.expectProgramTuned(
+        \\local function run(t, u, w, take)
+        \\  t, u, w = u, w, t
+        \\  local box = { value = "new" }
+        \\  if take.value > 0 then return t, u, w, box.value end
+        \\  t, u, w = 1, 2, 3
+        \\  return t, u, w, box.value
+        \\end
+        \\local flag = { value = 0 }
+        \\local function drive(n)
+        \\  if n == 0 then return 0 end
+        \\  run("left", 2.5, true, flag)
+        \\  return 1 + drive(n - 1)
+        \\end
+        \\drive(150)
+        \\flag.value = 1
+        \\print(run("left", 2.5, true, flag))
+    , "2.5\ttrue\tleft\tnew\n", .{ .hotloop = (@import("trace.zig").TraceConfig{}).hotloop });
 }

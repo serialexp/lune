@@ -603,8 +603,9 @@ pub const TraceCode = struct {
     /// The link's ARM pick is this root while it lives
     /// (`TraceState.linkArmRoot`), so arming is a pure function of the code
     /// and the cache, never of whichever state happened to exit. Null when
-    /// the close validated no root (a peel rewind, a `for_prep` close whose
-    /// first trip fits none) and on every non-`.link` trace.
+    /// the close validated no root (a `for_prep` close whose first trip fits
+    /// none, or one recorded without a peel after a peel aborted) and on
+    /// every non-`.link` trace.
     link_root: ?u32 = null,
     /// A numeric `for` root's visible variable entered bound to its index
     /// (`RecordingSession.bindEntry`): at every entry the two slots hold the

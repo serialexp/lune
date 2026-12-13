@@ -181,6 +181,16 @@ pub const AbortReason = enum {
     /// re-recording, never retroactive promotion: no loads or snapshots are
     /// inserted into an already-running candidate.
     needs_precise,
+    /// Doc 47 increment A: the recording aborted (for any reason) while it
+    /// was peeling one iteration of the inner loop it links into. The
+    /// candidate is discarded without a gate strike, as `needs_precise` is;
+    /// the hub memoizes the anchor (`TraceState.link_peel_memo`) and the
+    /// retry records with `RecordingSession.no_link_peel`, closing the plain
+    /// `.link` at the `for_prep`. Deterministic re-recording from a clean
+    /// session: a peel is never unwound in place (that once left deferred
+    /// stores, the allocation guard and interned refs of the discarded body
+    /// behind in the session).
+    link_peel,
     /// Doc 45 D2: the recording's precise-deopt snapshot demand exceeded a
     /// deterministic admission budget (`trace_snapshot.Budget`: 256 interned
     /// slot vectors / 2000 records / 65536 slots per candidate, checked
@@ -206,8 +216,8 @@ pub const AbortReason = enum {
     loop_unroll,
     /// Doc 61 §7.1 (Phase Q): a collection is about to sweep a heap constant
     /// in the recording's pool (`rec.consts`). The pool is not a root, so the
-    /// recording is cancelled (`RecordingSession.cancel`, never `abort`'s
-    /// peel rewind) before the sweep frees it. Ordinary strike semantics.
+    /// recording is cancelled (`RecordingSession.cancel`) before the sweep
+    /// frees it. Ordinary strike semantics.
     const_swept,
     /// Doc 66 P1: an `itern` whose iterator is the `next` builtin, which
     /// tier-0 steps inline. Recording the step is LuaJIT's `rec_itern`, not
@@ -372,8 +382,9 @@ pub const LinkPeelEnd = enum {
     one_trip,
     /// Types still mismatched after one iteration: the recording aborts.
     type_mismatch,
-    /// The body aborted: rewind and close `.link` without the peel.
-    rewound,
+    /// The body aborted: the recording is cancelled (`AbortReason.link_peel`)
+    /// and re-recorded without the peel.
+    aborted,
     /// `cancel` (a collection swept one of the recording's constants).
     cancelled,
     /// `reset` armed a new recording over a stale peel.
@@ -393,30 +404,6 @@ pub const PendingLinkClose = struct {
     /// The id of the root `contract` was copied from: the `.link` close it
     /// validates records it (`RecordingSession.link_root`).
     root_id: u32,
-
-    // --- Rewind state: saved at peel entry so that a mid-body abort can
-    //     truncate back and emit the immediate `.link` close instead. ---
-    ir_rewind_len: u32,
-    entry_slots_rewind_len: u32,
-    for_prep_slot: u16,
-    vinit: value.Value,
-    vlimit: value.Value,
-    vstep: value.Value,
-    for_prep_pc: u32,
-    saved_proto_id: u32,
-    saved_global_seed: bool,
-    saved_global_store: bool,
-    /// Snapshot of `reg_map[0..anchor_num_registers]` at peel entry.
-    /// Allocated with gpa at peel start; freed on rewind or normal close.
-    saved_reg_map: []RegSlot,
-    /// Doc 56 §4.2: exit-snapshot rewind state. The `for_prep` bytecode's
-    /// boundary snapshot is committed BEFORE these are taken, so the
-    /// re-emitted close guards (same bytecode, same ordinal) still find it.
-    saved_snap_mark: trace_snapshot.Builder.Mark,
-    saved_ord: u16,
-    saved_ord_overflow: bool,
-    saved_snap_exhausted: bool,
-    saved_by_ord_len: u32,
 };
 
 /// Doc 39: in-flight type-stabilizing peel. Entered at the first anchor-return
@@ -904,20 +891,12 @@ pub const RecordingSession = struct {
     rec_path: std.ArrayListUnmanaged(ProgramPoint) = .empty,
     rec_path_ok: bool = true,
     /// Refs already covered by a type guard, so we emit each at most once.
-    /// The value is the guard INSTRUCTION's index: a peel rewind
-    /// (`rewindPeelAndCloseLink`) truncates IR by length, and the guard always
-    /// sits at a higher index than the ref it covers — purging on the ref's own
-    /// index left refs below the rewind point marked "guarded" with their guard
-    /// truncated away, so the re-close silently skipped a required guard and
-    /// the committed trace carried an unguarded slot_load (proveKinds then
-    /// rejected the whole trace; spectral-norm's loop-done cont was the case).
+    /// The value is the guard INSTRUCTION's index.
     guarded_refs: std.AutoHashMapUnmanaged(Ref, u32) = .empty,
     /// Doc 48: record-time table identity per emitted `guard_lane`
     /// (recorder-index keyed; finalization remaps through tropt's compaction
     /// map). Eviction metadata only — an OOM here silently skips the pin,
     /// which can only ever SUPPRESS a widen-eviction, never corrupt output.
-    /// Truncated on peel rewind exactly like `guarded_refs` (`guard_ref >=
-    /// ir_rewind_len` ⇒ the guard instruction itself was truncated).
     lane_pins: std.ArrayListUnmanaged(trace_code.LanePin) = .empty,
     /// Interns constants: a recurring literal reuses its `konst` instruction's
     /// ref (and pool slot) instead of emitting a fresh one, so identical
@@ -945,8 +924,8 @@ pub const RecordingSession = struct {
     /// `TraceCode.link_root`, which the `.link`'s arm targets while that root
     /// lives (LuaJIT's `T->link`). Null when the close validated against no
     /// root (a `for_prep` close whose state fits none and promotes toward
-    /// none, a peel rewind's re-close). Meaningless while `link_target ==
-    /// null`; reset alongside it.
+    /// none, or one recorded with `no_link_peel`). Meaningless while
+    /// `link_target == null`; reset alongside it.
     link_root: ?u32 = null,
     /// Doc 87 Phase 1: Shape A cross-frame glue recording state. Seeded by
     /// `startGlueRecording` before instruction 0; `returned_to_caller` flips at
@@ -986,7 +965,14 @@ pub const RecordingSession = struct {
     /// is rechecked; if the entry guards now match, `.link` is closed with the
     /// promoted state. Set by `recForPrepLink`; consumed by `recForLoop`.
     /// Cleared in `reset()` and `abort()`; asserted null in `finalize()`.
+    /// An abort while it is set ends the recording with
+    /// `AbortReason.link_peel`.
     pending_link_close: ?PendingLinkClose = null,
+    /// Doc 47 increment A: this anchor's earlier recording aborted inside a
+    /// link peel (`TraceState.link_peel_memo`), so `recForPrepLink` opens
+    /// none and closes the plain `.link`. Seeded by `startRecording` after
+    /// `reset`.
+    no_link_peel: bool = false,
     /// Link peels set up, and how each one ended, over the session's whole
     /// life (`reset` keeps them). Diagnostics and tests.
     link_peel_setups: u64 = 0,
@@ -1318,14 +1304,13 @@ pub const RecordingSession = struct {
     /// binding it had at the boundary (saved on the first write only). The
     /// commit reads `reg_map` through it, so the snapshot is exactly the
     /// boundary state even when the bytecode writes a slot before its first
-    /// guard. `exit_seq` bumps per boundary and never rewinds (a peel rewind
-    /// cannot resurrect stale stamps); the stamps are cleared per recording.
+    /// guard. `exit_seq` bumps per boundary; the stamps are cleared per
+    /// recording.
     exit_undo_prev: []RegSlot = &.{},
     exit_undo_stamp: []u32 = &.{},
     exit_seq: u32 = 0,
     /// Bit `s` set ⇔ anchor-window slot `s` is `.def` in `reg_map` (slots
-    /// only ever become `.def` during a recording, except a peel rewind,
-    /// which recomputes it). ANDed with the resume pc's liveness row, it
+    /// only ever become `.def` during a recording). ANDed with the resume pc's liveness row, it
     /// makes a commit O(words + captured slots) instead of O(registers) —
     /// a 60k-register proto would otherwise scan its whole window per
     /// guarded bytecode (Rule #20).
@@ -1343,8 +1328,7 @@ pub const RecordingSession = struct {
     /// ordinal → the guest bytecode `{proto_id, source_pc}` that opened it, in
     /// lockstep with `exit_snap_by_ord` (index 0 is the "no ordinal" entry).
     /// Every IR instruction's `ord` resolves through it to a source position
-    /// for the visualiser. Unlike `rec_path` it is rewound with the ordinals,
-    /// so an ordinal always names the bytecode it was stamped for. Fail-soft
+    /// for the visualiser. Fail-soft
     /// like `rec_path`: an OOM clears `src_by_ord_ok` and the trace commits
     /// without the map — it must never abort the recording.
     src_by_ord: std.ArrayListUnmanaged(ProgramPoint) = .empty,
@@ -1362,139 +1346,41 @@ pub const RecordingSession = struct {
         if (!self.active) return;
         if (reason == .bad_type or reason == .store_fwd_ambiguity or reason == .store_after_load)
             self.dbg("ABORT {s}: pc={d} op={d} ir_len={d} ret={x}", .{ @tagName(reason), self.cur_pc, @intFromEnum(self.cur_op), self.instrs.items.len, @returnAddress() });
-        // Doc 47 increment A fallback: if a peel is in flight and the body
-        // recording aborts (aliased_input, nyi_opcode, etc.), don't kill the
-        // recording — rewind the IR to the pre-peel state and close `.link`
-        // immediately (the path that would have run without the peel attempt).
+        // Doc 47 increment A: an abort while a link peel is open is the
+        // peel's failure, whatever raised it (without the peel the recording
+        // had closed `.link` at the `for_prep` and never reached this
+        // bytecode). The recording ends with `.link_peel`: the hub memoizes
+        // the anchor and the retry records without the peel.
+        var why = reason;
         if (self.pending_link_close != null) {
-            self.rewindPeelAndCloseLink();
-            return;
+            self.clearPendingLinkClose(.aborted);
+            why = .link_peel;
         }
-        self.abort_notice = self.abortNotice(reason);
-        self.abort_reason = reason;
-        self.active = false;
-        self.multret_top = null;
-        self.side_src = null;
-        self.close_requested = false;
-    }
-    /// Doc 47 increment A fallback: the link peel attempted to record through
-    /// the inner body but hit an abort (aliased_input on get_upval, nyi_opcode
-    /// on a call, etc.). Instead of killing the whole continuation recording,
-    /// rewind the IR to the pre-peel state and emit the immediate `.link`
-    /// close that would have fired without the peel attempt. This preserves
-    /// loopdone link fusion for patterns like spectral-norm where the peel
-    /// can't complete (body contains upvalue loads / calls that abort).
-    fn rewindPeelAndCloseLink(self: *RecordingSession) void {
-        const plc = self.pending_link_close orelse return;
-        const a = plc.for_prep_slot;
-
-        // --- Rewind IR and register state to the pre-peel snapshot ---
-        self.instrs.items.len = plc.ir_rewind_len;
-        self.exit_prov.items.len = plc.ir_rewind_len;
-        self.entry_slots.items.len = plc.entry_slots_rewind_len;
-        // Restore the full reg_map to its pre-peel state. Body recording
-        // may have modified arbitrary slots (slot_load, setReg from arith,
-        // etc.); those refs now point into the truncated range and would
-        // produce garbage in the exit snapshot if left.
-        @memcpy(self.reg_map[0..plc.saved_reg_map.len], plc.saved_reg_map);
-        // Restore side-effect flags that body recording may have set. The
-        // per-name sets (`global_seed_keys`, `global_store_keys`,
-        // `alias_stores`) keep what the peel added or guarded away: the
-        // close below ends the recording, so no later read or store
-        // consults them.
-        self.recorded_global_seed = plc.saved_global_seed;
-        self.recorded_global_store = plc.saved_global_store;
-        // Doc 56 §4.2: drop the truncated bytecodes' exit snapshots and
-        // ordinals. The re-emitted close below belongs to the `for_prep`
-        // bytecode again (same ordinal), whose snapshot was committed before
-        // the mark was taken.
-        if (self.snap_builder_init) self.snap_builder.truncate(plc.saved_snap_mark);
-        self.exit_snap_by_ord.items.len = plc.saved_by_ord_len;
-        if (self.src_by_ord_ok) self.src_by_ord.items.len = plc.saved_by_ord_len;
-        self.cur_ord = plc.saved_ord;
-        self.exit_ord_overflow = plc.saved_ord_overflow;
-        // The restored `reg_map` may have un-defined slots the peel defined.
-        if (self.exit_def_bits.len != 0 and self.cur_ord != 0) self.recomputeExitDefBits();
-        self.exit_snap_exhausted = plc.saved_snap_exhausted;
-        self.exit_snap_pending = false;
-        // Purge any guarded_refs whose GUARD instruction was truncated. The
-        // map value is the guard's own index — never the guarded ref's, which
-        // is always lower: a ref below the rewind point whose guard sat above
-        // it must lose its "guarded" mark, or the re-close below would
-        // silently skip a required guard (an unguarded slot_load then made
-        // proveKinds reject the committed trace — spectral's loop-done cont).
-        // Restart the scan after each removal (iterator invalidation); the
-        // set is small and rewinds are rare, so O(n·removals) is fine — and
-        // unlike the old fixed 64-slot scratch, nothing stale can survive.
-        outer: while (true) {
-            var it = self.guarded_refs.iterator();
-            while (it.next()) |entry| {
-                if (entry.value_ptr.* >= plc.ir_rewind_len) {
-                    _ = self.guarded_refs.remove(entry.key_ptr.*);
-                    continue :outer;
-                }
-            }
-            break;
-        }
-        // Doc 48: drop lane pins whose guard_lane was truncated (same
-        // staleness class; the pin indexes the guard instruction itself).
-        var np: usize = 0;
-        for (self.lane_pins.items) |pin| {
-            if (pin.guard_ref < plc.ir_rewind_len) {
-                self.lane_pins.items[np] = pin;
-                np += 1;
-            }
-        }
-        self.lane_pins.items.len = np;
-        self.clearPendingLinkClose(.rewound);
-
-        // --- Re-emit the immediate `.link` close (the non-peel path of
-        //     `recForPrepLink`). ---
-        const rfirst = self.recForEntryTest(a, plc.vinit, plc.vlimit, plc.vstep, true) catch {
-            self.realAbort(.nyi_opcode);
-            return;
-        };
-        self.setReg(a, rfirst);
-        self.setReg(a + 3, rfirst);
-        self.link_target = plc.inner_anchor_pc;
-        // The peel was opened because the first-trip state fit no root, and
-        // this re-close validates none: it names no root, so the arm falls
-        // back to the cache's pick (`TraceState.linkArmRoot`).
-        self.link_root = null;
-        self.pending_link_provenance = .{ .link_terminal = .{
-            .path = pathFromFrames(&self.frames, self.inline_depth),
-            .inline_depth = self.inline_depth,
-            .source_proto_id = plc.saved_proto_id,
-            .source_pc = plc.for_prep_pc -| 1,
-        } };
-        self.close_requested = true;
+        self.kill(why);
     }
 
-    /// The single release point for `pending_link_close` and the two
-    /// buffers it owns (the rewind `saved_reg_map` and the `contract` copy).
-    /// Every path that drops a pending peel comes through here.
+    /// The single release point for `pending_link_close` and the `contract`
+    /// copy it owns. Every path that drops a pending peel comes through here.
     fn clearPendingLinkClose(self: *RecordingSession, end: LinkPeelEnd) void {
         const plc = self.pending_link_close orelse return;
-        self.gpa.free(plc.saved_reg_map);
         self.gpa.free(plc.contract);
         self.pending_link_close = null;
         self.link_peel_ends.getPtr(end).* +|= 1;
         self.dbg("link-peel end: {s} inner pc={d}", .{ @tagName(end), plc.inner_anchor_pc });
     }
 
-    /// Kill the recording unconditionally, with no peel-rewind fallback.
-    /// `abort` can turn an in-flight peel into a `.link` close that keeps the
-    /// pool. A collection about to sweep one of the recording's constants
-    /// (doc 61 §7.1 item 2) must not let that happen.
+    /// End the recording for a cause outside it: a collection about to
+    /// sweep one of its constants (doc 61 §7.1 item 2). Unlike `abort`, an
+    /// open link peel is not blamed (`reason` stands, and the anchor is not
+    /// memoized as one that cannot peel).
     pub fn cancel(self: *RecordingSession, reason: AbortReason) void {
         if (!self.active) return;
         self.clearPendingLinkClose(.cancelled);
-        self.realAbort(reason);
+        self.kill(reason);
     }
 
-    /// The real abort — unconditionally kills the recording. Called when
-    /// `rewindPeelAndCloseLink` itself fails (OOM on emit, etc.).
-    fn realAbort(self: *RecordingSession, reason: AbortReason) void {
+    /// End the recording with `reason` and leave the notice for the hub.
+    fn kill(self: *RecordingSession, reason: AbortReason) void {
         self.abort_notice = self.abortNotice(reason);
         self.abort_reason = reason;
         self.active = false;
@@ -1813,8 +1699,8 @@ pub const RecordingSession = struct {
         self.recomputeExitDefBits();
     }
 
-    /// Rebuild `exit_def_bits` from `reg_map` (once per recording, and after
-    /// a peel rewind restores `reg_map`). O(registers).
+    /// Rebuild `exit_def_bits` from `reg_map` (once per recording).
+    /// O(registers).
     fn recomputeExitDefBits(self: *RecordingSession) void {
         @memset(self.exit_def_bits, 0);
         for (self.reg_map[0..self.exit_undo_stamp.len], 0..) |s, slot| {
@@ -6313,9 +6199,11 @@ pub const RecordingSession = struct {
                     } else {
                         // Still mismatched after one iteration — abort. The
                         // peel can't help; fall back to today's behavior (no
-                        // link, eventual gate). Free the rewind state and
-                        // clear BEFORE abort so the abort-rewind catch doesn't
-                        // fire (the peel completed; rewind would be wrong).
+                        // link, eventual gate). Clear the peel BEFORE the
+                        // abort so it is an ordinary strike, not a
+                        // `.link_peel` retry (the peel completed; a plain
+                        // `.link` would hand the inner root the same
+                        // mismatched state).
                         // A match no guard can carry ends the same way.
                         if (entryGuardsMatch(plc.contract, entry)) self.link_contract_refusals +|= 1;
                         self.clearPendingLinkClose(.type_mismatch);
@@ -6497,29 +6385,20 @@ pub const RecordingSession = struct {
         // the header (`InstructionContext.inner_roots`), one the state already
         // fits closes at once; a peel promotes toward the most-hit root whose
         // mismatch is promotable only when none does (`peelContract`).
-        if (!self.precise and self.pending_link_close == null) {
+        // `no_link_peel`: this anchor's peel aborted before, so the state
+        // closes the plain `.link` below, as it does when no root is
+        // promotable.
+        if (!self.precise and !self.no_link_peel and self.pending_link_close == null) {
             const entry: ForEntryView = .{ .regs = regs, .a = a, .next = arith.forFirstIndex(vinit, vstep) };
             if (self.peelContract(entry)) |toward| {
-                const inner_guards = toward.guards;
                 // Promotable int→float mismatch: record the entry test (like
                 // zero-trip / inline_depth>0) and peel one inner iteration.
-                // Save rewind state BEFORE emitting any IR so that a mid-body
-                // abort can truncate back and close `.link` immediately.
-                const n_regs = self.anchor_num_registers;
-                // Doc 56 §4.2: commit this bytecode's boundary snapshot now —
-                // the scratch is overwritten by the peel's bytecodes, and a
-                // rewind re-emits this bytecode's guards, which resume here.
-                try self.commitExitSnap();
                 // OOM propagates: `record` aborts the recording (`.alloc`).
                 // Returning quietly instead would skip recording this
                 // `for_prep` entirely while the recording stays active (codex
-                // Phase Q review) — no peel state exists yet to unwind.
-                const contract = try self.gpa.dupe(trace_code.EntryGuard, inner_guards);
+                // Phase Q review).
+                const contract = try self.gpa.dupe(trace_code.EntryGuard, toward.guards);
                 errdefer self.gpa.free(contract);
-                const saved_regs = try self.gpa.dupe(RegSlot, self.reg_map[0..n_regs]);
-                errdefer self.gpa.free(saved_regs);
-                const rewind_ir = @as(u32, @intCast(self.instrs.items.len));
-                const rewind_es = @as(u32, @intCast(self.entry_slots.items.len));
                 const rfirst = try self.recForEntryTest(a, vinit, vlimit, vstep, true);
                 self.setReg(a, rfirst);
                 self.setReg(a + 3, rfirst);
@@ -6528,22 +6407,6 @@ pub const RecordingSession = struct {
                     .for_loop_pc = fl_pc,
                     .contract = contract,
                     .root_id = toward.id,
-                    .ir_rewind_len = rewind_ir,
-                    .entry_slots_rewind_len = rewind_es,
-                    .for_prep_slot = a,
-                    .vinit = vinit,
-                    .vlimit = vlimit,
-                    .vstep = vstep,
-                    .for_prep_pc = pc,
-                    .saved_proto_id = self.cur_proto_id,
-                    .saved_global_seed = self.recorded_global_seed,
-                    .saved_global_store = self.recorded_global_store,
-                    .saved_reg_map = saved_regs,
-                    .saved_snap_mark = if (self.snap_builder_init) self.snap_builder.mark() else .{ .records = 0, .slots = 0, .vectors = 0 },
-                    .saved_ord = self.cur_ord,
-                    .saved_ord_overflow = self.exit_ord_overflow,
-                    .saved_snap_exhausted = self.exit_snap_exhausted,
-                    .saved_by_ord_len = @intCast(self.exit_snap_by_ord.items.len),
                 };
                 self.link_peel_setups +|= 1;
                 return;
@@ -11629,6 +11492,7 @@ pub const RecordingSession = struct {
         self.terminal_close = null;
         self.pending_link_provenance = null;
         self.clearPendingLinkClose(.reset);
+        self.no_link_peel = false; // doc 47 A: `startRecording` seeds the anchor memo after reset
         self.inline_depth = 0;
         self.pending_tostring_act_done = 0;
         if (self.peel) |p| gpa.free(p.slots);

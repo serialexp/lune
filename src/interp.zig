@@ -4722,8 +4722,7 @@ pub const Vm = struct {
     /// Doc 61 §7.1 item 2: trace constant pools are not roots, so between
     /// mark and sweep every trace, and the in-flight recording, that names a
     /// constant the sweep will free goes first. A trace is retired through
-    /// the batch path; the recording is cancelled without `abort`'s peel
-    /// rewind (which could close a `.link` that keeps the pool). No trace
+    /// the batch path; the recording is cancelled (`cancelRecording`). No trace
     /// code is on the stack here (collection runs only at the tier-0
     /// safepoint or from `mh_collect`), so nothing observes the retirement
     /// mid-flight. One colour read per heap constant; the doomed list was

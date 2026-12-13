@@ -238,30 +238,6 @@ pub const Builder = struct {
         return @intCast(self.records.items.len); // one-based
     }
 
-    /// A rewind point (doc 56 §4.2): the builder's lengths at some moment of
-    /// recording. `truncate` drops everything added after it, so a recorder
-    /// rewind (doc 47's peel fallback) can discard the snapshots of the
-    /// truncated IR without discarding the earlier, still-valid ones.
-    pub const Mark = struct { records: u32, slots: u32, vectors: u32 };
-
-    pub fn mark(self: *const Builder) Mark {
-        return .{
-            .records = @intCast(self.records.items.len),
-            .slots = @intCast(self.slots.items.len),
-            .vectors = @intCast(self.vectors.items.len),
-        };
-    }
-
-    /// Drop every record, vector and slot added after `m` (keeps capacity).
-    pub fn truncate(self: *Builder, m: Mark) void {
-        std.debug.assert(m.records <= self.records.items.len);
-        std.debug.assert(m.slots <= self.slots.items.len);
-        std.debug.assert(m.vectors <= self.vectors.items.len);
-        self.records.items.len = m.records;
-        self.slots.items.len = m.slots;
-        self.vectors.items.len = m.vectors;
-    }
-
     /// Hand the accumulated arrays to the trace as owned slices (the builder
     /// stays reusable — `reset()` for the next candidate). The caller frees
     /// both via the same allocator (TraceCode.deinit / candidate error paths).
@@ -662,24 +638,6 @@ test "addSparse refuses at max_records / max_slots before any copy, ignores max_
         _ = try b.addSparse(2, 2, &a);
         try testing.expectEqual(@as(usize, 3), b.records.items.len);
     }
-}
-
-test "mark/truncate drops only what came after the mark" {
-    var b = Builder.init(testing.allocator, .{});
-    defer b.deinit();
-    const a = [_]SnapshotSlot{.{ .slot = 0, .ref = 1 }};
-    const c = [_]SnapshotSlot{.{ .slot = 0, .ref = 2 }};
-    _ = try b.addSparse(0, 2, &a);
-    const m = b.mark();
-    _ = try b.addSparse(1, 2, &a); // shared
-    _ = try b.addSparse(2, 2, &c); // novel
-    b.truncate(m);
-    try testing.expectEqual(@as(usize, 1), b.records.items.len);
-    try testing.expectEqual(@as(usize, 1), b.slots.items.len);
-    try testing.expectEqual(@as(usize, 1), b.vectors.items.len);
-    // Sharing resumes against the surviving last vector.
-    try testing.expectEqual(@as(SnapIdx, 2), try b.addSparse(3, 2, &a));
-    try testing.expectEqual(@as(usize, 1), b.slots.items.len);
 }
 
 test "validateSparse accepts ascending subsets, rejects disorder, dups, range and pc" {

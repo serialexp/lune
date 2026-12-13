@@ -860,9 +860,9 @@ test "doc 47 A: a link peel the recording reaches its anchor inside is closed as
     // iteration of it (`pending_link_close`). The recording then reaches
     // its own anchor while that peel is open, where a close used to finish
     // the trace with the peel's partial body (`40 20` for `20 40`). The
-    // close now rewinds the peel and ends the trace at the plain `.link`.
-    // Recorded at the CLI's loop threshold, which is the tiering order that
-    // gets there.
+    // arrival now ends the recording `.link_peel`, and the retry closes the
+    // plain `.link` with no peel. Recorded at the CLI's loop threshold,
+    // which is the tiering order that gets there.
     for ([_]bool{ true, false }) |committed| {
         try expectProgramTuned(
             \\local v = {}
@@ -906,6 +906,108 @@ test "doc 47 A: a link peel left open at the recording's anchor does not reach f
             \\print(run(nil, nil, nil, 1, "right", 400, 1))
             \\print(run(true, "mid", nil, true, "right", 3001, 150))
         , "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
+    }
+}
+
+test "doc 47 A: an abort inside a link peel cancels the recording, and the retry records no peel" {
+    // The peeled inner body holds a deferred hash store (first program) or
+    // an allocation behind a `guard_gc` (second). The peel was once unwound
+    // in place, which kept the discarded body's sunk store and allocation
+    // guard in the session: finalize then read past the truncated IR (a
+    // Debug panic, a ReleaseFast crash). The abort now ends the recording
+    // `.link_peel`; its anchor is memoized and re-recorded from a clean
+    // session, so each anchor's peel aborts once. (Here the retry opens no
+    // peel whatever the memo says; the phase Q spectral test is the one
+    // that fails when the memo does not reach the recorder.)
+    const Inspect = struct {
+        /// Aborted peels of the native legs of the program in flight. With
+        /// committed exits off these programs open no peel.
+        var native_aborts: u64 = 0;
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            const aborted = vm.trace.rec.link_peel_ends.get(.aborted);
+            try testing.expectEqual(aborted, vm.trace.link_peel_memo.count());
+            if (mode == .record_execute_native) native_aborts += aborted;
+        }
+    };
+    for ([_]bool{ true, false }) |committed| {
+        Inspect.native_aborts = 0;
+        try expectProgramTuned(
+            \\local audit = { n = 0 }
+            \\local v = {}
+            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\local function run(p1, p2, p3, p4, p5, k, lim)
+            \\  local acc = 0
+            \\  for o = 1, k do
+            \\    p1, p2, p3 = nil, p1, p4
+            \\    for j = 1, 3 do
+            \\      audit.n = audit.n + 1
+            \\      if j > lim then acc = acc + 1 end
+            \\      p5, p2, p1 = p2, 2.5, p1
+            \\      acc = acc + v[o]
+            \\    end
+            \\  end
+            \\  return acc, p1, p2, p3, p4, p5
+            \\end
+            \\print(run(nil, nil, nil, 1, "right", 400, 1))
+            \\print(run(true, "mid", nil, true, "right", 3001, 150))
+            \\print(audit.n)
+        , "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\n10203\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop, .inspect = Inspect.run });
+        try testing.expect(!committed or Inspect.native_aborts != 0);
+        Inspect.native_aborts = 0;
+        try expectProgramTuned(
+            \\local v = {}
+            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\local function run(p1, p2, p3, p4, p5, k, lim)
+            \\  local acc = 0
+            \\  local last
+            \\  for o = 1, k do
+            \\    p1, p2, p3 = nil, p1, p4
+            \\    for j = 1, 3 do
+            \\      last = "w" .. j
+            \\      if j > lim then acc = acc + 1 end
+            \\      p5, p2, p1 = p2, 2.5, p1
+            \\      acc = acc + v[o]
+            \\    end
+            \\  end
+            \\  return acc, p1, p2, p3, p4, p5, last
+            \\end
+            \\print(run(nil, nil, nil, 1, "right", 400, 1))
+            \\print(run(true, "mid", nil, true, "right", 3001, 150))
+        , "241700\tnil\t2.5\t1\t1\t2.5\tw3\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\tw3\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop, .inspect = Inspect.run });
+        try testing.expect(!committed or Inspect.native_aborts != 0);
+    }
+}
+
+test "doc 64 §15: a region tombstoned inside a ledger walk still proves that walk's bridge rows" {
+    // The fallback-owned region around the `while` strikes out on a burst
+    // whose own row crossed its `.region_bridge` link. The strike tombstones
+    // the def at once and defers the link's disarm to the end of the walk;
+    // the replay validated the row against the def and panicked ("edge is
+    // tombstoned"). With committed exits off, at the CLI's loop threshold.
+    for ([_]bool{ true, false }) |committed| {
+        try expectProgramTuned(
+            \\local T2 = { Y = 0 }
+            \\local w = {}
+            \\local function run(p1, p2, p3, p4, p5, k)
+            \\  local acc = 0
+            \\  for i = 1, k do
+            \\    p1 = p3
+            \\    p5, p2, p4, p3, p1 = p3, p5, p4, p2, p1
+            \\    if i % 3 == 0 then
+            \\      T2.Y = T2.Y + 1
+            \\    else
+            \\      local q = 0
+            \\      while q < i % 3 do q = q + 1; acc = acc + q end
+            \\      w[i] = acc
+            \\    end
+            \\  end
+            \\  return acc, type(p1), type(p2), type(p3), type(p4), type(p5)
+            \\end
+            \\print(run(T2, 1, 7, "mid", 0.25, 3001))
+            \\print(T2.Y, w[1], w[3001])
+            \\print(run(nil, "left", 2.5, true, T2, 497))
+            \\print(T2.Y, w[1], w[3001])
+        , "4001\tnumber\tnumber\tnumber\tstring\tnumber\n1000\t1\t4001\n664\tstring\tnumber\ttable\tboolean\tstring\n1165\t1\t4001\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
     }
 }
 

@@ -380,19 +380,11 @@ pub fn driveChain(
         // contract.
         if ((loop_done_values != null or materialization == .at_resume_pc) and !is_link) continue;
         if (tier == .native_only and !is_link) continue;
-        // A candidate with synthetic inputs needs per-entry seeding. B-iii
-        // (doc 22 §B.3): the TIER-1A walk seeds it right here via the episode
-        // ctx's seeding twin — hash-decline included (tier-1a re-derives hash
-        // cells from `href` operands and side-exits at the same guard); only
-        // a capacity decline (or a missing ctx, fail closed) skips it.
-        // B-iv.3 (doc 22 §B.5): the NATIVE walk accepts a seeded candidate
-        // outright — its page seeds itself at entry (§B.4 prologue) and a
-        // stale seed declines through the B-iv.2 hop-0 directives (no
-        // strike, no receipt). Ordered AFTER the shape filters so a
-        // filtered-out candidate is never spuriously seeded.
-        if (sct.code.inputs.len != 0 and tier != .native_only) {
-            if (!self.seedForTier1a(sct, proto)) continue;
-        }
+        // A candidate with synthetic inputs needs per-entry seeding. B-iv.3
+        // (doc 22 §B.5): the NATIVE walk accepts a seeded candidate outright
+        // — its page seeds itself at entry (§B.4 prologue) and a stale seed
+        // declines through the B-iv.2 hop-0 directives (no strike, no
+        // receipt). The tier-1a walk seeds below, behind the loop-done flush.
 
         // Once a productive loop-done exit has committed, the ordinary loop-
         // header deopt path is no longer valid: tier-0 must resume at the PC
@@ -562,6 +554,17 @@ pub fn driveChain(
                 // already committed the interrupted iteration up to `P`.
                 flushed_resume_pc = walk_pc;
             }
+            // B-iii (doc 22 §B.3): seed the candidate's synthetic inputs via
+            // the episode ctx's seeding twin — hash-decline included (tier-1a
+            // re-derives hash cells from `href` operands and side-exits at
+            // the same guard); only a capacity decline (or a missing ctx,
+            // fail closed) skips it. Behind the shape filters, so a
+            // filtered-out candidate is never seeded, and behind the flush
+            // above: the failed trace's final iteration may store the very
+            // global a seed snapshots (through a table that is `_G` on this
+            // run), and a seed read before it entered the candidate one
+            // store stale.
+            if (sct.code.inputs.len != 0 and !self.seedForTier1a(sct, proto)) continue;
             // Doc 89 §6.15 link contract part 2: native enters `sct`
             // through its prologue, which checks the entry contract before
             // the body; tier 1a checks the same contract here, over the

@@ -699,10 +699,10 @@ test "phase Q: a recording whose constants all live survives a collection" {
 }
 
 test "phase Q: a cancel mid-peel frees the owned link contract and never closes .link" {
-    // `abort` would rewind an in-flight link peel into a `.link` close that
-    // keeps the pool; `cancel` must not. The contract copy and the saved
-    // register map are freed through `clearPendingLinkClose` (the leak
-    // checker is the assertion).
+    // A collection that sweeps one of the recording's constants cancels it
+    // mid-peel: the reason stays `const_swept` (the peel is not blamed, the
+    // anchor is not memoized) and the contract copy is freed through
+    // `clearPendingLinkClose` (the leak checker is the assertion).
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
@@ -711,10 +711,8 @@ test "phase Q: a cancel mid-peel frees the owned link contract and never closes 
     try startFakeRecording(&vm, &proto);
     _ = try vm.trace.rec.konst(try vm.heap.internValue("phaseq-peel-dead"));
     const contract = try gpa.dupe(trace.EntryGuard, &.{.{ .slot = 0, .ty = .int }});
-    const saved = try gpa.alloc(trace_recorder.RegSlot, 1);
     var plc: trace_recorder.PendingLinkClose = undefined;
     plc.contract = contract;
-    plc.saved_reg_map = saved;
     vm.trace.rec.pending_link_close = plc;
     vm.collect();
     try testing.expect(!vm.trace.isRecording());
@@ -723,6 +721,7 @@ test "phase Q: a cancel mid-peel frees the owned link contract and never closes 
     try testing.expect(vm.trace.rec.link_target == null);
     try testing.expectEqual(trace.AbortReason.const_swept, vm.trace.rec.abort_reason.?);
     try testing.expectEqual(@as(u64, 1), vm.trace.rec.link_peel_ends.get(.cancelled));
+    try testing.expectEqual(@as(usize, 0), vm.trace.link_peel_memo.count());
 }
 
 // ---------------------------------------------------------------------------
@@ -740,11 +739,13 @@ var peel_ends: std.EnumArray(LinkPeelEnd, u64) = .initFill(0);
 
 fn sumLinkPeels(vm: *Vm, mode: TraceMode) anyerror!void {
     _ = mode;
+    // An anchor's peel aborts once: it is memoized and its retry opens none.
+    try testing.expectEqual(vm.trace.rec.link_peel_ends.get(.aborted), vm.trace.link_peel_memo.count());
     peel_setups += vm.trace.rec.link_peel_setups;
     for (std.enums.values(LinkPeelEnd)) |e| peel_ends.getPtr(e).* += vm.trace.rec.link_peel_ends.get(e);
 }
 
-test "phase Q: link peels end linked, one-trip, type-mismatched and rewound in every leg, freeing their contracts" {
+test "phase Q: link peels end linked, one-trip, type-mismatched and aborted in every leg, freeing their contracts" {
     // Four shapes, each in its own function so its traces are its own. The
     // stress legs collect at every safepoint, mid-peel included. The CLI's
     // own hotloop gives the tiering order these shapes were tuned under.
@@ -806,7 +807,7 @@ test "phase Q: link peels end linked, one-trip, type-mismatched and rewound in e
         \\-- load that meets the other type leaves through its own exit and gets
         \\-- a continuation there (doc 85 §5.3), so no peel ever sees it.
         \\run(f3, function() return 5 end, function(k) return k end, quarter)
-        \\-- rewound: the peeled body calls an upvalue function (spectral-norm).
+        \\-- aborted: the peeled body calls an upvalue function (spectral-norm).
         \\local function A(i, j)
         \\  local ij = i+j-1
         \\  return 1.0 / (ij * (ij-1) * 0.5 + i)
@@ -823,7 +824,7 @@ test "phase Q: link peels end linked, one-trip, type-mismatched and rewound in e
         \\for i=1,4 do Av(u, w, 12) Av(w, u, 12) end
         \\print(string.format("%0.6f", u[1]))
     , "193.125\n25.125\n386.25\n11.822977\n", .{ .inspect = sumLinkPeels, .hotloop = (trace.TraceConfig{}).hotloop });
-    inline for (.{ .linked, .one_trip, .type_mismatch, .rewound }) |e| {
+    inline for (.{ .linked, .one_trip, .type_mismatch, .aborted }) |e| {
         testing.expect(peel_ends.get(e) >= 1) catch |err| {
             std.debug.print("link peel end {s}: none (setups={d})\n", .{ @tagName(e), peel_setups });
             return err;
