@@ -4849,3 +4849,13 @@ Fourth confirmation (2026-12-14, 77805e7): both CHANGES REQUESTED.
 `just test` green, hashgate 216/216 on both builds, board-r38.tsv against
 board-r36.tsv geomean -0.009% with only the process rows moving. A fifth
 confirmation is owed.
+
+Fifth confirmation (2026-12-14, 35b7740): **both APPROVE**. Codex: the
+comment on `oweExitSideRetry` claimed more than the bound it adds. Claude
+(a 60,000-step random walk against a reference model at `tryside` 1, 2, 4
+and 15, clean): the same wording, and one Low test gap, that testing the
+limit after the owed-retry check passed both tests. Both answered in the
+commit after: the comment is narrowed, and each test fires once below its
+limit and expects the owed firings untouched (the two operand-order
+mutants fail them). Noted and left: the hand-driven tests run at the
+default `tryside` only. The eighth pass is closed.
