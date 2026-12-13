@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-12 (round 13's test-list review closed: Codex and Claude both approve 8701ac0; two list bullets stay annotated open, root preference at a raw header and a firing after a set demotion, with TODO.md entries)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; review of the increment owed)
 
 ## Implementation status
 
@@ -952,6 +952,55 @@ its old contract, so no trace ever mixes the two.
   Medium fixed since (the fixtures walk the restore table, so an exit
   with no adapter at all fails too). Second confirmation (§12): Codex
   and Claude both approve 8701ac0; round 13 is closed.
+- [x] **Phase 8 — §6.16 increment 1: one-shot traces commit, every exit
+  merged (R1–R4).** Built 2026-12-13.
+  - Admission (R1): `commitShapeRefusal` admits a head or continuation
+    anchor whose tail is `.terminal`; any other one-shot tail keeps the
+    `.head`/`.cont` refusal (fails closed).
+  - Merge (R2): `mergeEntryExits` clears the record name on every exit
+    site of a one-shot trace, and `settleCommitted` then compacts the
+    records exactly as it does for a trace that does not commit. It must
+    read "does any instr name a record" before the merge clears the
+    names; reading it after skipped the compaction and grew the snapshot
+    count on 18 rows, which the counter diff below caught.
+  - Refusal (R3): `oneShotVerdict` returns the new `one_shot_record`
+    refusal when an exit site follows an `.effect` op other than
+    `astore_append`. No bench row and no scratch program produces it.
+  - Reads (R4): no new branch in the consumers. `assertOneShotReplays`
+    (Safe builds only) sits at the five one-shot consumer sites
+    (`accountHeadIntermediateRow`, `consumeHeadBurst`'s deopt arm,
+    `consumeDescentTerminalRow`'s deopt arm, `enterHeadNativeQuiet`'s
+    zero exit, `consumeEntryResult`'s one-shot zero exit), and
+    `consumeEntryResult`'s `.committed` arm asserts a loop anchor.
+    `assertGuardsFirst` skips one-shot anchors (their exits never resume
+    at their own bytecode).
+  - Not changed, and why: the provenance drain's `sibling_handoff` gate
+    (trace_regionops.zig). Provenance edges come only from loop-anchor
+    side-trace wants (`rec.side_src` in `onBackEdge`), so a one-shot
+    parent never has one; a mutation there was not observable and the
+    edit was dropped.
+  - Budget, counter equality: the `--jit-counters` event block of 76
+    programs (every `@bench` row plus fib, mutual recursion, a branching
+    head and a three-deep chain), ReleaseFast before (56d25c7) against
+    after, cycles normalised: 58 identical, 18 differ only in the
+    `committed:` census line (ray 0/42 to 38/42, recursive-fib 0/4 to
+    4/4, globals_script 4/25 to 20/25, binary-trees 0/11 to 8/11). The
+    `head` and `cont` refusals are gone from every row.
+  - Tests: `trace_exit_attach_test` (a one-shot trace commits and every
+    exit merges; the per-exit record rules do not gate it; a one-shot
+    anchor without a `.terminal` tail and a precise one are refused; R3's
+    refusal), `interp_committed_test` (loop-free recursion runs the same
+    one-shot machine with committed exits on and off, both tiers, with
+    non-vacuity on pushes, pops, links, sibling hits and handoff arms;
+    an inline append, a pure-write store and a read-modify-write before a
+    branch exit each apply once; a committed one-shot trace round-trips
+    through the trace file). Mutations: `arm` refusing `sibling_handoff`
+    on a committed one-shot parent fails the on/off equality; leaving
+    `post` exits on their record panics in the Safe asserts.
+  - Gates: `just test` green, hashgate 216/216 Release and Debug, board
+    against board-r23.tsv: geomean instructions −0.079% over 72 rows, no
+    row above +0.02%, code size and snapshot bytes +0.0 on every row
+    (board-r24.tsv).
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -1060,13 +1109,13 @@ its old contract, so no trace ever mixes the two.
 - [ ] **Phase 8 — one-shot traces commit (§6.16).** Head and
   continuation traces take the committed contract with every exit
   merged (entry-coherent), and keep the sibling walk, wants and
-  handoff. Design proposed 2026-12-12, revised after round 19, second
-  pass pending.
+  handoff. Design proposed 2026-12-12, revised after round 19 and its
+  second pass (Claude only; Codex was at capacity).
   Revised after review round 19: a one-shot trace's exits are all
   entry-coherent, so they all merge and the doc 44 machine stays (R1–R7).
-  - [ ] Increment 1: admission, the one-shot merge rule and the
-    per-exit `exitReplaysEntry` reads (R1–R4), with their tests and the
-    counter-equality budget.
+  - Increment 1 (R1–R4) landed 2026-12-13 (Done). Its review (Claude
+    confirmation of the corrected §6.16 and of the increment; Codex,
+    which was at capacity for round 19) is owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.

@@ -712,6 +712,129 @@ test "doc 89 §6.14: a body exit at the steady iteration's first bytecode does n
     try testing.expectEqual(@as(u32, 7), attach.exitWork(&u, PeelFixture.BODY_BRANCH));
 }
 
+/// Doc 89 §6.16: the fixture as a doc 44 one-shot recording: anchored at
+/// `anchor_pc` (a head or continuation anchor), closed by a `.terminal`,
+/// every exit naming its bytecode's record and the branch's record `post`.
+fn oneShotCode(f: *Fixture, anchor_pc: u32) TraceCode {
+    f.instrs[15].op = .terminal;
+    f.snaps[0].resume_pc = 6;
+    f.snaps[0].post = true;
+    var c = committedCode(f);
+    c.deopt_mode = .entry_replay;
+    c.anchor.pc = anchor_pc;
+    return c;
+}
+
+test "doc 89 §6.16 R1/R2: a one-shot trace commits, and every exit of it merges to the entry" {
+    for ([_]u32{ trace_code.FUNC_HEAD_PC, trace_code.CONT_PC_BIT | 3 }) |anchor_pc| {
+        var f: Fixture = .{};
+        f.init();
+        var c = oneShotCode(&f, anchor_pc);
+        try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitShapeRefusal(&c));
+        try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+        c.deopt_mode = .committed;
+        // Every exit site that named a record: the `post` branch exit, the
+        // exits at and past pc 4's sunk store, and the one past the φ's
+        // producer. The loop rule (§6.6) keeps every one of those on its
+        // record.
+        var named: u32 = 0;
+        for (c.instrs) |ins| named += @intFromBool(ins.snap != 0);
+        try testing.expect(named >= 4);
+        try testing.expectEqual(named, attach.mergeEntryExits(&c));
+        for (c.instrs) |ins| try testing.expectEqual(@as(trace_ir.SnapIdx, 0), ins.snap);
+        for ([_]usize{ E_BRANCH, E_ADD, E_BOUNDS, E_LATE }) |e| {
+            try testing.expectEqual(@as(trace_ir.SnapIdx, 0), c.instrs[e].snap);
+            try testing.expect(c.exitReplaysEntry(e));
+            try testing.expect(!attach.exitRestoresRecord(&c, e));
+            try testing.expect(!attach.usesOwnRecord(&c, e));
+        }
+        // Nothing serves a one-shot parent's exit (R6).
+        try testing.expectEqual(Verdict.trace_shape, attach.classify(&c, E_BRANCH));
+    }
+    // The same instructions as a loop recording keep the `post` branch and
+    // everything after it on their records.
+    var f: Fixture = .{};
+    f.init();
+    f.snaps[0].resume_pc = 6;
+    f.snaps[0].post = true;
+    var loop = committedCode(&f);
+    try testing.expectEqual(@as(u32, 0), attach.mergeEntryExits(&loop));
+    try testing.expect(!loop.exitReplaysEntry(E_BRANCH));
+}
+
+test "doc 89 §6.16 R1/R2: the per-exit record rules do not gate a one-shot trace" {
+    // An exit with no record (inside an inlined frame, a budget drop)
+    // refuses a loop trace; a one-shot trace restores no record at all.
+    var f: Fixture = .{};
+    f.init();
+    var c = oneShotCode(&f, trace_code.FUNC_HEAD_PC);
+    f.instrs[E_ADD].snap = 0;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+    c.anchor.pc = 1;
+    f.instrs[15].op = .loop;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .no_snapshot), attach.commitVerdict(testing.allocator, &c));
+
+    // An exit that resumes at a multret consumer likewise.
+    f = .{};
+    f.init();
+    c = oneShotCode(&f, trace_code.FUNC_HEAD_PC);
+    f.guest[3] = Instr.opABC(.call, 0, 1, bytecode.all_results);
+    f.guest[4] = Instr.opABC(.call, 0, bytecode.all_results, 1);
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+}
+
+test "doc 89 §6.16 R1: a one-shot anchor without a .terminal tail is refused, and so is a precise one" {
+    var f: Fixture = .{};
+    f.init();
+    var c = oneShotCode(&f, trace_code.FUNC_HEAD_PC);
+    f.instrs[15].op = .loop;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .head), attach.commitShapeRefusal(&c));
+    c.anchor.pc = trace_code.CONT_PC_BIT | 3;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .cont), attach.commitShapeRefusal(&c));
+    f.instrs[15].op = .link;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .cont), attach.commitVerdict(testing.allocator, &c));
+    f.instrs[15].op = .terminal;
+    c.deopt_mode = .precise;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .precise), attach.commitShapeRefusal(&c));
+    // A loop anchor with a `.terminal` tail (trace stitching) waits for the
+    // next increment.
+    c.deopt_mode = .entry_replay;
+    c.anchor.pc = 1;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .not_loop_closed), attach.commitShapeRefusal(&c));
+}
+
+test "doc 89 §6.16 R3: a one-shot trace with an exit after a non-replayable effect keeps entry replay" {
+    var f: Fixture = .{};
+    f.init();
+    var c = oneShotCode(&f, trace_code.FUNC_HEAD_PC);
+    // Instruction 5 (pc 3's constant) stands in for the effect: exits 7, 9
+    // and 11 follow it.
+    const ops = [_]trace_ir.IrOp{ .tset, .tnew, .tinsert, .tsetmt, .sencode, .call_host, .sgm_setpos };
+    for (ops) |op| {
+        try testing.expectEqual(attach.ResumeClass.effect, attach.resumeClass(op));
+        f.instrs[5].op = op;
+        try testing.expectEqual(@as(?attach.CommitRefusal, .one_shot_record), attach.commitVerdict(testing.allocator, &c));
+    }
+    // An append is overwritten in bounds by the replay.
+    f.instrs[5].op = .astore_append;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+    // A flush store is sunk below the guards, or a pure write the replay
+    // repeats: before an exit or after, it does not refuse.
+    f.instrs[5].op = .astore;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+    f.instrs[5].op = .konst;
+    // An effect after the last exit (index 11) runs only on the path that
+    // completes.
+    f.instrs[12].op = .tset;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
+    // A loop recording is not judged by this rule.
+    f.instrs[12].op = .add;
+    f.instrs[5].op = .tset;
+    c.anchor.pc = 1;
+    f.instrs[15].op = .loop;
+    try testing.expect(attach.commitVerdict(testing.allocator, &c) != @as(?attach.CommitRefusal, .one_shot_record));
+}
+
 test "doc 56 attach: the resume classes of the ops the rules lean on" {
     try testing.expectEqual(attach.ResumeClass.flush_store, attach.resumeClass(.astore));
     try testing.expectEqual(attach.ResumeClass.flush_store, attach.resumeClass(.ustore));

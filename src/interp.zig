@@ -7046,6 +7046,18 @@ pub const Vm = struct {
     /// armed); the candidate charge resets the refusal streak, which
     /// `accountTraceRun` alone does not (round 4). Shared by
     /// `consumeHeadBurst` and the D11 pushed-descent consumer.
+    /// Doc 89 §6.16 R4: a one-shot trace's guard exit leaves the entry state
+    /// and replays from the entry pc. Every one-shot consumer relies on it
+    /// (`.next_candidate`, the walk-fail evidence, the leaf resume at the
+    /// entry), and a committed one-shot trace keeps it by merging every exit
+    /// (`mergeEntryExits`). A precise trace's exits have their own arms.
+    /// Safe builds only.
+    inline fn assertOneShotReplays(owner: *const trace.Trace, exit: u32) void {
+        if (!std.debug.runtime_safety) return;
+        if (owner.code.deopt_mode == .precise or exit >= owner.code.instrs.len) return;
+        std.debug.assert(owner.code.exitReplaysEntry(exit));
+    }
+
     fn accountHeadIntermediateRow(
         self: *Vm,
         owner: *trace.Trace,
@@ -7060,6 +7072,7 @@ pub const Vm = struct {
             @panic("head burst: successor owner did not resolve");
         if (!ts.hasArmedSiblingHandoff(owner, row.exit, next_owner))
             @panic("head burst: transition has no armed sibling handoff");
+        assertOneShotReplays(owner, row.exit);
         ts.accountTraceRun(owner, seg_local);
         trace.TraceState.accountCandidateCharge(owner, .entered);
     }
@@ -7117,6 +7130,7 @@ pub const Vm = struct {
                     return terminalDirective(term, false);
                 },
                 .deopt => {
+                    assertOneShotReplays(owner, row.exit);
                     if (row.outcome == .yielded) {
                         // Full-cap forced yield: the chain was CUT, not
                         // failed — regs are entry-coherent (pre-effect
@@ -7425,6 +7439,7 @@ pub const Vm = struct {
                     // here too would double-count one semantic failure.
                     if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
                         @panic("pushed descent: yielded row below full cap");
+                    assertOneShotReplays(owner, row.exit);
                     // Doc 44 D12a (A2): the final real-guard deopt happened IN
                     // the leaf activation — carry it as walk-local failer
                     // evidence for the leaf's own upcoming walk, pinned to the
@@ -7730,6 +7745,7 @@ pub const Vm = struct {
         // subsequent entries. `.next_candidate` feeds the D8 sibling walk.
         const local_done: usize = nt.localCompleted(&nr);
         ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ ct.id, true, @tagName(exit_reason), exit_instr, nr.completed });
+        assertOneShotReplays(ct, exit_instr);
         // Doc 44 D10: a REAL guard deopt (never a prologue-fail — that says
         // nothing about the branch) records the walk-local handoff evidence.
         if (ts.head_walk_fail == null and exit_instr != std.math.maxInt(u32) and
@@ -8827,6 +8843,8 @@ pub const Vm = struct {
         // `driveDispatcherLedger` below.
         if (result.exit_reason == .committed and (!ran_native or result.ledger_len <= 1)) {
             std.debug.assert(final == ct);
+            // §6.16 R2: no exit of a one-shot trace restores a record.
+            std.debug.assert(trace.anchorKind(ct.code.anchor.pc) == .loop);
             if (ran_native) {
                 std.debug.assert(result.ledger_len == 1);
                 std.debug.assert(result.silent_active == 0);
@@ -8899,6 +8917,7 @@ pub const Vm = struct {
         // would re-dispatch the patch and spin).
         if (trace.anchorKind(final.code.anchor.pc) != .loop) {
             self.trace.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ final.id, ran_native, @tagName(result.exit_reason), result.exit_instr, result.completed });
+            assertOneShotReplays(final, result.exit_instr);
             // Doc 44 D10: a REAL native guard deopt records the walk-local
             // handoff evidence (native-only, matching Part S — evidence
             // from a tier-1a run would memo-reject on the uncompiled

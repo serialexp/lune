@@ -770,9 +770,10 @@ pub const CommitRefusal = enum(u8) {
     precise,
     /// A glue trace (until Phase 9).
     glue,
-    /// A function-head trace (until Phase 8).
+    /// A function-head trace not closed by a `.terminal` (§6.16 R1; none
+    /// is recorded, so this fails closed).
     head,
-    /// A continuation trace (until Phase 8).
+    /// A continuation trace not closed by a `.terminal` (likewise).
     cont,
     /// Loop-anchored but closed by neither `.loop` nor `.link`: a
     /// `.terminal`-tailed recording (until Phase 8). A `.link` tail commits
@@ -789,6 +790,10 @@ pub const CommitRefusal = enum(u8) {
     store_operand,
     /// The exit resumes at a multret consumer (until Phase 9).
     multret_consumer,
+    /// §6.16 R3: a one-shot trace with an exit after an effect that replay
+    /// from the entry would repeat (`oneShotVerdict`). No ordinary recording
+    /// has one; until one-shot own-record exits are served (R6).
+    one_shot_record,
 };
 
 /// Doc 89 §6.1: the trace-level half of `commitEligible`.
@@ -802,12 +807,15 @@ pub fn commitShapeOk(code: *const TraceCode) bool {
 pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
     if (code.deopt_mode == .precise) return .precise;
     if (code.isGlue()) return .glue;
-    switch (trace_code.anchorKind(code.anchor.pc)) {
-        .head => return .head,
-        .cont => return .cont,
-        .loop => {},
-    }
     const n = code.instrs.len;
+    // Doc 89 §6.16 R1: a one-shot trace (doc 44: head or continuation
+    // anchor, closed by a `.terminal`) commits with every exit merged to
+    // its entry (`mergeEntryExits`). The terminal is not an exit.
+    const kind = trace_code.anchorKind(code.anchor.pc);
+    if (kind != .loop) {
+        if (n != 0 and code.instrs[n - 1].op == .terminal) return null;
+        return if (kind == .head) .head else .cont;
+    }
     // Doc 89 Phase 8 (§6.15 item 8): a `.link` continuation commits; its
     // exits that resume at its own anchor or at an enclosing loop's header
     // are served from their own records (items 1–7), and its loop-dones
@@ -858,6 +866,7 @@ fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusa
 /// (`no_snapshot`): conversion is an optimization, never required.
 pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefusal {
     if (commitShapeRefusal(code)) |why| return why;
+    if (trace_code.anchorKind(code.anchor.pc) != .loop) return oneShotVerdict(code);
     var n_eff: usize = 0;
     for (code.instrs) |ins| n_eff += @intFromBool(resumeClass(ins.op) != .neutral);
     const effects = gpa.alloc(u32, n_eff) catch return .no_snapshot;
@@ -871,6 +880,25 @@ pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefu
     const ctx: Ctx = .{ .effects = effects };
     for (0..code.instrs.len) |i| {
         if (commitEligibleWith(code, i, ctx)) |r| return r;
+    }
+    return null;
+}
+
+/// Doc 89 §6.16 R2/R3: a one-shot trace commits with every exit replaying
+/// its entry, so the per-exit record rules (`commitEligibleWith`) do not
+/// apply: no exit restores a record. What must hold instead is that the
+/// replay is exact, which it is when nothing that ran before an exit is
+/// repeated wrongly by tier 0. The registers are written only at the
+/// terminal; a flush store before an exit is either sunk below every guard
+/// or a pure write the replay repeats with the same value; `astore_append`
+/// is overwritten in bounds by the replay (and `exitIsPreEffect` keeps its
+/// exits off the handoff). Every other `.effect`-class op is refused here,
+/// so an inline effect the recorder learns to emit fails closed. O(n).
+fn oneShotVerdict(code: *const TraceCode) ?CommitRefusal {
+    var effect = false;
+    for (code.instrs) |ins| {
+        if (effect and trace_ir.isExitSiteOp(ins.op)) return .one_shot_record;
+        effect = effect or (resumeClass(ins.op) == .effect and ins.op != .astore_append);
     }
     return null;
 }
@@ -996,8 +1024,23 @@ fn firstSnapshotPoint(code: *const TraceCode) SnapshotPoint {
 /// ordinal now means exactly "merged". The ordinal records stay
 /// (`exit_snap_by_ord`, doc 56's adapters read them). Returns the number
 /// merged. O(n).
+///
+/// §6.16 R2: a one-shot trace merges every exit. Its registers are written
+/// only at the terminal, so the entry state is intact at each exit, a
+/// `post` branch exit and an exit past a writeback φ's producer included,
+/// and replaying from the entry is what doc 44's sibling walk, head-sibling
+/// want and handoff are built on (`oneShotVerdict` checks the effects).
 pub fn mergeEntryExits(code: *TraceCode) u32 {
     std.debug.assert(code.deopt_mode == .committed);
+    if (trace_code.anchorKind(code.anchor.pc) != .loop) {
+        var all: u32 = 0;
+        for (code.instrs) |*ins| {
+            if (!trace_ir.isExitSiteOp(ins.op) or ins.snap == 0) continue;
+            ins.snap = 0;
+            all += 1;
+        }
+        return all;
+    }
     const sp = firstSnapshotPoint(code);
     var merged: u32 = 0;
     for (code.instrs, 0..) |*ins, i| {

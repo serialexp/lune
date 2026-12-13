@@ -688,6 +688,9 @@ fn ownEffectCensus(rec: anytype, code: *const TraceCode) void {
 /// convert in Phases 6 and 8.
 fn assertGuardsFirst(code: *const TraceCode) void {
     if (!trace_exit_attach.commitShapeOk(code)) return;
+    // §6.16 R4: a one-shot trace merges every exit, so `own_effect` cannot
+    // refuse it; `oneShotVerdict` is its effect rule.
+    if (code_mod.anchorKind(code.anchor.pc) != .loop) return;
     for (code.instrs, 0..) |ins, gi| {
         if (!ir.isExitSiteOp(ins.op) or ins.ord == 0) continue;
         std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
@@ -696,19 +699,21 @@ fn assertGuardsFirst(code: *const TraceCode) void {
 
 fn settleCommitted(gpa: std.mem.Allocator, code: *TraceCode, on: bool) void {
     std.debug.assert(code.deopt_mode == .entry_replay);
+    // Whether any exit named a record of its own, read before the merge
+    // below clears the names: the records it leaves unnamed are compacted.
+    var any = false;
+    for (code.instrs) |ins| any = any or ins.snap != 0;
     if (on) {
         code.commit_refusal = trace_exit_attach.commitVerdict(gpa, code);
         if (code.commit_refusal == null) {
             code.deopt_mode = .committed;
             _ = trace_exit_attach.mergeEntryExits(code);
-            return;
+            // §6.16 R2: a one-shot trace names no record once merged, so
+            // its store compacts below exactly as a refused trace's does.
+            if (code_mod.anchorKind(code.anchor.pc) == .loop) return;
         }
     }
-    var any = false;
-    for (code.instrs) |*ins| {
-        any = any or ins.snap != 0;
-        ins.snap = 0;
-    }
+    for (code.instrs) |*ins| ins.snap = 0;
     if (!any or code.exit_snapshots.len == 0) return;
     const o: trace_snapshot.Builder.Owned = .{ .snapshots = code.exit_snapshots, .snapshot_slots = code.exit_snapshot_slots };
     const c = (compactExitSnapshots(gpa, o, code.exit_snap_by_ord, code.instrs) catch return) orelse return;

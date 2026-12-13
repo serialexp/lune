@@ -4144,3 +4144,280 @@ fn expectSilentPrefixEndsInExit(vm: *Vm, mode: TraceMode) !void {
 test "doc 89 §6.15 failure path: a silent prefix ending in an own-record exit resumes at P" {
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .setup = silentBudget(5), .inspect = expectSilentPrefixEndsInExit });
 }
+
+// ---- Doc 89 §6.16: one-shot traces commit with every exit merged ----
+
+const trace_code_mod = @import("trace_code.zig");
+
+fn isOneShot(c: *const TraceCode) bool {
+    return trace_code_mod.anchorKind(c.anchor.pc) != .loop;
+}
+
+/// §6.16 R1/R2 on a finished run: with the switch on every ordinary
+/// one-shot trace committed and names no record (each exit replays the
+/// entry); with it off none did. Returns how many one-shot traces there are.
+fn expectOneShotMerged(vm: *Vm) !usize {
+    var n: usize = 0;
+    for (vm.trace.registry.cache.items) |t| {
+        const c = &t.code;
+        if (!isOneShot(c) or c.deopt_mode == .precise) continue;
+        n += 1;
+        const want: DeoptMode = if (vm.trace.config.committed_exits) .committed else .entry_replay;
+        try testing.expectEqual(want, c.deopt_mode);
+        try testing.expectEqual(@as(?exit_attach.CommitRefusal, null), c.commit_refusal);
+        for (c.instrs, 0..) |ins, i| {
+            try testing.expectEqual(@as(trace_ir.SnapIdx, 0), ins.snap);
+            if (trace_ir.isExitSiteOp(ins.op)) try testing.expect(c.exitReplaysEntry(i));
+        }
+    }
+    return n;
+}
+
+/// What a loop-free program's one-shot machine did, for the on-against-off
+/// comparison: §6.16 changes none of it.
+const OneShotRun = struct {
+    traces: usize = 0,
+    one_shot: usize = 0,
+    snapshots: usize = 0,
+    snapshot_slots: usize = 0,
+    entries: u64 = 0,
+    native_entries: u64 = 0,
+    pushes: u64 = 0,
+    pops: u64 = 0,
+    ret_cont_arms: u64 = 0,
+    ret_cont_hits: u64 = 0,
+    call_head_arms: u64 = 0,
+    call_head_hits: u64 = 0,
+    sibling_hits: u64 = 0,
+    handoff_arms: usize = 0,
+    armed: usize = 0,
+};
+
+var one_shot_run: OneShotRun = .{};
+
+fn captureOneShotRun(vm: *Vm, mode: TraceMode) !void {
+    _ = mode;
+    const ts = &vm.trace;
+    var r: OneShotRun = .{
+        .traces = ts.registry.cache.items.len,
+        .one_shot = try expectOneShotMerged(vm),
+        .entries = ts.entries,
+        .native_entries = ts.native_entries,
+        .pushes = ts.self_call_pushes,
+        .pops = ts.self_ret_pops,
+        .ret_cont_arms = ts.ret_cont_link_arms,
+        .ret_cont_hits = ts.ret_cont_link_hits,
+        .call_head_arms = ts.call_head_link_arms,
+        .call_head_hits = ts.call_head_link_hits,
+        .sibling_hits = ts.sibling_link_hits,
+        .armed = ts.registry.native_physical.armedLinks().len,
+    };
+    for (ts.registry.cache.items) |t| {
+        r.snapshots += t.code.exit_snapshots.len;
+        r.snapshot_slots += t.code.exit_snapshot_slots.len;
+        // A loop-free program records nothing but one-shot traces.
+        try testing.expect(isOneShot(&t.code));
+    }
+    for (ts.registry.native_physical.armedLinks()) |l| r.handoff_arms += @intFromBool(l.kind == .sibling_handoff);
+    try testing.expectEqual(@as(u64, 0), ts.committed_exits);
+    one_shot_run = r;
+}
+
+fn runOneShot(source: [:0]const u8, expected: []const u8, mode: TraceMode, on: bool) !OneShotRun {
+    var buf: [256]u8 = undefined;
+    var sink = @import("io.zig").Writer.fixed(&buf);
+    one_shot_run = .{};
+    try util.runCapturedTuned(testing.allocator, source, &sink, false, mode, .{ .committed_exits = on, .inspect = captureOneShotRun });
+    try testing.expectEqualStrings(expected, sink.buffered());
+    return one_shot_run;
+}
+
+const ONE_SHOT_FIB =
+    \\local function fib(n)
+    \\  if n < 2 then return n end
+    \\  return fib(n - 1) + fib(n - 2)
+    \\end
+    \\print(fib(22))
+;
+
+const ONE_SHOT_MUTUAL =
+    \\local isodd
+    \\local function iseven(n)
+    \\  if n == 0 then return 1 end
+    \\  return isodd(n - 1)
+    \\end
+    \\function isodd(n)
+    \\  if n == 0 then return 0 end
+    \\  return iseven(n - 1)
+    \\end
+    \\local function drive(k, acc)
+    \\  if k == 0 then return acc end
+    \\  return drive(k - 1, acc + iseven(k % 7) + isodd(k % 5))
+    \\end
+    \\print(drive(90, 0), drive(83, 0))
+;
+
+test "doc 89 §6.16: loop-free recursion runs the same one-shot machine with committed exits on and off" {
+    // No behaviour changes (the revised budget): the traces, their records,
+    // the dispatcher entries, the native descents and unwinds, the frame
+    // links, the rowless sibling hops and the handoff arms are the same
+    // numbers either way. Only the mode differs, and with it nothing an
+    // exit reads.
+    const programs = [_]struct { src: [:0]const u8, out: []const u8 }{
+        .{ .src = ONE_SHOT_FIB, .out = "17711\n" },
+        .{ .src = ONE_SHOT_MUTUAL, .out = "87\t81\n" },
+    };
+    for (programs) |p| {
+        inline for (.{ TraceMode.record_execute, TraceMode.record_execute_native }) |mode| {
+            const off = try runOneShot(p.src, p.out, mode, false);
+            const on = try runOneShot(p.src, p.out, mode, true);
+            try testing.expect(on.one_shot > 0);
+            try testing.expectEqual(off, on);
+        }
+    }
+    // Not vacuous: `fib` natively descends, unwinds, takes both frame links
+    // and hands its base case off without a row.
+    if (!nativegen.is_x64_linux) return;
+    const fib = try runOneShot(ONE_SHOT_FIB, "17711\n", .record_execute_native, true);
+    try testing.expect(fib.pushes > 1000 and fib.pops > 1000);
+    try testing.expect(fib.ret_cont_hits > 1000 and fib.call_head_hits > 1000);
+    try testing.expect(fib.sibling_hits > 1000);
+    try testing.expect(fib.handoff_arms > 0);
+}
+
+/// Whether some one-shot trace has an `op` instruction before (`before`)
+/// or only after every one of its exit sites.
+fn oneShotHas(vm: *Vm, op: trace_ir.IrOp, before: bool) bool {
+    for (vm.trace.registry.cache.items) |t| {
+        const c = &t.code;
+        if (!isOneShot(c)) continue;
+        var last_exit: usize = 0;
+        for (c.instrs, 0..) |ins, i| {
+            if (trace_ir.isExitSiteOp(ins.op)) last_exit = i;
+        }
+        for (c.instrs, 0..) |ins, i| {
+            if (ins.op == op and (i < last_exit) == before) return true;
+        }
+    }
+    return false;
+}
+
+test "doc 89 §6.16: a head with an inline append before a branch exit appends once and arms no handoff there" {
+    // `push`'s append runs before its `flag` guard. The guard's exit replays
+    // the call from pc 0 and the replay overwrites the appended slot in
+    // bounds, so the value lands once; `exitIsPreEffect` keeps that exit off
+    // the sibling handoff, committed or not.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .off or mode == .record_only) return;
+            try testing.expect(try expectOneShotMerged(vm) > 0);
+            try testing.expect(oneShotHas(vm, .astore_append, true));
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind != .sibling_handoff) continue;
+                for (l.parent.code.instrs[0..l.slot_index]) |ins| try testing.expect(ins.op != .astore_append);
+            }
+        }
+    };
+    const src =
+        \\local function push(t, k, flag)
+        \\  t[k] = k * 2
+        \\  if flag then return 1 end
+        \\  return 2
+        \\end
+        \\local function drive(t, i, n, s)
+        \\  if i > n then return s end
+        \\  return drive(t, i + 1, n, s + push(t, i, i % 3 == 0))
+        \\end
+        \\local t = {}
+        \\local s = drive(t, 1, 150, 0) + drive(t, 151, 300, 0)
+        \\print(#t, s, t[1], t[150], t[300])
+    ;
+    inline for (.{ true, false }) |on| {
+        try expectProgramTuned(src, "300\t500\t2\t300\t600\n", .{ .committed_exits = on, .inspect = Inspect.run });
+    }
+}
+
+test "doc 89 §6.16: a head with an inline pure-write store before a branch exit stores the same value on replay" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .off or mode == .record_only) return;
+            try testing.expect(try expectOneShotMerged(vm) > 0);
+            try testing.expect(oneShotHas(vm, .hstore, true));
+        }
+    };
+    const src =
+        \\local function put(t, v, flag)
+        \\  t.x = v
+        \\  if flag then return 1 end
+        \\  return 2
+        \\end
+        \\local function drive(t, n, s)
+        \\  if n == 0 then return s end
+        \\  return drive(t, n - 1, s + put(t, n, n % 3 == 0))
+        \\end
+        \\local t = { x = 0 }
+        \\local s = drive(t, 150, 0) + drive(t, 150, 0)
+        \\print(t.x, s)
+    ;
+    inline for (.{ true, false }) |on| {
+        try expectProgramTuned(src, "1\t500\n", .{ .committed_exits = on, .inspect = Inspect.run });
+    }
+}
+
+test "doc 89 §6.16: a head whose branch exit follows a read-modify-write applies the sunk store once" {
+    // `t.x = t.x + 1` reads first, so its store is sunk below every guard:
+    // the `flag` exit leaves it unapplied and the replay applies it once.
+    // Applied at the exit too, the count would run past 300.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .off or mode == .record_only) return;
+            try testing.expect(try expectOneShotMerged(vm) > 0);
+            try testing.expect(oneShotHas(vm, .hstore, false));
+            try testing.expect(!oneShotHas(vm, .hstore, true));
+        }
+    };
+    const src =
+        \\local function bump(t, flag)
+        \\  t.x = t.x + 1
+        \\  if flag then return 1 end
+        \\  return 2
+        \\end
+        \\local function drive(t, n, s)
+        \\  if n == 0 then return s end
+        \\  return drive(t, n - 1, s + bump(t, n % 3 == 0))
+        \\end
+        \\local t = { x = 0 }
+        \\local s = drive(t, 150, 0) + drive(t, 150, 0)
+        \\print(t.x, s)
+    ;
+    inline for (.{ true, false }) |on| {
+        try expectProgramTuned(src, "300\t500\n", .{ .committed_exits = on, .inspect = Inspect.run });
+    }
+}
+
+test "doc 89 §6.16: a committed one-shot trace round-trips through the trace file" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .off or mode == .record_only) return;
+            try testing.expect(try expectOneShotMerged(vm) > 0);
+            const gpa = testing.allocator;
+            const bytes = try vm.trace.encodeTraceFile(gpa);
+            defer gpa.free(bytes);
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const file = try traceser.schema.TraceFile.decode(arena.allocator(), bytes);
+            const cache = vm.trace.registry.cache.items;
+            try testing.expectEqual(cache.len, file.traces.len);
+            for (cache, file.traces) |t, d| {
+                const c = &t.code;
+                try testing.expectEqual(t.id, d.id);
+                try testing.expectEqual(@intFromEnum(DeoptMode.committed), d.deopt_mode);
+                for (c.instrs, d.instrs) |o, w| try testing.expectEqual(o.snap, w.snap);
+                try testing.expectEqualSlices(trace_ir.SnapIdx, c.exit_snap_by_ord, d.exit_snap_by_ord);
+                try testing.expectEqual(c.exit_snapshots.len, d.exit_snapshots.len);
+                try testing.expectEqual(c.exit_snapshot_slots.len, d.exit_snapshot_slots.len);
+            }
+        }
+    };
+    try expectProgramTuned(ONE_SHOT_FIB, "17711\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
