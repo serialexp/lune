@@ -772,14 +772,21 @@ pub fn chargeResumeAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
 pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
     if (exit_instr >= t.exit_side_budget.len) return false;
     const b = &t.exit_side_budget[exit_instr];
-    if (!b.retry_owed and b.requests >= self.config.tryside) {
+    const owed = b.retryOwed();
+    if (!owed and b.requests >= self.config.tryside) {
         giveUpWanted(self, t, exit_instr, b.requests);
         return false;
     }
-    if (!maybeArmExitSide(self, t, exit_instr, proto, p, base)) return false;
+    if (!maybeArmExitSide(self, t, exit_instr, proto, p, base)) {
+        // An owed retry outlives `tryside` refusals and no more, or a
+        // resume pc that stays gated or full would keep the exit wanted,
+        // and materializing, for good.
+        if (owed) b.retry_left -= 1;
+        return false;
+    }
     // An owed retry stands in for the request whose recording the link
     // peel aborted, which was counted when it was made.
-    if (b.retry_owed) b.retry_owed = false else b.requests +|= 1;
+    if (owed) b.retry_left = 0 else b.requests +|= 1;
     return true;
 }
 
@@ -788,16 +795,18 @@ pub fn requestExitSideRecording(self: *TraceState, t: *Trace, exit_instr: u32, p
 /// failure and no evidence against the exit; the anchor is memoized and the
 /// exit's next request records it without a peel. Until that request arms,
 /// the exit does not give up, whatever its attempts, firings or requests
-/// have reached (`ExitSideBudget.retry_owed`): the firing that would spend
+/// have reached (`ExitSideBudget.retry_left`): the firing that would spend
 /// the last of them is the one that asks. No count moves, so nothing is
 /// handed back that was not spent. A refused arm leaves the retry owed,
-/// as a refused request spends nothing. Once per memoized anchor. Nothing
+/// `tryside` times over at most (`requestExitSideRecording`): after that
+/// the limits apply again, so a resume pc that stays gated or full does
+/// not keep the exit wanted for good. Once per memoized anchor. Nothing
 /// happens unless the exit is still wanted.
 pub fn oweExitSideRetry(self: *TraceState, src: ExitKey) void {
     const t = self.traceById(src.trace_id) orelse return;
     const e = src.exit_instr;
     if (t.exitSideAt(e) != .wanted or e >= t.exit_side_budget.len) return;
-    t.exit_side_budget[e].retry_owed = true;
+    t.exit_side_budget[e].retry_left = self.config.tryside;
     self.dbg("exit-side: trace={d} exit={d} retry owed (link peel)", .{ t.id, e });
 }
 
@@ -808,7 +817,7 @@ fn spendExitSideAttempt(self: *TraceState, t: *Trace, exit_instr: u32) bool {
     if (exit_instr >= t.exit_side_budget.len) return false;
     const b = &t.exit_side_budget[exit_instr];
     b.attempts +|= 1;
-    if (b.attempts < self.config.tryside or b.retry_owed) return false;
+    if (b.attempts < self.config.tryside or b.retryOwed()) return false;
     giveUpWanted(self, t, exit_instr, b.attempts);
     return true;
 }
@@ -907,7 +916,7 @@ fn routeExitSide(self: *TraceState, t: *Trace, exit_instr: u32, count: u8, attem
             if (ownRecordExit(t, exit_instr)) {
                 if (attempt) _ = spendExitSideAttempt(self, t, exit_instr);
             } else if (count >= self.config.hotexit +| self.config.tryside and
-                !(exit_instr < t.exit_side_budget.len and t.exit_side_budget[exit_instr].retry_owed))
+                !(exit_instr < t.exit_side_budget.len and t.exit_side_budget[exit_instr].retryOwed()))
             {
                 giveUpWanted(self, t, exit_instr, count);
             }

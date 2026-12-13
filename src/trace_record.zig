@@ -30,18 +30,25 @@ pub const EntryPatchState = enum {
 };
 
 /// One wanted exit's bounds on reaching a child (doc 89 §6.15 item 4 and
-/// review round 18), both capped at `tryside`.
+/// review round 18), each capped at `tryside`. Five bits a count
+/// (`Config.tryside` is a `u5`) keep it at two bytes an exit: at three,
+/// repack ran 0.14% more instructions.
 pub const ExitSideBudget = packed struct(u16) {
     /// Firings the exit side was offered that bound no child.
-    attempts: u8 = 0,
-    /// Recordings the exit requested. Seven bits hold it (`Config.tryside`
-    /// is a `u7`), which keeps the budget at two bytes an exit: at three,
-    /// repack ran 0.14% more instructions.
-    requests: u7 = 0,
-    /// A recording the exit requested ended `.link_peel`
-    /// (`trace_link.oweExitSideRetry`): the exit's next request arms
-    /// uncounted, and the exit does not give up before it.
-    retry_owed: bool = false,
+    attempts: u5 = 0,
+    /// Recordings the exit requested.
+    requests: u5 = 0,
+    /// Nonzero while a retry is owed: a recording the exit requested ended
+    /// `.link_peel` (`trace_link.oweExitSideRetry`), so its next request
+    /// arms uncounted and the exit does not give up before it. The value
+    /// is the refused arms the owed retry still outlives: `tryside` when
+    /// owed, one less per refusal, and at zero the limits apply again.
+    retry_left: u5 = 0,
+    _: u1 = 0,
+
+    pub fn retryOwed(self: ExitSideBudget) bool {
+        return self.retry_left != 0;
+    }
 };
 
 /// A completed, cached trace: the recorded IR plus the entry/exit snapshots that

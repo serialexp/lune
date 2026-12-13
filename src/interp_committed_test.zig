@@ -1865,12 +1865,12 @@ fn expectOwedRetryOutlivesTheLimits(vm: *Vm, mode: TraceMode) !void {
     // Not wanted: nothing is owed.
     t.exit_side[e] = .gave_up;
     ts.oweExitSideRetry(src);
-    try testing.expect(!t.exit_side_budget[e].retry_owed);
+    try testing.expect(!t.exit_side_budget[e].retryOwed());
     t.exit_side[e] = .wanted;
 
     t.exit_side_budget[e] = .{ .attempts = limit - 1, .requests = limit };
     ts.oweExitSideRetry(src);
-    try testing.expect(t.exit_side_budget[e].retry_owed);
+    try testing.expectEqual(limit, t.exit_side_budget[e].retry_left);
     // The firing that spends the last attempt asks instead of giving up.
     ts.noteTakenExit(t, e, 1, .native_direct);
     try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
@@ -1880,11 +1880,11 @@ fn expectOwedRetryOutlivesTheLimits(vm: *Vm, mode: TraceMode) !void {
     ts.setPendingReplayAnchor(.{ .proto = proto, .pc = t.code.anchor.pc, .proto_id = proto.id });
     try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
     ts.setPendingReplayAnchor(null);
-    try testing.expect(t.exit_side_budget[e].retry_owed);
+    try testing.expectEqual(limit - 1, t.exit_side_budget[e].retry_left);
     try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
     // The arm that lands is the retry: past the request limit, uncounted.
     try testing.expect(ts.requestExitSideRecording(t, e, proto, p, 0));
-    try testing.expect(!t.exit_side_budget[e].retry_owed);
+    try testing.expect(!t.exit_side_budget[e].retryOwed());
     try testing.expectEqual(limit, t.exit_side_budget[e].requests);
     try testing.expectEqual(records0 + 1, ts.exit_side_records);
     ts.clearPendingExitAnchor();
@@ -1899,10 +1899,74 @@ fn expectOwedRetryOutlivesTheLimits(vm: *Vm, mode: TraceMode) !void {
     t.exit_side_budget[e] = .{ .attempts = limit - 1, .requests = 0 };
     ts.noteTakenExit(t, e, 1, .native_direct);
     try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+
+    // An owed retry whose every arm is refused (review of b6c060e: a
+    // resume pc that stays gated or full) outlives `tryside` refusals: the
+    // exit stays wanted through them, firings and all, and the request
+    // after them gives it up.
+    t.exit_side[e] = .wanted;
+    t.exit_side_budget[e] = .{ .attempts = limit, .requests = limit };
+    ts.oweExitSideRetry(src);
+    const giveups0 = ts.exit_side_giveups;
+    ts.setPendingReplayAnchor(.{ .proto = proto, .pc = t.code.anchor.pc, .proto_id = proto.id });
+    defer ts.setPendingReplayAnchor(null);
+    for (0..limit) |_| {
+        try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+        ts.noteTakenExit(t, e, 1, .native_direct);
+        try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+        try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+    }
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    try testing.expect(!t.exit_side_budget[e].retryOwed());
+    try testing.expect(!ts.requestExitSideRecording(t, e, proto, p, 0));
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+    try testing.expectEqual(giveups0 + 1, ts.exit_side_giveups);
+    try testing.expectEqual(records0 + 1, ts.exit_side_records);
 }
 
 test "doc 47 A: an exit owed a link-peel retry asks once more at its limits, and gives up after it" {
     try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = true, .hotexit = 250, .inspect = expectOwedRetryOutlivesTheLimits });
+}
+
+/// The same for an entry-replay exit, which gives up on its firing count
+/// (`hotexit + tryside`): owed a retry, the firing past that count leaves
+/// it wanted, the retry arms, and the firing after it gives the exit up.
+fn expectOwedRetryOutlivesTheFiringCount(vm: *Vm, mode: TraceMode) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    const found: struct { t: *trace_mod.Trace, e: u32, p: u32 } = blk: for (ts.registry.cache.items) |t| {
+        if (t.code.deopt_mode == .committed) continue;
+        for (t.code.instrs, 0..) |_, i| {
+            const e: u32 = @intCast(i);
+            if (e >= t.exit_side.len or t.exitSideAt(e) != .none or !t.code.exitAttachable(e)) continue;
+            if (trace_link.ownRecordExit(t, e) or t.exit_counts[e] == trace_mod.Trace.EXIT_COUNT_DONE) continue;
+            const p = t.code.exitResumePc(e) orelse continue;
+            const proto = t.code.anchor.proto;
+            if (ts.countTracesAt(.{ .proto = proto, .pc = p, .proto_id = proto.id }) != 0) continue;
+            break :blk .{ .t = t, .e = e, .p = p };
+        }
+    } else return error.TestNoEntryReplayExit;
+    const t = found.t;
+    const e = found.e;
+    const proto = t.code.anchor.proto;
+    ts.config.hotexit = 10;
+    const at_limit = ts.config.hotexit + ts.config.tryside;
+    t.exit_side[e] = .wanted;
+    t.exit_counts[e] = at_limit - 1;
+    ts.oweExitSideRetry(.{ .trace_id = t.id, .exit_instr = e });
+    ts.noteTakenExit(t, e, 1, .native_direct);
+    try testing.expectEqual(at_limit, t.exit_counts[e]);
+    try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
+    try testing.expect(ts.requestExitSideRecording(t, e, proto, found.p, 0));
+    ts.clearPendingExitAnchor();
+    try testing.expect(!t.exit_side_budget[e].retryOwed());
+    try testing.expectEqual(@as(u5, 0), t.exit_side_budget[e].requests);
+    ts.noteTakenExit(t, e, 1, .native_direct);
+    try testing.expectEqual(exit_attach.ExitSide.gave_up, t.exitSideAt(e));
+}
+
+test "doc 47 A: an entry-replay exit owed a link-peel retry outlives its firing count until the retry arms" {
+    try expectProgramTuned(cold_exit_src, "67425\t0\n", .{ .committed_exits = false, .hotexit = 250, .inspect = expectOwedRetryOutlivesTheFiringCount });
 }
 
 test "doc 89 round 18: a refused recording request spends nothing, and the exit arms a recording once the blocker clears" {
