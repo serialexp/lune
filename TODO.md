@@ -23,7 +23,7 @@ nothing. A cursor store writes one array cell of the state: it cannot
 alias a hash cell at all, and an array load only needs the treatment a
 pending `astore` gets (key 3, the record-time identity, an inequality
 guard). Seen while fixing the stores that alias the cursor
-(`recBSGmatchIter`, `storeClearOfGmatchCursors`); not measured.
+(`recBSGmatchIter`, `storeClearOfGmatchStates`); not measured.
 
 ## The 1R1C glue's silent-ledger decline has no test (noted 2026-12-11)
 

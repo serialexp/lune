@@ -4122,7 +4122,7 @@ pub const RecordingSession = struct {
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = table_aux }), .container_type, f.tab_od, .neutral);
         try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
         const rkey = try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
-        if (lane == .value and !try self.storeClearOfGmatchCursors(rtab, rkey, vtab.asHeap())) return;
+        if (lane == .value and !try self.storeClearOfGmatchStates(rtab, rkey, vtab.asHeap())) return;
         const ref = try self.emit(.{ .op = .aref, .a = rtab, .b = rkey, .aux = lane_ord });
         self.stampProv(try self.emit(.{ .op = .guard_bounds, .a = ref }), .bounds, .none, .neutral);
         // Doc 77 §5.3: on a table with a metatable only an overwrite is
@@ -4198,15 +4198,22 @@ pub const RecordingSession = struct {
     }
 
     /// Doc 30 §6: an in-bounds `.value`-lane store recorded after a gmatch
-    /// step could be that step's cursor (the state's cell 3), whose advance
-    /// is a pending `sgm_setpos` flushed after this store. Observed the same
-    /// table: abort (the flush would overwrite this store, or this store
-    /// would leave a layout the flush exits on). Observed distinct: guard
-    /// the inequality. A constant key other than 3 is another cell. False
-    /// after an abort. The other half is in `recBSGmatchIter`.
-    fn storeClearOfGmatchCursors(self: *RecordingSession, rtab: Ref, rkey: Ref, store_tab: *const object.GcHeader) !bool {
+    /// step could write a cell that step read: the cursor (the state's
+    /// cell 3), whose advance is a pending `sgm_setpos` flushed after this
+    /// store, or the subject or the pattern (cells 1 and 2), which the
+    /// replay of a later exit would read again. Observed the same table:
+    /// abort (the flush would overwrite this store, or this store would
+    /// leave a layout the flush or the replayed step exits on). Observed
+    /// distinct: guard the inequality, before the store. Only a constant
+    /// key outside 1..3 is another cell. False after an abort. The other
+    /// half is in `recBSGmatchIter`.
+    ///
+    /// `sgmatch` is deliberately not one of `traceHasHeapLoad`'s reads: it
+    /// reads exactly these three cells of one table, so this guard is the
+    /// whole C1 rule for it, and a store elsewhere stays inline.
+    fn storeClearOfGmatchStates(self: *RecordingSession, rtab: Ref, rkey: Ref, store_tab: *const object.GcHeader) !bool {
         if (self.intKonstRef(rkey)) |k| {
-            if (k != 3) return true;
+            if (k < 1 or k > 3) return true;
         }
         for (self.pending_stores.items) |ps| {
             if (ps.op != .sgm_setpos) continue;

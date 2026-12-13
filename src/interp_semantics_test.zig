@@ -5386,7 +5386,7 @@ test "doc 30 §6: a sunk store to a gmatch state's subject or pattern cell, and 
         \\print(st[3], st2[3])
         },
         // A store after the step through a table observed distinct from
-        // the state: the guard in `storeClearOfGmatchCursors`.
+        // the state: the guard in `storeClearOfGmatchStates`.
         .{ .what = "store after the step, alias later, loop", .out = "1092\t1391\ntrue\t12\n0\n", .src = 
         \\local parts = {}
         \\for i = 1, 900 do parts[i] = "w" .. i end
@@ -5425,6 +5425,51 @@ test "doc 30 §6: a sunk store to a gmatch state's subject or pattern cell, and 
         \\print(drive(180, 0) + drive(170, 0), st[3])
         \\print(pcall(f, st, st, true))
         \\print(st[3])
+        },
+        // An inline store AFTER the step to the subject or the pattern
+        // cell: the branch exit behind it replays the step, which would
+        // read the stored cell (tier 0 repairs it before the next step).
+        .{ .what = "store after the step to the subject cell, alias later", .out = "1092\t1391\ntrue\t200\n50\ttrue\t1641\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local other = { "x", "y", 1 }
+        \\local c = { n = 0 }
+        \\local function g(u, state, k, lim)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    local a = it(state)
+        \\    u[1] = 7
+        \\    acc = acc + #a
+        \\    if i > lim then state[1] = s; c.n = c.n + 1 end
+        \\  end
+        \\  return acc
+        \\end
+        \\print(g(other, st, 300, 1000), st[3])
+        \\print(pcall(g, st, st, 50, 0))
+        \\print(c.n, st[1] == s, st[3])
+        },
+        .{ .what = "store after the step to the pattern cell, alias later", .out = "1092\t1391\ntrue\t200\n50\t%w+\t1641\n", .src = 
+        \\local parts = {}
+        \\for i = 1, 900 do parts[i] = "w" .. i end
+        \\local s = table.concat(parts, " ")
+        \\local it, st = s:gmatch("%w+")
+        \\local other = { "x", "y", 1 }
+        \\local c = { n = 0 }
+        \\local function g(u, state, k, lim)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    local a = it(state)
+        \\    u[2] = 0.5
+        \\    acc = acc + #a
+        \\    if i > lim then state[2] = "%w+"; c.n = c.n + 1 end
+        \\  end
+        \\  return acc
+        \\end
+        \\print(g(other, st, 300, 1000), st[3])
+        \\print(pcall(g, st, st, 50, 0))
+        \\print(c.n, st[2], st[3])
         },
     };
     for (cases) |c| {

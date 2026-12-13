@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; Codex refused that prompt, so its confirmation and Claude's of the last fix are owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Codex refused the prompt three times on a content flag, so its confirmation and Claude's of the last fix are owed)
 
 ## Implementation status
 
@@ -4592,3 +4592,26 @@ state's subject or pattern cell, and the observed-distinct guards"
 restoring `k != 3` fails the second. `just test` green, hashgate
 216/216 Release and Debug, board-r27.tsv against board-r26.tsv:
 instructions ±0.00% on every row (proc_pipe is its subprocess).
+
+### Round 20, third confirmation (2026-12-13, 4bb94f3): Claude CHANGES REQUESTED, Codex unavailable
+
+Codex refused a third wording on the same content flag. Claude found
+the globals half sound against everything it tried (thirteen of its
+probes fail on c2eab50's recorder), and one hole left in the gmatch
+half, older than §6.16:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| K6 | High | A store recorded AFTER the step to cell 1 or 2 is emitted inline (`sgmatch` is not one of `traceHasHeapLoad`'s reads) with no guard; when its table is the state on a later run, a later exit replays the step against the stored cell (tier 0 `true 200`, on trace a raised `bad argument`) | `storeClearOfGmatchStates` (renamed from `…Cursors`) covers constant keys 1..3, as `recBSGmatchIter` does |
+
+Considered and not taken: listing `sgmatch` in `traceHasHeapLoad`, so
+every store after a step is sunk. The step reads exactly three cells
+of one table, so the inequality guard is the whole replay rule for it;
+the blanket rule would sink every store after a step, abort grid
+stores and precise upvalue stores there, and buy nothing the guard
+does not.
+
+Tests: two cases added to "doc 30 §6: a sunk store to a gmatch state's
+subject or pattern cell, and the observed-distinct guards" (restoring
+`k != 3` fails the first). `just test` green, hashgate 216/216 Release
+and Debug, board-r28.tsv against board-r27.tsv: no trace row moved.
