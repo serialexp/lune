@@ -4074,10 +4074,15 @@ P2. **One mode.** Finalize gives a precise recording `deopt_mode =
       ~7689, the full path ~8741) are keyed on the retired reasons and
       rows. They stay, as the `inline_effects` branch of the
       `.committed` reason and row and of the raise form, tested before
-      the ordinary committed arm, with their receipt, their
-      "`resume_pc` is the entry pc, so `.next_candidate`" rule and the
-      host-blacklist and lane-evict hooks. `consumeCommittedExit` is
-      never reached for such a trace, and the ordinary arm's assert
+      the ordinary committed arm, with their receipt, the directive
+      each returns today for a record that resumes at the entry pc
+      (`.next_candidate` in the head burst and the full path,
+      `.resume_frame_motion` in the pushed descent, whose walk belongs
+      to another activation) and the host-blacklist and lane-evict
+      hooks. `consumeCommittedExit` is never reached for such a
+      trace: the loop lane's fast path (`loopLaneLeanCommitted`, which
+      takes any `.committed` exit there and would assert on a
+      zero-work record) excludes `inline_effects` traces, and the ordinary arm's assert
       that no one-shot trace restores a record (~8846) becomes "a
       one-shot trace that does is `inline_effects`". The raise form is
       a reason and a row kind of its own under a mode-neutral name
@@ -4238,7 +4243,9 @@ instructions per host call before and after on one host-call program
   fired, and fails with the old order restored),
   printing `tostring` of the packed table and of a
   table made after it: ids equal tier 0's on all ten legs (they differ
-  today); the same for `{x, y}` with a value's type changing.
+  today); for `{x, y}`, whose replay reuses the table `new_table`
+  made and so shows no id, a recorder test that every pin precedes
+  the first `tset`.
 - P1, records: every end-to-end precise test passes unchanged (doc 45
   groups in `interp_trace_test`, `interp_hosttrace_test`,
   `capi_hosttrace_test`); the hand-built fixtures that fill
@@ -4290,7 +4297,8 @@ instructions per host call before and after on one host-call program
   round-trips with the fact, and a file of the previous wire version
   is refused; an `inline_effects` candidate the verdict refuses aborts
   the recording; a page-less `inline_effects` trace runs on tier 1a
-  under native.
+  under native; an effect loop's exits get the same receipts and
+  output with the loop lane on and off.
 - P3: a host call that collects before the first allocating op is
   guarded; a precise anchor without forced loads matches tier 0 on all
   ten legs; a precise trace with no allocation and no host site has no
@@ -5532,4 +5540,9 @@ must witness the pin's own exit, a string helper's OOM as a first
 bytecode, and `set_list`'s value-by-value stores under a failing
 allocator (a second raise-parity gap, TODO.md; the state a raise leaves
 is no longer claimed equal).
+
+Fifth pass (9bb2bc1), Codex: CHANGES REQUESTED, three items, taken: the
+loop lane's fast path must exclude `inline_effects` traces; the pushed
+descent keeps `.resume_frame_motion`; `set_list`'s reorder needs a
+recorder-order test, since its replay shows no id.
 
