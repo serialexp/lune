@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a confirmation of that is owed)
+Last updated: 2026-12-13 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a confirmation of that is owed)
 
 ## Implementation status
 
@@ -1129,8 +1129,10 @@ its old contract, so no trace ever mixes the two.
     REQUESTED, fixed, the second time for recorder bugs that predate
     §6.16; four confirmation passes, the last with Claude approving
     and Codex finding three more in the globals routing, fixed; a
-    fifth with no wrong result and one coverage regression, fixed).
-    A confirmation of that last fix is owed.
+    fifth with no wrong result and one coverage regression, fixed; a
+    sixth with Codex approving and Claude finding that a restore of
+    permuted slab-resident slots lost values, natively and in the
+    exit adapter, fixed). A confirmation of that last fix is owed.
   - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.
@@ -4665,3 +4667,35 @@ no trace row moved; against board-r25.tsv (before any recorder fix)
 geomean +0.026%, pairs_hash +0.50%, str_long_keys +0.40%, str_gmatch
 +0.14%. `offsets_x64.inc` moved 8 bytes with the recorder field
 (`TRACE_FAST_BLOCK` 14244 and 11524).
+
+### Round 20, sixth confirmation (2026-12-13, f3923dc): Codex APPROVE, Claude CHANGES REQUESTED
+
+Codex approved (26 probes, and it accepts both TODO.md deferrals).
+Claude confirmed the read-side guard's argument (520 fuzz programs
+clean) and found a wrong result that is older than the recorder fixes
+and not in the recorder:
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| K1 | High | A committed exit whose record permutes slots the body left in the slab loses values. On a one-pass trace `t, u = u, t` leaves both as entry values no register holds, the record restores each from the other's slab cell, and `restoreExit` ran those rows in order: the second read what the first wrote (`952 401 400` in tier 0, `1133.5 159 401` native). f3923dc's new guard made one more program reach it | The slab-reading rows of such an exit are one parallel move: `Builder.addExit` detects the overlap (`slabRowsCollide`) and emits them as a `RestoreStoreOp.slab_moves`, the last of the exit's stores, which reads every row into the descriptor's scratch and then writes. Riding the store dispatch costs the other exits nothing: a per-exit check cost 8 instructions per restore on euler14-bit (+0.45% to +0.78%), this form 1,106 instructions in 15.4G |
+| K1b | High | Found fixing K1: the exit adapter has the same fault in its steps 2 and 3, with committed exits on or off (it copied in snapshot order: `left left` for a swapped `left right`). Reached by an outer-loop pass that ends by linking into the inner loop and leaves through a hot type guard after the swap | The adapter plans its carried and snapshot writes before emitting any, emits the slab-reading ones first, and when they overlap stages each through cells above the frame (two per copied slot, one per slab-homed value; `Refusal.spill` when the frame has no room). `ExitAdapter.staged_moves` counts them |
+| K2 | Medium | No test stores one name through two handles before the read; guarding only the first passed | "doc 81 §7: a global read guards every handle that stored its name, with committed exits on and off" |
+| K3 | Low | The read-side guard in a loop never ran with committed exits off | The same test's second leg |
+| K4 | Nit | The coverage test's comment claimed more than its `ne` assertion | Reworded: the empty abort log is what shows the global stayed a snapshot |
+| K5 | Nit | `guardAliasStoresOf` described only the replay | It now says what an own-record exit does |
+| K6 | Nit | `rewindPeelAndCloseLink` does not rewind `alias_stores` | No change in behaviour: the close that follows ends the recording, so nothing consults the per-name sets again. Said at the rewind |
+
+Tests: "restoreExit runs an exit's slab moves as one parallel move"
+(unit), "doc 89 §6.2: native restore runs a swap of two slab-resident
+slots as one parallel move" (the reviewer's program; a fired exit must
+carry the move), "doc 89 adapter: slot writes that permute slab cells
+are staged, and refused when the frame has no room", "doc 56 Phase 4:
+an adapter restores slots that permute values the trace left in the
+slab" (a swap and a three-way rotation, committed exits on and off).
+Mutations caught: no overlap detection in the builder, writing while
+reading in the move, no staging in the adapter, guarding only the first
+handle. All 448 reviewer and session probe programs print tier 0's
+output in the four modes. `just test` green, hashgate 216/216 Release
+and Debug. Board: board-r31.tsv against board-r30.tsv geomean −0.006%,
+no trace row moved but while_shortcircuit_probe +0.15% (1,826
+instructions in a 1.2M-instruction run: two adapter builds).
