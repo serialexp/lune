@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increment 1 (one-shot traces commit with every exit merged); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-14 (§6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
+Last updated: 2026-12-14 (§6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
 
 ## Implementation status
 
@@ -1012,6 +1012,39 @@ its old contract, so no trace ever mixes the two.
     against board-r23.tsv: geomean instructions −0.079% over 72 rows, no
     row above +0.02%, code size and snapshot bytes +0.0 on every row
     (board-r24.tsv).
+- [x] **Phase 8 — §6.16 increment 2: stitched loop roots commit
+  (item 5).** db2977a, 206a058, 645801e, e160a0a (2026-12-14). A
+  loop-anchored recording closed by a `.terminal` commits as the
+  one-shot family does: `commitShapeRefusal` admits it, `commitVerdict`
+  judges it by `oneShotVerdict`, `mergeEntryExits` merges every exit,
+  and finalize's guards-first assert and `settleCommitted` key on
+  `endsInTerminal()` instead of the anchor kind. `not_loop_closed` now
+  only fails closed. Three things the increment made necessary or its
+  review found (§6.16 item 5 "As built", §12 round 21):
+  - under native, the anchor walk skips a committed trace whose page
+    does not compile and gates the anchor, as it does an entry-replay
+    one (it entered on tier 1a, a Phase 1 leftover), and a stitched
+    root's entry patch needs the page too (`installPending`);
+  - the tier 1a sibling walk no longer enters a `.terminal`-closed
+    candidate: it ran the iteration's stores, reported no iteration
+    completed, and tier 0 ran the iteration again (wrong results under
+    `--trace`, older than this doc, committed exits on or off);
+  - `--jit-native`'s help and its off-target warning say loops stay on
+    tier 0, not tier 1a.
+  Evidence: `--jit-stats` counter blocks identical to 405cc86 apart
+  from the commit census on 64 stitching programs in `--trace` and
+  `--trace --jit-native` (128 runs, 90 of the first 120 with a stitched
+  root); `just test`, hashgate 216/216 on both builds; board-r40.tsv
+  against board-r38.tsv geomean instructions +0.015% (r39 −0.011%, r40
+  +0.025% on r39, the process rows carrying both); no board row has a
+  stitched root. exit_pressure, while_shortcircuit_probe and
+  wide_contract moved +0.10 to +0.16% with identical counter blocks
+  (layout), spectral-norm +0.06%. Tests: the unit test of the shape, the verdict and the
+  merge; a program test of two stitching programs, on against off;
+  the unsupported-page skip over four warm-ups (one commits on the
+  last lap and meets the patch); the double-run program. Mutants:
+  admission, merge-all, the walk skip, the patch rule and the chain
+  skip each fail a test when reverted.
 - [x] **Design review rounds 1–4.** Codex and Antigravity: CHANGES
   REQUESTED in rounds 1–3; round 4 Antigravity APPROVE, Codex one major
   (folded in); round 5 Codex APPROVE. Dispositions in §12.
@@ -1134,9 +1167,11 @@ its old contract, so no trace ever mixes the two.
     permuted slab-resident slots lost values, natively and in the
     exit adapter, fixed; a seventh, Claude only, approving that and
     finding five older faults around link peels, close-time guards,
-    the ledger replay and the precise materializer, fixed). A
-    confirmation of those is owed.
-  - [ ] Increment 2: loop-anchored `.terminal` tails (item 5).
+    the ledger replay and the precise materializer, fixed; an eighth,
+    both reviewers, replacing the link peel's rewind by a re-record
+    and, after five confirmations, both approving, 2026-12-14).
+  - Increment 2 (item 5, loop-anchored `.terminal` tails) landed
+    2026-12-14 (Done; §12 round 21, both reviewers approve).
   - [ ] Serving a one-shot own-record exit (item 4, R6): behind Phase 9,
     before Phase 10.
 - [ ] **Phase 8 — precise unification, host calls.** Doc 45 precise
@@ -3471,6 +3506,44 @@ inline into the caller's continuation trace (347 dispatcher entries for
    increment. None is on the board. They take the same consumers
    (`enterHeadNativeQuiet` runs them) and convert in the increment
    after this one, with their sibling walk left the loop grammar's.
+
+   **As built (2026-12-14, increment 2).** Admission, verdict, merge
+   and the two finalize checks read `endsInTerminal()`, so a stitched
+   root is a one-shot trace wherever commit asks. Its exits were entry
+   replay before and are merged now, so no exit's state changes, and
+   the counter block is the same with the increment and without it
+   (128 runs). Four findings, the last three from review round 21:
+   - A committed trace whose native page does not compile entered on
+     tier 1a under native: the walk's native safety net skipped only
+     entry-replay traces, from when Phase 1 had no native restore. A
+     stitched root that bails in `proveKinds` would have gone from
+     skipped to tier 1a by committing (92.4M instructions against
+     21.4M). The walk now skips every trace but a precise one. On an
+     ordinary committed loop that is a gain of its own: the link-peel
+     abort fixture ran 61.1M instructions under native and runs 11.4M
+     (tier 0: 9.5M). Its peel now opens only on the tier 1a leg, which
+     is the leg the "doc 47 A" abort tests inspect; TODO.md holds the
+     two `proveKinds` bails.
+   - A stitched root is patched at commit, page or no page, and the
+     patched entry ran it on tier 1a past the walk's skip. Under native
+     `installPending` now compiles the page and suppresses the patch of
+     a root without one (a precise root keeps it).
+   - Tier 1a's sibling walk (`driveChainCandidates`) ran a same-anchor
+     stitched root from another root's exit and took its terminal, with
+     zero iterations completed, for "nothing ran". The iteration ran
+     twice: `t.n` 8717 for 7500 on a loop whose slot turns float
+     mid-run. Older than this doc. The walk skips `.terminal`-closed
+     candidates, as the native walk already did.
+   - Off x86-64 Linux, `--jit-native` now leaves every loop but a
+     precise one on tier 0 (entry-replay loops already did). The
+     warning and the help say so and name `--trace`. Not run on such a
+     target.
+
+   Noted and left: `arm` refuses `ordinary_guard`, `region_bridge` and
+   `sibling_handoff` from a committed loop-anchored parent, a stitched
+   root included, where it allowed them from the entry-replay one. No
+   stitched root asks for one (0 attempts on the polymorphic programs,
+   before and after), so nothing is widened without a case (Rule Z-8).
 6. **Merged exits keep the sibling machinery, and its deletion moves to
    Phase 11.** A merged exit's state is the entry state, and the
    P-entry child of an exit at the entry is the anchor's own sibling:
@@ -4859,3 +4932,26 @@ commit after: the comment is narrowed, and each test fires once below its
 limit and expects the owed firings untouched (the two operand-order
 mutants fail them). Noted and left: the hand-driven tests run at the
 default `tryside` only. The eighth pass is closed.
+
+### Round 21 (2026-12-14, §6.16 increment 2 as built, db2977a): Codex CHANGES REQUESTED, Claude CHANGES REQUESTED; then both APPROVE
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| 1 | High (Claude) | Tier 1a runs a stitched root twice: `driveChainCandidates` enters a same-anchor `.terminal` sibling, which reports `completed == 0` at its terminal, and the anchor runs the iteration again. Older than doc 89, committed exits on or off | Fixed (206a058): the walk skips `.terminal`-closed candidates. Program test, fails with the skip reverted. A slot type flip showed it at scale (`t.n` 8717 for 7500) |
+| 2 | Medium (both) | The native skip covers the back-edge walk only: a stitched root's patch is installed without a page, and `enterPatchedTrace` runs it on tier 1a (4 entries when the root commits on a call's last lap) | Fixed (206a058): under native `installPending` needs the page. The skip test runs four warm-ups, `run(56)` being the one that meets the patch |
+| 3 | Medium (Codex) | Without a native backend the new skip keeps ordinary committed loops on tier 0 under `--jit-native`, and the CLI warning says tier 1a | The behaviour is kept (tier 1a costs several times tier 0 on these bodies, and entry-replay loops were already skipped there); the warning and the help are corrected and name `--trace` (206a058, 645801e, e160a0a) |
+| 4 | Low (Claude) | "Used to enter on tier 1a, 4.3x" describes a state that never shipped for the stitched fixture; stale comments (`oneShotCode`, `OneShotRun`, an unwrapped line) | Reworded in the walk's comment, the test's and TODO.md; the commit message of db2977a stands as written |
+| 5 | Low (Claude, suspicion) | The on/off stitching test might compare zero wants | It does not: `exit_wants > 0` is now asserted for the branchy program |
+| 6 | Low (Claude, suspicion) | `arm` refuses three kinds from a committed stitched parent | Left, no attempt exists (item 5 "As built") |
+
+Second pass (206a058). Claude: **APPROVE**, after a differential fuzz of
+1,400 generated programs in ten modes against tier 0 (0 differences; a
+build with both fixes reverted differs on 80), with three stale-text
+nits (the `--help` text, the skip fixture's comment, the loop-patch
+comment in `enterPatchedTrace`) and one older tier 1a path under native
+found by reading (the `.ir` chains after a seed-hash-decline rerun;
+TODO.md). Codex: CHANGES REQUESTED, the stitching test's native leg
+expecting entries on every target and the warning telling users to drop
+the flag. All answered in 645801e. Codex again: the second assertion
+needs the same guard and the tier-0 claim should except precise traces
+(e160a0a), then **APPROVE**.
