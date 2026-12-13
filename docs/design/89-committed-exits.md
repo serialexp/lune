@@ -4788,3 +4788,16 @@ retries; two stale comments. Left as it is: the `condemned` refusal in
 `promotedEdgeFromLinkHeld` has no directed test (the reviewer's reading:
 `promotionBelongsToRegion` and `residentAuthorized` already need an
 armable def). Codex refused the prompt on its content flag (sixth time).
+A fresh Codex thread with a two-line prompt then answered
+(01a26f78-9c61-73b3-becf-e9e823d7e09c): CHANGES REQUESTED, two findings.
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| N1 | Medium | An exit-side recording that aborts inside a peel spent one of its exit's `tryside` requests (and attempts). On the last one the next firing gives the exit up before it asks again, so the plain `.link` is never recorded | The first `.link_peel` abort at an anchor refunds the requesting firing's charges (`trace_link.refundExitSideRequest`: the request, and the attempt of an own-record exit or the firing count of an entry-replay one; `AbortNotice.exit_src` names the exit). Test "doc 47 A: a link peel that aborts on its exit's last recording request is still retried" (`tryside` 2 through the harness's new knob; without the refund the memoized anchor has no trace) |
+| N2 | Low | The condemned-link refusal in `promotedEdgeFromLinkHeld` (M2) is untested | Removed instead of tested: it changed promotion for every arm kind. `validateRegionBridgeReceipt` takes its use (`BridgeProofUse`); only `.replayed_row` accepts a condemned link under a tombstoned def, and that proof is not memoized, so a `.promotion` proof reads the def exactly as before M2 |
+
+`just test` green, hashgate 216/216 Release and Debug, 804 probe programs
+match tier 0 in four modes on both binaries, board-r34.tsv against
+board-r33.tsv geomean -0.040% with no trace row moved.
+`src/asm/offsets_x64.inc` moved again (the abort notice names its exit).
+A confirmation of N1 and N2 by both reviewers is owed.
