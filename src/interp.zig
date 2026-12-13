@@ -9553,8 +9553,11 @@ pub const Vm = struct {
         // the tier-0 body (binary-trees: 1.32M such entries cost +40% wall).
         // A declined candidate is indistinguishable from an unselected one —
         // no receipts, no accounting. Loop-anchor patched entries are
-        // untouched (a budget-bailed precise LOOP trace amortizes tier-1a
-        // over its iterations and has nowhere else to run — codex point 9).
+        // untouched: a loop patch exists only for a compiled page, or for
+        // a stitched root that has one under native or is precise
+        // (`installPending`). (A budget-bailed precise LOOP trace amortizes
+        // tier-1a over its iterations and has nowhere else to run — codex
+        // point 9; it is entered by the anchor walk.)
         const native_mode = self.trace.config.native_codegen;
         // Memo eligibility: stays true only while EVERY visited candidate was
         // a native-unsupported decline (any real entry or steering kills it).

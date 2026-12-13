@@ -25,6 +25,12 @@ looked into:
       string and float in the outer loop). The "doc 47 A" peel-abort tests
       inspect the tier 1a leg because of it; under native no peel opens,
       so no test reaches a link-peel abort on a natively compiled trace.
+- [ ] **A seed-hash-decline rerun still chains on tier 1a under native.**
+      After a native entry declines on a stale seed (`interp.zig`, the
+      `ran_native = false` rerun), the `.ir` chain calls that follow enter
+      siblings and continuations on tier 1a with no `nativeFor` check
+      (found by reading, doc 89 review of 206a058; not exercised, older
+      than doc 89). Performance only.
 
 ## Doc 89 round 20, seventh pass: what was left open (noted 2026-12-13)
 

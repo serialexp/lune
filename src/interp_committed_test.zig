@@ -4580,7 +4580,9 @@ test "doc 89 §6.16 item 5: a stitched loop root commits with every exit merged,
             // `captureOneShotRun` checked each one committed (on) or not
             // (off) with no exit naming a record.
             try testing.expect(on.stitched_roots > 0);
-            try testing.expect(on.entries > 100);
+            // Without a native backend no trace has a page, and under
+            // native a root without one is not entered.
+            if (mode != .record_execute_native or nativegen.is_x64_linux) try testing.expect(on.entries > 100);
             if (p.src.ptr == STITCH_BRANCHY.ptr) try testing.expect(on.exit_wants > 0);
             try testing.expectEqual(off, on);
         }
@@ -4629,8 +4631,8 @@ test "doc 44: tier 1a does not chain into a stitched sibling root, which would r
 
 /// Under `--jit-native` a committed trace whose page does not compile is
 /// skipped by the anchor walk and its anchor gated, as an entry-replay one
-/// is: tier 1a ran this loop at 4.3 times tier 0's instructions when a
-/// committed trace still entered (a Phase 1 leftover). The fixture's root
+/// is (while Phase 1 had no native restore a committed trace entered on
+/// tier 1a there, at several times tier 0's instructions). The fixture's root
 /// stitches at the host call and its page bails in `proveKinds` (TODO.md,
 /// "native bails that keep a committed trace off its anchor"); if that is
 /// fixed, another unsupported shape is needed here.
