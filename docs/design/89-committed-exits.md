@@ -4777,3 +4777,14 @@ and Debug binaries. `just test` green, hashgate 216/216 Release and Debug.
 Board: board-r33.tsv against board-r32.tsv geomean +0.065% (proc_pipe
 +5.20%, a process row); spectral-norm -0.15%, code -3.6%; no other trace
 row moved. `src/asm/offsets_x64.inc` moved with `TraceState`'s layout.
+
+Confirmation (2026-12-13, aa086f1): Claude APPROVE (about 12,500 fuzz
+programs in the four modes on both binaries, 71 earlier reproducers, each
+fix's mutant failing its test). Its Low findings, applied: the
+`.link_peel` branch re-armed a hotness counter that no peel-capable
+recording starts from (continuation and exit-side recordings start when
+their exit fires again), so the call is gone and the comments say what
+retries; two stale comments. Left as it is: the `condemned` refusal in
+`promotedEdgeFromLinkHeld` has no directed test (the reviewer's reading:
+`promotionBelongsToRegion` and `residentAuthorized` already need an
+armable def). Codex refused the prompt on its content flag (sixth time).
