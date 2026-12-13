@@ -17,7 +17,9 @@
 //!   2. the rows: every carried home the record does not name, then the
 //!      record's own slots. Rows that read the slab (a copy of an invariant
 //!      slot, a value whose place is a slab cell) run first, so every read
-//!      sees the slab the body left.
+//!      sees the slab the body left; when one of them writes a slot a
+//!      later one reads (a swap), they are read together and then written,
+//!      as the last of step 1's stores (`RestoreStoreOp.slab_moves`).
 //!
 //! `build` resolves every source at compile time, so nothing scans IR when
 //! an exit fires. When any value cannot be named (not held at the exit, a
@@ -131,7 +133,7 @@ pub fn restoreExit(
     desc.fired[ei] +%= 1;
     result.snapshot_id = e.snap;
     result.runtime_error = 0;
-    const env: Env = .{ .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
+    const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
     for (desc.store_refs[e.stores_begin..][0..e.stores_len]) |si| applyStore(desc.stores[si], env);
     for (desc.rows[e.rows_begin..][0..e.rows_len]) |r| {
         if (r.src.place == .copy) {
@@ -144,8 +146,24 @@ pub fn restoreExit(
     }
 }
 
+/// A parallel move over the slab (`RestoreStoreOp.slab_moves`): read
+/// every row, then write.
+inline fn slabMoves(env: Env, moves: []const RestoreRow) void {
+    const scratch_tags = env.desc.scratch_tags[0..moves.len];
+    const scratch_payloads = env.desc.scratch_payloads[0..moves.len];
+    for (moves, scratch_tags, scratch_payloads) |r, *tag, *payload| {
+        tag.* = if (r.src.place == .copy) env.tags[r.src.aux] else r.src.tag;
+        payload.* = env.payloads[r.src.aux];
+    }
+    for (moves, scratch_tags, scratch_payloads) |r, tag, payload| {
+        env.tags[r.slot] = tag;
+        env.payloads[r.slot] = payload;
+    }
+}
+
 /// What a source reads from.
 const Env = struct {
+    tags: [*]u8,
     payloads: [*]u64,
     desc: *const ExitRestoreDesc,
     regs: *const ExitRegs,
@@ -189,6 +207,7 @@ fn applyStore(st: RestoreStore, env: Env) void {
             const col: usize = @intCast(@as(i64, @bitCast(env.word(st.srcs[2]))) - 1);
             tbl.array.gridSet(row, col, env.val(st.srcs[3]));
         },
+        .slab_moves => slabMoves(env, env.desc.rows[st.srcs[0].aux..][0..st.srcs[1].aux]),
     }
 }
 
@@ -221,6 +240,8 @@ const Builder = struct {
     pending: std.ArrayListUnmanaged(RestoreRow) = .empty,
     /// The slots the current exit's record names.
     named: std.ArrayListUnmanaged(u32) = .empty,
+    /// The longest `RestoreStoreOp.slab_moves` so far: the scratch size.
+    max_slab_moves: u32 = 0,
 
     const NO_STORE = std.math.maxInt(u32);
 
@@ -255,6 +276,8 @@ const Builder = struct {
         d.konst = try self.konst.toOwnedSlice(self.gpa);
         d.fired = try self.gpa.alloc(u64, d.exits.len);
         @memset(d.fired, 0);
+        d.scratch_tags = try self.gpa.alloc(u8, self.max_slab_moves);
+        d.scratch_payloads = try self.gpa.alloc(u64, self.max_slab_moves);
         return d;
     }
 
@@ -393,8 +416,21 @@ const Builder = struct {
         }
 
         // Rows that read the slab first, so they see what the body left.
-        const rows_begin: u32 = @intCast(self.rows.items.len);
+        var rows_begin: u32 = @intCast(self.rows.items.len);
         for (self.pending.items) |r| if (readsSlab(r.src)) try self.rows.append(self.gpa, r);
+        const slab_rows = self.rows.items[rows_begin..];
+        if (slabRowsCollide(slab_rows)) {
+            // They become one parallel move, the last of the exit's
+            // stores, and leave its row span.
+            const n: u32 = @intCast(slab_rows.len);
+            var st: RestoreStore = .{ .op = .slab_moves, .srcs = @splat(.{ .place = .konst, .aux = 0 }) };
+            st.srcs[0].aux = rows_begin;
+            st.srcs[1].aux = n;
+            try self.stores.append(self.gpa, st);
+            try self.store_refs.append(self.gpa, @intCast(self.stores.items.len - 1));
+            self.max_slab_moves = @max(self.max_slab_moves, n);
+            rows_begin += n;
+        }
         for (self.pending.items) |r| if (!readsSlab(r.src)) try self.rows.append(self.gpa, r);
 
         try self.exits.append(self.gpa, .{
@@ -406,6 +442,18 @@ const Builder = struct {
             .stores_len = @as(u32, @intCast(self.store_refs.items.len)) - stores_begin,
         });
         return true;
+    }
+
+    /// Whether running slab-reading `rows` in order would hand some row a
+    /// slot an earlier row already wrote: the record permutes values the
+    /// body left in the slab (`t, u = u, t` on a one-pass trace, where
+    /// both are entry values no home holds). Such rows are one parallel
+    /// move (`RestoreStoreOp.slab_moves`).
+    fn slabRowsCollide(rows: []const RestoreRow) bool {
+        for (rows, 0..) |w, i| {
+            for (rows[i + 1 ..]) |r| if (r.src.aux == w.slot) return true;
+        }
+        return false;
     }
 
     /// The entry load of the home carried row `slot` reads, or -1 when

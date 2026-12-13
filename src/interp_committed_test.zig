@@ -300,6 +300,48 @@ test "doc 89 §6.2: native restore names a constant and copies an untyped pass-t
     , "45675\t7\tabc\n", .{ .committed_exits = true, .inspect = expectRestoredAndAdapted });
 }
 
+test "doc 89 §6.2: native restore runs a swap of two slab-resident slots as one parallel move" {
+    // On the one-pass continuation behind `i > lim`, `t` and `u` are entry
+    // values no register holds for the exit: the record after the swap
+    // restores each from the other's slab cell, so both are read before
+    // either is written (`RestoreStoreOp.slab_moves`). `b.X` turning float
+    // fails the guard behind the swap.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            var fired: u64 = 0;
+            for (vm.trace.registry.cache.items) |t| switch (t.native) {
+                .compiled => |*cc| if (cc.restore) |d| for (d.exits, d.fired) |x, n| {
+                    for (d.store_refs[x.stores_begin..][0..x.stores_len]) |si| {
+                        if (d.stores[si].op == .slab_moves) fired += n;
+                    }
+                },
+                else => {},
+            };
+            try testing.expect(fired != 0);
+        }
+    };
+    try expectProgramTuned(
+        \\local a = { X = 1, Y = 0 }
+        \\local b = { X = 2, Y = 0 }
+        \\local function run(t, u, k, lim)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    if i > lim then acc = acc + 1 end
+        \\    t, u = u, t
+        \\    acc = acc + u.X
+        \\    u.Y = i
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run(a, b, 400, 150), a.Y, b.Y)
+        \\b.X = 2.5
+        \\print(run(a, b, 37, 10), a.Y, b.Y)
+        \\print(run(a, b, 401, 150), a.Y, b.Y)
+        \\print(run(b, a, 37, 10), a.Y, b.Y)
+    , "850\t399\t400\n91\t37\t36\n952\t401\t400\n92.5\t36\t37\n", .{ .committed_exits = true, .inspect = Inspect.run });
+}
+
 test "doc 89 §6.2: native restore applies a pending hash-field store" {
     try expectProgramTuned(
         \\local t = {x = 0}

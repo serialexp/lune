@@ -798,6 +798,58 @@ test "doc 56 Phase 4: an exit snapshot slot overrides its carried home in the ad
     , "30250\t600\n");
 }
 
+test "doc 56 Phase 4: an adapter restores slots that permute values the trace left in the slab" {
+    // The outer-loop pass ends by linking into the inner loop, so `t`, `u`
+    // and `w` are entry values it never reads: its records restore each
+    // from another's slab cell. The element guard fails on half the passes
+    // and takes an adapter, which must read all of them before it writes
+    // any (it once copied in order: `left left`). With committed exits off
+    // the same adapter restores the boundary record.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native) return;
+            for (vm.trace.exit_adapter_refusals) |n| try testing.expectEqual(@as(u64, 0), n);
+            var staged: usize = 0;
+            for (vm.trace.registry.cache.items) |t| switch (t.native) {
+                .compiled => |*ct| for (ct.exit_adapters.items) |ad| {
+                    if (ad.staged_moves != 0) staged += 1;
+                },
+                .unattempted, .unsupported => {},
+            };
+            try testing.expect(staged != 0);
+        }
+    };
+    for ([_]bool{ true, false }) |committed| {
+        try expectProgramTuned(
+            \\local v = {}
+            \\for i = 1, 4000 do v[i] = (i % 4 < 2) and i or i + 0.5 end
+            \\local function swap(t, u, k)
+            \\  local acc = 0
+            \\  for o = 1, k do
+            \\    t, u = u, t
+            \\    acc = acc + v[o]
+            \\    for j = 1, 3 do acc = acc + j end
+            \\  end
+            \\  return acc, t, u
+            \\end
+            \\local function rotate(t, u, w, k)
+            \\  local acc = 0
+            \\  for o = 1, k do
+            \\    t, u, w = u, w, t
+            \\    acc = acc + v[o]
+            \\    for j = 1, 3 do acc = acc + j end
+            \\  end
+            \\  return acc, t, u, w
+            \\end
+            \\print(swap("left", "right", 3001))
+            \\print(swap(1, 2.5, 2999))
+            \\print(swap(true, nil, 2998))
+            \\print(rotate("left", "right", "mid", 3001))
+            \\print(rotate(1, 2.5, true, 2999))
+        , "4523257\tright\tleft\n4517244\t2.5\t1\n4514238.5\ttrue\tnil\n4523257\tright\tmid\tleft\n4517244\ttrue\t1\t2.5\n", .{ .exit_side_native = true, .committed_exits = committed, .inspect = Inspect.run });
+    }
+}
+
 test "doc 56 Phase 4: an adapter restores many carried values at once" {
     // Twelve carried ints plus the table and a float accumulator: more
     // homes than registers, so the adapter reads spilled homes as well as

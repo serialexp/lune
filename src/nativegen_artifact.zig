@@ -633,6 +633,16 @@ pub const RestoreStoreOp = enum(u8) {
     cell,
     /// `srcs` = table, 0-based row, 1-based column, value.
     gstore,
+    /// Not a sunk store: a parallel move over the slab, the last entry of
+    /// an exit's stores. The exit's rows that read the slab are a
+    /// permutation of it (`t, u = u, t` on slots the body left there), so
+    /// some row would read a slot an earlier one wrote. They sit in
+    /// `ExitRestoreDesc.rows[srcs[0].aux..][0..srcs[1].aux]`, outside the
+    /// exit's own row span, and are all read into
+    /// `ExitRestoreDesc.scratch_*` before any is written. Riding the store
+    /// dispatch keeps the exits that have none, nearly all of them, free
+    /// of a check.
+    slab_moves,
 };
 
 /// One sunk store a committed exit applies before its rows.
@@ -644,7 +654,8 @@ pub const RestoreStore = extern struct {
 
 /// One committed exit: its exit record and the spans of its stores
 /// (`ExitRestoreDesc.store_refs`) and rows. Rows run in order; the rows
-/// that read the slab come first (`nativegen_restore.build`).
+/// that read the slab come first (`nativegen_restore.build`), or run as a
+/// `RestoreStoreOp.slab_moves` when they overlap.
 pub const RestoreExit = extern struct {
     exit_instr: u32,
     snap: u32,
@@ -670,8 +681,16 @@ pub const ExitRestoreDesc = struct {
     /// `restoreExit` itself (doc 89 Phase 0's per-kind firing counts).
     /// Diagnostic only: nothing tiers on it.
     fired: []u64 = &.{},
+    /// Where `restoreExit` holds a `RestoreStoreOp.slab_moves`' rows
+    /// between reading and writing them: the largest one long, empty when
+    /// no exit has any. A restore runs to completion, so one buffer serves
+    /// every exit of the page.
+    scratch_tags: []u8 = &.{},
+    scratch_payloads: []u64 = &.{},
 
     pub fn destroy(self: *ExitRestoreDesc, gpa: std.mem.Allocator) void {
+        gpa.free(self.scratch_tags);
+        gpa.free(self.scratch_payloads);
         gpa.free(self.fired);
         gpa.free(self.exits);
         gpa.free(self.rows);
@@ -703,7 +722,8 @@ pub const ExitRestoreDesc = struct {
     pub fn bytes(self: *const ExitRestoreDesc) usize {
         return self.exits.len * @sizeOf(RestoreExit) + self.rows.len * @sizeOf(RestoreRow) +
             self.store_refs.len * @sizeOf(u32) + self.stores.len * @sizeOf(RestoreStore) +
-            self.konst.len * @sizeOf(u64) + self.fired.len * @sizeOf(u64);
+            self.konst.len * @sizeOf(u64) + self.fired.len * @sizeOf(u64) +
+            self.scratch_tags.len + self.scratch_payloads.len * @sizeOf(u64);
     }
 
     /// Restores across every exit of the page.
@@ -1348,6 +1368,10 @@ pub const ExitAdapter = struct {
     /// `exit_side_metadata_cells[exit]`). Null when the adapter was built
     /// without a data cell (a page with no silent machinery).
     site: ?SilentSite = null,
+    /// How many of its slot writes read the slab as one parallel move,
+    /// staged through frame cells (`nativegen_adapter.emitAdapter`). 0 for
+    /// nearly every adapter. Diagnostic only.
+    staged_moves: u16 = 0,
 
     /// Release the page slot.
     pub fn deinit(self: *ExitAdapter) void {

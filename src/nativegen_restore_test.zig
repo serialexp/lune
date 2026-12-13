@@ -74,6 +74,40 @@ test "restoreExit writes every place kind and stamps the record" {
     try testing.expectEqual(@as(u64, 5), payloads[7]);
 }
 
+test "restoreExit runs an exit's slab moves as one parallel move" {
+    // Slots 0 and 1 swap and slot 2 takes slot 0's old value, each a
+    // different row kind; the row after them overwrites nothing they read.
+    var tags = [_]u8{ layout.TAG_BOOL, layout.TAG_INT, layout.TAG_NIL, layout.TAG_NIL };
+    var payloads = [_]u64{ 1, 22, 0, 0 };
+    var regs = zeroRegs();
+    regs.r12 = 9;
+    var rows = [_]RestoreRow{
+        .{ .slot = 0, .src = .{ .place = .payload, .tag = layout.TAG_INT, .aux = 1 } },
+        .{ .slot = 1, .src = .{ .place = .copy, .aux = 0 } },
+        .{ .slot = 2, .src = .{ .place = .copy, .aux = 0 } },
+        .{ .slot = 3, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 12 } },
+    };
+    // The first three rows are the move; the exit's own span is the last.
+    var stores = [_]RestoreStore{.{ .op = .slab_moves, .srcs = .{
+        .{ .place = .konst, .aux = 0 },
+        .{ .place = .konst, .aux = 3 },
+        .{ .place = .konst, .aux = 0 },
+        .{ .place = .konst, .aux = 0 },
+    } }};
+    var store_refs = [_]u32{0};
+    var exits = [_]RestoreExit{.{ .exit_instr = 4, .snap = 1, .rows_begin = 3, .rows_len = 1, .stores_begin = 0, .stores_len = 1 }};
+    var fired = [_]u64{0};
+    var scratch_tags: [3]u8 = undefined;
+    var scratch_payloads: [3]u64 = undefined;
+    const desc: ExitRestoreDesc = .{ .exits = &exits, .rows = &rows, .store_refs = &store_refs, .stores = &stores, .fired = &fired, .scratch_tags = &scratch_tags, .scratch_payloads = &scratch_payloads };
+    var result = std.mem.zeroes(NativeResult);
+    result.exit_instr = 4;
+    const spill = [_]u64{0};
+    restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
+    try testing.expectEqualSlices(u8, &.{ layout.TAG_INT, layout.TAG_BOOL, layout.TAG_BOOL, layout.TAG_INT }, &tags);
+    try testing.expectEqualSlices(u64, &.{ 22, 1, 1, 9 }, &payloads);
+}
+
 test "restoreExit applies a cell store before its rows, tag and payload only" {
     var tags: [2]u8 = @splat(layout.TAG_NIL);
     var payloads: [2]u64 = @splat(0);

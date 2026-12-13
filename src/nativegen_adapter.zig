@@ -32,8 +32,10 @@
 //! so every operand has an ordinary place.
 //!
 //! Register discipline: an adapter only writes rax, rcx, the XMM scratch
-//! pair and memory. Every value place is an allocatable register or a spill
-//! cell, so nothing it reads is clobbered before it is read.
+//! pair and memory. A value place is an allocatable register or a spill
+//! cell, which nothing it writes clobbers, or a slab cell, which its own
+//! slot writes can: those reads run first, staged when they overlap one
+//! another's writes (steps 2 and 3 of `emitAdapter`).
 
 const std = @import("std");
 const x64 = @import("x64.zig");
@@ -116,7 +118,8 @@ pub fn build(gpa: std.mem.Allocator, arena: *McodeArena, t: *const Trace, trace_
     var a = x64.Assembler.init(gpa);
     defer a.deinit();
     var silent: ?SilentEmission = null;
-    if (try emitAdapter(gpa, &a, t, trace_id, map, gi, si, target, tr.shared_exit, metadata_cell, &silent)) |r| return .{ .refused = r };
+    var staged_moves: u16 = 0;
+    if (try emitAdapter(gpa, &a, t, trace_id, map, gi, si, target, tr.shared_exit, metadata_cell, &silent, &staged_moves)) |r| return .{ .refused = r };
     try a.resolve();
     const page = arena.alloc(a.code.items) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -130,7 +133,7 @@ pub fn build(gpa: std.mem.Allocator, arena: *McodeArena, t: *const Trace, trace_
         .epilogue_off = @intCast(a.labelOffset(s.epilogue)),
         .metadata_cell = metadata_cell.?,
     } else null;
-    return .{ .adapter = .{ .exit = @intCast(gi), .page = page, .site = site } };
+    return .{ .adapter = .{ .exit = @intCast(gi), .page = page, .site = site, .staged_moves = staged_moves } };
 }
 
 /// Where the adapter's silent check was emitted (doc 56 Phase 6).
@@ -192,6 +195,7 @@ fn emitAdapter(
     shared_exit: usize,
     metadata_cell: ?*usize,
     silent_out: *?SilentEmission,
+    staged_out: *u16,
 ) !?Refused {
     const n = t.instrs.len;
     const loc = try gpa.alloc(Loc, n);
@@ -281,8 +285,24 @@ fn emitAdapter(
     // and the home need not hold anything there. On a committed page, also
     // except a slot dead at the resume pc, exactly as its native restore
     // does (`ngalloc.carriedHomeRow`, which also gates in-place updates).
+    //
+    // Steps 2 and 3 are planned before either is emitted, because a write
+    // that reads the slab must see what the body left:
+    //   * an untyped load of a slot the body never writes, restoring
+    //     ANOTHER slot: a pass-through `move` the trace never typed
+    //     (`local kidx = idx` in nsieve-bit-fp's `for k` link trace). The
+    //     source's slab is its entry value, so its tag and payload are
+    //     copied as they are;
+    //   * a value whose place is a slab cell (`Loc.slab`).
+    // Those run before every other write, which may overwrite the slots
+    // they read. When one of them writes a slot a later one reads (the
+    // record permutes slab-resident values: `t, u = u, t` on a one-pass
+    // trace), they are a parallel move, staged through cells above the
+    // frame; the native restore does the same (`RestoreStoreOp.slab_moves`).
     const s = t.exit_snapshots[si - 1];
     const snap_slots = t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len];
+    var writes: std.ArrayListUnmanaged(SlotWrite) = .empty;
+    defer writes.deinit(gpa);
     for (map.carried) |c| {
         if (t.deopt_mode == .committed) {
             if (!ngalloc.carriedHomeRow(t, @intCast(si), c.slot, c.ref)) continue;
@@ -290,30 +310,19 @@ fn emitAdapter(
         const r = map.at(c.ref, gi) orelse return .at(.not_held, c.ref);
         const place = placeOf(r) orelse return .at(.not_held, c.ref);
         const k = flushKind(c.kind) orelse return .at(.kind, c.ref);
-        try emit.flushSlot(a, @as(i32, c.slot), k, ngalloc.locToPlace(place));
+        try writes.append(gpa, .{ .slot = c.slot, .src = .{ .flush = .{ .kind = k, .loc = place } } });
     }
 
     // 3. The exit snapshot's slots, which override step 2.
-    // 3a. An untyped load of a slot the body never writes, restoring ANOTHER
-    // slot: a pass-through `move` the trace never typed (`local kidx = idx`
-    // in nsieve-bit-fp's `for k` link trace). The source's slab is its entry
-    // value, so copy its tag and payload as they are — first, before 3b can
-    // write the source slot.
-    for (snap_slots) |ss| {
-        if (copySource(t, map, ss)) |src| try copySlot(a, src, ss.slot);
-    }
-    // 3b. Every other slot.
     for (snap_slots) |ss| {
         const ref: usize = ss.ref;
         const rins = t.instrs[ref];
-        if (copySource(t, map, ss) != null) continue;
+        if (copySource(t, map, ss)) |src| {
+            try writes.append(gpa, .{ .slot = ss.slot, .src = .{ .copy = src } });
+            continue;
+        }
         if (rins.op == .konst) {
-            // The compile-time Value, as the precise materializer writes it
-            // (heap constants are trace-rooted and never move).
-            const v = t.consts[@intCast(rins.aux)];
-            try a.movByteMemImm(.rdi, @as(i32, ss.slot), @intFromEnum(v.tag));
-            try a.movRegImm64(.rax, @bitCast(v.payload.bits));
-            try a.movMemReg(.rsi, @as(i32, ss.slot) * 8, .rax);
+            try writes.append(gpa, .{ .slot = ss.slot, .src = .{ .konst = @intCast(rins.aux) } });
             continue;
         }
         const r = map.find(ref) orelse return .at(.not_held, ref);
@@ -322,14 +331,38 @@ fn emitAdapter(
         if (r.invariant_slot == ss.slot) continue;
         if (r.tag == .none and rins.op == .slot_load and ownCarried(map, ss.slot, ref)) {
             // A dead load of a carried slot, restoring that slot: its value
-            // is the home step 2 already wrote.
+            // is the home step 2 writes.
             continue;
         }
         if (!r.holdsAt(gi)) return .at(.not_held, ref);
         const place = placeOf(r) orelse return .at(.not_held, ref);
         const k = flushKind(r.kind) orelse return .at(.kind, ref);
-        try emit.flushSlot(a, @as(i32, ss.slot), k, ngalloc.locToPlace(place));
+        try writes.append(gpa, .{ .slot = ss.slot, .src = .{ .flush = .{ .kind = k, .loc = place } } });
     }
+    if (slabWritesCollide(writes.items)) {
+        // Staged with rax and rcx only, like the store operands above.
+        for (writes.items) |*w| {
+            const src = w.slabSource() orelse continue;
+            const cells: u32 = if (w.src == .copy) 2 else 1;
+            if (next_spill + cells > mcode.SPILL_MAX) return .{ .why = .spill };
+            const disp: i32 = @as(i32, @intCast(next_spill)) * 8;
+            try a.movRegMem(.rax, .rsi, @as(i32, src) * 8);
+            try a.movMemReg(.rsp, disp, .rax);
+            switch (w.src) {
+                .copy => {
+                    try a.movzxRegMem8(.rcx, .rdi, src);
+                    try a.movMemReg(.rsp, disp + 8, .rcx);
+                    w.src = .{ .staged_copy = next_spill };
+                },
+                .flush => |fl| w.src = .{ .flush = .{ .kind = fl.kind, .loc = .{ .spill = next_spill } } },
+                else => unreachable, // `slabSource`
+            }
+            next_spill += cells;
+            staged_out.* += 1;
+        }
+    }
+    for (writes.items) |w| if (w.slabSource() != null) try emitSlotWrite(a, t, w);
+    for (writes.items) |w| if (w.slabSource() == null) try emitSlotWrite(a, t, w);
 
     // 4. The tail. `exit_instr` was written by the exit's own mini-stub.
     // The row reads its reason from `exit_reason`, so `.exit_side` is
@@ -423,6 +456,67 @@ fn copySlot(a: *x64.Assembler, src: u16, dst: u16) !void {
     try a.movByteMemReg(.rdi, dst, .rcx);
     try a.movRegMem(.rax, .rsi, @as(i32, src) * 8);
     try a.movMemReg(.rsi, @as(i32, dst) * 8, .rax);
+}
+
+/// One slot an adapter writes: a carried home (step 2) or a slot the exit
+/// snapshot restores (step 3).
+const SlotWrite = struct {
+    slot: u16,
+    src: union(enum) {
+        /// Slot `copy`'s tag and payload, as they are.
+        copy: u16,
+        /// The same, staged: payload in frame cell `staged_copy`, tag in
+        /// the next.
+        staged_copy: u32,
+        /// The trace constant of this pool index.
+        konst: u32,
+        /// A value boxed as `kind` from `loc`.
+        flush: struct { kind: Kind, loc: Loc },
+    },
+
+    /// The slab slot this write reads, or null when it reads none.
+    fn slabSource(w: SlotWrite) ?u16 {
+        return switch (w.src) {
+            .copy => |s| s,
+            .flush => |fl| if (fl.loc == .slab) fl.loc.slab else null,
+            .staged_copy, .konst => null,
+        };
+    }
+};
+
+/// Whether the slab-reading writes, run in order, would hand one of them a
+/// slot an earlier one already wrote (`nativegen_restore`'s
+/// `slabRowsCollide`).
+fn slabWritesCollide(writes: []const SlotWrite) bool {
+    for (writes, 0..) |w, i| {
+        if (w.slabSource() == null) continue;
+        for (writes[i + 1 ..]) |r| {
+            if (r.slabSource()) |s| if (s == w.slot) return true;
+        }
+    }
+    return false;
+}
+
+fn emitSlotWrite(a: *x64.Assembler, t: *const Trace, w: SlotWrite) !void {
+    switch (w.src) {
+        .copy => |src| try copySlot(a, src, w.slot),
+        .staged_copy => |cell| {
+            const disp: i32 = @as(i32, @intCast(cell)) * 8;
+            try a.movRegMem(.rcx, .rsp, disp + 8);
+            try a.movByteMemReg(.rdi, w.slot, .rcx);
+            try a.movRegMem(.rax, .rsp, disp);
+            try a.movMemReg(.rsi, @as(i32, w.slot) * 8, .rax);
+        },
+        .konst => |ki| {
+            // The compile-time Value, as the precise materializer writes it
+            // (heap constants are trace-rooted and never move).
+            const v = t.consts[ki];
+            try a.movByteMemImm(.rdi, @as(i32, w.slot), @intFromEnum(v.tag));
+            try a.movRegImm64(.rax, @bitCast(v.payload.bits));
+            try a.movMemReg(.rsi, @as(i32, w.slot) * 8, .rax);
+        },
+        .flush => |fl| try emit.flushSlot(a, @as(i32, w.slot), fl.kind, ngalloc.locToPlace(fl.loc)),
+    }
 }
 
 fn flushKind(k: Kind) ?Kind {

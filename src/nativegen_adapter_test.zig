@@ -190,6 +190,65 @@ test "doc 56 Phase 4 adapter: every refusal reason fires on the map shape that c
     try withAdapter(konst_store_src, konst_store_out, Check.run);
 }
 
+/// An outer-loop pass that ends by linking into the inner loop swaps two
+/// values it never reads (untyped loads, restored by copying their slab
+/// cells) and leaves through an element type guard that fails on half its
+/// passes, so that exit takes an adapter.
+const swap_src =
+    \\local v = {}
+    \\for i = 1, 1200 do v[i] = (i % 4 < 2) and i or i + 0.5 end
+    \\local function run(t, u, k)
+    \\  local acc = 0
+    \\  for o = 1, k do
+    \\    t, u = u, t
+    \\    acc = acc + v[o]
+    \\    for j = 1, 3 do acc = acc + j end
+    \\  end
+    \\  return acc, t, u
+    \\end
+    \\print(run("left", "right", 1001))
+;
+const swap_out = "507757\tright\tleft\n";
+
+test "doc 89 adapter: slot writes that permute slab cells are staged, and refused when the frame has no room" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            std.debug.assert(mode == .record_execute_native);
+            const gpa = testing.allocator;
+            var staged: usize = 0;
+            for (vm.trace.registry.cache.items) |t| switch (t.native) {
+                .compiled => |*ct| for (ct.exit_adapters.items) |ad| {
+                    if (ad.staged_moves == 0) continue;
+                    staged += 1;
+                    // Both swapped slots, each two cells (payload and tag).
+                    try testing.expectEqual(@as(u16, 2), ad.staged_moves);
+                    const target = &ct.slots[ct.exitSideSlot(ad.exit).?];
+                    var m = try copyMap(&ct.exit_locs);
+                    defer m.deinit(gpa);
+                    m.frame_words = nativegen.SPILL_MAX - 3;
+                    try expectRefused(.spill, try adapter.build(gpa, &vm.trace.registry.mcode_arena, &t.code, t.id, &m, ad.exit, target, null));
+                    m.frame_words = nativegen.SPILL_MAX - 4;
+                    switch (try adapter.build(gpa, &vm.trace.registry.mcode_arena, &t.code, t.id, &m, ad.exit, target, null)) {
+                        .refused => return error.TestUnexpectedRefusal,
+                        .adapter => |fits| {
+                            var owned = fits;
+                            owned.deinit();
+                        },
+                    }
+                },
+                .unattempted, .unsupported => {},
+            };
+            try testing.expect(staged != 0);
+        }
+    };
+    for ([_]bool{ true, false }) |committed| {
+        var buf: [64]u8 = undefined;
+        var sink = @import("io.zig").Writer.fixed(&buf);
+        try util.runCapturedTuned(testing.allocator, swap_src, &sink, false, .record_execute_native, .{ .exit_side_native = true, .committed_exits = committed, .inspect = Inspect.run });
+        try testing.expectEqualStrings(swap_out, sink.buffered());
+    }
+}
+
 test "doc 56 Phase 4 adapter: allocation failure at any point is clean" {
     const Check = struct {
         fn buildOnce(gpa: std.mem.Allocator, arena: *McodeArena, t: *const TraceCode, id: u32, map: *const ExitLocMap, gi: u32, target: *const usize, cell: *usize) !void {
