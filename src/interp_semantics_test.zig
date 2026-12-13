@@ -5598,8 +5598,9 @@ test "doc 81 §7: a field named like a global the loop reads keeps the loop on t
     try testing.expectEqualStrings(s0.buffered(), sink.buffered());
     try expectRanOnTrace(&vm);
     try testing.expectEqual(@as(usize, 0), vm.trace.abort_log.items.len);
-    // The global stays an entry snapshot: no trace loads it from a table
-    // behind the `stat ~= _G` guard's `ne`.
+    // The read's guard is on some trace (its `ne`). That the global stayed
+    // an entry snapshot is what the empty abort log above shows: routed to
+    // a load, the recording aborted at `next`.
     var guarded = false;
     for (vm.trace.registry.cache.items) |t| {
         for (t.code.instrs) |ins| {
@@ -5607,4 +5608,41 @@ test "doc 81 §7: a field named like a global the loop reads keeps the loop on t
         }
     }
     try testing.expect(guarded);
+}
+
+test "doc 81 §7: a global read guards every handle that stored its name, with committed exits on and off" {
+    // Two handles store `X` before the loop reads the global `X`, so the
+    // read guards both against `_G` (guarding only the first leaves the
+    // `run(t, _G, …)` call reading a stale snapshot). The loop's exits
+    // behind those guards resume through their own record with committed
+    // exits on and replay the iteration from its entry with them off.
+    const src =
+        \\X = 0
+        \\Y = 5
+        \\local t = {}
+        \\for k, v in pairs(_G) do t[k] = v end
+        \\local u = {}
+        \\for k, v in pairs(_G) do u[k] = v end
+        \\local function run(t, u, k)
+        \\  local acc = 0
+        \\  for i = 1, k do
+        \\    t.X = i
+        \\    u.X = i + 1000
+        \\    acc = acc + X
+        \\  end
+        \\  return acc
+        \\end
+        \\print(run(t, u, 400), X, t.X, u.X)
+        \\print(run(_G, u, 10), X)
+        \\print(run(t, _G, 10), X)
+        \\print(run(_G, _G, 10), X)
+        \\print(run(t, u, 10), X)
+    ;
+    var buf0: [128]u8 = undefined;
+    var s0 = io.Writer.fixed(&buf0);
+    try util.runOut(src, &s0);
+    try testing.expect(std.mem.indexOf(u8, s0.buffered(), "10055\t1010\n") != null);
+    for ([_]bool{ true, false }) |committed| {
+        try util.expectProgramTuned(src, s0.buffered(), .{ .committed_exits = committed });
+    }
 }

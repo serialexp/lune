@@ -1396,7 +1396,11 @@ pub const RecordingSession = struct {
         // etc.); those refs now point into the truncated range and would
         // produce garbage in the exit snapshot if left.
         @memcpy(self.reg_map[0..plc.saved_reg_map.len], plc.saved_reg_map);
-        // Restore side-effect flags that body recording may have set.
+        // Restore side-effect flags that body recording may have set. The
+        // per-name sets (`global_seed_keys`, `global_store_keys`,
+        // `alias_stores`) keep what the peel added or guarded away: the
+        // close below ends the recording, so no later read or store
+        // consults them.
         self.recorded_global_seed = plc.saved_global_seed;
         self.recorded_global_store = plc.saved_global_store;
         // Doc 56 §4.2: drop the truncated bytecodes' exit snapshots and
@@ -5065,8 +5069,11 @@ pub const RecordingSession = struct {
     /// was snapshotted and the store guarded), so the replay from the
     /// entry reads nothing the store changed before it repeats the store:
     /// inline, it is a pure write and lands the same value; sunk, it has
-    /// not run. The snapshot itself is only used behind this guard. The
-    /// entries are dropped: a later store of the name finds it snapshotted.
+    /// not run. An exit that restores its own record instead (a committed
+    /// trace) resumes at this read with the earlier sunk stores applied,
+    /// and tier 0 reads the stored value. The snapshot itself is only used
+    /// behind this guard. The entries are dropped: a later store of the
+    /// name finds it snapshotted.
     fn guardAliasStoresOf(self: *RecordingSession, id: ObjIdentity) !bool {
         var i: usize = 0;
         while (i < self.alias_stores.items.len) {
