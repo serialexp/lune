@@ -371,6 +371,13 @@ pub fn driveChain(
         const is_link = sct.code.instrs.len != 0 and sct.code.instrs[sct.code.instrs.len - 1].op == .link;
         if (tier == .native_only and sct.code.deopt_mode == .committed and !is_link) continue;
         if (sct.code.isGlue()) continue;
+        // A trace closed by a `.terminal` (a stitched loop root at this
+        // anchor) runs its iteration's effects and stops at the terminal's
+        // pc with no iteration completed. This walk reads zero completed
+        // as "nothing ran" and would hand the anchor back to run the same
+        // iteration again. Only the dispatcher enters one: it resumes where
+        // the terminal says.
+        if (sct.code.endsInTerminal()) continue;
         // Doc 26 D1 tripwire, chain half: see `enterSelectedTrace`.
         if (sct.code.requires_unicode_pin) std.debug.assert(unicode_pinned);
         // Loop-done chains (ir and native numeric-`for`) only follow `.link`

@@ -4391,7 +4391,8 @@ fn expectOneShotMerged(vm: *Vm) !usize {
     return n;
 }
 
-/// What a loop-free program's one-shot machine did, for the on-against-off
+/// What a program's one-shot machine did (doc 44 heads and continuations
+/// of a loop-free program, or stitched loop roots), for the on-against-off
 /// comparison: §6.16 changes none of it.
 const OneShotRun = struct {
     traces: usize = 0,
@@ -4580,8 +4581,49 @@ test "doc 89 §6.16 item 5: a stitched loop root commits with every exit merged,
             // (off) with no exit naming a record.
             try testing.expect(on.stitched_roots > 0);
             try testing.expect(on.entries > 100);
+            if (p.src.ptr == STITCH_BRANCHY.ptr) try testing.expect(on.exit_wants > 0);
             try testing.expectEqual(off, on);
         }
+    }
+}
+
+test "doc 44: tier 1a does not chain into a stitched sibling root, which would run its iteration twice" {
+    // `s` turns float at i = 450, so the first root's entry guard fails
+    // from there on and a second root is recorded at the same anchor. The
+    // tier 1a sibling walk used to run that second root from the first
+    // one's exit: it ran the iteration's stores and stopped at its
+    // terminal with no iteration completed, the walk took that for
+    // "nothing ran", and tier 0 ran the iteration again (`t.n` 8717 for
+    // 7500, with committed exits on or off).
+    for ([_]bool{ true, false }) |committed| {
+        try expectProgramTuned(
+            \\local iotype = io.type
+            \\local t = { n = 0 }
+            \\local a = { 1, 2, 3, 4 }
+            \\local function run(n)
+            \\  local k, x, y, s = 0, 0.5, 1.5, 0
+            \\  for i = 1, n do
+            \\    x = x * 0.5 + i * 0.25
+            \\    y = y * 0.25 + x * 0.5 + i
+            \\    x = x + y * 0.002
+            \\    y = y - x * 0.003
+            \\    x = x * 0.999 + y * 0.5
+            \\    y = y * 0.998 + x * 0.25
+            \\    x = x - y * 0.01
+            \\    y = y - x * 0.01
+            \\    if i == 450 then s = s + 0.5 end
+            \\    s = s + 1
+            \\    t.n = t.n + 1
+            \\    a[3] = a[3] + 1
+            \\    local r = iotype(i)
+            \\    if r == nil then k = k + 1 end
+            \\  end
+            \\  return k, s
+            \\end
+            \\for rep = 1, 3 do run(500) end
+            \\print(run(6000))
+            \\print(t.n, a[3])
+        , "6000\t6000.5\n7500\t7503\n", .{ .committed_exits = committed, .hotloop = (trace_mod.TraceConfig{}).hotloop });
     }
 }
 
@@ -4608,31 +4650,38 @@ fn expectUnsupportedCommittedSkipped(vm: *Vm, mode: TraceMode) !void {
 }
 
 test "doc 89: a committed trace whose native page does not compile is skipped under native, not run on tier 1a" {
-    try expectProgramTuned(
-        \\local iotype = io.type
-        \\local function run(n)
-        \\  local s, k, x, y, z = "", 0, 0.5, 1.5, 2
-        \\  for i = 1, n do
-        \\    x = x * 0.5 + i * 0.25
-        \\    y = y * 0.25 + x * 0.5 + i
-        \\    z = (z * 3 + i) % 1000
-        \\    x = x + z * 0.001 + y * 0.002
-        \\    y = y - x * 0.003 + z * 0.004
-        \\    x = x * 0.999 + z * 0.5
-        \\    y = y * 0.998 + z * 0.25
-        \\    x = x - y * 0.01
-        \\    y = y - x * 0.01
-        \\    local r = iotype(z > 500 and s or i)
-        \\    if r == nil then k = k + 1 end
-        \\    x = x + k * 0.001
-        \\    y = y + x * 0.0001
-        \\  end
-        \\  return k, x, y, z
-        \\end
-        \\for rep = 1, 30 do run(200) end
-        \\print(run(4000))
-    , "4000\t2072.8517958461875\t6725.228656433289\t2\n", .{ .committed_exits = true, .hotloop = (trace_mod.TraceConfig{}).hotloop, .inspect = expectUnsupportedCommittedSkipped });
+    // The second warm-up commits the root on its last lap, so the next
+    // call meets the root's entry patch before any back-edge walk: a
+    // stitched root is patched at commit, and the patch must not be the
+    // door the walk closed (`installPending`).
+    inline for (.{ "for rep = 1, 30 do run(200) end", "run(56)", "run(57)", "run(58)" }) |warm| {
+        try expectProgramTuned(unsupported_root_head ++ warm ++ "\nprint(run(4000))", "4000\t2072.8517958461875\t6725.228656433289\t2\n", .{ .committed_exits = true, .hotloop = (trace_mod.TraceConfig{}).hotloop, .inspect = expectUnsupportedCommittedSkipped });
+    }
 }
+
+const unsupported_root_head =
+    \\local iotype = io.type
+    \\local function run(n)
+    \\  local s, k, x, y, z = "", 0, 0.5, 1.5, 2
+    \\  for i = 1, n do
+    \\    x = x * 0.5 + i * 0.25
+    \\    y = y * 0.25 + x * 0.5 + i
+    \\    z = (z * 3 + i) % 1000
+    \\    x = x + z * 0.001 + y * 0.002
+    \\    y = y - x * 0.003 + z * 0.004
+    \\    x = x * 0.999 + z * 0.5
+    \\    y = y * 0.998 + z * 0.25
+    \\    x = x - y * 0.01
+    \\    y = y - x * 0.01
+    \\    local r = iotype(z > 500 and s or i)
+    \\    if r == nil then k = k + 1 end
+    \\    x = x + k * 0.001
+    \\    y = y + x * 0.0001
+    \\  end
+    \\  return k, x, y, z
+    \\end
+    \\
+;
 
 /// Whether some one-shot trace has an `op` instruction before (`before`)
 /// or only after every one of its exit sites.

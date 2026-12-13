@@ -4104,7 +4104,17 @@ pub fn installPending(self: *TraceState, t: *Trace) void {
     // does not transfer.
     // A loop root that ends in a terminal (stitching) is one-shot too: its
     // patch is how it is reached cheaply, and it qualifies at commit.
-    if (t.native != .compiled and trace_mod.anchorKind(t.code.anchor.pc) == .loop and !t.code.endsInTerminal()) {
+    const loop_anchor = trace_mod.anchorKind(t.code.anchor.pc) == .loop;
+    if (t.native != .compiled and loop_anchor and !t.code.endsInTerminal()) {
+        t.entry_patch = .suppressed_permanent;
+        return;
+    }
+    // Under native the anchor walk skips a stitched root whose page does
+    // not compile and gates its anchor (interp.zig, "native safety net");
+    // a patch would enter it on tier 1a at every back-edge instead. A
+    // precise root keeps its patch, as it keeps its walk entry. The page
+    // is compiled here, at commit, since the patch decides on it.
+    if (loop_anchor and self.config.native_codegen and t.code.deopt_mode != .precise and nativeFor(self, t) == null) {
         t.entry_patch = .suppressed_permanent;
         return;
     }

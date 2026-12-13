@@ -1050,8 +1050,9 @@ fn firstSnapshotPoint(code: *const TraceCode) SnapshotPoint {
 ///
 /// §6.16 R2: a one-shot trace (any anchor, closed by a `.terminal`: a
 /// doc 44 head or continuation, or a stitched loop root, item 5) merges
-/// every exit. Its registers are written only at the terminal, so the entry state is intact at each exit, a
-/// `post` branch exit and an exit past a writeback φ's producer included,
+/// every exit. Its registers are written only at the terminal, so the
+/// entry state is intact at each exit, a `post` branch exit and an exit
+/// past a writeback φ's producer included,
 /// and replaying from the entry is what doc 44's sibling walk, head-sibling
 /// want and handoff are built on (`oneShotVerdict` checks the effects).
 pub fn mergeEntryExits(code: *TraceCode) u32 {

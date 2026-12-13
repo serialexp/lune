@@ -453,11 +453,14 @@ pub fn main(init: std.process.Init) u8 {
         } else break arg;
     } else null;
 
-    // Native codegen exists for one target; elsewhere the flag would silently
-    // measure tier-1a, so say so (stderr: program output stays identical).
+    // Native codegen exists for one target. Elsewhere no trace has a page,
+    // and under the flag a trace with no page is not entered (the anchor
+    // walk's native safety net; only a precise trace still runs, on tier
+    // 1a), so the flag would silently measure tier 0. Say so (stderr:
+    // program output stays identical).
     if (topts.native_codegen and !mahina.nativegen.is_x64_linux) {
         mahina.io.eprint("mahina: warning: --jit-native: native code is x86-64 Linux only; " ++
-            "hot traces run on the tier-1a interpreter on {s}-{s}\n", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag) });
+            "on {s}-{s} hot loops stay on the tier-0 interpreter (drop the flag to run traces on tier 1a)\n", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag) });
     }
 
     // Everything below allocates, so the gpa choice happens exactly here: after

@@ -6,9 +6,10 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 Since doc 89 §6.16 increment 2 a committed trace whose native page does
 not compile is skipped at dispatch and its anchor gated
-(`native_unsupported`), as an entry-replay trace is; it used to enter on
-tier 1a under `--jit-native` (4.3x and 5.3x tier 0's instructions on the
-two programs below). Both bail in `proveKinds`
+(`native_unsupported`), as an entry-replay trace is; an ordinary committed
+loop used to enter on tier 1a under `--jit-native` (5.3x tier 0's
+instructions on the second program below; the first was entry replay,
+and skipped, before it committed). Both bail in `proveKinds`
 (`[jit] native unsupported in proveKinds`, `-Djit-debug`), reason not
 looked into:
 

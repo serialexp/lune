@@ -14684,9 +14684,9 @@ pub const Vm = struct {
                         // replay for free; a precise body records effects
                         // tier-0 would re-execute from the anchor anyway.
                         // A committed trace is skipped as an entry-replay
-                        // one is (it entered on tier 1a while Phase 1 had
-                        // no native restore; a stitched root whose page
-                        // bails ran 4.3x the instructions that way).
+                        // one is. (It entered on tier 1a while Phase 1 had
+                        // no native restore: 5.3x tier 0's instructions
+                        // on a loop whose trace bails in `proveKinds`.)
                         if (ct.code.deopt_mode != .precise) {
                             saw_native_unsupported = true;
                             continue;

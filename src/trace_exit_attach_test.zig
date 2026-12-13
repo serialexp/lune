@@ -712,8 +712,9 @@ test "doc 89 §6.14: a body exit at the steady iteration's first bytecode does n
     try testing.expectEqual(@as(u32, 7), attach.exitWork(&u, PeelFixture.BODY_BRANCH));
 }
 
-/// Doc 89 §6.16: the fixture as a doc 44 one-shot recording: anchored at
-/// `anchor_pc` (a head or continuation anchor), closed by a `.terminal`,
+/// Doc 89 §6.16: the fixture as a one-shot recording: anchored at
+/// `anchor_pc` (a head or continuation anchor, or a loop's for a stitched
+/// root), closed by a `.terminal`,
 /// every exit naming its bytecode's record and the branch's record `post`.
 fn oneShotCode(f: *Fixture, anchor_pc: u32) TraceCode {
     f.instrs[15].op = .terminal;
