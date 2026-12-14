@@ -149,6 +149,37 @@ test "restoreExit runs an exit's slab moves as one parallel move" {
     try testing.expectEqualSlices(u64, &.{ 22, 1, 1, 9 }, &payloads);
 }
 
+test "doc 89 §6.17 P1: preflushRecord runs an entry's slab moves before its rows" {
+    // The record swaps slots 0 and 1, both values the body left in the
+    // slab, and writes slot 2 from a register.
+    var tags = [_]u8{ layout.TAG_BOOL, layout.TAG_INT, layout.TAG_NIL };
+    var payloads = [_]u64{ 1, 22, 0 };
+    var regs = zeroRegs();
+    regs.r12 = 9;
+    var rows = [_]RestoreRow{
+        .{ .slot = 0, .src = .{ .place = .copy, .aux = 1 } },
+        .{ .slot = 1, .src = .{ .place = .copy, .aux = 0 } },
+        .{ .slot = 2, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 12 } },
+    };
+    var stores = [_]RestoreStore{.{ .op = .slab_moves, .srcs = .{
+        .{ .place = .konst, .aux = 0 },
+        .{ .place = .konst, .aux = 2 },
+        .{ .place = .konst, .aux = 0 },
+        .{ .place = .konst, .aux = 0 },
+    } }};
+    var store_refs = [_]u32{0};
+    var exits = [_]RestoreExit{.{ .exit_instr = 4, .snap = 1, .rows_begin = 2, .rows_len = 1, .stores_begin = 0, .stores_len = 1 }};
+    var fired = [_]u64{0};
+    var scratch_tags: [2]u8 = undefined;
+    var scratch_payloads: [2]u64 = undefined;
+    const desc: ExitRestoreDesc = .{ .exits = &exits, .rows = &rows, .store_refs = &store_refs, .stores = &stores, .fired = &fired, .scratch_tags = &scratch_tags, .scratch_payloads = &scratch_payloads };
+    const spill = [_]u64{0};
+    restore.preflushRecord(&tags, &payloads, &desc, 0, &regs, &spill);
+    try testing.expectEqualSlices(u8, &.{ layout.TAG_INT, layout.TAG_BOOL, layout.TAG_INT }, &tags);
+    try testing.expectEqualSlices(u64, &.{ 22, 1, 9 }, &payloads);
+    try testing.expectEqualSlices(u64, &.{0}, &fired);
+}
+
 test "restoreExit applies a cell store before its rows, tag and payload only" {
     var tags: [2]u8 = @splat(layout.TAG_NIL);
     var payloads: [2]u64 = @splat(0);

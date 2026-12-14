@@ -243,11 +243,13 @@ pub fn validateSparse(
 ) bool {
     for (snapshots) |s| {
         if (s.resume_pc >= code_len) return false;
+        // A coherent record's offset is bounded too: its (empty) vector is
+        // sliced like any other.
+        if (s.slots_begin > snapshot_slots.len) return false;
         if (s.coherent) {
             if (s.slots_len != 0) return false;
             continue;
         }
-        if (s.slots_begin > snapshot_slots.len) return false;
         if (snapshot_slots.len - s.slots_begin < s.slots_len) return false;
         const vec = snapshot_slots[s.slots_begin..][0..s.slots_len];
         for (vec, 0..) |slot, k| {
@@ -411,6 +413,9 @@ test "doc 63: a coherent record has no vector, keeps its window width and its po
     // A coherent record that carries a vector is malformed.
     const with_vec = [_]Snapshot{.{ .resume_pc = 5, .slots_begin = 0, .slots_len = 2, .register_count = 2, .coherent = true }};
     try testing.expect(!validateSparse(&with_vec, &vec, 10));
+    // Its offset is bounded like any record's, though it names no slot.
+    const bad_begin = [_]Snapshot{.{ .resume_pc = 5, .slots_begin = 3, .slots_len = 0, .register_count = 2, .coherent = true }};
+    try testing.expect(!validateSparse(&bad_begin, &vec, 10));
     // Its resume pc is checked as for any record.
     const bad_pc = [_]Snapshot{.{ .resume_pc = 10, .slots_begin = 0, .slots_len = 0, .register_count = 2, .coherent = true }};
     try testing.expect(!validateSparse(&bad_pc, &vec, 10));

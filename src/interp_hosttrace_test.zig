@@ -159,15 +159,22 @@ const Hosts = struct {
         return 1;
     }
 
-    /// `hspoil(x)`: returns x; at `Log.at` it writes its result slot and
-    /// then raises, so the caller's window is changed by a call that failed.
-    fn hspoil(_: ?*anyopaque, vmp: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
+    /// `hpoke(x)`: returns x; at `Log.at` it first calls the guest global
+    /// `poke`, which writes a local of the frame the call was made from,
+    /// then raises if `Log.fail`.
+    fn hpoke(_: ?*anyopaque, vmp: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
         const vm: *Vm = @ptrCast(@alignCast(vmp));
         const x = try arg(args);
         Log.note(vm, x);
-        if (out.len != 0) out[0] = Value.int(if (x == Log.at) -1 else x);
-        if (x == Log.at) return vm.raiseLocatedError("hspoil", 1);
-        return @min(out.len, 1);
+        if (x == Log.at) {
+            const poke = vm.globals.get(try vm.heap.internValue("poke"));
+            var none: [0]Value = undefined;
+            _ = try vm.callValue(poke, &.{}, &none);
+            if (Log.fail) return vm.raiseLocatedError("hpoke", 1);
+        }
+        if (out.len == 0) return 0;
+        out[0] = Value.int(x);
+        return 1;
     }
 
     /// `hcount()`: snapshots `Log.hostTraces` into `Log.counts`.
@@ -198,7 +205,7 @@ fn setup(vm: *Vm) anyerror!void {
     try install(vm, "hcol", &Hosts.hcol);
     try install(vm, "hkill", &Hosts.hkill);
     try install(vm, "hcount", &Hosts.hcount);
-    try install(vm, "hspoil", &Hosts.hspoil);
+    try install(vm, "hpoke", &Hosts.hpoke);
     // Two more natives with `hid`'s behaviour, so a test can drop one.
     try install(vm, "h1", &Hosts.hid);
     try install(vm, "hid2", &Hosts.hid);
@@ -631,35 +638,53 @@ test "doc 89 §6.17 P1: a while loop over a list exits at the epoch guard in a l
 }
 
 test "doc 89 §6.17 P1: a callback that collects sees the object a carried home holds" {
-    // `cur` is made in the iteration and lives in a machine home (native) or
-    // the value array (tier 1a) until the preflush writes it to the window.
-    // A collection inside the call roots the window alone.
+    // `cur` was made by the iteration before and is carried: at the call it
+    // lives in a machine home (native) or the value array (tier 1a), and
+    // only the preflush puts it in the window, which is all a collection
+    // inside the call roots.
     try expectRoute(
         \\local function f(n)
         \\  local cur = { v = 0 }
         \\  local s = 0
         \\  for i = 1, n do
+        \\    s = s + hcollect(i) + cur.v
         \\    cur = { v = cur.v + i }
-        \\    s = s + hcollect(i)
         \\  end
         \\  return s + cur.v
         \\end
         \\print(f(60))
         \\
-    , "3660\n", 60, 30);
+    , "39650\n", 60, 30);
 }
 
-test "doc 89 §6.17 P1: a callback that writes its result slot and then raises is a raise at the call" {
-    try expectRoute(
-        \\local function f(n)
-        \\  local s = 0
-        \\  for i = 1, n do s = s + hspoil(i) end
-        \\  return s
-        \\end
-        \\local ok, e = pcall(f, 60)
-        \\print(ok, e)
-        \\
-    , "false\tmain:3: hspoil\n", 30, 30);
+/// A loop whose local `x` is also written by the guest closure `poke`,
+/// which `hpoke` calls at `Log.at`: the callback changes the caller's
+/// window under the trace.
+const poke_source: [:0]const u8 =
+    \\local function f(n)
+    \\  local x, s = 0, 0
+    \\  poke = function() x = x + 100 end
+    \\  peek = function() return x end
+    \\  for i = 1, n do
+    \\    x = x + 1
+    \\    s = s + hpoke(i)
+    \\  end
+    \\  return s
+    \\end
+    \\local ok, e = pcall(f, 60)
+    \\print(ok, e, peek())
+    \\
+;
+
+test "doc 89 §6.17 P1: a callback that writes the caller's window and returns is kept by the exit after the call" {
+    Log.fail = false;
+    try expectRoute(poke_source, "true\t1830\t160\n", 60, 30);
+}
+
+test "doc 89 §6.17 P1: a callback that writes the caller's window and then raises leaves its write" {
+    Log.fail = true;
+    defer Log.fail = false;
+    try expectRoute(poke_source, "false\tmain:7: hpoke\t130\n", 30, 30);
 }
 
 test "doc 89 §6.17 P1: a raising host call that is the body's first effect raises once, never replayed" {

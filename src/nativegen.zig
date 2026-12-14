@@ -3257,7 +3257,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             //                decline, the Status for an OOM). Both stay
             //                stashed in rcx: the stub is entered straight
             //                from the body's `jcc`. Every other exit takes
-            //                the resume tail, which zeroes the word.
+            //                the resume tail, and the word stays
+            //                `initResult`'s zero.
             if (precise) {
                 const pins = t.instrs[ei];
                 const pre_effect_branch = exit_attach.isPrecisePreEffectBranchExit(t, ei);

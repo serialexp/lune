@@ -1084,8 +1084,10 @@ its old contract, so no trace ever mixes the two.
   - precise traces take the in-place carried update (its gate reads
     `committedExit`, which now covers them): `in-place ordinary` on
     `tbl_ops` 0/14 to 5/14, `sort_cmp` 0/20 to 10/20;
-  - no recordable precise shape is refused by the compiler any more, so
-    the D6.1 decline test makes its trace unsupported with a new
+  - the precise head trace the D6.1 decline test relied on compiles
+    now, and none of some twenty other shapes tried is refused (the
+    compiler can still refuse one: `Builder.build` returns
+    `Unrestorable`), so the test makes its trace unsupported with a new
     `Config.native_max_instrs` (the compiler's own `u16` limit by
     default);
   - no exit tail writes `runtime_error` (`initResult` zeroes it and
@@ -1111,7 +1113,8 @@ its old contract, so no trace ever mixes the two.
   Restore, new on the ten legs: the `while` loop exiting after its
   `tnew` in a later iteration; in `interp_hosttrace_test` the list walk
   with an epoch exit, a collection while an object is held in a carried
-  home, a callback that writes its result slot and raises, a raising
+  home, a callback that writes a local of the calling frame (through a
+  guest closure it calls) and then returns or raises, a raising
   call as the body's first effect, `local t = i + 1; host(); i = t`, and
   200 preflushes leaving at most the loop's own exits in the resume
   count and the descriptor's fire counts. Restore, new on tier 1a and
@@ -5625,3 +5628,22 @@ recorder-order test, since its replay shows no id.
 
 Sixth pass (8b7ab27), Codex: **APPROVE**. Round 22 closed, both
 reviewers approve.
+
+### Round 23 (2026-12-14, §6.17 P1 as built, 099e6c4): Codex CHANGES REQUESTED, Claude APPROVE
+
+The Claude reviewer reproduced no wrong result (120 generated programs
+on four configurations, 81 precise traces and 1,449 native restores;
+six more host-path tests of its own on every leg).
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| 1 | Medium (both) | `preflushRecord` asserted an entry has no store, but the builder turns colliding slab-reading rows of any record into a `slab_moves` store: in ReleaseFast those slots would not be flushed before the call. Neither reviewer nor I could record a host trace with the collision (a head trace with a host call does not form; a loop's slots are homed) | Fixed: `preflushRecord` runs the entry's slab moves, then its rows, without going through `applyStore`. Unit test |
+| 2 | Medium (Codex) | `validateSparse` did not bound a coherent record's `slots_begin`, which consumers slice | Fixed, tested |
+| 3 | Medium (Codex) | Safe builds still scanned the rest of the body on every tier-1a preflush, in an assertion | The assertion is gone: `no_sunk_stores` is finalize's own count of the deferred stores, so it restated the definition |
+| 4 | Medium (Codex) | The callback-error test wrote host scratch, not the window | Replaced: the host calls a guest closure that writes a local of the calling frame, then returns (the exit after the call must keep the write) or raises |
+| 5 | Medium (Claude) | The carried-home collection test reassigned the object before the call, so the boundary record named it | Reshaped: the call comes first, the object is the previous iteration's |
+| 6 | Low (Claude) | No counted scan and no ledger-row assertion (both already declared in the Done bullet) | Stands as declared; with finding 3 the scan cannot run in any build |
+| 7 | Low (Claude) | "No recordable precise shape is refused by the compiler" is not shown | Reworded in the Done bullet |
+| 8 | Low (Claude) | The preflush as a call is unmeasured (a trampoline saving 12 GPRs and 14 XMM words, and a call, per host call) | Not measured: host-call tracing has no switch outside the tests. TODO.md, to do with the switch |
+| 9 | Low (Claude) | Stale comments: full-window snapshots in `nativegen_alloc`, `nativegen_prove` and the recorder's `cur_ord`; "zeroes the word" in `nativegen` | Fixed |
+| 10 | Low (Claude) | Older than this commit: an ordinary committed loop that copies an untyped invariant local fails native compile and runs on tier 0 | TODO.md |

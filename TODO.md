@@ -2,6 +2,25 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## The host preflush as a call is unmeasured (noted 2026-12-14)
+
+Doc 89 §6.17 P1 made the native host preflush a call into a trampoline
+(12 GPRs and 14 XMM words saved and reloaded, then `preflushRecord`)
+where it was inline stores. `Config.trace_host_calls` is off by default
+and has no CLI or C API switch, so no bench or probe runs a traced host
+call (`bench/embed/tracecall.py` does not trace one). When host-call
+tracing gets its switch: a host-call-heavy row on the board, and if the
+call shows, save only the registers the record's rows read, or go back
+to inline stores for short records.
+
+## An ordinary loop copying an untyped invariant local never compiles (noted 2026-12-14)
+
+Found by the Claude reviewer of doc 89 round 23, older than that commit:
+a committed loop whose body copies a loop-invariant local of no proven
+type (`last = u`, `u` a table) fails native compile
+(`native_unsupported`) and runs on tier 0. Not investigated; see also
+the next entry.
+
 ## Native bails that keep a committed trace off its anchor (noted 2026-12-14)
 
 Since doc 89 §6.16 increment 2 a committed trace whose native page does

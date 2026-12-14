@@ -544,13 +544,13 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     kinds[i] = .boxed;
                 } else if (t.deopt_mode == .precise and !body_read[i]) {
                     // Doc 45 D6: a PRECISE recording force-loads EVERY anchor-
-                    // window register so full-window snapshots have a ref —
-                    // including dead temporaries of arbitrary type. A load with
-                    // no semantic use at all is admitted as `.none`: no home,
-                    // no prologue check, nothing emitted; the exit
-                    // materializers skip it because its slab slot is untouched
-                    // by the native run (nothing writes it — that is exactly
-                    // what `body_read` proved), hence already current.
+                    // window register at entry — including dead temporaries
+                    // of arbitrary type. A load with no semantic use at all
+                    // is admitted as `.none`: no home, no prologue check,
+                    // nothing emitted; an exit's restore leaves it alone
+                    // because its slab slot is untouched by the native run
+                    // (nothing writes it — that is exactly what `body_read`
+                    // proved), hence already current.
                     kinds[i] = .none;
                 } else {
                     return false; // unguarded typed/inspected use → bail

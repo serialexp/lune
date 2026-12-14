@@ -1290,7 +1290,8 @@ pub const RecordingSession = struct {
     /// the first body bytecode (arm-time ops). `emit` stamps it on every op
     /// and every deferral stamps it on its `PendingStore`, so guards and sunk
     /// stores share one program-order coordinate that survives `tropt`.
-    /// Precise recordings leave it 0 (they carry full per-bytecode snapshots).
+    /// Precise recordings stamp it too (doc 89 §6.17: their records are
+    /// keyed the same way).
     cur_ord: u16 = 0,
     /// The ordinal space saturated (> 65535 bytecodes): later bytecodes get
     /// no ordinal and `finalize` drops every exit snapshot (fail closed —

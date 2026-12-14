@@ -151,8 +151,10 @@ pub fn restoreExit(
 /// doc 89 §6.17): write entry `ei` of `desc` (a `guard_native`'s, baked by
 /// the body) to the slab, as its exit would, and report nothing: the trace
 /// goes on. `regs` and `spill` are as `restoreExit`'s. A precise trace
-/// sinks no store (`TraceCode.no_sunk_stores`), so the entry is rows only;
-/// that also leaves `applyStore` with the one caller it is inlined into.
+/// sinks no store (`TraceCode.no_sunk_stores`), so the only store the entry
+/// can carry is the parallel move the builder makes of slab-reading rows
+/// that collide; running that here, not through `applyStore`, leaves
+/// `applyStore` with the one caller it is inlined into.
 pub fn preflushRecord(
     tags: [*]u8,
     payloads: [*]u64,
@@ -162,8 +164,13 @@ pub fn preflushRecord(
     spill: [*]const u64,
 ) callconv(.c) void {
     const e = desc.exits[ei];
-    std.debug.assert(e.stores_len == 0);
-    applyRows(e, .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill });
+    const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
+    for (desc.store_refs[e.stores_begin..][0..e.stores_len]) |si| {
+        const st = desc.stores[si];
+        std.debug.assert(st.op == .slab_moves);
+        slabMoves(env, desc.rows[st.srcs[0].aux..][0..st.srcs[1].aux]);
+    }
+    applyRows(e, env);
 }
 
 /// One entry's rows, in order.

@@ -214,17 +214,16 @@ fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, 
 /// `call_host`, and reads a host result back from it. A coherent record
 /// (doc 63 §5.2) has no vector and writes nothing.
 ///
-/// A trace with no sunk store (`no_sunk_stores`: every precise trace) has
-/// no deferred store to apply, and the scan for them is skipped, so a
-/// preflush costs its record's slots, not the body's length per call.
+/// A trace with no sunk store (`no_sunk_stores`, finalize's count of the
+/// recording's deferred stores: every precise trace) has none to apply, and
+/// the scan for them is skipped in every build, so a preflush costs its
+/// record's slots, not the body's length per call.
 fn materializeExitRecord(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize, si: trace_ir.SnapIdx) void {
     if (!t.no_sunk_stores) {
         const refs: ExitRefs = .{ .t = t, .regs = regs, .values = values, .gi = gi };
         for (gi + 1..t.instrs.len) |e| {
             if (exit_attach.appliesAtExit(t, gi, e)) applySunkStore(t, t.instrs[e], refs);
         }
-    } else if (std.debug.runtime_safety) {
-        for (gi + 1..t.instrs.len) |e| std.debug.assert(!exit_attach.appliesAtExit(t, gi, e));
     }
     const s = t.exit_snapshots[si - 1];
     for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
