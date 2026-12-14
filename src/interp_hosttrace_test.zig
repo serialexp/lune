@@ -41,6 +41,8 @@ const Log = struct {
     /// retirements waiting on the deferred queue after its collections, and
     /// whether the trace it was called from (if any) had been doomed.
     var at_recording: bool = false;
+    /// Whether the misbehaving call was made from a trace.
+    var at_traced: bool = false;
     var deferred_seen: usize = 0;
     var doomed_suspended: bool = false;
     /// `hcount()` snapshots: how many cached traces had host sites.
@@ -51,6 +53,7 @@ const Log = struct {
         len = 0;
         traced = 0;
         at_recording = false;
+        at_traced = false;
         deferred_seen = 0;
         doomed_suspended = false;
         ncounts = 0;
@@ -167,6 +170,7 @@ const Hosts = struct {
         const x = try arg(args);
         Log.note(vm, x);
         if (x == Log.at) {
+            Log.at_traced = vm.trace.suspended_trace != null;
             const poke = vm.globals.get(try vm.heap.internValue("poke"));
             var none: [0]Value = undefined;
             _ = try vm.callValue(poke, &.{}, &none);
@@ -638,10 +642,11 @@ test "doc 89 §6.17 P1: a while loop over a list exits at the epoch guard in a l
 }
 
 test "doc 89 §6.17 P1: a callback that collects sees the object a carried home holds" {
-    // `cur` was made by the iteration before and is carried: at the call it
-    // lives in a machine home (native) or the value array (tier 1a), and
-    // only the preflush puts it in the window, which is all a collection
-    // inside the call roots.
+    // `cur` was made by the iteration before and is carried: on the native
+    // leg it lives in a machine home at the call, and only the preflush
+    // puts it in the window, which is all a collection inside the call
+    // roots. (Tier 1a writes every carried slot to the window at the
+    // back-edge, so there the window has it already.)
     try expectRoute(
         \\local function f(n)
         \\  local cur = { v = 0 }
@@ -676,15 +681,31 @@ const poke_source: [:0]const u8 =
     \\
 ;
 
+/// `inspect`, and the call at `Log.at` itself was made from a trace on the
+/// legs that execute host traces: it is that call's exit the test is about.
+fn inspectAtTraced(vm: *Vm, mode: TraceMode) anyerror!void {
+    try inspect(vm, mode);
+    if (executing(vm, mode)) testing.expect(Log.at_traced) catch |e| {
+        std.debug.print("leg {s}: the call at {d} was not made from a trace\n", .{ @tagName(mode), Log.at });
+        return e;
+    };
+}
+
+fn expectPoke(expected: []const u8, want: usize, fail: bool) !void {
+    Log.want = want;
+    Log.at = 30;
+    Log.expected = null;
+    Log.fail = fail;
+    defer Log.fail = false;
+    try util.expectProgramTuned(poke_source, expected, .{ .trace_host_calls = true, .setup = &setup, .inspect = &inspectAtTraced });
+}
+
 test "doc 89 §6.17 P1: a callback that writes the caller's window and returns is kept by the exit after the call" {
-    Log.fail = false;
-    try expectRoute(poke_source, "true\t1830\t160\n", 60, 30);
+    try expectPoke("true\t1830\t160\n", 60, false);
 }
 
 test "doc 89 §6.17 P1: a callback that writes the caller's window and then raises leaves its write" {
-    Log.fail = true;
-    defer Log.fail = false;
-    try expectRoute(poke_source, "false\tmain:7: hpoke\t130\n", 30, 30);
+    try expectPoke("false\tmain:7: hpoke\t130\n", 30, true);
 }
 
 test "doc 89 §6.17 P1: a raising host call that is the body's first effect raises once, never replayed" {

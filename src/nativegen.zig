@@ -261,13 +261,15 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
             if (ins.snap != 0) {
                 if (ins.snap > t.exit_snapshots.len) return null;
                 const rec = t.exit_snapshots[ins.snap - 1];
+                // Bounded for a coherent record too: its empty vector is
+                // sliced like any other.
+                if (@as(usize, rec.slots_begin) + rec.slots_len > t.exit_snapshot_slots.len) return null;
                 // Doc 63 §5.2: a coherent record has no vector and belongs to
                 // a host op only.
                 if (rec.coherent) {
                     if (!trace_ir.isHostCoherentOp(ins.op) or rec.slots_len != 0) return null;
                     continue;
                 }
-                if (@as(usize, rec.slots_begin) + rec.slots_len > t.exit_snapshot_slots.len) return null;
                 for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
                     if (ss.ref >= idx) return null; // refs strictly precede the exit
                 }

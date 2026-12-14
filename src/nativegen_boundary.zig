@@ -44,7 +44,7 @@ pub fn flushTag(kind: Kind) u8 {
 /// the slab, or null when it checks none. A write-only slot is never read.
 /// A boxed slot's tag is copied at its terminal, whatever it is. Doc 45 D6:
 /// a snapshot-only dead-window load (`.none`) has no home, no type and no
-/// prologue check — the body never reads it and the exit materializers skip
+/// prologue check — the body never reads it and no exit's restore writes
 /// it (its slab slot stays current).
 pub fn entryTag(s: SlotInfo) ?u8 {
     if (s.class.homeless()) return null;

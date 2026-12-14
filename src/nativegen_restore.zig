@@ -150,11 +150,11 @@ pub fn restoreExit(
 /// The C-ABI preflush the arena's preflush trampoline calls (doc 63 §5.5,
 /// doc 89 §6.17): write entry `ei` of `desc` (a `guard_native`'s, baked by
 /// the body) to the slab, as its exit would, and report nothing: the trace
-/// goes on. `regs` and `spill` are as `restoreExit`'s. A precise trace
-/// sinks no store (`TraceCode.no_sunk_stores`), so the only store the entry
-/// can carry is the parallel move the builder makes of slab-reading rows
-/// that collide; running that here, not through `applyStore`, leaves
-/// `applyStore` with the one caller it is inlined into.
+/// goes on. `regs` and `spill` are as `restoreExit`'s. The entry is rows
+/// only: a precise trace sinks no store (`TraceCode.no_sunk_stores`), and
+/// the builder refuses a page whose preflush entry needs a parallel move
+/// (`preflushKeepsSlabReads`). That also leaves `applyStore` with the one
+/// caller it is inlined into.
 pub fn preflushRecord(
     tags: [*]u8,
     payloads: [*]u64,
@@ -164,13 +164,8 @@ pub fn preflushRecord(
     spill: [*]const u64,
 ) callconv(.c) void {
     const e = desc.exits[ei];
-    const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
-    for (desc.store_refs[e.stores_begin..][0..e.stores_len]) |si| {
-        const st = desc.stores[si];
-        std.debug.assert(st.op == .slab_moves);
-        slabMoves(env, desc.rows[st.srcs[0].aux..][0..st.srcs[1].aux]);
-    }
-    applyRows(e, env);
+    std.debug.assert(e.stores_len == 0);
+    applyRows(e, .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill });
 }
 
 /// One entry's rows, in order.
@@ -257,6 +252,43 @@ fn readsSlab(s: RestoreSrc) bool {
     return s.place == .copy or s.place == .payload;
 }
 
+/// Doc 89 §6.17: whether the entries flagged in `preflush` (a host call's
+/// `guard_native` entries, written to the slab while the trace runs on)
+/// leave every slab-reading row of the descriptor reading what the body
+/// left. A row reads the slab for a value no home holds, which is sound
+/// only while nothing has written that slot since entry; an exit ends the
+/// run, a preflush does not. So no row of `rows` (the entries' own and the
+/// parallel moves') may read a slot a preflush entry writes, and a
+/// preflush entry carries no store (a parallel move reads what it writes).
+/// Otherwise the second firing of the preflush, or an exit after it, would
+/// read the preflushed value for the entry one.
+pub fn preflushKeepsSlabReads(
+    gpa: std.mem.Allocator,
+    exits: []const RestoreExit,
+    preflush: []const bool,
+    rows: []const RestoreRow,
+) std.mem.Allocator.Error!bool {
+    var slots: u32 = 0;
+    var any = false;
+    for (exits, preflush) |e, pre| {
+        if (!pre) continue;
+        any = true;
+        if (e.stores_len != 0) return false;
+        for (rows[e.rows_begin..][0..e.rows_len]) |w| slots = @max(slots, w.slot + 1);
+    }
+    if (!any or slots == 0) return true;
+    var written = try std.DynamicBitSetUnmanaged.initEmpty(gpa, slots);
+    defer written.deinit(gpa);
+    for (exits, preflush) |e, pre| {
+        if (!pre) continue;
+        for (rows[e.rows_begin..][0..e.rows_len]) |w| written.set(w.slot);
+    }
+    for (rows) |r| {
+        if (readsSlab(r.src) and r.src.aux < slots and written.isSet(r.src.aux)) return false;
+    }
+    return true;
+}
+
 const Builder = struct {
     gpa: std.mem.Allocator,
     t: *const Trace,
@@ -334,7 +366,11 @@ const Builder = struct {
             if (!committedExit(t, self.kinds, self.alloc, gi)) continue;
             if (!try self.addExit(gi)) return false;
         }
-        return true;
+        if (t.host_sites.len == 0) return true;
+        const preflush = try self.gpa.alloc(bool, self.exits.items.len);
+        defer self.gpa.free(preflush);
+        for (self.exits.items, preflush) |e, *pre| pre.* = t.instrs[e.exit_instr].op == .guard_native;
+        return preflushKeepsSlabReads(self.gpa, self.exits.items, preflush, self.rows.items);
     }
 
     /// The carried writes the ordinary deopt flush performs

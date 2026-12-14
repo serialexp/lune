@@ -1153,7 +1153,7 @@ pub const IrInstr = struct {
     /// Doc 56 §4.2: the BOUNDARY ORDINAL of the guest bytecode whose
     /// recording emitted this instruction — a monotonic count of bytecodes
     /// on the recorded path, one-based (0 = none: the entry prologue, a
-    /// deserialized trace, a precise trace, or an ordinal overflow). Sunk
+    /// deserialized trace, or an ordinal overflow). Sunk
     /// stores carry the ordinal of the bytecode that DEFERRED them (stamped
     /// at `finalize`), so "which sunk stores precede this guard" is
     /// `store.ord < guard.ord` in one coordinate space that survives

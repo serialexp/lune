@@ -149,35 +149,37 @@ test "restoreExit runs an exit's slab moves as one parallel move" {
     try testing.expectEqualSlices(u64, &.{ 22, 1, 1, 9 }, &payloads);
 }
 
-test "doc 89 §6.17 P1: preflushRecord runs an entry's slab moves before its rows" {
-    // The record swaps slots 0 and 1, both values the body left in the
-    // slab, and writes slot 2 from a register.
-    var tags = [_]u8{ layout.TAG_BOOL, layout.TAG_INT, layout.TAG_NIL };
-    var payloads = [_]u64{ 1, 22, 0 };
-    var regs = zeroRegs();
-    regs.r12 = 9;
+test "doc 89 §6.17 P1: a page is refused when a preflush writes a slot some row reads from the slab" {
+    const gpa = testing.allocator;
+    const reg: artifact.RestoreSrc = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 12 };
+    // Entry 0 is a preflush writing slots 2 (a copy of slot 0) and 3;
+    // entry 1 is an exit reading slot 1 from the slab.
     var rows = [_]RestoreRow{
-        .{ .slot = 0, .src = .{ .place = .copy, .aux = 1 } },
-        .{ .slot = 1, .src = .{ .place = .copy, .aux = 0 } },
-        .{ .slot = 2, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 12 } },
+        .{ .slot = 2, .src = .{ .place = .copy, .aux = 0 } },
+        .{ .slot = 3, .src = reg },
+        .{ .slot = 4, .src = .{ .place = .payload, .tag = layout.TAG_INT, .aux = 1 } },
     };
-    var stores = [_]RestoreStore{.{ .op = .slab_moves, .srcs = .{
-        .{ .place = .konst, .aux = 0 },
-        .{ .place = .konst, .aux = 2 },
-        .{ .place = .konst, .aux = 0 },
-        .{ .place = .konst, .aux = 0 },
-    } }};
-    var store_refs = [_]u32{0};
-    var exits = [_]RestoreExit{.{ .exit_instr = 4, .snap = 1, .rows_begin = 2, .rows_len = 1, .stores_begin = 0, .stores_len = 1 }};
-    var fired = [_]u64{0};
-    var scratch_tags: [2]u8 = undefined;
-    var scratch_payloads: [2]u64 = undefined;
-    const desc: ExitRestoreDesc = .{ .exits = &exits, .rows = &rows, .store_refs = &store_refs, .stores = &stores, .fired = &fired, .scratch_tags = &scratch_tags, .scratch_payloads = &scratch_payloads };
-    const spill = [_]u64{0};
-    restore.preflushRecord(&tags, &payloads, &desc, 0, &regs, &spill);
-    try testing.expectEqualSlices(u8, &.{ layout.TAG_INT, layout.TAG_BOOL, layout.TAG_INT }, &tags);
-    try testing.expectEqualSlices(u64, &.{ 22, 1, 9 }, &payloads);
-    try testing.expectEqualSlices(u64, &.{0}, &fired);
+    var exits = [_]RestoreExit{
+        .{ .exit_instr = 4, .snap = 1, .rows_begin = 0, .rows_len = 2, .stores_begin = 0, .stores_len = 0 },
+        .{ .exit_instr = 7, .snap = 2, .rows_begin = 2, .rows_len = 1, .stores_begin = 0, .stores_len = 0 },
+    };
+    const preflush = [_]bool{ true, false };
+    // No slab-reading row reads slot 2 or 3.
+    try testing.expect(try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
+    // With no preflush entry anything goes.
+    rows[2].src.aux = 3;
+    try testing.expect(try restore.preflushKeepsSlabReads(gpa, &exits, &.{ false, false }, &rows));
+    // The later exit reads slot 3, which the preflush wrote from a register.
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
+    rows[2].src.aux = 1;
+    // The preflush itself reads a slot it writes: its second firing would
+    // copy the first one's value.
+    rows[0].src.aux = 3;
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
+    rows[0].src.aux = 0;
+    // A preflush entry that needed a parallel move.
+    exits[0].stores_len = 1;
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
 }
 
 test "restoreExit applies a cell store before its rows, tag and payload only" {

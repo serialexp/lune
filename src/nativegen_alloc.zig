@@ -1595,8 +1595,8 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     }
     // Resolve slot_load refs to their slot home. A `.none` (snapshot-only)
     // slot has no home — its loc stays the value-less placeholder, and every
-    // consumer (there are none in the body; exit materializers skip it) must
-    // never read it.
+    // consumer (there are none in the body; no exit's restore writes it)
+    // must never read it.
     for (t.instrs, 0..) |ins, i| {
         if (ins.op != .slot_load) continue;
         const s = slots.items[@intCast(slot_id_of_ref[i])];
