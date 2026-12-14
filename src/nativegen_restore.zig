@@ -254,19 +254,29 @@ fn readsSlab(s: RestoreSrc) bool {
 
 /// Doc 89 §6.17: whether the entries flagged in `preflush` (a host call's
 /// `guard_native` entries, written to the slab while the trace runs on)
-/// leave every slab-reading row of the descriptor reading what the body
-/// left. A row reads the slab for a value no home holds, which is sound
-/// only while nothing has written that slot since entry; an exit ends the
-/// run, a preflush does not. So no row of `rows` (the entries' own and the
-/// parallel moves') may read a slot a preflush entry writes, and a
-/// preflush entry carries no store (a parallel move reads what it writes).
-/// Otherwise the second firing of the preflush, or an exit after it, would
-/// read the preflushed value for the entry one.
+/// leave every later read of the slab reading what the body left. A value
+/// no home holds is read from its slab slot, which is sound only while
+/// nothing has written that slot since entry; an exit ends the run, a
+/// preflush does not, so its second firing, or an exit after it, would
+/// read the preflushed value for the entry one. Refused, then:
+///   - a row of `rows` (the entries' own and the parallel moves') that
+///     reads a slot a preflush entry writes;
+///   - a preflush entry with a store (a parallel move reads what it
+///     writes);
+///   - a preflush entry that writes one of `untouched`, the slots the page
+///     treats as never written (the allocator's invariant class: a record
+///     naming one from its own load is skipped, on that ground);
+///   - any sunk store in `stores`, whose operands may read the slab
+///     (a host trace is precise and sinks none).
+/// A slot the trace does write is carried and read from its home, so no
+/// recorded host trace is refused.
 pub fn preflushKeepsSlabReads(
     gpa: std.mem.Allocator,
     exits: []const RestoreExit,
     preflush: []const bool,
     rows: []const RestoreRow,
+    stores: []const RestoreStore,
+    untouched: []const u16,
 ) std.mem.Allocator.Error!bool {
     var slots: u32 = 0;
     var any = false;
@@ -276,7 +286,9 @@ pub fn preflushKeepsSlabReads(
         if (e.stores_len != 0) return false;
         for (rows[e.rows_begin..][0..e.rows_len]) |w| slots = @max(slots, w.slot + 1);
     }
-    if (!any or slots == 0) return true;
+    if (!any) return true;
+    for (stores) |st| if (st.op != .slab_moves) return false;
+    if (slots == 0) return true;
     var written = try std.DynamicBitSetUnmanaged.initEmpty(gpa, slots);
     defer written.deinit(gpa);
     for (exits, preflush) |e, pre| {
@@ -285,6 +297,9 @@ pub fn preflushKeepsSlabReads(
     }
     for (rows) |r| {
         if (readsSlab(r.src) and r.src.aux < slots and written.isSet(r.src.aux)) return false;
+    }
+    for (untouched) |slot| {
+        if (slot < slots and written.isSet(slot)) return false;
     }
     return true;
 }
@@ -367,10 +382,16 @@ const Builder = struct {
             if (!try self.addExit(gi)) return false;
         }
         if (t.host_sites.len == 0) return true;
+        // The body calls the preflush with each `guard_native`'s entry.
         const preflush = try self.gpa.alloc(bool, self.exits.items.len);
         defer self.gpa.free(preflush);
         for (self.exits.items, preflush) |e, *pre| pre.* = t.instrs[e.exit_instr].op == .guard_native;
-        return preflushKeepsSlabReads(self.gpa, self.exits.items, preflush, self.rows.items);
+        var untouched: std.ArrayListUnmanaged(u16) = .empty;
+        defer untouched.deinit(self.gpa);
+        for (self.alloc.slots) |s| {
+            if (s.class == .invariant) try untouched.append(self.gpa, s.slot);
+        }
+        return preflushKeepsSlabReads(self.gpa, self.exits.items, preflush, self.rows.items, self.stores.items, untouched.items);
     }
 
     /// The carried writes the ordinary deopt flush performs

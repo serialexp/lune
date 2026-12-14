@@ -13,6 +13,18 @@ tracing gets its switch: a host-call-heavy row on the board, and if the
 call shows, save only the registers the record's rows read, or go back
 to inline stores for short records.
 
+## No hand-built host run compiles natively in the unit tests (noted 2026-12-14)
+
+Doc 89 round 23 left two Low test gaps for want of one fixture: that
+`nativegen_restore.Builder.run` applies `preflushKeepsSlabReads` (the
+function itself is unit-tested; a mutation that ignores its verdict
+passes the suite, since no recorded trace has the shape), and that
+native admission refuses a coherent record whose `slots_begin` is out
+of range (`validateSparse` is tested; admission's own bound is not).
+`trace_finalize_test`'s `hostScratch` is refused by the compiler (no
+`.loop` tail) and fails `assertWellFormed` with one. Build a host-run
+fixture that finalizes and compiles, then add both tests.
+
 ## An ordinary loop copying an untyped invariant local never compiles (noted 2026-12-14)
 
 Found by the Claude reviewer of doc 89 round 23, older than that commit:

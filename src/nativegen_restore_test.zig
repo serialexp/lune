@@ -164,22 +164,29 @@ test "doc 89 §6.17 P1: a page is refused when a preflush writes a slot some row
         .{ .exit_instr = 7, .snap = 2, .rows_begin = 2, .rows_len = 1, .stores_begin = 0, .stores_len = 0 },
     };
     const preflush = [_]bool{ true, false };
-    // No slab-reading row reads slot 2 or 3.
-    try testing.expect(try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
+    const moves = [_]RestoreStore{.{ .op = .slab_moves, .srcs = @splat(.{ .place = .konst, .aux = 0 }) }};
+    const cell = [_]RestoreStore{.{ .op = .cell, .srcs = @splat(.{ .place = .konst, .aux = 0 }) }};
+    // No slab-reading row reads slot 2 or 3, slots 0 and 1 are untouched,
+    // and another exit's parallel move is no sunk store.
+    try testing.expect(try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows, &moves, &.{ 0, 1, 9 }));
     // With no preflush entry anything goes.
     rows[2].src.aux = 3;
-    try testing.expect(try restore.preflushKeepsSlabReads(gpa, &exits, &.{ false, false }, &rows));
+    try testing.expect(try restore.preflushKeepsSlabReads(gpa, &exits, &.{ false, false }, &rows, &cell, &.{3}));
     // The later exit reads slot 3, which the preflush wrote from a register.
-    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows, &.{}, &.{}));
     rows[2].src.aux = 1;
     // The preflush itself reads a slot it writes: its second firing would
     // copy the first one's value.
     rows[0].src.aux = 3;
-    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows, &.{}, &.{}));
     rows[0].src.aux = 0;
+    // The preflush writes a slot the page treats as never written.
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows, &.{}, &.{ 0, 3 }));
+    // A sunk store on a page with a preflush.
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows, &cell, &.{}));
     // A preflush entry that needed a parallel move.
     exits[0].stores_len = 1;
-    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows));
+    try testing.expect(!try restore.preflushKeepsSlabReads(gpa, &exits, &preflush, &rows, &moves, &.{}));
 }
 
 test "restoreExit applies a cell store before its rows, tag and payload only" {

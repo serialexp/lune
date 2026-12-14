@@ -1105,6 +1105,10 @@ its old contract, so no trace ever mixes the two.
   Not measured: the host preflush as a call instead of inline stores
   (`trace_host_calls` is off by default and no board row or probe runs
   a traced host call; its tests pass on both tiers).
+  From review round 23: a preflush is not an exit, so the restore
+  builder refuses a page where a preflush entry writes a slot that is
+  read from the slab afterwards (`preflushKeepsSlabReads`; no recorded
+  host trace has the shape).
   Tests, against §6.17's P1 list. Records: a record-less body exit site
   refused (`trace_finalize_test`); a coherent record validating only
   with an empty vector (`trace_snapshot`) and round-tripping
@@ -5637,7 +5641,7 @@ six more host-path tests of its own on every leg).
 
 | Id | Sev | Finding | Disposition |
 |----|-----|---------|-------------|
-| 1 | Medium (both) | `preflushRecord` asserted an entry has no store, but the builder turns colliding slab-reading rows of any record into a `slab_moves` store: in ReleaseFast those slots would not be flushed before the call. Neither reviewer nor I could record a host trace with the collision (a head trace with a host call does not form; a loop's slots are homed) | Fixed: `preflushRecord` runs the entry's slab moves, then its rows, without going through `applyStore`. Unit test |
+| 1 | Medium (both) | `preflushRecord` asserted an entry has no store, but the builder turns colliding slab-reading rows of any record into a `slab_moves` store: in ReleaseFast those slots would not be flushed before the call. Neither reviewer nor I could record a host trace with the collision (a head trace with a host call does not form; a loop's slots are homed) | Fixed: `preflushRecord` runs the entry's slab moves, then its rows, without going through `applyStore`. Unit test. Superseded in the confirmation below: such a page is refused |
 | 2 | Medium (Codex) | `validateSparse` did not bound a coherent record's `slots_begin`, which consumers slice | Fixed, tested |
 | 3 | Medium (Codex) | Safe builds still scanned the rest of the body on every tier-1a preflush, in an assertion | The assertion is gone: `no_sunk_stores` is finalize's own count of the deferred stores, so it restated the definition |
 | 4 | Medium (Codex) | The callback-error test wrote host scratch, not the window | Replaced: the host calls a guest closure that writes a local of the calling frame, then returns (the exit after the call must keep the write) or raises |
@@ -5672,3 +5676,23 @@ from both:
   window at the back-edge, so that test is about the native preflush
   (Claude). More stale comments fixed (`IrInstr.ord`, two "exit
   materializers").
+
+Second confirmation (9d1bc2d). Claude: **APPROVE** (ten more loop
+shapes built to make a preflush write a slot whose entry value is
+needed later all kept their pages and their results; the preflush set
+is exactly the entries the body passes). Codex: CHANGES REQUESTED, two
+test items. Taken:
+- The rule covered slab reads that are rows; two reads have no row
+  (Claude, latent): a slot the page treats as never written (the
+  allocator's invariant class, which a record naming it from its own
+  load skips) and a sunk store's operands. `preflushKeepsSlabReads`
+  refuses a preflush that writes such a slot and any sunk store on a
+  page with a preflush. Unit-tested; neither is reachable from a
+  recorded trace.
+- The callback tests assert the mutating call was made from machine
+  code on the native leg and from tier 1a on the others (Codex).
+Not built, and in TODO.md: a test that `Builder.run` applies the rule
+(Claude) and a direct native-compile test of the coherent-offset bound
+(Codex). Both need a hand-built host run that finalizes and compiles;
+the one fixture there is (`trace_finalize_test`'s) is refused by the
+compiler, and fails `assertWellFormed` once it is given a `.loop` tail.

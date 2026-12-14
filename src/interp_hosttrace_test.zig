@@ -41,8 +41,12 @@ const Log = struct {
     /// retirements waiting on the deferred queue after its collections, and
     /// whether the trace it was called from (if any) had been doomed.
     var at_recording: bool = false;
-    /// Whether the misbehaving call was made from a trace.
+    /// Whether the misbehaving call was made from a trace, and from
+    /// machine code (the native shim counted it before calling).
     var at_traced: bool = false;
+    var at_native: bool = false;
+    /// `native_host_calls` as the previous host call saw it.
+    var seen_native: u64 = 0;
     var deferred_seen: usize = 0;
     var doomed_suspended: bool = false;
     /// `hcount()` snapshots: how many cached traces had host sites.
@@ -54,6 +58,8 @@ const Log = struct {
         traced = 0;
         at_recording = false;
         at_traced = false;
+        at_native = false;
+        seen_native = 0;
         deferred_seen = 0;
         doomed_suspended = false;
         ncounts = 0;
@@ -71,6 +77,11 @@ const Log = struct {
         args[len] = x;
         len += 1;
         if (vm.trace.suspended_trace != null) traced += 1;
+        if (x == at) {
+            at_traced = vm.trace.suspended_trace != null;
+            at_native = vm.trace.native_host_calls > seen_native;
+        }
+        seen_native = vm.trace.native_host_calls;
     }
 };
 
@@ -170,7 +181,6 @@ const Hosts = struct {
         const x = try arg(args);
         Log.note(vm, x);
         if (x == Log.at) {
-            Log.at_traced = vm.trace.suspended_trace != null;
             const poke = vm.globals.get(try vm.heap.internValue("poke"));
             var none: [0]Value = undefined;
             _ = try vm.callValue(poke, &.{}, &none);
@@ -685,8 +695,10 @@ const poke_source: [:0]const u8 =
 /// legs that execute host traces: it is that call's exit the test is about.
 fn inspectAtTraced(vm: *Vm, mode: TraceMode) anyerror!void {
     try inspect(vm, mode);
-    if (executing(vm, mode)) testing.expect(Log.at_traced) catch |e| {
-        std.debug.print("leg {s}: the call at {d} was not made from a trace\n", .{ @tagName(mode), Log.at });
+    if (!executing(vm, mode)) return;
+    const native = mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux;
+    testing.expect(Log.at_traced and Log.at_native == native) catch |e| {
+        std.debug.print("leg {s}: the call at {d} was made from a trace: {}, from machine code: {}\n", .{ @tagName(mode), Log.at, Log.at_traced, Log.at_native });
         return e;
     };
 }
