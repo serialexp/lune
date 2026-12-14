@@ -135,7 +135,7 @@ const Fixture = struct {
     /// Whether the trace cache holds a precise trace with `sites` host sites.
     fn hasHostTrace(self: *Fixture, sites: usize) bool {
         for (self.box.vm.trace.registry.cache.items) |t| {
-            if (t.code.deopt_mode == .precise and t.code.host_sites.len == sites) return true;
+            if (t.code.inline_effects and t.code.host_sites.len == sites) return true;
         }
         return false;
     }
@@ -143,7 +143,7 @@ const Fixture = struct {
     /// Whether some precise trace with a host site compiled to native code.
     fn hasNativeHostTrace(self: *Fixture) bool {
         for (self.box.vm.trace.registry.cache.items) |t| {
-            if (t.code.deopt_mode == .precise and t.code.host_sites.len > 0 and t.native == .compiled) return true;
+            if (t.code.inline_effects and t.code.host_sites.len > 0 and t.native == .compiled) return true;
         }
         return false;
     }

@@ -45,26 +45,8 @@ pub const ExitReason = enum(u32) {
     /// moves to the next candidate (the native analogue of `seedTraceInputs`
     /// returning null). No guard identity, zero local progress, no strike.
     seed_capacity_decline = 3,
-    /// Doc 45 D6: a guard/arith failure in a PRECISE trace (`deopt_mode ==
-    /// .precise`) whose failing IR op carries a nonzero per-bytecode snapshot.
-    /// The executor has ALREADY materialized the snapshot into the guest
-    /// registers before returning; `snapshot_id` names the one-based record
-    /// whose `resume_pc` tier-0 must resume at. Never chainable, never a
-    /// side-trace want, never an entry-replay fallback — the dispatcher
-    /// validates and resumes, nothing else. (A precise trace's PROLOGUE
-    /// failure — `IrInstr.snap == 0`, iteration-entry coherent — stays
-    /// `.normal`: the ordinary entry contract applies.)
-    precise_resume = 4,
-    /// Doc 45 D5/D6: a runtime error (OOM/type) raised by a precise trace's
-    /// effect helper (`table_runtime.tnew` today). The executor has ALREADY
-    /// materialized the failing op's snapshot into the guest registers
-    /// (pre-instruction state); `snapshot_id` names it and `runtime_error`
-    /// carries the shim's `table_runtime.Status` ordinal. The dispatcher
-    /// parks the ACTUAL error at the snapshot's `resume_pc` — the partial
-    /// heap of the iteration's earlier effects is preserved (D5), the
-    /// operation is never retried (execute-once), and no strike/receipt/
-    /// chain/side-trace accounting runs (the error is about to unwind).
-    precise_error = 5,
+    // 4 and 5 were doc 45's `precise_resume` and `precise_error`, retired by
+    // doc 89 §6.17 P2 (`committed` and `raise`) and not reused.
     /// Doc 56 §4.1/§4.4 (Phase 3 tier-1a, Phase 4 native): an ORDINARY
     /// trace's guard failed at an exit that is wanted or attached
     /// (`TraceRecord.exit_side`; natively, a published exit adapter), and the
@@ -75,16 +57,31 @@ pub const ExitReason = enum(u32) {
     /// the anchor. The dispatcher resumes (or chains) at `P` and never
     /// re-runs the iteration from the anchor.
     exit_side = 6,
-    /// Doc 89 D3 (Phase 1 tier-1a): a COMMITTED trace (`deopt_mode ==
-    /// .committed`) failed a guard whose record has done work beyond the
-    /// iteration start (`exitWork > 0`). The executor has ALREADY applied the
-    /// exit's sunk stores and written the record's slots, so the guest
-    /// registers are the tier-0 state at the record's `resume_pc` P;
-    /// `snapshot_id` names the one-based record in `exit_snapshots`. The
-    /// dispatcher resumes tier-0 at P and never re-runs the iteration from
-    /// the anchor. A committed exit with no work past the iteration start is
-    /// exactly an entry-replay exit and stays `.normal`.
+    /// Doc 89 D3: a COMMITTED trace (`deopt_mode == .committed`) failed a
+    /// guard that restores its record (`exit_attach.exitRestoresRecord`: on
+    /// an ordinary trace one whose record has done work beyond the iteration
+    /// start, `exitWork > 0`; on an `inline_effects` one, any exit that
+    /// names a record). The executor has ALREADY applied the exit's sunk
+    /// stores and written the record's slots, so the guest registers are the
+    /// tier-0 state at the record's `resume_pc` P; `snapshot_id` names the
+    /// one-based record in `exit_snapshots`. The dispatcher resumes tier-0
+    /// at P and never re-runs the iteration from the anchor. A committed
+    /// exit that restores no record is exactly an entry-replay exit and
+    /// stays `.normal`.
     committed = 7,
+    /// Doc 45 D5/D6, doc 89 §6.17 P2: a runtime error (OOM/type) raised by
+    /// an `inline_effects` trace's effect helper (`table_runtime.tnew`, an
+    /// allocating string helper, a host call). The executor has ALREADY
+    /// restored the failing op's record (pre-instruction state);
+    /// `snapshot_id` names it and `runtime_error` carries the shim's
+    /// `table_runtime.Status` ordinal, nonzero. The dispatcher parks the
+    /// ACTUAL error at the record's `resume_pc`: the partial heap of the
+    /// iteration's earlier effects is preserved (D5), the operation is
+    /// never retried (execute-once), and no strike/receipt/chain/side-trace
+    /// accounting runs (the error is about to unwind). `runtime_error`
+    /// alone never tells a raise from a resume, so it is a reason of its
+    /// own.
+    raise = 8,
 };
 
 /// 2.3c-2a (doc 17): capacity of the per-transition native ledger carried in
@@ -150,15 +147,14 @@ pub const ExecResult = struct {
     /// the native chained path (`driveChain`, `tier == .native_only`).
     exit_reason: ExitReason = .normal,
     /// Doc 45 D6: one-based index into `TraceCode.exit_snapshots` selecting the
-    /// snapshot the executor materialized for a `.precise_resume` exit; the
-    /// dispatcher resumes tier-0 at that record's `resume_pc`. 0 (defaulted,
-    /// construction sites untouched) everywhere else — legacy exits, precise
-    /// prologue failures, terminals. Tier-1a fills it at its shared exit
-    /// point; the native exit stubs will bake it when the native precise
-    /// executor lands (doc 45 D6, outstanding).
+    /// record the executor restored for a `.committed` or `.raise` exit; the
+    /// dispatcher resumes tier-0 (or parks the error) at that record's
+    /// `resume_pc`. 0 (defaulted, construction sites untouched) everywhere
+    /// else — entry-replay exits, prologue failures, terminals. Tier-1a
+    /// fills it at its shared exit point; natively the restore stamps it.
     snapshot_id: u32 = 0,
     /// Doc 45 D5: the `table_runtime.Status` ordinal of the effect-shim
-    /// failure behind a `.precise_error` exit (nonzero there, 0 everywhere
+    /// failure behind a `.raise` exit (nonzero there, 0 everywhere
     /// else). Kept as the raw C-ABI status — the dispatcher owns the
     /// status→`Error` mapping — so the future native exit stub can bake the
     /// shim's return register verbatim.
@@ -290,16 +286,8 @@ pub const LedgerKind = enum(u32) {
     /// A continuation page committed a native self-call push and dispatched
     /// through its `.call_head` link into the proto's head page.
     call_push = 9,
-    /// Doc 45 D6: a precise trace's guard failed — the generic restore
-    /// (doc 89 §6.17 P1) wrote the guard's record and the body exits
-    /// `.precise_resume` with the one-based `snapshot_id` stamped. Always terminal — a precise exit is never a
-    /// chain source (no slot indirection, no patch window).
-    precise_deopt = 10,
-    /// Doc 45 D6: a precise trace's allocating callout FAILED (nonzero
-    /// `table_runtime.Status`) — snapshot restored, `runtime_error` stamped,
-    /// body exits `.precise_error`. Always terminal; the dispatcher parks the
-    /// mapped error at the snapshot's `resume_pc` without re-execution.
-    precise_error = 11,
+    // 10 and 11 were doc 45's `precise_deopt` and `precise_error`, retired
+    // by doc 89 §6.17 P2 (`committed` and `raise`) and not reused.
     /// Doc 56 Phase 4: a native exit adapter materialized the tier-0 state at
     /// the exit's resume pc `P` (`reason = .exit_side`): the earlier
     /// bytecodes' sunk stores, the carried homes and the exit snapshot. The
@@ -316,14 +304,19 @@ pub const LedgerKind = enum(u32) {
     /// reason `.normal`). Always terminal and never a chain source: the stub
     /// returns to `shared_exit`, never through a slot.
     interrupt = 13,
-    /// Doc 89 §6.2 (Phase 2): a committed trace's exit with work past the
-    /// iteration start (`exitWork > 0`). `restoreExit` applied the exit's
+    /// Doc 89 §6.2: a committed trace's exit that restores its record
+    /// (`exit_attach.exitRestoresRecord`). `restoreExit` applied the exit's
     /// sunk stores and wrote its record, so the slab is the tier-0 state at
     /// the record's resume pc, mid-iteration (`reason = .committed`,
-    /// `snapshot_id` = the record). Always terminal in Phase 2: a committed
-    /// page takes no arm that enters at an anchor, and nothing chains into
-    /// one until Phase 4.
+    /// `snapshot_id` = the record). Terminal: the tail leaves through
+    /// `shared_exit`. An `inline_effects` page's row is only ever the single
+    /// row of a direct entry (nothing chains into such a page).
     committed = 14,
+    /// Doc 45 D6, doc 89 §6.17 P2: an `inline_effects` page's callout FAILED
+    /// (nonzero status): the record is restored, `runtime_error` stamped,
+    /// and the body exits `.raise`. Always terminal; the dispatcher parks
+    /// the mapped error at the record's `resume_pc` without re-execution.
+    raise = 15,
 
     /// Whether a row of this kind proves the burst COMMITTED guest work at
     /// that exit, independent of the `cum` back-edge counter. `cum` counts
@@ -333,7 +326,7 @@ pub const LedgerKind = enum(u32) {
     /// the guest while leaving `cum` flat. Zero-progress detectors must
     /// count these rows as progress (doc 55 §1). Conservative: a kind that
     /// commits nothing (`.deopt` re-runs its iteration in tier 0; the
-    /// declines run no body) or only commits partially (`.precise_*`) is
+    /// declines run no body) or ends in an error (`.raise`) is
     /// NOT proof. A `.deopt` row proves progress on its own only through
     /// `cum`; the detector still credits a later committing row in its suffix.
     pub fn commitsGuestWork(self: LedgerKind) bool {
@@ -353,8 +346,7 @@ pub const LedgerKind = enum(u32) {
             .prologue_fail,
             .seed_hash_decline,
             .seed_capacity_decline,
-            .precise_deopt,
-            .precise_error,
+            .raise,
             // The laps it ends are already in `cum`; the exit itself commits
             // nothing further.
             .interrupt,
@@ -427,10 +419,9 @@ test "execution contract wire ordinals and capacity" {
     try std.testing.expectEqual(@as(u32, 1), @intFromEnum(ExitReason.prologue_fail));
     try std.testing.expectEqual(@as(u32, 2), @intFromEnum(ExitReason.seed_hash_decline));
     try std.testing.expectEqual(@as(u32, 3), @intFromEnum(ExitReason.seed_capacity_decline));
-    try std.testing.expectEqual(@as(u32, 4), @intFromEnum(ExitReason.precise_resume));
-    try std.testing.expectEqual(@as(u32, 5), @intFromEnum(ExitReason.precise_error));
     try std.testing.expectEqual(@as(u32, 6), @intFromEnum(ExitReason.exit_side));
     try std.testing.expectEqual(@as(u32, 7), @intFromEnum(ExitReason.committed));
+    try std.testing.expectEqual(@as(u32, 8), @intFromEnum(ExitReason.raise));
     try std.testing.expectEqual(@as(u32, 0), @intFromEnum(LedgerKind.link_terminal));
     try std.testing.expectEqual(@as(u32, 1), @intFromEnum(LedgerKind.loop_done_linked));
     try std.testing.expectEqual(@as(u32, 2), @intFromEnum(LedgerKind.deopt));
@@ -441,10 +432,10 @@ test "execution contract wire ordinals and capacity" {
     try std.testing.expectEqual(@as(u32, 7), @intFromEnum(LedgerKind.head_terminal));
     try std.testing.expectEqual(@as(u32, 8), @intFromEnum(LedgerKind.ret_pop));
     try std.testing.expectEqual(@as(u32, 9), @intFromEnum(LedgerKind.call_push));
-    try std.testing.expectEqual(@as(u32, 10), @intFromEnum(LedgerKind.precise_deopt));
-    try std.testing.expectEqual(@as(u32, 11), @intFromEnum(LedgerKind.precise_error));
     try std.testing.expectEqual(@as(u32, 12), @intFromEnum(LedgerKind.exit_side));
     try std.testing.expectEqual(@as(u32, 13), @intFromEnum(LedgerKind.interrupt));
+    try std.testing.expectEqual(@as(u32, 14), @intFromEnum(LedgerKind.committed));
+    try std.testing.expectEqual(@as(u32, 15), @intFromEnum(LedgerKind.raise));
     try std.testing.expectEqual(@as(u32, 0), @intFromEnum(LedgerOutcome.normal));
     try std.testing.expectEqual(@as(u32, 1), @intFromEnum(LedgerOutcome.yielded));
     try std.testing.expectEqual(@as(usize, 32), LEDGER_CAP);

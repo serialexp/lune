@@ -58,7 +58,7 @@ pub fn toError(status: Status) error{ OutOfMemory, TypeError, LuaError, StackOve
 /// register it with the heap. EXACTLY one `Heap.newTable` call: on success
 /// one GC object is linked and `next_obj_id` advances once; on OOM nothing
 /// is linked, nothing advances, and NO collection or retry happens here —
-/// the executor exits `.precise_error` and tier-0 propagates the uncatchable
+/// the executor exits `.raise` and tier-0 propagates the uncatchable
 /// OOM (D5: partial heap preserved, no rollback). GC headroom is the
 /// caller's problem: `guard_gc` (aux = the trace's alloc bound) already
 /// proved the budget at the loop head, so this shim never collects.
@@ -150,8 +150,8 @@ pub noinline fn tclone(heap: *Heap, src_hdr: *object.GcHeader, out: **table.Tabl
 /// Tri-state C-ABI status for precise table mutators (`tinsert`/`tremove`/
 /// `tmove`/`tsort`):
 /// - `0x000` = `.ok` (mutation succeeded)
-/// - `0x001` = `.out_of_memory` (hard OOM → `.precise_error`, never retried)
-/// - `0x100` = `.decline` (pre-mutation validation failed → `.precise_resume`,
+/// - `0x001` = `.out_of_memory` (hard OOM → `.raise`, never retried)
+/// - `0x100` = `.decline` (pre-mutation validation failed → `.committed`,
 ///   zero mutation performed; low byte is 0 so native `test ecx, ecx; movzx
 ///   rcx, cl; jnz exit` maps `.decline` → `runtime_error = 0` and `.out_of_memory`
 ///   → `runtime_error = 1` in 3 instructions).

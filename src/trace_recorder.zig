@@ -2134,7 +2134,7 @@ pub const RecordingSession = struct {
             // Doc 45 D3 (increment 5): the precise retry records `tnew` —
             // routed through `emitAlloc` so the body's `guard_gc` bound
             // covers its object ID, and snapshot-stamped like every precise
-            // body op so an OOM exits `.precise_error` at exactly this
+            // body op so an OOM exits `.raise` at exactly this
             // bytecode (finalize rejects a snap-less `tnew`,
             // `requiresPreciseSnapshot`). The produced ref IS the fresh
             // table of the current iteration; no operands, never reused.
@@ -6312,7 +6312,7 @@ pub const RecordingSession = struct {
             return;
         }
         // Precise roots cannot participate in continuation-linking (`trace_link`
-        // excludes `deopt_mode == .precise`), so a short strictly-inner `for`
+        // excludes `inline_effects` traces), so a short strictly-inner `for`
         // (`pc > anchor.pc`) inside a precise root unrolls inline, bounded by
         // `loopunroll` — exact same path as `inline_depth > 0`. Never re-enter
         // our own anchor (`pc == anchor.pc`) or an outer loop (`pc < anchor.pc`).
@@ -6688,8 +6688,8 @@ pub const RecordingSession = struct {
         if (self.kind == .root or self.kind == .head) {
             // innerloopleft: an inner that PROVED it cannot root (LLEAVE budget
             // exhausted) can only ever be unrolled — no evidence overrides this.
-            // Precise roots likewise cannot link to inner roots (`deopt_mode ==
-            // .precise`), so they unroll short inner while/repeat loops inline,
+            // Precise roots likewise cannot link to inner roots (their traces
+            // have `inline_effects`), so they unroll short inner while/repeat loops inline,
             // bounded by `loopunroll`.
             if (self.context.unroll_while or (self.precise and self.kind == .root and target > self.anchor.pc)) {
                 if (self.context.unroll_while) self.unrolled_while = true;

@@ -153,11 +153,12 @@ test "facts: an unhoisted for_nov guard is no entry fact, so no exit carries it"
     try testing.expect(!slab_facts.proves(wb, &.{Fact.novSlots(1, 0)}));
 }
 
-test "facts: a precise page keeps its entry facts and has no exit lists" {
+test "facts: an inline-effects page keeps its entry facts and has no exit lists" {
     var t = oneshotTrace();
     var an = try Analyzed.init(&t);
     defer an.deinit();
-    t.deopt_mode = .precise;
+    t.deopt_mode = .committed;
+    t.inline_effects = true;
     var pf = try an.facts(&t);
     defer pf.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 3), pf.entry_len);

@@ -34,7 +34,7 @@ const CarriedHome = artifact.CarriedHome;
 /// "no map" (fail-soft, like the snapshots themselves).
 pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) std.mem.Allocator.Error!ExitLocMap {
     const n = t.instrs.len;
-    if (t.deopt_mode == .precise or t.peeled) return .{};
+    if (t.inline_effects or t.peeled) return .{};
     // `compileImpl` refuses longer bodies; the map stores refs as u16 and
     // keeps `LIVE_WHOLE_BODY` (maxInt) above every real index.
     if (t.exit_snapshots.len == 0 or n == 0 or n >= ExitLoc.LIVE_WHOLE_BODY) return .{};

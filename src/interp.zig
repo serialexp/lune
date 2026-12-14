@@ -6748,7 +6748,7 @@ pub const Vm = struct {
         /// frame first, as `resume_frame_motion` does.
         resume_frame_motion_closed_ret: usize,
         /// Doc 45 D5: a PRECISE trace's effect shim raised a runtime error
-        /// (`.precise_error`). The executor already restored the failing
+        /// (`.raise`). The executor already restored the failing
         /// op's snapshot (pre-instruction registers; the iteration's earlier
         /// heap effects stand). The consumer parks `err` with `frame.pc =
         /// pc` — the bytecode the error belongs to — WITHOUT re-executing
@@ -7049,11 +7049,12 @@ pub const Vm = struct {
     /// and replays from the entry pc. Every one-shot consumer relies on it
     /// (`.next_candidate`, the walk-fail evidence, the leaf resume at the
     /// entry), and a committed one-shot trace keeps it by merging every exit
-    /// (`mergeEntryExits`). A precise trace's exits have their own arms.
+    /// (`mergeEntryExits`). An `inline_effects` trace's exits that restore a
+    /// record have their own arms.
     /// Safe builds only.
     inline fn assertOneShotReplays(owner: *const trace.Trace, exit: u32) void {
         if (!std.debug.runtime_safety) return;
-        if (owner.code.deopt_mode == .precise or exit >= owner.code.instrs.len) return;
+        if (owner.code.inline_effects or exit >= owner.code.instrs.len) return;
         std.debug.assert(owner.code.exitReplaysEntry(exit));
     }
 
@@ -7171,7 +7172,7 @@ pub const Vm = struct {
                     // chain by arming THIS exit).
                     ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ owner.id, true, @tagName(row.reason), row.exit, row.cum });
                     if (ts.head_walk_fail == null and row.exit != std.math.maxInt(u32) and
-                        (owner.code.deopt_mode != .precise or
+                        (!owner.code.inline_effects or
                         (row.exit < owner.code.instrs.len and owner.code.instrs[row.exit].op != .guard_gc)))
                         ts.head_walk_fail = .{ .trace_id = owner.id, .exit_instr = row.exit };
                     ts.noteTakenExit(owner, row.exit, seg_local, .legacy);
@@ -7194,9 +7195,11 @@ pub const Vm = struct {
                     ts.seed_capacity_declines +|= 1;
                     return .next_candidate;
                 },
-                .precise_deopt => {
-                    std.debug.assert(owner.code.deopt_mode == .precise);
-                    std.debug.assert(result.exit_reason == .precise_resume);
+                // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
+                // a record (an ordinary committed one merges every exit).
+                .committed => {
+                    std.debug.assert(owner.code.inline_effects);
+                    std.debug.assert(result.exit_reason == .committed);
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     std.debug.assert(snap.register_count == proto.num_registers);
@@ -7207,9 +7210,9 @@ pub const Vm = struct {
                     if (snap.resume_pc == trace.entryPc(owner.code.anchor.pc)) return .next_candidate;
                     return .{ .resume_tier0 = @intCast(snap.resume_pc) };
                 },
-                .precise_error => {
-                    std.debug.assert(owner.code.deopt_mode == .precise);
-                    std.debug.assert(result.exit_reason == .precise_error);
+                .raise => {
+                    std.debug.assert(owner.code.inline_effects);
+                    std.debug.assert(result.exit_reason == .raise);
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     std.debug.assert(snap.register_count == proto.num_registers);
@@ -7447,7 +7450,7 @@ pub const Vm = struct {
                     // the last exit is armed and live, the D10 rationale) and
                     // only for a real guard exit (the scalar provenance bar).
                     if (row.outcome == .normal and row.exit != std.math.maxInt(u32) and
-                        (owner.code.deopt_mode != .precise or
+                        (!owner.code.inline_effects or
                         (row.exit < owner.code.instrs.len and owner.code.instrs[row.exit].op != .guard_gc)))
                     {
                         ts.pending_descent_fail = .{
@@ -7471,9 +7474,11 @@ pub const Vm = struct {
                     ts.dbg("pushed-descent seed-decline: pushed={d} rows={d} last t={d} kind={s}", .{ result.pushed_frames, ledger_len, owner.id, @tagName(row.kind) });
                     return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
                 },
-                .precise_deopt => {
-                    std.debug.assert(owner.code.deopt_mode == .precise);
-                    std.debug.assert(result.exit_reason == .precise_resume);
+                // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
+                // a record (an ordinary committed one merges every exit).
+                .committed => {
+                    std.debug.assert(owner.code.inline_effects);
+                    std.debug.assert(result.exit_reason == .committed);
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     const top_proto = self.frames[self.depth - 1].closure.proto;
@@ -7485,9 +7490,9 @@ pub const Vm = struct {
                         ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
                     return .{ .resume_frame_motion = @intCast(snap.resume_pc) };
                 },
-                .precise_error => {
-                    std.debug.assert(owner.code.deopt_mode == .precise);
-                    std.debug.assert(result.exit_reason == .precise_error);
+                .raise => {
+                    std.debug.assert(owner.code.inline_effects);
+                    std.debug.assert(result.exit_reason == .raise);
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     const top_proto = self.frames[self.depth - 1].closure.proto;
@@ -7686,8 +7691,8 @@ pub const Vm = struct {
             ts.seed_capacity_declines +|= 1;
             return .next_candidate;
         }
-        if (exit_reason == .precise_error) {
-            std.debug.assert(ct.code.deopt_mode == .precise);
+        if (exit_reason == .raise) {
+            std.debug.assert(ct.code.inline_effects);
             std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.exit_snapshots.len);
             const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
             std.debug.assert(snap.register_count == proto.num_registers);
@@ -7697,8 +7702,10 @@ pub const Vm = struct {
             ts.precise_errors +|= 1;
             return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
         }
-        if (exit_reason == .precise_resume) {
-            std.debug.assert(ct.code.deopt_mode == .precise);
+        // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores a
+        // record (an ordinary committed one merges every exit).
+        if (exit_reason == .committed) {
+            std.debug.assert(ct.code.inline_effects);
             std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.exit_snapshots.len);
             const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
             std.debug.assert(snap.register_count == proto.num_registers);
@@ -7748,7 +7755,7 @@ pub const Vm = struct {
         // Doc 44 D10: a REAL guard deopt (never a prologue-fail — that says
         // nothing about the branch) records the walk-local handoff evidence.
         if (ts.head_walk_fail == null and exit_instr != std.math.maxInt(u32) and
-            (ct.code.deopt_mode != .precise or
+            (!ct.code.inline_effects or
             (exit_instr < ct.code.instrs.len and ct.code.instrs[exit_instr].op != .guard_gc)))
             ts.head_walk_fail = .{ .trace_id = ct.id, .exit_instr = exit_instr };
         // `noteTakenExit`'s first test, here: an entry refusal names no
@@ -8731,14 +8738,14 @@ pub const Vm = struct {
         // partial heap preserved) and the error is about to unwind, so
         // NO tiering accounting runs: no receipt, no strike, no
         // side-trace want, no chain/sibling continuation, no mode
-        // switch. Validate exactly like `.precise_resume`, map the shim
+        // switch. Validate exactly like the resume arm below, map the shim
         // status to the guest error, and hand the raise directive up —
         // the consumer parks the error at the snapshot's pc without
         // re-executing the bytecode (execute-once, never an OOM retry).
         // Doc 45 D6: the native executor produces both precise reasons
         // now (per-snapshot materializers restored the window before the
         // exit), so these arms validate rather than assume tier-1a.
-        if (result.exit_reason == .precise_error) {
+        if (result.exit_reason == .raise) {
             // Doc 45 D6: BOTH executors produce this reason now. A precise
             // page never links/fuses (arm-side prohibitions), so the
             // native final id must resolve to the entered trace itself,
@@ -8749,12 +8756,12 @@ pub const Vm = struct {
                 std.debug.assert(result.ledger_len == 1);
                 std.debug.assert(result.silent_active == 0);
                 std.debug.assert(result.pushed_frames == 0 and result.popped_frames == 0);
-                std.debug.assert(self.trace.ledger_scratch[0].kind == .precise_error);
+                std.debug.assert(self.trace.ledger_scratch[0].kind == .raise);
                 std.debug.assert(self.trace.ledger_scratch[0].outcome == .normal);
                 std.debug.assert(self.trace.ledger_scratch[0].id == result.final_trace_id);
                 std.debug.assert(self.trace.ledger_scratch[0].exit == result.exit_instr);
             }
-            std.debug.assert(ct.code.deopt_mode == .precise);
+            std.debug.assert(ct.code.inline_effects);
             std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.exit_snapshots.len);
             std.debug.assert(result.activation_base == 0 and result.activation_depth == 0);
             const snap = ct.code.exit_snapshots[result.snapshot_id - 1];
@@ -8770,20 +8777,23 @@ pub const Vm = struct {
             wctx.dead.retire(&self.trace);
             return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
         }
-        if (result.exit_reason == .precise_resume) {
+        // Doc 89 §6.17 P2: the `inline_effects` branch of the committed
+        // reason, tested before the ordinary committed arm below
+        // (`consumeCommittedExit` is never reached for such a trace: its
+        // records can have zero work, and no child serves its exits).
+        if (result.exit_reason == .committed and ct.code.inline_effects) {
             // Doc 45 D6: both executors — same validation grammar as the
-            // `.precise_error` arm above.
+            // `.raise` arm above.
             std.debug.assert(final == ct);
             if (ran_native) {
                 std.debug.assert(result.ledger_len == 1);
                 std.debug.assert(result.silent_active == 0);
                 std.debug.assert(result.pushed_frames == 0 and result.popped_frames == 0);
-                std.debug.assert(self.trace.ledger_scratch[0].kind == .precise_deopt);
+                std.debug.assert(self.trace.ledger_scratch[0].kind == .committed);
                 std.debug.assert(self.trace.ledger_scratch[0].outcome == .normal);
                 std.debug.assert(self.trace.ledger_scratch[0].id == result.final_trace_id);
                 std.debug.assert(self.trace.ledger_scratch[0].exit == result.exit_instr);
             }
-            std.debug.assert(ct.code.deopt_mode == .precise);
             std.debug.assert(result.activation_base == 0 and result.activation_depth == 0);
             // D6 dispatcher validation — internal invariant failures,
             // never a replay fallback.
@@ -8842,8 +8852,10 @@ pub const Vm = struct {
         // `driveDispatcherLedger` below.
         if (result.exit_reason == .committed and (!ran_native or result.ledger_len <= 1)) {
             std.debug.assert(final == ct);
-            // §6.16 R2: no exit of a one-shot trace restores a record.
-            std.debug.assert(trace.anchorKind(ct.code.anchor.pc) == .loop);
+            // §6.16 R2: no exit of an ordinary one-shot trace restores a
+            // record; a one-shot trace that does is `inline_effects`, and
+            // took the arm above.
+            std.debug.assert(!ct.code.inline_effects and trace.anchorKind(ct.code.anchor.pc) == .loop);
             if (ran_native) {
                 std.debug.assert(result.ledger_len == 1);
                 std.debug.assert(result.silent_active == 0);
@@ -8922,7 +8934,7 @@ pub const Vm = struct {
             // from a tier-1a run would memo-reject on the uncompiled
             // parent; prologue-fail carries no branch information).
             if (self.trace.head_walk_fail == null and ran_native and result.exit_instr != std.math.maxInt(u32) and
-                (final.code.deopt_mode != .precise or
+                (!final.code.inline_effects or
                 (result.exit_instr < final.code.instrs.len and final.code.instrs[result.exit_instr].op != .guard_gc)))
                 self.trace.head_walk_fail = .{ .trace_id = final.id, .exit_instr = result.exit_instr };
             // Doc 44 D8: head guard fails DO accrue hot-exit hotness now —
@@ -8959,7 +8971,7 @@ pub const Vm = struct {
         // next candidate (regs entry-coherent, so the sibling trial walk
         // stays sound). One-shot precise prologue exits took the head
         // zero-exit arm above — same entry contract, same soundness.
-        if (ct.code.deopt_mode == .precise) {
+        if (ct.code.inline_effects) {
             std.debug.assert(final == ct);
             if (ran_native) {
                 // Doc 45 D6: a NATIVE precise page's remaining exits are
@@ -11066,8 +11078,8 @@ pub const Vm = struct {
         // (never a terminal, never a source branch, never counted).
         const ei = nr.exit_instr;
         if (ei >= ct.code.instrs.len or !ct.code.isNumericForLoopDoneGuard(ei)) return null;
-        // A precise page's `.normal` exits are prologue failures.
-        if (ct.code.deopt_mode == .precise) return null;
+        // An `inline_effects` page's `.normal` exits are prologue failures.
+        if (ct.code.inline_effects) return null;
         // Productive: a zero exit takes the penalty and the sibling chain.
         const local_done = nt.localCompleted(nr);
         if (local_done == 0) return null;
@@ -11090,6 +11102,10 @@ pub const Vm = struct {
         // replays its prefix through `driveDispatcherLedger`).
         if (nr.pushed_frames != 0 or nr.silent_active != 0 or nr.ledger_len != 1) return false;
         if (nr.exit_reason != @intFromEnum(trace_exec.ExitReason.committed)) return false;
+        // Doc 89 §6.17 P2: an `inline_effects` trace's committed exit takes
+        // `consumeEntryResult`'s arm for it (a record of its may have zero
+        // work, which `consumeCommittedExit` asserts against).
+        if (ct.code.inline_effects) return false;
         // The final trace is the entered one, still published.
         if (nr.final_trace_id != ct.id or ct.doomed) return false;
         // The settlement: nothing to capture, nothing deferred.
@@ -11184,7 +11200,7 @@ pub const Vm = struct {
         std.debug.assert(row[0].kind == .committed and row[0].outcome == .normal);
         std.debug.assert(row[0].id == ct.id and row[0].exit == r.exit_instr);
         std.debug.assert(self.trace.traceById(ct.id) == ct);
-        std.debug.assert(ct.code.deopt_mode == .committed);
+        std.debug.assert(ct.code.deopt_mode == .committed and !ct.code.inline_effects);
         std.debug.assert(r.exit_instr < ct.code.instrs.len and ct.code.instrs[r.exit_instr].op != .terminal);
     }
 
@@ -11208,7 +11224,7 @@ pub const Vm = struct {
         const ei = r.exit_instr;
         std.debug.assert(ei < ct.code.instrs.len and ct.code.instrs[ei].op != .terminal);
         std.debug.assert(trace.anchorKind(ct.code.anchor.pc) == .loop);
-        std.debug.assert(ct.code.deopt_mode != .precise);
+        std.debug.assert(!ct.code.inline_effects);
         std.debug.assert(trace.isLoopDoneGuardIndex(ct, ei));
         std.debug.assert(!ts.isSourceBranchGuardExit(ct, ei));
     }
@@ -14690,7 +14706,7 @@ pub const Vm = struct {
                         // one is. (It entered on tier 1a while Phase 1 had
                         // no native restore: 5.3x tier 0's instructions
                         // on a loop whose trace bails in `proveKinds`.)
-                        if (ct.code.deopt_mode != .precise) {
+                        if (!ct.code.inline_effects) {
                             saw_native_unsupported = true;
                             continue;
                         }

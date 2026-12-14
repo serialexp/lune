@@ -299,7 +299,8 @@ test "provenance drain (task #28): a precise endpoint deletes the edge permanent
             .consts = &.{},
             .entry_slots = &.{},
             .entry_guards = &.{},
-            .deopt_mode = .precise,
+            .deopt_mode = .committed,
+            .inline_effects = true,
         },
         .id = 101,
     };
@@ -326,7 +327,8 @@ test "provenance drain (task #28): a precise endpoint deletes the edge permanent
         .consts = &.{},
         .entry_slots = &.{},
         .entry_guards = &.{},
-        .deopt_mode = .precise,
+        .deopt_mode = .committed,
+        .inline_effects = true,
     }, .id = 104 };
     try state.registry.attach(&precise_parent);
     try state.registry.attach(&ordinary_child);
@@ -1339,7 +1341,7 @@ test "LedgerKind.commitsGuestWork: committing kinds vs no-commit kinds" {
     const K = trace_exec.LedgerKind;
     for ([_]K{ .link_terminal, .loop_done_linked, .region_bridge, .head_terminal, .ret_pop, .call_push }) |k|
         try testing.expect(k.commitsGuestWork());
-    for ([_]K{ .deopt, .prologue_fail, .seed_hash_decline, .seed_capacity_decline, .precise_deopt, .precise_error }) |k|
+    for ([_]K{ .deopt, .prologue_fail, .seed_hash_decline, .seed_capacity_decline, .raise }) |k|
         try testing.expect(!k.commitsGuestWork());
 }
 

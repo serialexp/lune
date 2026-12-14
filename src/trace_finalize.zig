@@ -541,6 +541,9 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             if (ins.snap == 0 and ins.ord != 0 and ir.isExitSiteOp(ins.op)) return error.InvalidSnapshotMetadata;
         }
         if (!hostPlacementValid(fields.instrs, snaps, sites_owned)) return error.InvalidSnapshotMetadata;
+        // Doc 89 §6.17 P2: commit is mandatory for it, so a shape the
+        // committed contract refuses fails the candidate here.
+        if (trace_exit_attach.shapeRefusal(rec.anchor.pc, fields.instrs, glue_meta != null) != null) return error.InvalidSnapshotMetadata;
     }
 
     var code: TraceCode = .{
@@ -565,7 +568,11 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         .instunrolled = rec.unroll_used,
         .link_root = if (rec.link_target != null) rec.link_root else null,
         .for_alias = if (rec.entry_state == .for_alias) code_mod.ForAlias.ofAnchor(rec.anchor) else null,
-        .deopt_mode = if (rec.precise) .precise else .entry_replay,
+        // Doc 89 §6.17 P2: a precise recording is a committed trace with
+        // inline effects. Its records were checked above (mandatory), so
+        // the mode is set here, not by `settleCommitted`.
+        .deopt_mode = if (rec.precise) .committed else .entry_replay,
+        .inline_effects = rec.precise,
         .no_sunk_stores = no_sunk_stores,
         .host_sites = sites_owned,
         // Snapshot ownership moves to the code (freed by its deinit, which
@@ -584,6 +591,15 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         if (comptime jitdbg.enabled) ownEffectCensus(rec, &code);
         if (std.debug.runtime_safety) assertGuardsFirst(&code);
         settleCommitted(gpa, &code, options.committed_exits);
+    } else {
+        // Doc 89 §6.17 P2: commit is mandatory for a recording with inline
+        // effects, whatever `committed_exits` says: falling back to entry
+        // replay would run its effects again. A shape that cannot commit
+        // failed the candidate above (a recording abort), with
+        // `validateSparse` and the mandatory-record check. The own-effect
+        // rule does not run for it (P3).
+        std.debug.assert(trace_exit_attach.commitShapeOk(&code));
+        _ = trace_exit_attach.mergeInlineEntryExits(&code);
     }
     // First: every classifier below asks it per guard.
     code.buildFrameMemo(gpa);
@@ -1064,7 +1080,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             },
             // Doc 45 D3 `tnew`: operand-free identity-bearing allocation —
             // only legal in a PRECISE trace (its OOM leg needs the
-            // per-bytecode snapshot + `.precise_error` contract; the snap
+            // per-bytecode snapshot + `.raise` contract; the snap
             // requirement itself is enforced by the finalize loop via
             // `requiresPreciseSnapshot`).
             .tnew => std.debug.assert(precise),

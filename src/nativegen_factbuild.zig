@@ -136,7 +136,7 @@ const ExitIterator = struct {
     const Exit = struct { shape: ExitShape, exit_instr: usize };
 
     fn init(t: *const Trace) ExitIterator {
-        return .{ .t = t, .none = t.peeled or t.deopt_mode == .precise or t.instrs.len == 0 };
+        return .{ .t = t, .none = t.peeled or t.inline_effects or t.instrs.len == 0 };
     }
 
     fn next(self: *ExitIterator) ?Exit {

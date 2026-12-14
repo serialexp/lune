@@ -3442,7 +3442,8 @@ test "doc 63 §5.10.7: a carried string whose write-back is a non-string heap lo
         .{ .op = .loop },
     };
     var t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &consts, .entry_slots = &.{}, .entry_guards = &.{} };
-    t.deopt_mode = .precise;
+    t.deopt_mode = .committed;
+    t.inline_effects = true;
     const kinds = try gpa.alloc(Kind, t.instrs.len);
     defer gpa.free(kinds);
     const slot_of = try gpa.alloc(i32, t.instrs.len);
@@ -3498,7 +3499,8 @@ test "doc 89 §6.17 P1: a precise record that permutes slab cells restores throu
             .{ .slot = 0, .ref = c.slot0_ref }, .{ .slot = 1, .ref = c.slot1_ref },
         };
         var t = Trace{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
-        t.deopt_mode = .precise;
+        t.deopt_mode = .committed;
+        t.inline_effects = true;
         t.exit_snapshots = &snapshots;
         t.exit_snapshot_slots = &snapshot_slots;
         // 1e300 has no int floor, so the `ffloor` exits on the first pass.
@@ -3510,7 +3512,7 @@ test "doc 89 §6.17 P1: a precise record that permutes slab cells restores throu
         defer ct.deinit();
         var regs = init;
         const r = try util.runNative(ct, &regs);
-        try testing.expectEqual(trace_exec.ExitReason.precise_resume, r.exit_reason);
+        try testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
         try testing.expectEqual(@as(u32, 8), r.exit_instr);
         try testing.expectEqual(init[c.slot0_ref].payload.bits, regs[0].payload.bits);
         try testing.expectEqual(init[c.slot1_ref].payload.bits, regs[1].payload.bits);

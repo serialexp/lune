@@ -542,7 +542,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     // keeps payload and tag in their source slots; terminal
                     // writeback copies the complete boxed Value.
                     kinds[i] = .boxed;
-                } else if (t.deopt_mode == .precise and !body_read[i]) {
+                } else if (t.inline_effects and !body_read[i]) {
                     // Doc 45 D6: a PRECISE recording force-loads EVERY anchor-
                     // window register at entry — including dead temporaries
                     // of arbitrary type. A load with no semantic use at all
@@ -977,7 +977,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 is_string[i] = true;
             },
             .sencode => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i) return false;
                 if (!is_string[ins.a]) return false;
                 if (ins.ty != .heap) return false;
@@ -1172,7 +1172,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 // than bail: the gc_stress arm must still exit identically to
                 // tier-1a, so it cannot be elided.
                 if (ins.aux < 0) return false;
-                if (ins.aux == 0 and t.deopt_mode != .precise) return false;
+                if (ins.aux == 0 and !t.inline_effects) return false;
                 kinds[i] = .none;
             },
             // Doc 45 D6: precise-only table allocation — materializes the
@@ -1180,11 +1180,11 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // producer discipline). Operand-free; fail closed outside a
             // precise trace (never trust the IR — finalize traps tnew there).
             .tnew => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 kinds[i] = .heap;
             },
             .tset => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i or ins.b >= i or ins.aux < 0 or ins.aux >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 switch (kinds[ins.b]) {
@@ -1201,19 +1201,19 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 kinds[i] = .none;
             },
             .tclone => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 kinds[i] = .heap;
             },
             .tfreeze => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 kinds[i] = .none;
             },
             .tsetmt => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i or ins.b >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 if (kinds[ins.b] != .nil and kinds[ins.b] != .ptr and kinds[ins.b] != .heap) return false;
@@ -1221,7 +1221,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 kinds[i] = .none;
             },
             .tinsert => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i or ins.b >= i or ins.aux < 0 or ins.aux >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 if (ins.b != ins.a and kinds[ins.b] != .int) return false;
@@ -1233,7 +1233,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 kinds[i] = .none;
             },
             .tremove => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i or ins.b >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 if (ins.b != ins.a and kinds[ins.b] != .int) return false;
@@ -1251,7 +1251,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 };
             },
             .tmove => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i or ins.b >= i or ins.aux < 0 or ins.aux >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 if (kinds[ins.b] != .ptr and kinds[ins.b] != .heap) return false;
@@ -1260,7 +1260,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 kinds[i] = .none;
             },
             .tsort => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i) return false;
                 if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 @memset(root_bind, .{});
@@ -1913,7 +1913,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // `guard_native` checks its callee is the trace's native constant,
             // below the disturb threshold; the callee is any `.heap` value.
             .guard_native => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= i or kinds[ins.a] != .heap) return false;
                 if (ins.aux < 0 or ins.aux >= t.consts.len) return false;
                 const k = t.consts[@intCast(ins.aux)];
@@ -1922,7 +1922,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             },
             // `a` is a site index, not a ref.
             .call_host, .guard_host_epoch => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= t.host_sites.len) return false;
                 if (ins.op == .guard_host_epoch and ins.aux < 0) return false;
                 kinds[i] = .none;
@@ -1930,7 +1930,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // A result read from the slab the shim wrote, typed by the tag
             // check its lowering makes.
             .host_result => {
-                if (t.deopt_mode != .precise) return false;
+                if (!t.inline_effects) return false;
                 if (ins.a >= t.host_sites.len) return false;
                 if (ins.aux < 0 or ins.aux >= t.host_sites[ins.a].nwanted) return false;
                 kinds[i] = switch (ins.ty) {

@@ -389,6 +389,7 @@ pub const Trace = struct {
     entry_slots: []const u16,
     src_by_ord: []const SourcePoint,
     deopt_mode: u8,
+    inline_effects: u8,
     exit_snapshots: []const SnapRecord,
     exit_snapshot_slots: []const SnapSlot,
     exit_snap_by_ord: []const u32,
@@ -424,6 +425,7 @@ pub const Trace = struct {
             try _item_3.encodeInto(enc, ctx);
         }
         try enc.writeUint8(self.deopt_mode);
+        try enc.writeUint8(self.inline_effects);
         try enc.writeUint32(@intCast(self.exit_snapshots.len), .little_endian);
         for (self.exit_snapshots) |_item_4| {
             try _item_4.encodeInto(enc, ctx);
@@ -478,6 +480,7 @@ pub const Trace = struct {
         }
         result.src_by_ord = _buf_26;
         result.deopt_mode = try dec.readUint8();
+        result.inline_effects = try dec.readUint8();
         const _len_30 = try dec.readUint32(.little_endian);
         const _buf_31 = try allocator.alloc(SnapRecord, @as(usize, _len_30));
         errdefer allocator.free(_buf_31);

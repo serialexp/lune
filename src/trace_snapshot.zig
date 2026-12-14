@@ -39,20 +39,20 @@ pub const SnapIdx = trace_ir.SnapIdx;
 /// How a trace's guard failures restore guest state (doc 45 D2).
 /// `entry_replay` is the legacy contract: re-run the iteration from the
 /// trace-entry keyframe (sound only while every recorded effect is
-/// replay-idempotent). `precise` restores from per-bytecode records and
-/// resumes mid-iteration — required the moment a trace records an effect
-/// that must EXECUTE ONCE (table allocation, general stores). Its records
-/// are the sparse ones a committed trace has (doc 89 §6.17); what still
-/// differs is that its effects run inline in guest order, and its
-/// consumers.
-/// `committed` (doc 89 §6.1) is LuaJIT's contract for an ordinary trace:
+/// replay-idempotent).
+/// `committed` (doc 89 §6.1) is LuaJIT's contract:
 /// every body exit names its own sparse exit snapshot (`IrInstr.snap`, one-
 /// based into `TraceCode.exit_snapshots`) and resumes at that snapshot's
 /// `resume_pc` with the state tier-0 has there; nothing is replayed. An
 /// exit with `snap == 0` on a committed trace is an entry-state exit (the
-/// prologue, or a guard `tropt` hoisted into the preheader): nothing of the
-/// iteration ran, so resuming at the anchor is exact.
-pub const DeoptMode = enum(u8) { entry_replay = 0, precise = 1, committed = 2 };
+/// prologue, a guard `tropt` hoisted into the preheader, or an exit merged
+/// to the iteration start): nothing of the iteration ran, so resuming at
+/// the anchor is exact. A trace recorded with its effects in guest order
+/// (doc 45's precise recording: table allocation, general stores, host
+/// calls, which must EXECUTE ONCE) is a committed trace with
+/// `TraceCode.inline_effects` (doc 89 §6.17 P2).
+/// 1 was doc 45's `precise` mode, retired at wire v9 and not reused.
+pub const DeoptMode = enum(u8) { entry_replay = 0, committed = 2 };
 
 /// One exit record. Two PCs may SHARE a slot vector while remaining distinct
 /// records.

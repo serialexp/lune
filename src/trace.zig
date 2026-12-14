@@ -1675,7 +1675,7 @@ pub const TraceState = struct {
     /// the witness), and no tiering path reads them.
     seed_hash_declines: u64 = 0,
     seed_capacity_declines: u64 = 0,
-    /// Doc 45 D6 diagnostic: tier-1a `.precise_resume` exits consumed — a
+    /// Doc 45 D6 diagnostic: tier-1a `.committed` exits consumed — a
     /// PRECISE trace's body guard failed, the executor materialized its
     /// per-bytecode snapshot into the guest registers, and the dispatcher
     /// resumed tier-0 at the snapshot's `resume_pc`. Output equality alone
@@ -1794,7 +1794,7 @@ pub const TraceState = struct {
     exit_adapter_builds: u64 = 0,
     /// Doc 56 Phase 4: adapter builds refused, per `adapter.Refusal`.
     exit_adapter_refusals: [@typeInfo(nativegen.adapter.Refusal).@"enum".field_names.len]u64 = @splat(0),
-    /// Doc 45 D5 diagnostic: tier-1a `.precise_error` exits consumed — a
+    /// Doc 45 D5 diagnostic: tier-1a `.raise` exits consumed — a
     /// PRECISE trace's effect shim (`tnew`) raised a runtime error, the
     /// executor restored the failing op's snapshot, and the dispatcher
     /// parked the mapped error at the snapshot's pc (no receipt, no strike,
@@ -3168,7 +3168,7 @@ pub const TraceState = struct {
             // unreachable — the recorder refuses link closes on precise
             // candidates, so no precise trace is `.link`-tailed — but the
             // doc requires the predicate at BOTH arm and dispatch.
-            if (t.code.deopt_mode == .precise) continue;
+            if (t.code.inline_effects) continue;
             // Doc 87 Phase 1: cross-frame glue traces carry caller-base slots
             // and move frames at `.link`; single-proto continuation selectors
             // must never treat them as same-frame continuations.
@@ -3215,7 +3215,7 @@ pub const TraceState = struct {
             // by the caller's own iteration count, not by the counter.
             if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .link) continue;
             // Doc 45 D6 (P2): no links INTO a precise page (see findLinkTrace).
-            if (t.code.deopt_mode == .precise) continue;
+            if (t.code.inline_effects) continue;
             if (t.code.isGlue()) continue;
             var pos: usize = n;
             for (buf[0..n], 0..) |p, idx| {
@@ -5378,11 +5378,12 @@ pub const TraceState = struct {
         self.dbg("ordinary-probe cleared: anchor pc={d}", .{anchor.pc});
     }
 
-    /// Does the anchor already hold a non-precise (ordinary) trace?
+    /// Does the anchor already hold an ordinary trace (one without inline
+    /// effects)?
     fn hasOrdinaryTraceAt(self: *const TraceState, anchor: AnchorKey) bool {
         var it = self.registry.tracesAt(anchor);
         while (it.next()) |t| {
-            if (t.code.deopt_mode != .precise) return true;
+            if (!t.code.inline_effects) return true;
         }
         return false;
     }
@@ -5563,7 +5564,7 @@ pub const TraceState = struct {
         // trace population never depends on backend capability.
         if (anchorKind(t.code.anchor.pc) != .loop) {
             const anchor = t.code.anchor;
-            if (t.code.deopt_mode == .precise) {
+            if (t.code.inline_effects) {
                 if (!self.hasOrdinaryTraceAt(anchor) and
                     self.countTracesAt(anchor) < self.config.max_traces_per_anchor)
                     self.setOrdinaryProbe(anchor);
@@ -5632,30 +5633,26 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
         try writeIrInstr(w, ins);
         try w.writeAll("\n");
     }
-    // The state each exit restores: a precise snapshot (`snap`), a committed
-    // exit's own record (doc 89, `snap` into the exit snapshots; `post` when
-    // it resumes past its bytecode) or an ordinary trace's sparse exit
-    // snapshot (doc 56), as `slot=ref` pairs and the resume pc — so "which
-    // value does this exit read?" needs no debugger.
-    if (t.code.deopt_mode == .committed) try w.writeAll("  mode   committed\n");
+    // The state each exit restores: a committed exit's own record (doc 89,
+    // `snap` into the exit snapshots; `post` when it resumes past its
+    // bytecode, `coherent` for a host op's record with no vector) or an
+    // ordinary trace's sparse exit snapshot (doc 56), as `slot=ref` pairs
+    // and the resume pc — so "which value does this exit read?" needs no
+    // debugger.
+    if (t.code.deopt_mode == .committed)
+        try w.writeAll(if (t.code.inline_effects) "  mode   committed, inline effects\n" else "  mode   committed\n");
     for (t.code.instrs, 0..) |ins, i| {
         if (ins.snap != 0) switch (t.code.deopt_mode) {
-            .precise => {
-                const rec = t.code.exit_snapshots[ins.snap - 1];
-                try w.print("  snap   %{d:0>3} @pc{d}{s}{s}:", .{ i, rec.resume_pc, if (rec.post) "+" else "", if (rec.coherent) " coherent" else "" });
-                try writeSnapSlots(w, t.code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
-            },
             .committed => {
                 const rec = t.code.exit_snapshots[ins.snap - 1];
-                try w.print("  commit %{d:0>3} @pc{d}{s}:", .{ i, rec.resume_pc, if (rec.post) "+" else "" });
+                try w.print("  commit %{d:0>3} @pc{d}{s}{s}:", .{ i, rec.resume_pc, if (rec.post) "+" else "", if (rec.coherent) " coherent" else "" });
                 try writeSnapSlots(w, t.code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
             },
             .entry_replay => unreachable, // finalize clears `snap` on these
         };
-        // A precise trace's side exits restore the record `snap` names
-        // (above); the ordinal record is the same one, and no exit-side
-        // adapter reads it.
-        if (t.code.deopt_mode == .precise) continue;
+        // An `inline_effects` trace's side exits restore the record `snap`
+        // names (above), and no exit-side adapter reads the ordinal one.
+        if (t.code.inline_effects) continue;
         if (t.code.exitSnapIdx(i)) |si| {
             const rec = t.code.exit_snapshots[si - 1];
             try w.print("  exit   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
@@ -5968,6 +5965,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
         // why the rest did not, and how many committed exits restored.
         if (ts.config.committed_exits) {
             var n_committed: usize = 0;
+            var n_inline: usize = 0;
             var n_ordinary: usize = 0;
             // §6.6: exits merged to the iteration start (LuaJIT's loop
             // snapshot), out of every committed body exit site.
@@ -5977,6 +5975,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
             for (ts.registry.cache.items) |t| switch (t.code.deopt_mode) {
                 .committed => {
                     n_committed += 1;
+                    n_inline += @intFromBool(t.code.inline_effects);
                     for (t.code.instrs) |ins| {
                         if (ins.ord == 0 or !trace_ir.isExitSiteOp(ins.op)) continue;
                         n_sites += 1;
@@ -5987,9 +5986,8 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
                     n_ordinary += 1;
                     if (t.code.commit_refusal) |why| by_refusal.getPtr(why).* += 1;
                 },
-                .precise => by_refusal.getPtr(.precise).* += 1,
             };
-            try w.print("    committed:            traces={d}/{d} exits={d} (fused {d}) entry-merged={d}/{d}; refused:", .{ n_committed, n_committed + n_ordinary + by_refusal.get(.precise), ts.committed_exits, ts.committed_exits_fused, n_merged, n_sites });
+            try w.print("    committed:            traces={d}/{d} (inline effects {d}) exits={d} (fused {d}) entry-merged={d}/{d}; refused:", .{ n_committed, n_committed + n_ordinary, n_inline, ts.committed_exits, ts.committed_exits_fused, n_merged, n_sites });
             var any_commit_refused = false;
             for (std.enums.values(exit_attach.CommitRefusal)) |why| {
                 if (by_refusal.get(why) == 0) continue;

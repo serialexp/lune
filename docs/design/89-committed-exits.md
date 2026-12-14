@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0 and P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0, P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve) and P2 (one mode: a precise recording is a committed trace with `inline_effects`; review round 24 open); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-14 (§6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
+Last updated: 2026-12-14 (§6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
 
 ## Implementation status
 
@@ -1141,6 +1141,82 @@ its old contract, so no trace ever mixes the two.
     rows exists; the fire counts and the resume count are);
   - the tier-1a preflush has no scan counter: the test asserts every
     host trace has `no_sunk_stores`, the fact that skips the scan.
+- [x] **Phase 8 — §6.17 P2: one mode** (2026-12-14). Finalize gives a
+  precise recording `deopt_mode = .committed` and
+  `TraceCode.inline_effects`; `DeoptMode` is `entry_replay` and
+  `committed` (so Phase 11's bullet has one member left to remove).
+  `ExitReason.precise_resume`/`precise_error` and
+  `LedgerKind.precise_deopt`/`precise_error` are retired, their numbers
+  not reused; a restored record reports `.committed`, a raise
+  `ExitReason.raise` (8) with `LedgerKind.raise` (15). Wire format v9
+  (`Trace.inline_effects`; the viz reads v9 and refuses v8). As
+  designed, site by site:
+  - `exitRestoresRecord`: an `inline_effects` exit restores exactly when
+    it names a record; the work count classifies ordinary committed
+    exits only.
+  - Commit is mandatory: finalize asks `shapeRefusal` before the
+    candidate exists, and a refusal is `error.InvalidSnapshotMetadata`,
+    a recording abort. `CommitRefusal.precise` is gone.
+  - No loop exit is newly merged. A one-shot `inline_effects` trace
+    merges its pre-effect entry-pc branch guards at finalize
+    (`mergeInlineEntryExits`); `isMergedInlineExit` is the test native
+    and `arm`'s `sibling_handoff` rule use. Tier 1a now leaves such an
+    exit `.normal` at the entry pc, as native did.
+  - The four dispatcher arms are the `inline_effects` branch of
+    `.committed` and `.raise`, tested before the ordinary committed arm;
+    `loopLaneLeanCommitted` excludes such a trace; every exclusion keeps
+    its meaning under the new name. Beyond the plan's list:
+    `hasNativeLoopDoneLink`, `armLoopDoneLink*` and `nativeLinkedLoopDone`
+    answer false for an `inline_effects` trace before any other test
+    (`arm` refused such a link already; no counter moved).
+  - Names kept: the recorder's `precise` flag, `precise_anchor_memo`,
+    and the counters `precise_resumes`/`precise_errors`.
+  `--jit-counters`: the census line reads `committed: traces=N/M (inline
+  effects K) exits=…`, and an `inline_effects` page counts under
+  `in-place committed`. `--dump-traces` prints `mode   committed, inline
+  effects` and `commit %NNN … coherent`.
+  Measured against the build before it, 72 bench programs under
+  `--jit-native` and under `--trace`: output and exit code identical,
+  and the counter block identical apart from those census lines (the
+  `precise=N` refusals are gone, `entry-merged` counts the new traces'
+  sites, binary-trees merges 2 one-shot branches). Board against r42:
+  geomean instructions -0.010% over 72 rows; code bytes, trace counts,
+  `rsp_ops`, attach and in-place columns identical; the largest rises
+  are `proc_capture` +0.37% (no trace; it moves 0.8% between two runs of
+  one binary) and `euler14-bit` +0.19% (no `inline_effects` trace).
+  `just test`, hashgate 216/216 on both builds, viz 128/128.
+  Tests, against §6.17's P2 list. New: the census line
+  (`interp_trace_test`, ten legs); the classifier at a zero-work
+  boundary record and the one-shot merge rule with its three negative
+  cases (`trace_exit_attach_test`); a refused candidate fails finalize
+  (`trace_finalize_test`); the fact round-trips (`traceser_test`) and a
+  v8 file is refused (`viz/test/decode.test.ts`); an effect loop with no
+  page runs on tier 1a under native; a one-shot effect head whose
+  pre-effect branch leaves at the entry on tier 1a and natively, with
+  the same heads and the same number of restored records on both, and a
+  `sibling_handoff` arm natively; an effect loop gives the same run with
+  the loop lane on and off and never takes the lean committed arm; a
+  failing string helper in an ordinary trace, committed or with the
+  switch off, raises from tier 0 with tier 0's heap and pc. Two
+  mutations fail them: finalize without the merge (the tiers disagree),
+  and the loop lane without its exclusion (the lean arm's assert).
+  Renamed, already covering their entry: the provenance drain's
+  exclusion test (not armed), the host tests (`C_B+1` and `host_result`
+  exits, one call per iteration), the gate tests. Met differently from
+  how the list words them:
+  - "a loop whose first bytecode is a host call / a `tset`": no source
+    loop puts an effect in its first bytecode's zero-work record (the
+    call's arguments are moved first), so the classifier is tested on a
+    fixture with a record at ordinal 1 and the end-to-end host tests
+    cover the exits after a call at a later ordinal;
+  - the ledger kind is not asserted in a test: `nativegen_artifact`'s
+    decode asserts `.raise` reasons pair with `.raise` rows on every
+    native exit in safe builds;
+  - "a string OOM at a merged exit and in a commit-refused trace": the
+    ordinary committed loop and the same loop with the switch off are
+    tested; no one-shot or glue fixture with a failing helper was built;
+  - the one-shot test compares the tiers on the optimised tier-1a leg
+    (the unoptimised leg records no head trace for the function).
 
 ### Outstanding
 
@@ -1290,12 +1366,7 @@ its old contract, so no trace ever mixes the two.
   .precise` qualifier, so no budget exit is handoff evidence.
   Designed in §6.17 (2026-12-14, round 22, both reviewers approve), a
   fix and three increments:
-  - P0 and P1 landed (2026-12-14, Done list).
-  - [ ] P2, one mode: `deopt_mode = .committed` plus
-    `TraceCode.inline_effects`; `precise` leaves `DeoptMode`;
-    `.precise_resume`/`.precise_error` and their ledger rows become
-    committed outcomes; exclusions renamed, not lifted; no loop exit
-    newly merged.
+  - P0, P1 and P2 landed (2026-12-14, Done list).
   - [ ] P3, one entry rule: lazy `guard_gc` with a guard before host
     calls, no forced loads, one own-effect rule (post records and
     raise-only exits outside it), the four `head_walk_fail`
@@ -1307,7 +1378,7 @@ its old contract, so no trace ever mixes the two.
   (§6.12).
 - [ ] **Phase 10 — inline stores and `lj_opt_mem`.** §7.
 - [ ] **Phase 11 — delete entry replay.** `entry_replay` and `precise`
-  leave `DeoptMode` (the enum goes), `deopt_exit` goes, the switch goes,
+  leave `DeoptMode` (the enum goes; `precise` left in §6.17 P2), `deopt_exit` goes, the switch goes,
   doc 02's exit contract is reworded. From §6.16 item 6: sibling handoff
   and head siblings are deleted here, once no entry-replay trace is
   left to use them, and the question of what serves a merged one-shot

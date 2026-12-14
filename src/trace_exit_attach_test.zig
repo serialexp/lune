@@ -237,7 +237,8 @@ test "doc 56 attach: the trace shape gates every exit" {
     c.peeled = true;
     try testing.expectEqual(Verdict.trace_shape, attach.classify(&c, E_ADD));
     c = f.code();
-    c.deopt_mode = .precise;
+    c.deopt_mode = .committed;
+    c.inline_effects = true;
     try testing.expectEqual(Verdict.trace_shape, attach.classify(&c, E_ADD));
     c = f.code();
     c.anchor.pc = trace_code.FUNC_HEAD_PC;
@@ -784,7 +785,7 @@ test "doc 89 §6.16 R1/R2: the per-exit record rules do not gate a one-shot trac
     try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(testing.allocator, &c));
 }
 
-test "doc 89 §6.16 R1: a one-shot anchor without a .terminal tail is refused, and so is a precise one" {
+test "doc 89 §6.16 R1: a one-shot anchor without a .terminal tail is refused; inline effects do not change the shape rule (§6.17 P2)" {
     var f: Fixture = .{};
     f.init();
     var c = oneShotCode(&f, trace_code.FUNC_HEAD_PC);
@@ -795,8 +796,11 @@ test "doc 89 §6.16 R1: a one-shot anchor without a .terminal tail is refused, a
     f.instrs[15].op = .link;
     try testing.expectEqual(@as(?attach.CommitRefusal, .cont), attach.commitVerdict(testing.allocator, &c));
     f.instrs[15].op = .terminal;
-    c.deopt_mode = .precise;
-    try testing.expectEqual(@as(?attach.CommitRefusal, .precise), attach.commitShapeRefusal(&c));
+    c.deopt_mode = .committed;
+    c.inline_effects = true;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitShapeRefusal(&c));
+    f.instrs[15].op = .loop;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .cont), attach.commitShapeRefusal(&c));
 }
 
 test "doc 89 §6.16 item 5: a loop anchor with a .terminal tail commits as a one-shot trace, every exit merged" {
@@ -1108,4 +1112,101 @@ test "doc 89 §6.15: a merged exit keeps doc 56's ordinal rules and gains no own
     const replay = f.code();
     try testing.expectEqual(attach.classify(&replay, E_BRANCH), try ownVerdict(&f, E_BRANCH));
     try testing.expectEqual(attach.resumePc(&replay, E_BRANCH), attach.resumePc(&m, E_BRANCH));
+}
+
+test "doc 89 §6.17 P2: an inline-effects exit restores exactly when it names a record" {
+    // The branch guard sits in the iteration's first bytecode, on a
+    // boundary record that resumes at the anchor: no work. An ordinary
+    // committed trace replays the iteration there (`own_effect` forbids an
+    // effect before it); an inline-effects trace may have run one (a host
+    // call, a `tnew` then `tset`), so the record is restored.
+    var f: Fixture = .{};
+    f.init();
+    f.instrs[E_BRANCH].ord = 1;
+    f.by_ord[1] = 1;
+    f.snaps[0].resume_pc = 1;
+    var c = committedCode(&f);
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 1), c.instrs[E_BRANCH].snap);
+    try testing.expectEqual(@as(u32, 0), attach.exitWork(&c, E_BRANCH));
+    try testing.expect(!attach.exitRestoresRecord(&c, E_BRANCH));
+    try testing.expect(c.exitReplaysEntry(E_BRANCH));
+    try testing.expect(attach.exitRestoresRecord(&c, E_ADD));
+
+    c.inline_effects = true;
+    try testing.expect(attach.exitRestoresRecord(&c, E_BRANCH));
+    try testing.expect(!c.exitReplaysEntry(E_BRANCH));
+    try testing.expect(attach.exitRestoresRecord(&c, E_ADD));
+    // Nothing serves its exits from a child, and a loop merges nothing.
+    try testing.expect(!attach.usesOwnRecord(&c, E_BRANCH));
+    try testing.expect(!attach.usesOwnRecord(&c, E_ADD));
+    try testing.expectEqual(@as(u32, 0), attach.mergeInlineEntryExits(&c));
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 1), c.instrs[E_BRANCH].snap);
+    try testing.expect(!attach.isMergedInlineExit(&c, E_BRANCH));
+    // An exit that names no record replays, as the prologue's does.
+    f.instrs[E_BRANCH].snap = 0;
+    try testing.expect(!attach.exitRestoresRecord(&c, E_BRANCH));
+    try testing.expect(c.exitReplaysEntry(E_BRANCH));
+    try testing.expect(!attach.isMergedInlineExit(&c, E_BRANCH));
+}
+
+/// The fixture as a one-shot inline-effects recording at a head anchor: the
+/// branch's record resumes at the entry pc, every other exit past it.
+fn inlineOneShotCode(f: *Fixture) TraceCode {
+    f.instrs[15].op = .terminal;
+    var c = committedCode(f);
+    c.anchor.pc = trace_code.FUNC_HEAD_PC;
+    c.inline_effects = true;
+    f.snaps[0].resume_pc = trace_code.entryPc(c.anchor.pc);
+    return c;
+}
+
+test "doc 89 §6.17 P2: a one-shot inline-effects trace merges its pre-effect entry branches and nothing else" {
+    {
+        var f: Fixture = .{};
+        f.init();
+        var c = inlineOneShotCode(&f);
+        try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitShapeRefusal(&c));
+        try testing.expect(!attach.isMergedInlineExit(&c, E_BRANCH));
+        try testing.expectEqual(@as(u32, 1), attach.mergeInlineEntryExits(&c));
+        try testing.expectEqual(@as(trace_ir.SnapIdx, 0), c.instrs[E_BRANCH].snap);
+        try testing.expect(attach.isMergedInlineExit(&c, E_BRANCH));
+        try testing.expect(c.exitReplaysEntry(E_BRANCH));
+        // The type and bounds guards keep their records and restore them.
+        for ([_]usize{ E_ADD, E_BOUNDS, E_LATE }) |e| {
+            try testing.expect(c.instrs[e].snap != 0);
+            try testing.expect(!attach.isMergedInlineExit(&c, e));
+            try testing.expect(attach.exitRestoresRecord(&c, e));
+        }
+    }
+    {
+        // A branch whose record resumes past the entry keeps it.
+        var f: Fixture = .{};
+        f.init();
+        var c = inlineOneShotCode(&f);
+        f.snaps[0].resume_pc = 6;
+        try testing.expectEqual(@as(u32, 0), attach.mergeInlineEntryExits(&c));
+        try testing.expect(attach.exitRestoresRecord(&c, E_BRANCH));
+    }
+    {
+        // An effect before the branch: replaying from the entry would run
+        // it again, so the branch keeps its record, and a record-less
+        // branch there is not a merged exit.
+        var f: Fixture = .{};
+        f.init();
+        var c = inlineOneShotCode(&f);
+        f.instrs[2] = .{ .op = .astore, .a = 0, .b = 1 };
+        try testing.expectEqual(@as(u32, 0), attach.mergeInlineEntryExits(&c));
+        try testing.expect(attach.exitRestoresRecord(&c, E_BRANCH));
+        f.instrs[E_BRANCH].snap = 0;
+        try testing.expect(!attach.isMergedInlineExit(&c, E_BRANCH));
+    }
+    {
+        // The eager `guard_gc` has no record and no ordinal: not merged.
+        var f: Fixture = .{};
+        f.init();
+        var c = inlineOneShotCode(&f);
+        f.instrs[E_BRANCH].snap = 0;
+        f.instrs[E_BRANCH].ord = 0;
+        try testing.expect(!attach.isMergedInlineExit(&c, E_BRANCH));
+    }
 }

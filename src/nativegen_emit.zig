@@ -2541,7 +2541,7 @@ pub const isStrAllocOp = trace_ir.isStrAllocOp;
 /// this instruction's exit. An ordinary stub ignores rcx (tier-0 replays the
 /// iteration); a PRECISE stub is entered straight from the `jcc` with rcx
 /// intact and splits on it: 0 (a decline) resumes, nonzero is the Status it
-/// raises (`.precise_error`). Otherwise rcx is the `*GcHeader`.
+/// raises (`.raise`). Otherwise rcx is the `*GcHeader`.
 pub fn emitStrResultCheck(
     a: *x64.Assembler,
     alloc: *const Alloc,
@@ -3359,8 +3359,8 @@ pub fn emitTset(
 
 /// Common tri-state `MutStatus` tail after a callout:
 /// - `rax == 0x000` (.ok): falls through
-/// - `rax == 0x001` (.out_of_memory): exits with `rcx = 1` → `.precise_error`
-/// - `rax == 0x100` (.decline): exits with `rcx = 0` → `.precise_resume`
+/// - `rax == 0x001` (.out_of_memory): exits with `rcx = 1` → `.raise`
+/// - `rax == 0x100` (.decline): exits with `rcx = 0` → `.committed`
 fn emitMutStatusExit(
     a: *x64.Assembler,
     alloc: *const Alloc,

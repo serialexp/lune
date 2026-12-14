@@ -764,11 +764,11 @@ pub const IrOp = enum(u8) {
     /// PRECISE recording. No operands; produces heap/table; routes through
     /// `emitAlloc` (one GC ID against the eager `guard_gc` budget). An
     /// ordered effect root: never CSE'd, DCE'd, hoisted or sunk, and only
-    /// legal in a `deopt_mode == .precise` trace (its OOM outcome needs the
-    /// per-bytecode snapshot + `.precise_error` contract — entry replay
+    /// legal in an `inline_effects` trace (its OOM outcome needs the
+    /// per-bytecode snapshot + `.raise` contract — entry replay
     /// would re-consume an object ID). Executes `Heap.newTable` EXACTLY once
     /// via the `table_runtime.tnew` shim (D5); on OOM the executor restores
-    /// the op's snapshot and exits `.precise_error` — never an ordinary
+    /// the op's snapshot and exits `.raise` — never an ordinary
     /// deopt, never a retry. Wire ordinal 88.
     tnew,
     /// Doc 45 D3: general constructor store (`t[k] = v` on non-grid,
@@ -1337,11 +1337,11 @@ pub fn isStateEffectOp(op: IrOp) bool {
 
 /// Doc 45 D3: every op a PRECISE trace must carry a snapshot for, because its
 /// runtime failure can exit mid-iteration in EITHER executor: the guards
-/// (shape/type misses → `.precise_resume`), the fallible helpers (a callout
+/// (shape/type misses → `.committed`), the fallible helpers (a callout
 /// sentinel, a typed load's tag check, tier-1a's defensive operand checks on
-/// arithmetic → `.precise_resume`; an allocating string helper's OOM →
-/// `.precise_error`) and the fallible effect ops (`tnew`/`tset` →
-/// `.precise_error` — never an ordinary deopt, D5). Not the side-trace notion
+/// arithmetic → `.committed`; an allocating string helper's OOM →
+/// `.raise`) and the fallible effect ops (`tnew`/`tset` →
+/// `.raise` — never an ordinary deopt, D5). Not the side-trace notion
 /// of `isSideExitGuardOp`: a helper exit is no side-trace evidence, but it
 /// still materializes the snapshot. `guard_gc` is absent: it is the eager
 /// prologue guard, snap-less by design, whose exit is iteration-entry

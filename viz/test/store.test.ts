@@ -43,7 +43,7 @@ test("loadBytes populates the store and auto-selects the first trace", () => {
   loadBytes("counting-loop.mahinatrace", bytes);
   expect(state.error).toBeNull();
   expect(state.fileName).toBe("counting-loop.mahinatrace");
-  expect(state.version).toBe(8); // v8: one record store for every trace
+  expect(state.version).toBe(9); // v9: one mode (committed, with `inline_effects`)
   expect(state.traces.length).toBe(1);
   expect(state.selected).toBe(0);
 

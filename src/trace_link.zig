@@ -94,6 +94,8 @@ pub inline fn hasNativeLoopDoneLink(self: *const TraceState, failed: *Trace, pro
     // Doc 89 §6.15 item 8: a committed page never links a loop-done (its
     // exit restores the post-loop record and the exit side takes it on), so
     // linked mode buys it nothing. Fixed at commit, so before the memo.
+    // An `inline_effects` page neither emits the linked branch nor is armed
+    // for one (`arm`).
     if (failed.code.deopt_mode == .committed) return false;
     // Memoized under `cache_gen` (see `Trace.ldl_memo_*`): the answer only
     // changes when the trace cache does (`nextTraceExcluding` reads it), and
@@ -1109,8 +1111,8 @@ pub fn exitSideTarget(parent: *const Trace, exit_instr: u32, child: *const Trace
     const h = if (child.code.anchor.pc == p) p else markerHeaderAt(proto, p) orelse return null;
     if (child.code.anchor.pc != h or h == parent.code.anchor.pc) return null;
     // Doc 89 Phase 4b: a committed root serves the route too (its entry
-    // contract is the anchor's); a precise one never links.
-    if (child.code.instrs[n - 1].op != .loop or child.code.peeled or child.code.deopt_mode == .precise) return null;
+    // contract is the anchor's); an `inline_effects` one never links.
+    if (child.code.instrs[n - 1].op != .loop or child.code.peeled or child.code.inline_effects) return null;
     return .{ .resume_pc = p, .entry_pc = h };
 }
 
@@ -2180,9 +2182,9 @@ pub fn rowSilentKind(kind: trace_exec.LedgerKind) ?nativegen.SilentSiteKind {
         .head_terminal => null,
         // Frame-motion transitions use dedicated trailing slot cells.
         .ret_pop, .call_push => null,
-        // Doc 45 D6: precise exits carry no patch window — a precise trace
-        // is never a chain source, so there is no exit branch to patch.
-        .precise_deopt, .precise_error => null,
+        // Doc 45 D6: a raise ends the episode; its tail jumps to the
+        // restore trampoline through no slot.
+        .raise => null,
         // Doc 77: the interrupt stub returns to `shared_exit` through no
         // slot, so there is no exit branch to patch.
         .interrupt => null,
@@ -3142,12 +3144,15 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // split. Refusing the arm keeps every peeled run unfused and the
     // accounting exact on both sides.
     if (parent.code.peeled or child.code.peeled) return false;
-    // Doc 45 D6 (P2): no native link INTO or OUT OF a PRECISE page — a
-    // precise guard exit must reach the dispatcher's `.precise_resume`
-    // consumer, never jump to another trace, and nothing may fuse into a
-    // page whose exits carry snapshot contracts the burst machinery cannot
-    // honor (a precise page compiles and restores its own records, doc 89
-    // §6.17 P1, and still takes no link). Doc 89 Phase 1: a committed
+    // Doc 45 D6 (P2): no native link INTO or OUT OF an `inline_effects`
+    // page — its guard exit must reach the dispatcher's arm for it, never
+    // jump to another trace, and nothing may fuse into a page whose exits
+    // the burst machinery has no consumer for (such a page restores its
+    // own records like any committed one, doc 89 §6.17, and still takes no
+    // link; P2 renames the exclusion, it does not lift it). The one arm out
+    // of it is a one-shot's merged exit (`isMergedInlineExit`: no record,
+    // with an ordinal), which a sibling handoff may take as from an
+    // ordinary one-shot parent. Doc 89 Phase 1: a committed
     // loop parent is refused the same way until Phase 4 gives its exits link
     // consumers. Doc 89 §6.13 (Phase 2): an exit adapter is a P-entry
     // target, so a committed parent may arm one. Doc 89 §6.16: a committed
@@ -3159,23 +3164,24 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // consumer (`replayLedger`'s `.committed` arm; merged exits are
     // ordinary `.deopt` rows). A linked entry still needs every loop-done
     // guard to restore its own record (`linked_loop_done_ok`, below).
-    const child_ok = child.code.deopt_mode != .precise;
+    const child_ok = !child.code.inline_effects;
+    const parent_committed = parent.code.deopt_mode == .committed and !parent.code.inline_effects;
     // Doc 89 §6.15 item 8: every caller leaves a committed loop-done to the
     // exit side, so a committed parent never asks for `.loop_done_linked`;
     // the switch below refuses it in release all the same.
-    if (std.debug.runtime_safety) std.debug.assert(!(kind == .loop_done_linked and parent.code.deopt_mode == .committed));
-    if (std.debug.runtime_safety and kind == .sibling_handoff and parent.code.deopt_mode == .committed and
+    if (std.debug.runtime_safety) std.debug.assert(!(kind == .loop_done_linked and parent_committed));
+    if (std.debug.runtime_safety and kind == .sibling_handoff and parent_committed and
         trace_mod.anchorKind(parent.code.anchor.pc) != .loop)
         std.debug.assert(parent.code.exitReplaysEntry(slot_index));
     if (parent.code.deopt_mode != .entry_replay or !child_ok) {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,
             .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
-                (parent.code.deopt_mode != .precise or trace_exit_attach.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
+                (!parent.code.inline_effects or trace_exit_attach.isMergedInlineExit(&parent.code, slot_index)),
             // Doc 89 §6.15 item 8: a committed loop-done takes the exit side
             // past the loop (`.exit_side` above), never `.loop_done_linked`,
             // which stays an entry-replay arm (the `else` below).
-            .exit_side => parent.code.deopt_mode == .committed and child_ok,
+            .exit_side => parent_committed and child_ok,
             // Doc 89 §6.13 (Phase 8): a `.link` terminal is not an exit.
             // The committed continuation finished its body, wrote back its
             // slot-bound values and enters the inner root at its entry with
@@ -3183,7 +3189,7 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
             // root's anchor. Its guard exits stay refused below this switch
             // like every committed parent's anchor-entry kinds, and so does
             // every other slot: only the `.link` terminal itself qualifies.
-            .link_terminal => parent.code.deopt_mode == .committed and child_ok and
+            .link_terminal => parent_committed and child_ok and
                 slot_index + 1 == parent.code.instrs.len and parent.code.instrs[slot_index].op == .link,
             else => false,
         };
@@ -3587,7 +3593,7 @@ pub fn armGlueTerminalLink(self: *TraceState, glue: *Trace, safe_to_arm: bool) v
         // `.link_terminal` child); `linked_loop_done_ok` below still demands
         // every loop-done guard restore its own record. Precise pages are
         // only entered through the dispatcher.
-        if (t.code.isGlue() or t.code.peeled or t.code.deopt_mode == .precise) continue;
+        if (t.code.isGlue() or t.code.peeled or t.code.inline_effects) continue;
         if (t.code.instrs.len == 0 or t.code.instrs[t.code.instrs.len - 1].op != .loop) continue;
         const nt = self.nativeFor(t) orelse continue;
         if (!nt.linked_loop_done_ok or nt.linked_entry == null) continue;
@@ -4113,7 +4119,7 @@ pub fn installPending(self: *TraceState, t: *Trace) void {
     // a patch would enter it on tier 1a at every back-edge instead. A
     // precise root keeps its patch, as it keeps its walk entry. The page
     // is compiled here, at commit, since the patch decides on it.
-    if (loop_anchor and self.config.native_codegen and t.code.deopt_mode != .precise and nativeFor(self, t) == null) {
+    if (loop_anchor and self.config.native_codegen and !t.code.inline_effects and nativeFor(self, t) == null) {
         t.entry_patch = .suppressed_permanent;
         return;
     }

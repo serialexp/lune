@@ -949,7 +949,7 @@ noinline fn drainProvenanceArmsScan(self: *TraceState) void {
         // nothing needs the child page this edge would have compiled.
         // Doc 89 Phase 4b: a committed child is armable (`arm`); a
         // committed parent is not yet.
-        if (parent.code.deopt_mode != .entry_replay or child.code.deopt_mode == .precise) {
+        if (parent.code.deopt_mode != .entry_replay or child.code.inline_effects) {
             self.dbg("provenance-drain: t={d} ei={d} decline: precise/committed endpoint (edge deleted)", .{ edge.parent_id, edge.exit_instr });
             _ = self.provenance_edges.swapRemove(i);
             continue;

@@ -149,13 +149,13 @@ pub const NativeResult = extern struct {
     /// motion counters for its net-pushed floor.
     popped_frames: u64,
     /// Doc 45 D6: one-based `TraceCode.exit_snapshots` index stamped by a precise
-    /// exit (`.precise_resume` / `.precise_error`); 0 otherwise. Appended at
+    /// exit (`.committed` / `.raise`); 0 otherwise. Appended at
     /// the ABI tail by the frozen-offset rule (every scalar `@offsetOf` is
     /// baked into exit stubs — append only, never insert). The wrapper inits
     /// it to 0 and marshals it into `ExecResult.snapshot_id`.
     snapshot_id: u32,
     /// Doc 45 D6: raw `table_runtime.Status` ordinal from a failed allocating
-    /// callout (nonzero ⟺ `exit_reason == .precise_error`). Stamped by the
+    /// callout (nonzero ⟺ `exit_reason == .raise`). Stamped by the
     /// exit stub BEFORE any flush/ledger code (those clobber rax). Zero-init;
     /// marshaled into `ExecResult.runtime_error`.
     runtime_error: u32,
@@ -1229,15 +1229,12 @@ pub const CompiledTrace = struct {
                     (term_kind == .seed_hash_decline));
                 std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.seed_capacity_decline)) ==
                     (term_kind == .seed_capacity_decline));
-                // Doc 45 D6: the precise reasons are likewise site-paired —
-                // each terminal tail stamps its reason then appends its own
-                // kind — and always carry a one-based snapshot id.
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.precise_resume)) ==
-                    (term_kind == .precise_deopt));
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.precise_error)) ==
-                    (term_kind == .precise_error));
-                if (term_kind == .precise_deopt or term_kind == .precise_error)
-                    std.debug.assert(result.snapshot_id >= 1);
+                // Doc 45 D6: the raise reason is likewise site-paired — its
+                // terminal tail stamps the reason then appends its own
+                // kind — and always carries a one-based snapshot id.
+                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.raise)) ==
+                    (term_kind == .raise));
+                if (term_kind == .raise) std.debug.assert(result.snapshot_id >= 1 and result.runtime_error != 0);
                 // Doc 89 §6.2: a committed exit's tail stamps `.committed`,
                 // appends its own kind, and `restoreExit` stamps the record.
                 std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.committed)) ==

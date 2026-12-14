@@ -362,9 +362,10 @@ pub fn resumePc(code: *const TraceCode, idx: usize) ?u32 {
 /// leaves the slab coherent at its pc on every route, so that pc is the
 /// exit's `P`, and the adapter restores the same record
 /// (`TraceCode.exitSideSnapIdx`). A merged exit (`snap == 0`) keeps the
-/// ordinal record and doc 56's rules.
+/// ordinal record and doc 56's rules. An `inline_effects` trace attaches
+/// nothing (no exit-side child serves its exits, doc 89 §6.17 P2).
 pub fn usesOwnRecord(code: *const TraceCode, idx: usize) bool {
-    if (code.deopt_mode != .committed or idx >= code.instrs.len) return false;
+    if (code.deopt_mode != .committed or code.inline_effects or idx >= code.instrs.len) return false;
     const ins = code.instrs[idx];
     if (!trace_ir.isSideExitInstr(ins)) return false;
     if (ins.snap == 0 or ins.snap > code.exit_snapshots.len) return false;
@@ -381,7 +382,7 @@ fn classifyWith(code: *const TraceCode, idx: usize, ctx: Ctx) Verdict {
 /// The verdict and the resume pc in one pass: `.pc` exactly when the exit
 /// is attachable, its refusal otherwise.
 fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
-    if (code.deopt_mode == .precise or code.peeled or trace_code.anchorKind(code.anchor.pc) != .loop)
+    if (code.inline_effects or code.peeled or trace_code.anchorKind(code.anchor.pc) != .loop)
         return .{ .refused = .trace_shape };
     if (usesOwnRecord(code, idx)) return attachOwnRecord(code, idx, ctx);
     if (code.exitSnapIdx(idx) == null) return .{ .refused = .no_snapshot };
@@ -766,8 +767,6 @@ pub fn ancestorChainReachesGlueTarget(pops: []const trace_code.GluePop) bool {
 /// contract. Reported by `--jit-stats` ("committed:") and pinned by tests.
 pub const CommitRefusal = enum(u8) {
     /// The trace shape (`commitShapeRefusal`), in the order it is checked.
-    /// Doc 45 precise (until Phase 8).
-    precise,
     /// A glue trace (until Phase 9).
     glue,
     /// A function-head trace not closed by a `.terminal` (§6.16 R1; none
@@ -810,15 +809,21 @@ pub fn commitShapeOk(code: *const TraceCode) bool {
 /// or null when the shape commits. Split by shape so the census (`--jit-stats`
 /// "committed:") shows which phase each refused trace waits for.
 pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
-    if (code.deopt_mode == .precise) return .precise;
-    if (code.isGlue()) return .glue;
-    const n = code.instrs.len;
+    return shapeRefusal(code.anchor.pc, code.instrs, code.isGlue());
+}
+
+/// `commitShapeRefusal` over the parts it reads, for finalize, which asks
+/// before the candidate's `TraceCode` exists (commit is mandatory for a
+/// recording with inline effects, doc 89 §6.17 P2).
+pub fn shapeRefusal(anchor_pc: u32, instrs: []const trace_ir.IrInstr, is_glue: bool) ?CommitRefusal {
+    if (is_glue) return .glue;
+    const n = instrs.len;
     // Doc 89 §6.16 R1: a one-shot trace (doc 44: head or continuation
     // anchor, closed by a `.terminal`) commits with every exit merged to
     // its entry (`mergeEntryExits`). The terminal is not an exit.
-    const kind = trace_code.anchorKind(code.anchor.pc);
+    const kind = trace_code.anchorKind(anchor_pc);
     if (kind != .loop) {
-        if (n != 0 and code.instrs[n - 1].op == .terminal) return null;
+        if (n != 0 and instrs[n - 1].op == .terminal) return null;
         return if (kind == .head) .head else .cont;
     }
     // Doc 89 Phase 8 (§6.15 item 8): a `.link` continuation commits; its
@@ -829,7 +834,7 @@ pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
     // stitching: it runs once per entry, up to a host call) commits as the
     // one-shot family does, every exit merged (`mergeEntryExits`).
     if (n == 0) return .not_loop_closed;
-    switch (code.instrs[n - 1].op) {
+    switch (instrs[n - 1].op) {
         .loop, .link, .terminal => {},
         else => return .not_loop_closed,
     }
@@ -975,36 +980,70 @@ pub inline fn committedExitWorked(code: *const TraceCode, gi: usize) bool {
 /// there (iteration 1 is never written back before the first back-edge).
 /// The one classifier for every tier and consumer (`exitReplaysEntry`).
 ///
-/// Doc 89 §6.17: a precise trace has no iteration to replay (its effects
-/// ran), so every exit that names a record restores it. The one exception
-/// is a one-shot's pre-effect entry-pc branch guard
-/// (`isPrecisePreEffectBranchExit`), whose native exit is the ordinary
-/// deopt a sibling handoff may take.
+/// Doc 89 §6.17 P2: an `inline_effects` trace has no iteration to replay
+/// once an effect ran, and its boundary record at the iteration's first
+/// bytecode can follow one (a host call, a `tnew` then `tset`), so the work
+/// count does not classify its exits: every exit that names a record
+/// restores it. The exits of it that replay are the ones with no record:
+/// the prologue's and the eager `guard_gc`'s, and a one-shot's merged
+/// pre-effect branch guards (`mergeInlineEntryExits`).
 pub fn exitRestoresRecord(code: *const TraceCode, gi: usize) bool {
     const ins = code.instrs[gi];
     if (ins.snap == 0) return false;
-    if (code.deopt_mode == .precise) return !isPrecisePreEffectBranchExit(code, gi);
+    if (code.inline_effects) return true;
     if (ins.ord == 0) return false;
     return exitWork(code, gi) > 0 or code.isPeelBodyExit(gi);
 }
 
-/// True iff `ei` is a pre-effect entry-pc branch guard on a one-shot precise
-/// trace: zero allocations, zero state effects, and `regs[]` untouched at
-/// `entryPc`, so its native exit can stage `slots[ei]` for a
-/// `.sibling_handoff` and take the ordinary deopt, exactly like an ordinary
-/// one-shot branch guard. Tier 1a restores its record like any other (it
-/// writes what the slab already holds).
-pub fn isPrecisePreEffectBranchExit(code: *const TraceCode, ei: usize) bool {
-    if (code.deopt_mode != .precise or trace_code.anchorKind(code.anchor.pc) == .loop) return false;
+/// A branch guard of a one-shot `inline_effects` trace with no state effect
+/// and no string allocation before it: `regs[]` is untouched there (a
+/// one-shot writes its registers at the terminal).
+fn isPreEffectBranch(code: *const TraceCode, ei: usize) bool {
+    if (!code.inline_effects or trace_code.anchorKind(code.anchor.pc) == .loop) return false;
     if (ei >= code.instrs.len) return false;
-    const pins = code.instrs[ei];
-    if (pins.snap == 0 or pins.snap > code.exit_snapshots.len) return false;
-    if (pins.op != .guard_true and pins.op != .guard_false) return false;
-    if (code.exit_snapshots[pins.snap - 1].resume_pc != trace_code.entryPc(code.anchor.pc)) return false;
+    const op = code.instrs[ei].op;
+    if (op != .guard_true and op != .guard_false) return false;
     for (code.instrs[0..ei]) |prior| {
         if (trace_ir.isStateEffectOp(prior.op) or trace_ir.isStrAllocOp(prior.op)) return false;
     }
     return true;
+}
+
+/// Doc 89 §6.17 P2: is `ei` an exit of a one-shot `inline_effects` trace
+/// that finalize merged to the entry (`mergeInlineEntryExits`)? It has no
+/// record and an ordinal (the eager `guard_gc` has neither), and is a
+/// branch guard no effect precedes. Both tiers report it `.normal` at the
+/// entry pc; natively it stages `slots[ei]`, which a `.sibling_handoff`
+/// may arm, exactly like an ordinary one-shot branch guard. O(ei).
+pub fn isMergedInlineExit(code: *const TraceCode, ei: usize) bool {
+    if (ei >= code.instrs.len) return false;
+    const ins = code.instrs[ei];
+    return ins.snap == 0 and ins.ord != 0 and isPreEffectBranch(code, ei);
+}
+
+/// Doc 89 §6.17 P2: the merge of a one-shot `inline_effects` trace, at
+/// finalize. Exactly the pre-effect branch guards whose record resumes at
+/// the entry pc lose their record's name: replaying from the entry is
+/// exact for them, and it is what doc 44's sibling handoff is built on.
+/// Every other exit keeps its record (R2's merge-all would replay an inline
+/// effect). A loop merges nothing: `mergeEntryExits`' rule is by ordinal
+/// and leans on `own_effect`, which such a recording does not obey.
+/// Returns the number merged. O(n) per guard; the prefix scan stops at the
+/// first effect, after which no guard merges.
+pub fn mergeInlineEntryExits(code: *TraceCode) u32 {
+    std.debug.assert(code.inline_effects and code.deopt_mode == .committed);
+    if (trace_code.anchorKind(code.anchor.pc) == .loop) return 0;
+    const entry_pc = trace_code.entryPc(code.anchor.pc);
+    var merged: u32 = 0;
+    for (code.instrs) |*ins| {
+        if (trace_ir.isStateEffectOp(ins.op) or trace_ir.isStrAllocOp(ins.op)) break;
+        if (ins.op != .guard_true and ins.op != .guard_false) continue;
+        if (ins.snap == 0 or ins.snap > code.exit_snapshots.len) continue;
+        if (code.exit_snapshots[ins.snap - 1].resume_pc != entry_pc) continue;
+        ins.snap = 0;
+        merged += 1;
+    }
+    return merged;
 }
 
 /// Doc 89 §6.6: where the iteration passes its first SNAPSHOT POINT, past
@@ -1083,7 +1122,7 @@ fn firstSnapshotPoint(code: *const TraceCode) SnapshotPoint {
 /// and replaying from the entry is what doc 44's sibling walk, head-sibling
 /// want and handoff are built on (`oneShotVerdict` checks the effects).
 pub fn mergeEntryExits(code: *TraceCode) u32 {
-    std.debug.assert(code.deopt_mode == .committed);
+    std.debug.assert(code.deopt_mode == .committed and !code.inline_effects);
     if (code.endsInTerminal()) {
         var all: u32 = 0;
         for (code.instrs) |*ins| {
@@ -1119,8 +1158,8 @@ pub fn mergeEntryExits(code: *TraceCode) u32 {
 /// exit and allocates nothing.
 pub fn fillFacts(gpa: std.mem.Allocator, code: *const TraceCode, facts: []trace_code.ExitFacts) bool {
     std.debug.assert(facts.len == code.instrs.len);
-    // A precise trace attaches nothing (`attachWith`'s first test).
-    if (code.exit_snapshots.len == 0 or code.deopt_mode == .precise) return true;
+    // An `inline_effects` trace attaches nothing (`attachWith`'s first test).
+    if (code.exit_snapshots.len == 0 or code.inline_effects) return true;
     var n_eff: usize = 0;
     for (code.instrs) |ins| n_eff += @intFromBool(resumeClass(ins.op) != .neutral);
     const effects = gpa.alloc(u32, n_eff) catch return false;

@@ -4376,7 +4376,7 @@ fn expectOneShotMerged(vm: *Vm) !usize {
     var n: usize = 0;
     for (vm.trace.registry.cache.items) |t| {
         const c = &t.code;
-        if (!isOneShot(c) or c.deopt_mode == .precise) continue;
+        if (!isOneShot(c) or c.inline_effects) continue;
         n += 1;
         const want: DeoptMode = if (vm.trace.config.committed_exits) .committed else .entry_replay;
         try testing.expectEqual(want, c.deopt_mode);

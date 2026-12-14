@@ -810,7 +810,7 @@ pub fn findOrAddSlot(slots: *std.ArrayListUnmanaged(SlotInfo), gpa: std.mem.Allo
 /// rebuilds them. Must run before any allocation decision (the win-2 home
 /// coalescing reads `last_use`). Cost O(exits × (snapshot + stores)).
 fn extendExitSideLiveness(gpa: std.mem.Allocator, t: *const Trace, last_use: []u32) std.mem.Allocator.Error!void {
-    if (t.deopt_mode == .precise or t.peeled or t.exit_snapshots.len == 0) return;
+    if (t.inline_effects or t.peeled or t.exit_snapshots.len == 0) return;
     const stores = try exit_attach.flushStoreIndices(gpa, t);
     defer gpa.free(stores);
     for (0..t.instrs.len) |gi| {
@@ -1282,7 +1282,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             if (g.op == .aref and g.a == lr) has_aref = true;
             if (g.op == .guard_lane and g.a == lr) {
                 s.lane = g.aux;
-                if (trace_code.anchorKind(t.anchor.pc) != .loop and t.deopt_mode != .precise)
+                if (trace_code.anchorKind(t.anchor.pc) != .loop and !t.inline_effects)
                     s.lane_in_body = true;
             }
             if (g.op == .guard_table and g.a == lr) {
@@ -2695,7 +2695,7 @@ const AbiEvict = struct {
 
     fn init(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, callouts: []const u32, marker_idx: ?usize, spill_count: *u32) !AbiEvict {
         const n = t.instrs.len;
-        if (n == 0 or t.instrs[n - 1].op != .loop or t.deopt_mode == .precise) return .{};
+        if (n == 0 or t.instrs[n - 1].op != .loop or t.inline_effects) return .{};
         var ok: u16 = ABI_REG_MASK;
         for (slots) |s| {
             if (s.class == .write_only) ok &= ~(regBit(.rdi) | regBit(.rsi));
@@ -3141,7 +3141,7 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         .str2num_f,
         .sgm_setpos,
         .guard_sid,
-        // Doc 45 D6: tnew exits on a non-.ok Status (OOM → `.precise_error`).
+        // Doc 45 D6: tnew exits on a non-.ok Status (OOM → `.raise`).
         .tnew,
         .tset,
         .tclone,
@@ -3358,7 +3358,7 @@ pub const BodyCallout = enum {
     /// never collects in place; the single collect site stays tier-0's
     /// dispatch prologue, and the heap is non-moving). Failure is NOT a
     /// side-exit deopt: the emitter routes a non-`.ok` Status through the
-    /// precise-error stub (`.precise_error`, execute-once — never retried).
+    /// precise-error stub (`.raise`, execute-once — never retried).
     tnew,
     /// `table_runtime.tset` (doc 45 D3/D5): precise-only general table store.
     tset,

@@ -32,8 +32,8 @@
 //! heap mutation — see gc.zig), and the render into the fixed stack buffer
 //! cannot fail for scalars. So a failure guarantees a clean id stream. An
 //! ordinary trace side-exits on either arm and tier-0 replays the iteration.
-//! A precise trace (doc 45) side-exits a decline as `.precise_resume`, but
-//! raises an OOM as `.precise_error` at the op — execute-once, never retried
+//! A precise trace (doc 45) side-exits a decline as `.committed`, but
+//! raises an OOM as `.raise` at the op — execute-once, never retried
 //! (D5): a replay would run the allocation a second time, and under a
 //! transient OOM succeed where tier-0 raised.
 //!

@@ -3241,7 +3241,7 @@ test "recorder: an allocating loop writes back no string temporary dead at its h
     // precise one (which keeps every φ because it loads every slot at
     // entry).
     try testing.expect(t.code.alloc_bound > 0);
-    try testing.expect(t.code.deopt_mode != .precise);
+    try testing.expect(!t.code.inline_effects);
     var slots: std.ArrayList(u16) = .empty;
     defer slots.deinit(gpa);
     try writeOnlyPhiSlots(t, &slots, gpa);
@@ -3762,7 +3762,7 @@ test "recorder (doc 81 §7 / doc 45 D3): a set_global of a function value promot
 
     try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
     const ct = vm.trace.registry.cache.items[0];
-    try testing.expect(ct.code.deopt_mode == .precise);
+    try testing.expect(ct.code.inline_effects);
     var saw_tset = false;
     for (ct.code.instrs) |ins| {
         if (ins.op == .tset) saw_tset = true;
@@ -7157,6 +7157,10 @@ const LoopLaneRun = struct {
     lane_lean: u64 = 0,
     lane_lean_committed: u64 = 0,
     traces: usize = 0,
+    /// Of those, the traces with inline effects.
+    inline_traces: usize = 0,
+    /// Records restored out of them.
+    precise_resumes: u64 = 0,
     /// Per trace: id, anchor pc, instruction count, native state, hit
     /// count, and the sum of its per-exit counts.
     rows: [6 * 32]u64 = @splat(0),
@@ -7204,6 +7208,8 @@ fn loopLaneRun(source: [:0]const u8, comptime tune: fn (*Vm) void) !LoopLaneRun 
     run.lane_lean_committed = vm.trace.loop_lane_lean_committed;
     const cache = vm.trace.registry.cache.items;
     run.traces = cache.len;
+    run.precise_resumes = vm.trace.precise_resumes;
+    for (cache) |t| run.inline_traces += @intFromBool(t.code.inline_effects);
     try testing.expect(cache.len <= run.rows.len / 6);
     for (cache, 0..) |t, i| {
         var exits: u64 = 0;
@@ -8424,7 +8430,7 @@ fn expectNoGuardAfterOwnEffect(vm: *Vm, mode: TraceMode) !void {
     if (mode == .off) return;
     var stores: usize = 0;
     for (vm.trace.registry.cache.items) |t| {
-        if (t.code.deopt_mode != .precise) continue;
+        if (!t.code.inline_effects) continue;
         var ord: u32 = std.math.maxInt(u32);
         var effect_seen = false;
         for (t.code.instrs) |ins| {
@@ -8642,7 +8648,7 @@ test "executor (tset native, doc 45 D3): tnew + absent hash insert commits preci
     var saw_tnew = false;
     var saw_tset = false;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode == .precise) {
+        if (ct.code.inline_effects) {
             for (ct.code.instrs) |ins| {
                 if (ins.op == .tnew) saw_tnew = true;
                 if (ins.op == .tset) saw_tset = true;
@@ -8696,7 +8702,7 @@ test "executor (table mutators native): table.insert, table.remove, table.move, 
     var saw_tmove = false;
     var saw_tsort = false;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode == .precise) {
+        if (ct.code.inline_effects) {
             for (ct.code.instrs) |ins| {
                 if (ins.op == .tinsert) saw_tinsert = true;
                 if (ins.op == .tremove) saw_tremove = true;
@@ -8755,7 +8761,7 @@ test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a s
     // A precise trace committed at the anchor.
     try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
     const t = vm.trace.registry.cache.items[0];
-    try testing.expectEqual(trace_snapshot.DeoptMode.precise, t.code.deopt_mode);
+    try testing.expect(t.code.inline_effects);
     try testing.expect(t.code.exit_snapshots.len > 0);
 
     // Structural validity + sparse shape (register_count == num_registers,
@@ -8867,7 +8873,7 @@ test "executor (precise deopt, doc 45 D6): a mid-body guard failure precise-resu
     // And the entered trace really was precise.
     var saw_precise = false;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode == .precise) saw_precise = true;
+        if (ct.code.inline_effects) saw_precise = true;
     }
     try testing.expect(saw_precise);
 }
@@ -8914,7 +8920,7 @@ test "executor (precise deopt, doc 45 D6): the snapshot restore writes mid-itera
 
     try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
     const t = &vm.trace.registry.cache.items[0].code;
-    try testing.expectEqual(trace_snapshot.DeoptMode.precise, t.deopt_mode);
+    try testing.expect(t.inline_effects);
 
     // Structural slot discovery — no hardcoded compiler layout. The `//`
     // lowers to `.idiv`; its divisor ref is d's entry `slot_load` (d never
@@ -8959,7 +8965,7 @@ test "executor (precise deopt, doc 45 D6): the snapshot restore writes mid-itera
     // The failing op is the idiv, at iteration 0, and the exit is a precise
     // resume carrying that op's one-based snapshot.
     try testing.expectEqual(@as(usize, 0), result.completed);
-    try testing.expectEqual(trace_exec.ExitReason.precise_resume, result.exit_reason);
+    try testing.expectEqual(trace_exec.ExitReason.committed, result.exit_reason);
     try testing.expectEqual(@as(usize, idiv_idx.?), @as(usize, result.exit_instr));
     try testing.expect(result.snapshot_id != 0);
     try testing.expectEqual(t.instrs[idiv_idx.?].snap, result.snapshot_id);
@@ -9071,7 +9077,7 @@ test "executor (tnew, doc 45 D3): a pure construction loop commits precise, exec
     }
     try testing.expect(money != null);
     const t = &money.?.code;
-    try testing.expectEqual(trace_snapshot.DeoptMode.precise, t.deopt_mode);
+    try testing.expect(t.inline_effects);
     var tnew_count: usize = 0;
     var gc_aux: ?i32 = null;
     for (t.instrs) |ins| {
@@ -9125,7 +9131,7 @@ test "executor (tnew OOM, doc 45 D5): a one-shot allocation failure exits precis
 
     try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
     const t = &vm.trace.registry.cache.items[0].code;
-    try testing.expectEqual(trace_snapshot.DeoptMode.precise, t.deopt_mode);
+    try testing.expect(t.inline_effects);
     var tnew_idx: ?usize = null;
     for (t.instrs, 0..) |ins, i| {
         if (ins.op == .tnew) tnew_idx = i;
@@ -9196,7 +9202,7 @@ test "executor (tnew OOM, doc 45 D5): a one-shot allocation failure exits precis
     // status; the registers are the exact pre-instruction (== entry, nothing
     // was written yet this iteration) state.
     try testing.expectEqual(@as(usize, 0), oom.completed);
-    try testing.expectEqual(trace_exec.ExitReason.precise_error, oom.exit_reason);
+    try testing.expectEqual(trace_exec.ExitReason.raise, oom.exit_reason);
     try testing.expectEqual(@as(u32, @intFromEnum(table_runtime.Status.out_of_memory)), oom.runtime_error);
     try testing.expectEqual(@as(usize, tnew_idx.?), @as(usize, oom.exit_instr));
     try testing.expectEqual(t.instrs[tnew_idx.?].snap, oom.snapshot_id);
@@ -9210,7 +9216,7 @@ test "executor (tnew OOM, doc 45 D5): a one-shot allocation failure exits precis
     // allocating exactly one table — the executor-level exactly-once count.
     @memcpy(regs, entry);
     const ok = irinterp.executeValuesCtx(.{ .heap = vm.heap }, t, regs, values);
-    try testing.expectEqual(trace_exec.ExitReason.precise_resume, ok.exit_reason);
+    try testing.expectEqual(trace_exec.ExitReason.committed, ok.exit_reason);
     try testing.expectEqual(@as(u32, 14), vm.heap.next_obj_id - id_before);
     try testing.expectEqual(@as(usize, 14), vm.heap.object_count - count_before);
 }
@@ -9292,7 +9298,7 @@ test "pipeline (tnew OOM, doc 45 D5): a mid-execution heap OOM raises identicall
     }
 
     // Traced run, same schedule: the OOM must surface as the SAME error with
-    // the SAME partial heap (execute-once through `.precise_error` — a
+    // the SAME partial heap (execute-once through `.raise` — a
     // double-run or a skip of any iteration's `tnew` shifts the failing
     // iteration and breaks the counts) and park at the SAME bytecode.
     var vm = try Vm.init(gpa);
@@ -9329,7 +9335,7 @@ test "pipeline (tnew OOM, doc 45 D5): a mid-execution heap OOM raises identicall
 /// Doc 45 D5 for the string helpers (doc 63 Prerequisite A): a precise trace
 /// whose allocating string helper (`tostr_*`, the snew class, `scap_str`)
 /// fails must surface the one-shot allocation failure exactly like tier-0 —
-/// through `.precise_error`, never by resuming tier-0 at the bytecode to
+/// through `.raise`, never by resuming tier-0 at the bytecode to
 /// retry the allocation (the retry succeeds under a one-shot failure, so the
 /// traced run would outlive tier-0). The `{}` in each loop makes the
 /// recording precise.
@@ -9455,6 +9461,9 @@ const PreciseStrOom = struct {
     const FailNth = struct {
         inner: std.mem.Allocator,
         fail_at: usize,
+        /// Every call from `fail_at` on fails, so a retried allocation fails
+        /// again; otherwise only that one call does.
+        sticky: bool = false,
         count: usize = 0,
         const VT = std.mem.Allocator.VTable{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn };
         fn allocator(self: *@This()) std.mem.Allocator {
@@ -9463,7 +9472,7 @@ const PreciseStrOom = struct {
         fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.count += 1;
-            if (self.count == self.fail_at) return null;
+            if (self.count == self.fail_at or (self.sticky and self.count > self.fail_at)) return null;
             return self.inner.vtable.alloc(self.inner.ptr, len, alignment, ret_addr);
         }
         // In-place growth is refused, so every growth is a counted `alloc`.
@@ -9502,6 +9511,8 @@ const PreciseStrOom = struct {
         native_entries: u64,
         /// Some committed trace contains the op under test.
         has_op: bool,
+        /// How many cached traces have inline effects.
+        inline_traces: usize,
     };
 
     /// Pc of the call to the helper under test: every source ends with the
@@ -9521,7 +9532,13 @@ const PreciseStrOom = struct {
 
     const Tier = enum { tier0, tier1a, native };
 
+    const RunOpts = struct { sticky: bool = false, committed_exits: bool = true };
+
     fn run(gpa: std.mem.Allocator, source: [:0]const u8, op: @import("trace_ir.zig").IrOp, fail_at: usize, tier: Tier) !Outcome {
+        return runWith(gpa, source, op, fail_at, tier, .{});
+    }
+
+    fn runWith(gpa: std.mem.Allocator, source: [:0]const u8, op: @import("trace_ir.zig").IrOp, fail_at: usize, tier: Tier, opts: RunOpts) !Outcome {
         const parser = @import("parser.zig");
         const diag = @import("diag.zig");
         var vm = try Vm.init(gpa);
@@ -9536,6 +9553,7 @@ const PreciseStrOom = struct {
             vm.trace.config.optimize = false;
             vm.trace.config.native_codegen = tier == .native;
             vm.trace.config.hotloop = 4;
+            vm.trace.config.committed_exits = opts.committed_exits;
         }
         var buf: [64]u8 = undefined;
         var sink = io.Writer.fixed(&buf);
@@ -9543,7 +9561,7 @@ const PreciseStrOom = struct {
         var chunk = try compiler.compile(gpa, vm.heap, source, tree.root, &diags);
         defer chunk.deinit();
         try testing.expect(!diags.hasErrors());
-        var failing = FailNth{ .inner = vm.heap.gpa, .fail_at = fail_at };
+        var failing = FailNth{ .inner = vm.heap.gpa, .fail_at = fail_at, .sticky = opts.sticky };
         vm.heap.gpa = failing.allocator();
         const res = vm.run(chunk.proto);
         vm.heap.gpa = failing.inner;
@@ -9552,7 +9570,9 @@ const PreciseStrOom = struct {
             break :blk true;
         };
         var has_op = false;
+        var inline_traces: usize = 0;
         for (vm.trace.registry.cache.items) |t| {
+            inline_traces += @intFromBool(t.code.inline_effects);
             for (t.code.instrs) |ins| {
                 if (ins.op == op) has_op = true;
             }
@@ -9567,6 +9587,7 @@ const PreciseStrOom = struct {
             .precise_errors = vm.trace.precise_errors,
             .native_entries = vm.trace.native_entries,
             .has_op = has_op,
+            .inline_traces = inline_traces,
         };
     }
 
@@ -9647,7 +9668,7 @@ const PreciseStrOom = struct {
         var checked: usize = 0;
         for (vm.trace.registry.cache.items) |tr| {
             const t = &tr.code;
-            if (t.deopt_mode != .precise) continue;
+            if (!t.inline_effects) continue;
             const kinds = try gpa.alloc(nativegen.Kind, t.instrs.len);
             defer gpa.free(kinds);
             const slot_of = try gpa.alloc(i32, t.instrs.len);
@@ -9745,7 +9766,7 @@ test "jit_unwind: std's unwinder never searches its modules for a JIT frame, and
 test "pipeline (string helper decline, doc 45 D5): an out-of-range string.char in a precise trace resumes tier-0, which raises the catchable located error" {
     // The decline arm of the `StrResult` protocol: `schar1` fails on a
     // codepoint past 0x10FFFF WITHOUT an OOM, so the precise exit must be
-    // `.precise_resume` — tier-0 re-executes the call and raises `bad
+    // `.committed` — tier-0 re-executes the call and raises `bad
     // argument`, which pcall catches. Treating the decline as an OOM would
     // raise an uncatchable OOM instead. The codepoint crosses the range at
     // i = 256 with no branch in the body, so the failing op is `schar1`
@@ -9888,7 +9909,7 @@ test "executor (tnew mixed body, doc 45 D3): an immediate store rides a precise 
     // the regression; were tnew refused, the trace never commits).
     var saw_mixed = false;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode != .precise) continue;
+        if (!ct.code.inline_effects) continue;
         var has_tnew = false;
         var has_store = false;
         for (ct.code.instrs) |ins| {
@@ -9924,7 +9945,7 @@ test "recorder (precise deopt, doc 89 §6.10): an exec-log session runs a precis
 
     var precise: ?*const trace.Trace = null;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode == .precise) precise = ct;
+        if (ct.code.inline_effects) precise = ct;
     }
     const pt = precise orelse return error.TestExpectedPreciseTrace;
     try testing.expect(pt.code.exit_snapshots.len != 0);
@@ -10031,7 +10052,7 @@ test "executor (tnew native, doc 45 D6): the construction loop runs on the NATIV
         }
     }
     try testing.expect(money != null);
-    try testing.expectEqual(trace_snapshot.DeoptMode.precise, money.?.code.deopt_mode);
+    try testing.expect(money.?.code.inline_effects);
     try testing.expect(vm.trace.precise_resumes >= 1);
     // The payoff assertion: on x64 the page really COMPILED and ENTERED —
     // a compileImpl bail here would silently demote to tier-1a and turn
@@ -10397,7 +10418,7 @@ test "selection (one-shot precise, doc 45 D6.1): under native mode an unsupporte
     // Vacuity guard: the precise HEAD trace really committed.
     var precise_head: ?*const trace.Trace = null;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode == .precise and trace.anchorKind(ct.code.anchor.pc) != .loop)
+        if (ct.code.inline_effects and trace.anchorKind(ct.code.anchor.pc) != .loop)
             precise_head = ct;
     }
     try testing.expect(precise_head != null);
@@ -10456,7 +10477,7 @@ test "selection (one-shot precise, doc 45 D6.1): tier-1a mode still enters the s
     try testing.expectEqualStrings(truth[0..truth_len], sink.buffered());
     var precise_head: ?*const trace.Trace = null;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode == .precise and trace.anchorKind(ct.code.anchor.pc) != .loop)
+        if (ct.code.inline_effects and trace.anchorKind(ct.code.anchor.pc) != .loop)
             precise_head = ct;
     }
     try testing.expect(precise_head != null);
@@ -10541,7 +10562,7 @@ fn a1RunAndAssertPopulation(gpa: std.mem.Allocator, native: bool) !void {
     // construction forced needs_precise at a head/cont anchor)...
     var precise_anchor: ?trace.AnchorKey = null;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode == .precise and trace.anchorKind(ct.code.anchor.pc) != .loop)
+        if (ct.code.inline_effects and trace.anchorKind(ct.code.anchor.pc) != .loop)
             precise_anchor = ct.code.anchor;
     }
     try testing.expect(precise_anchor != null);
@@ -10552,7 +10573,7 @@ fn a1RunAndAssertPopulation(gpa: std.mem.Allocator, native: bool) !void {
     for (vm.trace.registry.cache.items) |ct| {
         if (ct.code.anchor.proto == precise_anchor.?.proto and
             ct.code.anchor.pc == precise_anchor.?.pc and
-            ct.code.deopt_mode != .precise) ordinary_sibling = true;
+            !ct.code.inline_effects) ordinary_sibling = true;
     }
     try testing.expect(ordinary_sibling);
     // The probe resolved on the ordinary commit — no outstanding requests.
@@ -11030,7 +11051,7 @@ test "precise root: short inner for loop unrolls into outer precise trace and co
             var outer_unrolled = false;
             var native_outer = false;
             for (vm.trace.registry.cache.items) |ct| {
-                if (ct.code.deopt_mode != .precise) continue;
+                if (!ct.code.inline_effects) continue;
                 var has_tnew = false;
                 var tinserts: usize = 0;
                 for (ct.code.instrs) |ins| {
@@ -11147,7 +11168,7 @@ test "one-shot precise native: recursive allocating tree builder runs natively w
             if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
             var compiled_precise_oneshot: usize = 0;
             for (vm.trace.registry.cache.items) |ct| {
-                if (ct.code.deopt_mode == .precise and
+                if (ct.code.inline_effects and
                     trace.anchorKind(ct.code.anchor.pc) != .loop and
                     ct.native == .compiled)
                 {
@@ -11262,7 +11283,7 @@ const P1Precise = struct {
         var n: usize = 0;
         for (vm.trace.registry.cache.items) |ct| {
             const t = &ct.code;
-            if (t.deopt_mode != .precise) continue;
+            if (!t.inline_effects) continue;
             n += 1;
             try testing.expect(t.exit_snapshots.len != 0);
             for (t.instrs) |ins| {
@@ -11491,7 +11512,7 @@ test "doc 89 §6.17 P1: a precise page whose restores need more than 1,024 store
     // per-page materializer budget held, and the page compiles and runs.
     var compiled = false;
     for (vm.trace.registry.cache.items) |ct| {
-        if (ct.code.deopt_mode != .precise or trace.anchorKind(ct.code.anchor.pc) == .loop) continue;
+        if (!ct.code.inline_effects or trace.anchorKind(ct.code.anchor.pc) == .loop) continue;
         if (ct.native != .compiled) continue;
         var rows: usize = 0;
         for (ct.code.instrs) |ins| {
@@ -11510,4 +11531,223 @@ test "doc 89 §6.17 P1: a failed table store or string helper raises from the tr
 
 test "doc 89 §6.17 P1: a failed table store or string helper raises from the trace with tier 0's heap, first in the body or not (native)" {
     try P1Precise.checkOom(.native);
+}
+
+// ---------------------------------------------------------------------------
+// Doc 89 §6.17 P2: one mode. A precise recording is a committed trace with
+// inline effects.
+// ---------------------------------------------------------------------------
+
+const P2Inline = struct {
+    const loop_source: [:0]const u8 =
+        \\local a = {}
+        \\for k = 1, 300 do a[k] = k end
+        \\a[200] = 1.5
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  local t = {}
+        \\  t.v = i
+        \\  s = s + a[i] + t.v
+        \\end
+        \\print(s)
+        \\
+    ;
+
+    fn census(vm: *Vm, mode: util.TraceMode) !void {
+        if (mode == .off) return;
+        var n_inline: usize = 0;
+        for (vm.trace.registry.cache.items) |ct| {
+            if (!ct.code.inline_effects) continue;
+            try testing.expectEqual(trace_snapshot.DeoptMode.committed, ct.code.deopt_mode);
+            n_inline += 1;
+        }
+        try testing.expect(n_inline >= 1);
+        const buf = try testing.allocator.alloc(u8, 1 << 16);
+        defer testing.allocator.free(buf);
+        var w = io.Writer.fixed(buf);
+        try trace.writeJitCounters(&w, &vm.trace);
+        const out = w.buffered();
+        const at = std.mem.indexOf(u8, out, "    committed:  ") orelse return error.NoCensusLine;
+        const line = out[at..][0 .. std.mem.indexOfScalar(u8, out[at..], '\n') orelse out.len - at];
+        var want: [48]u8 = undefined;
+        const frag = try std.fmt.bufPrint(&want, "(inline effects {d})", .{n_inline});
+        try testing.expect(std.mem.indexOf(u8, line, frag) != null);
+        try testing.expect(std.mem.indexOf(u8, line, "precise") == null);
+    }
+
+    fn pageless(vm: *Vm) anyerror!void {
+        vm.trace.config.native_max_instrs = 8;
+    }
+
+    fn hotHeads(vm: *Vm) anyerror!void {
+        vm.trace.config.hotcall = 4;
+    }
+
+    /// What `oneShot` saw on the tier-1a leg, for the native leg to match.
+    var tier1a_seen: struct { heads: usize = 0, resumes: u64 = 0 } = .{};
+
+    fn ranOnTier1a(vm: *Vm, mode: util.TraceMode) !void {
+        if (mode != .record_execute_native or vm.heap.gc_stress) return;
+        var ran = false;
+        for (vm.trace.registry.cache.items) |ct| {
+            if (!ct.code.inline_effects) continue;
+            try testing.expect(ct.native != .compiled);
+            if (ct.hit_count > 0) ran = true;
+        }
+        try testing.expect(ran);
+        try testing.expect(vm.trace.precise_resumes >= 1);
+        try testing.expectEqual(@as(u64, 0), vm.trace.native_entries);
+    }
+
+    /// The head trace of `mk` below. The first calls all construct, so the
+    /// anchor's first trace is the constructing path, with inline effects;
+    /// the clean path then gets the ordinary sibling. Its `if` is before the
+    /// `new_table`, so its exit is merged; the element guard after the
+    /// table's store keeps its record.
+    fn oneShot(vm: *Vm, mode: util.TraceMode) !void {
+        const trace_exit_attach = @import("trace_exit_attach.zig");
+        // The unoptimised leg records no head trace for `mk`.
+        if ((mode != .record_execute and mode != .record_execute_native) or vm.heap.gc_stress) return;
+        if (mode == .record_execute_native and comptime !@import("nativegen.zig").is_x64_linux) return;
+        var heads: usize = 0;
+        var merged_taken: u64 = 0;
+        var records: usize = 0;
+        for (vm.trace.registry.cache.items) |ct| {
+            if (trace.anchorKind(ct.code.anchor.pc) != .head) continue;
+            if (!std.mem.eql(u8, ct.code.anchor.proto.name, "mk")) continue;
+            heads += 1;
+            if (!ct.code.inline_effects) continue;
+            for (ct.code.instrs, 0..) |ins, ei| {
+                if (ei >= ct.exit_counts.len) break;
+                if (trace_exit_attach.isMergedInlineExit(&ct.code, ei)) {
+                    merged_taken += ct.exit_counts[ei];
+                } else if (ins.snap != 0) {
+                    try testing.expect(trace_exit_attach.exitRestoresRecord(&ct.code, ei));
+                    records += 1;
+                }
+            }
+        }
+        // The merged branch left through the head exit path on this tier:
+        // its hot-exit count moved, which a restored record's never does.
+        try testing.expect(merged_taken >= 1);
+        // The element guard after the effects restored its record; nothing
+        // replayed (the output would count `made.n` twice).
+        try testing.expect(records >= 1);
+        try testing.expect(vm.trace.precise_resumes >= 1);
+        // The clean path got its ordinary sibling on both tiers.
+        try testing.expect(heads >= 2);
+        // The two tiers agree on which exits restore a record and which
+        // leave at the entry: the same heads and the same restores. The
+        // legs of one GC discipline run tier 1a first.
+        if (mode == .record_execute) {
+            tier1a_seen = .{ .heads = heads, .resumes = vm.trace.precise_resumes };
+        } else {
+            try testing.expectEqual(tier1a_seen.heads, heads);
+            try testing.expectEqual(tier1a_seen.resumes, vm.trace.precise_resumes);
+            // Natively the merged exit's slot is armed to the sibling.
+            try testing.expect(vm.trace.sibling_handoff_arms >= 1);
+        }
+    }
+};
+
+test "doc 89 §6.17 P2: the census counts an inline-effects trace as committed and names no precise refusal" {
+    try util.expectProgramTuned(P2Inline.loop_source, "90101.5\n", .{ .inspect = &P2Inline.census });
+}
+
+test "doc 89 §6.17 P2: an inline-effects loop native refuses a page for runs on tier 1a under native" {
+    try util.expectProgramTuned(P2Inline.loop_source, "90101.5\n", .{ .setup = &P2Inline.pageless, .inspect = &P2Inline.ranOnTier1a });
+}
+
+test "doc 89 §6.17 P2: a one-shot effect head leaves its pre-effect branch at the entry on both tiers and restores a record past the effect" {
+    try util.expectProgramTuned(
+        \\local a = {}
+        \\for k = 1, 300 do a[k] = k end
+        \\for k = 103, 300, 6 do a[k] = k + 0.5 end
+        \\local made = { n = 0 }
+        \\local function mk(x)
+        \\  if x > 8 and x % 6 > 2 then return 0 end
+        \\  local t = {}
+        \\  made.n = made.n + 1
+        \\  t.v = x
+        \\  return t.v + a[x]
+        \\end
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  s = s + mk(setmetatable({}, nil) and i)
+        \\end
+        \\print(s, made.n)
+        \\
+    , "45040.5\t153\n", .{ .hotguard = 4, .hotexit = 4, .setup = &P2Inline.hotHeads, .inspect = &P2Inline.oneShot });
+}
+
+test "doc 89 §6.17 P2: an effect loop's visits leave the same run with the loop lane on and off" {
+    if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    const source: [:0]const u8 =
+        \\local function build(n)
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    local t = {}
+        \\    t.v = i
+        \\    s = s + t.v
+        \\  end
+        \\  return s
+        \\end
+        \\local a, b = {}, {}
+        \\local acc = 0
+        \\for round = 1, 300 do
+        \\  if a ~= b then acc = acc + build(12 + round % 5) end
+        \\end
+        \\print(acc)
+    ;
+    const lane = try loopLaneRun(source, struct {
+        fn tune(_: *Vm) void {}
+    }.tune);
+    const long = try loopLaneRun(source, struct {
+        fn tune(vm: *Vm) void {
+            vm.trace.config.loop_lane = false;
+        }
+    }.tune);
+    try expectSameLoopLaneRun(&long, &lane);
+    try testing.expect(lane.inline_traces >= 1);
+    try testing.expect(lane.precise_resumes >= 1);
+    try testing.expectEqual(long.precise_resumes, lane.precise_resumes);
+    // The lean committed arm is not for a record with no work count.
+    try testing.expectEqual(@as(u64, 0), lane.lane_lean_committed);
+}
+
+test "doc 89 §6.17 P2: a failed string helper in an ordinary trace is discarded and tier 0 raises, committed or not" {
+    // No table effect, so the loop's trace is ordinary: its `tostr_int`
+    // that fails raises nothing from the trace. The trace leaves, tier 0
+    // runs the bytecode again and raises there (the allocator keeps
+    // failing), at tier 0's pc with tier 0's heap.
+    const source: [:0]const u8 =
+        \\local n = 0
+        \\for i = 1, 400 do
+        \\  local s = tostring(i)
+        \\  n = n + #s
+        \\end
+        \\print(n)
+    ;
+    const gpa = testing.allocator;
+    const S = PreciseStrOom;
+    inline for (.{ S.Tier.tier1a, S.Tier.native }) |tier| {
+        if (tier == .native and comptime !@import("nativegen.zig").is_x64_linux) continue;
+        inline for (.{ true, false }) |committed| {
+            var through_trace: usize = 0;
+            for (150..170) |k| {
+                const truth = try S.runWith(gpa, source, .tostr_int, k, .tier0, .{ .sticky = true });
+                const got = try S.runWith(gpa, source, .tostr_int, k, tier, .{ .sticky = true, .committed_exits = committed });
+                try testing.expect(truth.fired and truth.oom);
+                try testing.expect(got.fired and got.oom);
+                try testing.expect(got.has_op);
+                try testing.expectEqual(@as(usize, 0), got.inline_traces);
+                try testing.expectEqual(@as(u64, 0), got.precise_errors);
+                try testing.expectEqual(truth.next_id, got.next_id);
+                try testing.expectEqual(truth.obj_count, got.obj_count);
+                try testing.expectEqual(truth.parked_pc, got.parked_pc);
+                if (tier == .native) through_trace += @intFromBool(got.native_entries >= 1);
+            }
+            if (tier == .native) try testing.expect(through_trace >= 1);
+        }
+    }
 }

@@ -667,6 +667,17 @@ pub const TraceCode = struct {
     /// (`exit_snapshots`; `restoresRecords`). Arm/dispatch validation must
     /// check this, not infer it.
     deopt_mode: trace_snapshot.DeoptMode = .entry_replay,
+    /// Doc 89 §6.17 P2: the trace was recorded with its effects in guest
+    /// order (doc 45's precise recording): table allocations, general
+    /// stores and host calls run inline, once, so it sinks no store, an
+    /// exit after an effect is on its own record, and a failed helper
+    /// raises at its record instead of replaying. Always `.committed`
+    /// (finalize: commit is mandatory for such a recording). An exit of it
+    /// restores its record exactly when it names one
+    /// (`exit_attach.exitRestoresRecord`). Its consumers are narrower than
+    /// an ordinary committed trace's: never chained into, armed, attached
+    /// or linked (each exclusion tests this fact).
+    inline_effects: bool = false,
     /// Finalize found no store sunk below the guards (a precise recording
     /// never has one, doc 45 D3; an ordinary one often has none). Then no
     /// exit applies a deferred store (`exit_attach.appliesAtExit` is false
@@ -1023,8 +1034,8 @@ pub const TraceCode = struct {
     /// page, an exit merged to the iteration start (`snap == 0`) or with no
     /// work past it does (`exit_attach.exitRestoresRecord`: a peeled trace's
     /// body exits never do, §6.14); every other exit restores its own record
-    /// (`nativegen_alloc.committedExit`). A precise page's exits restore
-    /// their snapshots. A committed LOOP page's replaying exits still take
+    /// (`nativegen_alloc.committedExit`). An `inline_effects` page's exits
+    /// restore every record they name. A committed LOOP page's replaying exits still take
     /// no anchor-entry arm (§6.13): measured, the sibling handoffs they
     /// would take displace the exit-side adapters and cost more (doc 89
     /// Phase 4). A committed one-shot page's exits all replay and keep doc
@@ -1032,7 +1043,6 @@ pub const TraceCode = struct {
     pub fn exitReplaysEntry(self: *const TraceCode, instr_idx: usize) bool {
         return switch (self.deopt_mode) {
             .entry_replay => true,
-            .precise => false,
             .committed => !exit_attach.exitRestoresRecord(self, instr_idx),
         };
     }
@@ -1272,9 +1282,10 @@ pub const TraceCode = struct {
 
     pub fn classifyBridgeCandidate(self: *const TraceCode, instr_idx: usize) bool {
         if (instr_idx >= self.instrs.len or self.peeled) return false;
-        // A precise trace's exits are terminal (doc 45 D6): its records
-        // restore the exit's own state, never a bridge's hand-off state.
-        if (self.deopt_mode == .precise) return false;
+        // An `inline_effects` trace's exits are terminal (doc 45 D6): its
+        // records restore the exit's own state, never a bridge's hand-off
+        // state.
+        if (self.inline_effects) return false;
         // Doc 44 D1/D12b: a ONE-SHOT trace (head or cont) is never a bridge
         // member — its branch guards (e.g. fib's base-case `jmp_if` guard)
         // carry `.branch_cond` provenance and slot-bound φs below them, so

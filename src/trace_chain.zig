@@ -353,14 +353,13 @@ pub fn driveChain(
         // demands allocation counts observed only at tier-0 boundaries.
         // Non-allocating candidates chain as before.
         if (!safe_to_arm and sct.code.alloc_bound > 0) continue;
-        // Doc 45 D6 (P2): never chain INTO a precise page. The chain
-        // machinery enters candidates directly (irinterp/native, below the
-        // dispatcher) and consumes their exits with entry-replay grammar —
-        // it has no `.precise_resume` consumer, and a precise page's
-        // restore-then-resume contract cannot ride a burst. Precise traces
-        // are only ever entered through `enterSelectedTrace`, whose
-        // dedicated arms own their exits.
-        if (sct.code.deopt_mode == .precise) continue;
+        // Doc 45 D6 (P2): never chain INTO an `inline_effects` page. The
+        // chain machinery enters candidates directly (irinterp/native,
+        // below the dispatcher) and has no consumer for such a trace's
+        // exits (a raise, a record with no work, the host hooks). They are
+        // only ever entered through `enterSelectedTrace`, whose dedicated
+        // arms own their exits.
+        if (sct.code.inline_effects) continue;
         // Doc 89: a committed candidate's exits restore mid-iteration state.
         // Tier 1a consumes them below (its executor writes the record and the
         // walk resumes at the record's pc). The native walk leaves committed
@@ -2350,9 +2349,9 @@ pub fn replayLedgerFrom(
             .head_terminal => @panic("replayLedger: head_terminal row in a chain ledger"),
             // Frame-motion rows belong only to one-shot descent episodes.
             .ret_pop, .call_push => @panic("replayLedger: frame-motion row in a chain ledger"),
-            // Doc 45 D6: precise exits are always terminal — never armed,
-            // never fused, never chain members.
-            .precise_deopt, .precise_error => @panic("replayLedger: precise row in a chain ledger"),
+            // Doc 45 D6: an `inline_effects` page is never armed into,
+            // fused or a chain member, and only it raises.
+            .raise => @panic("replayLedger: raise row in a chain ledger"),
             // Doc 89 §6.7: the owner's completed laps. The failing iteration's
             // committed work is progress for the thrash machine only. §6.15
             // item 5: doc 56's `local + 1` for an exit a continuation serves.
@@ -2441,9 +2440,9 @@ pub fn replayLedgerFrom(
             .head_terminal => @panic("replayLedger: head_terminal row in a chain ledger"),
             // Frame-motion rows belong only to one-shot descent episodes.
             .ret_pop, .call_push => @panic("replayLedger: frame-motion row in a chain ledger"),
-            // Doc 45 D6: precise exits are always terminal and never armed —
-            // this row kind cannot reach a chain ledger.
-            .precise_deopt, .precise_error => @panic("replayLedger: precise row in a chain ledger"),
+            // Doc 45 D6: an `inline_effects` page is never armed into, and
+            // only it raises: this row kind cannot reach a chain ledger.
+            .raise => @panic("replayLedger: raise row in a chain ledger"),
             // Doc 89 §6.13 (Phase 4b): a committed root entered through an
             // armed link (`.link_terminal`, a sibling handoff, a bridge or an
             // exit-side route) failed a guard whose record does work past the
@@ -3462,7 +3461,7 @@ pub fn driveBurstCore(
             // result never names such an inner: a `.link` arm into a
             // committed root fuses only from a dispatcher span
             // (`driveSeedLedger`), and nothing arms into a precise one.
-            if (inner.code.deopt_mode == .precise or
+            if (inner.code.inline_effects or
                 (tier == .native_only and inner.code.deopt_mode == .committed))
             {
                 std.debug.assert(fused_inner == null);

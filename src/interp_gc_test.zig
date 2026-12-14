@@ -271,7 +271,7 @@ fn ranAllocatingTrace(vm: *Vm, mode: util.TraceMode) anyerror!void {
     if (mode != .record_execute_noopt and mode != .record_execute and mode != .record_execute_native) return;
     var allocating = false;
     for (vm.trace.registry.cache.items) |t| {
-        if (t.code.alloc_bound > 0 and t.code.deopt_mode != .precise) allocating = true;
+        if (t.code.alloc_bound > 0 and !t.code.inline_effects) allocating = true;
     }
     try testing.expect(allocating);
     try testing.expect(vm.trace.entries > 0);

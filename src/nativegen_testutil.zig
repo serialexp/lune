@@ -108,15 +108,13 @@ pub fn expectMatch(t: *const Trace, regs_init: []const Value) !void {
         },
         .prologue_fail => try testing.expectEqual(@as(usize, 0), iresult.completed),
         .seed_hash_decline, .seed_capacity_decline => return error.UnexpectedSeedDecline,
-        // Doc 89 §6.17 P1: a precise exit restored its record natively, as
-        // the oracle did; the register compare below is the check.
-        .precise_resume => try testing.expectEqual(iresult.exit_instr, nresult.exit_instr),
-        .precise_error => return error.UnexpectedPreciseExit,
+        .raise => return error.UnexpectedRaise,
         // Doc 56 Phase 3: exit-side materialization is tier-1a only until
         // Phase 4 gives native its own contract.
         .exit_side => return error.UnexpectedExitSide,
-        // No fixture run through here is a committed trace.
-        .committed => return error.UnexpectedCommittedExit,
+        // Doc 89 §6.17: a committed exit restored its record natively, as
+        // the oracle did; the register compare below is the check.
+        .committed => try testing.expectEqual(iresult.exit_instr, nresult.exit_instr),
     }
     try expectRegsEqual(iregs, nregs);
 }

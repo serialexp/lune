@@ -240,7 +240,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // through the arena's shared restore trampoline, so only a frameless
     // page can carry them.
     if (t.restoresRecords() and arena == null) return null;
-    if (t.deopt_mode == .precise) {
+    if (t.inline_effects) {
         if (terminal != .loop and
             !(terminal == .terminal and trace_code.anchorKind(t.anchor.pc) != .loop))
             return null;
@@ -273,10 +273,12 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
                 for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
                     if (ss.ref >= idx) return null; // refs strictly precede the exit
                 }
-            } else if (trace_ir.requiresPreciseSnapshot(ins.op)) {
-                // Every side-exit guard / fallible effect in a precise body
-                // carries a snapshot (finalize's rule; the entry prologue —
-                // slot_loads + the eager guard_gc — contains none of them).
+            } else if (trace_ir.requiresPreciseSnapshot(ins.op) and !exit_attach.isMergedInlineExit(t, idx)) {
+                // Every side-exit guard / fallible effect in such a body
+                // carries a record (finalize's rule; the entry prologue —
+                // slot_loads + the eager guard_gc — contains none of them),
+                // but a one-shot's exit merged to its entry (doc 89 §6.17
+                // P2: a branch guard no effect precedes).
                 return null;
             }
         }
@@ -909,19 +911,14 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     defer gpa.free(linked_loop_done_labels);
     @memset(linked_loop_done_labels, null);
 
-    // Doc 45 D6 / doc 89 §6.17: PRECISE exit machinery. An exit restores
-    // its record through the page's descriptor like a committed one, from
-    // one of two terminal tails (the ledger kind is a per-tail baked
-    // constant): resume, or raise. The stub of an op that can raise stores
+    // Doc 45 D6 / doc 89 §6.17: an `inline_effects` page's exit restores
+    // its record through the page's descriptor from the committed tail,
+    // like any committed exit, or from the raise tail (the ledger kind is
+    // a per-tail baked constant). The stub of an op that can raise stores
     // its failure word in `runtime_error` (0 for a helper decline; the
     // Status for a tnew / string-helper OOM) and picks the tail on it.
-    const precise = t.deopt_mode == .precise;
-    var precise_tail_resume: ?x64.Label = null;
-    var precise_tail_err: ?x64.Label = null;
-    if (precise and restore_tail != null) {
-        precise_tail_resume = try a.label();
-        precise_tail_err = try a.label();
-    }
+    const inline_effects = t.inline_effects;
+    const raise_tail: ?x64.Label = if (inline_effects and restore_tail != null) try a.label() else null;
 
     // Callee-saved registers we clobber — as a home OR as a transient — must be
     // preserved across the call. `used_callee_saved` already ORs both; iterate a fixed
@@ -1723,7 +1720,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // label, whose PRECISE stub stores the status (still stashed in
             // rcx — nothing between the `jcc` and the stub touches it) into
             // `runtime_error` and takes the raise tail: record restore +
-            // `.precise_error`, execute-once, never retried (D5).
+            // `.raise`, execute-once, never retried (D5).
             .tnew => {
                 const h = heap.?; // compileImpl bailed heapless tnew bodies
                 std.debug.assert(alloc.callout_save_count != 0); // bodyCalloutOf reserved it
@@ -3228,7 +3225,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // the loop. A loop-done guard merged to the iteration start (§6.6) is an
     // ordinary loop-done deopt, which a linked fusion cannot model: the
     // branch below then clears `linked_loop_done_ok`.
-    const committed_tail: ?x64.Label = if (restore_tail != null and !precise) try a.label() else null;
+    const committed_tail: ?x64.Label = if (restore_tail != null) try a.label() else null;
     var committed_stubs: usize = 0;
     for (exit_labels, 0..) |maybe_l, ei| {
         if (maybe_l) |l| {
@@ -3241,15 +3238,20 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             a.bind(l);
             try emit.emitAbiRestore(a, xalloc);
             try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), @intCast(ei));
-            // Doc 45 D6: PRECISE exits never stage slot dispatch, never open
-            // a patch window, never take the linked loop-done branch (codex
-            // points 6/7) — a precise exit is always terminal. Two shapes:
+            // Doc 45 D6: an `inline_effects` page's exits never open a patch
+            // window and never take the linked loop-done branch (codex
+            // points 6/7): each is terminal. Three shapes:
             //   snap == 0  → the eager guard_gc's iteration-entry exit: the
             //                ordinary carried-home flush (`deopt_exit`) with
             //                reason `.normal` is exactly its contract — the
-            //                dispatcher's precise `.normal` prologue path
-            //                consumes it. Stage `shared_exit` DIRECTLY
-            //                (bypass slot[ei]; precise is never armed).
+            //                dispatcher's `.normal` prologue path consumes
+            //                it. Stage `shared_exit` DIRECTLY (bypass
+            //                slot[ei]; such a loop is never armed).
+            //   merged     → a one-shot's branch guard no effect precedes
+            //                (doc 89 §6.17 P2, `isMergedInlineExit`), also
+            //                `snap == 0`: stage slot[ei] for a
+            //                `.sibling_handoff` and take `deopt_exit`, as an
+            //                ordinary one-shot branch guard does.
             //   snap  > 0  → restore the record (doc 89 §6.17). An op that
             //                can raise stores its failure word in
             //                `runtime_error` and takes the raise tail when
@@ -3259,27 +3261,23 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             //                decline, the Status for an OOM). Both stay
             //                stashed in rcx: the stub is entered straight
             //                from the body's `jcc`. Every other exit takes
-            //                the resume tail, and the word stays
+            //                the committed tail, and the word stays
             //                `initResult`'s zero.
-            if (precise) {
+            if (inline_effects) {
                 const pins = t.instrs[ei];
-                const pre_effect_branch = exit_attach.isPrecisePreEffectBranchExit(t, ei);
-                if (pins.snap == 0) {
-                    std.debug.assert(pins.op == .guard_gc);
-                    if (shared_exit) |se| {
-                        try a.movRegImm64(.rax, @bitCast(@as(u64, se)));
-                        try a.movMemReg(.rdx, @offsetOf(NativeResult, "exit_target"), .rax);
-                    }
-                    try a.jmp(deopt_exit);
-                } else if (pre_effect_branch) {
-                    // Entry-coherent pre-effect branch guard on a one-shot
-                    // precise trace: zero allocations, zero state effects, and
-                    // regs[] untouched at entryPc -> stage slot[ei] for
-                    // `.sibling_handoff` and take `deopt_exit`, identical to an
-                    // ordinary one-shot branch guard.
+                if (exit_attach.isMergedInlineExit(t, ei)) {
+                    // Zero allocations, zero state effects, and regs[]
+                    // untouched at the entry pc.
                     if (shared_exit != null) {
                         try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&slots[ei]))));
                         try a.movRegMem(.rax, .rax, 0);
+                        try a.movMemReg(.rdx, @offsetOf(NativeResult, "exit_target"), .rax);
+                    }
+                    try a.jmp(deopt_exit);
+                } else if (pins.snap == 0) {
+                    std.debug.assert(pins.op == .guard_gc);
+                    if (shared_exit) |se| {
+                        try a.movRegImm64(.rax, @bitCast(@as(u64, se)));
                         try a.movMemReg(.rdx, @offsetOf(NativeResult, "exit_target"), .rax);
                     }
                     try a.jmp(deopt_exit);
@@ -3297,9 +3295,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .tinsert or pins.op == .tremove or pins.op == .tmove or pins.op == .tsort or pins.op == .call_host or isStrAllocOp(pins.op)) {
                         try a.movMemReg32(.rdx, @offsetOf(NativeResult, "runtime_error"), .rcx);
                         try a.cmpDwordMemImm(.rdx, @offsetOf(NativeResult, "runtime_error"), 0);
-                        try a.jcc(.ne, precise_tail_err.?);
+                        try a.jcc(.ne, raise_tail.?);
                     }
-                    try a.jmp(precise_tail_resume.?);
+                    try a.jmp(committed_tail.?);
                 }
                 continue;
             }
@@ -3341,7 +3339,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // to the runtime. Every exit lowering emits is in
             // `opMayExitInBody`'s inventory, so each one with work past the
             // iteration start has a descriptor entry.
-            if (t.deopt_mode == .committed and !t.exitReplaysEntry(ei)) {
+            if (!t.exitReplaysEntry(ei)) {
                 std.debug.assert(ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
                 std.debug.assert(restore_tail.?.desc.find(@intCast(ei)) != null);
                 committed_stubs += 1;
@@ -3467,8 +3465,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         const Tail = struct { label: ?x64.Label, reason: trace_exec.ExitReason, kind: trace_exec.LedgerKind };
         const tails = [_]Tail{
             .{ .label = committed_tail, .reason = .committed, .kind = .committed },
-            .{ .label = precise_tail_resume, .reason = .precise_resume, .kind = .precise_deopt },
-            .{ .label = precise_tail_err, .reason = .precise_error, .kind = .precise_error },
+            .{ .label = raise_tail, .reason = .raise, .kind = .raise },
         };
         for (tails) |tail| {
             const l = tail.label orelse continue;

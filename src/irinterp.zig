@@ -233,12 +233,12 @@ fn materializeExitRecord(t: *const Trace, regs: RegWindow, values: []const Value
 }
 
 /// Doc 45 D5: the `runtime_error` a failed allocating string shim hands the
-/// exit tail. A precise trace raises the shim's OOM in place
-/// (`.precise_error`, never retried); an ordinary trace's exits carry no error
+/// exit tail. An `inline_effects` trace raises the shim's OOM in place
+/// (`.raise`, never retried); an ordinary trace's exits carry no error
 /// — it side-exits and tier-0 replays the iteration (doc 24 D5). A decline
 /// (`runtime_error` 0) is a plain side-exit in both.
 inline fn strFailure(t: *const Trace, r: stralloc.StrResult) u32 {
-    return if (t.deopt_mode == .precise) r.runtimeError() else 0;
+    return if (t.inline_effects) r.runtimeError() else 0;
 }
 
 /// Execute trace `t` from the current frame's register window `regs`, using the
@@ -396,7 +396,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
     // runtime error — the `table_runtime.Status` ordinal, set immediately
     // before the failing op's `break :iter`. The shared exit tail folds it
     // into the result: same snapshot restore as a guard miss, but the exit
-    // becomes `.precise_error` (the dispatcher raises, never resumes).
+    // becomes `.raise` (the dispatcher raises, never resumes).
     var runtime_error: u32 = 0;
     // Doc 63 §5.6: the heap's epoch before the traced call, for `guard_host_epoch`.
     var host_epoch: u64 = 0;
@@ -1692,11 +1692,11 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // proved the budget at the loop head). On OOM: nothing was
                 // linked, no id advanced; record the shim status and break —
                 // the exit tail restores this op's snapshot and reports
-                // `.precise_error`, which tier-0 turns into the identical
+                // `.raise`, which tier-0 turns into the identical
                 // parked error at the identical pc WITHOUT re-executing the
                 // bytecode (execute-once, never a retry). No-heap (bare
                 // harness) fails closed as a plain break: the tail makes it a
-                // `.precise_resume`, so tier-0 re-executes the still-
+                // `.committed`, so tier-0 re-executes the still-
                 // unperformed `new_table` itself — allocation still happens
                 // exactly once.
                 .tnew => {
@@ -1894,7 +1894,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     materializeExitRecord(t, regs, values, i, ins.snap);
                 },
                 // The shim performs the call, writes the results into the window
-                // and reports its status. A failure exits `.precise_error` through
+                // and reports its status. A failure exits `.raise` through
                 // C_B, which restores nothing: the callback's changes stand and
                 // nothing is retried. Finalize places this op right after the
                 // `guard_native` that checked `host_call`.
@@ -1996,64 +1996,13 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
         break :iter ExecResult{ .completed = completed, .exit_instr = std.math.maxInt(u32) };
     };
     var out = completed_out;
-    // Doc 45 D6, tier-1a precise materialization. A PRECISE trace's body
-    // guard/arith failure names its bytecode's record (`IrInstr.snap`, doc
-    // 89 §6.17: the sparse record a committed exit has); write its slots
-    // back into the guest window HERE — the tier-1a analogue of the native
-    // restore — and mark the exit
-    // `.precise_resume` so the dispatcher resumes tier-0 at the snapshot's
-    // `resume_pc` (never the anchor, never a chain). Soundness of
-    // `values[ref]`: a precise trace is finalized on the DUPE path (no
-    // LICM/CSE, `body_start == 0`), so EVERY instruction — including the
-    // prologue `slot_load`s — re-executes each iteration, and finalize's
-    // `refsDefinedAt` proved each captured ref sits before its snapshot's
-    // use site; at the failing index `i` every captured ref `< i` therefore
-    // holds the CURRENT iteration's value. Exits excluded from restore:
-    // `.terminal`/`.link`/`.loop` are completions/handoffs (φs flushed, not
-    // failures — and P2 precise traces never close `.link`), and a
-    // prologue failure (`snap == 0`, e.g. the eager `guard_gc`) is
-    // iteration-entry coherent, so the ordinary entry contract stands and
-    // the exit stays `.normal`.
-    if (t.deopt_mode == .precise and out.exit_instr != std.math.maxInt(u32)) {
-        const ins = t.instrs[out.exit_instr];
-        switch (ins.op) {
-            .terminal, .link, .loop => std.debug.assert(runtime_error == 0),
-            else => if (ins.snap > 0) {
-                std.debug.assert(ins.snap <= t.exit_snapshots.len); // finalize-validated
-                // Every op that can exit here is one finalize demands a
-                // snapshot for — keeps that inventory honest.
-                std.debug.assert(trace_ir.requiresPreciseSnapshot(ins.op));
-                const s = t.exit_snapshots[ins.snap - 1];
-                // Doc 63 §5.2: a coherent snapshot (a host op's, by finalize's
-                // placement rule) has no vector: the slab is already the
-                // truth, and the restore writes nothing.
-                std.debug.assert(!s.coherent or (trace_ir.isHostCoherentOp(ins.op) and s.slots_len == 0));
-                materializeExitRecord(t, regs, values, out.exit_instr, ins.snap);
-                // Doc 45 D5: a shim failure (`runtime_error != 0`) shares
-                // the restore verbatim — the guest registers ARE the
-                // pre-instruction state — but exits `.precise_error`: the
-                // dispatcher parks the actual error at `resume_pc` instead
-                // of resuming (the effect never happened; nothing to redo).
-                out.exit_reason = if (runtime_error != 0) .precise_error else .precise_resume;
-                out.runtime_error = runtime_error;
-                out.snapshot_id = ins.snap;
-                out.activation_base = ctx.activation_base;
-                out.activation_depth = ctx.activation_depth;
-            } else {
-                // A precise runtime ERROR without a snapshot has nowhere to
-                // park — finalize's `requiresPreciseSnapshot` pass makes it
-                // unrepresentable; never degrade one to `.normal`.
-                std.debug.assert(runtime_error == 0);
-            },
-        }
-    }
     // Doc 56 Phase 3: a wanted or attached exit materializes at its resume pc
     // `P` instead of deopting to the anchor. Only a failing side-exit guard
     // can be in that state (the state machine sets it only on attachable
-    // exits, which are never precise, `.loop`/`.link`/`.terminal`, or an
-    // arithmetic exit), so the precise tail above never ran for it.
+    // exits, which are never on an `inline_effects` trace, a
+    // `.loop`/`.link`/`.terminal`, or an arithmetic exit).
     if (out.exit_instr < ctx.exit_side.len and ctx.exit_side[out.exit_instr].materializes()) {
-        std.debug.assert(out.exit_reason == .normal and runtime_error == 0);
+        std.debug.assert(out.exit_reason == .normal and runtime_error == 0 and !t.inline_effects);
         std.debug.assert(t.exitAttachable(out.exit_instr));
         materializeExitSide(t, regs, values, out.exit_instr);
         out.exit_reason = .exit_side;
@@ -2072,31 +2021,68 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
         // bytecode's own pre-state) IS the entry-replay exit and stays
         // `.normal` (`exitRestoresRecord`; a peeled body exit always
         // restores). `.terminal`/`.link`/`.loop` are completions, not exits.
+        //
+        // Doc 45 D6 / doc 89 §6.17 P2: an `inline_effects` trace's exit
+        // restores every record it names (its effects ran; there is no
+        // iteration to replay), the same way. Soundness of `values[ref]`
+        // there: such a trace is finalized on the DUPE path (no LICM/CSE,
+        // `body_start == 0`), so EVERY instruction, the prologue
+        // `slot_load`s included, re-executes each iteration, and
+        // finalize's `refsDefinedAt` proved each captured ref sits before
+        // its record's use site. Its exits with no record (the eager
+        // `guard_gc`, a one-shot's merged pre-effect branch guard) are
+        // entry coherent and stay `.normal`.
         const gi = out.exit_instr;
         const ins = t.instrs[gi];
         switch (ins.op) {
-            .terminal, .link, .loop => {},
+            .terminal, .link, .loop => std.debug.assert(runtime_error == 0),
             else => {
-                std.debug.assert(out.exit_reason == .normal and runtime_error == 0);
-                std.debug.assert(trace_ir.isExitSiteOp(ins.op));
+                std.debug.assert(out.exit_reason == .normal);
+                // An `inline_effects` prologue re-runs its typed entry
+                // loads each iteration; they name no record.
+                std.debug.assert(trace_ir.isExitSiteOp(ins.op) or (t.inline_effects and ins.snap == 0));
                 if (exit_attach.exitRestoresRecord(t, gi)) {
+                    std.debug.assert(ins.snap <= t.exit_snapshots.len); // finalize-validated
+                    if (std.debug.runtime_safety and t.inline_effects) {
+                        // Every op that can exit here is one finalize
+                        // demands a record for.
+                        std.debug.assert(trace_ir.requiresPreciseSnapshot(ins.op));
+                        // Doc 63 §5.2: a coherent record (a host op's, by
+                        // finalize's placement rule) has no vector: the
+                        // slab is already the truth.
+                        const s = t.exit_snapshots[ins.snap - 1];
+                        std.debug.assert(!s.coherent or (trace_ir.isHostCoherentOp(ins.op) and s.slots_len == 0));
+                    }
                     materializeExitRecord(t, regs, values, gi, ins.snap);
                     // §6.14: a peeled body exit before the first back-edge
                     // commits iteration 1 with its record.
                     if (out.completed == 0 and t.isPeelBodyExit(gi)) out.completed = 1;
-                    out.exit_reason = .committed;
+                    // Doc 45 D5: a shim failure (`runtime_error != 0`)
+                    // shares the restore verbatim (the guest registers ARE
+                    // the pre-instruction state) but exits `.raise`: the
+                    // dispatcher parks the actual error at the record's pc
+                    // instead of resuming (the effect never happened;
+                    // nothing to redo).
+                    out.exit_reason = if (runtime_error != 0) .raise else .committed;
+                    out.runtime_error = runtime_error;
                     out.snapshot_id = ins.snap;
                     out.activation_base = ctx.activation_base;
                     out.activation_depth = ctx.activation_depth;
+                } else {
+                    // A runtime ERROR without a record has nowhere to park:
+                    // finalize's `requiresPreciseSnapshot` pass makes it
+                    // unrepresentable; never degrade one to `.normal`.
+                    std.debug.assert(runtime_error == 0);
                 }
             },
         }
     }
-    // A nonzero `runtime_error` is only ever set in a precise trace: `tnew`
-    // exists only there (finalize-asserted), and the string helpers report
-    // a failure through `strFailure`, which is 0 outside precise mode. So a
-    // shim failure is always folded above — it never leaks out as `.normal`.
-    std.debug.assert(runtime_error == 0 or out.exit_reason == .precise_error);
+    // A nonzero `runtime_error` is only ever set in an `inline_effects`
+    // trace: `tnew` exists only there (finalize-asserted), and the string
+    // helpers report a failure through `strFailure`, which is 0 on every
+    // other. So a shim failure is always folded above — it never leaks out
+    // as `.normal`.
+    std.debug.assert(runtime_error == 0 or (out.exit_reason == .raise and t.inline_effects));
     if (record) rec.end(out.completed);
     return out;
 }

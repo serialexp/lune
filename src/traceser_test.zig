@@ -94,6 +94,7 @@ test "real recorded numeric loop round-trips struct-exact (incl. proto id)" {
             for (orig.entry_slots, dec.entry_slots) |o, d| try testing.expectEqual(o, d);
             // Wire v7: the mode rides along (an ordinary loop: entry replay).
             try testing.expectEqual(@intFromEnum(orig.deopt_mode), dec.deopt_mode);
+            try testing.expectEqual(@intFromBool(orig.inline_effects), dec.inline_effects);
 
             // Wire v6 source mapping: every ordinal resolves to a bytecode in
             // the anchor proto, and the trace's `mul` maps back to line 3
@@ -206,6 +207,7 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 },
                 // Wire v7: a committed trace's exit contract.
                 .deopt_mode = 2,
+                .inline_effects = 0,
                 .exit_snapshots = &.{
                     .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .flags = 0 },
                     .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
@@ -225,8 +227,10 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 .consts = &.{},
                 .entry_slots = &.{},
                 .src_by_ord = &.{},
-                // Wire v8: a precise trace's records live in the same store.
-                .deopt_mode = 1,
+                // Wire v9: a trace with inline effects is a committed one
+                // with the fact set.
+                .deopt_mode = 2,
+                .inline_effects = 1,
                 .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .flags = 0 }},
                 .exit_snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
                 .exit_snap_by_ord = &.{},
@@ -263,6 +267,7 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(i32, 3), t0.instrs[3].aux);
     // Wire v7: the exit contract survives field for field.
     try testing.expectEqual(@as(u8, 2), t0.deopt_mode);
+    try testing.expectEqual(@as(u8, 0), t0.inline_effects);
     try testing.expectEqual(@as(usize, 2), t0.exit_snapshots.len);
     try testing.expectEqual(std.math.maxInt(u32), t0.exit_snapshots[1].resume_pc);
     try testing.expectEqual(@as(u16, 65535), t0.exit_snapshots[1].register_count);
@@ -275,7 +280,8 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(u32, 12345), t1.anchor_pc);
     try testing.expectEqual(@as(u8, 99), t1.instrs[0].op);
     try testing.expectEqual(@as(usize, 0), t1.consts.len);
-    try testing.expectEqual(@as(u8, 1), t1.deopt_mode);
+    try testing.expectEqual(@as(u8, 2), t1.deopt_mode);
+    try testing.expectEqual(@as(u8, 1), t1.inline_effects);
     try testing.expectEqual(@as(u32, 12345), t1.exit_snapshots[0].resume_pc);
     try testing.expectEqual(@as(usize, 1), t1.exit_snapshot_slots.len);
 }
@@ -458,12 +464,13 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     // both this test and enums.ts to be revisited.
     try testing.expectEqual(@as(usize, 144), @typeInfo(IrOp).@"enum".field_names.len);
 
-    // Wire v7: `Trace.deopt_mode`.
+    // Wire v7: `Trace.deopt_mode`. Wire v9 retired `precise` (1); the
+    // number is not reused.
     const DeoptMode = @import("trace_snapshot.zig").DeoptMode;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(DeoptMode.entry_replay));
-    try testing.expectEqual(@as(u8, 1), @intFromEnum(DeoptMode.precise));
     try testing.expectEqual(@as(u8, 2), @intFromEnum(DeoptMode.committed));
-    try testing.expectEqual(@as(usize, 3), @typeInfo(DeoptMode).@"enum".field_names.len);
+    try testing.expectEqual(@as(usize, 2), @typeInfo(DeoptMode).@"enum".field_names.len);
+    try testing.expectEqual(@as(u32, 9), format_version);
 
     const ObsType = trace_ir.ObsType;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(ObsType.unknown));

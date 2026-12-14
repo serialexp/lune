@@ -64,7 +64,10 @@ pub const schema = @import("gen/trace_schema.zig");
 /// v8 (doc 89 §6.17): one record store. A precise trace's `snap` indexes
 /// `exit_snapshots` like a committed one's; v7's separate
 /// `snapshots`/`snapshot_slots` are gone.
-pub const format_version: u32 = 8;
+///
+/// v9 (doc 89 §6.17 P2): one mode. `DeoptMode.precise` (1) is retired; such
+/// a trace is `committed` with the new `inline_effects` byte set.
+pub const format_version: u32 = 9;
 
 /// Map one trace constant. A `heap_ref` const is always a string — the only
 /// heap value a trace constant can be (tables/closures are never compile-time
@@ -133,6 +136,7 @@ pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
         .entry_slots = t.entry_slots,
         .src_by_ord = src_by_ord,
         .deopt_mode = @intFromEnum(t.deopt_mode),
+        .inline_effects = @intFromBool(t.inline_effects),
         .exit_snapshots = try toSchemaRecords(a, t.exit_snapshots),
         .exit_snapshot_slots = try toSchemaSlots(a, t.exit_snapshot_slots),
         // `[]SnapIdx` (u32) coerces to the schema's `[]const u32`.

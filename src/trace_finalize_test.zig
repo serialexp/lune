@@ -518,7 +518,7 @@ test "doc 63 finalize: a well-formed host run commits with its sites and coheren
     var candidate = try finalizer.finalize(gpa, &scratch, .{ .optimize = false });
     defer candidate.deinit(gpa);
     const c = candidate.getCode().?;
-    try std.testing.expectEqual(@import("trace_snapshot.zig").DeoptMode.precise, c.deopt_mode);
+    try std.testing.expect(c.inline_effects);
     try std.testing.expectEqualSlices(ir.HostCallSite, &.{host_site}, c.host_sites);
     try std.testing.expectEqual(@as(usize, 3), c.exit_snapshots.len);
     try std.testing.expect(!c.exit_snapshots[0].coherent);
@@ -591,7 +591,7 @@ test "doc 63 tier-1a: until Phase 2c a host run fails closed at guard_native, th
     const r = @import("irinterp.zig").executeValuesCtx(.{ .heap = &heap }, c, &regs, values[0..c.instrs.len]);
     // The exit is the guard, before the call: a full precise resume at B,
     // so tier-0 makes the call itself, once.
-    try std.testing.expectEqual(@import("trace_exec.zig").ExitReason.precise_resume, r.exit_reason);
+    try std.testing.expectEqual(@import("trace_exec.zig").ExitReason.committed, r.exit_reason);
     try std.testing.expectEqual(@as(u32, 4), r.exit_instr);
     try std.testing.expectEqual(@as(u32, 1), r.snapshot_id);
     try std.testing.expectEqual(@as(u32, 0), r.runtime_error);
@@ -691,8 +691,43 @@ test "doc 89 §6.17 P1: a precise candidate with a record-less body exit site is
             var candidate = try finalizer.finalize(gpa, &scratch, .{ .optimize = false });
             defer candidate.deinit(gpa);
             const c = candidate.getCode().?;
-            try std.testing.expectEqual(trace_snapshot.DeoptMode.precise, c.deopt_mode);
+            try std.testing.expect(c.inline_effects);
             try std.testing.expectEqual(@as(usize, 1), c.exit_snapshots.len);
+        } else {
+            try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
+        }
+    }
+}
+
+test "doc 89 §6.17 P2: an inline-effects candidate whose shape cannot commit is refused, not handed to entry replay" {
+    // The recording of the test above with its records in place, at a
+    // head anchor and closed as a loop: a one-shot anchor needs a
+    // `.terminal` tail to commit. Falling back to entry replay would run
+    // the `tnew` again, so finalize fails and the recording aborts.
+    const gpa = std.testing.allocator;
+    const proto = hostProto();
+    inline for (.{ @as(u32, 0), code.FUNC_HEAD_PC }) |anchor_pc| {
+        var scratch: Scratch = .{};
+        defer scratch.deinit(gpa);
+        try scratch.instrs.appendSlice(gpa, host_instrs[0..4]);
+        try scratch.instrs.append(gpa, .{ .op = .tnew, .ty = .heap, .snap = 1, .ord = 1 });
+        scratch.anchor = .{ .proto = &proto, .pc = anchor_pc, .proto_id = proto.id };
+        scratch.anchor_num_registers = 3;
+        scratch.precise = true;
+        scratch.guard_gc_ref = 3;
+        scratch.alloc_count = 1;
+        scratch.snap_builder = trace_snapshot.Builder.init(gpa, .{});
+        scratch.snap_builder_init = true;
+        defer scratch.snap_builder.deinit();
+        try std.testing.expectEqual(@as(ir.SnapIdx, 1), try scratch.snap_builder.addSparse(host_b, 3, &.{.{ .slot = 2, .ref = 0 }}));
+        scratch.cur_ord = 1;
+        try scratch.exit_snap_by_ord.appendSlice(gpa, &.{ 0, 1 });
+        if (anchor_pc == 0) {
+            var candidate = try finalizer.finalize(gpa, &scratch, .{ .optimize = false });
+            defer candidate.deinit(gpa);
+            const c = candidate.getCode().?;
+            try std.testing.expect(c.inline_effects);
+            try std.testing.expectEqual(trace_snapshot.DeoptMode.committed, c.deopt_mode);
         } else {
             try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
         }
@@ -782,7 +817,7 @@ test "doc 63 tier-1a: a failing host call exits at call_host as a precise error"
     const r = try runHostRun(gpa, &fake, callee, hostWindow(callee, &tags, &payloads), &values);
     try std.testing.expectEqual(@as(u32, 1), fake.calls);
     try std.testing.expectEqual(@as(u32, 5), r.exit_instr); // call_host
-    try std.testing.expectEqual(trace_exec.ExitReason.precise_error, r.exit_reason);
+    try std.testing.expectEqual(trace_exec.ExitReason.raise, r.exit_reason);
     try std.testing.expectEqual(@as(u32, 3), r.runtime_error);
     try std.testing.expectEqual(@as(usize, 0), r.completed);
 }
@@ -801,14 +836,14 @@ test "doc 63 tier-1a: guard_native refuses a disturbed native and a run without 
         const r = try runHostRun(gpa, &fake, callee, hostWindow(callee, &tags, &payloads), &values);
         try std.testing.expectEqual(@as(u32, 0), fake.calls);
         try std.testing.expectEqual(@as(u32, 4), r.exit_instr); // guard_native
-        try std.testing.expectEqual(trace_exec.ExitReason.precise_resume, r.exit_reason);
+        try std.testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
     }
     {
         var tags: [4]u8 = @splat(0);
         var payloads: [4]u64 = @splat(0);
         const r = try runHostRun(gpa, null, callee, hostWindow(callee, &tags, &payloads), &values);
         try std.testing.expectEqual(@as(u32, 4), r.exit_instr);
-        try std.testing.expectEqual(trace_exec.ExitReason.precise_resume, r.exit_reason);
+        try std.testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
     }
 }
 
@@ -823,7 +858,7 @@ test "doc 63 tier-1a: a callback that moves the epoch exits at B + 1 with its re
     const r = try runHostRun(gpa, &fake, callee, hostWindow(callee, &tags, &payloads), &values);
     try std.testing.expectEqual(@as(u32, 1), fake.calls);
     try std.testing.expectEqual(@as(u32, 6), r.exit_instr); // guard_host_epoch
-    try std.testing.expectEqual(trace_exec.ExitReason.precise_resume, r.exit_reason);
+    try std.testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
     try std.testing.expectEqual(@as(u32, 3), r.snapshot_id); // C_B1
     try std.testing.expectEqual(Value.int(42), RegWindow.of(&tags, &payloads).get(0));
 }
@@ -839,5 +874,5 @@ test "doc 63 tier-1a: a result of the wrong type exits at B + 1 before it is use
     const r = try runHostRun(gpa, &fake, callee, hostWindow(callee, &tags, &payloads), &values);
     try std.testing.expectEqual(@as(u32, 1), fake.calls);
     try std.testing.expectEqual(@as(u32, 7), r.exit_instr); // host_result
-    try std.testing.expectEqual(trace_exec.ExitReason.precise_resume, r.exit_reason);
+    try std.testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
 }
