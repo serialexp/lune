@@ -149,7 +149,7 @@ pub const ExecResult = struct {
     /// Defaulted so the ~40 tier-1a construction sites are untouched; only ever READ on
     /// the native chained path (`driveChain`, `tier == .native_only`).
     exit_reason: ExitReason = .normal,
-    /// Doc 45 D6: one-based index into `TraceCode.snapshots` selecting the
+    /// Doc 45 D6: one-based index into `TraceCode.exit_snapshots` selecting the
     /// snapshot the executor materialized for a `.precise_resume` exit; the
     /// dispatcher resumes tier-0 at that record's `resume_pc`. 0 (defaulted,
     /// construction sites untouched) everywhere else — legacy exits, precise
@@ -290,10 +290,9 @@ pub const LedgerKind = enum(u32) {
     /// A continuation page committed a native self-call push and dispatched
     /// through its `.call_head` link into the proto's head page.
     call_push = 9,
-    /// Doc 45 D6: a precise trace's guard failed — the per-snapshot
-    /// materializer restored the anchor window from the guard's captured
-    /// snapshot refs and the body exits `.precise_resume` with the one-based
-    /// `snapshot_id` stamped. Always terminal — a precise exit is never a
+    /// Doc 45 D6: a precise trace's guard failed — the generic restore
+    /// (doc 89 §6.17 P1) wrote the guard's record and the body exits
+    /// `.precise_resume` with the one-based `snapshot_id` stamped. Always terminal — a precise exit is never a
     /// chain source (no slot indirection, no patch window).
     precise_deopt = 10,
     /// Doc 45 D6: a precise trace's allocating callout FAILED (nonzero

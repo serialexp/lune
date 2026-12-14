@@ -2531,15 +2531,7 @@ pub fn emitTostrCallout(
     try emitStrResultCheck(a, alloc, i, exit_labels);
 }
 
-/// The ops whose callout ends in `emitStrResultCheck` — the allocating
-/// stralloc shims returning a `StrResult`. The precise exit stub keys its
-/// decline/OOM split on this set, so it must match the emitters exactly.
-pub fn isStrAllocOp(op: trace.IrOp) bool {
-    return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sencode, .sdecode, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
-        else => false,
-    };
-}
+pub const isStrAllocOp = trace_ir.isStrAllocOp;
 
 /// The shared post-call tail of every allocating stralloc callout (doc 45
 /// D5): the shim returned a `StrResult` word in rax. The result check must

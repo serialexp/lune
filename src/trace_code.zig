@@ -662,17 +662,17 @@ pub const TraceCode = struct {
     /// `bridge_cand`.
     off_frame: []const u8 = &.{},
     off_frame_built: bool = false,
-    /// Doc 45 D2: owned precise-deopt snapshot records + their flat slot-vector
-    /// store (see `trace_snapshot.zig`). Empty on every `entry_replay` trace;
-    /// a `precise` trace's finalization populates both or fails the candidate
-    /// (correctness metadata, never fail-soft). Freed in `deinit`, which every
-    /// candidate error path already funnels through.
-    snapshots: []trace_snapshot.Snapshot = &.{},
-    snapshot_slots: []trace_snapshot.SnapshotSlot = &.{},
     /// Doc 45 D2: how a guard failure restores guest state — whole-episode
-    /// entry replay (the historical contract) or per-bytecode precise deopt
-    /// via `snapshots`. Arm/dispatch validation must check this, not infer it.
+    /// entry replay (the historical contract) or a per-exit record
+    /// (`exit_snapshots`; `restoresRecords`). Arm/dispatch validation must
+    /// check this, not infer it.
     deopt_mode: trace_snapshot.DeoptMode = .entry_replay,
+    /// Finalize found no store sunk below the guards (a precise recording
+    /// never has one, doc 45 D3; an ordinary one often has none). Then no
+    /// exit applies a deferred store (`exit_attach.appliesAtExit` is false
+    /// for every pair), and tier-1a's record restore skips its scan for
+    /// them. False when unknown (a hand-built or deserialized trace).
+    no_sunk_stores: bool = false,
     /// Doc 89 §6.1 diagnostic: why finalize kept an ordinary trace
     /// `entry_replay` while `committed_exits` was on (the first refusal of
     /// `trace_exit_attach.commitVerdict`); null otherwise. Feeds the
@@ -682,21 +682,20 @@ pub const TraceCode = struct {
     /// host ops' `a`. Empty on every other trace. Read-only at run time.
     /// Owned; freed in `deinit`.
     host_sites: []trace_ir.HostCallSite = &.{},
-    /// Doc 56 §4.2: the SPARSE exit snapshots of an ordinary (`entry_replay`
-    /// or `committed`) trace — per guard-bearing bytecode, the `.def`
-    /// anchor-window slots mapped to committed IR refs, resuming at that
-    /// bytecode. Kept apart from the precise `snapshots` above. A guard finds
-    /// its bytecode's snapshot through its `ord`: `exit_snap_by_ord[ord]`
-    /// (one-based; 0 = none; entry 0 is always 0). Doc 89 §6.6: on a
-    /// `committed` trace every exit also names its OWN record here through
+    /// Doc 56 §4.2: the SPARSE exit snapshots of a trace — per guard-bearing
+    /// bytecode, the `.def` anchor-window slots mapped to committed IR refs,
+    /// resuming at that bytecode. A guard finds its bytecode's snapshot
+    /// through its `ord`: `exit_snap_by_ord[ord]` (one-based; 0 = none;
+    /// entry 0 is always 0). Doc 89 §6.6: on a trace that restores records
+    /// (`restoresRecords`) every exit also names its OWN record here through
     /// `IrInstr.snap` (one-based; 0 = an entry-state exit), which can differ
     /// from its bytecode's (a branch's not-taken successor, a numeric `for`'s
-    /// loop exit). What `snap` indexes is the trace's `deopt_mode`'s
-    /// business: `snapshots` on a precise trace, these on a committed one,
-    /// nothing (`snap == 0`) on an entry-replay one. Fail-soft metadata: empty
-    /// (every exit non-attachable) on precise, peeled and deserialized traces,
-    /// on ordinal overflow, and when validation or allocation failed. Owned;
-    /// freed in `deinit`.
+    /// loop exit, a host op's coherent record); `snap == 0` everywhere on an
+    /// entry-replay one. On an ordinary trace this is fail-soft metadata:
+    /// empty (every exit non-attachable) on peeled and deserialized traces,
+    /// on ordinal overflow, and when validation or allocation failed. On a
+    /// precise trace it is mandatory (doc 89 §6.17): finalize fails the
+    /// candidate instead. Owned; freed in `deinit`.
     exit_snapshots: []trace_snapshot.Snapshot = &.{},
     exit_snapshot_slots: []trace_snapshot.SnapshotSlot = &.{},
     exit_snap_by_ord: []trace_ir.SnapIdx = &.{},
@@ -736,8 +735,6 @@ pub const TraceCode = struct {
         if (self.src_by_ord.len != 0) gpa.free(self.src_by_ord);
         if (self.bridge_cand.len != 0) gpa.free(self.bridge_cand);
         if (self.off_frame.len != 0) gpa.free(self.off_frame);
-        if (self.snapshots.len != 0) gpa.free(self.snapshots);
-        if (self.snapshot_slots.len != 0) gpa.free(self.snapshot_slots);
         if (self.host_sites.len != 0) gpa.free(self.host_sites);
         if (self.exit_snapshots.len != 0) gpa.free(self.exit_snapshots);
         if (self.exit_snapshot_slots.len != 0) gpa.free(self.exit_snapshot_slots);
@@ -1040,6 +1037,16 @@ pub const TraceCode = struct {
         };
     }
 
+    /// Doc 89 §6.17: do this trace's exits restore their own records
+    /// (`IrInstr.snap` into `exit_snapshots`), on tier 1a through
+    /// `materializeExitRecord` and natively through the restore descriptor
+    /// and trampoline (`nativegen_restore`)? Which exits do is
+    /// `exit_attach.exitRestoresRecord`. The one predicate for the restore
+    /// machinery; what a mode's consumers allow stays on the mode.
+    pub inline fn restoresRecords(self: *const TraceCode) bool {
+        return self.deopt_mode != .entry_replay;
+    }
+
     /// Doc 89 §6.14: is exit `idx` in a peeled trace's steady body (past
     /// the `preheader` marker that ends the run-once guest iteration)? False
     /// on every other trace (an unpeeled trace's `preheader`, if any, is an
@@ -1265,6 +1272,9 @@ pub const TraceCode = struct {
 
     pub fn classifyBridgeCandidate(self: *const TraceCode, instr_idx: usize) bool {
         if (instr_idx >= self.instrs.len or self.peeled) return false;
+        // A precise trace's exits are terminal (doc 45 D6): its records
+        // restore the exit's own state, never a bridge's hand-off state.
+        if (self.deopt_mode == .precise) return false;
         // Doc 44 D1/D12b: a ONE-SHOT trace (head or cont) is never a bridge
         // member — its branch guards (e.g. fib's base-case `jmp_if` guard)
         // carry `.branch_cond` provenance and slot-bound φs below them, so

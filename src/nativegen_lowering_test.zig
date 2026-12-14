@@ -3458,19 +3458,19 @@ test "doc 63 §5.10.7: a carried string whose write-back is a non-string heap lo
 
 const stralloc = @import("stralloc.zig");
 
-test "doc 45 D6: a precise snapshot that writes a slab cell a later entry reads is refused" {
+test "doc 89 §6.17 P1: a precise record that permutes slab cells restores through staged moves" {
     if (comptime !is_x64_linux) return error.SkipZigTest;
     // `a` and `b` are invariant ints nothing in the body reads, so their
     // homes are their own slab cells. The exit at the `ffloor` restores a
-    // window; when that window holds them swapped, writing slot 0 from slot
+    // record; when that record holds them swapped, writing slot 0 from slot
     // 1's cell and then slot 1 from slot 0's would hand slot 1 the value just
-    // written. The materializer writes in snapshot order and stages nothing,
-    // so the compile refuses that window. One that only reads slot 1's cell
-    // compiles, and so does one whose earlier entry is slot 0's own load,
-    // which the materializer skips instead of writing.
+    // written. The restore descriptor stages such reads before any write
+    // (doc 45 D6 refused this window while the page wrote records inline).
     const gpa = testing.allocator;
     const Snapshot = @import("trace_snapshot.zig").Snapshot;
     const SnapshotSlot = @import("trace_snapshot.zig").SnapshotSlot;
+    var code = [_]bytecode.Instr{ .{ .op = .jmp }, .{ .op = .jmp } };
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 4, .name = "d6" };
     var instrs = [_]I{
         .{ .op = .slot_load, .aux = 0 }, // 0: a
         .{ .op = .slot_load, .aux = 1 }, // 1: b
@@ -3485,28 +3485,36 @@ test "doc 45 D6: a precise snapshot that writes a slab cell a later entry reads 
         .{ .op = .loop },
     };
     var snapshots = [_]Snapshot{
-        .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 4, .register_count = 4 },
-        .{ .resume_pc = 0, .slots_begin = 4, .slots_len = 4, .register_count = 4 },
+        .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 0, .register_count = 4 },
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 2, .register_count = 4 },
     };
-    const cases = [_]struct { slot0_ref: u16, slot1_ref: u16, compiles: bool }{
-        .{ .slot0_ref = 1, .slot1_ref = 0, .compiles = false }, // a, b = b, a
-        .{ .slot0_ref = 1, .slot1_ref = 1, .compiles = true }, // a = b
-        .{ .slot0_ref = 0, .slot1_ref = 0, .compiles = true }, // b = a
+    const cases = [_]struct { slot0_ref: u16, slot1_ref: u16 }{
+        .{ .slot0_ref = 1, .slot1_ref = 0 }, // a, b = b, a
+        .{ .slot0_ref = 1, .slot1_ref = 1 }, // a = b
+        .{ .slot0_ref = 0, .slot1_ref = 0 }, // b = a
     };
     for (cases) |c| {
         var snapshot_slots = [_]SnapshotSlot{
-            .{ .slot = 0, .ref = 0 }, .{ .slot = 1, .ref = 1 },          .{ .slot = 2, .ref = 2 }, .{ .slot = 3, .ref = 3 },
-            .{ .slot = 0, .ref = c.slot0_ref }, .{ .slot = 1, .ref = c.slot1_ref }, .{ .slot = 2, .ref = 2 }, .{ .slot = 3, .ref = 3 },
+            .{ .slot = 0, .ref = c.slot0_ref }, .{ .slot = 1, .ref = c.slot1_ref },
         };
-        var t = Trace{ .anchor = undefined, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+        var t = Trace{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
         t.deopt_mode = .precise;
-        t.snapshots = &snapshots;
-        t.snapshot_slots = &snapshot_slots;
+        t.exit_snapshots = &snapshots;
+        t.exit_snapshot_slots = &snapshot_slots;
+        // 1e300 has no int floor, so the `ffloor` exits on the first pass.
+        const init = [_]Value{ Value.int(11), Value.int(22), Value.float(1e300), Value.int(0) };
+        try expectMatch(&t, &init);
         var arena = McodeArena.init(gpa);
         defer arena.deinit();
-        var ct = compileInto(gpa, &arena, &t, 0, null, null);
-        defer if (ct) |*x| x.deinit();
-        try testing.expectEqual(c.compiles, ct != null);
+        var ct = compileInto(gpa, &arena, &t, 0, null, null) orelse return error.NativeBailedUnexpectedly;
+        defer ct.deinit();
+        var regs = init;
+        const r = try util.runNative(ct, &regs);
+        try testing.expectEqual(trace_exec.ExitReason.precise_resume, r.exit_reason);
+        try testing.expectEqual(@as(u32, 8), r.exit_instr);
+        try testing.expectEqual(init[c.slot0_ref].payload.bits, regs[0].payload.bits);
+        try testing.expectEqual(init[c.slot1_ref].payload.bits, regs[1].payload.bits);
+        try testing.expectEqual(@as(i64, 0), regs[3].asInt());
     }
 }
 

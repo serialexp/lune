@@ -62,7 +62,10 @@ test "restoreExit writes every place kind and stamps the record" {
 
     try testing.expectEqual(@as(u32, 4), result.snapshot_id);
     try testing.expectEqualSlices(u64, &.{ 0, 1 }, &fired);
-    try testing.expectEqual(@as(u32, 0), result.runtime_error);
+    // `runtime_error` is a raising exit's status, stored by its stub
+    // before the restore runs, so the restore leaves it alone (doc 89
+    // §6.17 P1).
+    try testing.expectEqual(@as(u32, 0xdead), result.runtime_error);
     try testing.expectEqual(layout.TAG_BOOL, tags[0]);
     try testing.expectEqual(@as(u64, 1), payloads[0]);
     try testing.expectEqual(@as(u64, 77), payloads[1]);
@@ -72,6 +75,44 @@ test "restoreExit writes every place kind and stamps the record" {
     try testing.expectEqual(@as(u64, 102), payloads[4]);
     try testing.expectEqual(@as(i64, -3), @as(i64, @bitCast(payloads[5])));
     try testing.expectEqual(@as(u64, 5), payloads[7]);
+}
+
+test "doc 89 §6.17 P1: preflushRecord writes one entry by index, and a coherent entry writes nothing" {
+    var tags = [_]u8{ layout.TAG_NIL, layout.TAG_BOOL, layout.TAG_NIL };
+    var payloads = [_]u64{ 0, 1, 0 };
+    var regs = zeroRegs();
+    regs.r12 = 41;
+    const spill = [_]u64{ 7, 8 };
+    var rows = [_]RestoreRow{
+        .{ .slot = 0, .src = .{ .place = .reg, .tag = layout.TAG_INT, .aux = 12 } },
+        .{ .slot = 2, .src = .{ .place = .spill, .tag = layout.TAG_INT, .aux = 1 } },
+    };
+    var exits = [_]RestoreExit{
+        // The host call's S_B, flushed before the call.
+        .{ .exit_instr = 4, .snap = 1, .rows_begin = 0, .rows_len = rows.len, .stores_begin = 0, .stores_len = 0 },
+        // A coherent record (a host op's): no rows, no stores.
+        .{ .exit_instr = 5, .snap = 2, .rows_begin = 0, .rows_len = 0, .stores_begin = 0, .stores_len = 0 },
+    };
+    var fired = [_]u64{ 0, 0 };
+    const desc: ExitRestoreDesc = .{ .exits = &exits, .rows = &rows, .fired = &fired };
+
+    restore.preflushRecord(&tags, &payloads, &desc, 1, &regs, &spill);
+    try testing.expectEqualSlices(u8, &.{ layout.TAG_NIL, layout.TAG_BOOL, layout.TAG_NIL }, &tags);
+    try testing.expectEqualSlices(u64, &.{ 0, 1, 0 }, &payloads);
+
+    restore.preflushRecord(&tags, &payloads, &desc, 0, &regs, &spill);
+    try testing.expectEqualSlices(u8, &.{ layout.TAG_INT, layout.TAG_BOOL, layout.TAG_INT }, &tags);
+    try testing.expectEqualSlices(u64, &.{ 41, 1, 8 }, &payloads);
+    // A preflush is no exit: nothing counts it as a restore.
+    try testing.expectEqualSlices(u64, &.{ 0, 0 }, &fired);
+
+    // The coherent entry restores as an exit too, and writes nothing.
+    var result = std.mem.zeroes(NativeResult);
+    result.exit_instr = 5;
+    restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
+    try testing.expectEqual(@as(u32, 2), result.snapshot_id);
+    try testing.expectEqualSlices(u64, &.{ 41, 1, 8 }, &payloads);
+    try testing.expectEqualSlices(u64, &.{ 0, 1 }, &fired);
 }
 
 test "restoreExit runs an exit's slab moves as one parallel move" {

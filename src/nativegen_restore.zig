@@ -1,17 +1,18 @@
-//! Doc 89 §6.2 (Phase 2): the NATIVE GENERIC RESTORE of a committed trace.
+//! Doc 89 §6.2 (Phase 2): the NATIVE GENERIC RESTORE of a trace whose exits
+//! restore their own records (`TraceCode.restoresRecords`: a committed
+//! trace, or a precise one, §6.17).
 //!
-//! A committed exit with work past the iteration start (`exitWork > 0`)
-//! resumes tier-0 at its own record's pc instead of replaying the iteration
-//! from the anchor. Natively the state is spread over registers, spill
-//! cells and the slab, so the exit cannot just jump back to the runtime: it
-//! stores `completed`, stamps `.committed`, appends its ledger row and jumps
-//! to the arena's shared restore trampoline (`McodeArena.
-//! ensureRestoreTrampoline`). The trampoline saves the allocatable registers
-//! (`ExitRegs`) and calls `restoreExit`, which reads this page's
-//! `ExitRestoreDesc` and writes the slab exactly as tier-1a's
-//! `materializeExitRecord` does, plus the carried homes tier-1a never needs
-//! (its registers ARE the iteration-start state; a native body keeps carried
-//! slots in machine homes):
+//! Such an exit (`exit_attach.exitRestoresRecord`) resumes tier-0 at its
+//! own record's pc instead of replaying the iteration from the anchor.
+//! Natively the state is spread over registers, spill cells and the slab,
+//! so the exit cannot just jump back to the runtime: it stores `completed`,
+//! stamps its reason, appends its ledger row and jumps to the arena's
+//! shared restore trampoline (`McodeArena.ensureRestoreTrampoline`). The
+//! trampoline saves the allocatable registers (`ExitRegs`) and calls
+//! `restoreExit`, which reads this page's `ExitRestoreDesc` and writes the
+//! slab exactly as tier-1a's `materializeExitRecord` does, plus the carried
+//! homes tier-1a never needs (its registers ARE the iteration-start state; a
+//! native body keeps carried slots in machine homes):
 //!   1. the sunk stores of EARLIER bytecodes (`appliesAtExit`), in stream
 //!      order;
 //!   2. the rows: every carried home the record does not name, then the
@@ -27,8 +28,16 @@
 //! returns null and the compile falls back to tier-1a, which restores the
 //! same record from its own value array.
 //!
+//! A coherent record (doc 63 §5.2: a host op's) has an entry with no steps:
+//! the slab already holds the state to resume with.
+//!
+//! A host call's PREFLUSH (doc 63 §5.5) is the same write without an exit:
+//! the body calls the arena's preflush trampoline on a passing
+//! `guard_native`, which runs `preflushRecord` over that guard's own entry
+//! and returns with every register as it was.
+//!
 //! The descriptor is data owned by the `CompiledTrace` (`restore`); its
-//! address is baked into the page's committed exit tail.
+//! address is baked into the page's exit tails.
 
 const std = @import("std");
 const trace_ir = @import("trace_ir.zig");
@@ -92,12 +101,12 @@ pub const BuildError = std.mem.Allocator.Error || error{
     Unrestorable,
 };
 
-/// Build the restore descriptor of committed trace `t`, compiled with
-/// allocation `alloc` (the exit view: a given-up ABI register's value is in
-/// its shadow cell, as the stub head reloaded the register). Null when no
-/// exit restores natively (every exit is an entry-replay exit).
+/// Build the restore descriptor of record-restoring trace `t`, compiled
+/// with allocation `alloc` (the exit view: a given-up ABI register's value
+/// is in its shadow cell, as the stub head reloaded the register). Null
+/// when no exit restores natively (every exit is an ordinary deopt).
 pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) BuildError!?*ExitRestoreDesc {
-    std.debug.assert(t.deopt_mode == .committed);
+    std.debug.assert(t.restoresRecords());
     // `commitVerdict` refuses glue traces (rule 1), so no boxed
     // pass-through ever reaches here. A peeled trace's steady-φ slots flush
     // from their steady homes, as the deopt flush does (§6.14).
@@ -118,7 +127,8 @@ pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc
 /// The C-ABI restore the trampoline calls (doc 89 §6.2). `regs` is the
 /// trampoline's save area; `spill` is the body's frame (`[rsp + i*8]` at the
 /// exit). Writes the exit's record id; the tail already stamped
-/// `completed`, `exit_reason`, the ledger row and `final_trace_id`.
+/// `completed`, `exit_reason`, the ledger row and `final_trace_id`, and
+/// `runtime_error` is the raise stub's status or `initResult`'s zero.
 pub fn restoreExit(
     tags: [*]u8,
     payloads: [*]u64,
@@ -132,16 +142,40 @@ pub fn restoreExit(
     const e = desc.exits[ei];
     desc.fired[ei] +%= 1;
     result.snapshot_id = e.snap;
-    result.runtime_error = 0;
     const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
     for (desc.store_refs[e.stores_begin..][0..e.stores_len]) |si| applyStore(desc.stores[si], env);
+    applyRows(e, env);
+}
+
+/// The C-ABI preflush the arena's preflush trampoline calls (doc 63 §5.5,
+/// doc 89 §6.17): write entry `ei` of `desc` (a `guard_native`'s, baked by
+/// the body) to the slab, as its exit would, and report nothing: the trace
+/// goes on. `regs` and `spill` are as `restoreExit`'s. A precise trace
+/// sinks no store (`TraceCode.no_sunk_stores`), so the entry is rows only;
+/// that also leaves `applyStore` with the one caller it is inlined into.
+pub fn preflushRecord(
+    tags: [*]u8,
+    payloads: [*]u64,
+    desc: *const ExitRestoreDesc,
+    ei: usize,
+    regs: *const ExitRegs,
+    spill: [*]const u64,
+) callconv(.c) void {
+    const e = desc.exits[ei];
+    std.debug.assert(e.stores_len == 0);
+    applyRows(e, .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill });
+}
+
+/// One entry's rows, in order.
+inline fn applyRows(e: RestoreExit, env: Env) void {
+    const desc = env.desc;
     for (desc.rows[e.rows_begin..][0..e.rows_len]) |r| {
         if (r.src.place == .copy) {
-            tags[r.slot] = tags[r.src.aux];
-            payloads[r.slot] = payloads[r.src.aux];
+            env.tags[r.slot] = env.tags[r.src.aux];
+            env.payloads[r.slot] = env.payloads[r.src.aux];
         } else {
-            tags[r.slot] = r.src.tag;
-            payloads[r.slot] = env.word(r.src);
+            env.tags[r.slot] = r.src.tag;
+            env.payloads[r.slot] = env.word(r.src);
         }
     }
 }
@@ -341,6 +375,19 @@ const Builder = struct {
         std.debug.assert(si != 0);
         const rec = t.exit_snapshots[si - 1];
         const snap_slots = t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len];
+        if (rec.coherent) {
+            // Doc 63 §5.2: nothing to write (module doc).
+            std.debug.assert(rec.slots_len == 0);
+            try self.exits.append(self.gpa, .{
+                .exit_instr = @intCast(gi),
+                .snap = si,
+                .rows_begin = @intCast(self.rows.items.len),
+                .rows_len = 0,
+                .stores_begin = @intCast(self.store_refs.items.len),
+                .stores_len = 0,
+            });
+            return true;
+        }
 
         // 1. The stores of earlier bytecodes, in stream order.
         const stores_begin: u32 = @intCast(self.store_refs.items.len);
@@ -383,7 +430,24 @@ const Builder = struct {
                         try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .copy, .aux = s.slot } });
                         continue;
                     }
+                    if (s.pin_only) {
+                        // Doc 57: a home-less pinned slot named for another
+                        // slot. The prologue proved its exact Value.
+                        const v = ngalloc.pinnedValue(s);
+                        const k = try self.pushKonst(v.payload.bits);
+                        try self.named.append(self.gpa, ss.slot);
+                        try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .konst, .tag = @intFromEnum(v.tag), .aux = k } });
+                        continue;
+                    }
                 }
+            }
+            if (self.kinds[ref] == .nil) {
+                // A proven nil has no place to read: the row is the value.
+                const v = Value.nil();
+                const k = try self.pushKonst(v.payload.bits);
+                try self.named.append(self.gpa, ss.slot);
+                try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .konst, .tag = @intFromEnum(v.tag), .aux = k } });
+                continue;
             }
             const r = exitloc.valueRow(t, self.kinds, self.alloc, ref);
             if (!r.holdsAt(gi)) return false;

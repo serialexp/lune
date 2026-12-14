@@ -7197,8 +7197,8 @@ pub const Vm = struct {
                 .precise_deopt => {
                     std.debug.assert(owner.code.deopt_mode == .precise);
                     std.debug.assert(result.exit_reason == .precise_resume);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
-                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     std.debug.assert(snap.register_count == proto.num_registers);
                     std.debug.assert(snap.resume_pc < proto.code.len);
                     ts.dbg("head-burst precise-resume: trace={d} exit={d} snap={d} resume_pc={d}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc });
@@ -7210,8 +7210,8 @@ pub const Vm = struct {
                 .precise_error => {
                     std.debug.assert(owner.code.deopt_mode == .precise);
                     std.debug.assert(result.exit_reason == .precise_error);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
-                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     std.debug.assert(snap.register_count == proto.num_registers);
                     std.debug.assert(snap.resume_pc < proto.code.len);
                     const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
@@ -7474,8 +7474,8 @@ pub const Vm = struct {
                 .precise_deopt => {
                     std.debug.assert(owner.code.deopt_mode == .precise);
                     std.debug.assert(result.exit_reason == .precise_resume);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
-                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     const top_proto = self.frames[self.depth - 1].closure.proto;
                     std.debug.assert(snap.register_count == top_proto.num_registers);
                     std.debug.assert(snap.resume_pc < top_proto.code.len);
@@ -7488,8 +7488,8 @@ pub const Vm = struct {
                 .precise_error => {
                     std.debug.assert(owner.code.deopt_mode == .precise);
                     std.debug.assert(result.exit_reason == .precise_error);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.snapshots.len);
-                    const snap = owner.code.snapshots[result.snapshot_id - 1];
+                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     const top_proto = self.frames[self.depth - 1].closure.proto;
                     std.debug.assert(snap.register_count == top_proto.num_registers);
                     std.debug.assert(snap.resume_pc < top_proto.code.len);
@@ -7688,8 +7688,8 @@ pub const Vm = struct {
         }
         if (exit_reason == .precise_error) {
             std.debug.assert(ct.code.deopt_mode == .precise);
-            std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.snapshots.len);
-            const snap = ct.code.snapshots[nr.snapshot_id - 1];
+            std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.exit_snapshots.len);
+            const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
             std.debug.assert(snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             const err: Error = table_runtime.toError(@enumFromInt(nr.runtime_error));
@@ -7699,8 +7699,8 @@ pub const Vm = struct {
         }
         if (exit_reason == .precise_resume) {
             std.debug.assert(ct.code.deopt_mode == .precise);
-            std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.snapshots.len);
-            const snap = ct.code.snapshots[nr.snapshot_id - 1];
+            std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.exit_snapshots.len);
+            const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
             std.debug.assert(snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             ts.last_exit_instr = exit_instr;
@@ -8755,9 +8755,9 @@ pub const Vm = struct {
                 std.debug.assert(self.trace.ledger_scratch[0].exit == result.exit_instr);
             }
             std.debug.assert(ct.code.deopt_mode == .precise);
-            std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.snapshots.len);
+            std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.exit_snapshots.len);
             std.debug.assert(result.activation_base == 0 and result.activation_depth == 0);
-            const snap = ct.code.snapshots[result.snapshot_id - 1];
+            const snap = ct.code.exit_snapshots[result.snapshot_id - 1];
             std.debug.assert(snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             self.trace.dbg("precise-error raw: trace={d} native={} exit={d} snap={d} status={d}", .{ ct.id, ran_native, result.exit_instr, result.snapshot_id, result.runtime_error });
@@ -8787,8 +8787,8 @@ pub const Vm = struct {
             std.debug.assert(result.activation_base == 0 and result.activation_depth == 0);
             // D6 dispatcher validation — internal invariant failures,
             // never a replay fallback.
-            std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.snapshots.len);
-            const snap = ct.code.snapshots[result.snapshot_id - 1];
+            std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.exit_snapshots.len);
+            const snap = ct.code.exit_snapshots[result.snapshot_id - 1];
             std.debug.assert(snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             const done: usize = result.completed;

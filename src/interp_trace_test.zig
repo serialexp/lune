@@ -8425,13 +8425,12 @@ fn expectNoGuardAfterOwnEffect(vm: *Vm, mode: TraceMode) !void {
     var stores: usize = 0;
     for (vm.trace.registry.cache.items) |t| {
         if (t.code.deopt_mode != .precise) continue;
-        var pc: u32 = std.math.maxInt(u32);
+        var ord: u32 = std.math.maxInt(u32);
         var effect_seen = false;
         for (t.code.instrs) |ins| {
             if (ins.snap == 0) continue;
-            const at = t.code.snapshots[ins.snap - 1].resume_pc;
-            if (at != pc) {
-                pc = at;
+            if (ins.ord != ord) {
+                ord = ins.ord;
                 effect_seen = false;
             }
             switch (ins.op) {
@@ -8712,7 +8711,7 @@ test "executor (table mutators native): table.insert, table.remove, table.move, 
     }
 }
 
-test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a full-window snapshot per body bytecode" {
+test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a sparse record per body bytecode" {
     const gpa = testing.allocator;
     const parser = @import("parser.zig");
     const diag = @import("diag.zig");
@@ -8757,16 +8756,16 @@ test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a f
     try testing.expectEqual(@as(usize, 1), vm.trace.registry.cache.items.len);
     const t = vm.trace.registry.cache.items[0];
     try testing.expectEqual(trace_snapshot.DeoptMode.precise, t.code.deopt_mode);
-    try testing.expect(t.code.snapshots.len > 0);
+    try testing.expect(t.code.exit_snapshots.len > 0);
 
-    // Structural validity + full-window shape (register_count == num_registers,
-    // every slot present ascending, resume_pc in range) — the same predicate
-    // finalization enforced.
-    try testing.expect(trace_snapshot.validate(t.code.snapshots, t.code.snapshot_slots, @intCast(chunk.proto.code.len)));
+    // Structural validity + sparse shape (register_count == num_registers,
+    // the named slots ascending and inside the window, resume_pc in range)
+    // — the same predicate finalization enforced.
+    try testing.expect(trace_snapshot.validateSparse(t.code.exit_snapshots, t.code.exit_snapshot_slots, @intCast(chunk.proto.code.len)));
     const nregs = chunk.proto.num_registers;
-    for (t.code.snapshots) |snap| {
+    for (t.code.exit_snapshots) |snap| {
         try testing.expectEqual(nregs, snap.register_count);
-        try testing.expectEqual(@as(u32, nregs), snap.slots_len);
+        try testing.expect(snap.slots_len <= nregs);
         try testing.expect(snap.resume_pc < chunk.proto.code.len);
     }
 
@@ -8787,7 +8786,7 @@ test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a f
         if (trace_ir.isSideExitGuardOp(ins.op)) {
             try testing.expect(ins.snap != 0);
             // The captured refs are all defined before this use site.
-            try testing.expect(trace_snapshot.refsDefinedAt(ins.snap, i, t.code.snapshots, t.code.snapshot_slots));
+            try testing.expect(trace_snapshot.refsDefinedAt(ins.snap, i, t.code.exit_snapshots, t.code.exit_snapshot_slots));
             body_guard_snaps += 1;
         }
     }
@@ -8964,7 +8963,7 @@ test "executor (precise deopt, doc 45 D6): the snapshot restore writes mid-itera
     try testing.expectEqual(@as(usize, idiv_idx.?), @as(usize, result.exit_instr));
     try testing.expect(result.snapshot_id != 0);
     try testing.expectEqual(t.instrs[idiv_idx.?].snap, result.snapshot_id);
-    const snap = t.snapshots[result.snapshot_id - 1];
+    const snap = t.exit_snapshots[result.snapshot_id - 1];
     try testing.expect(snap.resume_pc < chunk.proto.code.len);
 
     // Restored registers: x holds 17 — a value computed THIS iteration,
@@ -9506,8 +9505,9 @@ const PreciseStrOom = struct {
     };
 
     /// Pc of the call to the helper under test: every source ends with the
-    /// loop then `print(n)`, so it is the second-to-last `call`.
-    fn helperCallPc(code: []const @import("bytecode.zig").Instr) usize {
+    /// loop then `print(n)`, so it is the second-to-last `call`. Null for a
+    /// source whose loop makes no call (`P1Precise`'s table stores).
+    fn helperCallPc(code: []const @import("bytecode.zig").Instr) ?usize {
         var last: ?usize = null;
         var prev: ?usize = null;
         for (code, 0..) |ins, pc| {
@@ -9516,7 +9516,7 @@ const PreciseStrOom = struct {
                 last = pc;
             }
         }
-        return prev.?;
+        return prev;
     }
 
     const Tier = enum { tier0, tier1a, native };
@@ -9563,7 +9563,7 @@ const PreciseStrOom = struct {
             .next_id = vm.heap.next_obj_id,
             .obj_count = vm.heap.object_count,
             .parked_pc = vm.frames[0].pc,
-            .at_helper = oom and vm.frames[0].pc == helperCallPc(chunk.proto.code),
+            .at_helper = if (helperCallPc(chunk.proto.code)) |pc| oom and vm.frames[0].pc == pc else false,
             .precise_errors = vm.trace.precise_errors,
             .native_entries = vm.trace.native_entries,
             .has_op = has_op,
@@ -9659,8 +9659,10 @@ const PreciseStrOom = struct {
                 if (!@import("nativegen_emit.zig").isStrAllocOp(ins.op)) continue;
                 try testing.expect(trace_ir.requiresPreciseSnapshot(ins.op));
                 try testing.expect(ins.snap != 0);
-                const rec = t.snapshots[ins.snap - 1];
-                for (t.snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
+                const rec = t.exit_snapshots[ins.snap - 1];
+                for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
+                    // A constant is rebuilt from the pool, not kept live.
+                    if (t.instrs[ss.ref].op == .konst) continue;
                     try testing.expect(alloc.last_use[ss.ref] >= i);
                 }
                 checked += 1;
@@ -9925,7 +9927,7 @@ test "recorder (precise deopt, doc 89 §6.10): an exec-log session runs a precis
         if (ct.code.deopt_mode == .precise) precise = ct;
     }
     const pt = precise orelse return error.TestExpectedPreciseTrace;
-    try testing.expect(pt.code.snapshots.len != 0);
+    try testing.expect(pt.code.exit_snapshots.len != 0);
     var logged = false;
     for (vm.trace.exec_logs.items) |log| {
         if (log.trace_id == pt.id and log.entries.items.len != 0) logged = true;
@@ -9942,10 +9944,10 @@ test "recorder (precise deopt, doc 89 §6.10): an exec-log session runs a precis
         if (dt.id != pt.id) continue;
         found = true;
         try testing.expectEqual(@intFromEnum(pt.code.deopt_mode), dt.deopt_mode);
-        try testing.expectEqual(pt.code.snapshots.len, dt.snapshots.len);
-        for (pt.code.snapshots, dt.snapshots) |o, d| try testing.expectEqual(o.resume_pc, d.resume_pc);
-        try testing.expectEqual(pt.code.snapshot_slots.len, dt.snapshot_slots.len);
-        for (pt.code.snapshot_slots, dt.snapshot_slots) |o, d| try testing.expectEqual(o.ref, d.ref);
+        try testing.expectEqual(pt.code.exit_snapshots.len, dt.exit_snapshots.len);
+        for (pt.code.exit_snapshots, dt.exit_snapshots) |o, d| try testing.expectEqual(o.resume_pc, d.resume_pc);
+        try testing.expectEqual(pt.code.exit_snapshot_slots.len, dt.exit_snapshot_slots.len);
+        for (pt.code.exit_snapshot_slots, dt.exit_snapshot_slots) |o, d| try testing.expectEqual(o.ref, d.ref);
     }
     try testing.expect(found);
 }
@@ -10281,10 +10283,10 @@ fn d61Truth(gpa: std.mem.Allocator, out: *[64]u8) !usize {
     return len;
 }
 
-// A precise head trace that genuinely exceeds `PRECISE_FLUSH_STORE_MAX` (1024)
-// so native codegen bails and exercises the D6.1 native-unsupported decline +
-// memo safety net (while normal precise one-shot traces like `D61_MK_SOURCE`
-// now compile and run natively).
+// A precise head trace the D6.1 test makes native-unsupported with
+// `native_max_instrs` (doc 89 §6.17 P1: its records restore through the
+// descriptor, so no shape of it is refused any more), to exercise the
+// native-unsupported decline + memo safety net.
 const D61_UNSUPPORTED_SOURCE: [:0]const u8 =
     \\local function mk(a, b)
     \\  local v01, v02, v03, v04, v05, v06, v07, v08 = a+1, a+2, a+3, a+4, a+5, a+6, a+7, a+8
@@ -10372,6 +10374,7 @@ test "selection (one-shot precise, doc 45 D6.1): under native mode an unsupporte
     vm.trace.config.execute = true;
     vm.trace.config.optimize = false;
     vm.trace.config.native_codegen = @import("nativegen.zig").is_x64_linux;
+    vm.trace.config.native_max_instrs = 8;
     // Straight-line calls only: the shared `mk` HEAD anchor heats (hotcall
     // 4), while every call site's cont resume pc is distinct and stays cold.
     vm.trace.config.hotcall = 4;
@@ -11245,4 +11248,266 @@ test "--jit-counters: the counters print without coverage, and --jit-stats is th
             try testing.expect(std.mem.startsWith(u8, stats[header.len + counters.len ..], "  coverage by loop iterations"));
         }
     }.inspect });
+}
+
+// ---------------------------------------------------------------------------
+// Doc 89 §6.17 P1: precise records are sparse, mandatory, and restored by the
+// one restore on both executors.
+// ---------------------------------------------------------------------------
+
+const P1Precise = struct {
+    /// How many cached precise traces there are, each with a record for
+    /// every exit site of its body.
+    fn count(vm: *Vm) !usize {
+        var n: usize = 0;
+        for (vm.trace.registry.cache.items) |ct| {
+            const t = &ct.code;
+            if (t.deopt_mode != .precise) continue;
+            n += 1;
+            try testing.expect(t.exit_snapshots.len != 0);
+            for (t.instrs) |ins| {
+                if (ins.ord != 0 and trace_ir.isExitSiteOp(ins.op)) try testing.expect(ins.snap != 0);
+            }
+        }
+        return n;
+    }
+
+    fn executed(vm: *Vm, mode: util.TraceMode) !void {
+        switch (mode) {
+            .off => return,
+            .record_only => try testing.expect(try count(vm) >= 1),
+            .record_execute_noopt, .record_execute, .record_execute_native => {
+                try testing.expect(try count(vm) >= 1);
+                // Under GC stress the eager `guard_gc` ends every entry
+                // before the body's own exits are reached.
+                if (vm.heap.gc_stress) return;
+                try testing.expect(vm.trace.precise_resumes >= 1);
+                if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux)
+                    try testing.expect(vm.trace.native_entries >= 1);
+            },
+        }
+    }
+
+    fn setupUnmask(vm: *Vm) anyerror!void {
+        try util.installUnmask(vm);
+    }
+
+    const Swept = struct {
+        /// Runs that raised from a trace.
+        through_precise: usize = 0,
+        /// The distinct bytecodes those raises parked at.
+        pcs: [4]usize = undefined,
+        npcs: usize = 0,
+    };
+
+    /// Sweep a one-shot allocation failure over every allocator call from
+    /// `lo` until the traced program finishes without reaching it. A
+    /// failure that is reached is never survived: a raise turned into a
+    /// replay would retry the allocation, which then succeeds. With
+    /// `same_schedule` the traced run makes tier 0's allocator calls, so
+    /// its heap and parked pc are compared with tier 0's under the same
+    /// failure; a table store is not such a case (tier 0 grows a table
+    /// through `Vm.gpa`, the VM's own copy of the allocator, which the
+    /// injection into `heap.gpa` does not see).
+    fn sweepOom(source: [:0]const u8, op: trace_ir.IrOp, tier: PreciseStrOom.Tier, same_schedule: bool, lo: usize) !Swept {
+        const gpa = testing.allocator;
+        var swept: Swept = .{};
+        var k = lo;
+        while (true) : (k += 1) {
+            const got = try PreciseStrOom.run(gpa, source, op, k, tier);
+            if (!got.fired) break;
+            try testing.expect(got.oom);
+            if (same_schedule) {
+                const truth = try PreciseStrOom.run(gpa, source, op, k, .tier0);
+                try testing.expect(truth.fired and truth.oom);
+                try testing.expectEqual(truth.next_id, got.next_id);
+                try testing.expectEqual(truth.obj_count, got.obj_count);
+                try testing.expectEqual(truth.parked_pc, got.parked_pc);
+            }
+            if (got.precise_errors == 0) continue;
+            try testing.expectEqual(@as(u64, 1), got.precise_errors);
+            try testing.expect(got.has_op);
+            swept.through_precise += 1;
+            if (std.mem.indexOfScalar(usize, swept.pcs[0..swept.npcs], got.parked_pc) == null) {
+                swept.pcs[swept.npcs] = got.parked_pc;
+                swept.npcs += 1;
+            }
+        }
+        return swept;
+    }
+
+    const hash_insert: [:0]const u8 =
+        \\local n = 0
+        \\for i = 1, 120 do
+        \\  local t = {}
+        \\  t.x = i
+        \\  n = n + 1
+        \\end
+        \\print(n)
+    ;
+    const array_grow: [:0]const u8 =
+        \\local n = 0
+        \\for i = 1, 120 do
+        \\  local t = {}
+        \\  t[1] = i
+        \\  n = n + 1
+        \\end
+        \\print(n)
+    ;
+    /// The store is the body's first bytecode, on a table made outside the
+    /// loop: its failure has no earlier exit site in the iteration.
+    const first_store: [:0]const u8 =
+        \\local keys = {}
+        \\for i = 1, 301 do keys[i] = "k" .. i end
+        \\local t = {}
+        \\local n = 0
+        \\local k = keys[1]
+        \\for i = 1, 300 do
+        \\  t[k] = i
+        \\  local u = {}
+        \\  k = keys[i + 1]
+        \\  n = n + 1
+        \\end
+        \\print(n)
+    ;
+    /// The string helper is the body's first exit site.
+    const first_tostr: [:0]const u8 =
+        \\local ts = tostring
+        \\local n = 0
+        \\for i = 1, 120 do
+        \\  local s = ts(i)
+        \\  local t = {}
+        \\  n = n + #s
+        \\end
+        \\print(n)
+    ;
+
+    fn checkOom(tier: PreciseStrOom.Tier) !void {
+        if (tier == .native and comptime !@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+        // Each loop's failures land on its `tnew` and on the other
+        // allocating op, so the raises park at two bytecodes at least.
+        inline for (.{
+            .{ hash_insert, trace_ir.IrOp.tset, false },
+            .{ array_grow, trace_ir.IrOp.tset, false },
+            .{ first_store, trace_ir.IrOp.tset, false },
+            .{ first_tostr, trace_ir.IrOp.tostr_int, true },
+        }) |c| {
+            const swept = try sweepOom(c[0], c[1], tier, c[2], 30);
+            try testing.expect(swept.through_precise >= 20);
+            try testing.expect(swept.npcs >= 2);
+        }
+    }
+};
+
+test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the carried counter from its home" {
+    // `i` is loaded once and carried; the element guard at i == 199 fails
+    // after this iteration's `tnew` and `tset`, so nothing may replay and
+    // the window's `i` must be this iteration's.
+    try util.expectProgramTuned(
+        \\local a = {}
+        \\for k = 1, 300 do a[k] = k end
+        \\a[200] = 1.5
+        \\local function f(n)
+        \\  local i, s = 0, 0
+        \\  while i < n do
+        \\    local t = {}
+        \\    t.v = i
+        \\    s = s + a[i + 1] + t.v
+        \\    i = i + 1
+        \\  end
+        \\  return s, i
+        \\end
+        \\print(f(300))
+        \\print({})
+        \\
+    , "89801.5\t300\ntable: 0x240\n", .{ .inspect = &P1Precise.executed });
+}
+
+test "doc 89 §6.17 P1: a precise loop in a proto with no liveness table records and matches tier 0" {
+    try util.expectProgramTuned(
+        \\local a = {}
+        \\for k = 1, 300 do a[k] = k end
+        \\a[200] = 1.5
+        \\local function f(n)
+        \\  local s, dead = 0, 0
+        \\  for i = 1, n do
+        \\    local t = {}
+        \\    t.v = i
+        \\    dead = i * 2
+        \\    s = s + a[i] + t.v
+        \\  end
+        \\  return s
+        \\end
+        \\unmask(f)
+        \\print(f(300))
+        \\
+    , "90101.5\n", .{ .setup = &P1Precise.setupUnmask, .inspect = &P1Precise.executed });
+}
+
+test "doc 89 §6.17 P1: with committed exits off a precise trace keeps its records and resumes by them" {
+    try util.expectProgramTuned(
+        \\local a = {}
+        \\for k = 1, 300 do a[k] = k end
+        \\a[200] = 1.5
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  local t = {}
+        \\  t.v = i
+        \\  s = s + a[i] + t.v
+        \\end
+        \\print(s)
+        \\
+    , "90101.5\n", .{ .committed_exits = false, .inspect = &P1Precise.executed });
+}
+
+test "doc 89 §6.17 P1: a precise page whose restores need more than 1,024 stores compiles" {
+    if (comptime !@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    var truth: [64]u8 = undefined;
+    const truth_len = try d61Truth(gpa, &truth);
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, D61_UNSUPPORTED_SOURCE, &diags);
+    defer tree.deinit();
+    vm.trace.config.enabled = true;
+    vm.trace.config.execute = true;
+    vm.trace.config.optimize = false;
+    vm.trace.config.native_codegen = true;
+    vm.trace.config.hotcall = 4;
+    vm.trace.config.max_strikes = 1;
+    var buf: [64]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    vm.out = &sink;
+    var chunk = try compiler.compile(gpa, vm.heap, D61_UNSUPPORTED_SOURCE, tree.root, &diags);
+    defer chunk.deinit();
+    try testing.expect(!diags.hasErrors());
+    _ = try vm.run(chunk.proto);
+    try testing.expectEqualStrings(truth[0..truth_len], sink.buffered());
+    // The head trace's records name more slots between them than the old
+    // per-page materializer budget held, and the page compiles and runs.
+    var compiled = false;
+    for (vm.trace.registry.cache.items) |ct| {
+        if (ct.code.deopt_mode != .precise or trace.anchorKind(ct.code.anchor.pc) == .loop) continue;
+        if (ct.native != .compiled) continue;
+        var rows: usize = 0;
+        for (ct.code.instrs) |ins| {
+            if (ins.snap != 0) rows += ct.code.exit_snapshots[ins.snap - 1].slots_len;
+        }
+        try testing.expect(rows > 1024);
+        compiled = true;
+    }
+    try testing.expect(compiled);
+    try testing.expect(vm.trace.native_entries > 0);
+}
+
+test "doc 89 §6.17 P1: a failed table store or string helper raises from the trace with tier 0's heap, first in the body or not (tier-1a)" {
+    try P1Precise.checkOom(.tier1a);
+}
+
+test "doc 89 §6.17 P1: a failed table store or string helper raises from the trace with tier 0's heap, first in the body or not (native)" {
+    try P1Precise.checkOom(.native);
 }

@@ -183,6 +183,9 @@ pub const McodeArena = struct {
     /// jumps to (`ensureRestoreTrampoline`). Permanent like the trampoline
     /// above; `null` until the first committed compile.
     restore_trampoline: ?usize = null,
+    /// Doc 89 §6.17: the shared preflush trampoline a host call's passing
+    /// `guard_native` calls (`ensurePreflushTrampoline`). Permanent too.
+    preflush_trampoline: ?usize = null,
 
     pub fn init(gpa: std.mem.Allocator) McodeArena {
         return .{ .gpa = gpa };
@@ -288,6 +291,78 @@ pub const McodeArena = struct {
         self.restore_trampoline = base;
         return base;
     }
+
+    /// Doc 89 §6.17 (doc 63 §5.5): lazily emit (once) and return the shared
+    /// preflush trampoline. A body CALLS it with the page's
+    /// `ExitRestoreDesc` in rax, the index of the entry to write in rcx,
+    /// its frame at rsp (`rsp % 16 == 8` before the call) and the ABI
+    /// registers in place (rdi = tags, rsi = payloads; a page that calls it
+    /// gives none up). It saves the ABI registers, then the allocatable
+    /// registers in `ExitRegs` order as the restore trampoline does, calls
+    /// `preflush_fn` (`nativegen_restore.preflushRecord`: tags, payloads,
+    /// desc, entry, regs, spill), reloads every register it saved and
+    /// returns. Only rax, rcx, xmm0, xmm1 and the flags are lost, which are
+    /// scratch between two instructions of a body.
+    pub fn ensurePreflushTrampoline(self: *McodeArena, preflush_fn: usize) (MapError || std.mem.Allocator.Error)!usize {
+        if (self.preflush_trampoline) |r| return r;
+
+        var a = x64.Assembler.init(self.gpa);
+        defer a.deinit();
+        // The return address took rsp % 16 from 8 to 0; three ABI pushes
+        // (24 B) and nine GPR pushes (72 B) keep it at 0, and so does the
+        // 112-byte XMM area.
+        try a.push(.rdi);
+        try a.push(.rsi);
+        try a.push(.rdx);
+        try a.push(.rbp);
+        try a.push(.r8);
+        try a.push(.r9);
+        try a.push(.r10);
+        try a.push(.r11);
+        try a.push(.r12);
+        try a.push(.r13);
+        try a.push(.r14);
+        try a.push(.r15);
+        try a.subRegImm32(.rsp, XMM_SAVE_BYTES);
+        inline for (2..16) |x| {
+            try a.movsdMemReg(.rsp, @intCast((x - 2) * 8), @enumFromInt(x));
+        }
+        try a.movRegReg(.rdx, .rax); // desc
+        // rcx = the entry index, as the body passed it.
+        try a.movRegReg(.r8, .rsp); // regs
+        try a.movRegReg(.r9, .rsp);
+        try a.addRegImm32(.r9, RESTORE_FRAME_BYTES + PREFLUSH_EXTRA_BYTES); // spill = the body's rsp
+        try a.movRegImm64(.rax, @bitCast(@as(u64, preflush_fn)));
+        try a.callReg(.rax);
+        inline for (2..16) |x| {
+            try a.movsdRegMem(@enumFromInt(x), .rsp, @intCast((x - 2) * 8));
+        }
+        try a.addRegImm32(.rsp, XMM_SAVE_BYTES);
+        try a.pop(.r15);
+        try a.pop(.r14);
+        try a.pop(.r13);
+        try a.pop(.r12);
+        try a.pop(.r11);
+        try a.pop(.r10);
+        try a.pop(.r9);
+        try a.pop(.r8);
+        try a.pop(.rbp);
+        try a.pop(.rdx);
+        try a.pop(.rsi);
+        try a.pop(.rdi);
+        try a.ret();
+        try a.resolve();
+
+        // Permanent like the main trampoline: never freed, address stable.
+        const page = try self.alloc(a.code.items);
+        const base = @intFromPtr(page.code.ptr);
+        self.preflush_trampoline = base;
+        return base;
+    }
+
+    /// What the preflush trampoline holds between the restore frame and the
+    /// body's frame: the three saved ABI registers and its return address.
+    pub const PREFLUSH_EXTRA_BYTES: i32 = 4 * 8;
 
     /// The restore trampoline's XMM save area (xmm2..xmm15, 8 bytes each).
     pub const XMM_SAVE_BYTES: i32 = 14 * 8;

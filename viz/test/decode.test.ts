@@ -19,7 +19,7 @@ const bytes = new Uint8Array(readFileSync(fixturePath));
 
 test("decodes the fixture header + trace count", () => {
   const file = decodeTraceFile(bytes);
-  expect(file.version).toBe(7); // v7: the exit contract (deopt_mode + snapshots) rides each trace
+  expect(file.version).toBe(8); // v8: one record store (exit_snapshots) for every trace
   expect(file.traces.length).toBe(1);
   expect(file.traces[0].id).toBe(0); // the first trace minted in the run
 });
@@ -46,15 +46,15 @@ test("a file that isn't a .mahinatrace fails with a reason", () => {
   };
   expect(() => decodeTraceFile(new Uint8Array([5, 0, 0]))).toThrow("only 3 byte(s)");
   // A keyframe (snapshot v10) or any other version word.
-  expect(() => decodeTraceFile(withVersion(10, [0, 0, 0, 0]))).toThrow("version word 10, expected 7");
+  expect(() => decodeTraceFile(withVersion(10, [0, 0, 0, 0]))).toThrow("version word 10, expected 8");
   // The right version word, then a trace count the bytes can't hold.
-  expect(() => decodeTraceFile(withVersion(7, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
+  expect(() => decodeTraceFile(withVersion(8, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
   // A whole trace file with something after it.
   const padded = new Uint8Array(bytes.length + 3);
   padded.set(bytes);
   expect(() => decodeTraceFile(padded)).toThrow("3 byte(s) left over");
   // An empty cache is a valid file.
-  expect(decodeTraceFile(withVersion(7, [0, 0, 0, 0])).traces).toEqual([]);
+  expect(decodeTraceFile(withVersion(8, [0, 0, 0, 0])).traces).toEqual([]);
 });
 
 test("trace anchor + array shapes match the recorded counting loop", () => {
@@ -76,7 +76,7 @@ test("trace anchor + array shapes match the recorded counting loop", () => {
   expect(irOpName(t.instrs[t.instrs.length - 1].op)).toBe("loop");
   // Three carried slots survive the dead-temporary filter, as slot-bound φ rows
   // just before the loop (r0, r1, r4 — the live loop-carried registers).
-  // (Recorded with the numeric-for step guards and the preheader, wire v7.)
+  // (Recorded with the numeric-for step guards and the preheader, wire v8.)
   const phis = t.instrs.filter((i) => irOpName(i.op) === "phi");
   expect(phis.length).toBe(3);
 });
@@ -136,13 +136,15 @@ test("instructions carry the bytecode that emitted them (wire v6 source map)", (
   expect(view.instrs[21].src).toBeNull();
 });
 
-test("an ordinary trace carries its exit contract (wire v7)", () => {
+test("a trace carries its exit contract (wire v8)", () => {
   const t = decodeTraceFile(bytes).traces[0];
-  // The counting loop is an entry-replay trace: no precise records, no
-  // per-instruction snapshot index; its sparse exit snapshots are keyed by
-  // bytecode ordinal.
-  expect(t.deopt_mode).toBe(0);
-  expect(t.snapshots).toEqual([]);
-  expect(t.instrs.every((i) => i.snap === 0)).toBe(true);
+  // The counting loop is a committed trace: its exits restore the sparse
+  // records of the one record store, which each exit names by `snap` and
+  // each bytecode ordinal by `exit_snap_by_ord`.
+  expect(t.deopt_mode).toBe(2);
+  expect(t.exit_snapshots.length).toBeGreaterThan(0);
+  for (const i of t.instrs) expect(i.snap).toBeLessThanOrEqual(t.exit_snapshots.length);
+  expect(t.instrs.some((i) => i.snap !== 0)).toBe(true);
+  for (const s of t.exit_snapshots) expect(s.slots_begin + s.slots_len).toBeLessThanOrEqual(t.exit_snapshot_slots.length);
   expect(t.exit_snap_by_ord.length).toBe(t.src_by_ord.length);
 });

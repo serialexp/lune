@@ -974,10 +974,37 @@ pub inline fn committedExitWorked(code: *const TraceCode, gi: usize) bool {
 /// cannot replay, since the homes do not hold that trip's start state
 /// there (iteration 1 is never written back before the first back-edge).
 /// The one classifier for every tier and consumer (`exitReplaysEntry`).
+///
+/// Doc 89 §6.17: a precise trace has no iteration to replay (its effects
+/// ran), so every exit that names a record restores it. The one exception
+/// is a one-shot's pre-effect entry-pc branch guard
+/// (`isPrecisePreEffectBranchExit`), whose native exit is the ordinary
+/// deopt a sibling handoff may take.
 pub fn exitRestoresRecord(code: *const TraceCode, gi: usize) bool {
     const ins = code.instrs[gi];
-    if (ins.snap == 0 or ins.ord == 0) return false;
+    if (ins.snap == 0) return false;
+    if (code.deopt_mode == .precise) return !isPrecisePreEffectBranchExit(code, gi);
+    if (ins.ord == 0) return false;
     return exitWork(code, gi) > 0 or code.isPeelBodyExit(gi);
+}
+
+/// True iff `ei` is a pre-effect entry-pc branch guard on a one-shot precise
+/// trace: zero allocations, zero state effects, and `regs[]` untouched at
+/// `entryPc`, so its native exit can stage `slots[ei]` for a
+/// `.sibling_handoff` and take the ordinary deopt, exactly like an ordinary
+/// one-shot branch guard. Tier 1a restores its record like any other (it
+/// writes what the slab already holds).
+pub fn isPrecisePreEffectBranchExit(code: *const TraceCode, ei: usize) bool {
+    if (code.deopt_mode != .precise or trace_code.anchorKind(code.anchor.pc) == .loop) return false;
+    if (ei >= code.instrs.len) return false;
+    const pins = code.instrs[ei];
+    if (pins.snap == 0 or pins.snap > code.exit_snapshots.len) return false;
+    if (pins.op != .guard_true and pins.op != .guard_false) return false;
+    if (code.exit_snapshots[pins.snap - 1].resume_pc != trace_code.entryPc(code.anchor.pc)) return false;
+    for (code.instrs[0..ei]) |prior| {
+        if (trace_ir.isStateEffectOp(prior.op) or trace_ir.isStrAllocOp(prior.op)) return false;
+    }
+    return true;
 }
 
 /// Doc 89 §6.6: where the iteration passes its first SNAPSHOT POINT, past
@@ -1092,7 +1119,8 @@ pub fn mergeEntryExits(code: *TraceCode) u32 {
 /// exit and allocates nothing.
 pub fn fillFacts(gpa: std.mem.Allocator, code: *const TraceCode, facts: []trace_code.ExitFacts) bool {
     std.debug.assert(facts.len == code.instrs.len);
-    if (code.exit_snapshots.len == 0) return true;
+    // A precise trace attaches nothing (`attachWith`'s first test).
+    if (code.exit_snapshots.len == 0 or code.deopt_mode == .precise) return true;
     var n_eff: usize = 0;
     for (code.instrs) |ins| n_eff += @intFromBool(resumeClass(ins.op) != .neutral);
     const effects = gpa.alloc(u32, n_eff) catch return false;

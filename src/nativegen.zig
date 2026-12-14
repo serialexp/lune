@@ -150,6 +150,9 @@ pub const CompileOpts = struct {
     /// reads live to it. Frameless (arena) pages only; off, the machine code
     /// is byte-identical to a build without the feature.
     exit_side: bool = false,
+    /// Largest trace, in IR instructions, the compiler accepts (refs are
+    /// `u16`). `Config.native_max_instrs` feeds it.
+    max_instrs: u32 = 0xFFFF,
 };
 
 /// Test entry point for ALLOCATING traces (doc 24): like `compile` but with the
@@ -215,7 +218,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // `link`, or `terminal` (doc 44 head close). Re-checked here because
     // `assertWellFormed` is gone in release builds (never trust the IR).
     if (t.isGlue() and (arena == null or seed_ctx == null or seed_ctx.?.frame_abi == null)) return null;
-    if (n == 0 or n > 0xFFFF) return null;
+    if (n == 0 or n > @min(opts.max_instrs, 0xFFFF)) return null;
     const terminal = t.instrs[n - 1].op;
     if (terminal != .loop and terminal != .link and terminal != .terminal) return null;
     // A terminal that resumes tier-0 at a dynamic-window `ret`/call (`b != 0`,
@@ -229,13 +232,14 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // fail-closed — never trust the IR (`assertWellFormed` is compiled out in
     // release): loop-anchor bodies only (final op exactly `.loop` — head/link
     // closes are recorder-refused on precise and carry frame motion / patch
-    // machinery a precise exit must not), un-peeled (the materializers have no
-    // notion of the run-once/steady split), and a valid in-range one-based
-    // snapshot on every op that can take a precise exit. `tset` is reserved
-    // (finalize traps it); proveKinds rejects it below via its `else` arm.
-    // Doc 89 §6.2: a committed trace's exits restore through the arena's
-    // shared restore trampoline, so only a frameless page can carry them.
-    if (t.deopt_mode == .committed and arena == null) return null;
+    // machinery a precise exit must not), un-peeled (a precise recording
+    // never peels), and a valid in-range one-based record on every op that
+    // can take a precise exit. `tset` is reserved (finalize traps it);
+    // proveKinds rejects it below via its `else` arm.
+    // Doc 89 §6.2: a trace whose exits restore their records does so
+    // through the arena's shared restore trampoline, so only a frameless
+    // page can carry them.
+    if (t.restoresRecords() and arena == null) return null;
     if (t.deopt_mode == .precise) {
         if (terminal != .loop and
             !(terminal == .terminal and trace_code.anchorKind(t.anchor.pc) != .loop))
@@ -247,7 +251,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         if (t.host_sites.len != 0) {
             const ctx = seed_ctx orelse return null;
             if (ctx.host_call_fn == null) return null;
-            if (!trace_finalize.hostPlacementValid(t.instrs, t.snapshots, t.host_sites)) return null;
+            if (!trace_finalize.hostPlacementValid(t.instrs, t.exit_snapshots, t.host_sites)) return null;
         }
         for (t.instrs, 0..) |ins, idx| {
             switch (ins.op) {
@@ -255,17 +259,16 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
                 else => {},
             }
             if (ins.snap != 0) {
-                if (ins.snap > t.snapshots.len) return null;
-                const rec = t.snapshots[ins.snap - 1];
+                if (ins.snap > t.exit_snapshots.len) return null;
+                const rec = t.exit_snapshots[ins.snap - 1];
                 // Doc 63 §5.2: a coherent record has no vector and belongs to
                 // a host op only.
                 if (rec.coherent) {
                     if (!trace_ir.isHostCoherentOp(ins.op) or rec.slots_len != 0) return null;
                     continue;
                 }
-                if (rec.slots_len != rec.register_count) return null; // full window
-                if (@as(usize, rec.slots_begin) + rec.slots_len > t.snapshot_slots.len) return null;
-                for (t.snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
+                if (@as(usize, rec.slots_begin) + rec.slots_len > t.exit_snapshot_slots.len) return null;
+                for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
                     if (ss.ref >= idx) return null; // refs strictly precede the exit
                 }
             } else if (trace_ir.requiresPreciseSnapshot(ins.op)) {
@@ -303,11 +306,11 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     var exit_view = alloc.exitView(gpa) catch return null;
     defer if (exit_view) |v| gpa.free(v.loc);
     const xalloc: *const Alloc = if (exit_view) |*v| v else &alloc;
-    // Doc 89 §6.2: a committed page's restore descriptor, resolved from the
-    // finished allocation before `lower` bakes its address. A state the
-    // descriptor cannot name sends the trace to tier-1a, which restores the
-    // same records from its own values.
-    const restore_desc: ?*artifact.ExitRestoreDesc = if (t.deopt_mode == .committed)
+    // Doc 89 §6.2: the restore descriptor of a page whose exits restore
+    // their records, resolved from the finished allocation before `lower`
+    // bakes its address. A state the descriptor cannot name sends the trace
+    // to tier-1a, which restores the same records from its own values.
+    const restore_desc: ?*artifact.ExitRestoreDesc = if (t.restoresRecords())
         (ngrestore.build(gpa, t, kinds, xalloc) catch return null)
     else
         null;
@@ -405,6 +408,11 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         if (restore_desc) |d| restore_tail = .{
             .desc = d,
             .trampoline = ar.ensureRestoreTrampoline(@intFromPtr(&ngrestore.restoreExit)) catch return null,
+        };
+        // Doc 63 §5.5: a host call's `guard_native` calls the preflush
+        // trampoline through the descriptor.
+        if (restore_desc) |d| if (t.host_sites.len != 0) {
+            d.preflush = ar.ensurePreflushTrampoline(@intFromPtr(&ngrestore.preflushRecord)) catch return null;
         };
         const slot_count = n + NATIVE_TRANSITION_SLOTS + exit_side_cells.len + @intFromBool(t.isGlue());
         // Five trailing cells are first-class physical links: four keyed
@@ -668,8 +676,8 @@ fn resolveEntryStubs(stubs: EntryStubs, base: usize, len: usize) error{InvalidSt
     };
 }
 
-/// Doc 89 §6.2: what a committed page's exit tail bakes — its restore
-/// descriptor and the arena's restore trampoline.
+/// Doc 89 §6.2: what a record-restoring page's exit tails bake — its
+/// restore descriptor and the arena's restore trampoline.
 const RestoreTail = struct {
     desc: *const artifact.ExitRestoreDesc,
     trampoline: usize,
@@ -729,21 +737,6 @@ const isCarriedHeapRoot = ngalloc.isCarriedHeapRoot;
 const isDynTableRoot = ngalloc.isDynTableRoot;
 const isInlineGuardLane = ngalloc.isInlineGuardLane;
 
-/// True iff `ei` is a pre-effect entry-pc branch guard on a one-shot precise
-/// trace: zero allocations, zero state effects, and `regs[]` untouched at
-/// `entryPc`, so it can safely stage `slots[ei]` for `.sibling_handoff` and
-/// take `deopt_exit` (identical to an ordinary one-shot branch guard).
-pub fn isPrecisePreEffectBranchExit(t: *const Trace, ei: usize) bool {
-    if (t.deopt_mode != .precise or trace_code.anchorKind(t.anchor.pc) == .loop) return false;
-    if (ei >= t.instrs.len) return false;
-    const pins = t.instrs[ei];
-    if (pins.snap == 0 or (pins.op != .guard_true and pins.op != .guard_false)) return false;
-    if (t.snapshots[pins.snap - 1].resume_pc != trace_code.entryPc(t.anchor.pc)) return false;
-    for (t.instrs[0..ei]) |prior| {
-        if (trace_ir.isStateEffectOp(prior.op) or isStrAllocOp(prior.op)) return false;
-    }
-    return true;
-}
 const opMayExitInBody = ngalloc.opMayExitInBody;
 const BodyCallout = ngalloc.BodyCallout;
 const calloutMayCollect = ngalloc.calloutMayCollect;
@@ -760,7 +753,6 @@ const emit = @import("nativegen_emit.zig");
 pub const boundary = @import("nativegen_boundary.zig");
 const ngrestore = @import("nativegen_restore.zig");
 const exit_attach = @import("trace_exit_attach.zig");
-const SnapshotSlot = @import("trace_snapshot.zig").SnapshotSlot;
 pub const factbuild = @import("nativegen_factbuild.zig");
 pub const slab_facts = @import("nativegen_facts.zig");
 const placeToReg = emit.placeToReg;
@@ -877,149 +869,6 @@ fn emitSilentSite(a: *x64.Assembler, silent_emissions: []?SilentSiteEmission, me
     silent_emissions[ei] = .{ .kind = kind, .check_off = check_off, .resume_off = a.code.items.len, .epilogue = silent };
 }
 
-/// Doc 45 D6: deterministic per-trace budget on the TOTAL number of
-/// materializer stores (tag+payload pairs) across every precise exit
-/// materializer. Depends only on the trace's snapshots and slot classes —
-/// never on addresses or available memory — so the compile/bail decision is
-/// replay-stable. Each store is ≤ ~20 bytes of mcode, bounding the whole
-/// materializer region at ~20 KiB; a body that needs more bails to tier-1a
-/// (whose precise executor has no such limit).
-const PRECISE_FLUSH_STORE_MAX: u32 = 1024;
-
-/// Doc 45 D6: flush one snapshot's captured full window into the SoA
-/// register file (rdi = tags, rsi = payloads). Called only from a PRECISE
-/// exit materializer, where rax/rcx are dead scratch and every captured ref
-/// still holds its home (analyze extended snapshot-ref liveness through the
-/// exits). Skips, because the slab is already current there:
-///   * `.none` refs — snapshot-only dead-window loads (no home at all);
-///     sound ONLY restoring their own slab slot, anything else bails;
-///   * invariant own-entry refs — the destination's OWN entry `slot_load`
-///     when the slot class is `.invariant` (codex point 2: NEVER skip a
-///     `.carried` slot on ref identity — after the first back-edge its
-///     current value lives in the machine home while the slab is stale).
-/// Returns the number of stores emitted (the budget input). Fails closed on
-/// any ref shape it cannot materialize.
-fn emitPreciseSnapshotFlush(a: *x64.Assembler, t: *const Trace, kinds: []const Kind, alloc: *const Alloc, snap: u32) !u32 {
-    var stores: u32 = 0;
-    const rec = t.snapshots[snap - 1];
-    // Doc 63 §5.2: a coherent snapshot writes nothing — the slab already holds
-    // the state to resume with — so its materializer falls straight through
-    // to the family tail.
-    if (rec.coherent) {
-        std.debug.assert(rec.slots_len == 0);
-        return 0;
-    }
-    const snap_slots = t.snapshot_slots[rec.slots_begin..][0..rec.slots_len];
-    // A value whose home is a slab cell (`Loc.slab`: an invariant slot that
-    // gave up its register) is read from the slab here, and the writes below
-    // go to the slab in snapshot order. A snapshot that writes such a cell
-    // before a later entry reads it (`t, u = u, t` over two such slots) would
-    // hand the later entry the new value. Nothing stages these writes, so
-    // that shape is refused: the trace runs on tier 1a.
-    for (snap_slots, 0..) |ss, si| {
-        const src = slabCellRead(t, kinds, alloc, ss) orelse continue;
-        for (snap_slots[0..si]) |earlier| {
-            if (earlier.slot == src and slabCellWritten(t, alloc, earlier)) return error.Unsupported;
-        }
-    }
-    for (snap_slots) |ss| {
-        const ref: usize = ss.ref;
-        const rins = t.instrs[ref];
-        const k = kinds[ref];
-        if (rins.op == .konst) {
-            // Compile-time Value: immediate tag byte + imm64 payload via rax
-            // (consts are trace-rooted; heap consts are stable *GcHeader
-            // bits under the non-moving GC — the sfindp pattern precedent).
-            const v = t.consts[@intCast(rins.aux)];
-            try a.movByteMemImm(.rdi, @as(i32, ss.slot), @intFromEnum(v.tag));
-            try a.movRegImm64(.rax, @bitCast(v.payload.bits));
-            try a.movMemReg(.rsi, @as(i32, ss.slot) * 8, .rax);
-            stores += 1;
-            continue;
-        }
-        if (rins.op == .slot_load) {
-            const sid = alloc.slot_id_of_ref[ref];
-            if (sid < 0) return error.Unsupported;
-            const s = alloc.slots[@intCast(sid)];
-            if (k == .none) {
-                if (s.slot != ss.slot) {
-                    // A dead load captured for ANOTHER slot: a plain copy the
-                    // body never inspects (a host-call argument). An
-                    // invariant source's slab slot is current (nothing
-                    // writes it), so copy both lanes; no type is needed.
-                    if (s.class != .invariant) return error.Unsupported;
-                    try a.movzxRegMem8(.rax, .rdi, @as(i32, s.slot));
-                    try a.movByteMemReg(.rdi, @as(i32, ss.slot), .rax);
-                    try a.movRegMem(.rax, .rsi, @as(i32, s.slot) * 8);
-                    try a.movMemReg(.rsi, @as(i32, ss.slot) * 8, .rax);
-                    stores += 1;
-                    continue;
-                }
-                // Dead invariant slot: nothing writes it → slab current → skip.
-                if (s.class == .invariant) continue;
-                // WRITE-DOMINATED carried slot (analyze reclassified it to the
-                // store class): the pre-first-write snapshot value is the
-                // previous iteration's φ'd value, which lives in the HOME —
-                // the slab is stale after the first back-edge. Flush the home
-                // under the slot's pinned class.
-                std.debug.assert(s.class == .carried and s.kind != .none);
-                try flushSlot(a, @as(i32, ss.slot), s.kind, slotHomePlace(s));
-                stores += 1;
-                continue;
-            }
-            if (s.slot == ss.slot and s.class == .invariant) continue;
-            if (s.pin_only) {
-                // Doc 57: a home-less pinned slot captured for ANOTHER slot.
-                // The prologue proved its exact Value; write that.
-                const v = ngalloc.pinnedValue(s);
-                try a.movByteMemImm(.rdi, @as(i32, ss.slot), @intFromEnum(v.tag));
-                try a.movRegImm64(.rax, @bitCast(v.payload.bits));
-                try a.movMemReg(.rsi, @as(i32, ss.slot) * 8, .rax);
-                stores += 1;
-                continue;
-            }
-        }
-        switch (k) {
-            // `.native` is a raw *GcHeader exactly like `.func` (TAG_HEAP).
-            .int, .bool, .float, .ptr, .heap, .func, .native, .nil => try flushSlot(a, @as(i32, ss.slot), k, placeOfRef(alloc, ref)),
-            // Tokens (`.aref`/`.href`/...), `.boxed` (impossible in a `.loop`
-            // precise body) and non-load `.none` refs cannot be materialized.
-            else => return error.Unsupported,
-        }
-        stores += 1;
-    }
-    return stores;
-}
-
-/// The slab cell `emitPreciseSnapshotFlush` reads to write snapshot entry
-/// `ss`, or null when it reads none: a register, a frame cell, a constant,
-/// or the entry's own cell (which it then does not write).
-fn slabCellRead(t: *const Trace, kinds: []const Kind, alloc: *const Alloc, ss: SnapshotSlot) ?u16 {
-    const ref: usize = ss.ref;
-    if (t.instrs[ref].op != .slot_load) return null;
-    const sid = alloc.slot_id_of_ref[ref];
-    if (sid < 0) return null;
-    const s = alloc.slots[@intCast(sid)];
-    if (s.slot == ss.slot) return null;
-    if (kinds[ref] == .none) return s.slot; // the dead load's two-lane copy
-    if (s.pin_only) return null;
-    return switch (s.home) {
-        .slab => |cell| cell,
-        else => null,
-    };
-}
-
-/// Whether `emitPreciseSnapshotFlush` stores to entry `ss`'s cell: every
-/// entry but an invariant slot's own entry load, which it skips.
-fn slabCellWritten(t: *const Trace, alloc: *const Alloc, ss: SnapshotSlot) bool {
-    const ref: usize = ss.ref;
-    if (t.instrs[ref].op != .slot_load) return true;
-    const sid = alloc.slot_id_of_ref[ref];
-    if (sid < 0) return true;
-    const s = alloc.slots[@intCast(sid)];
-    return !(s.slot == ss.slot and s.class == .invariant);
-}
-
 /// [RV-1] Hoisted type guards (all before any home load → no home is live if
 /// one fails). A failure returns 0 without touching regs[]. An int slot
 /// checks TAG_INT; a `.ptr` (table) slot checks TAG_HEAP (its table type and
@@ -1058,26 +907,16 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     defer gpa.free(linked_loop_done_labels);
     @memset(linked_loop_done_labels, null);
 
-    // Doc 45 D6: PRECISE exit machinery — one SHARED materializer per
-    // snapshot, created lazily by the per-instruction stubs (codex point 9).
-    // Every exit whose snap names the record flushes through it; the stub
-    // has already stored `runtime_error` (0 for a resume — a guard miss or a
-    // helper decline; the Status for a tnew / string-helper OOM), and the
-    // materializer picks its terminal tail on that word. The TAILS stay two
-    // (the ledger kind is a per-site baked constant); the flush is emitted
-    // once per snapshot, so an op that can exit both ways costs no second
-    // flush against the store budget.
+    // Doc 45 D6 / doc 89 §6.17: PRECISE exit machinery. An exit restores
+    // its record through the page's descriptor like a committed one, from
+    // one of two terminal tails (the ledger kind is a per-tail baked
+    // constant): resume, or raise. The stub of an op that can raise stores
+    // its failure word in `runtime_error` (0 for a helper decline; the
+    // Status for a tnew / string-helper OOM) and picks the tail on it.
     const precise = t.deopt_mode == .precise;
-    var mat: []?x64.Label = &.{};
-    defer if (mat.len > 0) gpa.free(mat);
     var precise_tail_resume: ?x64.Label = null;
     var precise_tail_err: ?x64.Label = null;
-    // Doc 63 §5.5: the stores of the inline host-call preflushes, which count
-    // against the same budget as the exit materializers.
-    var preflush_stores: u32 = 0;
-    if (precise) {
-        mat = try gpa.alloc(?x64.Label, t.snapshots.len);
-        @memset(mat, null);
+    if (precise and restore_tail != null) {
         precise_tail_resume = try a.label();
         precise_tail_err = try a.label();
     }
@@ -1881,8 +1720,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // A non-`.ok` Status routes through this instruction's exit
             // label, whose PRECISE stub stores the status (still stashed in
             // rcx — nothing between the `jcc` and the stub touches it) into
-            // `runtime_error` and enters the error materializer: snapshot
-            // restore + `.precise_error`, execute-once, never retried (D5).
+            // `runtime_error` and takes the raise tail: record restore +
+            // `.precise_error`, execute-once, never retried (D5).
             .tnew => {
                 const h = heap.?; // compileImpl bailed heapless tnew bodies
                 std.debug.assert(alloc.callout_save_count != 0); // bodyCalloutOf reserved it
@@ -1976,8 +1815,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // native is in the trace's weak pool, which retires the trace
             // before the object can be freed (§5.10). Either miss exits
             // through S_B, so tier-0 makes the call. On a pass, flush S_B
-            // inline (§5.5): the window tier-0 has at B, with the same
-            // materializer an exit uses.
+            // (§5.5): the window tier-0 has at B, written by the restore an
+            // exit uses, called through the arena's preflush trampoline
+            // (doc 89 §6.17 P1).
             .guard_native => {
                 const k = t.consts[@intCast(ins.aux)];
                 const nat = function.Native.fromHeader(k.asHeap());
@@ -1988,7 +1828,17 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&nat.disturbs))));
                 try a.cmpByteMemImm(.rax, 0, function.disturb_threshold);
                 try jccNativeExit(a, exit_labels, i, .ae);
-                preflush_stores += try emitPreciseSnapshotFlush(a, t, kinds, alloc, ins.snap);
+                // The preflush: this guard's own descriptor entry, written
+                // by the arena's preflush trampoline, which returns with
+                // every register but the scratch pair as it was. A precise
+                // page gives up no ABI register, so the entry's places (the
+                // exit view) are the body's.
+                const rt = restore_tail orelse return error.Unsupported;
+                const entry = rt.desc.indexOf(@intCast(i)) orelse return error.Unsupported;
+                std.debug.assert(rt.desc.preflush != 0);
+                try a.movRegImm64(.rcx, @intCast(entry));
+                try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(rt.desc))));
+                try a.callMem(.rax, @offsetOf(artifact.ExitRestoreDesc, "preflush"));
             },
             // call_host: save the epoch (§5.6), then call the shim through the
             // baked context with the site index, inside the callout bracket.
@@ -3376,7 +3226,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // the loop. A loop-done guard merged to the iteration start (§6.6) is an
     // ordinary loop-done deopt, which a linked fusion cannot model: the
     // branch below then clears `linked_loop_done_ok`.
-    const committed_tail: ?x64.Label = if (restore_tail != null) try a.label() else null;
+    const committed_tail: ?x64.Label = if (restore_tail != null and !precise) try a.label() else null;
     var committed_stubs: usize = 0;
     for (exit_labels, 0..) |maybe_l, ei| {
         if (maybe_l) |l| {
@@ -3398,19 +3248,19 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             //                dispatcher's precise `.normal` prologue path
             //                consumes it. Stage `shared_exit` DIRECTLY
             //                (bypass slot[ei]; precise is never armed).
-            //   snap  > 0  → stamp the snapshot id (a QWORD store whose upper
-            //                half zeroes `runtime_error`), then, for an op
-            //                that can raise, store its failure word over it:
-            //                tnew's non-`.ok` Status, or an allocating
-            //                string helper's `StrResult` word (doc 45 D5;
-            //                `emitStrResultCheck` — 0 for a decline, the
-            //                Status for an OOM). Both stay stashed in rcx:
-            //                the stub is entered straight from the body's
-            //                `jcc`. Enter the snapshot's materializer, which
-            //                picks its tail on `runtime_error`.
+            //   snap  > 0  → restore the record (doc 89 §6.17). An op that
+            //                can raise stores its failure word in
+            //                `runtime_error` and takes the raise tail when
+            //                it is nonzero: tnew's non-`.ok` Status, or an
+            //                allocating string helper's `StrResult` word
+            //                (doc 45 D5; `emitStrResultCheck` — 0 for a
+            //                decline, the Status for an OOM). Both stay
+            //                stashed in rcx: the stub is entered straight
+            //                from the body's `jcc`. Every other exit takes
+            //                the resume tail, which zeroes the word.
             if (precise) {
                 const pins = t.instrs[ei];
-                const pre_effect_branch = isPrecisePreEffectBranchExit(t, ei);
+                const pre_effect_branch = exit_attach.isPrecisePreEffectBranchExit(t, ei);
                 if (pins.snap == 0) {
                     std.debug.assert(pins.op == .guard_gc);
                     if (shared_exit) |se| {
@@ -3431,21 +3281,22 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     }
                     try a.jmp(deopt_exit);
                 } else {
-                    // ORDER MATTERS: the snapshot id FIRST (it zeroes the
-                    // adjacent `runtime_error` dword), then the failure word.
-                    try a.movMemImm32(.rdx, @offsetOf(NativeResult, "snapshot_id"), @intCast(pins.snap));
                     // Doc 63 §5.2: only a host op exits through a coherent
                     // snapshot (finalize's placement rule; admission refuses
                     // the rest).
-                    std.debug.assert(!t.snapshots[pins.snap - 1].coherent or trace_ir.isHostCoherentOp(pins.op));
-                    if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .tinsert or pins.op == .tremove or pins.op == .tmove or pins.op == .tsort or pins.op == .call_host or isStrAllocOp(pins.op))
+                    std.debug.assert(!t.exit_snapshots[pins.snap - 1].coherent or trace_ir.isHostCoherentOp(pins.op));
+                    // Every exit lowering emits is in `opMayExitInBody`'s
+                    // inventory, so each one that restores has an entry.
+                    std.debug.assert(ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
+                    const rt = restore_tail orelse return error.Unsupported;
+                    if (rt.desc.find(@intCast(ei)) == null) return error.Unsupported;
+                    committed_stubs += 1;
+                    if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .tinsert or pins.op == .tremove or pins.op == .tmove or pins.op == .tsort or pins.op == .call_host or isStrAllocOp(pins.op)) {
                         try a.movMemReg32(.rdx, @offsetOf(NativeResult, "runtime_error"), .rcx);
-                    const ml = mat[pins.snap - 1] orelse blk: {
-                        const nl = try a.label();
-                        mat[pins.snap - 1] = nl;
-                        break :blk nl;
-                    };
-                    try a.jmp(ml);
+                        try a.cmpDwordMemImm(.rdx, @offsetOf(NativeResult, "runtime_error"), 0);
+                        try a.jcc(.ne, precise_tail_err.?);
+                    }
+                    try a.jmp(precise_tail_resume.?);
                 }
                 continue;
             }
@@ -3596,24 +3447,37 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // and the final id, then hand the descriptor (rax) to the restore
     // trampoline, which saves the allocatable registers, runs
     // `restoreExit` and leaves through `shared_exit`.
-    if (committed_tail) |l| {
-        const rt = restore_tail.?;
+    if (restore_tail) |rt| {
         // One stub per descriptor entry: `opMayExitInBody` is exactly the
         // set of ops lowering emits an exit for, so a descriptor entry with
         // no stub means the inventory drifted.
         if (std.debug.runtime_safety and committed_stubs != rt.desc.exits.len) {
             for (rt.desc.exits) |e| if (exit_labels[e.exit_instr] == null)
-                std.debug.panic("committed exit %{d} ({s}) has a restore entry but no stub: opMayExitInBody drifted from lowering", .{ e.exit_instr, @tagName(t.instrs[e.exit_instr].op) });
+                std.debug.panic("exit %{d} ({s}) has a restore entry but no stub: opMayExitInBody drifted from lowering", .{ e.exit_instr, @tagName(t.instrs[e.exit_instr].op) });
             unreachable;
         }
-        a.bind(l);
-        try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
-        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intFromEnum(trace_exec.ExitReason.committed));
-        try emitLedgerAppend(a, trace_id, .committed);
-        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "final_trace_id"), @bitCast(trace_id));
-        try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(rt.desc))));
-        try a.movRegImm64(.rcx, @bitCast(@as(u64, rt.trampoline)));
-        try a.jmpReg(.rcx);
+        // Each tail: `completed`, the reason, the terminal ledger row and
+        // the final id, then the descriptor (rax) to the trampoline.
+        // `runtime_error` is zero from `initResult` unless a raise-capable
+        // stub stored a status there, and a nonzero one takes the raise
+        // tail, which ends the episode: no tail writes it.
+        const Tail = struct { label: ?x64.Label, reason: trace_exec.ExitReason, kind: trace_exec.LedgerKind };
+        const tails = [_]Tail{
+            .{ .label = committed_tail, .reason = .committed, .kind = .committed },
+            .{ .label = precise_tail_resume, .reason = .precise_resume, .kind = .precise_deopt },
+            .{ .label = precise_tail_err, .reason = .precise_error, .kind = .precise_error },
+        };
+        for (tails) |tail| {
+            const l = tail.label orelse continue;
+            a.bind(l);
+            try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
+            try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intCast(@intFromEnum(tail.reason)));
+            try emitLedgerAppend(a, trace_id, tail.kind);
+            try a.movMemImm32(.rdx, @offsetOf(NativeResult, "final_trace_id"), @bitCast(trace_id));
+            try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(rt.desc))));
+            try a.movRegImm64(.rcx, @bitCast(@as(u64, rt.trampoline)));
+            try a.jmpReg(.rcx);
+        }
     }
 
     // LINKED_LOOP_DONE_EXIT: only used by `runLinkedLoopDone`. The ordinary native
@@ -3637,41 +3501,6 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // hands off through slot[ei] (default `shared_exit`, armed → continuation).
             try emitReturn(a, frame, callee[0..callee_len], shared_exit, trace_id, slotAddr(slots, ei));
         }
-    }
-
-    // Doc 45 D6: PRECISE per-snapshot materializers + the two terminal tails.
-    // Each materializer flushes its snapshot's captured window into the SoA
-    // register file (skipping proven invariant-own-entry and dead `.none`
-    // slots — the slab is already current for those), then picks its tail on
-    // the `runtime_error` its stub stored (nonzero → error, 0 → resume; the
-    // flush touches only rax/rcx and the slab, never rdx or the result):
-    // completed = rbx, the reason stamp, the terminal ledger row, and a
-    // DIRECT return to shared_exit (no slot indirection — a precise exit is
-    // never a chain source). The store budget is checked against the emitted
-    // total: over budget → compile bail → tier-1a (the selection walk runs
-    // precise pages there since increment 4).
-    if (precise) {
-        var flush_stores: u32 = preflush_stores;
-        for (0..t.snapshots.len) |si| {
-            if (mat[si]) |ml| {
-                a.bind(ml);
-                flush_stores += try emitPreciseSnapshotFlush(a, t, kinds, xalloc, @intCast(si + 1));
-                try a.cmpDwordMemImm(.rdx, @offsetOf(NativeResult, "runtime_error"), 0);
-                try a.jcc(.ne, precise_tail_err.?);
-                try a.jmp(precise_tail_resume.?);
-            }
-        }
-        if (flush_stores > PRECISE_FLUSH_STORE_MAX) return error.PreciseFlushBudget;
-        a.bind(precise_tail_resume.?);
-        try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
-        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intFromEnum(trace_exec.ExitReason.precise_resume));
-        try emitLedgerAppend(a, trace_id, .precise_deopt);
-        try emitReturn(a, frame, callee[0..callee_len], shared_exit, trace_id, null);
-        a.bind(precise_tail_err.?);
-        try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
-        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intFromEnum(trace_exec.ExitReason.precise_error));
-        try emitLedgerAppend(a, trace_id, .precise_error);
-        try emitReturn(a, frame, callee[0..callee_len], shared_exit, trace_id, null);
     }
 
     // DEOPT_EXIT: the single snapshot flush. Write each carried home back to regs[]

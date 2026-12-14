@@ -3146,9 +3146,8 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // precise guard exit must reach the dispatcher's `.precise_resume`
     // consumer, never jump to another trace, and nothing may fuse into a
     // page whose exits carry snapshot contracts the burst machinery cannot
-    // honor. Structurally unreachable today (precise never compiles to
-    // native, and `.compiled` is required above), but the doc mandates the
-    // predicate at the arm boundary explicitly. Doc 89 Phase 1: a committed
+    // honor (a precise page compiles and restores its own records, doc 89
+    // §6.17 P1, and still takes no link). Doc 89 Phase 1: a committed
     // loop parent is refused the same way until Phase 4 gives its exits link
     // consumers. Doc 89 §6.13 (Phase 2): an exit adapter is a P-entry
     // target, so a committed parent may arm one. Doc 89 §6.16: a committed
@@ -3172,7 +3171,7 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,
             .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
-                (parent.code.deopt_mode != .precise or nativegen.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
+                (parent.code.deopt_mode != .precise or trace_exit_attach.isPrecisePreEffectBranchExit(&parent.code, slot_index)),
             // Doc 89 §6.15 item 8: a committed loop-done takes the exit side
             // past the loop (`.exit_side` above), never `.loop_done_linked`,
             // which stays an entry-replay arm (the `else` below).
@@ -4334,7 +4333,7 @@ pub fn nativeFor(self: *TraceState, t: *Trace) ?*const nativegen.CompiledTrace {
         .compiled => return &t.native.compiled,
         .unsupported => return null,
         .unattempted => {
-            const opts: nativegen.CompileOpts = .{ .exit_side = self.exitSideNative() };
+            const opts: nativegen.CompileOpts = .{ .exit_side = self.exitSideNative(), .max_instrs = self.config.native_max_instrs };
             // Doc 89 Phase 1: the compile-time counter (`--jit-stats`
             // "native compiles"). Diagnostic only; nothing reads it back.
             const compile_start = trace_mod.readCycles();

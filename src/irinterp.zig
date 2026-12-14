@@ -206,13 +206,25 @@ fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, 
 
 /// Doc 56 §4.1 / doc 89 D3, tier-1a: apply exit `gi`'s deferred stores, then
 /// write the one-based `exit_snapshots` record `si`'s slots. Shared by the
-/// attachable exit (`si` through the boundary ordinal) and the committed exit
-/// (`si` = `IrInstr.snap`); both leave the slab coherent at the record's
-/// `resume_pc`.
+/// attachable exit (`si` through the boundary ordinal), the committed and
+/// the precise exit (`si` = `IrInstr.snap`) and a host call's preflush (doc
+/// 63 §5.5: `gi` is its `guard_native`, on a pass); all leave the slab
+/// coherent at the record's `resume_pc`. A slot the record does not name is
+/// current in `regs` already: tier-1a writes the window at `.loop` and in
+/// `call_host`, and reads a host result back from it. A coherent record
+/// (doc 63 §5.2) has no vector and writes nothing.
+///
+/// A trace with no sunk store (`no_sunk_stores`: every precise trace) has
+/// no deferred store to apply, and the scan for them is skipped, so a
+/// preflush costs its record's slots, not the body's length per call.
 fn materializeExitRecord(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize, si: trace_ir.SnapIdx) void {
-    const refs: ExitRefs = .{ .t = t, .regs = regs, .values = values, .gi = gi };
-    for (gi + 1..t.instrs.len) |e| {
-        if (exit_attach.appliesAtExit(t, gi, e)) applySunkStore(t, t.instrs[e], refs);
+    if (!t.no_sunk_stores) {
+        const refs: ExitRefs = .{ .t = t, .regs = regs, .values = values, .gi = gi };
+        for (gi + 1..t.instrs.len) |e| {
+            if (exit_attach.appliesAtExit(t, gi, e)) applySunkStore(t, t.instrs[e], refs);
+        }
+    } else if (std.debug.runtime_safety) {
+        for (gi + 1..t.instrs.len) |e| std.debug.assert(!exit_attach.appliesAtExit(t, gi, e));
     }
     const s = t.exit_snapshots[si - 1];
     for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
@@ -258,17 +270,6 @@ pub const HostCall = struct {
     record: *anyopaque,
     run: *const fn (ctx: *anyopaque, record: *anyopaque, site: u32, regs: RegWindow) u32,
 };
-
-/// Doc 45 D6 / doc 63 §5.5: write snapshot `snap` (1-based) of `t` into the
-/// window, the state tier-0 has at the op at `at`. Finalize guarantees every
-/// captured ref precedes `at`, so `values[ref]` is this iteration's value.
-fn materializeSnapshot(t: *const Trace, regs: RegWindow, values: []const Value, snap: u32, at: u32) void {
-    const s = t.snapshots[snap - 1];
-    for (t.snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
-        std.debug.assert(@as(u32, ss.ref) < at);
-        regs.set(ss.slot, values[ss.ref]);
-    }
-}
 
 /// Doc 63 §5.1: `host_result`'s tag check against the type the recorder observed.
 fn observedMatches(ty: trace_ir.ObsType, v: Value) bool {
@@ -1891,7 +1892,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                         if (record) rec.exit(i, .guard, values[ins.a]);
                         break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                     }
-                    materializeSnapshot(t, regs, values, ins.snap, @intCast(i));
+                    materializeExitRecord(t, regs, values, i, ins.snap);
                 },
                 // The shim performs the call, writes the results into the window
                 // and reports its status. A failure exits `.precise_error` through
@@ -1997,10 +1998,10 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
     };
     var out = completed_out;
     // Doc 45 D6, tier-1a precise materialization. A PRECISE trace's body
-    // guard/arith failure carries a one-based per-bytecode snapshot
-    // (`IrInstr.snap`); write every captured register back into the guest
-    // window HERE — the tier-1a analogue of the native exit stub
-    // "materialize into the current slab" — and mark the exit
+    // guard/arith failure names its bytecode's record (`IrInstr.snap`, doc
+    // 89 §6.17: the sparse record a committed exit has); write its slots
+    // back into the guest window HERE — the tier-1a analogue of the native
+    // restore — and mark the exit
     // `.precise_resume` so the dispatcher resumes tier-0 at the snapshot's
     // `resume_pc` (never the anchor, never a chain). Soundness of
     // `values[ref]`: a precise trace is finalized on the DUPE path (no
@@ -2019,16 +2020,16 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
         switch (ins.op) {
             .terminal, .link, .loop => std.debug.assert(runtime_error == 0),
             else => if (ins.snap > 0) {
-                std.debug.assert(ins.snap <= t.snapshots.len); // finalize-validated
+                std.debug.assert(ins.snap <= t.exit_snapshots.len); // finalize-validated
                 // Every op that can exit here is one finalize demands a
                 // snapshot for — keeps that inventory honest.
                 std.debug.assert(trace_ir.requiresPreciseSnapshot(ins.op));
-                const s = t.snapshots[ins.snap - 1];
+                const s = t.exit_snapshots[ins.snap - 1];
                 // Doc 63 §5.2: a coherent snapshot (a host op's, by finalize's
                 // placement rule) has no vector: the slab is already the
-                // truth, and this loop writes nothing.
+                // truth, and the restore writes nothing.
                 std.debug.assert(!s.coherent or (trace_ir.isHostCoherentOp(ins.op) and s.slots_len == 0));
-                materializeSnapshot(t, regs, values, ins.snap, out.exit_instr);
+                materializeExitRecord(t, regs, values, out.exit_instr, ins.snap);
                 // Doc 45 D5: a shim failure (`runtime_error != 0`) shares
                 // the restore verbatim — the guest registers ARE the
                 // pre-instruction state — but exits `.precise_error`: the

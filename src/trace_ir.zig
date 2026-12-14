@@ -47,9 +47,10 @@ pub fn konstKey(v: value_mod.Value) KonstKey {
     };
 }
 
-/// One-based index into a precise trace's `TraceCode.snapshots` (doc 45 D2);
-/// 0 = none. Ordinary traces keep it 0 and find their sparse exit snapshots
-/// through `ord` instead (doc 56). Serialized as-is by traceser.
+/// One-based index into `TraceCode.exit_snapshots`, the record an exit of a
+/// trace that restores records names (doc 89 §6.6, §6.17); 0 = none (an
+/// entry-state exit). Entry-replay traces keep it 0 and find their boundary
+/// records through `ord` instead (doc 56). Serialized as-is by traceser.
 pub const SnapIdx = u32;
 
 /// The type the recorder *observed* for a value, and therefore the type a guard
@@ -801,11 +802,11 @@ pub const IrOp = enum(u8) {
 
     /// `a` = callee ref, `aux` = const index of the `Native`. Passes when the
     /// callee is exactly that native and its `disturbs` count is below the
-    /// threshold. `snap` = S_B, the full snapshot at B.
+    /// threshold. `snap` = S_B, the boundary record at B, which the
+    /// preflush applies on a pass (§5.5).
     guard_native,
     /// `a` = index into `TraceCode.host_sites`. Calls the host function once.
-    /// An ordered effect root. `snap` = C_B, the coherent failure snapshot;
-    /// the preflush materializes `host_sites[a].preflush_snap` (S_B).
+    /// An ordered effect root. `snap` = C_B, the coherent failure snapshot.
     call_host,
     /// `a` = site index, `aux` = A_rem. Exits when the epoch moved or the
     /// remaining allocation budget is spent. `snap` = C_B1, coherent.
@@ -994,10 +995,10 @@ pub const HostCallSite = struct {
     a: u16,
     nargs: u16,
     nwanted: u16,
-    /// The call's bytecode, B.
+    /// The call's bytecode, B. Its boundary record S_B, which the preflush
+    /// applies before the call (§5.5), is the one the site's `guard_native`
+    /// names.
     b_pc: u32,
-    /// S_B, materialized before the call (§5.5).
-    preflush_snap: SnapIdx,
 };
 
 /// Doc 63 §5.2: the ops that may reference a coherent snapshot.
@@ -1303,6 +1304,17 @@ pub fn isTypedLoad(ins: IrInstr) bool {
 /// op-level one cannot tell a `.value`-lane `aload` from a narrow-lane one.
 pub fn isSideExitInstr(ins: IrInstr) bool {
     return isSideExitGuardOp(ins.op) or isTypedLoad(ins);
+}
+
+/// The allocating string ops, whose native callout returns a `StrResult`
+/// and ends in `nativegen_emit.emitStrResultCheck`. A precise exit stub
+/// keys its decline/OOM split on this set, so it must match the emitters
+/// exactly.
+pub fn isStrAllocOp(op: IrOp) bool {
+    return switch (op) {
+        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sencode, .sdecode, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
+        else => false,
+    };
 }
 
 /// Every IR op that changes guest-visible state: the heap stores (`astore`,

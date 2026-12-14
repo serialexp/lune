@@ -572,6 +572,11 @@ pub const TraceConfig = struct {
     hotcall: u32 = 112,
     /// Maximum IR instructions in one trace before aborting (`too_long`).
     maxrecord: u32 = 2000,
+    /// Largest trace, in IR instructions, native codegen compiles; a longer
+    /// one is native-unsupported. The default is the compiler's own limit
+    /// (`u16` refs). Tests inject a small value to get a trace the compiler
+    /// declines, since no recordable shape is refused by construction.
+    native_max_instrs: u32 = 0xFFFF,
     /// Doc 45 D2: deterministic snapshot admission budgets for PRECISE
     /// recordings — a pure function of the recorded maps, never available
     /// memory. Tests inject smaller values to exercise exact-boundary and
@@ -5636,9 +5641,9 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
     for (t.code.instrs, 0..) |ins, i| {
         if (ins.snap != 0) switch (t.code.deopt_mode) {
             .precise => {
-                const rec = t.code.snapshots[ins.snap - 1];
-                try w.print("  snap   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
-                try writeSnapSlots(w, t.code.snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
+                const rec = t.code.exit_snapshots[ins.snap - 1];
+                try w.print("  snap   %{d:0>3} @pc{d}{s}{s}:", .{ i, rec.resume_pc, if (rec.post) "+" else "", if (rec.coherent) " coherent" else "" });
+                try writeSnapSlots(w, t.code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
             },
             .committed => {
                 const rec = t.code.exit_snapshots[ins.snap - 1];
@@ -5647,6 +5652,10 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
             },
             .entry_replay => unreachable, // finalize clears `snap` on these
         };
+        // A precise trace's side exits restore the record `snap` names
+        // (above); the ordinal record is the same one, and no exit-side
+        // adapter reads it.
+        if (t.code.deopt_mode == .precise) continue;
         if (t.code.exitSnapIdx(i)) |si| {
             const rec = t.code.exit_snapshots[si - 1];
             try w.print("  exit   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });

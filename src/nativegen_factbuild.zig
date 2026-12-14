@@ -125,7 +125,7 @@ pub fn buildChecked(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
 /// once, the `.link` terminal, then the loop-done exits and bridge
 /// candidates by instruction. Peeled pages skip their carried flush when no
 /// local iteration completed, so its writes are not static. Precise pages
-/// exit through their own materializers and are never chain sources. Both
+/// restore their own records and are never chain sources. Both
 /// get no exit lists (doc 67 §5.2).
 const ExitIterator = struct {
     t: *const Trace,

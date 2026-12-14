@@ -824,14 +824,14 @@ fn extendExitSideLiveness(gpa: std.mem.Allocator, t: *const Trace, last_use: []u
 }
 
 /// Doc 89 §6.2: whether body exit `i` of `t` restores its own exit record
-/// natively (`nativegen_restore`): the trace is committed, the exit names a
-/// record with work past the iteration start (`exitWork > 0`), and lowering
-/// emits the exit in the body. Every other exit of a committed trace is the
-/// ordinary entry-replay exit. The one predicate for liveness, lowering and
-/// the restore descriptor; they must agree, or a restore reads a recycled
-/// place.
+/// natively (`nativegen_restore`): the trace restores records (committed,
+/// or precise, §6.17), the exit is one that does
+/// (`exit_attach.exitRestoresRecord`), and lowering emits the exit in the
+/// body. Every other exit is the ordinary deopt. The one predicate for
+/// liveness, lowering and the restore descriptor; they must agree, or a
+/// restore reads a recycled place.
 pub fn committedExit(t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, i: usize) bool {
-    if (t.deopt_mode != .committed or t.exitReplaysEntry(i)) return false;
+    if (!t.restoresRecords() or !exit_attach.exitRestoresRecord(t, i)) return false;
     return opMayExitInBody(t, kinds, slots, slot_id_of_ref, i);
 }
 
@@ -851,6 +851,9 @@ pub fn committedExit(t: *const Trace, kinds: []const Kind, slots: []const SlotIn
 pub fn carriedHomeRow(t: *const Trace, si: trace_ir.SnapIdx, slot: u16, load_ref: i32) bool {
     std.debug.assert(si != 0);
     const rec = t.exit_snapshots[si - 1];
+    // Doc 63 §5.2: a coherent record restores nothing. The host op's
+    // preflush wrote every home, and no trace code ran since.
+    if (rec.coherent) return false;
     for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
         if (ss.slot == slot) return @as(i32, ss.ref) == load_ref;
     }
@@ -877,7 +880,7 @@ pub fn carriedRowSource(slots: []const SlotInfo, sid: usize) ?usize {
 /// exit: the record's refs and the applied stores' operands. Must run before
 /// any allocation decision. Cost O(exits × (record + stores)).
 fn extendCommittedLiveness(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, last_use: []u32) std.mem.Allocator.Error!void {
-    if (t.deopt_mode != .committed) return;
+    if (!t.restoresRecords()) return;
     const stores = try exit_attach.flushStoreIndices(gpa, t);
     defer gpa.free(stores);
     for (0..t.instrs.len) |gi| {
@@ -1517,31 +1520,14 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             if (s.kind == .ptr) pending_table.set(sid) else s.prologue_only = true;
         }
     }
-    // Doc 45 D6 (codex point 1): PRECISE snapshot refs are read by the
-    // per-snapshot exit materializers, which `operandReads` cannot see.
-    // Extend every captured ref's liveness to each exit that can materialize
-    // it — BEFORE any allocation decision — or the flush would read a
-    // recycled register/spill. Exactly the instructions whose lowering can
-    // take an exit extend (`opMayExitInBody`, the closed inventory of body
-    // exits: the guards, the fallible callouts and typed loads, tnew). It
-    // used to be `requiresPreciseSnapshot`, which then covered only guards +
-    // tnew, so a precise string-helper / match / href / typed-load exit
-    // flushed refs whose registers could already be recycled. The snap an
-    // exit-free op carries can never be materialized, so extending for it
-    // would only waste registers. Runs only on precise traces (no snap
-    // anywhere otherwise); refs were range-validated by compileImpl.
-    if (t.deopt_mode == .precise) {
-        for (t.instrs, 0..) |ins, i| {
-            if (ins.snap == 0 or !opMayExitInBody(t, kinds, slots.items, slot_id_of_ref, i)) continue;
-            const rec = t.snapshots[ins.snap - 1];
-            for (t.snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
-                if (last_use[ss.ref] < i) last_use[ss.ref] = @intCast(i);
-            }
-        }
-    }
     if (opts.exit_side) try extendExitSideLiveness(gpa, t, last_use);
-    // Doc 89 §6.2: a committed exit's restore reads its record's refs and
-    // its applied stores' operands where the body left them.
+    // Doc 89 §6.2: an exit's restore reads its record's refs and its
+    // applied stores' operands where the body left them. Exactly the
+    // instructions whose lowering can take an exit extend (`committedExit`
+    // asks `opMayExitInBody`, the closed inventory of body exits): the
+    // record an exit-free op names is never restored, so extending for it
+    // would only waste registers. A host call's preflush (doc 63 §5.5)
+    // restores its `guard_native`'s record, at that guard.
     try extendCommittedLiveness(gpa, t, kinds, slots.items, slot_id_of_ref, last_use);
 
     // --- allocation: pin slot homes, then linear-scan the transients ---
@@ -2038,7 +2024,6 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     const named = try gpa.alloc(bool, n);
     defer gpa.free(named);
     @memset(named, false);
-    for (t.snapshot_slots) |ss| named[ss.ref] = true;
     for (t.exit_snapshot_slots) |ss| named[ss.ref] = true;
     for (t.instrs, 0..) |ins, i| {
         // A shared base is defined at its first consumer, ahead of that
@@ -2839,10 +2824,10 @@ const AbiEvict = struct {
 /// attachable exit's boundary record, or (doc 89) a committed trace's exit
 /// naming its own record.
 pub fn firstExit(t: *const Trace) ?usize {
-    const committed = t.deopt_mode == .committed;
+    const own = t.restoresRecords();
     for (0..t.instrs.len) |i| {
         if (t.exitSnapIdx(i) != null) return i;
-        if (committed and t.instrs[i].snap != 0 and trace_ir.isExitSiteOp(t.instrs[i].op)) return i;
+        if (own and t.instrs[i].snap != 0 and trace_ir.isExitSiteOp(t.instrs[i].op)) return i;
     }
     return null;
 }

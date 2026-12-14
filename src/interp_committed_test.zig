@@ -947,8 +947,6 @@ test "doc 89 §6.10: a committed trace round-trips its mode, every resume pc and
                     try testing.expectEqual(o.slot, w.slot);
                     try testing.expectEqual(o.ref, w.ref);
                 }
-                try testing.expectEqual(c.snapshots.len, d.snapshots.len);
-                try testing.expectEqual(c.snapshot_slots.len, d.snapshot_slots.len);
             }
             // The loop-done guard's record resumes past the `for_loop`.
             try testing.expect(saw_post);

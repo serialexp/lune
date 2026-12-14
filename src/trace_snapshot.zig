@@ -1,33 +1,34 @@
-//! Precise-deopt snapshots (doc 45 D2) — executor-independent types,
-//! ownership, admission budgets, validation and pure ref remapping.
+//! Exit records (doc 45 D2, doc 56 §4.2, doc 89) — executor-independent
+//! types, ownership, admission budgets, validation and pure ref remapping.
 //!
-//! A `Snapshot` describes the complete register state of the trace anchor's
-//! CURRENT physical activation at one guest-bytecode boundary: `resume_pc` is
-//! the guest PC to resume at, and `slots_begin/slots_len` name a shared vector
-//! of `SnapshotSlot`s in the trace's flat `snapshot_slots` array. For a
-//! precise (v1) trace the vector is FULL — every physical register in the
-//! anchor window appears exactly once, ascending, including dead temporaries
-//! (`slots_len == register_count == anchor.proto.num_registers`); unwritten
-//! slots reference entry `slot_load`s. The `slot` field exists so a future
-//! sparse form is a validation change, not a schema change.
+//! A `Snapshot` describes the register state of the trace anchor's CURRENT
+//! physical activation at one guest-bytecode boundary: `resume_pc` is the
+//! guest PC to resume at, and `slots_begin/slots_len` name a vector of
+//! `SnapshotSlot`s in the trace's flat `exit_snapshot_slots` array. The
+//! vector is SPARSE: the slots the recording had written at the boundary
+//! (and that tier-0 may still read from the resume pc), ascending. Every
+//! other slot is where its executor left it: in the slab, or in a carried
+//! home the native restore writes (doc 89 §6.4).
 //!
-//! Ownership: `TraceCode` owns both arrays (`snapshots`, `snapshot_slots`),
-//! freed in its deinit and every candidate error path. The recorder builds
-//! them through `Builder` — allocator-injected reusable scratch (Z-4), reset
-//! between recordings, NO per-iteration allocation, and deterministic
-//! admission budgets that depend only on the recorded maps (never available
-//! memory or addresses). Identical vectors are interned; exceeding any budget
-//! is admission refusal (`error.SnapshotLimit` → the recorder aborts with its
-//! dedicated `snapshot_limit` reason — no partial candidate ever publishes).
+//! Ownership: `TraceCode` owns both arrays (`exit_snapshots`,
+//! `exit_snapshot_slots`), freed in its deinit and every candidate error
+//! path. The recorder builds them through `Builder` — allocator-injected
+//! reusable scratch (Z-4), reset between recordings, NO per-iteration
+//! allocation, and deterministic admission budgets that depend only on the
+//! recorded maps (never available memory or addresses). Exceeding a budget
+//! is `error.SnapshotLimit`: an ordinary recording then leaves the exit
+//! without a record, a precise one aborts with its `snapshot_limit` reason
+//! (doc 89 §6.17: its records are mandatory).
 //!
-//! `IrInstr.snap` uses 0 for entry replay; POSITIVE values are one-based
-//! indexes into `TraceCode.snapshots` (doc 45 D2).
+//! `IrInstr.snap` uses 0 for an entry-state exit; POSITIVE values are
+//! one-based indexes into `TraceCode.exit_snapshots`.
 //!
-//! Doc 63 §5.2 adds a second precise form, COHERENT: an empty vector that
-//! means "the slab is already the truth". A host call's exits use it after
-//! the call, when the callback may have changed the window; restoring the
-//! pre-call values would overwrite those changes. Executors write nothing for
-//! a coherent record, and finalize confines it to the host-call ops.
+//! Doc 63 §5.2 adds a second form, COHERENT: an empty vector that means
+//! "the slab is already the truth". A host call's exits use it after the
+//! call, when the callback may have changed the window; restoring the
+//! pre-call values would overwrite those changes. Executors write nothing
+//! for a coherent record (not even carried homes: the preflush before the
+//! call wrote them), and finalize confines it to the host-call ops.
 
 const std = @import("std");
 const trace_ir = @import("trace_ir.zig");
@@ -38,9 +39,12 @@ pub const SnapIdx = trace_ir.SnapIdx;
 /// How a trace's guard failures restore guest state (doc 45 D2).
 /// `entry_replay` is the legacy contract: re-run the iteration from the
 /// trace-entry keyframe (sound only while every recorded effect is
-/// replay-idempotent). `precise` restores from per-bytecode snapshots and
+/// replay-idempotent). `precise` restores from per-bytecode records and
 /// resumes mid-iteration — required the moment a trace records an effect
-/// that must EXECUTE ONCE (table allocation, general stores).
+/// that must EXECUTE ONCE (table allocation, general stores). Its records
+/// are the sparse ones a committed trace has (doc 89 §6.17); what still
+/// differs is that its effects run inline in guest order, and its
+/// consumers.
 /// `committed` (doc 89 §6.1) is LuaJIT's contract for an ordinary trace:
 /// every body exit names its own sparse exit snapshot (`IrInstr.snap`, one-
 /// based into `TraceCode.exit_snapshots`) and resumes at that snapshot's
@@ -50,8 +54,8 @@ pub const SnapIdx = trace_ir.SnapIdx;
 /// iteration ran, so resuming at the anchor is exact.
 pub const DeoptMode = enum(u8) { entry_replay = 0, precise = 1, committed = 2 };
 
-/// One per-bytecode deopt record. Two PCs may SHARE a slot vector (interning)
-/// while remaining distinct records.
+/// One exit record. Two PCs may SHARE a slot vector while remaining distinct
+/// records.
 pub const Snapshot = struct {
     /// Guest PC to resume at: the CURRENT instruction for a failing
     /// precondition (never a branch target, no sub-bytecode resume).
@@ -70,7 +74,8 @@ pub const Snapshot = struct {
     /// Doc 89 §6.7: the record resumes PAST the bytecode whose exit carries
     /// it (a branch's not-taken successor, a numeric `for`'s loop exit or
     /// body re-entry), so that bytecode counts toward the exit's `work`.
-    /// False for a boundary record, which re-executes its bytecode.
+    /// False for a boundary record, which re-executes its bytecode. A host
+    /// call's `C_B+1` (coherent, resuming past the call) has it set.
     post: bool = false,
 };
 
@@ -85,8 +90,6 @@ pub const SnapshotSlot = struct {
 /// values; tests inject smaller ones to exercise exact-boundary and one-over
 /// refusal without building 65k-slot fixtures.
 pub const Budget = struct {
-    /// Distinct interned slot VECTORS per candidate (not records).
-    max_vectors: u32 = 256,
     /// `Snapshot` records per candidate.
     max_records: u32 = 2000,
     /// Flat `SnapshotSlot` entries per candidate, including scratch.
@@ -114,10 +117,8 @@ pub const Builder = struct {
     budget: Budget,
     records: std.ArrayListUnmanaged(Snapshot) = .empty,
     slots: std.ArrayListUnmanaged(SnapshotSlot) = .empty,
-    /// One entry per DISTINCT interned vector: its (begin, len) in `slots`.
-    /// Bounded by `budget.max_vectors` (≤256), so intern lookup is a linear
-    /// scan over same-length candidates — bounded, allocation-free and
-    /// deterministic.
+    /// One entry per vector copied into `slots`: its (begin, len).
+    /// `addSparse` shares only the most recent one.
     vectors: std.ArrayListUnmanaged(struct { begin: u32, len: u32 }) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, budget: Budget) Builder {
@@ -138,43 +139,10 @@ pub const Builder = struct {
         self.vectors.clearRetainingCapacity();
     }
 
-    /// Append one snapshot record whose vector is `slots` (full window,
-    /// ascending — the caller builds it in bounded scratch). Interns the
-    /// vector: an identical existing vector is shared, a novel one is copied
-    /// into the flat array. Returns the ONE-BASED index for `IrInstr.snap`.
-    /// Budget overflow → `error.SnapshotLimit`; the check happens BEFORE any
-    /// allocation (doc 45 D2).
-    pub fn add(self: *Builder, resume_pc: u32, register_count: u16, vec: []const SnapshotSlot) Error!SnapIdx {
-        if (self.records.items.len >= self.budget.max_records) return error.SnapshotLimit;
-
-        const begin_len: struct { u32, u32 } = blk: {
-            // Intern: reuse an existing identical vector when present.
-            for (self.vectors.items) |v| {
-                if (v.len != vec.len) continue;
-                const existing = self.slots.items[v.begin..][0..v.len];
-                if (slotVecEql(existing, vec)) break :blk .{ v.begin, v.len };
-            }
-            // Novel vector: budget checks BEFORE the copy.
-            if (self.vectors.items.len >= self.budget.max_vectors) return error.SnapshotLimit;
-            if (self.slots.items.len + vec.len > self.budget.max_slots) return error.SnapshotLimit;
-            const begin: u32 = @intCast(self.slots.items.len);
-            try self.slots.appendSlice(self.gpa, vec);
-            try self.vectors.append(self.gpa, .{ .begin = begin, .len = @intCast(vec.len) });
-            break :blk .{ begin, @as(u32, @intCast(vec.len)) };
-        };
-
-        try self.records.append(self.gpa, .{
-            .resume_pc = resume_pc,
-            .slots_begin = begin_len[0],
-            .slots_len = begin_len[1],
-            .register_count = register_count,
-        });
-        return @intCast(self.records.items.len); // one-based
-    }
-
     /// Doc 63 §5.2: append one COHERENT record. It has no vector, so it
-    /// counts only against `max_records`. Returns the one-based index.
-    pub fn addCoherent(self: *Builder, resume_pc: u32, register_count: u16) Error!SnapIdx {
+    /// counts only against `max_records`. `post` as on any record (doc 89
+    /// §6.7). Returns the one-based index.
+    pub fn addCoherent(self: *Builder, resume_pc: u32, register_count: u16, post: bool) Error!SnapIdx {
         if (self.records.items.len >= self.budget.max_records) return error.SnapshotLimit;
         try self.records.append(self.gpa, .{
             .resume_pc = resume_pc,
@@ -182,19 +150,19 @@ pub const Builder = struct {
             .slots_len = 0,
             .register_count = register_count,
             .coherent = true,
+            .post = post,
         });
         return @intCast(self.records.items.len); // one-based
     }
 
     /// Doc 56 §4.2: append one SPARSE exit snapshot (only the slots the
-    /// recording has written, ascending). Unlike `add`, interning compares
-    /// against the MOST RECENT vector only: consecutive guard-bearing
-    /// bytecodes that wrote nothing in between share a vector, and the cost
-    /// is O(len) per call rather than O(vectors × len) — an ordinary trace
-    /// can carry hundreds of exit snapshots, and recording cost must not
-    /// grow quadratically with trace length (Rule #20). `max_vectors` is
-    /// not consulted (records bound vectors); `max_records`/`max_slots` are,
-    /// before any allocation. Returns the one-based record index.
+    /// recording has written, ascending). Interning compares against the
+    /// MOST RECENT vector only: consecutive guard-bearing bytecodes that
+    /// wrote nothing in between share a vector, and the cost is O(len) per
+    /// call rather than O(vectors × len) — a trace can carry hundreds of
+    /// exit snapshots, and recording cost must not grow quadratically with
+    /// trace length (Rule #20). `max_records`/`max_slots` are checked before
+    /// any allocation. Returns the one-based record index.
     pub fn addSparse(self: *Builder, resume_pc: u32, register_count: u16, vec: []const SnapshotSlot) Error!SnapIdx {
         return self.addSparseExt(resume_pc, register_count, vec, false);
     }
@@ -259,17 +227,16 @@ pub const Builder = struct {
     };
 };
 
-/// Structural validation shared by finalization and deserialization (doc 45
-/// D2/D8): every record's vector must lie inside the flat array; a precise
-/// (full-window) vector covers every physical register exactly once in
-/// ascending order; a coherent record (doc 63 §5.2) has no vector at all;
-/// `resume_pc` must be inside the anchor proto's code.
-/// Returns false rather than an error — callers translate into their own
-/// abort/reject path (finalization aborts recording, the decoder rejects the
-/// file). Ref-definedness at each USE site needs the instruction index and is
-/// checked separately by `refsDefinedAt`; where a coherent record may be used
-/// is finalize's placement rule.
-pub fn validate(
+/// Doc 56 §4.2: structural validation of exit snapshots. Each record's
+/// vector lies inside the flat array, names strictly ascending slots below
+/// `register_count` (each at most once), and resumes inside the anchor
+/// proto's code; a coherent record (doc 63 §5.2) has no vector at all, and
+/// where one may be used is finalize's placement rule. Returns false rather
+/// than an error: the finalizer drops an ordinary trace's exit snapshots
+/// (fail-soft metadata for it) and fails a precise candidate, whose records
+/// are mandatory (doc 89 §6.17). Ref-definedness at each USE site needs the
+/// instruction index and is checked separately by `refsDefinedAt`.
+pub fn validateSparse(
     snapshots: []const Snapshot,
     snapshot_slots: []const SnapshotSlot,
     code_len: u32,
@@ -280,32 +247,6 @@ pub fn validate(
             if (s.slots_len != 0) return false;
             continue;
         }
-        if (s.slots_begin > snapshot_slots.len) return false;
-        if (snapshot_slots.len - s.slots_begin < s.slots_len) return false;
-        if (s.slots_len != s.register_count) return false; // full window
-        const vec = snapshot_slots[s.slots_begin..][0..s.slots_len];
-        for (vec, 0..) |slot, k| {
-            // Full window, ascending, exactly once → slot k names register k.
-            if (slot.slot != k) return false;
-        }
-    }
-    return true;
-}
-
-/// Doc 56 §4.2: structural validation of SPARSE exit snapshots. Each
-/// record's vector lies inside the flat array, names strictly ascending
-/// slots below `register_count` (each at most once), and resumes inside the
-/// anchor proto's code. Returns false rather than an error (the finalizer
-/// drops the exit snapshots — they are fail-soft metadata, never a reason to
-/// refuse a trace).
-pub fn validateSparse(
-    snapshots: []const Snapshot,
-    snapshot_slots: []const SnapshotSlot,
-    code_len: u32,
-) bool {
-    for (snapshots) |s| {
-        if (s.resume_pc >= code_len) return false;
-        if (s.coherent) return false; // doc 63: a precise-only form
         if (s.slots_begin > snapshot_slots.len) return false;
         if (snapshot_slots.len - s.slots_begin < s.slots_len) return false;
         const vec = snapshot_slots[s.slots_begin..][0..s.slots_len];
@@ -424,134 +365,61 @@ fn fullVec(buf: []SnapshotSlot, refs: []const Ref) []SnapshotSlot {
     return buf[0..refs.len];
 }
 
-test "builder interns identical vectors and keeps distinct records" {
-    var b = Builder.init(testing.allocator, .{});
+test "reset clears the records and keeps the builder usable" {
+    var b = Builder.init(testing.allocator, .{ .max_records = 1 });
     defer b.deinit();
     var buf: [4]SnapshotSlot = undefined;
-
-    const s1 = try b.add(7, 3, fullVec(&buf, &.{ 0, 1, 2 }));
-    const s2 = try b.add(9, 3, fullVec(&buf, &.{ 0, 1, 2 })); // same vector, new pc
-    const s3 = try b.add(9, 3, fullVec(&buf, &.{ 0, 1, 5 })); // new vector
-
-    try testing.expectEqual(@as(SnapIdx, 1), s1);
-    try testing.expectEqual(@as(SnapIdx, 2), s2);
-    try testing.expectEqual(@as(SnapIdx, 3), s3);
-    try testing.expectEqual(@as(usize, 3), b.records.items.len);
-    // Two distinct vectors → 6 flat slots, not 9.
-    try testing.expectEqual(@as(usize, 6), b.slots.items.len);
-    try testing.expectEqual(b.records.items[0].slots_begin, b.records.items[1].slots_begin);
-    try testing.expect(b.records.items[2].slots_begin != b.records.items[0].slots_begin);
-    // Distinct records survive interning (the 256 limit is on vectors).
-    try testing.expectEqual(@as(u32, 7), b.records.items[0].resume_pc);
-    try testing.expectEqual(@as(u32, 9), b.records.items[1].resume_pc);
-}
-
-test "budgets refuse at exactly one-over, and interning does not charge the vector budget" {
-    var buf: [4]SnapshotSlot = undefined;
-
-    // max_records: 2 admitted, third refused.
-    {
-        var b = Builder.init(testing.allocator, .{ .max_records = 2 });
-        defer b.deinit();
-        _ = try b.add(0, 1, fullVec(&buf, &.{0}));
-        _ = try b.add(1, 1, fullVec(&buf, &.{0}));
-        try testing.expectError(error.SnapshotLimit, b.add(2, 1, fullVec(&buf, &.{0})));
-    }
-    // max_vectors: two DISTINCT vectors with a shared third add fine at
-    // limit 2; a novel third vector refuses.
-    {
-        var b = Builder.init(testing.allocator, .{ .max_vectors = 2 });
-        defer b.deinit();
-        _ = try b.add(0, 1, fullVec(&buf, &.{7}));
-        _ = try b.add(1, 1, fullVec(&buf, &.{8}));
-        _ = try b.add(2, 1, fullVec(&buf, &.{7})); // interned — no new vector
-        try testing.expectError(error.SnapshotLimit, b.add(3, 1, fullVec(&buf, &.{9})));
-    }
-    // max_slots: exact fill passes, one-over refuses BEFORE any partial copy.
-    {
-        var b = Builder.init(testing.allocator, .{ .max_slots = 4 });
-        defer b.deinit();
-        _ = try b.add(0, 2, fullVec(&buf, &.{ 1, 2 }));
-        _ = try b.add(1, 2, fullVec(&buf, &.{ 3, 4 })); // exactly 4 flat slots
-        try testing.expectError(error.SnapshotLimit, b.add(2, 2, fullVec(&buf, &.{ 5, 6 })));
-        try testing.expectEqual(@as(usize, 4), b.slots.items.len); // no partial copy
-    }
-}
-
-test "reset reuses capacity and clears interning" {
-    var b = Builder.init(testing.allocator, .{ .max_vectors = 1 });
-    defer b.deinit();
-    var buf: [4]SnapshotSlot = undefined;
-    _ = try b.add(0, 2, fullVec(&buf, &.{ 1, 2 }));
-    try testing.expectError(error.SnapshotLimit, b.add(1, 2, fullVec(&buf, &.{ 3, 4 })));
+    _ = try b.addSparse(0, 2, fullVec(&buf, &.{ 1, 2 }));
+    try testing.expectError(error.SnapshotLimit, b.addSparse(1, 2, fullVec(&buf, &.{ 3, 4 })));
     b.reset();
-    // After reset the vector budget is available again.
-    _ = try b.add(0, 2, fullVec(&buf, &.{ 3, 4 }));
+    // After reset the record budget is available again.
+    _ = try b.addSparse(0, 2, fullVec(&buf, &.{ 3, 4 }));
     try testing.expectEqual(@as(usize, 1), b.records.items.len);
+    try testing.expectEqual(@as(usize, 2), b.slots.items.len);
 }
 
 test "finalize hands owned copies; builder remains reusable" {
     var b = Builder.init(testing.allocator, .{});
     defer b.deinit();
     var buf: [4]SnapshotSlot = undefined;
-    _ = try b.add(4, 2, fullVec(&buf, &.{ 9, 10 }));
+    _ = try b.addSparse(4, 2, fullVec(&buf, &.{ 9, 10 }));
     const owned = try b.finalize(testing.allocator);
     defer owned.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), owned.snapshots.len);
     try testing.expectEqual(@as(usize, 2), owned.snapshot_slots.len);
     b.reset();
-    _ = try b.add(5, 1, fullVec(&buf, &.{0}));
+    _ = try b.addSparse(5, 1, fullVec(&buf, &.{0}));
     // The owned copy is unaffected by later builder use.
     try testing.expectEqual(@as(u32, 4), owned.snapshots[0].resume_pc);
 }
 
-test "validate enforces bounds, full ascending window and resume pc" {
-    const slots = [_]SnapshotSlot{
-        .{ .slot = 0, .ref = 3 },
-        .{ .slot = 1, .ref = 4 },
-    };
-    const good = [_]Snapshot{.{ .resume_pc = 5, .slots_begin = 0, .slots_len = 2, .register_count = 2 }};
-    try testing.expect(validate(&good, &slots, 10));
-    // resume_pc out of code.
-    const bad_pc = [_]Snapshot{.{ .resume_pc = 10, .slots_begin = 0, .slots_len = 2, .register_count = 2 }};
-    try testing.expect(!validate(&bad_pc, &slots, 10));
-    // Vector escapes the flat array (overflow-safe form).
-    const bad_range = [_]Snapshot{.{ .resume_pc = 0, .slots_begin = 1, .slots_len = 2, .register_count = 2 }};
-    try testing.expect(!validate(&bad_range, &slots, 10));
-    const bad_begin = [_]Snapshot{.{ .resume_pc = 0, .slots_begin = 3, .slots_len = 0, .register_count = 0 }};
-    try testing.expect(!validate(&bad_begin, &slots, 10));
-    // Sparse vector (len != register_count) is not v1-valid.
-    const sparse = [_]Snapshot{.{ .resume_pc = 0, .slots_begin = 0, .slots_len = 1, .register_count = 2 }};
-    try testing.expect(!validate(&sparse, &slots, 10));
-    // Non-ascending / duplicated slot.
-    const dup_slots = [_]SnapshotSlot{ .{ .slot = 1, .ref = 3 }, .{ .slot = 1, .ref = 4 } };
-    const dup = [_]Snapshot{.{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 2 }};
-    try testing.expect(!validate(&dup, &dup_slots, 10));
-}
-
-test "doc 63: a coherent record has no vector, keeps its window width, and is precise-only" {
+test "doc 63: a coherent record has no vector, keeps its window width and its post bit" {
     var b = Builder.init(testing.allocator, .{ .max_records = 3 });
     defer b.deinit();
-    const full = [_]SnapshotSlot{ .{ .slot = 0, .ref = 3 }, .{ .slot = 1, .ref = 4 } };
-    try testing.expectEqual(@as(SnapIdx, 1), try b.add(5, 2, &full));
-    try testing.expectEqual(@as(SnapIdx, 2), try b.addCoherent(5, 2));
-    try testing.expectEqual(@as(SnapIdx, 3), try b.addCoherent(6, 2));
+    const vec = [_]SnapshotSlot{ .{ .slot = 0, .ref = 3 }, .{ .slot = 1, .ref = 4 } };
+    try testing.expectEqual(@as(SnapIdx, 1), try b.addSparse(5, 2, &vec));
+    try testing.expectEqual(@as(SnapIdx, 2), try b.addCoherent(5, 2, false));
+    try testing.expectEqual(@as(SnapIdx, 3), try b.addCoherent(6, 2, true));
     // It counts against max_records like any record, and adds no slots.
-    try testing.expectError(error.SnapshotLimit, b.addCoherent(7, 2));
+    try testing.expectError(error.SnapshotLimit, b.addCoherent(7, 2, false));
     try testing.expectEqual(@as(usize, 2), b.slots.items.len);
     const c = b.records.items[1];
-    try testing.expect(c.coherent and c.slots_len == 0 and c.register_count == 2 and c.resume_pc == 5);
-    try testing.expect(validate(b.records.items, b.slots.items, 10));
+    try testing.expect(c.coherent and !c.post and c.slots_len == 0 and c.register_count == 2 and c.resume_pc == 5);
+    try testing.expect(b.records.items[2].coherent and b.records.items[2].post);
+    // Doc 89 §6.17: coherent records live among the sparse ones.
+    try testing.expect(validateSparse(b.records.items, b.slots.items, 10));
     // A coherent record that carries a vector is malformed.
     const with_vec = [_]Snapshot{.{ .resume_pc = 5, .slots_begin = 0, .slots_len = 2, .register_count = 2, .coherent = true }};
-    try testing.expect(!validate(&with_vec, &full, 10));
+    try testing.expect(!validateSparse(&with_vec, &vec, 10));
     // Its resume pc is checked as for any record.
     const bad_pc = [_]Snapshot{.{ .resume_pc = 10, .slots_begin = 0, .slots_len = 0, .register_count = 2, .coherent = true }};
-    try testing.expect(!validate(&bad_pc, &full, 10));
-    // Never a sparse exit snapshot.
-    try testing.expect(!validateSparse(b.records.items[1..2], b.slots.items, 10));
+    try testing.expect(!validateSparse(&bad_pc, &vec, 10));
     // refsDefinedAt has nothing to check.
     try testing.expect(refsDefinedAt(2, 0, b.records.items, b.slots.items));
+    // A sparse record after a coherent one still shares the last vector.
+    b.budget.max_records = 4;
+    _ = try b.addSparse(7, 2, &vec);
+    try testing.expectEqual(@as(usize, 2), b.slots.items.len);
 }
 
 test "refsDefinedAt rejects forward refs and out-of-range snap indexes" {
@@ -610,7 +478,7 @@ test "addSparse shares only an identical PREVIOUS vector and keeps records disti
     try testing.expect(validateSparse(owned.snapshots, owned.snapshot_slots, 10));
 }
 
-test "addSparse refuses at max_records / max_slots before any copy, ignores max_vectors" {
+test "addSparse refuses at max_records / max_slots before any copy" {
     const a = [_]SnapshotSlot{ .{ .slot = 0, .ref = 1 }, .{ .slot = 1, .ref = 2 } };
     const c = [_]SnapshotSlot{ .{ .slot = 0, .ref = 3 }, .{ .slot = 1, .ref = 4 } };
     {
@@ -628,14 +496,6 @@ test "addSparse refuses at max_records / max_slots before any copy, ignores max_
         _ = try b.addSparse(2, 2, &c); // shared with previous → no slot charge
         try testing.expectError(error.SnapshotLimit, b.addSparse(3, 2, &a));
         try testing.expectEqual(@as(usize, 4), b.slots.items.len);
-        try testing.expectEqual(@as(usize, 3), b.records.items.len);
-    }
-    {
-        var b = Builder.init(testing.allocator, .{ .max_vectors = 1 });
-        defer b.deinit();
-        _ = try b.addSparse(0, 2, &a);
-        _ = try b.addSparse(1, 2, &c);
-        _ = try b.addSparse(2, 2, &a);
         try testing.expectEqual(@as(usize, 3), b.records.items.len);
     }
 }

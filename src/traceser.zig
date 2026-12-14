@@ -60,7 +60,11 @@ pub const schema = @import("gen/trace_schema.zig");
 /// precise or committed trace round-trips with every resume pc and every
 /// snapshot ref its one-based `snap` indexes name. The doc 45 D8 refusal of
 /// precise traces is gone with it.
-pub const format_version: u32 = 7;
+///
+/// v8 (doc 89 §6.17): one record store. A precise trace's `snap` indexes
+/// `exit_snapshots` like a committed one's; v7's separate
+/// `snapshots`/`snapshot_slots` are gone.
+pub const format_version: u32 = 8;
 
 /// Map one trace constant. A `heap_ref` const is always a string — the only
 /// heap value a trace constant can be (tables/closures are never compile-time
@@ -129,8 +133,6 @@ pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
         .entry_slots = t.entry_slots,
         .src_by_ord = src_by_ord,
         .deopt_mode = @intFromEnum(t.deopt_mode),
-        .snapshots = try toSchemaRecords(a, t.snapshots),
-        .snapshot_slots = try toSchemaSlots(a, t.snapshot_slots),
         .exit_snapshots = try toSchemaRecords(a, t.exit_snapshots),
         .exit_snapshot_slots = try toSchemaSlots(a, t.exit_snapshot_slots),
         // `[]SnapIdx` (u32) coerces to the schema's `[]const u32`.
@@ -138,7 +140,7 @@ pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
     };
 }
 
-/// `SnapRecord.flags` bits (wire v7).
+/// `SnapRecord.flags` bits (wire v7 on).
 pub const snap_flag_coherent: u8 = 1 << 0;
 pub const snap_flag_post: u8 = 1 << 1;
 

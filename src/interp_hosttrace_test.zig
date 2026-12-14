@@ -159,6 +159,17 @@ const Hosts = struct {
         return 1;
     }
 
+    /// `hspoil(x)`: returns x; at `Log.at` it writes its result slot and
+    /// then raises, so the caller's window is changed by a call that failed.
+    fn hspoil(_: ?*anyopaque, vmp: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
+        const vm: *Vm = @ptrCast(@alignCast(vmp));
+        const x = try arg(args);
+        Log.note(vm, x);
+        if (out.len != 0) out[0] = Value.int(if (x == Log.at) -1 else x);
+        if (x == Log.at) return vm.raiseLocatedError("hspoil", 1);
+        return @min(out.len, 1);
+    }
+
     /// `hcount()`: snapshots `Log.hostTraces` into `Log.counts`.
     fn hcount(_: ?*anyopaque, vmp: *anyopaque, _: []const Value, _: []Value) anyerror!usize {
         const vm: *Vm = @ptrCast(@alignCast(vmp));
@@ -187,6 +198,7 @@ fn setup(vm: *Vm) anyerror!void {
     try install(vm, "hcol", &Hosts.hcol);
     try install(vm, "hkill", &Hosts.hkill);
     try install(vm, "hcount", &Hosts.hcount);
+    try install(vm, "hspoil", &Hosts.hspoil);
     // Two more natives with `hid`'s behaviour, so a test can drop one.
     try install(vm, "h1", &Hosts.hid);
     try install(vm, "hid2", &Hosts.hid);
@@ -592,4 +604,136 @@ test "doc 63: a precise host trace whose array lane widens is retired and re-rec
     try testing.expectEqualStrings("4000080200\n", sink.buffered());
     try testing.expectEqual(@as(usize, 400), Log.len);
     try testing.expect(vm.trace.native_host_calls > 300);
+}
+
+// ---------------------------------------------------------------------------
+// Doc 89 §6.17 P1: a host call's preflush and its exits restore through the
+// one record store, on tier 1a and from the native descriptor alike.
+// ---------------------------------------------------------------------------
+
+test "doc 89 §6.17 P1: a while loop over a list exits at the epoch guard in a later iteration and walks on" {
+    // `node` is carried and reassigned after the call: the exit at B + 1 has
+    // to leave the window with this iteration's node, not the entry one.
+    try expectRoute(
+        \\local head = nil
+        \\for k = 60, 1, -1 do head = { v = k, next = head } end
+        \\local function f(node)
+        \\  local s = 0
+        \\  while node do
+        \\    s = s + hcollect(node.v)
+        \\    node = node.next
+        \\  end
+        \\  return s
+        \\end
+        \\print(f(head))
+        \\
+    , "1830\n", 60, 30);
+}
+
+test "doc 89 §6.17 P1: a callback that collects sees the object a carried home holds" {
+    // `cur` is made in the iteration and lives in a machine home (native) or
+    // the value array (tier 1a) until the preflush writes it to the window.
+    // A collection inside the call roots the window alone.
+    try expectRoute(
+        \\local function f(n)
+        \\  local cur = { v = 0 }
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    cur = { v = cur.v + i }
+        \\    s = s + hcollect(i)
+        \\  end
+        \\  return s + cur.v
+        \\end
+        \\print(f(60))
+        \\
+    , "3660\n", 60, 30);
+}
+
+test "doc 89 §6.17 P1: a callback that writes its result slot and then raises is a raise at the call" {
+    try expectRoute(
+        \\local function f(n)
+        \\  local s = 0
+        \\  for i = 1, n do s = s + hspoil(i) end
+        \\  return s
+        \\end
+        \\local ok, e = pcall(f, 60)
+        \\print(ok, e)
+        \\
+    , "false\tmain:3: hspoil\n", 30, 30);
+}
+
+test "doc 89 §6.17 P1: a raising host call that is the body's first effect raises once, never replayed" {
+    try expectRoute(
+        \\local function f(n)
+        \\  local h = hraise
+        \\  for i = 1, n do h(i) end
+        \\  return n
+        \\end
+        \\local ok, e = pcall(f, 60)
+        \\print(ok, e)
+        \\
+    , "false\tmain:3: hraise\n", 30, 30);
+}
+
+test "doc 89 §6.17 P1: a value computed before the call and assigned after it survives a coherent exit" {
+    // `t = i + 1` is in the window when the call is made and `i = t` has not
+    // happened: the exit at B + 1 resumes with the old `i` and the new `t`.
+    try expectRoute(
+        \\local function f(n)
+        \\  local i, s = 0, 0
+        \\  while i < n do
+        \\    local t = i + 1
+        \\    s = s + hcollect(t)
+        \\    i = t
+        \\  end
+        \\  return s + i
+        \\end
+        \\print(f(60))
+        \\
+    , "1890\n", 60, 30);
+}
+
+test "doc 89 §6.17 P1: preflushes are not exits, and a tier-1a preflush scans no deferred stores" {
+    Log.want = 200;
+    Log.at = 0;
+    Log.expected = null;
+    try util.expectProgramTuned(
+        \\local function f(n)
+        \\  local s = 0
+        \\  for i = 1, n do s = s + hid(i) end
+        \\  return s
+        \\end
+        \\print(f(200))
+        \\
+    , "20100\n", .{ .trace_host_calls = true, .setup = &setup, .inspect = &struct {
+        fn check(vm: *Vm, mode: TraceMode) anyerror!void {
+            try inspect(vm, mode);
+            if (!hostTracing(vm, mode)) return;
+            // Every host trace is free of sunk stores, which is what lets
+            // tier 1a's preflush skip the scan of the body for them and
+            // write its record's slots only.
+            var host_traces: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.host_sites.len == 0) continue;
+                host_traces += 1;
+                try testing.expect(t.code.no_sunk_stores);
+            }
+            try testing.expect(host_traces > 0);
+            if (!executing(vm, mode)) return;
+            // The loop ran its calls from the trace and ended once: the
+            // preflushes left no exit behind them.
+            try testing.expect(Log.traced > 150);
+            try testing.expect(vm.trace.precise_resumes <= 2);
+            try testing.expectEqual(@as(u64, 0), vm.trace.precise_errors);
+            if (mode != .record_execute_native or comptime !@import("nativegen.zig").is_x64_linux) return;
+            var restores: u64 = 0;
+            for (vm.trace.registry.cache.items) |t| switch (t.native) {
+                .compiled => |*cc| if (cc.restore) |d| {
+                    restores +|= d.firedTotal();
+                },
+                else => {},
+            };
+            try testing.expect(restores <= 2);
+        }
+    }.check });
 }

@@ -1251,17 +1251,19 @@ pub const RecordingSession = struct {
     /// the anchor a native-runnable ordinary sibling next to its precise
     /// incumbent.
     force_ordinary: bool = false,
-    /// Doc 45 D2 capture state (precise recordings only). `snap_builder` is
-    /// the allocator-injected reusable accumulator (reset between recordings,
-    /// no per-iteration allocation); `snap_scratch` is the bounded full-window
-    /// vector buffer `recordInstr` rebuilds at each guest-bytecode boundary;
-    /// `cur_snap` is the one-based index of the CURRENT bytecode's snapshot,
-    /// stamped by `emit` onto every body op (0 during the entry prologue =
-    /// entry-replay semantics for pre-body failures).
+    /// The exit records' capture state (doc 56 §4.2, doc 89 §6.17).
+    /// `snap_builder` is the allocator-injected reusable accumulator (reset
+    /// between recordings, no per-iteration allocation); `snap_scratch` is
+    /// the bounded vector buffer `commitExitSnap` fills for one record.
     snap_builder: trace_snapshot.Builder = undefined,
     snap_builder_init: bool = false,
     snap_scratch: []trace_snapshot.SnapshotSlot = &.{},
-    cur_snap: trace_ir.SnapIdx = 0,
+    /// Doc 63 §5.2: the coherent record the host ops being emitted exit
+    /// through (`C_B` for `call_host`, `C_B+1` for `guard_host_epoch` and the
+    /// `host_result`s), stamped by `emit` in place of the bytecode's boundary
+    /// record. 0 everywhere else. Set and cleared by `recHostCall` and
+    /// `recHostResults`.
+    host_snap: trace_ir.SnapIdx = 0,
     /// Doc 63 §5.1: the precise recording's host call sites, indexed by the
     /// host ops' `a`. Nothing appends to it until Phase 2c; finalize copies
     /// it into `TraceCode.host_sites`.
@@ -1569,11 +1571,9 @@ pub const RecordingSession = struct {
         // Doc 45 D2: a PRECISE recording emits its full entry slot_load map +
         // eager `guard_gc` prologue at its FIRST body instruction (deferred
         // from `arm`, whose eager emit would defeat `maybeCloseAtAnchor`'s
-        // empty-body guard), then opens every guest bytecode with a full-window
-        // snapshot built BEFORE the bytecode's IR — it holds the state after
-        // the last COMPLETED instruction, so a failing body op resumes at this
-        // pc with those values. Budget overflow is deterministic admission
-        // refusal (`.snapshot_limit`), never a partial candidate.
+        // empty-body guard). Doc 89 §6.17: every recording then opens each
+        // guest bytecode with `exitBoundary`; a failing body op resumes at
+        // this pc with the state after the last COMPLETED instruction.
         if (self.entry_state == .unbound) {
             self.entry_state = .bound;
             self.bindEntry() catch return self.abort(.alloc);
@@ -1595,14 +1595,14 @@ pub const RecordingSession = struct {
                 };
                 if (!self.active) return;
             }
-            self.snapBoundary(pc) catch |e| switch (e) {
-                error.SnapshotLimit => return self.abort(.snapshot_limit),
-                error.OutOfMemory => return self.abort(.alloc),
-            };
-        } else {
-            self.exitBoundary(proto, pc) catch return self.abort(.alloc);
         }
+        self.exitBoundary(proto, pc) catch return self.abort(.alloc);
+        // Doc 89 §6.17: a precise trace has no other way to exit than its
+        // records, so a bytecode that cannot have one (the ordinal space or
+        // the snapshot budget is spent) refuses the recording.
+        if (self.precise and !self.exit_snap_pending) return self.abort(.snapshot_limit);
         self.recordOne(instr, regs, proto, pc, resolved) catch self.abort(.alloc);
+        if (self.precise and self.active and self.exit_snap_exhausted) return self.abort(.snapshot_limit);
     }
 
     /// Size the reusable snapshot builder + scratch for this recording (Z-4:
@@ -1660,16 +1660,28 @@ pub const RecordingSession = struct {
         self.cur_ord += 1;
         try self.exit_snap_by_ord.append(self.gpa, 0);
         self.noteOrdSource(.{ .proto_id = proto.id, .source_pc = pc -| 1 });
-        if (self.inline_depth != 0 or self.exit_snap_exhausted or self.kind == .glue) return;
-        // `pc` is post-increment; 0 names no bytecode (synthetic recorder
-        // drives in unit tests), so there is no resume point to snapshot —
-        // the bytecode's exits simply stay non-attachable.
-        if (pc == 0) return;
-        if (proto != self.anchor.proto or self.base_off != 0) return;
-        // The liveness row must cover the whole anchor window (it always
-        // does in production: the window IS `proto.num_registers`).
-        if (self.anchor_num_registers != proto.num_registers) return;
-        if (!proto.reg_live.available() or pc - 1 >= proto.code.len) return;
+        if (self.exit_snap_exhausted) return;
+        if (self.precise) {
+            // Doc 89 §6.17: a precise recording never inlines and is never
+            // glue, so the frame and the window are the anchor's; and its
+            // boundary needs no liveness table (a proto too large for one is
+            // not maskable, and `commitExitSnap` then names every `.def`
+            // slot).
+            std.debug.assert(self.inline_depth == 0 and self.kind != .glue and pc != 0);
+            std.debug.assert(proto == self.anchor.proto and self.base_off == 0);
+            std.debug.assert(self.anchor_num_registers == proto.num_registers and pc - 1 < proto.code.len);
+        } else {
+            if (self.inline_depth != 0 or self.kind == .glue) return;
+            // `pc` is post-increment; 0 names no bytecode (synthetic recorder
+            // drives in unit tests), so there is no resume point to snapshot —
+            // the bytecode's exits simply stay non-attachable.
+            if (pc == 0) return;
+            if (proto != self.anchor.proto or self.base_off != 0) return;
+            // The liveness row must cover the whole anchor window (it always
+            // does in production: the window IS `proto.num_registers`).
+            if (self.anchor_num_registers != proto.num_registers) return;
+            if (!proto.reg_live.available() or pc - 1 >= proto.code.len) return;
+        }
         self.exit_resume_pc = pc - 1; // resume at the CURRENT bytecode
         self.exit_seq +%= 1;
         if (self.exit_seq == 0) {
@@ -1928,28 +1940,9 @@ pub const RecordingSession = struct {
     }
 
     fn beginPreciseInner(self: *RecordingSession) !void {
-        try self.prepareSnapBuilder();
         var slot: u16 = 0;
         while (slot < self.anchor_num_registers) : (slot += 1) _ = try self.refOf(slot);
         self.guard_gc_ref = try self.emit(.{ .op = .guard_gc });
-    }
-
-    /// Build the current guest bytecode's full-window snapshot (doc 45 D2):
-    /// every anchor-window register exactly once, ascending; unwritten slots
-    /// reference their entry `slot_load` (forced by `beginPrecise`). `pc` is
-    /// the post-increment dispatch pc — the snapshot resumes at the CURRENT
-    /// instruction (`pc - 1`), never at a branch target.
-    fn snapBoundary(self: *RecordingSession, pc: u32) trace_snapshot.Error!void {
-        // Precise mode refuses inlining, so recording is always in the anchor
-        // frame and `reg_map[0..anchor_num_registers]` IS the activation.
-        std.debug.assert(self.base_off == 0);
-        const n: u16 = @intCast(self.anchor_num_registers);
-        for (self.snap_scratch[0..n], 0..) |*out, slot| {
-            const s = self.reg_map[slot];
-            std.debug.assert(s.state != .undef); // beginPrecise loaded every slot
-            out.* = .{ .slot = @intCast(slot), .ref = s.ref };
-        }
-        self.cur_snap = try self.snap_builder.add(pc - 1, n, self.snap_scratch[0..n]);
     }
 
     pub fn recordOne(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, pc: u32, resolved: Value) error{OutOfMemory}!void {
@@ -2387,12 +2380,6 @@ pub const RecordingSession = struct {
             .guard_step_up, .guard_step_down, .guard_for_nov => ins_mut.aux = @intCast(self.cur_pc),
             else => {},
         }
-        // Doc 45 D2: on a precise recording every BODY op carries the current
-        // bytecode-boundary snapshot (a superset of "all potentially failing
-        // ops" — dead metadata on ops that cannot exit). The entry prologue
-        // runs before any boundary exists (`cur_snap == 0`), which is exactly
-        // the entry-replay marker those pre-body failures need.
-        if (self.precise) ins_mut.snap = self.cur_snap;
         // Doc 56 §4.2: every op carries its bytecode's boundary ordinal
         // (dead metadata on ops that cannot exit); the bytecode's first
         // side exit (a guard or a typed load) commits the boundary snapshot
@@ -2403,9 +2390,17 @@ pub const RecordingSession = struct {
         // itself. A bytecode with no record (inlined, budget, no eligible
         // boundary) leaves `snap == 0` on a body op, which finalize reads as
         // "not commit-eligible".
-        const committed_site = self.options.committed_exits and !self.precise and trace_ir.isExitSiteOp(ins_mut.op);
+        // Doc 89 §6.17: a precise recording's exit sites do the same whatever
+        // the switch says (it selects how an ORDINARY recording exits; a
+        // precise one has no other way), and for it a body exit site without
+        // a record fails the candidate. Its entry prologue runs before any
+        // boundary exists (`cur_ord == 0`), which leaves those pre-body
+        // failures the entry-state exits they are. A host op exits through
+        // its coherent record (`host_snap`).
+        const committed_site = (self.options.committed_exits or self.precise) and trace_ir.isExitSiteOp(ins_mut.op);
         if (self.exit_snap_pending and (committed_site or trace_ir.isSideExitInstr(ins_mut))) try self.commitExitSnap();
-        if (committed_site and self.cur_ord != 0) ins_mut.snap = self.exit_snap_by_ord.items[self.cur_ord];
+        if (committed_site and self.cur_ord != 0)
+            ins_mut.snap = if (self.host_snap != 0) self.host_snap else self.exit_snap_by_ord.items[self.cur_ord];
         const ref: Ref = @intCast(self.instrs.items.len);
         try self.instrs.append(self.gpa, ins_mut);
         // Grow the exit-provenance table in lockstep (A-i.1): one `null` per append,
@@ -7037,33 +7032,36 @@ pub const RecordingSession = struct {
         };
         const b_pc = self.cur_pc - 1;
         const n: u16 = @intCast(self.anchor_num_registers);
-        const s_b = self.cur_snap;
-        const c_b = self.snap_builder.addCoherent(b_pc, n) catch |e| switch (e) {
-            error.SnapshotLimit => {
-                self.abort(.snapshot_limit);
-                return true;
-            },
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        const c_b1 = self.snap_builder.addCoherent(b_pc + 1, n) catch |e| switch (e) {
-            error.SnapshotLimit => {
-                self.abort(.snapshot_limit);
-                return true;
-            },
-            error.OutOfMemory => return error.OutOfMemory,
-        };
         const site: u32 = @intCast(self.host_sites.items.len);
-        try self.host_sites.append(self.gpa, .{ .a = instr.a, .nargs = instr.b, .nwanted = instr.c, .b_pc = b_pc, .preflush_snap = s_b });
+        try self.host_sites.append(self.gpa, .{ .a = instr.a, .nargs = instr.b, .nwanted = instr.c, .b_pc = b_pc });
+        // `guard_native` commits and names the bytecode's boundary record
+        // S_B, like any exit site; it is also the record the preflush
+        // applies on a pass (§5.5).
         _ = try self.emit(.{ .op = .guard_native, .a = callee_ref, .aux = @intCast(const_ix) });
-        // `emit` stamps the current boundary snapshot (S_B) on every body op;
-        // the call and its epoch guard exit through the coherent ones.
-        self.cur_snap = c_b;
+        // The call and its epoch guard exit through the coherent records,
+        // added after S_B so the boundary record keeps its place in the
+        // store. C_B+1 resumes past the call: `post`.
+        const c_b = self.snap_builder.addCoherent(b_pc, n, false) catch |e| switch (e) {
+            error.SnapshotLimit => {
+                self.abort(.snapshot_limit);
+                return true;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const c_b1 = self.snap_builder.addCoherent(b_pc + 1, n, true) catch |e| switch (e) {
+            error.SnapshotLimit => {
+                self.abort(.snapshot_limit);
+                return true;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        self.host_snap = c_b;
+        defer self.host_snap = 0;
         _ = try self.emit(.{ .op = .call_host, .a = @intCast(site) });
-        self.cur_snap = c_b1;
+        self.host_snap = c_b1;
         // `aux` holds the allocation count so far; finalize turns it into the
         // allocations remaining after the site (`A_rem`).
         _ = try self.emit(.{ .op = .guard_host_epoch, .a = @intCast(site), .aux = @intCast(self.alloc_count) });
-        self.cur_snap = s_b;
         self.pending_host = .{ .site = site, .a = instr.a, .nwanted = instr.c, .epoch = probe.*, .c_b1 = c_b1 };
         return true;
     }
@@ -7075,9 +7073,8 @@ pub const RecordingSession = struct {
     fn recHostResults(self: *RecordingSession, ph: PendingHost, regs: RegWindow) error{ OutOfMemory, SnapshotLimit, EpochMoved }!void {
         const probe = self.host_epoch_probe orelse return error.EpochMoved;
         if (probe.* != ph.epoch) return error.EpochMoved;
-        const saved = self.cur_snap;
-        self.cur_snap = ph.c_b1;
-        defer self.cur_snap = saved;
+        self.host_snap = ph.c_b1;
+        defer self.host_snap = 0;
         var k: u16 = 0;
         while (k < ph.nwanted) : (k += 1) {
             const v = regs.get(ph.a + k);
@@ -11543,7 +11540,7 @@ pub const RecordingSession = struct {
         self.route_upvalue_reads = false; // doc 43 P5: arm() seeds the anchor memo after reset
         self.precise = false; // doc 45 D2: arm() seeds the anchor memo after reset
         self.force_ordinary = false; // A1' (task 27): arm() sets it from the pending's policy
-        self.cur_snap = 0; // doc 45 D2: no boundary exists until the first precise bytecode
+        self.host_snap = 0;
         self.host_sites.clearRetainingCapacity(); // doc 63 §5.1
         self.pending_host = null;
         self.precise_prologue_done = false; // doc 45 D2: prologue emitted at first body instr

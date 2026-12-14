@@ -1152,6 +1152,13 @@ pub const Assembler = struct {
         try self.b(0xFF);
         try self.modrmMem(4, base, disp);
     }
+    /// `call qword [base + disp]` — FF /2 with a memory operand: an absolute
+    /// indirect near call whose 64-bit target is loaded from `[base+disp]`.
+    pub fn callMem(self: *Assembler, base: Reg, disp: i32) !void {
+        if (base.hi()) try self.b(0x41);
+        try self.b(0xFF);
+        try self.modrmMem(2, base, disp);
+    }
     /// `ret` — C3.
     pub fn ret(self: *Assembler) !void {
         try self.b(0xC3);
@@ -2064,6 +2071,17 @@ test "enc: sar reg, cl / sar reg, imm8" {
     try expectEnc(&.{ 0x41, 0xFF, 0xD2 }, struct { // call r10 (REX.B)
         fn f(a: *Assembler) !void {
             try a.callReg(.r10);
+        }
+    }.f);
+    // call [base + disp] — FF /2 with a memory operand
+    try expectEnc(&.{ 0xFF, 0x50, 0x28 }, struct { // call [rax + 0x28]
+        fn f(a: *Assembler) !void {
+            try a.callMem(.rax, 0x28);
+        }
+    }.f);
+    try expectEnc(&.{ 0x41, 0xFF, 0x92, 0x00, 0x01, 0x00, 0x00 }, struct { // call [r10 + 0x100] (REX.B)
+        fn f(a: *Assembler) !void {
+            try a.callMem(.r10, 0x100);
         }
     }.f);
     // jmp reg — FF /4

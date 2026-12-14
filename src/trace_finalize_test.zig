@@ -462,10 +462,10 @@ test "doc 61 §5 site 2: the dead-φ filter has no width cap" {
 
 /// A three-register window and a call at B = 1: `r0 = r0(r1)`.
 const host_b: u32 = 1;
-const host_site: ir.HostCallSite = .{ .a = 0, .nargs = 1, .nwanted = 1, .b_pc = host_b, .preflush_snap = 1 };
+const host_site: ir.HostCallSite = .{ .a = 0, .nargs = 1, .nwanted = 1, .b_pc = host_b };
 
-/// The well-formed run, snapshots S_B = 1 (full; it restores r2 from %0, so
-/// a restore is visible), C_B = 2, C_B1 = 3:
+/// The well-formed run, all of bytecode ordinal 1, records S_B = 1 (it
+/// restores r2 from %0, so a restore is visible), C_B = 2, C_B1 = 3:
 ///   %0..%2 slot_load r0..r2, %3 guard_gc,
 ///   %4 guard_native %0 k0 (S_B), %5 call_host site 0 (C_B),
 ///   %6 guard_host_epoch site 0 (C_B1), %7 host_result site 0 [0] (C_B1).
@@ -474,16 +474,16 @@ const host_instrs = [_]ir.IrInstr{
     .{ .op = .slot_load, .aux = 1 },
     .{ .op = .slot_load, .aux = 2 },
     .{ .op = .guard_gc },
-    .{ .op = .guard_native, .a = 0, .aux = 0, .snap = 1 },
-    .{ .op = .call_host, .a = 0, .snap = 2 },
-    .{ .op = .guard_host_epoch, .a = 0, .snap = 3 },
-    .{ .op = .host_result, .a = 0, .aux = 0, .ty = .int, .snap = 3 },
+    .{ .op = .guard_native, .a = 0, .aux = 0, .snap = 1, .ord = 1 },
+    .{ .op = .call_host, .a = 0, .snap = 2, .ord = 1 },
+    .{ .op = .guard_host_epoch, .a = 0, .snap = 3, .ord = 1 },
+    .{ .op = .host_result, .a = 0, .aux = 0, .ty = .int, .snap = 3, .ord = 1 },
 };
 
 const host_snaps = [_]trace_snapshot.Snapshot{
-    .{ .resume_pc = host_b, .slots_begin = 0, .slots_len = 3, .register_count = 3 },
+    .{ .resume_pc = host_b, .slots_begin = 0, .slots_len = 1, .register_count = 3 },
     .{ .resume_pc = host_b, .slots_begin = 0, .slots_len = 0, .register_count = 3, .coherent = true },
-    .{ .resume_pc = host_b + 1, .slots_begin = 0, .slots_len = 0, .register_count = 3, .coherent = true },
+    .{ .resume_pc = host_b + 1, .slots_begin = 0, .slots_len = 0, .register_count = 3, .coherent = true, .post = true },
 };
 
 fn hostScratch(gpa: std.mem.Allocator, scratch: *Scratch, proto: *const bytecode.Proto) !void {
@@ -496,11 +496,12 @@ fn hostScratch(gpa: std.mem.Allocator, scratch: *Scratch, proto: *const bytecode
     scratch.guard_gc_ref = 3;
     scratch.snap_builder = trace_snapshot.Builder.init(gpa, .{});
     scratch.snap_builder_init = true;
-    try std.testing.expectEqual(@as(ir.SnapIdx, 1), try scratch.snap_builder.add(host_b, 3, &.{
-        .{ .slot = 0, .ref = 0 }, .{ .slot = 1, .ref = 1 }, .{ .slot = 2, .ref = 0 },
-    }));
-    try std.testing.expectEqual(@as(ir.SnapIdx, 2), try scratch.snap_builder.addCoherent(host_b, 3));
-    try std.testing.expectEqual(@as(ir.SnapIdx, 3), try scratch.snap_builder.addCoherent(host_b + 1, 3));
+    try std.testing.expectEqual(@as(ir.SnapIdx, 1), try scratch.snap_builder.addSparse(host_b, 3, &.{.{ .slot = 2, .ref = 0 }}));
+    try std.testing.expectEqual(@as(ir.SnapIdx, 2), try scratch.snap_builder.addCoherent(host_b, 3, false));
+    try std.testing.expectEqual(@as(ir.SnapIdx, 3), try scratch.snap_builder.addCoherent(host_b + 1, 3, true));
+    // The host bytecode's boundary record is S_B.
+    scratch.cur_ord = 1;
+    try scratch.exit_snap_by_ord.appendSlice(gpa, &.{ 0, 1 });
 }
 
 fn hostProto() bytecode.Proto {
@@ -519,9 +520,10 @@ test "doc 63 finalize: a well-formed host run commits with its sites and coheren
     const c = candidate.getCode().?;
     try std.testing.expectEqual(@import("trace_snapshot.zig").DeoptMode.precise, c.deopt_mode);
     try std.testing.expectEqualSlices(ir.HostCallSite, &.{host_site}, c.host_sites);
-    try std.testing.expectEqual(@as(usize, 3), c.snapshots.len);
-    try std.testing.expect(!c.snapshots[0].coherent);
-    try std.testing.expect(c.snapshots[1].coherent and c.snapshots[2].coherent);
+    try std.testing.expectEqual(@as(usize, 3), c.exit_snapshots.len);
+    try std.testing.expect(!c.exit_snapshots[0].coherent);
+    try std.testing.expect(c.exit_snapshots[1].coherent and c.exit_snapshots[2].coherent);
+    try std.testing.expect(c.exit_snapshots[2].post and !c.exit_snapshots[1].post);
     // The code owns its copy of the sites.
     scratch.host_sites.items[0].b_pc = 99;
     try std.testing.expectEqual(host_b, c.host_sites[0].b_pc);
@@ -543,11 +545,10 @@ test "doc 63 finalize: the placement rule rejects each malformed host run" {
         .{ .name = "result out of order", .at = 7, .ins = .{ .op = .host_result, .a = 0, .aux = 1, .ty = .int, .snap = 3 } },
         .{ .name = "result names another site", .at = 7, .ins = .{ .op = .host_result, .a = 1, .aux = 0, .ty = .int, .snap = 3 } },
         .{ .name = "call names a site out of order", .at = 5, .ins = .{ .op = .call_host, .a = 1, .snap = 2 } },
-        .{ .name = "fewer results than wanted", .site = .{ .a = 0, .nargs = 1, .nwanted = 2, .b_pc = host_b, .preflush_snap = 1 } },
-        .{ .name = "preflush is not guard_native's snapshot", .site = .{ .a = 0, .nargs = 1, .nwanted = 1, .b_pc = host_b, .preflush_snap = 2 } },
-        .{ .name = "S_B does not resume at B", .site = .{ .a = 0, .nargs = 1, .nwanted = 1, .b_pc = 0, .preflush_snap = 1 } },
-        .{ .name = "arguments overrun the window", .site = .{ .a = 1, .nargs = 2, .nwanted = 1, .b_pc = host_b, .preflush_snap = 1 } },
-        .{ .name = "results overrun the window", .site = .{ .a = 2, .nargs = 0, .nwanted = 2, .b_pc = host_b, .preflush_snap = 1 } },
+        .{ .name = "fewer results than wanted", .site = .{ .a = 0, .nargs = 1, .nwanted = 2, .b_pc = host_b } },
+        .{ .name = "S_B does not resume at B", .site = .{ .a = 0, .nargs = 1, .nwanted = 1, .b_pc = 0 } },
+        .{ .name = "arguments overrun the window", .site = .{ .a = 1, .nargs = 2, .nwanted = 1, .b_pc = host_b } },
+        .{ .name = "results overrun the window", .site = .{ .a = 2, .nargs = 0, .nwanted = 2, .b_pc = host_b } },
         .{ .name = "a site no call names", .extra_site = true },
         .{ .name = "guard_native's snapshot is coherent", .snap_at = 0, .snap = .{ .resume_pc = host_b, .slots_begin = 0, .slots_len = 0, .register_count = 3, .coherent = true } },
     };
@@ -594,7 +595,7 @@ test "doc 63 tier-1a: until Phase 2c a host run fails closed at guard_native, th
     try std.testing.expectEqual(@as(u32, 4), r.exit_instr);
     try std.testing.expectEqual(@as(u32, 1), r.snapshot_id);
     try std.testing.expectEqual(@as(u32, 0), r.runtime_error);
-    try std.testing.expectEqual(host_b, c.snapshots[r.snapshot_id - 1].resume_pc);
+    try std.testing.expectEqual(host_b, c.exit_snapshots[r.snapshot_id - 1].resume_pc);
     // S_B was restored: r2 now holds %0's value.
     try std.testing.expectEqual(@as(i64, 10), regs[2].asInt());
     try std.testing.expectEqual(@as(i64, 20), regs[1].asInt());
@@ -614,10 +615,13 @@ test "doc 63 native admission: host runs stay on tier-1a, and only host ops take
     const c = candidate.getCode().?;
     // Host ops are lowered from Phase 3. (The control at the end shows the
     // same trace shape compiles without them.)
-    // A precise body's `guard_gc` needs a heap to compile at all.
+    // A precise body's `guard_gc` needs a heap to compile at all, and its
+    // exits the arena's restore trampoline.
     var heap = @import("gc.zig").Heap.init(gpa);
     defer heap.deinit();
-    try std.testing.expect(nativegen.compileWithHeap(gpa, c, 0, &heap) == null);
+    var arena = @import("nativegen_mcode.zig").McodeArena.init(gpa);
+    defer arena.deinit();
+    try std.testing.expect(nativegen.compileInto(gpa, &arena, c, 0, null, &heap) == null);
 
     // A coherent snapshot on any other op is refused even without host ops
     // (a hand-built trace that skipped finalize): `guard_int %0` through C_B1.
@@ -632,12 +636,12 @@ test "doc 63 native admission: host runs stay on tier-1a, and only host ops take
     var stray = c.*;
     stray.instrs = &instrs;
     stray.host_sites = &.{};
-    try std.testing.expect(nativegen.compileWithHeap(gpa, &stray, 0, &heap) == null);
-    // Control: the same guard through the full S_B compiles. Its r1 and r2
-    // are snapshot-only (dead) loads, so this also pins the allocator's
-    // debug check skipping their undefined homes.
+    try std.testing.expect(nativegen.compileInto(gpa, &arena, &stray, 0, null, &heap) == null);
+    // Control: the same guard through S_B compiles. Its r1 and r2 are dead
+    // loads, so this also pins the allocator's debug check skipping their
+    // undefined homes.
     instrs[4].snap = 1;
-    var ct = nativegen.compileWithHeap(gpa, &stray, 0, &heap) orelse return error.NativeBailedUnexpectedly;
+    var ct = nativegen.compileInto(gpa, &arena, &stray, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
     ct.deinit();
 }
 
@@ -659,6 +663,39 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
         defer scratch.deinit(gpa);
         try scratch.host_sites.append(gpa, host_site);
         try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
+    }
+}
+
+test "doc 89 §6.17 P1: a precise candidate with a record-less body exit site is refused" {
+    const gpa = std.testing.allocator;
+    const proto = hostProto();
+    // %0..%2 slot_load r0..r2, %3 guard_gc (pre-body: no ordinal, no
+    // record), %4 tnew in bytecode ordinal 1.
+    inline for (.{ true, false }) |with_record| {
+        var scratch: Scratch = .{};
+        defer scratch.deinit(gpa);
+        try scratch.instrs.appendSlice(gpa, host_instrs[0..4]);
+        try scratch.instrs.append(gpa, .{ .op = .tnew, .ty = .heap, .snap = if (with_record) 1 else 0, .ord = 1 });
+        scratch.anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+        scratch.anchor_num_registers = 3;
+        scratch.precise = true;
+        scratch.guard_gc_ref = 3;
+        scratch.alloc_count = 1;
+        scratch.snap_builder = trace_snapshot.Builder.init(gpa, .{});
+        scratch.snap_builder_init = true;
+        defer scratch.snap_builder.deinit();
+        try std.testing.expectEqual(@as(ir.SnapIdx, 1), try scratch.snap_builder.addSparse(host_b, 3, &.{.{ .slot = 2, .ref = 0 }}));
+        scratch.cur_ord = 1;
+        try scratch.exit_snap_by_ord.appendSlice(gpa, &.{ 0, 1 });
+        if (with_record) {
+            var candidate = try finalizer.finalize(gpa, &scratch, .{ .optimize = false });
+            defer candidate.deinit(gpa);
+            const c = candidate.getCode().?;
+            try std.testing.expectEqual(trace_snapshot.DeoptMode.precise, c.deopt_mode);
+            try std.testing.expectEqual(@as(usize, 1), c.exit_snapshots.len);
+        } else {
+            try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
+        }
     }
 }
 

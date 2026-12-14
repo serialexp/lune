@@ -389,8 +389,6 @@ pub const Trace = struct {
     entry_slots: []const u16,
     src_by_ord: []const SourcePoint,
     deopt_mode: u8,
-    snapshots: []const SnapRecord,
-    snapshot_slots: []const SnapSlot,
     exit_snapshots: []const SnapRecord,
     exit_snapshot_slots: []const SnapSlot,
     exit_snap_by_ord: []const u32,
@@ -426,25 +424,17 @@ pub const Trace = struct {
             try _item_3.encodeInto(enc, ctx);
         }
         try enc.writeUint8(self.deopt_mode);
-        try enc.writeUint32(@intCast(self.snapshots.len), .little_endian);
-        for (self.snapshots) |_item_4| {
+        try enc.writeUint32(@intCast(self.exit_snapshots.len), .little_endian);
+        for (self.exit_snapshots) |_item_4| {
             try _item_4.encodeInto(enc, ctx);
         }
-        try enc.writeUint32(@intCast(self.snapshot_slots.len), .little_endian);
-        for (self.snapshot_slots) |_item_5| {
+        try enc.writeUint32(@intCast(self.exit_snapshot_slots.len), .little_endian);
+        for (self.exit_snapshot_slots) |_item_5| {
             try _item_5.encodeInto(enc, ctx);
         }
-        try enc.writeUint32(@intCast(self.exit_snapshots.len), .little_endian);
-        for (self.exit_snapshots) |_item_6| {
-            try _item_6.encodeInto(enc, ctx);
-        }
-        try enc.writeUint32(@intCast(self.exit_snapshot_slots.len), .little_endian);
-        for (self.exit_snapshot_slots) |_item_7| {
-            try _item_7.encodeInto(enc, ctx);
-        }
         try enc.writeUint32(@intCast(self.exit_snap_by_ord.len), .little_endian);
-        for (self.exit_snap_by_ord) |_item_8| {
-            try enc.writeUint32(_item_8, .little_endian);
+        for (self.exit_snap_by_ord) |_item_6| {
+            try enc.writeUint32(_item_6, .little_endian);
         }
     }
 
@@ -459,70 +449,56 @@ pub const Trace = struct {
         result.anchor_proto_id = try dec.readUint32(.little_endian);
         result.anchor_pc = try dec.readUint32(.little_endian);
         result.peeled = try dec.readUint8();
-        const _len_12 = try dec.readUint16(.little_endian);
-        const _buf_13 = try allocator.alloc(IrInstr, @as(usize, _len_12));
-        errdefer allocator.free(_buf_13);
-        for (0.._buf_13.len) |_i_10| {
-            _buf_13[_i_10] = try IrInstr.decodeWith(allocator, dec, root);
+        const _len_10 = try dec.readUint16(.little_endian);
+        const _buf_11 = try allocator.alloc(IrInstr, @as(usize, _len_10));
+        errdefer allocator.free(_buf_11);
+        for (0.._buf_11.len) |_i_8| {
+            _buf_11[_i_8] = try IrInstr.decodeWith(allocator, dec, root);
         }
-        result.instrs = _buf_13;
-        const _len_17 = try dec.readUint16(.little_endian);
-        const _buf_18 = try allocator.alloc(ConstValue, @as(usize, _len_17));
-        errdefer allocator.free(_buf_18);
-        for (0.._buf_18.len) |_i_15| {
-            _buf_18[_i_15] = try ConstValue.decodeWith(allocator, dec, root);
+        result.instrs = _buf_11;
+        const _len_15 = try dec.readUint16(.little_endian);
+        const _buf_16 = try allocator.alloc(ConstValue, @as(usize, _len_15));
+        errdefer allocator.free(_buf_16);
+        for (0.._buf_16.len) |_i_13| {
+            _buf_16[_i_13] = try ConstValue.decodeWith(allocator, dec, root);
         }
-        result.consts = _buf_18;
-        const _len_22 = try dec.readUint16(.little_endian);
-        const _buf_23 = try allocator.alloc(u16, @as(usize, _len_22));
-        errdefer allocator.free(_buf_23);
-        for (0.._buf_23.len) |_i_20| {
-            _buf_23[_i_20] = try dec.readUint16(.little_endian);
+        result.consts = _buf_16;
+        const _len_20 = try dec.readUint16(.little_endian);
+        const _buf_21 = try allocator.alloc(u16, @as(usize, _len_20));
+        errdefer allocator.free(_buf_21);
+        for (0.._buf_21.len) |_i_18| {
+            _buf_21[_i_18] = try dec.readUint16(.little_endian);
         }
-        result.entry_slots = _buf_23;
-        const _len_27 = try dec.readUint32(.little_endian);
-        const _buf_28 = try allocator.alloc(SourcePoint, @as(usize, _len_27));
-        errdefer allocator.free(_buf_28);
-        for (0.._buf_28.len) |_i_25| {
-            _buf_28[_i_25] = try SourcePoint.decodeWith(allocator, dec, root);
+        result.entry_slots = _buf_21;
+        const _len_25 = try dec.readUint32(.little_endian);
+        const _buf_26 = try allocator.alloc(SourcePoint, @as(usize, _len_25));
+        errdefer allocator.free(_buf_26);
+        for (0.._buf_26.len) |_i_23| {
+            _buf_26[_i_23] = try SourcePoint.decodeWith(allocator, dec, root);
         }
-        result.src_by_ord = _buf_28;
+        result.src_by_ord = _buf_26;
         result.deopt_mode = try dec.readUint8();
-        const _len_32 = try dec.readUint32(.little_endian);
-        const _buf_33 = try allocator.alloc(SnapRecord, @as(usize, _len_32));
-        errdefer allocator.free(_buf_33);
-        for (0.._buf_33.len) |_i_30| {
-            _buf_33[_i_30] = try SnapRecord.decodeWith(allocator, dec, root);
+        const _len_30 = try dec.readUint32(.little_endian);
+        const _buf_31 = try allocator.alloc(SnapRecord, @as(usize, _len_30));
+        errdefer allocator.free(_buf_31);
+        for (0.._buf_31.len) |_i_28| {
+            _buf_31[_i_28] = try SnapRecord.decodeWith(allocator, dec, root);
         }
-        result.snapshots = _buf_33;
-        const _len_37 = try dec.readUint32(.little_endian);
-        const _buf_38 = try allocator.alloc(SnapSlot, @as(usize, _len_37));
-        errdefer allocator.free(_buf_38);
-        for (0.._buf_38.len) |_i_35| {
-            _buf_38[_i_35] = try SnapSlot.decodeWith(allocator, dec, root);
+        result.exit_snapshots = _buf_31;
+        const _len_35 = try dec.readUint32(.little_endian);
+        const _buf_36 = try allocator.alloc(SnapSlot, @as(usize, _len_35));
+        errdefer allocator.free(_buf_36);
+        for (0.._buf_36.len) |_i_33| {
+            _buf_36[_i_33] = try SnapSlot.decodeWith(allocator, dec, root);
         }
-        result.snapshot_slots = _buf_38;
-        const _len_42 = try dec.readUint32(.little_endian);
-        const _buf_43 = try allocator.alloc(SnapRecord, @as(usize, _len_42));
-        errdefer allocator.free(_buf_43);
-        for (0.._buf_43.len) |_i_40| {
-            _buf_43[_i_40] = try SnapRecord.decodeWith(allocator, dec, root);
+        result.exit_snapshot_slots = _buf_36;
+        const _len_40 = try dec.readUint32(.little_endian);
+        const _buf_41 = try allocator.alloc(u32, @as(usize, _len_40));
+        errdefer allocator.free(_buf_41);
+        for (0.._buf_41.len) |_i_38| {
+            _buf_41[_i_38] = try dec.readUint32(.little_endian);
         }
-        result.exit_snapshots = _buf_43;
-        const _len_47 = try dec.readUint32(.little_endian);
-        const _buf_48 = try allocator.alloc(SnapSlot, @as(usize, _len_47));
-        errdefer allocator.free(_buf_48);
-        for (0.._buf_48.len) |_i_45| {
-            _buf_48[_i_45] = try SnapSlot.decodeWith(allocator, dec, root);
-        }
-        result.exit_snapshot_slots = _buf_48;
-        const _len_52 = try dec.readUint32(.little_endian);
-        const _buf_53 = try allocator.alloc(u32, @as(usize, _len_52));
-        errdefer allocator.free(_buf_53);
-        for (0.._buf_53.len) |_i_50| {
-            _buf_53[_i_50] = try dec.readUint32(.little_endian);
-        }
-        result.exit_snap_by_ord = _buf_53;
+        result.exit_snap_by_ord = _buf_41;
         return result;
     }
 };

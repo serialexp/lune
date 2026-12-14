@@ -148,7 +148,7 @@ pub const NativeResult = extern struct {
     /// `ExecResult.popped_frames`. The emitted sequence also READS both
     /// motion counters for its net-pushed floor.
     popped_frames: u64,
-    /// Doc 45 D6: one-based `TraceCode.snapshots` index stamped by a precise
+    /// Doc 45 D6: one-based `TraceCode.exit_snapshots` index stamped by a precise
     /// exit (`.precise_resume` / `.precise_error`); 0 otherwise. Appended at
     /// the ABI tail by the frozen-offset rule (every scalar `@offsetOf` is
     /// baked into exit stubs — append only, never insert). The wrapper inits
@@ -687,6 +687,11 @@ pub const ExitRestoreDesc = struct {
     /// every exit of the page.
     scratch_tags: []u8 = &.{},
     scratch_payloads: []u64 = &.{},
+    /// Doc 89 §6.17 (doc 63 §5.5): the arena's preflush trampoline
+    /// (`McodeArena.ensurePreflushTrampoline`), which a host call's passing
+    /// `guard_native` calls through this field with the descriptor in rax.
+    /// 0 on a page without host calls.
+    preflush: usize = 0,
 
     pub fn destroy(self: *ExitRestoreDesc, gpa: std.mem.Allocator) void {
         gpa.free(self.scratch_tags);

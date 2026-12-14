@@ -155,6 +155,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // Doc 45 D3: precise candidates keep a single guest-ordered stream — the
     // recorder refuses every deferral, so nothing may be waiting here.
     if (rec.precise) std.debug.assert(rec.pending_stores.items.len == 0);
+    const no_sunk_stores = rec.pending_stores.items.len == 0;
     for (rec.pending_stores.items) |ps| {
         try rec.instrs.append(gpa, .{
             .op = ps.op,
@@ -283,25 +284,31 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // Doc 44: head (terminal-closed) traces cache UNOPTIMIZED in P0, the
     // link-trace precedent — tropt's φ handling is loop-carried-shaped and
     // has not been audited for the one-shot writeback rows.
-    // Doc 45 D3: PRECISE candidates take the dupe path too (explicitly
-    // identity for snapshots) — snapshot refs are not tropt liveness roots
-    // yet and `old_to_new` cannot remap through CSE merges; the optimizer
-    // integration (canonical-map remap + liveness extension) is its own
-    // increment.
+    // Doc 45 D3: PRECISE candidates take the dupe path too: their effects
+    // are inline in guest order, which the optimizer's passes have not been
+    // audited for (the dupe keeps instruction indices identity, so the
+    // recorded `snap` values and captured refs are final as-is).
     //
-    // Doc 56 §4.2: take ownership of the ordinary recording's sparse exit
-    // snapshots BEFORE `tropt`, which roots the refs of the snapshots an exit
-    // still uses, remaps them in place, and drops the rest.
-    // Fail-soft metadata: precise traces (own snapshots), a peel whose body
+    // Doc 56 §4.2: take ownership of the recording's sparse exit snapshots
+    // BEFORE `tropt`, which roots the refs of the snapshots an exit still
+    // uses, remaps them in place, and drops the rest.
+    // Fail-soft metadata for an ordinary recording: a peel whose body
     // records are not exact on every trip (doc 89 §6.14, `records_ok`), an
     // overflowed ordinal space, or an OOM all leave the trace with none —
-    // every exit then stays anchor-coherent only.
+    // every exit then stays anchor-coherent only. Doc 89 §6.17: a precise
+    // recording's records are how it exits, so for it each of these fails
+    // the candidate (below, and the mandatory-record check).
     var exit_owned: ?trace_snapshot.Builder.Owned = null;
     var exit_by_ord: []ir.SnapIdx = &.{};
     errdefer if (exit_owned) |o| o.deinit(gpa);
     errdefer if (exit_by_ord.len != 0) gpa.free(exit_by_ord);
-    if (glue_meta == null and !rec.precise and (if (rec.peel) |p| p.records_ok else true) and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
-        if (rec.snap_builder.finalize(gpa)) |o| {
+    if (glue_meta == null and (if (rec.peel) |p| p.records_ok else true) and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
+        if (rec.precise) {
+            const o = try rec.snap_builder.finalize(gpa);
+            errdefer o.deinit(gpa);
+            exit_by_ord = try gpa.dupe(ir.SnapIdx, rec.exit_snap_by_ord.items);
+            exit_owned = o;
+        } else if (rec.snap_builder.finalize(gpa)) |o| {
             if (gpa.dupe(ir.SnapIdx, rec.exit_snap_by_ord.items)) |m| {
                 exit_owned = o;
                 exit_by_ord = m;
@@ -463,13 +470,6 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         if (ins.op == .supper or ins.op == .slower) requires_unicode_pin = true;
     }
 
-    // Doc 45 D2: a PRECISE candidate takes ownership of its snapshot arrays
-    // and must carry VALID correctness metadata — finalization rejects
-    // missing/invalid snapshots outright (this is not fail-soft diagnostics).
-    // The dupe path above kept instruction indices identity, so the recorded
-    // one-based `snap` values and captured refs are final as-is.
-    var snap_owned: ?trace_snapshot.Builder.Owned = null;
-    errdefer if (snap_owned) |o| o.deinit(gpa);
     // Doc 63 §5.1: host call sites exist only in a precise recording.
     var sites_owned: []ir.HostCallSite = &.{};
     errdefer if (sites_owned.len != 0) gpa.free(sites_owned);
@@ -481,30 +481,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         // future recording path can't silently violate them.
         std.debug.assert(rec.link_target == null);
         std.debug.assert(rec.peel == null);
-        const owned = try rec.snap_builder.finalize(gpa);
-        snap_owned = owned;
-        if (!trace_snapshot.validate(owned.snapshots, owned.snapshot_slots, @intCast(rec.anchor.proto.code.len)))
-            return error.InvalidSnapshotMetadata;
-        const gr = rec.guard_gc_ref orelse return error.InvalidSnapshotMetadata;
-        for (fields.instrs, 0..) |ins, i| {
-            if (ins.snap != 0) {
-                if (owned.snapshots[ins.snap - 1].register_count != rec.anchor_num_registers)
-                    return error.InvalidSnapshotMetadata;
-                if (!trace_snapshot.refsDefinedAt(ins.snap, i, owned.snapshots, owned.snapshot_slots))
-                    return error.InvalidSnapshotMetadata;
-            } else if (ir.requiresPreciseSnapshot(ins.op) and i > @as(usize, @intCast(gr))) {
-                // A potentially failing BODY op without a snapshot: only the
-                // prologue (entry loads + the eager `guard_gc`) may fail
-                // pre-body with entry-replay semantics. Covers every
-                // exit-capable body op: the side-exit guards, the fallible
-                // helpers, and the fallible effect ops (`tnew`/`tset`, doc
-                // 45 D3) — an OOM at a snap-less `tnew` or string helper
-                // would have nowhere to raise.
-                return error.InvalidSnapshotMetadata;
-            }
-        }
-        if (!hostPlacementValid(fields.instrs, owned.snapshots, rec.host_sites.items))
-            return error.InvalidSnapshotMetadata;
+        if (rec.guard_gc_ref == null) return error.InvalidSnapshotMetadata;
         if (rec.host_sites.items.len != 0) sites_owned = try gpa.dupe(ir.HostCallSite, rec.host_sites.items);
     }
 
@@ -514,8 +491,10 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // to the records still named by an ordinal or an exit's `snap`, and
     // renumber both. Fail-soft: an OOM or an inconsistent map drops them all
     // (and with them every committed exit's record, so the trace keeps entry
-    // replay).
-    if (exit_owned) |o| {
+    // replay). A precise recording skipped `tropt`, so every record it
+    // committed is still named: there is nothing to compact, and its store
+    // is never dropped.
+    if (exit_owned) |o| if (!rec.precise) {
         if (compactExitSnapshots(gpa, o, exit_by_ord, fields.instrs)) |c| {
             if (c) |co| {
                 o.deinit(gpa);
@@ -529,13 +508,14 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             gpa.free(exit_by_ord);
             exit_by_ord = &.{};
         }
-    }
+    };
 
     // Doc 56 §4.2: validate the exit snapshots against the COMMITTED stream
     // (after tropt's remap). Any defect drops them all — fail-soft, since an
-    // exit without a snapshot merely stays anchor-coherent.
+    // ordinary exit without a snapshot merely stays anchor-coherent.
     if (exit_owned) |o| {
         if (!exitSnapshotsValid(fields.instrs, o, exit_by_ord, rec.anchor_num_registers, @intCast(rec.anchor.proto.code.len))) {
+            if (rec.precise) return error.InvalidSnapshotMetadata;
             o.deinit(gpa);
             exit_owned = null;
             gpa.free(exit_by_ord);
@@ -547,6 +527,20 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // name a record that is not there.
     if (!rec.precise and exit_owned == null) {
         for (fields.instrs) |*ins| ins.snap = 0;
+    }
+    // Doc 89 §6.17: a precise trace's records are correctness metadata. Every
+    // exit site of its body (an ordinal: the prologue, entry loads and the
+    // eager `guard_gc`, has none and fails pre-body with entry-replay
+    // semantics) names a valid record — the side-exit guards, the fallible
+    // helpers and the fallible effect ops alike: an OOM at a record-less
+    // `tnew` or string helper would have nowhere to raise. And the host
+    // runs keep their placement rule (doc 63 §5.2).
+    if (rec.precise) {
+        const snaps: []const trace_snapshot.Snapshot = if (exit_owned) |o| o.snapshots else &.{};
+        for (fields.instrs) |ins| {
+            if (ins.snap == 0 and ins.ord != 0 and ir.isExitSiteOp(ins.op)) return error.InvalidSnapshotMetadata;
+        }
+        if (!hostPlacementValid(fields.instrs, snaps, sites_owned)) return error.InvalidSnapshotMetadata;
     }
 
     var code: TraceCode = .{
@@ -571,14 +565,13 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         .instunrolled = rec.unroll_used,
         .link_root = if (rec.link_target != null) rec.link_root else null,
         .for_alias = if (rec.entry_state == .for_alias) code_mod.ForAlias.ofAnchor(rec.anchor) else null,
-        // Doc 45 D2: snapshot ownership moves to the code (freed by its
-        // deinit, which every candidate error path funnels through). No error
-        // return exists past this literal, so the errdefer above cannot
-        // double-free.
-        .snapshots = if (snap_owned) |o| o.snapshots else &.{},
-        .snapshot_slots = if (snap_owned) |o| o.snapshot_slots else &.{},
         .deopt_mode = if (rec.precise) .precise else .entry_replay,
+        .no_sunk_stores = no_sunk_stores,
         .host_sites = sites_owned,
+        // Snapshot ownership moves to the code (freed by its deinit, which
+        // every candidate error path funnels through). No error return
+        // exists past this literal, so the errdefers above cannot
+        // double-free.
         .exit_snapshots = if (exit_owned) |o| o.snapshots else &.{},
         .exit_snapshot_slots = if (exit_owned) |o| o.snapshot_slots else &.{},
         .exit_snap_by_ord = exit_by_ord,
@@ -846,8 +839,8 @@ pub fn buildExitProv(
 /// `guard_native, call_host, guard_host_epoch, host_result × nwanted`, and:
 ///
 /// - the k-th `call_host` names site k, and every site is named once;
-/// - `guard_native` exits through the full snapshot S_B, which is the site's
-///   `preflush_snap` and resumes at B;
+/// - `guard_native` exits through the boundary record S_B, which resumes at
+///   B (it is also the record the preflush applies, §5.5);
 /// - `call_host` exits through a coherent snapshot resuming at B, the
 ///   guard and the results through coherent snapshots resuming at B + 1;
 /// - result k has `aux == k` and a concrete observed type;
@@ -855,13 +848,16 @@ pub fn buildExitProv(
 /// - no other op references a coherent snapshot.
 ///
 /// So between the call and every coherent exit only loads and compares run,
-/// and the slab is exactly tier-0's state there. Assumes `validate` passed
-/// and every `snap` is in range (the caller's loop checks both).
+/// and the slab is exactly tier-0's state there: a `call_host` exit resumes
+/// at the call (nothing ran), an epoch or result exit past it (resuming at
+/// the call would run the callback twice). Assumes `exitSnapshotsValid`
+/// passed (structure, and every `snap` in range).
 pub fn hostPlacementValid(instrs: []const IrInstr, snapshots: []const trace_snapshot.Snapshot, sites: []const ir.HostCallSite) bool {
     var calls: usize = 0;
     var i: usize = 0;
     while (i < instrs.len) : (i += 1) {
         const ins = instrs[i];
+        if (ins.snap > snapshots.len) return false;
         if (ins.snap != 0 and snapshots[ins.snap - 1].coherent and !ir.isHostCoherentOp(ins.op)) return false;
         switch (ins.op) {
             .guard_native => if (i + 1 >= instrs.len or instrs[i + 1].op != .call_host) return false,
@@ -886,7 +882,7 @@ fn hostRunLen(instrs: []const IrInstr, snapshots: []const trace_snapshot.Snapsho
     const site = sites[nth];
     if (at == 0) return null;
     const guard = instrs[at - 1];
-    if (guard.op != .guard_native or guard.snap == 0 or guard.snap != site.preflush_snap) return null;
+    if (guard.op != .guard_native or guard.snap == 0) return null;
     const s_b = snapshots[guard.snap - 1];
     if (s_b.coherent or s_b.resume_pc != site.b_pc) return null;
     const window: u32 = s_b.register_count;

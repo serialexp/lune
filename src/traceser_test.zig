@@ -206,8 +206,6 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 },
                 // Wire v7: a committed trace's exit contract.
                 .deopt_mode = 2,
-                .snapshots = &.{},
-                .snapshot_slots = &.{},
                 .exit_snapshots = &.{
                     .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .flags = 0 },
                     .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
@@ -227,12 +225,10 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 .consts = &.{},
                 .entry_slots = &.{},
                 .src_by_ord = &.{},
-                // A precise trace: its records live in `snapshots`.
+                // Wire v8: a precise trace's records live in the same store.
                 .deopt_mode = 1,
-                .snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .flags = 0 }},
-                .snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
-                .exit_snapshots = &.{},
-                .exit_snapshot_slots = &.{},
+                .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .flags = 0 }},
+                .exit_snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
                 .exit_snap_by_ord = &.{},
             },
         },
@@ -280,8 +276,8 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(u8, 99), t1.instrs[0].op);
     try testing.expectEqual(@as(usize, 0), t1.consts.len);
     try testing.expectEqual(@as(u8, 1), t1.deopt_mode);
-    try testing.expectEqual(@as(u32, 12345), t1.snapshots[0].resume_pc);
-    try testing.expectEqual(@as(usize, 1), t1.snapshot_slots.len);
+    try testing.expectEqual(@as(u32, 12345), t1.exit_snapshots[0].resume_pc);
+    try testing.expectEqual(@as(usize, 1), t1.exit_snapshot_slots.len);
 }
 
 test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
