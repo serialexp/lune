@@ -466,14 +466,15 @@ const host_site: ir.HostCallSite = .{ .a = 0, .nargs = 1, .nwanted = 1, .b_pc = 
 
 /// The well-formed run, all of bytecode ordinal 1, records S_B = 1 (it
 /// restores r2 from %0, so a restore is visible), C_B = 2, C_B1 = 3:
-///   %0..%2 slot_load r0..r2, %3 guard_gc,
+///   %0..%2 slot_load r0..r2 (the prologue: no ordinal), %3 guard_gc (S_B:
+///   doc 89 §6.17 P3, the lazy guard a host call takes first),
 ///   %4 guard_native %0 k0 (S_B), %5 call_host site 0 (C_B),
 ///   %6 guard_host_epoch site 0 (C_B1), %7 host_result site 0 [0] (C_B1).
 const host_instrs = [_]ir.IrInstr{
     .{ .op = .slot_load, .aux = 0 },
     .{ .op = .slot_load, .aux = 1 },
     .{ .op = .slot_load, .aux = 2 },
-    .{ .op = .guard_gc },
+    .{ .op = .guard_gc, .snap = 1, .ord = 1 },
     .{ .op = .guard_native, .a = 0, .aux = 0, .snap = 1, .ord = 1 },
     .{ .op = .call_host, .a = 0, .snap = 2, .ord = 1 },
     .{ .op = .guard_host_epoch, .a = 0, .snap = 3, .ord = 1 },
@@ -625,11 +626,12 @@ test "doc 63 native admission: host runs stay on tier-1a, and only host ops take
 
     // A coherent snapshot on any other op is refused even without host ops
     // (a hand-built trace that skipped finalize): `guard_int %0` through C_B1.
+    // Nothing allocates and no host site is left, so there is no `guard_gc`
+    // (doc 89 §6.17 P3).
     var instrs = [_]ir.IrInstr{
         .{ .op = .slot_load, .aux = 0 },
         .{ .op = .slot_load, .aux = 1 },
         .{ .op = .slot_load, .aux = 2 },
-        .{ .op = .guard_gc },
         .{ .op = .guard_int, .a = 0, .snap = 3 },
         .{ .op = .loop },
     };
@@ -640,7 +642,7 @@ test "doc 63 native admission: host runs stay on tier-1a, and only host ops take
     // Control: the same guard through S_B compiles. Its r1 and r2 are dead
     // loads, so this also pins the allocator's debug check skipping their
     // undefined homes.
-    instrs[4].snap = 1;
+    instrs[3].snap = 1;
     var ct = nativegen.compileInto(gpa, &arena, &stray, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
     ct.deinit();
 }
@@ -669,8 +671,9 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
 test "doc 89 §6.17 P1: a precise candidate with a record-less body exit site is refused" {
     const gpa = std.testing.allocator;
     const proto = hostProto();
-    // %0..%2 slot_load r0..r2, %3 guard_gc (pre-body: no ordinal, no
-    // record), %4 tnew in bytecode ordinal 1.
+    // %0..%2 slot_load r0..r2 (pre-body: no ordinal, no record), %3
+    // guard_gc and %4 tnew in bytecode ordinal 1; the guard keeps its
+    // record either way, so the refusal is the `tnew`'s.
     inline for (.{ true, false }) |with_record| {
         var scratch: Scratch = .{};
         defer scratch.deinit(gpa);

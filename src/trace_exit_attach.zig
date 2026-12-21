@@ -985,8 +985,9 @@ pub inline fn committedExitWorked(code: *const TraceCode, gi: usize) bool {
 /// bytecode can follow one (a host call, a `tnew` then `tset`), so the work
 /// count does not classify its exits: every exit that names a record
 /// restores it. The exits of it that replay are the ones with no record:
-/// the prologue's and the eager `guard_gc`'s, and a one-shot's merged
-/// pre-effect branch guards (`mergeInlineEntryExits`).
+/// the prologue's entry loads, and a one-shot's merged pre-effect branch
+/// guards (`mergeInlineEntryExits`). (Doc 89 §6.17 P3: its `guard_gc` is
+/// lazy and names its bytecode's record, as every exit site does.)
 pub fn exitRestoresRecord(code: *const TraceCode, gi: usize) bool {
     const ins = code.instrs[gi];
     if (ins.snap == 0) return false;
@@ -1011,7 +1012,7 @@ fn isPreEffectBranch(code: *const TraceCode, ei: usize) bool {
 
 /// Doc 89 §6.17 P2: is `ei` an exit of a one-shot `inline_effects` trace
 /// that finalize merged to the entry (`mergeInlineEntryExits`)? It has no
-/// record and an ordinal (the eager `guard_gc` has neither), and is a
+/// record and an ordinal (a prologue entry load has neither), and is a
 /// branch guard no effect precedes. Both tiers report it `.normal` at the
 /// entry pc; natively it stages `slots[ei]`, which a `.sibling_handoff`
 /// may arm, exactly like an ordinary one-shot branch guard. O(ei).

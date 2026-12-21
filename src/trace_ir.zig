@@ -762,7 +762,7 @@ pub const IrOp = enum(u8) {
 
     /// Doc 45 D3: identity-bearing table allocation — `local t = {}` in a
     /// PRECISE recording. No operands; produces heap/table; routes through
-    /// `emitAlloc` (one GC ID against the eager `guard_gc` budget). An
+    /// `emitAlloc` (one GC ID against the body's `guard_gc` budget). An
     /// ordered effect root: never CSE'd, DCE'd, hoisted or sunk, and only
     /// legal in an `inline_effects` trace (its OOM outcome needs the
     /// per-bytecode snapshot + `.raise` contract — entry replay
@@ -1343,13 +1343,15 @@ pub fn isStateEffectOp(op: IrOp) bool {
 /// `.raise`) and the fallible effect ops (`tnew`/`tset` →
 /// `.raise` — never an ordinary deopt, D5). Not the side-trace notion
 /// of `isSideExitGuardOp`: a helper exit is no side-trace evidence, but it
-/// still materializes the snapshot. `guard_gc` is absent: it is the eager
-/// prologue guard, snap-less by design, whose exit is iteration-entry
-/// coherent (`.normal`). Finalize enforces this fail-closed
-/// (`error.InvalidSnapshotMetadata` on a snap-less match past `guard_gc`),
-/// and both exit tails assert it: tier-1a's on every precise exit, native's
-/// through `nativegen_alloc.opMayExitInBody` (a subset). A precise runtime
-/// error with `snap == 0` is a bug, never degraded to `.normal`.
+/// still materializes the snapshot. `guard_gc` is absent here and added by
+/// `isExitSiteOp`, which is what finalize's mandatory-record check and the
+/// exit tails test (doc 89 §6.17 P3: a precise recording's `guard_gc` is the
+/// lazy one, with a record, no longer a snap-less prologue guard). Finalize
+/// enforces it fail-closed (`error.InvalidSnapshotMetadata` on a snap-less
+/// body exit site), and both exit tails assert it: tier-1a's on every
+/// precise exit, native's through `nativegen_alloc.opMayExitInBody` (a
+/// subset). A precise runtime error with `snap == 0` is a bug, never
+/// degraded to `.normal`.
 pub fn requiresPreciseSnapshot(op: IrOp) bool {
     return isSideExitGuardOp(op) or switch (op) {
         .guard_sid => true,
@@ -1367,9 +1369,9 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
 
 /// Doc 89 §6.1: every op whose runtime failure can leave a trace, in either
 /// executor — doc 45's inventory (`requiresPreciseSnapshot`: the guards, the
-/// fallible helpers, the fallible effects) plus `guard_gc`, which an ordinary
-/// trace emits mid-body before its first allocating op (a precise trace's is
-/// the snap-less prologue guard). A committed trace gives every body exit of
+/// fallible helpers, the fallible effects) plus `guard_gc`, which every
+/// trace emits mid-body before its first allocating op or host call (doc 89
+/// §6.17 P3). A committed trace gives every body exit of
 /// these ops a snapshot; native lowering's exits are a subset
 /// (`nativegen_alloc.opMayExitInBody`, pinned by a test).
 pub fn isExitSiteOp(op: IrOp) bool {

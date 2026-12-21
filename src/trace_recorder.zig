@@ -1275,9 +1275,9 @@ pub const RecordingSession = struct {
     /// `&heap.host_epoch`, stamped by every `start`. Null in tests that record
     /// without a heap; a host call then records no epoch comparison and aborts.
     host_epoch_probe: ?*const u64 = null,
-    /// Doc 45 D2: whether the precise entry prologue (full slot_load map +
-    /// eager guard_gc) has been emitted yet this recording. Deferred to the
-    /// first body `recordInstr`; cleared in `reset`.
+    /// Doc 45 D2: whether the precise entry prologue (the full slot_load
+    /// map) has been emitted yet this recording. Deferred to the first body
+    /// `recordInstr`; cleared in `reset`.
     precise_prologue_done: bool = false,
     /// Whether the entry bindings (`bindEntry`) have been made this recording,
     /// and whether they bound a `for`'s visible variable to its index (for
@@ -1569,8 +1569,8 @@ pub const RecordingSession = struct {
                 self.rec_path_ok = false;
             };
         }
-        // Doc 45 D2: a PRECISE recording emits its full entry slot_load map +
-        // eager `guard_gc` prologue at its FIRST body instruction (deferred
+        // Doc 45 D2: a PRECISE recording emits its full entry slot_load map
+        // prologue at its FIRST body instruction (deferred
         // from `arm`, whose eager emit would defeat `maybeCloseAtAnchor`'s
         // empty-body guard). Doc 89 §6.17: every recording then opens each
         // guest bytecode with `exitBoundary`; a failing body op resumes at
@@ -1880,16 +1880,6 @@ pub const RecordingSession = struct {
         return phi_ref;
     }
 
-    /// Doc 45 D2: emit a PRECISE recording's entry prologue — force the full
-    /// entry `slot_load` map (every anchor-window register, ascending) so
-    /// unwritten slots keep a ref to their ORIGINAL entry values in every later
-    /// snapshot; then emit the eager `guard_gc` (doc 45 D4: after the entry-load
-    /// block, before ALL effects — `aux` stays 0 for a nonallocating body;
-    /// finalize stamps the real bound). Run lazily at the FIRST body
-    /// `recordInstr` (not at `arm` — an eager emit would make
-    /// `maybeCloseAtAnchor` close an empty-body trace). Everything emitted here
-    /// carries `snap == 0`: prologue/seed failures remain pre-body ENTRY
-    /// failures, not mid-body deopts.
     /// LuaJIT's `rec_for_loop` entry binding: a root anchored at a numeric
     /// `for` body starts with the visible variable `R[a+3]` equal to the index
     /// `R[a]` whenever the body never writes either (`forBodyKeepsAlias`):
@@ -1940,10 +1930,19 @@ pub const RecordingSession = struct {
         return true;
     }
 
+    /// Doc 45 D2: emit a PRECISE recording's entry prologue — force the full
+    /// entry `slot_load` map (every anchor-window register, ascending) so
+    /// unwritten slots keep a ref to their ORIGINAL entry values in every later
+    /// snapshot. Run lazily at the FIRST body `recordInstr` (not at `arm` — an
+    /// eager emit would make `maybeCloseAtAnchor` close an empty-body trace).
+    /// Everything emitted here carries `snap == 0`: prologue failures remain
+    /// pre-body ENTRY failures, not mid-body deopts. Doc 89 §6.17 P3: the
+    /// `guard_gc` is no longer part of it; a precise recording takes the lazy
+    /// guard every recording takes (`ensureAllocGuard`), before its first
+    /// allocating op or host call.
     fn beginPreciseInner(self: *RecordingSession) !void {
         var slot: u16 = 0;
         while (slot < self.anchor_num_registers) : (slot += 1) _ = try self.refOf(slot);
-        self.guard_gc_ref = try self.emit(.{ .op = .guard_gc });
     }
 
     pub fn recordOne(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, pc: u32, resolved: Value) error{OutOfMemory}!void {
@@ -2433,7 +2432,8 @@ pub const RecordingSession = struct {
     /// The body's one `guard_gc`, emitted before its first allocating op. An
     /// op that belongs to the allocating class but links nothing (`sjpart`)
     /// calls this and goes through `emit`, so it adds no allocation to the
-    /// bound `A`.
+    /// bound `A`. Doc 89 §6.17 P3: so does a host call (`recHostCall`), which
+    /// can allocate or collect before the body's first `emitAlloc`.
     fn ensureAllocGuard(self: *RecordingSession) !void {
         if (self.guard_gc_ref == null) {
             self.guard_gc_ref = try self.emit(.{ .op = .guard_gc });
@@ -7035,6 +7035,11 @@ pub const RecordingSession = struct {
         const n: u16 = @intCast(self.anchor_num_registers);
         const site: u32 = @intCast(self.host_sites.items.len);
         try self.host_sites.append(self.gpa, .{ .a = instr.a, .nargs = instr.b, .nwanted = instr.c, .b_pc = b_pc });
+        // Doc 89 §6.17 P3: the call can allocate or collect, so the body's
+        // `guard_gc` precedes it when nothing allocated before (it then
+        // resumes at S_B like `guard_native`, and the next instruction
+        // stays the `call_host` placement wants).
+        try self.ensureAllocGuard();
         // `guard_native` commits and names the bytecode's boundary record
         // S_B, like any exit site; it is also the record the preflush
         // applies on a pass (§5.5).
@@ -11185,8 +11190,6 @@ pub const RecordingSession = struct {
         if (!self.options.peel) return false;
         // Doc 45 D3: no peeling on a precise candidate (snapshots assume one
         // guest-ordered stream; allocations-in-peels are an explicit deferral).
-        // The eager `guard_gc_ref` below would decline it anyway — this makes
-        // the policy visible rather than incidental.
         if (self.precise) return false;
         const rec = self;
         if (rec.link_target != null) return false;

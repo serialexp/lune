@@ -751,6 +751,57 @@ test "doc 89 §6.17 P1: a value computed before the call and assigned after it s
     , "1890\n", 60, 30);
 }
 
+/// `inspect`, and on the legs where host traces form, every one with host
+/// sites guards the GC before its first call: a `guard_gc` that precedes
+/// the first `guard_native`, names its bytecode's record, and (the body
+/// allocates nothing) has bound 0.
+fn inspectGcGuard(vm: *Vm, mode: TraceMode) anyerror!void {
+    try inspect(vm, mode);
+    if (!hostTracing(vm, mode)) return;
+    const trace_ir = @import("trace_ir.zig");
+    var seen: usize = 0;
+    for (vm.trace.registry.cache.items) |ct| {
+        const t = &ct.code;
+        if (t.host_sites.len == 0) continue;
+        seen += 1;
+        try testing.expectEqual(@as(u32, 0), t.alloc_bound);
+        var gc: ?usize = null;
+        var first_native: ?usize = null;
+        for (t.instrs, 0..) |ins, i| {
+            if (ins.op == .guard_gc) {
+                try testing.expect(gc == null);
+                gc = i;
+            }
+            if (ins.op == .guard_native and first_native == null) first_native = i;
+        }
+        const g = gc orelse return error.TestUnexpectedResult;
+        try testing.expect(g < first_native.?);
+        try testing.expect(t.instrs[g].ord != 0 and t.instrs[g].snap != 0);
+        try testing.expectEqual(@as(i32, 0), t.instrs[g].aux);
+        try testing.expect(t.instrs[g].op == trace_ir.IrOp.guard_gc);
+    }
+    try testing.expect(seen >= 1);
+}
+
+test "doc 89 §6.17 P3: a host call, which can collect before the first allocating op, is guarded" {
+    // Nothing in the body allocates, so without the host call the trace
+    // would have no `guard_gc` at all. (A call that does collect disturbs
+    // the native and retires the trace, §5.9, which leaves nothing to
+    // inspect; the guard is placed for the call's ability to.)
+    Log.want = 60;
+    Log.at = 0;
+    Log.expected = null;
+    try util.expectProgramTuned(
+        \\local function f(n)
+        \\  local s = 0
+        \\  for i = 1, n do s = s + hcollect(i) end
+        \\  return s
+        \\end
+        \\print(f(60))
+        \\
+    , "1830\n", .{ .trace_host_calls = true, .setup = &setup, .inspect = &inspectGcGuard });
+}
+
 test "doc 89 §6.17 P1: preflushes are not exits, and a tier-1a preflush scans no deferred stores" {
     Log.want = 200;
     Log.at = 0;

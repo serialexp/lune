@@ -199,9 +199,9 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         for (t.instrs) |ins| {
             switch (ins.op) {
                 .guard_gc, .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sencode, .sdecode, .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt, .tnext => return null,
-                // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (A
-                // precise body always carries the eager guard_gc too, so this
-                // row is belt on top of that suspender.)
+                // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (Its
+                // body carries a guard_gc too, so this row is belt on top of
+                // that suspender.)
                 .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort => return null,
                 // Doc 30: the match/scratch class bakes `heap.match_scratch`
                 // addresses (scap_int) or passes the heap to the shims
@@ -276,12 +276,12 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
                 for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
                     if (ss.ref >= idx) return null; // refs strictly precede the exit
                 }
-            } else if (trace_ir.requiresPreciseSnapshot(ins.op) and !exit_attach.isMergedInlineExit(t, idx)) {
-                // Every side-exit guard / fallible effect in such a body
-                // carries a record (finalize's rule; the entry prologue —
-                // slot_loads + the eager guard_gc — contains none of them),
-                // but a one-shot's exit merged to its entry (doc 89 §6.17
-                // P2: a branch guard no effect precedes).
+            } else if (trace_ir.isExitSiteOp(ins.op) and !exit_attach.isMergedInlineExit(t, idx)) {
+                // Every exit site in such a body (a side-exit guard, a
+                // fallible effect, the lazy `guard_gc`) carries a record
+                // (finalize's rule; the entry prologue's slot_loads are not
+                // exit sites), but a one-shot's exit merged to its entry
+                // (doc 89 §6.17 P2: a branch guard no effect precedes).
                 return null;
             }
         }
@@ -3243,13 +3243,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), @intCast(ei));
             // Doc 45 D6: an `inline_effects` page's exits never open a patch
             // window and never take the linked loop-done branch (codex
-            // points 6/7): each is terminal. Three shapes:
-            //   snap == 0  → the eager guard_gc's iteration-entry exit: the
-            //                ordinary carried-home flush (`deopt_exit`) with
-            //                reason `.normal` is exactly its contract — the
-            //                dispatcher's `.normal` prologue path consumes
-            //                it. Stage `shared_exit` DIRECTLY (bypass
-            //                slot[ei]; such a loop is never armed).
+            // points 6/7): each is terminal. Two shapes (doc 89 §6.17 P3:
+            // the eager guard_gc, the third, is gone; an unmerged exit with
+            // no record fails the compile):
             //   merged     → a one-shot's branch guard no effect precedes
             //                (doc 89 §6.17 P2, `isMergedInlineExit`), also
             //                `snap == 0`: stage slot[ei] for a
@@ -3278,12 +3274,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     }
                     try a.jmp(deopt_exit);
                 } else if (pins.snap == 0) {
-                    std.debug.assert(pins.op == .guard_gc);
-                    if (shared_exit) |se| {
-                        try a.movRegImm64(.rax, @bitCast(@as(u64, se)));
-                        try a.movMemReg(.rdx, @offsetOf(NativeResult, "exit_target"), .rax);
-                    }
-                    try a.jmp(deopt_exit);
+                    // Doc 89 §6.17 P3: every body exit of an inline-effects
+                    // trace names a record (finalize's mandatory check) or
+                    // is merged; never trust the IR.
+                    return error.Unsupported;
                 } else {
                     // Doc 63 §5.2: only a host op exits through a coherent
                     // snapshot (finalize's placement rule; admission refuses

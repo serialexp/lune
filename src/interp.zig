@@ -7171,9 +7171,7 @@ pub const Vm = struct {
                     // handoff evidence (a later completer may extend the
                     // chain by arming THIS exit).
                     ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ owner.id, true, @tagName(row.reason), row.exit, row.cum });
-                    if (ts.head_walk_fail == null and row.exit != std.math.maxInt(u32) and
-                        (!owner.code.inline_effects or
-                        (row.exit < owner.code.instrs.len and owner.code.instrs[row.exit].op != .guard_gc)))
+                    if (ts.head_walk_fail == null and row.exit != std.math.maxInt(u32))
                         ts.head_walk_fail = .{ .trace_id = owner.id, .exit_instr = row.exit };
                     ts.noteTakenExit(owner, row.exit, seg_local, .legacy);
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
@@ -7449,10 +7447,7 @@ pub const Vm = struct {
                     // start). Never for `.yielded` (a CUT, not a failure —
                     // the last exit is armed and live, the D10 rationale) and
                     // only for a real guard exit (the scalar provenance bar).
-                    if (row.outcome == .normal and row.exit != std.math.maxInt(u32) and
-                        (!owner.code.inline_effects or
-                        (row.exit < owner.code.instrs.len and owner.code.instrs[row.exit].op != .guard_gc)))
-                    {
+                    if (row.outcome == .normal and row.exit != std.math.maxInt(u32)) {
                         ts.pending_descent_fail = .{
                             .exit = .{ .trace_id = owner.id, .exit_instr = row.exit },
                             .call_seq = self.frames[self.depth - 1].call_seq,
@@ -7754,9 +7749,7 @@ pub const Vm = struct {
         assertOneShotReplays(ct, exit_instr);
         // Doc 44 D10: a REAL guard deopt (never a prologue-fail — that says
         // nothing about the branch) records the walk-local handoff evidence.
-        if (ts.head_walk_fail == null and exit_instr != std.math.maxInt(u32) and
-            (!ct.code.inline_effects or
-            (exit_instr < ct.code.instrs.len and ct.code.instrs[exit_instr].op != .guard_gc)))
+        if (ts.head_walk_fail == null and exit_instr != std.math.maxInt(u32))
             ts.head_walk_fail = .{ .trace_id = ct.id, .exit_instr = exit_instr };
         // `noteTakenExit`'s first test, here: an entry refusal names no
         // exit (`maxInt`), so count it through the one-shot prologue-fail route
@@ -8933,9 +8926,7 @@ pub const Vm = struct {
             // handoff evidence (native-only, matching Part S — evidence
             // from a tier-1a run would memo-reject on the uncompiled
             // parent; prologue-fail carries no branch information).
-            if (self.trace.head_walk_fail == null and ran_native and result.exit_instr != std.math.maxInt(u32) and
-                (!final.code.inline_effects or
-                (result.exit_instr < final.code.instrs.len and final.code.instrs[result.exit_instr].op != .guard_gc)))
+            if (self.trace.head_walk_fail == null and ran_native and result.exit_instr != std.math.maxInt(u32))
                 self.trace.head_walk_fail = .{ .trace_id = final.id, .exit_instr = result.exit_instr };
             // Doc 44 D8: head guard fails DO accrue hot-exit hotness now —
             // `noteTakenExit`'s head route raises the sibling want without
@@ -8960,8 +8951,8 @@ pub const Vm = struct {
         }
         // Doc 45 D6: a PRECISE loop trace's remaining `.normal` exits are
         // PROLOGUE failures (`IrInstr.snap == 0` — the per-iteration
-        // `slot_load`s and eager `guard_gc` re-execute each pass on the
-        // dupe path, so a fail here is iteration-entry coherent: regs
+        // `slot_load`s re-execute each pass on the dupe path, so a fail
+        // here is iteration-entry coherent: regs
         // untouched since the last φ flush). The ordinary ENTRY contract
         // applies, minus everything D6 suppresses for precise pages — no
         // side-trace wants (`noteTakenExit` below is skipped), no
@@ -8974,14 +8965,14 @@ pub const Vm = struct {
         if (ct.code.inline_effects) {
             std.debug.assert(final == ct);
             if (ran_native) {
-                // Doc 45 D6: a NATIVE precise page's remaining exits are
-                // the eager guard_gc's snap==0 exit (`.normal` through
-                // the ordinary carried-home flush — iteration-entry
-                // coherent, exactly this arm's contract, even after
-                // completed iterations) and the hoisted-guard
-                // `.prologue_fail` (pre-entry, regs untouched). Single
-                // terminal non-yielded row, no silent/frame motion.
-                std.debug.assert(result.exit_reason == .normal or result.exit_reason == .prologue_fail);
+                // Doc 45 D6: a NATIVE precise page's remaining exit is
+                // the hoisted-guard `.prologue_fail` (pre-entry, regs
+                // untouched): every body exit names a record (doc 89
+                // §6.17 P3 made the `guard_gc` lazy, so its snap==0
+                // `.normal` exit is gone, and lowering refuses any other
+                // unmerged exit without one). Single terminal
+                // non-yielded row, no silent/frame motion.
+                std.debug.assert(result.exit_reason == .prologue_fail);
                 std.debug.assert(result.ledger_len == 1);
                 std.debug.assert(result.silent_active == 0);
                 std.debug.assert(result.pushed_frames == 0 and result.popped_frames == 0);

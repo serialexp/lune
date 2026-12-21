@@ -2029,8 +2029,8 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
         // `body_start == 0`), so EVERY instruction, the prologue
         // `slot_load`s included, re-executes each iteration, and
         // finalize's `refsDefinedAt` proved each captured ref sits before
-        // its record's use site. Its exits with no record (the eager
-        // `guard_gc`, a one-shot's merged pre-effect branch guard) are
+        // its record's use site. Its exits with no record (a prologue
+        // entry load, a one-shot's merged pre-effect branch guard) are
         // entry coherent and stay `.normal`.
         const gi = out.exit_instr;
         const ins = t.instrs[gi];
@@ -2045,8 +2045,9 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     std.debug.assert(ins.snap <= t.exit_snapshots.len); // finalize-validated
                     if (std.debug.runtime_safety and t.inline_effects) {
                         // Every op that can exit here is one finalize
-                        // demands a record for.
-                        std.debug.assert(trace_ir.requiresPreciseSnapshot(ins.op));
+                        // demands a record for (doc 89 §6.17 P3: the
+                        // lazy `guard_gc` among them).
+                        std.debug.assert(trace_ir.isExitSiteOp(ins.op));
                         // Doc 63 §5.2: a coherent record (a host op's, by
                         // finalize's placement rule) has no vector: the
                         // slab is already the truth.

@@ -1201,7 +1201,8 @@ test "doc 89 §6.17 P2: a one-shot inline-effects trace merges its pre-effect en
         try testing.expect(!attach.isMergedInlineExit(&c, E_BRANCH));
     }
     {
-        // The eager `guard_gc` has no record and no ordinal: not merged.
+        // An exit with no record and no ordinal (a prologue entry load's
+        // shape): not merged.
         var f: Fixture = .{};
         f.init();
         var c = inlineOneShotCode(&f);

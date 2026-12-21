@@ -1166,13 +1166,13 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // to two loads of the baked heap counters + the gc_stress byte test.
             // `compileImpl` guaranteed `heap != null` for any trace containing it.
             .guard_gc => {
-                // Bound A is stamped positive by finalize — except a PRECISE
-                // body's eager guard_gc, which keeps aux == 0 when the body
-                // allocates nothing (doc 45 D4). Lower it with A = 0 rather
+                // Bound A is stamped positive by finalize — except a guard
+                // a host call created (doc 89 §6.17 P3), which keeps aux == 0
+                // when the body allocates nothing. Lower it with A = 0 rather
                 // than bail: the gc_stress arm must still exit identically to
                 // tier-1a, so it cannot be elided.
                 if (ins.aux < 0) return false;
-                if (ins.aux == 0 and !t.inline_effects) return false;
+                if (ins.aux == 0 and t.host_sites.len == 0) return false;
                 kinds[i] = .none;
             },
             // Doc 45 D6: precise-only table allocation — materializes the

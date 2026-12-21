@@ -8775,20 +8775,19 @@ test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a s
         try testing.expect(snap.resume_pc < chunk.proto.code.len);
     }
 
+    // Doc 89 §6.17 P3: a precise trace with no allocation and no host site
+    // has no `guard_gc` (the lazy guard every recording takes).
+    try testing.expectEqual(@as(usize, 0), t.code.host_sites.len);
+    try testing.expectEqual(@as(u32, 0), t.code.alloc_bound);
+    for (t.code.instrs) |ins| try testing.expect(ins.op != .guard_gc);
     // Every potentially-failing BODY op carries a nonzero snap; the entry
-    // prologue (slot_loads + the eager guard_gc) carries snap == 0. Locate the
-    // guard_gc: everything at/before it is prologue, everything after is body.
-    var gc_idx: ?usize = null;
-    for (t.code.instrs, 0..) |ins, i| {
-        if (ins.op == .guard_gc) gc_idx = i;
-    }
-    try testing.expect(gc_idx != null);
-    try testing.expectEqual(@as(i32, 0), t.code.instrs[gc_idx.?].aux); // nonallocating body: aux==0 legal
-    for (t.code.instrs[0 .. gc_idx.? + 1]) |ins| {
-        try testing.expectEqual(@as(trace_ir.SnapIdx, 0), ins.snap); // prologue = entry replay
-    }
+    // prologue (the slot_loads, no ordinal) carries snap == 0.
     var body_guard_snaps: usize = 0;
-    for (t.code.instrs[gc_idx.? + 1 ..], gc_idx.? + 1..) |ins, i| {
+    for (t.code.instrs, 0..) |ins, i| {
+        if (ins.ord == 0) {
+            try testing.expectEqual(@as(trace_ir.SnapIdx, 0), ins.snap); // prologue = entry replay
+            continue;
+        }
         if (trace_ir.isSideExitGuardOp(ins.op)) {
             try testing.expect(ins.snap != 0);
             // The captured refs are all defined before this use site.
@@ -9067,7 +9066,7 @@ test "executor (tnew, doc 45 D3): a pure construction loop commits precise, exec
     try testing.expectEqual(truth_obj_count, vm.heap.object_count);
 
     // A precise trace committed carrying the construction: exactly one
-    // `tnew`, routed through `emitAlloc` — the eager `guard_gc`'s stamped
+    // `tnew`, routed through `emitAlloc` — the lazy `guard_gc`'s stamped
     // bound is exactly 1 — and every fallible body op snapshot-stamped.
     var money: ?*const trace.Trace = null;
     for (vm.trace.registry.cache.items) |ct| {
@@ -11309,8 +11308,8 @@ const P1Precise = struct {
             .record_only => try testing.expect(try count(vm) >= 1),
             .record_execute_noopt, .record_execute, .record_execute_native => {
                 try testing.expect(try count(vm) >= 1);
-                // Under GC stress the eager `guard_gc` ends every entry
-                // before the body's own exits are reached.
+                // Under GC stress an allocating body's `guard_gc` ends
+                // every entry before its later exits are reached.
                 if (vm.heap.gc_stress) return;
                 try testing.expect(vm.trace.precise_resumes >= 1);
                 if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux)

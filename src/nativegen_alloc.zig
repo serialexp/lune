@@ -3354,7 +3354,7 @@ pub const BodyCallout = enum {
     sgm_setpos,
     /// `table_runtime.tnew` (doc 45 D6): the precise-only table allocation.
     /// **may_allocate = true** (exactly ONE `Heap.newTable` link per call —
-    /// budgeted by the eager `guard_gc`), **may_collect = false** (allocation
+    /// budgeted by the body's `guard_gc`), **may_collect = false** (allocation
     /// never collects in place; the single collect site stays tier-0's
     /// dispatch prologue, and the heap is non-moving). Failure is NOT a
     /// side-exit deopt: the emitter routes a non-`.ok` Status through the

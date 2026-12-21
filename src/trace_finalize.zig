@@ -136,11 +136,12 @@ pub fn phiWritebackKept(rec: anytype, slot: u16, live: ?[]const u64) bool {
 /// allocation failures are fail-soft. Program/constant lifetimes follow TraceCode.
 pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !RecordingCandidate {
     if (rec.guard_gc_ref) |gr| {
-        // Doc 45 D4: a PRECISE recording emits `guard_gc` eagerly after its
-        // entry-load prologue, so `aux == 0` is legal for a nonallocating
-        // body (it still enforces `!gc_stress` and the due-GC check). Every
-        // other recording only creates the guard lazily at its first `.alloc`.
-        if (!rec.precise) std.debug.assert(rec.alloc_count > 0);
+        // Doc 24 D4 / doc 89 §6.17 P3: every recording creates the guard
+        // lazily, at its first `.alloc` or (doc 63) before its first host
+        // call. `aux == 0` is then legal only with a host site: the call can
+        // allocate or collect, and the guard still enforces `!gc_stress` and
+        // the due-GC check before it.
+        std.debug.assert(rec.alloc_count > 0 or rec.host_sites.items.len > 0);
         rec.instrs.items[@intCast(gr)].aux = @intCast(rec.alloc_count);
     }
     // Doc 63 §5.6: `guard_host_epoch`'s `aux` holds the allocation count at its
@@ -481,7 +482,6 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         // future recording path can't silently violate them.
         std.debug.assert(rec.link_target == null);
         std.debug.assert(rec.peel == null);
-        if (rec.guard_gc_ref == null) return error.InvalidSnapshotMetadata;
         if (rec.host_sites.items.len != 0) sites_owned = try gpa.dupe(ir.HostCallSite, rec.host_sites.items);
     }
 
@@ -529,9 +529,8 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         for (fields.instrs) |*ins| ins.snap = 0;
     }
     // Doc 89 §6.17: a precise trace's records are correctness metadata. Every
-    // exit site of its body (an ordinal: the prologue, entry loads and the
-    // eager `guard_gc`, has none and fails pre-body with entry-replay
-    // semantics) names a valid record — the side-exit guards, the fallible
+    // exit site of its body (an ordinal: the prologue's entry loads have none
+    // and fail pre-body with entry-replay semantics) names a valid record — the side-exit guards, the fallible
     // helpers and the fallible effect ops alike: an OOM at a record-less
     // `tnew` or string helper would have nowhere to raise. And the host
     // runs keep their placement rule (doc 63 §5.2).
@@ -597,8 +596,10 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         // replay would run its effects again. A shape that cannot commit
         // failed the candidate above (a recording abort), with
         // `validateSparse` and the mandatory-record check. The own-effect
-        // rule does not run for it (P3).
+        // rule does not run for it yet (P3's third change); its `guard_gc`
+        // obeys it already (`assertGcGuardFirst`).
         std.debug.assert(trace_exit_attach.commitShapeOk(&code));
+        if (std.debug.runtime_safety) assertGcGuardFirst(&code);
         _ = trace_exit_attach.mergeInlineEntryExits(&code);
     }
     // First: every classifier below asks it per guard.
@@ -702,6 +703,19 @@ fn assertGuardsFirst(code: *const TraceCode) void {
     if (code.endsInTerminal()) return;
     for (code.instrs, 0..) |ins, gi| {
         if (!ir.isExitSiteOp(ins.op) or ins.ord == 0) continue;
+        std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
+    }
+}
+
+/// Doc 89 §6.17 P3 (D8's proof): the lazy `guard_gc` of a trace with inline
+/// effects precedes every effect of its own bytecode, so its record resumes
+/// that bytecode with nothing of it done. It is emitted before the
+/// bytecode's first allocating op or host call (`ensureAllocGuard`), and no
+/// bytecode the recorder traces precisely stores before either.
+fn assertGcGuardFirst(code: *const TraceCode) void {
+    for (code.instrs, 0..) |ins, gi| {
+        if (ins.op != .guard_gc) continue;
+        std.debug.assert(ins.ord != 0 and ins.snap != 0);
         std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
     }
 }
