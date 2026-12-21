@@ -3131,19 +3131,13 @@ pub const RecordingSession = struct {
             .branch_true, .branch_false => {
                 const on_true = fr.finish == .branch_true;
                 const pc = fr.call_pc + 1;
-                if (self.inline_depth == 0) {
-                    // The anchor frame: its instruction gives the branch.
-                    const proto = self.anchor.proto;
-                    const cb = bytecode.condBranchOf(proto.code[fr.call_pc], fr.call_pc).?;
-                    std.debug.assert(cb.on_true == on_true);
-                    self.exitBoundary(proto, pc) catch return self.abort(.alloc);
-                    try self.branchOn(t, v.isTruthy(), cb, proto, pc);
-                } else {
-                    // An inlined frame takes no boundary snapshot (its
-                    // exits are coarse) and is never the anchor loop's
-                    // exit, so the guard needs only the polarity.
-                    try self.branchGuard(t, v.isTruthy(), .{ .cond = .compare, .on_true = on_true, .target = -1 });
-                }
+                // recReturn popped the handler. Its ret boundary cannot
+                // carry a successor pc belonging to the caller's branch.
+                const proto = if (self.inline_depth == 0) self.anchor.proto else self.frame_images[self.inline_depth - 1].proto.?;
+                const cb = bytecode.condBranchOf(proto.code[fr.call_pc], fr.call_pc).?;
+                std.debug.assert(cb.on_true == on_true);
+                try self.exitBoundary(proto, pc);
+                try self.branchOn(t, v.isTruthy(), cb, proto, pc);
             },
         }
     }

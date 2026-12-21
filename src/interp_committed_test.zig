@@ -4961,3 +4961,17 @@ test "F1: a branch in a nested callee resumes both frames past a sunk store" {
         \\print(s, t[1])
     , "7800\t700\n", .{ .committed_exits = true, .inspect = expectNestedFrameRestore });
 }
+test "F1: an inlined comparison resumes the caller, not the metamethod's ret" {
+    try expectProgramTuned(
+        \\local M = {}
+        \\M.__lt = function(x, y) return x.v < y.v end
+        \\local function f(a, b) if a < b then return 1 end return 2 end
+        \\local a, b = setmetatable({v=0}, M), setmetatable({v=5}, M)
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  a.v = i % 50
+        \\  s = s + f(a, b)
+        \\end
+        \\print(s)
+    , "570\n", .{ .committed_exits = true, .inspect = expectNativeRestored });
+}
