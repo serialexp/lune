@@ -17,7 +17,6 @@ const arith = @import("arith.zig");
 const gc = @import("gc.zig");
 const object = @import("object.zig");
 const jitdbg = @import("jitdbg.zig");
-const native_act = @import("native_act.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
 const Instr = bytecode.Instr;
@@ -555,10 +554,6 @@ pub const InlineFrame = struct {
     /// A `__tostring` handler's frame (doc 82 `recTostrHandler`): its return
     /// is converted as `tostringAnswer` does, before it lands in `ret_dest`.
     tostr_answer: bool = false,
-    /// True when this `tostr_answer` frame was entered via `tostring()`'s
-    /// `.tostring` native activation (so `.native_act` at pc 0 and pc 2 are
-    /// transparent bookkeeping steps around the inlined `__tostring` body).
-    from_tostring_act: bool = false,
     /// The ref of the closure running in this frame, which the callee's
     /// upvalue reads go through (doc 77 §6.1: explicit, not derived from
     /// `ret_dest`, which names the destination register). A `.call` sets it
@@ -1128,7 +1123,6 @@ pub const RecordingSession = struct {
     /// Number of inlined calls currently open (frame-stack depth). 0 at the anchor
     /// frame; a `.call` beyond `MAX_INLINE_DEPTH` aborts `.too_deep`.
     inline_depth: u8 = 0,
-    pending_tostring_act_done: u8 = 0,
     /// Doc 27: frame-relative one-past-the-end of the values the immediately-
     /// preceding recorded instruction produced under `c == all_results` — the
     /// recorder's shadow of tier-0's `reg_top`/`reg_top_pending` handshake.
@@ -2124,16 +2118,6 @@ pub const RecordingSession = struct {
             .tostr => try self.recTostr(instr, regs, proto),
             .interp => try self.recInterp(instr, regs),
             .concat => try self.recConcat(instr, regs, proto),
-            .native_act => {
-                if (instr.b == @intFromEnum(native_act.Kind.tostring)) {
-                    if (pc == 1 and self.inline_depth > 0 and self.frames[self.inline_depth - 1].from_tostring_act) return;
-                    if (pc == 3 and self.pending_tostring_act_done > 0) {
-                        self.pending_tostring_act_done -= 1;
-                        return;
-                    }
-                }
-                self.abort(.nyi_opcode);
-            },
 
             // closures, concat, for_prep, len, …: each pulls in heap-effect
             // / cross-frame / invalidation machinery that is later work. Abort
@@ -2187,7 +2171,7 @@ pub const RecordingSession = struct {
             const seed: Ref = if (i == 0 and cp.num_params > 0) tref else try self.konst(Value.nil());
             self.defineSlotAbs(callee_base_off + i, seed);
         }
-        try self.emitRoomGuard(callee_base_off, cp.num_registers, false);
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = instr.a,
@@ -2415,22 +2399,12 @@ pub const RecordingSession = struct {
     /// popped) and the window's end above the entry base (a glue recording's
     /// `base_off` origin sits `glue_reserved_shift` below it). Emitted after
     /// the callee pin and before the push, so its exit, at the call
-    /// bytecode, precedes every effect of the call.
-    ///
-    /// `via_act` says this push is a `__tostring` handler entered through
-    /// `tostring()`'s `.tostring` native activation. Tier 0 pushes that
-    /// activation's frame first, at the caller's window end, and the
-    /// handler above it (`native_act.callReg`, `enterCallee`); the trace
-    /// pushes neither and places the handler at the window end. So each
-    /// such activation, this push's and every one already under an inlined
-    /// frame (`from_tostring_act`), adds a frame and its window to what
-    /// tier 0 holds.
-    fn emitRoomGuard(self: *RecordingSession, callee_base_off: u32, nreg: u32, via_act: bool) !void {
-        var acts: i64 = @intFromBool(via_act);
-        for (self.frames[0..self.inline_depth]) |fr| acts += @intFromBool(fr.from_tostring_act);
-        const act_nreg: i64 = native_act.protoOf(.tostring).num_registers;
-        const frames: i64 = @as(i64, self.inline_depth) + 1 + acts - @as(i64, self.glue_pops_used);
-        const end: i64 = @as(i64, callee_base_off) + nreg + acts * act_nreg - @as(i64, self.glue_reserved_shift);
+    /// bytecode, precedes every effect of the call. Every inlined push is
+    /// one tier-0 frame: no native activation is ever inlined (`tostring()`
+    /// with a Lua `__tostring` aborts, `recBTostring`).
+    fn emitRoomGuard(self: *RecordingSession, callee_base_off: u32, nreg: u32) !void {
+        const frames: i64 = @as(i64, self.inline_depth) + 1 - @as(i64, self.glue_pops_used);
+        const end: i64 = @as(i64, callee_base_off) + nreg - @as(i64, self.glue_reserved_shift);
         const aux: trace_ir.RoomAux = .{
             .frames = @intCast(@max(frames, 0)),
             .extent = @intCast(@max(end, 0)),
@@ -3442,16 +3416,14 @@ pub const RecordingSession = struct {
     /// coarse (§7): tier 0 re-runs the whole iteration and calls the
     /// handler once.
     fn recMetaCall(self: *RecordingSession, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish) !void {
-        return self.recMetaCallAt(frame_proto.num_registers, false, frame_proto, rtab, mt, name, args, ret_dest, ret_count, od, finish);
+        return self.recMetaCallAt(frame_proto.num_registers, frame_proto, rtab, mt, name, args, ret_dest, ret_count, od, finish);
     }
 
     /// `recMetaCall` with the handler's window `callee_off` registers above
     /// the calling frame's base, where tier 0 puts it: the window end for a
     /// `.finish_op` frame (`pushMetaFrame`), and above the argument span
     /// when a `__call`'s span reaches past it (`enterCallee`, doc 61 P1).
-    /// `via_act`: the handler is `tostring()`'s, which tier 0 calls from the
-    /// `.tostring` activation's frame (`emitRoomGuard`).
-    fn recMetaCallAt(self: *RecordingSession, callee_off: u32, via_act: bool, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish) !void {
+    fn recMetaCallAt(self: *RecordingSession, callee_off: u32, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish) !void {
         std.debug.assert(callee_off >= frame_proto.num_registers);
         if (self.pending_link_close != null or self.precise) return self.abort(.nyi_opcode);
         const key_ref = (try self.foldInternedStr(name)) orelse return self.abort(.has_metatable);
@@ -3470,7 +3442,7 @@ pub const RecordingSession = struct {
             const seed: Ref = if (i < cp.num_params and i < args.len) args[i] else try self.konst(Value.nil());
             self.defineSlotAbs(callee_base_off + i, seed);
         }
-        try self.emitRoomGuard(callee_base_off, cp.num_registers, via_act);
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = ret_dest,
@@ -5250,9 +5222,6 @@ pub const RecordingSession = struct {
                 try self.recTostrAnswer(instr, regs);
                 if (!self.active) return;
             }
-            if (fr.from_tostring_act) {
-                self.pending_tostring_act_done += 1;
-            }
             if (fr.finish != .result) {
                 // Doc 77 §6.3: a compare handler, or a fused read's or
                 // store's first lookup. Its first result is read in its own
@@ -6899,7 +6868,7 @@ pub const RecordingSession = struct {
         // (3) push the recorder frame and descend into the callee window. Record the
         // inline call edge (A-i.2): `proto` is the caller here, and `cur_pc` is the
         // `.call`'s post-increment PC, so the source `.call` opcode is at `cur_pc − 1`.
-        try self.emitRoomGuard(callee_base_off, cp.num_registers, false);
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = instr.a,
@@ -6965,7 +6934,7 @@ pub const RecordingSession = struct {
         k = 0;
         while (k <= nargs and a + 1 + k < proto.num_registers) : (k += 1) self.setReg(@intCast(a + 1 + k), args[k]);
         const depth = self.inline_depth;
-        try self.recMetaCallAt(@max(proto.num_registers, span_end), false, proto, obj, mt, "__call", args, instr.a, instr.c, .a, .result);
+        try self.recMetaCallAt(@max(proto.num_registers, span_end), proto, obj, mt, "__call", args, instr.a, instr.c, .a, .result);
         if (self.inline_depth == depth) return;
         // And the handler in `R[a]`, which its results overwrite.
         const fr = self.frames[depth];
@@ -7148,7 +7117,7 @@ pub const RecordingSession = struct {
         switch (rb) {
             .sqrt => try self.recPureSqrt(eff, regs),
             .type => try self.recBType(eff, regs),
-            .tostring => try self.recBTostring(eff, regs, proto, was_dynamic_c),
+            .tostring => try self.recBTostring(eff, regs, was_dynamic_c),
             .tonumber => try self.recBTonumber(eff, regs),
             .select => try self.recBSelect(eff),
             .rawequal => try self.recBRawequal(eff, regs),
@@ -7372,7 +7341,7 @@ pub const RecordingSession = struct {
     /// body's `guard_gc` budget guard). The `__tostring` impossibility argument
     /// is the same (the guard proves non-heap). Everything else (observed
     /// strings/bools/nil/heap) stays a tier-0 barrier.
-    pub fn recBTostring(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, was_dynamic_c: bool) !void {
+    pub fn recBTostring(self: *RecordingSession, instr: Instr, regs: RegWindow, was_dynamic_c: bool) !void {
         if (instr.b != 1) return self.abort(.cross_frame);
         if (instr.c != 1) return self.abort(.cross_frame);
         const arg_slot: u16 = @intCast(@as(usize, instr.a) + 1);
@@ -7417,16 +7386,14 @@ pub const RecordingSession = struct {
         }
         if (isTableValue(argv)) {
             if (was_dynamic_c) return self.abort(.cross_frame);
-            try self.guardBuiltinCallee(instr.a, .tostring);
-            if (try self.metaReceiver(arg_ref, argv, "__tostring", .a1, instr.a)) |mt| {
-                const args = [_]Ref{arg_ref};
-                try self.recMetaCallAt(proto.num_registers, true, proto, arg_ref, mt, "__tostring", &args, instr.a, 1, .a1, .result);
-                if (self.active) {
-                    self.frames[self.inline_depth - 1].tostr_answer = true;
-                    self.frames[self.inline_depth - 1].from_tostring_act = true;
-                }
-                return;
-            }
+            // A Lua `__tostring` runs from the `.tostring` native activation,
+            // whose fresh closure takes an object id (`enterActivation`). An
+            // ordinary trace cannot mint it (an entry-replay exit after it
+            // would mint it again) and a precise one does not inline the
+            // handler (doc 89 Phase 9), so the call stays tier 0's, as
+            // `table.sort`'s comparator does. Inlining the handler without
+            // the closure shifted every later object id (review round 28).
+            if (try self.metaReceiver(arg_ref, argv, "__tostring", .a1, instr.a)) |_| return self.abort(.host_barrier);
             if (!self.active) return;
         }
         return self.abort(.bad_type);
@@ -9516,7 +9483,7 @@ pub const RecordingSession = struct {
             instr.c - 1
         else
             0;
-        try self.emitRoomGuard(callee_base_off, cp.num_registers, false);
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = ret_dest,
@@ -11527,7 +11494,6 @@ pub const RecordingSession = struct {
         self.clearPendingLinkClose(.reset);
         self.no_link_peel = false; // doc 47 A: `startRecording` seeds the anchor memo after reset
         self.inline_depth = 0;
-        self.pending_tostring_act_done = 0;
         if (self.peel) |p| gpa.free(p.slots);
         self.peel = null;
         self.unroll_used = 0;

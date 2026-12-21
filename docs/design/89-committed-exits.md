@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0, P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve) and P2 (one mode: a precise recording is a committed trace with `inline_effects`; round 24 closed, both reviewers approve), and P3 (the lazy `guard_gc`, no forced loads, one own-effect rule; round 27 closed, both reviewers approve), the merge lift deferred on its census, and Phase 9's capacity check at an inlined call (`guard_room`); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-21 (Phase 9's first slice landed: `guard_room`, the capacity check at an inlined call, fixing an inlined call that passed tier 0's depth and slab walls (older than this doc); before that, the merge lift measured and deferred: an effect loop resumes from a pre-effect exit at most 146 times a run on the board; before that, §6.17 P3 change 3 landed and round 27 closed, both reviewers approve: one own-effect rule, `post` records and raise-only exits outside it, a precise breach aborts, board geomean +0.037% with every structural column identical; before that, P3 change 2 landed and round 26 closed, both reviewers approve: a precise recording loads slots lazily, board geomean -0.054%, trace counts unchanged; before that, P3 change 1 landed and round 25 closed, both reviewers approve after three confirmations: a precise recording takes the lazy `guard_gc`, a host call guards before its `guard_native`, the four `head_walk_fail` qualifiers are gone, board geomean -0.101%; before that, §6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
+Last updated: 2026-12-21 (round 28 closed on Phase 9's capacity check; `tostring()` with a Lua `__tostring` is a host barrier, fixing an object-id divergence older than this doc (tostring_meta at tier-0 speed until precise traces inline); before that, Phase 9's first slice landed: `guard_room`, the capacity check at an inlined call, fixing an inlined call that passed tier 0's depth and slab walls (older than this doc); before that, the merge lift measured and deferred: an effect loop resumes from a pre-effect exit at most 146 times a run on the board; before that, §6.17 P3 change 3 landed and round 27 closed, both reviewers approve: one own-effect rule, `post` records and raise-only exits outside it, a precise breach aborts, board geomean +0.037% with every structural column identical; before that, P3 change 2 landed and round 26 closed, both reviewers approve: a precise recording loads slots lazily, board geomean -0.054%, trace counts unchanged; before that, P3 change 1 landed and round 25 closed, both reviewers approve after three confirmations: a precise recording takes the lazy `guard_gc`, a host call guards before its `guard_native`, the four `head_walk_fail` qualifiers are gone, board geomean -0.101%; before that, §6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
 
 ## Implementation status
 
@@ -1590,7 +1590,18 @@ its old contract, so no trace ever mixes the two.
     removed from either tier. Board board-r48.tsv vs board-r47.tsv:
     instruction geomean -0.231%. The worst rows are loop_ring_16
     +0.84%, euler14-bit and tostring_meta +0.58% (the hoisted guard
-    and the per-episode room computation).
+    and the per-episode room computation). Round 28 (§12) added tests
+    per push site and found an older id divergence on the inlined
+    `tostring()` handler, fixed by making that call a host barrier
+    (test: "tostring() of a table with a Lua __tostring keeps tier 0's
+    object ids").
+  - [ ] **`tostring()` with a Lua `__tostring` inlines again.** A host
+    barrier since round 28 (Bart, 2026-12-21): tostring_meta runs at
+    tier-0 speed, +16,348% instructions against its native trace. It
+    returns when a precise trace can inline the handler and mint the
+    `.tostring` activation's closure in the trace (this phase's frames
+    in precise traces), or if tier 0 stops making a closure per
+    activation (declined for now, 2026-12-21).
 - [ ] **Phase 10 — inline stores and `lj_opt_mem`.** §7.
 - [ ] **Phase 11 — delete entry replay.** `entry_replay` and `precise`
   leave `DeoptMode` (the enum goes; `precise` left in §6.17 P2), `deopt_exit` goes, the switch goes,
@@ -2169,6 +2180,13 @@ callee pin and before the push.
   inside such a handler counts it too. The interpolation path
   (`recTostrHandler`) calls the handler directly, as tier 0's `tostr`
   does.
+
+  Follow-up (round 28's confirmation, Bart, 2026-12-21): the inlined
+  `tostring()` handler is gone, and the accounting above with it. The
+  activation's closure takes an object id that the trace never minted,
+  so ids diverged from tier 0 (older than this doc). `recBTostring` now
+  aborts `.host_barrier` at a Lua `__tostring`, and every inlined push
+  is one tier-0 frame again.
 
 One decision was made in place of the text above: the check is one
 hoisted guard per push rather than an ordinary exit at the call
@@ -6227,3 +6245,35 @@ own record is `post` attach from its boundary record, so keying
 mutations caught). Declined: `tier0Parks` matching any tier-0 failure
 at the pc rather than the same allocation (the two tiers' allocation
 schedules differ for a table store, `sweepOom`'s note). Round closed.
+
+### Round 28 — Phase 9's capacity check (2a89670)
+
+Codex: APPROVE. Claude: CHANGES REQUESTED, one Medium and two Lows.
+Taken:
+- `tostring(t)` with a Lua `__tostring` counted one frame where tier 0
+  holds two (the `.tostring` activation's, then the handler's), and the
+  handler's window sat four slots low (Claude, Medium, with a repro):
+  fixed in 696813c by counting the activation under every handler frame
+  entered that way.
+- The tests reached only `recCall`'s push (Claude, Low): 696813c added
+  the other sites.
+- `guard_room`'s doc comment called a hoisted failure an exit at the call
+  bytecode (Claude, Low): reworded.
+
+Confirmation (696813c). Codex: CHANGES REQUESTED, one item. Claude:
+APPROVE, one Low, plus an older High outside the commit. Taken:
+- The `__index`, `__call` and `pcall` fixtures each made a nested call,
+  whose guard could stand in for a missing guard at the site itself
+  (Codex): each callee makes no call now, and dropping the guard at the
+  metamethod or protected-call site fails its fixture (e193df7).
+- A call nested inside a `tostring()` handler had no slot-window test
+  (Claude, Low): added in e193df7, then removed with the inlining below.
+- Older than doc 89 (0f8257b): the inlined `tostring()` handler minted
+  no closure where tier 0's activation mints one, so every later object
+  id shifted on both traced tiers (Claude, High, with a repro). Bart
+  chose (2026-12-21) to stop inlining it over dropping tier 0's
+  per-activation closure: `recBTostring` aborts `.host_barrier` at a Lua
+  `__tostring`, as `table.sort`'s comparator does, and round 28's
+  activation accounting and the recorder's `from_tostring_act` path are
+  gone. Cost: tostring_meta runs at tier-0 speed (board-r50 vs r49:
+  +16,348% instructions on that row, no other trace row moved).

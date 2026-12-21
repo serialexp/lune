@@ -10876,13 +10876,15 @@ test "concat records sconcat and __concat natively (including string_metatable s
     }.inspect });
 }
 
-test "tostring (__tostring + string) and setmetatable (tsetmt) compile natively" {
+test "tostring (string) and setmetatable (tsetmt) compile natively" {
+    // `tostring` of a table with a Lua `__tostring` is a host barrier (its
+    // activation's closure takes an object id; "tostring() of a table with a
+    // Lua __tostring keeps tier 0's object ids"), so only the string case is
+    // here.
     try util.expectProgramTuned(
-        \\local M = { __tostring = function(o) return o.s end }
-        \\local obj = setmetatable({ s = "ok" }, M)
         \\local acc = 0
         \\for i = 1, 80 do
-        \\  acc = acc + #tostring(obj) + #tostring("hi")
+        \\  acc = acc + #tostring("hi")
         \\end
         \\local MT1 = { k = 3 }
         \\local MT2 = { k = 5 }
@@ -10896,7 +10898,7 @@ test "tostring (__tostring + string) and setmetatable (tsetmt) compile natively"
         \\  acc = acc + t.v + a + b + (c == nil and 1 or 0)
         \\end
         \\print(acc)
-    , "4280\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
+    , "4120\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
         fn inspect(vm: *Vm, mode: util.TraceMode) !void {
             var tsetmts: usize = 0;
             var native_bodies: usize = 0;
@@ -12090,83 +12092,45 @@ test "an inlined call past the register slab's end raises tier 0's stack overflo
         "65501\tfalse\terr\n65502\tfalse\terr\n65503\tfalse\terr\n65504\tfalse\terr\n65505\tfalse\terr\n65506\tfalse\terr\n65507\tfalse\terr\n", .{});
 }
 
-test "tostring() of a table with a Lua __tostring counts tier 0's activation frame in its room" {
-    // Tier 0's `tostring` runs a `__tostring` handler from the `.tostring`
-    // native activation: two frames (the activation's, then the handler's)
-    // where the trace inlines one. Counting only the handler let both traced
-    // tiers complete at the depth where tier 0 raises (review round 28).
+test "tostring() of a table with a Lua __tostring keeps tier 0's object ids" {
+    // Tier 0 runs the handler from the `.tostring` native activation, whose
+    // fresh closure takes an object id. A trace that inlined the handler
+    // minted no closure, so every later id shifted on both traced tiers
+    // (review round 28). The call is a host barrier now. The ids are read
+    // as a difference, which does not depend on where the VM's ids start.
+    try util.expectProgramTuned(
+        \\local function id(v) return tonumber(string.match(tostring(v), "0x(%x+)"), 16) end
+        \\local obj = setmetatable({}, {__tostring = function(t) return "x" end})
+        \\local before = id({})
+        \\local s = 0
+        \\for i = 1, 2000 do s = s + #tostring(obj) end
+        \\print(s, id({}) - before)
+        \\
+    , "2000\t2003\n", .{});
+}
+
+test "an inlined template __tostring handler raises tier 0's stack overflow at the depth tier 0 does" {
+    // The interpolation path (`recTostrHandler`) calls the handler directly,
+    // one tier-0 frame (`pushMetaFrame`), and keeps inlining it.
     try util.expectProgramTuned(
         \\local obj = setmetatable({}, {__tostring = function(t) return "x" end})
         \\local function deep(n, k)
         \\  if n == 0 then
         \\    local s = 0
         \\    for i = 1, 300 do
-        \\      if i > k and i < 300 then s = s + #tostring(obj) else s = s + 1 end
+        \\      if i > k and i < 300 then s = s + #`{obj}` else s = s + 1 end
         \\    end
         \\    return s
         \\  end
         \\  return deep(n - 1, k)
         \\end
         \\print(deep(5, 0), deep(5, 0))
-        \\for n = 193, 199 do
+        \\for n = 194, 199 do
         \\  local ok, r = pcall(deep, n, 150)
         \\  print(n, ok, ok and r or "err")
         \\end
         \\
-    , "300\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
-}
-
-test "a call inlined inside a tostring() handler counts the activation under it" {
-    // `leaf`'s push sits three tier-0 frames up (activation, handler, leaf)
-    // with the trace two inline frames deep: the activation under the
-    // handler frame (`from_tostring_act`) still counts.
-    try util.expectProgramTuned(
-        \\local function leaf(x) return x + 1 end
-        \\local obj = setmetatable({}, {__tostring = function(t) if leaf(1) > 0 then return "x" end return "yy" end})
-        \\local function deep(n, k)
-        \\  if n == 0 then
-        \\    local s = 0
-        \\    for i = 1, 300 do
-        \\      if i > k and i < 300 then s = s + #tostring(obj) else s = s + 1 end
-        \\    end
-        \\    return s
-        \\  end
-        \\  return deep(n - 1, k)
-        \\end
-        \\print(deep(5, 0), deep(5, 0))
-        \\for n = 192, 199 do
-        \\  local ok, r = pcall(deep, n, 150)
-        \\  print(n, ok, ok and r or "err")
-        \\end
-        \\
-    , "300\t300\n192\ttrue\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\tfalse\terr\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
-}
-
-test "a tostring() handler's window sits above tier 0's activation window in its room" {
-    // The handler's 16 registers end the activation's window above where
-    // the trace places them; without it, the higher `n` runs complete in the
-    // trace where tier 0 runs off the slab.
-    try util.expectProgramTuned(
-        \\local obj = setmetatable({}, {__tostring = function(t)
-        \\  local a, b, c, d, e, f2, g2, h2, i2, j2, k2, l2, m2, n2, o2, p2 = 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
-        \\  return "x"
-        \\end})
-        \\local function f(o, ...)
-        \\  local s = 0
-        \\  for i = 1, 200 do
-        \\    if i > 1 and i < 200 then s = s + #tostring(o) end
-        \\  end
-        \\  return s
-        \\end
-        \\local t = {}
-        \\for i = 1, 65536 do t[i] = i end
-        \\for n = 65490, 65498 do
-        \\  local ok, v = pcall(f, obj, table.unpack(t, 1, n))
-        \\  print(n, ok, ok and v or "err")
-        \\end
-        \\
-    , "65490\ttrue\t198\n65491\ttrue\t198\n65492\ttrue\t198\n65493\ttrue\t198\n65494\ttrue\t198\n" ++
-        "65495\tfalse\terr\n65496\tfalse\terr\n65497\tfalse\terr\n65498\tfalse\terr\n", .{});
+    , "300\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\ttrue\t300\n198\tfalse\terr\n199\tfalse\terr\n", .{});
 }
 
 test "inlined __index, __call and pcall callees raise tier 0's stack overflow at the depth tier 0 does" {
@@ -12231,36 +12195,4 @@ test "inlined __index, __call and pcall callees raise tier 0's stack overflow at
         \\end
         \\
     , "300\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\ttrue\t300\n198\tfalse\terr\n199\tfalse\terr\n", .{});
-}
-
-test "a call inlined inside a tostring() handler ends its window above the activation's" {
-    // `g`'s 16 registers sit above the handler's window, which sits above
-    // the `.tostring` activation's: the activation under the handler frame
-    // (`from_tostring_act`) moves `g`'s window end too, not only the frame
-    // count (review round 28, confirmation).
-    try util.expectProgramTuned(
-        \\local function g(x)
-        \\  local a, b, c, d, e, f2, g2, h2, i2, j2, k2, l2, m2, n2, o2, p2 = x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x
-        \\  return a + 1
-        \\end
-        \\local obj = setmetatable({}, {__tostring = function(t)
-        \\  if g(1) > 0 then return "x" end
-        \\  return "yy"
-        \\end})
-        \\local function f(o, ...)
-        \\  local s = 0
-        \\  for i = 1, 200 do
-        \\    if i > 1 and i < 200 then s = s + #tostring(o) end
-        \\  end
-        \\  return s
-        \\end
-        \\local t = {}
-        \\for i = 1, 65536 do t[i] = i end
-        \\for n = 65486, 65496 do
-        \\  local ok, v = pcall(f, obj, table.unpack(t, 1, n))
-        \\  print(n, ok, ok and v or "err")
-        \\end
-        \\
-    , "65486\ttrue\t198\n65487\ttrue\t198\n65488\ttrue\t198\n65489\ttrue\t198\n65490\ttrue\t198\n" ++
-        "65491\tfalse\terr\n65492\tfalse\terr\n65493\tfalse\terr\n65494\tfalse\terr\n65495\tfalse\terr\n65496\tfalse\terr\n", .{});
 }
