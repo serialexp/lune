@@ -189,6 +189,27 @@ table — and then it goes through a design doc first. Read doc 47
 the fill-then-reuse staleness story, the convergence path, and the
 outstanding increments.
 
+### Rule Z-9: Bound review rounds. Never wait for unanimous approval.
+
+Reviewers identify risks; they do not vote on whether work may proceed.
+This rule supersedes any “repeat until both approve” instruction in a design
+or handoff, including `CURRENT_TASK.md`.
+
+- **Before implementation:** stop as soon as no Critical or High findings
+  remain, even after the first pass. Otherwise aim for two rounds, with a
+  third only for outstanding Critical or High findings. **Three is the hard
+  cap.** One pass over a revision counts as one round regardless of reviewer
+  count. Confirmations count too; a new commit, reviewer or session does not
+  reset the count for the same design.
+- **Then implement.** Turn remaining risks into concrete checks and tests.
+  Medium and Low findings never trigger another round. If a genuine blocker
+  prevents safe implementation and needs Bart's decision, bring him the
+  specific issue instead of requesting another review.
+- **After implementation:** run one review of the working change. Fix and
+  verify findings against the code and tests; do not start a confirmation
+  loop. Resolve disagreements with evidence, not another vote. The review
+  cap does not waive correctness, determinism or performance gates.
+
 ## Editors
 
 **There is never a VS Code extension.** Editor integration targets Zed
