@@ -11322,10 +11322,13 @@ const P1Precise = struct {
                 // 1a a body with no `guard_gc` (doc 89 §6.17 P3: no
                 // allocation, no host site) runs under stress to its own
                 // exits. Natively it does not yet: the prologue's forced
-                // loads of dead scratch registers are entry checks, and the
-                // collector scrubs dead registers to nil at every stress
-                // safepoint (`scrubDeadRegisters`), so every entry fails
-                // its prologue; P3's second change removes the loads.
+                // loads of dead scratch registers start loop-carried phis,
+                // whose tags the native entry checks (`boundary.entryTag`,
+                // `emitEntryChecks`), and the collector scrubs dead
+                // registers to nil at every stress safepoint
+                // (`scrubDeadRegisters`), so every entry fails its
+                // prologue; tier 1a has no such check. P3's second change
+                // removes the loads.
                 if (vm.heap.gc_stress and (gcGuarded(vm) or mode == .record_execute_native)) return;
                 try testing.expect(vm.trace.precise_resumes >= 1);
                 if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux)

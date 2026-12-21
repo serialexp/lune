@@ -645,6 +645,25 @@ test "doc 63 native admission: host runs stay on tier-1a, and only host ops take
     instrs[3].snap = 1;
     var ct = nativegen.compileInto(gpa, &arena, &stray, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
     ct.deinit();
+
+    // Doc 89 §6.17 P3: admission keeps finalize's guard-first rule too. A
+    // `tnew` ahead of its `guard_gc` (bound 1, the bytecode's record) is
+    // refused; the same two ops in the other order compile.
+    var alloc_instrs = [_]ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .slot_load, .aux = 2 },
+        .{ .op = .tnew, .ty = .heap, .snap = 1, .ord = 1 },
+        .{ .op = .guard_gc, .aux = 1, .snap = 1, .ord = 1 },
+        .{ .op = .loop },
+    };
+    var alloc_page = c.*;
+    alloc_page.instrs = &alloc_instrs;
+    alloc_page.host_sites = &.{};
+    try std.testing.expect(nativegen.compileInto(gpa, &arena, &alloc_page, 0, null, &heap) == null);
+    std.mem.swap(ir.IrInstr, &alloc_instrs[3], &alloc_instrs[4]);
+    var ct2 = nativegen.compileInto(gpa, &arena, &alloc_page, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
+    ct2.deinit();
 }
 
 test "doc 63 finalize: placement and site-ownership failures refuse the candidate" {
@@ -671,14 +690,23 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
         try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
     }
     {
-        // Doc 89 §6.17 P3: an allocation with no `guard_gc` before it (the
-        // guard replaced, a `tnew` added in the host bytecode).
+        // Doc 89 §6.17 P3: an allocation with no `guard_gc` before it, and
+        // no host site: the prologue loads, then a `tnew` in bytecode
+        // ordinal 1 with its record. Refused for the allocation alone.
         var scratch: Scratch = .{};
         defer scratch.deinit(gpa);
-        try hostScratch(gpa, &scratch, &proto);
+        try scratch.instrs.appendSlice(gpa, host_instrs[0..3]);
+        try scratch.instrs.append(gpa, .{ .op = .tnew, .ty = .heap, .snap = 1, .ord = 1 });
+        scratch.anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+        scratch.anchor_num_registers = 3;
+        scratch.precise = true;
+        scratch.alloc_count = 1;
+        scratch.snap_builder = trace_snapshot.Builder.init(gpa, .{});
+        scratch.snap_builder_init = true;
         defer scratch.snap_builder.deinit();
-        scratch.instrs.items[3] = .{ .op = .tnew, .ty = .heap, .snap = 1, .ord = 1 };
-        scratch.guard_gc_ref = null;
+        try std.testing.expectEqual(@as(ir.SnapIdx, 1), try scratch.snap_builder.addSparse(host_b, 3, &.{.{ .slot = 2, .ref = 0 }}));
+        scratch.cur_ord = 1;
+        try scratch.exit_snap_by_ord.appendSlice(gpa, &.{ 0, 1 });
         try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
     }
     {

@@ -719,7 +719,7 @@ fn allocatesOrCollects(op: ir.IrOp) bool {
 /// does. The recorder emits it before the first (`ensureAllocGuard`); a
 /// candidate that breaks it fails finalize, so its first allocation or call
 /// never runs unchecked.
-fn gcGuardFirst(instrs: []const IrInstr) bool {
+pub fn gcGuardFirst(instrs: []const IrInstr) bool {
     for (instrs) |ins| {
         if (ins.op == .guard_gc) return true;
         if (allocatesOrCollects(ins.op)) return false;

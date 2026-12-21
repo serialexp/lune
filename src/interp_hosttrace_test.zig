@@ -57,9 +57,13 @@ const Log = struct {
     var after_at_traced: ?bool = null;
     var resumes_at: u64 = 0;
     var resumes_between: ?u64 = null;
+    /// `hfill`: the instruction of the last trace exit before the call
+    /// after `at`.
+    var exit_before: u32 = std.math.maxInt(u32);
 
     fn reset() void {
         after_at_traced = null;
+        exit_before = std.math.maxInt(u32);
         resumes_at = 0;
         resumes_between = null;
         len = 0;
@@ -210,6 +214,7 @@ const Hosts = struct {
         if (x == Log.at + 1) {
             Log.after_at_traced = vm.trace.suspended_trace != null;
             Log.resumes_between = vm.trace.precise_resumes - Log.resumes_at;
+            Log.exit_before = vm.trace.last_exit_instr;
         }
         Log.note(vm, x);
         if (x == Log.at) {
@@ -834,20 +839,23 @@ test "doc 89 §6.17 P3: a host call, which can collect before the first allocati
 
 /// `inspect`, and on the legs that execute host traces the call at
 /// `Log.at` was made from the trace (natively, from machine code), exactly
-/// one record was restored before the next call, and tier 0 made that one.
-/// The only record exits before the next call's own boundary are its
-/// `guard_gc` and `guard_native` (S_B, resuming at the call): the epoch and
-/// result exits of the call at `Log.at` resume past it, and the back-edge
-/// would carry the trace into the next call. `guard_native` fails only for
-/// another callee.
+/// one record was restored before the next call, tier 0 made that one,
+/// and the exit that restored it was the host trace's `guard_gc`
+/// (`last_exit_instr`, set on both tiers; the iteration's other record
+/// exits, its type, `tnew` and loop guards, cannot fail here).
 fn inspectGcFires(vm: *Vm, mode: TraceMode) anyerror!void {
     try inspect(vm, mode);
     if (!executing(vm, mode)) return;
     const native = mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux;
+    var at_guard = false;
+    for (vm.trace.registry.cache.items) |ct| {
+        if (ct.code.host_sites.len == 0 or Log.exit_before >= ct.code.instrs.len) continue;
+        at_guard = at_guard or ct.code.instrs[Log.exit_before].op == .guard_gc;
+    }
     testing.expect(Log.at_traced and Log.at_native == native and
-        Log.after_at_traced == false and Log.resumes_between == 1) catch |e|
+        Log.after_at_traced == false and Log.resumes_between == 1 and at_guard) catch |e|
     {
-        std.debug.print("leg {s}: call {d} traced {} native {}; the next traced {?}; records restored between {?}\n", .{ @tagName(mode), Log.at, Log.at_traced, Log.at_native, Log.after_at_traced, Log.resumes_between });
+        std.debug.print("leg {s}: call {d} traced {} native {}; the next traced {?}; records restored between {?}; last exit %{d} a guard_gc {}\n", .{ @tagName(mode), Log.at, Log.at_traced, Log.at_native, Log.after_at_traced, Log.resumes_between, Log.exit_before, at_guard });
         return e;
     };
 }

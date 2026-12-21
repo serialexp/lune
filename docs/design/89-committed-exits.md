@@ -1287,21 +1287,29 @@ its old contract, so no trace ever mixes the two.
   site, so a callback can make the next iteration's guard fail on its
   own only when the trace allocates before the call (bound A above what
   is left); when the trace allocates nothing at all (A = 0) the epoch
-  guard always exits first. The pre-seeded precise loop with no allocation and no host site has no
-  `guard_gc`, its prologue loads have no ordinal and no record
+  guard always exits first. The pre-seeded precise loop with no
+  allocation and no host site has no `guard_gc`, its prologue loads have
+  no ordinal and no record
   (`interp_trace_test`, rewritten from the eager shape); a precise
   `table.insert`/`table.remove` loop has no `guard_gc` and reaches its
   own record exits on the tier 1a stress legs. Natively under stress
   every entry fails its prologue: the forced loads of dead scratch
-  registers are entry checks, and the collector scrubs dead registers to
-  nil at every stress safepoint (`scrubDeadRegisters`); the eager guard
-  hid it, and change 2, which drops the loads, should end it (it then
-  drops the native exception in `P1Precise.executed`). An interrupt stops
-  a running inline-effects trace on both tiers (`interp_interrupt_test`);
-  finalize refuses a host run with no `guard_gc`, a `tnew` with none
-  before it, and a guard with no record (`trace_finalize_test`; removing
-  `gcGuardFirst` fails the first two). The hand-built host fixtures take
-  the lazy shape.
+  registers start loop-carried phis, whose tags the native entry checks
+  (`boundary.entryTag`, `emitEntryChecks`), and the collector scrubs dead
+  registers to nil at every stress safepoint (`scrubDeadRegisters`), so
+  the tag a scrubbed register has no longer matches; tier 1a has no such
+  check. The eager guard hid it, and change 2, which drops the loads,
+  should end it (it then drops the native exception in
+  `P1Precise.executed`). An interrupt stops a running inline-effects
+  trace on both tiers (`interp_interrupt_test`). Finalize refuses a host
+  run with no `guard_gc`, an allocation-only page whose `tnew` has none
+  before it, and a guard with no record; native admission refuses a
+  `tnew` ahead of its guard and compiles the two in the other order
+  (`trace_finalize_test`; `allocatesOrCollects` cut to `call_host` fails
+  the allocation-only case, removing admission's `gcGuardFirst` fails the
+  native case). The firing test requires the exit before the next call
+  to be the host trace's `guard_gc` (`last_exit_instr`). The hand-built
+  host fixtures take the lazy shape.
 
 ### Outstanding
 
@@ -5962,11 +5970,33 @@ Taken:
 - The stress-leg comment and the Done bullet gave a false cause, the
   back-edge poll, which reads only the interrupt flag (Claude, by
   probe): every native stress entry fails its prologue instead. Found:
-  the forced loads of dead scratch registers are entry checks, and the
-  collector scrubs dead registers to nil at every stress safepoint.
-  Change 2 removes the loads; the text says so.
+  the forced loads of dead scratch registers start loop-carried phis
+  whose tags the native entry checks, and the collector scrubs dead
+  registers to nil at every stress safepoint. Change 2 removes the
+  loads; the text says so.
 - The claim that a callback alone never fires the guard holds only for
   a trace that allocates nothing (Claude): corrected.
 - The interrupt tests' witness stays post hoc (Claude, optional): the
   loop has no exit, so the request lands in the running inline trace,
   and the native test panicked before the fix.
+
+Second confirmation (360e80a). Codex: CHANGES REQUESTED, two items.
+Claude: CHANGES REQUESTED, one Medium, two Low, one Low/Medium, one nit.
+Taken:
+- Native admission lost the guard check that finalize gained (both):
+  admission calls `gcGuardFirst` too, beside `hostPlacementValid`. A
+  `tnew` ahead of its guard is refused and the swapped order compiles;
+  removing the call fails that case.
+- The `tnew` finalize case still held a `call_host`, so the old
+  `call_host`-only rule passed it (both): it is an allocation-only page
+  now, prologue loads and a `tnew` with its record, no host site;
+  `allocatesOrCollects` cut to `call_host` fails it.
+- The firing test's comment named the guard as the only record exit
+  before the next call, but the iteration's type, `tnew` and loop guards
+  sit in that window too (Claude): the test now requires
+  `last_exit_instr` to name the host trace's `guard_gc` (`%9` on every
+  leg; requiring another op fails it).
+- The stress cause was stated loosely (Claude): the forced loads start
+  loop-carried phis whose tags the native entry checks; the Done bullet,
+  the first confirmation's text above and the test comment say so.
+- A long line in the Done bullet (Claude, nit): rewrapped.

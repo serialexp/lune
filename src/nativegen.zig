@@ -256,6 +256,9 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
             if (ctx.host_call_fn == null) return null;
             if (!trace_finalize.hostPlacementValid(t.instrs, t.exit_snapshots, t.host_sites)) return null;
         }
+        // Doc 89 §6.17 P3: and the guard-first rule finalize enforces
+        // beside it, so no allocation or call runs before the GC check.
+        if (!trace_finalize.gcGuardFirst(t.instrs)) return null;
         for (t.instrs, 0..) |ins, idx| {
             switch (ins.op) {
                 .guard_native, .call_host, .guard_host_epoch, .host_result => if (t.host_sites.len == 0) return null,
