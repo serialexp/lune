@@ -991,8 +991,8 @@ pub const IrOp = enum(u8) {
     /// register slab is full, and an inlined call pushes no frame, so the
     /// trace checks the same walls first. Operand-free; `aux` = `RoomAux`
     /// (the frames tier 0 would hold past the trace's entry depth once this
-    /// push is made, a `tostring()` activation's frame included, and the end
-    /// of the callee's window relative to the entry base). Passes ⇔
+    /// push is made, one per inlined push, and the end of the callee's
+    /// window relative to the entry base). Passes ⇔
     /// `vm.depth + frames <= max_call_depth` and `base + extent <=
     /// regCapacity()`. Emitted before the push, ahead of any of the call's
     /// effects. Both quantities are fixed for an episode (no trace op moves

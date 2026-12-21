@@ -2,6 +2,21 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## A recorded builtin that declines aborts where it could stitch (noted 2026-12-21)
+
+Doc 89 round 28's second confirmation (Claude reviewer): `recBuiltin`
+(trace_recorder.zig, around the `.tostring` arm) aborts the recording
+when a recorded builtin declines (`tostring()` with a Lua `__tostring`
+is `.host_barrier` since 58fff83; `table.sort` with a comparator and
+`gsub` with a function replacement abort too). `mayEndAtHostCall`
+already lets a numeric-`for` root, `.cont` or `.head` at depth 0 end at
+a host call with a `.call_interp` terminal, so tier 0 makes the call
+(ids and allocations stay tier 0's) and the loop around it stays
+traced. A declining builtin never reaches that path. tostring_meta
+lost its whole trace to the abort (+16,348% instructions, board-r50 vs
+r49). Check that the stitch keeps tier 0's id stream (the call runs in
+tier 0) and measure tostring_meta and sort_cmp before and after.
+
 ## A precise loop re-records about twice per call of its function (noted 2026-12-21)
 
 Doc 89 round 25, the Claude reviewer's probe: `f(cnt, n)` runs

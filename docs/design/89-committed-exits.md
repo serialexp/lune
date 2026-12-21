@@ -1601,7 +1601,12 @@ its old contract, so no trace ever mixes the two.
     returns when a precise trace can inline the handler and mint the
     `.tostring` activation's closure in the trace (this phase's frames
     in precise traces), or if tier 0 stops making a closure per
-    activation (declined for now, 2026-12-21).
+    activation (declined for now, 2026-12-21). A nearer partial step
+    (round 28's second confirmation, Claude): a recorded builtin that
+    declines could end the trace at the call (`mayEndAtHostCall`, a
+    `.call_interp` stitch) instead of aborting, so the loop around it
+    stays traced while tier 0 makes the call; that would also cover
+    `table.sort` with a comparator and `gsub` with a function (TODO.md).
 - [ ] **Phase 10 — inline stores and `lj_opt_mem`.** §7.
 - [ ] **Phase 11 — delete entry replay.** `entry_replay` and `precise`
   leave `DeoptMode` (the enum goes; `precise` left in §6.17 P2), `deopt_exit` goes, the switch goes,
@@ -6277,3 +6282,12 @@ APPROVE, one Low, plus an older High outside the commit. Taken:
   activation accounting and the recorder's `from_tostring_act` path are
   gone. Cost: tostring_meta runs at tier-0 speed (board-r50 vs r49:
   +16,348% instructions on that row, no other trace row moved).
+
+Second confirmation (58fff83, with e193df7): both approve; round 28 is
+closed. Both found one stale clause in `guard_room`'s comment (a
+`tostring()` activation's frame), removed. Claude checked every native
+that makes an activation (sort, gsub, dofile, require, tostring, print)
+against the recorder and ran twelve id-difference programs on three
+legs, all agreeing, and re-ran the mutations. Its optional suggestion,
+stitching at a declining recorded builtin instead of aborting, is in the
+Phase 9 bullet and TODO.md.
