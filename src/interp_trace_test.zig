@@ -12089,3 +12089,147 @@ test "an inlined call past the register slab's end raises tier 0's stack overflo
     , "65494\ttrue\t198\n65495\ttrue\t198\n65496\ttrue\t198\n65497\ttrue\t198\n65498\ttrue\t198\n65499\ttrue\t198\n65500\ttrue\t198\n" ++
         "65501\tfalse\terr\n65502\tfalse\terr\n65503\tfalse\terr\n65504\tfalse\terr\n65505\tfalse\terr\n65506\tfalse\terr\n65507\tfalse\terr\n", .{});
 }
+
+test "tostring() of a table with a Lua __tostring counts tier 0's activation frame in its room" {
+    // Tier 0's `tostring` runs a `__tostring` handler from the `.tostring`
+    // native activation: two frames (the activation's, then the handler's)
+    // where the trace inlines one. Counting only the handler let both traced
+    // tiers complete at the depth where tier 0 raises (review round 28).
+    try util.expectProgramTuned(
+        \\local obj = setmetatable({}, {__tostring = function(t) return "x" end})
+        \\local function deep(n, k)
+        \\  if n == 0 then
+        \\    local s = 0
+        \\    for i = 1, 300 do
+        \\      if i > k and i < 300 then s = s + #tostring(obj) else s = s + 1 end
+        \\    end
+        \\    return s
+        \\  end
+        \\  return deep(n - 1, k)
+        \\end
+        \\print(deep(5, 0), deep(5, 0))
+        \\for n = 193, 199 do
+        \\  local ok, r = pcall(deep, n, 150)
+        \\  print(n, ok, ok and r or "err")
+        \\end
+        \\
+    , "300\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+}
+
+test "a call inlined inside a tostring() handler counts the activation under it" {
+    // `leaf`'s push sits three tier-0 frames up (activation, handler, leaf)
+    // with the trace two inline frames deep: the activation under the
+    // handler frame (`from_tostring_act`) still counts.
+    try util.expectProgramTuned(
+        \\local function leaf(x) return x + 1 end
+        \\local obj = setmetatable({}, {__tostring = function(t) if leaf(1) > 0 then return "x" end return "yy" end})
+        \\local function deep(n, k)
+        \\  if n == 0 then
+        \\    local s = 0
+        \\    for i = 1, 300 do
+        \\      if i > k and i < 300 then s = s + #tostring(obj) else s = s + 1 end
+        \\    end
+        \\    return s
+        \\  end
+        \\  return deep(n - 1, k)
+        \\end
+        \\print(deep(5, 0), deep(5, 0))
+        \\for n = 192, 199 do
+        \\  local ok, r = pcall(deep, n, 150)
+        \\  print(n, ok, ok and r or "err")
+        \\end
+        \\
+    , "300\t300\n192\ttrue\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\tfalse\terr\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+}
+
+test "a tostring() handler's window sits above tier 0's activation window in its room" {
+    // The handler's 16 registers end the activation's window above where
+    // the trace places them; without it, the higher `n` runs complete in the
+    // trace where tier 0 runs off the slab.
+    try util.expectProgramTuned(
+        \\local obj = setmetatable({}, {__tostring = function(t)
+        \\  local a, b, c, d, e, f2, g2, h2, i2, j2, k2, l2, m2, n2, o2, p2 = 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+        \\  return "x"
+        \\end})
+        \\local function f(o, ...)
+        \\  local s = 0
+        \\  for i = 1, 200 do
+        \\    if i > 1 and i < 200 then s = s + #tostring(o) end
+        \\  end
+        \\  return s
+        \\end
+        \\local t = {}
+        \\for i = 1, 65536 do t[i] = i end
+        \\for n = 65490, 65498 do
+        \\  local ok, v = pcall(f, obj, table.unpack(t, 1, n))
+        \\  print(n, ok, ok and v or "err")
+        \\end
+        \\
+    , "65490\ttrue\t198\n65491\ttrue\t198\n65492\ttrue\t198\n65493\ttrue\t198\n65494\ttrue\t198\n" ++
+        "65495\tfalse\terr\n65496\tfalse\terr\n65497\tfalse\terr\n65498\tfalse\terr\n", .{});
+}
+
+test "inlined __index, __call and pcall callees raise tier 0's stack overflow at the depth tier 0 does" {
+    // The other inlined push sites (`recMetaCall`, `recMetaCallAt`'s
+    // `__call` span, the protected call), each in the depth pattern.
+    try util.expectProgramTuned(
+        \\local function leaf(x) return x + 1 end
+        \\local obj = setmetatable({}, {__index = function(t, k) return leaf(1) end})
+        \\local function deep(n, k)
+        \\  if n == 0 then
+        \\    local s = 0
+        \\    for i = 1, 300 do
+        \\      if i > k and i < 300 then s = s + obj.x else s = s + 1 end
+        \\    end
+        \\    return s
+        \\  end
+        \\  return deep(n - 1, k)
+        \\end
+        \\print(deep(5, 0), deep(5, 0))
+        \\for n = 193, 199 do
+        \\  local ok, r = pcall(deep, n, 150)
+        \\  print(n, ok, ok and r or "err")
+        \\end
+        \\
+    , "599\t599\n193\ttrue\t449\n194\ttrue\t449\n195\ttrue\t449\n196\ttrue\t449\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+    try util.expectProgramTuned(
+        \\local function leaf(x) return x + 1 end
+        \\local obj = setmetatable({}, {__call = function(self, x) return leaf(x) end})
+        \\local function deep(n, k)
+        \\  if n == 0 then
+        \\    local s = 0
+        \\    for i = 1, 300 do
+        \\      if i > k and i < 300 then s = obj(s) else s = s + 1 end
+        \\    end
+        \\    return s
+        \\  end
+        \\  return deep(n - 1, k)
+        \\end
+        \\print(deep(5, 0), deep(5, 0))
+        \\for n = 193, 199 do
+        \\  local ok, r = pcall(deep, n, 150)
+        \\  print(n, ok, ok and r or "err")
+        \\end
+        \\
+    , "300\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+    try util.expectProgramTuned(
+        \\local function leaf2(x) return x + 1 end
+        \\local function leaf(x) return leaf2(x) end
+        \\local function deep(n, k)
+        \\  if n == 0 then
+        \\    local s = 0
+        \\    for i = 1, 300 do
+        \\      if i > k and i < 300 then local ok, v = pcall(leaf, s); s = v else s = s + 1 end
+        \\    end
+        \\    return s
+        \\  end
+        \\  return deep(n - 1, k)
+        \\end
+        \\print(deep(5, 0), deep(5, 0))
+        \\for n = 192, 199 do
+        \\  local ok, r = pcall(deep, n, 150)
+        \\  print(n, ok, ok and r or "err")
+        \\end
+        \\
+    , "300\t300\n192\ttrue\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+}

@@ -2159,6 +2159,17 @@ callee pin and before the push.
   `NativeSeedCtx`, and `compileImpl` refuses a trace with the guard
   when there is no seed context or frame ABI.
 
+- `tostring(t)` with a Lua `__tostring` (review round 28, Claude): tier 0
+  runs the handler from the `.tostring` native activation, so it holds
+  two frames (the activation's 4-register window at the caller's
+  window end, then the handler above it) where the trace inlines one.
+  `emitRoomGuard` adds one frame and one activation window for that
+  push (`recMetaCallAt`'s `via_act`) and for every inlined frame
+  already entered that way (`from_tostring_act`), so a call inlined
+  inside such a handler counts it too. The interpolation path
+  (`recTostrHandler`) calls the handler directly, as tier 0's `tostr`
+  does.
+
 One decision was made in place of the text above: the check is one
 hoisted guard per push rather than an ordinary exit at the call
 bytecode. Its two inputs do not change inside an episode, so checking

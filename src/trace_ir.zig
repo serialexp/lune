@@ -990,14 +990,16 @@ pub const IrOp = enum(u8) {
     /// tier 0's `pushFrame` raises `StackOverflow` when the call depth or the
     /// register slab is full, and an inlined call pushes no frame, so the
     /// trace checks the same walls first. Operand-free; `aux` = `RoomAux`
-    /// (the frames the trace has pushed past its entry depth once this push
-    /// is made, and the end of the callee's window relative to the entry
-    /// base). Passes ⇔ `vm.depth + frames <= max_call_depth` and
-    /// `base + extent <= regCapacity()`. A failure is an ordinary exit at
-    /// the push's call bytecode, before any of its effects; tier 0 makes the
-    /// call and raises there. Both quantities are fixed for an activation
-    /// (no trace op moves the depth or the base inside an iteration), so
-    /// LICM hoists it to once per entry. Not a side-trace guard (no exit
+    /// (the frames tier 0 would hold past the trace's entry depth once this
+    /// push is made, a `tostring()` activation's frame included, and the end
+    /// of the callee's window relative to the entry base). Passes ⇔
+    /// `vm.depth + frames <= max_call_depth` and `base + extent <=
+    /// regCapacity()`. Emitted before the push, ahead of any of the call's
+    /// effects. Both quantities are fixed for an episode (no trace op moves
+    /// the depth or the base inside one), so a loop trace's LICM hoists it
+    /// to the preheader: a failure there is an entry exit at the anchor,
+    /// and tier 0 then makes the call and raises at it. In a one-shot trace
+    /// it stays where it was emitted. Not a side-trace guard (no exit
     /// PC: a side trace at a full stack would only exit again), like
     /// `guard_gc`. Produces no value. Wire ordinal 144.
     guard_room,
