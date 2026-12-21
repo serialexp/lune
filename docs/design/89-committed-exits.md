@@ -2,7 +2,7 @@
 
 Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0, P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve) and P2 (one mode: a precise recording is a committed trace with `inline_effects`; round 24 closed, both reviewers approve), and P3 (the lazy `guard_gc`, no forced loads, one own-effect rule; round 27 closed, both reviewers approve), the merge lift deferred on its census, and Phase 9's capacity check at an inlined call (`guard_room`); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8 and Phases 9–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-21 (§6.18, Phase 9's plan in three increments (F1 inlined frames, F3 multret top, F2 glue), drafted for review round 29; before that, round 28 closed on Phase 9's capacity check; `tostring()` with a Lua `__tostring` is a host barrier, fixing an object-id divergence older than this doc (tostring_meta at tier-0 speed until precise traces inline); before that, Phase 9's first slice landed: `guard_room`, the capacity check at an inlined call, fixing an inlined call that passed tier 0's depth and slab walls (older than this doc); before that, the merge lift measured and deferred: an effect loop resumes from a pre-effect exit at most 146 times a run on the board; before that, §6.17 P3 change 3 landed and round 27 closed, both reviewers approve: one own-effect rule, `post` records and raise-only exits outside it, a precise breach aborts, board geomean +0.037% with every structural column identical; before that, P3 change 2 landed and round 26 closed, both reviewers approve: a precise recording loads slots lazily, board geomean -0.054%, trace counts unchanged; before that, P3 change 1 landed and round 25 closed, both reviewers approve after three confirmations: a precise recording takes the lazy `guard_gc`, a host call guards before its `guard_native`, the four `head_walk_fail` qualifiers are gone, board geomean -0.101%; before that, §6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
+Last updated: 2026-12-21 (§6.18, Phase 9's plan in three increments (F1 inlined frames, F3 multret top, F2 glue), revised after review round 29 (both reviewers asked for changes: frame images per push site, closures carried with the exit, all five consumers, the collector's own slot rule), confirmation owed; before that, round 28 closed on Phase 9's capacity check; `tostring()` with a Lua `__tostring` is a host barrier, fixing an object-id divergence older than this doc (tostring_meta at tier-0 speed until precise traces inline); before that, Phase 9's first slice landed: `guard_room`, the capacity check at an inlined call, fixing an inlined call that passed tier 0's depth and slab walls (older than this doc); before that, the merge lift measured and deferred: an effect loop resumes from a pre-effect exit at most 146 times a run on the board; before that, §6.17 P3 change 3 landed and round 27 closed, both reviewers approve: one own-effect rule, `post` records and raise-only exits outside it, a precise breach aborts, board geomean +0.037% with every structural column identical; before that, P3 change 2 landed and round 26 closed, both reviewers approve: a precise recording loads slots lazily, board geomean -0.054%, trace counts unchanged; before that, P3 change 1 landed and round 25 closed, both reviewers approve after three confirmations: a precise recording takes the lazy `guard_gc`, a host call guards before its `guard_native`, the four `head_walk_fail` qualifiers are gone, board geomean -0.101%; before that, §6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
 
 ## Implementation status
 
@@ -1555,10 +1555,12 @@ its old contract, so no trace ever mixes the two.
   effects in order, which is when effect loops become common.
 - [ ] **Phase 9 — frames.** Per-exit frame deltas (pops and pushes),
   restore through the dispatcher, call sequence, multret top, coroutines
-  (§6.12). Plan: §6.18 (drafted 2026-12-21, review round 29 owed before
-  code).
-  - [ ] F1 — records in inlined frames (`exit_frames`, whole callee
-    windows, `Vm.pushExitFrames`, fresh call seqs), census group A.
+  (§6.12). Plan: §6.18 (drafted 2026-12-21, revised after review round 29;
+  its confirmation is owed before code).
+  - [ ] F1 — records in inlined frames (`exit_frames` as tier 0's push
+    images, the frame stack captured at `exitBoundary`, slots under the
+    collector's rule, `exit_closures`, `Vm.pushExitFrames` reached from
+    all five consumers, fresh call seqs), census group A.
   - [ ] F3 — the multret top on a record, census group C.
   - [ ] F2 — glue records: pops then pushes, the `.link` motion on the
     same funnel, census group B.
@@ -4804,13 +4806,42 @@ check"): every frame a record can name was pushed behind a passing
   continuation's cursor and span. A `pcall` has no frame of its own: it
   writes `true` at its call register and marks the callee frame
   `ctl.protect = .pcall`.
-- The recorder's `InlineFrame` already holds what a frame record needs:
+- The recorder's `InlineFrame` describes the inlined frame as the
+  recorder needs it, not as tier 0 pushed it. Round 29 found where the
+  two differ:
+  - A protected call with `c == 0` gets `ret_dest = a` and
+    `finish = .result`. Tier 0 uses `a + 1` and marks the frame
+    `protect`.
+  - Tier 0 writes `true` at `call_a` (and, for `xpcall`, moves the
+    handler into `call_a + 1`) when it enters the callee. The recorder
+    writes `true` only at the return.
+  - A `__call` handler goes through `recMetaCallAt` with a `finish`, but
+    tier 0 enters it as an ordinary call (`enterCallee`, after shifting
+    the span up one slot).
+  - A template `__tostring` frame has no closure ref (`callee = null`,
+    pinned by `guard_tostring` through the receiver).
+
+  `InlineFrame`'s size is pinned by `src/asm/offsets_x64.inc`. It holds
   the caller's `base_off`, `ret_dest`, `ret_count`, the call edge
-  (`caller_proto_id`, `call_pc`), the pinned callee ref, `finish`
-  (`result`, the compare and branch finishes, `index2_mid`,
-  `index2_set_mid`, `close`, `protect_ok`) and `tostr_answer`.
-  `meta_keys` hold a pending instruction's extra state. `reg_map` is
-  addressed from the anchor base, callee windows included.
+  (`caller_proto_id`, `call_pc`), the callee ref, `finish` and
+  `tostr_answer`. `meta_keys` hold a pending instruction's extra state.
+  `reg_map` is addressed from the anchor base, callee windows included.
+- Several finishes emit their guards after `recReturn` has popped the
+  frame, under the `ret`'s boundary: `finishClose`, `finishIndex2Mid`
+  and `finishIndex2SetMid`, and `finishMetaCompare`. `commitExitSnap`
+  builds lazily at the first exit a bytecode emits, so building a record
+  from the live `frames` there would miss the frame the boundary was in.
+- Five places consume a committed exit, and each returns a bare
+  `resume_pc` that tier 0 resumes in the current frame:
+  - the dispatcher's committed arm (`consumeCommittedExit`);
+  - `tryChainExit` (`trace_chain.zig` ~660, `end_exit.committed`);
+  - the `replayLedger` committed arm, then `resumeAfterCommittedSpan`;
+  - the linked inner (~3688) and the continuation link (~3960);
+  - the glue burst (~1949).
+- The anchor proto is assumed in three more places: `commitEligible`
+  reads `code.anchor.proto.code[p]`; `armAtCommittedResumeSlow` checks
+  only `owner.code.anchor.proto != proto`; and `consumeCommittedExit`
+  asserts the anchor's `register_count`.
 - A glue trace moves frames only at its `.link` (tier 1a
   `execGlueFlushed`, native `emitInlineGlueMove`). Any other exit leaves
   every frame as it was at entry and replays from the glue's anchor
@@ -4835,136 +4866,226 @@ a list the restore pushes.
 
 #### Decisions
 
-1. **A record names its frame stack (D1).** `Snapshot` gains
-   `frames_begin: u32` and `frames_len: u8` into a new flat
-   `TraceCode.exit_frames: []FrameRecord`, outermost first, one per
-   inlined frame live at the exit. `resume_pc` is a pc of the innermost
-   frame's proto, which is the anchor proto when `frames_len == 0`.
-   Consecutive records with the same frame stack share one list, as
-   `addSparse` shares an identical vector.
+1. **A record names its frame stack as tier 0 pushed it (D1).**
+   `Snapshot` gains `frames_begin: u32` and `frames_len: u8`, which index
+   a new flat `TraceCode.exit_frames: []FrameRecord`, outermost first,
+   with one entry per inlined frame live at the exit. `resume_pc` is a pc
+   of the innermost frame's proto, which is the anchor proto when
+   `frames_len == 0`. Consecutive records with the same frame stack
+   share one list, as `addSparse` shares an identical vector.
 
    ```
    FrameRecord {
-       closure: Ref,       // the pinned callee (konst or trace ref)
+       closure: Ref,       // the frame's closure (a trace ref or konst)
        base_off: u32,      // the frame's base above the anchor base
-       caller_pc: u32,     // the caller's frozen pc: call_pc + 1, or the
-                           // pending instruction's pc for a finish frame
-       ret_dest: u16,      // a call's landing, or a finish frame's cursor
-       ret_count: u16,     // a call's count, or a finish frame's span
-       kind: enum { call, pcall, finish },
-       phase: u1,          // a finish frame's phase
+       caller_pc: u32,     // the caller's frozen pc
+       ret_dest: u16,      // tier 0's ret_dest for this push
+       ret_count: u16,     // tier 0's ret_count for this push
+       protect: enum { none, pcall, xpcall },
+       cont: enum { none, finish_op },
+       phase: u1,          // a finish_op frame's phase
    }
    ```
 
-   The kinds are tier 0's three push shapes. Each recorder push maps to
-   one: `recCall` is `call`; the protected call is `pcall` whatever its
-   `c` (`enterCallee` marks every protected callee); `recMetaCallAt` and
-   `recTostrHandler`
-   are `finish`. Phase and cursor/span come from the push site, as tier
-   0's `pushMetaFrame` takes them (`index2` phases; a `close` frame's
-   cursor is its `MetaKey.reg`, its span the frame's span). The closure
-   ref is restored as a value, the way a slot is: a metamethod handler's
-   closure is in no register, so it cannot be a slot row. The frame's
-   `nreg` comes from that closure's proto.
+   Every field is what tier 0's own push for that site stores, never a
+   value derived from `InlineFrame`. Each push site fills a recorder-side
+   `FrameImage` next to `frames[inline_depth]` at the push. A separate
+   array, so `InlineFrame` and the pinned `Vm` offsets stay as they are.
+   The sites map as tier 0's do:
 
-2. **A callee window is restored whole (D2).** A record's slot vector
-   covers the anchor window under today's rule (slots the trace wrote,
-   live at the resume pc) and every slot of every restored callee window.
-   Restoring only the live slots is not enough above the anchor window.
-   There the slab can hold references to objects already swept, and the
-   collector scans the whole live prefix (`forEachRootHeader`), so a
-   dead callee slot left unwritten could hand the collector a freed
-   object. Every callee slot is defined in `reg_map` from its push (a
-   parameter or nil, `recCall` seeds them all), so the trace has a value
-   for each. The price is that a frame exit keeps its callee windows'
-   refs live until the exit. With `MAX_INLINE_DEPTH = 3` that is bounded
-   by three windows. The recorder's write tracking
-   (`exit_def_bits`/`exit_undo_*`) widens from the anchor window to the
-   whole `reg_map`.
+   | Recorder push | Tier 0's push | Image |
+   |---|---|---|
+   | `recCall` | `enterCallee` | `caller_pc = call_pc + 1`, `ret_dest = a`, `ret_count = c` |
+   | `recCallMeta` (`__call`) | the span shift, then `enterCallee` | as a call; the handler is the closure; the shifted span is caller slots (D2) |
+   | the protected call | `enterCallee` with `shift` 1 or 2 | `ret_dest = a + 1`, `ret_count` by tier 0's formula, `protect = .pcall`/`.xpcall`; caller writes in D2 |
+   | `recMetaCallAt` finish sites | `pushMetaFrame` | `cont = .finish_op`, caller `in_flight` at the pending pc, cursor/span/phase as `pushMetaFrame` takes them, the phase-1 `get_index2` handler included |
+   | `recTostrHandler` | tier 0's template push | as tier 0's template push (`finish_op` frame) |
 
-   A suspended caller's window below the innermost frame is restored
-   under the anchor rule, extended to frames: written, and live at
-   `caller_pc` or at the call itself (the call reads the function and
-   arguments still in those slots). The registers a call's return will
-   write hold what tier 0 holds there, the function and arguments, which
-   the trace also holds.
+   The `__close` frame's cursor is tier 0's `tv.reg`, which the recorder
+   holds in `InlineFrame.ret_dest`, not `MetaKey.reg` (that is the
+   lowest register the `close` closes). Its span is the recorder's 0,
+   which F1 checks against tier 0's for a fixed-count `ret_close`.
 
-3. **One restore funnel for both tiers, in the dispatcher (D3,
-   §6.12's `needs_vm`).** Both tiers write the record's slots as they do
-   today (tier 1a's window and native's page window already reach
-   callee windows; `guard_room` proved the slab holds them). The committed
-   arm then calls a new `Vm.pushExitFrames(code, si, entry_base)` when
-   the record has frames, and resumes with `.resume_frame_motion =
-   resume_pc` (or `.raise_frame_motion_at` for a raise), which reloads
-   the new top frame. No new exit reason is needed: the record says it.
-   `pushExitFrames` does what tier 0's pushes did, in order:
-   - set the caller's `pc` to the record's `caller_pc`, and for a finish
-     frame set the caller `in_flight`;
-   - push the frame through `pushFrameImage`, which mints a fresh
-     `call_seq` and fills the code cache for the current `image_gen`;
-   - set the frame's `ctl` (`.protect = .pcall`, or
-     `{cont = .finish_op, phase}` with cursor and span);
+   Every frame must have a closure ref. `recTostrHandler` has none today,
+   so F1 makes it load the handler through `loadMetaField` and pin it
+   with `guard_func`, the way `recMetaCallAt` does. `guard_tostring` has
+   no other recorder site, so it retires with its executor arms.
+
+   The frame stack is captured at `exitBoundary`, not when the record is
+   built. `exitBoundary` copies the live images, `inline_depth`,
+   `base_off` and the innermost proto into the pending capture (at most
+   three images, so O(1) and no allocation). `commitExitSnap` builds from
+   that copy. A finish emitted after `recReturn` popped the frame still
+   records the frame its boundary was in, with `resume_pc` the callee's
+   `ret`. The liveness row and `register_count` come from the captured
+   innermost proto, not `self.anchor.proto`. `exitBoundary` stops
+   returning early for `inline_depth != 0` and `base_off != 0` (glue
+   stays refused until F2).
+
+2. **Slots under the collector's own rule, frame by frame (D2).** The
+   record covers every slot the collector would keep, from the anchor
+   base to the innermost window's end, that the trace wrote. Per frame,
+   that is `commitExitSnap`'s rule applied to that frame's proto at its
+   shape: for a maskable proto, the `.def` slots in its `reg_live` row
+   up to `frameMask`'s limit (the innermost frame at `resume_pc`, a
+   suspended caller at `caller_pc` with limit `call_a`, a frame
+   `in_flight` at its pending pc with its limit); for any other proto,
+   every `.def` slot of its window (`fillKeep` keeps such a frame
+   whole). Two more groups of slots, which `fillKeep` keeps and which sit
+   in no masked window, are covered too:
+   - a protected call's caller writes: `true` at `call_a` and, for
+     `xpcall`, the handler at `call_a + 1`. Tier 0 wrote them at entry,
+     so the record writes them as konst/handler rows (the recorder's
+     `reg_map` still holds the builtin there until the return);
+   - a `__call` span's shifted slots: `[call_a, call_a + nargs + 1]`,
+     including the last argument at `caller_base + nreg` when the span
+     crosses the caller's window. Once the frames are pushed that slot
+     is below `stack_top` and in no window, so it must hold a value the
+     trace defines, not stale slab contents.
+
+   Write tracking (`exit_def_bits`, `exit_undo_*`) widens from the anchor
+   window to the whole `reg_map`.
+
+   The synthetic entry-input slots start at `anchor_num_registers`, the
+   same slab slots as the first callee window. Native restore reads every
+   row's value before it writes any (all values come from saved
+   registers and spills, or from the slab for inputs). F1 confirms that
+   order, and pins it with a test whose callee window overwrites an input
+   the record also reads.
+
+   The draft's "restore callee windows whole" is withdrawn. It rested on
+   the collector scanning the whole live prefix, but `fillKeep` masks
+   maskable frames by `live_in` and `scrubDeadRegisters` nils dead slots.
+
+3. **The closure values travel with the exit (D3a).** By the time the
+   dispatcher runs, SSA refs cannot be resolved. So the restore writes
+   each frame's closure into a per-episode `exit_closures:
+   [MAX_INLINE_DEPTH]Value`. Tier 1a's is in `ExecCtx`. Native's is in
+   `NativeSeedCtx`, which `restoreExit` reaches the way it reaches the
+   room, with one row per frame targeting it. Frame closure refs are
+   liveness roots, as slot refs are. A frame closure whose value
+   `nativegen_restore.build` cannot place makes the record
+   `Unrestorable`, the existing fallback, with the same answer on tier 1a
+   (parity test). A Value outside the slab is not a GC root, so nothing
+   may allocate between the restore and the push (D3b's invariant).
+
+4. **One push funnel, reached from every consumer (D3b, §6.12's
+   `needs_vm`).** Both tiers write the record's slots as they do today.
+   `guard_room` proved the slab holds every window. A record with frames
+   then reaches `Vm.pushExitFrames(code, si, entry_base, closures)`,
+   which does what tier 0's pushes did, in order:
+   - set the caller's `pc` to `caller_pc`, and set the caller `in_flight`
+     for a `finish_op` frame;
+   - push through `pushFrameImage`, which mints a fresh `call_seq` and
+     fills the code cache for the current `image_gen`;
+   - set the frame's `ctl` (protect, or `{cont = .finish_op, phase}`);
    - publish the region context as `pushFrame` does
      (`setRegionContext`, `syncRegionCallerContext`);
-   - for a finish frame, bump the host epoch once, as `pushMetaFrame`
+   - bump the host epoch once per `finish_op` frame, as `pushMetaFrame`
      does.
 
    Then it sets the innermost frame's `pc` to `resume_pc` and
-   `stack_top` to its window end. It allocates nothing, so no collection
-   can run between the slot writes and the frames that root them.
+   `stack_top` to its window end, and the dispatcher resumes with
+   `.resume_frame_motion` (or `.raise_frame_motion_at` for a raise),
+   which reloads the top frame.
+
+   `entry_base` is the activation base of the trace whose record it is:
+   `ExecCtx.activation_base`/`activation_depth` on tier 1a, and the
+   page's base on native.
+
+   Every consumer routes to the funnel:
+   - the dispatcher's committed arm;
+   - `tryChainExit`'s `end_exit.committed`, which grows to carry
+     `(code, si, base)`;
+   - the `replayLedger` committed arm and `resumeAfterCommittedSpan`;
+   - the linked inner and the continuation link;
+   - the glue burst.
+
+   A chain driver never continues past a frame record. The chain ends
+   there and hands the record up, so a callee pc is never read in the
+   caller's frame. If a driver's return path can reach a
+   `switch_mode_at` with a frame record, F1 adds the frame-motion
+   variant. Otherwise it asserts the record has no frames.
+
+   The no-allocation invariant covers the whole path from the slot
+   writes to the last push: the chain drivers' return, `routes`, and
+   arming. The callee windows sit above `stack_top`, unrooted, until the
+   push. So the push comes before `resumeCommitted` or
+   any arming. A Safe-build no-allocation window on the GC (entered at
+   the restore, left after the push) asserts it.
+
+   `pushMetaFrame` and `enterCallee` notify the glue census
+   (`trace.glue`, `glueCall`/`glueMetaCall`). The census stays on while
+   traces run (`glueArrive` at every entry), and it tracks frames by
+   depth. So the funnel notifies it once per restored frame, as tier 0's
+   push for that site would. A test runs a frame exit with the census on.
 
    The glue tier-1a `.link` motion (`execGlueFlushed`) pushes frames
-   with the same steps, so it moves onto this funnel too: one push
-   model for a record and a link (increment F2 adds the pops).
+   with the same steps, so F2 moves it onto this funnel.
 
-4. **Fresh call seqs (D4).** A restored frame mints a new `call_seq`,
+5. **Fresh call seqs (D4).** A restored frame mints a new `call_seq`,
    as a native self push does (nativegen_emit ~1297) and as the glue
    push does. §6.12 said to set `next_call_seq` to "the value tier 0
-   would have at P". That cannot hold: an inlined call never mints one,
+   would have at P". That cannot hold. An inlined call never mints one,
    so after any completed iteration that inlines a call, the counter
    already differs between modes. Like the host epoch, it is runtime
    state that differs by mode, and the program cannot observe it (the
    errors.zig use is a test predicting a region key). Replay
    reproduces it within a mode, as now.
 
-5. **Head-count ticks are not replayed (D5).** Tier 0's call ticks the
-   callee's call-entry counter (`onCallEntry`); a call inside a trace
+6. **Head-count ticks are not replayed (D5).** Tier 0's call ticks the
+   callee's call-entry counter (`onCallEntry`). A call inside a trace
    never did, so a restored frame does not either. The glue push's
    `tickCallEntry` stays a glue decision and is not part of the shared
    steps.
 
-6. **Frame exits restore; serving them waits (D6).** A frame exit is
+7. **Frame exits restore; arming at them waits (D6).** A frame exit is
    eligible for commit and restores at its own pc, so the trace commits.
-   It is not armed: `attachOwnRecord` keeps refusing `.inlined`, and
-   `consumeCommittedExit`'s arming stays anchor-proto only, so a hot
-   frame exit pays restore plus pushes each time instead of an
-   entry replay. Arming at a P in a callee proto (exit-side children
-   anchored there) is a later increment, together with the one-shot
-   own-record exits already waiting on this phase (Phase 8 bullet,
-   item 4). Whether it is needed is for the board after F1 to say.
+   The anchor-proto assumptions become explicit:
+   - `commitEligible` reads the innermost proto's code at `resume_pc`;
+   - `consumeCommittedExit` asserts the innermost proto's
+     `register_count`;
+   - `armAtCommittedResumeSlow` and the arming paths gate on
+     `frames_len == 0`;
+   - `attachOwnRecord` keeps refusing `.inlined`.
 
-7. **Increments.**
+   A hot frame exit therefore pays restore plus pushes each time instead
+   of an entry replay. Arming at a P in a callee proto (exit-side
+   children anchored there) is a later increment, together with the
+   one-shot own-record exits already waiting on this phase (Phase 8
+   bullet, item 4). The board after F1 will show whether it is needed.
+
+8. **Increments.**
    - **F1, inlined frames (census group A).** D1–D6 for every push the
-     recorder makes. Wire bump for `exit_frames`; viz fixtures
-     regenerated.
+     recorder makes, the `recTostrHandler` ref, and all five consumers.
+     Wire bump for `exit_frames`; viz fixtures regenerated.
    - **F3, the multret top (group C).** `Snapshot` gains `top: u16`
      (0 = none, else the top's slot offset + 1, from the recorder's
-     `multret_top` shadow at the consumer's boundary). The funnel sets
-     `reg_top = base + top - 1` and `reg_top_pending`, as LuaJIT sets
-     `L->top` for a multret consumer, and `isMultretConsumer` stops
+     `multret_top` shadow at the consumer's boundary). `recReturn` can
+     land dynamic results past the window, up to `reg_map.len`, so the
+     record also covers the span `[nreg, top)` of the frame that consumes
+     it. That is a slot range like any other, and it needs
+     `exit_def_bits` and the capture to reach it, which D2's widening
+     already gives. The funnel (or the anchor arm, for
+     `frames_len == 0`) sets `reg_top = base + top - 1` and
+     `reg_top_pending`, as LuaJIT sets `L->top` for a multret consumer.
+     It leaves `stack_top` at the window end, as tier 0 does, and
+     `reg_top_pending` keeps the span. `isMultretConsumer` stops
      refusing. It is small, so it lands right after F1.
    - **F2, glue (group B).** A glue record also counts the ancestors
      popped before it (`glue_pops_used` at the boundary). The funnel
      first pops that many real frames: drop their region activations,
-     lower `depth`, and recompute `stack_top`, with no upvalue to close
-     (`collectGluePops` admits only pops above the open-upvalue ceiling).
-     Then it pushes the record's frames. A record's slots are relative
-     to the recording origin, `glue_unused_shift` above the runtime
-     ancestor base (`buildGlueMeta`), so finalize rebases them by it, and
-     `nativegen_restore.build` takes glue pages, whose window
-     `emitInlineGlueEnter` already moved to the ancestor base.
-     `shapeRefusal` stops refusing glue. Exits before the first pop
-     resume in the callee frame with no frame change.
+     lower `depth`, and recompute `stack_top`, with no upvalue to close.
+     `collectGluePops` admits only pops above the open-upvalue ceiling,
+     of plain frames: not in flight, no `protect`, no `cont`, and not
+     multret. Then the funnel pushes the record's frames. A record's
+     slots are relative to the recording origin, `glue_unused_shift`
+     above the runtime ancestor base (`buildGlueMeta`), so finalize
+     rebases them by it. `nativegen_restore.build` takes glue pages,
+     whose window `emitInlineGlueEnter` already moved to the ancestor
+     base. `shapeRefusal` stops refusing glue. Exits before the first
+     pop resume in the callee frame with no frame change.
+
    Order: F1, F3, F2. Each is a commit with its own review round.
 
 #### Cost
@@ -4973,63 +5094,94 @@ a list the restore pushes.
   or up to `MAX_GLUE_POPS = 4` pops before them (F2). Each push is
   `pushFrameImage` plus the region publish, a few dozen instructions.
   An entry-replay exit instead reruns the iteration's whole prefix in
-  tier 0, so a restore is not dearer than what it replaces.
-- **Per record:** one shared frame list, and up to three whole callee
-  windows of rows. Records grow in count, since every inlined bytecode
-  can now take one, and in slots. Both count against
-  `trace_snapshot.Budget` (2000 records, 65536 slots), which already
-  refuses before it allocates. The census before and after F1 reports
-  how many recordings that budget refuses.
-- **Live ranges:** D2 keeps callee refs live until each frame exit. That
-  is register pressure on traces with inlined calls. Question B2 (§9)
-  covers it, and the board after F1 measures it.
+  tier 0, so a restore costs no more than what it replaces.
+- **Per record:** one shared frame list and the slots D2 names. Records
+  grow in number, since every inlined bytecode can now take one, and in
+  slots. Both count against `trace_snapshot.Budget` (2000 records,
+  65536 slots), which already refuses before it allocates. The census
+  before and after F1 reports how many recordings that budget refuses.
+- **Live ranges:** a frame exit keeps its frame closures and its live
+  callee slots alive until the exit, which is register pressure on
+  traces with inlined calls. Question B2 (§9) covers it, and the board
+  after F1 measures it.
 
-**Budget.** For each increment, its census group commits (the
-`committed:` count in `--jit-counters` rises by that group, and the
-`commit-census:` lines for it disappear). The board's instruction
-geomean is no worse than +0.1%, and any row worse than +0.5% gets a
-cause stated before the increment lands. A new `--jit-counters` line,
-`frame restores: exits=N frames=M pops=P`, shows the funnel's work.
+**Budget.** For each increment:
+- Its census group commits: the `committed:` count in `--jit-counters`
+  rises by that group, and the group's `commit-census:` lines disappear.
+- The board's instruction geomean is no worse than +0.1%.
+- Any row worse than +0.5% gets a cause stated before the increment
+  lands.
+
+A new `--jit-counters` line, `frame restores: exits=N frames=M pops=P`,
+shows the funnel's work.
 
 #### Tests
 
-F1, on both tiers with committed exits on and off, matching tier 0's
-output:
+F1 runs on both tiers, with committed exits on and off, and must match
+tier 0's output and the multi-mode equivalence check:
 
 - An exit in an inlined callee at depths 1, 2 and 3 resumes in the
   callee: the trace commits, `frame restores` counts the exit, and the
   run finishes as tier 0 does.
-- One exit per frame kind:
-  - an `__index` handler (`finish`, `result`);
+- One exit per push kind:
+  - a call;
+  - a `__call` handler, plus one whose span crosses the caller's window,
+    on the gc-stress leg (the gap slot);
+  - an `__index` handler (`finish_op`, `result`);
   - a compare-branch handler (`branch_true`);
-  - a fused `get_index2` first lookup (`index2_mid`, phase 0);
-  - a `__close` handler (`close`, cursor and span);
+  - a fused `get_index2`, at its first lookup (phase 0) and at its
+    second handler (phase 1);
+  - a `__close` handler, including one with a second closer still
+    pending;
   - a template `__tostring` handler.
-- A `pcall`ed callee's exit followed by an error. The restored protect
-  frame catches it, `pcall` returns false with the message, and the
-  `true` at the call register was there before the error.
+- An exit under a `ret` boundary after the handler returned (`finishClose`,
+  `finishIndex2Mid`, `finishMetaCompare`): it resumes at the callee's
+  `ret` with the frame restored.
+- A `pcall`ed callee's exit, then an error. The restored protect frame
+  catches it, and `pcall` returns false with the message. Run with
+  `c == 0` and `c > 0`.
+- An `xpcall`ed callee's exit, then an error: the handler runs on the
+  message, as in tier 0.
+- One committed frame exit through each consumer: the dispatcher arm,
+  `tryChainExit`, the ledger replay, the linked inner, the continuation
+  link, and the glue burst.
 - `debug.traceback` read after a restore names the restored frames as
   tier 0's does.
-- A collection right after a restore, on the gc-stress leg, with heap
-  values in dead callee slots (D2). Writing only live callee slots
-  fails it.
+- A collection right after a restore, on the gc-stress leg, with a
+  non-maskable callee proto holding heap values in slots it no longer
+  reads (D2's per-proto rule).
+- A restore whose first callee window overlaps an entry input the record
+  reads (D2's read-before-write order).
+- Native vs tier 1a parity when `build` falls back on a frame closure
+  (`Unrestorable`).
+- A frame exit with the glue census on: its frame tracking matches tier
+  0's.
 - A frame exit in a coroutine body, then a yield and resume across the
   restored frame.
 - A keyframe captured after a restore replays to the same output.
 - Restored frames' call seqs are fresh and ascending (Safe build).
-- Mutation checks:
+- Mutation checks, each of which must fail a test:
   - drop a caller's `in_flight`;
   - drop the frame's `ctl`;
-  - write only live callee slots;
+  - map the `c == 0` pcall's `ret_dest` from `InlineFrame`;
+  - skip the protected call's caller writes;
+  - build the frame stack at `commitExitSnap` rather than at
+    `exitBoundary`;
+  - drop the `__call` gap slot;
   - skip the region publish (Safe asserts).
 
-F3: `f(g())`-shaped multret consumers at the resume pc, with an exit
-before the consumer: the consumer reads the restored top.
+F3:
+
+- `f(g())`-shaped multret consumers at the resume pc, with an exit
+  before the consumer: the consumer reads the restored top.
+- A consumer whose results cross the window boundary, with an exit
+  before it.
 
 F2:
-- a glue exit after one pop resumes in the ancestor;
-- a glue exit after a pop and a push resumes in the pushed frame;
-- the tier-1a `.link` motion runs through the shared funnel, with the
+
+- A glue exit after one pop resumes in the ancestor.
+- A glue exit after a pop and a push resumes in the pushed frame.
+- The tier-1a `.link` motion runs through the shared funnel, with the
   existing glue tests unchanged.
 
 ## 7. Stores (D3)
@@ -6559,3 +6711,52 @@ against the recorder and ran twelve id-difference programs on three
 legs, all agreeing, and re-ran the mutations. Its optional suggestion,
 stitching at a declining recorded builtin instead of aborting, is in the
 Phase 9 bullet and TODO.md.
+
+### Round 29 — §6.18, Phase 9's plan (0c1aace)
+
+Codex: CHANGES REQUESTED, four items. Claude: CHANGES REQUESTED,
+sixteen. Both reviewers found the first four below. Every finding was
+checked against the code, and all were taken; the section's Decisions
+and Tests are rewritten:
+- The frame kinds were tier 0's push shapes guessed per function, not
+  per site. `xpcall` had no kind, so its handler would be lost. A
+  `pcall` with `c == 0` would take `InlineFrame`'s `ret_dest`, one slot
+  low. A `__call` handler is an ordinary call in tier 0, not a finish
+  frame. The `__close` cursor is `tv.reg` (`InlineFrame.ret_dest`), not
+  `MetaKey.reg`. Now D1: a recorder-side `FrameImage` per push site, as
+  tier 0's push stores it (site table), with `protect` and `cont` fields.
+- No carrier for the frame closures. The dispatcher cannot resolve a
+  ref, and the template `__tostring` frame had no ref at all. Now D3a:
+  `exit_closures` on both tiers, refs as liveness roots, `Unrestorable`
+  when unplaceable; `recTostrHandler` loads and pins its handler as
+  `recMetaCallAt` does, and `guard_tostring` retires.
+- Only the dispatcher arm was named among the five committed-exit
+  consumers. Now D3b: all five route to the funnel, and a chain ends at
+  a frame record.
+- F3 restored the top but not results past the window. Now F3 covers the
+  span `[nreg, top)`.
+- (Claude) The protected call's caller-side writes (`true`, the `xpcall`
+  handler move) were missing: D2's caller-writes group.
+- (Claude) A record built lazily at `commitExitSnap` would miss a frame
+  popped before a finish's guards: the frame stack is captured at
+  `exitBoundary`, along with the innermost proto's liveness row and
+  `register_count`.
+- (Claude) D2's "restore callee windows whole" rested on a wrong reading
+  of the collector, which masks maskable frames: withdrawn for the
+  collector's own per-frame rule.
+- (Claude) A `__call` span's gap slot past the caller's window is kept
+  by the collector and sits in no window: D2 covers it.
+- (Claude) The no-allocation invariant was scoped to the funnel. It now
+  spans the restore through the last push, with a Safe-build GC window,
+  and the push comes before any arming.
+- (Claude) The three remaining anchor-proto assumptions (`commitEligible`,
+  `armAtCommittedResumeSlow`, `consumeCommittedExit`'s assertion) are
+  named in D6, with a `frames_len == 0` arming gate.
+- (Claude) Entry-input slots overlap the first callee window: D2 states
+  the native read-before-write order and pins it with a test.
+- (Claude) The funnel ignored the glue census that `enterCallee` and
+  `pushMetaFrame` notify. The census stays on while traces run, so the
+  funnel notifies it once per restored frame (a first revision wrongly
+  asserted that it was off). `collectGluePops` admits only plain frames,
+  as F2 now says.
+- (Claude) The missing tests are added.
