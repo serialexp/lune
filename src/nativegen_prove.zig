@@ -134,8 +134,8 @@ fn markRead(body_read: []bool, ref: usize, reader: usize) void {
     if (ref != reader and ref < body_read.len) body_read[ref] = true;
 }
 
-/// Doc 85: is `ref` a heap value read out of a table — an `hload`, or a
-/// `.value`-lane `aload`, whose own tag check proved only "a heap object"?
+/// Doc 85: is `ref` a heap value loaded from a table or an upvalue,
+/// whose own tag check proved only "a heap object"?
 /// A `guard_string` on one is checked in the body every iteration; on
 /// anything else it is the prologue pin or statically discharged. The prover,
 /// the allocator's exit and home-read tables and the emitter all ask here, so
@@ -143,7 +143,7 @@ fn markRead(body_read: []bool, ref: usize, reader: usize) void {
 pub fn isLoadedHeapRef(t: *const Trace, kinds: []const Kind, ref: u16) bool {
     if (kinds[ref] != .heap) return false;
     return switch (t.instrs[ref].op) {
-        .hload, .aload, .kvload => true,
+        .hload, .aload, .kvload, .uvload => true,
         else => false,
     };
 }

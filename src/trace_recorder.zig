@@ -557,9 +557,10 @@ pub const InlineFrame = struct {
     /// The ref of the closure running in this frame, which the callee's
     /// upvalue reads go through (doc 77 §6.1: explicit, not derived from
     /// `ret_dest`, which names the destination register). A `.call` sets it
-    /// to the callee its `guard_func` pins. Null when the trace holds no
-    /// such ref (a `__tostring` handler, pinned by `guard_tostring` through
-    /// the receiver): its upvalue reads abort `.cross_frame`.
+    /// to the callee its `guard_func` pins, and a metamethod frame (a
+    /// `__tostring` handler's included) to the handler its metatable load
+    /// and `guard_func` pin. Null when the trace holds no such ref: its
+    /// upvalue reads abort `.cross_frame`.
     callee: ?Ref = null,
     /// What the instruction that called this frame's metamethod handler
     /// does with its first result (doc 77 §6.3; `finishOp` in tier 0).
@@ -2142,46 +2143,32 @@ pub const RecordingSession = struct {
     }
 
     /// `tostr` of a table whose metatable carries a Lua-closure `__tostring`
-    /// (doc 82 §5): `guard_tostring` pins that closure (proto id), then the
-    /// handler is inlined exactly as `recCall` inlines a call, on the window
-    /// tier-0's `pushMetaFrame` uses. The frame is flagged `tostr_answer`, so
+    /// (doc 82 §5, doc 89 §6.18): tier 0 calls `handler(t)` in a `.finish_op`
+    /// frame (`pushMetaFrame`) at its window end, so the recording does what
+    /// every other metamethod call does: the receiver is typed
+    /// (`metaReceiver`: `guard_table`, which a `load_meta` needs), the
+    /// handler is loaded from the metatable (`loadMetaField`) and pinned by
+    /// `guard_func`, and the frame is pushed with that closure ref as its
+    /// callee (`recMetaCall`), so the handler's upvalue reads go through the
+    /// closure it really is. The frame is flagged `tostr_answer`, so
     /// `recRet` converts its answer the way `tostringAnswer` does. A deopt
     /// anywhere inside re-runs the iteration in tier-0 (the coarse model), so
     /// the handler never runs twice: nothing it does is on the trace until
-    /// the whole iteration commits. Precise recordings never inline.
+    /// the whole iteration commits. Precise recordings never inline. No
+    /// handler (the `table: 0x..` rendering) or a native one stays with
+    /// tier 0.
     fn recTostrHandler(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, v: Value) !void {
         _ = regs;
         if (self.pending_link_close != null or self.precise) return self.abort(.nyi_opcode);
-        const mt = table_mod.Table.fromHeader(v.asHeap()).metatable orelse return self.abort(.bad_type);
-        const key_ref = (try self.foldInternedStr("__tostring")) orelse return self.abort(.bad_type);
-        const handler = mt.getHeap(self.konstValueOf(key_ref).?);
-        // Absent: the `table: 0x..` rendering; native: the host boundary.
-        if (!handler.isHeap() or handler.heapType() != .function) return self.abort(.bad_type);
-        const cp = function.Closure.fromHeader(handler.asHeap()).proto;
-        if (cp.is_vararg) return self.abort(.cross_frame);
-        if (self.inline_depth >= MAX_INLINE_DEPTH) return self.abort(.too_deep);
-        const callee_base_off: u32 = self.base_off + proto.num_registers;
-        if (@as(usize, callee_base_off) + cp.num_registers > self.reg_map.len)
-            return self.abort(.frame_bounds);
-
         const tref = try self.refOf(instr.a);
-        self.stampProv(try self.emit(.{ .op = .guard_tostring, .a = tref, .b = key_ref, .aux = @bitCast(cp.id) }), .callee_identity, .a, .neutral);
-        var i: u16 = 0;
-        while (i < cp.num_registers) : (i += 1) {
-            const seed: Ref = if (i == 0 and cp.num_params > 0) tref else try self.konst(Value.nil());
-            self.defineSlotAbs(callee_base_off + i, seed);
+        const mt = (try self.metaReceiver(tref, v, "__tostring", .a, instr.a)) orelse return self.abort(.bad_type);
+        const depth = self.inline_depth;
+        try self.recMetaCall(proto, tref, mt, "__tostring", &.{tref}, instr.a, 1, .a, .result);
+        // `recMetaCall` pushed the handler's frame unless it stopped the recording.
+        if (self.inline_depth != depth) {
+            std.debug.assert(self.inline_depth == depth + 1);
+            self.frames[depth].tostr_answer = true;
         }
-        try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.frames[self.inline_depth] = .{
-            .base_off = self.base_off,
-            .ret_dest = instr.a,
-            .ret_count = 1,
-            .caller_proto_id = proto.id,
-            .call_pc = self.cur_pc - 1,
-            .tostr_answer = true,
-        };
-        self.inline_depth += 1;
-        self.base_off = callee_base_off;
     }
 
     /// The `ret` of a `tostr_answer` frame: `tostringAnswer` on the returned

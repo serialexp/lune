@@ -1,4 +1,7 @@
-DOC 89 PHASE 9 DESIGN, REVIEW ROUND 29 (2026-12-21, IN PROGRESS; stopped by Bart mid-round). The state is all in docs/design/89-committed-exits.md: §6.18 "Frames, as built in three increments (Phase 9)", the Phase 9 checklist bullet (F1/F3/F2/Defer sub-bullets), and §12 "Round 29". No source code has changed in this phase yet; the tree is clean apart from the untracked new*.txt files, which belong to someone else.
+DOC 89 PHASE 9 F1 IN PROGRESS (2026-12-21). Interpolation now loads and pins the actual __tostring closure via recMetaCall. Native guard_string handles heap uvload; the swapped-closure regression exercises native execution (2 native entries, 0 bails in the 400k-iteration probe). Builtin tostring remains a host barrier. just test passed; just hashgate 216/216 on both builds.
+  NEXT: §6.18 per-site frame images and pending exitBoundary capture, then record liveness, restore and consumers. Retire guard_tostring and its ordinal with the F1 wire bump. The design review below is history, not pending work.
+
+DOC 89 PHASE 9 DESIGN HISTORY (2026-12-21). See docs/design/89-committed-exits.md §6.18 and §12 Round 29.
   COMMITS: 0c1aace (first draft of §6.18), ca9dc3e (first revision), 6ab648f (second revision, the current state).
   ROUND 29 SO FAR (reviewers are Codex thread 01a26f78-9c61-73b3-becf-e9e823d7e09c with the short "Please review source commit X…" prompt, plus a fresh Claude general-purpose Agent given the commit; review only).
     - On 0c1aace: Codex CHANGES REQUESTED (4); Claude CHANGES REQUESTED (16). All taken, giving ca9dc3e:

@@ -301,8 +301,13 @@ const JitRun = struct {
     native_entries: u64,
     /// `sjoin` ops across the committed traces: templates that were recorded.
     joins: usize,
-    /// `guard_tostring` ops across the committed traces: inlined handlers.
+    /// `guard_func` ops pinning a closure loaded from a metatable
+    /// (`load_meta` → `href` → `hload`) across the committed traces: inlined
+    /// handlers, held as real closure refs (doc 89 §6.18).
     handler_guards: usize,
+    /// `guard_tostring` ops across the committed traces. The recorder no
+    /// longer emits it, so this stays 0.
+    tostring_guards: usize,
 };
 
 /// Run `source` on a fresh VM under `mode`, asserting its output is `expected`.
@@ -328,10 +333,13 @@ fn jitRun(gpa: std.mem.Allocator, source: [:0]const u8, mode: JitMode, expected:
     try testing.expectEqualStrings(expected, sink.buffered());
     var joins: usize = 0;
     var handler_guards: usize = 0;
+    var tostring_guards: usize = 0;
     for (vm.trace.registry.cache.items) |t| {
-        for (t.code.instrs) |ins| {
+        const instrs = t.code.instrs;
+        for (instrs) |ins| {
             if (ins.op == .sjoin) joins += 1;
-            if (ins.op == .guard_tostring) handler_guards += 1;
+            if (ins.op == .guard_tostring) tostring_guards += 1;
+            if (ins.op == .guard_func and isMetaFieldLoad(instrs, ins.a)) handler_guards += 1;
         }
     }
     return .{
@@ -340,7 +348,16 @@ fn jitRun(gpa: std.mem.Allocator, source: [:0]const u8, mode: JitMode, expected:
         .native_entries = vm.trace.native_entries,
         .joins = joins,
         .handler_guards = handler_guards,
+        .tostring_guards = tostring_guards,
     };
+}
+
+/// Whether trace ref `r` is a metamethod read: `hload` of an `href` on a
+/// `load_meta` (`loadMetaField`'s chain).
+fn isMetaFieldLoad(instrs: []const trace_ir.IrInstr, r: trace_ir.Ref) bool {
+    if (r >= instrs.len or instrs[r].op != .hload) return false;
+    const h = instrs[instrs[r].a];
+    return h.op == .href and instrs[h.a].op == .load_meta;
 }
 
 /// A hot loop that builds templates from number and string holes, then reads
@@ -451,7 +468,9 @@ test "[REQ-115.1] a table hole with a __tostring is recorded with its handler in
         const run = try jitRun(gpa, handler_loop, mode, ref.full_out);
         defer gpa.free(run.snap);
         try testing.expect(run.joins > 0);
-        try testing.expect(run.handler_guards > 0);
+        // Both handlers are pinned as closures loaded from their metatables.
+        try testing.expect(run.handler_guards >= 2);
+        try testing.expectEqual(@as(usize, 0), run.tostring_guards);
         try testing.expect(run.entries > 0);
         if (mode == .native) try testing.expect(run.native_entries > 0);
         try ktu.expectSameStateAcrossTiers(ref.final_snap, run.snap);
@@ -459,10 +478,12 @@ test "[REQ-115.1] a table hole with a __tostring is recorded with its handler in
 }
 
 /// `__tostring` handlers that read their upvalues, on a receiver held in a
-/// slot and on one loaded from a field. The trace holds no ref to the
-/// handler closure (`guard_tostring` pins it through the receiver), so its
-/// upvalue reads stop the recording rather than resolve against the
-/// receiver.
+/// slot and on one loaded from a field. Every handler shares one proto, so
+/// `guard_func` passes for both closures; the trace holds the handler
+/// closure it loaded from the metatable (doc 89 §6.18), so the upvalue
+/// reads resolve against that closure, never against the receiver or the
+/// closure seen at record time. Weight the first hole so swapping the two
+/// closures in the second run must change the answer.
 const handler_upvalue_loop =
     \\local function mk(word)
     \\  return setmetatable({}, { __tostring = function() return word end })
@@ -472,7 +493,7 @@ const handler_upvalue_loop =
     \\local function run(x, h)
     \\  local total = 0
     \\  for i = 1, 400 do
-    \\    total = total + #`{x}` + #`{h.o}`
+    \\    total = total + 10 * #`{x}` + #`{h.o}`
     \\  end
     \\  return total
     \\end
@@ -483,13 +504,25 @@ test "[REQ-115.1] a __tostring handler that reads its upvalues answers as tier 0
     const gpa = testing.allocator;
     const ref = try ktu.referenceRun(gpa, handler_upvalue_loop);
     defer ref.deinit(gpa);
-    try testing.expectEqualStrings("2000\t2000\n", ref.full_out);
+    try testing.expectEqualStrings("9200\t12800\n", ref.full_out);
     const modes = [_]JitMode{ .record_only, .tier1a_raw, .tier1a_opt, .native };
     for (modes) |mode| {
         if (mode == .native and !nativegen.is_x64_linux) continue;
         const run = try jitRun(gpa, handler_upvalue_loop, mode, ref.full_out);
         defer gpa.free(run.snap);
-        try testing.expectEqualSlices(u8, ref.final_snap, run.snap);
+        // The loop now runs on the trace, so tier 0's safepoint count is
+        // the one field that may differ (as every traced template test).
+        // The handlers were inlined with their closures (record_only commits
+        // traces too), and ran on the trace in the executing modes.
+        try testing.expect(run.handler_guards > 0);
+        try testing.expectEqual(@as(usize, 0), run.tostring_guards);
+        if (mode == .record_only) {
+            try testing.expectEqualSlices(u8, ref.final_snap, run.snap);
+        } else {
+            try ktu.expectSameStateAcrossTiers(ref.final_snap, run.snap);
+            try testing.expect(run.entries > 0);
+            if (mode == .native) try testing.expect(run.native_entries > 0);
+        }
     }
 }
 
