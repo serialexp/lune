@@ -197,7 +197,8 @@ fn applySunkStore(t: *const Trace, p: trace_ir.IrInstr, refs: anytype) void {
 /// attachable exit `gi`, which just failed mid-iteration. Tier-1a writes
 /// `regs` only at `.loop`, so the registers still hold the iteration-start
 /// state (the carried slots need nothing). Apply, in instruction order, the
-/// sunk stores that EARLIER bytecodes deferred past the guard, then write the
+/// sunk stores that EARLIER bytecodes deferred past the guard (and the exit's
+/// own at a `post` record, `appliesAtExit`), then write the
 /// exit snapshot's slots (every captured ref precedes the guard — finalize's
 /// `refsDefinedAt` — so `values[ref]` is this iteration's value).
 fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize) void {

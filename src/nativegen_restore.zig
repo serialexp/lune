@@ -453,7 +453,8 @@ const Builder = struct {
             return true;
         }
 
-        // 1. The stores of earlier bytecodes, in stream order.
+        // 1. The stores of earlier bytecodes (and of the exit's own at a
+        //    `post` record, `appliesAtExit`), in stream order.
         const stores_begin: u32 = @intCast(self.store_refs.items.len);
         for (self.flush_stores) |e32| {
             const e: usize = e32;

@@ -268,7 +268,8 @@ fn emitAdapter(
         .trace = t,
     };
 
-    // 1. The earlier bytecodes' sunk stores, in stream order.
+    // 1. The earlier bytecodes' sunk stores (and the exit's own at a `post`
+    //    record, `appliesAtExit`), in stream order.
     for (stores) |e32| {
         const e: usize = e32;
         if (!exit_attach.appliesAtExit(t, gi, si, e)) continue;

@@ -668,7 +668,7 @@ test "doc 63 native admission: host runs stay on tier-1a, and only host ops take
     // And finalize's own-effect rule: a guard resuming at S_B, the `tnew`'s
     // own boundary, after the `tnew` is refused (resuming would allocate
     // twice); the same guard ahead of the `tnew` compiles.
-    std.debug.assert(c.inline_effects and !c.exit_snapshots[0].post);
+    try std.testing.expect(c.inline_effects and !c.exit_snapshots[0].post);
     var own_instrs = [_]ir.IrInstr{
         .{ .op = .slot_load, .aux = 0 },
         .{ .op = .slot_load, .aux = 1 },

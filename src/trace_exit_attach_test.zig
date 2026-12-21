@@ -367,8 +367,9 @@ test "doc 89 §6.17 P3: a post record applies its own bytecode's deferred stores
     c = committedCode(&f);
     try testing.expect(attach.appliesAtExit(&c, E_LATE, 4, 13));
     try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitEligible(&c, E_LATE));
-    // Keyed on the record restored, not on the exit's own name: the same
-    // exit restoring a boundary record (here record 3) applies none of it.
+    // Keyed on the record restored, not on the exit's own name: asked for
+    // a non-`post` record (record 3 stands in for one), the same exit
+    // applies none of its own bytecode's stores.
     try testing.expect(!attach.appliesAtExit(&c, E_LATE, 3, 13));
     // The store now goes through rule 7 at this exit: a kind the flush
     // does not model refuses it, and only at the post record.
@@ -386,6 +387,28 @@ test "doc 89 §6.17 P3: a post record applies its own bytecode's deferred stores
     f.snaps[3].resume_pc = 6;
     c = committedCode(&f);
     try testing.expect(!attach.appliesAtExit(&c, E_LATE, 4, 13));
+}
+
+test "doc 89 §6.17 P3: an attachable exit restoring its boundary record keeps the own-effect rule and its own stores deferred, whatever its own record says" {
+    // E_LATE names a `post` record of its own (record 4, past pc 5), but an
+    // entry-replay page attaches it from the boundary record at pc 5
+    // (record 3 moved there), which runs pc 5 again.
+    var f: Fixture = .{};
+    f.init();
+    f.snaps[2].resume_pc = 5;
+    f.by_ord[5] = 3;
+    f.instrs[E_LATE].snap = 4;
+    f.snaps[3].resume_pc = 6;
+    f.snaps[3].post = true;
+    try testing.expectEqual(Verdict.attachable, try verdict(&f, E_LATE));
+    // An inline effect of pc 5 before the exit would run twice.
+    f.instrs[10] = .{ .op = .astore, .a = 8, .b = 6, .ord = 5 };
+    try testing.expectEqual(Verdict.own_effect, try verdict(&f, E_LATE));
+    // A store pc 5 deferred is not applied there (pc 5 makes it), so rule
+    // 7 does not judge it: a kind the flush does not model still attaches.
+    f.instrs[10] = .{ .op = .add, .a = 6, .b = 5, .ord = 5 };
+    f.instrs[13] = .{ .op = .sgm_setpos, .a = 8, .b = 6, .ord = 5 };
+    try testing.expectEqual(Verdict.attachable, try verdict(&f, E_LATE));
 }
 
 test "doc 56 attach: an earlier bytecode's sunk store must be one the flush models" {
