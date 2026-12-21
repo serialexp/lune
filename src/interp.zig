@@ -7202,7 +7202,7 @@ pub const Vm = struct {
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     std.debug.assert(snap.register_count == proto.num_registers);
                     std.debug.assert(snap.resume_pc < proto.code.len);
-                    ts.dbg("head-burst precise-resume: trace={d} exit={d} snap={d} resume_pc={d}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc });
+                    ts.dbg("head-burst precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
                     ts.precise_resumes +|= 1;
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
                     if (snap.resume_pc == trace.entryPc(owner.code.anchor.pc)) return .next_candidate;
@@ -7479,7 +7479,7 @@ pub const Vm = struct {
                     const top_proto = self.frames[self.depth - 1].closure.proto;
                     std.debug.assert(snap.register_count == top_proto.num_registers);
                     std.debug.assert(snap.resume_pc < top_proto.code.len);
-                    ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
+                    ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d} loop={} pre={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
                     ts.precise_resumes +|= 1;
                     if (snap.resume_pc != trace.entryPc(owner.code.anchor.pc))
                         ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
@@ -7706,7 +7706,7 @@ pub const Vm = struct {
             std.debug.assert(snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             ts.last_exit_instr = exit_instr;
-            ts.dbg("quiet precise-resume: trace={d} exit={d} snap={d} resume_pc={d}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc });
+            ts.dbg("quiet precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(ct.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(ct, exit_instr) });
             ts.precise_resumes +|= 1;
             ts.onSideExitReceipt(ct, 0, exit_instr, 0, .deferred, .entered);
             if (snap.resume_pc == trace.entryPc(ct.code.anchor.pc)) return .next_candidate;
@@ -8795,7 +8795,7 @@ pub const Vm = struct {
             std.debug.assert(snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             const done: usize = result.completed;
-            self.trace.dbg("precise-resume: trace={d} exit={d} snap={d} resume_pc={d} completed={d}", .{ ct.id, result.exit_instr, result.snapshot_id, snap.resume_pc, done });
+            self.trace.dbg("precise-resume: trace={d} exit={d} snap={d} resume_pc={d} completed={d} loop={} pre={}", .{ ct.id, result.exit_instr, result.snapshot_id, snap.resume_pc, done, self.trace.dbgOn() and trace.anchorKind(ct.code.anchor.pc) == .loop, self.trace.dbgOn() and trace.TraceState.exitIsMergeCandidate(ct, result.exit_instr) });
             self.trace.precise_resumes +|= 1;
             self.trace.onSideExitReceipt(ct, done, result.exit_instr, done, .deferred, .entered);
             // Doc 63 §5.9: a `guard_native` exit whose native has

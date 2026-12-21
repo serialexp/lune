@@ -2297,6 +2297,13 @@ pub const TraceState = struct {
         }
     }
 
+    /// Whether `dbg` prints: a probe argument that costs a scan is written
+    /// `ts.dbgOn() and expensive()`, so a normal build never evaluates it.
+    pub inline fn dbgOn(self: *const TraceState) bool {
+        if (comptime !jitdbg.enabled) return false;
+        return self.config.debug_log;
+    }
+
     /// Doc 87 Phase 0: turn the glue census on for this VM (CLI
     /// `--glue-census`, or a test). Available in every build behind the
     /// `self.glue != null` runtime gate; tracing must be on to see loops.
@@ -2409,6 +2416,19 @@ pub const TraceState = struct {
     pub fn exitIsPreEffect(t: *const Trace, exit_instr: u32) bool {
         const n = @min(@as(usize, exit_instr), t.code.instrs.len);
         for (t.code.instrs[0..n]) |ins| if (trace_ir.isStateEffectOp(ins.op)) return false;
+        return true;
+    }
+
+    /// Doc 89 §6.17, the merge lift's census (a `--jit-debug` probe field,
+    /// O(exit_instr)): no state effect and no string allocation precedes
+    /// `exit_instr` in `t`, the prefix a one-shot `inline_effects` trace
+    /// merges its entry branch guards on (`isPreEffectBranch`), by
+    /// instruction index.
+    pub fn exitIsMergeCandidate(t: *const Trace, exit_instr: u32) bool {
+        const n = @min(@as(usize, exit_instr), t.code.instrs.len);
+        for (t.code.instrs[0..n]) |ins| {
+            if (trace_ir.isStateEffectOp(ins.op) or trace_ir.isStrAllocOp(ins.op)) return false;
+        }
         return true;
     }
 
