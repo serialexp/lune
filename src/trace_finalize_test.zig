@@ -671,6 +671,17 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
         try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
     }
     {
+        // Doc 89 §6.17 P3: an allocation with no `guard_gc` before it (the
+        // guard replaced, a `tnew` added in the host bytecode).
+        var scratch: Scratch = .{};
+        defer scratch.deinit(gpa);
+        try hostScratch(gpa, &scratch, &proto);
+        defer scratch.snap_builder.deinit();
+        scratch.instrs.items[3] = .{ .op = .tnew, .ty = .heap, .snap = 1, .ord = 1 };
+        scratch.guard_gc_ref = null;
+        try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
+    }
+    {
         // Doc 89 §6.17 P3: the lazy `guard_gc` is a body exit site, so one
         // with an ordinal and no record is refused like any other.
         var scratch: Scratch = .{};

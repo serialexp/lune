@@ -1244,14 +1244,15 @@ its old contract, so no trace ever mixes the two.
   qualifiers are dropped with it. Site by site:
   - Finalize: the guard's bound is asserted positive or the trace holds
     a host site; the demand that every precise recording carry a guard
-    (`InvalidSnapshotMetadata` without one) is gone, and the host
-    placement rule (`hostPlacementValid`) now requires a `guard_gc`
-    before the first `call_host` (round 25). A Safe-build
-    `assertGcGuardFirst` checks, for every `inline_effects` trace, that
-    its `guard_gc` has an ordinal and a record, that no allocating op or
-    `call_host` precedes it, and that no effect of its own bytecode does
-    (D8's proof; `assertGuardsFirst` and the full own-effect rule come
-    with change 3).
+    (`InvalidSnapshotMetadata` without one) is gone. In its place, in
+    every build, `gcGuardFirst` refuses a precise candidate in which an
+    op that allocates or can collect (`tnew`, `tclone`, the allocating
+    string ops, `call_host`) comes before any `guard_gc` (round 25 and
+    its confirmation). A Safe-build `assertGcGuardFirst` checks, for
+    every `inline_effects` trace, that its `guard_gc` has an ordinal and
+    a record and that no effect of its own bytecode precedes it (D8's
+    proof; `assertGuardsFirst` and the full own-effect rule come with
+    change 3).
   - The prover lowers an `aux == 0` guard only with host sites; native
     lowering refuses an unmerged inline-effects exit with no record
     (`error.Unsupported`) instead of asserting it is the eager guard, and
@@ -1280,19 +1281,27 @@ its old contract, so no trace ever mixes the two.
   iteration's guard exits through the call's boundary record, so tier 0
   makes the next call (`interp_hosttrace_test`; with the guard placed at
   the `{}` instead and the placement check removed, the trace makes that
-  call). A callback's own allocations never make it fire: the epoch
-  guard after the call checks the remaining budget and exits first, so a
-  body with nothing allocated after its call cannot fail the guard. The
-  pre-seeded precise loop with no allocation and no host site has no
+  call; the test also requires the call before it made from the trace,
+  natively from machine code, and exactly one record restored between
+  the two). The epoch guard after a call checks the bound left after its
+  site, so a callback can make the next iteration's guard fail on its
+  own only when the trace allocates before the call (bound A above what
+  is left); when the trace allocates nothing at all (A = 0) the epoch
+  guard always exits first. The pre-seeded precise loop with no allocation and no host site has no
   `guard_gc`, its prologue loads have no ordinal and no record
   (`interp_trace_test`, rewritten from the eager shape); a precise
   `table.insert`/`table.remove` loop has no `guard_gc` and reaches its
-  own record exits on the tier 1a stress legs (natively the back-edge
-  poll ends every entry under stress, headroom zero); an interrupt stops
+  own record exits on the tier 1a stress legs. Natively under stress
+  every entry fails its prologue: the forced loads of dead scratch
+  registers are entry checks, and the collector scrubs dead registers to
+  nil at every stress safepoint (`scrubDeadRegisters`); the eager guard
+  hid it, and change 2, which drops the loads, should end it (it then
+  drops the native exception in `P1Precise.executed`). An interrupt stops
   a running inline-effects trace on both tiers (`interp_interrupt_test`);
-  finalize refuses a host run with no `guard_gc` and one whose guard has
-  no record (`trace_finalize_test`; removing the placement check fails
-  the first). The hand-built host fixtures take the lazy shape.
+  finalize refuses a host run with no `guard_gc`, a `tnew` with none
+  before it, and a guard with no record (`trace_finalize_test`; removing
+  `gcGuardFirst` fails the first two). The hand-built host fixtures take
+  the lazy shape.
 
 ### Outstanding
 
@@ -5926,11 +5935,38 @@ applied once.
 | Id | Sev | Finding | Disposition |
 |----|-----|---------|-------------|
 | 1 | — (Codex) | A native inline-effects loop leaves through the back-edge interrupt poll with `.normal`, and the tightened dispatcher assert wanted `.prologue_fail`: an interrupt panicked a Debug build (Codex reproduced it with `table.insert`/`table.remove`) | Fixed: the assert admits `.normal` with no guard identity (the poll's exit). New interrupt tests on both tiers for such a loop; the native one panicked before the fix |
-| 2 | — (Codex) | Finalize accepted a hand-built host run with no `guard_gc` before the call | Fixed: `hostPlacementValid` requires a `guard_gc` before the first `call_host`; tested, and removing the check fails the test |
-| 3 | Medium (Claude) | The host test only checks shape, and nothing makes the guard fire in a host trace | Fixed with a test that makes it fire (the Done bullet). Found writing it: a callback's own allocations never fire it, since the epoch guard's budget check after the call exits first; the guard fails only when a traced allocation after the call left the count within the bound at the back-edge |
+| 2 | — (Codex) | Finalize accepted a hand-built host run with no `guard_gc` before the call | Fixed: a `guard_gc` must precede the first `call_host` (first in `hostPlacementValid`; the confirmation widened it to every allocation, `gcGuardFirst`); tested, and removing the check fails the test |
+| 3 | Medium (Claude) | The host test only checks shape, and nothing makes the guard fire in a host trace | Fixed with a test that makes it fire (the Done bullet). Found writing it: in a body that allocates nothing, a callback's allocations never fire it, since the epoch guard's budget check after the call exits first (the confirmation corrected a wider claim: with allocations before the call, the callback alone can) |
 | 4 | Low (Claude) | `assertGcGuardFirst` checks own effects but not allocations before the guard | Fixed: no allocating op or `call_host` may precede it; the P3 text's `assertGuardsFirst` comes with change 3 (Done bullet) |
 | 5 | Low (Claude) | Stale comments: `assertWellFormed`'s `guard_gc` arm, two test comments | Fixed |
 | 6 | Low (Claude) | The Phase 8 Outstanding text still reads as future work, and its "no budget exit is handoff evidence" is wrong for an ordinary one-shot's merged guard | A follow-up paragraph says it landed and corrects the clause (the body is kept) |
 | 7 | Low (Claude) | The Done bullet said "ten legs" for a check made on four | Fixed |
 | 8 | Low (Claude) | No test of the stress-leg change, nor of a refused record-less guard | Both added (Done bullet) |
 | — | — (Claude, outside the commit) | A probe re-records its loop about twice per call of its function (81 native compiles); 2b54ee5 does the same | Not this change; TODO.md |
+
+Confirmation (9785eaa). Codex: CHANGES REQUESTED, two items. Claude:
+CHANGES REQUESTED, one Medium and three Low; it checked the interrupt
+assert (the poll is the only `.normal` exit with no guard identity a
+native inline loop page has), the placement rule and the allocation set
+against every `emitAlloc` caller, and the firing test's arithmetic.
+Taken:
+- Finalize accepted an allocating inline-effects candidate with no
+  `guard_gc` (Codex): `gcGuardFirst` refuses any op that allocates or
+  can collect before the first guard, in every build; it replaces the
+  `call_host`-only rule in `hostPlacementValid`. A `tnew` with no guard
+  is tested.
+- The firing test could pass after some other exit (both): it now
+  requires the call at `Log.at` made from the trace (natively from
+  machine code) and exactly one record restored before the next call;
+  the inspect comment argues why that record is the guard's.
+- The stress-leg comment and the Done bullet gave a false cause, the
+  back-edge poll, which reads only the interrupt flag (Claude, by
+  probe): every native stress entry fails its prologue instead. Found:
+  the forced loads of dead scratch registers are entry checks, and the
+  collector scrubs dead registers to nil at every stress safepoint.
+  Change 2 removes the loads; the text says so.
+- The claim that a callback alone never fires the guard holds only for
+  a trace that allocates nothing (Claude): corrected.
+- The interrupt tests' witness stays post hoc (Claude, optional): the
+  loop has no exit, so the request lands in the running inline trace,
+  and the native test panicked before the fix.

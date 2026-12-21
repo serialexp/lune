@@ -11318,11 +11318,14 @@ const P1Precise = struct {
             .record_execute_noopt, .record_execute, .record_execute_native => {
                 try testing.expect(try count(vm) >= 1);
                 // Under GC stress an allocating body's `guard_gc` ends
-                // every entry before its later exits are reached, and
-                // natively the back-edge poll does for every trace (the
-                // headroom is zero under stress). On tier 1a a body with
-                // no `guard_gc` (doc 89 §6.17 P3: no allocation, no host
-                // site) runs under stress to its own exits.
+                // every entry before its later exits are reached. On tier
+                // 1a a body with no `guard_gc` (doc 89 §6.17 P3: no
+                // allocation, no host site) runs under stress to its own
+                // exits. Natively it does not yet: the prologue's forced
+                // loads of dead scratch registers are entry checks, and the
+                // collector scrubs dead registers to nil at every stress
+                // safepoint (`scrubDeadRegisters`), so every entry fails
+                // its prologue; P3's second change removes the loads.
                 if (vm.heap.gc_stress and (gcGuarded(vm) or mode == .record_execute_native)) return;
                 try testing.expect(vm.trace.precise_resumes >= 1);
                 if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux)
@@ -11468,9 +11471,9 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
 
 test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {
     // `table.insert`/`table.remove` keep the recording precise and
-    // allocate no object. With the eager guard gone, the stress legs reach
-    // the loop's own exits too (`P1Precise.executed` checks the restores
-    // there when no precise trace holds a `guard_gc`).
+    // allocate no object. With the eager guard gone, the tier 1a stress
+    // legs reach the loop's own exits too (`P1Precise.executed` checks the
+    // restores there when no precise trace holds a `guard_gc`).
     try util.expectProgramTuned(
         \\local t = {}
         \\local s = 0

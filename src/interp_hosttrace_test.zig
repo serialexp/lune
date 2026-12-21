@@ -52,11 +52,16 @@ const Log = struct {
     /// `hcount()` snapshots: how many cached traces had host sites.
     var counts: [4]usize = undefined;
     var ncounts: usize = 0;
-    /// `hfill`: whether the call after `at` was made from a trace.
+    /// `hfill`: whether the call after `at` was made from a trace, and the
+    /// records restored between the call at `at` and that one.
     var after_at_traced: ?bool = null;
+    var resumes_at: u64 = 0;
+    var resumes_between: ?u64 = null;
 
     fn reset() void {
         after_at_traced = null;
+        resumes_at = 0;
+        resumes_between = null;
         len = 0;
         traced = 0;
         at_recording = false;
@@ -201,7 +206,11 @@ const Hosts = struct {
     fn hfill(_: ?*anyopaque, vmp: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
         const vm: *Vm = @ptrCast(@alignCast(vmp));
         const x = try arg(args);
-        if (x == Log.at + 1) Log.after_at_traced = vm.trace.suspended_trace != null;
+        if (x == Log.at) Log.resumes_at = vm.trace.precise_resumes;
+        if (x == Log.at + 1) {
+            Log.after_at_traced = vm.trace.suspended_trace != null;
+            Log.resumes_between = vm.trace.precise_resumes - Log.resumes_at;
+        }
         Log.note(vm, x);
         if (x == Log.at) {
             while (vm.heap.object_count + 2 < vm.heap.next_gc) _ = try vm.heap.newTable();
@@ -823,13 +832,22 @@ test "doc 89 §6.17 P3: a host call, which can collect before the first allocati
     , "1830\n", .{ .trace_host_calls = true, .setup = &setup, .inspect = &inspectGcGuard });
 }
 
-/// `inspect`, and on the legs that execute host traces the call after
-/// `Log.at` was made by tier 0: the `guard_gc` before it failed.
+/// `inspect`, and on the legs that execute host traces the call at
+/// `Log.at` was made from the trace (natively, from machine code), exactly
+/// one record was restored before the next call, and tier 0 made that one.
+/// The only record exits before the next call's own boundary are its
+/// `guard_gc` and `guard_native` (S_B, resuming at the call): the epoch and
+/// result exits of the call at `Log.at` resume past it, and the back-edge
+/// would carry the trace into the next call. `guard_native` fails only for
+/// another callee.
 fn inspectGcFires(vm: *Vm, mode: TraceMode) anyerror!void {
     try inspect(vm, mode);
     if (!executing(vm, mode)) return;
-    testing.expect(Log.after_at_traced == false) catch |e| {
-        std.debug.print("leg {s}: the call after {d} was made from a trace: {?}\n", .{ @tagName(mode), Log.at, Log.after_at_traced });
+    const native = mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux;
+    testing.expect(Log.at_traced and Log.at_native == native and
+        Log.after_at_traced == false and Log.resumes_between == 1) catch |e|
+    {
+        std.debug.print("leg {s}: call {d} traced {} native {}; the next traced {?}; records restored between {?}\n", .{ @tagName(mode), Log.at, Log.at_traced, Log.at_native, Log.after_at_traced, Log.resumes_between });
         return e;
     };
 }

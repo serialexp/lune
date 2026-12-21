@@ -540,6 +540,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             if (ins.snap == 0 and ins.ord != 0 and ir.isExitSiteOp(ins.op)) return error.InvalidSnapshotMetadata;
         }
         if (!hostPlacementValid(fields.instrs, snaps, sites_owned)) return error.InvalidSnapshotMetadata;
+        if (!gcGuardFirst(fields.instrs)) return error.InvalidSnapshotMetadata;
         // Doc 89 §6.17 P2: commit is mandatory for it, so a shape the
         // committed contract refuses fails the candidate here.
         if (trace_exit_attach.shapeRefusal(rec.anchor.pc, fields.instrs, glue_meta != null) != null) return error.InvalidSnapshotMetadata;
@@ -597,7 +598,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         // failed the candidate above (a recording abort), with
         // `validateSparse` and the mandatory-record check. The own-effect
         // rule does not run for it yet (P3's third change); its `guard_gc`
-        // obeys it already (`assertGcGuardFirst`).
+        // obeys it already (`gcGuardFirst` above, `assertGcGuardFirst`).
         std.debug.assert(trace_exit_attach.commitShapeOk(&code));
         if (std.debug.runtime_safety) assertGcGuardFirst(&code);
         _ = trace_exit_attach.mergeInlineEntryExits(&code);
@@ -707,23 +708,35 @@ fn assertGuardsFirst(code: *const TraceCode) void {
     }
 }
 
-/// Doc 89 §6.17 P3 (D8's proof): the lazy `guard_gc` of a trace with inline
-/// effects precedes every allocation and host call of the trace and every
-/// effect of its own bytecode, so nothing has been allocated when it exits
-/// and its record resumes that bytecode with nothing of it done. It is
-/// emitted before the body's first allocating op or host call
-/// (`ensureAllocGuard`), and no bytecode the recorder traces precisely
-/// stores before either.
+/// Whether `op` links a heap object or can collect: the ops `emitAlloc`
+/// emits, and the host call (doc 63).
+fn allocatesOrCollects(op: ir.IrOp) bool {
+    return op == .tnew or op == .tclone or op == .call_host or ir.isStrAllocOp(op);
+}
+
+/// Doc 89 §6.17 P3 (D8's first premise): a precise recording's `guard_gc`
+/// precedes every op that allocates or can collect, and one exists when any
+/// does. The recorder emits it before the first (`ensureAllocGuard`); a
+/// candidate that breaks it fails finalize, so its first allocation or call
+/// never runs unchecked.
+fn gcGuardFirst(instrs: []const IrInstr) bool {
+    for (instrs) |ins| {
+        if (ins.op == .guard_gc) return true;
+        if (allocatesOrCollects(ins.op)) return false;
+    }
+    return true;
+}
+
+/// Doc 89 §6.17 P3 (D8's proof, the rest): the lazy `guard_gc` of a trace
+/// with inline effects has its bytecode's record and follows no effect of
+/// that bytecode, so its record resumes the bytecode with nothing of it
+/// done. No bytecode the recorder traces precisely stores before its first
+/// allocating op or host call.
 fn assertGcGuardFirst(code: *const TraceCode) void {
-    var allocated = false;
     for (code.instrs, 0..) |ins, gi| {
-        if (ins.op == .guard_gc) {
-            std.debug.assert(!allocated);
-            std.debug.assert(ins.ord != 0 and ins.snap != 0);
-            std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
-            continue;
-        }
-        allocated = allocated or ins.op == .tnew or ins.op == .tclone or ins.op == .call_host or ir.isStrAllocOp(ins.op);
+        if (ins.op != .guard_gc) continue;
+        std.debug.assert(ins.ord != 0 and ins.snap != 0);
+        std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
     }
 }
 
@@ -882,10 +895,9 @@ pub fn buildExitProv(
 ///   guard and the results through coherent snapshots resuming at B + 1;
 /// - result k has `aux == k` and a concrete observed type;
 /// - the callee, argument and result registers lie inside the window;
-/// - no other op references a coherent snapshot;
-/// - a `guard_gc` precedes the first `call_host` (doc 89 §6.17 P3: the call
-///   can allocate or collect, and the guard is what checks the GC is not
-///   due before it).
+/// - no other op references a coherent snapshot.
+///
+/// (That a `guard_gc` precedes the first `call_host` is `gcGuardFirst`'s.)
 ///
 /// So between the call and every coherent exit only loads and compares run,
 /// and the slab is exactly tier-0's state there: a `call_host` exit resumes
@@ -894,17 +906,14 @@ pub fn buildExitProv(
 /// passed (structure, and every `snap` in range).
 pub fn hostPlacementValid(instrs: []const IrInstr, snapshots: []const trace_snapshot.Snapshot, sites: []const ir.HostCallSite) bool {
     var calls: usize = 0;
-    var gc_guarded = false;
     var i: usize = 0;
     while (i < instrs.len) : (i += 1) {
         const ins = instrs[i];
         if (ins.snap > snapshots.len) return false;
         if (ins.snap != 0 and snapshots[ins.snap - 1].coherent and !ir.isHostCoherentOp(ins.op)) return false;
         switch (ins.op) {
-            .guard_gc => gc_guarded = true,
             .guard_native => if (i + 1 >= instrs.len or instrs[i + 1].op != .call_host) return false,
             .call_host => {
-                if (!gc_guarded) return false;
                 const run = hostRunLen(instrs, snapshots, sites, i, calls) orelse return false;
                 calls += 1;
                 i += run - 1;
