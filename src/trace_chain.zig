@@ -585,7 +585,7 @@ pub fn driveChain(
                 self.onSideExitReceipt(sct, 0, std.math.maxInt(u32), 0, .deferred, .entry_refusal);
                 continue;
             }
-            sresult = irinterp.executeCtx(.{ .heap = self.exec_heap }, &sct.code, regs, sbuf);
+            sresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &sct.code, regs, sbuf);
         }
 
         // --- linked burst: the continuation ran to its `.link` terminator, so
@@ -3610,7 +3610,7 @@ pub fn driveBurstCore(
                 self.settleNativeCallProvenance(&provenance, safe_to_arm);
             } else {
                 ibuf = self.valuesPush(inner.code.instrs.len) catch break;
-                iresult = irinterp.executeCtx(.{ .heap = self.exec_heap }, &inner.code, regs, ibuf);
+                iresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &inner.code, regs, ibuf);
             }
             // B-iv.2 (doc 22 §B.2, codex Q2): a scalar seed decline at call A —
             // the inner's direct entry (or the carried fused hop's linked
@@ -3932,7 +3932,7 @@ pub fn driveBurstCore(
                 break;
             }
             const cbuf = self.valuesPush(current_link.code.instrs.len) catch break;
-            const cresult = irinterp.executeCtx(.{ .heap = self.exec_heap }, &current_link.code, regs, cbuf);
+            const cresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &current_link.code, regs, cbuf);
             if (cresult.exit_instr == current_link.code.instrs.len - 1) {
                 _ = self.accountRegionProfit(
                     .{ .trace_id = current_link.id, .exit_instr = cresult.exit_instr },

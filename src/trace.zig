@@ -1343,6 +1343,11 @@ pub const TraceState = struct {
     /// where allocating traces fail closed (tier-1a side-exits the `.alloc`
     /// arm, `compileInto` declines the page).
     exec_heap: ?*gc.Heap = null,
+    /// Doc 89 §6.12: the room tier 1a's `guard_room` checks against, for the
+    /// activation the current episode runs in. `Vm.prepareNativeEpisode`
+    /// sets it on every trace entry; a chain stays in that activation, so
+    /// its hops read the same room. Empty (fail closed) until then.
+    exec_room: irinterp.ExecCtx.Room = .{},
     registry: @import("trace_registry.zig").TraceRegistry,
     /// Back-edge counters keyed by loop-header anchor. Only touched on the *slow*
     /// path (when the hot-count pre-filter trips), so for a non-gated anchor it

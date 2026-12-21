@@ -2070,6 +2070,13 @@ pub const Vm = struct {
         return self.payloads.len;
     }
 
+    /// Doc 89 §6.12: the room `guard_room` checks for a trace entered on a
+    /// frame based at `base` — frames left below `max_call_depth` and slots
+    /// left above `base`.
+    pub fn roomAt(self: *const Vm, base: usize) irinterp.ExecCtx.Room {
+        return .{ .depth_left = max_call_depth -| self.depth, .slots_left = self.regCapacity() -| base };
+    }
+
     /// Nil-fill `count` registers starting at absolute index `from` — set the tag
     /// lane to nil and zero the payload lane (mirrors `Value.nil()` exactly so a
     /// gathered slot is byte-identical to the AoS layout).
@@ -2506,6 +2513,8 @@ pub const Vm = struct {
     /// Pub for the doc 54 P0 gate-publication test only — production callers
     /// are all inside this file.
     pub fn prepareNativeEpisode(self: *Vm, closure: *const function.Closure, proto: *const Proto, base: usize) void {
+        // Doc 89 §6.12: tier 1a's frame room for this activation.
+        self.trace.exec_room = self.roomAt(base);
         const ctx = self.trace.registry.native_seed_ctx orelse return;
         ctx.vm = self;
         ctx.closure = closure;
@@ -8340,6 +8349,7 @@ pub const Vm = struct {
                 .heap = self.heap,
                 .exit_side = ct.exit_side,
                 .host_call = if (ct.code.host_sites.len != 0) .{ .ctx = self, .record = ct, .run = &hostCallThunk } else null,
+                .room = self.trace.exec_room,
             };
             var result = if (self.trace.config.record_exec_log) blk: {
                 const rec = self.trace.execRecorderFor(ct.id) orelse break :blk irinterp.executeCtx(ir_ctx, &ct.code, trace_regs, buf);
@@ -10323,7 +10333,9 @@ pub const Vm = struct {
         const gbuf = self.trace.valuesPush(gct.code.instrs.len) catch return .{ .resume_tier0 = post_pc };
         defer self.trace.valuesRelease(mark);
         self.trace.glue_stats.runs +|= 1;
-        const gres = irinterp.executeCtx(.{ .heap = self.heap }, &gct.code, glue_regs, gbuf);
+        // Doc 89 §6.12: a glue trace's room is the entry frame's (its
+        // `RoomAux` counts from the callee it returns from).
+        const gres = irinterp.executeCtx(.{ .heap = self.heap, .room = self.roomAt(top_frame.base) }, &gct.code, glue_regs, gbuf);
         if (gres.exit_instr >= gct.code.instrs.len or gct.code.instrs[gres.exit_instr].op != .link) {
             self.trace.glue_stats.declines.guard_exit +|= 1;
             return .{ .resume_tier0 = post_pc };

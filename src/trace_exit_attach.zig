@@ -216,6 +216,7 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .guard_gpresent,
         .guard_string,
         .guard_gc,
+        .guard_room,
         .guard_sid,
         .guard_absent,
         .guard_tostring,

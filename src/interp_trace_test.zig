@@ -12024,3 +12024,68 @@ test "doc 89 §6.17 P2: a failed string helper in an ordinary trace is discarded
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// An inlined call keeps tier 0's frame walls: a trace that inlines a call
+// at a depth where tier 0's push raises StackOverflow must raise it too.
+// ---------------------------------------------------------------------------
+
+test "an inlined call two frames deep raises tier 0's stack overflow at the depth tier 0 does" {
+    // `deep(5, 0)` records the loop with `leaf -> leaf2` inlined; the later
+    // runs enter that trace before the call is first taken (`i > k`), at a
+    // depth where the second inlined frame no longer fits. The last
+    // iteration, which tier 0 runs after the loop test's exit, takes no
+    // call, so every call is the trace's: without the guard, tier 1a and
+    // native both return 300 where tier 0 raises.
+    try util.expectProgramTuned(
+        \\local function leaf2(x) return x + 1 end
+        \\local function leaf(x) return leaf2(x) end
+        \\local function deep(n, k)
+        \\  if n == 0 then
+        \\    local s = 0
+        \\    for i = 1, 300 do
+        \\      if i > k and i < 300 then s = leaf(s) else s = s + 1 end
+        \\    end
+        \\    return s
+        \\  end
+        \\  return deep(n - 1, k)
+        \\end
+        \\print(deep(5, 0), deep(5, 0))
+        \\for n = 194, 198 do
+        \\  local ok, r = pcall(deep, n, 150)
+        \\  print(n, ok, ok and r or "err")
+        \\end
+        \\
+    , "300\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\tfalse\terr\n198\tfalse\terr\n", .{});
+}
+
+test "an inlined call past the register slab's end raises tier 0's stack overflow where tier 0 does" {
+    // `f`'s base sits above `n` varargs, so the higher `n` runs leave room
+    // for `f`'s window but not for `h`'s 16 registers. The first runs record
+    // the loop with `h` inlined; the later ones enter that trace before the
+    // call is first taken (`i > 1`), where tier 0's push runs off the slab.
+    // As in the depth test, the last iteration takes no call. `h` is a
+    // parameter, not an upvalue: an upvalue would be seeded into a slot
+    // above `f`'s window, whose capacity check declines the entry first.
+    try util.expectProgramTuned(
+        \\local function g(x)
+        \\  local a, b, c, d, e, f2, g2, h2, i2, j2, k2, l2, m2, n2, o2, p2 = x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x
+        \\  return a + 1
+        \\end
+        \\local function f(h, ...)
+        \\  local s = 0
+        \\  for i = 1, 200 do
+        \\    if i > 1 and i < 200 then s = h(s) end
+        \\  end
+        \\  return s
+        \\end
+        \\local t = {}
+        \\for i = 1, 65536 do t[i] = i end
+        \\for n = 65494, 65507 do
+        \\  local ok, v = pcall(f, g, table.unpack(t, 1, n))
+        \\  print(n, ok, ok and v or "err")
+        \\end
+        \\
+    , "65494\ttrue\t198\n65495\ttrue\t198\n65496\ttrue\t198\n65497\ttrue\t198\n65498\ttrue\t198\n65499\ttrue\t198\n65500\ttrue\t198\n" ++
+        "65501\tfalse\terr\n65502\tfalse\terr\n65503\tfalse\terr\n65504\tfalse\terr\n65505\tfalse\terr\n65506\tfalse\terr\n65507\tfalse\terr\n", .{});
+}

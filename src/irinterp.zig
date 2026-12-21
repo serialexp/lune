@@ -303,6 +303,16 @@ pub const ExecCtx = struct {
     /// other exit (and every run with the default empty slice, e.g. a
     /// `driveChain` hop) keeps today's anchor-coherent deopt.
     exit_side: []const exit_attach.ExitSide = &.{},
+    /// Doc 89 §6.12: room left at the entry for `guard_room` — frames below
+    /// `max_call_depth` (`max_call_depth - vm.depth`) and register slots
+    /// above the entry base (`regCapacity() - base`). The default (no VM
+    /// attached) has none, so an inlined push fails closed.
+    room: Room = .{},
+
+    pub const Room = struct {
+        depth_left: u32 = 0,
+        slots_left: usize = 0,
+    };
 };
 
 /// `execute` with a VM context attached (doc 24): required for traces that
@@ -1086,6 +1096,15 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                         if (record) rec.exit(i, .guard, Value.boolean(false));
                         break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                     }
+                },
+                // Doc 89 §6.12: the frame-room guard before an inlined push.
+                // Logs the boolean predicate as its guard value, like
+                // `guard_gc` (it has no SSA operand).
+                .guard_room => if (trace_ir.RoomAux.decode(ins.aux).fits(ctx.room.depth_left, ctx.room.slots_left)) {
+                    if (record) rec.guardPass(i, Value.boolean(true));
+                } else {
+                    if (record) rec.exit(i, .guard, Value.boolean(false));
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
                 // Doc 24 D4/D5: allocating interned-string producers. The ONE
                 // shared `stralloc` body (render via `io.writeValue` + intern)

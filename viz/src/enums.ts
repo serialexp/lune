@@ -163,6 +163,7 @@ export const IR_OP_NAMES = [
   "sencode", // 141 string.encode(s) — precise-only UTF-8 byte array table
   "sdecode", // 142 string.decode(t) — validate byte array table and intern UTF-8 string
   "tlen", // 143 general #t / rawlen(t) via Table.length()
+  "guard_room", // 144 frame-room guard before an inlined push — aux=RoomAux (frames, extent)
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];
@@ -212,6 +213,8 @@ export const NO_OPERAND_OPS: ReadonlySet<IrOpName> = new Set([
   "link",
   // guard_gc is operand-free: aux carries the allocation bound A (doc 24).
   "guard_gc",
+  // guard_room is operand-free: aux carries RoomAux (doc 89 §6.12).
+  "guard_room",
 ]);
 
 /** Unary ops + guards: render a single operand `%a`. (`aref` is two-operand and

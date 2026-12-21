@@ -2187,6 +2187,7 @@ pub const RecordingSession = struct {
             const seed: Ref = if (i == 0 and cp.num_params > 0) tref else try self.konst(Value.nil());
             self.defineSlotAbs(callee_base_off + i, seed);
         }
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = instr.a,
@@ -2403,6 +2404,26 @@ pub const RecordingSession = struct {
         try self.ensureAllocGuard();
         self.alloc_count += 1;
         return self.emit(ins);
+    }
+
+    /// Doc 89 §6.12: the frame-room guard before an inlined push of the
+    /// callee window `[callee_base_off, callee_base_off + nreg)`. Tier 0's
+    /// push raises `StackOverflow` at the depth wall or the slab's end; the
+    /// trace pushes no frame, so it checks both walls first, from the entry
+    /// state: the frames pushed past the entry depth once this push is made
+    /// (the inlined frames plus this one, less the ancestors a glue trace has
+    /// popped) and the window's end above the entry base (a glue recording's
+    /// `base_off` origin sits `glue_reserved_shift` below it). Emitted after
+    /// the callee pin and before the push, so its exit, at the call
+    /// bytecode, precedes every effect of the call.
+    fn emitRoomGuard(self: *RecordingSession, callee_base_off: u32, nreg: u32) !void {
+        const frames: i64 = @as(i64, self.inline_depth) + 1 - @as(i64, self.glue_pops_used);
+        const end: i64 = @as(i64, callee_base_off) + nreg - @as(i64, self.glue_reserved_shift);
+        const aux: trace_ir.RoomAux = .{
+            .frames = @intCast(@max(frames, 0)),
+            .extent = @intCast(@max(end, 0)),
+        };
+        _ = try self.emit(.{ .op = .guard_room, .aux = aux.encode() });
     }
 
     /// The body's one `guard_gc`, emitted before its first allocating op. An
@@ -3435,6 +3456,7 @@ pub const RecordingSession = struct {
             const seed: Ref = if (i < cp.num_params and i < args.len) args[i] else try self.konst(Value.nil());
             self.defineSlotAbs(callee_base_off + i, seed);
         }
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = ret_dest,
@@ -6863,6 +6885,7 @@ pub const RecordingSession = struct {
         // (3) push the recorder frame and descend into the callee window. Record the
         // inline call edge (A-i.2): `proto` is the caller here, and `cur_pc` is the
         // `.call`'s post-increment PC, so the source `.call` opcode is at `cur_pc − 1`.
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = instr.a,
@@ -9479,6 +9502,7 @@ pub const RecordingSession = struct {
             instr.c - 1
         else
             0;
+        try self.emitRoomGuard(callee_base_off, cp.num_registers);
         self.frames[self.inline_depth] = .{
             .base_off = self.base_off,
             .ret_dest = ret_dest,
@@ -11092,6 +11116,7 @@ pub const RecordingSession = struct {
             .guard_is_true,
             .guard_bool,
             .guard_func,
+            .guard_room,
             .guard_builtin,
             .fsqrt,
             .fsin,

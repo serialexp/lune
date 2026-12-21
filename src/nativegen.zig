@@ -218,6 +218,11 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // `link`, or `terminal` (doc 44 head close). Re-checked here because
     // `assertWellFormed` is gone in release builds (never trust the IR).
     if (t.isGlue() and (arena == null or seed_ctx == null or seed_ctx.?.frame_abi == null)) return null;
+    // Doc 89 §6.12: `guard_room` reads the VM depth and the episode base
+    // through the seeding ctx and its frame ABI.
+    if (seed_ctx == null or seed_ctx.?.frame_abi == null) {
+        for (t.instrs) |ins| if (ins.op == .guard_room) return null;
+    }
     if (n == 0 or n > @min(opts.max_instrs, 0xFFFF)) return null;
     const terminal = t.instrs[n - 1].op;
     if (terminal != .loop and terminal != .link and terminal != .terminal) return null;
@@ -1719,6 +1724,36 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // Passed: the string callouts' charge check reads A (doc 80 §3).
                 try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&h.trace_alloc_bound))));
                 try a.movMemImm32(.rax, 0, @intCast(ins.aux));
+            },
+            // Doc 89 §6.12: the frame-room guard before an inlined push,
+            // `RoomAux.fits` over the live VM depth and the episode base
+            // (the inline push and glue motion keep `ctx.base` current;
+            // `compileImpl` bailed without the ctx or its frame ABI). rax and
+            // rcx are the lowering's scratch, as for `guard_gc`.
+            .guard_room => {
+                const ctx = seed_ctx.?;
+                const abi = ctx.frame_abi.?;
+                const room = trace_ir.RoomAux.decode(ins.aux);
+                try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx))));
+                if (room.frames > 0) {
+                    // depth > max_call_depth - frames (unsigned) → exit; a
+                    // push past the wall itself always exits.
+                    if (room.frames > abi.max_call_depth) {
+                        try jmpNativeExit(a, exit_labels, i);
+                    } else {
+                        try a.movRegMem(.rcx, .rax, @offsetOf(NativeSeedCtx, "vm"));
+                        try a.movRegMem32(.rcx, .rcx, abi.vm_depth_off);
+                        try a.cmpRegImm32(.rcx, @intCast(abi.max_call_depth - room.frames));
+                        try jccNativeExit(a, exit_labels, i, .a);
+                    }
+                }
+                if (room.extent > 0) {
+                    // base + extent > reg_capacity (unsigned) → exit.
+                    try a.movRegMem(.rcx, .rax, @offsetOf(NativeSeedCtx, "base"));
+                    try a.addRegImm32(.rcx, @intCast(room.extent));
+                    try a.cmpRegMem(.rcx, .rax, @offsetOf(NativeSeedCtx, "reg_capacity"));
+                    try jccNativeExit(a, exit_labels, i, .a);
+                }
             },
             // Doc 45 D6: precise-only table allocation. Calls the SAME
             // noinline `table_runtime.tnew` shim tier-1a executes (one

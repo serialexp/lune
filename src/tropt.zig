@@ -76,7 +76,7 @@ pub const Optimized = struct {
     }
 };
 
-const OpKind = enum { konst, slot_load, binary, unary, cvt, guard, aref, aload, astore, loop, phi, preheader, alloc, gcguard, pure3, scratch3, scratch1k, proj, alloc_proj, parse, setpos };
+const OpKind = enum { konst, slot_load, binary, unary, cvt, guard, aref, aload, astore, loop, phi, preheader, alloc, gcguard, roomguard, pure3, scratch3, scratch1k, proj, alloc_proj, parse, setpos };
 
 /// The `.cvt` ops that read `b` as well as `a`. Every `.cvt` arm below
 /// (invariance, liveness, the preheader cone, the remap) consults it.
@@ -273,6 +273,12 @@ fn kindOf(op: IrOp) OpKind {
         // must re-check the live heap counters EVERY iteration — a preheader
         // placement would leave iterations 2..n unprotected).
         .guard_gc => .gcguard,
+        // `guard_room` (doc 89 §6.12): operand-free like `guard_gc` (`aux`
+        // is a `RoomAux`, never a ref), but it reads only the entry depth and
+        // base, which no trace op moves inside an iteration, so it is always
+        // invariant and LICM hoists it to once per entry. A side-exiting
+        // root, never folded or deduped.
+        .guard_room => .roomguard,
         // Doc 30: the pattern/str2num callout ops. Policies (each pinned by a
         // test; op doc comments in trace.zig carry the full contracts):
         // sfindp is scp-shaped pure3. smatch is a side-effecting scratch
@@ -804,7 +810,7 @@ pub fn optimize(
             // `.alloc` ops are effectful roots: canonical to themselves, never
             // folded, never CSE'd (see kindOf). `.gcguard` likewise — and its
             // `a` is NOT an operand, so it must not touch the guard tables.
-            .alloc, .gcguard => {},
+            .alloc, .gcguard, .roomguard => {},
             // `.pure3` (scp): canonical to itself; CSE deliberately excluded
             // (kindOf's contract note) and no fold arm exists for it.
             .pure3 => {},
@@ -914,6 +920,11 @@ pub fn optimize(
             // (scp — LICM deliberately excluded in v1, doc 26 D3): not
             // invariant-hoistable.
             .guard, .aref, .aload, .astore, .loop, .phi, .preheader, .alloc, .gcguard, .pure3 => {},
+            // `guard_room`: reads nothing the loop changes (kindOf's note).
+            .roomguard => {
+                inv[i] = true;
+                hoist[i] = true;
+            },
             // Doc 30: all excluded from LICM/hoisting fail-closed (scratch
             // effect order; alloc id stream; per-iteration status exits).
             .scratch3, .scratch1k, .proj, .alloc_proj, .parse, .setpos => {},
@@ -955,7 +966,7 @@ pub fn optimize(
         // it is the loop carry / the deopt writeback, never dead.
         // `.cvt` (int_of_float) is a side-effecting root: it can side-exit, so it must
         // never be DCE'd even if its value looked dead — exactly like a kept guard.
-        if ((k == .guard and !dead[i]) or k == .astore or k == .phi or k == .cvt or k == .alloc or k == .gcguard) live[i] = true;
+        if ((k == .guard and !dead[i]) or k == .astore or k == .phi or k == .cvt or k == .alloc or k == .gcguard or k == .roomguard) live[i] = true;
         // Doc 30 roots: the scratch producers (the projections' data source,
         // and their status side-exit), scap_str (an ALLOC root — a dead
         // capture is still executed, the id stream is the observable, B02),
@@ -1014,7 +1025,7 @@ pub fn optimize(
                     if (ins.op == .ssub or ins.op == .srep2 or ins.op == .sjpart or ins.op == .sjoin or ins.op == .sconcat or ins.op == .tbounds or ins.op == .tconcat or ins.op == .sgsub or ins.op == .sfmt or ins.op == .tnext) live[canon[ins.b]] = true;
                     if (ins.op == .ssub or ins.op == .tconcat or ins.op == .sgsub) live[canon[@intCast(ins.aux)]] = true;
                 },
-                .gcguard => {},
+                .gcguard, .roomguard => {},
                 // `aref` (table+index) and `astore` (aref+value) both keep two
                 // operands alive.
                 .aref, .astore => {
@@ -1224,6 +1235,7 @@ pub fn optimize(
                 out.b = new_index[canon[ins.b]];
             },
             .gcguard => {}, // operand-free; aux (the bound A) rides verbatim
+            .roomguard => {}, // operand-free; aux (the RoomAux) rides verbatim
             .aref, .astore => {
                 out.a = new_index[canon[ins.a]];
                 out.b = new_index[canon[ins.b]];

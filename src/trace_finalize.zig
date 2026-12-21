@@ -1104,6 +1104,9 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // guard still enforces `!gc_stress` and the due-GC check;
             // `finalize` asserts the host site at its top).
             .guard_gc => std.debug.assert(if (precise) ins.aux >= 0 else ins.aux > 0),
+            // `guard_room` (doc 89 §6.12): operand-free; `aux` is a `RoomAux`
+            // whose high bit is clear, and precise traces inline nothing.
+            .guard_room => std.debug.assert(!precise and ins.aux >= 0),
             // `guard_builtin` reads the callee ref `a`; `fsqrt` reads its float
             // operand `a` — both prior nodes.
             .guard_builtin, .fsqrt => std.debug.assert(ins.a < i),

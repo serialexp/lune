@@ -986,7 +986,58 @@ pub const IrOp = enum(u8) {
     sdecode,
     /// General `#t` / `rawlen(t)` via `Table.length()` (`a` = guarded table → `.int`). Total: handles trailing nils, non-empty hash borders, and grids without side-exiting. Wire ordinal 143.
     tlen,
+    /// The frame-room guard before an inlined frame push (doc 89 §6.12):
+    /// tier 0's `pushFrame` raises `StackOverflow` when the call depth or the
+    /// register slab is full, and an inlined call pushes no frame, so the
+    /// trace checks the same walls first. Operand-free; `aux` = `RoomAux`
+    /// (the frames the trace has pushed past its entry depth once this push
+    /// is made, and the end of the callee's window relative to the entry
+    /// base). Passes ⇔ `vm.depth + frames <= max_call_depth` and
+    /// `base + extent <= regCapacity()`. A failure is an ordinary exit at
+    /// the push's call bytecode, before any of its effects; tier 0 makes the
+    /// call and raises there. Both quantities are fixed for an activation
+    /// (no trace op moves the depth or the base inside an iteration), so
+    /// LICM hoists it to once per entry. Not a side-trace guard (no exit
+    /// PC: a side trace at a full stack would only exit again), like
+    /// `guard_gc`. Produces no value. Wire ordinal 144.
+    guard_room,
 };
+
+/// `guard_room`'s `aux` (doc 89 §6.12): the frames pushed past the trace's
+/// entry depth once the guarded push is made (low byte), and the callee
+/// window's end in slots above the entry base (the high 23 bits; 0 when the
+/// window ends at or below it).
+pub const RoomAux = struct {
+    frames: u8,
+    extent: u23,
+
+    pub fn encode(self: RoomAux) i32 {
+        return @as(i32, self.extent) << 8 | self.frames;
+    }
+
+    pub fn decode(aux: i32) RoomAux {
+        const bits: u32 = @bitCast(aux);
+        return .{ .frames = @truncate(bits), .extent = @intCast(bits >> 8) };
+    }
+
+    /// The predicate every tier implements: the push fits when the depth
+    /// `frames` more frames reach and the window's end both stay within
+    /// tier 0's walls. `depth_left` = `max_call_depth - vm.depth`,
+    /// `slots_left` = `regCapacity() - base` (both from the entry state).
+    pub fn fits(self: RoomAux, depth_left: u32, slots_left: usize) bool {
+        return self.frames <= depth_left and self.extent <= slots_left;
+    }
+};
+
+test "RoomAux round-trips and fits at the walls" {
+    const x: RoomAux = .{ .frames = 0xff, .extent = 0x7fffff };
+    try std.testing.expectEqual(x, RoomAux.decode(x.encode()));
+    try std.testing.expect(x.encode() > 0);
+    const r: RoomAux = .{ .frames = 2, .extent = 40 };
+    try std.testing.expect(r.fits(2, 40));
+    try std.testing.expect(!r.fits(1, 40));
+    try std.testing.expect(!r.fits(2, 39));
+}
 
 /// Doc 63 §5.1: one host call site of a precise trace, indexed by
 /// `call_host`/`guard_host_epoch`/`host_result`'s `a`. Read-only at run time.
@@ -1372,11 +1423,11 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
 /// executor — doc 45's inventory (`requiresPreciseSnapshot`: the guards, the
 /// fallible helpers, the fallible effects) plus `guard_gc`, which every
 /// trace emits mid-body before its first allocating op or host call (doc 89
-/// §6.17 P3). A committed trace gives every body exit of
+/// §6.17 P3), and `guard_room`, before an inlined frame push (§6.12). A committed trace gives every body exit of
 /// these ops a snapshot; native lowering's exits are a subset
 /// (`nativegen_alloc.opMayExitInBody`, pinned by a test).
 pub fn isExitSiteOp(op: IrOp) bool {
-    return op == .guard_gc or requiresPreciseSnapshot(op);
+    return op == .guard_gc or op == .guard_room or requiresPreciseSnapshot(op);
 }
 
 /// Whether a trace actually entered its body or refused in its hoisted native
@@ -1468,6 +1519,11 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .guard_lane => try w.print("%{d}  lane={d}", .{ ins.a, ins.aux }),
         // guard_gc's aux is the allocation bound, not an operand.
         .guard_gc => try w.print("A={d}", .{ins.aux}),
+        // guard_room's aux packs the push's frames and window end.
+        .guard_room => {
+            const r = RoomAux.decode(ins.aux);
+            try w.print("frames={d}  extent={d}", .{ r.frames, r.extent });
+        },
         // Doc 63 §5.1: the callee ref and the native's constant; the host
         // site ops carry a site index in `a`, not a ref.
         .guard_native => try w.print("%{d}  k{d}", .{ ins.a, ins.aux }),

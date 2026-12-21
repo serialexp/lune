@@ -204,7 +204,8 @@ fn detectDeadCarries(
             // Doc 45 D3: `tnew` is likewise operand-free (a fresh-table
             // producer; its `guard_gc` budget coupling is structural, not an
             // operand).
-            .slot_load, .konst, .loop, .preheader, .link, .guard_gc, .uref, .terminal, .tnew => {},
+            // `guard_room` (doc 89 §6.12) too (`aux` = its RoomAux).
+            .slot_load, .konst, .loop, .preheader, .link, .guard_gc, .guard_room, .uref, .terminal, .tnew => {},
             // Doc 45 D3: `tset` is reserved (nothing emits it yet); its
             // declared encoding reads table (`a`), key (`b`), value (`aux`).
             .tset, .tinsert, .tmove => {
@@ -346,7 +347,8 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             // `guard_gc` (doc 24) is operand-free: `a` unused, `aux` = bound A.
             // `uref` (doc 43 P5) likewise reads nothing (`aux` = seed slot).
             // `tnew` (doc 45 D3) is operand-free too.
-            .slot_load, .konst, .loop, .preheader, .link, .guard_gc, .uref, .terminal, .tnew => false,
+            // `guard_room` (doc 89 §6.12) as well (`aux` = its RoomAux).
+            .slot_load, .konst, .loop, .preheader, .link, .guard_gc, .guard_room, .uref, .terminal, .tnew => false,
             // Doc 63 §5.1: only `guard_native` reads a ref (the callee).
             .guard_native => ins.a == idx,
             .call_host, .guard_host_epoch, .host_result => false,

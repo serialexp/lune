@@ -1177,6 +1177,13 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (ins.aux == 0 and t.host_sites.len == 0) return false;
                 kinds[i] = .none;
             },
+            // Doc 89 §6.12: the frame-room guard. Value-less; lowered to loads
+            // of the VM depth and the episode base through the seeding ctx,
+            // which `compileImpl` guaranteed for any trace containing it.
+            .guard_room => {
+                if (ins.aux < 0) return false;
+                kinds[i] = .none;
+            },
             // Doc 45 D6: precise-only table allocation — materializes the
             // fresh `*Table`'s `*GcHeader` in a GP home (`.heap`, the snew
             // producer discipline). Operand-free; fail closed outside a
@@ -2037,6 +2044,8 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // (a). guard_gc reads NOTHING (`a` unused, aux = the bound A).
         .tostr_int, .tostr_num, .slen => .{ .a = true, .b = false },
         .guard_gc => .{ .a = false, .b = false },
+        // Doc 89 §6.12: guard_room reads nothing either (aux = its RoomAux).
+        .guard_room => .{ .a = false, .b = false },
         // doc 24 c3 (snew): ssub reads string (a) + start (b) — its END index
         // ref rides in `aux`, which this two-operand shape cannot express;
         // `analyzeInner` extends the aux ref's liveness explicitly (the

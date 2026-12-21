@@ -3108,6 +3108,8 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // snew callouts exit on a null return (OOM, or — snew — the collapsed
         // tier-0 raise: invalid codepoint / negative count).
         .guard_gc,
+        // Doc 89 §6.12: the frame-room guard exits when a wall is reached.
+        .guard_room,
         .tostr_int,
         .tostr_num,
         .ssub,
