@@ -222,7 +222,7 @@ fn materializeExitRecord(t: *const Trace, regs: RegWindow, values: []const Value
     if (!t.no_sunk_stores) {
         const refs: ExitRefs = .{ .t = t, .regs = regs, .values = values, .gi = gi };
         for (gi + 1..t.instrs.len) |e| {
-            if (exit_attach.appliesAtExit(t, gi, e)) applySunkStore(t, t.instrs[e], refs);
+            if (exit_attach.appliesAtExit(t, gi, si, e)) applySunkStore(t, t.instrs[e], refs);
         }
     }
     const s = t.exit_snapshots[si - 1];

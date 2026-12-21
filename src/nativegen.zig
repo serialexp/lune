@@ -259,6 +259,10 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         // Doc 89 §6.17 P3: and the guard-first rule finalize enforces
         // beside it, so no allocation or call runs before the GC check.
         if (!trace_finalize.gcGuardFirst(t.instrs)) return null;
+        // And the own-effect rule finalize aborts an inline-effects
+        // recording on: an exit resuming at its bytecode's boundary after
+        // an effect of that bytecode would run the effect twice.
+        if (t.inline_effects and exit_attach.firstOwnEffectBreach(t.instrs, t.exit_snapshots) != null) return null;
         for (t.instrs, 0..) |ins, idx| {
             switch (ins.op) {
                 .guard_native, .call_host, .guard_host_epoch, .host_result => if (t.host_sites.len == 0) return null,

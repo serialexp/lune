@@ -664,6 +664,27 @@ test "doc 63 native admission: host runs stay on tier-1a, and only host ops take
     std.mem.swap(ir.IrInstr, &alloc_instrs[3], &alloc_instrs[4]);
     var ct2 = nativegen.compileInto(gpa, &arena, &alloc_page, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
     ct2.deinit();
+
+    // And finalize's own-effect rule: a guard resuming at S_B, the `tnew`'s
+    // own boundary, after the `tnew` is refused (resuming would allocate
+    // twice); the same guard ahead of the `tnew` compiles.
+    std.debug.assert(c.inline_effects and !c.exit_snapshots[0].post);
+    var own_instrs = [_]ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .slot_load, .aux = 2 },
+        .{ .op = .guard_gc, .aux = 1, .snap = 1, .ord = 1 },
+        .{ .op = .tnew, .ty = .heap, .snap = 1, .ord = 1 },
+        .{ .op = .guard_int, .a = 0, .snap = 1, .ord = 1 },
+        .{ .op = .loop },
+    };
+    var own_page = c.*;
+    own_page.instrs = &own_instrs;
+    own_page.host_sites = &.{};
+    try std.testing.expect(nativegen.compileInto(gpa, &arena, &own_page, 0, null, &heap) == null);
+    std.mem.swap(ir.IrInstr, &own_instrs[4], &own_instrs[5]);
+    var ct3 = nativegen.compileInto(gpa, &arena, &own_page, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
+    ct3.deinit();
 }
 
 test "doc 63 finalize: placement and site-ownership failures refuse the candidate" {

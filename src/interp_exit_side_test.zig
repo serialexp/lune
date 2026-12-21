@@ -562,7 +562,7 @@ test "doc 56 Phase 3: an exit materialized past a sunk store applies that store 
             for (vm.trace.registry.cache.items) |t| {
                 for (0..t.code.instrs.len) |e| {
                     if (t.exitSideAt(e) != .attached) continue;
-                    for (e + 1..t.code.instrs.len) |s| applied += @intFromBool(exit_attach.appliesAtExit(&t.code, e, s));
+                    for (e + 1..t.code.instrs.len) |s| applied += @intFromBool(exit_attach.appliesAtExit(&t.code, e, t.code.exitSideSnapIdx(e).?, s));
                 }
             }
             try testing.expect(applied > 0);

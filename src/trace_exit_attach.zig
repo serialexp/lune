@@ -263,15 +263,27 @@ pub const ExitSide = enum(u8) {
 /// an EARLIER bytecode that the resume-coherent exit applies (§4.1 step 1):
 /// a flush-kind store whose ordinal is set and below the guard's. Stores of
 /// `B` itself (re-executed at `P`) and of later bytecodes are never applied,
-/// except (doc 89 §6.17 P3) at an exit whose record resumes past `B`
-/// (`post`), which applies `B`'s own too. For an attachable exit rule 7
+/// except (doc 89 §6.17 P3) when the record the exit restores, the one-based
+/// `si`, resumes past `B` (`post`): then `B`'s own apply too. `si` is the
+/// record the caller writes (an exit's own `snap`, or `exitSideSnapIdx`),
+/// never assumed from `gi`'s own name: an attachable exit can restore the
+/// boundary record while its own is `post`. For an attachable exit rule 7
 /// proved every such store is a flush kind with ready operands.
-pub fn appliesAtExit(code: *const TraceCode, gi: usize, e: usize) bool {
+pub fn appliesAtExit(code: *const TraceCode, gi: usize, si: trace_ir.SnapIdx, e: usize) bool {
     if (e <= gi or e >= code.instrs.len) return false;
     const ins = code.instrs[e];
     if (resumeClass(ins.op) != .flush_store) return false;
-    const g = code.instrs[gi];
-    return ins.ord != 0 and (ins.ord < g.ord or (ins.ord == g.ord and isPostRecord(g, code.exit_snapshots)));
+    return ins.ord != 0 and ins.ord < storeBound(code, gi, si);
+}
+
+/// One past the last ordinal whose deferred stores exit `gi` applies when it
+/// restores record `si`: the exit's own ordinal, one more at a `post` record.
+fn storeBound(code: *const TraceCode, gi: usize, si: trace_ir.SnapIdx) u32 {
+    return @as(u32, code.instrs[gi].ord) + @intFromBool(recordIsPost(code.exit_snapshots, si));
+}
+
+fn recordIsPost(snapshots: []const trace_snapshot.Snapshot, si: trace_ir.SnapIdx) bool {
+    return si != 0 and si <= snapshots.len and snapshots[si - 1].post;
 }
 
 /// Doc 56 Phase 4: what the NATIVE resume-coherent exit `gi` reads for the
@@ -287,10 +299,10 @@ pub fn appliesAtExit(code: *const TraceCode, gi: usize, e: usize) bool {
 ///
 /// `stores` is `flushStoreIndices(code)`: walking only those keeps a
 /// whole-trace pass at O(exits × stores) instead of O(exits × n).
-pub fn forEachStoreRead(code: *const TraceCode, gi: usize, stores: []const u32, sink: anytype) void {
+pub fn forEachStoreRead(code: *const TraceCode, gi: usize, si: trace_ir.SnapIdx, stores: []const u32, sink: anytype) void {
     for (stores) |e32| {
         const e: usize = e32;
-        if (!appliesAtExit(code, gi, e)) continue;
+        if (!appliesAtExit(code, gi, si, e)) continue;
         const ins = code.instrs[e];
         sink.need(ins.a);
         sink.need(ins.b);
@@ -388,13 +400,13 @@ fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     if (code.inline_effects or code.peeled or trace_code.anchorKind(code.anchor.pc) != .loop)
         return .{ .refused = .trace_shape };
     if (usesOwnRecord(code, idx)) return attachOwnRecord(code, idx, ctx);
-    if (code.exitSnapIdx(idx) == null) return .{ .refused = .no_snapshot };
+    const si = code.exitSnapIdx(idx) orelse return .{ .refused = .no_snapshot };
     const p = switch (resumeOf(code, idx)) {
         .pc => |p| p,
         .refused => |v| return .{ .refused = v },
     };
-    if (ownEffect(code, idx, ctx)) return .{ .refused = .own_effect };
-    if (storeVerdict(code, idx, ctx)) |v| return .{ .refused = v };
+    if (ownEffect(code, idx, si, ctx)) return .{ .refused = .own_effect };
+    if (storeVerdict(code, idx, si, ctx)) |v| return .{ .refused = v };
     const proto = code.anchor.proto;
     if (isMultretConsumer(proto.code[p])) return .{ .refused = .multret_consumer };
     if (isLoopHeader(proto, p, ctx.headers)) return .{ .refused = .resume_header };
@@ -579,13 +591,10 @@ pub fn raisesOnly(op: IrOp) bool {
 /// rule: its op only raises (`raisesOnly`), or its record resumes past its
 /// bytecode (`post`; that bytecode's own deferred stores then apply at it,
 /// `appliesAtExit`). `snapshots` is the trace's record store.
+/// The finalize checks ask it of an exit restoring its own record (`snap`);
+/// the attach and commit verdicts ask `ownEffect` with the record restored.
 pub fn outsideOwnEffectRule(ins: trace_ir.IrInstr, snapshots: []const trace_snapshot.Snapshot) bool {
-    if (raisesOnly(ins.op)) return true;
-    return isPostRecord(ins, snapshots);
-}
-
-fn isPostRecord(ins: trace_ir.IrInstr, snapshots: []const trace_snapshot.Snapshot) bool {
-    return ins.snap != 0 and ins.snap <= snapshots.len and snapshots[ins.snap - 1].post;
+    return raisesOnly(ins.op) or recordIsPost(snapshots, ins.snap);
 }
 
 /// Doc 89 §6.17 P3: `ownEffectOf` for an exit under the rule; null for one
@@ -616,8 +625,10 @@ pub fn firstOwnEffectBreach(instrs: []const trace_ir.IrInstr, snapshots: []const
     return null;
 }
 
-fn ownEffect(code: *const TraceCode, idx: usize, ctx: Ctx) bool {
-    if (outsideOwnEffectRule(code.instrs[idx], code.exit_snapshots)) return false;
+/// Whether exit `idx`, restoring record `si`, follows an effect of its own
+/// bytecode under the rule (`raisesOnly` ops and a `post` `si` are outside).
+fn ownEffect(code: *const TraceCode, idx: usize, si: trace_ir.SnapIdx, ctx: Ctx) bool {
+    if (raisesOnly(code.instrs[idx].op) or recordIsPost(code.exit_snapshots, si)) return false;
     const o = code.instrs[idx].ord;
     if (ctx.effects) |effects| {
         for (effects) |e| {
@@ -632,14 +643,12 @@ fn ownEffect(code: *const TraceCode, idx: usize, ctx: Ctx) bool {
     return false;
 }
 
-/// Rule 7: the stores after the guard that an earlier bytecode deferred.
-/// Stores of `B` itself (ordinal equal) and of later bytecodes are never
-/// applied at this exit, whatever their kind.
-fn storeVerdict(code: *const TraceCode, idx: usize, ctx: Ctx) ?Verdict {
-    // Doc 89 §6.17 P3: an exit whose record resumes past its bytecode
-    // applies that bytecode's stores as well (`appliesAtExit`).
-    const g = code.instrs[idx];
-    const o: u32 = @as(u32, g.ord) + @intFromBool(isPostRecord(g, code.exit_snapshots));
+/// Rule 7: the stores after the guard that an earlier bytecode deferred,
+/// for exit `idx` restoring record `si`. Stores of later bytecodes are never
+/// applied at this exit, and stores of `B` itself (ordinal equal) only when
+/// `si` resumes past `B` (doc 89 §6.17 P3, `post`; `appliesAtExit`).
+fn storeVerdict(code: *const TraceCode, idx: usize, si: trace_ir.SnapIdx, ctx: Ctx) ?Verdict {
+    const o = storeBound(code, idx, si);
     if (ctx.effects) |effects| {
         for (effects) |e| {
             if (e <= idx) continue;
@@ -927,8 +936,8 @@ fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusa
     // entry exit, which restores trivially.
     if (ins.snap == 0) return if (ins.ord == 0 or code.deopt_mode == .committed) null else .no_snapshot;
     if (ins.snap > code.exit_snapshots.len) return .no_snapshot;
-    if (ownEffect(code, gi, ctx)) return .own_effect;
-    if (storeVerdict(code, gi, ctx)) |v| return switch (v) {
+    if (ownEffect(code, gi, ins.snap, ctx)) return .own_effect;
+    if (storeVerdict(code, gi, ins.snap, ctx)) |v| return switch (v) {
         .store_kind => .store_kind,
         .store_unordered => .store_unordered,
         .store_operand => .store_operand,
@@ -1093,8 +1102,9 @@ pub fn isMergedInlineExit(code: *const TraceCode, ei: usize) bool {
 /// the entry pc lose their record's name: replaying from the entry is
 /// exact for them, and it is what doc 44's sibling handoff is built on.
 /// Every other exit keeps its record (R2's merge-all would replay an inline
-/// effect). A loop merges nothing: `mergeEntryExits`' rule is by ordinal
-/// and leans on `own_effect`, which such a recording does not obey.
+/// effect). A loop merges nothing: `mergeEntryExits`' rule is by ordinal,
+/// and an inline effect loop's exits after an effect would replay it (the
+/// measured merge lift, §6.17, is what would change that).
 /// Returns the number merged. O(n) per guard; the prefix scan stops at the
 /// first effect, after which no guard merges.
 pub fn mergeInlineEntryExits(code: *TraceCode) u32 {

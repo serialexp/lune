@@ -9,8 +9,9 @@
 //! gone by then), so it is never a recompile of the parent.
 //!
 //! The sequence, in the order tier-1a's materializer defines:
-//!   1. every sunk store of an EARLIER bytecode (`appliesAtExit`), in stream
-//!      order, through the body's own leaf emitters;
+//!   1. every sunk store of an EARLIER bytecode (`appliesAtExit`; and of the
+//!      exit's own at a `post` record, doc 89 §6.17 P3), in stream order,
+//!      through the body's own leaf emitters;
 //!   2. every carried home the snapshot does not restore from another value
 //!      (the slab is stale for those; the ordinary exit's `deopt_exit` writes
 //!      the same homes). Doc 89 §6.4: a slot the snapshot restores is left
@@ -190,7 +191,7 @@ fn emitAdapter(
     trace_id: u32,
     map: *const ExitLocMap,
     gi: usize,
-    si: usize,
+    si: @import("trace_ir.zig").SnapIdx,
     target: *const usize,
     shared_exit: usize,
     metadata_cell: ?*usize,
@@ -216,7 +217,7 @@ fn emitAdapter(
     // Place every value the applied stores read. Constants and `uref`s are
     // staged into fresh cells above the frame first (rax only, before any
     // store runs).
-    exit_attach.forEachStoreRead(t, gi, stores, NeedMarker{ .needed = needed });
+    exit_attach.forEachStoreRead(t, gi, si, stores, NeedMarker{ .needed = needed });
     var next_spill: u32 = map.frame_words;
     for (needed, 0..) |want, ref| {
         if (!want) continue;
@@ -270,7 +271,7 @@ fn emitAdapter(
     // 1. The earlier bytecodes' sunk stores, in stream order.
     for (stores) |e32| {
         const e: usize = e32;
-        if (!exit_attach.appliesAtExit(t, gi, e)) continue;
+        if (!exit_attach.appliesAtExit(t, gi, si, e)) continue;
         const ins = t.instrs[e];
         switch (ins.op) {
             .astore => try emit.emitAStore(a, t, kinds, &alloc, ins, false, null), // exit stub
@@ -305,7 +306,7 @@ fn emitAdapter(
     defer writes.deinit(gpa);
     for (map.carried) |c| {
         if (t.deopt_mode == .committed) {
-            if (!ngalloc.carriedHomeRow(t, @intCast(si), c.slot, c.ref)) continue;
+            if (!ngalloc.carriedHomeRow(t, si, c.slot, c.ref)) continue;
         } else if (snapOverrides(snap_slots, c)) continue;
         const r = map.at(c.ref, gi) orelse return .at(.not_held, c.ref);
         const place = placeOf(r) orelse return .at(.not_held, c.ref);

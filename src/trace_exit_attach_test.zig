@@ -346,6 +346,48 @@ test "doc 89 Phase 5: ownEffectOf names the first effect of the exit's own bytec
     try testing.expectEqual(@as(?usize, null), attach.ownEffectOf(&c, E_LATE));
 }
 
+test "doc 89 §6.17 P3: a post record applies its own bytecode's deferred stores and lifts the own-effect rule; a boundary record does neither" {
+    var f: Fixture = .{};
+    f.init();
+    f.instrs[13].ord = 5; // E_LATE's own bytecode (pc 5) deferred the store
+    var c = committedCode(&f);
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 4), c.instrs[E_LATE].snap);
+    // The boundary record re-runs pc 5, which makes the store itself.
+    try testing.expect(!attach.appliesAtExit(&c, E_LATE, 4, 13));
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitEligible(&c, E_LATE));
+    // An effect of pc 5 before the exit refuses it there.
+    f.instrs[10] = .{ .op = .astore, .a = 8, .b = 6, .ord = 5 };
+    c = committedCode(&f);
+    try testing.expectEqual(@as(?attach.CommitRefusal, .own_effect), attach.commitEligible(&c, E_LATE));
+
+    // The record resumes past pc 5: nothing of pc 5 runs again, so its
+    // deferred store applies at the exit and its inline effect is legal.
+    f.snaps[3].resume_pc = 6;
+    f.snaps[3].post = true;
+    c = committedCode(&f);
+    try testing.expect(attach.appliesAtExit(&c, E_LATE, 4, 13));
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitEligible(&c, E_LATE));
+    // Keyed on the record restored, not on the exit's own name: the same
+    // exit restoring a boundary record (here record 3) applies none of it.
+    try testing.expect(!attach.appliesAtExit(&c, E_LATE, 3, 13));
+    // The store now goes through rule 7 at this exit: a kind the flush
+    // does not model refuses it, and only at the post record.
+    f.instrs[13].op = .sgm_setpos;
+    c = committedCode(&f);
+    try testing.expectEqual(@as(?attach.CommitRefusal, .store_kind), attach.commitEligible(&c, E_LATE));
+    f.snaps[3].post = false;
+    f.snaps[3].resume_pc = 5;
+    f.instrs[10] = .{ .op = .add, .a = 6, .b = 5, .ord = 5 };
+    c = committedCode(&f);
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitEligible(&c, E_LATE));
+    // A later bytecode's store applies at neither.
+    f.instrs[13] = .{ .op = .astore, .a = 8, .b = 6, .ord = 6 };
+    f.snaps[3].post = true;
+    f.snaps[3].resume_pc = 6;
+    c = committedCode(&f);
+    try testing.expect(!attach.appliesAtExit(&c, E_LATE, 4, 13));
+}
+
 test "doc 56 attach: an earlier bytecode's sunk store must be one the flush models" {
     var f: Fixture = .{};
     f.init();

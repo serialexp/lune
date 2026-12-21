@@ -13,8 +13,8 @@
 //! slab exactly as tier-1a's `materializeExitRecord` does, plus the carried
 //! homes tier-1a never needs (its registers ARE the iteration-start state; a
 //! native body keeps carried slots in machine homes):
-//!   1. the sunk stores of EARLIER bytecodes (`appliesAtExit`), in stream
-//!      order;
+//!   1. the sunk stores of EARLIER bytecodes (`appliesAtExit`; and of the
+//!      exit's own at a `post` record, doc 89 §6.17 P3), in stream order;
 //!   2. the rows: every carried home the record does not name, then the
 //!      record's own slots. Rows that read the slab (a copy of an invariant
 //!      slot, a value whose place is a slab cell) run first, so every read
@@ -457,7 +457,7 @@ const Builder = struct {
         const stores_begin: u32 = @intCast(self.store_refs.items.len);
         for (self.flush_stores) |e32| {
             const e: usize = e32;
-            if (!exit_attach.appliesAtExit(t, gi, e)) continue;
+            if (!exit_attach.appliesAtExit(t, gi, si, e)) continue;
             const idx = (try self.storeOf(e)) orelse return false;
             if (!self.storeHeldAt(e, gi)) return false;
             try self.store_refs.append(self.gpa, idx);

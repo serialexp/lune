@@ -9580,14 +9580,19 @@ const PreciseStrOom = struct {
         var has_op = false;
         var op_exits: u64 = 0;
         var inline_traces: usize = 0;
-        var raised_after_own_effect = false;
+        // The exit names an instruction, not its trace: count it only when
+        // exactly one cached inline trace has a raise-only op there.
+        var raise_candidates: usize = 0;
+        var candidate_after_own_effect = false;
         const last = vm.trace.last_exit_instr;
         for (vm.trace.registry.cache.items) |t| {
             inline_traces += @intFromBool(t.code.inline_effects);
             if (oom and t.code.inline_effects and last < t.code.instrs.len and
-                @import("trace_exit_attach.zig").raisesOnly(t.code.instrs[last].op) and
-                @import("trace_exit_attach.zig").ownEffectOf(&t.code, last) != null)
-                raised_after_own_effect = true;
+                @import("trace_exit_attach.zig").raisesOnly(t.code.instrs[last].op))
+            {
+                raise_candidates += 1;
+                candidate_after_own_effect = @import("trace_exit_attach.zig").ownEffectOf(&t.code, last) != null;
+            }
             for (t.code.instrs, 0..) |ins, ei| {
                 if (ins.op != op) continue;
                 has_op = true;
@@ -9607,7 +9612,7 @@ const PreciseStrOom = struct {
             .has_op = has_op,
             .op_exits = op_exits,
             .inline_traces = inline_traces,
-            .raised_after_own_effect = raised_after_own_effect,
+            .raised_after_own_effect = raise_candidates == 1 and candidate_after_own_effect,
         };
     }
 
@@ -11659,10 +11664,25 @@ const P3OwnEffect = struct {
         const pack = try P1Precise.sweepOom(pack_source, .tset, tier, false, 30);
         try testing.expect(pack.through_precise >= 20);
         try testing.expect(pack.after_own_effect >= 20);
-        // Every raise parks at the call to `table.pack`, where tier 0's does.
+        // Every raise parks at one bytecode, the call to `table.pack`, and
+        // tier 0 raises the same error there: some tier-0 run of the same
+        // program under a failing allocator parks at that pc with an OOM.
         try testing.expectEqual(@as(usize, 1), pack.npcs);
+        try testing.expect(try tier0Parks(pack_source, pack.pcs[0]));
         const set_list = try P1Precise.sweepOom(set_list_source, .tset, tier, false, 30);
         try testing.expect(set_list.through_precise >= 20);
+    }
+
+    /// Whether a tier-0 run of `source` with a one-shot allocation failure
+    /// raises OOM parked at `pc` for some failing call.
+    fn tier0Parks(source: [:0]const u8, pc: usize) !bool {
+        var k: usize = 1;
+        while (true) : (k += 1) {
+            const truth = try PreciseStrOom.run(testing.allocator, source, .tset, k, .tier0);
+            if (!truth.fired) return false;
+            try testing.expect(truth.oom);
+            if (truth.parked_pc == pc) return true;
+        }
     }
 
     /// Some inline-effects trace holds a raise-only op of `op` kind that an
@@ -11726,24 +11746,27 @@ test "doc 89 §6.17 P3: an exit after a codes step, in the same iteration, sees 
 }
 
 test "doc 89 §6.17 P3: a string.char decline after an effect of an earlier bytecode resumes and tier 0 raises" {
-    // `t[i] = i` is an effect of the bytecode before the call; the char's
-    // zero word at 0xD800 (a surrogate) resumes at the call, which has no
-    // effect of its own before the helper, and tier 0 raises the
-    // catchable error with the store made exactly once.
+    // The store into `t[i]` is an effect of a bytecode before the call;
+    // the char's zero word at 0xD800 (a surrogate) resumes at the call,
+    // which has no effect of its own before the helper, and tier 0 raises
+    // the catchable error. The store adds one, so a second run of it would
+    // show in the sum.
     try util.expectProgramTuned(
         \\local char = string.char
         \\local t = {}
         \\local function f()
         \\  for i = 1, 300 do
-        \\    t[i] = i
+        \\    t[i] = (t[i] or 0) + 1
         \\    local u = {}
         \\    local s = char(0xD700 + i)
         \\  end
         \\end
         \\local ok, err = pcall(f)
-        \\print(#t, ok, type(err))
+        \\local sum = 0
+        \\for _, v in ipairs(t) do sum = sum + v end
+        \\print(#t, sum, ok, type(err))
         \\
-    , "256\tfalse\tstring\n", .{ .inspect = &struct {
+    , "256\t256\tfalse\tstring\n", .{ .inspect = &struct {
         fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
             if (mode == .off) return;
             var found = false;

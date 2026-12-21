@@ -1156,7 +1156,8 @@ pub const IrInstr = struct {
     /// deserialized trace, or an ordinal overflow). Sunk
     /// stores carry the ordinal of the bytecode that DEFERRED them (stamped
     /// at `finalize`), so "which sunk stores precede this guard" is
-    /// `store.ord < guard.ord` in one coordinate space that survives
+    /// `store.ord < guard.ord` (`<=` at an exit restoring a `post` record,
+    /// doc 89 §6.17 P3) in one coordinate space that survives
     /// `tropt` (DCE/CSE/compaction/LICM copy it verbatim). Fits the
     /// struct's existing padding (`@sizeOf(IrInstr) <= 16`).
     ord: u16 = 0,

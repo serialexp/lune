@@ -1366,12 +1366,23 @@ its old contract, so no trace ever mixes the two.
   native; dropping `tset` from `raisesOnly` fails these and the next),
   "set_list's tsets after its first are recorded, outside the
   own-effect rule", "an exit after a codes step, in the same iteration,
-  sees the cursor advanced once" (a `post` exit; treating no record as
-  `post` fails many host tests), and "a string.char decline after an
+  sees the cursor advanced once" (a branch exit at the next bytecode's
+  boundary; treating no record as `post` fails many host tests, whose
+  epoch guards restore a `post` record), and "a string.char decline after an
   effect of an earlier bytecode resumes and tier 0 raises". The
   set_list `tset` raise itself is unreachable (the table is presized,
   the existing TODO gap), so that test pins the structure only. `just
-  test`, hashgate 216/216 on both builds.
+  test`, hashgate 216/216 on both builds. Round 27 follow-ups: the
+  exemption keys on the record an exit restores, not on its own `snap`
+  (`appliesAtExit`, `forEachStoreRead`, `ownEffect` and `storeVerdict`
+  take that record, so an attachable exit restoring its boundary record
+  while its own is `post` re-runs the bytecode and applies none of its
+  stores); native admission refuses an inline-effects trace that breaks
+  the rule, as finalize does; an attach unit test pins a `post` record
+  applying its own bytecode's stores and a boundary record not; the
+  `table.pack` raise is checked against a tier-0 run parked at the same
+  pc; the `string.char` test's store adds one, so a second run would
+  show.
 
 ### Outstanding
 
@@ -6093,3 +6104,18 @@ gone (no non-exit-site op exits), the recorder's, finalize's,
 `nativegen`'s and `trace_exit_attach`'s "prologue loads", three test
 comments, and doc 61's "What does not change" paragraph (a follow-up
 paragraph, the body kept).
+### Round 27 — §6.17 P3, change 3 (b811d62)
+
+Codex: CHANGES REQUESTED, two findings. Claude: APPROVE, Low findings
+only. All taken:
+
+| # | Severity | Finding | Outcome |
+|---|---|---|---|
+| 1 | (Codex) | `compileInto` skips the own-effect check; a hand-built inline trace could resume after its own `tnew` | Native admission refuses a breach on an inline-effects trace; the admission test gains the case and its swapped control (removing the check fails it) |
+| 2 | (Codex) | The codes test resumes at a later boundary; no test shows a `post` restore applying its own bytecode's stores | An attach unit test pins `appliesAtExit` and the commit verdict at a `post` record and at a boundary record (ignoring `post` in the bound fails it); no recording makes such a store before Phase 10 |
+| 3 | Low (Claude) | The Done bullet calls the codes test a `post` exit | Reworded |
+| 4 | Low (Claude) | Stale comments: `storeVerdict`, `mergeInlineEntryExits`, `trace_ir`'s `ord`, the restore and adapter module docs | Updated |
+| 5 | Low (Claude) | The exemption keys on the exit's own `snap`, while an attachable exit not taking its own record restores the boundary record | Keyed on the record restored in every reader; unreachable today, and now unsound nowhere |
+| 6 | Low (Claude) | The `table.pack` test never compares with tier 0 | A tier-0 run under a failing allocator must park at the trace's raise pc |
+| 7 | Low (Claude) | The `string.char` store is idempotent, so a doubled store is invisible | The store adds one and the output sums the table |
+| 8 | Low (Claude) | `raised_after_own_effect` matches any cached inline trace | Counted only when exactly one candidate trace has a raise-only op at the exit |
