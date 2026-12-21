@@ -584,7 +584,7 @@ test "doc 63 tier-1a: until Phase 2c a host run fails closed at guard_native, th
     defer candidate.deinit(gpa);
     const c = candidate.getCode().?;
 
-    // A heap, so the prologue's `guard_gc` passes.
+    // A heap, so the `guard_gc` before the call passes.
     var heap = @import("gc.zig").Heap.init(gpa);
     defer heap.deinit();
     var regs = [_]Value{ Value.int(10), Value.int(20), Value.int(30) };
@@ -657,6 +657,27 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
         try hostScratch(gpa, &scratch, &proto);
         defer scratch.snap_builder.deinit();
         scratch.instrs.items[6].snap = 2; // the epoch guard resumes at B
+        try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
+    }
+    {
+        // Doc 89 §6.17 P3: a run with no `guard_gc` before its call (the
+        // guard replaced by a second prologue load).
+        var scratch: Scratch = .{};
+        defer scratch.deinit(gpa);
+        try hostScratch(gpa, &scratch, &proto);
+        defer scratch.snap_builder.deinit();
+        scratch.instrs.items[3] = .{ .op = .slot_load, .aux = 0 };
+        scratch.guard_gc_ref = null;
+        try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
+    }
+    {
+        // Doc 89 §6.17 P3: the lazy `guard_gc` is a body exit site, so one
+        // with an ordinal and no record is refused like any other.
+        var scratch: Scratch = .{};
+        defer scratch.deinit(gpa);
+        try hostScratch(gpa, &scratch, &proto);
+        defer scratch.snap_builder.deinit();
+        scratch.instrs.items[3].snap = 0;
         try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
     }
     {

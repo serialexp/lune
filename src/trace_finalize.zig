@@ -708,15 +708,22 @@ fn assertGuardsFirst(code: *const TraceCode) void {
 }
 
 /// Doc 89 §6.17 P3 (D8's proof): the lazy `guard_gc` of a trace with inline
-/// effects precedes every effect of its own bytecode, so its record resumes
-/// that bytecode with nothing of it done. It is emitted before the
-/// bytecode's first allocating op or host call (`ensureAllocGuard`), and no
-/// bytecode the recorder traces precisely stores before either.
+/// effects precedes every allocation and host call of the trace and every
+/// effect of its own bytecode, so nothing has been allocated when it exits
+/// and its record resumes that bytecode with nothing of it done. It is
+/// emitted before the body's first allocating op or host call
+/// (`ensureAllocGuard`), and no bytecode the recorder traces precisely
+/// stores before either.
 fn assertGcGuardFirst(code: *const TraceCode) void {
+    var allocated = false;
     for (code.instrs, 0..) |ins, gi| {
-        if (ins.op != .guard_gc) continue;
-        std.debug.assert(ins.ord != 0 and ins.snap != 0);
-        std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
+        if (ins.op == .guard_gc) {
+            std.debug.assert(!allocated);
+            std.debug.assert(ins.ord != 0 and ins.snap != 0);
+            std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
+            continue;
+        }
+        allocated = allocated or ins.op == .tnew or ins.op == .tclone or ins.op == .call_host or ir.isStrAllocOp(ins.op);
     }
 }
 
@@ -875,7 +882,10 @@ pub fn buildExitProv(
 ///   guard and the results through coherent snapshots resuming at B + 1;
 /// - result k has `aux == k` and a concrete observed type;
 /// - the callee, argument and result registers lie inside the window;
-/// - no other op references a coherent snapshot.
+/// - no other op references a coherent snapshot;
+/// - a `guard_gc` precedes the first `call_host` (doc 89 §6.17 P3: the call
+///   can allocate or collect, and the guard is what checks the GC is not
+///   due before it).
 ///
 /// So between the call and every coherent exit only loads and compares run,
 /// and the slab is exactly tier-0's state there: a `call_host` exit resumes
@@ -884,14 +894,17 @@ pub fn buildExitProv(
 /// passed (structure, and every `snap` in range).
 pub fn hostPlacementValid(instrs: []const IrInstr, snapshots: []const trace_snapshot.Snapshot, sites: []const ir.HostCallSite) bool {
     var calls: usize = 0;
+    var gc_guarded = false;
     var i: usize = 0;
     while (i < instrs.len) : (i += 1) {
         const ins = instrs[i];
         if (ins.snap > snapshots.len) return false;
         if (ins.snap != 0 and snapshots[ins.snap - 1].coherent and !ir.isHostCoherentOp(ins.op)) return false;
         switch (ins.op) {
+            .guard_gc => gc_guarded = true,
             .guard_native => if (i + 1 >= instrs.len or instrs[i + 1].op != .call_host) return false,
             .call_host => {
+                if (!gc_guarded) return false;
                 const run = hostRunLen(instrs, snapshots, sites, i, calls) orelse return false;
                 calls += 1;
                 i += run - 1;
@@ -1034,10 +1047,11 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
                 std.debug.assert(ins.aux >= 0 and @as(usize, @intCast(ins.aux)) < consts_len);
             },
             // `guard_gc` (doc 24 D3): operand-free; `aux` is the allocation
-            // bound `A` — a positive count stamped by `commit()`. Doc 45 D4:
-            // a PRECISE body emits the guard eagerly, so `aux == 0` is legal
-            // there (nonallocating body — the guard still enforces
-            // `!gc_stress` and the due-GC check).
+            // bound `A` — a positive count stamped by `commit()`. Doc 89
+            // §6.17 P3: a precise body's host call takes the guard too, so
+            // `aux == 0` is legal there when nothing else allocates (the
+            // guard still enforces `!gc_stress` and the due-GC check;
+            // `finalize` asserts the host site at its top).
             .guard_gc => std.debug.assert(if (precise) ins.aux >= 0 else ins.aux > 0),
             // `guard_builtin` reads the callee ref `a`; `fsqrt` reads its float
             // operand `a` — both prior nodes.

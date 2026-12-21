@@ -52,8 +52,11 @@ const Log = struct {
     /// `hcount()` snapshots: how many cached traces had host sites.
     var counts: [4]usize = undefined;
     var ncounts: usize = 0;
+    /// `hfill`: whether the call after `at` was made from a trace.
+    var after_at_traced: ?bool = null;
 
     fn reset() void {
+        after_at_traced = null;
         len = 0;
         traced = 0;
         at_recording = false;
@@ -191,6 +194,23 @@ const Hosts = struct {
         return 1;
     }
 
+    /// `hfill(x)`: returns x; at `Log.at` it first allocates unreachable
+    /// tables until the heap is two objects short of its collection
+    /// threshold (allocation never collects), and it notes whether the call
+    /// after `Log.at` was made from a trace.
+    fn hfill(_: ?*anyopaque, vmp: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
+        const vm: *Vm = @ptrCast(@alignCast(vmp));
+        const x = try arg(args);
+        if (x == Log.at + 1) Log.after_at_traced = vm.trace.suspended_trace != null;
+        Log.note(vm, x);
+        if (x == Log.at) {
+            while (vm.heap.object_count + 2 < vm.heap.next_gc) _ = try vm.heap.newTable();
+        }
+        if (out.len == 0) return 0;
+        out[0] = Value.int(x);
+        return 1;
+    }
+
     /// `hcount()`: snapshots `Log.hostTraces` into `Log.counts`.
     fn hcount(_: ?*anyopaque, vmp: *anyopaque, _: []const Value, _: []Value) anyerror!usize {
         const vm: *Vm = @ptrCast(@alignCast(vmp));
@@ -220,6 +240,7 @@ fn setup(vm: *Vm) anyerror!void {
     try install(vm, "hkill", &Hosts.hkill);
     try install(vm, "hcount", &Hosts.hcount);
     try install(vm, "hpoke", &Hosts.hpoke);
+    try install(vm, "hfill", &Hosts.hfill);
     // Two more natives with `hid`'s behaviour, so a test can drop one.
     try install(vm, "h1", &Hosts.hid);
     try install(vm, "hid2", &Hosts.hid);
@@ -800,6 +821,44 @@ test "doc 89 §6.17 P3: a host call, which can collect before the first allocati
         \\print(f(60))
         \\
     , "1830\n", .{ .trace_host_calls = true, .setup = &setup, .inspect = &inspectGcGuard });
+}
+
+/// `inspect`, and on the legs that execute host traces the call after
+/// `Log.at` was made by tier 0: the `guard_gc` before it failed.
+fn inspectGcFires(vm: *Vm, mode: TraceMode) anyerror!void {
+    try inspect(vm, mode);
+    if (!executing(vm, mode)) return;
+    testing.expect(Log.after_at_traced == false) catch |e| {
+        std.debug.print("leg {s}: the call after {d} was made from a trace: {?}\n", .{ @tagName(mode), Log.at, Log.after_at_traced });
+        return e;
+    };
+}
+
+test "doc 89 §6.17 P3: a host call's guard_gc fails when the iteration before left the budget short, and tier 0 makes the call" {
+    // The body is the call, then one traced allocation (`{}`), so the
+    // trace's bound A is 1 and its `guard_gc` sits before the call. At
+    // `Log.at` the callback fills the heap to two short of the threshold;
+    // its epoch guard still passes (one allocation left in the budget),
+    // the `{}` takes the heap to one short, and the next iteration's
+    // `guard_gc` (count + A reaches the threshold) exits through the
+    // call's boundary record: tier 0 makes the next call. With the guard
+    // placed at the first allocation instead, after the call, the trace
+    // would make that call itself.
+    Log.want = 200;
+    Log.at = 100;
+    Log.expected = null;
+    try util.expectProgramTuned(
+        \\local function f(n)
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    s = s + hfill(i)
+        \\    local t = {}
+        \\  end
+        \\  return s
+        \\end
+        \\print(f(200))
+        \\
+    , "20100\n", .{ .trace_host_calls = true, .setup = &setup, .inspect = &inspectGcFires });
 }
 
 test "doc 89 §6.17 P1: preflushes are not exits, and a tier-1a preflush scans no deferred stores" {

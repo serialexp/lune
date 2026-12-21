@@ -2,6 +2,17 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## A precise loop re-records about twice per call of its function (noted 2026-12-21)
+
+Doc 89 round 25, the Claude reviewer's probe: `f(cnt, n)` runs
+`for i = 1, n do cnt[1] = cnt[1] + 1; local u = {}; u[1] = i; keep =
+keep + u[1] end` and the script calls it 40 times (n = 5000). Under
+`--jit-native` it ends with one live trace but `t=80` traces made and 81
+native compiles: the loop's trace is retired and re-recorded about twice
+per call. A build of 2b54ee5 (before P3) does the same, so it is older
+than the lazy `guard_gc`. Find what retires it (`--jit-debug`: retire and
+commit lines per call) before Phase 9.
+
 ## `driveChain`'s `inline_effects` skip has no test (noted 2026-12-14)
 
 Doc 89 round 24 (finding 9): `driveChain` (`trace_chain.zig`) passes over

@@ -8600,8 +8600,8 @@ test "recorder (precise deopt, doc 45 D2): new_table cancels needs_precise ONCE,
     try testing.expectEqual(cancel_row.?.anchor_pc, retry_row.?.anchor_pc);
     // The retry died STRICTLY PAST the construction bytecode...
     try testing.expect(retry_row.?.abort_pc > cancel_row.?.abort_pc);
-    // ...and its partial trace is strictly longer: the precise entry-load +
-    // eager-`guard_gc` prologue plus the recorded `tnew` itself — the
+    // ...and its partial trace is strictly longer: the precise entry-load
+    // prologue plus the lazy `guard_gc` and the recorded `tnew` itself — the
     // observable signature of the precise re-arm reaching further.
     try testing.expect(retry_row.?.ir_len > cancel_row.?.ir_len);
 
@@ -11302,6 +11302,15 @@ const P1Precise = struct {
         return n;
     }
 
+    /// Whether some cached precise trace holds a `guard_gc`.
+    fn gcGuarded(vm: *Vm) bool {
+        for (vm.trace.registry.cache.items) |ct| {
+            if (!ct.code.inline_effects) continue;
+            for (ct.code.instrs) |ins| if (ins.op == .guard_gc) return true;
+        }
+        return false;
+    }
+
     fn executed(vm: *Vm, mode: util.TraceMode) !void {
         switch (mode) {
             .off => return,
@@ -11309,8 +11318,12 @@ const P1Precise = struct {
             .record_execute_noopt, .record_execute, .record_execute_native => {
                 try testing.expect(try count(vm) >= 1);
                 // Under GC stress an allocating body's `guard_gc` ends
-                // every entry before its later exits are reached.
-                if (vm.heap.gc_stress) return;
+                // every entry before its later exits are reached, and
+                // natively the back-edge poll does for every trace (the
+                // headroom is zero under stress). On tier 1a a body with
+                // no `guard_gc` (doc 89 §6.17 P3: no allocation, no host
+                // site) runs under stress to its own exits.
+                if (vm.heap.gc_stress and (gcGuarded(vm) or mode == .record_execute_native)) return;
                 try testing.expect(vm.trace.precise_resumes >= 1);
                 if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux)
                     try testing.expect(vm.trace.native_entries >= 1);
@@ -11451,6 +11464,28 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
         \\print({})
         \\
     , "89801.5\t300\ntable: 0x240\n", .{ .inspect = &P1Precise.executed });
+}
+
+test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {
+    // `table.insert`/`table.remove` keep the recording precise and
+    // allocate no object. With the eager guard gone, the stress legs reach
+    // the loop's own exits too (`P1Precise.executed` checks the restores
+    // there when no precise trace holds a `guard_gc`).
+    try util.expectProgramTuned(
+        \\local t = {}
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  table.insert(t, i)
+        \\  s = s + table.remove(t)
+        \\end
+        \\print(s, #t)
+        \\
+    , "45150\t0\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+            try P1Precise.executed(vm, mode);
+            if (mode != .off) try testing.expect(!P1Precise.gcGuarded(vm));
+        }
+    }.inspect });
 }
 
 test "doc 89 §6.17 P1: a precise loop in a proto with no liveness table records and matches tier 0" {

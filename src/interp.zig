@@ -8965,14 +8965,19 @@ pub const Vm = struct {
         if (ct.code.inline_effects) {
             std.debug.assert(final == ct);
             if (ran_native) {
-                // Doc 45 D6: a NATIVE precise page's remaining exit is
+                // Doc 45 D6: a NATIVE precise page's remaining exits are
                 // the hoisted-guard `.prologue_fail` (pre-entry, regs
-                // untouched): every body exit names a record (doc 89
-                // §6.17 P3 made the `guard_gc` lazy, so its snap==0
-                // `.normal` exit is gone, and lowering refuses any other
-                // unmerged exit without one). Single terminal
-                // non-yielded row, no silent/frame motion.
-                std.debug.assert(result.exit_reason == .prologue_fail);
+                // untouched) and the back-edge interrupt poll (`.normal`
+                // with no guard identity, through the ordinary
+                // carried-home flush: iteration-entry coherent, exactly
+                // this arm's contract, even after completed iterations).
+                // Every body exit names a record (doc 89 §6.17 P3 made
+                // the `guard_gc` lazy, so its snap==0 `.normal` exit is
+                // gone, and lowering refuses any other unmerged exit
+                // without one). Single terminal non-yielded row, no
+                // silent/frame motion.
+                std.debug.assert(result.exit_reason == .prologue_fail or
+                    (result.exit_reason == .normal and result.exit_instr == std.math.maxInt(u32)));
                 std.debug.assert(result.ledger_len == 1);
                 std.debug.assert(result.silent_active == 0);
                 std.debug.assert(result.pushed_frames == 0 and result.popped_frames == 0);

@@ -112,6 +112,12 @@ const tracing = struct {
     }
 
     fn run(source: [:0]const u8, native: bool) !void {
+        return runInline(source, native, false);
+    }
+
+    /// `run`, and with `inline_effects` the loop's trace is one with inline
+    /// effects (doc 89 §6.17), so the interrupt stopped such a trace.
+    fn runInline(source: [:0]const u8, native: bool, inline_effects: bool) !void {
         var vm = try Vm.init(testing.allocator);
         defer vm.deinit();
         vm.trace.config.enabled = true;
@@ -124,6 +130,12 @@ const tracing = struct {
         th.join();
         try testing.expectError(error.Interrupted, res);
         try testing.expect(vm.trace.entries > 0);
+        if (inline_effects) {
+            var n: usize = 0;
+            for (vm.trace.registry.cache.items) |ct| n += @intFromBool(ct.code.inline_effects);
+            try testing.expect(n >= 1);
+            if (native) try testing.expect(vm.trace.native_entries > 0);
+        }
         // The VM is usable afterwards, with its state intact.
         vm.heap.clearInterrupt();
         vm.pending_error = null;
@@ -146,6 +158,10 @@ const nested_loop = keep ++ "local x = 0 while true do for j = 1, 7 do x = x + j
 // A long body keeps the recorder active for many instructions.
 const long_body_loop = keep ++ "local a, b, c, d = 0, 1, 2, 3 while true do a = a + 1 b = b + a c = c + b d = d + c a = a - d b = b - c c = c - a d = d - b end";
 const for_loop = keep ++ "local x = 0 for i = 1, math.maxinteger do x = x + i end";
+// Effects the recorder keeps in guest order: the loop's trace has inline
+// effects (doc 89 §6.17), whose native page leaves through the interrupt
+// exit like any other.
+const effect_loop = keep ++ "local t = {} local n = 0 while true do n = n + 1 table.insert(t, n) table.remove(t) end";
 
 test "[REQ-4.2] [REQ-5.1] interrupt: a running tier-1a trace stops at its back-edge (arith)" {
     try tracing.run(arith_loop, false);
@@ -181,6 +197,15 @@ test "[REQ-4.3] [REQ-5.1] interrupt: a running native trace stops at its back-ed
 test "[REQ-4.3] [REQ-5.1] interrupt: a running native trace stops at its back-edge (for)" {
     if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
     try tracing.run(for_loop, true);
+}
+
+test "[REQ-4.2] [REQ-5.1] interrupt: a running tier-1a trace with inline effects stops at its back-edge" {
+    try tracing.runInline(effect_loop, false, true);
+}
+
+test "[REQ-4.3] [REQ-5.1] interrupt: a running native trace with inline effects stops at its back-edge" {
+    if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    try tracing.runInline(effect_loop, true, true);
 }
 
 test "[REQ-4.2] [REQ-5.1] interrupt: a running tier-1a trace on an int-to-float loop stops at its back-edge" {
