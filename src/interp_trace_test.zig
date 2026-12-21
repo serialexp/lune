@@ -12171,10 +12171,11 @@ test "a tostring() handler's window sits above tier 0's activation window in its
 
 test "inlined __index, __call and pcall callees raise tier 0's stack overflow at the depth tier 0 does" {
     // The other inlined push sites (`recMetaCall`, `recMetaCallAt`'s
-    // `__call` span, the protected call), each in the depth pattern.
+    // `__call` span, the protected call), each in the depth pattern. Each
+    // callee makes no call of its own, so no deeper push's guard can stand
+    // in for the site's own (review round 28, confirmation).
     try util.expectProgramTuned(
-        \\local function leaf(x) return x + 1 end
-        \\local obj = setmetatable({}, {__index = function(t, k) return leaf(1) end})
+        \\local obj = setmetatable({}, {__index = function(t, k) return 2 end})
         \\local function deep(n, k)
         \\  if n == 0 then
         \\    local s = 0
@@ -12186,15 +12187,14 @@ test "inlined __index, __call and pcall callees raise tier 0's stack overflow at
         \\  return deep(n - 1, k)
         \\end
         \\print(deep(5, 0), deep(5, 0))
-        \\for n = 193, 199 do
+        \\for n = 194, 199 do
         \\  local ok, r = pcall(deep, n, 150)
         \\  print(n, ok, ok and r or "err")
         \\end
         \\
-    , "599\t599\n193\ttrue\t449\n194\ttrue\t449\n195\ttrue\t449\n196\ttrue\t449\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+    , "599\t599\n194\ttrue\t449\n195\ttrue\t449\n196\ttrue\t449\n197\ttrue\t449\n198\tfalse\terr\n199\tfalse\terr\n", .{});
     try util.expectProgramTuned(
-        \\local function leaf(x) return x + 1 end
-        \\local obj = setmetatable({}, {__call = function(self, x) return leaf(x) end})
+        \\local obj = setmetatable({}, {__call = function(self, x) return x + 1 end})
         \\local function deep(n, k)
         \\  if n == 0 then
         \\    local s = 0
@@ -12206,15 +12206,14 @@ test "inlined __index, __call and pcall callees raise tier 0's stack overflow at
         \\  return deep(n - 1, k)
         \\end
         \\print(deep(5, 0), deep(5, 0))
-        \\for n = 193, 199 do
+        \\for n = 194, 199 do
         \\  local ok, r = pcall(deep, n, 150)
         \\  print(n, ok, ok and r or "err")
         \\end
         \\
-    , "300\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+    , "300\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\ttrue\t300\n198\tfalse\terr\n199\tfalse\terr\n", .{});
     try util.expectProgramTuned(
-        \\local function leaf2(x) return x + 1 end
-        \\local function leaf(x) return leaf2(x) end
+        \\local function leaf(x) return x + 1 end
         \\local function deep(n, k)
         \\  if n == 0 then
         \\    local s = 0
@@ -12226,10 +12225,42 @@ test "inlined __index, __call and pcall callees raise tier 0's stack overflow at
         \\  return deep(n - 1, k)
         \\end
         \\print(deep(5, 0), deep(5, 0))
-        \\for n = 192, 199 do
+        \\for n = 194, 199 do
         \\  local ok, r = pcall(deep, n, 150)
         \\  print(n, ok, ok and r or "err")
         \\end
         \\
-    , "300\t300\n192\ttrue\t300\n193\ttrue\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\tfalse\terr\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+    , "300\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\ttrue\t300\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+}
+
+test "a call inlined inside a tostring() handler ends its window above the activation's" {
+    // `g`'s 16 registers sit above the handler's window, which sits above
+    // the `.tostring` activation's: the activation under the handler frame
+    // (`from_tostring_act`) moves `g`'s window end too, not only the frame
+    // count (review round 28, confirmation).
+    try util.expectProgramTuned(
+        \\local function g(x)
+        \\  local a, b, c, d, e, f2, g2, h2, i2, j2, k2, l2, m2, n2, o2, p2 = x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x
+        \\  return a + 1
+        \\end
+        \\local obj = setmetatable({}, {__tostring = function(t)
+        \\  if g(1) > 0 then return "x" end
+        \\  return "yy"
+        \\end})
+        \\local function f(o, ...)
+        \\  local s = 0
+        \\  for i = 1, 200 do
+        \\    if i > 1 and i < 200 then s = s + #tostring(o) end
+        \\  end
+        \\  return s
+        \\end
+        \\local t = {}
+        \\for i = 1, 65536 do t[i] = i end
+        \\for n = 65486, 65496 do
+        \\  local ok, v = pcall(f, obj, table.unpack(t, 1, n))
+        \\  print(n, ok, ok and v or "err")
+        \\end
+        \\
+    , "65486\ttrue\t198\n65487\ttrue\t198\n65488\ttrue\t198\n65489\ttrue\t198\n65490\ttrue\t198\n" ++
+        "65491\tfalse\terr\n65492\tfalse\terr\n65493\tfalse\terr\n65494\tfalse\terr\n65495\tfalse\terr\n65496\tfalse\terr\n", .{});
 }
