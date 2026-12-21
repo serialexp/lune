@@ -358,7 +358,10 @@ pub fn driveChain(
         // below the dispatcher) and has no consumer for such a trace's
         // exits (a raise, a record with no work, the host hooks). They are
         // only ever entered through `enterSelectedTrace`, whose dedicated
-        // arms own their exits.
+        // arms own their exits. Such a trace never closes with `.link`
+        // (the recorder refuses it), so the native walk and the loop-done
+        // and exit-side walks refuse it below as well; this test is the
+        // only one that does on the tier-1a `.ordinary_header` walk.
         if (sct.code.inline_effects) continue;
         // Doc 89: a committed candidate's exits restore mid-iteration state.
         // Tier 1a consumes them below (its executor writes the record and the
@@ -2350,8 +2353,9 @@ pub fn replayLedgerFrom(
             // Frame-motion rows belong only to one-shot descent episodes.
             .ret_pop, .call_push => @panic("replayLedger: frame-motion row in a chain ledger"),
             // Doc 45 D6: an `inline_effects` page is never fused or a chain
-            // member (a one-shot one is armed into only from a head, whose
-            // ledger goes to `consumeHeadBurst`), and only it raises.
+            // member (a one-shot one is armed into only by one-shot kinds,
+            // whose ledgers go to `consumeHeadBurst` or
+            // `consumePushedDescent`), and only it raises.
             .raise => @panic("replayLedger: raise row in a chain ledger"),
             // Doc 89 §6.7: the owner's completed laps. The failing iteration's
             // committed work is progress for the thrash machine only. §6.15
@@ -2442,9 +2446,10 @@ pub fn replayLedgerFrom(
             // Frame-motion rows belong only to one-shot descent episodes.
             .ret_pop, .call_push => @panic("replayLedger: frame-motion row in a chain ledger"),
             // Doc 45 D6: an `inline_effects` page is never fused or a chain
-            // member (a one-shot one is armed into only from a head, whose
-            // ledger goes to `consumeHeadBurst`), and only it raises: this
-            // row kind cannot reach a chain ledger.
+            // member (a one-shot one is armed into only by one-shot kinds,
+            // whose ledgers go to `consumeHeadBurst` or
+            // `consumePushedDescent`), and only it raises: this row kind
+            // cannot reach a chain ledger.
             .raise => @panic("replayLedger: raise row in a chain ledger"),
             // Doc 89 §6.13 (Phase 4b): a committed root entered through an
             // armed link (`.link_terminal`, a sibling handoff, a bridge or an

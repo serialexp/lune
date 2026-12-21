@@ -310,8 +310,9 @@ pub const LedgerKind = enum(u32) {
     /// the record's resume pc, mid-iteration (`reason = .committed`,
     /// `snapshot_id` = the record). Terminal: the tail leaves through
     /// `shared_exit`. An `inline_effects` page is never chained into or
-    /// fused, but a one-shot one may be armed into from a head (`arm`), so
-    /// its row can end a head burst after other rows.
+    /// fused, but a one-shot one may be armed into by `.sibling_handoff`,
+    /// `.ret_cont` or `.call_head` (`arm`), so its row can end a head burst
+    /// or a pushed descent after other rows.
     committed = 14,
     /// Doc 45 D6, doc 89 §6.17 P2: an `inline_effects` page's callout FAILED
     /// (nonzero status): the record is restored, `runtime_error` stamped,
@@ -349,9 +350,9 @@ pub const LedgerKind = enum(u32) {
             // (`.ret_pop`/`.call_push`) already counts, and a one-shot's
             // `.sibling_handoff`. The provenance drain deletes any edge with
             // a committed parent or an `inline_effects` child, so a verdict
-            // sees the row only after a chain of two entry-replay head
-            // siblings (committed exits off, or heads whose one-shot shape
-            // refused commit). Crediting it there keeps a sound arm alive,
+            // sees the row only after an entry-replay head (committed exits
+            // off, or a head whose one-shot shape refused commit) and a
+            // non-inline sibling it handed off to. Crediting it there keeps a sound arm alive,
             // nothing more: a head burst is capped and walk-bounded, so no
             // run livelocks and no result changes.
             .committed,

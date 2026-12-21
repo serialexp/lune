@@ -13,14 +13,15 @@ mid-body, so the prime-side want is raised but never consumed; with
 committed exits off the want is consumed and the anchor re-records
 precise, but that recording aborts with a gate strike (the replay
 starter bypasses `arm()`, see the needs-precise comment in `trace.zig`).
-The `.at_resume_pc` walk (exit side, `interp.zig` ~8026) needs no pair:
-an ordinary committed exit whose record resumes at a loop header whose
-root has inline effects (`exitSideTarget` refuses that root first), for
-example an ordinary root that unrolls an inner `while` on its
-effect-free path with a type guard on the header bytecode. Not built.
-Build that shape and test it with a Safe-only skip counter (adding a
-`TraceState` field moves `src/asm/offsets_x64.inc`). The skip cannot
-become an assert: this route needs no pair.
+The `.at_resume_pc` walk (exit side, `interp.zig` ~8026) reaches the
+skip with no pair, but there, as on the native and loop-done walks, the
+later "not a `.link` continuation" tests refuse an `inline_effects`
+candidate anyway (such a trace never closes `.link`). So the skip
+decides only on the tier-1a `.ordinary_header` walk. Either build that
+pair and test it with a Safe-only skip counter (adding a `TraceState`
+field moves `src/asm/offsets_x64.inc`), or show it cannot form and
+assert there. Not an assert on every walk: the exit-side walk does
+reach the line.
 
 ## An inner effect loop's trace showed no hits in a nested loop (noted 2026-12-14)
 

@@ -1216,10 +1216,12 @@ its old contract, so no trace ever mixes the two.
     prime-side want is never consumed, and with committed exits off the
     anchor's precise re-record aborts (the replay starter bypasses
     `arm`, `trace.zig`'s needs-precise comment). Nine shapes tried
-    (round 24). The `.at_resume_pc` walk (exit side) needs no pair: an
-    ordinary committed exit whose record resumes at a loop header whose
-    root has inline effects (the Claude reviewer, round 24
-    confirmation; not built). TODO.md;
+    (round 24). The `.at_resume_pc` walk (exit side) reaches it with no
+    pair, but there, as on the native and loop-done walks, the later
+    "not a `.link` continuation" tests refuse the candidate anyway (an
+    `inline_effects` trace never closes `.link`); the skip decides only
+    on the tier-1a `.ordinary_header` walk (round 24, second
+    confirmation). TODO.md;
   - "a loop whose first bytecode is a host call / a `tset`": no source
     loop puts an effect in its first bytecode's zero-work record (the
     call's arguments are moved first), so the classifier is tested on a
@@ -5830,3 +5832,20 @@ items. Taken:
 - Finding 9: the `.at_resume_pc` route reaches the skip with no pair at
   one anchor, so "show the pair cannot exist and make it an assert" was
   unsound. The Done bullet and the TODO.md entry name both routes.
+
+Second confirmation (c15e12a). Codex: **APPROVE**. Claude: CHANGES
+REQUESTED, all Low, accepting the `op_exits` witness (a `tostr_int` in an
+ordinary trace leaves only on OOM in this fixture, and its count is
+bumped on every route before any latch or reset) and the ordinal test.
+Taken:
+- The `.at_resume_pc` route reaches `driveChain`'s skip, but the later
+  `.link` tests refuse an `inline_effects` candidate there anyway, so
+  the skip decides only on the tier-1a `.ordinary_header` walk. The
+  code comment, the Done bullet and the TODO.md entry say so.
+- The `replayLedger` comments and `LedgerKind.committed`'s doc name the
+  three arm kinds and both consumers (`consumeHeadBurst`,
+  `consumePushedDescent`).
+- `commitsGuestWork`'s comment: only the edge's parent must be
+  entry-replay; its child may be a committed head that hands off to the
+  inline one.
+- The string-OOM test's native leg again requires a native entry.

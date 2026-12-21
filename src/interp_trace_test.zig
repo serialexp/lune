@@ -11765,6 +11765,8 @@ test "doc 89 §6.17 P2: a failed string helper in an ordinary trace is discarded
                 // An ordinary trace leaves at `tostr_int` only when the
                 // helper fails: the failure happened inside the trace.
                 through_trace += @intFromBool(got.op_exits >= 1);
+                // The native leg ran machine code, not a second tier 1a.
+                if (tier == .native) try testing.expect(got.native_entries >= 1);
             }
             try testing.expect(through_trace >= 1);
         }
