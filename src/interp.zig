@@ -8950,10 +8950,9 @@ pub const Vm = struct {
             return .next_candidate;
         }
         // Doc 45 D6: a PRECISE loop trace's remaining `.normal` exits are
-        // PROLOGUE failures (`IrInstr.snap == 0` — the per-iteration
-        // `slot_load`s re-execute each pass on the dupe path, so a fail
-        // here is iteration-entry coherent: regs
-        // untouched since the last φ flush). The ordinary ENTRY contract
+        // ENTRY failures (`IrInstr.snap == 0`: ops ahead of the first
+        // bytecode's boundary, so a fail here is iteration-entry coherent:
+        // regs untouched since the last φ flush). The ordinary ENTRY contract
         // applies, minus everything D6 suppresses for precise pages — no
         // side-trace wants (`noteTakenExit` below is skipped), no
         // continuation arms, no prime sides, no chains. (It does take

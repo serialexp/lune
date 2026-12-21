@@ -5005,11 +5005,10 @@ pub const TraceState = struct {
         // Doc 45 D2: arm with the anchor's precise-mode memo, so a retry after
         // a `.needs_precise` cancel records per-bytecode snapshots from the
         // first instruction (deterministic re-recording, never a retroactive
-        // mid-candidate promotion). The full-entry prologue is NOT emitted here
-        // — `maybeCloseAtAnchor` uses `instrs.len == 0` to skip the arming
+        // mid-candidate promotion). Nothing is emitted here —
+        // `maybeCloseAtAnchor` uses `instrs.len == 0` to skip the arming
         // iteration's spurious close, so emitting anything now would close an
-        // empty-body trace. The recorder emits the prologue lazily at its first
-        // body `recordInstr` instead (`beginPrecise` / `precise_prologue_done`).
+        // empty-body trace.
         // A1' (task 27): an ordinary-probe recording SUPPRESSES the memo seed
         // (that is its whole point — record the construction-free path as an
         // ordinary sibling next to the precise incumbent); the memo itself is

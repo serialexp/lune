@@ -11318,18 +11318,16 @@ const P1Precise = struct {
             .record_execute_noopt, .record_execute, .record_execute_native => {
                 try testing.expect(try count(vm) >= 1);
                 // Under GC stress an allocating body's `guard_gc` ends
-                // every entry before its later exits are reached. On tier
-                // 1a a body with no `guard_gc` (doc 89 §6.17 P3: no
-                // allocation, no host site) runs under stress to its own
-                // exits. Natively it does not yet: the prologue's forced
-                // loads of dead scratch registers start loop-carried phis,
-                // whose tags the native entry checks (`boundary.entryTag`,
-                // `emitEntryChecks`), and the collector scrubs dead
-                // registers to nil at every stress safepoint
-                // (`scrubDeadRegisters`), so every entry fails its
-                // prologue; tier 1a has no such check. P3's second change
-                // removes the loads.
-                if (vm.heap.gc_stress and (gcGuarded(vm) or mode == .record_execute_native)) return;
+                // every entry before its later exits are reached. A body
+                // with no `guard_gc` (doc 89 §6.17 P3: no allocation, no
+                // host site) runs under stress to its own exits on both
+                // tiers. (Natively it could not while the recorder forced
+                // a load of every anchor register: those of dead scratch
+                // registers started loop-carried phis whose tags the entry
+                // checks, and the collector scrubs dead registers to nil
+                // at every stress safepoint. P3's second change dropped
+                // the loads.)
+                if (vm.heap.gc_stress and gcGuarded(vm)) return;
                 try testing.expect(vm.trace.precise_resumes >= 1);
                 if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux)
                     try testing.expect(vm.trace.native_entries >= 1);
@@ -11490,6 +11488,37 @@ test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has n
         fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
             try P1Precise.executed(vm, mode);
             if (mode != .off) try testing.expect(!P1Precise.gcGuarded(vm));
+        }
+    }.inspect });
+}
+
+test "doc 89 §6.17 P3: a precise anchor without forced loads matches tier 0 on all ten legs" {
+    // `name`, `flag` and `data` (registers 0 to 2) are live across the loop
+    // but never read in it. The recorder used to load every anchor register
+    // at a precise recording's start; it now loads only what the body reads,
+    // as every recording does, so no precise trace loads those three, and
+    // the native stress legs reach the loop's own exits
+    // (`P1Precise.executed`).
+    try util.expectProgramTuned(
+        \\local name, flag, data = "x", true, { 7 }
+        \\local t = {}
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  table.insert(t, i)
+        \\  s = s + table.remove(t)
+        \\end
+        \\print(name, flag, data[1], s, #t)
+        \\
+    , "x\ttrue\t7\t45150\t0\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+            try P1Precise.executed(vm, mode);
+            if (mode == .off) return;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (!ct.code.inline_effects) continue;
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .slot_load) try testing.expect(ins.aux > 2);
+                }
+            }
         }
     }.inspect });
 }

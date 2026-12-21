@@ -176,10 +176,10 @@ pub const AbortReason = enum {
     /// (`TraceState.precise_anchor_memo`) and re-arms its deterministic
     /// hotness counter to threshold-saturating-minus-one (the `loop_leave`
     /// fast-retry precedent), so the retry arms at the next back-edge /
-    /// call / return event in PRECISE mode (`RecordingSession.precise`) with
-    /// the full entry slot_load map from the first instruction. Deterministic
-    /// re-recording, never retroactive promotion: no loads or snapshots are
-    /// inserted into an already-running candidate.
+    /// call / return event in PRECISE mode (`RecordingSession.precise`), with
+    /// records from the first instruction. Deterministic re-recording, never
+    /// retroactive promotion: no loads or snapshots are inserted into an
+    /// already-running candidate.
     needs_precise,
     /// Doc 47 increment A: the recording aborted (for any reason) while it
     /// was peeling one iteration of the inner loop it links into. The
@@ -1275,15 +1275,12 @@ pub const RecordingSession = struct {
     /// `&heap.host_epoch`, stamped by every `start`. Null in tests that record
     /// without a heap; a host call then records no epoch comparison and aborts.
     host_epoch_probe: ?*const u64 = null,
-    /// Doc 45 D2: whether the precise entry prologue (the full slot_load
-    /// map) has been emitted yet this recording. Deferred to the first body
-    /// `recordInstr`; cleared in `reset`.
-    precise_prologue_done: bool = false,
     /// Whether the entry bindings (`bindEntry`) have been made this recording,
     /// and whether they bound a `for`'s visible variable to its index (for
-    /// `TraceCode.for_alias`). Deferred to the first body `recordInstr` like
-    /// the precise prologue, so an armed recording stays empty until it
-    /// records; cleared in `reset`.
+    /// `TraceCode.for_alias`). Deferred to the first body `recordInstr`, so an
+    /// armed recording stays empty until it records (`maybeCloseAtAnchor`
+    /// skips the arming iteration's close on an empty body); cleared in
+    /// `reset`.
     entry_state: EntryState = .unbound,
     /// Doc 56 §4.2 (ORDINARY recordings): the current guest bytecode's
     /// boundary ordinal — one-based, bumped once per `recordInstr`; 0 before
@@ -1569,21 +1566,16 @@ pub const RecordingSession = struct {
                 self.rec_path_ok = false;
             };
         }
-        // Doc 45 D2: a PRECISE recording emits its full entry slot_load map
-        // prologue at its FIRST body instruction (deferred
-        // from `arm`, whose eager emit would defeat `maybeCloseAtAnchor`'s
-        // empty-body guard). Doc 89 §6.17: every recording then opens each
-        // guest bytecode with `exitBoundary`; a failing body op resumes at
-        // this pc with the state after the last COMPLETED instruction.
+        // Doc 89 §6.17: every recording opens each guest bytecode with
+        // `exitBoundary`; a failing body op resumes at this pc with the state
+        // after the last COMPLETED instruction. A precise recording loads its
+        // slots lazily, as every recording does (P3 dropped the forced load of
+        // every anchor register: a sparse record names only what is live).
         if (self.entry_state == .unbound) {
             self.entry_state = .bound;
             self.bindEntry() catch return self.abort(.alloc);
         }
         if (self.precise) {
-            if (!self.precise_prologue_done) {
-                self.beginPreciseInner() catch return self.abort(.alloc);
-                self.precise_prologue_done = true;
-            }
             // Doc 63 §5.3: the previous instruction was a traced host call; type
             // its results from the registers tier-0 just wrote, before this
             // boundary's snapshot captures them.
@@ -1609,8 +1601,7 @@ pub const RecordingSession = struct {
     /// Size the reusable snapshot builder + scratch for this recording (Z-4:
     /// reset between recordings, no per-iteration allocation). The budget is
     /// re-read per recording so tests can inject a smaller one. Shared by the
-    /// precise prologue (doc 45) and the ordinary exit-snapshot capture
-    /// (doc 56) — a recording is one or the other, never both.
+    /// precise and the ordinary exit-record capture (doc 56, doc 89 §6.17).
     fn prepareSnapBuilder(self: *RecordingSession) std.mem.Allocator.Error!void {
         if (!self.snap_builder_init) {
             self.snap_builder = trace_snapshot.Builder.init(self.gpa, self.options.snapshot_budget);
@@ -1928,21 +1919,6 @@ pub const RecordingSession = struct {
                 bc_liveness.mayWrite(code[p], p, code.len, index + 3)) return false;
         }
         return true;
-    }
-
-    /// Doc 45 D2: emit a PRECISE recording's entry prologue — force the full
-    /// entry `slot_load` map (every anchor-window register, ascending) so
-    /// unwritten slots keep a ref to their ORIGINAL entry values in every later
-    /// snapshot. Run lazily at the FIRST body `recordInstr` (not at `arm` — an
-    /// eager emit would make `maybeCloseAtAnchor` close an empty-body trace).
-    /// Everything emitted here carries `snap == 0`: prologue failures remain
-    /// pre-body ENTRY failures, not mid-body deopts. Doc 89 §6.17 P3: the
-    /// `guard_gc` is no longer part of it; a precise recording takes the lazy
-    /// guard every recording takes (`ensureAllocGuard`), before its first
-    /// allocating op or host call.
-    fn beginPreciseInner(self: *RecordingSession) !void {
-        var slot: u16 = 0;
-        while (slot < self.anchor_num_registers) : (slot += 1) _ = try self.refOf(slot);
     }
 
     pub fn recordOne(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto, pc: u32, resolved: Value) error{OutOfMemory}!void {
@@ -11547,7 +11523,6 @@ pub const RecordingSession = struct {
         self.host_snap = 0;
         self.host_sites.clearRetainingCapacity(); // doc 63 §5.1
         self.pending_host = null;
-        self.precise_prologue_done = false; // doc 45 D2: prologue emitted at first body instr
         self.entry_state = .unbound;
         self.cur_ord = 0; // doc 56 §4.2: first body bytecode opens ordinal 1
         self.exit_ord_overflow = false;
