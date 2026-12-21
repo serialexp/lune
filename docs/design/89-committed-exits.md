@@ -1568,10 +1568,15 @@ its old contract, so no trace ever mixes the two.
     tostring_meta); (B) glue traces, a shape refusal: 13 kinds
     (globals_script, loop_ring, loop_ring_16, scimark-fft, records_script,
     the three resident rows, str_concat_grow); (C) `multret_consumer`
-    after a `guard_builtin`: records_script `tags`, str_manip; (D) four
-    depth-0 exits with no record and no provenance, not frame work: `le`
-    (array3d), `ne` (meta_ops), `mul` (meta_calls) and a sunk
-    `sgm_setpos` (str_gmatch), to be diagnosed on their own.
+    after a `guard_builtin`: records_script `tags`, str_manip. Four exits
+    first read as depth 0 were non-guard exit sites, which carry no
+    provenance; the probe now reads the frame from the exit's program
+    point (`in_anchor=`): `le` (array3d), `ne` (meta_ops) and `mul`
+    (meta_calls) ran in an inlined callee and belong to (A). The one
+    anchor-frame exit with no record is str_gmatch's sunk `sgm_setpos`:
+    a sunk store is emitted at finalize with no record, so it is Phase
+    10's (stores stay in bytecode order and take their bytecode's
+    record), not this phase's.
 - [ ] **Phase 10 — inline stores and `lj_opt_mem`.** §7.
 - [ ] **Phase 11 — delete entry replay.** `entry_replay` and `precise`
   leave `DeoptMode` (the enum goes; `precise` left in §6.17 P2), `deopt_exit` goes, the switch goes,

@@ -723,7 +723,11 @@ fn commitRefusalCensus(rec: anytype, code: *const TraceCode, on: bool) void {
             },
             .link_terminal => role = "link_terminal",
         };
-        rec.dbg("commit-census: anchor={d} proto={s} refused={s} exit=%{d} {s} ord={d} depth={d} role={s}", .{ code.anchor.pc, code.anchor.proto.name, @tagName(why), gi, @tagName(ins.op), ins.ord, depth, role });
+        // A non-guard exit site (a fallible compare or arithmetic op) has no
+        // provenance: its bytecode's program point says whether it ran in
+        // an inlined frame.
+        const in_anchor = ins.ord != 0 and ins.ord < code.src_by_ord.len and code.src_by_ord[ins.ord].proto_id == code.anchor.proto.id;
+        rec.dbg("commit-census: anchor={d} proto={s} refused={s} exit=%{d} {s} ord={d} depth={d} role={s} in_anchor={}", .{ code.anchor.pc, code.anchor.proto.name, @tagName(why), gi, @tagName(ins.op), ins.ord, depth, role, in_anchor });
         return;
     }
 }
