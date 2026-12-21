@@ -599,6 +599,92 @@ pub const MetaFinish = enum(u8) { result, truthy, truthy_not, branch_true, branc
 /// unused).
 pub const MetaKey = struct { value: Value, reg: u16, proto: *const Proto };
 
+pub const FrameRecord = trace_snapshot.FrameRecord;
+pub const FrameProtect = @FieldType(FrameRecord, "protect");
+pub const FrameCont = @FieldType(FrameRecord, "cont");
+
+/// Doc 89 §6.18 D1: what tier 0's push stores for one inlined frame. The
+/// recorder fills one at every push (`RecordingSession.frame_images`), from
+/// the push site itself, never from `InlineFrame` (whose `ret_dest`,
+/// `ret_count` and `finish` say what the recording does at the return).
+/// The image is the record itself (`proto` is the frame's own proto, set by
+/// every push).
+pub const FrameImage = FrameRecord;
+
+/// Doc 89 §6.18 D1: which tier 0 push an inlined frame stands for, with
+/// the payload that push stores.
+pub const FramePush = union(enum) {
+    /// `enterCallee`: a `.call` (`protect = .none`, shift 0), a `__call`
+    /// handler after its span shift (also shift 0), or a protected call
+    /// (`.pcall` shift 1, `.xpcall` shift 2). `a` and `c` are the calling
+    /// instruction's operands as tier 0's `callA`/`instr.c` read them.
+    call: struct { a: u16, c: u16, protect: FrameProtect = .none },
+    /// `pushMetaFrame`: a `.finish_op` frame, its caller in flight at the
+    /// pending instruction.
+    finish_op: MetaCont,
+};
+
+/// Doc 89 §6.18 D1: `pushMetaFrame`'s `phase`, `cursor` and `span`. Every
+/// site but a `close` passes zero cursor and span (`metaCall`); a `close`
+/// passes the variable's register and the return span (`closeStep`). The
+/// phase is 1 only for a fused `get_index2`/`set_index2`'s second call, and
+/// comes from the site, never from `MetaFinish` (both second calls finish
+/// `.result`).
+pub const MetaCont = struct { phase: u1 = 0, cursor: u16 = 0, span: u16 = 0 };
+
+/// Doc 89 §6.18 D1: tier 0's image of the frame push `push` makes for the
+/// instruction at `pending_pc`, running closure `closure` (a trace ref) of
+/// proto `cp` in a window `base_off` slots above the anchor base.
+/// The formulas are `enterCallee`'s and `pushMetaFrame`'s:
+/// - a call freezes its caller one past the call (`st.frame.pc = pc`),
+///   lands at `call_a + min(shift, 1)` and wants `c` (or `c - 1`, saturated,
+///   past a protected call's `true`, unless `c` is `all_results`);
+/// - a `.finish_op` frame leaves its caller in flight AT the pending pc
+///   (`finishOp` reads the instruction there), and its return wiring holds
+///   the continuation's cursor and span.
+pub fn frameImage(push: FramePush, pending_pc: u32, cp: *const Proto, closure: Ref, base_off: u32) FrameImage {
+    return switch (push) {
+        .call => |c| blk: {
+            const shifted = c.protect != .none;
+            break :blk .{
+                .proto = cp,
+                .proto_id = cp.id,
+                .base_off = base_off,
+                .caller_pc = pending_pc + 1,
+                .closure = closure,
+                .ret_dest = c.a + @intFromBool(shifted),
+                .ret_count = if (!shifted or c.c == bytecode.all_results) c.c else c.c -| 1,
+                .protect = c.protect,
+            };
+        },
+        .finish_op => |m| .{
+            .proto = cp,
+            .proto_id = cp.id,
+            .base_off = base_off,
+            .caller_pc = pending_pc,
+            .closure = closure,
+            .ret_dest = m.cursor,
+            .ret_count = m.span,
+            .cont = .finish_op,
+            .phase = m.phase,
+        },
+    };
+}
+
+/// Doc 89 §6.18 D2: the slot a `__call` span shift moves past the caller's
+/// window, frame-relative, or null when the shifted span stays inside it.
+/// Tier 0 moves `[obj, args...]` from `a` up one slot, so the span's last
+/// value lands at `a + 1 + nargs`; it is no caller register when that is the
+/// window end `nreg` (a fixed span ends at or below the window's end, so it
+/// is never further). It sits below the handler's window (laid above the
+/// span) and below `stack_top` once the frames are pushed, so an exit record
+/// must hold it.
+pub fn callMetaGapSlot(a: u32, nargs: u32, nreg: u32) ?u32 {
+    const last = a + 1 + nargs;
+    std.debug.assert(last <= nreg);
+    return if (last == nreg) last else null;
+}
+
 /// Build a guard's ordered inline-path prefix (doc 17, A-i.2) from the recorder's
 /// live inline-frame stack: `path[i]` is the call edge that opened frame `i`.
 /// `depth` (= `Recorder.inline_depth`, ≤ `MAX_INLINE_DEPTH`) is the meaningful
@@ -1121,6 +1207,12 @@ pub const RecordingSession = struct {
     /// `.close`, what its pending instruction keeps, at the frame's index in
     /// `frames`.
     meta_keys: [MAX_INLINE_DEPTH]MetaKey = undefined,
+    /// Doc 89 §6.18 D1: tier 0's push image (`frameImage`) of each open
+    /// inlined frame, at the frame's index in `frames`, filled at the push
+    /// (`pushInlineFrame`). Live entries are `[0, inline_depth)`
+    /// (`liveFrameImages`); a pop leaves its entry stale, as `frames` does.
+    /// A separate array, so `InlineFrame` keeps its size.
+    frame_images: [MAX_INLINE_DEPTH]FrameImage = undefined,
     /// Number of inlined calls currently open (frame-stack depth). 0 at the anchor
     /// frame; a `.call` beyond `MAX_INLINE_DEPTH` aborts `.too_deep`.
     inline_depth: u8 = 0,
@@ -1296,6 +1388,9 @@ pub const RecordingSession = struct {
     /// only where a guard needs one).
     exit_snap_pending: bool = false,
     exit_resume_pc: u32 = 0,
+    // A return may pop or replace a frame before its first failing op.
+    exit_depth: u8 = 0,
+    exit_frames: [MAX_INLINE_DEPTH]FrameImage = undefined,
     /// Lazy capture's undo state, one entry per anchor-window slot: when
     /// `exit_undo_stamp[slot] == exit_seq`, the CURRENT bytecode rebound the
     /// slot while its snapshot was pending and `exit_undo_prev[slot]` is the
@@ -1605,7 +1700,7 @@ pub const RecordingSession = struct {
             self.snap_builder.budget = self.options.snapshot_budget;
             self.snap_builder.reset();
         }
-        const n: usize = self.anchor_num_registers;
+        const n = self.reg_map.len;
         if (self.snap_scratch.len != n) {
             const replacement = try self.gpa.alloc(trace_snapshot.SnapshotSlot, n);
             if (self.snap_scratch.len != 0) self.gpa.free(self.snap_scratch);
@@ -1658,17 +1753,27 @@ pub const RecordingSession = struct {
             std.debug.assert(proto == self.anchor.proto and self.base_off == 0);
             std.debug.assert(self.anchor_num_registers == proto.num_registers and pc - 1 < proto.code.len);
         } else {
-            if (self.inline_depth != 0 or self.kind == .glue) return;
+            if (self.kind == .glue) return;
             // `pc` is post-increment; 0 names no bytecode (synthetic recorder
             // drives in unit tests), so there is no resume point to snapshot —
             // the bytecode's exits simply stay non-attachable.
             if (pc == 0) return;
-            if (proto != self.anchor.proto or self.base_off != 0) return;
-            // The liveness row must cover the whole anchor window (it always
-            // does in production: the window IS `proto.num_registers`).
-            if (self.anchor_num_registers != proto.num_registers) return;
+            if (self.anchor_num_registers != self.anchor.proto.num_registers) return;
+            if (self.inline_depth == 0) {
+                if (proto != self.anchor.proto or self.base_off != 0) return;
+            } else {
+                if (!self.options.committed_exits or self.base_off == 0 or self.base_off + proto.num_registers > 65535) return;
+                var caller = self.anchor.proto;
+                for (self.liveFrameImages()) |image| {
+                    if (!caller.reg_live.available() or image.caller_pc >= caller.code.len) return;
+                    caller = image.proto orelse return;
+                }
+                if (caller != proto) return;
+            }
             if (!proto.reg_live.available() or pc - 1 >= proto.code.len) return;
         }
+        self.exit_depth = self.inline_depth;
+        @memcpy(self.exit_frames[0..self.exit_depth], self.liveFrameImages());
         self.exit_resume_pc = pc - 1; // resume at the CURRENT bytecode
         self.exit_seq +%= 1;
         if (self.exit_seq == 0) {
@@ -1682,7 +1787,7 @@ pub const RecordingSession = struct {
     /// Size and clear the lazy capture's per-slot stamps for this recording
     /// (Z-4: reused across recordings; O(registers) once per recording).
     fn prepareExitCapture(self: *RecordingSession) std.mem.Allocator.Error!void {
-        const n: usize = self.anchor_num_registers;
+        const n = self.reg_map.len;
         if (self.exit_undo_stamp.len != n) {
             const stamps = try self.gpa.alloc(u32, n);
             errdefer self.gpa.free(stamps);
@@ -1717,7 +1822,7 @@ pub const RecordingSession = struct {
     fn noteSlotWrite(self: *RecordingSession, abs: usize) void {
         // The capture state is (re)built at this recording's first boundary
         // (`prepareExitCapture` recomputes the def bits from `reg_map`), so
-        // before it — and for inlined-callee slots — there is nothing to do.
+        // Before the first boundary there is nothing to do.
         if (self.cur_ord == 0 or abs >= self.exit_undo_stamp.len) return;
         self.exit_def_bits[abs / 64] |= @as(u64, 1) << @intCast(abs % 64);
         if (!self.exit_snap_pending) return;
@@ -1741,6 +1846,10 @@ pub const RecordingSession = struct {
         if (!self.exit_snap_pending) return;
         self.exit_snap_pending = false;
         const rpc = self.exit_resume_pc;
+        if (self.exit_depth != 0) {
+            self.exit_snap_by_ord.items[self.cur_ord] = try self.captureFrameRecord(rpc, false, null);
+            return;
+        }
         const n = self.anchor_num_registers;
         // Doc 61 §5 (site 3): only a maskable proto may leave dead slots
         // stale, since only its frames are masked by the collector. Any
@@ -1752,10 +1861,11 @@ pub const RecordingSession = struct {
         // that was not `.def` at the boundary is skipped (writes only ever
         // make a slot `.def`, so every boundary-`.def` slot is `.def` now).
         var len: u16 = 0;
-        for (self.exit_def_bits, 0..) |d, wi| {
+        for (self.exit_def_bits[0..(@as(usize, n) + 63) / 64], 0..) |d, wi| {
             var m = d & if (live_row) |row| row[wi] else ~@as(u64, 0);
             while (m != 0) : (m &= m - 1) {
                 const slot: usize = wi * 64 + @ctz(m);
+                if (slot >= n) break;
                 const s = if (self.exit_undo_stamp[slot] == self.exit_seq) self.exit_undo_prev[slot] else self.reg_map[slot];
                 if (s.state != .def) continue;
                 self.snap_scratch[len] = .{ .slot = @intCast(slot), .ref = try self.peelRecordRef(slot, s.ref, true) };
@@ -1772,6 +1882,44 @@ pub const RecordingSession = struct {
         self.exit_snap_by_ord.items[self.cur_ord] = idx;
     }
 
+    /// F1: sparse writes across the frozen stack. Iterate the definition
+    /// bitmap, not every register; only the innermost numeric-for can have
+    /// a post-state override, relative to that frame's window.
+    fn captureFrameRecord(self: *RecordingSession, pc: u32, post: bool, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
+        const stack = self.exit_frames[0..self.exit_depth];
+        const top = stack[stack.len - 1];
+        const nreg = top.proto.?.num_registers;
+        const end = top.base_off + nreg;
+        var len: usize = 0;
+        for (self.exit_def_bits[0..(end + 63) / 64], 0..) |bits, wi| {
+            var mask = bits;
+            if (extra) |x| {
+                const abs = top.base_off + x.slot;
+                if (abs / 64 == wi) mask |= @as(u64, 1) << @intCast(abs % 64);
+            }
+            while (mask != 0) : (mask &= mask - 1) {
+                const abs = wi * 64 + @ctz(mask);
+                if (abs >= end) break;
+                const slot: u16 = @intCast(abs);
+                if (!trace_snapshot.recordSlotLive(self.anchor.proto, stack, pc, slot)) continue;
+                const ref = if (extra != null and abs == top.base_off + extra.?.slot) extra.?.ref else blk: {
+                    const binding = if (!post and self.exit_undo_stamp[abs] == self.exit_seq) self.exit_undo_prev[abs] else self.reg_map[abs];
+                    if (binding.state != .def) continue;
+                    break :blk try self.peelRecordRef(abs, binding.ref, !post);
+                };
+                self.snap_scratch[len] = .{ .slot = slot, .ref = ref };
+                len += 1;
+            }
+        }
+        return self.snap_builder.addFramed(pc, nreg, self.snap_scratch[0..len], post, stack) catch |e| switch (e) {
+            error.SnapshotLimit => {
+                self.exit_snap_exhausted = true;
+                return 0;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
     /// Doc 89 §6.6: commit a POST record for the exit just emitted — the state
     /// after the current bytecode's register writes so far, resuming at
     /// `rpc`: the `.def` anchor-window slots NOW (not through the undo log),
@@ -1781,12 +1929,13 @@ pub const RecordingSession = struct {
     /// record, or 0 when the budget refuses it (the exit then has no record
     /// and the trace is not commit-eligible). O(words + captured slots).
     fn addPostExitSnap(self: *RecordingSession, rpc: u32, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
+        if (self.exit_depth != 0) return self.captureFrameRecord(rpc, true, extra);
         const n = self.anchor_num_registers;
         const proto = self.anchor.proto;
         const live_row: ?[]const u64 = if (proto.maskable) proto.reg_live.row(rpc) else null;
         const extra_live = if (extra) |x| live_row == null or (live_row.?[x.slot / 64] >> @intCast(x.slot % 64)) & 1 != 0 else false;
         var len: u16 = 0;
-        for (self.exit_def_bits, 0..) |d, wi| {
+        for (self.exit_def_bits[0..(@as(usize, n) + 63) / 64], 0..) |d, wi| {
             var m = d & if (live_row) |row| row[wi] else ~@as(u64, 0);
             if (extra_live) {
                 const x = extra.?;
@@ -1794,6 +1943,7 @@ pub const RecordingSession = struct {
             }
             while (m != 0) : (m &= m - 1) {
                 const slot: usize = wi * 64 + @ctz(m);
+                if (slot >= n) break;
                 if (extra_live and slot == extra.?.slot) {
                     self.snap_scratch[len] = extra.?;
                     len += 1;
@@ -2163,7 +2313,7 @@ pub const RecordingSession = struct {
         const tref = try self.refOf(instr.a);
         const mt = (try self.metaReceiver(tref, v, "__tostring", .a, instr.a)) orelse return self.abort(.bad_type);
         const depth = self.inline_depth;
-        try self.recMetaCall(proto, tref, mt, "__tostring", &.{tref}, instr.a, 1, .a, .result);
+        try self.recMetaCall(proto, tref, mt, "__tostring", &.{tref}, instr.a, 1, .a, .result, .{});
         // `recMetaCall` pushed the handler's frame unless it stopped the recording.
         if (self.inline_depth != depth) {
             std.debug.assert(self.inline_depth == depth + 1);
@@ -2265,7 +2415,7 @@ pub const RecordingSession = struct {
         if (isTableValue(vb)) {
             if (try self.metaReceiver(rb, vb, "__concat", .b, instr.a)) |mt| {
                 const args = [_]Ref{ rb, rc };
-                return self.recMetaCall(proto, rb, mt, "__concat", &args, instr.a, 1, .b, .result);
+                return self.recMetaCall(proto, rb, mt, "__concat", &args, instr.a, 1, .b, .result, .{});
             }
             if (!self.active) return;
         } else if (vb.isNumber()) {
@@ -2294,7 +2444,7 @@ pub const RecordingSession = struct {
         if (isTableValue(vc)) {
             if (try self.metaReceiver(rc, vc, "__concat", .c, instr.a)) |mt| {
                 const args = [_]Ref{ rb, rc };
-                return self.recMetaCall(proto, rc, mt, "__concat", &args, instr.a, 1, .c, .result);
+                return self.recMetaCall(proto, rc, mt, "__concat", &args, instr.a, 1, .c, .result, .{});
             }
             if (!self.active) return;
         }
@@ -2335,7 +2485,7 @@ pub const RecordingSession = struct {
         ins_mut.ord = self.cur_ord;
         // Doc 89 §6.6: with committed exits, EVERY exit site (not only the
         // side exits) commits its bytecode's boundary snapshot and names it
-        // itself. A bytecode with no record (inlined, budget, no eligible
+        // itself. A bytecode with no record (glue, budget, no eligible
         // boundary) leaves `snap == 0` on a body op, which finalize reads as
         // "not commit-eligible".
         // Doc 89 §6.17: a precise recording's exit sites do the same whatever
@@ -2852,7 +3002,7 @@ pub const RecordingSession = struct {
         for ([_]MetaOperand{ a, b }, 0..) |o, i| {
             if (isTableValue(o.v)) {
                 if (try self.metaReceiver(o.ref, o.v, name, o.od, dst)) |mt|
-                    return self.recMetaCall(fp, o.ref, mt, name, &args, dst, ret_count, o.od, finish);
+                    return self.recMetaCall(fp, o.ref, mt, name, &args, dst, ret_count, o.od, finish, .{});
                 if (!self.active) return;
             } else if (i == 0) try self.guardNum(o.ref, o.v, .operand_type, o.od);
         }
@@ -2897,7 +3047,7 @@ pub const RecordingSession = struct {
         const r = try self.refOf(src);
         // No handler: tier 0 raises (`abort` keeps an earlier reason).
         const mt = (try self.metaReceiver(r, v, name, .b, dst)) orelse return self.abort(.bad_type);
-        return self.recMetaCall(frame_proto, r, mt, name, &.{ r, r }, dst, 1, .b, .result);
+        return self.recMetaCall(frame_proto, r, mt, name, &.{ r, r }, dst, 1, .b, .result, .{});
     }
 
     /// Doc 77 Phase 4: `==`/`~=` over two tables (refs `rb`, `rc`), as
@@ -2932,7 +3082,7 @@ pub const RecordingSession = struct {
         const args = [_]Ref{ rb, rc };
         for ([_]MetaOperand{ a, b }, tables) |o, t| {
             if (try self.metaHandlerOf(o.ref, t, "__eq", o.od, f.dst)) |mt| {
-                try self.recMetaCall(fp, o.ref, mt, "__eq", &args, f.dst, 0, o.od, finish);
+                try self.recMetaCall(fp, o.ref, mt, "__eq", &args, f.dst, 0, o.od, finish, .{});
                 return null;
             }
             if (!self.active) return null;
@@ -3217,6 +3367,11 @@ pub const RecordingSession = struct {
         /// read takes no function `__index` and no absent key (tier 0 would
         /// call the handler or index nil); both abort.
         out: ?*?Ref = null,
+        /// Tier 0's `phase` for a function `__index` this read calls (doc
+        /// 89 §6.18 D1): 1 for a fused `get_index2`'s second lookup
+        /// (`index2Second`, tier 0's `indexGetOp(.., 1)`), else 0. Carried
+        /// through `__index` table hops, as tier 0's phase is.
+        phase: u1 = 0,
     };
 
     /// Land read `f`'s value `r`: in `R[f.dst]`, or in `f.out`.
@@ -3270,6 +3425,9 @@ pub const RecordingSession = struct {
         own_global: bool = false,
         /// As `GetFrame.frame_proto`, for `set_index`/`set_field`.
         frame_proto: ?*const Proto = null,
+        /// As `GetFrame.phase`, for a function `__newindex`: 1 for a fused
+        /// `set_index2`'s store (tier 0's `indexSetOp(.., 1)`), else 0.
+        phase: u1 = 0,
     };
 
     /// The observed table of a get or set frame.
@@ -3402,15 +3560,18 @@ pub const RecordingSession = struct {
     /// at inline depth > 0, so it has no snapshot of its own and exits
     /// coarse (§7): tier 0 re-runs the whole iteration and calls the
     /// handler once.
-    fn recMetaCall(self: *RecordingSession, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish) !void {
-        return self.recMetaCallAt(frame_proto.num_registers, frame_proto, rtab, mt, name, args, ret_dest, ret_count, od, finish);
+    /// `cont` is what tier 0's `pushMetaFrame` stores for this site (doc 89
+    /// §6.18 D1, `MetaCont`).
+    fn recMetaCall(self: *RecordingSession, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish, cont: MetaCont) !void {
+        return self.recMetaCallAt(frame_proto.num_registers, .{ .finish_op = cont }, frame_proto, rtab, mt, name, args, ret_dest, ret_count, od, finish);
     }
 
     /// `recMetaCall` with the handler's window `callee_off` registers above
     /// the calling frame's base, where tier 0 puts it: the window end for a
     /// `.finish_op` frame (`pushMetaFrame`), and above the argument span
     /// when a `__call`'s span reaches past it (`enterCallee`, doc 61 P1).
-    fn recMetaCallAt(self: *RecordingSession, callee_off: u32, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish) !void {
+    /// `push` is which of the two tier 0 makes (doc 89 §6.18 D1).
+    fn recMetaCallAt(self: *RecordingSession, callee_off: u32, push: FramePush, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish) !void {
         std.debug.assert(callee_off >= frame_proto.num_registers);
         if (self.pending_link_close != null or self.precise) return self.abort(.nyi_opcode);
         const key_ref = (try self.foldInternedStr(name)) orelse return self.abort(.has_metatable);
@@ -3430,7 +3591,7 @@ pub const RecordingSession = struct {
             self.defineSlotAbs(callee_base_off + i, seed);
         }
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.frames[self.inline_depth] = .{
+        self.pushInlineFrame(.{
             .base_off = self.base_off,
             .ret_dest = ret_dest,
             .ret_count = ret_count,
@@ -3438,9 +3599,30 @@ pub const RecordingSession = struct {
             .call_pc = self.cur_pc - 1,
             .callee = href,
             .finish = finish,
-        };
-        self.inline_depth += 1;
+        }, push, cp, href, callee_base_off);
+    }
+
+    /// Open inlined frame `fr` for a callee of proto `cp` running closure
+    /// `closure`, whose window is `callee_base_off` slots above the anchor
+    /// base, and descend into it. Every recorder push goes through here, so
+    /// each fills tier 0's image of its push (doc 89 §6.18 D1, `frameImage`)
+    /// next to its frame. `push` is that push's own description, taken at
+    /// the site; `fr.call_pc` is the pending instruction both share. O(1),
+    /// no allocation.
+    fn pushInlineFrame(self: *RecordingSession, fr: InlineFrame, push: FramePush, cp: *const Proto, closure: Ref, callee_base_off: u32) void {
+        const d = self.inline_depth;
+        std.debug.assert(d < MAX_INLINE_DEPTH);
+        std.debug.assert(fr.call_pc + 1 == self.cur_pc);
+        self.frames[d] = fr;
+        self.frame_images[d] = frameImage(push, fr.call_pc, cp, closure, callee_base_off);
+        self.inline_depth = d + 1;
         self.base_off = callee_base_off;
+    }
+
+    /// Doc 89 §6.18 D1: tier 0's push images of the frames open now,
+    /// outermost first. Valid until the next push or pop.
+    pub fn liveFrameImages(self: *const RecordingSession) []const FrameImage {
+        return self.frame_images[0..self.inline_depth];
     }
 
     /// The read shape for `f`'s key on the table `f` names: the array
@@ -4175,7 +4357,7 @@ pub const RecordingSession = struct {
     /// function `__index` here is tier 0's phase 1, a `.finish_op` frame
     /// whose first result lands in `R[dst]` as a plain read's does.
     fn index2Second(self: *RecordingSession, regs: RegWindow, proto: *const Proto, dst: u16, key2: u16, mid: TabIn, key_in: ?Value) !void {
-        return self.getShape(regs, .{ .dst = dst, .tab_in = mid, .key = .{ .reg = key2 }, .key_in = key_in, .tab_od = .loaded, .key_od = .aux, .frame_proto = proto });
+        return self.getShape(regs, .{ .dst = dst, .tab_in = mid, .key = .{ .reg = key2 }, .key_in = key_in, .tab_od = .loaded, .key_od = .aux, .frame_proto = proto, .phase = 1 });
     }
 
     /// Doc 77 §6.3: the first lookup's handler of a fused read returned `v`
@@ -4221,7 +4403,7 @@ pub const RecordingSession = struct {
         const ins = proto.code[fr.call_pc];
         if (!isTableValue(v)) return self.abort(.bad_type);
         if (table_mod.Table.fromHeader(v.asHeap()).array.isGrid()) return self.abort(.nyi_opcode);
-        return self.setShape(regs, .{ .tab_in = .{ .ref = r, .value = v }, .key = .{ .reg = ins.c }, .val = @intCast(ins.aux), .tab_od = .loaded, .key_od = .c, .val_od = .aux, .frame_proto = proto });
+        return self.setShape(regs, .{ .tab_in = .{ .ref = r, .value = v }, .key = .{ .reg = ins.c }, .val = @intCast(ins.aux), .tab_od = .loaded, .key_od = .c, .val_od = .aux, .frame_proto = proto, .phase = 1 });
     }
 
     /// What `tbl[key]` reads for an index operation (`indexGet`): the raw
@@ -4352,7 +4534,7 @@ pub const RecordingSession = struct {
         try self.getShape(regs, .{ .dst = instr.a, .tab = instr.a, .key = .{ .reg = instr.b }, .tab_od = .a, .key_od = .b, .out = &held });
         if (!self.active) return;
         const rmid = held orelse return self.abort(.nyi_opcode);
-        return self.setShape(regs, .{ .tab_in = .{ .ref = rmid, .value = mid }, .key = .{ .reg = instr.c }, .val = val_reg, .tab_od = .loaded, .key_od = .c, .val_od = .aux, .frame_proto = proto });
+        return self.setShape(regs, .{ .tab_in = .{ .ref = rmid, .value = mid }, .key = .{ .reg = instr.c }, .val = val_reg, .tab_od = .loaded, .key_od = .c, .val_od = .aux, .frame_proto = proto, .phase = 1 });
     }
 
     pub fn recGridSet(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
@@ -4657,7 +4839,7 @@ pub const RecordingSession = struct {
             if (f.out != null) return self.abort(.has_metatable);
             if (f.frame_proto) |fp| if (try self.metamethodIsClosure(mt, "__index")) {
                 const args = [_]Ref{ rtab, try self.operandRef(f.key) };
-                return self.recMetaCall(fp, rtab, mt, "__index", &args, f.dst, if (f.finish == .result) 1 else 0, f.tab_od, f.finish);
+                return self.recMetaCall(fp, rtab, mt, "__index", &args, f.dst, if (f.finish == .result) 1 else 0, f.tab_od, f.finish, .{ .phase = f.phase });
             };
             if (!try self.guardNoMetamethod(rtab, mt, "__index", f.tab_od, f.dst)) return;
         };
@@ -4726,7 +4908,7 @@ pub const RecordingSession = struct {
         self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rtab, .b = rkey }), .present, .none, .neutral);
         if (!hop) {
             const args = [_]Ref{ rtab, try self.operandRef(f.key), try self.refOf(f.val) };
-            return self.recMetaCall(f.frame_proto.?, rtab, mt, "__newindex", &args, 0, 0, f.tab_od, .result);
+            return self.recMetaCall(f.frame_proto.?, rtab, mt, "__newindex", &args, 0, 0, f.tab_od, .result, .{ .phase = f.phase });
         }
         const next = (try self.metaTableHop(rtab, mt, "__newindex", f.hops, f.tab_od)) orelse return;
         var nf = f;
@@ -5354,7 +5536,11 @@ pub const RecordingSession = struct {
                 return false;
             };
             const depth = self.inline_depth;
-            try self.recMetaCall(proto, r, mt, "__close", &.{ r, try self.konst(Value.nil()) }, tv.reg, 0, .a, .close);
+            // Doc 89 §6.18 D1: `closeStep` pushes with the variable's register
+            // as the cursor, and the span 0 every recorded close has (a
+            // `close`, or a fixed-count `ret_close`; a multret one records
+            // `recCloseScope` and pushes nothing).
+            try self.recMetaCall(proto, r, mt, "__close", &.{ r, try self.konst(Value.nil()) }, tv.reg, 0, .a, .close, .{ .cursor = tv.reg, .span = 0 });
             if (!self.active) return false;
             self.meta_keys[depth] = .{ .value = Value.nil(), .reg = from, .proto = proto };
             return true;
@@ -5539,7 +5725,8 @@ pub const RecordingSession = struct {
         if (si == 0 or self.precise or !cb.cond.isCondition()) return;
         const b: i64 = @as(i64, self.cur_pc) - 1;
         const p: i64 = if (jumped) b + 1 else cb.target;
-        if (p < 0 or p >= @as(i64, @intCast(self.anchor.proto.code.len))) return;
+        const proto = if (self.exit_depth == 0) self.anchor.proto else self.exit_frames[self.exit_depth - 1].proto.?;
+        if (p < 0 or p >= @as(i64, @intCast(proto.code.len))) return;
         const ni = self.snap_builder.addShared(si, @intCast(p), true) catch |e| switch (e) {
             error.SnapshotLimit => return,
             error.OutOfMemory => return error.OutOfMemory,
@@ -6856,17 +7043,15 @@ pub const RecordingSession = struct {
         // inline call edge (A-i.2): `proto` is the caller here, and `cur_pc` is the
         // `.call`'s post-increment PC, so the source `.call` opcode is at `cur_pc − 1`.
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.frames[self.inline_depth] = .{
+        self.glue_callee_protos[self.inline_depth] = cp;
+        self.pushInlineFrame(.{
             .base_off = self.base_off,
             .ret_dest = instr.a,
             .ret_count = instr.c,
             .caller_proto_id = proto.id,
             .call_pc = self.cur_pc - 1,
             .callee = callee_ref,
-        };
-        self.glue_callee_protos[self.inline_depth] = cp;
-        self.inline_depth += 1;
-        self.base_off = callee_base_off;
+        }, .{ .call = .{ .a = instr.a, .c = instr.c } }, cp, callee_ref, callee_base_off);
     }
 
     /// Doc 27 D3: the argument count of `call a, b, c`. A dynamic argument
@@ -6921,11 +7106,22 @@ pub const RecordingSession = struct {
         k = 0;
         while (k <= nargs and a + 1 + k < proto.num_registers) : (k += 1) self.setReg(@intCast(a + 1 + k), args[k]);
         const depth = self.inline_depth;
-        try self.recMetaCallAt(@max(proto.num_registers, span_end), proto, obj, mt, "__call", args, instr.a, instr.c, .a, .result);
+        // Tier 0 enters the handler as an ordinary call of `a` with `c`
+        // (`enterCallee`, shift 0), not as a `.finish_op` frame.
+        try self.recMetaCallAt(@max(proto.num_registers, span_end), .{ .call = .{ .a = instr.a, .c = instr.c } }, proto, obj, mt, "__call", args, instr.a, instr.c, .a, .result);
         if (self.inline_depth == depth) return;
         // And the handler in `R[a]`, which its results overwrite.
         const fr = self.frames[depth];
         self.defineSlotAbs(fr.base_off + a, fr.callee.?);
+        // Doc 89 §6.18 D2: the span's last value, shifted to the window end,
+        // is tier 0's value in that slot. It is no caller register and lies
+        // below the handler's window, so define it here or an exit record
+        // could not hold it. `recMetaCallAt` bounded the handler's window
+        // above it inside `reg_map`, so the slot is in the map too.
+        if (callMetaGapSlot(a, nargs, proto.num_registers)) |gap| {
+            std.debug.assert(fr.base_off + gap < self.frame_images[depth].base_off);
+            self.defineSlotAbs(@as(usize, fr.base_off) + gap, args[nargs]);
+        }
     }
 
     /// Doc 66 P1: `itern a, c`, the generic-`for` step. With the `next`
@@ -9471,7 +9667,18 @@ pub const RecordingSession = struct {
         else
             0;
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.frames[self.inline_depth] = .{
+        self.glue_callee_protos[self.inline_depth] = cp;
+        // Publish tier 0's protected prefix only after the room guard. The
+        // call's own boundary still sees the builtin and original callee.
+        if (self.options.committed_exits) {
+            self.setReg(instr.a, try self.konst(Value.boolean(true)));
+            if (is_xpcall) self.setReg(instr.a + 1, try self.refOf(instr.a + 2));
+        }
+        // Doc 89 §6.18 D1: tier 0 enters `f` through `enterCallee` with
+        // shift 1 (`pcall`) or 2 (`xpcall`), so its image lands at `a + 1`
+        // and marks the frame protected, whatever `ret_dest` the recording
+        // uses for `c == 0`.
+        self.pushInlineFrame(.{
             .base_off = self.base_off,
             .ret_dest = ret_dest,
             .ret_count = ret_count,
@@ -9479,10 +9686,7 @@ pub const RecordingSession = struct {
             .call_pc = self.cur_pc - 1,
             .callee = fn_ref,
             .finish = if (instr.c == 0) .result else .protect_ok,
-        };
-        self.glue_callee_protos[self.inline_depth] = cp;
-        self.inline_depth += 1;
-        self.base_off = callee_base_off;
+        }, .{ .call = .{ .a = instr.a, .c = instr.c, .protect = if (is_xpcall) .xpcall else .pcall } }, cp, fn_ref, callee_base_off);
     }
 
     /// Record `table.insert(t, v)` or `table.insert(t, pos, v)` via `IrOp.tinsert`.
@@ -11727,6 +11931,128 @@ test "doc 57 P3: enterUnroll spends its budget and refuses precise or inlined re
     try testing.expect(s.enterUnroll());
 }
 
+test "doc 89 §6.18 D1: a call's image is enterCallee's, with shift 0" {
+    const testing = std.testing;
+    const callee = Proto{ .code = &.{}, .id = 7, .name = "callee", .num_registers = 2 };
+    const img = frameImage(.{ .call = .{ .a = 3, .c = 2 } }, 10, &callee, 41, 12);
+    try testing.expectEqual(@as(u32, 7), img.proto_id);
+    try testing.expectEqual(@as(?*const Proto, &callee), img.proto);
+    try testing.expectEqual(@as(u32, 12), img.base_off);
+    // The caller is frozen one past the call.
+    try testing.expectEqual(@as(u32, 11), img.caller_pc);
+    try testing.expectEqual(@as(Ref, 41), img.closure);
+    try testing.expectEqual(@as(u16, 3), img.ret_dest);
+    try testing.expectEqual(@as(u16, 2), img.ret_count);
+    try testing.expectEqual(FrameProtect.none, img.protect);
+    try testing.expectEqual(FrameCont.none, img.cont);
+    try testing.expectEqual(@as(u1, 0), img.phase);
+    // `c` is stored verbatim, a zero count and `all_results` included.
+    for ([_]u16{ 0, 1, bytecode.all_results }) |c| {
+        const im = frameImage(.{ .call = .{ .a = 3, .c = c } }, 10, &callee, 41, 12);
+        try testing.expectEqual(@as(u16, 3), im.ret_dest);
+        try testing.expectEqual(c, im.ret_count);
+    }
+}
+
+test "doc 89 §6.18 D1: a protected call's image lands past pcall's true and drops it from the count" {
+    const testing = std.testing;
+    const callee = Proto{ .code = &.{}, .id = 9, .name = "callee", .num_registers = 2 };
+    // `enterCallee` with shift 1 or 2: `ret_dest = call_a + 1`, and
+    // `ret_count = c -| 1` unless `c` is `all_results`. The recording's own
+    // `c == 0` landing at `a` (finish `.result`) does not change the image.
+    const cases = [_][2]u16{ .{ 0, 0 }, .{ 1, 0 }, .{ 2, 1 }, .{ 5, 4 }, .{ bytecode.all_results, bytecode.all_results } };
+    for ([_]FrameProtect{ .pcall, .xpcall }) |protect| {
+        for (cases) |cs| {
+            const img = frameImage(.{ .call = .{ .a = 4, .c = cs[0], .protect = protect } }, 20, &callee, 5, 30);
+            try testing.expectEqual(@as(u16, 5), img.ret_dest);
+            try testing.expectEqual(cs[1], img.ret_count);
+            try testing.expectEqual(protect, img.protect);
+            try testing.expectEqual(@as(u32, 21), img.caller_pc);
+            try testing.expectEqual(FrameCont.none, img.cont);
+        }
+    }
+}
+
+test "doc 89 §6.18 D1: a finish_op image keeps the caller at the pending pc with the site's payload" {
+    const testing = std.testing;
+    const handler = Proto{ .code = &.{}, .id = 3, .name = "handler", .num_registers = 2 };
+    // `metaCall`: phase 0, cursor and span 0, whatever the recording's
+    // landing (`InlineFrame.ret_dest`/`ret_count`) is.
+    const plain = frameImage(.{ .finish_op = .{} }, 14, &handler, 8, 6);
+    try testing.expectEqual(@as(u32, 14), plain.caller_pc);
+    try testing.expectEqual(@as(u32, 3), plain.proto_id);
+    try testing.expectEqual(@as(u16, 0), plain.ret_dest);
+    try testing.expectEqual(@as(u16, 0), plain.ret_count);
+    try testing.expectEqual(FrameCont.finish_op, plain.cont);
+    try testing.expectEqual(FrameProtect.none, plain.protect);
+    try testing.expectEqual(@as(u1, 0), plain.phase);
+    // A fused op's second call: phase 1.
+    const second = frameImage(.{ .finish_op = .{ .phase = 1 } }, 14, &handler, 8, 6);
+    try testing.expectEqual(@as(u1, 1), second.phase);
+    try testing.expectEqual(@as(u16, 0), second.ret_dest);
+    // `closeStep`: the variable's register is the cursor.
+    const close = frameImage(.{ .finish_op = .{ .cursor = 2, .span = 0 } }, 14, &handler, 8, 6);
+    try testing.expectEqual(@as(u16, 2), close.ret_dest);
+    try testing.expectEqual(@as(u16, 0), close.ret_count);
+    try testing.expectEqual(@as(u1, 0), close.phase);
+}
+
+test "doc 89 §6.18 D2: a __call span shift leaves a gap slot only when it reaches the window end" {
+    const testing = std.testing;
+    // `call 2, nargs=1` in a 4-register window: `[obj, x]` moves to 3..4,
+    // and 4 is past the window.
+    try testing.expectEqual(@as(?u32, 4), callMetaGapSlot(2, 1, 4));
+    // The same span in a wider window stays inside it.
+    try testing.expectEqual(@as(?u32, null), callMetaGapSlot(2, 1, 5));
+    // No arguments: the object itself is shifted to the window end.
+    try testing.expectEqual(@as(?u32, 3), callMetaGapSlot(2, 0, 3));
+}
+
+test "doc 89 §6.18 D1: every push fills its image next to its frame, outermost first" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const anchor = Proto{ .code = &.{}, .id = 1, .name = "anchor", .num_registers = 4 };
+    const f = Proto{ .code = &.{}, .id = 2, .name = "f", .num_registers = 3 };
+    const h = Proto{ .code = &.{}, .id = 3, .name = "h", .num_registers = 2 };
+    var s: RecordingSession = .{};
+    defer s.deinit(gpa);
+    try s.reset(gpa, .{ .proto = &anchor, .pc = 0, .proto_id = anchor.id }, 4);
+    try testing.expectEqual(@as(usize, 0), s.liveFrameImages().len);
+
+    // `call 1, 2, 2` at pc 5 of the anchor.
+    s.cur_pc = 6;
+    s.pushInlineFrame(.{ .base_off = 0, .ret_dest = 1, .ret_count = 2, .caller_proto_id = anchor.id, .call_pc = 5, .callee = 11 }, .{ .call = .{ .a = 1, .c = 2 } }, &f, 11, 4);
+    try testing.expectEqual(@as(u8, 1), s.inline_depth);
+    try testing.expectEqual(@as(u32, 4), s.base_off);
+    // A `__index` handler of `f`'s instruction at pc 2: the recording lands
+    // its result at 0 (`InlineFrame`), tier 0's image holds cursor 0, span 0.
+    s.cur_pc = 3;
+    s.pushInlineFrame(.{ .base_off = 4, .ret_dest = 0, .ret_count = 1, .caller_proto_id = f.id, .call_pc = 2, .callee = 17, .finish = .result }, .{ .finish_op = .{ .phase = 1 } }, &h, 17, 7);
+
+    const imgs = s.liveFrameImages();
+    try testing.expectEqual(@as(usize, 2), imgs.len);
+    try testing.expectEqual(@as(u32, 2), imgs[0].proto_id);
+    try testing.expectEqual(@as(u32, 4), imgs[0].base_off);
+    try testing.expectEqual(@as(u32, 6), imgs[0].caller_pc);
+    try testing.expectEqual(@as(Ref, 11), imgs[0].closure);
+    try testing.expectEqual(@as(u16, 1), imgs[0].ret_dest);
+    try testing.expectEqual(@as(u16, 2), imgs[0].ret_count);
+    try testing.expectEqual(FrameCont.none, imgs[0].cont);
+    try testing.expectEqual(@as(?*const Proto, &f), imgs[0].proto);
+    try testing.expectEqual(@as(u32, 3), imgs[1].proto_id);
+    try testing.expectEqual(@as(?*const Proto, &h), imgs[1].proto);
+    try testing.expectEqual(@as(u32, 7), imgs[1].base_off);
+    try testing.expectEqual(@as(u32, 2), imgs[1].caller_pc);
+    try testing.expectEqual(@as(Ref, 17), imgs[1].closure);
+    try testing.expectEqual(@as(u16, 0), imgs[1].ret_dest);
+    try testing.expectEqual(@as(u16, 0), imgs[1].ret_count);
+    try testing.expectEqual(FrameCont.finish_op, imgs[1].cont);
+    try testing.expectEqual(@as(u1, 1), imgs[1].phase);
+    // The frames themselves are untouched by the images.
+    try testing.expectEqual(@as(u16, 1), s.frames[1].ret_count);
+    try testing.expectEqual(@as(u32, 7), s.base_off);
+}
+
 test "session abort snapshot is consumed exactly once" {
     const testing = std.testing;
     var session: RecordingSession = .{};
@@ -12123,4 +12449,28 @@ test "doc 56 G6-Q1(d): a recording unrolls at most loopunroll iterations of loop
     try own.recForLoop(g6_for_loop, regs, 6);
     try testing.expect(own.active);
     try testing.expectEqual(@as(u8, 0), own.loop_iterations);
+}
+test "F1 lazy capture retains the boundary frame after a pop and a register overwrite" {
+    const a = std.testing.allocator;
+    const anchor = Proto{ .code = &.{ Instr.op0(.halt), Instr.op0(.halt) }, .name = "outer", .num_registers = 2, .maskable = true, .reg_live = .{ .words = 1, .bits = &.{ 0, 3 } } };
+    const leaf = Proto{ .code = &.{Instr.op0(.halt)}, .id = 1, .name = "inner", .num_registers = 2, .maskable = true, .reg_live = .{ .words = 1, .bits = &.{2} } };
+    var s: RecordingSession = .{};
+    defer s.deinit(a);
+    try s.reset(a, .{ .proto = &anchor, .pc = 0, .proto_id = anchor.id }, 2);
+    s.options.committed_exits = true;
+    try s.exitBoundary(&anchor, 1);
+    const old = try s.emit(.{ .op = .slot_load, .aux = 0 });
+    const closure = try s.emit(.{ .op = .slot_load, .aux = 1 });
+    for (0..4) |slot| s.defineSlotAbs(slot, old);
+    s.cur_pc = 1;
+    s.pushInlineFrame(.{ .base_off = 0, .ret_dest = 1, .ret_count = 1, .caller_proto_id = anchor.id, .call_pc = 0, .callee = closure }, .{ .call = .{ .a = 1, .c = 1 } }, &leaf, closure, 2);
+    try s.exitBoundary(&leaf, 1);
+    s.inline_depth = 0;
+    s.base_off = 0;
+    s.defineSlotAbs(3, closure);
+    _ = try s.emit(.{ .op = .guard_int, .a = old });
+    const b = &s.snap_builder;
+    try std.testing.expect(b.frames.items.len == 1 and b.frames.items[0].closure == closure);
+    try std.testing.expect(b.slots.items.len == 2);
+    try std.testing.expect(b.slots.items[0].slot == 0 and b.slots.items[1].slot == 3 and b.slots.items[1].ref == old);
 }

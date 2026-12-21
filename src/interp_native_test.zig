@@ -2275,7 +2275,8 @@ test "B-v (doc 22 §B.6): structural — an upvalue-seeded inner loop chains thr
         \\  return acc
         \\end
         \\print(run())
-    , "21128\n", .{ .hotguard = 3, .inspect = &assertSeededChainExercised });
+    // The loop-done arm under test belongs to entry replay, not F1's exit side.
+    , "21128\n", .{ .hotguard = 3, .committed_exits = false, .inspect = &assertSeededChainExercised });
 }
 
 test "B-v (doc 22 §B.6): e2e ten-leg — a nest whose inner loop calls an upvalue builtin stays byte-identical with chaining live" {

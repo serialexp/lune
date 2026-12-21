@@ -458,7 +458,7 @@ pub const BitStreamDecoder = struct {
 
     pub fn readBytesSlice(self: *BitStreamDecoder, n: usize) Error![]const u8 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (self.byte_offset + n > self.bytes.len) return error.IncompleteData;
+        if (n > self.bytes.len - self.byte_offset) return error.IncompleteData;
         const result = self.bytes[self.byte_offset .. self.byte_offset + n];
         self.byte_offset += n;
         return result;
@@ -633,15 +633,7 @@ pub const BitStreamDecoder = struct {
     }
 
     pub fn readVarlengthZigzag(self: *BitStreamDecoder) Error!i64 {
-        var encoded: u64 = 0;
-        var shift: u7 = 0;
-        while (true) {
-            const byte = try self.readUint8();
-            encoded |= (@as(u64, byte & 0x7F) << @intCast(shift));
-            shift += 7;
-            if ((byte & 0x80) == 0) break;
-            if (shift > 64) return error.InvalidEncoding;
-        }
+        const encoded = try self.readVarlengthLeb128();
         const low: i64 = @bitCast(encoded >> 1);
         const neg: i64 = -@as(i64, @intCast(encoded & 1));
         return low ^ neg;
@@ -649,20 +641,28 @@ pub const BitStreamDecoder = struct {
 
     pub fn readVarlengthSleb128(self: *BitStreamDecoder) Error!i64 {
         var result: u64 = 0;
-        var shift: u7 = 0;
-        var byte: u8 = 0;
-        while (true) {
-            byte = try self.readUint8();
-            result |= (@as(u64, byte & 0x7F) << @intCast(shift));
-            shift += 7;
-            if ((byte & 0x80) == 0) break;
-            if (shift > 64) return error.InvalidEncoding;
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            const byte = try self.readUint8();
+            const payload = byte & 0x7F;
+            if (index == 9) {
+                // Tenth byte carries only bit 63 (sign bit) + 6 sign-extension bits.
+                if ((byte & 0x80) != 0 or (payload != 0x00 and payload != 0x7F)) {
+                    return error.InvalidEncoding;
+                }
+                if (payload == 0x7F) {
+                    result |= @as(u64, 1) << 63;
+                }
+                return @bitCast(result);
+            }
+            result |= @as(u64, payload) << @intCast(7 * index);
+            if ((byte & 0x80) == 0) {
+                if ((byte & 0x40) != 0) {
+                    result |= (~@as(u64, 0)) << @intCast(7 * (index + 1));
+                }
+                return @bitCast(result);
+            }
         }
-        var signed: i64 = @bitCast(result);
-        if (shift < 64 and (byte & 0x40) != 0) {
-            signed |= -(@as(i64, 1) << @intCast(shift));
-        }
-        return signed;
     }
 
     // ---- Position / random access ----
@@ -692,13 +692,13 @@ pub const BitStreamDecoder = struct {
 
     pub fn peekUint8(self: *const BitStreamDecoder) Error!u8 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (self.byte_offset >= self.bytes.len) return error.OutOfBounds;
+        if (self.byte_offset >= self.bytes.len) return error.IncompleteData;
         return self.bytes[self.byte_offset];
     }
 
     pub fn peekUint16(self: *const BitStreamDecoder, endianness: Endianness) Error!u16 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (self.byte_offset + 2 > self.bytes.len) return error.OutOfBounds;
+        if (2 > self.bytes.len - self.byte_offset) return error.IncompleteData;
         const b0 = self.bytes[self.byte_offset];
         const b1 = self.bytes[self.byte_offset + 1];
         return if (endianness == .big_endian)
@@ -709,7 +709,7 @@ pub const BitStreamDecoder = struct {
 
     pub fn peekUint32(self: *const BitStreamDecoder, endianness: Endianness) Error!u32 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (self.byte_offset + 4 > self.bytes.len) return error.OutOfBounds;
+        if (4 > self.bytes.len - self.byte_offset) return error.IncompleteData;
         const b = self.bytes[self.byte_offset .. self.byte_offset + 4];
         return if (endianness == .big_endian)
             (@as(u32, b[0]) << 24) | (@as(u32, b[1]) << 16) | (@as(u32, b[2]) << 8) | b[3]
@@ -719,15 +719,30 @@ pub const BitStreamDecoder = struct {
 
     pub fn peekUint8At(self: *const BitStreamDecoder, offset: usize) Error!u8 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        const idx = self.byte_offset + offset;
-        if (idx >= self.bytes.len) return error.OutOfBounds;
-        return self.bytes[idx];
+        if (offset >= self.bytes.len - self.byte_offset) return error.IncompleteData;
+        return self.bytes[self.byte_offset + offset];
+    }
+
+    pub fn remainingBytes(self: *const BitStreamDecoder) usize {
+        return self.bytes.len - self.byte_offset;
     }
 
     pub fn hasMore(self: *const BitStreamDecoder) bool {
         return self.byte_offset < self.bytes.len or self.bit_offset > 0;
     }
 };
+
+/// Safely cast any integer value to `usize`, returning `error.InvalidValue` if
+/// negative or out of range (instead of panicking via unchecked `@intCast`).
+pub fn checkedUsize(value: anytype) Error!usize {
+    return std.math.cast(usize, value) orelse return error.InvalidValue;
+}
+
+/// Safely cast any integer value to `Dst`, returning `error.InvalidValue` if
+/// out of range.
+pub fn checkedIntCast(comptime Dst: type, value: anytype) Error!Dst {
+    return std.math.cast(Dst, value) orelse return error.InvalidValue;
+}
 
 // ---------------------------------------------------------------------------
 // Tests — round-trip the encoder against the decoder for every primitive so
@@ -869,6 +884,51 @@ test "leb128 rejects values above 64 bits" {
     try testing.expectError(error.InvalidEncoding, canonical.readVarlengthLeb128Canonical());
     var plain = BitStreamDecoder.init(&eleven_bytes, .msb_first);
     try testing.expectEqual(std.math.maxInt(u64), try plain.readVarlengthLeb128());
+}
+
+test "sleb128 i64 extremes and overflow" {
+    const values = [_]i64{ std.math.minInt(i64), std.math.maxInt(i64), -1, 0 };
+    for (values) |value| {
+        var enc = newEncoder();
+        defer enc.deinit();
+        try enc.writeVarlengthSleb128(value);
+        const out = try enc.finish();
+        defer testing.allocator.free(out);
+        var dec = BitStreamDecoder.init(out, .msb_first);
+        try testing.expectEqual(value, try dec.readVarlengthSleb128());
+    }
+    const bad_cases = [_][]const u8{
+        &.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 },
+        &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e },
+        &.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 },
+    };
+    for (bad_cases) |bytes| {
+        var dec = BitStreamDecoder.init(bytes, .msb_first);
+        try testing.expectError(error.InvalidEncoding, dec.readVarlengthSleb128());
+    }
+}
+
+test "readBytesSlice overflow and peek IncompleteData" {
+    var dec = BitStreamDecoder.init(&.{ 1, 2 }, .msb_first);
+    _ = try dec.readUint8();
+    try testing.expectError(error.IncompleteData, dec.readBytesSlice(std.math.maxInt(usize)));
+    try testing.expectError(error.IncompleteData, dec.peekUint16(.big_endian));
+    try testing.expectError(error.IncompleteData, dec.peekUint32(.big_endian));
+}
+
+test "checkedUsize, checkedIntCast, and remainingBytes" {
+    try testing.expectEqual(@as(usize, 42), try checkedUsize(@as(i32, 42)));
+    try testing.expectEqual(@as(usize, 0), try checkedUsize(@as(u8, 0)));
+    try testing.expectError(error.InvalidValue, checkedUsize(@as(i32, -1)));
+    try testing.expectError(error.InvalidValue, checkedUsize(@as(i64, -100)));
+    try testing.expectEqual(@as(u8, 255), try checkedIntCast(u8, @as(u64, 255)));
+    try testing.expectError(error.InvalidValue, checkedIntCast(u8, @as(u64, 256)));
+    try testing.expectError(error.InvalidValue, checkedIntCast(u16, @as(i32, -1)));
+
+    var dec = BitStreamDecoder.init(&.{ 1, 2, 3, 4 }, .msb_first);
+    try testing.expectEqual(@as(usize, 4), dec.remainingBytes());
+    _ = try dec.readUint16(.big_endian);
+    try testing.expectEqual(@as(usize, 2), dec.remainingBytes());
 }
 
 test "crc32 matches known vector" {

@@ -3064,7 +3064,7 @@ test "doc 89 §6.15: a root committing behind the marker retargets a bound own-r
 }
 
 /// Doc 89 §6.15 ("Tests, increment 1" and "increment 2", mixed chains and
-/// the native chain consumer): the inner root inlines `f`, so its exits
+/// the native chain consumer): the inner root inlines `f`; with a zero frame budget its exits
 /// inside the inlined frame have no record and it stays entry-replay
 /// (`no_snapshot`). Its post-loop continuation is a `.link` trace and
 /// commits. Its branch exit (`r % 3` the other way) is the program's only
@@ -3145,12 +3145,16 @@ test "doc 89 §6.15: a committed continuation chained out of an entry-replay roo
         \\end
         \\print(s)
     ;
-    try expectProgramTuned(src, "246300\n", .{ .committed_exits = true, .inspect = expectMixedChainServed });
     const S = struct {
+        fn anchorOnly(vm: *Vm) anyerror!void {
+            vm.trace.config.snapshot_budget.max_depth = 0;
+        }
         fn openWindow(vm: *Vm) anyerror!void {
+            try anchorOnly(vm);
             vm.setRecordSafepointLines(true);
         }
     };
+    try expectProgramTuned(src, "246300\n", .{ .committed_exits = true, .setup = S.anchorOnly, .inspect = expectMixedChainServed });
     try expectProgramTuned(src, "246300\n", .{ .committed_exits = true, .setup = S.openWindow, .inspect = expectMixedChainServedUnarmed });
 }
 
@@ -4931,4 +4935,29 @@ test "doc 89 §6.16: a head that allocates and inlines a callee commits with its
     inline for (.{ true, false }) |on| {
         try expectProgramTuned(src, "1184\n", .{ .committed_exits = on, .inspect = Inspect.run });
     }
+}
+fn expectNestedFrameRestore(vm: *Vm, mode: TraceMode) !void {
+    if (mode == .off or mode == .record_only) return;
+    try expectNativeRestored(vm, mode);
+    try testing.expect(vm.trace.frame_restore_exits > 0);
+    try testing.expect(vm.trace.frame_restore_frames >= 2 * vm.trace.frame_restore_exits);
+}
+
+test "F1: a branch in a nested callee resumes both frames past a sunk store" {
+    try expectProgramTuned(
+        \\local function inner(i)
+        \\  if i % 7 == 0 then return 2 end
+        \\  return 1
+        \\end
+        \\local function outer(i)
+        \\  local n = inner(i)
+        \\  return n + 10
+        \\end
+        \\local t, s = {0}, 0
+        \\for i = 1, 700 do
+        \\  t[1] = t[1] + 1
+        \\  s = s + outer(i)
+        \\end
+        \\print(s, t[1])
+    , "7800\t700\n", .{ .committed_exits = true, .inspect = expectNestedFrameRestore });
 }

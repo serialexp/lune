@@ -11,6 +11,7 @@ import { test, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { decodeTraceFile } from "../src/decode";
+import { TraceFileEncoder } from "../src/gen/generated";
 import { traceToView, traceToText, operandTokens } from "../src/disasm";
 import { irOpName } from "../src/enums";
 
@@ -19,7 +20,7 @@ const bytes = new Uint8Array(readFileSync(fixturePath));
 
 test("decodes the fixture header + trace count", () => {
   const file = decodeTraceFile(bytes);
-  expect(file.version).toBe(9); // v9: one mode (committed, with `inline_effects`)
+  expect(file.version).toBe(10); // v10: frame records (`exit_frames`)
   expect(file.traces.length).toBe(1);
   expect(file.traces[0].id).toBe(0); // the first trace minted in the run
 });
@@ -45,16 +46,16 @@ test("a file that isn't a .mahinatrace fails with a reason", () => {
     return b;
   };
   expect(() => decodeTraceFile(new Uint8Array([5, 0, 0]))).toThrow("only 3 byte(s)");
-  // A keyframe (snapshot v10) or any other version word.
-  expect(() => decodeTraceFile(withVersion(10, [0, 0, 0, 0]))).toThrow("version word 10, expected 9");
+  // A keyframe (snapshot v28) or any other version word.
+  expect(() => decodeTraceFile(withVersion(28, [0, 0, 0, 0]))).toThrow("version word 28, expected 10");
   // The right version word, then a trace count the bytes can't hold.
-  expect(() => decodeTraceFile(withVersion(9, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
+  expect(() => decodeTraceFile(withVersion(10, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
   // A whole trace file with something after it.
   const padded = new Uint8Array(bytes.length + 3);
   padded.set(bytes);
   expect(() => decodeTraceFile(padded)).toThrow("3 byte(s) left over");
   // An empty cache is a valid file.
-  expect(decodeTraceFile(withVersion(9, [0, 0, 0, 0])).traces).toEqual([]);
+  expect(decodeTraceFile(withVersion(10, [0, 0, 0, 0])).traces).toEqual([]);
 });
 
 test("trace anchor + array shapes match the recorded counting loop", () => {
@@ -138,11 +139,28 @@ test("instructions carry the bytecode that emitted them (wire v6 source map)", (
 
 test("a file of the previous wire version is refused", () => {
   const old = bytes.slice();
-  new DataView(old.buffer).setUint32(0, 8, true);
-  expect(() => decodeTraceFile(old)).toThrow("version word 8, expected 9");
+  new DataView(old.buffer).setUint32(0, 9, true);
+  expect(() => decodeTraceFile(old)).toThrow("version word 9, expected 10");
 });
 
-test("a trace carries its exit contract (wire v9)", () => {
+test("a trace's inlined frame stacks survive encode and decode (wire v10)", () => {
+  const file = decodeTraceFile(bytes);
+  const frames = [
+    { proto_id: 7, base_off: 10, caller_pc: 4, closure: 2, ret_dest: 3, ret_count: 1, protect: 1, cont: 0, phase: 0 },
+    { proto_id: 70000, base_off: 70001, caller_pc: 70002, closure: 65535, ret_dest: 6, ret_count: 8, protect: 0, cont: 1, phase: 1 },
+  ];
+  const t = file.traces[0];
+  t.exit_frames = frames;
+  t.exit_snapshots[0].frames_begin = 0;
+  t.exit_snapshots[0].frames_len = 2;
+  const got = decodeTraceFile(new TraceFileEncoder().encode(file)).traces[0];
+  expect(got.exit_frames).toEqual(frames);
+  expect(got.exit_snapshots).toEqual(t.exit_snapshots);
+  // The field after the frames still lines up.
+  expect(got.exit_snap_by_ord).toEqual(t.exit_snap_by_ord);
+});
+
+test("a trace carries its exit contract (wire v10)", () => {
   const t = decodeTraceFile(bytes).traces[0];
   // The counting loop is a committed trace: its exits restore the sparse
   // records of the one record store, which each exit names by `snap` and
@@ -154,5 +172,8 @@ test("a trace carries its exit contract (wire v9)", () => {
   for (const i of t.instrs) expect(i.snap).toBeLessThanOrEqual(t.exit_snapshots.length);
   expect(t.instrs.some((i) => i.snap !== 0)).toBe(true);
   for (const s of t.exit_snapshots) expect(s.slots_begin + s.slots_len).toBeLessThanOrEqual(t.exit_snapshot_slots.length);
+  // The loop inlines no call, so no record names a frame.
+  expect(t.exit_frames).toEqual([]);
+  for (const s of t.exit_snapshots) expect(s.frames_len).toBe(0);
   expect(t.exit_snap_by_ord.length).toBe(t.src_by_ord.length);
 });

@@ -67,7 +67,11 @@ pub const schema = @import("gen/trace_schema.zig");
 ///
 /// v9 (doc 89 §6.17 P2): one mode. `DeoptMode.precise` (1) is retired; such
 /// a trace is `committed` with the new `inline_effects` byte set.
-pub const format_version: u32 = 9;
+///
+/// v10 (doc 89 §6.18 F1): frame records. Each `SnapRecord` names its inlined
+/// frame stack (`frames_begin`/`frames_len`) in the Trace record's new
+/// `exit_frames`, and its `register_count` is the innermost frame's.
+pub const format_version: u32 = 10;
 
 /// Map one trace constant. A `heap_ref` const is always a string — the only
 /// heap value a trace constant can be (tables/closures are never compile-time
@@ -139,6 +143,7 @@ pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
         .inline_effects = @intFromBool(t.inline_effects),
         .exit_snapshots = try toSchemaRecords(a, t.exit_snapshots),
         .exit_snapshot_slots = try toSchemaSlots(a, t.exit_snapshot_slots),
+        .exit_frames = try toSchemaFrames(a, t.exit_frames),
         // `[]SnapIdx` (u32) coerces to the schema's `[]const u32`.
         .exit_snap_by_ord = t.exit_snap_by_ord,
     };
@@ -155,6 +160,8 @@ fn toSchemaRecords(a: std.mem.Allocator, records: []const trace_snapshot.Snapsho
         .slots_begin = r.slots_begin,
         .slots_len = r.slots_len,
         .register_count = r.register_count,
+        .frames_begin = r.frames_begin,
+        .frames_len = r.frames_len,
         .flags = (if (r.coherent) snap_flag_coherent else 0) | (if (r.post) snap_flag_post else 0),
     };
     return out;
@@ -163,6 +170,22 @@ fn toSchemaRecords(a: std.mem.Allocator, records: []const trace_snapshot.Snapsho
 fn toSchemaSlots(a: std.mem.Allocator, slots: []const trace_snapshot.SnapshotSlot) ![]schema.SnapSlot {
     const out = try a.alloc(schema.SnapSlot, slots.len);
     for (slots, out) |s, *o| o.* = .{ .slot = s.slot, .ref = s.ref };
+    return out;
+}
+
+fn toSchemaFrames(a: std.mem.Allocator, frames: []const trace_snapshot.FrameRecord) ![]schema.SnapFrame {
+    const out = try a.alloc(schema.SnapFrame, frames.len);
+    for (frames, out) |f, *o| o.* = .{
+        .proto_id = f.proto_id,
+        .base_off = f.base_off,
+        .caller_pc = f.caller_pc,
+        .closure = f.closure,
+        .ret_dest = f.ret_dest,
+        .ret_count = f.ret_count,
+        .protect = @intFromEnum(f.protect),
+        .cont = @intFromEnum(f.cont),
+        .phase = f.phase,
+    };
     return out;
 }
 

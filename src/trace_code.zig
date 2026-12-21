@@ -709,6 +709,7 @@ pub const TraceCode = struct {
     /// candidate instead. Owned; freed in `deinit`.
     exit_snapshots: []trace_snapshot.Snapshot = &.{},
     exit_snapshot_slots: []trace_snapshot.SnapshotSlot = &.{},
+    exit_frames: []trace_snapshot.FrameRecord = &.{},
     exit_snap_by_ord: []trace_ir.SnapIdx = &.{},
     /// The static facts of every instruction as an exit (`ExitFacts`, one
     /// entry per instruction), computed once at commit by `buildExitFacts` —
@@ -748,6 +749,7 @@ pub const TraceCode = struct {
         if (self.off_frame.len != 0) gpa.free(self.off_frame);
         if (self.host_sites.len != 0) gpa.free(self.host_sites);
         if (self.exit_snapshots.len != 0) gpa.free(self.exit_snapshots);
+        if (self.exit_frames.len != 0) gpa.free(self.exit_frames);
         if (self.exit_snapshot_slots.len != 0) gpa.free(self.exit_snapshot_slots);
         if (self.exit_snap_by_ord.len != 0) gpa.free(self.exit_snap_by_ord);
         if (self.exit_facts.len != 0) gpa.free(self.exit_facts);

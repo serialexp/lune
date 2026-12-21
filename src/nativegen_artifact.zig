@@ -230,6 +230,13 @@ pub const NativeResult = extern struct {
     /// `exit_reason` is `.prologue_fail`. Appended at the ABI tail
     /// (frozen-offset rule); marshaled into `ExecResult.glue_motion_held`.
     glue_motion_held: u8,
+    /// Doc 89 §6.18 D3a: the closure of each inlined frame the restored
+    /// record names, outermost first, written by `restoreExit` for the
+    /// consumer's frame push. Only the record's `frames_len` prefix is ever
+    /// written or valid, so the wrapper does not initialize it. No emitted
+    /// code addresses it. Appended at the ABI tail (frozen-offset rule);
+    /// marshaled into `ExecResult.exit_closures`.
+    exit_closures: trace_exec.ExitClosures,
 };
 
 /// Host-staged bounds/state for a native call that may enter a promoted silent
@@ -288,6 +295,8 @@ comptime {
     std.debug.assert(@offsetOf(NativeResult, "exit_side_ok") == @offsetOf(NativeResult, "sibling_hop_taken") + @sizeOf(u8));
     // Doc 88 §7.2: the touched-chain head, same append-only rule.
     std.debug.assert(@offsetOf(NativeResult, "silent_touched") == std.mem.alignForward(usize, @offsetOf(NativeResult, "exit_side_ok") + @sizeOf(u8), @alignOf(u64)));
+    // Doc 89 §6.18: the frame closures, same append-only rule.
+    std.debug.assert(@offsetOf(NativeResult, "exit_closures") == std.mem.alignForward(usize, @offsetOf(NativeResult, "glue_motion_held") + @sizeOf(u8), @alignOf(usize)));
 }
 
 /// Doc 54 P2: one per-slot hit-counter record — page-owned storage
@@ -652,8 +661,10 @@ pub const RestoreStore = extern struct {
     srcs: [4]RestoreSrc,
 };
 
-/// One committed exit: its exit record and the spans of its stores
-/// (`ExitRestoreDesc.store_refs`) and rows. Rows run in order; the rows
+/// One committed exit: its exit record and the spans of its frame closures
+/// (`ExitRestoreDesc.closures`, one per frame of the record, read before
+/// anything is written), its stores (`ExitRestoreDesc.store_refs`) and its
+/// rows. Rows run in order; the rows
 /// that read the slab come first (`nativegen_restore.build`), or run as a
 /// `RestoreStoreOp.slab_moves` when they overlap.
 pub const RestoreExit = extern struct {
@@ -663,6 +674,8 @@ pub const RestoreExit = extern struct {
     rows_len: u32,
     stores_begin: u32,
     stores_len: u32,
+    closures_begin: u32 = 0,
+    closures_len: u32 = 0,
 };
 
 /// Doc 89 §6.2 (Phase 2): what `restoreExit` needs to make the slab the
@@ -676,6 +689,9 @@ pub const ExitRestoreDesc = struct {
     /// Indices into `stores`, one span per exit.
     store_refs: []u32 = &.{},
     stores: []RestoreStore = &.{},
+    /// The inlined frames' closures (doc 89 §6.18 D3a), one span per exit,
+    /// outermost frame first.
+    closures: []RestoreSrc = &.{},
     konst: []u64 = &.{},
     /// How many times each exit restored, parallel to `exits`. Counted by
     /// `restoreExit` itself (doc 89 Phase 0's per-kind firing counts).
@@ -701,6 +717,7 @@ pub const ExitRestoreDesc = struct {
         gpa.free(self.rows);
         gpa.free(self.store_refs);
         gpa.free(self.stores);
+        gpa.free(self.closures);
         gpa.free(self.konst);
         gpa.destroy(self);
     }
@@ -727,6 +744,7 @@ pub const ExitRestoreDesc = struct {
     pub fn bytes(self: *const ExitRestoreDesc) usize {
         return self.exits.len * @sizeOf(RestoreExit) + self.rows.len * @sizeOf(RestoreRow) +
             self.store_refs.len * @sizeOf(u32) + self.stores.len * @sizeOf(RestoreStore) +
+            self.closures.len * @sizeOf(RestoreSrc) +
             self.konst.len * @sizeOf(u64) + self.fired.len * @sizeOf(u64) +
             self.scratch_tags.len + self.scratch_payloads.len * @sizeOf(u64);
     }
@@ -1295,6 +1313,7 @@ pub const CompiledTrace = struct {
             .pushed_frames = result.pushed_frames,
             .popped_frames = result.popped_frames,
             .snapshot_id = result.snapshot_id,
+            .exit_closures = result.exit_closures,
             .runtime_error = result.runtime_error,
             .activation_base = result.activation_base,
             .activation_depth = result.activation_depth,

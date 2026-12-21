@@ -108,6 +108,11 @@ pub const LEDGER_CAP: usize = 32;
 /// never what it computes).
 pub const DESCENT_BUDGET: u32 = 65_536;
 
+/// Untagged GC header addresses, never persisted. The only possible value
+/// is a closure; keep this executor ABI independent of the VM value model.
+pub const MAX_INLINE_DEPTH = 3;
+pub const ExitClosures = [MAX_INLINE_DEPTH]usize;
+
 /// Result of executing a trace.
 pub const ExecResult = struct {
     /// Tier-1a: completed guest iterations. Native: raw chain-cumulative back-edge
@@ -153,6 +158,9 @@ pub const ExecResult = struct {
     /// else — entry-replay exits, prologue failures, terminals. Tier-1a
     /// fills it at its shared exit point; natively the restore stamps it.
     snapshot_id: u32 = 0,
+    /// Valid only for the restored snapshot's frames_len prefix. Read before
+    /// any GC allocation: the VM publishes these as frame roots on resume.
+    exit_closures: ExitClosures = undefined,
     /// Doc 45 D5: the `table_runtime.Status` ordinal of the effect-shim
     /// failure behind a `.raise` exit (nonzero there, 0 everywhere
     /// else). Kept as the raw C-ABI status — the dispatcher owns the

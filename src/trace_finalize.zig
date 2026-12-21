@@ -319,8 +319,15 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             } else |_| o.deinit(gpa);
         } else |_| {}
     }
+    // A terminal trace merges every exit to entry. Inline records have no
+    // consumer there, even via the ordinal map (attachment is anchor-only).
+    if (rec.terminal_close != null) if (exit_owned) |o| {
+        for (exit_by_ord) |*si| {
+            if (si.* != 0 and o.snapshots[si.* - 1].frames_len != 0) si.* = 0;
+        }
+    };
     const exit_for_opt: tropt.ExitSnaps = if (exit_owned) |o|
-        .{ .snapshots = o.snapshots, .slots = o.snapshot_slots, .by_ord = exit_by_ord }
+        .{ .snapshots = o.snapshots, .slots = o.snapshot_slots, .frames = o.frames, .by_ord = exit_by_ord }
     else
         .{};
 
@@ -588,6 +595,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         // exists past this literal, so the errdefers above cannot
         // double-free.
         .exit_snapshots = if (exit_owned) |o| o.snapshots else &.{},
+        .exit_frames = if (exit_owned) |o| o.frames else &.{},
         .exit_snapshot_slots = if (exit_owned) |o| o.snapshot_slots else &.{},
         .exit_snap_by_ord = exit_by_ord,
         .glue = glue_meta,
@@ -650,9 +658,9 @@ pub fn exitSnapshotsValid(
     register_count: u16,
     code_len: u32,
 ) bool {
-    if (!trace_snapshot.validateSparse(o.snapshots, o.snapshot_slots, code_len)) return false;
+    if (!trace_snapshot.validateFramed(o.snapshots, o.snapshot_slots, o.frames, code_len)) return false;
     for (o.snapshots) |s| {
-        if (s.register_count != register_count) return false;
+        if (s.frames_len == 0 and s.register_count != register_count) return false;
     }
     for (o.snapshot_slots) |ss| {
         if (ss.ref >= instrs.len) return false;
@@ -666,11 +674,11 @@ pub fn exitSnapshotsValid(
         // Doc 89 §6.6: a committed exit's own record, checked like the
         // boundary record below.
         if (ins.snap > o.snapshots.len) return false;
-        if (!trace_snapshot.refsDefinedAt(ins.snap, i, o.snapshots, o.snapshot_slots)) return false;
+        if (!o.definedAt(ins.snap, i)) return false;
         if (!ir.isSideExitInstr(ins)) continue;
         const si = by_ord[ins.ord];
         if (si == 0) continue;
-        if (!trace_snapshot.refsDefinedAt(si, i, o.snapshots, o.snapshot_slots)) return false;
+        if (!o.definedAt(si, i)) return false;
     }
     return true;
 }
@@ -803,11 +811,12 @@ fn settleCommitted(gpa: std.mem.Allocator, code: *TraceCode, on: bool) void {
         for (code.instrs) |*ins| ins.snap = 0;
     }
     if (!any or code.exit_snapshots.len == 0) return;
-    const o: trace_snapshot.Builder.Owned = .{ .snapshots = code.exit_snapshots, .snapshot_slots = code.exit_snapshot_slots };
+    const o: trace_snapshot.Builder.Owned = .{ .snapshots = code.exit_snapshots, .snapshot_slots = code.exit_snapshot_slots, .frames = code.exit_frames };
     const c = (compactExitSnapshots(gpa, o, code.exit_snap_by_ord, code.instrs) catch return) orelse return;
     o.deinit(gpa);
     code.exit_snapshots = c.snapshots;
     code.exit_snapshot_slots = c.snapshot_slots;
+    code.exit_frames = c.frames;
 }
 
 /// Doc 56 §4.2 / doc 89 §6.6: compact an ordinary trace's exit snapshots
@@ -842,7 +851,7 @@ fn compactExitSnapshots(
     if (kept == n) return null;
     const remap = try gpa.alloc(ir.SnapIdx, n + 1);
     defer gpa.free(remap);
-    const c = (try trace_snapshot.compactKept(gpa, o.snapshots, o.snapshot_slots, keep, remap)) orelse
+    const c = (try trace_snapshot.compactKept(gpa, o.snapshots, o.snapshot_slots, o.frames, keep, remap)) orelse
         return error.InconsistentSnapshots;
     for (by_ord) |*si| si.* = remap[si.*];
     for (instrs) |*ins| ins.snap = remap[ins.snap];

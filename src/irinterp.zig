@@ -45,6 +45,7 @@
 const std = @import("std");
 const trace_ir = @import("trace_ir.zig");
 const trace_code = @import("trace_code.zig");
+const trace_snapshot = @import("trace_snapshot.zig");
 const exit_attach = @import("trace_exit_attach.zig");
 const Trace = trace_code.TraceCode;
 const ir_eval = @import("ir_eval.zig");
@@ -202,7 +203,9 @@ fn applySunkStore(t: *const Trace, p: trace_ir.IrInstr, refs: anytype) void {
 /// exit snapshot's slots (every captured ref precedes the guard — finalize's
 /// `refsDefinedAt` — so `values[ref]` is this iteration's value).
 fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize) void {
-    materializeExitRecord(t, regs, values, gi, t.exitSideSnapIdx(gi).?); // attachable implies a snapshot
+    // Attachable implies a snapshot, and one in the anchor frame: an exit in an
+    // inlined frame never attaches (doc 89 §6.18 D6).
+    materializeExitRecord(t, regs, values, gi, t.exitSideSnapIdx(gi).?, null);
 }
 
 /// Doc 56 §4.1 / doc 89 D3, tier-1a: apply exit `gi`'s deferred stores, then
@@ -219,7 +222,27 @@ fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, 
 /// recording's deferred stores: every precise trace) has none to apply, and
 /// the scan for them is skipped in every build, so a preflush costs its
 /// record's slots, not the body's length per call.
-fn materializeExitRecord(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize, si: trace_ir.SnapIdx) void {
+///
+/// Doc 89 §6.18 D3a: `closures` receives the closure of each inlined frame
+/// the record names, outermost first, for the consumer's frame push; entries
+/// past the record's `frames_len` are left as they were. Only a committed
+/// exit can carry frames, so the other callers pass null, which asserts the
+/// record has none. The order is fixed: the stores read the slab
+/// (`ExitRefs`' seed slots), so they precede every slot write, and the
+/// closures precede it too, as native's restore must have it (a callee row
+/// may overwrite the input slot a closure was loaded from).
+///
+/// A callee window lies past the end of `regs` (the anchor's registers), on
+/// the slab `guard_room` proved is there, so the slots are bounded by the
+/// record's `slabExtent`, not by `regs.len()`.
+fn materializeExitRecord(
+    t: *const Trace,
+    regs: RegWindow,
+    values: []const Value,
+    gi: usize,
+    si: trace_ir.SnapIdx,
+    closures: ?*trace_exec.ExitClosures,
+) void {
     if (!t.no_sunk_stores) {
         const refs: ExitRefs = .{ .t = t, .regs = regs, .values = values, .gi = gi };
         for (gi + 1..t.instrs.len) |e| {
@@ -227,8 +250,16 @@ fn materializeExitRecord(t: *const Trace, regs: RegWindow, values: []const Value
         }
     }
     const s = t.exit_snapshots[si - 1];
+    if (closures) |out| {
+        for (t.exit_frames[s.frames_begin..][0..s.frames_len], out[0..s.frames_len]) |f, *c| {
+            std.debug.assert(@as(usize, f.closure) < gi);
+            c.* = @intFromPtr(values[f.closure].asHeap());
+        }
+    } else std.debug.assert(s.frames_len == 0);
+    const extent: u32 = if (std.debug.runtime_safety) s.slabExtent(t.exit_frames) else 0;
     for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
         std.debug.assert(@as(usize, ss.ref) < gi);
+        if (std.debug.runtime_safety) std.debug.assert(ss.slot < extent);
         regs.set(ss.slot, values[ss.ref]);
     }
 }
@@ -1911,7 +1942,8 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                         if (record) rec.exit(i, .guard, values[ins.a]);
                         break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                     }
-                    materializeExitRecord(t, regs, values, i, ins.snap);
+                    // A precise recording never inlines a call: no frames.
+                    materializeExitRecord(t, regs, values, i, ins.snap, null);
                 },
                 // The shim performs the call, writes the results into the window
                 // and reports its status. A failure exits `.raise` through
@@ -2077,7 +2109,11 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                         const s = t.exit_snapshots[ins.snap - 1];
                         std.debug.assert(!s.coherent or (trace_ir.isHostCoherentOp(ins.op) and s.slots_len == 0));
                     }
-                    materializeExitRecord(t, regs, values, gi, ins.snap);
+                    // Doc 89 §6.18 D3b: a raise never carries frames (raises
+                    // come only from precise traces, which inline no call).
+                    if (std.debug.runtime_safety and runtime_error != 0)
+                        std.debug.assert(t.exit_snapshots[ins.snap - 1].frames_len == 0);
+                    materializeExitRecord(t, regs, values, gi, ins.snap, &out.exit_closures);
                     // §6.14: a peeled body exit before the first back-edge
                     // commits iteration 1 with its record.
                     if (out.completed == 0 and t.isPeelBodyExit(gi)) out.completed = 1;
@@ -2341,4 +2377,175 @@ test "per-guard PC: ExecResult.exit_instr on arith error (divide by zero)" {
     try testing.expectEqual(@as(usize, 1), result.completed);
     // The failing instruction is the idiv at index 2.
     try testing.expectEqual(@as(u32, 2), result.exit_instr);
+}
+
+/// Doc 89 §6.18 D3a: a committed trace whose `guard_int` at %4 fails in an
+/// inlined frame. The anchor window is slots 0..4. The entry inputs sit where
+/// the first callee window starts: slot 4 holds a closure, slot 5 an upvalue
+/// cell pointer. `slab` is longer than the window handed to the executor, as
+/// the register file is, and starts as `sentinel` past the inputs.
+const FrameExit = struct {
+    const sentinel: i64 = -99;
+    const window = 6;
+    const guard = 4;
+
+    instrs: [8]IrInstr = .{
+        .{ .op = .slot_load, .aux = 0, .ord = 1 }, // %0 = r0 (closure A)
+        .{ .op = .slot_load, .aux = 4, .ord = 1 }, // %1 = input slot 4 (closure B)
+        .{ .op = .slot_load, .aux = 1, .ord = 1 }, // %2 = r1
+        .{ .op = .konst, .aux = 0, .ord = 1 }, // %3 = 42
+        .{ .op = .guard_int, .a = 2, .snap = 1, .ord = 2 }, // %4: fails, r1 is a float
+        .{ .op = .uref, .aux = 5, .ord = 1 }, // %5 = the cell pointer in input slot 5
+        .{ .op = .ustore, .a = 5, .b = 3, .ord = 1 }, // %6: sunk below the guard
+        .{ .op = .loop, .ord = 2 }, // %7
+    },
+    consts: [1]Value = .{Value.int(42)},
+    tags: [16]u8 = undefined,
+    pays: [16]u64 = undefined,
+    cell: Value = Value.nil(),
+
+    fn regs(self: *FrameExit) RegWindow {
+        return RegWindow.of(self.tags[0..window], self.pays[0..window]);
+    }
+
+    fn slab(self: *FrameExit) RegWindow {
+        return RegWindow.of(&self.tags, &self.pays);
+    }
+
+    /// Seed the slab and run the trace with the one record `snap`.
+    fn run(
+        self: *FrameExit,
+        a: *Table,
+        b: *Table,
+        snap: trace_snapshot.Snapshot,
+        slots: []trace_snapshot.SnapshotSlot,
+        frames: []trace_snapshot.FrameRecord,
+    ) ExecResult {
+        const all = self.slab();
+        for (0..all.len()) |i| all.setInt(i, sentinel);
+        all.set(0, Value.heap(&a.header));
+        all.setFloat(1, 1.5);
+        all.set(4, Value.heap(&b.header));
+        all.set(5, Value.int(@intCast(@intFromPtr(&self.cell))));
+        var snaps = [_]trace_snapshot.Snapshot{snap};
+        const tr = Trace{
+            .anchor = undefined,
+            .instrs = &self.instrs,
+            .consts = &self.consts,
+            .entry_slots = &[_]u16{},
+            .entry_guards = &.{},
+            .deopt_mode = .committed,
+            .exit_snapshots = &snaps,
+            .exit_snapshot_slots = slots,
+            .exit_frames = frames,
+        };
+        var values: [8]Value = undefined;
+        return execute(&tr, self.regs(), &values);
+    }
+
+    fn frame(closure: trace_ir.Ref, base_off: u32) trace_snapshot.FrameRecord {
+        return .{ .proto_id = 1, .base_off = base_off, .caller_pc = 3, .closure = closure, .ret_dest = 0, .ret_count = 1 };
+    }
+};
+
+test "doc 89 D3a: a frame exit returns its closures outermost first, read before the callee rows overwrite their inputs" {
+    const gpa = testing.allocator;
+    const a = try Table.create(gpa);
+    defer a.destroy(gpa);
+    const b = try Table.create(gpa);
+    defer b.destroy(gpa);
+
+    // Closure B was loaded from input slot 4 and the sunk store reads its
+    // cell pointer from input slot 5; both are slots of the first callee
+    // window, which the record writes. Slot 0, closure A's, is written too.
+    // Slot 9 is the last one of the innermost window (7 + 3).
+    var slots = [_]trace_snapshot.SnapshotSlot{
+        .{ .slot = 0, .ref = 1 },
+        .{ .slot = 4, .ref = 3 },
+        .{ .slot = 5, .ref = 0 },
+        .{ .slot = 9, .ref = 2 },
+    };
+    var frames = [_]trace_snapshot.FrameRecord{ FrameExit.frame(1, 4), FrameExit.frame(0, 7) };
+    var fx: FrameExit = .{};
+    const r = fx.run(a, b, .{
+        .resume_pc = 2,
+        .slots_begin = 0,
+        .slots_len = slots.len,
+        .register_count = 3,
+        .frames_len = 2,
+    }, &slots, &frames);
+
+    try testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
+    try testing.expectEqual(@as(u32, FrameExit.guard), r.exit_instr);
+    try testing.expectEqual(@as(u32, 1), r.snapshot_id);
+    try testing.expect(r.exit_closures[0] == @intFromPtr(&b.header));
+    try testing.expect(r.exit_closures[1] == @intFromPtr(&a.header));
+
+    // The sunk store went through the cell pointer slot 5 held at entry.
+    try testing.expectEqual(@as(i64, 42), fx.cell.asInt());
+
+    const s = fx.slab();
+    try testing.expect(s.get(0).asHeap() == &b.header);
+    try testing.expectEqual(@as(i64, 42), s.get(4).asInt());
+    try testing.expect(s.get(5).asHeap() == &a.header);
+    try testing.expectEqual(@as(f64, 1.5), s.get(9).asFloat());
+    // Slots the record does not name, inside the extent and past it, stand.
+    for ([_]usize{ 2, 3, 6, 7, 8, 10, 11, 15 }) |i|
+        try testing.expectEqual(FrameExit.sentinel, s.get(i).asInt());
+}
+
+test "doc 89 D3a: a record reads its own span of the frame list, up to the full inline depth" {
+    const gpa = testing.allocator;
+    const a = try Table.create(gpa);
+    defer a.destroy(gpa);
+    const b = try Table.create(gpa);
+    defer b.destroy(gpa);
+
+    // Another record's frame first, then a full-depth stack in which one
+    // closure sits twice (a recursive call).
+    var frames = [_]trace_snapshot.FrameRecord{
+        FrameExit.frame(0, 4),
+        FrameExit.frame(1, 4),
+        FrameExit.frame(0, 7),
+        FrameExit.frame(1, 10),
+    };
+    comptime std.debug.assert(trace_snapshot.max_frames == 3);
+    var slots = [_]trace_snapshot.SnapshotSlot{.{ .slot = 12, .ref = 3 }};
+    var fx: FrameExit = .{};
+    const r = fx.run(a, b, .{
+        .resume_pc = 2,
+        .slots_begin = 0,
+        .slots_len = slots.len,
+        .register_count = 3,
+        .frames_begin = 1,
+        .frames_len = 3,
+    }, &slots, &frames);
+
+    try testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
+    try testing.expect(r.exit_closures[0] == @intFromPtr(&b.header));
+    try testing.expect(r.exit_closures[1] == @intFromPtr(&a.header));
+    try testing.expect(r.exit_closures[2] == @intFromPtr(&b.header));
+    try testing.expectEqual(@as(i64, 42), fx.slab().get(12).asInt());
+    try testing.expectEqual(FrameExit.sentinel, fx.slab().get(13).asInt());
+}
+
+test "doc 89 D3a: a record without frames restores the anchor window alone" {
+    const gpa = testing.allocator;
+    const a = try Table.create(gpa);
+    defer a.destroy(gpa);
+    const b = try Table.create(gpa);
+    defer b.destroy(gpa);
+
+    var slots = [_]trace_snapshot.SnapshotSlot{.{ .slot = 3, .ref = 3 }};
+    var fx: FrameExit = .{};
+    const r = fx.run(a, b, .{
+        .resume_pc = 2,
+        .slots_begin = 0,
+        .slots_len = slots.len,
+        .register_count = 4,
+    }, &slots, &.{});
+
+    try testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
+    try testing.expectEqual(@as(i64, 42), fx.slab().get(3).asInt());
+    try testing.expect(fx.slab().get(4).asHeap() == &b.header);
 }

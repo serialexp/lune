@@ -414,6 +414,7 @@ pub fn driveChain(
             // at `sct`'s own exit and describes the whole fused span.
             self.prepareNativeEntry(); // B-3a global sweep hook: driveChain seed
             sresult = snt.runCapturingLedger(regs, &self.ledger_scratch, self.silentStaging());
+            self.stageExitFrames(&sresult);
             self.dbg("chain-candidate: failed={d} ei={d} walk_pc={d} mat={s} cand={d} exit={d} completed={d} ledger_len={d} final={d} reason={s}", .{
                 failed.id,
                 exit_instr,
@@ -586,6 +587,7 @@ pub fn driveChain(
                 continue;
             }
             sresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &sct.code, regs, sbuf);
+            self.stageExitFrames(&sresult);
         }
 
         // --- linked burst: the continuation ran to its `.link` terminator, so
@@ -1935,8 +1937,10 @@ pub fn consumeCommittedRow(
     // Doc 89 §6.15 item 4: a committed row never took an adapter (that
     // firing writes an `.exit_side` row), so it is never an attempt. Item
     // 8: a numeric `for`'s loop-done heats like any other exit, so it can
-    // become wanted and bind its post-loop continuation.
-    self.noteTakenExit(owner, e.exit, local, .legacy);
+    // become wanted and bind its post-loop continuation. An exit inside an
+    // inlined frame does not heat (§6.18 D6, `consumeCommittedExit`).
+    if (owner.code.exit_snapshots[snap - 1].frames_len == 0)
+        self.noteTakenExit(owner, e.exit, local, .legacy);
     return p;
 }
 
@@ -2006,10 +2010,16 @@ pub fn consumeCommittedExit(
     if (std.debug.runtime_safety) {
         std.debug.assert(snapshot_id == owner.code.instrs[exit_instr].snap);
         std.debug.assert(snapshot_id >= 1 and snapshot_id <= owner.code.exit_snapshots.len);
-        std.debug.assert(owner.code.exit_snapshots[snapshot_id - 1].resume_pc < owner.code.anchor.proto.code.len);
+        // Doc 89 §6.18: `P` is a pc of the innermost inlined frame's proto.
+        const r = &owner.code.exit_snapshots[snapshot_id - 1];
+        const leaf: ?*const Proto = if (r.frames_len == 0)
+            owner.code.anchor.proto
+        else
+            owner.code.exit_frames[r.frames_begin + r.frames_len - 1].proto;
+        if (leaf) |lp| std.debug.assert(r.resume_pc < lp.code.len);
         std.debug.assert(trace_exit_attach.exitRestoresRecord(&owner.code, exit_instr));
     }
-    const rec = owner.code.exit_snapshots[snapshot_id - 1];
+    const rec = &owner.code.exit_snapshots[snapshot_id - 1];
     // The progress bit decides only a lap-less receipt; asked only then.
     const worked = completed == 0 and trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
     // §6.15 item 5: the charge rule, read before `noteTakenExit` can make
@@ -2018,10 +2028,38 @@ pub fn consumeCommittedExit(
     self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
     self.committed_exits +|= 1;
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(exit_instr));
-    self.noteTakenExit(owner, exit_instr, completed, .legacy);
+    // §6.18 D6: an exit inside an inlined frame raises no want. A child at
+    // `P` would be anchored in the callee, and no binding or arm can enter
+    // one from the caller's window yet, so heating it would only record
+    // continuations nothing can reach.
+    if (rec.frames_len == 0) self.noteTakenExit(owner, exit_instr, completed, .legacy);
     self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
     if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
     return @intCast(rec.resume_pc);
+}
+
+/// Doc 89 §6.18 D3: keep the frame closures of a run that ended in a
+/// committed exit for `Vm.pushExitFrames`. Called right after the run, by
+/// everything that hands its exit on as a `CommittedTerminal` or a ledger
+/// row, neither of which carries the result. Any other exit costs one
+/// compare; entries past the record's `frames_len` are copied undefined and
+/// never read. Allocation-free.
+pub inline fn stageExitFrames(self: *TraceState, r: *const trace_exec.ExecResult) void {
+    if (r.exit_reason == .committed) self.stageExitClosures(r.snapshot_id, &r.exit_closures);
+}
+
+/// `stageExitFrames` for a consumer that holds the raw native result (the
+/// loop lane, which decodes no `ExecResult` on its lean path).
+pub inline fn stageExitClosures(
+    self: *TraceState,
+    snapshot_id: u32,
+    closures: *const @FieldType(trace_mod.StagedExitFrames, "closures"),
+) void {
+    self.exit_frames.closures = closures.*;
+    if (std.debug.runtime_safety) {
+        self.exit_frames.snapshot_id = snapshot_id;
+        self.exit_frames.next_obj_id = if (self.exec_heap) |h| h.next_obj_id else 0;
+    }
 }
 
 /// Doc 40 phase 0's witness (`TraceState.peeled_first_steady_exits`): exit
@@ -3522,6 +3560,7 @@ pub fn driveBurstCore(
                 // final inner iteration, corrupting coherent resume).
                 self.prepareNativeEntry(); // B-3a global sweep hook: burst call A
                 iresult = int_native.runLinkedLoopDoneCapturing(regs, &self.ledger_scratch, self.silentStaging());
+                self.stageExitFrames(&iresult);
                 const silent_directive = self.drainSilentResult(
                     iresult,
                     .inner_call,
@@ -3611,6 +3650,7 @@ pub fn driveBurstCore(
             } else {
                 ibuf = self.valuesPush(inner.code.instrs.len) catch break;
                 iresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &inner.code, regs, ibuf);
+                self.stageExitFrames(&iresult);
             }
             // B-iv.2 (doc 22 §B.2, codex Q2): a scalar seed decline at call A —
             // the inner's direct entry (or the carried fused hop's linked
@@ -3841,6 +3881,7 @@ pub fn driveBurstCore(
             self.prepareNativeEntry(); // B-3a global sweep hook: burst call B
             var cresult = snt.runCapturingLedger(regs, &self.ledger_scratch, self.silentStaging());
             while (true) {
+                self.stageExitFrames(&cresult); // this run's, or the rerun's below
                 const silent_directive = self.drainSilentResult(
                     cresult,
                     .continuation_call,
@@ -3933,6 +3974,7 @@ pub fn driveBurstCore(
             }
             const cbuf = self.valuesPush(current_link.code.instrs.len) catch break;
             const cresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &current_link.code, regs, cbuf);
+            self.stageExitFrames(&cresult);
             if (cresult.exit_instr == current_link.code.instrs.len - 1) {
                 _ = self.accountRegionProfit(
                     .{ .trace_id = current_link.id, .exit_instr = cresult.exit_instr },
@@ -4035,11 +4077,15 @@ pub fn driveBurstCore(
 /// resumes at its guard's exit pc — for a numeric-`for` loop-done, the
 /// post-loop pc, where the linked loop-done's state stands? A record can
 /// instead resume at the `for_loop` itself (its test re-runs), which no
-/// post-loop consumer may take.
+/// post-loop consumer may take. Neither may one take a record with frame
+/// motion (doc 89 §6.18): its pc is an inlined callee's, comparable to no
+/// exit pc of this proto, and its frames must be pushed first.
 fn committedRecordResumesPast(t: *const Trace, r: trace_exec.ExecResult) bool {
     std.debug.assert(r.exit_reason == .committed);
+    const rec = &t.code.exit_snapshots[r.snapshot_id - 1];
+    if (rec.frames_len != 0) return false;
     const exit_pc = guardExitPc(t.code.instrs[r.exit_instr]) orelse return false;
-    return t.code.exit_snapshots[r.snapshot_id - 1].resume_pc == exit_pc;
+    return rec.resume_pc == exit_pc;
 }
 
 /// Doc 89 Phase 4b: whether `row`'s owner is a committed trace.

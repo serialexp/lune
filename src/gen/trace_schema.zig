@@ -307,6 +307,8 @@ pub const SnapRecord = struct {
     slots_begin: u32,
     slots_len: u32,
     register_count: u16,
+    frames_begin: u32,
+    frames_len: u8,
     flags: u8,
 
     pub fn encode(self: SnapRecord, allocator: std.mem.Allocator) binschema.Error![]u8 {
@@ -324,6 +326,8 @@ pub const SnapRecord = struct {
         try enc.writeUint32(self.slots_begin, .little_endian);
         try enc.writeUint32(self.slots_len, .little_endian);
         try enc.writeUint16(self.register_count, .little_endian);
+        try enc.writeUint32(self.frames_begin, .little_endian);
+        try enc.writeUint8(self.frames_len);
         try enc.writeUint8(self.flags);
     }
 
@@ -340,7 +344,64 @@ pub const SnapRecord = struct {
         result.slots_begin = try dec.readUint32(.little_endian);
         result.slots_len = try dec.readUint32(.little_endian);
         result.register_count = try dec.readUint16(.little_endian);
+        result.frames_begin = try dec.readUint32(.little_endian);
+        result.frames_len = try dec.readUint8();
         result.flags = try dec.readUint8();
+        return result;
+    }
+};
+
+pub const SnapFrame = struct {
+    proto_id: u32,
+    base_off: u32,
+    caller_pc: u32,
+    closure: u16,
+    ret_dest: u16,
+    ret_count: u16,
+    protect: u8,
+    cont: u8,
+    phase: u8,
+
+    pub fn encode(self: SnapFrame, allocator: std.mem.Allocator) binschema.Error![]u8 {
+        var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
+        errdefer enc.deinit();
+        var ctx = binschema.EncodeContext.init(allocator);
+        defer ctx.deinit();
+        try self.encodeInto(&enc, &ctx);
+        return enc.finish();
+    }
+
+    pub fn encodeInto(self: SnapFrame, enc: *binschema.BitStreamEncoder, ctx: *binschema.EncodeContext) binschema.Error!void {
+        _ = ctx;
+        try enc.writeUint32(self.proto_id, .little_endian);
+        try enc.writeUint32(self.base_off, .little_endian);
+        try enc.writeUint32(self.caller_pc, .little_endian);
+        try enc.writeUint16(self.closure, .little_endian);
+        try enc.writeUint16(self.ret_dest, .little_endian);
+        try enc.writeUint16(self.ret_count, .little_endian);
+        try enc.writeUint8(self.protect);
+        try enc.writeUint8(self.cont);
+        try enc.writeUint8(self.phase);
+    }
+
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!SnapFrame {
+        var dec = binschema.BitStreamDecoder.init(bytes, .lsb_first);
+        return decodeWith(allocator, &dec, null);
+    }
+
+    pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!SnapFrame {
+        _ = allocator;
+        _ = root;
+        var result: SnapFrame = undefined;
+        result.proto_id = try dec.readUint32(.little_endian);
+        result.base_off = try dec.readUint32(.little_endian);
+        result.caller_pc = try dec.readUint32(.little_endian);
+        result.closure = try dec.readUint16(.little_endian);
+        result.ret_dest = try dec.readUint16(.little_endian);
+        result.ret_count = try dec.readUint16(.little_endian);
+        result.protect = try dec.readUint8();
+        result.cont = try dec.readUint8();
+        result.phase = try dec.readUint8();
         return result;
     }
 };
@@ -392,6 +453,7 @@ pub const Trace = struct {
     inline_effects: u8,
     exit_snapshots: []const SnapRecord,
     exit_snapshot_slots: []const SnapSlot,
+    exit_frames: []const SnapFrame,
     exit_snap_by_ord: []const u32,
 
     pub fn encode(self: Trace, allocator: std.mem.Allocator) binschema.Error![]u8 {
@@ -434,9 +496,13 @@ pub const Trace = struct {
         for (self.exit_snapshot_slots) |_item_5| {
             try _item_5.encodeInto(enc, ctx);
         }
+        try enc.writeUint32(@intCast(self.exit_frames.len), .little_endian);
+        for (self.exit_frames) |_item_6| {
+            try _item_6.encodeInto(enc, ctx);
+        }
         try enc.writeUint32(@intCast(self.exit_snap_by_ord.len), .little_endian);
-        for (self.exit_snap_by_ord) |_item_6| {
-            try enc.writeUint32(_item_6, .little_endian);
+        for (self.exit_snap_by_ord) |_item_7| {
+            try enc.writeUint32(_item_7, .little_endian);
         }
     }
 
@@ -451,57 +517,80 @@ pub const Trace = struct {
         result.anchor_proto_id = try dec.readUint32(.little_endian);
         result.anchor_pc = try dec.readUint32(.little_endian);
         result.peeled = try dec.readUint8();
-        const _len_10 = try dec.readUint16(.little_endian);
-        const _buf_11 = try allocator.alloc(IrInstr, @as(usize, _len_10));
-        errdefer allocator.free(_buf_11);
-        for (0.._buf_11.len) |_i_8| {
-            _buf_11[_i_8] = try IrInstr.decodeWith(allocator, dec, root);
+        const _len_11 = try dec.readUint16(.little_endian);
+        const _cnt_12: usize = try binschema.checkedUsize(_len_11);
+        if (_cnt_12 > dec.remainingBytes() / 16) return error.IncompleteData;
+        const _buf_14 = try allocator.alloc(IrInstr, _cnt_12);
+        errdefer allocator.free(_buf_14);
+        for (0.._buf_14.len) |_i_13| {
+            _buf_14[_i_13] = try IrInstr.decodeWith(allocator, dec, root);
         }
-        result.instrs = _buf_11;
-        const _len_15 = try dec.readUint16(.little_endian);
-        const _buf_16 = try allocator.alloc(ConstValue, @as(usize, _len_15));
-        errdefer allocator.free(_buf_16);
-        for (0.._buf_16.len) |_i_13| {
-            _buf_16[_i_13] = try ConstValue.decodeWith(allocator, dec, root);
-        }
-        result.consts = _buf_16;
-        const _len_20 = try dec.readUint16(.little_endian);
-        const _buf_21 = try allocator.alloc(u16, @as(usize, _len_20));
+        result.instrs = _buf_14;
+        const _len_18 = try dec.readUint16(.little_endian);
+        const _cnt_19: usize = try binschema.checkedUsize(_len_18);
+        if (_cnt_19 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_21 = try allocator.alloc(ConstValue, _cnt_19);
         errdefer allocator.free(_buf_21);
-        for (0.._buf_21.len) |_i_18| {
-            _buf_21[_i_18] = try dec.readUint16(.little_endian);
+        for (0.._buf_21.len) |_i_20| {
+            _buf_21[_i_20] = try ConstValue.decodeWith(allocator, dec, root);
         }
-        result.entry_slots = _buf_21;
-        const _len_25 = try dec.readUint32(.little_endian);
-        const _buf_26 = try allocator.alloc(SourcePoint, @as(usize, _len_25));
-        errdefer allocator.free(_buf_26);
-        for (0.._buf_26.len) |_i_23| {
-            _buf_26[_i_23] = try SourcePoint.decodeWith(allocator, dec, root);
+        result.consts = _buf_21;
+        const _len_25 = try dec.readUint16(.little_endian);
+        const _cnt_26: usize = try binschema.checkedUsize(_len_25);
+        if (_cnt_26 > dec.remainingBytes() / 2) return error.IncompleteData;
+        const _buf_28 = try allocator.alloc(u16, _cnt_26);
+        errdefer allocator.free(_buf_28);
+        for (0.._buf_28.len) |_i_27| {
+            _buf_28[_i_27] = try dec.readUint16(.little_endian);
         }
-        result.src_by_ord = _buf_26;
+        result.entry_slots = _buf_28;
+        const _len_32 = try dec.readUint32(.little_endian);
+        const _cnt_33: usize = try binschema.checkedUsize(_len_32);
+        if (_cnt_33 > dec.remainingBytes() / 8) return error.IncompleteData;
+        const _buf_35 = try allocator.alloc(SourcePoint, _cnt_33);
+        errdefer allocator.free(_buf_35);
+        for (0.._buf_35.len) |_i_34| {
+            _buf_35[_i_34] = try SourcePoint.decodeWith(allocator, dec, root);
+        }
+        result.src_by_ord = _buf_35;
         result.deopt_mode = try dec.readUint8();
         result.inline_effects = try dec.readUint8();
-        const _len_30 = try dec.readUint32(.little_endian);
-        const _buf_31 = try allocator.alloc(SnapRecord, @as(usize, _len_30));
-        errdefer allocator.free(_buf_31);
-        for (0.._buf_31.len) |_i_28| {
-            _buf_31[_i_28] = try SnapRecord.decodeWith(allocator, dec, root);
+        const _len_39 = try dec.readUint32(.little_endian);
+        const _cnt_40: usize = try binschema.checkedUsize(_len_39);
+        if (_cnt_40 > dec.remainingBytes() / 20) return error.IncompleteData;
+        const _buf_42 = try allocator.alloc(SnapRecord, _cnt_40);
+        errdefer allocator.free(_buf_42);
+        for (0.._buf_42.len) |_i_41| {
+            _buf_42[_i_41] = try SnapRecord.decodeWith(allocator, dec, root);
         }
-        result.exit_snapshots = _buf_31;
-        const _len_35 = try dec.readUint32(.little_endian);
-        const _buf_36 = try allocator.alloc(SnapSlot, @as(usize, _len_35));
-        errdefer allocator.free(_buf_36);
-        for (0.._buf_36.len) |_i_33| {
-            _buf_36[_i_33] = try SnapSlot.decodeWith(allocator, dec, root);
+        result.exit_snapshots = _buf_42;
+        const _len_46 = try dec.readUint32(.little_endian);
+        const _cnt_47: usize = try binschema.checkedUsize(_len_46);
+        if (_cnt_47 > dec.remainingBytes() / 4) return error.IncompleteData;
+        const _buf_49 = try allocator.alloc(SnapSlot, _cnt_47);
+        errdefer allocator.free(_buf_49);
+        for (0.._buf_49.len) |_i_48| {
+            _buf_49[_i_48] = try SnapSlot.decodeWith(allocator, dec, root);
         }
-        result.exit_snapshot_slots = _buf_36;
-        const _len_40 = try dec.readUint32(.little_endian);
-        const _buf_41 = try allocator.alloc(u32, @as(usize, _len_40));
-        errdefer allocator.free(_buf_41);
-        for (0.._buf_41.len) |_i_38| {
-            _buf_41[_i_38] = try dec.readUint32(.little_endian);
+        result.exit_snapshot_slots = _buf_49;
+        const _len_53 = try dec.readUint32(.little_endian);
+        const _cnt_54: usize = try binschema.checkedUsize(_len_53);
+        if (_cnt_54 > dec.remainingBytes() / 21) return error.IncompleteData;
+        const _buf_56 = try allocator.alloc(SnapFrame, _cnt_54);
+        errdefer allocator.free(_buf_56);
+        for (0.._buf_56.len) |_i_55| {
+            _buf_56[_i_55] = try SnapFrame.decodeWith(allocator, dec, root);
         }
-        result.exit_snap_by_ord = _buf_41;
+        result.exit_frames = _buf_56;
+        const _len_60 = try dec.readUint32(.little_endian);
+        const _cnt_61: usize = try binschema.checkedUsize(_len_60);
+        if (_cnt_61 > dec.remainingBytes() / 4) return error.IncompleteData;
+        const _buf_63 = try allocator.alloc(u32, _cnt_61);
+        errdefer allocator.free(_buf_63);
+        for (0.._buf_63.len) |_i_62| {
+            _buf_63[_i_62] = try dec.readUint32(.little_endian);
+        }
+        result.exit_snap_by_ord = _buf_63;
         return result;
     }
 };
@@ -536,12 +625,14 @@ pub const TraceFile = struct {
         var result: TraceFile = undefined;
         result.version = try dec.readUint32(.little_endian);
         const _len_4 = try dec.readUint32(.little_endian);
-        const _buf_5 = try allocator.alloc(Trace, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try Trace.decodeWith(allocator, dec, root);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 41) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(Trace, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try Trace.decodeWith(allocator, dec, root);
         }
-        result.traces = _buf_5;
+        result.traces = _buf_7;
         return result;
     }
 };
@@ -822,19 +913,23 @@ pub const GridPart = struct {
         result.elem = try dec.readUint8();
         result.stride = try dec.readUint32(.little_endian);
         const _len_5 = try dec.readUint32(.little_endian);
-        const _buf_6 = try allocator.alloc(u32, @as(usize, _len_5));
-        errdefer allocator.free(_buf_6);
-        for (0.._buf_6.len) |_i_3| {
-            _buf_6[_i_3] = try dec.readUint32(.little_endian);
+        const _cnt_6: usize = try binschema.checkedUsize(_len_5);
+        if (_cnt_6 > dec.remainingBytes() / 4) return error.IncompleteData;
+        const _buf_8 = try allocator.alloc(u32, _cnt_6);
+        errdefer allocator.free(_buf_8);
+        for (0.._buf_8.len) |_i_7| {
+            _buf_8[_i_7] = try dec.readUint32(.little_endian);
         }
-        result.row_len = _buf_6;
-        const _len_10 = try dec.readUint32(.little_endian);
-        const _buf_11 = try allocator.alloc(SnapValue, @as(usize, _len_10));
-        errdefer allocator.free(_buf_11);
-        for (0.._buf_11.len) |_i_8| {
-            _buf_11[_i_8] = try SnapValue.decodeWith(allocator, dec, root);
+        result.row_len = _buf_8;
+        const _len_12 = try dec.readUint32(.little_endian);
+        const _cnt_13: usize = try binschema.checkedUsize(_len_12);
+        if (_cnt_13 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_15 = try allocator.alloc(SnapValue, _cnt_13);
+        errdefer allocator.free(_buf_15);
+        for (0.._buf_15.len) |_i_14| {
+            _buf_15[_i_14] = try SnapValue.decodeWith(allocator, dec, root);
         }
-        result.cells = _buf_11;
+        result.cells = _buf_15;
         return result;
     }
 };
@@ -884,30 +979,36 @@ pub const HeapTable = struct {
     pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!HeapTable {
         var result: HeapTable = undefined;
         const _len_6 = try dec.readUint32(.little_endian);
-        const _buf_7 = try allocator.alloc(SnapValue, @as(usize, _len_6));
-        errdefer allocator.free(_buf_7);
-        for (0.._buf_7.len) |_i_4| {
-            _buf_7[_i_4] = try SnapValue.decodeWith(allocator, dec, root);
+        const _cnt_7: usize = try binschema.checkedUsize(_len_6);
+        if (_cnt_7 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_9 = try allocator.alloc(SnapValue, _cnt_7);
+        errdefer allocator.free(_buf_9);
+        for (0.._buf_9.len) |_i_8| {
+            _buf_9[_i_8] = try SnapValue.decodeWith(allocator, dec, root);
         }
-        result.array = _buf_7;
-        const _len_11 = try dec.readUint32(.little_endian);
-        const _buf_12 = try allocator.alloc(TableEntry, @as(usize, _len_11));
-        errdefer allocator.free(_buf_12);
-        for (0.._buf_12.len) |_i_9| {
-            _buf_12[_i_9] = try TableEntry.decodeWith(allocator, dec, root);
+        result.array = _buf_9;
+        const _len_13 = try dec.readUint32(.little_endian);
+        const _cnt_14: usize = try binschema.checkedUsize(_len_13);
+        if (_cnt_14 > dec.remainingBytes() / 2) return error.IncompleteData;
+        const _buf_16 = try allocator.alloc(TableEntry, _cnt_14);
+        errdefer allocator.free(_buf_16);
+        for (0.._buf_16.len) |_i_15| {
+            _buf_16[_i_15] = try TableEntry.decodeWith(allocator, dec, root);
         }
-        result.entries = _buf_12;
+        result.entries = _buf_16;
         result.metatable_id = try dec.readUint32(.little_endian);
         result.lane = try dec.readUint8();
         result.flags = try dec.readUint8();
         result.rehash_threshold = try dec.readUint64(.little_endian);
-        const _len_16 = try dec.readUint8();
-        const _buf_17 = try allocator.alloc(GridPart, @as(usize, _len_16));
-        errdefer allocator.free(_buf_17);
-        for (0.._buf_17.len) |_i_14| {
-            _buf_17[_i_14] = try GridPart.decodeWith(allocator, dec, root);
+        const _len_20 = try dec.readUint8();
+        const _cnt_21: usize = try binschema.checkedUsize(_len_20);
+        if (_cnt_21 > dec.remainingBytes() / 13) return error.IncompleteData;
+        const _buf_23 = try allocator.alloc(GridPart, _cnt_21);
+        errdefer allocator.free(_buf_23);
+        for (0.._buf_23.len) |_i_22| {
+            _buf_23[_i_22] = try GridPart.decodeWith(allocator, dec, root);
         }
-        result.grid = _buf_17;
+        result.grid = _buf_23;
         return result;
     }
 };
@@ -944,12 +1045,14 @@ pub const HeapClosure = struct {
         var result: HeapClosure = undefined;
         result.proto_id = try dec.readUint32(.little_endian);
         const _len_4 = try dec.readUint16(.little_endian);
-        const _buf_5 = try allocator.alloc(u32, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try dec.readUint32(.little_endian);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 4) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(u32, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try dec.readUint32(.little_endian);
         }
-        result.upvalue_ids = _buf_5;
+        result.upvalue_ids = _buf_7;
         return result;
     }
 };
@@ -1017,12 +1120,14 @@ pub const HeapNative = struct {
         const _len_1 = try dec.readUint32(.little_endian);
         result.name = try dec.readBytesSlice(_len_1);
         const _len_5 = try dec.readUint8();
-        const _buf_6 = try allocator.alloc(SnapValue, @as(usize, _len_5));
-        errdefer allocator.free(_buf_6);
-        for (0.._buf_6.len) |_i_3| {
-            _buf_6[_i_3] = try SnapValue.decodeWith(allocator, dec, root);
+        const _cnt_6: usize = try binschema.checkedUsize(_len_5);
+        if (_cnt_6 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_8 = try allocator.alloc(SnapValue, _cnt_6);
+        errdefer allocator.free(_buf_8);
+        for (0.._buf_8.len) |_i_7| {
+            _buf_8[_i_7] = try SnapValue.decodeWith(allocator, dec, root);
         }
-        result.bound = _buf_6;
+        result.bound = _buf_8;
         return result;
     }
 };
@@ -1142,12 +1247,14 @@ pub const HeapFile = struct {
         const _len_1 = try dec.readUint32(.little_endian);
         result.path = try dec.readBytesSlice(_len_1);
         const _len_5 = try dec.readUint8();
-        const _buf_6 = try allocator.alloc(FileFingerprint, @as(usize, _len_5));
-        errdefer allocator.free(_buf_6);
-        for (0.._buf_6.len) |_i_3| {
-            _buf_6[_i_3] = try FileFingerprint.decodeWith(allocator, dec, root);
+        const _cnt_6: usize = try binschema.checkedUsize(_len_5);
+        if (_cnt_6 > dec.remainingBytes() / 24) return error.IncompleteData;
+        const _buf_8 = try allocator.alloc(FileFingerprint, _cnt_6);
+        errdefer allocator.free(_buf_8);
+        for (0.._buf_8.len) |_i_7| {
+            _buf_8[_i_7] = try FileFingerprint.decodeWith(allocator, dec, root);
         }
-        result.fingerprint = _buf_6;
+        result.fingerprint = _buf_8;
         return result;
     }
 };
@@ -1222,26 +1329,32 @@ pub const ThreadContext = struct {
     pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!ThreadContext {
         var result: ThreadContext = undefined;
         const _len_6 = try dec.readUint32(.little_endian);
-        const _buf_7 = try allocator.alloc(StackValue, @as(usize, _len_6));
-        errdefer allocator.free(_buf_7);
-        for (0.._buf_7.len) |_i_4| {
-            _buf_7[_i_4] = try StackValue.decodeWith(allocator, dec, root);
+        const _cnt_7: usize = try binschema.checkedUsize(_len_6);
+        if (_cnt_7 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_9 = try allocator.alloc(StackValue, _cnt_7);
+        errdefer allocator.free(_buf_9);
+        for (0.._buf_9.len) |_i_8| {
+            _buf_9[_i_8] = try StackValue.decodeWith(allocator, dec, root);
         }
-        result.stack = _buf_7;
-        const _len_11 = try dec.readUint16(.little_endian);
-        const _buf_12 = try allocator.alloc(FrameRef, @as(usize, _len_11));
-        errdefer allocator.free(_buf_12);
-        for (0.._buf_12.len) |_i_9| {
-            _buf_12[_i_9] = try FrameRef.decodeWith(allocator, dec, root);
+        result.stack = _buf_9;
+        const _len_13 = try dec.readUint16(.little_endian);
+        const _cnt_14: usize = try binschema.checkedUsize(_len_13);
+        if (_cnt_14 > dec.remainingBytes() / 29) return error.IncompleteData;
+        const _buf_16 = try allocator.alloc(FrameRef, _cnt_14);
+        errdefer allocator.free(_buf_16);
+        for (0.._buf_16.len) |_i_15| {
+            _buf_16[_i_15] = try FrameRef.decodeWith(allocator, dec, root);
         }
-        result.frames = _buf_12;
-        const _len_16 = try dec.readUint16(.little_endian);
-        const _buf_17 = try allocator.alloc(OpenUpvalueRef, @as(usize, _len_16));
-        errdefer allocator.free(_buf_17);
-        for (0.._buf_17.len) |_i_14| {
-            _buf_17[_i_14] = try OpenUpvalueRef.decodeWith(allocator, dec, root);
+        result.frames = _buf_16;
+        const _len_20 = try dec.readUint16(.little_endian);
+        const _cnt_21: usize = try binschema.checkedUsize(_len_20);
+        if (_cnt_21 > dec.remainingBytes() / 8) return error.IncompleteData;
+        const _buf_23 = try allocator.alloc(OpenUpvalueRef, _cnt_21);
+        errdefer allocator.free(_buf_23);
+        for (0.._buf_23.len) |_i_22| {
+            _buf_23[_i_22] = try OpenUpvalueRef.decodeWith(allocator, dec, root);
         }
-        result.open_upvalues = _buf_17;
+        result.open_upvalues = _buf_23;
         return result;
     }
 };
@@ -1302,25 +1415,29 @@ pub const HeapThread = struct {
         result.body = try SnapValue.decodeWith(allocator, dec, root);
         result.resumer_id = try dec.readUint32(.little_endian);
         const _len_5 = try dec.readUint8();
-        const _buf_6 = try allocator.alloc(SnapValue, @as(usize, _len_5));
-        errdefer allocator.free(_buf_6);
-        for (0.._buf_6.len) |_i_3| {
-            _buf_6[_i_3] = try SnapValue.decodeWith(allocator, dec, root);
+        const _cnt_6: usize = try binschema.checkedUsize(_len_5);
+        if (_cnt_6 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_8 = try allocator.alloc(SnapValue, _cnt_6);
+        errdefer allocator.free(_buf_8);
+        for (0.._buf_8.len) |_i_7| {
+            _buf_8[_i_7] = try SnapValue.decodeWith(allocator, dec, root);
         }
-        result.death = _buf_6;
+        result.death = _buf_8;
         result.ret_lo = try dec.readUint32(.little_endian);
         result.ret_c = try dec.readUint16(.little_endian);
         result.wrapped = try dec.readUint8();
         result.yield_lo = try dec.readUint32(.little_endian);
         result.yield_c = try dec.readUint16(.little_endian);
         result.has_stack = try dec.readUint8();
-        const _len_10 = try dec.readUint8();
-        const _buf_11 = try allocator.alloc(ThreadContext, @as(usize, _len_10));
-        errdefer allocator.free(_buf_11);
-        for (0.._buf_11.len) |_i_8| {
-            _buf_11[_i_8] = try ThreadContext.decodeWith(allocator, dec, root);
+        const _len_12 = try dec.readUint8();
+        const _cnt_13: usize = try binschema.checkedUsize(_len_12);
+        if (_cnt_13 > dec.remainingBytes() / 8) return error.IncompleteData;
+        const _buf_15 = try allocator.alloc(ThreadContext, _cnt_13);
+        errdefer allocator.free(_buf_15);
+        for (0.._buf_15.len) |_i_14| {
+            _buf_15[_i_14] = try ThreadContext.decodeWith(allocator, dec, root);
         }
-        result.context = _buf_11;
+        result.context = _buf_15;
         return result;
     }
 };
@@ -1618,60 +1735,74 @@ pub const Keyframe = struct {
         result.next_obj_id = try dec.readUint32(.little_endian);
         result.gc_target = try dec.readUint64(.little_endian);
         const _len_10 = try dec.readUint32(.little_endian);
-        const _buf_11 = try allocator.alloc(HeapObject, @as(usize, _len_10));
-        errdefer allocator.free(_buf_11);
-        for (0.._buf_11.len) |_i_8| {
-            _buf_11[_i_8] = try HeapObject.decodeWith(allocator, dec, root);
+        const _cnt_11: usize = try binschema.checkedUsize(_len_10);
+        if (_cnt_11 > dec.remainingBytes() / 5) return error.IncompleteData;
+        const _buf_13 = try allocator.alloc(HeapObject, _cnt_11);
+        errdefer allocator.free(_buf_13);
+        for (0.._buf_13.len) |_i_12| {
+            _buf_13[_i_12] = try HeapObject.decodeWith(allocator, dec, root);
         }
-        result.objects = _buf_11;
-        const _len_15 = try dec.readUint32(.little_endian);
-        const _buf_16 = try allocator.alloc(StackValue, @as(usize, _len_15));
-        errdefer allocator.free(_buf_16);
-        for (0.._buf_16.len) |_i_13| {
-            _buf_16[_i_13] = try StackValue.decodeWith(allocator, dec, root);
+        result.objects = _buf_13;
+        const _len_17 = try dec.readUint32(.little_endian);
+        const _cnt_18: usize = try binschema.checkedUsize(_len_17);
+        if (_cnt_18 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_20 = try allocator.alloc(StackValue, _cnt_18);
+        errdefer allocator.free(_buf_20);
+        for (0.._buf_20.len) |_i_19| {
+            _buf_20[_i_19] = try StackValue.decodeWith(allocator, dec, root);
         }
-        result.stack = _buf_16;
-        const _len_20 = try dec.readUint16(.little_endian);
-        const _buf_21 = try allocator.alloc(FrameRef, @as(usize, _len_20));
-        errdefer allocator.free(_buf_21);
-        for (0.._buf_21.len) |_i_18| {
-            _buf_21[_i_18] = try FrameRef.decodeWith(allocator, dec, root);
+        result.stack = _buf_20;
+        const _len_24 = try dec.readUint16(.little_endian);
+        const _cnt_25: usize = try binschema.checkedUsize(_len_24);
+        if (_cnt_25 > dec.remainingBytes() / 29) return error.IncompleteData;
+        const _buf_27 = try allocator.alloc(FrameRef, _cnt_25);
+        errdefer allocator.free(_buf_27);
+        for (0.._buf_27.len) |_i_26| {
+            _buf_27[_i_26] = try FrameRef.decodeWith(allocator, dec, root);
         }
-        result.frames = _buf_21;
-        const _len_25 = try dec.readUint16(.little_endian);
-        const _buf_26 = try allocator.alloc(OpenUpvalueRef, @as(usize, _len_25));
-        errdefer allocator.free(_buf_26);
-        for (0.._buf_26.len) |_i_23| {
-            _buf_26[_i_23] = try OpenUpvalueRef.decodeWith(allocator, dec, root);
+        result.frames = _buf_27;
+        const _len_31 = try dec.readUint16(.little_endian);
+        const _cnt_32: usize = try binschema.checkedUsize(_len_31);
+        if (_cnt_32 > dec.remainingBytes() / 8) return error.IncompleteData;
+        const _buf_34 = try allocator.alloc(OpenUpvalueRef, _cnt_32);
+        errdefer allocator.free(_buf_34);
+        for (0.._buf_34.len) |_i_33| {
+            _buf_34[_i_33] = try OpenUpvalueRef.decodeWith(allocator, dec, root);
         }
-        result.open_upvalues = _buf_26;
-        const _len_30 = try dec.readUint32(.little_endian);
-        const _buf_31 = try allocator.alloc(LoadedChunk, @as(usize, _len_30));
-        errdefer allocator.free(_buf_31);
-        for (0.._buf_31.len) |_i_28| {
-            _buf_31[_i_28] = try LoadedChunk.decodeWith(allocator, dec, root);
+        result.open_upvalues = _buf_34;
+        const _len_38 = try dec.readUint32(.little_endian);
+        const _cnt_39: usize = try binschema.checkedUsize(_len_38);
+        if (_cnt_39 > dec.remainingBytes() / 8) return error.IncompleteData;
+        const _buf_41 = try allocator.alloc(LoadedChunk, _cnt_39);
+        errdefer allocator.free(_buf_41);
+        for (0.._buf_41.len) |_i_40| {
+            _buf_41[_i_40] = try LoadedChunk.decodeWith(allocator, dec, root);
         }
-        result.loaded_chunks = _buf_31;
+        result.loaded_chunks = _buf_41;
         result.current_id = try dec.readUint32(.little_endian);
-        const _len_35 = try dec.readUint8();
-        const _buf_36 = try allocator.alloc(ThreadContext, @as(usize, _len_35));
-        errdefer allocator.free(_buf_36);
-        for (0.._buf_36.len) |_i_33| {
-            _buf_36[_i_33] = try ThreadContext.decodeWith(allocator, dec, root);
+        const _len_45 = try dec.readUint8();
+        const _cnt_46: usize = try binschema.checkedUsize(_len_45);
+        if (_cnt_46 > dec.remainingBytes() / 8) return error.IncompleteData;
+        const _buf_48 = try allocator.alloc(ThreadContext, _cnt_46);
+        errdefer allocator.free(_buf_48);
+        for (0.._buf_48.len) |_i_47| {
+            _buf_48[_i_47] = try ThreadContext.decodeWith(allocator, dec, root);
         }
-        result.main_context = _buf_36;
+        result.main_context = _buf_48;
         result.task_lib_id = try dec.readUint32(.little_endian);
         result.aio_ops_id = try dec.readUint32(.little_endian);
         result.aio_next_id = try dec.readUint64(.little_endian);
         result.vm_state = try VmState.decodeWith(allocator, dec, root);
         result.host_roots = try HostRoots.decodeWith(allocator, dec, root);
-        const _len_40 = try dec.readUint8();
-        const _buf_41 = try allocator.alloc(HostEntry, @as(usize, _len_40));
-        errdefer allocator.free(_buf_41);
-        for (0.._buf_41.len) |_i_38| {
-            _buf_41[_i_38] = try HostEntry.decodeWith(allocator, dec, root);
+        const _len_52 = try dec.readUint8();
+        const _cnt_53: usize = try binschema.checkedUsize(_len_52);
+        if (_cnt_53 > dec.remainingBytes() / 24) return error.IncompleteData;
+        const _buf_55 = try allocator.alloc(HostEntry, _cnt_53);
+        errdefer allocator.free(_buf_55);
+        for (0.._buf_55.len) |_i_54| {
+            _buf_55[_i_54] = try HostEntry.decodeWith(allocator, dec, root);
         }
-        result.host_entry = _buf_41;
+        result.host_entry = _buf_55;
         return result;
     }
 };
@@ -1784,26 +1915,32 @@ pub const HostRoots = struct {
     pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!HostRoots {
         var result: HostRoots = undefined;
         const _len_6 = try dec.readUint32(.little_endian);
-        const _buf_7 = try allocator.alloc(HostRef, @as(usize, _len_6));
-        errdefer allocator.free(_buf_7);
-        for (0.._buf_7.len) |_i_4| {
-            _buf_7[_i_4] = try HostRef.decodeWith(allocator, dec, root);
+        const _cnt_7: usize = try binschema.checkedUsize(_len_6);
+        if (_cnt_7 > dec.remainingBytes() / 5) return error.IncompleteData;
+        const _buf_9 = try allocator.alloc(HostRef, _cnt_7);
+        errdefer allocator.free(_buf_9);
+        for (0.._buf_9.len) |_i_8| {
+            _buf_9[_i_8] = try HostRef.decodeWith(allocator, dec, root);
         }
-        result.refs = _buf_7;
-        const _len_11 = try dec.readUint32(.little_endian);
-        const _buf_12 = try allocator.alloc(u32, @as(usize, _len_11));
-        errdefer allocator.free(_buf_12);
-        for (0.._buf_12.len) |_i_9| {
-            _buf_12[_i_9] = try dec.readUint32(.little_endian);
+        result.refs = _buf_9;
+        const _len_13 = try dec.readUint32(.little_endian);
+        const _cnt_14: usize = try binschema.checkedUsize(_len_13);
+        if (_cnt_14 > dec.remainingBytes() / 4) return error.IncompleteData;
+        const _buf_16 = try allocator.alloc(u32, _cnt_14);
+        errdefer allocator.free(_buf_16);
+        for (0.._buf_16.len) |_i_15| {
+            _buf_16[_i_15] = try dec.readUint32(.little_endian);
         }
-        result.free = _buf_12;
-        const _len_16 = try dec.readUint32(.little_endian);
-        const _buf_17 = try allocator.alloc(SnapValue, @as(usize, _len_16));
-        errdefer allocator.free(_buf_17);
-        for (0.._buf_17.len) |_i_14| {
-            _buf_17[_i_14] = try SnapValue.decodeWith(allocator, dec, root);
+        result.free = _buf_16;
+        const _len_20 = try dec.readUint32(.little_endian);
+        const _cnt_21: usize = try binschema.checkedUsize(_len_20);
+        if (_cnt_21 > dec.remainingBytes() / 1) return error.IncompleteData;
+        const _buf_23 = try allocator.alloc(SnapValue, _cnt_21);
+        errdefer allocator.free(_buf_23);
+        for (0.._buf_23.len) |_i_22| {
+            _buf_23[_i_22] = try SnapValue.decodeWith(allocator, dec, root);
         }
-        result.parked = _buf_17;
+        result.parked = _buf_23;
         return result;
     }
 };
@@ -1857,12 +1994,14 @@ pub const VmState = struct {
         _ = root;
         var result: VmState = undefined;
         const _len_4 = try dec.readUint8();
-        const _buf_5 = try allocator.alloc(u64, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try dec.readUint64(.little_endian);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 8) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(u64, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try dec.readUint64(.little_endian);
         }
-        result.rng = _buf_5;
+        result.rng = _buf_7;
         result.safepoint_seq = try dec.readUint64(.little_endian);
         result.committed_effect_seq = try dec.readUint64(.little_endian);
         result.effect_cursor = try dec.readUint64(.little_endian);
@@ -2095,12 +2234,14 @@ pub const EffectFile = struct {
         var result: EffectFile = undefined;
         result.version = try dec.readUint32(.little_endian);
         const _len_4 = try dec.readUint32(.little_endian);
-        const _buf_5 = try allocator.alloc(Effect, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try Effect.decodeWith(allocator, dec, root);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 2) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(Effect, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try Effect.decodeWith(allocator, dec, root);
         }
-        result.effects = _buf_5;
+        result.effects = _buf_7;
         return result;
     }
 };
@@ -2178,12 +2319,14 @@ pub const TraceEntry = struct {
         result.exit_kind = try dec.readUint8();
         result.capped = try dec.readUint8();
         const _len_4 = try dec.readUint32(.little_endian);
-        const _buf_5 = try allocator.alloc(ExecEvent, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try ExecEvent.decodeWith(allocator, dec, root);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 6) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(ExecEvent, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try ExecEvent.decodeWith(allocator, dec, root);
         }
-        result.events = _buf_5;
+        result.events = _buf_7;
         return result;
     }
 };
@@ -2221,12 +2364,14 @@ pub const TraceExecLog = struct {
         result.trace_id = try dec.readUint32(.little_endian);
         result.entries_capped = try dec.readUint8();
         const _len_4 = try dec.readUint32(.little_endian);
-        const _buf_5 = try allocator.alloc(TraceEntry, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try TraceEntry.decodeWith(allocator, dec, root);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 14) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(TraceEntry, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try TraceEntry.decodeWith(allocator, dec, root);
         }
-        result.entries = _buf_5;
+        result.entries = _buf_7;
         return result;
     }
 };
@@ -2261,12 +2406,14 @@ pub const ExecLogFile = struct {
         var result: ExecLogFile = undefined;
         result.version = try dec.readUint32(.little_endian);
         const _len_4 = try dec.readUint32(.little_endian);
-        const _buf_5 = try allocator.alloc(TraceExecLog, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try TraceExecLog.decodeWith(allocator, dec, root);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 9) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(TraceExecLog, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try TraceExecLog.decodeWith(allocator, dec, root);
         }
-        result.logs = _buf_5;
+        result.logs = _buf_7;
         return result;
     }
 };
@@ -2450,12 +2597,14 @@ pub const CoverageFile = struct {
         result.run_nanos = try dec.readUint64(.little_endian);
         result.counters = try JitCounters.decodeWith(allocator, dec, root);
         const _len_4 = try dec.readUint32(.little_endian);
-        const _buf_5 = try allocator.alloc(CoverageAnchor, @as(usize, _len_4));
-        errdefer allocator.free(_buf_5);
-        for (0.._buf_5.len) |_i_2| {
-            _buf_5[_i_2] = try CoverageAnchor.decodeWith(allocator, dec, root);
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 49) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(CoverageAnchor, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try CoverageAnchor.decodeWith(allocator, dec, root);
         }
-        result.anchors = _buf_5;
+        result.anchors = _buf_7;
         return result;
     }
 };

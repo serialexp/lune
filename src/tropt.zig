@@ -590,6 +590,7 @@ pub fn dupe(
 pub const ExitSnaps = struct {
     snapshots: []const trace_snapshot.Snapshot = &.{},
     slots: []trace_snapshot.SnapshotSlot = &.{},
+    frames: []trace_snapshot.FrameRecord = &.{},
     by_ord: []trace.SnapIdx = &.{},
 };
 
@@ -608,6 +609,9 @@ fn rootExitSnap(exit: ExitSnaps, si: trace.SnapIdx, i: usize, canon: []const Ref
     for (vec) |s| {
         if (s.ref >= i or canon[s.ref] >= i) return;
     }
+    const frames = exit.frames[rec.frames_begin..][0..rec.frames_len];
+    for (frames) |f| if (f.closure >= i or canon[f.closure] >= i) return;
+    for (frames) |f| live[canon[f.closure]] = true;
     for (vec) |s| live[canon[s.ref]] = true;
     rec_rooted[si - 1] = true;
 }
@@ -1154,7 +1158,7 @@ pub fn optimize(
     defer gpa.free(rec_kept);
     @memset(rec_kept, false);
     // Vector starts already remapped (records may share a vector anywhere).
-    const vec_done = try gpa.alloc(bool, exit.slots.len);
+    const vec_done = try gpa.alloc(bool, exit.slots.len + exit.frames.len);
     defer gpa.free(vec_done);
     @memset(vec_done, false);
 
@@ -1279,7 +1283,14 @@ pub fn optimize(
         rec_kept[si.* - 1] = true;
     }
     for (exit.snapshots, rec_kept) |rec, kept| {
-        if (!kept or rec.slots_len == 0 or vec_done[rec.slots_begin]) continue;
+        if (!kept) continue;
+        if (rec.frames_len != 0 and !vec_done[exit.slots.len + rec.frames_begin]) {
+            vec_done[exit.slots.len + rec.frames_begin] = true;
+            for (exit.frames[rec.frames_begin..][0..rec.frames_len]) |*f| {
+                f.closure = new_index[canon[f.closure]];
+            }
+        }
+        if (rec.slots_len == 0 or vec_done[rec.slots_begin]) continue;
         vec_done[rec.slots_begin] = true;
         const vec = exit.slots[rec.slots_begin..][0..rec.slots_len];
         for (vec) |s| std.debug.assert(old_to_new[canon[s.ref]] != null);

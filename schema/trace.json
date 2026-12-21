@@ -56,13 +56,30 @@
     },
 
     "SnapRecord": {
-      "description": "One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the anchor window width the vector covers. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it).",
+      "description": "One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame.",
       "sequence": [
         { "name": "resume_pc",      "type": "uint32" },
         { "name": "slots_begin",    "type": "uint32" },
         { "name": "slots_len",      "type": "uint32" },
         { "name": "register_count", "type": "uint16" },
+        { "name": "frames_begin",   "type": "uint32" },
+        { "name": "frames_len",     "type": "uint8" },
         { "name": "flags",          "type": "uint8" }
+      ]
+    },
+
+    "SnapFrame": {
+      "description": "One inlined call frame a snapshot record pushes (src/trace_snapshot.zig `FrameRecord`, doc 89 §6.18, wire v10), as tier 0's own push for that call site stores it. `proto_id` is the stable id of the frame's proto, `base_off` its base above the anchor's base, `caller_pc` the caller's frozen pc, and `closure` the SSA instruction holding the frame's closure. `ret_dest`/`ret_count` are tier 0's return wiring, or the continuation's cursor and span on a finish_op frame. `protect`: none=0, pcall=1, xpcall=2. `cont`: none=0, finish_op=1 (a metamethod handler's frame), whose `phase` is 0 or 1.",
+      "sequence": [
+        { "name": "proto_id",  "type": "uint32" },
+        { "name": "base_off",  "type": "uint32" },
+        { "name": "caller_pc", "type": "uint32" },
+        { "name": "closure",   "type": "uint16" },
+        { "name": "ret_dest",  "type": "uint16" },
+        { "name": "ret_count", "type": "uint16" },
+        { "name": "protect",   "type": "uint8" },
+        { "name": "cont",      "type": "uint8" },
+        { "name": "phase",     "type": "uint8" }
       ]
     },
 
@@ -75,7 +92,7 @@
     },
 
     "Trace": {
-      "description": "A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it.",
+      "description": "A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack.",
       "sequence": [
         { "name": "id",              "type": "uint32" },
         { "name": "anchor_proto_id", "type": "uint32" },
@@ -89,6 +106,7 @@
         { "name": "inline_effects",      "type": "uint8" },
         { "name": "exit_snapshots",      "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SnapRecord" } },
         { "name": "exit_snapshot_slots", "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SnapSlot" } },
+        { "name": "exit_frames",         "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "SnapFrame" } },
         { "name": "exit_snap_by_ord",    "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "uint32" } }
       ]
     },

@@ -9,6 +9,7 @@ const x64 = @import("x64.zig");
 const trace_ir = @import("trace_ir.zig");
 const trace = trace_ir;
 const trace_code = @import("trace_code.zig");
+const trace_snapshot = @import("trace_snapshot.zig");
 const value = @import("value.zig");
 const layout = @import("nativegen_layout.zig");
 const prove = @import("nativegen_prove.zig");
@@ -857,12 +858,11 @@ pub fn carriedHomeRow(t: *const Trace, si: trace_ir.SnapIdx, slot: u16, load_ref
     for (t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |ss| {
         if (ss.slot == slot) return @as(i32, ss.ref) == load_ref;
     }
-    const proto = t.anchor.proto;
-    if (!proto.maskable) return true;
-    // Falling off the end of the code reads nothing.
-    if (rec.resume_pc >= proto.code.len) return false;
-    if (slot >= proto.num_registers) return true;
-    return proto.reg_live.liveIn(rec.resume_pc, slot);
+    // Doc 89 §6.18: at a record with inlined frames the anchor frame is
+    // suspended, so its slots are live by its own frozen pc, not by the
+    // innermost frame's `resume_pc`.
+    const stack = t.exit_frames[rec.frames_begin..][0..rec.frames_len];
+    return trace_snapshot.recordSlotLive(t.anchor.proto, stack, rec.resume_pc, slot);
 }
 
 /// The slot id whose home carried-row slot `sid` is written from: the
@@ -877,7 +877,8 @@ pub fn carriedRowSource(slots: []const SlotInfo, sid: usize) ?usize {
 
 /// Doc 89 §6.2: keep every value a committed exit's restore reads live up to
 /// that exit, exactly as `extendExitSideLiveness` does for an attachable
-/// exit: the record's refs and the applied stores' operands. Must run before
+/// exit: the record's refs, its frames' closures (doc 89 §6.18 D3a) and the
+/// applied stores' operands. Must run before
 /// any allocation decision. Cost O(exits × (record + stores)).
 fn extendCommittedLiveness(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, last_use: []u32) std.mem.Allocator.Error!void {
     if (!t.restoresRecords()) return;
@@ -888,6 +889,7 @@ fn extendCommittedLiveness(gpa: std.mem.Allocator, t: *const Trace, kinds: []con
         const ext: ExitNeedExtender = .{ .t = t, .gi = gi, .last_use = last_use };
         const s = t.exit_snapshots[t.instrs[gi].snap - 1];
         for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| ext.need(ss.ref);
+        for (t.exit_frames[s.frames_begin..][0..s.frames_len]) |f| ext.need(f.closure);
         exit_attach.forEachStoreRead(t, gi, t.instrs[gi].snap, stores, ext);
     }
 }
@@ -2834,7 +2836,8 @@ pub fn firstExit(t: *const Trace) ?usize {
 }
 
 /// The values an exit reads where the body left them (doc 56 §4.2): every
-/// ref an exit snapshot restores, and every value a sunk store below the
+/// ref an exit snapshot restores, every closure its inlined frames name
+/// (doc 89 §6.18 D3a), and every value a sunk store below the
 /// first exit `fe` reads, through its address token down to the table,
 /// index and value. `finalize` appends the sunk stores after every guard, so
 /// any of them may belong to an earlier bytecode than some exit above it.
@@ -2846,6 +2849,9 @@ pub fn markExitReads(t: *const Trace, fe: usize, needed: []bool) void {
     // the rest and finalize compacts them away).
     for (t.exit_snapshot_slots) |ss| {
         if (ss.ref < n) needed[ss.ref] = true;
+    }
+    for (t.exit_frames) |f| {
+        if (f.closure < n) needed[f.closure] = true;
     }
     for (fe + 1..n) |i| {
         const ins = t.instrs[i];

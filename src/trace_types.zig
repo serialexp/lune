@@ -418,4 +418,4 @@ pub const RetireWork = std.EnumArray(RetireStep, u64);
 /// inlining. Down-recursion (the same proto re-inlined) is Phase 3; until then a
 /// call beyond this depth aborts cleanly (`AbortReason.too_deep`) and tier-0 owns
 /// the loop.
-pub const MAX_INLINE_DEPTH = 3;
+pub const MAX_INLINE_DEPTH = @import("trace_exec.zig").MAX_INLINE_DEPTH;

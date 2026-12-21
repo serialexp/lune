@@ -68,6 +68,7 @@ const Proto = bytecode.Proto;
 const Instr = bytecode.Instr;
 const Closure = function.Closure;
 const RegWindow = regwindow.RegWindow;
+const FrameRecord = @import("trace_snapshot.zig").FrameRecord;
 
 /// Doc 76 §5: what a store into a frozen table raises (Luau's words), from an
 /// instruction (`Error.ReadonlyTable`) or a library function.
@@ -7209,7 +7210,7 @@ pub const Vm = struct {
                     std.debug.assert(result.exit_reason == .committed);
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
-                    std.debug.assert(snap.register_count == proto.num_registers);
+                    std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
                     std.debug.assert(snap.resume_pc < proto.code.len);
                     ts.dbg("head-burst precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
                     ts.precise_resumes +|= 1;
@@ -7222,7 +7223,7 @@ pub const Vm = struct {
                     std.debug.assert(result.exit_reason == .raise);
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
-                    std.debug.assert(snap.register_count == proto.num_registers);
+                    std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
                     std.debug.assert(snap.resume_pc < proto.code.len);
                     const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
                     ts.dbg("head-burst precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc });
@@ -7486,7 +7487,7 @@ pub const Vm = struct {
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     const top_proto = self.frames[self.depth - 1].closure.proto;
-                    std.debug.assert(snap.register_count == top_proto.num_registers);
+                    std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
                     std.debug.assert(snap.resume_pc < top_proto.code.len);
                     ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d} loop={} pre={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
                     ts.precise_resumes +|= 1;
@@ -7500,7 +7501,7 @@ pub const Vm = struct {
                     std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     const top_proto = self.frames[self.depth - 1].closure.proto;
-                    std.debug.assert(snap.register_count == top_proto.num_registers);
+                    std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
                     std.debug.assert(snap.resume_pc < top_proto.code.len);
                     const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
                     ts.dbg("pushed-descent precise-error: pushed={d} rows={d} trace={d} exit={d} raise_pc={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
@@ -7699,7 +7700,7 @@ pub const Vm = struct {
             std.debug.assert(ct.code.inline_effects);
             std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.exit_snapshots.len);
             const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
-            std.debug.assert(snap.register_count == proto.num_registers);
+            std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             const err: Error = table_runtime.toError(@enumFromInt(nr.runtime_error));
             ts.dbg("quiet precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc });
@@ -7712,7 +7713,7 @@ pub const Vm = struct {
             std.debug.assert(ct.code.inline_effects);
             std.debug.assert(nr.snapshot_id >= 1 and nr.snapshot_id <= ct.code.exit_snapshots.len);
             const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
-            std.debug.assert(snap.register_count == proto.num_registers);
+            std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             ts.last_exit_instr = exit_instr;
             ts.dbg("quiet precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(ct.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(ct, exit_instr) });
@@ -7843,6 +7844,104 @@ pub const Vm = struct {
     /// most committed exits are `.none` and pay nothing more.
     const committedRoutes = trace.TraceState.committedRoutes;
 
+    /// Doc 89 §6.18 D3b: the one place a committed exit's frame motion
+    /// becomes VM frames. Exit `exit` of `t` restored a record inside
+    /// inlined calls: the slab holds every window, and `resume_pc` is a pc
+    /// of the innermost one's proto. Push the record's frames above the
+    /// frame the trace ran in (`entry_base`), as the tier-0 pushes the
+    /// recording inlined did (`enterCallee`, `pushMetaFrame`), and resume
+    /// tier 0 in the innermost.
+    ///
+    /// Every consumer comes here before anything reads `resume_pc` in the
+    /// entry frame: the dispatcher's and the loop lane's committed arms, a
+    /// chain's or ledger span's end (`resumeCommitted`), and the glue
+    /// burst. Such an exit raises no want and arms nothing (D6).
+    ///
+    /// The closures come from the run's result (`stageExitFrames`). Until
+    /// the last push they and the callee windows are unrooted, so nothing
+    /// from the restore to here may allocate on the GC heap; Safe builds
+    /// check the heap's allocation count. This allocates nothing at all.
+    ///
+    /// What it leaves to tier 0's own rules: each frame mints a fresh
+    /// `call_seq` (D4), and no callee's head counter ticks (D5), as an
+    /// inlined call never ticked one.
+    noinline fn pushExitFrames(self: *Vm, t: *const trace.Trace, exit: u32, entry_base: usize) EntryDirective {
+        const ts = &self.trace;
+        const code = &t.code;
+        const si = code.instrs[exit].snap;
+        const rec = &code.exit_snapshots[si - 1];
+        const frames = code.exit_frames[rec.frames_begin..][0..rec.frames_len];
+        const closures = ts.exit_frames.closures[0..frames.len];
+        const image_gen = ts.registry.entry_registry.image_gen;
+        // A raise never has frame motion: only `inline_effects` traces
+        // raise, and their recording inlines no call.
+        std.debug.assert(frames.len != 0 and !code.inline_effects);
+        std.debug.assert(!self.reg_top_pending);
+        if (std.debug.runtime_safety) {
+            const top = &self.frames[self.depth - 1];
+            std.debug.assert(top.base == entry_base and top.closure.proto == code.anchor.proto and !top.in_flight);
+            std.debug.assert(ts.exit_frames.snapshot_id == si);
+            std.debug.assert(ts.exec_heap == null or ts.exit_frames.next_obj_id == self.heap.next_obj_id);
+        }
+        for (frames, closures) |*f, closure| {
+            const cl = Closure.fromHeader(@ptrFromInt(closure));
+            const cp = cl.proto;
+            // The recorder guarded the callee and refuses a vararg one.
+            std.debug.assert(cp.id == f.proto_id and !cp.is_vararg);
+            const caller = &self.frames[self.depth - 1];
+            if (std.debug.runtime_safety) self.assertExitCaller(caller, f);
+            // One past a call; the pending instruction under `finish_op`.
+            caller.pc = f.caller_pc;
+            const finishes = switch (f.cont) {
+                .none => false,
+                .finish_op => true,
+            };
+            const protect: Protect = switch (f.protect) {
+                .none => .none,
+                .pcall => .pcall,
+                .xpcall => .xpcall,
+            };
+            if (finishes) {
+                self.heap.bumpHostEpoch();
+            } else if (ts.glue) |g| {
+                self.glueCall(g, f.caller_pc - 1, cp, protect != .none, false);
+            }
+            self.pushFrameImage(cl, cp.num_registers, entry_base + f.base_off, f.ret_dest, f.ret_count, 0, 0, self.closureCode(cl, cp), image_gen);
+            self.frames[self.depth - 1].ctl = .{
+                .cont = if (finishes) .finish_op else .none,
+                .phase = f.phase,
+                .protect = protect,
+            };
+            if (finishes) {
+                if (ts.glue) |g| self.glueMetaCall(g, cp);
+                caller.in_flight = true;
+            }
+        }
+        const leaf = &self.frames[self.depth - 1];
+        leaf.pc = rec.resume_pc;
+        std.debug.assert(rec.resume_pc < leaf.closure.proto.code.len);
+        std.debug.assert(rec.register_count == leaf.closure.proto.num_registers);
+        if (std.debug.runtime_safety) std.debug.assert(self.stack_top == entry_base + rec.slabExtent(code.exit_frames));
+        ts.setRegionContext(self.depth, leaf.call_seq);
+        self.syncRegionCallerContext();
+        ts.frame_restore_exits +|= 1;
+        ts.frame_restore_frames +|= frames.len;
+        ts.dbg("frame-restore: trace={d} exit={d} snap={d} frames={d} depth={d} resume_pc={d}", .{ t.id, exit, si, frames.len, self.depth, rec.resume_pc });
+        return .{ .resume_frame_motion = rec.resume_pc };
+    }
+
+    /// Safe builds: a frame `pushExitFrames` suspends at a call has no open
+    /// upvalue from the call's base up. The base is the register top, above
+    /// every active local, and only locals are captured; the restore's
+    /// liveness (`recordSlotLive`) relies on it.
+    fn assertExitCaller(self: *const Vm, caller: *const CallFrame, f: *const FrameRecord) void {
+        if (f.cont != .none) return;
+        const call_a = f.ret_dest - @intFromBool(f.protect != .none);
+        const lo = caller.base + call_a;
+        const hi = caller.base + caller.closure.proto.num_registers;
+        for (self.open_upvalues.items) |ou| std.debug.assert(ou.index < lo or ou.index >= hi);
+    }
+
     /// Doc 89 §6.15 item 4: the resume action for committed exit `term`,
     /// whose record left the slab coherent at its resume pc, reached on a
     /// route that took no adapter (a chain, a burst, a ledger span, or a
@@ -7850,6 +7949,7 @@ pub const Vm = struct {
     /// (`committedRoutes`) or belongs to another frame's proto; the caller
     /// then resumes as before. Never an adapter attempt; without a published
     /// adapter, `routeExitSide` charges the run itself (review round 11).
+    /// A record with frame motion (§6.18) is pushed instead, always.
     /// Inline: every committed firing asks, and almost every answer is the
     /// state test's no; only a routed exit pays the call.
     inline fn resumeCommitted(
@@ -7863,6 +7963,7 @@ pub const Vm = struct {
         base: usize,
         safe_to_arm: bool,
     ) ?EntryDirective {
+        if (term.framed()) return self.pushExitFrames(term.trace, term.exit, base);
         if (term.trace.code.anchor.proto != proto or !committedRoutes(term.trace, term.exit)) return null;
         return self.resumeCommittedRouted(mode, tier, origin, term, proto, regs, base, safe_to_arm);
     }
@@ -7901,6 +8002,17 @@ pub const Vm = struct {
     ) ?EntryDirective {
         const term = chain.committedExit() orelse return null;
         return self.resumeCommitted(mode, tier, .chain, term, proto, regs, base, safe_to_arm);
+    }
+
+    /// Doc 89 §6.18: push the frames of the committed exit a dispatcher
+    /// drain ended in, or null when it ended otherwise. Asked of the chain,
+    /// not of the native result: a drain can carry on from the result's
+    /// rows into a burst (`driveBurstCore`) whose own run then takes the
+    /// framed exit, whatever reason the first run left with.
+    inline fn pushChainExitFrames(self: *Vm, chain: trace.ChainResult, base: usize) ?EntryDirective {
+        const term = chain.committedExit() orelse return null;
+        if (!term.framed()) return null;
+        return self.pushExitFrames(term.trace, term.exit, base);
     }
 
     /// Doc 89 §6.15 item 4: how many chained committed exits one routing
@@ -8051,6 +8163,10 @@ pub const Vm = struct {
                     anchor_pc
                 else
                     @panic("routeExitSide: an exit-side chain that did not link left no resume pc");
+                // Doc 89 §6.18: the chain ended inside an inlined call. Push
+                // its frames before `rpc`, the innermost frame's pc, is
+                // compared with this proto's `P` or resumed at.
+                if (self.pushChainExitFrames(chain, base)) |d| return d;
                 // Doc 89 §6.15 item 4: the chain ended in another committed
                 // exit that takes the resume action: serve it here too, up to
                 // `committed_route_hops` in a row.
@@ -8154,6 +8270,10 @@ pub const Vm = struct {
             // resume pc; route it exactly as the ledger branch does.
             if (chain.exitSide()) |es| {
                 const d = self.consumeExitSideTerminal(mode, es, proto, regs, base, safe_to_arm);
+                wctx.dead.retire(&self.trace);
+                return d;
+            }
+            if (self.pushChainExitFrames(chain, base)) |d| {
                 wctx.dead.retire(&self.trace);
                 return d;
             }
@@ -8388,6 +8508,9 @@ pub const Vm = struct {
                 }
                 break :blk irinterp.executeCtx(ir_ctx, &ct.code, trace_regs, buf);
             };
+            // Doc 89 §6.18: before a drain, which hands its end up without
+            // this result.
+            self.trace.stageExitFrames(&result);
             if (std.debug.runtime_safety) self.trace.witness.root_entry.entered(ct, ownLaps(&self.trace, ct, result, ran_native));
             if (ran_native) {
                 if (self.consumeNativeEntryHead(mode, ct, proto, regs, base, pc, wctx, result, safe_to_arm)) |d| return d;
@@ -8419,6 +8542,7 @@ pub const Vm = struct {
                     return .next_candidate; // OOM: same skip as the entry push
                 buf_live = true;
                 result = irinterp.executeCtx(ir_ctx, &ct.code, trace_regs, buf);
+                self.trace.stageExitFrames(&result);
                 ran_native = false;
                 ran_native_link_mode = false;
                 if (std.debug.runtime_safety) self.trace.witness.root_entry.entered(ct, ownLaps(&self.trace, ct, result, false));
@@ -8454,8 +8578,12 @@ pub const Vm = struct {
     /// back with the pc so they need not read the exit's state again.
     noinline fn consumeCommittedExit(self: *Vm, ct: *trace.Trace, proto: *const Proto, exit_instr: u32, snapshot_id: u32, completed: usize) CommittedResume {
         std.debug.assert(ct.code.anchor.proto == proto);
-        std.debug.assert(ct.code.exit_snapshots[snapshot_id - 1].register_count == proto.num_registers);
         const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed);
+        const rec = &ct.code.exit_snapshots[snapshot_id - 1];
+        // Doc 89 §6.18: `p` is an inlined callee's pc. The caller pushes the
+        // record's frames; nothing is served or armed there (D6).
+        if (rec.frames_len != 0) return .{ .pc = p, .routes = false, .framed = true };
+        std.debug.assert(rec.register_count == proto.num_registers);
         // Doc 89 §6.15 item 4: an exit that takes the exit-side resume
         // action arms nothing here; the caller runs the action
         // (`resumeCommittedRouted`), which records only when nothing serves `P`.
@@ -8473,10 +8601,11 @@ pub const Vm = struct {
         return .{ .pc = p, .routes = false };
     }
 
-    /// `consumeCommittedExit`'s answer: the record's resume pc, and whether
-    /// the exit takes the exit-side resume action there. Packed into one
-    /// word, so it comes back in a register, not through a stack slot.
-    const CommittedResume = packed struct(u64) { pc: u32, routes: bool, _: u31 = 0 };
+    /// `consumeCommittedExit`'s answer: the record's resume pc, whether the
+    /// exit takes the exit-side resume action there, and whether the record
+    /// has frames to push first (`pushExitFrames`; never both). Packed into
+    /// one word, so it comes back in a register, not through a stack slot.
+    const CommittedResume = packed struct(u64) { pc: u32, routes: bool, framed: bool = false, _: u30 = 0 };
 
     /// Doc 89 §6.13 (Phase 4): exit `exit` of committed `owner` restored its
     /// record and the slab is coherent at the record's resume pc `p`. Arm
@@ -8504,6 +8633,10 @@ pub const Vm = struct {
     fn armAtCommittedResumeSlow(self: *Vm, owner: *trace.Trace, exit: u32, loop_done: bool, proto: *const Proto, p: u32) void {
         const ts = &self.trace;
         if (owner.code.anchor.proto != proto or exit >= owner.code.instrs.len) return;
+        // Doc 89 §6.18 D6: an exit inside an inlined call arms nothing; its
+        // consumers push its frames and return before they arm.
+        std.debug.assert(owner.code.instrs[exit].snap == 0 or
+            owner.code.exit_snapshots[owner.code.instrs[exit].snap - 1].frames_len == 0);
         if (loop_done) {
             // A committed loop-done restored its own post-loop record, so
             // the slab is coherent at `p`. A continuation already sitting
@@ -8768,7 +8901,7 @@ pub const Vm = struct {
             std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.exit_snapshots.len);
             std.debug.assert(result.activation_base == 0 and result.activation_depth == 0);
             const snap = ct.code.exit_snapshots[result.snapshot_id - 1];
-            std.debug.assert(snap.register_count == proto.num_registers);
+            std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             self.trace.dbg("precise-error raw: trace={d} native={} exit={d} snap={d} status={d}", .{ ct.id, ran_native, result.exit_instr, result.snapshot_id, result.runtime_error });
             // `.ok` cannot reach here: the executor sets `runtime_error`
@@ -8802,7 +8935,7 @@ pub const Vm = struct {
             // never a replay fallback.
             std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= ct.code.exit_snapshots.len);
             const snap = ct.code.exit_snapshots[result.snapshot_id - 1];
-            std.debug.assert(snap.register_count == proto.num_registers);
+            std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
             const done: usize = result.completed;
             self.trace.dbg("precise-resume: trace={d} exit={d} snap={d} resume_pc={d} completed={d} loop={} pre={}", .{ ct.id, result.exit_instr, result.snapshot_id, snap.resume_pc, done, self.trace.dbgOn() and trace.anchorKind(ct.code.anchor.pc) == .loop, self.trace.dbgOn() and trace.TraceState.exitIsMergeCandidate(ct, result.exit_instr) });
@@ -8872,6 +9005,12 @@ pub const Vm = struct {
             // page's run-once iteration is counted only by `localCompleted`.
             const committed = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, local_done);
             const resume_pc = committed.pc;
+            // Doc 89 §6.18: the exit is inside an inlined call.
+            if (committed.framed) {
+                const d = self.pushExitFrames(ct, result.exit_instr, base);
+                wctx.dead.retire(&self.trace);
+                return d;
+            }
             // Doc 89 §6.15 item 4: an own-record exit that is wanted or
             // attached and took no adapter (the firing that made it wanted,
             // or a native page without one) takes the exit-side resume
@@ -9080,6 +9219,10 @@ pub const Vm = struct {
             // adapter; the slab is coherent at `pc` (its resume pc).
             if (chain.exitSide()) |es| {
                 const d = self.consumeExitSideTerminal(mode, es, proto, regs, base, safe_to_arm);
+                wctx.dead.retire(&self.trace);
+                return d;
+            }
+            if (self.pushChainExitFrames(chain, base)) |d| {
                 wctx.dead.retire(&self.trace);
                 return d;
             }
@@ -10964,6 +11107,7 @@ pub const Vm = struct {
                     self.trace.armGlueTerminalLink(gct, safe_to_arm);
                     self.trace.prepareNativeEntry();
                     const gres = gnt.runCapturingLedger(regs, &self.trace.ledger_scratch, self.trace.silentStaging());
+                    self.trace.stageExitFrames(&gres);
                     return self.consumeGlueBurst(mode, gct, gres, safe_to_arm);
                 }
             } else {
@@ -11158,6 +11302,15 @@ pub const Vm = struct {
         if (std.debug.runtime_safety) std.debug.assert(local == nt.localCompleted(nr));
         const committed = self.consumeCommittedExit(ct, proto, nr.exit_instr, nr.snapshot_id, local);
         const resume_pc = committed.pc;
+        // Doc 89 §6.18: the exit is inside an inlined call. Its closures are
+        // still only in the raw result, which this lane never decodes. The
+        // frames go up while the lease holds the record they are read from.
+        if (committed.framed) {
+            ts.stageExitClosures(nr.snapshot_id, &nr.exit_closures);
+            const d = self.pushExitFrames(ct, nr.exit_instr, base);
+            self.leaveLoopLane(patch, outer);
+            return d;
+        }
         // Doc 89 §6.15 item 4: the exit-side resume action, as the
         // dispatcher's committed arm runs it (`resumeCommitted`). Its own
         // return, so the common arm below never carries the routed
@@ -11275,6 +11428,7 @@ pub const Vm = struct {
             defer ts.lowerLease();
             defer ts.executing = outer;
             const result = nt.decodeRaw(nr, &ts.ledger_scratch, exit_side_ok);
+            ts.stageExitFrames(&result);
             if (self.consumeNativeEntryHead(mode, ct, proto, regs, base, pc, &wctx, result, true)) |d| break :blk d;
             // `loopLaneGate` refused a page with a hash seed, the only one
             // whose prologue raises this decline.

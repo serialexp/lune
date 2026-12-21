@@ -4,6 +4,8 @@ const ser = @import("traceser.zig");
 const trace_ir = @import("trace_ir.zig");
 const trace_code = @import("trace_code.zig");
 const TraceCode = trace_code.TraceCode;
+const trace_snapshot = @import("trace_snapshot.zig");
+const bytecode = @import("bytecode.zig");
 const value = @import("value.zig");
 const Value = value.Value;
 const string = @import("string.zig");
@@ -238,13 +240,25 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 .deopt_mode = 2,
                 .inline_effects = 0,
                 .exit_snapshots = &.{
-                    .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .flags = 0 },
-                    .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
+                    .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .frames_begin = 0, .frames_len = 0, .flags = 0 },
+                    .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .frames_begin = std.math.maxInt(u32), .frames_len = 255, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
                 },
                 .exit_snapshot_slots = &.{
                     .{ .slot = 0, .ref = 3 },
                     .{ .slot = 65535, .ref = 65535 },
                 },
+                // Wire v10: the field widths of a frame record.
+                .exit_frames = &.{.{
+                    .proto_id = std.math.maxInt(u32),
+                    .base_off = std.math.maxInt(u32) - 1,
+                    .caller_pc = std.math.maxInt(u32) - 2,
+                    .closure = 65535,
+                    .ret_dest = 65534,
+                    .ret_count = 65533,
+                    .protect = 255,
+                    .cont = 254,
+                    .phase = 253,
+                }},
                 .exit_snap_by_ord = &.{ 0, 1, 2, std.math.maxInt(u32) },
             },
             .{
@@ -260,8 +274,9 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 // with the fact set.
                 .deopt_mode = 2,
                 .inline_effects = 1,
-                .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .flags = 0 }},
+                .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .frames_begin = 0, .frames_len = 0, .flags = 0 }},
                 .exit_snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
+                .exit_frames = &.{},
                 .exit_snap_by_ord = &.{},
             },
         },
@@ -303,6 +318,9 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(ser.snap_flag_coherent | ser.snap_flag_post, t0.exit_snapshots[1].flags);
     try testing.expectEqual(@as(u16, 65535), t0.exit_snapshot_slots[1].ref);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 2, std.math.maxInt(u32) }, t0.exit_snap_by_ord);
+    // Wire v10: so do the frame records, at their fields' full widths.
+    try testing.expectEqualDeep(file.traces[0].exit_snapshots, t0.exit_snapshots);
+    try testing.expectEqualDeep(file.traces[0].exit_frames, t0.exit_frames);
 
     const t1 = got.traces[1];
     try testing.expectEqual(@as(u8, 0), t1.peeled);
@@ -313,6 +331,60 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(u8, 1), t1.inline_effects);
     try testing.expectEqual(@as(u32, 12345), t1.exit_snapshots[0].resume_pc);
     try testing.expectEqual(@as(usize, 1), t1.exit_snapshot_slots.len);
+}
+
+test "inlined frame stacks round-trip from a trace's own records (doc 89 §6.18, wire v10)" {
+    const gpa = testing.allocator;
+    var bcode = [_]bytecode.Instr{bytecode.Instr.op0(.halt)};
+    var proto = bytecode.Proto{ .code = &bcode, .name = "frames", .id = 618 };
+    // Built as the recorder builds them: an anchor-frame record, then two
+    // records inside a protected call and a metamethod handler, which share
+    // one stack, then one in an xpcall alone.
+    const stack = [_]trace_snapshot.FrameRecord{
+        .{ .proto_id = 7, .base_off = 10, .caller_pc = 4, .closure = 2, .ret_dest = 3, .ret_count = 1, .protect = .pcall },
+        .{ .proto_id = 70_000, .base_off = 70_001, .caller_pc = 70_002, .closure = 5, .ret_dest = 6, .ret_count = 8, .cont = .finish_op, .phase = 1 },
+    };
+    const other = [_]trace_snapshot.FrameRecord{
+        .{ .proto_id = 9, .base_off = 11, .caller_pc = 12, .closure = 13, .ret_dest = 14, .ret_count = 15, .protect = .xpcall },
+    };
+    var b = trace_snapshot.Builder.init(gpa, .{});
+    defer b.deinit();
+    _ = try b.addFramed(1, 4, &.{.{ .slot = 0, .ref = 1 }}, false, &.{});
+    _ = try b.addFramed(2, 5, &.{.{ .slot = 12, .ref = 3 }}, false, &stack);
+    _ = try b.addFramed(3, 5, &.{.{ .slot = 12, .ref = 4 }}, true, &stack);
+    _ = try b.addFramed(4, 6, &.{}, false, &other);
+    const owned = try b.finalize(gpa);
+    defer owned.deinit(gpa);
+
+    const code: TraceCode = .{
+        .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id },
+        .instrs = &.{},
+        .consts = &.{},
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .deopt_mode = .committed,
+        .exit_snapshots = owned.snapshots,
+        .exit_snapshot_slots = owned.snapshot_slots,
+        .exit_frames = owned.frames,
+    };
+    const bytes = try encodeFile(gpa, &.{.{ .id = 1, .code = &code }});
+    defer gpa.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const file = try schema.TraceFile.decode(arena.allocator(), bytes);
+    const dec = file.traces[0];
+
+    try testing.expectEqualDeep(@as([]const schema.SnapFrame, &.{
+        .{ .proto_id = 7, .base_off = 10, .caller_pc = 4, .closure = 2, .ret_dest = 3, .ret_count = 1, .protect = 1, .cont = 0, .phase = 0 },
+        .{ .proto_id = 70_000, .base_off = 70_001, .caller_pc = 70_002, .closure = 5, .ret_dest = 6, .ret_count = 8, .protect = 0, .cont = 1, .phase = 1 },
+        .{ .proto_id = 9, .base_off = 11, .caller_pc = 12, .closure = 13, .ret_dest = 14, .ret_count = 15, .protect = 2, .cont = 0, .phase = 0 },
+    }), dec.exit_frames);
+    try testing.expectEqualDeep(@as([]const schema.SnapRecord, &.{
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 4, .frames_begin = 0, .frames_len = 0, .flags = 0 },
+        .{ .resume_pc = 2, .slots_begin = 1, .slots_len = 1, .register_count = 5, .frames_begin = 0, .frames_len = 2, .flags = 0 },
+        .{ .resume_pc = 3, .slots_begin = 2, .slots_len = 1, .register_count = 5, .frames_begin = 0, .frames_len = 2, .flags = ser.snap_flag_post },
+        .{ .resume_pc = 4, .slots_begin = 3, .slots_len = 0, .register_count = 6, .frames_begin = 2, .frames_len = 1, .flags = 0 },
+    }), dec.exit_snapshots);
 }
 
 test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
@@ -500,7 +572,7 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     try testing.expectEqual(@as(u8, 0), @intFromEnum(DeoptMode.entry_replay));
     try testing.expectEqual(@as(u8, 2), @intFromEnum(DeoptMode.committed));
     try testing.expectEqual(@as(usize, 2), @typeInfo(DeoptMode).@"enum".field_names.len);
-    try testing.expectEqual(@as(u32, 9), format_version);
+    try testing.expectEqual(@as(u32, 10), format_version);
 
     const ObsType = trace_ir.ObsType;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(ObsType.unknown));

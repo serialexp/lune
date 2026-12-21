@@ -9,6 +9,16 @@ const layout = @import("nativegen_layout.zig");
 const artifact = @import("nativegen_artifact.zig");
 const restore = @import("nativegen_restore.zig");
 
+const nativegen = @import("nativegen.zig");
+const ngalloc = @import("nativegen_alloc.zig");
+const util = @import("nativegen_testutil.zig");
+const trace_exec = @import("trace_exec.zig");
+const trace_snapshot = @import("trace_snapshot.zig");
+const bytecode = @import("bytecode.zig");
+const function = @import("function.zig");
+
+const Trace = @import("trace_code.zig").TraceCode;
+const I = @import("trace_ir.zig").IrInstr;
 const Value = value.Value;
 const NativeResult = artifact.NativeResult;
 const ExitRestoreDesc = artifact.ExitRestoreDesc;
@@ -216,6 +226,231 @@ test "restoreExit applies a cell store before its rows, tag and payload only" {
     try testing.expect(cell.isInt());
     try testing.expectEqual(@as(i64, 42), cell.asInt());
     try testing.expectEqual(@as(u64, 42), payloads[1]);
+}
+
+test "doc 89 D3a: restoreExit reads the frame closures before a parallel move or a row overwrites their slots" {
+    // Slot 0 holds one closure and is swapped with slot 1; slot 3 holds
+    // another and an ordinary row overwrites it. Two more closures' sources
+    // are a register and a constant.
+    var tags = [_]u8{ layout.TAG_HEAP, layout.TAG_INT, layout.TAG_NIL, layout.TAG_HEAP };
+    var payloads = [_]u64{ 0x1000, 22, 0, 0x3000 };
+    var regs = zeroRegs();
+    regs.r12 = 0x2000;
+    var konst = [_]u64{0x4000};
+    var rows = [_]RestoreRow{
+        .{ .slot = 0, .src = .{ .place = .copy, .aux = 1 } },
+        .{ .slot = 1, .src = .{ .place = .copy, .aux = 0 } },
+        .{ .slot = 3, .src = .{ .place = .konst, .tag = layout.TAG_INT, .aux = 0 } },
+    };
+    var stores = [_]RestoreStore{.{ .op = .slab_moves, .srcs = .{
+        .{ .place = .konst, .aux = 0 },
+        .{ .place = .konst, .aux = 2 },
+        .{ .place = .konst, .aux = 0 },
+        .{ .place = .konst, .aux = 0 },
+    } }};
+    var store_refs = [_]u32{0};
+    var closures = [_]artifact.RestoreSrc{
+        .{ .place = .konst, .tag = layout.TAG_HEAP, .aux = 0 }, // another exit's
+        .{ .place = .copy, .aux = 0 },
+        .{ .place = .payload, .tag = layout.TAG_HEAP, .aux = 3 },
+        .{ .place = .reg, .tag = layout.TAG_HEAP, .aux = 12 },
+    };
+    var exits = [_]RestoreExit{
+        .{ .exit_instr = 2, .snap = 1, .rows_begin = 0, .rows_len = 0, .stores_begin = 0, .stores_len = 0, .closures_begin = 0, .closures_len = 1 },
+        .{ .exit_instr = 4, .snap = 2, .rows_begin = 2, .rows_len = 1, .stores_begin = 0, .stores_len = 1, .closures_begin = 1, .closures_len = 3 },
+    };
+    var fired = [_]u64{ 0, 0 };
+    var scratch_tags: [2]u8 = undefined;
+    var scratch_payloads: [2]u64 = undefined;
+    const desc: ExitRestoreDesc = .{ .exits = &exits, .rows = &rows, .store_refs = &store_refs, .stores = &stores, .closures = &closures, .konst = &konst, .fired = &fired, .scratch_tags = &scratch_tags, .scratch_payloads = &scratch_payloads };
+    const spill = [_]u64{0};
+
+    var result = std.mem.zeroes(NativeResult);
+    result.exit_instr = 4;
+    restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
+    for ([_]u64{ 0x1000, 0x3000, 0x2000 }, result.exit_closures) |want, got| {
+        try testing.expectEqual(want, got);
+    }
+    try testing.expectEqualSlices(u8, &.{ layout.TAG_INT, layout.TAG_HEAP, layout.TAG_NIL, layout.TAG_INT }, &tags);
+    try testing.expectEqualSlices(u64, &.{ 22, 0x1000, 0, 0x4000 }, &payloads);
+
+    // A shallower record writes only its own prefix.
+    result = std.mem.zeroes(NativeResult);
+    result.exit_instr = 2;
+    restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
+    try testing.expectEqual(@as(u64, 0x4000), result.exit_closures[0]);
+    try testing.expect(result.exit_closures[1] == 0 and result.exit_closures[2] == 0);
+}
+
+test "doc 89 D3a: a native frame exit hands back its closures and restores past the anchor window" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var callee = bytecode.Proto{ .code = &.{}, .name = "callee", .id = 7 };
+    const outer = try function.Closure.create(gpa, &callee, 0);
+    defer outer.destroy(gpa);
+    const inner = try function.Closure.create(gpa, &callee, 0);
+    defer inner.destroy(gpa);
+
+    var code = [_]bytecode.Instr{ .{ .op = .jmp }, .{ .op = .jmp } };
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 4, .name = "anchor" };
+    // The anchor window is slots 0..4. The entry inputs, slots 4 and 5, sit
+    // where the first callee window starts.
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 4, .ord = 1 }, // 0: the outer frame's closure
+        .{ .op = .guard_func, .a = 0, .aux = 7, .ord = 1 }, // 1
+        .{ .op = .slot_load, .aux = 0, .ord = 1 }, // 2: the inner frame's closure
+        .{ .op = .guard_func, .a = 2, .aux = 7, .ord = 1 }, // 3
+        .{ .op = .slot_load, .aux = 5, .ord = 1 }, // 4: an int input
+        .{ .op = .guard_int, .a = 4, .ord = 1 }, // 5
+        .{ .op = .slot_load, .aux = 2, .ord = 1 }, // 6: x
+        .{ .op = .guard_float, .a = 6, .ord = 1 }, // 7
+        .{ .op = .slot_load, .aux = 3, .ord = 1 }, // 8: acc
+        .{ .op = .guard_int, .a = 8, .ord = 1 }, // 9
+        .{ .op = .ffloor, .a = 6, .ord = 2, .snap = 1 }, // 10
+        .{ .op = .phi, .b = 10, .aux = 3, .ord = 2 }, // 11: acc = floor(x)
+        .{ .op = .loop, .ord = 2 }, // 12
+    };
+    // The callee window swaps the two inputs, so each row overwrites a slot
+    // another source reads: the int's row takes the outer closure's slot.
+    // Slot 9 is the last of the innermost window (7 + 3).
+    var slots = [_]trace_snapshot.SnapshotSlot{
+        .{ .slot = 4, .ref = 4 },
+        .{ .slot = 5, .ref = 0 },
+        .{ .slot = 9, .ref = 6 },
+    };
+    var frames = [_]trace_snapshot.FrameRecord{
+        .{ .proto_id = 7, .proto = &callee, .base_off = 4, .caller_pc = 1, .closure = 0, .ret_dest = 0, .ret_count = 1 },
+        .{ .proto_id = 7, .proto = &callee, .base_off = 7, .caller_pc = 1, .closure = 2, .ret_dest = 0, .ret_count = 1 },
+    };
+    var snaps = [_]trace_snapshot.Snapshot{.{ .resume_pc = 1, .slots_begin = 0, .slots_len = slots.len, .register_count = 3, .frames_len = 2 }};
+    var t = Trace{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+    t.deopt_mode = .committed;
+    t.exit_snapshots = &snaps;
+    t.exit_snapshot_slots = &slots;
+    t.exit_frames = &frames;
+
+    // 1e300 has no int floor, so the `ffloor` exits on the first pass.
+    const init = [_]Value{
+        Value.heap(&inner.header), Value.int(1), Value.float(1e300), Value.int(3),
+        Value.heap(&outer.header), Value.int(55), Value.int(6), Value.int(7),
+        Value.int(8), Value.int(9), Value.int(10), Value.int(11),
+    };
+    try util.expectMatch(&t, &init);
+
+    var arena = nativegen.McodeArena.init(gpa);
+    defer arena.deinit();
+    var ct = nativegen.compileInto(gpa, &arena, &t, 0, null, null) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    var regs = init;
+    const r = try util.runNative(ct, &regs);
+    try testing.expectEqual(trace_exec.ExitReason.committed, r.exit_reason);
+    try testing.expectEqual(@as(u32, 1), r.snapshot_id);
+    try testing.expect(r.exit_closures[0] == @intFromPtr(&outer.header));
+    try testing.expect(r.exit_closures[1] == @intFromPtr(&inner.header));
+    try testing.expectEqual(@as(i64, 55), regs[4].asInt());
+    try testing.expect(regs[5].asHeap() == &outer.header);
+    try testing.expectEqual(@as(f64, 1e300), regs[9].asFloat());
+    // What the record does not name stands, inside the extent and past it.
+    for ([_]usize{ 0, 1, 2, 3, 6, 7, 8, 10, 11 }) |i|
+        try testing.expectEqual(init[i].payload.bits, regs[i].payload.bits);
+}
+
+/// `t = i + 1; u = t + 1; if not (u < limit) then exit; i = u`, whose exit
+/// (%8) restores record 1. Nothing after %6 reads t (%5).
+fn transientTrace(instrs: *[11]I, consts: *[1]Value, proto: *const bytecode.Proto) Trace {
+    consts.* = .{Value.int(1)};
+    instrs.* = .{
+        .{ .op = .slot_load, .aux = 0, .ord = 1 }, // 0: i
+        .{ .op = .slot_load, .aux = 1, .ord = 1 }, // 1: limit
+        .{ .op = .guard_int, .a = 0, .ord = 1 }, // 2
+        .{ .op = .guard_int, .a = 1, .ord = 1 }, // 3
+        .{ .op = .konst, .aux = 0, .ord = 1 }, // 4
+        .{ .op = .add, .a = 0, .b = 4, .ord = 1 }, // 5: t
+        .{ .op = .add, .a = 5, .b = 4, .ord = 1 }, // 6: u
+        .{ .op = .lt, .a = 6, .b = 1, .ord = 2 }, // 7
+        .{ .op = .guard_true, .a = 7, .ord = 2, .snap = 1 }, // 8
+        .{ .op = .phi, .b = 6, .aux = 0, .ord = 2 }, // 9
+        .{ .op = .loop, .ord = 2 }, // 10
+    };
+    return .{ .anchor = .{ .proto = proto, .pc = 0, .proto_id = proto.id }, .instrs = instrs, .consts = consts, .entry_slots = &.{}, .entry_guards = &.{}, .deopt_mode = .committed };
+}
+
+test "doc 89 D3a: a frame closure is live to its exit, and one no source can name is unrestorable" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var code = [_]bytecode.Instr{bytecode.Instr.op0(.halt)};
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 5, .name = "live" };
+    var instrs: [11]I = undefined;
+    var consts: [1]Value = undefined;
+    var t = transientTrace(&instrs, &consts, &proto);
+    var slots = [_]trace_snapshot.SnapshotSlot{.{ .slot = 4, .ref = 6 }};
+    var frames = [_]trace_snapshot.FrameRecord{.{ .proto_id = 0, .proto = &proto, .base_off = 5, .caller_pc = 0, .closure = 5, .ret_dest = 0, .ret_count = 1 }};
+    var snaps = [_]trace_snapshot.Snapshot{.{ .resume_pc = 0, .slots_begin = 0, .slots_len = 1, .register_count = 5 }};
+    t.exit_snapshots = &snaps;
+    t.exit_snapshot_slots = &slots;
+    t.exit_frames = &frames;
+
+    var kinds: [11]nativegen.Kind = undefined;
+    var slot_of: [11]i32 = undefined;
+    try testing.expect(nativegen.proveKinds(gpa, &t, &kinds, &slot_of));
+    {
+        var alloc = nativegen.analyze(gpa, &t, &kinds, &slot_of) orelse return error.AnalyzeBailed;
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(u32, 6), alloc.last_use[5]);
+        const d = (try restore.build(gpa, &t, &kinds, &alloc)) orelse return error.NoRestoreEntry;
+        defer d.destroy(gpa);
+        try testing.expectEqual(@as(u32, 0), d.find(8).?.closures_len);
+        // Slot 5 is past the anchor window, and this record has no frame.
+        slots[0].slot = 5;
+        try testing.expectError(error.Unrestorable, restore.build(gpa, &t, &kinds, &alloc));
+        slots[0].slot = 4;
+    }
+    snaps[0].frames_len = 1;
+    {
+        var alloc = nativegen.analyze(gpa, &t, &kinds, &slot_of) orelse return error.AnalyzeBailed;
+        defer alloc.deinit(gpa);
+        try testing.expectEqual(@as(u32, 8), alloc.last_use[5]);
+        // Held, but an int is no closure.
+        try testing.expectError(error.Unrestorable, restore.build(gpa, &t, &kinds, &alloc));
+    }
+
+    // Nor does a frame exit get an adapter (§6.18 D6).
+    var arena = nativegen.McodeArena.init(gpa);
+    defer arena.deinit();
+    const map: artifact.ExitLocMap = .{ .built = true };
+    const target: usize = 0;
+    const adapter = @import("nativegen_adapter.zig");
+    switch (try adapter.build(gpa, &arena, &t, 0, &map, 8, &target, null)) {
+        .refused => |r| try testing.expectEqual(adapter.Refusal.no_stub, r.why),
+        .adapter => |ad| {
+            var owned = ad;
+            owned.deinit();
+            return error.AdapterForFrameExit;
+        },
+    }
+}
+
+test "doc 89 §6.18: a carried home row is live by the suspended anchor frame's own pc" {
+    var code = [_]bytecode.Instr{ bytecode.Instr.op0(.halt), bytecode.Instr.op0(.halt), bytecode.Instr.op0(.halt) };
+    // Registers 0 and 1 are live only at pc 1.
+    const live = [_]u64{ 0, 0b11, 0 };
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 2, .name = "anchor", .reg_live = .{ .words = 1, .bits = &live }, .maskable = true };
+    var frames = [_]trace_snapshot.FrameRecord{
+        .{ .proto_id = 0, .proto = &proto, .base_off = 2, .caller_pc = 1, .closure = 0, .ret_dest = 1, .ret_count = 1 },
+        .{ .proto_id = 0, .proto = &proto, .base_off = 2, .caller_pc = 2, .closure = 0, .ret_dest = 1, .ret_count = 1 },
+    };
+    var snaps = [_]trace_snapshot.Snapshot{
+        .{ .resume_pc = 2, .slots_begin = 0, .slots_len = 0, .register_count = 2, .frames_begin = 0, .frames_len = 1 },
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 0, .register_count = 2, .frames_begin = 1, .frames_len = 1 },
+        .{ .resume_pc = 2, .slots_begin = 0, .slots_len = 0, .register_count = 2 },
+    };
+    const t = Trace{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .instrs = &.{}, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .exit_snapshots = &snaps, .exit_frames = &frames };
+    try testing.expect(ngalloc.carriedHomeRow(&t, 1, 0, 0));
+    // From the call base up a suspended caller's registers are the callee's.
+    try testing.expect(!ngalloc.carriedHomeRow(&t, 1, 1, 0));
+    // The innermost frame's pc says nothing about the anchor's registers.
+    try testing.expect(!ngalloc.carriedHomeRow(&t, 2, 0, 0));
+    try testing.expect(!ngalloc.carriedHomeRow(&t, 3, 0, 0));
 }
 
 test "ExitRestoreDesc.find is a binary search over exit_instr" {

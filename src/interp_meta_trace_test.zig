@@ -815,7 +815,8 @@ test "doc 77 §6.6: a method over an earlier activation's closed cell fails the 
         \\local r2 = run(o, 7, false)
         \\local r3 = run(o, 4, true)
         \\print(r1, r2, r3)
-    , "2505\t3000\t4505\n", .{ .inspect = expectSlotAliasThenUvload });
+    // Re-recording the failed guard at the anchor requires entry replay.
+    , "2505\t3000\t4505\n", .{ .committed_exits = false, .inspect = expectSlotAliasThenUvload });
 }
 
 test "doc 77 §6.6: a proxy whose __index and __newindex functions close over the loop's locals" {

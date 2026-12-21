@@ -370,7 +370,35 @@ pub const ExitSideTerminal = struct { trace: *Trace, exit: u32, done: usize };
 
 /// Doc 89 §6.15 item 4: a committed exit that ended a chain or ledger, its
 /// record restored, after `completed` whole laps of `trace`.
-pub const CommittedTerminal = struct { trace: *Trace, exit: u32, completed: usize };
+pub const CommittedTerminal = struct {
+    trace: *Trace,
+    exit: u32,
+    completed: usize,
+
+    /// Doc 89 §6.18 D3b: whether the restored record has frame motion, so
+    /// `resume_pc` is a pc of its innermost frame's proto and the dispatcher
+    /// must push its frames (`Vm.pushExitFrames`) before anything reads it.
+    /// Read from the record rather than carried, so the two cannot disagree.
+    pub inline fn framed(self: CommittedTerminal) bool {
+        const code = &self.trace.code;
+        return code.exit_snapshots[code.instrs[self.exit].snap - 1].frames_len != 0;
+    }
+};
+
+/// Doc 89 §6.18 D3: the closures of a restored record's inlined frames, on
+/// their way from the run that restored it to `Vm.pushExitFrames`. A chain
+/// or ledger walk hands up only the exit (`CommittedTerminal`), so the run's
+/// closures wait here instead of widening `ChainResult`, which LLVM would
+/// then copy through `memcpy` on every return. NOT a GC root: nothing may
+/// allocate on the GC heap between the restore and the push.
+pub const StagedExitFrames = struct {
+    /// The first `frames_len` of the restored record's entries are valid.
+    closures: trace_exec.ExitClosures = undefined,
+    /// Safe builds: the record they belong to, and the heap's allocation
+    /// count at the restore, which the push checks has not moved.
+    snapshot_id: u32 = 0,
+    next_obj_id: u32 = 0,
+};
 
 /// Doc 89 §6.15 item 4: which consumer of a `.committed` firing ran the
 /// exit-side resume action (`Vm.resumeCommitted`). Diagnostics only.
@@ -1698,6 +1726,10 @@ pub const TraceState = struct {
     /// ended a fused span (an armed link entered the committed root, and
     /// `replayLedger` consumed its terminal row). No tiering path reads it.
     committed_exits_fused: u64 = 0,
+    /// Doc 89 §6.18: committed exits whose record had inlined frames, and the
+    /// frames `Vm.pushExitFrames` pushed for them. No tiering path reads them.
+    frame_restore_exits: u64 = 0,
+    frame_restore_frames: u64 = 0,
     /// Doc 63 §5.9 diagnostic: traces retired because a `guard_native` exit
     /// found its native over the disturb threshold. No tiering path reads it.
     host_blacklists: u64 = 0,
@@ -2106,6 +2138,9 @@ pub const TraceState = struct {
     /// `trace_exec.LEDGER_CAP`, the native append's own bound, so a full span always
     /// fits. Not a GC root (holds decoded scalars, no `Value`s).
     ledger_scratch: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined,
+    /// Doc 89 §6.18 D3: the frame closures of the last committed exit a run
+    /// restored (`stageExitFrames`), read only by `Vm.pushExitFrames`.
+    exit_frames: StagedExitFrames = .{},
     /// Last guard-failure instruction index, written by the dispatch loop when a
     /// trace side-exits with zero iterations. Used for per-guard PC recording
     /// (exit-PC-aware chaining). `maxInt(u32)` means no guard failed (clean exit
@@ -3789,6 +3824,8 @@ pub const TraceState = struct {
     pub const consumeGlueCommittedRow = trace_chain_mod.consumeGlueCommittedRow;
     pub const consumeGlueExitSideRow = trace_chain_mod.consumeGlueExitSideRow;
     pub const consumeCommittedExit = trace_chain_mod.consumeCommittedExit;
+    pub const stageExitFrames = trace_chain_mod.stageExitFrames;
+    pub const stageExitClosures = trace_chain_mod.stageExitClosures;
     pub const notePeeledFirstSteadyExit = trace_chain_mod.notePeeledFirstSteadyExit;
     pub const replayLedgerSuffix = trace_chain_mod.replayLedgerSuffix;
     pub const replayLedgerFrom = trace_chain_mod.replayLedgerFrom;
@@ -5669,7 +5706,16 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
         if (ins.snap != 0) switch (t.code.deopt_mode) {
             .committed => {
                 const rec = t.code.exit_snapshots[ins.snap - 1];
-                try w.print("  commit %{d:0>3} @pc{d}{s}{s}:", .{ i, rec.resume_pc, if (rec.post) "+" else "", if (rec.coherent) " coherent" else "" });
+                try w.print("  commit %{d:0>3} @pc{d}{s}{s}", .{ i, rec.resume_pc, if (rec.post) "+" else "", if (rec.coherent) " coherent" else "" });
+                // Doc 89 §6.18: the frames the exit pushes, outermost first.
+                // The resume pc is then the innermost one's.
+                for (t.code.exit_frames[rec.frames_begin..][0..rec.frames_len]) |f| {
+                    try w.print(" [p{d} +{d} fn=%{d:0>3} caller@pc{d}", .{ f.proto_id, f.base_off, f.closure, f.caller_pc });
+                    if (f.protect != .none) try w.print(" {s}", .{@tagName(f.protect)});
+                    if (f.cont != .none) try w.print(" {s}/{d}", .{ @tagName(f.cont), f.phase });
+                    try w.writeAll("]");
+                }
+                try w.writeAll(":");
                 try writeSnapSlots(w, t.code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
             },
             .entry_replay => unreachable, // finalize clears `snap` on these
@@ -5779,7 +5825,12 @@ fn writeHotCommittedExits(w: *io.Writer, ts: *const TraceState) io.Writer.Error!
         try w.print("    hot committed exit:   t={d} anchor pc={d} ei={d} -> pc {d}{s} fired={d}; at P:", .{
             h.t.id, trace_code.entryPc(h.t.code.anchor.pc), h.ei, rec.resume_pc, if (rec.post) "+" else "", h.fired,
         });
-        if (ts.findTrace(proto, rec.resume_pc)) |at| {
+        if (rec.frames_len != 0) {
+            // Doc 89 §6.18 D6: `P` is a pc of the innermost frame's proto,
+            // and nothing is anchored there on the exit's behalf yet.
+            const leaf = h.t.code.exit_frames[rec.frames_begin + rec.frames_len - 1];
+            try w.print(" in inlined p{d} (depth {d})", .{ leaf.proto_id, rec.frames_len });
+        } else if (ts.findTrace(proto, rec.resume_pc)) |at| {
             try w.print(" loop t={d} ({s})", .{ at.id, @tagName(at.code.deopt_mode) });
         } else if (ts.findTrace(proto, trace_code.contAnchorPc(rec.resume_pc))) |at| {
             try w.print(" cont t={d} ({s})", .{ at.id, @tagName(at.code.deopt_mode) });
@@ -6032,6 +6083,8 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
                 },
                 else => {},
             };
+            // Doc 89 §6.18: the VM funnel's work (`Vm.pushExitFrames`).
+            try w.print("    frame restores:       exits={d} frames={d}\n", .{ ts.frame_restore_exits, ts.frame_restore_frames });
             try w.print("    committed native:     pages={d} restores={d} desc bytes={d}\n", .{ pages, restores, desc_bytes });
             try writeHotCommittedExits(w, ts);
         }

@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const trace_ir = @import("trace_ir.zig");
+const bytecode = @import("bytecode.zig");
 
 pub const Ref = trace_ir.Ref;
 pub const SnapIdx = trace_ir.SnapIdx;
@@ -54,6 +55,24 @@ pub const SnapIdx = trace_ir.SnapIdx;
 /// 1 was doc 45's `precise` mode, retired at wire v9 and not reused.
 pub const DeoptMode = enum(u8) { entry_replay = 0, committed = 2 };
 
+/// Tier-0 push image at an inlined bytecode boundary (doc 89 §6.18).
+/// Serialize only stable proto ids and IR refs. The borrowed proto lives
+/// with the chunk, like the anchor, and is used for liveness, never identity.
+pub const FrameRecord = struct {
+    proto_id: u32,
+    proto: ?*const bytecode.Proto = null,
+    base_off: u32,
+    caller_pc: u32,
+    closure: Ref,
+    ret_dest: u16,
+    ret_count: u16,
+    protect: enum(u8) { none, pcall, xpcall } = .none,
+    cont: enum(u8) { none, finish_op } = .none,
+    phase: u1 = 0,
+};
+
+pub const max_frames = @import("trace_types.zig").MAX_INLINE_DEPTH;
+
 /// One exit record. Two PCs may SHARE a slot vector while remaining distinct
 /// records.
 pub const Snapshot = struct {
@@ -65,8 +84,10 @@ pub const Snapshot = struct {
     /// Vector length. u32 deliberately (Opus r5): the per-candidate slot
     /// budget is 65536, which overflows u16.
     slots_len: u32,
-    /// The anchor window width this vector covers (`proto.num_registers`).
+    /// Innermost window width. Slots remain relative to the anchor.
     register_count: u16,
+    frames_begin: u32 = 0,
+    frames_len: u8 = 0,
     /// Doc 63 §5.2: the slab already holds the state to resume with, so the
     /// record has no vector (`slots_len == 0`) and executors write nothing.
     /// `register_count` is still the window width.
@@ -77,7 +98,39 @@ pub const Snapshot = struct {
     /// False for a boundary record, which re-executes its bytecode. A host
     /// call's `C_B+1` (coherent, resuming past the call) has it set.
     post: bool = false,
+
+    /// A fixed-width frame ends at base + nreg. Derive this rather than
+    /// storing a second, potentially inconsistent, bound in each record.
+    pub fn slabExtent(self: Snapshot, frames: []const FrameRecord) u32 {
+        if (self.frames_len == 0) return self.register_count;
+        return frames[self.frames_begin + self.frames_len - 1].base_off + self.register_count;
+    }
 };
+
+/// Collector-equivalent liveness for an anchor-relative slot. A protected
+/// call keeps its prefix even above the suspended caller's mask. A shifted
+/// __call argument can land in the gap between two windows.
+pub fn recordSlotLive(anchor: *const bytecode.Proto, stack: []const FrameRecord, pc: u32, slot: u16) bool {
+    var proto = anchor;
+    var base: u32 = 0;
+    for (stack) |child| {
+        if (slot < child.base_off) {
+            const local: u16 = @intCast(slot - base);
+            if (!proto.maskable or local >= proto.num_registers) return true;
+            if (child.cont == .none) {
+                const a = child.ret_dest - @as(u16, @intFromBool(child.protect != .none));
+                if (local >= a) return child.protect != .none;
+            }
+            return proto.reg_live.liveIn(child.caller_pc, local);
+        }
+        base = child.base_off;
+        proto = child.proto.?;
+    }
+    if (!proto.maskable) return true;
+    if (pc >= proto.code.len) return false;
+    const local: u16 = @intCast(slot - base);
+    return local >= proto.num_registers or proto.reg_live.liveIn(pc, local);
+}
 
 /// One captured register: physical `slot` (activation-relative) → the IR ref
 /// holding its value at the snapshot boundary.
@@ -94,6 +147,8 @@ pub const Budget = struct {
     max_records: u32 = 2000,
     /// Flat `SnapshotSlot` entries per candidate, including scratch.
     max_slots: u32 = 65536,
+    /// Maximum inline depth a record may capture.
+    max_depth: u8 = max_frames,
 };
 
 fn slotVecEql(a: []const SnapshotSlot, b: []const SnapshotSlot) bool {
@@ -115,6 +170,7 @@ pub const Error = error{
 pub const Builder = struct {
     gpa: std.mem.Allocator,
     budget: Budget,
+    frames: std.ArrayListUnmanaged(FrameRecord) = .empty,
     records: std.ArrayListUnmanaged(Snapshot) = .empty,
     slots: std.ArrayListUnmanaged(SnapshotSlot) = .empty,
     /// One entry per vector copied into `slots`: its (begin, len).
@@ -126,6 +182,7 @@ pub const Builder = struct {
     }
 
     pub fn deinit(self: *Builder) void {
+        self.frames.deinit(self.gpa);
         self.records.deinit(self.gpa);
         self.slots.deinit(self.gpa);
         self.vectors.deinit(self.gpa);
@@ -134,6 +191,7 @@ pub const Builder = struct {
     /// Drop all accumulated state, keeping capacity (the "reusable lists" of
     /// D2 — a discarded candidate costs no reallocation on the next one).
     pub fn reset(self: *Builder) void {
+        self.frames.clearRetainingCapacity();
         self.records.clearRetainingCapacity();
         self.slots.clearRetainingCapacity();
         self.vectors.clearRetainingCapacity();
@@ -192,6 +250,31 @@ pub const Builder = struct {
         return @intCast(self.records.items.len); // one-based
     }
 
+    /// Depth is bounded independently of the number of guest calls. Share
+    /// consecutive equal stacks, even when the slot vector changed.
+    pub fn addFramed(self: *Builder, pc: u32, nreg: u16, vec: []const SnapshotSlot, post: bool, stack: []const FrameRecord) Error!SnapIdx {
+        if (stack.len > max_frames or stack.len > self.budget.max_depth) return error.SnapshotLimit;
+        const si = try self.addSparseExt(pc, nreg, vec, post);
+        if (stack.len == 0) return si;
+        const rec = &self.records.items[si - 1];
+        rec.frames_len = @intCast(stack.len);
+        if (si > 1) {
+            const prev = self.records.items[si - 2];
+            if (prev.frames_len == stack.len) {
+                const last = self.frames.items[prev.frames_begin..][0..stack.len];
+                for (stack, last) |a, b| {
+                    if (!std.meta.eql(a, b)) break;
+                } else {
+                    rec.frames_begin = prev.frames_begin;
+                    return si;
+                }
+            }
+        }
+        rec.frames_begin = @intCast(self.frames.items.len);
+        try self.frames.appendSlice(self.gpa, stack);
+        return si;
+    }
+
     /// Doc 89 §6.6: append a record that shares record `si`'s vector (one-
     /// based) but resumes at `resume_pc` — a branch exit's not-taken
     /// successor, whose state is its bytecode's boundary state. Costs one
@@ -213,16 +296,27 @@ pub const Builder = struct {
         const snaps = try gpa.dupe(Snapshot, self.records.items);
         errdefer gpa.free(snaps);
         const slots = try gpa.dupe(SnapshotSlot, self.slots.items);
-        return .{ .snapshots = snaps, .snapshot_slots = slots };
+        errdefer gpa.free(slots);
+        return .{ .snapshots = snaps, .snapshot_slots = slots, .frames = try gpa.dupe(FrameRecord, self.frames.items) };
     }
 
     pub const Owned = struct {
         snapshots: []Snapshot,
         snapshot_slots: []SnapshotSlot,
+        frames: []FrameRecord = &.{},
+
+        pub fn definedAt(self: Owned, si: SnapIdx, i: usize) bool {
+            if (!refsDefinedAt(si, i, self.snapshots, self.snapshot_slots)) return false;
+            if (si == 0) return true;
+            const s = self.snapshots[si - 1];
+            for (self.frames[s.frames_begin..][0..s.frames_len]) |f| if (f.closure >= i) return false;
+            return true;
+        }
 
         pub fn deinit(self: Owned, gpa: std.mem.Allocator) void {
             gpa.free(self.snapshots);
             gpa.free(self.snapshot_slots);
+            gpa.free(self.frames);
         }
     };
 };
@@ -241,8 +335,25 @@ pub fn validateSparse(
     snapshot_slots: []const SnapshotSlot,
     code_len: u32,
 ) bool {
+    return validateFramed(snapshots, snapshot_slots, &.{}, code_len);
+}
+
+pub fn validateFramed(snapshots: []const Snapshot, snapshot_slots: []const SnapshotSlot, frames: []const FrameRecord, code_len: u32) bool {
     for (snapshots) |s| {
-        if (s.resume_pc >= code_len) return false;
+        if (s.frames_begin > frames.len or s.frames_len > frames.len - s.frames_begin or s.frames_len > max_frames) return false;
+        var limit = code_len;
+        var base: u32 = 0;
+        for (frames[s.frames_begin..][0..s.frames_len]) |f| {
+            const proto = f.proto orelse return false;
+            if (s.coherent or f.proto_id != proto.id or f.caller_pc >= limit) return false;
+            if (f.base_off <= base or f.base_off +| @as(u32, proto.num_registers) > 65535) return false;
+            if (f.protect != .none and (f.ret_dest == 0 or f.cont != .none)) return false;
+            if (f.cont == .none and (f.phase != 0 or f.caller_pc == 0)) return false;
+            base = f.base_off;
+            limit = @intCast(proto.code.len);
+        }
+        if (s.frames_len != 0 and frames[s.frames_begin + s.frames_len - 1].proto.?.num_registers != s.register_count) return false;
+        if (s.resume_pc >= limit) return false;
         // A coherent record's offset is bounded too: its (empty) vector is
         // sliced like any other.
         if (s.slots_begin > snapshot_slots.len) return false;
@@ -253,7 +364,7 @@ pub fn validateSparse(
         if (snapshot_slots.len - s.slots_begin < s.slots_len) return false;
         const vec = snapshot_slots[s.slots_begin..][0..s.slots_len];
         for (vec, 0..) |slot, k| {
-            if (slot.slot >= s.register_count) return false;
+            if (slot.slot >= s.slabExtent(frames)) return false;
             if (k != 0 and vec[k - 1].slot >= slot.slot) return false;
         }
     }
@@ -275,6 +386,7 @@ pub fn compactKept(
     gpa: std.mem.Allocator,
     snapshots: []const Snapshot,
     snapshot_slots: []const SnapshotSlot,
+    frames: []const FrameRecord,
     keep: []const bool,
     remap: []SnapIdx,
 ) std.mem.Allocator.Error!?Builder.Owned {
@@ -284,6 +396,7 @@ pub fn compactKept(
     for (snapshots, keep) |r, k| {
         if (!k) continue;
         if (r.slots_begin > snapshot_slots.len or snapshot_slots.len - r.slots_begin < r.slots_len) return null;
+        if (r.frames_begin > frames.len or frames.len - r.frames_begin < r.frames_len) return null;
         n_recs += 1;
     }
     if (n_recs == 0) return .{ .snapshots = &.{}, .snapshot_slots = &.{} };
@@ -299,6 +412,21 @@ pub fn compactKept(
         n_slots += r.slots_len;
     }
     @memset(moved, std.math.maxInt(u32));
+    // Frame stacks share independently of slot vectors, including when a
+    // branch refers back across unrelated records. Never copy a stack twice.
+    const frame_map = try gpa.alloc(u32, frames.len);
+    defer gpa.free(frame_map);
+    @memset(frame_map, std.math.maxInt(u32));
+    var n_frames: usize = 0;
+    for (snapshots, keep) |r, k| {
+        if (!k or r.frames_len == 0 or frame_map[r.frames_begin] != std.math.maxInt(u32)) continue;
+        frame_map[r.frames_begin] = 0;
+        n_frames += r.frames_len;
+    }
+    @memset(frame_map, std.math.maxInt(u32));
+    const out_frames = try gpa.alloc(FrameRecord, n_frames);
+    errdefer gpa.free(out_frames);
+    var frame_pos: u32 = 0;
     const out_snaps = try gpa.alloc(Snapshot, n_recs);
     errdefer gpa.free(out_snaps);
     const out_slots = try gpa.alloc(SnapshotSlot, n_slots);
@@ -317,12 +445,21 @@ pub fn compactKept(
             out.slots_begin = pos;
             pos += r.slots_len;
         }
+        if (r.frames_len != 0) {
+            const dest = &frame_map[r.frames_begin];
+            if (dest.* == std.math.maxInt(u32)) {
+                @memcpy(out_frames[frame_pos..][0..r.frames_len], frames[r.frames_begin..][0..r.frames_len]);
+                dest.* = frame_pos;
+                frame_pos += r.frames_len;
+            }
+            out.frames_begin = dest.*;
+        }
         out_snaps[k] = out;
         k += 1;
         remap[old + 1] = @intCast(k);
     }
     std.debug.assert(pos == n_slots);
-    return .{ .snapshots = out_snaps, .snapshot_slots = out_slots };
+    return .{ .snapshots = out_snaps, .snapshot_slots = out_slots, .frames = out_frames };
 }
 
 /// Every ref a snapshot captures must already be defined when the op that
@@ -549,7 +686,7 @@ test "compactKept keeps the marked records in order, shares vectors, fills remap
     var remap: [5]SnapIdx = undefined;
 
     // Drop the FIRST of the shared run: its partners still own the vector.
-    const o = (try compactKept(gpa, &snaps, &slots, &.{ false, true, true, true }, &remap)).?;
+    const o = (try compactKept(gpa, &snaps, &slots, &.{}, &.{ false, true, true, true }, &remap)).?;
     defer o.deinit(gpa);
     try testing.expectEqualSlices(SnapIdx, &.{ 0, 0, 1, 2, 3 }, &remap);
     try testing.expectEqual(@as(usize, 3), o.snapshots.len);
@@ -561,18 +698,18 @@ test "compactKept keeps the marked records in order, shares vectors, fills remap
     try testing.expect(o.snapshots[2].post);
 
     // Keep only records 3 and 4: record 4's vector is copied once, after 3's.
-    const o2 = (try compactKept(gpa, &snaps, &slots, &.{ false, false, true, true }, &remap)).?;
+    const o2 = (try compactKept(gpa, &snaps, &slots, &.{}, &.{ false, false, true, true }, &remap)).?;
     defer o2.deinit(gpa);
     try testing.expectEqual(@as(usize, 3), o2.snapshot_slots.len);
     try testing.expectEqual(@as(u32, 1), o2.snapshots[1].slots_begin);
     try testing.expectEqual(@as(Ref, 7), o2.snapshot_slots[1].ref);
 
     // Nothing kept → empty, no allocation; an out-of-range vector → null.
-    const o3 = (try compactKept(gpa, &snaps, &slots, &.{ false, false, false, false }, &remap)).?;
+    const o3 = (try compactKept(gpa, &snaps, &slots, &.{}, &.{ false, false, false, false }, &remap)).?;
     try testing.expectEqual(@as(usize, 0), o3.snapshots.len);
     const bad = [_]Snapshot{.{ .resume_pc = 4, .slots_begin = 2, .slots_len = 2, .register_count = 8 }};
     var remap1: [2]SnapIdx = undefined;
-    try testing.expect((try compactKept(gpa, &bad, &slots, &.{true}, &remap1)) == null);
+    try testing.expect((try compactKept(gpa, &bad, &slots, &.{}, &.{true}, &remap1)) == null);
 }
 
 test "addShared reuses a record's vector at another resume pc" {
@@ -586,4 +723,25 @@ test "addShared reuses a record's vector at another resume pc" {
     try testing.expectEqual(@as(u32, 9), b.records.items[1].resume_pc);
     try testing.expect(b.records.items[1].post and !b.records.items[0].post);
     try testing.expectError(error.SnapshotLimit, b.addShared(s1, 5, false));
+}
+test "F1 frame stacks share independently of slots and survive compaction" {
+    const a = std.testing.allocator;
+    var b = Builder.init(a, .{});
+    defer b.deinit();
+    var stack = [_]FrameRecord{.{ .proto_id = 7, .closure = 2, .base_off = 10, .caller_pc = 4, .ret_dest = 1, .ret_count = 1 }};
+    _ = try b.addFramed(0, 3, &.{}, false, &stack);
+    stack[0].closure = 5;
+    const si = try b.addFramed(1, 3, &.{}, false, &stack);
+    _ = try b.addFramed(2, 3, &.{.{ .slot = 12, .ref = 4 }}, false, &stack);
+    _ = try b.addShared(si, 3, true);
+    const o = try b.finalize(a);
+    defer o.deinit(a);
+    b.reset();
+    try std.testing.expect(o.frames.len == 2 and b.frames.items.len == 0);
+    var remap: [5]SnapIdx = undefined;
+    const c = (try compactKept(a, o.snapshots, o.snapshot_slots, o.frames, &.{ false, true, true, true }, &remap)).?;
+    defer c.deinit(a);
+    try std.testing.expect(c.frames.len == 1 and c.frames[0].closure == 5);
+    for (c.snapshots) |s| try std.testing.expect(s.frames_begin == 0 and s.slabExtent(c.frames) == 13);
+    try std.testing.expectError(error.SnapshotLimit, b.addFramed(0, 3, &.{}, false, &.{ stack[0], stack[0], stack[0], stack[0] }));
 }

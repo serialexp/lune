@@ -13,6 +13,10 @@
 //! slab exactly as tier-1a's `materializeExitRecord` does, plus the carried
 //! homes tier-1a never needs (its registers ARE the iteration-start state; a
 //! native body keeps carried slots in machine homes):
+//!   0. the closures of the record's inlined frames (doc 89 §6.18 D3a), into
+//!      `NativeResult.exit_closures` for the consumer's frame push. They come
+//!      first because they write nothing in the slab, while a callee window's
+//!      row may overwrite the input slot a closure is read from;
 //!   1. the sunk stores of EARLIER bytecodes (`appliesAtExit`; and of the
 //!      exit's own at a `post` record, doc 89 §6.17 P3), in stream order;
 //!   2. the rows: every carried home the record does not name, then the
@@ -50,6 +54,7 @@ const ngalloc = @import("nativegen_alloc.zig");
 const exitloc = @import("nativegen_exitloc.zig");
 const boundary = @import("nativegen_boundary.zig");
 const mcode = @import("nativegen_mcode.zig");
+const layout = @import("nativegen_layout.zig");
 
 const Trace = trace_code.TraceCode;
 const Kind = artifact.Kind;
@@ -143,6 +148,10 @@ pub fn restoreExit(
     desc.fired[ei] +%= 1;
     result.snapshot_id = e.snap;
     const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
+    // Before every slab write (module doc, step 0).
+    for (desc.closures[e.closures_begin..][0..e.closures_len], result.exit_closures[0..e.closures_len]) |s, *c| {
+        c.* = @intFromPtr(env.rowVal(s).asHeap());
+    }
     for (desc.store_refs[e.stores_begin..][0..e.stores_len]) |si| applyStore(desc.stores[si], env);
     applyRows(e, env);
 }
@@ -164,7 +173,7 @@ pub fn preflushRecord(
     spill: [*]const u64,
 ) callconv(.c) void {
     const e = desc.exits[ei];
-    std.debug.assert(e.stores_len == 0);
+    std.debug.assert(e.stores_len == 0 and e.closures_len == 0);
     applyRows(e, .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill });
 }
 
@@ -218,6 +227,12 @@ const Env = struct {
 
     fn val(self: Env, s: RestoreSrc) Value {
         return .{ .tag = @enumFromInt(s.tag), .payload = .{ .bits = self.word(s) } };
+    }
+
+    /// The value a row's source names, `.copy` included.
+    fn rowVal(self: Env, s: RestoreSrc) Value {
+        if (s.place != .copy) return self.val(s);
+        return .{ .tag = @enumFromInt(self.tags[s.aux]), .payload = .{ .bits = self.payloads[s.aux] } };
     }
 };
 
@@ -314,6 +329,7 @@ const Builder = struct {
     rows: std.ArrayListUnmanaged(RestoreRow) = .empty,
     store_refs: std.ArrayListUnmanaged(u32) = .empty,
     stores: std.ArrayListUnmanaged(RestoreStore) = .empty,
+    closures: std.ArrayListUnmanaged(RestoreSrc) = .empty,
     konst: std.ArrayListUnmanaged(u64) = .empty,
 
     /// The carried homes an exit may write (`ngalloc.carriedHomeRow` picks
@@ -347,20 +363,22 @@ const Builder = struct {
         self.rows.deinit(self.gpa);
         self.store_refs.deinit(self.gpa);
         self.stores.deinit(self.gpa);
+        self.closures.deinit(self.gpa);
         self.konst.deinit(self.gpa);
     }
 
     fn finish(self: *Builder) std.mem.Allocator.Error!*ExitRestoreDesc {
-        const d = self.gpa.create(ExitRestoreDesc) catch |e| {
-            self.deinitOut();
-            return e;
-        };
+        // A list `toOwnedSlice` already emptied frees nothing, so after a
+        // failure part way `d` and the lists each free their own half.
+        errdefer self.deinitOut();
+        const d = try self.gpa.create(ExitRestoreDesc);
         d.* = .{};
         errdefer d.destroy(self.gpa);
         d.exits = try self.exits.toOwnedSlice(self.gpa);
         d.rows = try self.rows.toOwnedSlice(self.gpa);
         d.store_refs = try self.store_refs.toOwnedSlice(self.gpa);
         d.stores = try self.stores.toOwnedSlice(self.gpa);
+        d.closures = try self.closures.toOwnedSlice(self.gpa);
         d.konst = try self.konst.toOwnedSlice(self.gpa);
         d.fired = try self.gpa.alloc(u64, d.exits.len);
         @memset(d.fired, 0);
@@ -382,6 +400,9 @@ const Builder = struct {
             if (!try self.addExit(gi)) return false;
         }
         if (t.host_sites.len == 0) return true;
+        // A host trace is precise and inlines no call. Its preflush check
+        // below covers rows only, so a closure source fails closed.
+        if (self.closures.items.len != 0) return false;
         // The body calls the preflush with each `guard_native`'s entry.
         const preflush = try self.gpa.alloc(bool, self.exits.items.len);
         defer self.gpa.free(preflush);
@@ -441,7 +462,7 @@ const Builder = struct {
         const snap_slots = t.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len];
         if (rec.coherent) {
             // Doc 63 §5.2: nothing to write (module doc).
-            std.debug.assert(rec.slots_len == 0);
+            std.debug.assert(rec.slots_len == 0 and rec.frames_len == 0);
             try self.exits.append(self.gpa, .{
                 .exit_instr = @intCast(gi),
                 .snap = si,
@@ -451,6 +472,16 @@ const Builder = struct {
                 .stores_len = 0,
             });
             return true;
+        }
+
+        // 0. The inlined frames' closures (doc 89 §6.18 D3a).
+        const frames = t.exit_frames[rec.frames_begin..][0..rec.frames_len];
+        const closures_begin: u32 = @intCast(self.closures.items.len);
+        for (frames) |f| {
+            const src = (try self.refSrc(f.closure, gi)) orelse return false;
+            // A copy takes the slab's own tag; every other source states it.
+            if (src.place != .copy and src.tag != layout.TAG_HEAP) return false;
+            try self.closures.append(self.gpa, src);
         }
 
         // 1. The stores of earlier bytecodes (and of the exit's own at a
@@ -464,62 +495,23 @@ const Builder = struct {
             try self.store_refs.append(self.gpa, idx);
         }
 
-        // 2. The record's slots.
+        // 2. The record's slots, from the anchor base to the innermost
+        //    window's end: the slab `guard_room` proved is there.
         self.pending.clearRetainingCapacity();
         self.named.clearRetainingCapacity();
+        const extent = rec.slabExtent(t.exit_frames);
         for (snap_slots) |ss| {
+            if (ss.slot >= extent) return false;
             const ref: usize = ss.ref;
-            if (ref >= gi) return false; // `refsDefinedAt`: never for a valid record
-            const rins = t.instrs[ref];
-            if (rins.op == .konst) {
-                const v = t.consts[@intCast(rins.aux)];
-                const k = try self.pushKonst(v.payload.bits);
-                try self.named.append(self.gpa, ss.slot);
-                try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .konst, .tag = @intFromEnum(v.tag), .aux = k } });
+            if (ref < gi and t.instrs[ref].op == .slot_load and self.carriedLoad(ss.slot) == @as(i32, @intCast(ref))) {
+                // The entry load of the slot's own home (an alias's: its
+                // index's): the carried row writes it.
                 continue;
             }
-            if (rins.op == .slot_load) {
-                const sid = self.alloc.slot_id_of_ref[ref];
-                if (sid >= 0) {
-                    const s = self.alloc.slots[@intCast(sid)];
-                    if (self.carriedLoad(ss.slot) == @as(i32, @intCast(ref))) {
-                        // The entry load of the slot's own home (an alias's:
-                        // its index's): the carried row writes it.
-                        continue;
-                    }
-                    if (s.class == .invariant) {
-                        // Nothing in the body writes an invariant slot, so its
-                        // slab holds the loaded value, tag and all.
-                        try self.named.append(self.gpa, ss.slot);
-                        if (s.slot == ss.slot) continue;
-                        try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .copy, .aux = s.slot } });
-                        continue;
-                    }
-                    if (s.pin_only) {
-                        // Doc 57: a home-less pinned slot named for another
-                        // slot. The prologue proved its exact Value.
-                        const v = ngalloc.pinnedValue(s);
-                        const k = try self.pushKonst(v.payload.bits);
-                        try self.named.append(self.gpa, ss.slot);
-                        try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .konst, .tag = @intFromEnum(v.tag), .aux = k } });
-                        continue;
-                    }
-                }
-            }
-            if (self.kinds[ref] == .nil) {
-                // A proven nil has no place to read: the row is the value.
-                const v = Value.nil();
-                const k = try self.pushKonst(v.payload.bits);
-                try self.named.append(self.gpa, ss.slot);
-                try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = .{ .place = .konst, .tag = @intFromEnum(v.tag), .aux = k } });
-                continue;
-            }
-            const r = exitloc.valueRow(t, self.kinds, self.alloc, ref);
-            if (!r.holdsAt(gi)) return false;
-            const fk = flushKind(r.kind) orelse return false;
-            var src = locSrc(r) orelse return false;
-            src.tag = boundary.flushTag(fk);
+            const src = (try self.refSrc(ref, gi)) orelse return false;
             try self.named.append(self.gpa, ss.slot);
+            // An invariant slot restored from its own load is current.
+            if (src.place == .copy and src.aux == ss.slot) continue;
             try self.pending.append(self.gpa, .{ .slot = ss.slot, .src = src });
         }
         // The carried homes the exit writes (§6.4 steps 2–3) come before its
@@ -569,8 +561,44 @@ const Builder = struct {
             .rows_len = @as(u32, @intCast(self.rows.items.len)) - rows_begin,
             .stores_begin = stores_begin,
             .stores_len = @as(u32, @intCast(self.store_refs.items.len)) - stores_begin,
+            .closures_begin = closures_begin,
+            .closures_len = rec.frames_len,
         });
         return true;
+    }
+
+    /// Where exit `gi` reads the whole value of `ref`, tag included: a
+    /// record slot's or a frame closure's. Null when the body does not hold
+    /// it there or no slot can box it.
+    fn refSrc(self: *Builder, ref: usize, gi: usize) std.mem.Allocator.Error!?RestoreSrc {
+        if (ref >= gi) return null; // `refsDefinedAt`: never for a valid record
+        const t = self.t;
+        const ins = t.instrs[ref];
+        if (ins.op == .konst) return try self.konstSrc(t.consts[@intCast(ins.aux)]);
+        if (ins.op == .slot_load) {
+            const sid = self.alloc.slot_id_of_ref[ref];
+            if (sid >= 0) {
+                const s = self.alloc.slots[@intCast(sid)];
+                // Nothing in the body writes an invariant slot, so its slab
+                // holds the loaded value, tag and all.
+                if (s.class == .invariant) return .{ .place = .copy, .aux = s.slot };
+                // Doc 57: a home-less pinned slot. The prologue proved its
+                // exact Value.
+                if (s.pin_only) return try self.konstSrc(ngalloc.pinnedValue(s));
+            }
+        }
+        // A proven nil has no place to read: the source is the value.
+        if (self.kinds[ref] == .nil) return try self.konstSrc(Value.nil());
+        const r = exitloc.valueRow(t, self.kinds, self.alloc, ref);
+        if (!r.holdsAt(gi)) return null;
+        const fk = flushKind(r.kind) orelse return null;
+        var src = locSrc(r) orelse return null;
+        src.tag = boundary.flushTag(fk);
+        return src;
+    }
+
+    fn konstSrc(self: *Builder, v: Value) std.mem.Allocator.Error!RestoreSrc {
+        return .{ .place = .konst, .tag = @intFromEnum(v.tag), .aux = try self.pushKonst(v.payload.bits) };
     }
 
     /// Whether running slab-reading `rows` in order would hand some row a

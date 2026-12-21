@@ -442,6 +442,7 @@ fn attachOwnRecord(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     if (gp.inline_depth != 0 or gp.source_proto_id != proto.id) return .{ .refused = .inlined };
     if (gp.role == .loop_test_copy) return .{ .refused = .loop_test_copy };
     const rec = code.exit_snapshots[code.instrs[idx].snap - 1];
+    if (rec.frames_len != 0) return .{ .refused = .inlined };
     const p = rec.resume_pc;
     if (p >= proto.code.len or gp.source_pc >= proto.code.len) return .{ .refused = .resume_mismatch };
     const src = proto.code[gp.source_pc];
@@ -527,6 +528,7 @@ pub fn resumeOf(code: *const TraceCode, idx: usize) Resolved {
     if (trace_ir.guardSourcePc(g)) |sp| {
         if (sp != b) return .{ .refused = .resume_mismatch };
     }
+    if (code.exit_snapshots[si - 1].frames_len != 0) return .{ .refused = .inlined };
     if (code.exit_snapshots[si - 1].resume_pc != b) return .{ .refused = .resume_mismatch };
     if (gp.role != .branch_cond) return .{ .pc = b };
 
@@ -944,8 +946,9 @@ fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusa
         .store_operand => .store_operand,
         else => unreachable, // storeRule returns only the three store verdicts
     };
-    const p = code.exit_snapshots[ins.snap - 1].resume_pc;
-    if (isMultretConsumer(code.anchor.proto.code[p])) return .multret_consumer;
+    const rec = code.exit_snapshots[ins.snap - 1];
+    const proto = if (rec.frames_len == 0) code.anchor.proto else code.exit_frames[rec.frames_begin + rec.frames_len - 1].proto.?;
+    if (isMultretConsumer(proto.code[rec.resume_pc])) return .multret_consumer;
     return null;
 }
 

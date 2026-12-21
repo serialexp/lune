@@ -1,5 +1,6 @@
 DOC 89 PHASE 9 F1 IN PROGRESS (2026-12-21). Interpolation now loads and pins the actual __tostring closure via recMetaCall. Native guard_string handles heap uvload; the swapped-closure regression exercises native execution (2 native entries, 0 bails in the 400k-iteration probe). Builtin tostring remains a host barrier. just test passed; just hashgate 216/216 on both builds.
-  NEXT: §6.18 per-site frame images and pending exitBoundary capture, then record liveness, restore and consumers. Retire guard_tostring and its ordinal with the F1 wire bump. The design review below is history, not pending work.
+  F1 CORE (2026-12-22): tier-0 push images, lazy boundary capture, per-frame liveness, native and tier-1a closure restore, VM push funnel, trace wire v10 and viz fixture. Nested branch past a sunk store exercised on both tiers. just test passed; 216 digests on both builds before final terminal metadata cleanup; viz 129 tests passed with rebuilt wasm. Differences from §6.18: derive fixed extent from leaf base+nreg; proto_id plus nonserialized borrowed proto; executor-independent ExitClosures holds untagged addresses until VM push.
+  NEXT: verify final hashgate and board vs r50, additional protected/metamethod and chain coverage, retire unused guard_tostring, then F3 multret and F2 glue.
 
 DOC 89 PHASE 9 DESIGN HISTORY (2026-12-21). See docs/design/89-committed-exits.md §6.18 and §12 Round 29.
   COMMITS: 0c1aace (first draft of §6.18), ca9dc3e (first revision), 6ab648f (second revision, the current state).
