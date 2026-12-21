@@ -728,6 +728,50 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
     }
 }
 
+test "doc 89 §6.17 P3: an inline-effects recording with a guard, or a declining helper, after an own effect is refused" {
+    const gpa = std.testing.allocator;
+    const proto = hostProto();
+    // %0..%2 slot_load r0..r2, %3 guard_gc (bound 1), %4 tnew, then %5 in
+    // the same bytecode (ordinal 1, its boundary record 1, or record 2,
+    // which resumes past it).
+    const Case = struct { op: ir.IrInstr, ok: bool };
+    const cases = [_]Case{
+        // A guard after the `tnew`: its record would make the table again.
+        .{ .op = .{ .op = .guard_int, .a = 0, .snap = 1, .ord = 1 }, .ok = false },
+        // A helper that declines (resumes): the same.
+        .{ .op = .{ .op = .tinsert, .a = 4, .b = 0, .snap = 1, .ord = 1 }, .ok = false },
+        // A raise-only op: nothing runs again.
+        .{ .op = .{ .op = .tset, .a = 4, .b = 0, .aux = 1, .snap = 1, .ord = 1 }, .ok = true },
+        // A guard whose record resumes past the bytecode.
+        .{ .op = .{ .op = .guard_int, .a = 0, .snap = 2, .ord = 1 }, .ok = true },
+    };
+    for (cases) |case| {
+        var scratch: Scratch = .{};
+        defer scratch.deinit(gpa);
+        try scratch.instrs.appendSlice(gpa, host_instrs[0..4]);
+        try scratch.instrs.append(gpa, .{ .op = .tnew, .ty = .heap, .snap = 1, .ord = 1 });
+        try scratch.instrs.append(gpa, case.op);
+        scratch.anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id };
+        scratch.anchor_num_registers = 3;
+        scratch.precise = true;
+        scratch.alloc_count = 1;
+        scratch.guard_gc_ref = 3;
+        scratch.snap_builder = trace_snapshot.Builder.init(gpa, .{});
+        scratch.snap_builder_init = true;
+        defer scratch.snap_builder.deinit();
+        try std.testing.expectEqual(@as(ir.SnapIdx, 1), try scratch.snap_builder.addSparse(host_b, 3, &.{.{ .slot = 2, .ref = 0 }}));
+        try std.testing.expectEqual(@as(ir.SnapIdx, 2), try scratch.snap_builder.addSparseExt(host_b + 1, 3, &.{.{ .slot = 2, .ref = 0 }}, true));
+        scratch.cur_ord = 1;
+        try scratch.exit_snap_by_ord.appendSlice(gpa, &.{ 0, 1 });
+        if (case.ok) {
+            var candidate = try finalizer.finalize(gpa, &scratch, .{ .optimize = false });
+            candidate.deinit(gpa);
+        } else {
+            try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &scratch, .{ .optimize = false }));
+        }
+    }
+}
+
 test "doc 89 §6.17 P1: a precise candidate with a record-less body exit site is refused" {
     const gpa = std.testing.allocator;
     const proto = hostProto();

@@ -2042,10 +2042,15 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 if (exit_attach.exitRestoresRecord(t, gi)) {
                     std.debug.assert(ins.snap <= t.exit_snapshots.len); // finalize-validated
                     if (std.debug.runtime_safety and t.inline_effects) {
-                        // Every op that can exit here is one finalize
-                        // demands a record for (doc 89 §6.17 P3: the
-                        // lazy `guard_gc` among them).
-                        std.debug.assert(trace_ir.isExitSiteOp(ins.op));
+                        // Doc 89 §6.17 P3: an exit that resumes at its
+                        // bytecode's boundary follows no effect of that
+                        // bytecode. Finalize keeps the rule by op, exempting
+                        // the raise-only ones (`raisesOnly`), so a resume
+                        // from one of them (tier 1a's heapless or non-table
+                        // fall-out of `tnew`, `tset`, `tclone`) is checked
+                        // here instead.
+                        if (runtime_error == 0 and !t.exit_snapshots[ins.snap - 1].post)
+                            std.debug.assert(exit_attach.ownEffectOf(t, gi) == null);
                         // Doc 63 §5.2: a coherent record (a host op's, by
                         // finalize's placement rule) has no vector: the
                         // slab is already the truth.

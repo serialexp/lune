@@ -9517,6 +9517,10 @@ const PreciseStrOom = struct {
         has_op: bool,
         /// How many cached traces have inline effects.
         inline_traces: usize,
+        /// Doc 89 §6.17 P3: the last trace exit was a raise-only op (a
+        /// `tset`, say) that an effect of its own bytecode precedes, in an
+        /// inline-effects trace: the exit the own-effect rule exempts.
+        raised_after_own_effect: bool = false,
     };
 
     /// Pc of the call to the helper under test: every source ends with the
@@ -9576,8 +9580,14 @@ const PreciseStrOom = struct {
         var has_op = false;
         var op_exits: u64 = 0;
         var inline_traces: usize = 0;
+        var raised_after_own_effect = false;
+        const last = vm.trace.last_exit_instr;
         for (vm.trace.registry.cache.items) |t| {
             inline_traces += @intFromBool(t.code.inline_effects);
+            if (oom and t.code.inline_effects and last < t.code.instrs.len and
+                @import("trace_exit_attach.zig").raisesOnly(t.code.instrs[last].op) and
+                @import("trace_exit_attach.zig").ownEffectOf(&t.code, last) != null)
+                raised_after_own_effect = true;
             for (t.code.instrs, 0..) |ins, ei| {
                 if (ins.op != op) continue;
                 has_op = true;
@@ -9597,6 +9607,7 @@ const PreciseStrOom = struct {
             .has_op = has_op,
             .op_exits = op_exits,
             .inline_traces = inline_traces,
+            .raised_after_own_effect = raised_after_own_effect,
         };
     }
 
@@ -11345,6 +11356,9 @@ const P1Precise = struct {
         /// The distinct bytecodes those raises parked at.
         pcs: [4]usize = undefined,
         npcs: usize = 0,
+        /// Raises from a raise-only op after an effect of its own bytecode
+        /// (`Outcome.raised_after_own_effect`).
+        after_own_effect: usize = 0,
     };
 
     /// Sweep a one-shot allocation failure over every allocator call from
@@ -11375,6 +11389,7 @@ const P1Precise = struct {
             try testing.expectEqual(@as(u64, 1), got.precise_errors);
             try testing.expect(got.has_op);
             swept.through_precise += 1;
+            swept.after_own_effect += @intFromBool(got.raised_after_own_effect);
             if (std.mem.indexOfScalar(usize, swept.pcs[0..swept.npcs], got.parked_pc) == null) {
                 swept.pcs[swept.npcs] = got.parked_pc;
                 swept.npcs += 1;
@@ -11603,6 +11618,150 @@ test "doc 89 §6.17 P1: a precise page whose restores need more than 1,024 store
     }
     try testing.expect(compiled);
     try testing.expect(vm.trace.native_entries > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Doc 89 §6.17 P3, change 3: one own-effect rule for every recording, with
+// `post` records and raise-only ops outside it.
+// ---------------------------------------------------------------------------
+
+const P3OwnEffect = struct {
+    const exit_attach = @import("trace_exit_attach.zig");
+
+    /// Each call's `tnew` and its `tset`s are one bytecode: a failing
+    /// `tset` (the `n` field's hash insert) raises after the `tnew`.
+    const pack_source: [:0]const u8 =
+        \\local pack = table.pack
+        \\local n = 0
+        \\for i = 1, 120 do
+        \\  local t = pack(i, i, i, i, i)
+        \\  n = n + t.n
+        \\end
+        \\print(n)
+    ;
+    /// `set_list`'s `tset`s follow one another in one bytecode. The
+    /// constructor's `tnew` pre-sizes the array, so they never allocate and
+    /// every failure lands on the `tnew` (TODO.md: tier 0 would raise at
+    /// `set_list`); the recording still holds them after an own effect.
+    const set_list_source: [:0]const u8 =
+        \\local n = 0
+        \\for i = 1, 120 do
+        \\  local t = { i, i + 1, i + 2, i + 3, i + 4 }
+        \\  n = n + #t
+        \\end
+        \\print(n)
+    ;
+
+    fn checkRaises(tier: PreciseStrOom.Tier) !void {
+        if (tier == .native and comptime !@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+        // `sweepOom` requires every reached failure to end the run (a raise
+        // turned into a resume would retry the allocation and survive it).
+        const pack = try P1Precise.sweepOom(pack_source, .tset, tier, false, 30);
+        try testing.expect(pack.through_precise >= 20);
+        try testing.expect(pack.after_own_effect >= 20);
+        // Every raise parks at the call to `table.pack`, where tier 0's does.
+        try testing.expectEqual(@as(usize, 1), pack.npcs);
+        const set_list = try P1Precise.sweepOom(set_list_source, .tset, tier, false, 30);
+        try testing.expect(set_list.through_precise >= 20);
+    }
+
+    /// Some inline-effects trace holds a raise-only op of `op` kind that an
+    /// effect of its own bytecode precedes: a recording the rule keeps.
+    fn holdsAfterOwnEffect(vm: *Vm, op: trace_ir.IrOp) bool {
+        for (vm.trace.registry.cache.items) |ct| {
+            if (!ct.code.inline_effects) continue;
+            for (ct.code.instrs, 0..) |ins, i| {
+                if (ins.op == op and exit_attach.ownEffectOf(&ct.code, i) != null) return true;
+            }
+        }
+        return false;
+    }
+};
+
+test "doc 89 §6.17 P3: a raising tset after an effect of its own bytecode raises from the trace and nothing runs again (tier-1a)" {
+    try P3OwnEffect.checkRaises(.tier1a);
+}
+
+test "doc 89 §6.17 P3: a raising tset after an effect of its own bytecode raises from the trace and nothing runs again (native)" {
+    try P3OwnEffect.checkRaises(.native);
+}
+
+test "doc 89 §6.17 P3: set_list's tsets after its first are recorded, outside the own-effect rule" {
+    try util.expectProgramTuned(P3OwnEffect.set_list_source ++ "\n", "600\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+            if (mode == .off) return;
+            try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
+        }
+    }.inspect });
+}
+
+test "doc 89 §6.17 P3: an exit after a codes step, in the same iteration, sees the cursor advanced once" {
+    // The step (`scodes_step` and its two `tset`s into the state table) is
+    // the iteration's second bytecode; the branch on `c` after it fails on
+    // every other character and resumes at that branch with the step's
+    // stores made. Running the step again would skip a character: the sums
+    // and the state's cursor would differ from tier 0's.
+    try util.expectProgramTuned(
+        \\local s = string.rep("aé", 150) .. "zzz"
+        \\local it, st, ctl = s:codes()
+        \\local n, m = 0, 0
+        \\while true do
+        \\  local u = {}
+        \\  local p, c = it(st, ctl)
+        \\  if p == nil then break end
+        \\  if c > 200 then n = n + p else m = m + 1 end
+        \\end
+        \\print(n, m, st[2], st[3])
+        \\
+    , "22650\t153\t453\t303\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+            if (mode == .off) return;
+            try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
+            if (mode == .record_only or vm.heap.gc_stress) return;
+            // The branch exits (about one per two characters) are the
+            // run's only frequent ones.
+            try testing.expect(vm.trace.precise_resumes >= 100);
+        }
+    }.inspect });
+}
+
+test "doc 89 §6.17 P3: a string.char decline after an effect of an earlier bytecode resumes and tier 0 raises" {
+    // `t[i] = i` is an effect of the bytecode before the call; the char's
+    // zero word at 0xD800 (a surrogate) resumes at the call, which has no
+    // effect of its own before the helper, and tier 0 raises the
+    // catchable error with the store made exactly once.
+    try util.expectProgramTuned(
+        \\local char = string.char
+        \\local t = {}
+        \\local function f()
+        \\  for i = 1, 300 do
+        \\    t[i] = i
+        \\    local u = {}
+        \\    local s = char(0xD700 + i)
+        \\  end
+        \\end
+        \\local ok, err = pcall(f)
+        \\print(#t, ok, type(err))
+        \\
+    , "256\tfalse\tstring\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+            if (mode == .off) return;
+            var found = false;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (!ct.code.inline_effects) continue;
+                for (ct.code.instrs, 0..) |ins, i| {
+                    if (ins.op != .schar1) continue;
+                    try testing.expect(P3OwnEffect.exit_attach.ownEffectOf(&ct.code, i) == null);
+                    for (ct.code.instrs[0..i]) |e| {
+                        if (e.ord != 0 and e.ord < ins.ord and P3OwnEffect.exit_attach.isGuestEffect(e.op)) found = true;
+                    }
+                }
+            }
+            try testing.expect(found);
+            if (mode == .record_only or vm.heap.gc_stress) return;
+            try testing.expect(vm.trace.precise_resumes >= 1);
+        }
+    }.inspect });
 }
 
 test "doc 89 §6.17 P1: a failed table store or string helper raises from the trace with tier 0's heap, first in the body or not (tier-1a)" {

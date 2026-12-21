@@ -47,6 +47,7 @@ const bytecode = @import("bytecode.zig");
 const trace_ir = @import("trace_ir.zig");
 const trace_code = @import("trace_code.zig");
 const trace_types = @import("trace_types.zig");
+const trace_snapshot = @import("trace_snapshot.zig");
 
 const Proto = bytecode.Proto;
 const Instr = bytecode.Instr;
@@ -261,14 +262,16 @@ pub const ExitSide = enum(u8) {
 /// Whether instruction `e`, after the failing exit `gi`, is a sunk store of
 /// an EARLIER bytecode that the resume-coherent exit applies (§4.1 step 1):
 /// a flush-kind store whose ordinal is set and below the guard's. Stores of
-/// `B` itself (re-executed at `P`) and of later bytecodes are never applied.
-/// For an attachable exit rule 7 proved every such store is a flush kind
-/// with ready operands.
+/// `B` itself (re-executed at `P`) and of later bytecodes are never applied,
+/// except (doc 89 §6.17 P3) at an exit whose record resumes past `B`
+/// (`post`), which applies `B`'s own too. For an attachable exit rule 7
+/// proved every such store is a flush kind with ready operands.
 pub fn appliesAtExit(code: *const TraceCode, gi: usize, e: usize) bool {
     if (e <= gi or e >= code.instrs.len) return false;
     const ins = code.instrs[e];
     if (resumeClass(ins.op) != .flush_store) return false;
-    return ins.ord != 0 and ins.ord < code.instrs[gi].ord;
+    const g = code.instrs[gi];
+    return ins.ord != 0 and (ins.ord < g.ord or (ins.ord == g.ord and isPostRecord(g, code.exit_snapshots)));
 }
 
 /// Doc 56 Phase 4: what the NATIVE resume-coherent exit `gi` reads for the
@@ -556,7 +559,65 @@ pub fn isGuestEffect(op: IrOp) bool {
     };
 }
 
+/// Doc 89 §6.17 P3: an op whose every failing status raises. Tier 0 raises
+/// at its bytecode with the effects made before it, so its exit runs
+/// nothing again and may follow an effect of its own bytecode. The list is
+/// by op, since the rule sees ops, not statuses: an op with any resuming
+/// status (`tinsert`'s `.decline`, `tfreeze`'s and `tsetmt`'s tier 1a
+/// failure, a string helper's zero word) stays under the rule for all of
+/// them. Tier 1a's heapless and non-table fall-outs of `tnew`, `tset` and
+/// `tclone` resume too; `irinterp`'s record restore asserts that no
+/// resuming exit follows an own effect.
+pub fn raisesOnly(op: IrOp) bool {
+    return switch (op) {
+        .tnew, .tclone, .tset, .call_host => true,
+        else => false,
+    };
+}
+
+/// Doc 89 §6.17 P3: whether exit site `ins` stands outside the own-effect
+/// rule: its op only raises (`raisesOnly`), or its record resumes past its
+/// bytecode (`post`; that bytecode's own deferred stores then apply at it,
+/// `appliesAtExit`). `snapshots` is the trace's record store.
+pub fn outsideOwnEffectRule(ins: trace_ir.IrInstr, snapshots: []const trace_snapshot.Snapshot) bool {
+    if (raisesOnly(ins.op)) return true;
+    return isPostRecord(ins, snapshots);
+}
+
+fn isPostRecord(ins: trace_ir.IrInstr, snapshots: []const trace_snapshot.Snapshot) bool {
+    return ins.snap != 0 and ins.snap <= snapshots.len and snapshots[ins.snap - 1].post;
+}
+
+/// Doc 89 §6.17 P3: `ownEffectOf` for an exit under the rule; null for one
+/// outside it. O(idx).
+pub fn ownEffectBreach(code: *const TraceCode, idx: usize) ?usize {
+    if (outsideOwnEffectRule(code.instrs[idx], code.exit_snapshots)) return null;
+    return ownEffectOf(code, idx);
+}
+
+/// Doc 89 §6.17 P3: the first exit site of `instrs` that breaks the
+/// own-effect rule (an effect of its own bytecode before it, and not
+/// `outsideOwnEffectRule`), or null. One pass with a bit per ordinal, so
+/// O(n) where asking `ownEffectBreach` per exit is O(n × exits). Ordinal 0
+/// (ahead of the first boundary) is never under the rule.
+pub fn firstOwnEffectBreach(instrs: []const trace_ir.IrInstr, snapshots: []const trace_snapshot.Snapshot) ?usize {
+    var max_ord: u16 = 0;
+    for (instrs) |ins| max_ord = @max(max_ord, ins.ord);
+    var seen: [(@as(usize, std.math.maxInt(u16)) + 1) / 64]u64 = undefined;
+    const words = @as(usize, max_ord) / 64 + 1;
+    @memset(seen[0..words], 0);
+    for (instrs, 0..) |ins, i| {
+        if (ins.ord == 0) continue;
+        const w = ins.ord / 64;
+        const bit = @as(u64, 1) << @intCast(ins.ord % 64);
+        if (trace_ir.isExitSiteOp(ins.op) and seen[w] & bit != 0 and !outsideOwnEffectRule(ins, snapshots)) return i;
+        if (isGuestEffect(ins.op)) seen[w] |= bit;
+    }
+    return null;
+}
+
 fn ownEffect(code: *const TraceCode, idx: usize, ctx: Ctx) bool {
+    if (outsideOwnEffectRule(code.instrs[idx], code.exit_snapshots)) return false;
     const o = code.instrs[idx].ord;
     if (ctx.effects) |effects| {
         for (effects) |e| {
@@ -575,7 +636,10 @@ fn ownEffect(code: *const TraceCode, idx: usize, ctx: Ctx) bool {
 /// Stores of `B` itself (ordinal equal) and of later bytecodes are never
 /// applied at this exit, whatever their kind.
 fn storeVerdict(code: *const TraceCode, idx: usize, ctx: Ctx) ?Verdict {
-    const o = code.instrs[idx].ord;
+    // Doc 89 §6.17 P3: an exit whose record resumes past its bytecode
+    // applies that bytecode's stores as well (`appliesAtExit`).
+    const g = code.instrs[idx];
+    const o: u32 = @as(u32, g.ord) + @intFromBool(isPostRecord(g, code.exit_snapshots));
     if (ctx.effects) |effects| {
         for (effects) |e| {
             if (e <= idx) continue;
@@ -589,7 +653,9 @@ fn storeVerdict(code: *const TraceCode, idx: usize, ctx: Ctx) ?Verdict {
     return null;
 }
 
-fn storeRule(code: *const TraceCode, idx: usize, o: u16, e: usize) ?Verdict {
+/// `o` is one past the last ordinal whose deferred stores exit `idx`
+/// applies: the exit's own for a boundary record, one more for a `post`.
+fn storeRule(code: *const TraceCode, idx: usize, o: u32, e: usize) ?Verdict {
     const ins = code.instrs[e];
     const class = resumeClass(ins.op);
     if (class == .neutral or class == .structural) return null;
@@ -1107,9 +1173,10 @@ fn firstSnapshotPoint(code: *const TraceCode) SnapshotPoint {
 ///
 /// The exit's own record must be a boundary record (`post` false): a
 /// `post` exit has committed its own bytecode's control transfer. An exit
-/// at the effect point's own ordinal still merges: commit refuses an
-/// effect of the exit's bytecode before it (`own_effect`), so a point at
-/// the same ordinal comes after the exit. An exit must precede every
+/// at the effect point's own ordinal still merges when the point comes
+/// after it; commit refuses an effect of the exit's bytecode before it
+/// (`own_effect`), except at an exit outside the rule (doc 89 §6.17 P3: a
+/// raise-only op), which is then not merged. An exit must precede every
 /// carried slot's producer, so a merged exit never keeps an update out of
 /// its home. Runs on a trace `commitVerdict` accepted,
 /// where every body exit site names a record, so `snap == 0` with an
@@ -1137,9 +1204,15 @@ pub fn mergeEntryExits(code: *TraceCode) u32 {
     }
     const sp = firstSnapshotPoint(code);
     var merged: u32 = 0;
+    // Whether an effect at the point's ordinal came before this
+    // instruction. No effect has a lower ordinal, so only an exit at that
+    // ordinal can follow an effect of its own bytecode.
+    var point_effect_before = false;
     for (code.instrs, 0..) |*ins, i| {
+        defer point_effect_before = point_effect_before or (ins.ord == sp.ord and isGuestEffect(ins.op));
         if (!trace_ir.isExitSiteOp(ins.op) or ins.snap == 0 or ins.ord == 0) continue;
         if (ins.ord > sp.ord or i >= sp.producer) continue;
+        if (ins.ord == sp.ord and point_effect_before) continue;
         // §6.14: a peeled body exit always restores its record.
         if (code.isPeelBodyExit(i)) continue;
         if (code.exit_snapshots[ins.snap - 1].post) continue;

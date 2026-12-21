@@ -165,7 +165,9 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             .b = ps.value,
             .aux = ps.lane_ord,
             // Doc 56 §4.2: the deferring bytecode's ordinal, so "which sunk
-            // stores precede this guard" is `store.ord < guard.ord`.
+            // stores precede this guard" is `store.ord < guard.ord` (`<=` at
+            // an exit whose record resumes past its bytecode, doc 89 §6.17
+            // P3).
             .ord = ps.ord,
         });
     }
@@ -542,6 +544,11 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         }
         if (!hostPlacementValid(fields.instrs, snaps, sites_owned)) return error.InvalidSnapshotMetadata;
         if (!gcGuardFirst(fields.instrs)) return error.InvalidSnapshotMetadata;
+        // Doc 89 §6.17 P3: the own-effect rule every recording keeps. An
+        // exit that resumes at its bytecode's boundary after an effect of
+        // that bytecode would run the effect twice; a recording that holds
+        // one aborts (no recorder site makes one: a hit is a recorder fix).
+        if (trace_exit_attach.firstOwnEffectBreach(fields.instrs, snaps) != null) return error.InvalidSnapshotMetadata;
         // Doc 89 §6.17 P2: commit is mandatory for it, so a shape the
         // committed contract refuses fails the candidate here.
         if (trace_exit_attach.shapeRefusal(rec.anchor.pc, fields.instrs, glue_meta != null) != null) return error.InvalidSnapshotMetadata;
@@ -588,8 +595,8 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     };
     // Doc 89 §6.1: convert the whole trace or none of it. Before the memos
     // below, which must see the final snapshot store.
+    if (comptime jitdbg.enabled) ownEffectCensus(rec, &code);
     if (!rec.precise) {
-        if (comptime jitdbg.enabled) ownEffectCensus(rec, &code);
         if (std.debug.runtime_safety) assertGuardsFirst(&code);
         settleCommitted(gpa, &code, options.committed_exits);
     } else {
@@ -597,9 +604,8 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         // effects, whatever `committed_exits` says: falling back to entry
         // replay would run its effects again. A shape that cannot commit
         // failed the candidate above (a recording abort), with
-        // `validateSparse` and the mandatory-record check. The own-effect
-        // rule does not run for it yet (P3's third change); its `guard_gc`
-        // obeys it already (`gcGuardFirst` above, `assertGcGuardFirst`).
+        // `validateSparse`, the mandatory-record check and (P3) the
+        // own-effect rule.
         std.debug.assert(trace_exit_attach.commitShapeOk(&code));
         if (std.debug.runtime_safety) assertGcGuardFirst(&code);
         _ = trace_exit_attach.mergeInlineEntryExits(&code);
@@ -675,8 +681,10 @@ pub fn exitSnapshotsValid(
 /// what it was without the switch. The compaction is fail-soft: on OOM the
 /// unnamed records stay (valid, merely unused).
 /// Doc 89 Phase 5's inventory (`--jit-debug`): one line per exit site an
-/// effect of its own bytecode precedes, with both ops, the bytecode and
-/// whether the trace's shape would otherwise let it commit.
+/// effect of its own bytecode precedes, with both ops, the bytecode,
+/// whether the trace's shape would otherwise let it commit, whether it has
+/// inline effects, and (§6.17 P3) whether the exit stands outside the rule
+/// (`outsideOwnEffectRule`: a raise-only op or a `post` record).
 fn ownEffectCensus(rec: anytype, code: *const TraceCode) void {
     const shape_ok = trace_exit_attach.commitShapeOk(code);
     for (code.instrs, 0..) |ins, gi| {
@@ -685,7 +693,8 @@ fn ownEffectCensus(rec: anytype, code: *const TraceCode) void {
         const pp: ?types.ProgramPoint = if (ins.ord < code.src_by_ord.len) code.src_by_ord[ins.ord] else null;
         const proto = code.anchor.proto;
         const bc: []const u8 = if (pp) |p| (if (p.proto_id == proto.id and p.source_pc < proto.code.len) @tagName(proto.code[p.source_pc].op) else "inlined") else "?";
-        rec.dbg("own-effect: anchor={d} exit=%{d} {s} after=%{d} {s} ord={d} bc={s} shape_ok={}", .{ code.anchor.pc, gi, @tagName(ins.op), e, @tagName(code.instrs[e].op), ins.ord, bc, shape_ok });
+        const outside = trace_exit_attach.outsideOwnEffectRule(ins, code.exit_snapshots);
+        rec.dbg("own-effect: anchor={d} exit=%{d} {s} after=%{d} {s} ord={d} bc={s} shape_ok={} inline={} outside={}", .{ code.anchor.pc, gi, @tagName(ins.op), e, @tagName(code.instrs[e].op), ins.ord, bc, shape_ok, code.inline_effects, outside });
     }
 }
 
@@ -694,19 +703,17 @@ fn ownEffectCensus(rec: anytype, code: *const TraceCode) void {
 /// can commit. The recorder emits an append's guards before the append,
 /// sinks every flush store and `sgm_setpos` below the guards, and records
 /// the other effect ops only in precise mode, so no exit of such a trace
-/// follows an effect of its own bytecode (`ownEffectOf`) and
+/// breaks the own-effect rule (`firstOwnEffectBreach`) and
 /// `CommitRefusal.own_effect` cannot fire on it. Safe builds check it on
 /// every finalize; the shapes it skips (peeled, head/continuation, glue)
-/// convert in Phases 6 and 8.
+/// convert in Phases 6 and 8. A recording with inline effects keeps the
+/// same rule in every build (§6.17 P3: finalize refuses a breach).
 fn assertGuardsFirst(code: *const TraceCode) void {
     if (!trace_exit_attach.commitShapeOk(code)) return;
     // §6.16 R4: a one-shot trace merges every exit, so `own_effect` cannot
     // refuse it; `oneShotVerdict` is its effect rule.
     if (code.endsInTerminal()) return;
-    for (code.instrs, 0..) |ins, gi| {
-        if (!ir.isExitSiteOp(ins.op) or ins.ord == 0) continue;
-        std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
-    }
+    std.debug.assert(trace_exit_attach.firstOwnEffectBreach(code.instrs, code.exit_snapshots) == null);
 }
 
 /// Whether `op` links a heap object or can collect: the ops `emitAlloc`
@@ -737,7 +744,7 @@ fn assertGcGuardFirst(code: *const TraceCode) void {
     for (code.instrs, 0..) |ins, gi| {
         if (ins.op != .guard_gc) continue;
         std.debug.assert(ins.ord != 0 and ins.snap != 0);
-        std.debug.assert(trace_exit_attach.ownEffectOf(code, gi) == null);
+        std.debug.assert(trace_exit_attach.ownEffectBreach(code, gi) == null);
     }
 }
 
