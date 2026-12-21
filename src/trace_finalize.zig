@@ -598,6 +598,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     if (comptime jitdbg.enabled) ownEffectCensus(rec, &code);
     if (!rec.precise) {
         if (std.debug.runtime_safety) assertGuardsFirst(&code);
+        if (comptime jitdbg.enabled) commitRefusalCensus(rec, &code, options.committed_exits);
         settleCommitted(gpa, &code, options.committed_exits);
     } else {
         // Doc 89 §6.17 P2: commit is mandatory for a recording with inline
@@ -695,6 +696,35 @@ fn ownEffectCensus(rec: anytype, code: *const TraceCode) void {
         const bc: []const u8 = if (pp) |p| (if (p.proto_id == proto.id and p.source_pc < proto.code.len) @tagName(proto.code[p.source_pc].op) else "inlined") else "?";
         const outside = trace_exit_attach.outsideOwnEffectRule(ins, code.exit_snapshots);
         rec.dbg("own-effect: anchor={d} exit=%{d} {s} after=%{d} {s} ord={d} bc={s} shape_ok={} inline={} outside={}", .{ code.anchor.pc, gi, @tagName(ins.op), e, @tagName(code.instrs[e].op), ins.ord, bc, shape_ok, code.inline_effects, outside });
+    }
+}
+
+/// Doc 89 Phase 9's census (`--jit-debug`): why an ordinary recording will
+/// not commit. A shape refusal prints its reason; a per-exit one names the
+/// first exit that refuses, its op, its inline depth and its role, so the
+/// population an exit inside an inlined frame keeps off the contract (no
+/// boundary record there, §6.12) can be told from the rest. Read before
+/// `settleCommitted` clears the records' names. O(n × exits).
+fn commitRefusalCensus(rec: anytype, code: *const TraceCode, on: bool) void {
+    if (!on) return;
+    if (trace_exit_attach.commitShapeRefusal(code)) |why| {
+        rec.dbg("commit-census: anchor={d} proto={s} refused={s} shape", .{ code.anchor.pc, code.anchor.proto.name, @tagName(why) });
+        return;
+    }
+    if (code.endsInTerminal()) return;
+    for (code.instrs, 0..) |ins, gi| {
+        const why = trace_exit_attach.commitEligible(code, gi) orelse continue;
+        var depth: u8 = 0;
+        var role: []const u8 = "-";
+        if (code.provAt(@intCast(gi))) |p| switch (p) {
+            .guard => |g| {
+                depth = g.inline_depth;
+                role = @tagName(g.role);
+            },
+            .link_terminal => role = "link_terminal",
+        };
+        rec.dbg("commit-census: anchor={d} proto={s} refused={s} exit=%{d} {s} ord={d} depth={d} role={s}", .{ code.anchor.pc, code.anchor.proto.name, @tagName(why), gi, @tagName(ins.op), ins.ord, depth, role });
+        return;
     }
 }
 

@@ -1556,6 +1556,22 @@ its old contract, so no trace ever mixes the two.
 - [ ] **Phase 9 — frames.** Per-exit frame deltas (pops and pushes),
   restore through the dispatcher, call sequence, multret top, coroutines
   (§6.12).
+  - Census (2026-12-21, `commit-census:` probe at finalize, `--jit-debug`,
+    the first refusing exit of each ordinary recording that does not
+    commit, 72 board programs under `--jit-native`): (A) an exit inside
+    an inlined frame, depth 1, with no record (§6.12: the recorder takes
+    none there): about 25 trace kinds across call_small_fn,
+    call_two_shapes, globals_script, nbody, ray (`uvload`,
+    `guard_uvslot`), the four scimark `checksum`s, spectral-norm,
+    records_script and the metamethod rows (`href` in an `__index`
+    callee: meta_close_reused, meta_fields, meta_ops, meta_proxy,
+    tostring_meta); (B) glue traces, a shape refusal: 13 kinds
+    (globals_script, loop_ring, loop_ring_16, scimark-fft, records_script,
+    the three resident rows, str_concat_grow); (C) `multret_consumer`
+    after a `guard_builtin`: records_script `tags`, str_manip; (D) four
+    depth-0 exits with no record and no provenance, not frame work: `le`
+    (array3d), `ne` (meta_ops), `mul` (meta_calls) and a sunk
+    `sgm_setpos` (str_gmatch), to be diagnosed on their own.
 - [ ] **Phase 10 — inline stores and `lj_opt_mem`.** §7.
 - [ ] **Phase 11 — delete entry replay.** `entry_replay` and `precise`
   leave `DeoptMode` (the enum goes; `precise` left in §6.17 P2), `deopt_exit` goes, the switch goes,
