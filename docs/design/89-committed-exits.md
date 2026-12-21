@@ -1208,14 +1208,18 @@ its old contract, so no trace ever mixes the two.
   exits, one call per iteration), the gate tests. Met differently from
   how the list words them:
   - "not chained into": no test. `driveChain` skips an `inline_effects`
-    candidate, and removing the skip fails nothing. Reaching it needs an
+    candidate, and removing the skip fails nothing. Its two walks reach
+    such a candidate differently. The `.ordinary_header` walk needs an
     ordinary trace and an `inline_effects` one at one loop anchor (head
     anchors use the head walk), and no program I tried makes one: a
     branch at the top of a committed loop leaves mid-body, so the
     prime-side want is never consumed, and with committed exits off the
     anchor's precise re-record aborts (the replay starter bypasses
     `arm`, `trace.zig`'s needs-precise comment). Nine shapes tried
-    (round 24); TODO.md;
+    (round 24). The `.at_resume_pc` walk (exit side) needs no pair: an
+    ordinary committed exit whose record resumes at a loop header whose
+    root has inline effects (the Claude reviewer, round 24
+    confirmation; not built). TODO.md;
   - "a loop whose first bytecode is a host call / a `tset`": no source
     loop puts an effect in its first bytecode's zero-work record (the
     call's arguments are moved first), so the classifier is tested on a
@@ -5801,3 +5805,28 @@ for an `inline_effects` trace without an earlier guard.
 | 7 | Low (Claude) | Loop-done linking now answers false for an inline loop before any other test; untested | Stands as declared in the Done bullet: it is the refusal `arm` already made, and no counter moved on 72 programs |
 | 8 | Low (Claude) | Stale text: the Outstanding Phase 8 bullet's `deopt_mode != .precise` qualifier | Fixed (`!inline_effects` since P2) |
 | 9 | Low (Claude) | "Not chained into" has no named test | No test exists, and removing `driveChain`'s skip fails nothing. Nine program shapes failed to put an ordinary and an `inline_effects` trace at one loop anchor (Done bullet; TODO.md) |
+
+Confirmation (cdc32d7, 2026-12-21). Claude: CHANGES REQUESTED, all Low,
+and accepts keeping `.committed` (finding 3): the drain, edge and arm
+claims hold, `stageSilentSuffixProvenance` cannot see such a row (silent
+sets come from loop regions, and no arm takes a loop parent into an
+inline child), and a mis-credited row only keeps an arm alive in a
+capped, walk-bounded head burst. Codex: CHANGES REQUESTED, two test
+items. Taken:
+- Finding 3's comment had three wrong premises (Claude). `.ret_cont`
+  and `.call_head` arm into an `inline_effects` child too (their
+  preceding row already counts); a one-shot head whose shape refuses
+  commit stays entry-replay with the switch on; a record at the entry
+  pc continues the head walk rather than resuming tier 0. The comment
+  is rewritten, and the stale "nothing chains into / never armed into"
+  comments on `LedgerKind.committed` and in two `replayLedger` arms say
+  what holds: never fused or chained, armed into only from a head.
+- The string-OOM test's witness is now the trace's own exit count at
+  the `tostr_int` instruction, which an ordinary trace takes only when
+  the helper fails (both).
+- A branch with a record and no ordinal is not merged and keeps its
+  record: tested (Codex). Claude suggested an assert instead; the skip
+  stays, with the test.
+- Finding 9: the `.at_resume_pc` route reaches the skip with no pair at
+  one anchor, so "show the pair cannot exist and make it an assert" was
+  unsound. The Done bullet and the TODO.md entry name both routes.

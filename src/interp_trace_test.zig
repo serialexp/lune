@@ -9511,6 +9511,9 @@ const PreciseStrOom = struct {
         native_entries: u64,
         /// Trace entries on any tier.
         entries: u64,
+        /// Hot-exit counts at the op under test, summed over the cached
+        /// traces: nonzero when a trace left at that instruction.
+        op_exits: u64,
         /// Some committed trace contains the op under test.
         has_op: bool,
         /// How many cached traces have inline effects.
@@ -9572,11 +9575,14 @@ const PreciseStrOom = struct {
             break :blk true;
         };
         var has_op = false;
+        var op_exits: u64 = 0;
         var inline_traces: usize = 0;
         for (vm.trace.registry.cache.items) |t| {
             inline_traces += @intFromBool(t.code.inline_effects);
-            for (t.code.instrs) |ins| {
-                if (ins.op == op) has_op = true;
+            for (t.code.instrs, 0..) |ins, ei| {
+                if (ins.op != op) continue;
+                has_op = true;
+                if (ei < t.exit_counts.len) op_exits += t.exit_counts[ei];
             }
         }
         return .{
@@ -9590,6 +9596,7 @@ const PreciseStrOom = struct {
             .native_entries = vm.trace.native_entries,
             .entries = vm.trace.entries,
             .has_op = has_op,
+            .op_exits = op_exits,
             .inline_traces = inline_traces,
         };
     }
@@ -11755,7 +11762,9 @@ test "doc 89 §6.17 P2: a failed string helper in an ordinary trace is discarded
                 try testing.expectEqual(truth.next_id, got.next_id);
                 try testing.expectEqual(truth.obj_count, got.obj_count);
                 try testing.expectEqual(truth.parked_pc, got.parked_pc);
-                through_trace += @intFromBool(if (tier == .native) got.native_entries >= 1 else got.entries >= 1);
+                // An ordinary trace leaves at `tostr_int` only when the
+                // helper fails: the failure happened inside the trace.
+                through_trace += @intFromBool(got.op_exits >= 1);
             }
             try testing.expect(through_trace >= 1);
         }

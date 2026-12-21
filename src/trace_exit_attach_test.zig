@@ -1209,4 +1209,17 @@ test "doc 89 §6.17 P2: a one-shot inline-effects trace merges its pre-effect en
         f.instrs[E_BRANCH].ord = 0;
         try testing.expect(!attach.isMergedInlineExit(&c, E_BRANCH));
     }
+    {
+        // A branch with a record but no ordinal is not merged: it keeps
+        // the record, which `isMergedInlineExit` could not tell apart.
+        var f: Fixture = .{};
+        f.init();
+        var c = inlineOneShotCode(&f);
+        f.instrs[E_BRANCH].ord = 0;
+        const snap = f.instrs[E_BRANCH].snap;
+        try testing.expect(snap != 0);
+        try testing.expectEqual(@as(u32, 0), attach.mergeInlineEntryExits(&c));
+        try testing.expectEqual(snap, c.instrs[E_BRANCH].snap);
+        try testing.expect(attach.exitRestoresRecord(&c, E_BRANCH));
+    }
 }

@@ -2349,8 +2349,9 @@ pub fn replayLedgerFrom(
             .head_terminal => @panic("replayLedger: head_terminal row in a chain ledger"),
             // Frame-motion rows belong only to one-shot descent episodes.
             .ret_pop, .call_push => @panic("replayLedger: frame-motion row in a chain ledger"),
-            // Doc 45 D6: an `inline_effects` page is never armed into,
-            // fused or a chain member, and only it raises.
+            // Doc 45 D6: an `inline_effects` page is never fused or a chain
+            // member (a one-shot one is armed into only from a head, whose
+            // ledger goes to `consumeHeadBurst`), and only it raises.
             .raise => @panic("replayLedger: raise row in a chain ledger"),
             // Doc 89 §6.7: the owner's completed laps. The failing iteration's
             // committed work is progress for the thrash machine only. §6.15
@@ -2440,8 +2441,10 @@ pub fn replayLedgerFrom(
             .head_terminal => @panic("replayLedger: head_terminal row in a chain ledger"),
             // Frame-motion rows belong only to one-shot descent episodes.
             .ret_pop, .call_push => @panic("replayLedger: frame-motion row in a chain ledger"),
-            // Doc 45 D6: an `inline_effects` page is never armed into, and
-            // only it raises: this row kind cannot reach a chain ledger.
+            // Doc 45 D6: an `inline_effects` page is never fused or a chain
+            // member (a one-shot one is armed into only from a head, whose
+            // ledger goes to `consumeHeadBurst`), and only it raises: this
+            // row kind cannot reach a chain ledger.
             .raise => @panic("replayLedger: raise row in a chain ledger"),
             // Doc 89 §6.13 (Phase 4b): a committed root entered through an
             // armed link (`.link_terminal`, a sibling handoff, a bridge or an

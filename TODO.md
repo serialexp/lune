@@ -6,15 +6,21 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 Doc 89 round 24 (finding 9): `driveChain` (`trace_chain.zig`) passes over
 an `inline_effects` candidate, and deleting that `continue` fails no
-test. Reaching it needs an ordinary trace and an `inline_effects` trace
-at one loop anchor. Nine shapes did not make one: a branch at the top of
-a committed loop exits mid-body, so the prime-side want is raised but
-never consumed; with committed exits off the want is consumed and the
-anchor re-records precise, but that recording aborts with a gate strike
-(the replay starter bypasses `arm()`, see the needs-precise comment in
-`trace.zig`). Either find the shape (then a test with a Safe-only skip
-counter; adding a `TraceState` field moves `src/asm/offsets_x64.inc`)
-or show the pair cannot exist and make the skip an assert.
+test. Two walks can reach it. The `.ordinary_header` walk needs an
+ordinary trace and an `inline_effects` trace at one loop anchor; nine
+shapes did not make one: a branch at the top of a committed loop exits
+mid-body, so the prime-side want is raised but never consumed; with
+committed exits off the want is consumed and the anchor re-records
+precise, but that recording aborts with a gate strike (the replay
+starter bypasses `arm()`, see the needs-precise comment in `trace.zig`).
+The `.at_resume_pc` walk (exit side, `interp.zig` ~8026) needs no pair:
+an ordinary committed exit whose record resumes at a loop header whose
+root has inline effects (`exitSideTarget` refuses that root first), for
+example an ordinary root that unrolls an inner `while` on its
+effect-free path with a type guard on the header bytecode. Not built.
+Build that shape and test it with a Safe-only skip counter (adding a
+`TraceState` field moves `src/asm/offsets_x64.inc`). The skip cannot
+become an assert: this route needs no pair.
 
 ## An inner effect loop's trace showed no hits in a nested loop (noted 2026-12-14)
 

@@ -309,8 +309,9 @@ pub const LedgerKind = enum(u32) {
     /// sunk stores and wrote its record, so the slab is the tier-0 state at
     /// the record's resume pc, mid-iteration (`reason = .committed`,
     /// `snapshot_id` = the record). Terminal: the tail leaves through
-    /// `shared_exit`. An `inline_effects` page's row is only ever the single
-    /// row of a direct entry (nothing chains into such a page).
+    /// `shared_exit`. An `inline_effects` page is never chained into or
+    /// fused, but a one-shot one may be armed into from a head (`arm`), so
+    /// its row can end a head burst after other rows.
     committed = 14,
     /// Doc 45 D6, doc 89 §6.17 P2: an `inline_effects` page's callout FAILED
     /// (nonzero status): the record is restored, `runtime_error` stamped,
@@ -343,13 +344,16 @@ pub const LedgerKind = enum(u32) {
             // past the iteration start. An `inline_effects` trace restores
             // every record it names, one at the iteration start included
             // (doc 89 §6.17 P2; P1 wrote such rows `.precise_deopt`, which
-            // did not count). Only a head sibling handoff puts its row after
-            // another (`arm`), and the provenance drain deletes any edge with
+            // did not count). Three arms put such a row after another
+            // (`arm`): `.ret_cont` and `.call_head`, whose preceding row
+            // (`.ret_pop`/`.call_push`) already counts, and a one-shot's
+            // `.sibling_handoff`. The provenance drain deletes any edge with
             // a committed parent or an `inline_effects` child, so a verdict
-            // sees it only in a chain of three head siblings under
-            // `--jit-no-committed-exits`. Crediting it there keeps a sound
-            // arm alive, nothing more: the burst ends at the restore and
-            // tier 0 resumes at the record's pc.
+            // sees the row only after a chain of two entry-replay head
+            // siblings (committed exits off, or heads whose one-shot shape
+            // refused commit). Crediting it there keeps a sound arm alive,
+            // nothing more: a head burst is capped and walk-bounded, so no
+            // run livelocks and no result changes.
             .committed,
             => true,
             .deopt,
