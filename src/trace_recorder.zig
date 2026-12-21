@@ -2369,9 +2369,9 @@ pub const RecordingSession = struct {
         // Doc 89 §6.17: a precise recording's exit sites do the same whatever
         // the switch says (it selects how an ORDINARY recording exits; a
         // precise one has no other way), and for it a body exit site without
-        // a record fails the candidate. Its entry prologue runs before any
-        // boundary exists (`cur_ord == 0`), which leaves those pre-body
-        // failures the entry-state exits they are. A host op exits through
+        // a record fails the candidate. An op emitted before any boundary
+        // exists (`cur_ord == 0`, `bindEntry`'s) stays an entry-state exit.
+        // A host op exits through
         // its coherent record (`host_snap`).
         const committed_site = (self.options.committed_exits or self.precise) and trace_ir.isExitSiteOp(ins_mut.op);
         if (self.exit_snap_pending and (committed_site or trace_ir.isSideExitInstr(ins_mut))) try self.commitExitSnap();

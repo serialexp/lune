@@ -8780,8 +8780,8 @@ test "recorder (precise deopt, doc 45 D2): a pre-seeded precise loop commits a s
     try testing.expectEqual(@as(usize, 0), t.code.host_sites.len);
     try testing.expectEqual(@as(u32, 0), t.code.alloc_bound);
     for (t.code.instrs) |ins| try testing.expect(ins.op != .guard_gc);
-    // Every potentially-failing BODY op carries a nonzero snap; the entry
-    // prologue (the slot_loads, no ordinal) carries snap == 0.
+    // Every potentially-failing BODY op carries a nonzero snap; an op ahead
+    // of the first boundary (no ordinal) carries snap == 0.
     var body_guard_snaps: usize = 0;
     for (t.code.instrs, 0..) |ins, i| {
         if (ins.ord == 0) {
@@ -11472,9 +11472,10 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
 
 test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {
     // `table.insert`/`table.remove` keep the recording precise and
-    // allocate no object. With the eager guard gone, the tier 1a stress
-    // legs reach the loop's own exits too (`P1Precise.executed` checks the
-    // restores there when no precise trace holds a `guard_gc`).
+    // allocate no object. With the eager guard gone, the stress legs reach
+    // the loop's own exits too, natively since P3's second change dropped the
+    // forced loads (`P1Precise.executed` checks the restores there when no
+    // precise trace holds a `guard_gc`).
     try util.expectProgramTuned(
         \\local t = {}
         \\local s = 0

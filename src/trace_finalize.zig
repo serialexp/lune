@@ -66,7 +66,8 @@ pub const PHI_LIVE_WORDS = (std.math.maxInt(u16) + 64) / 64;
 /// (`maskable`); a captured register is live at every pc, so it is kept.
 /// An allocating trace filters the same way: masking, not doc 24 D3's
 /// full-write-set flush, keeps its roots tier-identical (doc 61 §9b). A
-/// precise one keeps every φ anyway, since each slot is an entry slot.
+/// precise one filters the same way (until doc 89 §6.17 P3 it loaded every
+/// slot at entry, and a slot read at entry is always kept).
 /// Every φ stays when the trace is a one-shot head (its φ rows are the
 /// terminal writeback set, doc 44).
 /// `rec` is the recorder or a finalize fixture; `loopCloseDefeat` mirrors
@@ -529,8 +530,8 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         for (fields.instrs) |*ins| ins.snap = 0;
     }
     // Doc 89 §6.17: a precise trace's records are correctness metadata. Every
-    // exit site of its body (an ordinal: the prologue's entry loads have none
-    // and fail pre-body with entry-replay semantics) names a valid record — the side-exit guards, the fallible
+    // exit site of its body (an op with an ordinal; one ahead of the first
+    // boundary fails pre-body with entry semantics) names a valid record — the side-exit guards, the fallible
     // helpers and the fallible effect ops alike: an OOM at a record-less
     // `tnew` or string helper would have nowhere to raise. And the host
     // runs keep their placement rule (doc 63 §5.2).

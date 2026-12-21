@@ -2026,21 +2026,19 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
         // restores every record it names (its effects ran; there is no
         // iteration to replay), the same way. Soundness of `values[ref]`
         // there: such a trace is finalized on the DUPE path (no LICM/CSE,
-        // `body_start == 0`), so EVERY instruction, the prologue
-        // `slot_load`s included, re-executes each iteration, and
-        // finalize's `refsDefinedAt` proved each captured ref sits before
-        // its record's use site. Its exits with no record (a prologue
-        // entry load, a one-shot's merged pre-effect branch guard) are
-        // entry coherent and stay `.normal`.
+        // `body_start == 0`), so EVERY instruction, the `slot_load`s
+        // included, re-executes each iteration, and finalize's
+        // `refsDefinedAt` proved each captured ref sits before its
+        // record's use site. Its exits with no record (one ahead of the
+        // first boundary, a one-shot's merged pre-effect branch guard)
+        // are entry coherent and stay `.normal`.
         const gi = out.exit_instr;
         const ins = t.instrs[gi];
         switch (ins.op) {
             .terminal, .link, .loop => std.debug.assert(runtime_error == 0),
             else => {
                 std.debug.assert(out.exit_reason == .normal);
-                // An `inline_effects` prologue re-runs its typed entry
-                // loads each iteration; they name no record.
-                std.debug.assert(trace_ir.isExitSiteOp(ins.op) or (t.inline_effects and ins.snap == 0));
+                std.debug.assert(trace_ir.isExitSiteOp(ins.op));
                 if (exit_attach.exitRestoresRecord(t, gi)) {
                     std.debug.assert(ins.snap <= t.exit_snapshots.len); // finalize-validated
                     if (std.debug.runtime_safety and t.inline_effects) {

@@ -282,8 +282,8 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
             } else if (trace_ir.isExitSiteOp(ins.op) and !exit_attach.isMergedInlineExit(t, idx)) {
                 // Every exit site in such a body (a side-exit guard, a
                 // fallible effect, the lazy `guard_gc`) carries a record
-                // (finalize's rule; the entry prologue's slot_loads are not
-                // exit sites), but a one-shot's exit merged to its entry
+                // (finalize's rule; a slot_load is not an exit site), but a
+                // one-shot's exit merged to its entry
                 // (doc 89 §6.17 P2: a branch guard no effect precedes).
                 return null;
             }

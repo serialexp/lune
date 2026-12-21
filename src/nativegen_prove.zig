@@ -68,10 +68,10 @@ fn boxedPassThroughOnly(t: *const Trace, ref: usize) bool {
 
 /// `body_read[r]` iff some OTHER instruction semantically uses ref `r`: an
 /// operand read, a φ naming it, or a hidden reader (dyn-href root, ternary
-/// `aux` ref). A ref with no such use exists only for a snapshot — doc 45
-/// D6's force-loaded dead window slot (precise traces) or doc 56 §4.2's
-/// exit-snapshot konst — and is admitted as kind `.none`: no home, nothing
-/// emitted. The hidden-reader list mirrors `analyzeInner`'s liveness
+/// `aux` ref). A ref with no such use exists only for a snapshot — a window
+/// slot's load that only an exit record names (an `inline_effects` trace) or
+/// doc 56 §4.2's exit-snapshot konst — and is admitted as kind `.none`: no
+/// home, nothing emitted. The hidden-reader list mirrors `analyzeInner`'s liveness
 /// extensions — an op Pass B accepts while reading a ref invisible to BOTH
 /// `operandReads` and this list would be a soundness hole, so keep the two
 /// in lockstep. One O(n) pass.
@@ -543,10 +543,12 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     // writeback copies the complete boxed Value.
                     kinds[i] = .boxed;
                 } else if (t.inline_effects and !body_read[i]) {
-                    // Doc 45 D6: a PRECISE recording force-loads EVERY anchor-
-                    // window register at entry — including dead temporaries
-                    // of arbitrary type. A load with no semantic use at all
-                    // is admitted as `.none`: no home, no prologue check,
+                    // Doc 45 D6: an `inline_effects` recording's load that
+                    // only an exit record names (a register a move copied,
+                    // say; until doc 89 §6.17 P3 also every dead window
+                    // register, force-loaded at entry). A load with no
+                    // semantic use at all is admitted as `.none`: no home,
+                    // no prologue check,
                     // nothing emitted; an exit's restore leaves it alone
                     // because its slab slot is untouched by the native run
                     // (nothing writes it — that is exactly what `body_read`

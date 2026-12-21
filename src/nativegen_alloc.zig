@@ -1053,8 +1053,9 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 s.kind = .boxed;
             } else if (lk == .none) {
                 // Doc 45 D6: WRITE-DOMINATED carried slot — the entry load is
-                // snapshot-only (`.none`: the body never reads it; it exists
-                // because a precise recording force-loads the whole window)
+                // snapshot-only (`.none`: the body never reads it, only an exit
+                // record names it; until doc 89 §6.17 P3 a precise recording
+                // force-loaded the whole window, so every such slot had one)
                 // while the φ writeback re-defines the slot every iteration
                 // (`local t = {}`). The home carries the STORE class, and the
                 // prologue tag-check pins the ENTRY value to that same class,
@@ -1554,8 +1555,8 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
 
     for (slots.items, 0..) |*s, sid| {
         if (s.class.homeless()) continue;
-        // Doc 45 D6: a snapshot-only load (kind `.none` — a dead anchor-window
-        // slot the precise recorder force-loaded at entry) gets NO home: the
+        // Doc 45 D6: a snapshot-only load (kind `.none` — a load only an exit
+        // record names) gets NO home: the
         // body never reads it, no exit record's restore writes it (its slab
         // slot is untouched, so the slab is already current), and pinning a
         // home would burn a register per dead slot.

@@ -1012,8 +1012,8 @@ fn isPreEffectBranch(code: *const TraceCode, ei: usize) bool {
 
 /// Doc 89 §6.17 P2: is `ei` an exit of a one-shot `inline_effects` trace
 /// that finalize merged to the entry (`mergeInlineEntryExits`)? It has no
-/// record and an ordinal (a prologue entry load has neither), and is a
-/// branch guard no effect precedes. Both tiers report it `.normal` at the
+/// record and an ordinal (an op ahead of the first boundary has neither),
+/// and is a branch guard no effect precedes. Both tiers report it `.normal` at the
 /// entry pc; natively it stages `slots[ei]`, which a `.sibling_handoff`
 /// may arm, exactly like an ordinary one-shot branch guard. O(ei).
 pub fn isMergedInlineExit(code: *const TraceCode, ei: usize) bool {

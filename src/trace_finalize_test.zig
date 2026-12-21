@@ -680,7 +680,7 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
     }
     {
         // Doc 89 §6.17 P3: a run with no `guard_gc` before its call (the
-        // guard replaced by a second prologue load).
+        // guard replaced by a second load).
         var scratch: Scratch = .{};
         defer scratch.deinit(gpa);
         try hostScratch(gpa, &scratch, &proto);
@@ -691,7 +691,7 @@ test "doc 63 finalize: placement and site-ownership failures refuse the candidat
     }
     {
         // Doc 89 §6.17 P3: an allocation with no `guard_gc` before it, and
-        // no host site: the prologue loads, then a `tnew` in bytecode
+        // no host site: three loads, then a `tnew` in bytecode
         // ordinal 1 with its record. Refused for the allocation alone.
         var scratch: Scratch = .{};
         defer scratch.deinit(gpa);

@@ -2101,6 +2101,12 @@ case, and none of them distinguishes allocation:
   slot at entry, and `phiWritebackKept` keeps every entry slot. A precise
   trace still writes its whole window at the close. Its full-window exit
   snapshots are unaffected.
+
+  Follow-up (2026-12-21): no longer so. Doc 89 §6.17 P1 replaced the
+  full-window snapshots with sparse records, and P3's second change
+  removed the forced loads: a precise recording loads a slot when it
+  first reads it, so `phiWritebackKept` filters its φs as it does any
+  recording's, and it writes back only the kept ones.
 - **Peeling.** `maybeEnterPeel` and `finishPeel` still refuse allocating
   recordings. That gate is about duplicating effects in the peeled
   iteration, not about rooting.
