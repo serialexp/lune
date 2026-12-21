@@ -1193,8 +1193,11 @@ its old contract, so no trace ever mixes the two.
   v8 file is refused (`viz/test/decode.test.ts`); an effect loop with no
   page runs on tier 1a under native; a one-shot effect head whose
   pre-effect branch leaves at the entry on tier 1a and natively, with
-  the same heads and the same number of restored records on both, and a
-  `sibling_handoff` arm natively; an effect loop gives the same run with
+  the same heads and the same number of restored records on both, and,
+  natively, a `sibling_handoff` arm out of exactly the merged exit into
+  the ordinary sibling; a recorded inline-effects trace round-trips its
+  fact (`traceser_test`); native refuses a page to inline effects on a
+  trace that is not committed (`nativegen_lowering_test`); an effect loop gives the same run with
   the loop lane on and off and never takes the lean committed arm; a
   failing string helper in an ordinary trace, committed or with the
   switch off, raises from tier 0 with tier 0's heap and pc. Two
@@ -1204,6 +1207,15 @@ its old contract, so no trace ever mixes the two.
   exclusion test (not armed), the host tests (`C_B+1` and `host_result`
   exits, one call per iteration), the gate tests. Met differently from
   how the list words them:
+  - "not chained into": no test. `driveChain` skips an `inline_effects`
+    candidate, and removing the skip fails nothing. Reaching it needs an
+    ordinary trace and an `inline_effects` one at one loop anchor (head
+    anchors use the head walk), and no program I tried makes one: a
+    branch at the top of a committed loop leaves mid-body, so the
+    prime-side want is never consumed, and with committed exits off the
+    anchor's precise re-record aborts (the replay starter bypasses
+    `arm`, `trace.zig`'s needs-precise comment). Nine shapes tried
+    (round 24); TODO.md;
   - "a loop whose first bytecode is a host call / a `tset`": no source
     loop puts an effect in its first bytecode's zero-work record (the
     call's arguments are moved first), so the classifier is tested on a
@@ -1363,7 +1375,7 @@ its old contract, so no trace ever mixes the two.
   "nothing allocates before a lazy guard" does not hold for precise
   bodies until then. The four dispatcher `head_walk_fail` sites
   (interp.zig ~7122, ~7397, ~7697, ~8692) drop their `deopt_mode !=
-  .precise` qualifier, so no budget exit is handoff evidence.
+  .precise` qualifier (`!inline_effects` since P2), so no budget exit is handoff evidence.
   Designed in §6.17 (2026-12-14, round 22, both reviewers approve), a
   fix and three increments:
   - P0, P1 and P2 landed (2026-12-14, Done list).
@@ -5770,3 +5782,22 @@ compiler, and fails `assertWellFormed` once it is given a `.loop` tail.
 
 Third confirmation (5cf60a1), Codex: **APPROVE**. Round 23 closed, both
 reviewers approve (commits 099e6c4, 1cab2f3, 9d1bc2d, 5cf60a1).
+
+### Round 24 (2026-12-14, §6.17 P2 as built, e11c619): Codex CHANGES REQUESTED, Claude APPROVE
+
+The Claude reviewer read the commit (no build) and walked every
+`.precise` site of the parent commit: each is translated with the same
+polarity, and no `== .committed` site the commit left alone is reachable
+for an `inline_effects` trace without an earlier guard.
+
+| Id | Sev | Finding | Disposition |
+|----|-----|---------|-------------|
+| 1 | — (Codex) | Native admission accepted `inline_effects` with `.entry_replay`; no restore descriptor is built for that mode, so a record exit trips a Debug assert | Fixed: refused before any other inline check. The lowering fixture is compiled again with the mode changed and must be refused |
+| 2 | Low (Claude) | The one-shot test's `sibling_handoff_arms >= 1` is global: an arm from the ordinary sibling into the inline head also satisfies it | Fixed: the test finds the armed `.sibling_handoff` links whose parent has inline effects, requires each slot to be a merged exit and its child ordinary, and requires one |
+| 3 | Low (Claude) | `commitsGuestWork`: an inline restore row was `.precise_deopt` (no progress) and is now `.committed` (progress), and its comment is false for a record at the iteration start | Kept as the plan has it, comment rewritten with the argument: the provenance drain deletes edges with a committed parent or an `inline_effects` child, so only a chain of three head siblings under `--jit-no-committed-exits` puts such a row in a verdict's suffix; crediting it keeps a sound arm, and the burst ends at the restore with tier 0 resuming at the record |
+| 4 | Low (Claude) | `inline_effects` was round-tripped only as 0 | Fixed: a recorded effect loop round-trips every trace's mode and fact, and has one with the fact set |
+| 5 | Low (Claude) | The string-OOM test showed the failure inside a trace on the native legs only | Fixed: the tier-1a legs require a trace entry too. The merged-exit and one-shot cases stay as the Done bullet says |
+| 6 | Low (Claude) | `mergeInlineEntryExits` did not test the ordinal `isMergedInlineExit` requires | Fixed: a guard without an ordinal is not merged |
+| 7 | Low (Claude) | Loop-done linking now answers false for an inline loop before any other test; untested | Stands as declared in the Done bullet: it is the refusal `arm` already made, and no counter moved on 72 programs |
+| 8 | Low (Claude) | Stale text: the Outstanding Phase 8 bullet's `deopt_mode != .precise` qualifier | Fixed (`!inline_effects` since P2) |
+| 9 | Low (Claude) | "Not chained into" has no named test | No test exists, and removing `driveChain`'s skip fails nothing. Nine program shapes failed to put an ordinary and an `inline_effects` trace at one loop anchor (Done bullet; TODO.md) |

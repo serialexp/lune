@@ -3517,6 +3517,10 @@ test "doc 89 §6.17 P1: a precise record that permutes slab cells restores throu
         try testing.expectEqual(init[c.slot0_ref].payload.bits, regs[0].payload.bits);
         try testing.expectEqual(init[c.slot1_ref].payload.bits, regs[1].payload.bits);
         try testing.expectEqual(@as(i64, 0), regs[3].asInt());
+        // Doc 89 §6.17 P2: inline effects on any other mode is not a trace
+        // finalize makes, and native refuses it a page.
+        t.deopt_mode = .entry_replay;
+        try testing.expect(compileInto(gpa, &arena, &t, 0, null, null) == null);
     }
 }
 

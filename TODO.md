@@ -2,6 +2,28 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## `driveChain`'s `inline_effects` skip has no test (noted 2026-12-14)
+
+Doc 89 round 24 (finding 9): `driveChain` (`trace_chain.zig`) passes over
+an `inline_effects` candidate, and deleting that `continue` fails no
+test. Reaching it needs an ordinary trace and an `inline_effects` trace
+at one loop anchor. Nine shapes did not make one: a branch at the top of
+a committed loop exits mid-body, so the prime-side want is raised but
+never consumed; with committed exits off the want is consumed and the
+anchor re-records precise, but that recording aborts with a gate strike
+(the replay starter bypasses `arm()`, see the needs-precise comment in
+`trace.zig`). Either find the shape (then a test with a Safe-only skip
+counter; adding a `TraceState` field moves `src/asm/offsets_x64.inc`)
+or show the pair cannot exist and make the skip an assert.
+
+## An inner effect loop's trace showed no hits in a nested loop (noted 2026-12-14)
+
+Seen while probing the item above, not checked: in
+`for r = 1, 300 do s = s + r; for j = 1, 6 do local t = {}; t.v = j; s = s + t.v end end`
+the inner loop's one trace (inline effects) had `hit_count == 0` on the
+native leg after the run. If `hit_count` counts every entry, the inner
+loop never ran from its trace; `--jit-stats` on that program says which.
+
 ## The host preflush as a call is unmeasured (noted 2026-12-14)
 
 Doc 89 §6.17 P1 made the native host preflush a call into a trampoline

@@ -9509,6 +9509,8 @@ const PreciseStrOom = struct {
         at_helper: bool,
         precise_errors: u64,
         native_entries: u64,
+        /// Trace entries on any tier.
+        entries: u64,
         /// Some committed trace contains the op under test.
         has_op: bool,
         /// How many cached traces have inline effects.
@@ -9586,6 +9588,7 @@ const PreciseStrOom = struct {
             .at_helper = if (helperCallPc(chunk.proto.code)) |pc| oom and vm.frames[0].pc == pc else false,
             .precise_errors = vm.trace.precise_errors,
             .native_entries = vm.trace.native_entries,
+            .entries = vm.trace.entries,
             .has_op = has_op,
             .inline_traces = inline_traces,
         };
@@ -11645,7 +11648,14 @@ const P2Inline = struct {
             try testing.expectEqual(tier1a_seen.heads, heads);
             try testing.expectEqual(tier1a_seen.resumes, vm.trace.precise_resumes);
             // Natively the merged exit's slot is armed to the sibling.
-            try testing.expect(vm.trace.sibling_handoff_arms >= 1);
+            var merged_arms: usize = 0;
+            for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                if (l.kind != .sibling_handoff or !l.parent.code.inline_effects) continue;
+                try testing.expect(trace_exit_attach.isMergedInlineExit(&l.parent.code, l.slot_index));
+                try testing.expect(!l.child.code.inline_effects);
+                merged_arms += 1;
+            }
+            try testing.expect(merged_arms >= 1);
         }
     }
 };
@@ -11745,9 +11755,9 @@ test "doc 89 §6.17 P2: a failed string helper in an ordinary trace is discarded
                 try testing.expectEqual(truth.next_id, got.next_id);
                 try testing.expectEqual(truth.obj_count, got.obj_count);
                 try testing.expectEqual(truth.parked_pc, got.parked_pc);
-                if (tier == .native) through_trace += @intFromBool(got.native_entries >= 1);
+                through_trace += @intFromBool(if (tier == .native) got.native_entries >= 1 else got.entries >= 1);
             }
-            if (tier == .native) try testing.expect(through_trace >= 1);
+            try testing.expect(through_trace >= 1);
         }
     }
 }

@@ -1038,6 +1038,8 @@ pub fn mergeInlineEntryExits(code: *TraceCode) u32 {
     for (code.instrs) |*ins| {
         if (trace_ir.isStateEffectOp(ins.op) or trace_ir.isStrAllocOp(ins.op)) break;
         if (ins.op != .guard_true and ins.op != .guard_false) continue;
+        // `isMergedInlineExit` knows a merged exit by its ordinal.
+        if (ins.ord == 0) continue;
         if (ins.snap == 0 or ins.snap > code.exit_snapshots.len) continue;
         if (code.exit_snapshots[ins.snap - 1].resume_pc != entry_pc) continue;
         ins.snap = 0;

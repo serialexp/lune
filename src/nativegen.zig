@@ -240,6 +240,9 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     // through the arena's shared restore trampoline, so only a frameless
     // page can carry them.
     if (t.restoresRecords() and arena == null) return null;
+    // Doc 89 §6.17 P2: inline effects exist only on a committed trace
+    // (finalize's rule); no restore descriptor is built for any other mode.
+    if (t.inline_effects and t.deopt_mode != .committed) return null;
     if (t.inline_effects) {
         if (terminal != .loop and
             !(terminal == .terminal and trace_code.anchorKind(t.anchor.pc) != .loop))

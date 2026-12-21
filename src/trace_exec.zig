@@ -339,7 +339,17 @@ pub const LedgerKind = enum(u32) {
             .call_push,
             // The interrupted iteration is committed forward up to `P`.
             .exit_side,
-            // Only an exit with work past the iteration start commits.
+            // An ordinary committed trace restores a record only with work
+            // past the iteration start. An `inline_effects` trace restores
+            // every record it names, one at the iteration start included
+            // (doc 89 §6.17 P2; P1 wrote such rows `.precise_deopt`, which
+            // did not count). Only a head sibling handoff puts its row after
+            // another (`arm`), and the provenance drain deletes any edge with
+            // a committed parent or an `inline_effects` child, so a verdict
+            // sees it only in a chain of three head siblings under
+            // `--jit-no-committed-exits`. Crediting it there keeps a sound
+            // arm alive, nothing more: the burst ends at the restore and
+            // tier 0 resumes at the record's pc.
             .committed,
             => true,
             .deopt,

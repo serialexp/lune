@@ -126,6 +126,35 @@ test "real recorded numeric loop round-trips struct-exact (incl. proto id)" {
     , Check.run);
 }
 
+test "a recorded inline-effects trace round-trips its fact (doc 89 §6.17 P2)" {
+    const Check = struct {
+        fn run(vm: *Vm) anyerror!void {
+            const bytes = try encodeVmTraces(testing.allocator, vm);
+            defer testing.allocator.free(bytes);
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const file = try schema.TraceFile.decode(arena.allocator(), bytes);
+            try testing.expectEqual(vm.trace.registry.cache.items.len, file.traces.len);
+            var n_inline: usize = 0;
+            for (vm.trace.registry.cache.items, file.traces) |ct, dec| {
+                try testing.expectEqual(@intFromEnum(ct.code.deopt_mode), dec.deopt_mode);
+                try testing.expectEqual(@intFromBool(ct.code.inline_effects), dec.inline_effects);
+                n_inline += @intFromBool(ct.code.inline_effects);
+            }
+            try testing.expect(n_inline >= 1);
+        }
+    };
+    try withRecordedVm(
+        \\local s = 0
+        \\for i = 1, 300 do
+        \\  local t = {}
+        \\  t.v = i
+        \\  s = s + t.v
+        \\end
+        \\print(s)
+    , &Check.run);
+}
+
 test "real recorded trace with a string const round-trips the bytes" {
     const Check = struct {
         fn run(vm: *Vm) anyerror!void {
