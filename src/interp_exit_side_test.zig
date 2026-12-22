@@ -2898,3 +2898,100 @@ test "F1 restore: __close resumes with another closer pending" {
         \\print(t.n)
     , "79\n");
 }
+fn inspectFramedNest(vm: *Vm, mode: TraceMode) !void {
+    try inspectFrameExit(vm, mode);
+    if (!isExecuteMode(mode) or !vm.trace.config.committed_exits) return;
+    const ts = &vm.trace;
+    if (mode == .record_execute_native and nativegen.is_x64_linux) {
+        try testing.expect(ts.exit_side_fused > 0);
+        try testing.expect(ts.committed_exits_fused > 0);
+    } else {
+        try testing.expect(ts.exit_side_chains > 0);
+    }
+}
+
+test "F1 chain: a loop-done continuation exits in its inlined helper" {
+    const src =
+        \\local function bonus(j)
+        \\  if j == 80 then return 100 end
+        \\  return 1
+        \\end
+        \\local s = 0
+        \\for j = 1, 80 do
+        \\  for i = 1, 16 do s = s + i end
+        \\  s = s + bonus(j)
+        \\end
+        \\print(s)
+    ;
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(src, "11059\n", .{ .committed_exits = on, .silent_promotion = false, .inspect = inspectFramedNest });
+    }
+}
+
+test "F1 chain: a continuation links back into an inner root that exits three frames deep" {
+    const src =
+        \\local function leaf(j, i)
+        \\  if j + i == 96 then return 100 end
+        \\  return 1
+        \\end
+        \\local function middle(j, i) return 2 + leaf(j, i) end
+        \\local function outer(j, i) return 3 + middle(j, i) end
+        \\local s = 0
+        \\for j = 1, 80 do
+        \\  for i = 1, 16 do s = s + outer(j, i) end
+        \\  s = s + j
+        \\end
+        \\print(s)
+    ;
+    const Check = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try inspectFramedNest(vm, mode);
+            if (!isExecuteMode(mode) or !vm.trace.config.committed_exits) return;
+            try testing.expect(vm.trace.frame_restore_frames >= vm.trace.frame_restore_exits + 2);
+        }
+    };
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(src, "11019\n", .{ .committed_exits = on, .inspect = Check.run });
+    }
+}
+
+test "F1 chain: a glue burst returns to the caller and exits inside the next helper" {
+    const src =
+        \\local function sum(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local function score(v)
+        \\  if v == 100 then return 200 end
+        \\  return v
+        \\end
+        \\local function scan(t)
+        \\  local i, s = 1, 0
+        \\  while i <= #t do
+        \\    s = s + score(t[i])
+        \\    i = i + 1
+        \\  end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local check = 0
+        \\for round = 1, 80 do
+        \\  if round == 80 then data[16] = 100 end
+        \\  check = check + sum(data) + scan(data)
+        \\end
+        \\print(check)
+    ;
+    const Check = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try inspectFrameExit(vm, mode);
+            if (mode != .record_execute_native or !nativegen.is_x64_linux or !vm.trace.config.committed_exits) return;
+            try testing.expect(vm.trace.glue_stats.hits > 0);
+            try testing.expect(vm.trace.committed_exits_fused > 0);
+        }
+    };
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(src, "22028\n", .{ .committed_exits = on, .inspect = Check.run });
+    }
+}
