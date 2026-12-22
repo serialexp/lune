@@ -5338,8 +5338,9 @@ call and tier 0 has to go on (`pushExitFrames`).
    leaf resume pc, and the frame list of the exit's record without its
    closures: per frame the proto id, `base_off`, `caller_pc`, `ret_dest`,
    `ret_count`, `protect`, `cont`, `phase`. `TraceState.frame_anchors`
-   interns these by content and never forgets one (its size is bounded by
-   the framed exits that ever got hot). The anchor's `AnchorKey` is
+   interns these by content. An index is never reused. The table holds at
+   most 16,384 anchors; past that a framed exit that gets hot gives up and
+   goes on as F1 has it, and `--jit-counters` counts it. The anchor's `AnchorKey` is
    `(root proto, FRAMED_PC_BIT | index)`, with `FRAMED_PC_BIT = 1 << 30`.
    - Two exits with the same frames and pc share their children, as two
      exits at one pc do today. Two different paths to the same leaf pc
@@ -5352,8 +5353,17 @@ call and tier 0 has to go on (`pushExitFrames`).
      code length drops from `1 << 31` to `1 << 30`. Code asking
      `anchorKind(pc) != .loop` means "one-shot" at nearly every site, and
      those become `isOneShotAnchor(pc)`; the `switch`es are exhaustive and
-     get their arm. Each remaining read of `anchor.pc` as a bytecode index
-     is audited (list below).
+     get their arm. `entryPc` is a pure function of the pc and cannot
+     answer for a framed one: it is unreachable there, and code that needs
+     the real pc reads `entry_frames.leaf_pc`. Each remaining read of
+     `anchor.pc` as a bytecode index is audited (list below).
+   - Where an anchor pc stands for a place in the ROOT proto's loops, a
+     framed anchor's place is its outermost `caller_pc`
+     (`TraceCode.rootPc()`, and the recorder's twin). Two readers matter:
+     `continuationReachesEnclosingBackEdge`'s inner anchor, and
+     `linkKindAt`, which tells whether a `.link` finished an iteration of
+     the loop it enters. With the raw framed pc every inner back-edge
+     would count as enclosing, and no completed lap would be counted.
    - No bytecode is ever patched for a framed anchor, no hot counter ticks
      for it, and no dispatcher lookup by a real pc can find its traces.
 
@@ -5368,11 +5378,39 @@ call and tier 0 has to go on (`pushExitFrames`).
    The child's own entry declines when its seeds do not fit, as any seeded
    page's does.
 
+   Every producer and holder of them, in both tiers:
+   - A framed restore (native and tier 1a) and a framed exit's
+     materializer (the adapter; `irinterp.materializeExitSide`, which
+     passes no closures today and asserts there are none) write them and
+     set `closures_set` in the result.
+   - A run entered at a framed anchor starts with the staged closures in
+     its result and `closures_set` on; any other run starts with it off.
+   - `stageExitFrames` stages whenever `closures_set` is on, whatever the
+     exit reason (today: only at `.committed`). It is still one compare on
+     every other run, and it follows every run, so the staged closures are
+     always the last run's.
+   - They stay valid until the next run or push. Nothing between may
+     allocate on the GC heap. The Safe check stamps the object count when
+     staging, so a child that allocated and then fell back to its entry is
+     stamped after its allocations. The staged owner is either a record
+     (trace and snapshot id, as today) or a framed anchor.
+
 3. **E3, starting the recording.** `RecordingSession.startFramed` arms with
-   `num_registers = entry_window`, so `anchor_num_registers` covers the
-   callee windows. Every rule keyed on it (lazy `slot_load`, entry guards,
-   the seeds that start above it, `uvload`'s window) then holds unchanged.
-   It then opens one `InlineFrame` per anchor frame with its image, and
+   `anchor_num_registers = entry_window`, and a second field,
+   `root_num_registers`, holds the root proto's own count (equal to the
+   first for every recording but a framed one and glue, which takes no
+   records). Each reader names the one it means:
+   - entry window: the lazy `slot_load` (`refOfAbs`), `noteEntryKind`, the
+     entry-guard limit in finalize, the first seed slot, `uvload`'s window
+     (it exits when a cell is open over any of it);
+   - root window: `exitBoundary`'s admission, the depth-0 records
+     (`commitExitSnap`, `addPostExitSnap`: the range walked, the liveness
+     row of the root proto, `register_count`), `exitSnapshotsValid`, the
+     open-upvalue slot alias, `closeDynamicTerminal`, finalize's
+     `flush_limit` and its `phiLiveRow`.
+
+   A peel never happens in a continuation, so its readers do not care.
+   `startFramed` then opens one `InlineFrame` per anchor frame with its image, and
    sets `base_off` and `inline_depth` from the innermost.
    - `callee` is a new entry seed, `InputKind.entry_closure` with the
      frame's index as `source`, loaded by a `slot_load`. A captured
@@ -5406,12 +5444,15 @@ call and tier 0 has to go on (`pushExitFrames`).
    when all of these hold:
    - the parent's shape is admitted today, and the exit restores its own
      record, with complete provenance and no `loop_test_copy` or `loop_done`
-     role;
-   - `P` is no multret consumer and no loop header of the leaf proto;
+     role. A framed trace is itself an admitted parent (its shape is a
+     continuation's), so a grandchild needs no rule of its own;
+   - `P` is no multret consumer and no loop header of the leaf proto
+     (`Ctx` keeps one header bitmap per leaf proto it meets; today's is
+     the anchor proto's);
    - `P` reaches a `ret` in the leaf proto, each middle frame's
      `caller_pc` reaches one in its own, and the outermost `caller_pc`
-     reaches the anchor's enclosing back-edge in the root proto
-     (`continuationReachesEnclosingBackEdge`, asked there and not at `P`);
+     reaches the enclosing back-edge of the parent's `rootPc()` in the
+     root proto (`continuationReachesEnclosingBackEdge`);
    - every frame is of a kind the recorder can reopen (F4a and F4b below).
 
    `exitResumePc` keeps answering the real pc. A new `exitServePc` answers
@@ -5429,35 +5470,49 @@ call and tier 0 has to go on (`pushExitFrames`).
    copies the `entry_closure` seeds from the result into their slots, after
    its capacity check, in append order, so `callee_upvalue` seeds that read
    them come after. `canInlineSeeds` accepts the kind, so no C call is
-   added per lap. A run the VM starts at a framed anchor first copies
+   added per lap. The parent's exit location map gets a row for each frame
+   closure of an attachable exit; one that is not held at the exit refuses
+   the adapter (`.not_held`), and the exit then goes through the runtime.
+   A run the VM starts at a framed anchor first copies
    `TraceState.exit_frames` into the result.
 
-7. **E7, when the run ends at a framed anchor.** A child can fail at its
-   entry: an entry guard, a seed decline, an exit merged to the entry. The
-   state is then the entry state, and tier 0 needs the frames. A run whose
+7. **E7, when the run ends at a framed anchor.** Two ways lead there. A
+   child can fail at its entry: an entry guard, a seed decline, an exit
+   merged to the entry. Or the hop can stop between the adapter and the
+   child: a full ledger yields (row `.yielded`), or a silent run's budget
+   ends there and answers with the resume pc in the exit's metadata. In
+   both the state is the entry state, and tier 0 needs the frames. So
+   whatever names the resume of an exit whose adapter ran (the ledger
+   replay, the silent metadata, a chain's `walk_pc`) names `exitServePc`,
+   which carries the frames, and never `exitResumePc`. A run whose
    resume pc is a framed anchor pc is treated as a framed committed exit
    everywhere: `Vm.pushAnchorFrames(anchor)` pushes the anchor's frames with
    the closures of the result, sharing the body of `pushExitFrames`.
-   - The closures are intact. Only a framed restore writes
-     `exit_closures`, and a run that ends at its entry made none after the
-     hop that brought it there.
+   - The closures are intact. Only a framed exit writes
+     `exit_closures`, and a run that ends at a framed entry took none after
+     the hop that brought it there.
    - `ChainResult.resume_pc` and a replayed ledger may carry a framed pc.
      The places that turn one into an `EntryDirective` go through one
      function, `resumeAt`, which is the only one to see the difference. In
      Safe builds `resumeTier0` refuses a pc with `FRAMED_PC_BIT`.
-   - Consumers that probe for an arm at the resume pc
-     (`consumeSideTraceWantAtResume`, `maybeArmContinuation…`,
-     `maybeArmGlue…`) skip a framed one. A child that misses its entry is
-     answered by the parent's exit, as in doc 56: a misfit counts towards
-     `tryside`, and a wanted exit records a sibling.
+   - `maybeArmContinuation…` and `maybeArmGlue…` skip a framed resume pc.
+   - A child whose entry keeps failing gets a sibling the way every trace
+     does: its hot entry exit raises a want at its own anchor
+     (`noteTakenExit`), and the runtime that ends a run there takes the
+     want. At a framed anchor `resumeAt` takes it: it pushes the frames
+     and files a framed recording request with that exit as its source,
+     bounded by `max_traces_per_anchor` as elsewhere. The sibling-handoff
+     arm then links the two natively, both having one anchor. The parent's
+     exit counts its own routed misfits towards `tryside` as in doc 56.
 
 8. **E8, routing.** `routeExitSide` serves a framed exit the same way, with
    the chain walked at `exitServePc` and windows `entry_window` wide. It
    offers no loop root and no glue there, since both are entered in a frame
    of their own proto. When nothing serves, it pushes the frames, and a
    wanted exit has requested its recording first. The pending request
-   carries the framed key; the dispatch prologue starts it when the leaf
-   frame it just pushed (by `call_seq`) is at `P`.
+   carries the framed key and the pushed leaf's `call_seq`. The next
+   dispatch is at `P` in that frame, so it starts there or, at any
+   mismatch, is dropped: a framed request never waits.
    `consumeCommittedRow/Exit` heat an attachable framed exit
    (`noteTakenExit`), which today they skip.
 
@@ -5474,7 +5529,8 @@ call and tier 0 has to go on (`pushExitFrames`).
     the proto's register count, and replaces
     `anchor.proto.num_registers` wherever that means "slots the entry may
     read" (nativegen's seed base, capacity bound and boundary plan, the
-    seed list's start in `seedTraceInputs`, the entry-guard check). Where
+    seed list's start in `seedTraceInputs`, which must widen the window for
+   a framed trace without seeds too, the entry-guard check). Where
     it means the root's own window (a depth-0 record's `register_count`)
     it stays. Slots at or above the root's register count are dead at a
     `.link`, so `phiLiveRow` drops their writebacks. The trace wire format
@@ -5486,8 +5542,10 @@ call and tier 0 has to go on (`pushExitFrames`).
 Checked one by one when built, each with its answer in the commit:
 `driveChain`'s `walk_pc` and window; `replayLedger`'s eleven resumes at
 `owner.anchor.pc`; `driveLinkedBurst`'s `resume_pc`; `noteTakenExit`'s want
-at the anchor (a framed anchor has no replay side trace, so it raises
-none); `chainEndsEnclosingLoop` (`P` stands for the outermost `caller_pc`);
+at the anchor (E7); `chainEndsEnclosingLoop` (`P` stands for the outermost
+`caller_pc`); `TraceCode`'s own classifiers (`computeOwnLoopTest`,
+`anchorBranchShape`, `computeContinuationSeed`, the loop-header one);
+`glueArrive`;
 `doomedServesExit` and `orphanedExitSide`; `resolveSuccessorAnchor`;
 `trace_region_topology_build`'s owner election (never owns: it is no loop);
 `trace_entry_registry` (no patch); finalize's `phiLiveRow` and
@@ -5531,7 +5589,12 @@ Each on both tiers, committed exits on, against tier 0's output:
 - One leaf pc reached through two call sites: two anchors, no sharing.
 - Two parents with the same frames and pc: one child serves both.
 - A child that fails its entry guard: tier 0 resumes inside the callee with
-  its frames; a sibling records; after `tryside` misfits the exit gives up.
+  its frames. A callee slot that alternates int and float per lap ends with
+  two siblings at one framed anchor, handing over natively.
+- A hop stopped between adapter and child, by a ledger filled to its cap
+  and by a silent budget that ends there: tier 0 resumes in the callee.
+- A child without seeds, on tier 1a.
+- Completed laps are counted when a framed child links to its root.
 - A child whose own framed exit gets hot (a grandchild).
 - An exit of the child after the frames returned: it resumes at depth 0.
 - A child that inlines a further call, up to `MAX_INLINE_DEPTH`.
@@ -7184,3 +7247,21 @@ fire every lap and resume in tier 0. The board's array3d row runs size 80;
 at the default 300 the loss is 4.04 G to 125.6 G instructions. §6.19 is the
 fix. Inline seeding of inlined callees' upvalues (400cf2d) took array3d down
 3.7% and globals_script 2.4% on the board. nbody is still open.
+
+
+### Round 30 — §6.19 (2026-12-22)
+
+First pass on 9883e56. Codex: CHANGES REQUESTED (3 High, 1 Medium). Claude:
+CHANGES REQUESTED (3 High, 2 Medium, 4 Low). Both found the design's shape
+sound, and neither found a simpler one. All taken:
+
+| # | Severity | Finding | Taken as |
+|---|---|---|---|
+| 1 | High (both) | One `anchor_num_registers` for the root's and the entry window: `exitBoundary` would take no record | E3: `root_num_registers`, with every reader assigned |
+| 2 | High (Codex) | A hop can stop after the adapter and before the child (ledger cap, silent budget), and its resume pc would name no frames | E7: such a resume is always `exitServePc` |
+| 3 | High (Codex), Medium (Claude) | Reachability and `linkKindAt` read the framed pc as a loop position; framed parents were refused | E1 `rootPc()`, E5 |
+| 4 | High (Claude) | Closures staged only at `.committed`; tier 1a's exit-side materializer drops them | E2: `closures_set`, all producers named |
+| 5 | High (Claude) | No sibling once a child is attached, since a framed anchor raised no want | E7: it does, and `resumeAt` takes it |
+| 6 | Medium (Codex) | The intern table had no bound | E1: 16,384, then the exit gives up, counted |
+| 7 | Medium (Claude) | `entryPc` cannot answer for a framed pc | E1: unreachable there; `leaf_pc` |
+| 8 | Low (Claude) | Pending request match and drop; the narrow window without seeds; one header bitmap; closures missing from the exit map | E8, E10, E5, E6 |
