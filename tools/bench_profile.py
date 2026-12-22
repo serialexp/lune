@@ -37,9 +37,8 @@ import json
 import sys
 
 # Bump when discovery legitimately grows; a drop below this fails the contract.
-# 28 is what `bench/run.py` discovers today, and what tools/hashgate.py gates
-# (84 digests = 28 programs x 3 modes).
-MIN_BENCHMARKS = 28
+# Each discovered row has three mode digests in bench/refs/output-hashes.tsv.
+MIN_BENCHMARKS = 73
 
 
 def kb_to_bytes(kb):
