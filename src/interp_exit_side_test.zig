@@ -2773,7 +2773,27 @@ test "F1 restore: pcall catches a cold error and replaces both return slots" {
 }
 
 test "F1 restore: pcall catches even with zero requested results" {
-    try expectFrameExit(
+    // No result slot is read by this caller. Check the push image itself:
+    // the recorder returns to A, but a protected VM frame lands at A+1.
+    const Check = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try inspectFrameExit(vm, mode);
+            if (!isExecuteMode(mode) or !vm.trace.config.committed_exits) return;
+            for (vm.trace.registry.cache.items) |t| {
+                for (t.code.exit_snapshots) |rec| {
+                    if (rec.frames_len != 1) continue;
+                    const frame = t.code.exit_frames[rec.frames_begin];
+                    if (frame.protect != .pcall) continue;
+                    const call = t.code.anchor.proto.code[frame.caller_pc - 1];
+                    try testing.expect(call.c == 0 and frame.ret_count == 0);
+                    try testing.expectEqual(call.a + 1, frame.ret_dest);
+                    return;
+                }
+            }
+            return error.NoProtectedFrame;
+        }
+    };
+    const src =
         \\local t = {0}
         \\local function f(i)
         \\  if i == 40 then error("cold", 0) end
@@ -2781,7 +2801,10 @@ test "F1 restore: pcall catches even with zero requested results" {
         \\end
         \\for i = 1, 40 do pcall(f, i) end
         \\print(t[1])
-    , "780\n");
+    ;
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(src, "780\n", .{ .committed_exits = on, .inspect = Check.run });
+    }
 }
 
 test "F1 restore: xpcall keeps its message handler across a cold error" {
