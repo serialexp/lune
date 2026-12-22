@@ -2729,3 +2729,172 @@ test "doc 88: phase-changing while loop still commits root trace after early 1-t
         .inspect = Inspect.run,
     });
 }
+// Doc 89 §6.18: put the cold branch on the last lap, after recording the
+// ordinary path. Each loop has just one inlined handler that can exit.
+fn inspectFrameExit(vm: *Vm, mode: TraceMode) !void {
+    if (!isExecuteMode(mode)) return;
+    if (!vm.trace.config.committed_exits) {
+        try testing.expect(vm.trace.frame_restore_exits == 0);
+        return;
+    }
+    try testing.expect(vm.trace.frame_restore_exits > 0);
+    try testing.expect(vm.trace.frame_restore_frames >= vm.trace.frame_restore_exits);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    for (vm.trace.registry.cache.items) |t| switch (t.native) {
+        .compiled => |*cc| if (cc.restore) |desc| {
+            for (desc.exits, desc.fired) |exit, count| {
+                if (exit.closures_len > 0 and count > 0) return;
+            }
+        },
+        else => {},
+    };
+    return error.NoNativeRestore;
+}
+
+fn expectFrameExit(source: [:0]const u8, expected: []const u8) !void {
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(source, expected, .{ .committed_exits = on, .inspect = inspectFrameExit });
+    }
+}
+
+test "F1 restore: pcall catches a cold error and replaces both return slots" {
+    try expectFrameExit(
+        \\local function f(i)
+        \\  if i == 40 then error("cold", 0) end
+        \\  return i
+        \\end
+        \\local ok, v, sum = nil, nil, 0
+        \\for i = 1, 40 do
+        \\  ok, v = pcall(f, i)
+        \\  if ok then sum = sum + v end
+        \\end
+        \\print(ok, v, sum)
+    , "false\tcold\t780\n");
+}
+
+test "F1 restore: pcall catches even with zero requested results" {
+    try expectFrameExit(
+        \\local t = {0}
+        \\local function f(i)
+        \\  if i == 40 then error("cold", 0) end
+        \\  t[1] = t[1] + i
+        \\end
+        \\for i = 1, 40 do pcall(f, i) end
+        \\print(t[1])
+    , "780\n");
+}
+
+test "F1 restore: xpcall keeps its message handler across a cold error" {
+    try expectFrameExit(
+        \\local function h(e) return "caught " .. e end
+        \\local function f(i)
+        \\  if i == 40 then error("cold", 0) end
+        \\  return i
+        \\end
+        \\local ok, v
+        \\for i = 1, 40 do ok, v = xpcall(f, h, i) end
+        \\print(ok, v)
+    , "false\tcaught cold\n");
+}
+
+test "F1 restore: __call keeps the receiver and shifted arguments" {
+    try expectFrameExit(
+        \\local f = setmetatable({n=3}, {__call=function(self, a, b)
+        \\  if b == 40 then return self.n + a + b end
+        \\  return 1
+        \\end})
+        \\local s = 0
+        \\for i = 1, 40 do s = s + f(7, i) end
+        \\print(s)
+    , "89\n");
+}
+
+test "F1 restore: __index finishes the interrupted result" {
+    try expectFrameExit(
+        \\local t = setmetatable({}, {__index=function(_, i)
+        \\  if i == 40 then return i end
+        \\  return 1
+        \\end})
+        \\local s = 0
+        \\for i = 1, 40 do s = s + t[i] end
+        \\print(s)
+    , "79\n");
+}
+
+test "F1 restore: __lt finishes its caller's branch" {
+    try expectFrameExit(
+        \\local m = {__lt=function(a,b)
+        \\  if a.n == 40 then return false end
+        \\  return true
+        \\end}
+        \\local a, b = setmetatable({n=0}, m), setmetatable({}, m)
+        \\local s = 0
+        \\for i = 1, 40 do
+        \\  a.n = i
+        \\  if a < b then s = s + 1 else s = s + 100 end
+        \\end
+        \\print(s)
+    , "139\n");
+}
+
+test "F1 restore: template __tostring finishes interpolation" {
+    try expectFrameExit(
+        \\local t = setmetatable({n=0}, {__tostring=function(self)
+        \\  if self.n == 40 then return "cold" end
+        \\  return "hot"
+        \\end})
+        \\local s
+        \\for i = 1, 40 do t.n = i; s = `{t}` end
+        \\print(s)
+    , "cold\n");
+}
+test "F1 restore: get_index2 resumes the second lookup after the first handler" {
+    try expectFrameExit(
+        \\local t = setmetatable({hot={1}, cold={40}}, {__index=function(self, i)
+        \\  if i == 40 then return self.cold end
+        \\  return self.hot
+        \\end})
+        \\local s = 0
+        \\for i = 1, 40 do s = s + t[i][1] end
+        \\print(s)
+    , "79\n");
+}
+
+test "F1 restore: get_index2 returns the second handler's result" {
+    try expectFrameExit(
+        \\local t = {setmetatable({}, {__index=function(_, i)
+        \\  if i == 40 then return i end
+        \\  return 1
+        \\end})}
+        \\local s = 0
+        \\for i = 1, 40 do s = s + t[1][i] end
+        \\print(s)
+    , "79\n");
+}
+
+test "F1 restore: set_index2 finishes the second handler's write once" {
+    try expectFrameExit(
+        \\local t = {setmetatable({sum=0}, {__newindex=function(self, i, v)
+        \\  if i == 40 then v = v + 100 end
+        \\  self.sum = self.sum + v
+        \\end})}
+        \\for i = 1, 40 do t[1][i] = i end
+        \\print(t[1].sum)
+    , "920\n");
+}
+
+test "F1 restore: __close resumes with another closer pending" {
+    try expectFrameExit(
+        \\local t = {n=0}
+        \\local a = setmetatable({}, {__close=function() t.n = t.n + 1 end})
+        \\local b = setmetatable({i=0}, {__close=function(self)
+        \\  if self.i == 40 then t.n = t.n * 2 end
+        \\end})
+        \\for i = 1, 40 do
+        \\  b.i = i
+        \\  local x <close> = a
+        \\  local y <close> = b
+        \\end
+        \\print(t.n)
+    , "79\n");
+}
