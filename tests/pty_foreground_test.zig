@@ -157,8 +157,11 @@ test "[REQ-52.3] the terminal's Ctrl-C reaches the child that holds it, and mahi
     const gpa = testing.allocator;
     const pty = try Pty.open();
     defer pty.close();
+    // The child runs before mahina hands it the terminal, so it says it is
+    // ready only once it leads the foreground: a Ctrl-C typed earlier goes to
+    // mahina's group.
     const code = (
-        \\local r = proc.run({"/bin/sh", "-c", "trap 'echo int:$(sed \"s/.*) //\" /proc/$$/stat | cut -d\" \" -f3,6); exit 9' INT; echo ready >&2; while :; do sleep 0.05; done", stdin = {inherit = true}, stderr = "inherit", check = false, timeout = 25})
+        \\local r = proc.run({"/bin/sh", "-c", "trap 'echo int:$(sed \"s/.*) //\" /proc/$$/stat | cut -d\" \" -f3,6); exit 9' INT; until set -- $(sed 's/.*) //' /proc/$$/stat); [ \"$3\" = \"$6\" ]; do sleep 0.01; done; echo ready >&2; while :; do sleep 0.05; done", stdin = {inherit = true}, stderr = "inherit", check = false, timeout = 25})
         \\io.write(string.decode(r.stdout))
         \\print("code", r.code)
         \\print("finished")
