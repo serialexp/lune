@@ -107,6 +107,9 @@ comptime {
 /// allocation, one `*Upvalue` each), and the offsets of a cell's tag and
 /// payload lane pointers.
 pub const CLOSURE_CELLS_OFF: i32 = @sizeOf(function.Closure);
+/// `Closure.upvalues.len`: a slice is its pointer, then its length (pinned by
+/// the test below).
+pub const CLOSURE_UPVALUES_LEN_OFF: i32 = @offsetOf(function.Closure, "upvalues") + @sizeOf(usize);
 pub const UPVALUE_TAG_PTR_OFF: i32 = @offsetOf(function.Upvalue, "tag");
 pub const UPVALUE_PAYLOAD_PTR_OFF: i32 = @offsetOf(function.Upvalue, "payload");
 /// Offset of `Proto.id` (a stable `u32` compile-time identity — NOT an address, so

@@ -535,3 +535,12 @@ test "nativegen: guard_for_nov passes exactly when bound + step does not overflo
         try expectMatch(&t, &.{ Value.int(0), Value.int(c.bound), Value.int(c.step) });
     }
 }
+
+test "Closure.upvalues' length sits where the inline seed prologue reads it" {
+    const layout = @import("nativegen_layout.zig");
+    var cells: [3]*function.Upvalue = undefined;
+    var cl: function.Closure = undefined;
+    cl.upvalues = &cells;
+    const at: *const usize = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(&cl)) + @as(usize, @intCast(layout.CLOSURE_UPVALUES_LEN_OFF))));
+    try std.testing.expectEqual(@as(usize, 3), at.*);
+}

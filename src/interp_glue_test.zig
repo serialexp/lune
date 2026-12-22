@@ -1450,3 +1450,44 @@ test "doc 87: loop with both exit-side continuation and armed loop-done glue sta
     ;
     try expectParity(src, null);
 }
+
+test "doc 87: a glue trace seeds inline, and a drifted table falls back to the callout" {
+    // Each lap returns from `leaf` through a glue that reads the caller's
+    // `cfg.step` and a global, both seeds. Adding a key to `cfg` drifts its
+    // count, so later entries go through the callout and decline.
+    const src =
+        \\G_MUL = 3
+        \\local function leaf(t)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local data = {}
+        \\for i = 1, 16 do data[i] = i end
+        \\local function drive(cfg, n)
+        \\  local total = 0
+        \\  for r = 1, n do total = total + leaf(data) * G_MUL + cfg.step end
+        \\  return total
+        \\end
+        \\local cfg = { step = 2 }
+        \\local a = drive(cfg, 300)
+        \\cfg.extra = 1
+        \\print(a, drive(cfg, 5))
+    ;
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            var seeds: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.isGlue() or t.native != .compiled) continue;
+                for (t.code.inputs) |inp| {
+                    if (inp.kind == .hash_cell or inp.kind == .global) seeds += 1;
+                }
+            }
+            try testing.expect(seeds >= 1);
+            try testing.expect(vm.trace.glue_stats.hits >= 200);
+            try testing.expect(vm.trace.seed_callouts < 40);
+        }
+    };
+    try expectParity(src, S.check);
+}

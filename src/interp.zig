@@ -2326,6 +2326,7 @@ pub const Vm = struct {
         // bitmap wrapper locally.
         const plan = nativegen.SeedPlan{ .bits = plan_bits };
         const self: *Vm = @ptrCast(@alignCast(ctx.vm));
+        self.trace.seed_callouts +|= 1;
         const closure: *const function.Closure = @ptrCast(@alignCast(ctx.closure));
         const proto: *const Proto = @ptrCast(@alignCast(ctx.proto.?));
         // Doc 87 Phase 2: a Shape A glue trace addresses all slots (including

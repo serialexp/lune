@@ -1856,6 +1856,10 @@ pub const TraceState = struct {
     /// inline pop sequence's witness increment) — symmetric to
     /// `self_call_pushes`. No tiering path reads it.
     self_ret_pops: u64 = 0,
+    /// Entries whose inputs the C callout seeded (`Vm.nativeSeedFn`), because
+    /// the page has no inline seed prologue or one of its probes missed.
+    /// Observability only.
+    seed_callouts: u64 = 0,
     ret_cont_link_arms: u64 = 0,
     ret_cont_link_hits: u64 = 0,
     call_head_link_arms: u64 = 0,
@@ -5910,6 +5914,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
     try w.print("    for_prep patched:     {d} (first trips through the loop's patched entry)\n", .{ts.for_prep_patched});
     try w.print("    self-call pushes:     {d} (doc 44 D11 native descents)\n", .{ts.self_call_pushes});
     try w.print("    self-ret pops:        {d} (doc 44 D12c native unwinds)\n", .{ts.self_ret_pops});
+    try w.print("    seed callouts:        {d} (entries seeded by the C callout, not inline)\n", .{ts.seed_callouts});
     try w.print("    frame links:          ret-cont arms={d} hits={d}; call-head arms={d} hits={d}; unmet requests={d}\n", .{ ts.ret_cont_link_arms, ts.ret_cont_link_hits, ts.call_head_link_arms, ts.call_head_link_hits, ts.frame_link_arm_drops });
     try w.print("    rowless sibling hits: {d} (doc 54 P2 amendment hops)\n", .{ts.sibling_link_hits});
     try w.print("    link arms:            native={d} source={d} loopdone={d} bridge={d}\n", .{ ts.native_link_arms, ts.native_source_link_arms, ts.native_loopdone_link_arms, ts.native_region_bridge_arms });

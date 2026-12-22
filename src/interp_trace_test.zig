@@ -11345,6 +11345,42 @@ test "inline native seed prologue: upvalue, global, callee_global, hash_cell hit
     }.inspect });
 }
 
+test "inline seed prologue: an inlined closure's upvalues seed inline, and a callee of another kind falls back" {
+    // `run`'s inner loop inlines `f`, so its trace seeds `f`'s captured `k`
+    // on every entry (`.callee_upvalue`). Another closure of the same proto
+    // seeds its own `k`; a callable table holds no closure, so the prologue
+    // goes to the callout, which seeds nil for `guard_func` to fail.
+    try util.expectProgramTuned(
+        \\local function make(k) return function(x) return x * k end end
+        \\local function run(f, n)
+        \\  local s = 0
+        \\  for i = 1, n do s = s + f(i) end
+        \\  return s
+        \\end
+        \\local three, five = make(3), make(5)
+        \\local a, b = 0, 0
+        \\for r = 1, 200 do a = a + run(three, 8) end
+        \\for r = 1, 200 do b = b + run(five, 8) end
+        \\local t = setmetatable({}, { __call = function(self, x) return x + 1 end })
+        \\print(a, b, run(t, 8), run(make(2.5), 8))
+    , "21600\t36000\t44\t90\n", .{ .hotloop = 4, .hotexit = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            var seen = false;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (ct.native != .compiled) continue;
+                for (ct.code.inputs, 0..) |seed, i| {
+                    if (seed.kind == .callee_upvalue and (ct.native.compiled.seed_plan.bits >> @intCast(i)) & 1 != 0) seen = true;
+                }
+            }
+            try testing.expect(seen);
+            // Hundreds of entries; only the callable table's may call out.
+            try testing.expect(vm.trace.seed_callouts >= 1);
+            try testing.expect(vm.trace.seed_callouts < 20);
+        }
+    }.inspect });
+}
+
 test "--jit-counters: the counters print without coverage, and --jit-stats is them plus coverage" {
     // `config.coverage` turns entry patching off, so it changes tiering; the
     // counters and the live-trace census need none of it (the board reads

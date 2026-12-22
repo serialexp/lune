@@ -3862,16 +3862,19 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
 /// Safety invariants:
 /// - Requires `ctx.inline_seed_ok` (true on real `Vm`s, false on hand-built
 ///   mock-`seed_fn` test contexts).
-/// - Requires `t.glue == null` and `!t.upvalue_disjoint_check`.
-/// - Every active seed writes a distinct synthetic slot `>= proto.num_registers`,
-///   and the capacity check precedes every write, so jumping to the cold
-///   `seed_fn` fallback on any miss (e.g. rehashed `_G`, deleted global, or
-///   drifted hash count) is mathematically idempotent.
+/// - Requires `!t.upvalue_disjoint_check`.
+/// - Every active seed writes a distinct synthetic slot above every live frame
+///   window (the anchor's; for a glue, the popped callee's, its slots counting
+///   from the ancestor's base), and the capacity check precedes every write,
+///   so jumping to the cold `seed_fn` fallback on any miss (e.g. rehashed
+///   `_G`, deleted global, or drifted hash count) is mathematically
+///   idempotent.
 fn canInlineSeeds(t: *const Trace, seed_plan: SeedPlan, ctx: *const NativeSeedCtx) ?i32 {
     if (!ctx.inline_seed_ok) return null;
-    if (t.glue != null or t.upvalue_disjoint_check) return null;
-    const nreg: usize = t.anchor.proto.num_registers;
-    var count: usize = nreg;
+    if (t.upvalue_disjoint_check) return null;
+    const callee_nreg = t.anchor.proto.num_registers;
+    const nreg: usize = if (t.glue) |gm| gm.total_pop_shift + callee_nreg else callee_nreg;
+    var count: usize = if (t.glue) |*gm| gm.entrySlotBound(callee_nreg) else nreg;
     var seen_slots: [64]u16 = undefined;
     var seen_len: usize = 0;
 
@@ -3914,7 +3917,20 @@ fn canInlineSeeds(t: *const Trace, seed_plan: SeedPlan, ctx: *const NativeSeedCt
             .lib_native => {
                 if (@as(usize, seed.source) * 8 > std.math.maxInt(i32)) return null;
             },
-            .callee_upvalue, .upvalue_cell, .upvalue_slot_alias, .caller_upvalue => return null,
+            .callee_upvalue => {
+                const off = @as(usize, @intCast(layout.CLOSURE_CELLS_OFF)) + @as(usize, seed.source) * 8;
+                if (off > std.math.maxInt(i32)) return null;
+                if (@as(usize, seed.callee_slot) * 8 > std.math.maxInt(i32)) return null;
+            },
+            .caller_upvalue => {
+                // The glue's entry wall proved every popped frame's parent
+                // is there, so an ancestor within `pop_count` is live.
+                const gm = t.glue orelse return null;
+                if (ctx.frame_abi == null or seed.caller_depth > gm.pop_count) return null;
+                const off = @as(usize, @intCast(layout.CLOSURE_CELLS_OFF)) + @as(usize, seed.source) * 8;
+                if (off > std.math.maxInt(i32)) return null;
+            },
+            .upvalue_cell, .upvalue_slot_alias => return null,
         }
     }
     if (count > std.math.maxInt(i32)) return null;
@@ -3956,6 +3972,16 @@ fn emitSeedCallout(
     try a.jmp(cap_l);
 }
 
+/// Seed `slot` with the value of the `Upvalue` cell in r10. Clobbers rax, r11.
+fn emitSeedFromCell(a: *x64.Assembler, slot: i32) !void {
+    try a.movRegMem(.r11, .r10, layout.UPVALUE_TAG_PTR_OFF);
+    try a.movzxRegMem8(.rax, .r11, 0);
+    try a.movByteMemReg(.rdi, slot, .rax);
+    try a.movRegMem(.r11, .r10, layout.UPVALUE_PAYLOAD_PTR_OFF);
+    try a.movRegMem(.rax, .r11, 0);
+    try a.movMemReg(.rsi, slot * 8, .rax);
+}
+
 /// Emit straight-line inline seeding for all active seeds in `seed_plan`.
 /// Returns true iff any seed emitted a branch to `fallback_l`.
 ///
@@ -3977,8 +4003,11 @@ fn emitInlineSeedPrologue(
     try a.movRegImm64(.r8, @bitCast(@as(u64, @intFromPtr(ctx))));
 
     // 1. Capacity check before any slab write (`base + count > reg_capacity`).
+    // A glue's slots count from the ancestor's base, which its entry wall
+    // proved to sit `total_pop_shift` below the callee's (`ctx.base`).
+    const below: i32 = if (t.glue) |gm| gm.total_pop_shift else 0;
     try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "base"));
-    try a.addRegImm32(.rax, count);
+    try a.addRegImm32(.rax, count - below);
     try a.cmpRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "reg_capacity"));
     try a.jcc(.a, cap_l);
 
@@ -4015,12 +4044,37 @@ fn emitInlineSeedPrologue(
             .upvalue => {
                 const cell_off: i32 = layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8;
                 try a.movRegMem(.r10, .r9, cell_off);
-                try a.movRegMem(.r11, .r10, layout.UPVALUE_TAG_PTR_OFF);
-                try a.movzxRegMem8(.rax, .r11, 0);
-                try a.movByteMemReg(.rdi, slot_i32, .rax);
-                try a.movRegMem(.r11, .r10, layout.UPVALUE_PAYLOAD_PTR_OFF);
-                try a.movRegMem(.rax, .r11, 0);
-                try a.movMemReg(.rsi, payload_off, .rax);
+                try emitSeedFromCell(a, slot_i32);
+            },
+            // The callee's own seed ran earlier in the array, or its slot is
+            // the frame's. A slot that holds no such closure goes to the
+            // callout, which seeds nil for the trace's `guard_func` to fail.
+            .callee_upvalue => {
+                const callee_i32: i32 = @intCast(seed.callee_slot);
+                try a.cmpByteMemImm(.rdi, callee_i32, TAG_HEAP);
+                try a.jcc(.ne, fallback_l);
+                try a.movRegMem(.r10, .rsi, callee_i32 * 8);
+                try a.cmpByteMemImm(.r10, HEADER_TYPE_OFF, FUNCTION_TYPE);
+                try a.jcc(.ne, fallback_l);
+                try a.movRegMem(.rax, .r10, layout.CLOSURE_UPVALUES_LEN_OFF);
+                try a.cmpRegImm32(.rax, @intCast(seed.source));
+                try a.jcc(.be, fallback_l);
+                try a.movRegMem(.r10, .r10, layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8);
+                try emitSeedFromCell(a, slot_i32);
+                used_fallback = true;
+            },
+            .caller_upvalue => {
+                // r10 = frames[depth - 1 - caller_depth].closure's cell.
+                const abi = ctx.frame_abi.?;
+                try a.movRegMem(.r10, .r8, @offsetOf(NativeSeedCtx, "vm"));
+                try a.movRegMem32(.rax, .r10, abi.vm_depth_off);
+                try a.movRegImm64(.r11, abi.frame_size);
+                try a.imulRegReg(.rax, .r11);
+                try a.addRegMem(.rax, .r10, abi.vm_frames_off);
+                const back: i32 = (1 + @as(i32, seed.caller_depth)) * @as(i32, abi.frame_size);
+                try a.movRegMem(.r10, .rax, abi.frame_closure_off - back);
+                try a.movRegMem(.r10, .r10, layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8);
+                try emitSeedFromCell(a, slot_i32);
             },
             .globals => {
                 try a.movByteMemImm(.rdi, slot_i32, TAG_HEAP);
