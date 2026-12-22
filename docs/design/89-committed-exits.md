@@ -5364,6 +5364,10 @@ call and tier 0 has to go on (`pushExitFrames`).
      `linkKindAt`, which tells whether a `.link` finished an iteration of
      the loop it enters. With the raw framed pc every inner back-edge
      would count as enclosing, and no completed lap would be counted.
+     The first of them also uses its anchor as a loop header, to scan as far
+     as that loop's closer. A place is no header, so there the scan's end
+     comes from the innermost loop that holds the place; otherwise the flat
+     128-bytecode cutoff would come back for long bodies.
    - No bytecode is ever patched for a framed anchor, no hot counter ticks
      for it, and no dispatcher lookup by a real pc can find its traces.
 
@@ -5493,17 +5497,33 @@ call and tier 0 has to go on (`pushExitFrames`).
      the hop that brought it there.
    - `ChainResult.resume_pc` and a replayed ledger may carry a framed pc.
      The places that turn one into an `EntryDirective` go through one
-     function, `resumeAt`, which is the only one to see the difference. In
-     Safe builds `resumeTier0` refuses a pc with `FRAMED_PC_BIT`.
-   - `maybeArmContinuation…` and `maybeArmGlue…` skip a framed resume pc.
-   - A child whose entry keeps failing gets a sibling the way every trace
-     does: its hot entry exit raises a want at its own anchor
-     (`noteTakenExit`), and the runtime that ends a run there takes the
-     want. At a framed anchor `resumeAt` takes it: it pushes the frames
-     and files a framed recording request with that exit as its source,
-     bounded by `max_traces_per_anchor` as elsewhere. The sibling-handoff
-     arm then links the two natively, both having one anchor. The parent's
-     exit counts its own routed misfits towards `tryside` as in doc 56.
+     function, `resumeAt`, which is the only one to see the difference.
+     `resumeAt` runs before any reader of the chain's resume pc
+     (`consumeSideTraceWantAtResume`, `maybeArmContinuation…`,
+     `maybeArmGlue…`), so those never see a framed one. In Safe builds every
+     `EntryDirective` arm that carries a pc refuses `FRAMED_PC_BIT`.
+   - **Refusals.** A hoisted entry guard names no exit (`exit_instr =
+     maxInt`, both tiers) and has no slot to patch, so neither
+     `noteTakenExit` nor a sibling handoff can serve it. `resumeAt` does.
+     When the run ended because the child refused its entry, it first walks
+     the anchor's other children (`driveChain` at the framed pc). When none
+     serves, it counts one refusal on the ANCHOR (`FrameAnchor.refusals`),
+     pushes the frames, and at `hotexit` refusals files a framed recording
+     request there and starts the count again, while the anchor holds fewer
+     than `max_traces_per_anchor` traces and is not barred. A capacity
+     decline does not count: a sibling would decline too. An exit merged to
+     the entry is a refusal like the others. A run stopped by the ledger cap
+     or the silent budget refused nothing: it pushes the frames and counts
+     nothing.
+   - Framed anchors use none of the program-wide want slots
+     (`wants_side_trace`, `wants_prime_side`, `wants_head_sibling`):
+     `noteTakenExit` stops after the exit-side route for a trace at one.
+     Tier 0 stands at `P` when `resumeAt` runs, so no want has to wait.
+   - A merged entry exit has a slot, so two siblings can hand over natively
+     there (`.sibling_handoff`). A hoisted guard crosses the runtime once
+     per switch of type, as at every other continuation, without a push.
+     The parent's exit counts its own routed misfits towards `tryside` as in
+     doc 56.
 
 8. **E8, routing.** `routeExitSide` serves a framed exit the same way, with
    the chain walked at `exitServePc` and windows `entry_window` wide. It
@@ -5515,13 +5535,27 @@ call and tier 0 has to go on (`pushExitFrames`).
    mismatch, is dropped: a framed request never waits.
    `consumeCommittedRow/Exit` heat an attachable framed exit
    (`noteTakenExit`), which today they skip.
+   Routing comes before every push. Today three sites push a framed exit
+   without asking: `resumeCommitted`, the lean loop lane, and
+   `pushChainExitFrames`. Each asks `committedRoutes` first (after the
+   closures are staged) and pushes only when the exit does not route. A
+   chain that ends in a routing framed exit is served in turn, within
+   `committed_route_hops`. Every early return of `routeExitSide` (not
+   offered, nothing serves) goes through `resumeAt`.
 
 9. **E9, regions and silent runs.** A framed child is a region node like
    any continuation, keyed by its anchor. The exit-side edge into it and
    its `.link` out are the existing kinds. Its rows charge the root's
    activation (`call_seq` of the root frame), which is the frame that is
    live while it runs. So promotion and silent execution need no new rule,
-   only the `exitServePc` lookup.
+   only the `exitServePc` lookup. Owner election does need one: it compares
+   member pcs with loop extents and the dominator tree, and a framed pc lies
+   in none, so one framed member would leave a whole nest without an owner
+   and unarmable (doc 58 measured 284 ms against 73 ms for that on fft).
+   The builder therefore gives each node a place, the anchor pc or for a
+   framed anchor its outermost `caller_pc`, and uses the place in
+   `comp_pcs`, the boundary-source test and the dominance envelope. The
+   framed pc stays the node's identity. Several nodes may share a place.
 
 10. **E10, what a trace carries.** `TraceCode.entry_frames` holds the leaf
     pc and the frame images (borrowed protos, as `exit_frames`), empty for
@@ -5533,7 +5567,8 @@ call and tier 0 has to go on (`pushExitFrames`).
    a framed trace without seeds too, the entry-guard check). Where
     it means the root's own window (a depth-0 record's `register_count`)
     it stays. Slots at or above the root's register count are dead at a
-    `.link`, so `phiLiveRow` drops their writebacks. The trace wire format
+    `.link`, so `phiWritebackKept` refuses them, ahead of its rule that
+    keeps every slot read at entry. The trace wire format
     gains `entry_frames`; the visualiser names such an anchor by its leaf
     proto and pc.
 
@@ -5547,7 +5582,10 @@ at the anchor (E7); `chainEndsEnclosingLoop` (`P` stands for the outermost
 `anchorBranchShape`, `computeContinuationSeed`, the loop-header one);
 `glueArrive`;
 `doomedServesExit` and `orphanedExitSide`; `resolveSuccessorAnchor`;
-`trace_region_topology_build`'s owner election (never owns: it is no loop);
+`trace_region_topology_build`'s owner election (never owns: it is no loop;
+its place is E9's); `Vm.consumeGlueBurst`, which builds
+`.resume_frame_motion` itself from the last owner's anchor, a yielded row's
+resume pc and the silent resume pc;
 `trace_entry_registry` (no patch); finalize's `phiLiveRow` and
 `exitSnapshotsValid`; the recorder's comparisons with `anchor.pc` at a
 back-edge; `traceser`, `trace_viz` and the `--jit-stats` printers.
@@ -5590,7 +5628,12 @@ Each on both tiers, committed exits on, against tier 0's output:
 - Two parents with the same frames and pc: one child serves both.
 - A child that fails its entry guard: tier 0 resumes inside the callee with
   its frames. A callee slot that alternates int and float per lap ends with
-  two siblings at one framed anchor, handing over natively.
+  two siblings at one framed anchor, and `frame restores` stops growing.
+- A nest with two inner loops under one outer loop, one of them with a framed
+  child: its region still elects an owner and stays armable.
+- A framed exit that gets hot in the lean loop lane, and one at the end of a
+  chain: each requests its child.
+- A framed exit more than 128 bytecodes before its loop's back-edge attaches.
 - A hop stopped between adapter and child, by a ledger filled to its cap
   and by a silent budget that ends there: tier 0 resumes in the callee.
 - A child without seeds, on tier 1a.
@@ -7265,3 +7308,18 @@ sound, and neither found a simpler one. All taken:
 | 6 | Medium (Codex) | The intern table had no bound | E1: 16,384, then the exit gives up, counted |
 | 7 | Medium (Claude) | `entryPc` cannot answer for a framed pc | E1: unreachable there; `leaf_pc` |
 | 8 | Low (Claude) | Pending request match and drop; the narrow window without seeds; one header bitmap; closures missing from the exit map | E8, E10, E5, E6 |
+
+Second pass on 4cd3c2e. Codex: CHANGES REQUESTED (2 High, 1 Medium). Claude:
+CHANGES REQUESTED (2 High, 3 Medium, 2 Low). Each checked in the code and
+taken. The fixes are local and leave the design's shape as it was, and each
+has a named test, so no third pass was run (Rule Z-9); the review after the
+build covers them.
+
+| # | Severity | Finding | Taken as |
+|---|---|---|---|
+| 1 | High (both) | A hoisted entry guard reports no exit and has no slot, so neither a want nor a handoff serves a child that refuses its entry. Row 5 above was answered wrongly | E7 "Refusals": `resumeAt` walks the siblings, counts on the anchor and files the recording itself; framed anchors use no want slot |
+| 2 | High (Codex), Low (Claude) | Framed exits are pushed before routing is asked, at three sites | E8: routing first |
+| 3 | High (Claude) | A framed member fails every owner-election test, so its nest becomes unarmable | E9: each node has a place |
+| 4 | Medium (Codex) | A place is no loop header, so the reachability scan would fall back to 128 bytecodes | E1 |
+| 5 | Medium (Claude) | `consumeGlueBurst` and `consumeSideTraceWantAtResume` were missing; the want slots were unnamed | site list, E7 |
+| 6 | Low (Claude) | `phiWritebackKept` keeps entry-read slots whatever `phiLiveRow` says | E10 |
