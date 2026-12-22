@@ -2995,3 +2995,247 @@ test "F1 chain: a glue burst returns to the caller and exits inside the next hel
         try expectProgramTuned(src, "22028\n", .{ .committed_exits = on, .inspect = Check.run });
     }
 }
+test "F1 witness: nested pcall and xpcall retain the protected caller prefix" {
+    const body =
+        \\local function h(e) return "handled " .. e end
+        \\local function f(i)
+        \\  if i == 40 then error("cold", 0) end
+        \\  return i
+        \\end
+        \\local function wrap(i)
+        \\
+    ;
+    const driver =
+        \\  return ok, v
+        \\end
+        \\local ok, v
+        \\for i = 1, 40 do ok, v = wrap(i) end
+        \\print(ok, v)
+    ;
+    try expectFrameExit(body ++ "local ok, v = pcall(f, i)\n" ++ driver, "false\tcold\n");
+    try expectFrameExit(body ++ "local ok, v = xpcall(f, h, i)\n" ++ driver, "false\thandled cold\n");
+}
+
+test "F1 witness: debug.traceback names both restored callers" {
+    try expectFrameExit(
+        \\local function leaf(i)
+        \\  if i == 40 then print(debug.traceback("cold")) end
+        \\  return i
+        \\end
+        \\local function outer(i) return leaf(i) + 1 end
+        \\for i = 1, 40 do outer(i) end
+    , "cold\nstack traceback:\n\tmain:2: in function 'leaf'\n\tmain:5: in function 'outer'\n\tmain:6: in main chunk\n");
+}
+
+test "F1 witness: a coroutine yields and resumes inside the restored frame" {
+    try expectFrameExit(
+        \\local co = coroutine.create(function()
+        \\  local function f(i)
+        \\    if i == 40 then return i + coroutine.yield(i) end
+        \\    return 1
+        \\  end
+        \\  local s = 0
+        \\  for i = 1, 40 do s = s + f(i) end
+        \\  return s
+        \\end)
+        \\print(coroutine.resume(co))
+        \\print(coroutine.resume(co, 3))
+    , "true\t40\ntrue\t82\n");
+}
+
+test "F1 witness: finishIndex2Mid exits at the first handler's ret" {
+    // The handler returns unconditionally. Only the second lookup sees
+    // the cold row's different shape, after the first handler has popped.
+    try expectFrameExit(
+        \\local hot, cold, rows = {x=1}, {y=0,x=20}, {}
+        \\for i = 1, 39 do rows[i] = hot end
+        \\rows[40] = cold
+        \\local t = setmetatable({}, {__index=function(_, i) return rows[i] end})
+        \\local s, count = 0, {0}
+        \\for i = 1, 40 do
+        \\  count[1] = count[1] + 1
+        \\  s = s + t[i]["x"]
+        \\end
+        \\print(s, count[1])
+    , "59\t40\n");
+}
+
+test "F1 witness: finishClose exits at ret before the remaining closer" {
+    try expectFrameExit(
+        \\local t = {n=0}
+        \\local a = setmetatable({}, {__close=function() t.n = t.n + 1 end})
+        \\local b = setmetatable({}, {__close=function() t.n = t.n + 10 end})
+        \\local y = setmetatable({}, {__close=function() t.n = t.n + 100 end})
+        \\local rows = {}
+        \\for i = 1, 39 do rows[i] = a end
+        \\rows[40] = b
+        \\for i = 1, 40 do
+        \\  local first <close> = rows[i]
+        \\  local second <close> = y
+        \\end
+        \\print(t.n)
+    , "4049\n");
+}
+
+test "F1 witness: __call restores the shifted heap argument beyond the caller window" {
+    const Check = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try inspectFrameExit(vm, mode);
+            if (!isExecuteMode(mode) or !vm.trace.config.committed_exits) return;
+            for (vm.trace.registry.cache.items) |t| {
+                const c = &t.code;
+                for (c.exit_snapshots) |s| {
+                    if (s.frames_len != 1) continue;
+                    const gap = c.anchor.proto.num_registers;
+                    if (c.exit_frames[s.frames_begin].base_off != gap + 1) continue;
+                    for (c.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |slot| {
+                        if (slot.slot == gap) return;
+                    }
+                }
+            }
+            return error.MissingShiftedArgument;
+        }
+    };
+    const src =
+        \\local t = {n=7}
+        \\local f = setmetatable({}, {__call=function(_, i, arg)
+        \\  if i == 40 then return arg.n + 1 end
+        \\  return arg.n
+        \\end})
+        \\local s = 0
+        \\for i = 1, 40 do s = s + f(i, t) end
+        \\print(s)
+    ;
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(src, "281\n", .{ .committed_exits = on, .inspect = Check.run });
+    }
+}
+test "F1 witness: restored activations survive immediate collection and keyframe replay" {
+    const kf = @import("keyframeser.zig");
+    const src =
+        \\local function leaf(i, unused)
+        \\  local n = unused[1]
+        \\  if i == 40 then return 100 end
+        \\  return n
+        \\end
+        \\local function outer(i, t) return 2 + leaf(i, t) end
+        \\local t, s = {1}, 0
+        \\for i = 1, 40 do s = s + outer(i, t) end
+        \\print(s)
+    ;
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |native| {
+        if (native and !nativegen.is_x64_linux) continue;
+        var diags = @import("diag.zig").Diagnostics.init(gpa);
+        defer diags.deinit();
+        var tree = try @import("parser.zig").parse(gpa, src, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var chunk = try compiler.compile(gpa, vm.heap, src, tree.root, &diags);
+        defer chunk.deinit();
+        try testing.expect(!diags.hasErrors());
+        vm.heap.setGcStress(true);
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        vm.trace.config.native_codegen = native;
+        vm.trace.config.hotloop = 4;
+        vm.trace.config.committed_exits = true;
+        try vm.trace.enableGlueCensus();
+        const leaf = chunk.proto.protos[0];
+        @constCast(leaf).maskable = false;
+        // Visit the first leaf before recording, then stop only on the next
+        // leaf activation. A traced iteration does not push physical frames.
+        vm.setSuspendCtl(.{ .min_depth = 3 });
+        try testing.expect((try vm.start(chunk.proto)) == .suspended);
+        try testing.expect(vm.frames[2].closure.proto == leaf);
+        const first_unused = vm.frameWindow(vm.frames[2].base, leaf.num_registers).get(1);
+        try testing.expect(first_unused.isHeap());
+        const unused_id = first_unused.asHeap().id;
+        const fresh = vm.next_call_seq;
+        // Arm suspension only at the first stress collection following the
+        // restore. Suspending on every dispatch would also stop recording.
+        const Probe = struct {
+            fn stop(run: *Vm) void {
+                if (run.trace.frame_restore_exits != 0) run.setSuspendCtl(.{ .min_depth = 3 });
+            }
+        };
+        vm.setSuspendCtl(null);
+        Vm.test_collect_probe = Probe.stop;
+        defer Vm.test_collect_probe = null;
+        try testing.expect((try vm.exec()) == .suspended);
+        Vm.test_collect_probe = null;
+        try inspectFrameExit(&vm, if (native) .record_execute_native else .record_execute);
+        try testing.expect(vm.depth == 3 and vm.frames[2].closure.proto == leaf);
+        const outer = vm.frames[1].call_seq;
+        const inner = vm.frames[2].call_seq;
+        try testing.expect(outer >= fresh and outer < inner and inner < vm.next_call_seq);
+        const rp = &vm.trace.region_policy;
+        try testing.expect(rp.region_context_valid and rp.region_context.depth == vm.depth and rp.region_context.call_seq == inner);
+        try testing.expect(rp.caller_context_valid and rp.caller_context.depth == vm.depth - 1 and rp.caller_context.call_seq == outer);
+        // Two ordinary calls separate the trace entry from the leaf, just
+        // as they would on tier 0. No return has yet been reported.
+        const g = vm.trace.glue.?;
+        try testing.expect(g.state == .armed and g.seq == g.state.armed.seq + 2);
+        vm.collect();
+        const unused = vm.frameWindow(vm.frames[2].base, leaf.num_registers).get(1);
+        try testing.expect(unused.isHeap() and unused.asHeap().id == unused_id);
+        const bytes = try kf.encodeSnapshot(gpa, &vm);
+        defer gpa.free(bytes);
+        const replay = try kf.restore(gpa, bytes, .of(src), kf.NativeRegistry.base());
+        defer {
+            replay.deinit();
+            gpa.destroy(replay);
+        }
+        for ([_]*Vm{ &vm, replay }) |run| {
+            var buf: [32]u8 = undefined;
+            var sink = io.Writer.fixed(&buf);
+            run.out = &sink;
+            run.setSuspendCtl(null);
+            try testing.expect((try run.exec()) == .finished);
+            try testing.expectEqualStrings("219\n", sink.buffered());
+        }
+    }
+}
+test "F1 witness: an entry-replay root chains to a framed committed continuation" {
+    // The inner loop needs two nested frames. Limit snapshots to one,
+    // leaving that root on entry replay while its continuation commits.
+    const src =
+        \\local function inner(x) return x * 2 end
+        \\local function twice(x) return inner(x) + 1 end
+        \\local function bonus(r)
+        \\  if r == 80 then return 100 end
+        \\  return 1
+        \\end
+        \\local s = 0
+        \\for r = 1, 80 do
+        \\  for i = 1, 16 do s = s + twice(i) end
+        \\  s = s + bonus(r)
+        \\end
+        \\print(s)
+    ;
+    const Check = struct {
+        fn setup(vm: *Vm) !void {
+            vm.trace.config.snapshot_budget.max_depth = 1;
+            vm.setRecordSafepointLines(true);
+        }
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try inspectFrameExit(vm, mode);
+            if (!isExecuteMode(mode) or !vm.trace.config.committed_exits) return;
+            var replay = false;
+            var continuation = false;
+            for (vm.trace.registry.cache.items) |t| {
+                const c = &t.code;
+                const term = c.instrs[c.instrs.len - 1];
+                if (term.op == .loop and c.deopt_mode == .entry_replay and c.commit_refusal == exit_attach.CommitRefusal.no_snapshot) replay = true;
+                if (term.op == .link and c.deopt_mode == .committed and c.exit_frames.len > 0) continuation = true;
+            }
+            try testing.expect(replay and continuation);
+            try testing.expect(vm.trace.registry.native_physical.armedLinks().len == 0);
+        }
+    };
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(src, "23219\n", .{ .setup = Check.setup, .committed_exits = on, .inspect = Check.run });
+    }
+}
