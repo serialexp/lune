@@ -3239,3 +3239,45 @@ test "F1 witness: an entry-replay root chains to a framed committed continuation
         try expectProgramTuned(src, "23219\n", .{ .setup = Check.setup, .committed_exits = on, .inspect = Check.run });
     }
 }
+test "F1 witness: losing a frame closure's native location refuses the descriptor without changing tier 1a" {
+    // Exercise the refusal on a real recorded handler, without corrupting
+    // the trace or the executable page. Only the private allocation loses
+    // the closure at its exit; the two executing tiers use the same IR.
+    const Check = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            try inspectFrameExit(vm, mode);
+            if (mode != .record_execute or !nativegen.is_x64_linux) return;
+            const restore = @import("nativegen_restore.zig");
+            const gpa = testing.allocator;
+            for (vm.trace.registry.cache.items) |t| {
+                const c = &t.code;
+                if (c.deopt_mode != .committed or c.exit_frames.len == 0) continue;
+                const ref = c.exit_frames[0].closure;
+                if (c.instrs[ref].op != .hload) continue;
+                const kinds = try gpa.alloc(nativegen.Kind, c.instrs.len);
+                defer gpa.free(kinds);
+                const slots = try gpa.alloc(i32, c.instrs.len);
+                defer gpa.free(slots);
+                try testing.expect(nativegen.proveKinds(gpa, c, kinds, slots));
+                var alloc = nativegen.analyze(gpa, c, kinds, slots) orelse return error.NoAllocation;
+                defer alloc.deinit(gpa);
+                const desc = (try restore.build(gpa, c, kinds, &alloc)) orelse return error.NoDescriptor;
+                defer desc.destroy(gpa);
+                try testing.expect(desc.closures.len > 0);
+                alloc.last_use[ref] = ref;
+                try testing.expectError(error.Unrestorable, restore.build(gpa, c, kinds, &alloc));
+                return;
+            }
+            return error.NoHandlerFrame;
+        }
+    };
+    try expectProgramTuned(
+        \\local t = setmetatable({}, {__index=function(_, i)
+        \\  if i == 40 then return i end
+        \\  return 1
+        \\end})
+        \\local s = 0
+        \\for i = 1, 40 do s = s + t[i] end
+        \\print(s)
+    , "79\n", .{ .committed_exits = true, .inspect = Check.run });
+}
