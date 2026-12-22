@@ -2519,6 +2519,33 @@ test "doc 85: a .value-lane element alternating string and table binds a continu
     , "450\n");
 }
 
+test "doc 89: a field read over two table layouts binds a continuation at the href" {
+    // The field has one type but sits in another hash slot of each layout,
+    // so native leaves at the cell resolution, ahead of `guard_hash`. The
+    // `href` was no side exit: nothing could attach there, and every trip of
+    // the other layout walked the anchor's siblings and struck it (ray's
+    // spheres and groups, whose class tables differ in size).
+    const Inspect = struct {
+        fn run(vm: *Vm) !void {
+            var bound: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                for (t.exit_side, 0..) |s, i| {
+                    if (s == .attached and t.code.instrs[i].op == .href) bound += 1;
+                }
+            }
+            try testing.expect(bound > 0);
+        }
+    };
+    try expectNativeAdaptersAnd(
+        \\local objs = { { v = 1 }, { a = 1, b = 2, c = 3, d = 4, e = 5, v = 2 } }
+        \\local acc = 0
+        \\for i = 1, 300 do
+        \\  acc = acc + objs[i % 2 + 1].v
+        \\end
+        \\print(acc)
+    , "450\n", Inspect.run);
+}
+
 test "doc 85: a closed upvalue alternating int and float exits attachably at the load" {
     // `x` is a CLOSED upvalue (its maker returned). The read sits behind
     // another bytecode so its resume pc is not the loop header (rule 8).

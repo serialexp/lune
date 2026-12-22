@@ -1352,12 +1352,16 @@ pub fn isTypedLoad(ins: IrInstr) bool {
 
 /// Every instruction whose runtime failure side-exits the trace where a
 /// side trace could absorb the alternate shape: the ops of
-/// `isSideExitGuardOp` and the typed loads. This is the predicate for
+/// `isSideExitGuardOp`, the typed loads, and `href`, which native leaves at
+/// when the table's hash part does not hold the key where the trace expects
+/// it (another shape of table, the miss `guard_hash` behind it stands for;
+/// LuaJIT's `HREFK` is a guard for the same reason). Tier-1a resolves the
+/// cell by key and never exits there. This is the predicate for
 /// everything that reads one INSTRUCTION (the boundary-snapshot commit and
 /// rooting, `TraceCode.exitSnapIdx`, the thrash discriminators); the
 /// op-level one cannot tell a `.value`-lane `aload` from a narrow-lane one.
 pub fn isSideExitInstr(ins: IrInstr) bool {
-    return isSideExitGuardOp(ins.op) or isTypedLoad(ins);
+    return isSideExitGuardOp(ins.op) or isTypedLoad(ins) or ins.op == .href;
 }
 
 /// The allocating string ops, whose native callout returns a `StrResult`
@@ -1702,6 +1706,11 @@ test "doc 85: the typed loads are side exits, a narrow-lane aload is not" {
     // The guard ops keep their op-level membership, `guard_string` with them.
     try std.testing.expect(isSideExitInstr(.{ .op = .guard_table }));
     try std.testing.expect(isSideExitInstr(.{ .op = .guard_string }));
+    // A hash cell resolution misses on another shape of table; an array
+    // address cannot fail.
+    try std.testing.expect(isSideExitInstr(.{ .op = .href, .aux = HrefAux.encode(1, 3).? }));
+    try std.testing.expect(isSideExitInstr(.{ .op = .href, .aux = -1 }));
+    try std.testing.expect(!isSideExitInstr(.{ .op = .aref }));
     try std.testing.expect(!isSideExitInstr(.{ .op = .guard_sid }));
     try std.testing.expect(!isSideExitInstr(.{ .op = .guard_gc }));
 }
