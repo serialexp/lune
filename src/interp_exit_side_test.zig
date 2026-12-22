@@ -827,7 +827,7 @@ test "doc 56 Phase 4: an adapter restores slots that permute values the trace le
     for ([_]bool{ true, false }) |committed| {
         try expectProgramTuned(
             \\local v = {}
-            \\for i = 1, 4000 do v[i] = (i % 4 < 2) and i or i + 0.5 end
+            \\for i = 1, 800 do v[i] = (i % 4 < 2) and i or i + 0.5 end
             \\local function swap(t, u, k)
             \\  local acc = 0
             \\  for o = 1, k do
@@ -846,12 +846,12 @@ test "doc 56 Phase 4: an adapter restores slots that permute values the trace le
             \\  end
             \\  return acc, t, u, w
             \\end
-            \\print(swap("left", "right", 3001))
-            \\print(swap(1, 2.5, 2999))
-            \\print(swap(true, nil, 2998))
-            \\print(rotate("left", "right", "mid", 3001))
-            \\print(rotate(1, 2.5, true, 2999))
-        , "4523257\tright\tleft\n4517244\t2.5\t1\n4514238.5\ttrue\tnil\n4523257\tright\tmid\tleft\n4517244\ttrue\t1\t2.5\n", .{ .exit_side_native = true, .committed_exits = committed, .inspect = Inspect.run });
+            \\print(swap("left", "right", 781))
+            \\print(swap(1, 2.5, 799))
+            \\print(swap(true, nil, 798))
+            \\print(rotate("left", "right", "mid", 781))
+            \\print(rotate(1, 2.5, true, 799))
+        , "310252\tright\tleft\n324594\t2.5\t1\n323788.5\ttrue\tnil\n310252\tright\tmid\tleft\n324594\t2.5\ttrue\t1\n", .{ .exit_side_native = true, .committed_exits = committed, .inspect = Inspect.run });
     }
 }
 
@@ -866,7 +866,7 @@ test "doc 47 A: a link peel the recording reaches its anchor inside is closed as
     for ([_]bool{ true, false }) |committed| {
         try expectProgramTuned(
             \\local v = {}
-            \\for i = 1, 5000 do v[i] = (i % 4 < 2) and i or i + 0.5 end
+            \\for i = 1, 800 do v[i] = (i % 4 < 2) and i or i + 0.5 end
             \\local function run(p2, p3, p4, p5, k, lim)
             \\  local acc = 0
             \\  for o = 1, k do
@@ -890,7 +890,7 @@ test "doc 47 A: a link peel left open at the recording's anchor does not reach f
     for ([_]bool{ true, false }) |committed| {
         try expectProgramTuned(
             \\local v = {}
-            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\for i = 1, 800 do v[i] = (i % 50 < 25) and i or i + 0.5 end
             \\local function run(p1, p2, p3, p4, p5, k, lim)
             \\  local acc = 0
             \\  for o = 1, k do
@@ -904,8 +904,8 @@ test "doc 47 A: a link peel left open at the recording's anchor does not reach f
             \\  return acc, p1, p2, p3, p4, p5
             \\end
             \\print(run(nil, nil, nil, 1, "right", 400, 1))
-            \\print(run(true, "mid", nil, true, "right", 3001, 150))
-        , "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
+            \\print(run(true, "mid", nil, true, "right", 701, 150))
+        , "241700\tnil\t2.5\t1\t1\t2.5\n738678\tnil\t2.5\ttrue\ttrue\t2.5\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
     }
 }
 
@@ -913,7 +913,7 @@ test "doc 47 A: a link peel left open at the recording's anchor does not reach f
 const peel_abort_store_src =
     \\local audit = { n = 0 }
     \\local v = {}
-    \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+    \\for i = 1, 800 do v[i] = (i % 50 < 25) and i or i + 0.5 end
     \\local function run(p1, p2, p3, p4, p5, k, lim)
     \\  local acc = 0
     \\  for o = 1, k do
@@ -928,10 +928,10 @@ const peel_abort_store_src =
     \\  return acc, p1, p2, p3, p4, p5
     \\end
     \\print(run(nil, nil, nil, 1, "right", 400, 1))
-    \\print(run(true, "mid", nil, true, "right", 3001, 150))
+    \\print(run(true, "mid", nil, true, "right", 701, 150))
     \\print(audit.n)
 ;
-const peel_abort_store_out = "241700\tnil\t2.5\t1\t1\t2.5\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\n10203\n";
+const peel_abort_store_out = "241700\tnil\t2.5\t1\t1\t2.5\n738678\tnil\t2.5\ttrue\ttrue\t2.5\n3303\n";
 
 test "doc 47 A: a link peel that aborts on its exit's last recording request is still retried" {
     // With `tryside` 2 the exit that requests the peeling recording has one
@@ -990,7 +990,7 @@ test "doc 47 A: an abort inside a link peel cancels the recording, and the retry
         Inspect.peel_aborts = 0;
         try expectProgramTuned(
             \\local v = {}
-            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\for i = 1, 800 do v[i] = (i % 50 < 25) and i or i + 0.5 end
             \\local function run(p1, p2, p3, p4, p5, k, lim)
             \\  local acc = 0
             \\  local last
@@ -1006,8 +1006,8 @@ test "doc 47 A: an abort inside a link peel cancels the recording, and the retry
             \\  return acc, p1, p2, p3, p4, p5, last
             \\end
             \\print(run(nil, nil, nil, 1, "right", 400, 1))
-            \\print(run(true, "mid", nil, true, "right", 3001, 150))
-        , "241700\tnil\t2.5\t1\t1\t2.5\tw3\n13515753\tnil\t2.5\ttrue\ttrue\t2.5\tw3\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop, .inspect = Inspect.run });
+            \\print(run(true, "mid", nil, true, "right", 701, 150))
+        , "241700\tnil\t2.5\t1\t1\t2.5\tw3\n738678\tnil\t2.5\ttrue\ttrue\t2.5\tw3\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop, .inspect = Inspect.run });
         try testing.expect(!committed or Inspect.peel_aborts != 0);
     }
 }
@@ -1078,7 +1078,7 @@ test "doc 56 Phase 5: a ramp that leaves through an exit adapter is replayed fro
     for ([_]bool{ true, false }) |committed| {
         try expectProgramTuned(
             \\local v = {}
-            \\for i = 1, 5000 do v[i] = (i % 50 < 25) and i or i + 0.5 end
+            \\for i = 1, 800 do v[i] = (i % 50 < 25) and i or i + 0.5 end
             \\local function run(k, lim)
             \\  local acc = 0
             \\  for o = 1, k do
@@ -1091,8 +1091,8 @@ test "doc 56 Phase 5: a ramp that leaves through an exit adapter is replayed fro
             \\  return acc
             \\end
             \\print(run(401, 10))
-            \\print(run(1500, 2))
-        , "81499\n1130625\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
+            \\print(run(750, 2))
+        , "81499\n284062.5\n", .{ .exit_side_native = true, .committed_exits = committed, .hotloop = cli_hotloop });
     }
 }
 

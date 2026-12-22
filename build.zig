@@ -202,7 +202,7 @@ pub fn build(b: *std.Build) void {
     // mostly GC-stress legs), so they run as N parallel shards of the same
     // binary; tests/test_runner.zig filters on MAHINA_TEST_SHARD. `-Dtest-shards=1`
     // runs them in one process (what a debugger or a single-test filter wants).
-    const test_shards = b.option(u8, "test-shards", "Run the library tests as N parallel shards (default 4; 1 = one process)") orelse 4;
+    const test_shards = b.option(u8, "test-shards", "Run the library tests as N parallel shards (default 12; 1 = one process)") orelse 12;
 
     runner.addImports(exe.root_module);
     const exe_tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters, .test_runner = runner.config() });

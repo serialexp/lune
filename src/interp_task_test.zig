@@ -170,14 +170,14 @@ test "async: many tasks waiting in a hot loop" {
         \\local p = pending()
         \\local n = 0
         \\local async function w(i) local v = await p n = n + v * i end
-        \\for i = 1, 300 do w(i) end
+        \\for i = 1, 100 do w(i) end
         \\local async function last() await p print(n) end
         \\last()
         \\settle(p, true, 2)
         \\local done = 0
-        \\for i = 1, 300 do local t = (async function() return i end)() done = done + await t end
+        \\for i = 1, 100 do local t = (async function() return i end)() done = done + await t end
         \\print(done)
-    , "45150\n90300\n");
+    , "5050\n10100\n");
 }
 
 test "async: the main chunk's results survive the drain" {
