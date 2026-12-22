@@ -7992,6 +7992,83 @@ test "ret pop formation (doc 44 D12c): fused descents unwind through the native 
     try testing.expect(vm.trace.sibling_link_hits > 0);
 }
 
+test "a loop trace never closes at its anchor pc inside an inlined recursive call" {
+    // `walk`'s loop body calls `walk`, which the recorder inlines; the
+    // callee's own loop then reaches the anchor's (proto, pc) one frame
+    // down. Closing there committed a loop that never advances the anchor's
+    // own counter, and the program hung. Each loop kind has its own way
+    // back to its header.
+    try util.expectProgramTuned(
+        \\local n = 0
+        \\local function walk(d)
+        \\  if d == 0 then n = n + 1 return end
+        \\  for i = 1, 3 do walk(d - 1) end
+        \\end
+        \\for i = 1, 40 do walk(4) end
+        \\print(n)
+        \\local function wh(d)
+        \\  if d == 0 then n = n + 1 return end
+        \\  local i = 1
+        \\  while i <= 3 do wh(d - 1) i = i + 1 end
+        \\end
+        \\for i = 1, 40 do wh(4) end
+        \\print(n)
+        \\local kids = {1, 2, 3}
+        \\local function it(d)
+        \\  if d == 0 then n = n + 1 return end
+        \\  for _, k in ipairs(kids) do it(d - 1) end
+        \\end
+        \\for i = 1, 40 do it(4) end
+        \\print(n)
+    , "3240\n6480\n9720\n", .{ .hotguard = 2 });
+}
+
+test "a ret-cont link request whose resume pc takes no continuation is dropped, not held (doc 44 D12c)" {
+    // The recursive call ends the loop body, so a native return pops into
+    // the loop's own back-edge. That pc never anchors a
+    // continuation (`resumeRefused`), and the return's request for a link to
+    // one can never be met. Held, it kept every later dispatch in `.full`
+    // and off the lean native entries (ray.lua ran 1.6x the instructions).
+    if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    var vm = try Vm.init(testing.allocator);
+    defer vm.deinit();
+    vm.trace.config.enabled = true;
+    vm.trace.config.execute = true;
+    vm.trace.config.optimize = true;
+    vm.trace.config.native_codegen = true;
+    vm.trace.config.hotloop = 4;
+    vm.trace.config.hotcall = 4;
+    var buf: [256]u8 = undefined;
+    var sink = io.Writer.fixed(&buf);
+    vm.out = &sink;
+    try util.compileRun(testing.allocator, &vm,
+        \\local function mk(d)
+        \\  if d == 0 then return {} end
+        \\  local t = {}
+        \\  for i = 1, 4 do t[i] = mk(d - 1) end
+        \\  return t
+        \\end
+        \\local best = {0}
+        \\local function f(a, b) return a * b end
+        \\local G = {}
+        \\function G.walk(t, x)
+        \\  local l = f(x, 1.5)
+        \\  if l > best[1] then
+        \\    for _, c in ipairs(t) do G.walk(c, x - 1) end
+        \\  end
+        \\end
+        \\local t = mk(4)
+        \\for i = 1, 400 do G.walk(t, i % 6) end
+        \\print("ok")
+    );
+    try testing.expectEqualStrings("ok\n", sink.buffered());
+    const Bit = trace.TraceState.FastBit;
+    // Not vacuous: the pops ran, and requests were filed and not met.
+    try testing.expect(vm.trace.self_ret_pops > 0);
+    try testing.expect(vm.trace.frame_link_arm_drops > 0);
+    try testing.expectEqual(@as(u16, 0), vm.trace.fast_block & (Bit.ret_cont_arm | Bit.call_head_arm));
+}
+
 test "D12c fused calls survive changed return types and protected overflow across ten legs" {
     try util.expectProgramTuned(
         \\local leaf = 1

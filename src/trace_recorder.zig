@@ -5748,6 +5748,14 @@ pub const RecordingSession = struct {
     /// expresses "non-nil" without also pinning truthiness.
     /// Doc 56 G6-Q1(d), LuaJIT `rec_loop_interp`'s side-trace arm ("side
     /// trace enters an inner loop": `--J->loopunroll < 0` → `LJ_TRERR_LUNROLL`).
+    /// Is `pc` in `proto`, in the frame being recorded, this recording's own
+    /// anchor? Only in the anchor's own frame: the same (proto, pc) inside an
+    /// inlined recursive call is a different loop instance, unrolled like any
+    /// other. LuaJIT's `framedepth + retdepth == 0` (`rec_loop_interp`).
+    pub fn atAnchor(self: *const RecordingSession, proto: *const Proto, pc: u32) bool {
+        return self.inline_depth == 0 and self.anchor.proto == proto and self.anchor.pc == pc;
+    }
+
     /// Called where a side or continuation recording goes round a loop
     /// without closing or linking — a taken `for_loop`/`tfor_loop` back-edge,
     /// or a passed `loop` marker, at any inline depth. Its own anchor's
@@ -6788,11 +6796,8 @@ pub const RecordingSession = struct {
 
         // Our own loop: reaching the marker again means the iteration closed,
         // which `maybeCloseAtAnchor` (called before the mirror) and `onBackEdge`
-        // own — the same path `for_loop` takes. Compare the full (proto, pc)
-        // pair, not just pc, to be future-proof.
-        // Depth 0 only: the same (proto, pc) inside an inlined recursive call is
-        // a different loop instance, unrolled like any other.
-        if (self.inline_depth == 0 and self.anchor.proto == proto and target == self.anchor.pc) return;
+        // own — the same path `for_loop` takes.
+        if (self.atAnchor(proto, target)) return;
 
         // Doc 87 Phase 5a: a Shape A `.glue` recording that has returned to
         // its caller can close directly into a traced `while`/`repeat` root

@@ -109,6 +109,8 @@ pub const PendingCallAnchor = struct {
 /// sibling (set at precise one-shot commit, consumed/kept by the patched
 /// entry walk, cleared on ordinary commit / gate-barred / population cap).
 pub const PreciseAnchorMemo = struct { ordinary_probe: bool = false };
+/// Where a frame-link arm request can be met (`TraceState.frame_arm_entry`).
+pub const FrameArmEntry = struct { call_seq: u64 = 0, pc: u32 = 0 };
 /// Doc 44 D12b: a hot post-call resume pc waiting for the dispatch prologue
 /// to arm a `.cont` recording at the CALLER's frozen cursor. Set by
 /// `onRetResume` (the `opRet` funnel), consumed by `maybeStartCont`.
@@ -1484,6 +1486,11 @@ pub const TraceState = struct {
     pending_ret_cont_arm: ?ExitKey = null,
     /// A continuation self-call terminal awaiting entry of the proto head page.
     pending_call_head_arm: ?ExitKey = null,
+    /// The entry a filed frame-link request waits for: the activation and pc
+    /// the native frame motion left on top. That is the next instruction
+    /// dispatched, so the request is met there or not at all
+    /// (`dropUnmetFrameArms`).
+    frame_arm_entry: FrameArmEntry = .{},
     /// Doc 44 D10: WALK-LOCAL evidence channel for head sibling-handoff arming.
     /// A head episode's zero-exit (real guard deopt, `completed == 0`) records
     /// the failing `(trace, exit)` here; when a LATER trace in the SAME
@@ -1853,6 +1860,9 @@ pub const TraceState = struct {
     ret_cont_link_hits: u64 = 0,
     call_head_link_arms: u64 = 0,
     call_head_link_hits: u64 = 0,
+    /// Frame-link requests dropped because the entry they waited for did not
+    /// take the link's child (`dropUnmetFrameArms`). Diagnostic witness only.
+    frame_link_arm_drops: u64 = 0,
     /// Doc 54 P2 amendment: rowless armed sibling-handoff follows drained
     /// from the touched-slot records (one-shot→one-shot non-frame hops
     /// taken without a ledger row). Diagnostic witness only.
@@ -2578,14 +2588,14 @@ pub const TraceState = struct {
     /// Part S: consume a pending arm request now that the dispatcher has actually
     /// selected and entered `child`. The armed target is therefore the trace the
     /// deterministic dispatch ran — `hit_count` never enters the contract.
-    pub fn noteRetContTransition(self: *TraceState, owner: *Trace, resume_pc: u32) void {
+    pub fn noteRetContTransition(self: *TraceState, owner: *Trace, resume_pc: u32, call_seq: u64) void {
         var free: ?usize = null;
         for (&owner.ret_cont_watch_pcs, 0..) |*pc, i| {
             if (pc.* == resume_pc) {
                 owner.ret_cont_watch_counts[i] +|= 1;
                 if (owner.ret_cont_watch_counts[i] >= self.config.hotguard) {
                     owner.ret_cont_watch_counts[i] = 0;
-                    self.fileRetContArm(owner, resume_pc);
+                    self.fileRetContArm(owner, resume_pc, call_seq);
                 }
                 return;
             }
@@ -2600,26 +2610,41 @@ pub const TraceState = struct {
         owner.ret_cont_watch_pcs[i] = resume_pc;
         owner.ret_cont_watch_counts[i] = 1;
         if (self.config.hotguard == 1)
-            self.fileRetContArm(owner, resume_pc);
+            self.fileRetContArm(owner, resume_pc, call_seq);
     }
 
-    /// B1' (task 27): install-or-displace the single pending ret-cont arm
-    /// request. Per-owner-per-pc watches accumulate INDEPENDENTLY of the slot
-    /// (no early return above), so an owner that re-crosses `hotguard` while
-    /// a stale request under a DIFFERENT key occupies the slot displaces it —
-    /// one unsatisfiable request can no longer starve the system. Same-key
-    /// re-crossings are no-ops (the request is already filed).
-    fn fileRetContArm(self: *TraceState, owner: *Trace, resume_pc: u32) void {
-        const req: ExitKey = .{ .trace_id = owner.id, .exit_instr = resume_pc };
-        if (self.pending_ret_cont_arm) |cur| {
-            if (cur.trace_id != req.trace_id or cur.exit_instr != req.exit_instr) {
-                self.setPendingRetContArm(req);
-                self.dbg("ret-cont arm request DISPLACED: old t={d} ei={d} -> parent t={d} resume={d}", .{ cur.trace_id, cur.exit_instr, owner.id, resume_pc });
-            }
-        } else {
-            self.setPendingRetContArm(req);
-            self.dbg("ret-cont arm request: parent t={d} resume={d}", .{ owner.id, resume_pc });
-        }
+    /// File `owner`'s request for a `.ret_cont` link, to be met by the entry
+    /// at `resume_pc` in activation `call_seq`. It replaces a request still
+    /// standing (doc 45 D6.2, B1').
+    fn fileRetContArm(self: *TraceState, owner: *Trace, resume_pc: u32, call_seq: u64) void {
+        self.setPendingRetContArm(.{ .trace_id = owner.id, .exit_instr = resume_pc });
+        self.frame_arm_entry = .{ .call_seq = call_seq, .pc = resume_pc };
+        self.dbg("ret-cont arm request: parent t={d} resume={d}", .{ owner.id, resume_pc });
+    }
+
+    /// The `.call_head` twin: the callee `call_seq` was just pushed and is
+    /// about to be entered at its pc 0.
+    pub fn fileCallHeadArm(self: *TraceState, owner: *Trace, exit_instr: u32, call_seq: u64) void {
+        self.setPendingCallHeadArm(.{ .trace_id = owner.id, .exit_instr = exit_instr });
+        self.frame_arm_entry = .{ .call_seq = call_seq, .pc = 0 };
+        self.dbg("call-head arm request: parent t={d} anchor={d} exit={d}", .{ owner.id, owner.code.anchor.pc, exit_instr });
+    }
+
+    /// Dispatch-prologue rule of the frame-link requests: consume or discard,
+    /// never linger, as for the call and return anchors. The prologue of the
+    /// awaited entry itself keeps them, since its handler enters the child
+    /// that meets them (`tryArmFrameLinks`). Any other prologue comes after
+    /// that entry declined, or found no child to enter. A child may never
+    /// exist: a return into a loop's own back-edge has no continuation anchor
+    /// (`resumeRefused`). A request kept for it would hold every later
+    /// dispatch in `.full` and off the lean native entries. The owner's watch
+    /// asks again after another `hotguard` transitions.
+    pub fn dropUnmetFrameArms(self: *TraceState, pc: u32, call_seq: u64) void {
+        if (self.frame_arm_entry.pc == pc and self.frame_arm_entry.call_seq == call_seq) return;
+        self.setPendingRetContArm(null);
+        self.setPendingCallHeadArm(null);
+        self.frame_link_arm_drops +|= 1;
+        self.dbg("frame-link arm request dropped: no child entered at pc={d}", .{self.frame_arm_entry.pc});
     }
 
     pub fn tryArmFrameLinks(self: *TraceState, child: *Trace, safe_to_arm: bool) void {
@@ -4542,9 +4567,7 @@ pub const TraceState = struct {
     pub fn maybeCloseAtAnchor(self: *TraceState, proto: *const Proto, cur_pc: u32, regs: RegWindow) void {
         if (!self.rec.active or self.rec.instrs.items.len == 0) return;
         if (self.rec.kind == .glue) return;
-        if (self.rec.anchor.proto == proto and self.rec.anchor.pc == cur_pc) {
-            self.closeTrace(regs);
-        }
+        if (self.rec.atAnchor(proto, cur_pc)) self.closeTrace(regs);
     }
 
     /// Called by the interpreter whenever a back-edge fires (a backward/self jump
@@ -4581,9 +4604,7 @@ pub const TraceState = struct {
                     return;
                 }
             }
-            if (self.rec.kind != .glue and self.rec.anchor.proto == proto and self.rec.anchor.pc == target_pc) {
-                self.closeTrace(regs);
-            }
+            if (self.rec.kind != .glue and self.rec.atAnchor(proto, target_pc)) self.closeTrace(regs);
             return;
         }
         const key = AnchorKey{ .proto = proto, .pc = target_pc, .proto_id = proto.id };
@@ -5889,7 +5910,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
     try w.print("    for_prep patched:     {d} (first trips through the loop's patched entry)\n", .{ts.for_prep_patched});
     try w.print("    self-call pushes:     {d} (doc 44 D11 native descents)\n", .{ts.self_call_pushes});
     try w.print("    self-ret pops:        {d} (doc 44 D12c native unwinds)\n", .{ts.self_ret_pops});
-    try w.print("    frame links:          ret-cont arms={d} hits={d}; call-head arms={d} hits={d}\n", .{ ts.ret_cont_link_arms, ts.ret_cont_link_hits, ts.call_head_link_arms, ts.call_head_link_hits });
+    try w.print("    frame links:          ret-cont arms={d} hits={d}; call-head arms={d} hits={d}; unmet requests={d}\n", .{ ts.ret_cont_link_arms, ts.ret_cont_link_hits, ts.call_head_link_arms, ts.call_head_link_hits, ts.frame_link_arm_drops });
     try w.print("    rowless sibling hits: {d} (doc 54 P2 amendment hops)\n", .{ts.sibling_link_hits});
     try w.print("    link arms:            native={d} source={d} loopdone={d} bridge={d}\n", .{ ts.native_link_arms, ts.native_source_link_arms, ts.native_loopdone_link_arms, ts.native_region_bridge_arms });
     if (ts.glue_stats.wants != 0 or ts.glue_stats.recordings != 0 or ts.glue_stats.arms != 0 or ts.glue_stats.runs != 0) {

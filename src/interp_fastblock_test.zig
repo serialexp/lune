@@ -167,8 +167,8 @@ test "fast_block: arm-request displacement keeps the bit; stale-parent drops cle
     // displaces it (`noteRetContTransition` → `fileRetContArm`).
     ts.setPendingRetContArm(.{ .trace_id = 99, .exit_instr = 3 });
     try expectWord(&vm, Bit.ret_cont_arm);
-    ts.noteRetContTransition(&owner, 5);
-    ts.noteRetContTransition(&owner, 5);
+    ts.noteRetContTransition(&owner, 5, 1);
+    ts.noteRetContTransition(&owner, 5, 1);
     try testing.expectEqual(@as(u32, 7), ts.pending_ret_cont_arm.?.trace_id);
     try expectWord(&vm, Bit.ret_cont_arm);
 
@@ -181,6 +181,37 @@ test "fast_block: arm-request displacement keeps the bit; stale-parent drops cle
     try testing.expectEqual(@as(?trace.ExitKey, null), ts.pending_ret_cont_arm);
     try testing.expectEqual(@as(?trace.ExitKey, null), ts.pending_call_head_arm);
     try expectWord(&vm, 0);
+}
+
+test "fast_block: a frame-link request survives the entry it waits for and no later prologue" {
+    var vm = try Vm.init(testing.allocator);
+    defer vm.deinit();
+    const ts = &vm.trace;
+    var owner: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = trace.contAnchorPc(0), .proto_id = proto.id },
+            .instrs = &.{},
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 7,
+    };
+    ts.config.hotguard = 1;
+    ts.noteRetContTransition(&owner, 5, 11);
+    try expectWord(&vm, Bit.ret_cont_arm);
+    ts.dropUnmetFrameArms(5, 11); // the awaited entry's own prologue
+    try expectWord(&vm, Bit.ret_cont_arm);
+    ts.dropUnmetFrameArms(5, 12); // the same pc in another activation
+    try expectWord(&vm, 0);
+
+    ts.fileCallHeadArm(&owner, 2, 13);
+    try expectWord(&vm, Bit.call_head_arm);
+    ts.dropUnmetFrameArms(0, 13);
+    try expectWord(&vm, Bit.call_head_arm);
+    ts.dropUnmetFrameArms(1, 13);
+    try expectWord(&vm, 0);
+    try testing.expectEqual(@as(u64, 2), ts.frame_link_arm_drops);
 }
 
 test "fast_block: a cache clear recomputes only the trace bits and keeps the VM bits" {

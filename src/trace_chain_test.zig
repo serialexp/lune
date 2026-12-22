@@ -1516,17 +1516,16 @@ test "noteRetContTransition (B1', task 27): a hot owner displaces a stale reques
     state.setPendingRetContArm(.{ .trace_id = 99, .exit_instr = 3 });
 
     // The owner's per-pc watch accumulates INDEPENDENTLY of the slot...
-    state.noteRetContTransition(&owner, 5);
+    state.noteRetContTransition(&owner, 5, 1);
     try testing.expectEqual(@as(u32, 99), state.pending_ret_cont_arm.?.trace_id);
     // ...and its own hotguard crossing displaces the stale key.
-    state.noteRetContTransition(&owner, 5);
+    state.noteRetContTransition(&owner, 5, 1);
     try testing.expectEqual(@as(u32, 7), state.pending_ret_cont_arm.?.trace_id);
     try testing.expectEqual(@as(u32, 5), state.pending_ret_cont_arm.?.exit_instr);
 
-    // A same-key re-crossing is a no-op (the request is already filed) —
-    // no ping-pong against itself, deterministic bounded churn.
-    state.noteRetContTransition(&owner, 5);
-    state.noteRetContTransition(&owner, 5);
+    // A same-key re-crossing files the same request.
+    state.noteRetContTransition(&owner, 5, 1);
+    state.noteRetContTransition(&owner, 5, 1);
     try testing.expectEqual(@as(u32, 7), state.pending_ret_cont_arm.?.trace_id);
     try testing.expectEqual(@as(u32, 5), state.pending_ret_cont_arm.?.exit_instr);
 }

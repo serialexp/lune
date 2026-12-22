@@ -6484,6 +6484,12 @@ pub const Vm = struct {
         if (jit_live and self.trace.pending_ret_anchor != null) {
             _ = self.trace.maybeStartCont(st.proto, @intCast(cur), st.base, st.frame.call_seq);
         }
+        // (10d) Frame-link arm requests (doc 44 D12c): the entry they wait
+        // for is the instruction the native frame motion resumed at. Past
+        // it, they are dropped.
+        if (jit_live and (self.trace.pending_ret_cont_arm != null or self.trace.pending_call_head_arm != null)) {
+            self.trace.dropUnmetFrameArms(@intCast(cur), st.frame.call_seq);
+        }
         // (11) Recording mirror — `.full` only. Mirrors this
         // instruction (and its observed operand types) into the trace
         // IR *before* tier-0 executes it.
@@ -7384,28 +7390,11 @@ pub const Vm = struct {
                         @panic("pushed descent: final call_push owner is not cont");
                     ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
                     // A cap cut followed an already armed slot, not a miss.
-                    // B1' (task 27 / codex 01a08f8d): the per-owner watch keeps
-                    // accumulating even while the single pending slot is
-                    // occupied — an owner that independently re-crosses
-                    // `hotguard` DISPLACES a stale request under a different
-                    // key. Without this, one unsatisfiable request (e.g. a
-                    // precise-declined head anchor that can never supply the
-                    // child) starves every other proto's frame links forever.
                     if (row.outcome == .normal) {
                         owner.call_head_watch_count +|= 1;
                         if (owner.call_head_watch_count >= ts.config.hotguard) {
                             owner.call_head_watch_count = 0;
-                            const req: trace.ExitKey = .{ .trace_id = owner.id, .exit_instr = row.exit };
-                            if (ts.pending_call_head_arm) |cur| {
-                                if (cur.trace_id != req.trace_id or cur.exit_instr != req.exit_instr) {
-                                    ts.setPendingCallHeadArm(req);
-                                    ts.dbg("call-head arm request DISPLACED: old t={d} ei={d} -> parent t={d} anchor={d} exit={d}", .{ cur.trace_id, cur.exit_instr, owner.id, owner.code.anchor.pc, row.exit });
-                                }
-                                // Same key re-crossing: request already filed.
-                            } else {
-                                ts.setPendingCallHeadArm(req);
-                                ts.dbg("call-head arm request: parent t={d} anchor={d} exit={d}", .{ owner.id, owner.code.anchor.pc, row.exit });
-                            }
+                            ts.fileCallHeadArm(owner, row.exit, self.frames[self.depth - 1].call_seq);
                         }
                     }
                     return .{ .resume_frame_motion = 0 };
@@ -7428,7 +7417,7 @@ pub const Vm = struct {
                     ts.dbg("pushed-descent ret-pop: pushed={d} popped={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, result.popped_frames, ledger_len, owner.id, self.frames[self.depth - 1].pc });
                     ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
                     const resume_pc: u32 = @intCast(self.frames[self.depth - 1].pc);
-                    ts.noteRetContTransition(owner, resume_pc);
+                    ts.noteRetContTransition(owner, resume_pc, self.frames[self.depth - 1].call_seq);
                     // Tier-0's `opRet` counts each return toward the CALLER's
                     // continuation anchor; a native pop that ends the episode
                     // at a resume pc is that same return. Without the count a
