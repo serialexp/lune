@@ -1172,6 +1172,15 @@ pub const RecordingSession = struct {
     /// writeback to it (S2): callee slots are pure internal SSA temporaries, dead
     /// at the loop boundary, never loop-carried.
     anchor_num_registers: u16 = 0,
+    /// Doc 89 §6.19 E3: the anchor proto's own register count. A framed
+    /// recording is entered with whole callee windows coherent above the
+    /// root's, so its entry window (`anchor_num_registers`) is wider; for
+    /// every other recording the two are equal. What the ROOT frame holds
+    /// (its records, its φ writebacks) stops here.
+    root_num_registers: u16 = 0,
+    /// Doc 89 §6.19 E1: the frames this recording was started in
+    /// (`openEntryFrames`); empty for any but a framed one.
+    entry_frames: trace_snapshot.EntryFrames = .{},
     /// Doc 43 §3.1 (P0a): the anchor frame's ABSOLUTE slab base index at record
     /// time, captured when the recording is armed (`arm` ← the back-edge's
     /// `st.base`). The trace's writable region is `[anchor_abs_base, …)` — the
@@ -1758,7 +1767,7 @@ pub const RecordingSession = struct {
             // drives in unit tests), so there is no resume point to snapshot —
             // the bytecode's exits simply stay non-attachable.
             if (pc == 0) return;
-            if (self.anchor_num_registers != self.anchor.proto.num_registers) return;
+            if (self.root_num_registers != self.anchor.proto.num_registers) return;
             if (self.inline_depth == 0) {
                 if (proto != self.anchor.proto or self.base_off != 0) return;
             } else {
@@ -1850,7 +1859,7 @@ pub const RecordingSession = struct {
             self.exit_snap_by_ord.items[self.cur_ord] = try self.captureFrameRecord(rpc, false, null);
             return;
         }
-        const n = self.anchor_num_registers;
+        const n = self.root_num_registers;
         // Doc 61 §5 (site 3): only a maskable proto may leave dead slots
         // stale, since only its frames are masked by the collector. Any
         // other proto records every `.def` slot.
@@ -1930,7 +1939,7 @@ pub const RecordingSession = struct {
     /// and the trace is not commit-eligible). O(words + captured slots).
     fn addPostExitSnap(self: *RecordingSession, rpc: u32, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
         if (self.exit_depth != 0) return self.captureFrameRecord(rpc, true, extra);
-        const n = self.anchor_num_registers;
+        const n = self.root_num_registers;
         const proto = self.anchor.proto;
         const live_row: ?[]const u64 = if (proto.maskable) proto.reg_live.row(rpc) else null;
         const extra_live = if (extra) |x| live_row == null or (live_row.?[x.slot / 64] >> @intCast(x.slot % 64)) & 1 != 0 else false;
@@ -6049,6 +6058,31 @@ pub const RecordingSession = struct {
                 self.glue_untraced_for = .{ .proto = proto, .pc = target, .proto_id = proto.id };
             }
         }
+        // Doc 89 §6.19 E4: a side or continuation recording that comes back
+        // round to a traced generic `for` links to a root there that its
+        // state fits, `recForLoop`'s rule (doc 56 Phase 3). The control pin
+        // above is the loop's own test and the control is published, so the
+        // registers are the root's entry state.
+        if ((self.kind == .continuation or self.kind == .side) and self.inline_depth == 0 and
+            !self.precise and target != self.anchor.pc) link: {
+            const view: TForEntryView = .{ .regs = regs, .ctrl_slot = a + 2, .ctrl_val = v1 };
+            const root = self.linkableInnerRoot(view) orelse break :link;
+            if (!try self.transferLinkContract(root.guards, view)) {
+                self.link_contract_refusals +|= 1;
+                break :link;
+            }
+            self.link_target = target;
+            self.link_root = root.id;
+            self.link_kind = self.linkKindAt(self.anchor.proto, target);
+            self.pending_link_provenance = .{ .link_terminal = .{
+                .path = pathFromFrames(&self.frames, self.inline_depth),
+                .inline_depth = self.inline_depth,
+                .source_proto_id = self.cur_proto_id,
+                .source_pc = self.cur_pc -| 1, // the tfor_loop opcode
+            } };
+            self.close_requested = true;
+            return;
+        }
         // Going round a generic `for` that is not our own anchor's unrolls it
         // (G6-Q1(d)).
         if (self.glue_pops_used > 0 or target != self.anchor.pc) self.noteLoopIteration();
@@ -6760,7 +6794,9 @@ pub const RecordingSession = struct {
 
     fn linkKindAt(self: *const RecordingSession, proto: *const Proto, target: u32) trace_ir.LinkKind {
         std.debug.assert(self.inline_depth == 0);
-        const a = trace_code.entryPc(self.anchor.pc);
+        // Doc 89 §6.19 E1: a framed recording's place in this proto is where
+        // its outermost call returns.
+        const a = if (self.entry_frames.isEmpty()) trace_code.entryPc(self.anchor.pc) else self.entry_frames.rootPc();
         const ext = bytecode.loopExtentFor(proto, target) orelse return .inner_root;
         return if (ext.start <= a and a <= ext.end) .enclosing_iteration else .inner_root;
     }
@@ -10473,7 +10509,7 @@ pub const RecordingSession = struct {
         const top = multret orelse return self.abort(.cross_frame);
         if (top < first) return self.abort(.cross_frame);
         if (top - first >= bytecode.all_results) return self.abort(.cross_frame);
-        if (top > self.anchor_num_registers or top >= std.math.maxInt(u16)) return self.abort(.nyi_opcode);
+        if (top > self.root_num_registers or top >= std.math.maxInt(u16)) return self.abort(.nyi_opcode);
         self.closeHeadTerminal(kind, @intCast(top + 1));
     }
 
@@ -10800,7 +10836,7 @@ pub const RecordingSession = struct {
     /// aborts.
     ///
     /// Fail-closed aborts (all keep the pre-doc-53 `.aliased_input` verdict):
-    /// a cell over an INLINED frame's window (`rel >= anchor_num_registers` —
+    /// a cell over an INLINED frame's window (`rel >= root_num_registers` —
     /// unreachable today without on-trace closures, doc 24), and depth 0
     /// (lexically impossible: a function cannot capture its own locals as
     /// upvalues). A computed callee, which has no slab slot for the seed,
@@ -10808,7 +10844,7 @@ pub const RecordingSession = struct {
     /// §6.6).
     fn recUpvalSlotAlias(self: *RecordingSession, dest: u16, source: u16, open_idx: usize) !void {
         const rel_usize = open_idx - self.anchor_abs_base;
-        if (rel_usize >= self.anchor_num_registers) return self.abort(.aliased_input);
+        if (rel_usize >= self.root_num_registers) return self.abort(.aliased_input);
         if (self.inline_depth == 0) return self.abort(.aliased_input);
         const rel: u16 = @intCast(rel_usize);
         const path_slot = self.upvalAccessPathSlot() orelse return self.recComputedUpvalSlotAlias(dest, source, rel);
@@ -11656,6 +11692,47 @@ pub const RecordingSession = struct {
         return self.reset(gpa, anchor, num_registers);
     }
 
+    /// Doc 89 §6.19 E3: open the inlined frames `frames` this just-started
+    /// recording begins in, as though it had inlined their calls itself
+    /// (LuaJIT's `lj_snap_replay` seeds a side trace's frames the same way).
+    /// The slab holds every slot of their windows, so their registers stay
+    /// `.undef` and load lazily like the root's. Their closures it does not
+    /// hold: each is an entry seed of its own (`InputKind.entry_closure`),
+    /// which is what an upvalue read in the frame goes through. The recording
+    /// was started with `frames.window()` registers.
+    ///
+    /// F4a: plain-call frames, whose return wiring is the image's own.
+    pub fn openEntryFrames(self: *RecordingSession, frames: *const trace_snapshot.EntryFrames) std.mem.Allocator.Error!void {
+        std.debug.assert(self.active and self.inline_depth == 0 and self.instrs.items.len == 0);
+        std.debug.assert(trace_code.isFramedAnchor(self.anchor.pc) and self.anchor_num_registers == frames.window());
+        self.root_num_registers = self.anchor.proto.num_registers;
+        self.entry_frames = frames.*;
+        var caller = self.anchor.proto;
+        var caller_off: u32 = 0;
+        for (frames.items(), 0..) |f, i| {
+            std.debug.assert(f.protect == .none and f.cont == .none);
+            const slot = self.next_input_slot;
+            self.next_input_slot += 1;
+            const closure = try self.emit(.{ .op = .slot_load, .aux = @intCast(slot), .ty = .unknown });
+            try self.entry_slots.append(self.gpa, slot);
+            try self.input_seeds.append(self.gpa, .{ .kind = .entry_closure, .source = @intCast(i), .slot = slot });
+            self.frames[i] = .{
+                .base_off = caller_off,
+                .ret_dest = f.ret_dest,
+                .ret_count = f.ret_count,
+                .caller_proto_id = caller.id,
+                .call_pc = f.caller_pc - 1,
+                .callee = closure,
+            };
+            self.frame_images[i] = f;
+            self.frame_images[i].closure = closure;
+            caller = f.proto.?;
+            caller_off = f.base_off;
+        }
+        self.inline_depth = frames.len;
+        self.base_off = caller_off;
+    }
+
     /// Clear the buffer and arm a fresh recording for `anchor` over a frame with
     /// `num_registers` registers. Reuses retained capacity; only (re)allocates
     /// `reg_map` when the register count changes.
@@ -11748,6 +11825,8 @@ pub const RecordingSession = struct {
         self.abort_reason = null;
         self.kind = .root;
         self.anchor_num_registers = num_registers;
+        self.root_num_registers = num_registers;
+        self.entry_frames = .{};
         self.base_off = 0;
         self.unrolled_while = false;
         self.next_input_slot = num_registers;

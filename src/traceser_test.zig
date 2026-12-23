@@ -260,6 +260,29 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                     .phase = 253,
                 }},
                 .exit_snap_by_ord = &.{ 0, 1, 2, std.math.maxInt(u32) },
+                // Wire v11: the frames open where the trace starts.
+                .entry_pc = std.math.maxInt(u32) - 3,
+                .entry_frames = &.{ .{
+                    .proto_id = std.math.maxInt(u32) - 4,
+                    .base_off = 17,
+                    .caller_pc = 18,
+                    .closure = 0,
+                    .ret_dest = 19,
+                    .ret_count = 20,
+                    .protect = 0,
+                    .cont = 0,
+                    .phase = 0,
+                }, .{
+                    .proto_id = 21,
+                    .base_off = 22,
+                    .caller_pc = std.math.maxInt(u32),
+                    .closure = 0,
+                    .ret_dest = 65535,
+                    .ret_count = 23,
+                    .protect = 0,
+                    .cont = 0,
+                    .phase = 0,
+                } },
             },
             .{
                 .id = 7,
@@ -278,6 +301,8 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 .exit_snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
                 .exit_frames = &.{},
                 .exit_snap_by_ord = &.{},
+                .entry_pc = 0,
+                .entry_frames = &.{},
             },
         },
     };
@@ -321,6 +346,9 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     // Wire v10: so do the frame records, at their fields' full widths.
     try testing.expectEqualDeep(file.traces[0].exit_snapshots, t0.exit_snapshots);
     try testing.expectEqualDeep(file.traces[0].exit_frames, t0.exit_frames);
+    // Wire v11: and the entry state.
+    try testing.expectEqual(std.math.maxInt(u32) - 3, t0.entry_pc);
+    try testing.expectEqualDeep(file.traces[0].entry_frames, t0.entry_frames);
 
     const t1 = got.traces[1];
     try testing.expectEqual(@as(u8, 0), t1.peeled);
@@ -330,6 +358,8 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(u8, 2), t1.deopt_mode);
     try testing.expectEqual(@as(u8, 1), t1.inline_effects);
     try testing.expectEqual(@as(u32, 12345), t1.exit_snapshots[0].resume_pc);
+    try testing.expectEqual(@as(u32, 0), t1.entry_pc);
+    try testing.expectEqual(@as(usize, 0), t1.entry_frames.len);
     try testing.expectEqual(@as(usize, 1), t1.exit_snapshot_slots.len);
 }
 
@@ -356,8 +386,11 @@ test "inlined frame stacks round-trip from a trace's own records (doc 89 §6.18,
     const owned = try b.finalize(gpa);
     defer owned.deinit(gpa);
 
+    var entry: trace_snapshot.EntryFrames = .{ .leaf_pc = 30, .len = 1 };
+    entry.buf[0] = .{ .proto_id = 31, .base_off = 32, .caller_pc = 33, .closure = 0, .ret_dest = 34, .ret_count = 1 };
     const code: TraceCode = .{
         .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id },
+        .entry_frames = entry,
         .instrs = &.{},
         .consts = &.{},
         .entry_slots = &.{},
@@ -385,6 +418,11 @@ test "inlined frame stacks round-trip from a trace's own records (doc 89 §6.18,
         .{ .resume_pc = 3, .slots_begin = 2, .slots_len = 1, .register_count = 5, .frames_begin = 0, .frames_len = 2, .flags = ser.snap_flag_post },
         .{ .resume_pc = 4, .slots_begin = 3, .slots_len = 0, .register_count = 6, .frames_begin = 2, .frames_len = 1, .flags = 0 },
     }), dec.exit_snapshots);
+    // Wire v11 (doc 89 §6.19): the frames the trace starts in.
+    try testing.expectEqual(@as(u32, 30), dec.entry_pc);
+    try testing.expectEqualDeep(@as([]const schema.SnapFrame, &.{
+        .{ .proto_id = 31, .base_off = 32, .caller_pc = 33, .closure = 0, .ret_dest = 34, .ret_count = 1, .protect = 0, .cont = 0, .phase = 0 },
+    }), dec.entry_frames);
 }
 
 test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
@@ -572,7 +610,7 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     try testing.expectEqual(@as(u8, 0), @intFromEnum(DeoptMode.entry_replay));
     try testing.expectEqual(@as(u8, 2), @intFromEnum(DeoptMode.committed));
     try testing.expectEqual(@as(usize, 2), @typeInfo(DeoptMode).@"enum".field_names.len);
-    try testing.expectEqual(@as(u32, 10), format_version);
+    try testing.expectEqual(@as(u32, 11), format_version);
 
     const ObsType = trace_ir.ObsType;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(ObsType.unknown));

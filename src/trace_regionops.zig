@@ -1384,24 +1384,52 @@ pub fn minOpenRegion(self: *TraceState) ?RegionId {
     return best;
 }
 
-/// Charge one receipt of region-accounting tax against a fallback region's
-/// deterministic net-work ledger, and invalidate the region once its
-/// cumulative debit passes the minimum sample without the credit side
-/// (suppressed silent transitions, rolled up in `driveSilentBurst`) repaying
-/// it at `region_profit_weight`. Promotions never reset the ledger —
-/// "promotion occurred" is not "promotion repaid the cost". After eviction
-/// the maps rebuild without the region and `receiptsInert()` short-circuits
-/// the whole receipt path again.
+/// Charge one receipt of region-accounting tax against a region's
+/// deterministic net-work ledger, and take the region out of the receipt
+/// maps once its cumulative debit passes the minimum sample without the
+/// credit side (suppressed silent transitions, rolled up in
+/// `driveSilentBurst`) repaying it at `region_profit_weight`. Promotions
+/// never reset the ledger — "promotion occurred" is not "promotion repaid
+/// the cost". A fallback region is invalidated; a primary one goes dormant
+/// (`sleepRegion`), which keeps its links. Either way the maps rebuild
+/// without the region and `receiptsInert()` short-circuits the whole
+/// receipt path again.
 pub fn chargePayoffReceipt(self: *TraceState, rid: RegionId) void {
     const d = self.region_policy.region_defs.getPtr(rid) orelse return;
-    if (!d.fallback_owner or d.dormant or d.tombstoned) return;
+    if (d.dormant or d.tombstoned) return;
     d.receipts_debit +|= 1;
     if (d.receipts_debit % 4096 == 0)
         self.dbg("region: net ledger rid={d} debit={d} credit={d}", .{ @intFromEnum(rid), d.receipts_debit, d.transitions_credit });
     if (d.receipts_debit < self.config.region_payoff_receipts) return;
     if (d.transitions_credit *| self.config.region_profit_weight >= d.receipts_debit) return;
-    self.dbg("region: net-loss tombstone rid={d} debit={d} credit={d}", .{ @intFromEnum(rid), d.receipts_debit, d.transitions_credit });
-    self.invalidateRegion(rid);
+    self.dbg("region: net-loss {s} rid={d} debit={d} credit={d}", .{ if (d.fallback_owner) "tombstone" else "sleep", @intFromEnum(rid), d.receipts_debit, d.transitions_credit });
+    if (d.fallback_owner) return self.invalidateRegion(rid);
+    sleepRegion(self, rid);
+}
+
+/// Doc 89 §6.19: put primary region `rid`, whose accounting costs more than
+/// its silent sets save, to sleep: `dormant`, out of the receipt maps, no
+/// activations. Its topology is sound, so its links stay armed and native
+/// code keeps fusing through them; a loop that runs a few laps per call
+/// (ray's `ipairs` over five children, 220,000 activations) would otherwise
+/// pay an open, a close and the per-instruction observer on every one of
+/// them for good. It wakes as a dormant fallback region does, on a full
+/// ledger that proves a promotable set (`tryDormantAdmission`), with a
+/// fresh sample; each sleep counts as an admission failure, so waking for
+/// nothing is bounded too. Asleep it may own a resident set (doc 52).
+fn sleepRegion(self: *TraceState, rid: RegionId) void {
+    const d = self.region_policy.region_defs.getPtr(rid).?;
+    std.debug.assert(!d.fallback_owner and !d.dormant and !d.tombstoned);
+    d.dormant = true;
+    d.receipts_debit = 0;
+    d.transitions_credit = 0;
+    d.admission_failures +|= 1;
+    d.noteDefsChange();
+    self.region_sleeps +|= 1;
+    while (self.region_policy.nextInvalidated(rid)) |key| closeRegionBecause(self, key, .dormant);
+    // Deferred for the reason `invalidateRegion` gives: this can run
+    // mid-replay. Until then `openRegion` refuses the region.
+    self.pending_region_rebuild = true;
 }
 
 /// Region-profit receipt processor (doc 17 §A3.5). Null-keyed synthetic

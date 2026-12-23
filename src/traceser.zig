@@ -71,7 +71,10 @@ pub const schema = @import("gen/trace_schema.zig");
 /// v10 (doc 89 §6.18 F1): frame records. Each `SnapRecord` names its inlined
 /// frame stack (`frames_begin`/`frames_len`) in the Trace record's new
 /// `exit_frames`, and its `register_count` is the innermost frame's.
-pub const format_version: u32 = 10;
+///
+/// v11 (doc 89 §6.19): the entry state. Each Trace record ends with `entry_pc`
+/// and `entry_frames`, the inlined frames open where the trace starts.
+pub const format_version: u32 = 11;
 
 /// Map one trace constant. A `heap_ref` const is always a string — the only
 /// heap value a trace constant can be (tables/closures are never compile-time
@@ -146,6 +149,8 @@ pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
         .exit_frames = try toSchemaFrames(a, t.exit_frames),
         // `[]SnapIdx` (u32) coerces to the schema's `[]const u32`.
         .exit_snap_by_ord = t.exit_snap_by_ord,
+        .entry_pc = t.entry_frames.leaf_pc,
+        .entry_frames = try toSchemaFrames(a, t.entry_frames.items()),
     };
 }
 

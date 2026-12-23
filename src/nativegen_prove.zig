@@ -542,11 +542,12 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     // keeps payload and tag in their source slots; terminal
                     // writeback copies the complete boxed Value.
                     kinds[i] = .boxed;
-                } else if (t.inline_effects and !body_read[i]) {
-                    // Doc 45 D6: an `inline_effects` recording's load that
-                    // only an exit record names (a register a move copied,
-                    // say; until doc 89 §6.17 P3 also every dead window
-                    // register, force-loaded at entry). A load with no
+                } else if (t.deopt_mode == .committed and !body_read[i]) {
+                    // Doc 45 D6: a load that only an exit record names (a
+                    // register a move copied; the closure of an inlined frame
+                    // a framed trace starts in, doc 89 §6.19 E3; until doc 89
+                    // §6.17 P3 also every dead window register of a precise
+                    // trace, force-loaded at entry). A load with no
                     // semantic use at all is admitted as `.none`: no home,
                     // no prologue check,
                     // nothing emitted; an exit's restore leaves it alone

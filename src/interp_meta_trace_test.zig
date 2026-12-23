@@ -11,6 +11,7 @@ const trace_ir = @import("trace_ir.zig");
 const basic = @import("stdlib/basic.zig");
 const bytecode = @import("bytecode.zig");
 const trace = @import("trace.zig");
+const exit_attach = @import("trace_exit_attach.zig");
 
 const Vm = interp.Vm;
 const TraceMode = util.TraceMode;
@@ -1187,12 +1188,13 @@ test "doc 77 §7: a compare handler whose answer turns runs once per iteration, 
 /// What `expectExitContract` saw: guards inside a handler (route 1), guards
 /// of an instruction after its handler returned (route 2), and attachable
 /// exits after a handler at a later instruction (route 3).
-const ExitRoutes = struct { inlined: usize = 0, mid: usize = 0, later_attachable: usize = 0 };
+const ExitRoutes = struct { inlined: usize = 0, framed: usize = 0, mid: usize = 0, later_attachable: usize = 0 };
 
 /// Doc 77 §7, read off each committed trace's exit provenance. Route 1: a
-/// guard at inline depth > 0 is coarse; it attaches nowhere, names no
-/// anchor source pc (which sibling handoff and the bridge classifiers go
-/// through) and is no bridge candidate. Route 2: a depth-0 guard of an
+/// guard at inline depth > 0 is coarse: it names no anchor source pc (which
+/// sibling handoff and the bridge classifiers go through) and is no bridge
+/// candidate. It attaches only from inside plain-call frames (doc 89 §6.19),
+/// which of these handlers is `__call`'s alone. Route 2: a depth-0 guard of an
 /// instruction whose handler was inlined, placed after that handler, is
 /// coarse too, except a compare-and-branch's branch, which attaches at a
 /// successor and never at the instruction (§7 amendment). Route 3: a guard
@@ -1219,8 +1221,12 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
                 .link_terminal => continue,
             };
             if (gp.inline_depth == 0) continue;
-            try testing.expect(!c.exitAttachable(e.index));
-            try testing.expect(c.exitResumePc(e.index) == null);
+            if (c.exitAttachable(e.index)) {
+                try testing.expect(c.exitIsFramed(e.index));
+                const frames = exit_attach.exitFrames(c, e.index);
+                try testing.expectEqual(bytecode.OpCode.call, proto.code[frames[0].caller_pc - 1].op);
+                seen.framed += 1;
+            } else try testing.expect(c.exitResumePc(e.index) == null);
             try testing.expect(c.anchorSourcePc(e.index) == null);
             try testing.expect(!c.isBridgeCandidate(e.index));
             seen.inlined += 1;
@@ -1249,12 +1255,25 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
 }
 
 fn expectExitContract(vm: *Vm, mode: TraceMode) anyerror!void {
+    const seen = try expectExitRoutes(vm, mode) orelse return;
+    if (mode != .record_only) try testing.expect(seen.framed > 0);
+}
+
+/// `expectExitContract` for a program whose handlers are all metamethod
+/// frames: none of their exits attaches (doc 89 §6.19, increment F4b).
+fn expectUnframedExitContract(vm: *Vm, mode: TraceMode) anyerror!void {
+    const seen = try expectExitRoutes(vm, mode) orelse return;
+    try testing.expectEqual(0, seen.framed);
+}
+
+fn expectExitRoutes(vm: *Vm, mode: TraceMode) !?ExitRoutes {
     try expectMetaCallRan(vm, mode);
-    if (!recorded(mode)) return;
+    if (!recorded(mode)) return null;
     const seen = try exitRoutes(vm);
     try testing.expect(seen.inlined > 0);
     try testing.expect(seen.mid > 0);
     if (mode != .record_only) try testing.expect(seen.later_attachable > 0);
+    return seen;
 }
 
 test "doc 77 §7: exits by route, with every handler kind exiting once its answer turns" {
@@ -1851,5 +1870,5 @@ test "doc 77 §7: a close's handlers exit by route" {
         \\  if i == 280 then s = s + 0.25 end
         \\end
         \\print(s, c.a, c.b, as[1].v, as[2].v, b.v)
-    , "45150.25\t300\t300\t2\t2\t1\n", .{ .inspect = expectExitContract });
+    , "45150.25\t300\t300\t2\t2\t1\n", .{ .inspect = expectUnframedExitContract });
 }

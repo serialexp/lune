@@ -161,6 +161,10 @@ pub const ExecResult = struct {
     /// Valid only for the restored snapshot's frames_len prefix. Read before
     /// any GC allocation: the VM publishes these as frame roots on resume.
     exit_closures: ExitClosures = undefined,
+    /// Doc 89 §6.19 E2: `exit_closures` was written: a framed exit restored
+    /// its record, or the run was entered inside inlined frames and brought
+    /// theirs along. `stageExitFrames` keeps the closures when it is set.
+    closures_set: bool = false,
     /// Doc 45 D5: the `table_runtime.Status` ordinal of the effect-shim
     /// failure behind a `.raise` exit (nonzero there, 0 everywhere
     /// else). Kept as the raw C-ABI status — the dispatcher owns the

@@ -1077,7 +1077,7 @@ export class SnapSlotDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack.
+ * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack. Wire v11 (doc 89 §6.19): `entry_frames` holds the inlined frames, outermost first, that are open where the trace starts (each `closure` is 0: it belongs to one run), and `entry_pc` the pc of the innermost one's proto the trace starts at. When `entry_frames` is not empty, `anchor_pc` is only an identity (bit 30 and a per-VM index); `anchor_proto_id` is still the root frame's proto. Otherwise `entry_pc` is 0.
  */
 export interface TraceInput {
   /**
@@ -1190,10 +1190,25 @@ export interface TraceInput {
    * Length prefix type: uint32
    */
   exit_snap_by_ord: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  entry_pc: number;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  entry_frames: SnapFrameInput[];
 }
 
 /**
- * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack.
+ * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack. Wire v11 (doc 89 §6.19): `entry_frames` holds the inlined frames, outermost first, that are open where the trace starts (each `closure` is 0: it belongs to one run), and `entry_pc` the pc of the innermost one's proto the trace starts at. When `entry_frames` is not empty, `anchor_pc` is only an identity (bit 30 and a per-VM index); `anchor_proto_id` is still the root frame's proto. Otherwise `entry_pc` is 0.
  */
 export interface TraceOutput {
   /**
@@ -1306,6 +1321,21 @@ export interface TraceOutput {
    * Length prefix type: uint32
    */
   exit_snap_by_ord: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  entry_pc: number;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  entry_frames: SnapFrameOutput[];
 }
 
 export type Trace = TraceOutput;
@@ -1391,6 +1421,16 @@ export class TraceEncoder extends BitStreamEncoder {
       const value_exit_snap_by_ord__iter = value.exit_snap_by_ord[value_exit_snap_by_ord__iter_index];
       this.writeUint32(value_exit_snap_by_ord__iter, "little_endian");
     }
+    this.writeUint32(value.entry_pc, "little_endian");
+    this.writeUint8(value.entry_frames.length);
+    for (let value_entry_frames__iter_index = 0; value_entry_frames__iter_index < value.entry_frames.length; value_entry_frames__iter_index++) {
+      const value_entry_frames__iter = value.entry_frames[value_entry_frames__iter_index];
+      const encoder_value_entry_frames__iter = new SnapFrameEncoder();
+      const encoded_value_entry_frames__iter = encoder_value_entry_frames__iter.encode(value_entry_frames__iter);
+      for (const byte of encoded_value_entry_frames__iter) {
+        this.writeUint8(byte);
+      }
+    }
     return this.finish();
   }
 
@@ -1446,7 +1486,13 @@ export class TraceEncoder extends BitStreamEncoder {
     for (const item of value.exit_snap_by_ord) {
       size += 4;
     }
-    size += 4; // length prefix (uint32)
+    size += 8; // length prefix (uint32) + entry_pc
+    // entry_frames: array (kind: length_prefixed)
+    for (const item of value.entry_frames) {
+      const entry_frames_itemEncoder = new SnapFrameEncoder();
+      size += entry_frames_itemEncoder.calculateSize(item);
+    }
+    size += 1; // length prefix (uint8)
     return size;
   }
 }
@@ -1581,6 +1627,23 @@ export class TraceDecoder extends SeekableBitStreamDecoder {
       let exit_snap_by_ord__iter: any;
       exit_snap_by_ord__iter = this.readUint32("little_endian");
       value.exit_snap_by_ord.push(exit_snap_by_ord__iter);
+    }
+    value.entry_pc = this.readUint32("little_endian");
+    value.entry_frames = [];
+    const entry_frames_length = this.readUint8();
+    for (let i = 0; i < entry_frames_length; i++) {
+      let entry_frames__iter: any;
+      entry_frames__iter = {};
+      entry_frames__iter.proto_id = this.readUint32("little_endian");
+      entry_frames__iter.base_off = this.readUint32("little_endian");
+      entry_frames__iter.caller_pc = this.readUint32("little_endian");
+      entry_frames__iter.closure = this.readUint16("little_endian");
+      entry_frames__iter.ret_dest = this.readUint16("little_endian");
+      entry_frames__iter.ret_count = this.readUint16("little_endian");
+      entry_frames__iter.protect = this.readUint8();
+      entry_frames__iter.cont = this.readUint8();
+      entry_frames__iter.phase = this.readUint8();
+      value.entry_frames.push(entry_frames__iter);
     }
     return value;
   }
@@ -1807,6 +1870,23 @@ export class TraceFileDecoder extends SeekableBitStreamDecoder {
         let traces__iter_exit_snap_by_ord__iter: any;
         traces__iter_exit_snap_by_ord__iter = this.readUint32("little_endian");
         traces__iter.exit_snap_by_ord.push(traces__iter_exit_snap_by_ord__iter);
+      }
+      traces__iter.entry_pc = this.readUint32("little_endian");
+      traces__iter.entry_frames = [];
+      const traces__iter_entry_frames_length = this.readUint8();
+      for (let i = 0; i < traces__iter_entry_frames_length; i++) {
+        let traces__iter_entry_frames__iter: any;
+        traces__iter_entry_frames__iter = {};
+        traces__iter_entry_frames__iter.proto_id = this.readUint32("little_endian");
+        traces__iter_entry_frames__iter.base_off = this.readUint32("little_endian");
+        traces__iter_entry_frames__iter.caller_pc = this.readUint32("little_endian");
+        traces__iter_entry_frames__iter.closure = this.readUint16("little_endian");
+        traces__iter_entry_frames__iter.ret_dest = this.readUint16("little_endian");
+        traces__iter_entry_frames__iter.ret_count = this.readUint16("little_endian");
+        traces__iter_entry_frames__iter.protect = this.readUint8();
+        traces__iter_entry_frames__iter.cont = this.readUint8();
+        traces__iter_entry_frames__iter.phase = this.readUint8();
+        traces__iter.entry_frames.push(traces__iter_entry_frames__iter);
       }
       value.traces.push(traces__iter);
     }

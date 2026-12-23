@@ -860,6 +860,64 @@ fn jitFinalSnapshot(gpa: std.mem.Allocator, source: [:0]const u8, ref: RefRun) !
     return try encodeSnapshot(gpa, &vm);
 }
 
+test "doc 89 §6.19: a keyframe cut after a framed resume restores and finishes as tier 0 does" {
+    // From lap 60 on, every other lap leaves the trace inside `f`, inside
+    // `g`: tier 0 goes on in frames the exit pushed, and a cut there
+    // captures them. The restored VM runs tier 0 to the end.
+    const gpa = testing.allocator;
+    const source =
+        \\local t = { 1, 2, 3, 4 }
+        \\local function f(i, k) if k > 60 and t[i % 4 + 1] > 2 then return i + k end return i - 1 end
+        \\local function g(i, k) return f(i, k) * 2 end
+        \\local s = 0
+        \\for i = 1, 200 do s = s + g(i, i) end
+        \\print(s)
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    var in_callee: usize = 0;
+    var cut: u64 = 40;
+    while (true) : (cut += 5) {
+        var diags = Diagnostics.init(gpa);
+        defer diags.deinit();
+        var tree = try mahina_parser.parse(gpa, source, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try mahina_compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+        defer chunk.deinit();
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        vm.trace.config.native_codegen = @import("nativegen.zig").is_x64_linux;
+        vm.trace.config.hotloop = 4;
+        vm.setSuspendCtl(.{ .after_safepoints = cut });
+        if ((try vm.start(chunk.proto)) == .finished) {
+            try testing.expectEqualStrings(ref.full_out, sink.buffered());
+            break;
+        }
+        if (vm.trace.frame_restore_exits > 0 and vm.depth == 3) in_callee += 1;
+        const mid = try encodeSnapshot(gpa, &vm);
+        defer gpa.free(mid);
+        const vm_r = try restore(gpa, mid, .of(source), NativeRegistry.base());
+        defer {
+            vm_r.deinit();
+            gpa.destroy(vm_r);
+        }
+        vm_r.out = &sink;
+        vm_r.setSuspendCtl(null);
+        try testing.expect((try vm_r.exec()) == .finished);
+        try testing.expectEqualStrings(ref.full_out, sink.buffered());
+        const final = try encodeSnapshot(gpa, vm_r);
+        defer gpa.free(final);
+        try util.expectSameStateAcrossTiers(ref.final_snap, final);
+    }
+    try testing.expect(in_callee >= 10);
+}
+
 test "doc 21 §T-A.2: cross-tier final snapshots byte-identical (the minimized H-5(i) g-loop shape)" {
     // The exact divergence channel from the §R3 bisect, minimized: tier-0
     // leaves the g-loop's final-iteration temps in dead slots; the native exit

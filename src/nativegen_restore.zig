@@ -149,6 +149,7 @@ pub fn restoreExit(
     result.snapshot_id = e.snap;
     const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
     // Before every slab write (module doc, step 0).
+    if (e.closures_len != 0) result.closures_set = 1;
     for (desc.closures[e.closures_begin..][0..e.closures_len], result.exit_closures[0..e.closures_len]) |s, *c| {
         c.* = @intFromPtr(env.rowVal(s).asHeap());
     }
@@ -338,7 +339,7 @@ const Builder = struct {
     carried_src: std.ArrayListUnmanaged(u32) = .empty,
     /// The flush-store instructions, and per instruction the `stores` index
     /// its descriptor got (`NO_STORE` until first used).
-    flush_stores: []u32 = &.{},
+    flush_stores: exit_attach.OrdIndex = .{},
     store_of: []u32 = &.{},
     /// One exit's rows before ordering.
     pending: std.ArrayListUnmanaged(RestoreRow) = .empty,
@@ -352,7 +353,7 @@ const Builder = struct {
     fn deinitScratch(self: *Builder) void {
         self.carried.deinit(self.gpa);
         self.carried_src.deinit(self.gpa);
-        if (self.flush_stores.len != 0) self.gpa.free(self.flush_stores);
+        self.flush_stores.deinit(self.gpa);
         if (self.store_of.len != 0) self.gpa.free(self.store_of);
         self.pending.deinit(self.gpa);
         self.named.deinit(self.gpa);
@@ -392,7 +393,7 @@ const Builder = struct {
         const t = self.t;
         const n = t.instrs.len;
         if (!try self.collectCarried()) return false;
-        self.flush_stores = try exit_attach.flushStoreIndices(self.gpa, t);
+        self.flush_stores = try exit_attach.flushStores(self.gpa, t);
         self.store_of = try self.gpa.alloc(u32, n);
         @memset(self.store_of, NO_STORE);
         for (0..n) |gi| {
@@ -487,9 +488,8 @@ const Builder = struct {
         // 1. The stores of earlier bytecodes (and of the exit's own at a
         //    `post` record, `appliesAtExit`), in stream order.
         const stores_begin: u32 = @intCast(self.store_refs.items.len);
-        for (self.flush_stores) |e32| {
-            const e: usize = e32;
-            if (!exit_attach.appliesAtExit(t, gi, si, e)) continue;
+        var applied = self.flush_stores.applied(t, gi, si);
+        while (applied.next()) |e| {
             const idx = (try self.storeOf(e)) orelse return false;
             if (!self.storeHeldAt(e, gi)) return false;
             try self.store_refs.append(self.gpa, idx);

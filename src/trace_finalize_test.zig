@@ -358,7 +358,7 @@ test "doc 61 §5 site 2: the dead-φ filter keeps what some resume pc reads, onl
     var bc = [_]bytecode.Instr{ bytecode.Instr.op0(.halt), bytecode.Instr.opAx(.for_loop, 0, 0), bytecode.Instr.op0(.halt), bytecode.Instr.op0(.halt) };
     const bits = [_]u64{ 0b000010, 0b100000, 0b000100, 0b001000 };
     var proto: bytecode.Proto = .{ .code = &bc, .name = "phi-live", .id = 61, .num_registers = 6, .reg_live = .{ .words = 1, .bits = &bits }, .maskable = true };
-    var scratch: Scratch = .{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id } };
+    var scratch: Scratch = .{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .anchor_num_registers = proto.num_registers };
     defer scratch.deinit(gpa);
     try scratch.entry_slots.append(gpa, 0);
     try std.testing.expectEqual(@as(u64, 0b000011), keptPhis(&scratch, 6));
@@ -404,6 +404,23 @@ test "doc 61 §5 site 2: the dead-φ filter keeps what some resume pc reads, onl
     try std.testing.expectEqual(@as(u64, 0b111111), keptPhis(&scratch, 6));
 }
 
+test "doc 89 §6.19 E10: a framed trace writes back no slot of the frames it started in" {
+    // A root window of two registers, and slots read at entry on both sides
+    // of its end: a read keeps slot 1, and no read or missing row keeps
+    // slots 2 and 3, whose frame is gone at the `.link`.
+    const gpa = std.testing.allocator;
+    var entry_slots: std.ArrayListUnmanaged(u16) = .empty;
+    defer entry_slots.deinit(gpa);
+    try entry_slots.appendSlice(gpa, &.{ 1, 2 });
+    const rec = .{ .root_num_registers = @as(u16, 2), .anchor_num_registers = @as(u16, 8), .entry_slots = entry_slots };
+    const dead = [_]u64{0};
+    try std.testing.expect(!finalizer.phiWritebackKept(&rec, 0, &dead));
+    try std.testing.expect(finalizer.phiWritebackKept(&rec, 0, null));
+    try std.testing.expect(finalizer.phiWritebackKept(&rec, 1, &dead));
+    try std.testing.expect(!finalizer.phiWritebackKept(&rec, 2, &dead));
+    try std.testing.expect(!finalizer.phiWritebackKept(&rec, 3, null));
+}
+
 test "doc 61 §5 site 2: a branch whose deopt crosses a for_loop keeps the slots a composite bridge takes from E" {
     const gpa = std.testing.allocator;
     // pc 1's `jmp_if_false` falls through to pc 2 or jumps to the
@@ -417,7 +434,7 @@ test "doc 61 §5 site 2: a branch whose deopt crosses a for_loop keeps the slots
     };
     const bits = [_]u64{ 0, 0, 0, 0 };
     var proto: bytecode.Proto = .{ .code = &bc, .name = "phi-bridge", .id = 63, .num_registers = 6, .reg_live = .{ .words = 1, .bits = &bits }, .maskable = true };
-    var scratch: Scratch = .{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id } };
+    var scratch: Scratch = .{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .anchor_num_registers = proto.num_registers };
     defer scratch.deinit(gpa);
     try scratch.entry_slots.append(gpa, 0);
     const branch: types.ExitProvenance = .{ .guard = .{ .source_proto_id = proto.id, .source_pc = 1, .role = .branch_cond, .operand = .a, .polarity = .fallthrough } };
@@ -448,7 +465,7 @@ test "doc 61 §5 site 2: the dead-φ filter has no width cap" {
     var bits: [5]u64 = @splat(0);
     bits[0] = 1;
     const proto: bytecode.Proto = .{ .code = &bc, .name = "wide", .id = 62, .num_registers = 300, .reg_live = .{ .words = 5, .bits = &bits }, .maskable = true };
-    var scratch: Scratch = .{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id } };
+    var scratch: Scratch = .{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .anchor_num_registers = proto.num_registers };
     defer scratch.deinit(gpa);
     var buf: [finalizer.PHI_LIVE_WORDS]u64 = undefined;
     const live = finalizer.phiLiveRow(&scratch, &buf);

@@ -267,7 +267,9 @@ pub const RegionPolicy = struct {
     /// Caller applies close effects for openCollision before publishing.
     pub fn openRegion(self: *RegionPolicy, gpa: std.mem.Allocator, id: RegionId, ctx: RegionContext) ?RegionKey {
         const def = self.region_defs.getPtr(id) orelse return null;
-        if (!def.armable) return null;
+        // A region just put to sleep stays in the receipt maps until the
+        // next drain rebuilds them (`sleepRegion`).
+        if (!def.armable or def.dormant) return null;
         if (std.debug.runtime_safety) std.debug.assert(self.openCollision(id, ctx) == null);
         const key: RegionKey = .{ .region_id = id, .activation = ctx.call_seq };
         // getOrPut may grow even for an existing key: borrowed pointers die first.
@@ -289,7 +291,9 @@ pub const RegionPolicy = struct {
         if (why == .loop_exit and work < min_useful) return .{ .work = work, .window = .none };
         // Doc 88 §3.3: going resident ends the region's windows; its last
         // remainder is no verdict on its yield.
-        if (why == .resident) return .{ .work = work, .window = .none };
+        // Going dormant has just had its verdict, on the region's whole
+        // record.
+        if (why == .resident or why == .dormant) return .{ .work = work, .window = .none };
         // Nested-loop handoff into a traced inner loop: productive short work
         // is neutral (zero-work closes still strike).
         if (why == .nested_loop_handoff and work > 0 and work < min_useful) return .{ .work = work, .window = .none };
@@ -730,6 +734,7 @@ pub const RegionPolicy = struct {
             .spans = spans,
             .owner_loop = def.owner_loop,
         };
+        self.observer_hot.root_depth = entry.value_ptr.root_frame_depth;
     }
 
     // pub for trace_link.zig (file-split pass)

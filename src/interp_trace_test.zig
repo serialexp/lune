@@ -6384,6 +6384,7 @@ test "recorder (head, doc 44 P0): fib-shaped recursion records a head trace clos
                 }
             },
             .loop => return error.TestUnexpectedResult, // no loops in this program
+            .framed => return error.TestUnexpectedResult, // a self-call is never inlined
         }
     }
     try testing.expectEqual(@as(usize, 1), heads);
@@ -11377,6 +11378,52 @@ test "inline seed prologue: an inlined closure's upvalues seed inline, and a cal
             // Hundreds of entries; only the callable table's may call out.
             try testing.expect(vm.trace.seed_callouts >= 1);
             try testing.expect(vm.trace.seed_callouts < 20);
+        }
+    }.inspect });
+}
+
+test "inline seed prologue: a run of seeds checks its base once, and each seed still checks its own key" {
+    // `t` and `u` have one shape, `v` another, and the reads interleave them
+    // with the globals: seeds that took the previous seed's base for their
+    // own would read the wrong table. Later a key past the first of a run
+    // is gone, and a closure of a proto with fewer upvalues comes in.
+    try util.expectProgramTuned(
+        \\G1, G2, G3 = 1000, 2000, 3000
+        \\local function mk(x, y, z) return function(i) return i * x + y * z end end
+        \\local function one(x) return function(i) return i + x end end
+        \\local function run(t, u, v, f, n)
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    s = s + t.a + u.a + t.b + v.a + G1 + u.b + (t.c or 7) + G2 + v.c + f(i) + u.c + G3
+        \\  end
+        \\  return s
+        \\end
+        \\local t = { a = 1, b = 2, c = 3 }
+        \\local u = { a = 10, b = 20, c = 30 }
+        \\local v = { a = 100, b = 200, c = 300, d = 400, e = 500 }
+        \\local x, y = 0, 0
+        \\for r = 1, 200 do x = x + run(t, u, v, mk(2, 3, r), 4) end
+        \\for r = 1, 200 do y = y + run(u, t, v, mk(5, r, 7), 4) end
+        \\print(x, y, run(t, u, v, one(9), 4), run(v, u, t, mk(1, 1, 1), 4))
+        \\t.c = nil
+        \\t.z = 5
+        \\G3 = 5
+        \\print(run(t, u, v, mk(2, 3, 4), 4), run(v, v, v, one(1), 4))
+    , "5418000\t5745600\t25910\t26670\n13968\t18434\n", .{ .hotloop = 4, .hotexit = 4, .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            var kinds: std.EnumSet(@FieldType(@import("trace.zig").InputSeed, "kind")) = .empty;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (ct.native != .compiled) continue;
+                for (ct.code.inputs, 0..) |seed, i| {
+                    if (ct.native.compiled.seed_plan.isActive(i)) kinds.insert(seed.kind);
+                }
+            }
+            try testing.expect(kinds.contains(.hash_cell) and kinds.contains(.callee_upvalue));
+            try testing.expect(kinds.contains(.global) or kinds.contains(.callee_global));
+            // Hundreds of entries; only the few whose shapes drifted call out.
+            try testing.expect(vm.trace.seed_callouts >= 1);
+            try testing.expect(vm.trace.seed_callouts < 60);
         }
     }.inspect });
 }

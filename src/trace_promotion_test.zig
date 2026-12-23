@@ -3275,6 +3275,37 @@ test "inc-B dormant admission: min-RegionId of the matching dormant regions admi
     try testing.expectEqual(@as(u8, 1), state.region_policy.region_defs.get(rid22).?.admission_failures);
 }
 
+test "doc 89 §6.19: a slept primary region keeps its links armed and wakes on a full ledger that proves its set" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1732, .code = &code, .name = "b3-slept", .num_registers = 2 };
+    const a = try makeB3LinkTrace(gpa, &state, &proto, 1, 1, 2);
+    const b = try makeB3LinkTrace(gpa, &state, &proto, 2, 2, 1);
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    try testing.expect(try state.armNativeLink(b, 0, a, .link_terminal));
+    const key: RegionKey = .{ .region_id = @enumFromInt(24), .activation = 73 };
+    try installB3PromotionRegion(&state, key, &.{ a, b });
+    const armed = state.registry.native_physical.armedLinks().len;
+    state.region_policy.region_defs.getPtr(key.region_id).?.receipts_debit = state.config.region_payoff_receipts - 1;
+    state.chargePayoffReceipt(key.region_id);
+    {
+        const d = state.region_policy.region_defs.get(key.region_id).?;
+        try testing.expect(d.dormant and !d.fallback_owner and !d.tombstoned);
+        try testing.expectEqual(@as(u8, 1), d.admission_failures);
+    }
+    try testing.expect(state.region_policy.region_profit.get(key) == null);
+    try testing.expectEqual(armed, state.registry.native_physical.armedLinks().len);
+
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    const d = state.region_policy.region_defs.get(key.region_id).?;
+    try testing.expect(!d.dormant);
+    try testing.expectEqual(@as(u8, 1), d.admission_failures);
+}
+
 test "inc-B dormant admission: saturated admission_failures is terminal even for a ledger the region would match" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;

@@ -73,6 +73,82 @@ pub const FrameRecord = struct {
 
 pub const max_frames = @import("trace_types.zig").MAX_INLINE_DEPTH;
 
+/// Doc 89 §6.19 E1: the state a side trace that starts inside inlined frames
+/// is entered in: the leaf resume pc and the frames open there, outermost
+/// first. Everything that tells two entry states apart, and nothing else: a
+/// frame's `closure` belongs to one run and is 0 here. Empty for a trace that
+/// starts in its root's own frame.
+pub const EntryFrames = struct {
+    /// The pc of the innermost frame's proto the trace starts at.
+    leaf_pc: u32 = 0,
+    len: u8 = 0,
+    buf: [max_frames]FrameRecord = undefined,
+
+    /// The entry state of an exit that restores record `rec`.
+    pub fn ofRecord(rec: Snapshot, frames: []const FrameRecord) EntryFrames {
+        std.debug.assert(rec.frames_len != 0 and rec.frames_len <= max_frames);
+        var out: EntryFrames = .{ .leaf_pc = rec.resume_pc, .len = rec.frames_len };
+        for (frames[rec.frames_begin..][0..rec.frames_len], out.buf[0..rec.frames_len]) |f, *o| {
+            o.* = f;
+            o.closure = 0;
+        }
+        return out;
+    }
+
+    pub inline fn items(self: *const EntryFrames) []const FrameRecord {
+        return self.buf[0..self.len];
+    }
+
+    pub inline fn isEmpty(self: *const EntryFrames) bool {
+        return self.len == 0;
+    }
+
+    pub inline fn leaf(self: *const EntryFrames) *const FrameRecord {
+        std.debug.assert(self.len != 0);
+        return &self.buf[self.len - 1];
+    }
+
+    /// The place of the entry in the ROOT proto: where the root's frame goes
+    /// on once every inlined frame has returned.
+    pub inline fn rootPc(self: *const EntryFrames) u32 {
+        std.debug.assert(self.len != 0);
+        return self.buf[0].caller_pc;
+    }
+
+    /// Slots from the root's base to the end of the leaf's window: the part
+    /// of the slab that is coherent at the entry.
+    pub inline fn window(self: *const EntryFrames) u32 {
+        const l = self.leaf();
+        return l.base_off + l.proto.?.num_registers;
+    }
+
+    pub fn eql(a: *const EntryFrames, b: *const EntryFrames) bool {
+        if (a.leaf_pc != b.leaf_pc or a.len != b.len) return false;
+        for (a.items(), b.items()) |x, y| {
+            if (x.proto_id != y.proto_id or x.base_off != y.base_off or x.caller_pc != y.caller_pc or
+                x.ret_dest != y.ret_dest or x.ret_count != y.ret_count or
+                x.protect != y.protect or x.cont != y.cont or x.phase != y.phase) return false;
+        }
+        return true;
+    }
+
+    /// Field-wise, over the same fields as `eql`: a pure function of stable
+    /// ids, never of an address or of padding.
+    pub fn hashInto(self: *const EntryFrames, h: *std.hash.Wyhash) void {
+        h.update(std.mem.asBytes(&self.leaf_pc));
+        for (self.items()) |f| {
+            const words = [_]u32{
+                f.proto_id,
+                f.base_off,
+                f.caller_pc,
+                @as(u32, f.ret_dest) << 16 | f.ret_count,
+                @as(u32, @intFromEnum(f.protect)) << 16 | @as(u32, @intFromEnum(f.cont)) << 8 | f.phase,
+            };
+            h.update(std.mem.asBytes(&words));
+        }
+    }
+};
+
 /// One exit record. Two PCs may SHARE a slot vector while remaining distinct
 /// records.
 pub const Snapshot = struct {

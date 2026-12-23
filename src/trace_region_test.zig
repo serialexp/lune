@@ -2489,6 +2489,100 @@ test "inc-B dormancy: fallback mint is dormant + excluded from receipt maps; tie
     try testing.expect(state.region_policy.receiptsInert());
 }
 
+test "doc 89 §6.19: a primary region whose accounting does not pay goes to sleep, stays asleep over rebuilds and keeps its topology" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    const P_ID: u32 = 29;
+    var code: [41]Instr = undefined;
+    loopDoneCode(&code);
+    const proto = Proto{ .code = &code, .id = P_ID, .name = "t", .num_registers = 1 };
+
+    // The dormancy fixture above in its primary shape: root@7 and cont@2
+    // cycle, and ext@30 enters the root through a guard.
+    var root_i = [_]IrInstr{ .{ .op = .guard_true, .a = 0, .aux = 2 }, .{ .op = .loop } };
+    var root_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(6, .loop_done) }};
+    var root: Trace = .{
+        .code = .{ .anchor = .{ .proto = &proto, .pc = 7, .proto_id = proto.id }, .instrs = &root_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .exit_prov = &root_p },
+        .id = 1,
+    };
+    var cont_i = [_]IrInstr{.{ .op = .link, .aux = 7 }};
+    var cont_p = [_]ExitProvEntry{.{ .index = 0, .prov = .{ .link_terminal = .{ .source_proto_id = P_ID, .source_pc = 1, .inline_depth = 0 } } }};
+    var cont: Trace = .{
+        .code = .{ .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id }, .instrs = &cont_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .exit_prov = &cont_p },
+        .id = 2,
+    };
+    var ext_i = [_]IrInstr{.{ .op = .guard_true, .a = 0, .aux = 7 }};
+    var ext_p = [_]ExitProvEntry{.{ .index = 0, .prov = guardProv(29, .branch_cond) }};
+    var ext: Trace = .{
+        .code = .{ .anchor = .{ .proto = &proto, .pc = 30, .proto_id = proto.id }, .instrs = &ext_i, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{}, .exit_prov = &ext_p },
+        .id = 3,
+    };
+    for ([_]*Trace{ &root, &cont, &ext }) |t| try state.registry.attach(t);
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+    const pol = &state.region_policy;
+    try testing.expectEqual(@as(usize, 1), pol.region_defs.count());
+    var kit = pol.region_defs.keyIterator();
+    const rid = kit.next().?.*;
+    {
+        const d = pol.region_defs.getPtr(rid).?;
+        try testing.expect(!d.fallback_owner and d.armable and !d.dormant);
+        d.receipts_debit = state.config.region_payoff_receipts - 1;
+        // Repaid: the region stays awake at the full sample.
+        d.transitions_credit = state.config.region_payoff_receipts;
+        state.chargePayoffReceipt(rid);
+        try testing.expect(!d.dormant);
+        // The same sample with nothing saved puts it to sleep.
+        d.transitions_credit = 0;
+    }
+    const ctx: trace.RegionContext = .{ .depth = 1, .call_seq = 90 };
+    const key = state.openRegion(rid, ctx).?;
+    try testing.expect(pol.region_profit.get(key) != null);
+    state.chargePayoffReceipt(rid);
+
+    const expectAsleep = struct {
+        fn check(s: *TraceState, id: RegionId) !void {
+            const d = s.region_policy.region_defs.get(id).?;
+            try testing.expect(d.dormant and d.armable and !d.tombstoned and !d.fallback_owner);
+            try testing.expectEqual(@as(u8, 1), d.admission_failures);
+            try testing.expectEqual(@as(u64, 0), d.receipts_debit);
+            try testing.expectEqual(@as(u64, 1), s.region_sleeps);
+        }
+    }.check;
+    try expectAsleep(&state, rid);
+    // Its activation closed, and none opens before the maps are rebuilt.
+    try testing.expect(pol.region_profit.get(key) == null);
+    try testing.expect(state.openRegion(rid, ctx) == null);
+    try testing.expect(state.pending_region_rebuild);
+    // Asleep, a receipt charges nothing.
+    state.chargePayoffReceipt(rid);
+    try expectAsleep(&state, rid);
+
+    for (0..2) |_| {
+        state.rebuildEdgeCache();
+        state.rebuildRegions();
+        try testing.expect(pol.receiptsInert());
+        try expectAsleep(&state, rid);
+    }
+
+    // Losing its outside entry makes it a fallback region and gaining it
+    // back a primary one; that starts its accounting over, awake.
+    _ = state.registry.detach(&ext);
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+    try testing.expect(pol.region_defs.get(rid).?.fallback_owner);
+    try state.registry.attach(&ext);
+    state.rebuildEdgeCache();
+    state.rebuildRegions();
+    const woken = pol.region_defs.get(rid).?;
+    try testing.expect(!woken.fallback_owner and !woken.dormant);
+    try testing.expectEqual(@as(u8, 0), woken.admission_failures);
+    try testing.expect(!pol.receiptsInert());
+}
+
 test "inc-B net-work balance: below min sample never evicts; repaid balance survives; net-loss tombstones and requests the deferred rebuild" {
     const gpa = testing.allocator;
     var state = TraceState.init(gpa);

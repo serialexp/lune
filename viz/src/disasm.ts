@@ -48,11 +48,20 @@ export interface ConstRow {
   text: string;
 }
 
+/** Bit 30 of an anchor pc: a side trace that starts inside inlined frames
+ *  (doc 89 §6.19); the rest is a per-VM index. Mirrors `trace_code.FRAMED_PC_BIT`. */
+const FRAMED_PC_BIT = 1 << 30;
+
 export interface TraceView {
   /** Stable `Trace.id` (wire v5) — the key exec logs join on; not a cache position. */
   id: number;
   anchorProtoId: number;
   anchorPc: number;
+  /** Where the trace starts: the anchor, or for a trace that starts inside
+   *  inlined frames (wire v11 `entry_frames`) the innermost one's bytecode. */
+  start: SourcePoint;
+  /** How many inlined frames are open where the trace starts. */
+  startDepth: number;
   /** Non-zero when the trace starts with a type-stabilizing peeled iteration. */
   peeled: number;
   /** `entry=[r0 r4 …]` slot list. */
@@ -148,6 +157,7 @@ export function floatToDisplay(v: number): string {
 
 /** Build the structural view-model for a single decoded trace. */
 export function traceToView(t: TraceOutput): TraceView {
+  const leaf = t.entry_frames.at(-1);
   const instrs: InstrRow[] = t.instrs.map((ins, i) => {
     const op = irOpName(ins.op);
     const tyName = obsTypeName(ins.ty);
@@ -168,6 +178,8 @@ export function traceToView(t: TraceOutput): TraceView {
     id: t.id,
     anchorProtoId: t.anchor_proto_id,
     anchorPc: t.anchor_pc,
+    start: leaf ? { protoId: leaf.proto_id, pc: t.entry_pc } : { protoId: t.anchor_proto_id, pc: t.anchor_pc },
+    startDepth: t.entry_frames.length,
     peeled: t.peeled,
     entrySlots: t.entry_slots,
     instrs,
@@ -188,7 +200,8 @@ export function viewsOf(file: TraceFileOutput): TraceView[] {
 export function traceToText(t: TraceOutput): string {
   const v = traceToView(t);
   const lines: string[] = [];
-  lines.push(`trace ${v.anchorProtoId}:${v.anchorPc}  entry=[${v.entrySlots.map((s) => `r${s}`).join(" ")}]`);
+  const anchor = v.startDepth > 0 ? `framed#${v.anchorPc & ~FRAMED_PC_BIT} at ${v.start.protoId}:${v.start.pc}` : v.anchorPc;
+  lines.push(`trace ${v.anchorProtoId}:${anchor}  entry=[${v.entrySlots.map((s) => `r${s}`).join(" ")}]`);
   for (const row of v.instrs) {
     lines.push(`  %${row.index}  ${row.op.padEnd(13)}${row.operands}`);
   }

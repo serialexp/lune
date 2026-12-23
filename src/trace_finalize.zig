@@ -119,10 +119,21 @@ pub fn phiLiveRow(rec: anytype, buf: *[PHI_LIVE_WORDS]u64) ?[]const u64 {
     return row;
 }
 
+/// The anchor proto's own window in `rec` (`root_num_registers`), or the
+/// entry window for a glue recording and a fixture, which have one count.
+fn rootNumRegisters(rec: anytype) u16 {
+    if (@hasField(@TypeOf(rec.*), "root_num_registers")) return rec.root_num_registers;
+    return rec.anchor_num_registers;
+}
+
 /// Whether anchor-window slot `slot`, defined by the recording, gets a φ
 /// writeback at the close. `live` is `phiLiveRow`'s answer. A slot the trace
 /// read at entry is always kept.
+/// Except above the root's own window (doc 89 §6.19 E10): a framed trace
+/// reads its callees' windows at entry, and those frames are gone at its
+/// `.link`.
 pub fn phiWritebackKept(rec: anytype, slot: u16, live: ?[]const u64) bool {
+    if (slot >= rootNumRegisters(rec)) return false;
     if (std.mem.indexOfScalar(u16, rec.entry_slots.items, slot) != null) return true;
     const row = live orelse return true;
     if (slot / 64 >= row.len) return true;
@@ -173,7 +184,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     }
     const glue_meta: ?code_mod.GlueMeta = if (@hasField(@TypeOf(rec.*), "glue_meta")) rec.glue_meta else null;
     const glue_unused_shift: u16 = if (@hasField(@TypeOf(rec.*), "glue_unused_shift")) rec.glue_unused_shift else 0;
-    const flush_limit: usize = if (glue_meta) |gm| gm.flushLimit() else rec.anchor_num_registers;
+    const flush_limit: usize = if (glue_meta) |gm| gm.flushLimit() else rootNumRegisters(rec);
     const orig_limit: u16 = rec.anchor_num_registers;
     const actual_anchor_nreg: u16 = if (glue_meta != null) orig_limit - glue_unused_shift else orig_limit;
     const slot_bound: usize = @max(@as(usize, actual_anchor_nreg), flush_limit);
@@ -524,7 +535,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // (after tropt's remap). Any defect drops them all — fail-soft, since an
     // ordinary exit without a snapshot merely stays anchor-coherent.
     if (exit_owned) |o| {
-        if (!exitSnapshotsValid(fields.instrs, o, exit_by_ord, rec.anchor_num_registers, @intCast(rec.anchor.proto.code.len))) {
+        if (!exitSnapshotsValid(fields.instrs, o, exit_by_ord, rootNumRegisters(rec), @intCast(rec.anchor.proto.code.len))) {
             if (rec.precise) return error.InvalidSnapshotMetadata;
             o.deinit(gpa);
             exit_owned = null;
@@ -599,6 +610,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         .exit_snapshot_slots = if (exit_owned) |o| o.snapshot_slots else &.{},
         .exit_snap_by_ord = exit_by_ord,
         .glue = glue_meta,
+        .entry_frames = if (@hasField(@TypeOf(rec.*), "entry_frames")) rec.entry_frames else .{},
         .lane_pins = pins_owned,
     };
     // Doc 89 §6.1: convert the whole trace or none of it. Before the memos

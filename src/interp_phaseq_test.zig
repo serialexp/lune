@@ -632,6 +632,9 @@ test "phase Q: a side recording over a retired parent finalizes for real (progra
     // The read of `hold` after the loop keeps it live until then: a local
     // that is only ever written is dead, and doc 61's collector would free
     // its table, and "%d+" with it, as soon as `p` moves at i == 150.
+    // Entry-replay traces only: their sibling closes its own loop. An exit
+    // of a committed trace records a child that links back to a root, and
+    // here the retired parent is the only one, so that child never commits.
     // The stress legs collect at every safepoint, so the parent retires while
     // the recording is in flight, and the recording then commits through the
     // real finalize with a source naming a retired trace. All ten legs must
@@ -653,7 +656,7 @@ test "phase Q: a side recording over a retired parent finalizes for real (progra
         \\end
         \\print(f("%d"))
         \\print(f("%a"))
-    , "300\n300\n", .{ .inspect = sumOrphanedSideCommits, .hotguard = 1, .hotexit = 1 });
+    , "300\n300\n", .{ .inspect = sumOrphanedSideCommits, .hotguard = 1, .hotexit = 1, .committed_exits = false });
     try testing.expect(orphaned_side_commits >= 1);
 }
 

@@ -9,6 +9,10 @@
 //! gone by then), so it is never a recompile of the parent.
 //!
 //! The sequence, in the order tier-1a's materializer defines:
+//!   0. the closure of each inlined frame the record names (doc 89 §6.19 E6),
+//!      into `result.exit_closures`, before any slab write can overwrite the
+//!      slot one was loaded from. The child starts inside those frames and
+//!      seeds its callees from there; none is pushed;
 //!   1. every sunk store of an EARLIER bytecode (`appliesAtExit`; and of the
 //!      exit's own at a `post` record, doc 89 §6.17 P3), in stream order,
 //!      through the body's own leaf emitters;
@@ -110,10 +114,6 @@ pub const Built = union(enum) {
 pub fn build(gpa: std.mem.Allocator, arena: *McodeArena, t: *const Trace, trace_id: u32, map: *const ExitLocMap, gi: usize, target: *const usize, metadata_cell: ?*usize) std.mem.Allocator.Error!Built {
     if (comptime !mcode.is_x64_linux) return .{ .refused = .{ .why = .no_stub } };
     const si = t.exitSideSnapIdx(gi) orelse return .{ .refused = .{ .why = .no_map } };
-    // Doc 89 §6.18 D6: a record with inlined frames resumes in a callee, and
-    // an adapter jumps into a child without pushing one. Such an exit never
-    // attaches; refused here too, whoever asks.
-    if (t.exit_snapshots[si - 1].frames_len != 0) return .{ .refused = .{ .why = .no_stub } };
     if (!map.built) return .{ .refused = .{ .why = .no_map } };
     const tr = arena.ensureTrampoline() catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -215,8 +215,29 @@ fn emitAdapter(
     const needed = try gpa.alloc(bool, n);
     defer gpa.free(needed);
     @memset(needed, false);
-    const stores = try exit_attach.flushStoreIndices(gpa, t);
-    defer gpa.free(stores);
+    const stores = try exit_attach.flushStores(gpa, t);
+    defer stores.deinit(gpa);
+
+    // 0. The inlined frames' closures.
+    const s = t.exit_snapshots[si - 1];
+    const frames = t.exit_frames[s.frames_begin..][0..s.frames_len];
+    for (frames, 0..) |f, i| {
+        const off: i32 = @as(i32, @offsetOf(NativeResult, "exit_closures")) + @as(i32, @intCast(i)) * 8;
+        const src: x64.Reg = switch (closurePlace(t, map, f.closure, gi) orelse return .at(.not_held, f.closure)) {
+            .reg => |r| r,
+            .spill => |cell| blk: {
+                try a.movRegMem(.rax, .rsp, @as(i32, @intCast(cell)) * 8);
+                break :blk .rax;
+            },
+            .slab => |slot| blk: {
+                try a.movRegMem(.rax, .rsi, @as(i32, slot) * 8);
+                break :blk .rax;
+            },
+            else => return .at(.kind, f.closure),
+        };
+        try a.movMemReg(.rdx, off, src);
+    }
+    if (frames.len != 0) try a.movByteMemImm(.rdx, @offsetOf(NativeResult, "closures_set"), 1);
 
     // Place every value the applied stores read. Constants and `uref`s are
     // staged into fresh cells above the frame first (rax only, before any
@@ -274,9 +295,8 @@ fn emitAdapter(
 
     // 1. The earlier bytecodes' sunk stores (and the exit's own at a `post`
     //    record, `appliesAtExit`), in stream order.
-    for (stores) |e32| {
-        const e: usize = e32;
-        if (!exit_attach.appliesAtExit(t, gi, si, e)) continue;
+    var applied = stores.applied(t, gi, si);
+    while (applied.next()) |e| {
         const ins = t.instrs[e];
         switch (ins.op) {
             .astore => try emit.emitAStore(a, t, kinds, &alloc, ins, false, null), // exit stub
@@ -305,7 +325,6 @@ fn emitAdapter(
     // record permutes slab-resident values: `t, u = u, t` on a one-pass
     // trace), they are a parallel move, staged through cells above the
     // frame; the native restore does the same (`RestoreStoreOp.slab_moves`).
-    const s = t.exit_snapshots[si - 1];
     const snap_slots = t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len];
     var writes: std.ArrayListUnmanaged(SlotWrite) = .empty;
     defer writes.deinit(gpa);
@@ -430,6 +449,18 @@ fn ownCarried(map: *const ExitLocMap, slot: u16, ref: usize) bool {
         if (c.slot == slot and c.ref == ref) return true;
     }
     return false;
+}
+
+/// Where frame closure `ref` is at exit `gi`, before the adapter has written
+/// anything: its place, or the slab slot its invariant load names (nothing in
+/// the body writes one). Null when neither holds it. A closure is always a
+/// load or a computed value: the recorder guards the callee it read.
+fn closurePlace(t: *const Trace, map: *const ExitLocMap, ref: usize, gi: usize) ?Loc {
+    if (t.instrs[ref].op == .konst) return null;
+    const r = map.find(ref) orelse return null;
+    if (r.invariant_slot != ExitLoc.NO_SLOT) return .{ .slab = r.invariant_slot };
+    if (!r.holdsAt(gi)) return null;
+    return placeOf(r);
 }
 
 fn placeOf(r: ExitLoc) ?Loc {

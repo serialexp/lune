@@ -812,14 +812,15 @@ pub fn findOrAddSlot(slots: *std.ArrayListUnmanaged(SlotInfo), gpa: std.mem.Allo
 /// coalescing reads `last_use`). Cost O(exits × (snapshot + stores)).
 fn extendExitSideLiveness(gpa: std.mem.Allocator, t: *const Trace, last_use: []u32) std.mem.Allocator.Error!void {
     if (t.inline_effects or t.peeled or t.exit_snapshots.len == 0) return;
-    const stores = try exit_attach.flushStoreIndices(gpa, t);
-    defer gpa.free(stores);
+    const stores = try exit_attach.flushStores(gpa, t);
+    defer stores.deinit(gpa);
     for (0..t.instrs.len) |gi| {
         if (!t.exitAttachable(gi)) continue;
         const ext: ExitNeedExtender = .{ .t = t, .gi = gi, .last_use = last_use };
         const si = t.exitSideSnapIdx(gi).?; // attachable implies a snapshot
         const s = t.exit_snapshots[si - 1];
         for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| ext.need(ss.ref);
+        for (t.exit_frames[s.frames_begin..][0..s.frames_len]) |f| ext.need(f.closure);
         exit_attach.forEachStoreRead(t, gi, si, stores, ext);
     }
 }
@@ -882,8 +883,8 @@ pub fn carriedRowSource(slots: []const SlotInfo, sid: usize) ?usize {
 /// any allocation decision. Cost O(exits × (record + stores)).
 fn extendCommittedLiveness(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, last_use: []u32) std.mem.Allocator.Error!void {
     if (!t.restoresRecords()) return;
-    const stores = try exit_attach.flushStoreIndices(gpa, t);
-    defer gpa.free(stores);
+    const stores = try exit_attach.flushStores(gpa, t);
+    defer stores.deinit(gpa);
     for (0..t.instrs.len) |gi| {
         if (!committedExit(t, kinds, slots, slot_id_of_ref, gi)) continue;
         const ext: ExitNeedExtender = .{ .t = t, .gi = gi, .last_use = last_use };
@@ -1285,7 +1286,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             if (g.op == .aref and g.a == lr) has_aref = true;
             if (g.op == .guard_lane and g.a == lr) {
                 s.lane = g.aux;
-                if (trace_code.anchorKind(t.anchor.pc) != .loop and !t.inline_effects)
+                if (trace_code.isOneShotAnchor(t.anchor.pc) and !t.inline_effects)
                     s.lane_in_body = true;
             }
             if (g.op == .guard_table and g.a == lr) {
@@ -3534,7 +3535,7 @@ pub fn computeSeedPlan(
             // non-hash_cell family active preserves seed-order dependencies
             // (this seed reads `slots[callee_slot]`, which an earlier
             // upvalue/global seed may populate).
-            .upvalue, .global, .callee_upvalue, .callee_global, .upvalue_cell, .upvalue_slot_alias, .globals, .caller_upvalue, .lib_native, .string_metatable => plan.activate(i),
+            .upvalue, .global, .callee_upvalue, .callee_global, .upvalue_cell, .upvalue_slot_alias, .globals, .caller_upvalue, .lib_native, .string_metatable, .entry_closure => plan.activate(i),
             .hash_cell => {
                 for (t.instrs) |ins| {
                     if (ins.op != .href) continue;

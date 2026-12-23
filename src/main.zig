@@ -1132,7 +1132,7 @@ fn dumpAborts(vm: *mahina.interp.Vm) void {
         w.print("mahina: no recording aborts\n", .{}) catch {};
     } else {
         w.print("mahina: {d} distinct recording-abort site(s)\n", .{rows.len}) catch {};
-        mahina.trace.writeAborts(w, rows) catch {};
+        mahina.trace.writeAborts(w, rows, &vm.trace.frame_anchors) catch {};
     }
     w.flush() catch {};
 }
@@ -1170,7 +1170,8 @@ fn dumpOpportunities(vm: *mahina.interp.Vm) void {
         };
         defer mahina.troptdiag.deinitFindings(gpa, findings);
 
-        w.print("trace {s}:{d}  waste opportunities:\n", .{ t.code.anchor.proto.name, t.code.anchor.pc }) catch {};
+        mahina.trace.writeTraceName(w, t) catch {};
+        w.writeAll("  waste opportunities:\n") catch {};
         mahina.troptdiag.writeFindings(w, &t.code, findings) catch {};
         total += findings.len;
     }

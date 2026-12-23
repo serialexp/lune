@@ -135,10 +135,10 @@ test "fingerprint boundaries use initialized RegWindow lanes" {
 
 test "anchor identity (doc 44 D12b): anchorKind/entryPc/contAnchorPc decode every class, head sentinel first" {
     const tc = @import("trace_code.zig");
-    // Loop pcs: bit 31 clear, not the sentinel.
+    // Loop pcs: bits 30 and 31 clear.
     try testing.expectEqual(tc.AnchorPcKind.loop, tc.anchorKind(0));
     try testing.expectEqual(tc.AnchorPcKind.loop, tc.anchorKind(7));
-    try testing.expectEqual(tc.AnchorPcKind.loop, tc.anchorKind((1 << 31) - 1));
+    try testing.expectEqual(tc.AnchorPcKind.loop, tc.anchorKind((1 << 30) - 1));
     try testing.expectEqual(@as(u32, 7), tc.entryPc(7));
     // Head: the maxInt sentinel — it HAS bit 31 set, so the decoder must
     // classify it head BEFORE the cont bit test.
@@ -149,12 +149,26 @@ test "anchor identity (doc 44 D12b): anchorKind/entryPc/contAnchorPc decode ever
     try testing.expectEqual(tc.AnchorPcKind.cont, tc.anchorKind(tagged));
     try testing.expectEqual(@as(u32, 42), tc.entryPc(tagged));
     try testing.expectEqual(tc.AnchorPcKind.cont, tc.anchorKind(tc.contAnchorPc(1)));
-    // The largest resume pc the compiler contract permits ((1<<31)-2; -1 would
-    // alias FUNC_HEAD_PC and is excluded by the code-length hard-fail).
-    const top = tc.contAnchorPc((1 << 31) - 2);
+    // The largest resume pc the compiler contract permits ((1<<30)-1:
+    // the code-length hard-fail keeps bit 30 for framed anchors, which also
+    // keeps the encoding clear of FUNC_HEAD_PC).
+    const top = tc.contAnchorPc((1 << 30) - 1);
     try testing.expectEqual(tc.AnchorPcKind.cont, tc.anchorKind(top));
-    try testing.expectEqual(@as(u32, (1 << 31) - 2), tc.entryPc(top));
+    try testing.expectEqual(@as(u32, (1 << 30) - 1), tc.entryPc(top));
     try testing.expect(top != tc.FUNC_HEAD_PC);
+    // Framed (doc 89 §6.19 E1): an index, not a pc, and never one-shot.
+    for ([_]u32{ 0, 1, tc.MAX_FRAME_ANCHORS - 1 }) |i| {
+        const framed = tc.framedAnchorPc(i);
+        try testing.expectEqual(tc.AnchorPcKind.framed, tc.anchorKind(framed));
+        try testing.expect(tc.isFramedAnchor(framed) and !tc.isOneShotAnchor(framed));
+        try testing.expectEqual(i, tc.frameAnchorIndex(framed));
+    }
+    for ([_]u32{ tc.FUNC_HEAD_PC, tagged, top }) |pc| {
+        try testing.expect(tc.isOneShotAnchor(pc) and !tc.isFramedAnchor(pc));
+    }
+    for ([_]u32{ 0, 7, (1 << 30) - 1 }) |pc| {
+        try testing.expect(!tc.isOneShotAnchor(pc) and !tc.isFramedAnchor(pc));
+    }
 }
 
 test "doc 43 P5: entry re-proves upvalue NO-alias only for a class and a second upvalue seed" {

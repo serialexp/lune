@@ -5,7 +5,11 @@ DOC 89 PHASE 9 F1 LANDED, LEFTOVERS OPEN (2026-12-22). Interpolation now loads a
   NOT DONE THAT WAY: `sibling_handoff` out of a committed loop parent. Phase 4 measured it worse (doc 89 "merged exits keep off the anchor-entry arms"), and the exit side serves ray's exit once `href` is attachable.
   SINCE (2026-12-22): 400cf2d (inline seeding of inlined-callee upvalues), 3346d82 (test programs shrunk, 12 shards). array3d/globals_script are framed exits that fire every lap and resume in tier 0; array3d at its DEFAULT size (300) is 9.0 s vs 0.42 s before F1. Fix designed as doc 89 §6.19 (F4: side traces that start inside inlined frames, frames stay virtual). Bart: never build something we plan to replace, so the glue-based prototype was dropped.
   §6.19 REVIEWED (two passes, all findings taken, doc §12 Round 30; no third pass under Rule Z-9).
-  NEXT: build F4a (E1–E10), then F4b. Then nbody +6.3% (vs board-r50); then F1 leftovers (protected/metamethod/chain tests and mutations of §6.18 "Tests", retire unused guard_tostring), F3 multret, F2 glue.
+  F4A BUILT (2026-12-22): side traces that start inside inlined frames, plain calls (doc 89 §6.19 "As built: F4a"; tests in src/interp_framed_side_test.zig and beside each module; eight mutations caught). array3d 300: 125.6G → 18.29G instructions, 99.9% of laps native; the budget (≤8.1G) is missed and tracked as an open item (Bart accepted it for now, relayed by @kind-weasel). New board row bench/lane_widen.lua. Trace wire v11.
+  F4A GATES: full test run 2,520/2,521 (the one failure was an assertion this work had added, wrong for a program with only `__close` handlers; fixed, then `doc 77` rerun green; no single green full run yet), hashgate 222/222 on both builds, viz 130/130.
+  F1 LEFTOVERS: tests done by @gentle-magpie (85b3122, 479abe6, ba04a7c, a036485, 49819f0). nbody's +6.3% is one-time compile work, explained in §12.
+  COORDINATION: @kind-weasel sequences the doc 89 agents; F3 starts after F4a's review closes.
+  NEXT: the one post-implementation review of F4a (Codex thread below + a fresh Claude agent, Rule Z-9), board vs board-r53 with every row worse than +0.5% explained, then F4b (protected and metamethod frames), F3 multret, F2 glue, retire guard_tostring.
 
 DOC 89 PHASE 9 DESIGN HISTORY (2026-12-21). See docs/design/89-committed-exits.md §6.18 and §12 Round 29.
   COMMITS: 0c1aace (first draft of §6.18), ca9dc3e (first revision), 6ab648f (second revision, the current state).

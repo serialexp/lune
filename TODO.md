@@ -2,6 +2,34 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Retire a root whose attached child takes every lap (noted 2026-12-22)
+
+Doc 89 §6.19, array3d at size 300: once the grid's lane widens, every lap
+enters the root, runs its prologue and prefix, leaves through one framed
+exit and links back from the child. The root's own loop never closes again,
+so the loop pays 678 instructions a lap where one trace of the new path
+paid about 150. LuaJIT has the same shape. The general step beyond it:
+count laps a root closes itself against laps an attached child closes for
+it, and when the root's stay at zero over a long window, retire the root
+and record the header afresh, the old path becoming the side exit. The
+counts are deterministic, so replay is safe. It must not oscillate on a
+loop that alternates phases.
+
+## Upgrading binschema needs its consumers migrated (noted 2026-12-22)
+
+`src/gen/trace_schema.zig` is generated with the pinned binschema 9778a47.
+At its HEAD (dfa368b) `decode` returns a `Decoded(T)` that owns its memory
+(`decodeLeaky` is the old form), so regenerating with it breaks every
+caller. Migrate `traceser.zig` and the other schema users together with
+the pin.
+
+## A Ctrl-C before a child takes the terminal may be lost (noted 2026-12-22)
+
+`src/proc_host.zig`: `Foreground.take` hands the terminal to the child after
+the spawn. A Ctrl-C typed between the two goes to mahina's process group, not
+the child's. Seen as a pty test race (fixed in the test, 7efb2bc); what the
+CLI should do with such a signal is not decided or checked.
+
 ## A recorded builtin that declines aborts where it could stitch (noted 2026-12-21)
 
 Doc 89 round 28's second confirmation (Claude reviewer): `recBuiltin`

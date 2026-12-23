@@ -38,7 +38,7 @@ import sys
 
 # Bump when discovery legitimately grows; a drop below this fails the contract.
 # Each discovered row has three mode digests in bench/refs/output-hashes.tsv.
-MIN_BENCHMARKS = 73
+MIN_BENCHMARKS = 74
 
 
 def kb_to_bytes(kb):

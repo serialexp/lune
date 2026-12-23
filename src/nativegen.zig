@@ -250,7 +250,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
     if (t.inline_effects and t.deopt_mode != .committed) return null;
     if (t.inline_effects) {
         if (terminal != .loop and
-            !(terminal == .terminal and trace_code.anchorKind(t.anchor.pc) != .loop))
+            !(terminal == .terminal and trace_code.isOneShotAnchor(t.anchor.pc)))
             return null;
         if (t.peeled) return null;
         // Doc 63 §5.8: host calls reach the shim through the baked context,
@@ -1059,6 +1059,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         const hash_l = try a.label();
         const cap_l = try a.label();
         const seed_ok = try a.label();
+        try emitEntryClosures(a, ctx, t, seed_plan, cap_l);
         if (canInlineSeeds(t, seed_plan, ctx)) |count| {
             const fallback_l = try a.label();
             const used_fallback = try emitInlineSeedPrologue(a, ctx, t, seed_plan, count, cap_l, fallback_l);
@@ -3873,7 +3874,7 @@ fn canInlineSeeds(t: *const Trace, seed_plan: SeedPlan, ctx: *const NativeSeedCt
     if (!ctx.inline_seed_ok) return null;
     if (t.upvalue_disjoint_check) return null;
     const callee_nreg = t.anchor.proto.num_registers;
-    const nreg: usize = if (t.glue) |gm| gm.total_pop_shift + callee_nreg else callee_nreg;
+    const nreg: usize = if (t.glue) |gm| gm.total_pop_shift + callee_nreg else t.entryWindow();
     var count: usize = if (t.glue) |*gm| gm.entrySlotBound(callee_nreg) else nreg;
     var seen_slots: [64]u16 = undefined;
     var seen_len: usize = 0;
@@ -3897,7 +3898,7 @@ fn canInlineSeeds(t: *const Trace, seed_plan: SeedPlan, ctx: *const NativeSeedCt
                 const off = @as(usize, @intCast(layout.CLOSURE_CELLS_OFF)) + @as(usize, seed.source) * 8;
                 if (off > std.math.maxInt(i32)) return null;
             },
-            .globals, .string_metatable => {},
+            .globals, .string_metatable, .entry_closure => {},
             .global => {
                 if (seed.source >= t.anchor.proto.constants.len) return null;
                 if (!t.anchor.proto.constants[seed.source].isHeap()) return null;
@@ -3935,6 +3936,31 @@ fn canInlineSeeds(t: *const Trace, seed_plan: SeedPlan, ctx: *const NativeSeedCt
     }
     if (count > std.math.maxInt(i32)) return null;
     return @intCast(count);
+}
+
+/// Doc 89 §6.19 E6: a framed trace's `entry_closure` seeds, copied from the
+/// run's result (the parent's adapter or the wrapper put them there) into
+/// their slots. Ahead of both seeding forms, neither of which touches them:
+/// the callout has no result to read, and the seeds that resolve through a
+/// callee's closure come later in the list. The capacity check covers every
+/// active seed, so nothing is written when the entry will decline.
+fn emitEntryClosures(a: *x64.Assembler, ctx: *const NativeSeedCtx, t: *const Trace, seed_plan: SeedPlan, cap_l: x64.Label) !void {
+    if (t.entry_frames.isEmpty()) return;
+    var count: usize = t.entryWindow();
+    var m = seed_plan.bits;
+    while (m != 0) : (m &= m - 1) count = @max(count, @as(usize, t.inputs[@ctz(m)].slot) + 1);
+    try a.movRegImm64(.r8, @bitCast(@as(u64, @intFromPtr(ctx))));
+    try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "base"));
+    try a.addRegImm32(.rax, @intCast(count));
+    try a.cmpRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "reg_capacity"));
+    try a.jcc(.a, cap_l);
+    for (t.inputs) |seed| {
+        if (seed.kind != .entry_closure) continue;
+        const slot: i32 = seed.slot;
+        try a.movRegMem(.rax, .rdx, @as(i32, @offsetOf(NativeResult, "exit_closures")) + @as(i32, @intCast(seed.source)) * 8);
+        try a.movByteMemImm(.rdi, slot, TAG_HEAP);
+        try a.movMemReg(.rsi, slot * 8, .rax);
+    }
 }
 
 /// Emit the C-ABI `NativeSeedCtx.seed_fn` callout (used both directly when
@@ -3990,7 +4016,13 @@ fn emitSeedFromCell(a: *x64.Assembler, slot: i32) !void {
 /// - `r8`: `&ctx` (baked imm64).
 /// - `r9`: `ctx.closure` (loaded once if any `.upvalue` seed is active).
 /// - `rcx`: `ctx.globals` (loaded once if any `.globals`/`.global`/`.callee_global` seed is active).
-/// - `rax`, `r10`, `r11`: per-seed scratch.
+/// - `rax`, `r10`: per-seed scratch.
+/// - `r11`: scratch of the upvalue kinds; else the hash nodes `held` names.
+///
+/// Seeds of one table (or of one callee's upvalues) come in runs, since the
+/// recorder adds them as the trace reads its fields. Each run validates its
+/// base once: nothing here writes a table, a closure or a slot a later seed
+/// takes its base from after that seed's own source was written.
 fn emitInlineSeedPrologue(
     a: *x64.Assembler,
     ctx: *const NativeSeedCtx,
@@ -4005,11 +4037,14 @@ fn emitInlineSeedPrologue(
     // 1. Capacity check before any slab write (`base + count > reg_capacity`).
     // A glue's slots count from the ancestor's base, which its entry wall
     // proved to sit `total_pop_shift` below the callee's (`ctx.base`).
-    const below: i32 = if (t.glue) |gm| gm.total_pop_shift else 0;
-    try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "base"));
-    try a.addRegImm32(.rax, count - below);
-    try a.cmpRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "reg_capacity"));
-    try a.jcc(.a, cap_l);
+    // `emitEntryClosures` already made it for a framed trace.
+    if (t.entry_frames.isEmpty()) {
+        const below: i32 = if (t.glue) |gm| gm.total_pop_shift else 0;
+        try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "base"));
+        try a.addRegImm32(.rax, count - below);
+        try a.cmpRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "reg_capacity"));
+        try a.jcc(.a, cap_l);
+    }
 
     var need_closure = false;
     var need_globals = false;
@@ -4035,30 +4070,49 @@ fn emitInlineSeedPrologue(
         used_fallback = true;
     }
 
+    // The nodes in r11: whose they are, and the shape checked for them.
+    const Nodes = struct { base: union(enum) { globals, slot: u16 }, mask: u32, count: u32 };
+    var held: ?Nodes = null;
+    // The slot whose closure and upvalue count (at least this many) the
+    // previous `.callee_upvalue` seed proved.
+    var proved_callee: ?struct { slot: u16, len: usize } = null;
+
     var active_bits = seed_plan.bits;
     while (active_bits != 0) : (active_bits &= active_bits - 1) {
         const seed = t.inputs[@ctz(active_bits)];
         const slot_i32: i32 = @intCast(seed.slot);
         const payload_off: i32 = slot_i32 * 8;
         switch (seed.kind) {
+            .entry_closure => {}, // `emitEntryClosures`
             .upvalue => {
                 const cell_off: i32 = layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8;
                 try a.movRegMem(.r10, .r9, cell_off);
                 try emitSeedFromCell(a, slot_i32);
+                held = null;
             },
             // The callee's own seed ran earlier in the array, or its slot is
             // the frame's. A slot that holds no such closure goes to the
             // callout, which seeds nil for the trace's `guard_func` to fail.
             .callee_upvalue => {
                 const callee_i32: i32 = @intCast(seed.callee_slot);
-                try a.cmpByteMemImm(.rdi, callee_i32, TAG_HEAP);
-                try a.jcc(.ne, fallback_l);
+                const proved_len: ?usize = if (proved_callee) |c| (if (c.slot == seed.callee_slot) c.len else null) else null;
+                if (proved_len == null) {
+                    try a.cmpByteMemImm(.rdi, callee_i32, TAG_HEAP);
+                    try a.jcc(.ne, fallback_l);
+                }
                 try a.movRegMem(.r10, .rsi, callee_i32 * 8);
-                try a.cmpByteMemImm(.r10, HEADER_TYPE_OFF, FUNCTION_TYPE);
-                try a.jcc(.ne, fallback_l);
-                try a.movRegMem(.rax, .r10, layout.CLOSURE_UPVALUES_LEN_OFF);
-                try a.cmpRegImm32(.rax, @intCast(seed.source));
-                try a.jcc(.be, fallback_l);
+                if (proved_len == null) {
+                    try a.cmpByteMemImm(.r10, HEADER_TYPE_OFF, FUNCTION_TYPE);
+                    try a.jcc(.ne, fallback_l);
+                }
+                const source: usize = seed.source;
+                if (proved_len == null or proved_len.? <= source) {
+                    try a.movRegMem(.rax, .r10, layout.CLOSURE_UPVALUES_LEN_OFF);
+                    try a.cmpRegImm32(.rax, @intCast(source));
+                    try a.jcc(.be, fallback_l);
+                    proved_callee = .{ .slot = seed.callee_slot, .len = source + 1 };
+                }
+                held = null;
                 try a.movRegMem(.r10, .r10, layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8);
                 try emitSeedFromCell(a, slot_i32);
                 used_fallback = true;
@@ -4075,6 +4129,7 @@ fn emitInlineSeedPrologue(
                 try a.movRegMem(.r10, .rax, abi.frame_closure_off - back);
                 try a.movRegMem(.r10, .r10, layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8);
                 try emitSeedFromCell(a, slot_i32);
+                held = null;
             },
             .globals => {
                 try a.movByteMemImm(.rdi, slot_i32, TAG_HEAP);
@@ -4088,18 +4143,22 @@ fn emitInlineSeedPrologue(
                 const dec = trace.HrefAux.decode(seed.hrefk_aux).?;
                 const key_id: u32 = key.asHeap().id;
                 const node_off: i32 = @as(i32, @intCast(dec.slot)) * layout.NODE_SIZE;
-                try a.cmpDwordMemImm(.rcx, layout.HASH_MASK_FROM_HEADER, dec.mask);
-                try a.jcc(.ne, fallback_l);
-                try a.movRegMem(.r10, .rcx, layout.HASH_NODES_FROM_HEADER);
-                try a.cmpByteMemImm(.r10, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
+                const want: Nodes = .{ .base = .globals, .mask = dec.mask, .count = 0 };
+                if (held == null or !std.meta.eql(held.?, want)) {
+                    try a.cmpDwordMemImm(.rcx, layout.HASH_MASK_FROM_HEADER, dec.mask);
+                    try a.jcc(.ne, fallback_l);
+                    try a.movRegMem(.r11, .rcx, layout.HASH_NODES_FROM_HEADER);
+                    held = want;
+                }
+                try a.cmpByteMemImm(.r11, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
                 try a.jcc(.e, fallback_l);
-                try a.cmpByteMemImm(.r10, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
+                try a.cmpByteMemImm(.r11, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
                 try a.jcc(.ne, fallback_l);
-                try a.cmpDwordMemImm(.r10, node_off + layout.NODE_KEY_ID_OFF, key_id);
+                try a.cmpDwordMemImm(.r11, node_off + layout.NODE_KEY_ID_OFF, key_id);
                 try a.jcc(.ne, fallback_l);
-                try a.movzxRegMem8(.rax, .r10, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF);
+                try a.movzxRegMem8(.rax, .r11, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF);
                 try a.movByteMemReg(.rdi, slot_i32, .rax);
-                try a.movRegMem(.rax, .r10, node_off + layout.NODE_VALUE_OFF + VALUE_PAYLOAD_OFF);
+                try a.movRegMem(.rax, .r11, node_off + layout.NODE_VALUE_OFF + VALUE_PAYLOAD_OFF);
                 try a.movMemReg(.rsi, payload_off, .rax);
                 used_fallback = true;
             },
@@ -4109,22 +4168,27 @@ fn emitInlineSeedPrologue(
                 const key_id: u32 = key.asHeap().id;
                 const node_off: i32 = @as(i32, @intCast(dec.slot)) * layout.NODE_SIZE;
                 const treg_i32: i32 = @intCast(seed.table_reg);
-                try a.cmpByteMemImm(.rdi, treg_i32, TAG_HEAP);
-                try a.jcc(.ne, fallback_l);
-                try a.movRegMem(.r10, .rsi, treg_i32 * 8);
-                try a.cmpByteMemImm(.r10, HEADER_TYPE_OFF, TABLE_TYPE);
-                try a.jcc(.ne, fallback_l);
-                try a.cmpDwordMemImm(.r10, HASH_SIZE_FROM_HEADER, seed.expected_count);
-                try a.jcc(.ne, fallback_l);
-                try a.cmpDwordMemImm(.r10, layout.HASH_MASK_FROM_HEADER, dec.mask);
-                try a.jcc(.ne, fallback_l);
-                try a.movRegMem(.r10, .r10, layout.HASH_NODES_FROM_HEADER);
-                try a.cmpByteMemImm(.r10, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
+                const want: Nodes = .{ .base = .{ .slot = seed.table_reg }, .mask = dec.mask, .count = seed.expected_count };
+                if (held == null or !std.meta.eql(held.?, want)) {
+                    try a.cmpByteMemImm(.rdi, treg_i32, TAG_HEAP);
+                    try a.jcc(.ne, fallback_l);
+                    try a.movRegMem(.r10, .rsi, treg_i32 * 8);
+                    try a.cmpByteMemImm(.r10, HEADER_TYPE_OFF, TABLE_TYPE);
+                    try a.jcc(.ne, fallback_l);
+                    try a.cmpDwordMemImm(.r10, HASH_SIZE_FROM_HEADER, seed.expected_count);
+                    try a.jcc(.ne, fallback_l);
+                    try a.cmpDwordMemImm(.r10, layout.HASH_MASK_FROM_HEADER, dec.mask);
+                    try a.jcc(.ne, fallback_l);
+                    try a.movRegMem(.r11, .r10, layout.HASH_NODES_FROM_HEADER);
+                    held = want;
+                }
+                try a.cmpByteMemImm(.r11, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
                 try a.jcc(.e, fallback_l);
-                try a.cmpByteMemImm(.r10, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
+                try a.cmpByteMemImm(.r11, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
                 try a.jcc(.ne, fallback_l);
-                try a.cmpDwordMemImm(.r10, node_off + layout.NODE_KEY_ID_OFF, key_id);
+                try a.cmpDwordMemImm(.r11, node_off + layout.NODE_KEY_ID_OFF, key_id);
                 try a.jcc(.ne, fallback_l);
+                try a.movRegReg(.r10, .r11);
                 try a.addRegImm32(.r10, node_off + layout.NODE_VALUE_OFF);
                 try a.movByteMemImm(.rdi, slot_i32, TAG_INT);
                 try a.movMemReg(.rsi, payload_off, .r10);

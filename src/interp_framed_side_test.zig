@@ -1,0 +1,593 @@
+//! Doc 89 §6.19 (F4): side traces that start inside inlined frames.
+//!
+//! Every program here runs on the full harness matrix against tier 0's
+//! output (`expectProgramTuned`), so what is asserted on top is the shape:
+//! which framed anchors exist, that a child bound there, and that the exits
+//! stopped going through a frame restore once it did.
+
+const std = @import("std");
+const interp = @import("interp.zig");
+const testing = std.testing;
+
+const Vm = interp.Vm;
+const trace_mod = @import("trace.zig");
+const nativegen = @import("nativegen.zig");
+const util = @import("interp_testutil.zig");
+const expectProgramTuned = util.expectProgramTuned;
+const TraceMode = util.TraceMode;
+
+fn executes(mode: TraceMode) bool {
+    return mode == .record_execute_noopt or mode == .record_execute or mode == .record_execute_native;
+}
+
+/// What a run is expected to leave at its framed anchors.
+const Want = struct {
+    /// Framed anchors interned.
+    anchors: usize = 1,
+    /// Framed traces in the cache, at least.
+    children: usize = 1,
+    /// The most frames any of them starts in.
+    depth: usize = 1,
+    /// Exits that went through a frame restore, at most: the heating of each
+    /// exit, and nothing after its child took over. Tier 1a adds one per
+    /// burst that ends on its hop bound (`max_hops`), which `checkFramed`
+    /// allows for.
+    restores: u64 = 60,
+    /// The most framed traces that share one anchor, at least.
+    siblings: usize = 1,
+};
+
+/// The attached framed exits of every cached trace, each checked: a cached
+/// framed child sits at the anchor the exit is served at, and that anchor's
+/// frames are the exit's own.
+fn attachedFramedExits(vm: *Vm) !usize {
+    const ts = &vm.trace;
+    var attached: usize = 0;
+    for (ts.registry.cache.items) |t| {
+        for (0..t.code.instrs.len) |i| {
+            const e: u32 = @intCast(i);
+            if (!t.code.exitIsFramed(e) or t.exitSideAt(e) != .attached) continue;
+            const pc = t.code.exitServePc(e) orelse return error.TestAttachedWithoutAnchor;
+            try testing.expect(trace_mod.isFramedAnchor(pc));
+            const frames = ts.frame_anchors.framesOf(pc);
+            try testing.expectEqual(t.code.exitResumePc(e).?, frames.leaf_pc);
+            try testing.expect(ts.countTracesAt(.{ .proto = t.code.anchor.proto, .pc = pc, .proto_id = t.code.anchor.proto.id }) != 0);
+            attached += 1;
+        }
+    }
+    return attached;
+}
+
+/// Bursts that stopped on their hop bound in the middle of a lap, leaving the
+/// rest of it to tier 0. Native code hops exit to child without one.
+fn cappedBursts(vm: *Vm, mode: TraceMode) u64 {
+    const max_hops = 8; // the burst cores' bound in `trace_chain.zig`
+    return if (mode == .record_execute_native) 0 else vm.trace.exit_side_chains / max_hops;
+}
+
+fn checkFramed(vm: *Vm, mode: TraceMode, want: Want) !void {
+    if (!executes(mode)) return;
+    const ts = &vm.trace;
+    var children: usize = 0;
+    var depth: usize = 0;
+    var siblings: usize = 0;
+    for (ts.registry.cache.items) |t| {
+        const framed = trace_mod.isFramedAnchor(t.code.anchor.pc);
+        try testing.expectEqual(framed, !t.code.entry_frames.isEmpty());
+        if (!framed) continue;
+        children += 1;
+        depth = @max(depth, t.code.entry_frames.len);
+        siblings = @max(siblings, ts.countTracesAt(t.code.anchor));
+        // It ends back in the root's frame, at a loop of the root proto.
+        try testing.expectEqual(trace_mod.trace_ir.IrOp.link, t.code.instrs[t.code.instrs.len - 1].op);
+    }
+    const attached = try attachedFramedExits(vm);
+    errdefer std.debug.print("framed ({s}): anchors={d} children={d} depth={d} siblings={d} attached={d} restores={d} refusals={d} giveups={d}\n", .{
+        @tagName(mode), ts.frame_anchors.map.count(), children, depth, siblings, attached, ts.frame_restore_exits, ts.framed_refusals, ts.exit_side_giveups,
+    });
+    try testing.expectEqual(want.anchors, ts.frame_anchors.map.count());
+    try testing.expect(children >= want.children);
+    try testing.expectEqual(want.depth, depth);
+    try testing.expect(siblings >= want.siblings);
+    try testing.expect(attached >= 1);
+    try testing.expect(ts.frame_restore_exits <= want.restores + cappedBursts(vm, mode));
+    if (mode == .record_execute_native and nativegen.is_x64_linux) {
+        var armed: usize = 0;
+        for (ts.registry.native_physical.armedLinks()) |l| {
+            if (l.kind == .exit_side and trace_mod.isFramedAnchor(l.child.code.anchor.pc)) armed += 1;
+        }
+        try testing.expect(armed >= 1);
+    }
+}
+
+fn expectFramed(comptime want: Want) fn (*Vm, TraceMode) anyerror!void {
+    return struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            try checkFramed(vm, mode, want);
+        }
+    }.inspect;
+}
+
+/// A callee whose branch goes the other way on half the laps.
+const branchy =
+    \\local t = { 1, 2, 3, 4 }
+    \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+    \\
+;
+
+test "doc 89 F4a: an exit in a callee at depths 1, 2 and 3 binds a child there" {
+    try expectProgramTuned(branchy ++
+        \\local s = 0
+        \\for i = 1, 3000 do s = s + f(i) end
+        \\print(s)
+    , "4501500\n", .{ .inspect = expectFramed(.{ .depth = 1 }) });
+    try expectProgramTuned(branchy ++
+        \\local function g(i) return f(i) * 2 end
+        \\local s = 0
+        \\for i = 1, 3000 do s = s + g(i) end
+        \\print(s)
+    , "9003000\n", .{ .inspect = expectFramed(.{ .depth = 2 }) });
+    try expectProgramTuned(branchy ++
+        \\local function g(i) return f(i) * 2 end
+        \\local function h(i) return g(i) + 3 end
+        \\local s = 0
+        \\for i = 1, 3000 do s = s + h(i) end
+        \\print(s)
+    , "9012000\n", .{ .inspect = expectFramed(.{ .depth = 3 }) });
+}
+
+test "doc 89 F4a: a method's store whose lane widens in the middle of a run binds a sibling inside the method" {
+    // The array3d shape: the grid's lane changes when `v` outgrows it.
+    try expectProgramTuned(
+        \\local Grid = {}
+        \\Grid.__index = Grid
+        \\function Grid:set(x, y, v) self[1][x * 16 + y + 1] = v end
+        \\local g = setmetatable({ {} }, Grid)
+        \\for i = 1, 512 do g[1][i] = 0 end
+        \\for r = 1, 40 do
+        \\  for x = 0, 31 do
+        \\    for y = 0, 15 do g:set(x, y, r * x * 60) end
+        \\  end
+        \\end
+        \\local s = 0
+        \\for i = 1, 512 do s = s + g[1][i] end
+        \\print(s)
+    , "19046400\n", .{ .inspect = expectFramed(.{}) });
+}
+
+test "doc 89 F4a: an exit merged into its bytecode's boundary attaches inside the callee" {
+    // `b[i]` turns float on every other lap; the type guard restores the
+    // boundary record at the load, in the callee's frame.
+    try expectProgramTuned(
+        \\local src, t = {}, {}
+        \\for i = 1, 64 do src[i] = i; t[i] = 0 end
+        \\src[65] = true
+        \\local function put(a, b, i) a[i] = b[i] + 1; return i end
+        \\local s = 0
+        \\for r = 1, 200 do
+        \\  if r == 60 then for i = 1, 64, 2 do src[i] = i + 0.5 end end
+        \\  for i = 1, 64 do s = s + put(t, src, i) end
+        \\end
+        \\print(s, t[1], t[64])
+    , "416000\t2.5\t65\n", .{ .inspect = expectFramed(.{}) });
+}
+
+test "doc 89 F4a: a child reads the captured variable of whichever closure it was entered for" {
+    // Two closures of one proto alternate per lap, and a child compiled for
+    // one runs for the other: `k` must come from the entry closure.
+    try expectProgramTuned(
+        \\local function mk(k) return function(i) if i % 3 == 0 then return k end return -k end end
+        \\local fs = { mk(1), mk(100) }
+        \\local s = 0
+        \\for i = 1, 6000 do s = s + fs[i % 2 + 1](i) end
+        \\print(s)
+    , "-101000\n", .{ .inspect = expectFramed(.{}) });
+}
+
+test "doc 89 F4a: one leaf pc reached through two call sites has two anchors" {
+    try expectProgramTuned(branchy ++
+        \\local s = 0
+        \\for i = 1, 3000 do
+        \\  s = s + f(i)
+        \\  s = s - f(i + 1) * 2
+        \\end
+        \\print(s)
+    , "-4507500\n", .{ .inspect = expectFramed(.{ .anchors = 2, .children = 2 }) });
+}
+
+test "doc 89 F4a: one child serves the exits of two parents with the same frames" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{});
+            // The loop's root and the continuation of `i % 5 == 0` each
+            // inline `f` at the same call.
+            try testing.expect(try attachedFramedExits(vm) >= 2);
+        }
+    };
+    // `f`'s branch goes one way on six laps of seven, so both parents record
+    // the same side of it and leave for the same pc.
+    try expectProgramTuned(
+        \\local function f(i) if i % 7 == 3 then return i + 1 end return i - 1 end
+        \\local s = 0
+        \\for i = 1, 6000 do
+        \\  local k = 1
+        \\  if i % 5 == 0 then k = 2 end
+        \\  s = s + f(i) * k
+        \\end
+        \\print(s)
+    , "21600858\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a refused framed anchor resumes in the callee and records the sibling that fits" {
+    // `y` is loaded before the branch and used only past it, so its type is
+    // the child's entry guard; it alternates int and float per lap.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{ .anchors = 2, .children = 2 });
+            try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_giveups);
+        }
+    };
+    try expectProgramTuned(
+        \\local t = { 1, 2.5 }
+        \\local function f(i)
+        \\  local y = t[i % 2 + 1]
+        \\  if i % 3 ~= 0 then return 0 end
+        \\  return y * 2
+        \\end
+        \\local s = 0
+        \\for i = 1, 6000 do s = s + f(i) end
+        \\print(s)
+    , "7000\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a nest whose first inner loop has a framed child still elects an owner" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{});
+            // The region that holds the framed child's edge back to its root.
+            var with_child: usize = 0;
+            var it = vm.trace.region_policy.region_defs.iterator();
+            while (it.next()) |e| {
+                const d = e.value_ptr;
+                if (d.tombstoned) continue;
+                try testing.expect(!trace_mod.isFramedAnchor(d.owner.pc));
+                for (d.members) |m| {
+                    if (!trace_mod.isFramedAnchor(m.anchor_pc)) continue;
+                    try testing.expect(d.armable);
+                    with_child += 1;
+                }
+            }
+            try testing.expect(with_child >= 1);
+        }
+    };
+    try expectProgramTuned(branchy ++
+        \\local s = 0
+        \\for r = 1, 300 do
+        \\  for i = 1, 20 do s = s + f(i) end
+        \\  for i = 1, 20 do s = s - i end
+        \\end
+        \\print(s)
+    , "0\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a framed child's own exits attach: inside the callee, and after it returned" {
+    // `f`'s four ways out hang off one another inside the callee.
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4, 5 }
+        \\local function f(i)
+        \\  local x = t[i % 5 + 1]
+        \\  if x == 1 then return 1 end
+        \\  if x == 2 then return 20 end
+        \\  if x == 3 then return 300 end
+        \\  return x
+        \\end
+        \\local s = 0
+        \\for i = 1, 6000 do s = s + f(i) end
+        \\print(s)
+    , "396000\n", .{ .inspect = expectFramed(.{ .anchors = 3, .children = 3 }) });
+
+    // The `r > 5` test runs in the root's frame.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{});
+            var after: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.entry_frames.isEmpty()) continue;
+                for (0..t.code.instrs.len) |i| {
+                    const e: u32 = @intCast(i);
+                    if (t.exitSideAt(e) == .attached and !t.code.exitIsFramed(e)) after += 1;
+                }
+            }
+            try testing.expect(after >= 1);
+        }
+    };
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4, 5 }
+        \\local function f(i) if t[i % 5 + 1] > 2 then return i % 7 end return i % 3 + 4 end
+        \\local s = 0
+        \\for i = 1, 6000 do
+        \\  local r = f(i)
+        \\  if r > 5 then s = s + 1 else s = s + r end
+        \\end
+        \\print(s)
+    , "16226\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a framed child inlines further calls" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{});
+            // `h` and `k` inside the frame of `f`: `k`'s test is a guard
+            // three frames deep.
+            var deepest: u8 = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.entry_frames.isEmpty()) continue;
+                for (t.code.exit_prov) |p| switch (p.prov) {
+                    .guard => |g| deepest = @max(deepest, g.inline_depth),
+                    .link_terminal => {},
+                };
+            }
+            try testing.expectEqual(@as(u8, 3), deepest);
+        }
+    };
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4 }
+        \\local function k(x) if x < 0 then return 0 end return x * 3 end
+        \\local function h(x) return k(x) + 1 end
+        \\local function f(i) if t[i % 4 + 1] > 1 then return h(i) end return h(i + 1) end
+        \\local s = 0
+        \\for i = 1, 6000 do s = s + f(i) end
+        \\print(s)
+    , "54019500\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a framed child returns several values, and runs in a coroutine" {
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4 }
+        \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1 end return 2, i end
+        \\local s = 0
+        \\for i = 1, 3000 do local a, b = f(i); s = s + a * 2 + b end
+        \\print(s)
+    , "6759750\n", .{ .inspect = expectFramed(.{}) });
+    try expectProgramTuned(
+        \\local co = coroutine.wrap(function()
+        \\  local t = { 1, 2, 3, 4 }
+        \\  local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+        \\  local s = 0
+        \\  for i = 1, 3000 do
+        \\    s = s + f(i)
+        \\    if i % 1000 == 0 then coroutine.yield(s) end
+        \\  end
+        \\  return -s
+        \\end)
+        \\print(co(), co(), co(), co())
+    , "500500\t2001000\t4501500\t-4501500\n", .{ .inspect = expectFramed(.{}) });
+}
+
+test "doc 89 F4a: a framed exit far from its loop's back-edge attaches" {
+    // Past the exit the callee runs more than 128 bytecodes. The reach is
+    // counted from the outermost call, so they do not matter.
+    comptime var body: []const u8 = "";
+    inline for (1..61) |i| body = body ++ std.fmt.comptimePrint("  x = x + {d}; y = y - x\n", .{i});
+    try expectProgramTuned("local t = { 1, 2, 3, 4 }\n" ++
+        "local function f(i)\n  local x, y = i, 0\n  if t[i % 4 + 1] > 1 then return x end\n" ++ body ++
+        "  return y\nend\n" ++
+        "local s = 0\nfor i = 1, 3000 do s = s + f(i) end\nprint(s)\n", "-92580000\n", .{ .inspect = expectFramed(.{}) });
+}
+
+test "doc 89 F4a: laps that end through a framed child are counted once each" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{});
+            var loops: usize = 0;
+            var it = vm.trace.coverage.iterator();
+            while (it.next()) |e| {
+                if (trace_mod.anchorKind(e.key_ptr.pc) != .loop) continue;
+                const cov = e.value_ptr.*;
+                if (cov.traced + cov.interp < 1000) continue;
+                loops += 1;
+                errdefer std.debug.print("laps ({s}): traced={d} interp={d}\n", .{ @tagName(mode), cov.traced, cov.interp });
+                // A lap that a trace started and tier 0 finished after a
+                // frame restore is counted by both, as it is for an exit in
+                // the root's own frame.
+                try testing.expect(cov.traced + cov.interp <= 3000 + vm.trace.frame_restore_exits);
+                try testing.expect(cov.traced >= 2900);
+            }
+            try testing.expectEqual(@as(usize, 1), loops);
+        }
+    };
+    try expectProgramTuned(branchy ++
+        \\local s = 0
+        \\for i = 1, 3000 do s = s + f(i) end
+        \\print(s)
+    , "4501500\n", .{ .coverage = true, .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a framed exit whose recording cannot finish gives up" {
+    // The other way through `f` runs a generic `for`, which no trace that
+    // starts outside it records.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            // `i < 200` turning false binds a child; its own exit, into the
+            // `for`, is the one that gives up.
+            var given_up: usize = 0;
+            var children: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.entry_frames.isEmpty()) children += 1;
+                for (0..t.code.instrs.len) |i| {
+                    const e: u32 = @intCast(i);
+                    if (t.code.exitIsFramed(e) and t.exitSideAt(e) == .gave_up) given_up += 1;
+                }
+            }
+            try testing.expectEqual(@as(usize, 2), vm.trace.frame_anchors.map.count());
+            try testing.expectEqual(@as(usize, 1), children);
+            try testing.expectEqual(@as(usize, 1), given_up);
+        }
+    };
+    try expectProgramTuned(
+        \\local q = { a = 1, b = 2, c = 3 }
+        \\local function f(i)
+        \\  if i < 200 or i % 4 < 2 then return 1 end
+        \\  local n = 0
+        \\  for _, v in pairs(q) do n = n + v end
+        \\  return n
+        \\end
+        \\local s = 0
+        \\for i = 1, 2000 do s = s + f(i) end
+        \\print(s)
+    , "6500\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a callee that writes its captured variable keeps its count" {
+    // No trace writes an inlined callee's upvalue yet, so nothing framed
+    // comes of it; the count per closure shows a lap run twice or lost.
+    try expectProgramTuned(
+        \\local function mk()
+        \\  local n = 0
+        \\  return function(i) if i % 3 == 0 then n = n + 5 else n = n + 1 end return n end
+        \\end
+        \\local fs = { mk(), mk() }
+        \\local s = 0
+        \\for i = 1, 6000 do s = s + fs[i % 2 + 1](i) end
+        \\print(s, fs[1](1), fs[2](1))
+    , "21003000\t7001\t7001\n", .{});
+}
+
+test "doc 89 F4a: a child enters with the closures the exit ran under, whose slots the exit overwrites" {
+    // `h` runs the closure `g` held when the lap began; by the exit in a
+    // callee, `g`'s slot holds `o`. Natively some hop meets the ledger's
+    // cap, and its yield resumes in the callee.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{});
+            if (mode == .record_execute_native and nativegen.is_x64_linux)
+                try testing.expect(vm.trace.exit_side_yields >= 1);
+        }
+    };
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4, 5, 6, 7 }
+        \\local function mk(k)
+        \\  return function(i) if t[i % 7 + 1] > 3 then return k + i end return k - i end
+        \\end
+        \\local g, o = mk(1000), mk(1)
+        \\local s = 0
+        \\for i = 1, 6000 do
+        \\  if i % 5 == 0 then
+        \\    s = s + o(i)
+        \\    local h = g
+        \\    g = o
+        \\    s = s + h(i)
+        \\    o = h
+        \\  else
+        \\    s = s + 1
+        \\  end
+        \\end
+        \\print(s, g(1), o(1))
+    , "2228580\t999\t0\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a framed child links back to a generic for" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try checkFramed(vm, mode, .{});
+            // The header the child links to closes with the iterator call.
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.code.entry_frames.isEmpty()) continue;
+                const header = t.code.instrs[t.code.instrs.len - 1].aux;
+                const ext = @import("bytecode.zig").loopExtentFor(t.code.anchor.proto, @intCast(header)).?;
+                try testing.expectEqual(.tfor_loop, ext.back_edge_op);
+            }
+        }
+    };
+    try expectProgramTuned(branchy ++
+        \\local list = {}
+        \\for i = 1, 100 do list[i] = i end
+        \\local s = 0
+        \\for r = 1, 40 do
+        \\  for _, v in ipairs(list) do s = s + f(v) end
+        \\end
+        \\print(s)
+    , "202000\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a run the ledger cap stops at a loop header goes straight back into the loop" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+            // A collection that is due goes to tier 0's dispatch instead, and
+            // under GC stress one always is.
+            if (vm.heap.gc_stress) return testing.expectEqual(@as(u64, 0), vm.trace.ledger_cap_reentries);
+            try testing.expect(vm.trace.ledger_cap_reentries >= 1);
+        }
+    };
+    try expectProgramTuned(branchy ++
+        \\local s = 0
+        \\for i = 1, 3000 do s = s + f(i) end
+        \\print(s)
+    , "4501500\n", .{ .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: listings name a framed anchor by its place in the callee" {
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            const gpa = testing.allocator;
+            const buf = try gpa.alloc(u8, 256 * 1024);
+            defer gpa.free(buf);
+            const name = blk: for (vm.trace.registry.cache.items) |t| {
+                if (t.code.entry_frames.isEmpty()) continue;
+                var w = @import("io.zig").Writer.fixed(buf);
+                try trace_mod.writeTraceName(&w, t);
+                break :blk try std.fmt.allocPrint(gpa, "main:framed#0 at f:{d}", .{t.code.entry_frames.leaf_pc});
+            } else return error.TestNoFramedTrace;
+            defer gpa.free(name);
+            try testing.expect(std.mem.find(u8, buf[0.."trace ".len + name.len], name) != null);
+            var w = @import("io.zig").Writer.fixed(buf);
+            try trace_mod.writeJitStats(&w, &vm.trace, true);
+            errdefer std.debug.print("{s}\n", .{w.buffered()});
+            try testing.expect(std.mem.find(u8, w.buffered(), name) != null);
+        }
+    };
+    try expectProgramTuned(branchy ++
+        \\local s = 0
+        \\for i = 1, 3000 do s = s + f(i) end
+        \\print(s)
+    , "4501500\n", .{ .coverage = true, .inspect = Inspect.run });
+}
+
+test "doc 89 F4a: a callee's closure is read from its slot before the exit writes that slot" {
+    // The `i % 5` side is a continuation, whose entry values stay in the
+    // slab: the exit inside `h` finds the closure in `g`'s slot, where its
+    // own record puts `o`. Read after the slot writes, it would be `o`. The
+    // program above cannot show it: there `o(i)` has made `h(i)`'s test.
+    // The closures swap every time, so `k * i`, not a sum in which two wrong
+    // ones cancel.
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4, 5, 6, 7 }
+        \\local function mk(k)
+        \\  return function(i) if t[i % 7 + 1] > 3 then return k * i end return k - i end
+        \\end
+        \\local g, o = mk(1000), mk(1)
+        \\local s = 0
+        \\for i = 1, 6000 do
+        \\  if i % 5 == 0 then
+        \\    local h = g
+        \\    g = o
+        \\    s = s + h(i)
+        \\    o = h
+        \\  else
+        \\    s = s + 1
+        \\  end
+        \\end
+        \\print(s, g(1), o(1))
+    , "1028319772\t999\t0\n", .{ .inspect = expectFramed(.{}) });
+}

@@ -277,7 +277,8 @@ fn kindOf(op: IrOp) OpKind {
         // is a `RoomAux`, never a ref), but it reads only the entry depth and
         // base, which no trace op moves inside an iteration, so it is always
         // invariant and LICM hoists it to once per entry. A side-exiting
-        // root, never folded or deduped.
+        // root, never folded. All of a trace's meet in the preheader, so
+        // they fold into the first (`room_first`).
         .guard_room => .roomguard,
         // Doc 30: the pattern/str2num callout ops. Policies (each pinned by a
         // test; op doc comments in trace.zig carry the full contracts):
@@ -679,6 +680,13 @@ pub fn optimize(
     defer gpa.free(table_guard_aux);
     @memset(table_guard_aux, -1);
 
+    // Doc 89 §6.12: the first `guard_room`, which the later ones fold into.
+    // LICM puts each of them in the preheader, where any one failing is the
+    // same entry exit, so one check of the deepest push and the furthest
+    // window end stands for all of them.
+    var room_first: ?usize = null;
+    var room: trace.RoomAux = .{ .frames = 0, .extent = 0 };
+
     // Doc 51 Fix B (F3): value-keyed konst canonicalization state. `pool_map`
     // interns fold results against the pool (first occurrence of each value
     // wins; existing entries are never renumbered); `kcanon` holds the
@@ -814,7 +822,12 @@ pub fn optimize(
             // `.alloc` ops are effectful roots: canonical to themselves, never
             // folded, never CSE'd (see kindOf). `.gcguard` likewise — and its
             // `a` is NOT an operand, so it must not touch the guard tables.
-            .alloc, .gcguard, .roomguard => {},
+            .alloc, .gcguard => {},
+            .roomguard => {
+                const r = trace.RoomAux.decode(ins.aux);
+                room = .{ .frames = @max(room.frames, r.frames), .extent = @max(room.extent, r.extent) };
+                if (room_first != null) dead[i] = true else room_first = i;
+            },
             // `.pure3` (scp): canonical to itself; CSE deliberately excluded
             // (kindOf's contract note) and no fold arm exists for it.
             .pure3 => {},
@@ -970,7 +983,7 @@ pub fn optimize(
         // it is the loop carry / the deopt writeback, never dead.
         // `.cvt` (int_of_float) is a side-effecting root: it can side-exit, so it must
         // never be DCE'd even if its value looked dead — exactly like a kept guard.
-        if ((k == .guard and !dead[i]) or k == .astore or k == .phi or k == .cvt or k == .alloc or k == .gcguard or k == .roomguard) live[i] = true;
+        if ((k == .guard and !dead[i]) or k == .astore or k == .phi or k == .cvt or k == .alloc or k == .gcguard or (k == .roomguard and !dead[i])) live[i] = true;
         // Doc 30 roots: the scratch producers (the projections' data source,
         // and their status side-exit), scap_str (an ALLOC root — a dead
         // capture is still executed, the id stream is the observable, B02),
@@ -1239,7 +1252,7 @@ pub fn optimize(
                 out.b = new_index[canon[ins.b]];
             },
             .gcguard => {}, // operand-free; aux (the bound A) rides verbatim
-            .roomguard => {}, // operand-free; aux (the RoomAux) rides verbatim
+            .roomguard => out.aux = room.encode(), // operand-free; one stands for all
             .aref, .astore => {
                 out.a = new_index[canon[ins.a]];
                 out.b = new_index[canon[ins.b]];
@@ -1469,6 +1482,45 @@ test "tropt: an exact-duplicate guard is dropped (the earlier copy dominates)" {
     // Survivors: slot_load r0, guard_int, add, φ(r0), loop.
     try testing.expectEqual(@as(usize, 5), opt.instrs.len);
     try testing.expectEqual(@as(usize, 1), countOp(opt.instrs, .guard_int));
+}
+
+test "tropt: the guard_rooms of a trace fold into the first, which holds every one's deepest push and furthest window" {
+    const gpa = testing.allocator;
+    // The deepest push and the furthest window end belong to different
+    // guards, neither of them the first.
+    const aux = [_]trace.RoomAux{ .{ .frames = 1, .extent = 20 }, .{ .frames = 3, .extent = 30 }, .{ .frames = 2, .extent = 90 } };
+    const instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_room, .aux = aux[0].encode() },
+        .{ .op = .guard_int, .a = 0 },
+        .{ .op = .guard_room, .aux = aux[1].encode() },
+        .{ .op = .add, .a = 0, .b = 0 },
+        .{ .op = .guard_room, .aux = aux[2].encode() },
+        .{ .op = .phi, .a = 0, .b = 4, .aux = 0 },
+        .{ .op = .loop },
+    };
+    var opt = try optimize(gpa, &instrs, &.{}, .{});
+    defer freeOpt(gpa, &opt);
+    try testing.expectEqual(@as(usize, 1), countOp(opt.instrs, .guard_room));
+    for (opt.instrs) |ins| {
+        if (ins.op != .guard_room) continue;
+        try testing.expectEqual(trace.RoomAux{ .frames = 3, .extent = 90 }, trace.RoomAux.decode(ins.aux));
+    }
+
+    // One alone keeps what it asks for.
+    const single = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_room, .aux = aux[0].encode() },
+        .{ .op = .add, .a = 0, .b = 0 },
+        .{ .op = .phi, .a = 0, .b = 2, .aux = 0 },
+        .{ .op = .loop },
+    };
+    var one = try optimize(gpa, &single, &.{}, .{});
+    defer freeOpt(gpa, &one);
+    try testing.expectEqual(@as(usize, 1), countOp(one.instrs, .guard_room));
+    for (one.instrs) |ins| {
+        if (ins.op == .guard_room) try testing.expectEqual(aux[0].encode(), ins.aux);
+    }
 }
 
 test "tropt: guard_gcol keeps and remaps its explicit column operand" {

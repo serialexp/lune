@@ -233,10 +233,15 @@ pub const NativeResult = extern struct {
     /// Doc 89 §6.18 D3a: the closure of each inlined frame the restored
     /// record names, outermost first, written by `restoreExit` for the
     /// consumer's frame push. Only the record's `frames_len` prefix is ever
-    /// written or valid, so the wrapper does not initialize it. No emitted
-    /// code addresses it. Appended at the ABI tail (frozen-offset rule);
-    /// marshaled into `ExecResult.exit_closures`.
+    /// written or valid. Doc 89 §6.19 E6: a framed exit's adapter writes it
+    /// too, and a trace that starts in those frames reads its entry closures
+    /// from here; the wrapper initializes it only for a run entered at such a
+    /// trace (`SilentStaging.entry_closures`). Appended at the ABI tail
+    /// (frozen-offset rule); marshaled into `ExecResult.exit_closures`.
     exit_closures: trace_exec.ExitClosures,
+    /// Doc 89 §6.19 E2: 1 once `exit_closures` holds a framed exit's or
+    /// entry's closures. Marshaled into `ExecResult.closures_set`.
+    closures_set: u8,
 };
 
 /// Host-staged bounds/state for a native call that may enter a promoted silent
@@ -246,6 +251,9 @@ pub const SilentStaging = struct {
     silent_budget: u64 = 0,
     barren_budget: u64 = 0,
     cur_zero_run: u64 = 0,
+    /// Doc 89 §6.19 E2: the staged closures of the inlined frames a framed
+    /// trace is entered in; null for every other entry.
+    entry_closures: ?*const trace_exec.ExitClosures = null,
 };
 
 /// The pre-B-3 ABI prefix, retained solely as a compile-time layout oracle. Appending
@@ -297,6 +305,7 @@ comptime {
     std.debug.assert(@offsetOf(NativeResult, "silent_touched") == std.mem.alignForward(usize, @offsetOf(NativeResult, "exit_side_ok") + @sizeOf(u8), @alignOf(u64)));
     // Doc 89 §6.18: the frame closures, same append-only rule.
     std.debug.assert(@offsetOf(NativeResult, "exit_closures") == std.mem.alignForward(usize, @offsetOf(NativeResult, "glue_motion_held") + @sizeOf(u8), @alignOf(usize)));
+    std.debug.assert(@offsetOf(NativeResult, "closures_set") == @offsetOf(NativeResult, "exit_closures") + @sizeOf(trace_exec.ExitClosures));
 }
 
 /// Doc 54 P2: one per-slot hit-counter record — page-owned storage
@@ -1161,6 +1170,11 @@ pub const CompiledTrace = struct {
         // Doc 54 P2 amendment: fresh sibling-hop allowance per episode.
         result.sibling_hop_taken = 0;
         result.exit_side_ok = if (exit_side_ok) 1 else 0;
+        result.closures_set = 0;
+        if (silent.entry_closures) |c| {
+            result.exit_closures = c.*;
+            result.closures_set = 1;
+        }
     }
 
     /// The call itself: through the shared trampoline when the page has
@@ -1314,6 +1328,7 @@ pub const CompiledTrace = struct {
             .popped_frames = result.popped_frames,
             .snapshot_id = result.snapshot_id,
             .exit_closures = result.exit_closures,
+            .closures_set = result.closures_set != 0,
             .runtime_error = result.runtime_error,
             .activation_base = result.activation_base,
             .activation_depth = result.activation_depth,

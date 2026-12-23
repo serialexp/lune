@@ -795,16 +795,23 @@ test "A-vii-e.2 observer inline cache: only survive verdicts answer inline, and 
     // inline, so the real observer keeps ownership of every close decision:
     //   - a non-member pc inside the span bounds (pc 3 ∈ [2,6), bit clear),
     //   - a pc outside the span, on both sides (the `-%` wrap must not alias),
-    //   - a different proto, a sibling activation, a different depth.
+    //   - a different proto, a sibling activation, a shallower depth.
     try testing.expect(!state.observeFast(83, 3, 1, 5));
     try testing.expect(!state.observeFast(83, 9, 1, 5));
     try testing.expect(!state.observeFast(83, 0, 1, 5));
     try testing.expect(!state.observeFast(84, 2, 1, 5));
     try testing.expect(!state.observeFast(83, 2, 1, 6));
-    try testing.expect(!state.observeFast(83, 2, 2, 5));
+    try testing.expect(!state.observeFast(83, 2, 0, 5));
     // None of those declines touched the accumulator — declining is not closing.
     try testing.expect(state.region_policy.region_profit.contains(key));
     try testing.expectEqual(@as(u64, 0), state.region_policy.region_profit_flushes);
+
+    // A frame deeper than the region's root survives whatever its pc
+    // (doc 89 §6.19 E9), and becomes the context like any survivor.
+    try testing.expect(state.observeFast(84, 9, 2, 7));
+    try testing.expectEqual(@as(u32, 2), state.region_policy.regionContext().?.depth);
+    try testing.expectEqual(@as(u64, 7), state.region_policy.regionContext().?.call_seq);
+    try testing.expect(state.region_policy.region_profit.contains(key));
 
     // (4) A survive verdict answered inline must still refresh the activation
     // context, exactly as the observer's own member-hit branch does.
@@ -1739,6 +1746,52 @@ test "head want: another anchor's hot exit displaces a stale want; the same anch
     state.gateRecordAnchor(key_b, .record_abort);
     state.noteTakenExit(&tb, 1, 0, .legacy);
     try testing.expectEqual(@as(?AnchorKey, key_a), state.wants_head_sibling);
+}
+
+test "side want: another anchor's hot exit displaces a stale want; the same anchor's does not" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    state.config.hotexit = 2;
+
+    const proto = Proto{ .code = &.{}, .name = "t", .num_registers = 1 };
+    const key_a: AnchorKey = .{ .proto = &proto, .pc = 2, .proto_id = proto.id };
+    const key_b: AnchorKey = .{ .proto = &proto, .pc = 9, .proto_id = proto.id };
+    var counts: [3][3]u8 = @splat(@splat(0));
+    var traces: [3]Trace = undefined;
+    for (&traces, &counts, [_]AnchorKey{ key_a, key_a, key_b }, 1..) |*t, *c, key, id| t.* = .{
+        .code = .{ .anchor = key, .instrs = &.{}, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} },
+        .id = @intCast(id),
+        .exit_counts = c,
+    };
+    const ta, const ta2, const tb = .{ &traces[0], &traces[1], &traces[2] };
+
+    // An exit that made progress asks for nothing, however hot.
+    for (0..3) |_| state.noteTakenExit(ta, 0, 1, .legacy);
+    try testing.expectEqual(@as(?AnchorKey, null), state.wants_side_trace);
+
+    for (0..2) |_| state.noteTakenExit(ta, 1, 0, .legacy);
+    try testing.expectEqual(@as(?AnchorKey, key_a), state.wants_side_trace);
+    try testing.expectEqual(@as(?ExitKey, .{ .trace_id = 1, .exit_instr = 1 }), state.side_want_src);
+
+    // Same anchor: the first source keeps the slot.
+    for (0..3) |_| state.noteTakenExit(ta2, 2, 0, .legacy);
+    try testing.expectEqual(@as(?ExitKey, .{ .trace_id = 1, .exit_instr = 1 }), state.side_want_src);
+
+    // Another anchor in the same proto takes it once its exit is hot.
+    state.noteTakenExit(tb, 1, 0, .legacy);
+    try testing.expectEqual(@as(?AnchorKey, key_a), state.wants_side_trace);
+    state.noteTakenExit(tb, 1, 0, .legacy);
+    try testing.expectEqual(@as(?AnchorKey, key_b), state.wants_side_trace);
+    try testing.expectEqual(@as(?ExitKey, .{ .trace_id = 3, .exit_instr = 1 }), state.side_want_src);
+
+    // Nothing is lost: `a`'s next firing takes it back. A barred anchor
+    // raises nothing and displaces nothing.
+    state.noteTakenExit(ta, 1, 0, .legacy);
+    try testing.expectEqual(@as(?AnchorKey, key_a), state.wants_side_trace);
+    state.gateRecordAnchor(key_b, .record_abort);
+    state.noteTakenExit(tb, 1, 0, .legacy);
+    try testing.expectEqual(@as(?AnchorKey, key_a), state.wants_side_trace);
 }
 
 test "doc 88: loop_leave backoff counts own back-edges, not unrelated global ticks" {

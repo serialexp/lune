@@ -146,8 +146,11 @@ export default function TraceView() {
         <section class="trace-view">
           <header class="trace-header">
             <h2>
-              JIT trace IR <span class="accent">{t().anchorProtoId}:{t().anchorPc}</span>
-              <Show when={traceLoc({ protoId: t().anchorProtoId, pc: t().anchorPc })}>
+              JIT trace IR <span class="accent">{t().start.protoId}:{t().start.pc}</span>
+              <Show when={t().startDepth > 0}>
+                <span class="muted"> · inside {t().startDepth} inlined call{t().startDepth > 1 ? "s" : ""}</span>
+              </Show>
+              <Show when={traceLoc(t().start)}>
                 {(loc) => <span class="muted"> · starts at {locLabel(loc())}</span>}
               </Show>
             </h2>

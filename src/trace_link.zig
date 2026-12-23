@@ -90,7 +90,7 @@ pub inline fn hasNativeLoopDoneLink(self: *const TraceState, failed: *Trace, pro
     // link-terminated trace; refuse the kind explicitly (the D1
     // discipline), BEFORE the memo, so both entry paths structurally
     // select ordinary mode for one-shot anchors.
-    if (trace_mod.anchorKind(failed.code.anchor.pc) != .loop) return false;
+    if (trace_mod.isOneShotAnchor(failed.code.anchor.pc)) return false;
     // Doc 89 §6.15 item 8: a committed page never links a loop-done (its
     // exit restores the post-loop record and the exit side takes it on), so
     // linked mode buys it nothing. Fixed at commit, so before the memo.
@@ -348,6 +348,7 @@ pub fn maybeStartContinuation(self: *TraceState, proto: *const Proto, cur_pc: u3
 pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur_pc: u32, call_seq: ?u64) void {
     const key = self.pending_exit_anchor orelse return;
     if (self.rec.active) return; // never clobber an in-flight recording
+    if (trace_mod.isFramedAnchor(key.pc)) return startFramedContinuation(self, key, proto, cur_pc, call_seq);
     if (key.proto != proto or key.pc != cur_pc) return;
     const src = self.pending_exit_src;
     const pg = self.pending_glue;
@@ -389,6 +390,69 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
     self.rec.side_src = src;
 }
 
+/// Doc 89 §6.19 E3, E8: `maybeStartContinuationWithSeq` for a request at
+/// framed anchor `key`. The run that asked resumed tier 0 at the anchor's
+/// leaf pc in the frames it had just pushed, so the very next dispatch is
+/// there. Any other place (another frame, an earlier pc) means that something
+/// ran in between, and the request is dropped: a framed request never waits.
+fn startFramedContinuation(self: *TraceState, key: AnchorKey, proto: *const Proto, cur_pc: u32, call_seq: ?u64) void {
+    const src = self.pending_exit_src;
+    const leaf_seq = self.pending_framed_seq;
+    self.setPendingExitAnchor(null);
+    self.pending_exit_src = null;
+    const frames = self.frame_anchors.framesOf(key.pc).*;
+    if (frames.leaf().proto.? != proto or frames.leaf_pc != cur_pc or call_seq != leaf_seq) {
+        self.dbg("framed continuation dropped: anchor #{d} not reached", .{trace_mod.frameAnchorIndex(key.pc)});
+        return;
+    }
+    if (self.isGated(key)) return;
+    if (!self.startFramedRecording(key, &frames)) return;
+    self.rec.anchor_abs_base = self.pending_anchor_base;
+    self.rec.kind = .continuation;
+    self.rec.side_src = src;
+}
+
+/// Doc 89 §6.19 E7, E8: ask for a recording at framed anchor `pc` of root
+/// proto `proto`, whose frames the caller is about to push over root base
+/// `base`, for exit `src` or (a refused entry) for none. The caller stamps the pushed
+/// leaf (`stampFramedRequest`). False when refused, as `maybeArmExitSide`.
+pub fn requestFramedRecording(self: *TraceState, proto: *const Proto, pc: u32, base: usize) bool {
+    const key = AnchorKey{ .proto = proto, .pc = pc, .proto_id = proto.id };
+    if (continuationRefusal(self, key)) |why| {
+        self.dbg("framed anchor #{d}: recording refused: {s}", .{ trace_mod.frameAnchorIndex(pc), why });
+        return false;
+    }
+    if (self.isRecordGated(key)) return false;
+    self.setPendingExitAnchor(key);
+    self.pending_exit_src = null;
+    self.pending_anchor_base = base;
+    self.exit_side_records +|= 1;
+    self.dbg("framed anchor #{d}: record a sibling", .{trace_mod.frameAnchorIndex(pc)});
+    return true;
+}
+
+/// Whether framed anchor `pc` of `parent`'s proto can still get another
+/// trace: its refusals ask for one at `hotexit` (`Vm.refuseAtFramedAnchor`).
+fn framedAnchorOpen(self: *const TraceState, parent: *const Trace, pc: u32) bool {
+    const key = AnchorKey{ .proto = parent.code.anchor.proto, .pc = pc, .proto_id = parent.code.anchor.proto.id };
+    return !self.recordingBarred(key) and self.countTracesAt(key) < self.config.max_traces_per_anchor;
+}
+
+/// Pin a pending framed request to the activation just pushed for it.
+pub fn stampFramedRequest(self: *TraceState, leaf_call_seq: u64) void {
+    const key = self.pending_exit_anchor orelse return;
+    if (trace_mod.isFramedAnchor(key.pc)) self.pending_framed_seq = leaf_call_seq;
+}
+
+/// Why no continuation recording can be requested at `key` now, or null.
+fn continuationRefusal(self: *const TraceState, key: AnchorKey) ?[]const u8 {
+    if (self.rec.active) return "recording active";
+    if (self.pending_exit_anchor != null or self.pending_replay_anchor != null) return "another recording pending";
+    if (self.isGated(key)) return "anchor barred";
+    if (self.countTracesAt(key) >= self.config.max_traces_per_anchor) return "anchor full";
+    return null;
+}
+
 /// Doc 56 Phase 3 (§4.4 "Next firing"): request a continuation recording at
 /// the resume pc `p` of wanted exit `exit_instr` of `parent`, which just
 /// materialized there. Tier-0 resumes AT `p`, so the dispatch prologue's
@@ -412,19 +476,12 @@ pub fn maybeStartContinuationWithSeq(self: *TraceState, proto: *const Proto, cur
 /// keeps the blacklist for root starts (`lj_trace.c`, `trace_abort`).
 /// Private: `requestExitSideRecording` is the one way to ask, so no
 /// caller can request a recording without that count.
+///
+/// Doc 89 §6.19 E8: for an exit inside inlined frames `p` is its framed
+/// anchor pc, `proto` the root's proto and `base` the root frame's base.
 fn maybeArmExitSide(self: *TraceState, parent: *const Trace, exit_instr: u32, proto: *const Proto, p: u32, base: usize) bool {
     const key = AnchorKey{ .proto = proto, .pc = p, .proto_id = proto.id };
-    const refusal: ?[]const u8 = if (self.rec.active)
-        "recording active"
-    else if (self.pending_exit_anchor != null or self.pending_replay_anchor != null)
-        "another recording pending"
-    else if (self.isGated(key))
-        "anchor barred"
-    else if (self.countTracesAt(key) >= self.config.max_traces_per_anchor)
-        "anchor full"
-    else
-        null;
-    if (refusal) |why| {
+    if (continuationRefusal(self, key)) |why| {
         self.dbg("exit-side: trace={d} exit={d} record at pc={d} refused: {s}", .{ parent.id, exit_instr, p, why });
         return false;
     }
@@ -452,7 +509,7 @@ fn maybeArmExitSide(self: *TraceState, parent: *const Trace, exit_instr: u32, pr
 /// run, leaves the exit-side state alone).
 pub fn noteExitSideCommit(self: *TraceState, parent: *Trace, exit_instr: u32, child: *const Trace) void {
     if (parent.exitSideAt(exit_instr) != .wanted) return;
-    const p = parent.code.exitResumePc(exit_instr) orelse return;
+    const p = parent.code.exitServePc(exit_instr) orelse return;
     if (child.code.anchor.proto != parent.code.anchor.proto or child.code.anchor.pc != p) return;
     if (exitSideTarget(parent, exit_instr, child) != null) {
         self.bindExitSide(parent, exit_instr, .commit, child);
@@ -592,6 +649,22 @@ pub fn noteTakenExit(self: *TraceState, t: *Trace, exit_instr: u32, completed: u
     // dispatcher counts such exits (B2 review blocker 2 — they are how the
     // post-loop continuation warms), and chains/bursts reach here too.
     if (t.code.isOwnLoopTest(exit_instr)) return;
+    // Doc 89 §6.19 E7: a refused framed anchor asks for its sibling itself
+    // (`Vm.resumeAt`), so its traces use none of the want slots below.
+    if (trace_mod.isFramedAnchor(t.code.anchor.pc)) return;
+    // Both loop wants below record at the anchor, so they take only an exit
+    // that resumes there, whose failing iteration that recording re-runs. A
+    // committed exit restored its record and goes on past the anchor: a want
+    // would record the next iteration, the wrong shape, or stand for good at
+    // a continuation's anchor, which no back-edge reaches. Once such an exit
+    // gave up, nothing is left to route: it is latched, so the firings that
+    // go on for the rest of the run stop at the first test. A revival starts
+    // the count again (`resetExitSide`).
+    const one_shot = trace_mod.isOneShotAnchor(t.code.anchor.pc);
+    if (!one_shot and !t.code.exitReplaysEntry(exit_instr)) {
+        if (t.exitSideAt(exit_instr) == .gave_up) c.* = Trace.EXIT_COUNT_DONE;
+        return;
+    }
     // Everything below is arming-only, so it runs behind the cheapest
     // possible gates: `isSourceBranchGuardExit` (provenance decode) and
     // `countTracesAt` (an O(cache) scan) must NOT run per receipt on a
@@ -638,7 +711,7 @@ pub fn noteTakenExit(self: *TraceState, t: *Trace, exit_instr: u32, completed: u
     // nothing: its source counter stays saturated, so the first zero exit
     // of a walk that could consume it raises it again. Same rule as
     // `fileRetContArm`.
-    if (trace_mod.anchorKind(t.code.anchor.pc) != .loop) {
+    if (one_shot) {
         if (self.wants_head_sibling) |standing| {
             if (standing.proto == t.code.anchor.proto and standing.pc == t.code.anchor.pc) return;
         }
@@ -662,8 +735,14 @@ pub fn noteTakenExit(self: *TraceState, t: *Trace, exit_instr: u32, completed: u
         // prime-side arming also runs through the virgin `onBackEdge` path.
         self.markEntryPatchesAt(t.code.anchor);
     } else if (completed == 0) {
-        if (self.wants_side_trace != null) return;
+        // One slot for the whole program, so a standing want blocks only its
+        // own anchor and gives way to any other: the head want's rule above.
+        if (self.wants_side_trace) |standing| {
+            if (standing.proto == t.code.anchor.proto and standing.pc == t.code.anchor.pc) return;
+        }
         if (self.countTracesAt(t.code.anchor) >= self.config.max_traces_per_anchor) return;
+        if (self.wants_side_trace) |stale|
+            self.dbg("side want displaced: anchor pc={d} (src t={?})", .{ stale.pc, if (self.side_want_src) |s| s.trace_id else null });
         self.dbg("hotexit: trace id={d} exit={d} count={d} -> want side at pc={d}", .{ t.id, exit_instr, c.*, t.code.anchor.pc });
         self.wants_side_trace = t.code.anchor;
         self.side_want_src = .{ .trace_id = t.id, .exit_instr = exit_instr };
@@ -687,8 +766,9 @@ pub const ExitRoute = enum {
     native_direct,
 };
 
-/// Doc 89 §6.15: whether exit `exit_instr` of `t` attaches from its own
-/// committed record (`trace_exit_attach.usesOwnRecord`). The memoised
+/// Doc 89 §6.15: whether exit `exit_instr` of `t` attaches at a pc its
+/// firings already leave the slab coherent at, from its own committed record
+/// (`trace_exit_attach.usesOwnRecord`). So it heats on every route. The memoised
 /// attachability fact goes first, so a non-attachable exit pays no decode.
 pub fn ownRecordExit(t: *const Trace, exit_instr: u32) bool {
     return t.exit_side.len != 0 and t.code.exitAttachable(exit_instr) and
@@ -955,6 +1035,13 @@ fn routeExitSide(self: *TraceState, t: *Trace, exit_instr: u32, count: u8, attem
             // natively already; its stub takes that arm first, so wanting
             // it would record nothing the arm does not run.
             if (ordinaryArmLive(self, t, exit_instr)) return false;
+            // Before the adapter, which names the anchor in its metadata.
+            if (!internExitAnchor(self, t, exit_instr)) {
+                s.* = .gave_up;
+                self.exit_side_giveups +|= 1;
+                self.dbg("exit-side: trace={d} exit={d} gave up (no framed anchor)", .{ t.id, exit_instr });
+                return false;
+            }
             if (self.exitSideNative() and t.native == .compiled and !publishExitAdapter(self, t, exit_instr)) {
                 s.* = .gave_up;
                 self.exit_side_giveups +|= 1;
@@ -967,6 +1054,24 @@ fn routeExitSide(self: *TraceState, t: *Trace, exit_instr: u32, count: u8, attem
             return true;
         },
     }
+}
+
+/// Doc 89 §6.19 E1: name the anchor the children of attachable exit
+/// `exit_instr` of `t` are found by, before the exit becomes wanted. An exit
+/// in the root's frame has one already (its resume pc). False when an exit
+/// inside inlined frames cannot get one: the table is full, or an OOM left
+/// the exit facts unbuilt.
+fn internExitAnchor(self: *TraceState, t: *Trace, exit_instr: u32) bool {
+    if (t.code.exitServePc(exit_instr) != null) return true;
+    if (!t.code.exitIsFramed(exit_instr)) return false;
+    const rec = t.code.exit_snapshots[t.code.exitSideSnapIdx(exit_instr).? - 1];
+    const frames: trace_mod.EntryFrames = .ofRecord(rec, t.code.exit_frames);
+    const pc = self.frame_anchors.intern(self.gpa, t.code.anchor.proto.id, &frames) orelse return false;
+    t.code.exit_facts[exit_instr].frame_anchor = @intCast(trace_mod.frameAnchorIndex(pc) + 1);
+    self.dbg("exit-side: trace={d} exit={d} framed anchor #{d}: p{d} pc={d} depth={d}", .{
+        t.id, exit_instr, trace_mod.frameAnchorIndex(pc), frames.leaf().proto_id, frames.leaf_pc, frames.len,
+    });
+    return true;
 }
 
 /// Doc 56 §4.8.3 R1: whether exit `exit_instr`'s ORDINARY cell on `t`'s
@@ -1022,7 +1127,7 @@ pub fn setExitSideEntry(self: *TraceState, parent: *Trace, exit_instr: u32, chil
     self.dbg("exit-side: trace={d} exit={d} bound entry {d} -> {d}", .{ parent.id, exit_instr, slot.*, entry });
     // Unbound, the topology falls back to `P` itself, so a continuation
     // binding (entry `P`) or its loss changes no successor: no rebuild.
-    const p = parent.code.exitResumePc(exit_instr) orelse return;
+    const p = parent.code.exitServePc(exit_instr) orelse return;
     const before = if (slot.* == Trace.NO_EXIT_SIDE_ENTRY) p else slot.*;
     const after = if (entry == Trace.NO_EXIT_SIDE_ENTRY) p else entry;
     slot.* = entry;
@@ -1077,7 +1182,8 @@ pub fn armExitSide(self: *TraceState, parent: *Trace, exit_instr: u32, child: *T
 
 /// Doc 64 §10 step 3 (3b): where an exit-side exit enters the child that
 /// serves it. The adapter always leaves the slab coherent at the exit's
-/// resume pc `P` (`resume_pc`); the child is entered at its own anchor
+/// resume pc `P` (`resume_pc`, the exit's `exitServePc`, so a framed anchor's
+/// pc for an exit inside inlined frames); the child is entered at its own anchor
 /// (`entry_pc`). The two differ only for a loop root behind a `.loop`
 /// marker at `P`: the marker writes nothing, so the slab coherent at `P`
 /// is coherent at the header too — the same entry tier-0's patched marker
@@ -1099,11 +1205,13 @@ pub const ExitSideTarget = struct { resume_pc: u32, entry_pc: u32 };
 /// A root is never `parent`'s own anchor (that is a sibling, not a child),
 /// never peeled (its entry guards are the types of its run-once iteration,
 /// doc 56 review finding 5), never precise. Null otherwise. Static: the
-/// caller checks entry types and enterability.
+/// caller checks entry types and enterability. Doc 89 §6.19: for an exit
+/// inside inlined frames `P` is a framed anchor, where only the first shape
+/// exists.
 pub fn exitSideTarget(parent: *const Trace, exit_instr: u32, child: *const Trace) ?ExitSideTarget {
     const proto = parent.code.anchor.proto;
     if (child.code.anchor.proto != proto) return null;
-    const p = parent.code.exitResumePc(exit_instr) orelse return null;
+    const p = parent.code.exitServePc(exit_instr) orelse return null;
     const n = child.code.instrs.len;
     if (n == 0) return null;
     if (child.code.anchor.pc == p and child.code.instrs[n - 1].op == .link)
@@ -1137,7 +1245,7 @@ fn markerHeaderAt(proto: *const Proto, pc: u32) ?u32 {
 /// as before.
 pub fn exitSideRootServes(self: *const TraceState, parent: *const Trace, exit_instr: u32, regs: RegWindow) ?*Trace {
     const proto = parent.code.anchor.proto;
-    const p = parent.code.exitResumePc(exit_instr) orelse return null;
+    const p = parent.code.exitServePc(exit_instr) orelse return null;
     const h = markerHeaderAt(proto, p) orelse p;
     var best: ?*Trace = null;
     var it = self.registry.tracesAt(.{ .proto = proto, .pc = h, .proto_id = proto.id });
@@ -1200,7 +1308,10 @@ pub fn exitSideChainOutcome(self: *const TraceState, parent: *const Trace, exit_
 pub fn chainEndsEnclosingLoop(parent: *const Trace, exit_instr: u32, t: *const Trace, e: u32) bool {
     const proto = parent.code.anchor.proto;
     if (t.code.anchor.proto != proto) return false;
-    const p = parent.code.exitResumePc(exit_instr) orelse return false;
+    // Inside inlined frames, `P`'s place in this proto is where the
+    // outermost call returns (doc 89 §6.19 E1).
+    const frames = trace_exit_attach.exitFrames(&parent.code, exit_instr);
+    const p = if (frames.len != 0) frames[0].caller_pc else parent.code.exitResumePc(exit_instr) orelse return false;
     if (e >= t.code.instrs.len) return false;
     const header: u32 = blk: {
         if (t.code.isNumericForLoopDoneGuard(e)) {
@@ -1257,6 +1368,11 @@ pub fn noteExitSideChain(self: *TraceState, parent: *Trace, exit_instr: u32, out
         .misfit => {},
     }
     if (!ownRecordStrikes(parent, exit_instr, attempt) and ownRecordExit(parent, exit_instr)) return;
+    // Doc 89 §6.19 E7: a misfit at a framed anchor is a refusal there, and
+    // enough of them record the sibling that fits. Striking first would give
+    // the exit up before that. Once the anchor takes no more traces, the
+    // misfits count as everywhere else.
+    if (parent.code.exitIsFramed(exit_instr) and framedAnchorOpen(self, parent, parent.code.exitServePc(exit_instr).?)) return;
     m.* +|= 1;
     if (m.* < self.config.tryside) return;
     for (self.registry.native_physical.armedLinks(), 0..) |l, i| {
@@ -1282,7 +1398,7 @@ pub fn noteExitSideChain(self: *TraceState, parent: *Trace, exit_instr: u32, out
 /// chance (`reviveExitSideAt`). Fail-soft: on OOM the give-up is final, as
 /// before 2d.
 fn awaitExitSideRevival(self: *TraceState, parent: *const Trace, exit_instr: u32) void {
-    const p = parent.code.exitResumePc(exit_instr) orelse return;
+    const p = parent.code.exitServePc(exit_instr) orelse return;
     self.exit_side_waiting.append(self.gpa, .{
         .proto_id = parent.code.anchor.proto.id,
         .pc = p,
@@ -1375,7 +1491,7 @@ fn reviveExitsServedByDoomed(self: *TraceState, doomed: []const *Trace) void {
 /// doomed traces are still in the anchor index during the logical step.
 fn doomedServesExit(self: *TraceState, parent: *const Trace, e: u32) bool {
     const proto = parent.code.anchor.proto;
-    const p = parent.code.exitResumePc(e) orelse return false;
+    const p = parent.code.exitServePc(e) orelse return false;
     if (doomedServerAt(self, parent, e, p)) return true;
     const h = markerHeaderAt(proto, p) orelse return false;
     return h != p and doomedServerAt(self, parent, e, h);
@@ -1488,7 +1604,7 @@ pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
         // Retarget only an exit armed to a `.link` continuation at its own
         // resume pc, never one armed to another root.
         if (l.kind != .exit_side or l.child == t or !isLinkContinuation(l.child) or
-            l.parent.code.exitResumePc(l.slot_index) != l.child.code.anchor.pc or
+            l.parent.code.exitServePc(l.slot_index) != l.child.code.anchor.pc or
             exitSideTarget(l.parent, l.slot_index, t) == null)
         {
             k += 1;
@@ -1534,7 +1650,7 @@ pub fn drainPendingExitSideDisarm(self: *TraceState) void {
 /// branch differs by a prologue-hoisted type/shape guard, crossing `hotexit`
 /// raises `wants_head_sibling` so the alternate specialization still records.
 pub fn noteOneShotPrologueFail(self: *TraceState, t: *Trace) void {
-    if (trace_mod.anchorKind(t.code.anchor.pc) == .loop) return;
+    if (!trace_mod.isOneShotAnchor(t.code.anchor.pc)) return;
     if (t.prologue_fail_count == trace_mod.Trace.EXIT_COUNT_DONE) return;
     if (t.prologue_fail_count < trace_mod.Trace.EXIT_COUNT_DONE - 1) t.prologue_fail_count += 1;
     if (t.prologue_fail_count < self.config.hotexit) return;
@@ -1767,7 +1883,7 @@ pub fn resolveSuccessorAnchor(self: *const TraceState, t: *const Trace, e: ExitP
     // region-owned, and the guard arm below would otherwise compare real exit
     // pcs against the sentinel/tagged pc (`wp != anchor.pc` is vacuously
     // true). Explicit kind check, fail-closed.
-    if (trace_mod.anchorKind(t.code.anchor.pc) != .loop) return null;
+    if (trace_mod.isOneShotAnchor(t.code.anchor.pc)) return null;
     const proto = t.code.anchor.proto;
     // Doc 87 Phase 4 (R-b): glue traces contribute their `.link_terminal` edge
     // to the target loop root (cross-proto for 1R1C, caller-proto for 1R0C).
@@ -1824,7 +1940,7 @@ pub fn resolveSuccessorAnchor(self: *const TraceState, t: *const Trace, e: ExitP
                         self.countTracesAt(.{ .proto = proto, .pc = entry, .proto_id = proto.id }) != 0)
                         return .{ .proto_id = proto.id, .pc = entry };
                 }
-                if (t.code.exitResumePc(e.index)) |p| {
+                if (t.code.exitServePc(e.index)) |p| {
                     if (p != t.code.anchor.pc and self.countTracesAt(.{ .proto = proto, .pc = p, .proto_id = proto.id }) != 0)
                         return .{ .proto_id = proto.id, .pc = p };
                 }
@@ -2698,7 +2814,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     if (self.region_policy.region_defs.getPtr(key.region_id)) |d| d.no_candidate_runs = 0;
 }
 
-/// Demand-driven admission of dormant fallback regions (doc 47 Increment B
+/// Demand-driven admission of dormant regions (doc 47 Increment B
 /// follow-up). A fallback-elected region mints DORMANT: excluded from the
 /// source/dest receipt maps, so `receiptsInert()` keeps short-circuiting and
 /// the per-receipt classify/credit tax is never paid for it. This probe runs
@@ -2722,7 +2838,7 @@ fn tryDormantAdmission(self: *TraceState, entries: []const trace_exec.LedgerEntr
     var it = self.region_policy.region_defs.iterator();
     while (it.next()) |e| {
         const d = e.value_ptr;
-        if (!d.fallback_owner or !d.dormant or !d.armable or d.tombstoned) continue;
+        if (!recurrenceEligible(d)) continue;
         if (d.admission_failures >= self.config.region_admission_probe_cap) continue;
         // Probe with the candidacy proof. Reject diagnostics are production
         // candidacy telemetry — probes must not pollute them (success or
@@ -2769,8 +2885,10 @@ pub fn resetRecurrenceStreaks(self: *TraceState) void {
     while (it.next()) |e| e.value_ptr.recurrence_streak = 0;
 }
 
+/// A sound region asleep outside the receipt maps: a fallback region born
+/// there, or a primary one its accounting put there (`sleepRegion`).
 fn recurrenceEligible(d: *const RegionDef) bool {
-    return d.fallback_owner and d.dormant and d.armable and !d.tombstoned;
+    return d.dormant and d.armable and !d.tombstoned;
 }
 
 /// Who may own a resident set: an armable, live region outside the receipt
@@ -3171,12 +3289,12 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // the switch below refuses it in release all the same.
     if (std.debug.runtime_safety) std.debug.assert(!(kind == .loop_done_linked and parent_committed));
     if (std.debug.runtime_safety and kind == .sibling_handoff and parent_committed and
-        trace_mod.anchorKind(parent.code.anchor.pc) != .loop)
+        trace_mod.isOneShotAnchor(parent.code.anchor.pc))
         std.debug.assert(parent.code.exitReplaysEntry(slot_index));
     if (parent.code.deopt_mode != .entry_replay or !child_ok) {
         const one_shot_frame_ok = switch (kind) {
             .ret_cont, .call_head => true,
-            .sibling_handoff => trace_mod.anchorKind(parent.code.anchor.pc) != .loop and
+            .sibling_handoff => trace_mod.isOneShotAnchor(parent.code.anchor.pc) and
                 (!parent.code.inline_effects or trace_exit_attach.isMergedInlineExit(&parent.code, slot_index)),
             // Doc 89 §6.15 item 8: a committed loop-done takes the exit side
             // past the loop (`.exit_side` above), never `.loop_done_linked`,
@@ -3208,7 +3326,7 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // single arm funnel — not just at the request sites — so the guarantee
     // survives future arm paths. (D12c's `.ret_cont`/`.call_head` kinds will
     // widen this switch as first-class branches.)
-    const head_parent = trace_mod.anchorKind(parent.code.anchor.pc) != .loop;
+    const head_parent = trace_mod.isOneShotAnchor(parent.code.anchor.pc);
     switch (kind) {
         .loop_done_linked => {
             std.debug.assert(is_loopdone);
@@ -4101,6 +4219,11 @@ fn traceIdLess(_: void, a: *Trace, b: *Trace) bool {
 /// fail-closed checks. Failure routes per the §R4-2 state machine.
 pub fn installPending(self: *TraceState, t: *Trace) void {
     std.debug.assert(t.entry_patch == .pending);
+    if (trace_mod.isFramedAnchor(t.code.anchor.pc)) {
+        // Doc 89 §6.19 E1: its pc is no bytecode pc; its exit enters it.
+        t.entry_patch = .suppressed_permanent;
+        return;
+    }
     // Doc 44 P0/D12b: one-shot traces (head + cont) install without a native
     // page — the patched pc is their ONLY entry (there is no back-edge walk
     // to fall back on), so gating installs on `.compiled` would make them

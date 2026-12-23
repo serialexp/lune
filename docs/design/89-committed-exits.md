@@ -1,8 +1,8 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0, P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve) and P2 (one mode: a precise recording is a committed trace with `inline_effects`; round 24 closed, both reviewers approve), and P3 (the lazy `guard_gc`, no forced loads, one own-effect rule; round 27 closed, both reviewers approve), the merge lift deferred on its census, and Phase 9's capacity check at an inlined call (`guard_room`) and F1 (records in inlined frames, 2026-12-22); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8, Phase 9's F4 (§6.19, next), F3 and F2 and Phases 10–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0, P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve) and P2 (one mode: a precise recording is a committed trace with `inline_effects`; round 24 closed, both reviewers approve), and P3 (the lazy `guard_gc`, no forced loads, one own-effect rule; round 27 closed, both reviewers approve), the merge lift deferred on its census, and Phase 9's capacity check at an inlined call (`guard_room`) and F1 (records in inlined frames, 2026-12-22) and F4a (side traces that start inside inlined frames, plain calls, 2026-12-22); committed exits are on by default (`--jit-no-committed-exits` turns them off); the rest of Phase 8, Phase 9's F4b (protected and metamethod frames), F3 and F2 and Phases 10–11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
-Last updated: 2026-12-22 (§6.19 written: side traces that start inside inlined frames, F4; before that, Phase 9 F1 landed, with three older bugs its measurement found: a loop closed inside a recursive call of its own function, a frame-link request that was never dropped, and `href` missing from the side exits; board geomean -0.907% against the board before F1; before that, 2026-12-21, §6.18, Phase 9's plan in three increments (F1 inlined frames, F3 multret top, F2 glue), revised twice in review round 29 (frame images per push site, closures carried in the exit result, every consumer, the collector's own slot rule, per-frame liveness), second confirmation owed; before that, round 28 closed on Phase 9's capacity check; `tostring()` with a Lua `__tostring` is a host barrier, fixing an object-id divergence older than this doc (tostring_meta at tier-0 speed until precise traces inline); before that, Phase 9's first slice landed: `guard_room`, the capacity check at an inlined call, fixing an inlined call that passed tier 0's depth and slab walls (older than this doc); before that, the merge lift measured and deferred: an effect loop resumes from a pre-effect exit at most 146 times a run on the board; before that, §6.17 P3 change 3 landed and round 27 closed, both reviewers approve: one own-effect rule, `post` records and raise-only exits outside it, a precise breach aborts, board geomean +0.037% with every structural column identical; before that, P3 change 2 landed and round 26 closed, both reviewers approve: a precise recording loads slots lazily, board geomean -0.054%, trace counts unchanged; before that, P3 change 1 landed and round 25 closed, both reviewers approve after three confirmations: a precise recording takes the lazy `guard_gc`, a host call guards before its `guard_native`, the four `head_walk_fail` qualifiers are gone, board geomean -0.101%; before that, §6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
+Last updated: 2026-12-22 (Phase 9 F4a landed: §6.19 "As built"; before that, §6.19 written: side traces that start inside inlined frames, F4; before that, Phase 9 F1 landed, with three older bugs its measurement found: a loop closed inside a recursive call of its own function, a frame-link request that was never dropped, and `href` missing from the side exits; board geomean -0.907% against the board before F1; before that, 2026-12-21, §6.18, Phase 9's plan in three increments (F1 inlined frames, F3 multret top, F2 glue), revised twice in review round 29 (frame images per push site, closures carried in the exit result, every consumer, the collector's own slot rule, per-frame liveness), second confirmation owed; before that, round 28 closed on Phase 9's capacity check; `tostring()` with a Lua `__tostring` is a host barrier, fixing an object-id divergence older than this doc (tostring_meta at tier-0 speed until precise traces inline); before that, Phase 9's first slice landed: `guard_room`, the capacity check at an inlined call, fixing an inlined call that passed tier 0's depth and slab walls (older than this doc); before that, the merge lift measured and deferred: an effect loop resumes from a pre-effect exit at most 146 times a run on the board; before that, §6.17 P3 change 3 landed and round 27 closed, both reviewers approve: one own-effect rule, `post` records and raise-only exits outside it, a precise breach aborts, board geomean +0.037% with every structural column identical; before that, P3 change 2 landed and round 26 closed, both reviewers approve: a precise recording loads slots lazily, board geomean -0.054%, trace counts unchanged; before that, P3 change 1 landed and round 25 closed, both reviewers approve after three confirmations: a precise recording takes the lazy `guard_gc`, a host call guards before its `guard_native`, the four `head_walk_fail` qualifiers are gone, board geomean -0.101%; before that, §6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
 
 ## Implementation status
 
@@ -1581,17 +1581,44 @@ its old contract, so no trace ever mixes the two.
       (`isSideExitInstr`; ray -40.3%, no other row moved).
     Board board-r52.tsv vs board-r50.tsv (before F1): see §12 "Phase 9
     F1, as measured".
-  - [ ] F1 leftovers: the protected, metamethod and chain-consumer tests
-    and the mutations §6.18 "Tests" lists; retire the unused
-    `guard_tostring`.
+  - [x] F1 leftovers, tests: the protected, metamethod and chain-consumer
+    cases of §6.18 "Tests" (85b3122, 479abe6, ba04a7c, a036485, 49819f0,
+    `interp_exit_side_test.zig`). Six of seven mutations are caught. The
+    seventh, dropping the region publish at the end of the frame push,
+    survives: the callers seen all reload the top frame before anything
+    reads it. The publish stays, with a Safe check on it to come.
+  - [ ] F1 leftovers, code: that Safe check in `pushInlinedFrames`; retire
+    the unused `guard_tostring`.
   - [ ] F3 — the multret top on a record, census group C.
   - [ ] F2 — glue records: pops then pushes, the `.link` motion on the
     same funnel, census group B.
-  - [ ] F4a — side traces that start inside inlined frames, plain calls
-    (§6.19). Replaces "decided by the board after F1": array3d at its
-    default size runs 9.0 s against 0.42 s before F1, because a hot exit
-    in a callee resumes in tier 0 every lap. Next to be built.
+  - [x] F4a — side traces that start inside inlined frames, plain calls
+    (§6.19), landed 2026-12-22. Replaces "decided by the board after F1":
+    array3d at its default size ran 125.6 G instructions after F1 because
+    a hot exit in a callee resumed in tier 0 every lap; it now runs
+    18.29 G, 99.9% of its laps native. What differs from the plan, and the
+    budget line it misses: §6.19 "As built". New board row `lane_widen`.
   - [ ] F4b — the same for protected and metamethod frames.
+  - [ ] **array3d 300 back to its level before F1** (4.04 G instructions;
+    18.29 G after F4a, 678 a lap). After the grid's lane widens, every lap
+    takes the root's framed exit, so it pays about 279 instructions of
+    root prologue (nine cell seeds, two upvalue seeds, the entry checks),
+    about 145 of root prefix up to the lane guard, and about 254 in the
+    adapter, the framed child and its link back. LuaJIT's side traces have
+    the same shape, with a far shorter prologue. No planned step removes
+    it. The general idea is in TODO.md: retire and re-record a root whose
+    own loop never closes because an attached child takes every lap.
+  - [ ] Share liveness and restore-row work between exits that use one
+    record, instead of repeating it per exit. It is what remains of nbody's
+    +6.3% once Phase 10 ends the exit-side store walks (§12 "Phase 9 F1, as
+    measured"). Measured by compile instructions on nbody at N=500 and on
+    ray.
+  - [ ] Framed recordings that still give up: one that reaches a nested
+    traced generic `for` in a deeper inlined frame, one that goes past the
+    root frame's `ret`, and one that writes an inlined callee's upvalue
+    abort `cross_frame` (ray's remaining framed give-ups are the first
+    two). Entry seeds of kind `upvalue_cell` have no inline form, so such
+    a child is seeded by the C callout.
   - [ ] Defer — the one-shot own-record exits (Phase 8 bullet, item 4).
   - Census (2026-12-21, `commit-census:` probe at finalize, `--jit-debug`,
     the first refusing exit of each ordinary recording that does not
@@ -5607,7 +5634,10 @@ back-edge; `traceser`, `trace_viz` and the `--jit-stats` printers.
   frames). Nothing for one that does not.
 - Memory: 32 bytes a frame per interned anchor.
 - array3d 300: at most twice the 4.04 G instructions of before F1, and
-  native residency back above 95%.
+  native residency back above 95%. *(Residency met, instructions not:
+  18.29 G. Accepted for now on 2026-12-22: Bart, relayed by the agent
+  steering this doc, "we don't need it back now. We need it back
+  eventually". Tracked in the checklist under Phase 9.)*
 - Board: geomean no worse than F1's, and no row worse than +0.5% without
   its cause stated. The board gains a row whose element type changes lane
   in the middle of the run, so this class of regression shows.
@@ -5651,6 +5681,50 @@ Each on both tiers, committed exits on, against tier 0's output:
   intern key; write the slab before the closures; resume at a framed anchor
   without pushing; start the seeds at the proto's register count; keep
   writebacks above the root's window at `.link`.
+
+#### As built: F4a (2026-12-22)
+
+The shape is E1–E10. What the build changed or settled:
+
+- **Refusal of a framed pc by tier 0** needs no code of its own: `P` with
+  `FRAMED_PC_BIT` is past any proto's code, so Safe builds trap on the
+  slice index, and `pushInlinedFrames` asserts the resume pc. ReleaseFast
+  has neither; every consumer routes a framed pc through
+  `resumeAtFramedAnchor` or `pushAnchorFrames` before it reaches dispatch.
+- **Misfits at a framed anchor do not strike** while the anchor can still
+  take a trace (`framedAnchorOpen`). Its refusals ask for the sibling.
+- **Merged exits inside inlined frames attach** at their own boundary
+  record, loop roots included, so a loop's framed guards are served though
+  the exit itself resumes at the anchor.
+- **A side want is displaced** by another anchor's hot exit (a want no
+  dispatch came back for blocked every later one), and only an exit that
+  replays its entry files one. A given-up exit that does not replay is
+  latched, so its counter stops costing.
+- **A run the ledger cap stops at a loop header re-enters the loop
+  directly** instead of taking a lap in tier 0.
+- **Primary regions whose accounting does not pay go dormant**, keep their
+  topology and links, and wake on a full ledger that proves their set. The
+  observer answers for deeper frames inline.
+- **`.none` loads are widened** in every committed trace, not only the
+  framed children.
+- **Costs found by measuring, all general:** store and effect lookups in
+  the finalizer indexed by ordinal, one base check per run of seeds, and
+  `guard_room`s folded into the first one that covers them.
+- **The seed mutation of "Tests" lives in the recorder.** The start of the
+  seeds in `entryWindow()` only widens a conservative bound; the one that
+  matters is `next_input_slot` in `openEntryFrames`.
+- **A closure is read from a slab slot only in a one-shot parent.** A loop
+  that carries a closure local stays off native code, so E6's order has its
+  test on a continuation.
+- **A callee's upvalue writes still abort** the recording (`cross_frame`),
+  so that test pins the output and the counts, not a child.
+- **Memory** is about 150 bytes an interned anchor (three inline frames),
+  not 32 a frame.
+- **Trace wire v11** carries the framed entry pc and the entry frames.
+
+All eight mutations fail a test: the five listed above, closures bound
+without the frame base (`held`), a `guard_room` fold that keeps the first
+extent, and a region place taken from the anchor's pc.
 
 ## 7. Stores (D3)
 
@@ -7289,7 +7363,17 @@ nbody, array3d and globals_script were not explained when this was written.
 fire every lap and resume in tier 0. The board's array3d row runs size 80;
 at the default 300 the loss is 4.04 G to 125.6 G instructions. §6.19 is the
 fix. Inline seeding of inlined callees' upvalues (400cf2d) took array3d down
-3.7% and globals_script 2.4% on the board. nbody is still open.
+3.7% and globals_script 2.4% on the board.
+
+nbody (measured by the agents sharing this doc's work) is one-time compile
+work, not a hot exit. Its steady loop is 4 instructions a lap shorter than
+before F1 (3,421 to 3,417), and the fixed cost grew by about 12 M: its
+second trace now commits, with 9,208 snapshot slots where it had 319 and
+750 exits where it had 5. The time is in walks made once per exit over the
+stores and the record's rows (`forEachStoreRead`, `storeVerdict`,
+`resumeClass`, the two liveness extenders, `restore.build`, `valueRow`).
+The store walks go with Phase 10, so they are left alone; the per-record
+work has its own item in the checklist.
 
 
 ### Round 30 — §6.19 (2026-12-22)

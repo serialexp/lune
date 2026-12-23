@@ -256,7 +256,7 @@ pub fn driveChain(
     // (`.ordinary_header => anchor.pc`) would hand the SENTINEL / tagged pc
     // out as a walk pc — explicit kind check, fail-closed, so a future
     // caller can't reintroduce that by accident.
-    if (trace_mod.anchorKind(failed.code.anchor.pc) != .loop) return null;
+    if (trace_mod.isOneShotAnchor(failed.code.anchor.pc)) return null;
     // The native loop-done materialization claims the final iteration is
     // already committed. That holds only at a guard whose linked flush the
     // page emits; tier-1a's twin is `flushNumericForLoopDone`'s refusal. Any
@@ -296,6 +296,12 @@ pub fn driveChain(
             break :blk wp;
         },
     };
+
+    // Doc 89 §6.19 E2: the candidates at a framed anchor are entered inside
+    // the inlined frames the exit left in, whose closures the run that
+    // brought us here staged.
+    const entry_closures: ?*const trace_exec.ExitClosures =
+        if (trace_mod.isFramedAnchor(walk_pc)) &self.exit_frames.closures else null;
 
     const loop_done_values: ?[]Value = switch (materialization) {
         .ir_numeric_for_done => |vals| vals,
@@ -413,7 +419,9 @@ pub fn driveChain(
             // ordinary source-branch guard, so a MULTI-entry ledger here starts
             // at `sct`'s own exit and describes the whole fused span.
             self.prepareNativeEntry(); // B-3a global sweep hook: driveChain seed
-            sresult = snt.runCapturingLedger(regs, &self.ledger_scratch, self.silentStaging());
+            var staging = self.silentStaging();
+            staging.entry_closures = entry_closures;
+            sresult = snt.runCapturingLedger(regs, &self.ledger_scratch, staging);
             self.stageExitFrames(&sresult);
             self.dbg("chain-candidate: failed={d} ei={d} walk_pc={d} mat={s} cand={d} exit={d} completed={d} ledger_len={d} final={d} reason={s}", .{
                 failed.id,
@@ -586,7 +594,7 @@ pub fn driveChain(
                 self.onSideExitReceipt(sct, 0, std.math.maxInt(u32), 0, .deferred, .entry_refusal);
                 continue;
             }
-            sresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &sct.code, regs, sbuf);
+            sresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room, .entry_closures = entry_closures }, &sct.code, regs, sbuf);
             self.stageExitFrames(&sresult);
         }
 
@@ -1351,7 +1359,7 @@ pub fn driveSilentBurst(
         // mixed firing double-counts or misattributes no matter which set is
         // the entry.
         if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| {
-            if (rd.fallback_owner) rd.transitions_credit +|= set_firings;
+            rd.transitions_credit +|= set_firings;
         }
         // Doc 52 P1: a resident fired set is activation-blind — no active-key
         // proof, no accumulator, no window credit. Its payoff is the
@@ -1642,7 +1650,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
             }
         }
         if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| {
-            if (rd.fallback_owner) rd.transitions_credit +|= set_firings;
+            rd.transitions_credit +|= set_firings;
         }
         if (c.isResident()) {
             phys.noteResidentFired(set_idx);
@@ -1937,10 +1945,8 @@ pub fn consumeCommittedRow(
     // Doc 89 §6.15 item 4: a committed row never took an adapter (that
     // firing writes an `.exit_side` row), so it is never an attempt. Item
     // 8: a numeric `for`'s loop-done heats like any other exit, so it can
-    // become wanted and bind its post-loop continuation. An exit inside an
-    // inlined frame does not heat (§6.18 D6, `consumeCommittedExit`).
-    if (owner.code.exit_snapshots[snap - 1].frames_len == 0)
-        self.noteTakenExit(owner, e.exit, local, .legacy);
+    // become wanted and bind its post-loop continuation.
+    if (heatsWhenCommitted(owner, e.exit)) self.noteTakenExit(owner, e.exit, local, .legacy);
     return p;
 }
 
@@ -2028,24 +2034,30 @@ pub fn consumeCommittedExit(
     self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
     self.committed_exits +|= 1;
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(exit_instr));
-    // §6.18 D6: an exit inside an inlined frame raises no want. A child at
-    // `P` would be anchored in the callee, and no binding or arm can enter
-    // one from the caller's window yet, so heating it would only record
-    // continuations nothing can reach.
-    if (rec.frames_len == 0) self.noteTakenExit(owner, exit_instr, completed, .legacy);
+    if (heatsWhenCommitted(owner, exit_instr)) self.noteTakenExit(owner, exit_instr, completed, .legacy);
     self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
     if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
     return @intCast(rec.resume_pc);
 }
 
-/// Doc 89 §6.18 D3: keep the frame closures of a run that ended in a
-/// committed exit for `Vm.pushExitFrames`. Called right after the run, by
-/// everything that hands its exit on as a `CommittedTerminal` or a ledger
-/// row, neither of which carries the result. Any other exit costs one
-/// compare; entries past the record's `frames_len` are copied undefined and
-/// never read. Allocation-free.
+/// Whether committed exit `exit_instr` of `owner` counts towards hotness.
+/// One inside inlined frames does only when it is attachable (doc 89 §6.19
+/// E5): the legacy routes past the exit side record at the anchor, in the
+/// root's frame, where such an exit never stands.
+inline fn heatsWhenCommitted(owner: *const Trace, exit_instr: u32) bool {
+    return owner.code.exit_snapshots[owner.code.instrs[exit_instr].snap - 1].frames_len == 0 or
+        owner.code.exitIsFramed(exit_instr);
+}
+
+/// Doc 89 §6.18 D3, §6.19 E2: keep the frame closures of a run for the push
+/// of its frames, or for a side trace that starts inside them. Called right
+/// after the run, by everything that hands its exit on as a
+/// `CommittedTerminal`, a resume pc or a ledger row, none of which carries
+/// the result. Whatever the exit reason: a run can end at the entry of a
+/// framed trace. A run without any costs one compare; entries past the
+/// frame count are copied undefined and never read. Allocation-free.
 pub inline fn stageExitFrames(self: *TraceState, r: *const trace_exec.ExecResult) void {
-    if (r.exit_reason == .committed) self.stageExitClosures(r.snapshot_id, &r.exit_closures);
+    if (r.closures_set) self.stageExitClosures(r.snapshot_id, &r.exit_closures);
 }
 
 /// `stageExitFrames` for a consumer that holds the raw native result (the
@@ -2526,7 +2538,9 @@ pub fn replayLedgerFrom(
                     .wanted, .attached => {},
                     .none, .gave_up => @panic("replayLedger: exit_side row on an exit that takes no adapter"),
                 }
-                const p = owner.code.exitResumePc(e.exit) orelse
+                // The pc its children are anchored at: a framed anchor's for
+                // an exit inside inlined frames (§6.19 E7).
+                const p = owner.code.exitServePc(e.exit) orelse
                     @panic("replayLedger: exit_side row has no resume pc");
                 self.exit_side_hops +|= 1;
                 self.exit_side_native_hops +|= 1;
@@ -3107,6 +3121,7 @@ pub fn replayLedgerFrom(
                     return .{ .return_result = .{
                         .completed = linked_completed.* + local,
                         .resume_pc = resume_pc.*,
+                        .end_exit = if (e.outcome == .normal) ChainResult.refusalOf(owner) else .none,
                     } };
                 }
                 if (ends_link) {
@@ -3203,6 +3218,7 @@ pub fn replayLedgerFrom(
                     return .{ .return_result = .{
                         .completed = linked_completed.*,
                         .resume_pc = resume_pc.*,
+                        .end_exit = ChainResult.refusalOf(owner),
                     } };
                 }
                 if (ends_link) {
@@ -3869,6 +3885,10 @@ pub fn driveBurstCore(
         // in 2.3c-2b: ≤2-entry ledgers whose terminal == the scalar result); it
         // generalizes to the closed `C→I→C→…` cycle 2.3c-2c arms. Panics on an
         // unresolvable/mis-shaped fused id — the SAME hard invariant as before.
+        // A driver re-entered here sits at an inner loop's post-loop pc in
+        // the root's frame. A framed trace, entered inside inlined frames,
+        // is only ever the burst's seed (doc 89 §6.19 E2).
+        std.debug.assert(!trace_mod.isFramedAnchor(current_link.code.anchor.pc));
         if (tier == .native_only) {
             // The page is the current driver's, resolved here and nowhere
             // upstream: a `.run_inner_from` handover replaces the driver

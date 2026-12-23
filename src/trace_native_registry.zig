@@ -1048,8 +1048,8 @@ pub const NativePhysicalRegistry = struct {
     /// zero-work proof rests on this publication boundary).
     fn rowlessOkFor(kind: ArmKind, parent: *Trace, child: *Trace) bool {
         return kind == .sibling_handoff and
-            trace_code.anchorKind(parent.code.anchor.pc) != .loop and
-            trace_code.anchorKind(child.code.anchor.pc) != .loop;
+            trace_code.isOneShotAnchor(parent.code.anchor.pc) and
+            trace_code.isOneShotAnchor(child.code.anchor.pc);
     }
 
     /// Doc 87 Phase 5c: default target written back on disarm/retire. Ordinary

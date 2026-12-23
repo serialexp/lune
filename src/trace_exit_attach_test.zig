@@ -437,6 +437,84 @@ test "doc 56 attach: an earlier bytecode's sunk store must be one the flush mode
     }
 }
 
+/// A fixed xorshift stream, so a failure reproduces.
+const Stream = struct {
+    x: u64,
+
+    fn below(self: *Stream, n: u32) u32 {
+        self.x ^= self.x << 13;
+        self.x ^= self.x >> 7;
+        self.x ^= self.x << 17;
+        return @intCast(self.x % n);
+    }
+};
+
+test "doc 89 §6.19: the store index walks exactly the stores appliesAtExit admits, in order" {
+    const ops = [_]trace_ir.IrOp{ .add, .guard_int, .astore, .hstore, .gstore, .ustore, .astore_append, .phi };
+    var s: Stream = .{ .x = 0x9e3779b97f4a7c15 };
+    var f: Fixture = .{};
+    f.init();
+    f.snaps[1].post = true;
+    var applied: usize = 0;
+    for (0..200) |_| {
+        var instrs: [40]I = undefined;
+        // Ordinals rise with the stream, but a store may keep an earlier
+        // bytecode's (sunk) or have none.
+        for (&instrs, 0..) |*ins, i| {
+            const late: u16 = @intCast(i / 4 + 1);
+            ins.* = .{ .op = ops[s.below(ops.len)], .ord = switch (s.below(4)) {
+                0 => 0,
+                1 => @intCast(s.below(late) + 1),
+                else => late,
+            } };
+        }
+        var c = f.code();
+        c.instrs = &instrs;
+        const stores = try attach.flushStores(testing.allocator, &c);
+        defer stores.deinit(testing.allocator);
+        for (0..instrs.len) |gi| {
+            // No record, a boundary record, a `post` one.
+            for (0..3) |si| {
+                var it = stores.applied(&c, gi, @intCast(si));
+                for (0..instrs.len) |e| {
+                    if (!attach.appliesAtExit(&c, gi, @intCast(si), e)) continue;
+                    try testing.expectEqual(@as(?usize, e), it.next());
+                    applied += 1;
+                }
+                try testing.expectEqual(@as(?usize, null), it.next());
+            }
+        }
+    }
+    try testing.expect(applied > 1000);
+}
+
+test "doc 89 §6.19: the indexed effect and store rules give the scanning oracle's verdicts" {
+    // The fixture with its ops and ordinals shuffled: every rule about
+    // effects and deferred stores fires somewhere, on both contracts.
+    const ops = [_]trace_ir.IrOp{ .astore, .hstore, .astore_append, .tset, .add, .aref };
+    var s: Stream = .{ .x = 0x2545f4914f6cdd1d };
+    var seen: std.EnumSet(Verdict) = .empty;
+    for (0..400) |round| {
+        var f: Fixture = .{};
+        f.init();
+        if (round % 2 == 1) _ = committedCode(&f);
+        for (0..3) |_| {
+            const i = 5 + s.below(9);
+            if (trace_ir.isExitSiteOp(f.instrs[i].op)) continue;
+            f.instrs[i].op = ops[s.below(ops.len)];
+            f.instrs[i].ord = @intCast(s.below(7));
+        }
+        for ([_]usize{ E_BRANCH, E_ADD, E_BOUNDS, E_LATE }) |e| {
+            // An exit with an effect of its own before it, half the time.
+            if (round % 4 >= 2) f.instrs[e].snap = 0;
+            seen.insert(if (round % 2 == 1) try ownVerdict(&f, e) else try verdict(&f, e));
+        }
+    }
+    for ([_]Verdict{ .attachable, .own_effect, .store_kind, .store_unordered, .store_operand }) |v| {
+        try testing.expect(seen.contains(v));
+    }
+}
+
 test "doc 56 attach: a sunk store's operands must be computed when the guard fails" {
     var f: Fixture = .{};
     f.init();
@@ -1287,5 +1365,151 @@ test "doc 89 §6.17 P2: a one-shot inline-effects trace merges its pre-effect en
         try testing.expectEqual(@as(u32, 0), attach.mergeInlineEntryExits(&c));
         try testing.expectEqual(snap, c.instrs[E_BRANCH].snap);
         try testing.expect(attach.exitRestoresRecord(&c, E_BRANCH));
+    }
+}
+
+/// `f` committed, with exit `E_BOUNDS` merged (`snap == 0`) and the boundary
+/// record of its bytecode two calls deep: `leaf` was called at pc 3 of the
+/// root through `mid`.
+const Framed = struct {
+    f: Fixture = .{},
+    leaf_code: [4]Instr = .{
+        Instr.opABC(.add, 0, 0, 0),
+        Instr.opABC(.set_index, 1, 0, 0),
+        Instr.opABC(.add, 0, 0, 0),
+        Instr.opAB(.ret, 0, 1),
+    },
+    mid_code: [3]Instr = .{ Instr.opABC(.add, 0, 0, 0), Instr.opABC(.call, 1, 1, 2), Instr.opAB(.ret, 0, 1) },
+    leaf: bytecode.Proto = undefined,
+    mid: bytecode.Proto = undefined,
+    frames: [2]trace_snapshot.FrameRecord = undefined,
+
+    fn init(self: *Framed) void {
+        self.f.init();
+        self.leaf = .{ .code = &self.leaf_code, .name = "leaf", .id = PROTO_ID + 1, .num_registers = 4 };
+        self.mid = .{ .code = &self.mid_code, .name = "mid", .id = PROTO_ID + 2, .num_registers = 3 };
+        self.frames = .{
+            .{ .proto_id = self.mid.id, .proto = &self.mid, .base_off = 6, .caller_pc = 4, .closure = 0, .ret_dest = 5, .ret_count = 1 },
+            .{ .proto_id = self.leaf.id, .proto = &self.leaf, .base_off = 8, .caller_pc = 2, .closure = 0, .ret_dest = 7, .ret_count = 1 },
+        };
+        _ = committedCode(&self.f);
+        // The record of ordinal 4 (`E_BOUNDS`) and its provenance move into
+        // the leaf.
+        self.f.snaps[2].resume_pc = 1;
+        self.f.snaps[2].frames_len = 2;
+        self.f.instrs[E_BOUNDS].snap = 0;
+        const g = self.f.guardAt(E_BOUNDS);
+        g.inline_depth = 2;
+        g.source_proto_id = self.leaf.id;
+        g.source_pc = 1;
+    }
+
+    fn code(self: *Framed) TraceCode {
+        var c = committedView(&self.f);
+        c.exit_frames = &self.frames;
+        return c;
+    }
+
+    /// The oracle's verdict for `E_BOUNDS`, which the memo must share.
+    fn verdictOf(self: *Framed) !Verdict {
+        const c = self.code();
+        var memo = self.code();
+        memo.buildExitFacts(testing.allocator);
+        defer if (memo.exit_facts.len != 0) testing.allocator.free(memo.exit_facts);
+        try testing.expect(memo.exit_facts_built);
+        for (0..c.instrs.len) |i| try expectFactsAgree(&c, &memo, i);
+        const v = attach.classify(&c, E_BOUNDS);
+        try testing.expectEqual(v == .attachable, memo.exitIsFramed(E_BOUNDS));
+        return v;
+    }
+};
+
+test "doc 89 §6.19 E5: a merged exit in inlined frames attaches at its framed boundary record" {
+    var x: Framed = .{};
+    x.init();
+    try testing.expectEqual(Verdict.attachable, try x.verdictOf());
+    const c = x.code();
+    // It restores that record on its exit side, though it names none.
+    try testing.expect(!attach.usesOwnRecord(&c, E_BOUNDS));
+    try testing.expectEqual(@as(?trace_ir.SnapIdx, 3), c.exitSideSnapIdx(E_BOUNDS));
+    try testing.expectEqual(@as(?u32, 1), attach.resumePc(&c, E_BOUNDS));
+    try testing.expectEqual(@as(usize, 2), attach.exitFrames(&c, E_BOUNDS).len);
+    // The rest of the fixture's exits leave in the root's frame.
+    try testing.expectEqual(@as(usize, 0), attach.exitFrames(&c, E_ADD).len);
+
+    // The same exit restoring the record as its own attaches the same way.
+    x.f.instrs[E_BOUNDS].snap = 3;
+    try testing.expectEqual(Verdict.attachable, try x.verdictOf());
+    const own = x.code();
+    try testing.expectEqual(@as(?u32, 1), attach.resumePc(&own, E_BOUNDS));
+}
+
+test "doc 89 §6.19 E5: what refuses an exit in inlined frames" {
+    const Break = enum { protect, cont, no_proto, own_effect, store_operand, header, multret, copy, loop_done, no_back_edge, inline_effects, no_provenance };
+    for (std.enums.values(Break)) |b| {
+        var x: Framed = .{};
+        x.init();
+        const want: Verdict = switch (b) {
+            // F4b's frames.
+            .protect => w: {
+                x.frames[0].protect = .pcall;
+                break :w .inlined;
+            },
+            .cont => w: {
+                x.frames[1].cont = .finish_op;
+                break :w .inlined;
+            },
+            .no_proto => w: {
+                x.frames[0].proto = null;
+                break :w .inlined;
+            },
+            // A merged exit restores a boundary record, so the rules of one
+            // hold for it: an effect of its bytecode before it, and an
+            // earlier store that is not ready.
+            .own_effect => w: {
+                x.f.instrs[5].op = .astore_append;
+                x.f.instrs[5].ord = 4;
+                break :w .own_effect;
+            },
+            .store_operand => w: {
+                x.f.instrs[13] = .{ .op = .astore, .a = 8, .b = 12, .ord = 3 };
+                break :w .store_operand;
+            },
+            .header => w: {
+                x.leaf_code[2] = Instr.opAx(.for_loop, 0, -2);
+                break :w .resume_header;
+            },
+            .multret => w: {
+                x.leaf_code[1] = Instr.opAB(.ret, 0, bytecode.all_results);
+                break :w .multret_consumer;
+            },
+            .copy => w: {
+                x.f.guardAt(E_BOUNDS).role = .loop_test_copy;
+                break :w .loop_test_copy;
+            },
+            .loop_done => w: {
+                x.f.guardAt(E_BOUNDS).role = .loop_done;
+                break :w .loop_done;
+            },
+            // The loop is left before the outermost call returns to it.
+            .no_back_edge => w: {
+                x.frames[0].caller_pc = 8;
+                break :w .no_back_edge;
+            },
+            .inline_effects => {
+                var c = x.code();
+                c.inline_effects = true;
+                try testing.expectEqual(Verdict.trace_shape, attach.classify(&c, E_BOUNDS));
+                continue;
+            },
+            .no_provenance => {
+                var c = x.code();
+                c.exit_prov_complete = false;
+                try testing.expectEqual(Verdict.no_provenance, attach.classify(&c, E_BOUNDS));
+                continue;
+            },
+        };
+        errdefer std.debug.print("broken: {s}\n", .{@tagName(b)});
+        try testing.expectEqual(want, try x.verdictOf());
     }
 }
