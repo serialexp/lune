@@ -1,5 +1,6 @@
 """Manual, packet-only codec trial. Never launches or contacts a model."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -112,7 +113,8 @@ def summarize(text):
     return scores
 
 
-def evaluate(source, cpu, seed):
+@contextmanager
+def compiled(source):
     if source.name not in ('entry.c', 'entry.S') or not source.is_file() or source.is_symlink():
         raise ValueError('expected regular entry.c or entry.S')
     with source.open('rb') as stream:
@@ -133,12 +135,19 @@ def evaluate(source, cpu, seed):
         sandbox([GCC, *FLAGS, '-static', '-Wl,-z,noexecstack', '/judge.c', '/entry.o',
                  '-o', '/product'], {'judge.c': HERE / 'judge.c', 'codec.h': header,
                                     'entry.o': obj}, tools=True, output=exe)
-        text = sandbox(['/judge', str(seed)], {'judge': exe}, cpu=cpu)
-    return {'scores': summarize(text), 'seed': seed, 'logical_cpu': cpu,
-            'gcc': version, 'flags': FLAGS, 'entry_sha256': digest(data),
-            'packet_sha256': {k: digest(v) for k, v in packet().items()},
-            'judge_sha256': digest((HERE / 'judge.c').read_bytes()),
-            'disassembly': disassembly}
+        yield exe, {'gcc': version, 'flags': FLAGS, 'entry_sha256': digest(data),
+                    'packet_sha256': {k: digest(v) for k, v in packet().items()},
+                    'judge_sha256': digest((HERE / 'judge.c').read_bytes()),
+                    'disassembly': disassembly}
+
+
+def measure(exe, cpu, seed):
+    return summarize(sandbox(['/judge', str(seed)], {'judge': exe}, cpu=cpu))
+
+
+def evaluate(source, cpu, seed):
+    with compiled(source) as (exe, metadata):
+        return dict(metadata, scores=measure(exe, cpu, seed), seed=seed, logical_cpu=cpu)
 
 
 def main():

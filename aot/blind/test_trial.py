@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import trial
+import paired
 
 CPU = min(os.sched_getaffinity(0))
 CONTROL = trial.HERE / 'control' / 'entry.c'
@@ -95,6 +96,17 @@ int decode(const uint8_t *w, size_t len, uint32_t *v, size_t n) {
                     path.write_text(code + body)
                     with self.assertRaisesRegex(ValueError, error):
                         trial.evaluate(path, CPU, 1234)
+
+    def test_paired_order_and_seed(self):
+        with patch('paired.trial.compiled') as build, patch('paired.trial.measure') as measure:
+            from contextlib import nullcontext
+            build.side_effect = [nullcontext((key, {})) for key in ('a', 'b')]
+            result = paired.compare('a', 'b', CPU, 1, 2)
+            self.assertEqual([list(p) for p in result['pairs']], [['old', 'new'], ['new', 'old']])
+            self.assertEqual([c.args for c in measure.call_args_list], [(k, CPU, 1) for k in 'abba'])
+            self.assertEqual(build.call_count, 2)
+        with self.assertRaises(ValueError):
+            paired.compare('a', 'b', CPU, 1, 51)
 
     def test_malformed_results(self):
         for bad in ('', '50000 -1 5', '50000 2 0', '1 1 1'):

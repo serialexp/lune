@@ -86,6 +86,15 @@ The v1 ABI intentionally measures one whole round per call, not an entire
 batch owned by the submission. No assumption that the three low bytes of the
 first word are constant is valid. Keep this contract frozen within a cohort.
 
+## Paired timing
+
+After review, run `python3 -B paired.py OLD/entry.c NEW/entry.S REPORT.json
+--seed COHORT_SEED --cpu 3 --pairs 16` from this directory with actual source
+paths and the private seed. This compiles once per entry and alternates order
+between pairs. Each execution gets a new sandbox and the unchanged judge.
+The Linux SMT sibling utilization is a coarse process-wide diagnostic from
+`/proc/stat`, not a correction to sample times. See [round two](round-2.md).
+
 ## Historical register
 
 `gpt-6.3-astra`, `1f36aba`, [original measurements](../results.md): **non-blind,
