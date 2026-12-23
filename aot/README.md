@@ -140,6 +140,11 @@ from measured native code rather than accepting a multiple of Rust time. Use
 this branch to test shared optimization machinery with different budgets.
 Whether the results justify changing the JIT is a later decision, not a
 prerequisite for the experiment.
+## Independent submissions
+
+See the [manual trial operator notes](blind/README.md). Only the exported
+two-file packet goes to a fresh participant. Prior results are not blind.
+
 ## Running the packed experiment
 
 On Linux x86-64 with the pinned Zig, run `just aot-test`, then `just aot-bench 3`
