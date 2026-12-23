@@ -157,8 +157,9 @@ activity. The four remaining observations cannot qualify any class.
   is the newest listed AMD model. Do not use fallback output as Zen 5 evidence.
 
 This is an initial audit, not exhaustive coverage. No external model values
-enter the profile. Still needed: shuffle and mixed streams, scheduler pressure,
-branch/fusion and vector transitions, wider forwarding and boundary sweeps.
+enter the profile. The interaction image below adds shuffle, mixed streams and boundary
+coverage. Scheduler pressure, branch/fusion, vector transitions, controlled
+separation and wider alias-distance sweeps remain outstanding.
 
 ## P1 — public timed image v1
 
@@ -202,3 +203,46 @@ Archive `../codec-trial-runs/p1-timed-v1` relative to checkout root, SHA-256:
 - ELF `7fad08c8814d23b4fac979e8a067d20f8a426791179eabb32f21c9f5731cf1d0`
 - Manifest `b4bb795d9bacfccb0ccf79ea3559e5658406cd4e00b96ad135689c1663c962de`
 - Raw `71cb1010ced2e04f8ea36e3863372549b0cc79ee67b07f78fdbd4c2ad20d12b9`
+
+## P1 — interaction diagnostics v1
+
+`just cost-interactions <new-directory> 3` uses the timed protocol above with
+an independent linked image and **no change to the preregistered split**.
+These are known diagnostics, not additional validation pairs. For a short
+correctness check only, run `/usr/bin/python3 -B aot/cost/probes.py --interactions <new-directory>`.
+
+- **9 mixed pairs:** 13 integer multiplies and 13 independent rotates, adds
+  or YMM byte shuffles. Use 1, 2 or 4 chains per stream. Interleave vs group
+  the same operations, preserving per-register dependencies. This tests order
+  sensitivity, not a direct measurement of a specific shared execution port.
+- **4 shuffle pairs:** 13 `vpshufb` (byte reversal) or `vpshufd` (dword
+  rotation) operations, XMM or YMM, one chain vs four. Each 128-bit lane
+  is independent. Vector inputs and outputs occupy 32-byte slots from byte
+  512. Setup, writeback and `vzeroupper` are once per call outside the loop.
+- **51 memory pairs:** 1/2/4/8/16/32-byte stores; exact reload, one-byte
+  displacement and half-width contained reload for widths ≥2. For a byte
+  store use exact or an eight-byte reload starting two bytes earlier. Compare
+  with a disjoint load displaced another 128 bytes. Place the store at 1536
+  or centered on 2048 (line) or 4096 (page); a byte store starts at the edge
+  rather than straddling it. The disjoint arm matches line offset, **not**
+  page crossing. Compare the line and page placements before attributing a
+  difference. A 16→8 pair includes `vmovq` back to XMM; a 32→16 pair uses
+  the VEX load's implicit upper-half clearing. No forwarding penalty inferred.
+
+Two contiguous writable pages between inaccessible pages, with nonuniform
+input bytes. Verify all 8192 bytes plus the nine scalar results after each
+run. For shifted loads each byte walks out of the store range or is fixed;
+the reference needs at most 33 steps even for a million trips. No per-trip
+allocation or I/O. Budget 5 minutes and 64 MiB peak RSS for 64 contexts ×
+24 fresh process pairs, not a CI speed assertion.
+
+2026-12-23, CPU 3/15: 130.47 s, 32,672 KiB peak RSS. All 3,072 outputs
+and retired instruction counts checked. Sibling activity rejected 5,910 of
+6,144 cells. Only 11 of 1,536 pairs survived (maximum three per context).
+No context reached 12, no calibration. Rebuilding the original public timed
+ELF with the updated driver reproduced its SHA-256 exactly.
+Archive `../codec-trial-runs/p1-interactions-v1` relative to checkout root:
+
+- ELF `c49efde8926b48a51bc7f1c9e2c923da5ff5dac149546aa94e1c83cc8375e714`
+- Manifest `4994cf6d48d3deb53b3416786ffad4f08dec04bc029c82e2b5f01efe136bf18a`
+- Raw `65007376b0cb3d4e8074249ab8751b99a7e97620e08d9150cfab4fda7a81d51a`

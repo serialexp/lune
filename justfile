@@ -210,3 +210,7 @@ cost-probes directory:
 # Collect the public P1 pairs without admitting a cycle profile.
 cost-timed directory cpu="3":
     /usr/bin/python3 -B aot/cost/timed.py {{quote(directory)}} --cpu {{quote(cpu)}}
+
+# Separate diagnostics; leave the preregistered public pairs alone.
+cost-interactions directory cpu="3":
+    /usr/bin/python3 -B aot/cost/timed.py {{quote(directory)}} --interactions --cpu {{quote(cpu)}}

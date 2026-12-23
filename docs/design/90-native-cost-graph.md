@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — P0 corpus frozen and public P1 timing driver implemented; cycle qualification pending; no cost model or scheduler
+Status: partial — P0 corpus frozen and P1 public and interaction images implemented; cycle qualification pending; no cost model or scheduler
 Owner: Bart + agents
 Last updated: 2026-12-23
 
@@ -14,6 +14,7 @@ Last updated: 2026-12-23
 - [x] **P0 — Freeze the corpus.** [24 linked candidates](../../aot/cost/corpus.json), caller listings, hardware controls and [training/holdout protocol](../../aot/cost/README.md).
 - [x] **P1 — Public probe image.** [Generate and check](../../aot/cost/probes.py) the four preregistered public classes without opening holdouts.
 - [x] **P1 — Timed public driver.** [Collect alternating process pairs](../../aot/cost/timed.py) with linked-image checks, P0 screens and observational fallback.
+- [x] **P1 — Interaction diagnostics.** [Check and time](../../aot/cost/interactions.py) mixed ordering, XMM/YMM shuffles and scalar/vector forwarding at line and page boundaries.
 
 ### Outstanding
 

@@ -8,6 +8,7 @@ import subprocess
 
 from qualify import FLAGS, HERE, trial
 import split
+import interactions
 
 LANES = ('r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
 MASK = (1 << 64) - 1
@@ -23,6 +24,8 @@ def cases():
 
 
 def body(kind, spec):
+    if kind not in split.AXES:
+        return interactions.body(kind, spec)
     op, count, offset, variant = spec
     if kind == 'forward':
         store, load, delta = op
@@ -54,9 +57,12 @@ def assembly(entries):
             yield f'push {reg}'
         for k, reg in enumerate(regs):
             yield f'mov {reg},[rsi+{8*k}]'
+        before, after = interactions.setup(kind, spec) if kind not in split.AXES else ([], [])
+        yield from before
         yield f'mov ecx,{SOURCE}\n.balign 64\n.fill {offset},1,0x90\nloop{i}:'
         yield from ops
         yield f'dec rdx\njnz loop{i}\nend{i}:'
+        yield from after
         for k, reg in enumerate(regs):
             yield f'mov [rsi+{8*k}],{reg}'
         for reg in reversed(LANES[4:]):
@@ -69,8 +75,10 @@ def assembly(entries):
 
 
 def reference(kind, spec, rounds):
-    op, count, offset, variant = spec
     state = [0x1020304050607081 + 2*k for k in range(9)]
+    if kind not in split.AXES:
+        return interactions.reference(kind, spec, rounds, state, SOURCE)
+    op, count, offset, variant = spec
     page = bytearray([0xa5])*4096
     if kind == 'forward':
         width, load, delta = op
@@ -146,14 +154,18 @@ def check_dispatch(text, output, count):
     return count*8
 
 
-def build(root, *, timed=False):
+def build(root, *, timed=False, diagnostic=False):
     frozen = json.loads((HERE/'corpus.json').read_text())
     if trial.digest((HERE/'split.py').read_bytes()) != frozen['generator']:
         raise ValueError('descriptor generator drift')
-    entries = list(cases())
+    entries = list(interactions.cases() if diagnostic else cases())
+    if not entries or len(entries)%2 or len(entries) > 256:
+        raise ValueError('invalid image size')
     asm, exe = root/'probes.S', root/'probes'
     asm.write_text('\n'.join(assembly(entries)) + '\n')
     flags = FLAGS + (['-DTIMED'] if timed else [])
+    if diagnostic:
+        flags += ['-DINTERACTIONS', f'-DEXPECTED_COUNT={len(entries)}']
     subprocess.run([trial.GCC, *flags, HERE/'probe_driver.c', asm, '-o', exe], check=True)
     text = subprocess.check_output(['objdump', '-dw', '-Mintel', exe], text=True)
     rows = inspect(text, entries)
@@ -170,9 +182,11 @@ def build(root, *, timed=False):
     if len(output) != pos:
         raise ValueError('extra output')
     sources = [HERE/'split.py', HERE/'probes.py', HERE/'probe_driver.c', asm, exe, root/'linked.txt']
+    if diagnostic:
+        sources.append(HERE/'interactions.py')
     if timed:
         sources.extend(HERE/name for name in ('measure.h', 'qualify.py', 'timed.py', '../blind/paired.py'))
-    return dict(version=1, timed=timed, flags=flags, cases=rows, counts=COUNTS,
+    return dict(version=1, diagnostic=diagnostic, timed=timed, flags=flags, cases=rows, counts=COUNTS,
                 gcc=subprocess.check_output([trial.GCC, '-dumpfullversion'], text=True).strip(),
                 hashes={p.name: trial.digest(p.read_bytes()) for p in sources})
 
@@ -180,8 +194,9 @@ def build(root, *, timed=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
+    parser.add_argument('--interactions', action='store_true')
     args = parser.parse_args()
     args.directory.mkdir(mode=0o700)
-    report = build(args.directory)
+    report = build(args.directory, diagnostic=args.interactions)
     (args.directory/'manifest.json').write_text(json.dumps(report, indent=2)+'\n')
     print(len(report['cases']), 'public probes verified', report['hashes'])

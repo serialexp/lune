@@ -1,4 +1,4 @@
-// Trusted, generated SysV probes only. One guarded page reused for every case.
+// Trusted, generated SysV probes only. One guarded region reused for every case.
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -10,6 +10,14 @@ typedef void (*probe_fn)(unsigned char *, uint64_t *, uint64_t);
 extern probe_fn const probes[];
 extern const uint64_t probe_count;
 
+#ifdef INTERACTIONS
+#define REGION 8192
+#else
+#define REGION 4096
+#define EXPECTED_COUNT 256
+#endif
+#define MAPPING (REGION + 2*4096)
+
 struct input {
     probe_fn fn;
     unsigned char *page;
@@ -17,7 +25,12 @@ struct input {
 };
 
 static void reset(struct input *input) {
-    memset(input->page, 0xa5, 4096);
+#ifdef INTERACTIONS
+    for (unsigned i = 0; i < REGION; i++) input->page[i] = (unsigned char)(i + (i >> 8));
+    for (unsigned i = 0; i < 32; i++) input->page[128+i] = 15 - i%16;
+#else
+    memset(input->page, 0xa5, REGION);
+#endif
     for (unsigned k = 0; k < 9; k++) input->state[k] = 0x1020304050607081ULL + 2*k;
 }
 
@@ -28,7 +41,7 @@ static void run_probe(unsigned n, void *ctx) {
 
 static int output(struct input *input) {
     return fwrite(input->state, sizeof input->state, 1, stdout) != 1 ||
-           fwrite(input->page, 4096, 1, stdout) != 1;
+           fwrite(input->page, REGION, 1, stdout) != 1;
 }
 
 #ifdef TIMED
@@ -60,12 +73,12 @@ static int timed(char **args, struct input *input) {
 #endif
 
 int main(int argc, char **argv) {
-    if (sysconf(_SC_PAGESIZE) != 4096 || probe_count != 256) return 2;
-    unsigned char *base = mmap(NULL, 3*4096, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-    if (base == MAP_FAILED || mprotect(base+4096, 4096, PROT_READ | PROT_WRITE)) return 3;
+    if (sysconf(_SC_PAGESIZE) != 4096 || probe_count != EXPECTED_COUNT) return 2;
+    unsigned char *base = mmap(NULL, MAPPING, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (base == MAP_FAILED || mprotect(base+4096, REGION, PROT_READ | PROT_WRITE)) return 3;
     struct input input = {.page = base + 4096};
 #ifdef TIMED
-    if (argc == 4) return timed(argv+1, &input) || fflush(stdout) || munmap(base, 3*4096);
+    if (argc == 4) return timed(argv+1, &input) || fflush(stdout) || munmap(base, MAPPING);
 #else
     (void)argv;
 #endif
@@ -80,5 +93,5 @@ int main(int argc, char **argv) {
             if (output(&input)) return 4;
         }
     }
-    return fflush(stdout) || munmap(base, 3*4096);
+    return fflush(stdout) || munmap(base, MAPPING);
 }

@@ -80,14 +80,14 @@ def summarize(context, runs, model):
                 rejected_pairs=dict(rejected), observational_thread_time=fallback)
 
 
-def collect(root, cpu, disabled=False):
+def collect(root, cpu, disabled=False, diagnostic=False):
     env = qualify.environment(cpu)
     threads = env['topology/thread_siblings_list'].split(',')
     if len(threads) != 2 or str(cpu) not in threads:
         raise ValueError('expected one SMT sibling')
     sibling, = set(map(int, threads)) - {cpu}
     root.mkdir(mode=0o700)
-    manifest = probes.build(root, timed=True)
+    manifest = probes.build(root, timed=True, diagnostic=diagnostic)
     cases = manifest['cases']
     expected = [probes.reference(c['kind'], c['spec'], TRIPS) for c in cases]
     manifest.update(environment=env, sibling=sibling, forced_fallback=disabled,
@@ -96,6 +96,10 @@ def collect(root, cpu, disabled=False):
                     initial_state=[0x1020304050607081+2*k for k in range(9)],
                     source_register=probes.SOURCE, page_fill=0xa5, page_size=4096,
                     expected=[qualify.trial.digest(data) for data in expected])
+    if diagnostic:
+        manifest.update(page_fill='(i + (i >> 8)) & 255; bytes 128:160 = [15..0] twice',
+                        region_size=probes.interactions.SIZE,
+                        initial_region=qualify.trial.digest(probes.interactions.initial()))
     path = root/'manifest.json'
     path.write_text(json.dumps(manifest, indent=2)+'\n')
     exe = root/'probes'
@@ -123,7 +127,8 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--cpu', type=int, default=3)
     parser.add_argument('--no-perf', action='store_true')
+    parser.add_argument('--interactions', action='store_true')
     args = parser.parse_args()
-    result = collect(args.directory, args.cpu, args.no_perf)
+    result = collect(args.directory, args.cpu, args.no_perf, args.interactions)
     print('Observational only;', sum(c['sufficient_pairs'] for c in result['contexts']),
           'contexts met the pair minimum;', result['hashes'])

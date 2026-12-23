@@ -63,7 +63,8 @@ class Measurements(unittest.TestCase):
     def test_collection_contract(self):
         env = {'model name': qualify.TARGET, 'topology/thread_siblings_list': '3,15'}
 
-        def build(root, *, timed):
+        def build(root, *, timed, diagnostic):
+            self.assertFalse(diagnostic)
             self.assertTrue(timed)
             (root/'probes').write_bytes(b'image')
             return dict(hashes={'probes': qualify.trial.digest(b'image')},
