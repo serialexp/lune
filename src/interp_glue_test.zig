@@ -169,7 +169,9 @@ test "doc 87 phase 1: 1R0C return straight into caller numeric for (for_prep and
             var saw_1r0c = false;
             for (vm.trace.registry.cache.items) |t| {
                 if (t.code.glue) |gm| {
-                    if (gm.push_count == 0) saw_1r0c = true;
+                    if (gm.push_count != 0) continue;
+                    try testing.expect(gm.target_proto == gm.ancestorProto());
+                    if (gm.target_proto != t.code.anchor.proto) saw_1r0c = true;
                 }
             }
             try testing.expect(saw_1r0c);
@@ -1577,4 +1579,33 @@ test "doc 87 phase 5c: two exits that found the same glues in opposite orders do
         \\end)
         \\for _ = 1, 3 do local ok, a, b = pcall(co) print(ok, a, b) end
     , "true\tnil\tnil\nfalse\tcannot resume dead coroutine\tnil\nfalse\tcannot resume dead coroutine\tnil\n", .{ .hotloop = hotloop, .inspect = expectGlueChainsEnd });
+}
+
+test "doc 87: a comparison branch after a glue pop belongs to the caller" {
+    // The caller's comparison pc is outside sum's code. After the glue
+    // return and the __lt return there is no inline frame left, but the
+    // branch still belongs to outer, not to the recording's anchor sum.
+    try expectParity(
+        \\local mt = {}
+        \\mt.__lt = function(a, b) return a.v < b.v end
+        \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+        \\local function sum(n)
+        \\  local s = 0
+        \\  for i = 1, n do s = s + i end
+        \\  return s
+        \\end
+        \\local function outer(m)
+        \\  local t = 0
+        \\  for j = 1, m do
+        \\    t = t + sum(20)
+        \\    a.v = 1
+        \\    if a < b then t = t + 1 end
+        \\    if b < a then t = t + 100 end
+        \\  end
+        \\  return t
+        \\end
+        \\local r = 0
+        \\for k = 1, 3 do r = r + outer(40) end
+        \\print(r)
+    , null);
 }

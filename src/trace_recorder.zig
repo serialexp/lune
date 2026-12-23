@@ -3151,7 +3151,7 @@ pub const RecordingSession = struct {
                 const pc = fr.call_pc + 1;
                 // recReturn popped the handler. Its ret boundary cannot
                 // carry a successor pc belonging to the caller's branch.
-                const proto = if (self.inline_depth == 0) self.anchor.proto else self.frame_images[self.inline_depth - 1].proto.?;
+                const proto = self.frameProto();
                 const cb = bytecode.condBranchOf(proto.code[fr.call_pc], fr.call_pc).?;
                 std.debug.assert(cb.on_true == on_true);
                 try self.exitBoundary(proto, pc);
@@ -3629,6 +3629,14 @@ pub const RecordingSession = struct {
         self.frame_images[d] = frameImage(push, fr.call_pc, cp, closure, callee_base_off);
         self.inline_depth = d + 1;
         self.base_off = callee_base_off;
+    }
+
+    /// The proto of the innermost frame open now: an inlined callee's, else
+    /// the one a glue recording has returned to, else the anchor's.
+    fn frameProto(self: *const RecordingSession) *const Proto {
+        if (self.inline_depth != 0) return self.frame_images[self.inline_depth - 1].proto.?;
+        if (self.glue_pops_used != 0) return self.glue_avail_pops[self.glue_pops_used - 1].parent_proto;
+        return self.anchor.proto;
     }
 
     /// Doc 89 §6.18 D1: tier 0's push images of the frames open now,
@@ -6314,8 +6322,7 @@ pub const RecordingSession = struct {
         if (glue_pop_root != null and !glue_pop_carried) self.link_contract_refusals +|= 1;
         if (glue_pop_carried) {
             const root = glue_pop_root.?;
-            const ancestor_proto = self.glue_avail_pops[self.glue_pops_used - 1].parent_proto;
-            const gm = self.buildGlueMeta(ancestor_proto) orelse return self.abort(.cross_frame);
+            const gm = self.buildGlueMeta(self.frameProto()) orelse return self.abort(.cross_frame);
             self.link_target = target;
             self.link_root = root.id;
             self.link_kind = .glue_pop;
