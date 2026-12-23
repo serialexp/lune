@@ -1530,3 +1530,19 @@ test "F3 top: a valid consumer commits but never attaches, even after entry merg
     f.instrs[E_ADD].snap = 0;
     try testing.expectEqual(Verdict.multret_consumer, attach.classify(&c, E_ADD));
 }
+
+test "F3 top: a return span starts at A, not after a callee" {
+    for ([_]bytecode.OpCode{ .ret, .ret_close }) |op| {
+        var f: Fixture = .{};
+        f.init();
+        const c = committedCode(&f);
+        f.guest[3] = Instr.opABC(op, 3, bytecode.all_results, 0);
+        const rec = &f.snaps[1];
+        rec.top = 3;
+        try testing.expectEqual(@as(?attach.CommitRefusal, .multret_consumer), attach.commitEligible(&c, E_ADD));
+        rec.top = 4; // empty return
+        try testing.expect(attach.commitEligible(&c, E_ADD) == null);
+        try testing.expect(rec.hasMotion());
+        try testing.expectEqual(Verdict.multret_consumer, attach.classify(&c, E_ADD));
+    }
+}

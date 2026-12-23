@@ -3331,6 +3331,7 @@ fn checkTopProgram(comptime which: TopCase, source: [:0]const u8, expected: []co
                     const call = leaf.code[rec.resume_pc];
                     if (!bytecode.isMultretConsumer(call)) continue;
                     try testing.expect((rec.frames_len != 0) == (which == .framed));
+                    if (which == .framed) try testing.expect(exit_attach.classify(c, gi) == .multret_consumer);
                     const end = call.a + 1 + @as(u16, if (which == .wide) 8 else 2);
                     try testing.expect((end > rec.register_count) == (which == .wide));
                     const native = mode == .record_execute_native and nativegen.is_x64_linux;
@@ -3526,4 +3527,15 @@ test "F3 top: a glue burst resumes a consumer in the next helper" {
         \\end
         \\print(check, seen[1])
     , "21927\t1280\n", .{});
+}
+
+test "F3 top: a hot inlined consumer commits but cannot start a child" {
+    try checkTopProgram(.framed,
+        \\local function g(i) return i,i+1 end
+        \\local function outer(fn,i,mk) local v=fn(mk(i)) return v+1 end
+        \\local F,t,s={},{0},0
+        \\for i=1,400 do F[i]=(i<100 or i%2==0) and math.max or math.min end
+        \\for i=1,400 do t[1]=t[1]+1 s=s+outer(F[i],i,g) end
+        \\print(s,t[1])
+    , "80850\t400\n");
 }

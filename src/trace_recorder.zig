@@ -12587,6 +12587,26 @@ test "F3 top: a lazy guard sees the consumer boundary, not its next result span"
     const b = &s.snap_builder;
     try std.testing.expect(b.records.items.len == 1 and b.records.items[0].top == 4);
     try std.testing.expect(b.slots.items.len == 1 and b.slots.items[0].slot == 2 and b.slots.items[0].ref == old);
+    // The scratch reservation runs out before the wire encoding does.
+    s.multret_top = @intCast(s.reg_map.len);
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(s.exit_snap_pending);
+    s.multret_top = @intCast(s.reg_map.len + 1);
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(!s.exit_snap_pending);
+}
+
+test "F3 top: the largest slab end fits the map but not the biased encoding" {
+    const a = std.testing.allocator;
+    const live: [1024]u64 = @splat(~@as(u64, 0));
+    const root = Proto{ .code = &.{Instr.opABC(.call, 0, bytecode.all_results, 1)}, .name = "full", .num_registers = 65535, .maskable = true, .reg_live = .{ .words = live.len, .bits = &live } };
+    var s: RecordingSession = .{};
+    defer s.deinit(a);
+    try s.reset(a, .{ .proto = &root, .pc = 0, .proto_id = root.id }, root.num_registers);
+    s.options.committed_exits = true;
+    s.multret_top = 65534;
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(s.exit_snap_pending and s.exit_top == 65535);
     s.multret_top = 65535;
     try s.exitBoundary(&root, 1);
     try std.testing.expect(!s.exit_snap_pending);
