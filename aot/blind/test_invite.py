@@ -54,3 +54,29 @@ class InviteTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 invite.response(provider, io.BytesIO(json.dumps(event).encode()))
+
+    def test_private_revision(self):
+        data = b'original'
+        sha = invite.trial.digest(data)
+        row = {'callable_ns': 2, 'median_ns': dict.fromkeys(invite.trial.MODES, 1)}
+        info = {'entry_sha256': sha, 'seed': 987654321, 'disassembly': 'my code',
+                'scores': dict.fromkeys(invite.trial.ROUNDS, row)}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(invite.feedback.COHORT, {
+                'agy': ('own', 'entry.c', sha)}):
+            root = Path(tmp)
+            folder = root / 'own'
+            folder.mkdir()
+            (folder / 'entry.c').write_bytes(data)
+            for i in range(1, 6):
+                (folder / f'score-{i}.json').write_text(json.dumps(info))
+            prompt = invite.feedback.revision('agy', root)
+            self.assertIn('original', prompt)
+            self.assertIn('my code', prompt)
+            self.assertNotIn('987654321', prompt)
+            info['entry_sha256'] = 'other'
+            (folder / 'score-5.json').write_text(json.dumps(info))
+            with self.assertRaises(ValueError):
+                invite.feedback.revision('agy', root)
+            (folder / 'entry.c').write_bytes(b'other')
+            with self.assertRaisesRegex(ValueError, 'source'):
+                invite.feedback.revision('agy', root)

@@ -184,3 +184,6 @@ trial-codex:
 
 trial-test:
     python3 -B -m unittest discover -s aot/blind -v
+# One fresh request using only this provider's round-one evidence.
+trial-revise provider:
+    python3 -B aot/blind/invite.py --revise {{quote(provider)}}

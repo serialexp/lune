@@ -1,7 +1,7 @@
 # Operator notes — never send this directory to a researcher
 
 This is a manual trial. Each shortcut makes **one paid CLI request** using
-that provider's default model. No retries, scoring, feedback or synthesis.
+that provider's default model. No automated retries, scoring or synthesis.
 From the worktree root choose one: `just trial-claude`, `just trial-agy`,
 `just trial-grok` or `just trial-codex`. `just trial-test` uses mocked CLI
 responses and local compiler tests; it does not contact providers.
@@ -19,6 +19,18 @@ the two packet files too. Codex additionally masks Projects and its global
 instructions on this host. These are not hermetic model sandboxes. In
 particular, Antigravity still advertises tools and lacks a verified memory-off
 switch. Record any uncertainty, tool use or unexpected context separately.
+
+## Private revision
+
+`just trial-revise grok` (or `agy`, `claude`, `codex`) makes **one new request**
+using the same profile with the original packet plus only the selected
+provider's accepted round-one source, disassembly and timing summary. It does
+not resume a thread or pick the most recent run. [The cohort](feedback.py)
+pins the exact source hashes, including the second Codex entry. The five
+private score reports must match that source and agree on the disassembly.
+No seed, ranking, other submissions or operator notes are sent. This replays
+round two, not an automatic next round. As before, provider memory controls
+vary; inspect the resulting answer and provenance before scoring.
 
 ## Handoff
 

@@ -1,4 +1,4 @@
-"""One manual first-round request, using the v1 cohort's CLI profiles."""
+"""One manual request, using the v1 cohort's CLI profiles."""
 import argparse
 import json
 import os
@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 
+import feedback
 import trial
 
 SYSTEM = 'Solve the task in the supplied packet. Return your submission as text.'
@@ -17,7 +18,7 @@ DENY = [f'{action}(*)' for action in ('command', 'read_file', 'write_file',
                                       'read_url', 'execute_url', 'download_url', 'mcp')]
 
 
-def request(provider, work):
+def request(provider, work, extra=""):
     packet = trial.packet()
     if {k: trial.digest(v) for k, v in packet.items()} != {
         'TASK.md': '5c048175ee342feea2d8644cc3fbe5068a486f4240b9d074157b484f2cec7062',
@@ -25,6 +26,7 @@ def request(provider, work):
     }:
         raise ValueError('v1 packet changed; use a new cohort')
     prompt = 'TASK.md\n\n' + packet['TASK.md'].decode() + '\ncodec.h\n\n' + packet['codec.h'].decode()
+    prompt += extra
     if provider in ('agy', 'grok'):
         prompt = PREFIX + prompt
     env = {}
@@ -98,18 +100,19 @@ def response(provider, stream):
     return answer, model, session
 
 
-def invite(provider, root):
+def invite(provider, root, *, revise=False):
     root.mkdir(mode=0o700, exist_ok=True)
     if root.is_symlink() or root.stat().st_mode & 0o077:
         raise ValueError('private results directory required')
+    extra = feedback.revision(provider, root) if revise else ""
     run = Path(tempfile.mkdtemp(prefix=provider + '-', dir=root))
     print(run, flush=True)
     with tempfile.TemporaryDirectory(prefix='codec-', dir='/tmp') as tmp:
         work = Path(tmp)
-        prompt, args, overrides = request(provider, work)
+        prompt, args, overrides = request(provider, work, extra)
         (run / 'prompt.txt').write_text(prompt)
         version = subprocess.check_output([provider, '--version'], cwd=work, text=True).strip()
-        meta = {'provider': provider, 'version': version, 'utc': datetime.now(timezone.utc).isoformat(),
+        meta = {'round': 2 if revise else 1, 'provider': provider, 'version': version, 'utc': datetime.now(timezone.utc).isoformat(),
                 'argv': ['<prompt>' if arg == prompt else arg for arg in args],
                 'env_overrides': overrides, 'status': 'attempted', 'cwd': tmp}
         record = run / 'run.json'
@@ -129,4 +132,6 @@ def invite(provider, root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('provider', choices=PROVIDERS)
-    invite(parser.parse_args().provider, Path.home() / 'Projects/codec-trial-runs')
+    parser.add_argument('--revise', action='store_true', help='include only this entrant’s v1 baseline evidence')
+    args = parser.parse_args()
+    invite(args.provider, Path.home() / 'Projects/codec-trial-runs', revise=args.revise)
