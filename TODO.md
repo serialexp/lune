@@ -2,6 +2,15 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Avoid repeated motion checks on a committed exit (noted 2026-12-23)
+
+Doc 89 §12 Round 32: F3 adds 14 instructions a trip on `euler14-bit`'s
+299,966 committed exits, none with motion. Measure passing one decision
+(no motion, top only, frames with or without top) from receipt to resume
+instead of rereading the record in `heatsWhenCommitted` and the VM. Keep
+physical closure staging distinct from publishing a pending top, and check
+both the loop lane and the ordinary entry path.
+
 ## Pass a trace run's result by pointer (noted 2026-12-23)
 
 `enterSelectedTrace` (interp.zig) gets an `ExecResult` by value from

@@ -13,7 +13,9 @@ DOC 89 PHASE 9 F1 LANDED (2026-12-22). Interpolation now loads and pins the actu
   GATES: just test; just hashgate 222/222 each on ReleaseFast and Debug; zig build wasm + viz pnpm test 130/130 and pnpm build. Region publication deletion now fails the nested-callee witness (7/7 F1 mutations caught).
   F4A BOARD (2026-12-23, board-r58 on 6081c40c): geomean -1.026% vs r52, every row worse than +0.5% explained in doc 89 §12 Round 31.
   F4B WORKED OUT, NOT BUILT (2026-12-23): doc 89 §6.19 "F4b, worked out" (one `returnWiring` function for every push, `meta_keys` removed, tests, budget). No open design question.
-  NEXT: @kind-weasel sequences the implementation review of F3, then @gentle-magpie runs the board against 6081c40c on the reviewed F3 code (explain rows worse than +0.5%); then F4b (@amber-badger), then F2 (glue).
+  F3 REVIEWED (2026-12-23, §12 Round 32): d493276d + e49ec29b + 38aed331. Seven return routes caught by publication mutations. Also fixed glue comparison after a pop (9e9bf9be) and stale patched dispatch (4ccad568). just test, hashgate 225/225 on both builds, viz 130/130 and build passed.
+  F3 BOARD: .zig-cache/f3-board/{board-f3.tsv,mahina-f3} on 38aed331, −0.121% over 74 common rows vs board-r58. euler14-bit +14 instructions per committed trip; co_many did not reproduce. handler_branches 1,343,403,789 instructions. Baseline handed to @amber-badger.
+  NEXT: F4b (@amber-badger), then F2 (glue).
 
 DOC 89 PHASE 9 DESIGN HISTORY (2026-12-21). See docs/design/89-committed-exits.md §6.18 and §12 Round 29.
   COMMITS: 0c1aace (first draft of §6.18), ca9dc3e (first revision), 6ab648f (second revision, the current state).
