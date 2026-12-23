@@ -1444,21 +1444,53 @@ test "doc 89 §6.19 E5: a merged exit in inlined frames attaches at its framed b
     try testing.expectEqual(@as(?u32, 1), attach.resumePc(&own, E_BOUNDS));
 }
 
+test "doc 89 §6.19 F4b: an exit in protected and metamethod frames attaches" {
+    const Kind = enum { pcall, xpcall, value_op, second, back_edge_compare };
+    for (std.enums.values(Kind)) |k| {
+        var x: Framed = .{};
+        x.init();
+        switch (k) {
+            .pcall => x.frames[0].protect = .pcall,
+            .xpcall => x.frames[1].protect = .xpcall,
+            // The caller of a metamethod's frame is in flight at the pending
+            // instruction, not one past it.
+            .value_op => {
+                x.frames[0].cont = .finish_op;
+                x.frames[0].caller_pc = 3;
+            },
+            .second => {
+                x.f.guest[4].op = .set_index2;
+                x.frames[0].cont = .finish_op;
+                x.frames[0].phase = 1;
+            },
+            // The pending instruction is itself what closes the loop, and
+            // nothing after it does.
+            .back_edge_compare => {
+                x.f.guest[7] = Instr.opAx(.jlt, 0, -7);
+                x.frames[0].cont = .finish_op;
+                x.frames[0].caller_pc = 7;
+            },
+        }
+        errdefer std.debug.print("kind: {s}\n", .{@tagName(k)});
+        try testing.expectEqual(Verdict.attachable, try x.verdictOf());
+        const c = x.code();
+        try testing.expectEqual(@as(?u32, 1), attach.resumePc(&c, E_BOUNDS));
+        // F3: the same exit at a multret consumer restores its record and
+        // its top, and starts no child, whatever the frames.
+        x.leaf_code[1] = Instr.opABC(.call, 1, bytecode.all_results, 1);
+        try testing.expectEqual(Verdict.multret_consumer, try x.verdictOf());
+        x.f.instrs[E_BOUNDS].snap = 3;
+        x.f.snaps[2].top = 4;
+        try testing.expectEqual(Verdict.multret_consumer, try x.verdictOf());
+    }
+}
+
 test "doc 89 §6.19 E5: what refuses an exit in inlined frames" {
-    const Break = enum { protect, cont, no_proto, own_effect, store_operand, header, multret, copy, loop_done, no_back_edge, inline_effects, no_provenance };
+    const Break = enum { no_proto, own_effect, store_operand, header, multret, copy, loop_done, no_back_edge, ret_close, inline_effects, no_provenance };
     for (std.enums.values(Break)) |b| {
         var x: Framed = .{};
         x.init();
         const want: Verdict = switch (b) {
-            // F4b's frames.
-            .protect => w: {
-                x.frames[0].protect = .pcall;
-                break :w .inlined;
-            },
-            .cont => w: {
-                x.frames[1].cont = .finish_op;
-                break :w .inlined;
-            },
             .no_proto => w: {
                 x.frames[0].proto = null;
                 break :w .inlined;
@@ -1494,6 +1526,14 @@ test "doc 89 §6.19 E5: what refuses an exit in inlined frames" {
             // The loop is left before the outermost call returns to it.
             .no_back_edge => w: {
                 x.frames[0].caller_pc = 8;
+                break :w .no_back_edge;
+            },
+            // A `__close` handler of the root's own return: the frame returns
+            // once it is done.
+            .ret_close => w: {
+                x.f.guest[5] = Instr.opAB(.ret_close, 0, 1);
+                x.frames[0].cont = .finish_op;
+                x.frames[0].caller_pc = 5;
                 break :w .no_back_edge;
             },
             .inline_effects => {

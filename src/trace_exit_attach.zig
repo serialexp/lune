@@ -647,15 +647,15 @@ fn attachMergedFramed(code: *const TraceCode, idx: usize, si: trace_ir.SnapIdx, 
 /// one.) A role that belongs to a loop's own test stays refused, as does a
 /// header `P`: a loop root of the leaf proto runs in its own frame, whose
 /// base is not this one's.
-///
-/// Doc 89 F4a: every frame must be a plain call's. F4b adds the others.
+/// The scan starts at the outermost pending instruction: the one after a
+/// call, or the instruction itself that a metamethod's frame finishes, whose
+/// edges it follows (a compare-and-branch that closes the loop reaches it; a
+/// `ret_close` reaches nothing).
 fn attachFramed(code: *const TraceCode, role: trace_types.GuardRole, rec: trace_snapshot.Snapshot, ctx: Ctx) Resolved {
     if (role == .loop_test_copy) return .{ .refused = .loop_test_copy };
     if (role == .loop_done) return .{ .refused = .loop_done };
     const frames = code.exit_frames[rec.frames_begin..][0..rec.frames_len];
-    for (frames) |f| {
-        if (f.protect != .none or f.cont != .none or f.proto == null) return .{ .refused = .inlined };
-    }
+    for (frames) |f| if (f.proto == null) return .{ .refused = .inlined };
     const leaf = frames[frames.len - 1].proto.?;
     // A trace's window is a `u16` (`Recorder.anchor_num_registers`).
     if (@as(u32, frames[frames.len - 1].base_off) + leaf.num_registers > std.math.maxInt(u16)) return .{ .refused = .inlined };

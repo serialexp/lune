@@ -22,8 +22,8 @@ fn executes(mode: TraceMode) bool {
 
 /// What a run is expected to leave at its framed anchors.
 const Want = struct {
-    /// Framed anchors interned.
-    anchors: usize = 1,
+    /// Framed anchors interned; null where the tiers' orders differ.
+    anchors: ?usize = 1,
     /// Framed traces in the cache, at least.
     children: usize = 1,
     /// The most frames any of them starts in.
@@ -85,7 +85,7 @@ fn checkFramed(vm: *Vm, mode: TraceMode, want: Want) !void {
     errdefer std.debug.print("framed ({s}): anchors={d} children={d} depth={d} siblings={d} attached={d} restores={d} refusals={d} giveups={d}\n", .{
         @tagName(mode), ts.frame_anchors.map.count(), children, depth, siblings, attached, ts.frame_restore_exits, ts.framed_refusals, ts.exit_side_giveups,
     });
-    try testing.expectEqual(want.anchors, ts.frame_anchors.map.count());
+    if (want.anchors) |n| try testing.expectEqual(n, ts.frame_anchors.map.count());
     try testing.expect(children >= want.children);
     try testing.expectEqual(want.depth, depth);
     try testing.expect(siblings >= want.siblings);
@@ -735,4 +735,992 @@ test "doc 89 F4a: a framed child whose seeds no longer fit the stack is not a re
         , &sink, false, mode, .{ .inspect = Inspect.run });
         try testing.expectEqualStrings("5050\n", sink.buffered());
     }
+}
+
+// ---------------------------------------------------------------------------
+// F4b: the same exits, inside protected calls and metamethod handlers.
+// ---------------------------------------------------------------------------
+
+const bytecode = @import("bytecode.zig");
+const FrameRecord = @import("trace_snapshot.zig").FrameRecord;
+const OpCode = bytecode.OpCode;
+
+/// An inlined frame a child is expected to start in.
+const EntryFrame = union(enum) {
+    pcall,
+    xpcall,
+    /// A metamethod's frame, called for this instruction.
+    meta: OpCode,
+    /// The second handler of a fused `t[i][j]` (tier 0's phase 1).
+    second: OpCode,
+};
+
+fn entryFrameIs(want: EntryFrame, caller: *const bytecode.Proto, f: FrameRecord) bool {
+    return switch (want) {
+        .pcall => f.protect == .pcall and f.cont == .none,
+        .xpcall => f.protect == .xpcall and f.cont == .none,
+        .meta => |op| f.cont == .finish_op and f.phase == 0 and caller.code[f.caller_pc].op == op,
+        .second => |op| f.cont == .finish_op and f.phase == 1 and caller.code[f.caller_pc].op == op,
+    };
+}
+
+/// Some framed trace starts in a frame `want` describes.
+fn expectEntryFrame(vm: *Vm, want: EntryFrame) !void {
+    for (vm.trace.registry.cache.items) |t| {
+        var caller = t.code.anchor.proto;
+        for (t.code.entry_frames.items()) |f| {
+            if (entryFrameIs(want, caller, f)) return;
+            caller = f.proto.?;
+        }
+    }
+    std.debug.print("no child starts in {any}\n", .{want});
+    return error.TestNoSuchEntryFrame;
+}
+
+/// A program whose exits leave inside protected or metamethod frames.
+const Handler = struct {
+    name: []const u8,
+    /// The frames its children start in, each in at least one of them.
+    entry: []const EntryFrame,
+    want: Want = .{},
+    /// The children allocate before they change anything. Under GC stress a
+    /// collection is always due there, so they refuse every entry, and only
+    /// the output is checked.
+    allocates: bool = false,
+    source: [:0]const u8,
+    expected: []const u8,
+};
+
+fn expectHandlers(comptime cases: []const Handler) !void {
+    // Every program runs, so one failure does not hide the next one's.
+    var failed: ?anyerror = null;
+    inline for (cases) |c| {
+        const Inspect = struct {
+            fn run(vm: *Vm, mode: TraceMode) !void {
+                if (!executes(mode) or (c.allocates and vm.heap.gc_stress)) return;
+                try checkFramed(vm, mode, c.want);
+                for (c.entry) |e| try expectEntryFrame(vm, e);
+            }
+        };
+        expectProgramTuned(c.source, c.expected, .{ .inspect = Inspect.run }) catch |e| {
+            std.debug.print("program {s}: {s}\n", .{ c.name, @errorName(e) });
+            failed = failed orelse e;
+        };
+    }
+    if (failed) |e| return e;
+}
+
+test "doc 89 F4b: an exit in a protected callee binds a child there, whatever the caller keeps" {
+    try expectHandlers(&.{
+        .{
+            .name = "pcall0",
+            .entry = &.{ .pcall },
+            .source =
+            \\local t, o = { 1, 2, 3, 4 }, { n = 0 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then o.n = o.n + 1 else o.n = o.n + i end end
+            \\for i = 1, 3000 do pcall(f, i) end
+            \\print(o.n)
+            ,
+            .expected = "2252250\n",
+        },
+        .{
+            .name = "pcall1",
+            .entry = &.{ .pcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+            \\local s = 0
+            \\for i = 1, 3000 do local ok = pcall(f, i); if ok then s = s + 1 end end
+            \\print(s)
+            ,
+            .expected = "3000\n",
+        },
+        .{
+            .name = "pcall2",
+            .entry = &.{ .pcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+            \\local s = 0
+            \\for i = 1, 3000 do local ok, v = pcall(f, i); s = s + v end
+            \\print(s)
+            ,
+            .expected = "4501500\n",
+        },
+        .{
+            .name = "pcallall",
+            .entry = &.{ .pcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+            \\local function g(ok, v, w) if w then return 0 end return v end
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + g(pcall(f, i)) end
+            \\print(s)
+            ,
+            .expected = "4501500\n",
+        },
+        .{
+            .name = "xpcall0",
+            .entry = &.{ .xpcall },
+            .source =
+            \\local t, o = { 1, 2, 3, 4 }, { n = 0 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then o.n = o.n + 1 else o.n = o.n + i end end
+            \\local function h(e) return e end
+            \\for i = 1, 3000 do xpcall(f, h, i) end
+            \\print(o.n)
+            ,
+            .expected = "2252250\n",
+        },
+        .{
+            .name = "xpcall1",
+            .entry = &.{ .xpcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+            \\local function h(e) return e end
+            \\local s = 0
+            \\for i = 1, 3000 do local ok = xpcall(f, h, i); if ok then s = s + 1 end end
+            \\print(s)
+            ,
+            .expected = "3000\n",
+        },
+        .{
+            .name = "xpcall2",
+            .entry = &.{ .xpcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+            \\local function h(e) return e end
+            \\local s = 0
+            \\for i = 1, 3000 do local ok, v = xpcall(f, h, i); s = s + v end
+            \\print(s)
+            ,
+            .expected = "4501500\n",
+        },
+        .{
+            .name = "xpcallall",
+            .entry = &.{ .xpcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1, 2 end return 5, i end
+            \\local function h(e) return e end
+            \\local function g(ok, a, b, c) return a + b * 2 + (c or 7) end
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + g(xpcall(f, h, i)) end
+            \\print(s)
+            ,
+            .expected = "6776250\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an error raised past a framed exit reaches the protected call's caller" {
+    try expectHandlers(&.{
+        .{
+            .name = "pcallerr",
+            .entry = &.{ .pcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then if i % 500 == 3 then error('e' .. i, 0) end return i + 1 end return i - 1 end
+            \\local s, m = 0, ''
+            \\for i = 1, 3000 do local ok, v = pcall(f, i); if ok then s = s + v else m = m .. v end end
+            \\print(s, m)
+            ,
+            .expected = "4493976\te3e503e1003e1503e2003e2503\n",
+        },
+        .{
+            .name = "xpcallerr",
+            .entry = &.{ .xpcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then if i % 500 == 3 then error('e' .. i, 0) end return i + 1 end return i - 1 end
+            \\local function h(e) return e .. '!' end
+            \\local s, m = 0, ''
+            \\for i = 1, 3000 do local ok, v = xpcall(f, h, i); if ok then s = s + v else m = m .. v end end
+            \\print(s, m)
+            ,
+            .expected = "4493976\te3!e503!e1003!e1503!e2003!e2503!\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an exit in an index handler binds a child there" {
+    try expectHandlers(&.{
+        .{
+            .name = "index",
+            .entry = &.{ .{ .meta = .get_index } },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local o = setmetatable({}, { __index = function(_, k) if t[k % 4 + 1] > 2 then return k + 1 end return k - 1 end })
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + o[i] end
+            \\print(s)
+            ,
+            .expected = "4501500\n",
+        },
+        .{
+            .name = "field",
+            .entry = &.{ .{ .meta = .get_field } },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local n = { i = 0 }
+            \\local o = setmetatable({}, { __index = function(_, k) if t[n.i % 4 + 1] > 2 then return 3 end return 5 end })
+            \\local s = 0
+            \\for i = 1, 3000 do n.i = i; s = s * 2 % 1009 + o.x end
+            \\print(s)
+            ,
+            .expected = "261\n",
+        },
+        .{
+            .name = "newindex",
+            .entry = &.{ .{ .meta = .set_index } },
+            .source =
+            \\local t, d = { 1, 2, 3, 4 }, { n = 0 }
+            \\local o = setmetatable({}, { __newindex = function(_, k, v) if t[v % 4 + 1] > 2 then d.n = d.n + v else d.n = d.n - k end end })
+            \\for i = 1, 3000 do o[i] = i + 1 end
+            \\print(d.n)
+            ,
+            .expected = "-1500\n",
+        },
+        .{
+            .name = "newfield",
+            .entry = &.{ .{ .meta = .set_field } },
+            .source =
+            \\local t, d = { 1, 2, 3, 4 }, { n = 0 }
+            \\local o = setmetatable({}, { __newindex = function(_, k, v) if t[v % 4 + 1] > 2 then d.n = d.n + v else d.n = d.n - 1 end end })
+            \\for i = 1, 3000 do o.x = i end
+            \\print(d.n)
+            ,
+            .expected = "2249250\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an exit in either handler of a fused double index binds a child there" {
+    try expectHandlers(&.{
+        .{
+            .name = "get2a",
+            .entry = &.{ .{ .meta = .get_index2 } },
+            .source =
+            \\local r = { { 1, 2, 3 }, { 40, 50, 60 } }
+            \\local o = setmetatable({}, { __index = function(_, k) if k % 2 == 0 then return r[1] end return r[2] end })
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + o[i][1 + i % 3] end
+            \\print(s)
+            ,
+            .expected = "78000\n",
+        },
+        .{
+            .name = "get2b",
+            .entry = &.{ .{ .second = .get_index2 } },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local o = { setmetatable({}, { __index = function(_, k) if t[k % 4 + 1] > 2 then return k + 1 end return k - 1 end }) }
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + o[1][i] end
+            \\print(s)
+            ,
+            .expected = "4501500\n",
+        },
+        .{
+            .name = "get2ab",
+            .entry = &.{ .{ .meta = .get_index2 }, .{ .second = .get_index2 } },
+            .want = .{ .anchors = 2, .children = 2 },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local row = setmetatable({}, { __index = function(_, k) if t[k % 4 + 1] > 2 then return k + 1 end return k - 1 end })
+            \\local o = setmetatable({}, { __index = function(_, k) if k % 3 == 0 then return row end return row end })
+            \\local s = 0
+            \\for i = 1, 6000 do s = s + o[i][i] end
+            \\print(s)
+            ,
+            .expected = "18003000\n",
+        },
+        .{
+            .name = "set2a",
+            .entry = &.{ .{ .meta = .set_index2 } },
+            .want = .{ .anchors = null, .children = 2 },
+            .source =
+            \\local r = { { 0, 0, 0 }, { 0, 0, 0 } }
+            \\local o = setmetatable({}, { __index = function(_, k) if k % 2 == 0 then return r[1] end return r[2] end })
+            \\for i = 1, 3000 do o[i][1 + i % 3] = i end
+            \\print(r[1][1], r[1][2], r[1][3], r[2][1], r[2][2], r[2][3])
+            ,
+            .expected = "3000\t2998\t2996\t2997\t2995\t2999\n",
+        },
+        .{
+            .name = "set2b",
+            .entry = &.{ .{ .second = .set_index2 } },
+            .source =
+            \\local t, d = { 1, 2, 3, 4 }, { n = 0 }
+            \\local o = { setmetatable({}, { __newindex = function(_, k, v) if t[v % 4 + 1] > 2 then d.n = d.n + v else d.n = d.n - k end end }) }
+            \\for i = 1, 3000 do o[1][i] = i + 1 end
+            \\print(d.n)
+            ,
+            .expected = "-1500\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an exit in a comparison's handler stores its answer" {
+    try expectHandlers(&.{
+        .{
+            .name = "ltval",
+            .entry = &.{ .{ .meta = .lt } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\mt.__le = function(a, b) if a.v % 2 == 0 then return a.v <= b.v end return b.v >= a.v + 1 end
+            \\mt.__eq = function(a, b) if a.v % 2 == 0 then return a.v == b.v end return a.v == b.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; local x = a < b; if x then s = s + 1 end end
+            \\print(s)
+            ,
+            .expected = "1001\n",
+        },
+        .{
+            .name = "eqval",
+            .entry = &.{ .{ .meta = .eq } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\mt.__le = function(a, b) if a.v % 2 == 0 then return a.v <= b.v end return b.v >= a.v + 1 end
+            \\mt.__eq = function(a, b) if a.v % 2 == 0 then return a.v == b.v end return a.v == b.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; local x = a == b; local y = x; if y then s = s + 1 end end
+            \\print(s)
+            ,
+            .expected = "666\n",
+        },
+        .{
+            .name = "neval",
+            .entry = &.{ .{ .meta = .ne } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\mt.__le = function(a, b) if a.v % 2 == 0 then return a.v <= b.v end return b.v >= a.v + 1 end
+            \\mt.__eq = function(a, b) if a.v % 2 == 0 then return a.v == b.v end return a.v == b.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; local x = a ~= b; local y = x; if y then s = s + 1 end end
+            \\print(s)
+            ,
+            .expected = "2334\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an exit in a comparison's handler takes the caller's branch" {
+    try expectHandlers(&.{
+        .{
+            .name = "ltbr",
+            .entry = &.{ .{ .meta = .jlt } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\mt.__le = function(a, b) if a.v % 2 == 0 then return a.v <= b.v end return b.v >= a.v + 1 end
+            \\mt.__eq = function(a, b) if a.v % 2 == 0 then return a.v == b.v end return a.v == b.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; if a < b then s = s + i end end
+            \\print(s)
+            ,
+            .expected = "1502499\n",
+        },
+        .{
+            .name = "lebr",
+            .entry = &.{ .{ .meta = .jle } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\mt.__le = function(a, b) if a.v % 2 == 0 then return a.v <= b.v end return b.v >= a.v + 1 end
+            \\mt.__eq = function(a, b) if a.v % 2 == 0 then return a.v == b.v end return a.v == b.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; if not (a <= b) then s = s + i end end
+            \\print(s)
+            ,
+            .expected = "1998666\n",
+        },
+        .{
+            .name = "gtbr",
+            .entry = &.{ .{ .meta = .jgt } },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if b.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; if a > b then s = s + i end end
+            \\print(s)
+            ,
+            .expected = "1499499\n",
+        },
+        .{
+            .name = "eqbr",
+            .entry = &.{ .{ .meta = .jeq } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\mt.__le = function(a, b) if a.v % 2 == 0 then return a.v <= b.v end return b.v >= a.v + 1 end
+            \\mt.__eq = function(a, b) if a.v % 2 == 0 then return a.v == b.v end return a.v == b.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; if a == b then s = s + i end end
+            \\print(s)
+            ,
+            .expected = "998001\n",
+        },
+        .{
+            .name = "nebr",
+            .entry = &.{ .{ .meta = .jeq } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v + 1 end
+            \\mt.__le = function(a, b) if a.v % 2 == 0 then return a.v <= b.v end return b.v >= a.v + 1 end
+            \\mt.__eq = function(a, b) if a.v % 2 == 0 then return a.v == b.v end return a.v == b.v + 1 end
+            \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do a.v = i % 9; if a ~= b then s = s + i end end
+            \\print(s)
+            ,
+            .expected = "3503499\n",
+        },
+        .{
+            .name = "backedge",
+            .entry = &.{ .{ .meta = .jlt } },
+            .source =
+            \\local mt = {}
+            \\mt.__lt = function(a, b) if a.v % 2 == 0 then return a.v < b.v end return b.v > a.v end
+            \\local a, b = setmetatable({ v = 0 }, mt), setmetatable({ v = 3000 }, mt)
+            \\local n = 0
+            \\repeat b.v = b.v - 1; n = n + 1 until b < a
+            \\print(n, a.v, b.v)
+            ,
+            .expected = "3001\t0\t-1\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an exit in an operator's handler binds a child there" {
+    try expectHandlers(&.{
+        .{
+            .name = "add",
+            .entry = &.{ .{ .meta = .add } },
+            .source =
+            \\local mt = {}
+            \\mt.__add = function(a, b) if b % 2 == 0 then return a.v + b end return a.v - b end
+            \\local o = setmetatable({ v = 7 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do s = s * 3 % 1009 + (o + i) end
+            \\print(s)
+            ,
+            .expected = "3617\n",
+        },
+        .{
+            .name = "addk",
+            .entry = &.{ .{ .meta = .mul_rk } },
+            .source =
+            \\local mt, n = {}, { i = 0 }
+            \\mt.__mul = function(a, b) if n.i % 2 == 0 then return a.v + b end return a.v - b end
+            \\local o = setmetatable({ v = 7 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do n.i = i; s = s * 3 % 1009 + (o * 5) end
+            \\print(s)
+            ,
+            .expected = "234\n",
+        },
+        .{
+            .name = "unm",
+            .entry = &.{ .{ .meta = .neg } },
+            .source =
+            \\local mt = {}
+            \\mt.__unm = function(a) if a.v % 2 == 0 then return a.v end return 3 end
+            \\local o = setmetatable({ v = 7 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do o.v = i; s = s * 3 % 1009 + -o end
+            \\print(s)
+            ,
+            .expected = "3555\n",
+        },
+        .{
+            .name = "len",
+            .entry = &.{ .{ .meta = .len } },
+            .source =
+            \\local mt = {}
+            \\mt.__len = function(a) if a.v % 2 == 0 then return a.v end return 5 end
+            \\local o = setmetatable({ v = 7 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do o.v = i; s = s * 3 % 1009 + #o end
+            \\print(s)
+            ,
+            .expected = "3633\n",
+        },
+        .{
+            .name = "bnot",
+            .entry = &.{ .{ .meta = .bnot } },
+            .source =
+            \\local mt = {}
+            \\mt.__bnot = function(a) if a.v % 2 == 0 then return a.v end return 6 end
+            \\local o = setmetatable({ v = 7 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do o.v = i; s = s * 3 % 1009 + ~o end
+            \\print(s)
+            ,
+            .expected = "3672\n",
+        },
+        .{
+            .name = "concat",
+            .entry = &.{ .{ .meta = .concat } },
+            .source =
+            \\local mt = {}
+            \\mt.__concat = function(a, b) if a.v % 2 == 0 then return 'xy' end return 'z' end
+            \\local o = setmetatable({ v = 7 }, mt)
+            \\local s = 0
+            \\for i = 1, 3000 do o.v = i; s = s * 3 % 1009 + #(o .. 'k') end
+            \\print(s)
+            ,
+            .expected = "65\n",
+        },
+        .{
+            .name = "tostr",
+            .entry = &.{ .{ .meta = .tostr } },
+            .allocates = true,
+            .source =
+            \\local o = setmetatable({ k = 0 }, { __tostring = function(o) if o.k % 2 == 0 then return 'a' end return 'bb' end })
+            \\local s = 0
+            \\for i = 1, 3000 do o.k = i; s = s * 3 % 1009 + #`x{o}` end
+            \\print(s)
+            ,
+            .expected = "143\n",
+        },
+        .{
+            .name = "tostrnum",
+            .entry = &.{ .{ .meta = .tostr } },
+            .allocates = true,
+            .source =
+            \\local o = setmetatable({ k = 0 }, { __tostring = function(o) if o.k % 2 == 0 then return 'a' end return 1234 + o.k end })
+            \\local s = 0
+            \\for i = 1, 3000 do o.k = i; s = s * 3 % 1009 + #`x{o}` end
+            \\print(s)
+            ,
+            .expected = "221\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an exit in a __close handler runs the closes below it" {
+    try expectHandlers(&.{
+        .{
+            .name = "close",
+            .entry = &.{ .{ .meta = .close } },
+            .source =
+            \\local t, o = { 1, 2, 3, 4 }, { n = 0 }
+            \\local c = setmetatable({ k = 0 }, { __close = function(v) if t[v.k % 4 + 1] > 2 then o.n = o.n * 3 % 1009 else o.n = o.n + v.k end end })
+            \\for i = 1, 3000 do c.k = i; do local x <close> = c end end
+            \\print(o.n)
+            ,
+            .expected = "3350\n",
+        },
+        .{
+            .name = "close2",
+            .entry = &.{ .{ .meta = .close } },
+            .want = .{ .anchors = 2, .children = 2 },
+            .source =
+            \\local t, o = { 1, 2, 3, 4 }, { n = 0 }
+            \\local mt = { __close = function(v) if t[v.k % 4 + 1] > 2 then o.n = o.n * 3 % 1009 else o.n = o.n + v.k end end }
+            \\local c, d = setmetatable({ k = 0 }, mt), setmetatable({ k = 0 }, mt)
+            \\for i = 1, 6000 do c.k = i; d.k = i // 3; do local x <close> = c; local y <close> = d end end
+            \\print(o.n)
+            ,
+            .expected = "8065\n",
+        },
+        .{
+            .name = "closeret",
+            .entry = &.{ .{ .meta = .ret_close } },
+            .want = .{ .depth = 2 },
+            .source =
+            \\local t, o = { 1, 2, 3, 4 }, { n = 0 }
+            \\local mt = { __close = function(v) if t[v.k % 4 + 1] > 2 then o.n = o.n * 3 % 1009 else o.n = o.n + v.k end end }
+            \\local c = setmetatable({ k = 0 }, mt)
+            \\local function g(i) local x <close> = c; return i * 2, 1 end
+            \\local s = 0
+            \\for i = 1, 3000 do c.k = i; local a, b = g(i); s = s + a + b end
+            \\print(s, o.n)
+            ,
+            .expected = "9006000\t3350\n",
+        },
+        .{
+            .name = "closeerr",
+            .entry = &.{ .pcall, .{ .meta = .ret_close } },
+            .want = .{ .anchors = null, .depth = 2 },
+            .source =
+            \\local t, o = { 1, 2, 3, 4 }, { n = 0 }
+            \\local mt = { __close = function(v, e) if e then o.n = o.n + 1000 end if t[v.k % 4 + 1] > 2 then o.n = o.n * 3 % 1009 else o.n = o.n + v.k end end }
+            \\local c = setmetatable({ k = 0 }, mt)
+            \\local function g(i) local x <close> = c; if i % 700 == 5 then error('z', 0) end return i end
+            \\local s = 0
+            \\for i = 1, 3000 do c.k = i; local ok, a = pcall(g, i); if ok then s = s + a end end
+            \\print(s, o.n)
+            ,
+            .expected = "4494475\t3033\n",
+        },
+    });
+}
+
+test "doc 89 F4b: an exit on the type of a handler's result resumes at its ret" {
+    try expectHandlers(&.{
+        .{
+            .name = "atret",
+            .entry = &.{ .{ .meta = .get_index } },
+            .source =
+            \\local u = { 1, 2.5 }
+            \\local o = setmetatable({}, { __index = function(_, k) return u[k % 2 + 1] end })
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + o[i] end
+            \\print(s)
+            ,
+            .expected = "5250\n",
+        },
+    });
+}
+
+test "doc 89 F4b: frames of three kinds nest" {
+    try expectHandlers(&.{
+        .{
+            .name = "mix",
+            .entry = &.{ .pcall, .{ .meta = .get_index }, .{ .meta = .add } },
+            .want = .{ .depth = 3 },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local add = { __add = function(a, b) if t[b.k % 4 + 1] > 2 then return a.k + b.k end return a.k - b.k end }
+            \\local p, q = setmetatable({ k = 9 }, add), setmetatable({ k = 1 }, add)
+            \\local o = setmetatable({}, { __index = function(_, k) q.k = k; return p + q end })
+            \\local function f(i) return o[i] * 2 end
+            \\local s = 0
+            \\for i = 1, 3000 do local ok, v = pcall(f, i); s = s + v end
+            \\print(s)
+            ,
+            .expected = "54000\n",
+        },
+        .{
+            .name = "pcallget2",
+            .entry = &.{ .pcall, .{ .meta = .get_index2 } },
+            .want = .{ .depth = 2 },
+            .source =
+            \\local r = { { 1, 2, 3 }, { 40, 50, 60 } }
+            \\local o = setmetatable({}, { __index = function(_, k) if k % 2 == 0 then return r[1] end return r[2] end })
+            \\local function f(i) return o[i][1 + i % 3] end
+            \\local s = 0
+            \\for i = 1, 3000 do local ok, v = pcall(f, i); s = s + v end
+            \\print(s)
+            ,
+            .expected = "78000\n",
+        },
+    });
+}
+
+test "doc 89 F4b: framed children in a coroutine" {
+    try expectHandlers(&.{
+        .{
+            .name = "co",
+            .entry = &.{ .pcall, .{ .meta = .get_index } },
+            .want = .{ .anchors = 2, .children = 2 },
+            .source =
+            \\local co = coroutine.wrap(function()
+            \\local t = { 1, 2, 3, 4 }
+            \\local o = setmetatable({}, { __index = function(_, k) if t[k % 4 + 1] > 2 then return k + 1 end return k - 1 end })
+            \\local function f(i) if t[i % 4 + 1] > 1 then return i end return 7 end
+            \\local s = 0
+            \\for i = 1, 4000 do local ok, v = pcall(f, i); s = s + o[i] + v; if i % 1000 == 0 then coroutine.yield(s) end end
+            \\return -s end)
+            \\print(co(), co(), co(), co(), co())
+            ,
+            .expected = "877250\t3504500\t7881750\t14009000\t-14009000\n",
+        },
+    });
+}
+
+test "doc 89 F4b: a protected callee's many results reach an outer consumer" {
+    try expectHandlers(&.{
+        .{
+            .name = "multi_top",
+            .entry = &.{ .pcall },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1 end return 5, i end
+            \\local function g(ok, a, b) return a + b * 2 end
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + g(pcall(f, i)) end
+            \\print(s)
+            ,
+            .expected = "6762750\n",
+        },
+        .{
+            .name = "multi_nested",
+            .entry = &.{ .pcall },
+            .want = .{ .depth = 2 },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1 end return 5, i end
+            \\local function w(i) return pcall(f, i) end
+            \\local function g(ok, a, ok2, b, c) return a + b * 2 + c end
+            \\local s = 0
+            \\for i = 1, 3000 do local a, b, c, d = pcall(w, i); s = s + c + d * 2 end
+            \\print(s)
+            ,
+            .expected = "6762750\n",
+        },
+        .{
+            .name = "pcallret",
+            .entry = &.{ .pcall },
+            .want = .{ .depth = 2 },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1 end return 5, i end
+            \\local function w(i) return pcall(f, i) end
+            \\local s = 0
+            \\for i = 1, 3000 do local ok, a, b = w(i); s = s + a + b * 2 end
+            \\print(s)
+            ,
+            .expected = "6762750\n",
+        },
+        .{
+            .name = "multi_meta",
+            .entry = &.{ .{ .meta = .get_index } },
+            .want = .{ .depth = 2 },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local o = setmetatable({}, { __index = function(_, k) if t[k % 4 + 1] > 2 then return k end return 3 end })
+            \\local function two(i) return o[i], i end
+            \\local function g(a, b) return a * 2 + b end
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + g(two(i)) end
+            \\print(s)
+            ,
+            .expected = "9012000\n",
+        },
+        .{
+            .name = "multi_in_handler",
+            .entry = &.{ .{ .meta = .get_index } },
+            .want = .{ .depth = 2 },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function two(i) if t[i % 4 + 1] > 2 then return i, 1 end return 5, i end
+            \\local function g(a, b) return a * 2 + b end
+            \\local o = setmetatable({}, { __index = function(_, k) return g(two(k)) end })
+            \\local s = 0
+            \\for i = 1, 3000 do local ok, v = pcall(g, o[i], 1); s = s + v end
+            \\print(s)
+            ,
+            .expected = "13540500\n",
+        },
+        .{
+            .name = "multi_ret_pending",
+            .entry = &.{ .pcall },
+            .want = .{ .depth = 2 },
+            .source =
+            \\local t = { 1, 2, 3, 4 }
+            \\local function two(i) if t[i % 4 + 1] > 2 then return i, 1 end return 5, i end
+            \\local function h(k) return two(k) end
+            \\local s = 0
+            \\for i = 1, 6000 do local ok, v, w = pcall(h, i); s = s + v * 2 + w end
+            \\print(s)
+            ,
+            .expected = "27037500\n",
+        },
+    });
+}
+
+/// F3 with F4b: an exit at a multret consumer, whose record puts the pending
+/// top back, inside a frame `in` describes (null: in the root's own frame).
+/// Such an exit restores the frames and the top and never binds a child.
+fn expectTopRestored(comptime in: ?EntryFrame) fn (*Vm, TraceMode) anyerror!void {
+    return struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            try testing.expect(!vm.reg_top_pending);
+            var records: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                const c = &t.code;
+                for (0..c.instrs.len) |i| {
+                    const e: u32 = @intCast(i);
+                    const si = c.exitSnapIdx(e) orelse continue;
+                    const rec = c.exit_snapshots[si - 1];
+                    if (rec.top == 0) continue;
+                    var caller = c.anchor.proto;
+                    var found = in == null and rec.frames_len == 0;
+                    for (c.exit_frames[rec.frames_begin..][0..rec.frames_len]) |f| {
+                        if (in) |want| found = found or entryFrameIs(want, caller, f);
+                        caller = f.proto.?;
+                    }
+                    if (!found) continue;
+                    records += 1;
+                    try testing.expect(bytecode.isMultretConsumer(caller.code[rec.resume_pc]));
+                    try testing.expect(t.exitSideAt(e) != .attached);
+                    if (mode == .record_execute_native and nativegen.is_x64_linux) {
+                        const desc = (if (t.native == .compiled) t.native.compiled.restore else null) orelse continue;
+                        for (desc.exits, desc.fired) |exit, count| {
+                            if (exit.exit_instr == e and count != 0) return;
+                        }
+                    }
+                }
+            }
+            errdefer std.debug.print("{s}: {d} records with a top there, none taken\n", .{ @tagName(mode), records });
+            try testing.expect(records != 0);
+            if (in != null) try testing.expect(vm.trace.frame_restore_exits != 0);
+            if (mode == .record_execute_native and nativegen.is_x64_linux) return error.TestTopNotRestored;
+        }
+    }.inspect;
+}
+
+test "doc 89 F4b: an exit at a consumer inside a protected call restores the frame and its top" {
+    try expectProgramTuned(
+        \\local function g(i) return i, i + 1 end
+        \\local n = { 0 }
+        \\local function outer(fn, i, make) n[1] = n[1] + 1; local v = fn(make(i)); return v + 1 end
+        \\local fs, s = {}, 0
+        \\for i = 1, 99 do fs[i] = math.max end
+        \\fs[100] = math.min
+        \\for i = 1, 100 do local ok, v = pcall(outer, fs[i], i, g); s = s + v end
+        \\print(s, n[1])
+    , "5249\t100\n", .{ .inspect = expectTopRestored(.pcall) });
+    // The restored frame catches what the consumer then raises.
+    try expectProgramTuned(
+        \\local function g(i) return i, 0 end
+        \\local n = { 0 }
+        \\local function outer(fn, i, make) n[1] = n[1] + 1; local v = fn(make(i)); return v + 1 end
+        \\local fs, s, m = {}, 0, ''
+        \\for i = 1, 99 do fs[i] = math.max end
+        \\fs[100] = error
+        \\for i = 1, 100 do local ok, v = pcall(outer, fs[i], i, g); if ok then s = s + v else m = m .. v end end
+        \\print(s, m, n[1])
+    , "5049\t100\t100\n", .{ .inspect = expectTopRestored(.pcall) });
+    try expectProgramTuned(
+        \\local function g(i) return i, 0 end
+        \\local n = { 0 }
+        \\local function outer(fn, i, make) n[1] = n[1] + 1; local v = fn(make(i)); return v + 1 end
+        \\local function h(e) return -e end
+        \\local fs, s, m = {}, 0, ''
+        \\for i = 1, 99 do fs[i] = math.max end
+        \\fs[100] = error
+        \\for i = 1, 100 do local ok, v = xpcall(outer, h, fs[i], i, g); if ok then s = s + v else m = m .. v end end
+        \\print(s, m, n[1])
+    , "5049\t-100\t100\n", .{ .inspect = expectTopRestored(.xpcall) });
+}
+
+test "doc 89 F4b: an exit at a consumer inside a metamethod restores the frame and its top" {
+    try expectProgramTuned(
+        \\local function g(i) return i, i + 1 end
+        \\local fs, s = {}, 0
+        \\for i = 1, 99 do fs[i] = math.max end
+        \\fs[100] = math.min
+        \\local n = { 0 }
+        \\local o = setmetatable({}, { __index = function(_, i) n[1] = n[1] + 1; local v = fs[i](g(i)); return v + 1 end })
+        \\for i = 1, 100 do s = s + o[i] end
+        \\print(s, n[1])
+    , "5249\t100\n", .{ .inspect = expectTopRestored(.{ .meta = .get_index }) });
+}
+
+test "doc 89 F4b: a consumer of a protected call's own results restores its top" {
+    // The top counts pcall's `true` and the callee's results; the outer
+    // consumer is itself a `pcall` until the last lap.
+    try expectProgramTuned(
+        \\local function g(i) return i, i + 1 end
+        \\local function h(ok, a, b) return a + b end
+        \\local ps, s, n = {}, 0, { 0 }
+        \\for i = 1, 2999 do ps[i] = pcall end
+        \\ps[3000] = rawequal
+        \\for i = 1, 3000 do
+        \\  local p = ps[i]
+        \\  n[1] = n[1] + 1
+        \\  local ok, v = p(h, pcall(g, i))
+        \\  s = s + (v or 1000)
+        \\end
+        \\print(s, n[1])
+    , "9000999\t3000\n", .{ .inspect = expectTopRestored(null) });
+}
+
+test "doc 89 F4b: a hot exit at a consumer in protected and metamethod frames starts no child" {
+    // Taken on every other lap, the exit is far past `hotexit`: nothing but
+    // the rule keeps a child from starting at an instruction that reads a
+    // top no side trace's entry carries.
+    const Inspect = struct {
+        fn run(comptime in: EntryFrame) fn (*Vm, TraceMode) anyerror!void {
+            return struct {
+                fn inspect(vm: *Vm, mode: TraceMode) !void {
+                    if (!executes(mode)) return;
+                    try expectTopRestored(in)(vm, mode);
+                    try testing.expect(vm.trace.frame_restore_exits > 1000);
+                    try testing.expectEqual(@as(usize, 0), vm.trace.frame_anchors.map.count());
+                }
+            }.inspect;
+        }
+    };
+    const outer =
+        \\local g = function(i) return i, i + 1 end
+        \\local fs, n, s = { math.max, math.min }, { 0 }, 0
+        \\local function outer(i) n[1] = n[1] + 1; local v = fs[i % 2 + 1](g(i)); return v + 1 end
+        \\
+    ;
+    try expectProgramTuned(outer ++
+        \\for i = 1, 3000 do local ok, v = pcall(outer, i); s = s + v end
+        \\print(s, n[1])
+    , "4506000\t3000\n", .{ .inspect = Inspect.run(.pcall) });
+    try expectProgramTuned(outer ++
+        \\local function h(e) return e end
+        \\for i = 1, 3000 do local ok, v = xpcall(outer, h, i); s = s + v end
+        \\print(s, n[1])
+    , "4506000\t3000\n", .{ .inspect = Inspect.run(.xpcall) });
+    // A plain call's frame inside the metamethod's, then the metamethod's own.
+    try expectProgramTuned(outer ++
+        \\local o = setmetatable({}, { __index = function(_, i) return outer(i) end })
+        \\for i = 1, 3000 do s = s + o[i] end
+        \\print(s, n[1])
+    , "4506000\t3000\n", .{ .inspect = Inspect.run(.{ .meta = .get_index }) });
+    try expectProgramTuned(
+        \\local g = function(i) return i, i + 1 end
+        \\local fs, n, s = { math.max, math.min }, { 0 }, 0
+        \\local o = setmetatable({}, { __index = function(_, i) n[1] = n[1] + 1; local v = fs[i % 2 + 1](g(i)); return v + 1 end })
+        \\for i = 1, 3000 do s = s + o[i] end
+        \\print(s, n[1])
+    , "4506000\t3000\n", .{ .inspect = Inspect.run(.{ .meta = .get_index }) });
+}
+
+test "doc 89 F4b: a loop back-edge whose patch goes as a recording ends on it steps its own loop" {
+    // Laps that end through a child of the protected frame retire the loop's
+    // root while a recording runs to the back-edge. Its commit there takes
+    // the loop's entry patch off the very instruction tier 0 is about to run.
+    // Tier 0 used to pick the handler before the commit, and stepped the
+    // loop of patch slot 0, whose registers are tables here (fuzz seed 18445).
+    try expectProgramTuned(
+        \\local u = { 1, 2.5, 3, 4.25, 5 }
+        \\local g1 = {}
+        \\for i = 1, 64 do g1[i] = i end
+        \\local function pick(ok, v, w) return v, w end
+        \\local function eh(e) return e + 0.5 end
+        \\local function pc(f, i, x)
+        \\  local ok, v = pcall(f, i, x)
+        \\  if ok then return v end
+        \\  return v % 13
+        \\end
+        \\local function f0(i, a)
+        \\  if u[i % 5 + 1] > 2.7 then
+        \\    if i % 3 == 0 then g1[i % 64 + 1] = g1[i % 64 + 1] end
+        \\    do return 3 end
+        \\  end
+        \\  return a * 0.5
+        \\end
+        \\local s, w = 0, 1.5
+        \\for i = 1, 2500 do
+        \\  if i % 2 == 1 then s = (pick(xpcall(f0, eh, i, i))) end
+        \\  if i % 5 > 1 then end
+        \\  s = (s + pc(f0, i, 1))
+        \\  w = f0(i, w)
+        \\end
+        \\print(s, w)
+    , "6.5\t1.5\n", .{ .hotloop = cli_hotloop });
 }

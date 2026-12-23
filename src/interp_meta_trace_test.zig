@@ -1193,11 +1193,14 @@ const ExitRoutes = struct { inlined: usize = 0, framed: usize = 0, mid: usize = 
 /// Doc 77 §7, read off each committed trace's exit provenance. Route 1: a
 /// guard at inline depth > 0 is coarse: it names no anchor source pc (which
 /// sibling handoff and the bridge classifiers go through) and is no bridge
-/// candidate. It attaches only from inside plain-call frames (doc 89 §6.19),
-/// which of these handlers is `__call`'s alone. Route 2: a depth-0 guard of an
+/// candidate. It attaches inside its frames (doc 89 §6.19), whose outermost
+/// the anchor frame pushed at a call or at an instruction the frame's return
+/// finishes. Route 2: a depth-0 guard of an
 /// instruction whose handler was inlined, placed after that handler, is
-/// coarse too, except a compare-and-branch's branch, which attaches at a
-/// successor and never at the instruction (§7 amendment). Route 3: a guard
+/// coarse too, with two exceptions: a compare-and-branch's branch attaches at
+/// a successor and never at the instruction (§7 amendment), and a guard on the
+/// handler's result attaches at the handler's `ret`, its frame still pushed
+/// (doc 89 §6.19). Route 3: a guard
 /// of a later instruction attaches as any guard does.
 fn exitRoutes(vm: *Vm) !ExitRoutes {
     var seen: ExitRoutes = .{};
@@ -1224,7 +1227,11 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
             if (c.exitAttachable(e.index)) {
                 try testing.expect(c.exitIsFramed(e.index));
                 const frames = exit_attach.exitFrames(c, e.index);
-                try testing.expectEqual(bytecode.OpCode.call, proto.code[frames[0].caller_pc - 1].op);
+                const f = frames[0];
+                if (f.cont == .finish_op)
+                    try testing.expect(Vm.finishesOp(proto.code[f.caller_pc].op))
+                else
+                    try testing.expectEqual(bytecode.OpCode.call, proto.code[f.caller_pc - 1].op);
                 seen.framed += 1;
             } else try testing.expect(c.exitResumePc(e.index) == null);
             try testing.expect(c.anchorSourcePc(e.index) == null);
@@ -1245,7 +1252,15 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
                 seen.mid += 1;
                 if (gp.role == .branch_cond) {
                     if (c.exitResumePc(e.index)) |rp| try testing.expect(rp != gp.source_pc);
-                } else try testing.expect(!c.exitAttachable(e.index));
+                } else if (c.exitAttachable(e.index)) {
+                    // Inside the handler's frame, at the `ret` whose result
+                    // the instruction is waiting for: never past the handler
+                    // with its frame gone, which would run it again.
+                    try testing.expect(c.exitIsFramed(e.index));
+                    const outer = exit_attach.exitFrames(c, e.index)[0];
+                    try testing.expect(outer.cont == .finish_op);
+                    try testing.expectEqual(gp.source_pc, outer.caller_pc);
+                }
                 continue;
             };
             if (last_call != 0 and e.index > last_call and c.exitAttachable(e.index)) seen.later_attachable += 1;
@@ -1257,13 +1272,6 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
 fn expectExitContract(vm: *Vm, mode: TraceMode) anyerror!void {
     const seen = try expectExitRoutes(vm, mode) orelse return;
     if (mode != .record_only) try testing.expect(seen.framed > 0);
-}
-
-/// `expectExitContract` for a program whose handlers are all metamethod
-/// frames: none of their exits attaches (doc 89 §6.19, increment F4b).
-fn expectUnframedExitContract(vm: *Vm, mode: TraceMode) anyerror!void {
-    const seen = try expectExitRoutes(vm, mode) orelse return;
-    try testing.expectEqual(0, seen.framed);
 }
 
 fn expectExitRoutes(vm: *Vm, mode: TraceMode) !?ExitRoutes {
@@ -1870,5 +1878,5 @@ test "doc 77 §7: a close's handlers exit by route" {
         \\  if i == 280 then s = s + 0.25 end
         \\end
         \\print(s, c.a, c.b, as[1].v, as[2].v, b.v)
-    , "45150.25\t300\t300\t2\t2\t1\n", .{ .inspect = expectUnframedExitContract });
+    , "45150.25\t300\t300\t2\t2\t1\n", .{ .inspect = expectExitContract });
 }
