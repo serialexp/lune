@@ -33,6 +33,11 @@ reference and a list of the facts that make it legal.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 
+## Cost model before compiler work
+
+[Design 90](../docs/design/90-native-cost-graph.md) defines the offline
+measurement, bounds and selection study before the hand-built IR milestone.
+
 ## What we are trying to learn
 
 The existing [trace compiler](../docs/design/05-native-codegen.md) starts with
