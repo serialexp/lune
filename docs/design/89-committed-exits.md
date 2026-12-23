@@ -5509,7 +5509,9 @@ pre-comparison record there.
   return destination. Require the separate `m.lua` fix
   before F2: `buildGlueMeta` uses the live image of each terminal push,
   not `.result` and a stale `glue_callee_protos` entry at reused depth.
-  Keep that fix's admission rules. The terminal
+  Keep that fix's admission rules. (Landed 2026-12-23, doc 87's checklist.
+  The native push also takes each frame's base from the recorded `base_off`
+  now, not from its caller's `nreg`.) The terminal
   still requires its closure in the flushed caller slot. Exit closures
   come from SSA, never that slot.
 

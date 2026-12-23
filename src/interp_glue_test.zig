@@ -1609,3 +1609,89 @@ test "doc 87: a comparison branch after a glue pop belongs to the caller" {
         \\print(r)
     , null);
 }
+
+/// One way to enter `h`, which loops, from `frame` right after a loop of
+/// `inner` is left and `h` was called plainly at the same inline depth.
+const Entered = struct {
+    /// Statements that enter `h` for `obj` and may set `w`.
+    how: []const u8,
+    /// The metamethod `h` is, when `obj` needs one.
+    event: []const u8 = "__index",
+    /// Whether a glue may push the frame: only a plain call's can be.
+    pushed: enum { no, adjacent, above_span } = .no,
+};
+
+fn expectEntered(comptime e: Entered) !void {
+    const src = "local t = {} for i = 1, 40 do t[i] = i end\n" ++
+        "local q = { n = 0 }\n" ++
+        "local function inner(n) local s = 0 for i = 1, n do s = s + t[i] end return s end\n" ++
+        "local function h()\n" ++
+        "  if q.n < 0 then return 1 end\n" ++
+        "  local s = 0\n" ++
+        "  for i = 1, 18 do s = s + t[i] end\n" ++
+        "  return s + q.n\n" ++
+        "end\n" ++
+        "local mt = { " ++ e.event ++ " = h }\n" ++
+        "local obj, other = setmetatable({}, mt), setmetatable({}, mt)\n" ++
+        "local box = { obj }\n" ++
+        "local function frame(k)\n" ++
+        "  local s = inner(20)\n" ++
+        "  q.n = -1\n" ++
+        "  local v = h(obj)\n" ++
+        "  q.n = k\n" ++
+        "  local w = 0\n" ++
+        "  " ++ e.how ++ "\n" ++
+        "  return s + v + w\n" ++
+        "end\n" ++
+        "local a = 0\n" ++
+        "for r = 1, 10 do for k = 1, 40 do a = a + frame(k) end end\n" ++
+        "print(a)\n";
+    const S = struct {
+        fn check(vm: *Vm, _: TraceMode) !void {
+            var into_h: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                const gm = if (t.code.glue) |*g| g else continue;
+                for (gm.pushes[0..gm.push_count], 0..) |p, j| {
+                    if (!std.mem.eql(u8, p.callee_proto.name, "h")) continue;
+                    into_h += 1;
+                    const caller_base = if (j == 0) 0 else gm.pushes[j - 1].base_off;
+                    const caller = if (j == 0) gm.ancestorProto() else gm.pushes[j - 1].callee_proto;
+                    const gap = p.base_off - caller_base - caller.num_registers;
+                    try testing.expectEqual(@as(u16, if (e.pushed == .above_span) 1 else 0), gap);
+                }
+            }
+            try testing.expectEqual(e.pushed != .no, into_h != 0);
+        }
+    };
+    errdefer std.debug.print("entered by: {s}\n", .{e.how});
+    try expectParity(src, S.check);
+    try expectParityCommitted(src, S.check, false);
+}
+
+test "doc 87: a glue pushes no frame of a metamethod or a protected call" {
+    // Each of these returns a value as a call does, or none, but its closure
+    // is not where a pushed call's is. The plain `h(obj)` before it, at the
+    // same depth, must not make it pass for a call.
+    try expectEntered(.{ .how = "w = obj[k]" });
+    try expectEntered(.{ .how = "w = box[1][k]" });
+    try expectEntered(.{ .how = "obj[k] = 1", .event = "__newindex" });
+    try expectEntered(.{ .how = "box[1][k] = 1", .event = "__newindex" });
+    try expectEntered(.{ .how = "w = obj + k", .event = "__add" });
+    try expectEntered(.{ .how = "w = -obj", .event = "__unm" });
+    try expectEntered(.{ .how = "w = #obj", .event = "__len" });
+    try expectEntered(.{ .how = "w = obj .. 'x'", .event = "__concat" });
+    try expectEntered(.{ .how = "if obj < other then w = 1 end", .event = "__lt" });
+    try expectEntered(.{ .how = "local b = obj == other; if b then w = 1 end", .event = "__eq" });
+    try expectEntered(.{ .how = "w = #`{obj}`", .event = "__tostring" });
+    try expectEntered(.{ .how = "do local c <close> = obj end", .event = "__close" });
+    try expectEntered(.{ .how = "local ok, x = pcall(h, obj); w = x" });
+    try expectEntered(.{ .how = "pcall(h, obj)" });
+    try expectEntered(.{ .how = "local ok, x = xpcall(h, print, obj); w = x" });
+}
+
+test "doc 87: a glue pushes a __call handler's frame where tier 0 lays it" {
+    try expectEntered(.{ .how = "w = h(obj)", .pushed = .adjacent });
+    try expectEntered(.{ .how = "w = obj(k); local x, y, z, u = 1, 2, 3, 4", .event = "__call", .pushed = .adjacent });
+    // The span `[obj, args...]`, moved up one, ends past the caller's window.
+    try expectEntered(.{ .how = "w = obj(k, 7, 8, 9)", .event = "__call", .pushed = .above_span });
+}

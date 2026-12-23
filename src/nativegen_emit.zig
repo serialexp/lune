@@ -1899,10 +1899,10 @@ pub fn emitInlineGlueMove(
         var j: usize = 0;
         while (j < gm.push_count) : (j += 1) {
             const gcall = gm.pushes[j];
-            const prev_nreg: i32 = @intCast(if (j == 0)
-                gm.ancestorProto().num_registers
-            else
-                gm.pushes[j - 1].callee_proto.num_registers);
+            // The caller's register count, or more: a `__call`'s shifted
+            // argument span can end past the caller's window, and tier 0
+            // puts the callee above it (`enterCallee`, doc 61 P1).
+            const base_step: i32 = gcall.base_off - if (j == 0) 0 else gm.pushes[j - 1].base_off;
             // Freeze immediate caller's resume PC.
             try a.movMemImm32(.r10, abi.frame_pc_off, @intCast(gcall.call_pc + 1));
             // new_cl = payloads[ancestor_base + callee_slot].
@@ -1913,9 +1913,9 @@ pub fn emitInlineGlueMove(
             try a.movMemReg(.rax, abi.frame_call_seq_off, .rcx);
             try a.addRegImm32(.rcx, 1);
             try a.movMemReg(.r8, abi.vm_next_call_seq_off, .rcx);
-            // Adjacent frame base: parent.base + prev_nreg.
+            // Frame base, from the immediate caller's.
             try a.movRegMem(.rcx, .r10, abi.frame_base_off);
-            if (prev_nreg != 0) try a.addRegImm32(.rcx, prev_nreg);
+            if (base_step != 0) try a.addRegImm32(.rcx, base_step);
             try a.movMemReg(.rax, abi.frame_base_off, .rcx);
             // Return wiring, varargs, cache invalidation, flags.
             try a.movRegImm64(.rcx, gcall.ret_dest);

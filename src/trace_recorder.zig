@@ -1072,7 +1072,6 @@ pub const RecordingSession = struct {
     glue_reserved_shift: u16 = 0,
     glue_pops_used: u8 = 0,
     glue_unused_shift: u16 = 0,
-    glue_callee_protos: [MAX_INLINE_DEPTH]?*const Proto = @splat(null),
     glue_meta: ?trace_code.GlueMeta = null,
     glue_untraced_for: ?AnchorKey = null,
     /// Doc 87 Phase 5b: highest open-upvalue slab index snapshotted while
@@ -6693,8 +6692,9 @@ pub const RecordingSession = struct {
     /// guards, emits the entry test and first-index bindings, and stamps
     /// `glue_meta` for `trace_finalize`.
     /// Doc 87 Phase 5b: build `GlueMeta` for the current `(glue_pops_used,
-    /// inline_depth)` frame transition, validating every pushed frame and
-    /// recording `glue_unused_shift` for `trace_finalize`'s slot rebase.
+    /// inline_depth)` frame transition and record `glue_unused_shift` for
+    /// `trace_finalize`'s slot rebase. The pushes come from the live frames'
+    /// images (`frame_images`). Null when a frame is not a plain call's.
     fn buildGlueMeta(self: *RecordingSession, target_proto: *const Proto) ?trace_code.GlueMeta {
         const pop_count = self.glue_pops_used;
         if (pop_count == 0 or pop_count > self.glue_avail_pop_count) return null;
@@ -6717,31 +6717,30 @@ pub const RecordingSession = struct {
         };
         pi = 0;
         while (pi < pop_count) : (pi += 1) gm.pops[pi] = self.glue_avail_pops[pi];
-        var j: usize = 0;
-        while (j < push_count) : (j += 1) {
-            const fr = self.frames[j];
-            if (fr.finish != .result or fr.tostr_answer or fr.callee == null) return null;
-            const callee_proto = self.glue_callee_protos[j] orelse return null;
-            if (fr.base_off < unused_shift) return null;
-            const caller_rel: u32 = fr.base_off - unused_shift;
-            const caller_nreg: u16 = if (j == 0)
-                gm.ancestorProto().num_registers
-            else
-                gm.pushes[j - 1].callee_proto.num_registers;
-            if (fr.ret_dest >= caller_nreg) return null;
-            const next_abs: u32 = if (j + 1 < push_count) self.frames[j + 1].base_off else self.base_off;
-            if (next_abs < unused_shift) return null;
-            const next_rel: u32 = next_abs - unused_shift;
-            if (caller_rel + fr.ret_dest > std.math.maxInt(u16)) return null;
+        var caller_off: u32 = unused_shift;
+        for (self.liveFrameImages(), 0..) |image, j| {
+            std.debug.assert(self.frames[j].base_off == caller_off);
+            // The glue pushes what tier 0 pushes for a call: the closure in
+            // the call's `R[a]`, where the results land, and no protection.
+            // A `.finish_op` frame's handler is in no register of its caller
+            // and a protected callee's return lands past its `true`, so
+            // neither can be pushed from a `GlueCall`.
+            if (image.cont != .none or image.protect != .none) return null;
+            const callee_proto = image.proto.?;
+            const caller_rel: u32 = caller_off - unused_shift;
+            const next_rel: u32 = image.base_off - unused_shift;
+            if (caller_rel + image.ret_dest > std.math.maxInt(u16)) return null;
             if (next_rel + callee_proto.num_registers > std.math.maxInt(u16)) return null;
+            std.debug.assert(self.reg_map[caller_off + image.ret_dest].ref == image.closure);
             gm.pushes[j] = .{
                 .callee_proto = callee_proto,
-                .call_pc = fr.call_pc,
-                .callee_slot = @intCast(caller_rel + fr.ret_dest),
-                .ret_dest = fr.ret_dest,
-                .ret_count = fr.ret_count,
+                .call_pc = pendingPc(image),
+                .callee_slot = @intCast(caller_rel + image.ret_dest),
+                .ret_dest = image.ret_dest,
+                .ret_count = image.ret_count,
                 .base_off = @intCast(next_rel),
             };
+            caller_off = image.base_off;
         }
         gm.target_base_shift = if (push_count == 0) 0 else gm.pushes[push_count - 1].base_off;
         if (@as(u32, gm.target_base_shift) + target_proto.num_registers > std.math.maxInt(u16)) return null;
@@ -7118,7 +7117,6 @@ pub const RecordingSession = struct {
         // inline call edge (A-i.2): `proto` is the caller here, and `cur_pc` is the
         // `.call`'s post-increment PC, so the source `.call` opcode is at `cur_pc − 1`.
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.glue_callee_protos[self.inline_depth] = cp;
         self.pushInlineFrame(.{ .call = .{ .a = instr.a, .c = instr.c } }, cp, callee_ref, callee_base_off);
     }
 
@@ -9727,7 +9725,6 @@ pub const RecordingSession = struct {
         }
 
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.glue_callee_protos[self.inline_depth] = cp;
         // Publish tier 0's protected prefix only after the room guard. The
         // call's own boundary still sees the builtin and original callee.
         if (self.options.committed_exits) {
@@ -11761,7 +11758,6 @@ pub const RecordingSession = struct {
         self.glue_reserved_shift = 0;
         self.glue_pops_used = 0;
         self.glue_unused_shift = 0;
-        self.glue_callee_protos = @splat(null);
         self.glue_meta = null;
         self.glue_untraced_for = null;
         self.glue_max_open_upval_slot = null;
@@ -12194,6 +12190,52 @@ test "doc 89 §6.18 D1: every push fills its image next to its frame, outermost 
     // The frames themselves are untouched by the images.
     try testing.expectEqual(@as(u16, 1), s.frames[1].ret_count);
     try testing.expectEqual(@as(u32, 7), s.base_off);
+}
+
+test "doc 87: a glue pushes a plain call's frame, at its image's base, and no other" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const inner = Proto{ .code = &.{}, .id = 1, .name = "inner", .num_registers = 3 };
+    const code = [_]Instr{ Instr.op0(.halt), Instr.opABC(.get_index, 1, 0, 2) };
+    const caller = Proto{ .code = &code, .id = 2, .name = "caller", .num_registers = 4 };
+    const h = Proto{ .code = &.{}, .id = 3, .name = "h", .num_registers = 2 };
+    const closure: Ref = 11;
+    var s: RecordingSession = .{};
+    defer s.deinit(gpa);
+
+    const Case = struct { push: FramePush, slot: u16, base: u16 = 4, pushed: bool };
+    for ([_]Case{
+        .{ .push = .{ .call = .{ .a = 1, .c = 2 } }, .slot = 1, .pushed = true },
+        // A `__call` whose shifted span passes the caller's window.
+        .{ .push = .{ .call = .{ .a = 1, .c = 2 } }, .slot = 1, .base = 5, .pushed = true },
+        .{ .push = .{ .call = .{ .a = 1, .c = 0, .protect = .pcall } }, .slot = 2, .pushed = false },
+        .{ .push = .{ .call = .{ .a = 1, .c = 2, .protect = .xpcall } }, .slot = 2, .pushed = false },
+        .{ .push = .{ .finish_op = .{} }, .slot = 0, .pushed = false },
+    }) |c| {
+        try s.reset(gpa, .{ .proto = &inner, .pc = 0, .proto_id = inner.id }, 8);
+        // The recording left `inner` for `caller`, whose window is its own now.
+        s.glue_avail_pops[0] = .{ .parent_proto = &caller, .parent_resume_pc = 1, .ret_dest = 0, .ret_count = 1, .shift = 4 };
+        s.glue_avail_pop_count = 1;
+        s.glue_reserved_shift = 4;
+        s.glue_pops_used = 1;
+        s.cur_pc = 2;
+        s.pushInlineFrame(c.push, &h, closure, c.base);
+        s.reg_map[c.slot] = .{ .ref = closure, .state = .def };
+        const gm = s.buildGlueMeta(&h);
+        try testing.expectEqual(c.pushed, gm != null);
+        if (gm) |g| {
+            try testing.expectEqual(@as(u8, 1), g.push_count);
+            try testing.expectEqual(trace_code.GlueCall{
+                .callee_proto = &h,
+                .call_pc = 1,
+                .callee_slot = 1,
+                .ret_dest = 1,
+                .ret_count = 2,
+                .base_off = c.base,
+            }, g.pushes[0]);
+            try testing.expectEqual(c.base, g.target_base_shift);
+        }
+    }
 }
 
 test "session abort snapshot is consumed exactly once" {
