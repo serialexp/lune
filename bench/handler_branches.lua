@@ -63,15 +63,18 @@ end
 
 do
     local sink = { n = 0 }
-    local o = setmetatable({ sink = sink }, {
-        __newindex = function(t, _, v)
-            if v % 2 == 0 then
-                t.sink.n = v
-            else
-                t.sink.n = v + 1
-            end
-        end,
-    })
+    local o = setmetatable(
+        { sink = sink },
+        {
+            __newindex = function(t, _, v)
+                if v % 2 == 0 then
+                    t.sink.n = v
+                else
+                    t.sink.n = v + 1
+                end
+            end,
+        }
+    )
     for i = 1, N do
         o.x = i
     end
@@ -79,7 +82,10 @@ do
 end
 
 do
-    local rows = { { 1, 2, 3 }, { 4, 5, 6 } }
+    local rows = {
+        { 1, 2, 3 },
+        { 4, 5, 6 },
+    }
     local t = setmetatable({}, {
         __index = function(_, k)
             if k % 2 == 0 then
@@ -101,15 +107,18 @@ do
 end
 
 do
-    local o = setmetatable({ v = 7 }, {
-        __add = function(a, b)
-            if b % 2 == 0 then
-                return a.v + b
-            else
-                return a.v - b
-            end
-        end,
-    })
+    local o = setmetatable(
+        { v = 7 },
+        {
+            __add = function(a, b)
+                if b % 2 == 0 then
+                    return a.v + b
+                else
+                    return a.v - b
+                end
+            end,
+        }
+    )
     local s = 0
     for i = 1, N do
         s = (s + (o + i)) % 1000003
@@ -155,15 +164,18 @@ do
 end
 
 do
-    local o = setmetatable({ k = 0, n = 0 }, {
-        __close = function(v)
-            if v.k % 2 == 0 then
-                v.n = v.n + 1
-            else
-                v.n = v.n + 2
-            end
-        end,
-    })
+    local o = setmetatable(
+        { k = 0, n = 0 },
+        {
+            __close = function(v)
+                if v.k % 2 == 0 then
+                    v.n = v.n + 1
+                else
+                    v.n = v.n + 2
+                end
+            end,
+        }
+    )
     for i = 1, N do
         o.k = i
         do
@@ -174,15 +186,18 @@ do
 end
 
 do
-    local o = setmetatable({ k = 0 }, {
-        __tostring = function(v)
-            if v.k % 2 == 0 then
-                return "a"
-            else
-                return "bb"
-            end
-        end,
-    })
+    local o = setmetatable(
+        { k = 0 },
+        {
+            __tostring = function(v)
+                if v.k % 2 == 0 then
+                    return "a"
+                else
+                    return "bb"
+                end
+            end,
+        }
+    )
     local s = 0
     for i = 1, N do
         o.k = i
