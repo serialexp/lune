@@ -6458,9 +6458,12 @@ pub const Vm = struct {
         // loop's note): `frame.pc` points at the instruction about to
         // execute.
         st.frame.pc = cur;
-        // (7) Fetch. The handler receives `cur + 1` as its `pc` (one
-        // past itself — `cur_pc` is derivable as `pc - 1`).
-        const i = iptr.*;
+        // (7) The handler receives `cur + 1` as its `pc` (one past itself
+        // — `cur_pc` is derivable as `pc - 1`). `iptr.*` is read where it is
+        // used, not copied here: steps (8)–(11) can commit a trace, whose
+        // drain (`drainEntryPatchWork`) restores or patches this very
+        // element. A handler picked by the old opcode would read the new
+        // instruction's operands.
         // Doc 63 §5.9: while the JIT is suspended, steps (8)–(11) neither
         // close, start nor feed a recording, and leave every pending anchor
         // for the code that set it.
@@ -6521,14 +6524,14 @@ pub const Vm = struct {
         // IR *before* tier-0 executes it.
         if (jit_live and self.trace.isRecording()) {
             // Doc 20 §R1-3: the mirror always records the CANONICAL
-            // instruction. `i` came from the fetch `code` slice, which
+            // instruction. `iptr` is into the fetch `code` slice, which
             // may be a patched image — a recording crossing a patched
             // pc (a sibling loop of the one being recorded) must see
             // the virgin back-edge (`.for_loop`, `.tfor_loop`, or — doc
             // 58 — the `.loop` marker) and virgin shape checks,
             // byte-identical with or without the patch. `proto.code` is
             // canonical by construction (§R1).
-            const mi = recordingMirrorInstr(st.proto, cur, i);
+            const mi = recordingMirrorInstr(st.proto, cur, iptr.*);
             const resolved: Value = switch (mi.op) {
                 .get_upval => st.closure.upvalues[mi.b].get(),
                 .get_global => self.globals.get(st.proto.constants[mi.b]),
@@ -6560,15 +6563,15 @@ pub const Vm = struct {
             self.trace.rec_ret_has_open_upvals = (mi.op == .ret or mi.op == .ret_close) and self.open_upvalue_ceiling > st.base;
             self.trace.recordInstr(mi, st.regs, st.proto, @intCast(cur + 1), resolved);
         }
-        // The instruction rides as a POINTER into the fetch image (or
-        // `patch.orig`), not by value: a by-value 12-byte `Instr`
+        // The instruction rides as a POINTER into the fetch image, not
+        // by value: a by-value 12-byte `Instr`
         // lowers to a byval STACK argument on wasm32, and wasm tail
         // calls reject stack arguments outright ("does not support
         // tail calling with stack arguments") — found by the T-7 wasm
         // build, doc 42 §4.1 amendment. `*const Instr` is
         // register-sized on every target; the pointee is the code
         // image element just fetched (same hot cache line).
-        return @call(.always_tail, handlerTable(mode)[@intFromEnum(i.op)], .{ st, cur + 1, iptr, vm, tags, payloads });
+        return @call(.always_tail, handlerTable(mode)[@intFromEnum(iptr.op)], .{ st, cur + 1, iptr, vm, tags, payloads });
     }
 
     /// Doc 42 §4.1: the ORDINARY (non-musttail) entry into the handler chain.
