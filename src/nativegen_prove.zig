@@ -409,13 +409,6 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (r >= i) return false; // not linear SSA → malformed
                 if (t.instrs[r].op == .slot_load) host_guarded[r] = true;
             },
-            // Doc 82: the guard's own callout type-checks the value; the
-            // slot_load only needs to be a heap pointer (tag-lane check).
-            .guard_tostring => {
-                const r = ins.a;
-                if (r >= i) return false; // not linear SSA → malformed
-                if (t.instrs[r].op == .slot_load) host_guarded[r] = true;
-            },
             // guard_string (doc 24 c3): on a slot_load it pins the observed-string
             // input for the prologue (marked here); on anything else Pass B decides
             // — a guard on a proven-string producer discharges to nothing, any
@@ -818,15 +811,6 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     .heap => .heap,
                     else => return false,
                 };
-            },
-            // Doc 82 `guard_tostring`: a = the table value (a real runtime
-            // heap value — the callout type-checks it), b = the interned key
-            // string konst. Produces nothing.
-            .guard_tostring => {
-                if (ins.a >= i or ins.b >= i) return false;
-                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
-                if (!(kinds[ins.b] == .heap and is_string[ins.b])) return false;
-                kinds[i] = .none;
             },
             // guard_func (U1, cross-frame): covers the callee-snapshot slot_load
             // (proven `.func`) — pinned to a prologue identity check (closure type
@@ -2027,7 +2011,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // table through aref.a, so they read only the aref token (a). astore reads
         // the aref token (a) plus the value to write (b). astore_append is the grow
         // analogue (aref token + value).
-        .aref, .astore, .astore_append, .guard_absent, .guard_tostring => .{ .a = true, .b = true },
+        .aref, .astore, .astore_append, .guard_absent => .{ .a = true, .b = true },
         .aload, .guard_bounds, .guard_present, .guard_table, .guard_lane => .{ .a = true, .b = false },
         // Doc 77: load_meta reads the table it loads the metatable from (a).
         .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort => .{ .a = true, .b = false },

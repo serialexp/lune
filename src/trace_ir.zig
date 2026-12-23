@@ -869,15 +869,7 @@ pub const IrOp = enum(u8) {
     /// the ONE `Heap.internJoin` tier-0's `interp` also uses; the id stream
     /// is therefore tier-0's. Wire ordinal 102.
     sjoin,
-    /// `guard_tostring` (doc 82 §5): `a` = a table value ref, `b` = the konst
-    /// ref of the interned key `"__tostring"`, `aux` = a `Proto.id`. Passes
-    /// iff `a` is a table whose metatable's raw `__tostring` is a Lua closure
-    /// of that proto: the identity an inlined handler call was recorded
-    /// against (the `guard_func` discipline, reached through the metatable).
-    /// Reads the heap, so it is ordered like `guard_absent` (`.astore` kind)
-    /// and counts as a heap read for the store-after-load rule. One shared
-    /// predicate (`stralloc.tostringHandlerIs`) in every tier. Wire ordinal 103.
-    guard_tostring,
+    // Wire ordinal 103 (the old template handler guard) is retired.
     /// `load_meta` (doc 77 §5.1): `a` = a guarded table ref; the result is
     /// that table's metatable, `ty = .heap`. Side-exits at the load when the
     /// table has none (a fused producer exit, like `hload`'s tag check), so
@@ -885,7 +877,7 @@ pub const IrOp = enum(u8) {
     /// nil. The field's only writer is `setmetatable`, which no trace calls
     /// (doc 77 §4.2). A memory load (tropt's `.aload` class) and a heap read
     /// for the store-after-load rule. Wire ordinal 104.
-    load_meta,
+    load_meta = 104,
     /// `uvload` (doc 77 §6.6): an inlined callee's upvalue, read through the
     /// closure the trace holds. `a` = the callee ref (a closure, its proto
     /// pinned by a `guard_func`, so the cell index is in range); `aux` =
@@ -1288,7 +1280,7 @@ test "UvloadAux round-trips" {
 /// is side-trace evidence, not thrash.
 pub fn isSideExitGuardOp(op: IrOp) bool {
     return switch (op) {
-        .guard_absent, .guard_tostring, .load_meta, .guard_uvslot => true,
+        .guard_absent, .load_meta, .guard_uvslot => true,
         .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool => true,
         .guard_step_up, .guard_step_down, .guard_for_nov => true,
         .guard_int, .guard_float, .guard_number, .guard_true, .guard_false, .int_of_float, .guard_table, .guard_lane, .guard_bounds, .guard_present, .guard_fits, .guard_append, .guard_func, .guard_hash, .guard_builtin, .guard_grid, .guard_stride, .guard_gcol, .guard_gpresent, .alen => true,

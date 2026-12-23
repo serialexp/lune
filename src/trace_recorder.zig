@@ -4605,7 +4605,7 @@ pub const RecordingSession = struct {
             // `load_meta` (doc 77) too, fail-closed: no trace store writes
             // the metatable field, but it reads the table's state. And
             // `uvload` (doc 77 §6.6), `uload`'s computed-callee twin.
-            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext or ins.op == .tlen) return true;
+            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext or ins.op == .tlen) return true;
         }
         return false;
     }

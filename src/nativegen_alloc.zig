@@ -1393,8 +1393,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // classification arm above; this block is the invariant half only.)
     // Doc 63: the other path is a `guard_native`-covered host callee, which
     // its body guard identity-checks against the native constant, so it needs
-    // no type pin. Doc 82: a `guard_tostring`-covered table is the third: its
-    // callout type-checks the header every time it runs (never `is_string`).
+    // no type pin. A table has its own guard.
     for (slots.items) |*s| {
         if (s.class != .invariant or s.kind != .heap) continue;
         const lr: u16 = @intCast(s.load_ref);
@@ -1402,7 +1401,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var host = false;
         for (t.instrs) |g| {
             if (g.op == .guard_string and g.a == lr) string = true;
-            if ((g.op == .guard_native or g.op == .guard_tostring or g.op == .guard_table) and g.a == lr) host = true;
+            if ((g.op == .guard_native or g.op == .guard_table) and g.a == lr) host = true;
         }
         if (!string and !host) return error.Bail;
         s.is_string = string;
@@ -3086,7 +3085,6 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         .guard_bounds,
         .guard_present,
         .guard_absent,
-        .guard_tostring,
         .guard_append,
         .int_of_float,
         .guard_step_up,
@@ -3245,9 +3243,6 @@ pub const BodyCallout = enum {
     resolve_hash_cell,
     /// Full raw lookup, no mutation/allocation/collection.
     table_absent,
-    /// `stralloc.tostringHandlerRuntime` (doc 82): a metatable field read and
-    /// a proto-id compare; allocates and collects nothing.
-    tostring_handler,
     /// `fmath.sinRuntime`: the shared noinline `math.sin` kernel (doc 23 D4) —
     /// a pure f64 → f64 function; allocates nothing.
     fsin,
@@ -3402,7 +3397,7 @@ pub const BodyCallout = enum {
 /// per-row above and accounted by the `guard_gc` budget instead.
 pub fn calloutMayCollect(c: BodyCallout) bool {
     return switch (c) {
-        .resolve_hash_cell, .table_absent, .tostring_handler => false,
+        .resolve_hash_cell, .table_absent => false,
         .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ftrunc, .fmodf_frac, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
         .tostr_int, .tostr_num => false,
         .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .sconcat => false,
@@ -3436,7 +3431,6 @@ pub fn bodyCalloutOf(
         .href => if (isDynHref(t, kinds, slots, slot_id_of_ref, idx) and
             trace_ir.HrefAux.decode(effectiveHrefAux(t, kinds, slots, slot_id_of_ref, idx)) == null) .resolve_hash_cell else null,
         .guard_absent => .table_absent,
-        .guard_tostring => .tostring_handler,
         .fsin => .fsin,
         .fcos => .fcos,
         .fexp => .fexp,

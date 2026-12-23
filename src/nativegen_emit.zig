@@ -3504,33 +3504,6 @@ pub fn emitTsort(
     try emitMutStatusExit(a, alloc, i, exit_labels);
 }
 
-/// `guard_tostring` (doc 82 §5): the table's metatable still carries the
-/// `__tostring` closure the inlined handler call was recorded against. One
-/// callout into `stralloc.tostringHandlerRuntime`, THE predicate tier-1a runs
-/// (a type check, a metatable load, a hash lookup, a proto-id compare: no
-/// inline fast path worth the layout coupling). rdi = the value, rsi = the
-/// interned key, rdx = the proto id; 0 → side-exit.
-pub fn emitGuardTostring(
-    a: *x64.Assembler,
-    alloc: *const Alloc,
-    ins: trace.IrInstr,
-    i: usize,
-    exit_labels: []?x64.Label,
-) !void {
-    try emitCalloutSave(a, alloc);
-    try placeToReg(a, .rdi, placeOfRef(alloc, ins.a));
-    try placeToReg(a, .rsi, placeOfRef(alloc, ins.b));
-    try a.movRegImm64(.rdx, @as(i64, ins.aux));
-    try a.subRegImm32(.rsp, 8);
-    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&stralloc.tostringHandlerRuntime))));
-    try a.callReg(.rax);
-    try a.addRegImm32(.rsp, 8);
-    try a.movRegReg(.rcx, .rax);
-    try emitCalloutRestore(a, alloc);
-    try a.cmpRegImm32(.rcx, 0);
-    try jccNativeExit(a, exit_labels, i, .e); // not the recorded handler → guard fails
-}
-
 pub fn emitHStore(a: *x64.Assembler, kinds: []const Kind, alloc: *const Alloc, ins: trace.IrInstr) !void {
     if (kinds[ins.b] == .float) {
         // Stage the value into XMM_SCRATCH0 first (independent of rax/rcx), then

@@ -122,7 +122,7 @@ export const IR_OP_NAMES = [
   "guard_bool", // 100 type guard: a is a boolean, either value (doc 63 §5.10.7) — aux=pc
   "sjpart", // 101 keep template part b (konst int index) — a=string ref; result is a (doc 82)
   "sjoin", // 102 intern the template's b parts (konst int) — a=last part; allocating (doc 82)
-  "guard_tostring", // 103 table a's metatable __tostring (key konst b) is a closure of proto aux (doc 82)
+  "guard_tostring", // 103 retired; still readable in v11 captures
   "load_meta", // 104 table a's metatable (heap); exits when it has none (doc 77)
   "uvload", // 105 upvalue aux.index of closure a, through its cell; exits on a tag change or an anchor-window cell (doc 77)
   "guard_uvslot", // 106 closure a's upvalue aux.index is open over anchor slot aux.slot; read as that slot (doc 77)

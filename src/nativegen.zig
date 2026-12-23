@@ -838,7 +838,6 @@ const emitTinsert = emit.emitTinsert;
 const emitTremove = emit.emitTremove;
 const emitTmove = emit.emitTmove;
 const emitTsort = emit.emitTsort;
-const emitGuardTostring = emit.emitGuardTostring;
 const emitHStore = emit.emitHStore;
 const emitAStore = emit.emitAStore;
 const emitGStore = emit.emitGStore;
@@ -1664,7 +1663,6 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             .scp, .scodes_step => try emitScpCallout(a, alloc, ins, i, exit_labels),
             .guard_absent => try emitGuardAbsent(a, alloc, kinds, ins, i, exit_labels),
             .tnext => try emitTnext(a, alloc, kinds, heap.?, ins, i, exit_labels),
-            .guard_tostring => try emitGuardTostring(a, alloc, ins, i, exit_labels),
             // --- doc 30: the pattern/str2num callout class -------------------
             // (compileImpl bailed heapless traces containing the heap-needing
             // members, so `heap.?` cannot trip for smatch/sgmatch/scap_*.)

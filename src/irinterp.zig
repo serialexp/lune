@@ -942,18 +942,6 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     if (record) rec.exit(i, .guard, values[ins.a]);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
-                // Doc 82 §5: the table's metatable still has the recorded
-                // `__tostring` closure. The predicate native calls out to.
-                .guard_tostring => {
-                    const tab = values[ins.a];
-                    const key = values[ins.b];
-                    if (tab.isHeap() and key.isHeap() and stralloc.tostringHandlerIs(tab.asHeap(), key.asHeap(), @bitCast(ins.aux))) {
-                        if (record) rec.guardPass(i, tab);
-                    } else {
-                        if (record) rec.exit(i, .guard, tab);
-                        break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
-                    }
-                },
                 // Doc 77 §5.1: the table's metatable, or a fused exit when it
                 // has none — so the result is always a table. Logged like
                 // `hload`'s heap field (the log drops what it cannot render).

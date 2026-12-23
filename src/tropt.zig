@@ -156,7 +156,7 @@ fn kindOf(op: IrOp) OpKind {
         .aref, .href, .uref => .aref,
         // Two-operand memory guard: effect root, never CSE/hoisted. Reuse
         // the ordered two-operand effect class, not unary guard dedup.
-        .guard_absent, .guard_gcol, .guard_tostring => .astore,
+        .guard_absent, .guard_gcol => .astore,
         // Grid-cell address chain (doc 14, Phase 8): `garow` (table+row → row base)
         // and `gcell` (row base+col → cell) are memory-address producers, same
         // canonical-to-self memory-op treatment as `aref` so a later `gstore` can't
@@ -337,7 +337,7 @@ fn tableWriteOf(op: IrOp) TableWrite {
             .astore, .astore_append, .gstore => .array,
             .ustore => .upvalue,
             // Three read-only memory guards.
-            .guard_absent, .guard_gcol, .guard_tostring => .none,
+            .guard_absent, .guard_gcol => .none,
             else => unreachable,
         },
         else => .none,

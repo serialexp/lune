@@ -219,7 +219,6 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .guard_room,
         .guard_sid,
         .guard_absent,
-        .guard_tostring,
         => .neutral,
         .aref, .href, .garow, .gcell, .uref => .neutral,
         .aload, .hload, .gload, .uload, .load_meta, .tis_frozen, .uvload, .tnext, .kvload => .neutral,
