@@ -11705,6 +11705,7 @@ pub const RecordingSession = struct {
     pub fn openEntryFrames(self: *RecordingSession, frames: *const trace_snapshot.EntryFrames) std.mem.Allocator.Error!void {
         std.debug.assert(self.active and self.inline_depth == 0 and self.instrs.items.len == 0);
         std.debug.assert(trace_code.isFramedAnchor(self.anchor.pc) and self.anchor_num_registers == frames.window());
+        std.debug.assert(frames.fitsSlots()); // `internExitAnchor` refused the rest
         self.root_num_registers = self.anchor.proto.num_registers;
         self.entry_frames = frames.*;
         var caller = self.anchor.proto;

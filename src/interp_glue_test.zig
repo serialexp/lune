@@ -1491,3 +1491,90 @@ test "doc 87: a glue trace seeds inline, and a drifted table falls back to the c
     };
     try expectParity(src, S.check);
 }
+
+/// The glues `glue_caller_next` links lead through from `head`, which must
+/// come to an end: native code walks the links without a bound.
+fn expectGlueChainEnds(vm: *Vm, head: *const trace.Trace) !void {
+    const links = vm.trace.registry.native_physical.armedLinks();
+    var cur = head;
+    for (0..links.len + 1) |_| {
+        cur = for (links) |l| {
+            if (l.parent == cur and l.kind == .glue_caller_next) break l.child;
+        } else return;
+    }
+    return error.TestGlueChainCycle;
+}
+
+fn expectGlueChainsEnd(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native) return;
+    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+        if (l.child.code.isGlue()) try expectGlueChainEnds(vm, l.child);
+    }
+}
+
+test "doc 87 phase 5c: two exits that found the same glues in opposite orders do not link them in a circle" {
+    // Both programs leave one loop through several exits, each with its own
+    // first glue; the CLI's loop threshold gives the order that closes the
+    // circle, and a caller none of its glues fits then never left native code.
+    const hotloop = (trace.TraceConfig{}).hotloop;
+    try util.expectProgramTuned(
+        \\local t = {1,2,3,4,5,6,7}
+        \\local u = {1,2.5,3,4.25,5}
+        \\local function mk0(k) local n = 0 return function(i, a)
+        \\  return u[i % 5 + 1]
+        \\end end
+        \\local f0 = { mk0(1), mk0(100.5) }
+        \\local function f1(i, a)
+        \\  a = f0[i % 2 + 1](i, a)
+        \\end
+        \\local function f2(i, a)
+        \\  if t[i % 3 ] == 1 then
+        \\  else
+        \\    local v2_194 = a - i
+        \\    for j = 1, 3 do
+        \\      local v4_577 = f1(i, v2_194)
+        \\      v2_194 = f0[i % 2 + 1](i, v2_194)
+        \\    end
+        \\  end
+        \\  return a
+        \\end
+        \\local s, w = 0, 1.5
+        \\for r = 1, 62 do for i = 1, 40 do
+        \\      local v4_24 = f2(i, w)
+        \\    if u[i % 5 + 1] > 2.7 then
+        \\      w = f2(i, s)
+        \\  end
+        \\  s = (s + f2(i, w)) % 100003
+        \\  w = i
+        \\end end
+        \\print(s, w)
+    , "51674\t40\n", .{ .hotloop = hotloop, .inspect = expectGlueChainsEnd });
+    try util.expectProgramTuned(
+        \\local rec = {x=1,y=2.5,n=0}
+        \\local function mk0(k) local n = 0 return function(i, a)
+        \\  for j = 1, 3 do
+        \\    local v4_722 = k
+        \\    local v5_544 = a + j
+        \\    a = v4_722
+        \\  end
+        \\  return k
+        \\end end
+        \\local f0 = { mk0(1), mk0(100.5) }
+        \\local f1 = setmetatable({w=3}, {__index = {go = function(self, i, a)
+        \\  if 2.5 > 2.7 then
+        \\  else
+        \\    local v3_390 = f0[i % 2 + 1](i, self.w)
+        \\  end
+        \\  local v3_993 = f0[i % 2 + 1](i, i)
+        \\  local v4_235 = f0[i % 2 + 1](i, i)
+        \\  return rec.x
+        \\end}})
+        \\local co = coroutine.wrap(function()
+        \\  local s, w = 0, 1.5
+        \\  local i = 0 while i < 4000 do i = i + 1
+        \\    s = (s + f0[i % 2 + 1](i, w) * f1:go(i, w)) % 100003
+        \\  end
+        \\end)
+        \\for _ = 1, 3 do local ok, a, b = pcall(co) print(ok, a, b) end
+    , "true\tnil\tnil\nfalse\tcannot resume dead coroutine\tnil\nfalse\tcannot resume dead coroutine\tnil\n", .{ .hotloop = hotloop, .inspect = expectGlueChainsEnd });
+}

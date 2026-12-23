@@ -482,12 +482,11 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 },
 
                 // ---- loop-carried value (φ) ----
-                // A slot-bound φ reads its register every iteration — identical to
-                // the `slot_load` it replaces, because the carry round-trips through
-                // `regs[slot]` (tier-0 seeds it on entry; the `.loop` flush updates it
-                // thereafter). An *internal* φ (no backing register) takes its init on
-                // the first iteration and keeps the value the back-edge carried into it
-                // on every subsequent one.
+                // A slot-bound φ's carry round-trips through `regs[slot]`: tier-0
+                // seeds it on entry, the `.loop` flush updates it thereafter, and
+                // the body's `slot_load` reads it. An *internal* φ (no backing
+                // register) takes its init on the first iteration and keeps the value
+                // the back-edge carried into it on every subsequent one.
                 .phi => {
                     if (ins.aux == trace_ir.PHI_INTERNAL) {
                         if (completed == 0) values[i] = values[@intCast(ins.a)];
@@ -495,14 +494,14 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                         // An internal φ is a real computed scalar the body consumes
                         // (e.g. SR's `denom`); log it like any other value.
                         if (record) rec.value(i, values[i]);
-                    } else {
-                        // A slot-bound φ is loop-carry bookkeeping — exactly what the
-                        // old `exit_stores` list was. The body reads the register via
-                        // its `slot_load`, never this φ node, so the φ value is dead
-                        // except as the back-edge writeback. Emit NO exec-log value
-                        // event (the old exit_store produced none).
-                        values[i] = regs.get(@intCast(ins.aux));
                     }
+                    // A slot-bound φ is loop-carry bookkeeping — exactly what the
+                    // old `exit_stores` list was. The body reads the register via
+                    // its `slot_load`, never this φ node, and the back-edge writes
+                    // back the φ's update: the node has no value. Its register may
+                    // hold none either: a slot of an inlined window is unwritten
+                    // until the first lap ends. Emit NO exec-log value event (the
+                    // old exit_store produced none).
                 },
 
                 // ---- arithmetic / bitwise / comparisons → the shared evaluator

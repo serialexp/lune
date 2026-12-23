@@ -7164,6 +7164,8 @@ const LoopLaneRun = struct {
     inline_traces: usize = 0,
     /// Records restored out of them.
     precise_resumes: u64 = 0,
+    /// Traces that start inside inlined frames (doc 89 §6.19).
+    framed_traces: usize = 0,
     /// Per trace: id, anchor pc, instruction count, native state, hit
     /// count, and the sum of its per-exit counts.
     rows: [6 * 32]u64 = @splat(0),
@@ -7212,7 +7214,10 @@ fn loopLaneRun(source: [:0]const u8, comptime tune: fn (*Vm) void) !LoopLaneRun 
     const cache = vm.trace.registry.cache.items;
     run.traces = cache.len;
     run.precise_resumes = vm.trace.precise_resumes;
-    for (cache) |t| run.inline_traces += @intFromBool(t.code.inline_effects);
+    for (cache) |t| {
+        run.inline_traces += @intFromBool(t.code.inline_effects);
+        run.framed_traces += @intFromBool(!t.code.entry_frames.isEmpty());
+    }
     try testing.expect(cache.len <= run.rows.len / 6);
     for (cache, 0..) |t, i| {
         var exits: u64 = 0;
@@ -7496,6 +7501,40 @@ test "loop lane (doc 89 Phase 4): with committed exits the lane and the long for
         };
     }
     try testing.expect(any_committed);
+}
+
+test "loop lane (doc 89 F4a): an exit inside an inlined callee heats in the lane and gets its child" {
+    // `f` goes its rare way on a few laps in a hundred, so its exit is cold
+    // when the visits start to enter through the lane, and is counted there.
+    if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    const source =
+        \\local function f(v, k) if v * k % 97 < 3 then return v * 2 end return v - 1 end
+        \\local function sum(t, k)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + f(t[i], k) end
+        \\  return s
+        \\end
+        \\local t = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
+        \\local a, b = {}, {}
+        \\local acc = 0
+        \\for round = 1, 400 do
+        \\  if a ~= b then acc = acc + sum(t, round) end
+        \\end
+        \\print(acc)
+    ;
+    const lane = try loopLaneRun(source, struct {
+        fn tune(_: *Vm) void {}
+    }.tune);
+    const long = try loopLaneRun(source, struct {
+        fn tune(vm: *Vm) void {
+            vm.trace.config.loop_lane = false;
+        }
+    }.tune);
+    errdefer std.debug.print("lane entries {d}, lean committed {d}, framed {d}\n", .{ lane.lane_entries, lane.lane_lean_committed, lane.framed_traces });
+    try testing.expect(lane.lane_lean_committed > 100);
+    try testing.expect(lane.framed_traces >= 1);
+    try testing.expectEqual(long.framed_traces, lane.framed_traces);
+    try expectSameLoopLaneRun(&long, &lane);
 }
 
 /// `lane` (the lane on) and `long` (`loop_lane` off) are the same run.

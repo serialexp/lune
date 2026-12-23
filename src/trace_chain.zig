@@ -87,7 +87,9 @@ pub fn seedForTier1a(self: *TraceState, t: *const Trace, proto: *const Proto) bo
     std.debug.assert(ctx.proto == @as(*const anyopaque, @ptrCast(proto)));
     const rc = f(ctx, &t.code);
     self.dbg("chain-seed: trace={d} inputs={d} rc={d}", .{ t.id, t.code.inputs.len, rc });
-    return rc != NativeSeedCtx.SEED_CAPACITY_DECLINE;
+    if (rc != NativeSeedCtx.SEED_CAPACITY_DECLINE) return true;
+    self.seed_capacity_declines +|= 1;
+    return false;
 }
 
 /// Doc 22 §B.4/§B.5: which secondary entry stub an arm/link site wants to

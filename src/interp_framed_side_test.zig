@@ -591,3 +591,148 @@ test "doc 89 F4a: a callee's closure is read from its slot before the exit write
         \\print(s, g(1), o(1))
     , "1028319772\t999\t0\n", .{ .inspect = expectFramed(.{}) });
 }
+
+test "doc 89 F4a: laps the ledger cap hands back to the loop are not counted twice" {
+    // The re-entry at the header presents the loop's back-edge without a lap
+    // behind it, so `--jit-stats` has nothing to charge tier 0 for.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            // Only native code has a ledger, and a run under GC stress never
+            // re-enters (the test above).
+            if (mode != .record_execute_native or !nativegen.is_x64_linux or vm.heap.gc_stress) return;
+            const ts = &vm.trace;
+            try testing.expect(ts.ledger_cap_reentries >= 1);
+            const laps = ts.iters_traced + ts.iters_tier0_covered + ts.iters_tier0_uncovered;
+            errdefer std.debug.print("{s}: {d} laps, {d} re-entries\n", .{ @tagName(mode), laps, ts.ledger_cap_reentries });
+            try testing.expectEqual(@as(u64, 3000), laps);
+        }
+    };
+    try expectProgramTuned(branchy ++
+        \\local s = 0
+        \\for i = 1, 3000 do s = s + f(i) end
+        \\print(s)
+    , "4501500\n", .{ .coverage = true, .inspect = Inspect.run });
+}
+
+/// The CLI's loop threshold: the programs below need its tiering order.
+const cli_hotloop = (trace_mod.TraceConfig{}).hotloop;
+
+test "doc 89 F4a: a frame pushed after a new fetch image runs its own code" {
+    // A run ends in a framed exit's frame push while the entry has just
+    // installed a patch, so the fetch images are new: the pushed frame must
+    // not be given its caller's.
+    try expectProgramTuned(
+        \\local t = {1,2,3,4,5,6,7}
+        \\local g1 = {} for i=1,64 do g1[i]=i end
+        \\local rec = {x=1,y=2.5,n=0}
+        \\local function mk0(k) local n = 0 return function(i, a)
+        \\  local v3_412 = k - a
+        \\  if t[i % 4 ] == 2 then
+        \\    for j = 1, 4 do
+        \\    end
+        \\    do return 0.5 end
+        \\  end
+        \\  return rec.y
+        \\end end
+        \\local f0 = { mk0(1), mk0(100.5) }
+        \\local function f1(i, a)
+        \\    do return g1[i % 64 + 1] end
+        \\end
+        \\local s, w = 0, 1.5
+        \\local i = 0 while i < 4000 do i = i + 1
+        \\  if i % 5 == 3 then
+        \\    g1[i % 64 + 1] = s
+        \\  end
+        \\  s = (s + f0[i % 2 + 1](i, w)) % 100003
+        \\  w = f1(i, i)
+        \\end
+        \\print(s, w)
+    , "8000\t7613.5\n", .{ .hotloop = cli_hotloop });
+}
+
+test "doc 89 F4a: a loop-carried register that holds nothing yet is not read" {
+    // A phi for a register of an inlined window: on the first lap no code
+    // has written the slot, and tier 1a read it anyway.
+    try expectProgramTuned(
+        \\local t = {1,2,3,4,5,6,7}
+        \\local u = {1,2.5,3,4.25,5}
+        \\local g1 = {} for i=1,64 do g1[i]=i end
+        \\local rec = {x=1,y=2.5,n=0}
+        \\local function f0(i, a)
+        \\  if t[i % 3 + 1] == 1 then
+        \\    for j = 1, 4 do
+        \\      rec.y = a - a
+        \\    end
+        \\  end
+        \\end
+        \\local f1 = setmetatable({w=3}, {__index = {go = function(self, i, a)
+        \\  if t[i % 7 + 1] > 5 then
+        \\    for j = 1, 4 do
+        \\      local v5_697 = f0(i, j)
+        \\    end
+        \\  end
+        \\  local v3_79 = f0(i, i)
+        \\  return i
+        \\end}})
+        \\local function f2(i, a)
+        \\  if u[i % 5 + 1] > 2.7 then
+        \\    local v2_187 = f1:go(i, i)
+        \\    do return u[i % 5 ] end
+        \\  end
+        \\  if i % 11 == 3 and a ~= a + 1 and i > 4 then return f2(i // 2, 1) end
+        \\end
+        \\local s, w = 0, 1.5
+        \\for r = 1, 22 do for i, vv in ipairs(g1) do
+        \\  w = f2(i, s)
+        \\      local v3_97 = f1:go(i, w)
+        \\  s = (s + f1:go(i, s)) % 100003
+        \\  s = (s  * f1:go(i, w)) % 100003
+        \\end end
+        \\print(s, w)
+    , "61675\t4.25\n", .{ .hotloop = cli_hotloop });
+}
+
+test "doc 89 F4a: a framed child whose seeds no longer fit the stack is not a refusal" {
+    // `leaf` heats at the bottom of the stack, then runs with its frame moved
+    // up by `k` varargs until the stack is full: there the loop's trace and
+    // `f`'s window still fit, and the child's entry seeds do not.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .record_execute_native and !nativegen.is_x64_linux) return;
+            const ts = &vm.trace;
+            errdefer std.debug.print("{s}: capacity={d} refusals={d} anchors={d} giveups={d}\n", .{ @tagName(mode), ts.seed_capacity_declines, ts.framed_refusals, ts.frame_anchors.map.count(), ts.exit_side_giveups });
+            try testing.expect(ts.frame_anchors.map.count() != 0);
+            try testing.expect(ts.seed_capacity_declines != 0);
+            try testing.expectEqual(@as(u64, 0), ts.framed_refusals);
+        }
+    };
+    // No GC-stress legs: each collection would walk the whole full stack.
+    inline for (.{ TraceMode.record_execute_noopt, .record_execute, .record_execute_native }) |mode| {
+        var buf: [64]u8 = undefined;
+        var sink = @import("io.zig").Writer.fixed(&buf);
+        try util.runCapturedTuned(testing.allocator,
+            \\local u, v = 1, 1
+            \\local function f(i) if i % 4 > 1 then return i + u end return i - v end
+            \\local function leaf(...)
+            \\  local f = f
+            \\  local s = 0
+            \\  for i = 1, 100 do s = s + f(i) end
+            \\  return s
+            \\end
+            \\local function up(...) return (leaf(...)) end
+            \\local pad = {}
+            \\local function try(g, k) return g(table.unpack(pad, 1, k)) end
+            \\for i = 1, 30 do leaf() end
+            \\for _, g in ipairs({ leaf, up }) do
+            \\  local lo, hi = 0, 65536
+            \\  while hi - lo > 1 do
+            \\    local k = (lo + hi) // 2
+            \\    if pcall(try, g, k) then lo = k else hi = k end
+            \\  end
+            \\  for k = math.max(0, lo - 4), lo do assert(try(g, k) == 5050) end
+            \\end
+            \\print(leaf())
+        , &sink, false, mode, .{ .inspect = Inspect.run });
+        try testing.expectEqualStrings("5050\n", sink.buffered());
+    }
+}

@@ -5987,6 +5987,7 @@ pub const Vm = struct {
     /// implicitly keyed by the frame's closure (immutable for a live frame);
     /// push-time defaults invalidate on slot reuse.
     inline fn cachedCodeFor(self: *Vm, frame: *CallFrame, proto: *const Proto) []const Instr {
+        std.debug.assert(frame.closure.proto == proto);
         const gen = self.trace.registry.entry_registry.image_gen;
         // Doc 54 P0: a sentinel-gen frame is INVALID, never "cached at gen
         // maxInt"; `bumpImageGen` keeps `image_gen` off the sentinel, so a
@@ -6030,6 +6031,26 @@ pub const Vm = struct {
         m.code_memo = img.ptr;
         m.code_memo_gen = gen;
         return img;
+    }
+
+    /// Re-resolve `st`'s fetch image if its generation moved, for the frame
+    /// `st` points at: a drain or an entry can install a patch or clone the
+    /// proto's image.
+    inline fn refreshCode(self: *Vm, st: *ExecState) void {
+        const gen = self.trace.registry.entry_registry.image_gen;
+        if (gen == st.code_gen) return;
+        st.code = self.cachedCodeFor(st.frame, st.proto);
+        st.code_gen = gen;
+    }
+
+    /// `refreshCode` after a trace entry that returned `directive`. When the
+    /// run moved frames, `st` is stale until the directive's
+    /// `reloadTopFrame`, which resolves the image itself: `st.frame` may be
+    /// a slot of `frames` that now holds a different frame, and refreshing
+    /// here would cache `st.proto`'s code in it as current.
+    inline fn refreshCodeAfter(self: *Vm, st: *ExecState, directive: *const EntryDirective) void {
+        if (self.trace.registry.entry_registry.image_gen == st.code_gen or directive.movedFrames()) return;
+        self.refreshCode(st);
     }
 
     inline fn reloadTopFrame(st: *ExecState) void {
@@ -6787,6 +6808,16 @@ pub const Vm = struct {
         /// back-edge entry (`enterLoopAt`), as the loop's own back-edge
         /// would, instead of running a body first.
         enter_loop_at: EnterLoopAt,
+
+        /// The native run moved frames: the handler reloads the top frame
+        /// before it uses `st`.
+        fn movedFrames(self: *const EntryDirective) bool {
+            return switch (self.*) {
+                .resume_frame_motion, .resume_frame_motion_closed_ret, .raise_frame_motion_at => true,
+                .enter_loop_at => |e| e.motion,
+                .next_candidate, .resume_tier0, .switch_mode_at, .resume_closed_ret, .raise_at => false,
+            };
+        }
     };
 
     /// `EntryDirective.enter_loop_at`: the loop's `header` and its back-edge
@@ -6812,6 +6843,7 @@ pub const Vm = struct {
     /// the canonical back-edge instruction, as the loop's own back-edge does.
     inline fn tailEnterLoop(comptime mode: ExecMode, st: *ExecState, e: LoopEntry, vm: *Vm) HandlerResult {
         if (std.debug.runtime_safety) vm.trace.witness.root_entry.open(st.proto, e.header);
+        vm.trace.coverage_no_lap = vm.trace.config.coverage;
         return @call(.always_tail, backEdgeHandler(mode), .{ st, e.header, &st.proto.code[e.back_edge], vm, st.regs.tags, st.regs.payloads });
     }
 
@@ -12700,10 +12732,7 @@ pub const Vm = struct {
         // The loop lane, the walk's entry, or the §R1-5 bypass.
         const directive = self.enterLoopPatch(mode, patch, slot, st.closure, st.proto, regs, st.base, npc) orelse
             return @call(.always_tail, backEdgeHandler(mode), .{ st, npc, instr, vm, tags, payloads });
-        if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-            st.code = self.cachedCodeFor(st.frame, st.proto);
-            st.code_gen = self.trace.registry.entry_registry.image_gen;
-        }
+        self.refreshCodeAfter(st, &directive);
         switch (directive) {
             .next_candidate => {
                 // Fall through to the tier-0 body. Mirror the walk's
@@ -12798,10 +12827,7 @@ pub const Vm = struct {
                 if (!live or suspended) return @call(.always_tail, backEdgeHandler(mode), .{ st, npc, instr, vm, tags, payloads }); // restored virgin cascade
                 const directive = self.enterLoopPatch(mode, patch, slot, st.closure, st.proto, regs, st.base, npc) orelse
                     return @call(.always_tail, backEdgeHandler(mode), .{ st, npc, instr, vm, tags, payloads });
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, st.proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCodeAfter(st, &directive);
                 switch (directive) {
                     .next_candidate => {
                         if (mode == .fast and self.trace.isRecording()) {
@@ -12880,10 +12906,7 @@ pub const Vm = struct {
                         return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                 };
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, st.proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCodeAfter(st, &directive);
                 switch (directive) {
                     .next_candidate => {
                         // Tier-0 owns the body. T3 invariant: a recording must
@@ -12979,10 +13002,7 @@ pub const Vm = struct {
                         return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                 };
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, st.proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCodeAfter(st, &directive);
                 switch (directive) {
                     .next_candidate => {
                         // T3: a recording must never run under `.fast`.
@@ -14876,7 +14896,10 @@ pub const Vm = struct {
         // there is no double count.
         if (self.trace.config.coverage) {
             const now = trace.readCycles();
-            self.trace.noteInterpIter(proto, anchor_pc, trace.cycleDelta(now, self.trace.last_event_tsc));
+            // `tailEnterLoop` presents the back-edge with no lap behind it.
+            if (!self.trace.coverage_no_lap)
+                self.trace.noteInterpIter(proto, anchor_pc, trace.cycleDelta(now, self.trace.last_event_tsc));
+            self.trace.coverage_no_lap = false;
             self.trace.last_event_tsc = now;
         }
         // Cheap direct-mapped hot-count pre-filter. A gated/dead loop (the
@@ -15065,10 +15088,7 @@ pub const Vm = struct {
                     // Phase-1 install, or the first clone of this proto's
                     // image).
                     self.trace.drainEntryPatchWork();
-                    if (directive != .resume_frame_motion and self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                        st.code = self.cachedCodeFor(st.frame, proto);
-                        st.code_gen = self.trace.registry.entry_registry.image_gen;
-                    }
+                    self.refreshCodeAfter(st, &directive);
                     switch (directive) {
                         .next_candidate => {},
                         .resume_tier0 => |npc| {
@@ -15127,10 +15147,7 @@ pub const Vm = struct {
                 // one, but same-turn is the cheap, prompt path), and
                 // re-resolve the fetch image if a drain moved the generation.
                 self.trace.drainEntryPatchWork();
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCode(st);
                 // Coherent-state chaining (doc 16, Phase 2) diagnostic: tier-0
                 // is about to run this *traced* anchor's body because no trace
                 // or chain took over this back-edge — the design's REQUIRED

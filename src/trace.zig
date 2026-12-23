@@ -1743,8 +1743,11 @@ pub const TraceState = struct {
     /// `ledger_len <= 1`), `replayLedger`'s fused/silent decline rows, and
     /// `driveChain`'s tier-1a chain seams. Output equality alone cannot prove
     /// a decline path actually fired (the §B.6 decline-determinism tests need
-    /// the witness), and no tiering path reads them.
+    /// the witness). No tiering path reads the hash count.
     seed_hash_declines: u64 = 0,
+    /// Read before and after a chain walk (`Vm.routeExitSide`,
+    /// `Vm.resumeAtFramedAnchor`): a child that did not fit the stack
+    /// refused nothing. So every tier counts each decline, once.
     seed_capacity_declines: u64 = 0,
     /// Doc 45 D6 diagnostic: tier-1a `.committed` exits consumed — a
     /// PRECISE trace's body guard failed, the executor materialized its
@@ -2129,6 +2132,10 @@ pub const TraceState = struct {
     /// `now - last_event_tsc` to the anchor. Seeded to the run-start TSC so the first
     /// span isn't a huge bogus delta. Scratch, not reported.
     last_event_tsc: u64 = 0,
+    /// The back-edge about to be handled is a directed loop entry
+    /// (`Vm.tailEnterLoop`), not the end of a lap tier 0 interpreted. Set
+    /// only when `config.coverage`; the epilogue clears it.
+    coverage_no_lap: bool = false,
     /// TSC of the last trace-hop boundary — the start of the current hop's execution
     /// span. Stamped at trace-region entry (dispatcher `|buf|` block) and re-stamped
     /// by every `onSideExit`, which charges `now - last_hop_tsc` of *this hop's*

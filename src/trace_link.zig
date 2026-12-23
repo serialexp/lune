@@ -1059,13 +1059,15 @@ fn routeExitSide(self: *TraceState, t: *Trace, exit_instr: u32, count: u8, attem
 /// Doc 89 §6.19 E1: name the anchor the children of attachable exit
 /// `exit_instr` of `t` are found by, before the exit becomes wanted. An exit
 /// in the root's frame has one already (its resume pc). False when an exit
-/// inside inlined frames cannot get one: the table is full, or an OOM left
-/// the exit facts unbuilt.
+/// inside inlined frames cannot get one: no recording could start there
+/// (`EntryFrames.fitsSlots`), the table is full, or an OOM left the exit
+/// facts unbuilt.
 fn internExitAnchor(self: *TraceState, t: *Trace, exit_instr: u32) bool {
     if (t.code.exitServePc(exit_instr) != null) return true;
     if (!t.code.exitIsFramed(exit_instr)) return false;
     const rec = t.code.exit_snapshots[t.code.exitSideSnapIdx(exit_instr).? - 1];
     const frames: trace_mod.EntryFrames = .ofRecord(rec, t.code.exit_frames);
+    if (!frames.fitsSlots()) return false;
     const pc = self.frame_anchors.intern(self.gpa, t.code.anchor.proto.id, &frames) orelse return false;
     t.code.exit_facts[exit_instr].frame_anchor = @intCast(trace_mod.frameAnchorIndex(pc) + 1);
     self.dbg("exit-side: trace={d} exit={d} framed anchor #{d}: p{d} pc={d} depth={d}", .{
@@ -1165,6 +1167,7 @@ pub fn armExitSide(self: *TraceState, parent: *Trace, exit_instr: u32, child: *T
             if (l.parent == parent and l.slot_index == exit_instr and l.kind == .exit_side) {
                 if (l.child == child) return;
                 if (l.child.code.isGlue()) {
+                    if (glueCallerReaches(self, child, l.child)) break;
                     _ = armGlueCallerChain(self, l.child, child);
                     return;
                 }
@@ -3612,6 +3615,7 @@ pub fn armGlueLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, pos
         if (l.parent == inner and l.slot_index == guard_idx and l.kind == .loop_done_linked) {
             if (l.child == glue) return;
             if (l.child.code.isGlue()) {
+                if (glueCallerReaches(self, glue, l.child)) break;
                 _ = armGlueCallerChain(self, l.child, glue);
                 return;
             }
@@ -3625,8 +3629,30 @@ pub fn armGlueLoopDoneLink(self: *TraceState, inner: *Trace, guard_idx: u32, pos
 }
 
 /// Doc 87 Phase 5c: maximum sibling glues linked along one `glue_caller_next`
-/// polymorphic caller-dispatch chain (bounds linear walks and guards against cycles).
+/// polymorphic caller-dispatch chain (bounds linear walks).
 const MAX_GLUE_CALLER_CHAIN: usize = 8;
+
+/// The glue `glue`'s caller miss dispatches to, if one is armed.
+fn glueCallerNext(self: *const TraceState, glue: *const Trace) ?*Trace {
+    for (self.registry.native_physical.armedLinks()) |l| {
+        if (l.parent == glue and l.kind == .glue_caller_next) return l.child;
+    }
+    return null;
+}
+
+/// Whether `from`'s caller misses lead to `target`. Each exit appends to the
+/// chain of its own head, and a glue has one next, so chains of several exits
+/// merge: `from` may already continue into the chain it is to be appended to.
+/// Appending it would close a circle, which native code follows forever once
+/// a caller fits none of its glues. An exit whose head `from` reaches is
+/// pointed at `from` instead, and still finds every glue it found before.
+/// The walk is not cut at `MAX_GLUE_CALLER_CHAIN`, which merged chains exceed;
+/// it ends because no circle is ever armed.
+fn glueCallerReaches(self: *const TraceState, from: *const Trace, target: *const Trace) bool {
+    var cur = from;
+    while (cur != target) cur = glueCallerNext(self, cur) orelse return false;
+    return true;
+}
 
 /// Doc 87 Phase 5c: true iff `target_id` is reachable from `head` via armed
 /// `.glue_caller_next` links. Used by silent-set evidence validation when a
@@ -3637,20 +3663,14 @@ pub fn glueCallerChainContains(self: *const TraceState, head: *const Trace, targ
     var steps: usize = 0;
     while (steps < MAX_GLUE_CALLER_CHAIN) : (steps += 1) {
         if (cur.id == target_id) return true;
-        var next_trace: ?*const Trace = null;
-        for (self.registry.native_physical.armedLinks()) |l| {
-            if (l.parent == cur and l.kind == .glue_caller_next) {
-                next_trace = l.child;
-                break;
-            }
-        }
-        cur = next_trace orelse return false;
+        cur = glueCallerNext(self, cur) orelse return false;
     }
     return false;
 }
 
 /// Doc 87 Phase 5c: append `glue` to the tail of `head`'s `glue_caller_next`
-/// chain if not already present and within `MAX_GLUE_CALLER_CHAIN`. Never
+/// chain if not already present, within `MAX_GLUE_CALLER_CHAIN`, and not
+/// itself leading into that chain (`glueCallerReaches`). Never
 /// overwrites the parent's head slot, preventing ping-pong when one helper loop
 /// is called from multiple return sites.
 fn armGlueCallerChain(self: *TraceState, head: *Trace, glue: *Trace) bool {
@@ -3661,18 +3681,10 @@ fn armGlueCallerChain(self: *TraceState, head: *Trace, glue: *Trace) bool {
     var steps: usize = 0;
     while (steps < MAX_GLUE_CALLER_CHAIN) : (steps += 1) {
         if (cur == glue) return false;
-        var next_trace: ?*Trace = null;
-        for (self.registry.native_physical.armedLinks()) |l| {
-            if (l.parent == cur and l.kind == .glue_caller_next) {
-                next_trace = l.child;
-                break;
-            }
-        }
-        if (next_trace) |nt| {
-            cur = nt;
-        } else break;
+        cur = glueCallerNext(self, cur) orelse break;
     }
     if (cur == glue or steps + 1 >= MAX_GLUE_CALLER_CHAIN) return false;
+    if (glueCallerReaches(self, glue, cur)) return false;
     if (!self.stubEnterable(glue, .ordinary, head.code.anchor.proto)) return false;
     // Demote any active silent set touching `cur` once so the newly chained
     // sibling's `.link_terminal` edge joins the next silent promotion.

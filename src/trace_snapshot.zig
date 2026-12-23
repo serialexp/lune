@@ -122,6 +122,13 @@ pub const EntryFrames = struct {
         return l.base_off + l.proto.?.num_registers;
     }
 
+    /// Whether a recording can start in these frames: it gives each one's
+    /// closure an input slot above the window
+    /// (`RecordingSession.openEntryFrames`), and slots are `u16`.
+    pub fn fitsSlots(self: *const EntryFrames) bool {
+        return self.window() + self.len <= std.math.maxInt(u16);
+    }
+
     pub fn eql(a: *const EntryFrames, b: *const EntryFrames) bool {
         if (a.leaf_pc != b.leaf_pc or a.len != b.len) return false;
         for (a.items(), b.items()) |x, y| {
@@ -650,6 +657,19 @@ test "refsDefinedAt rejects forward refs and out-of-range snap indexes" {
     try testing.expect(refsDefinedAt(1, 8, &snaps, &slots)); // 3,7 < 8
     try testing.expect(!refsDefinedAt(1, 7, &snaps, &slots)); // ref 7 not yet defined
     try testing.expect(!refsDefinedAt(2, 100, &snaps, &slots)); // no such record
+}
+
+test "doc 89 §6.19: entry frames need a slot for each closure above their window" {
+    const proto: bytecode.Proto = .{ .code = &.{}, .name = "f", .num_registers = 10 };
+    var frames: EntryFrames = .{ .len = 2 };
+    const frame: FrameRecord = .{ .proto_id = 1, .proto = &proto, .base_off = 0, .caller_pc = 1, .closure = 0, .ret_dest = 0, .ret_count = 1 };
+    frames.buf[0] = frame;
+    frames.buf[1] = frame;
+    // Two closures: the window may end at 65,533 at most.
+    frames.buf[1].base_off = 65_523;
+    try testing.expect(frames.fitsSlots());
+    frames.buf[1].base_off = 65_524;
+    try testing.expect(!frames.fitsSlots());
 }
 
 test "remapRefs rewrites through canon + new_index, structure untouched" {

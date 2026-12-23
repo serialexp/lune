@@ -571,6 +571,8 @@ test "B-iii chained hash-drift (doc 22 §B.6): SEED_HASH_DECLINE still chains on
         const chained = state.driveChain(trace_a, .{ .completed = 0, .exit_instr = 1 }, &proto, tr_regs.view(), .ir, .ordinary_header, &.{trace_a}, false, false);
         try testing.expectEqual(@as(usize, 2), SeedStub.calls);
         try testing.expect(chained == null);
+        // Counted as native's decline is: a caller tells it from a refusal.
+        try testing.expectEqual(@as(u64, 1), state.seed_capacity_declines);
     }
 }
 
