@@ -15,6 +15,7 @@ sys.path.insert(0, str(HERE.parent / 'blind'))
 import paired
 import trial
 
+TARGET = 'AMD Ryzen 9 9900X 12-Core Processor'
 SIZES = (1000000, 4000000, 16000000)
 FIELDS = 'n chain before after ns enabled running cycles instructions error sibling_ns'.split()
 FLAGS = [*trial.FLAGS, '-Wall', '-Wextra', '-Werror', '-no-pie']
@@ -51,6 +52,15 @@ def reject(r, cpu):
         return 'missing'
 
 
+def screen(r, cpu, ticks):
+    busy, total = ticks
+    why = reject(r, cpu)
+    if why:
+        return why
+    if not (total > 0 and 0 <= busy <= .05*total and 0 <= r['sibling_ns'] <= .05*r['ns']):
+        return 'sibling'
+
+
 def drift(values):
     return median(values[-4:])/median(values[:4])-1
 
@@ -59,8 +69,6 @@ def summarize(runs, cpu, model):
     reasons = Counter()
     cells, times = defaultdict(list), defaultdict(list)
     for i, run in enumerate(runs):
-        busy, total = run['sibling_ticks']
-        idle = total > 0 and 0 <= busy <= .05 * total
         order = [(n, c) for n in SIZES for c in (0, 1)]
         if i % 2:
             order.reverse()
@@ -69,18 +77,18 @@ def summarize(runs, cpu, model):
         ns = {}
         for r in run['rows']:
             key = r['n'], r['chain']
-            why = reject(r, cpu)
+            why = screen(r, cpu, run['sibling_ticks'])
             if why not in ('migration', 'clock'):
                 ns[key] = r['ns']/r['n']
-            if why or not idle or not 0 <= r['sibling_ns'] <= .05*r['ns']:
-                reasons[why or 'sibling'] += 1
+            if why:
+                reasons[why] += 1
             else:
                 cells[key].append(r)
         for n in SIZES:
             if (n, 0) in ns and (n, 1) in ns:
                 times[n].append((ns[n, 0]/ns[n, 1], ns[n, 1]))
     failures, summary = [], []
-    if model != 'AMD Ryzen 9 9900X 12-Core Processor':
+    if model != TARGET:
         failures.append('wrong_target')
     for c in (0, 1):
         levels = []
@@ -145,7 +153,8 @@ def collect(cpu, disabled, attempts=12, wait=0):
             raise ValueError('environment changed during collection')
         return dict(version=1, admission_seconds=wait, environment=env, flags=FLAGS, forced_fallback=disabled,
                     gcc=subprocess.check_output([trial.GCC, '-dumpfullversion'], text=True).strip(),
-                    source=trial.digest((HERE/'clock.c').read_bytes()), binary=trial.digest(exe.read_bytes()),
+                    source=trial.digest((HERE/'clock.c').read_bytes()),
+                    measurement=trial.digest((HERE/'measure.h').read_bytes()), binary=trial.digest(exe.read_bytes()),
                     control=assembly, runs=runs, summary=summarize(runs, cpu, env['model name']))
 
 

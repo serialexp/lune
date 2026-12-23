@@ -159,3 +159,46 @@ activity. The four remaining observations cannot qualify any class.
 This is an initial audit, not exhaustive coverage. No external model values
 enter the profile. Still needed: shuffle and mixed streams, scheduler pressure,
 branch/fusion and vector transitions, wider forwarding and boundary sweeps.
+
+## P1 — public timed image v1
+
+`just cost-timed <new-directory> 3` collects **observations only**. Use
+`/usr/bin/python3 -B aot/cost/timed.py <new-directory> --cpu 3 --no-perf`
+for a forced fallback drill. No P0 pass is implied by a completed run or
+by a context meeting its pair minimum. No cycle fit or holdout access.
+
+- Build once with `-DTIMED`. Check the actual ELF's disassembly, dispatch
+  table and short outputs before timing. Freeze the manifest before the first
+  sample; record the entry and aligned data page address from each process.
+  Compare all nine registers and 4096 bytes after every timed probe. The
+  forwarding reference needs at most nine steps: a shifted byte leaves the
+  eight-byte store range within eight loads, then one final store suffices.
+- For each adjacent pair in manifest order run 24 fresh **process pairs**,
+  alternating AB and BA. Each child warms the P0 dependent chain (4M) and its
+  assigned probe (1M), then measures the chain (4M) and the reset probe
+  (1,000,001 trips; odd to exercise involutions). Fixed batch counts only.
+  No output, verification or allocation inside the generated loop. The
+  `chain=0` cell here is the probe, not P0's empty loop.
+- Use the P0 group, thread clock and both sibling screens above. Require
+  retired instructions within 0.5% of linked loop count × trips for each
+  otherwise clean cell. Reject a pair if any of its four cells fails or the
+  model is wrong. Count each reason once per affected pair; counts can overlap.
+  Require 12 clean pairs per context. Report each arm's observational median
+  thread ns/trip, paired probe/chain ratio and drift as in P0. Never substitute
+  these for cycles. Bootstrap comparisons belong to the later prediction gate.
+- `runs.jsonl` streams in process order. Only `summary.json` marks completion;
+  a validation failure or changed environment leaves an incomplete directory.
+  Work scales with processes × trips × body length; retain expected outputs
+  once per image and only one context's raw rows for analysis. Full workload:
+  128 contexts, 6,144 children, 12,288 cells. Offline budget 10 minutes and
+  64 MiB peak RSS, not a test assertion.
+
+2026-12-23, CPU 3/15: 210.91 s, 32,848 KiB peak RSS. All 6,144 outputs
+matched and all instruction counts were within tolerance. Sibling activity
+rejected 10,382/12,288 cells. Only 168/3,072 pairs survived, at most 11 in
+any context. **No context met the minimum.** No cycle calibration.
+Archive `../codec-trial-runs/p1-timed-v1` relative to checkout root, SHA-256:
+
+- ELF `7fad08c8814d23b4fac979e8a067d20f8a426791179eabb32f21c9f5731cf1d0`
+- Manifest `b4bb795d9bacfccb0ccf79ea3559e5658406cd4e00b96ad135689c1663c962de`
+- Raw `71cb1010ced2e04f8ea36e3863372549b0cc79ee67b07f78fdbd4c2ad20d12b9`

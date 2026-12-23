@@ -206,3 +206,7 @@ cost-test:
 # Build and validate the public training image; no calibration or holdout access.
 cost-probes directory:
     /usr/bin/python3 -B aot/cost/probes.py {{quote(directory)}}
+
+# Collect the public P1 pairs without admitting a cycle profile.
+cost-timed directory cpu="3":
+    /usr/bin/python3 -B aot/cost/timed.py {{quote(directory)}} --cpu {{quote(cpu)}}

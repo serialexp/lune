@@ -76,7 +76,10 @@ def reference(kind, spec, rounds):
         width, load, delta = op
         addr = 256 + offset
         start = addr + delta + variant
-        for _ in range(rounds):
+        # Each byte either stays put, shifts toward an edge of the stored
+        # range, or comes from constant surroundings. After eight loads
+        # the register is fixed; one more store brings the page up to date.
+        for _ in range(min(rounds, 9)):
             page[addr:addr+width] = state[8].to_bytes(8, 'little')[:width]
             state[8] = int.from_bytes(page[start:start+load], 'little')
         for i in range(count):
@@ -143,20 +146,22 @@ def check_dispatch(text, output, count):
     return count*8
 
 
-def build(root):
+def build(root, *, timed=False):
     frozen = json.loads((HERE/'corpus.json').read_text())
     if trial.digest((HERE/'split.py').read_bytes()) != frozen['generator']:
         raise ValueError('descriptor generator drift')
     entries = list(cases())
     asm, exe = root/'probes.S', root/'probes'
     asm.write_text('\n'.join(assembly(entries)) + '\n')
-    subprocess.run([trial.GCC, *FLAGS, HERE/'probe_driver.c', asm, '-o', exe], check=True)
+    flags = FLAGS + (['-DTIMED'] if timed else [])
+    subprocess.run([trial.GCC, *flags, HERE/'probe_driver.c', asm, '-o', exe], check=True)
     text = subprocess.check_output(['objdump', '-dw', '-Mintel', exe], text=True)
     rows = inspect(text, entries)
     (root/'linked.txt').write_text(text[text.index('Disassembly of section'):])
     output = subprocess.check_output([exe], timeout=10)
     pos = check_dispatch(text, output, len(entries))
     for i, entry in enumerate(entries):
+        rows[i]['entry'] = struct.unpack_from('<Q', output, i*8)[0]
         for n in COUNTS:
             expected = reference(*entry, n)
             if output[pos:pos+len(expected)] != expected:
@@ -164,10 +169,12 @@ def build(root):
             pos += len(expected)
     if len(output) != pos:
         raise ValueError('extra output')
-    return dict(version=1, flags=FLAGS, cases=rows, counts=COUNTS,
+    sources = [HERE/'split.py', HERE/'probes.py', HERE/'probe_driver.c', asm, exe, root/'linked.txt']
+    if timed:
+        sources.extend(HERE/name for name in ('measure.h', 'qualify.py', 'timed.py', '../blind/paired.py'))
+    return dict(version=1, timed=timed, flags=flags, cases=rows, counts=COUNTS,
                 gcc=subprocess.check_output([trial.GCC, '-dumpfullversion'], text=True).strip(),
-                hashes={p.name: trial.digest(p.read_bytes()) for p in (
-                    HERE/'split.py', HERE/'probes.py', HERE/'probe_driver.c', asm, exe, root/'linked.txt')})
+                hashes={p.name: trial.digest(p.read_bytes()) for p in sources})
 
 
 if __name__ == '__main__':
