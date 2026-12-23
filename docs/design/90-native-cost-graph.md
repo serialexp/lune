@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — P0 corpus frozen; cycle qualification pending; no cost model or scheduler
+Status: partial — P0 corpus frozen and first P1 probes linked; cycle qualification pending; no cost model or scheduler
 Owner: Bart + agents
 Last updated: 2026-12-23
 
@@ -12,11 +12,12 @@ Last updated: 2026-12-23
 - [x] **Alternative implementations.** [Independent trials](../../aot/blind/round-1.md), [private revisions](../../aot/blind/round-2.md) and [synthesis](../../aot/blind/synthesis.md) yielded measured x86-64 candidates.
 - [x] **Counterexample to instruction counting.** [Bounded enumeration](../../aot/bounds/README.md) found and tested ten shortest witnesses in a finite grammar.
 - [x] **P0 — Freeze the corpus.** [24 linked candidates](../../aot/cost/corpus.json), caller listings, hardware controls and [training/holdout protocol](../../aot/cost/README.md).
+- [x] **P1 — Public probe image.** [Generate and check](../../aot/cost/probes.py) the four preregistered public classes without opening holdouts.
 
 ### Outstanding
 
 - [ ] **P0 — Qualify the clock.** Require stable 9900X controls with a quiet sibling before cycle calibration.
-- [ ] **P1 — Measure instruction forms.** Audit external coverage and licences, generate probes, and publish a versioned local profile with uncertainty.
+- [ ] **P1 — Measure instruction forms.** Extend the source audit and probe coverage, freeze the timed image, and publish a versioned local profile with uncertainty.
 - [ ] **P2a — Bound fixed traces.** Build the graph and independent bound checker. Freeze and test predictions before selecting new candidates.
 - [ ] **P2b — Conditional scheduling.** Only build the modulo solver if checked feasible schedules leave a material gap.
 - [ ] **P3 — Select alternatives.** Search legal covers and register-feasible orders lazily; schedule only surviving small kernels.

@@ -202,3 +202,7 @@ cost-verify root="../codec-trial-runs":
 
 cost-test:
     python3 -B -m unittest discover -s aot/cost -v
+
+# Build and validate the public training image; no calibration or holdout access.
+cost-probes directory:
+    /usr/bin/python3 -B aot/cost/probes.py {{quote(directory)}}

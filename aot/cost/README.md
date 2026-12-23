@@ -120,3 +120,42 @@ Raw environment, linked control, process order, times and counters:
 `../codec-trial-runs/p0-v1/cells.json` relative to checkout root, SHA-256
 `1a49ade4a11b8f02a05e753db019e282950551fb11b67cac767d1e611a88f185`.
 Retry on a quiet host with a new output path, not a wider acceptance band.
+
+## P1 — public correctness image
+
+Run `just cost-probes <new-directory>` with system Python 3, GCC and GNU
+objdump. This builds a non-PIE executable, not a timed profile. The directory
+holds assembly, ELF, disassembly and manifest. No holdout seed is read.
+Archive `../codec-trial-runs/p1-public-v1` from checkout root; ELF SHA-256
+`03c57f7aada8e3cc7bee4f41b9db255c85cd1f91ba1cc7d2aaa1b088f6e86afd`.
+
+128 pairs use r8–r15 (reversed for front-end rotation), rcx as a fixed source,
+rdx as counter and rax for the store/load recurrence. Gap adds change program
+distance, not guaranteed issue distance. Check dispatch pointers, instructions,
+back edges and linked addresses. Compare nine registers and the entire guarded
+page against an independent reference after 1, 2 and 17 trips. One build,
+one disassembly and one process; no allocation or I/O inside generated loops.
+All 256 loops and 768 executions took 0.34 s and 29,364 KiB peak RSS locally;
+budget 5 s and 64 MiB for this offline check, not a CI timing gate. Freeze a
+new manifest for timed code.
+
+CPU 6/18 retry (`p0-v1/quiet-6.json`): 284 of 288 cells rejected for sibling
+activity. The four remaining observations cannot qualify any class.
+
+## P1 — source audit, 2026-12-23
+
+- [AMD Zen 5 optimization guide 58455, rev 1.00](https://docs.amd.com/v/u/en-US/58455_1.00)
+  is the vendor reference, not a measurement of this machine. No tables copied.
+- [uops.info XML](https://uops.info/xml.html) includes XED-derived operands
+  and measured data. For [two-register 64-bit IMUL](https://uops.info/html-instr/IMUL_R64_R64.html)
+  the Zen 5 row distinguishes operand latency from loop and unrolled throughput;
+  its executed micro-op count differs from the documentation column. Do not
+  infer scheduler reservations from either count. The Zen 4 throughput is
+  different. No redistribution grant established for the dataset here; do not
+  vendor it. The register case does not price memory forms or store/load pairs.
+- Local `llvm-mca-18 -mcpu=znver5` warns and ignores the target; `znver4`
+  is the newest listed AMD model. Do not use fallback output as Zen 5 evidence.
+
+This is an initial audit, not exhaustive coverage. No external model values
+enter the profile. Still needed: shuffle and mixed streams, scheduler pressure,
+branch/fusion and vector transitions, wider forwarding and boundary sweeps.
