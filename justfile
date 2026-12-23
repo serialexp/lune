@@ -169,3 +169,18 @@ aot-build:
 # Emit instruction bytes, setup times and interleaved samples to stderr.
 aot-bench cpu="0": aot-build
     taskset -c {{cpu}} .zig-cache/small-array
+# One fresh packet-only request. Never score, retry, or forward responses.
+trial-claude:
+    python3 -B aot/blind/invite.py claude
+
+trial-agy:
+    python3 -B aot/blind/invite.py agy
+
+trial-grok:
+    python3 -B aot/blind/invite.py grok
+
+trial-codex:
+    python3 -B aot/blind/invite.py codex
+
+trial-test:
+    python3 -B -m unittest discover -s aot/blind -v

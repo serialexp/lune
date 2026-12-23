@@ -1,9 +1,24 @@
 # Operator notes — never send this directory to a researcher
 
-This is a manual trial. Nothing here creates a model session, forwards a
-conversation, chooses a provider or distributes results. The packet is the
-entire model-facing interface. Bubblewrap isolates compilation and execution,
-**not the chat**. Giving a normal project agent the packet path is not blind.
+This is a manual trial. Each shortcut makes **one paid CLI request** using
+that provider's default model. No retries, scoring, feedback or synthesis.
+From the worktree root choose one: `just trial-claude`, `just trial-agy`,
+`just trial-grok` or `just trial-codex`. `just trial-test` uses mocked CLI
+responses and local compiler tests; it does not contact providers.
+
+The [launcher](invite.py) pins the v1 packet hashes and reproduces the
+accepted first-round prompts and flags. Model defaults and CLI versions can
+drift. It prints a new private directory under `~/Projects/codec-trial-runs/`
+with the prompt, invocation metadata and, on completion, answer. Review the
+answer manually before extracting source. A failed run retains its attempt
+record. Never send the run directory to another entrant.
+
+Bubblewrap isolates scoring, **not the chat**. The prompts use a fresh temp
+working directory, no resume and provider-specific restrictions. Claude gets
+the two packet files too. Codex additionally masks Projects and its global
+instructions on this host. These are not hermetic model sandboxes. In
+particular, Antigravity still advertises tools and lacks a verified memory-off
+switch. Record any uncertainty, tool use or unexpected context separately.
 
 ## Handoff
 
@@ -64,4 +79,4 @@ first word are constant is valid. Keep this contract frozen within a cohort.
 `gpt-6.3-astra`, `1f36aba`, [original measurements](../results.md): **non-blind,
 out of competition**. Different driver, ISA and input guarantees. Do not rank
 those numbers against v1 or show them to a fresh participant. The operator's
-C control also has no leaderboard standing. No blind entries recorded yet.
+C control also has no leaderboard standing. See [round one](round-1.md) for the first cohort.
