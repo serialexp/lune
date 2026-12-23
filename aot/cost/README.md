@@ -1,0 +1,122 @@
+# Native cost study — P0, Linux x86-64
+
+[Design and stop conditions](../../docs/design/90-native-cost-graph.md). This is an
+instrument qualification, **not** a profile. It doesn't time untrusted code or
+modify the VM, kernel settings, frequency policy or other workloads.
+
+```sh
+just cost-test
+just cost-verify                         # requires the private sibling archive
+just cost-clock /tmp/new-run.json 3 48 300
+```
+
+The last command compiles a non-PIE control and runs 48 pinned fresh processes.
+The optional last argument budgets 300 seconds **total** to look for quiet
+250 ms lead-ins. After that, remaining attempts run unconditionally. Reports
+are create-only. Exit 1 with a report means do not calibrate. For a fallback
+drill use `python3 -B aot/cost/qualify.py /tmp/no-perf.json --no-perf`.
+
+## Clock protocol v1
+
+Each process warms both loops for 4M iterations, then measures the Cartesian
+product of 1M, 4M, 16M iterations and two bodies (empty, 16 dependent 64-bit
+increments). Reverse all six cells on alternate processes. The two loops
+start at 64-byte boundaries. Verify the final accumulator and loop count.
+The empty loop measures loop overhead; **do not subtract it** from the chain:
+branch work overlaps execution. No allocations, syscalls or sampling inside
+the loops. Work and output grow linearly with process count (maximum 120);
+keep six readings per process, not one record per iteration.
+
+Each cell opens a fresh Linux perf group on the current thread (`pid=0`,
+`cpu=-1`, no inheritance, kernel and hypervisor excluded). Hardware type 0,
+configs 0/1 in group order: CPU cycles and retired instructions. Group enable
+and disable bracket CPU checks and thread CPU clock reads around the loop.
+Small fixed user-space wrapper costs are included, not modeled away. Times
+are ns; enabled/running are the kernel's raw group times. Never scale counts.
+Preserve failed rows with errno (forced fallback uses ENOSYS). Keep raw
+thread CPU ns even without counters. Report paired empty/chain ratios and
+last-four versus first-four median drift across all usable clock pairs,
+including uncontrolled ones, labeled observational. Neither those ratios nor TSC are cycles.
+
+Reject migration, clock/counter failure, nonpositive values and multiplexing.
+Require observed sibling busy ≤5% over the entire process window including
+warmup (busy/total ticks from `/proc/stat`, idle and iowait excluded from
+busy). Also bracket each cell outside the perf group with sibling task
+runtime from `/proc/schedstat` (field 7 after the CPU label, ns); require
+its delta ≤5% of measured thread ns. Missing or regressing observations
+fail closed. This second screen conservatively includes setup; scheduler
+accounting may lag a running task. Neither screen proves isolation. Only
+the 9900X can qualify. Require at least nine accepted rows
+per cell, at least nine and ≥75% within 5% of median cycles/iteration,
+relative median absolute deviation ≤3%, and median instructions/iteration
+within 0.5% of 2 or 18. Within each body require largest/smallest median
+cycles per iteration ≤1.05 across sizes. No target cycle count assumed.
+These are experiment admission criteria, not machine-speed unit tests.
+
+## Corpus v1
+
+[Manifest](corpus.json): five originals (including historical Codex C),
+three revisions, synthesis and fifteen bounds experiments. All 24 are
+**known diagnostics**, neither calibration nor unseen evidence. Preserve
+separate identities even for coincident code. `just cost-verify` recompiles
+one entry at a time inside the original [sandbox](../blind/trial.py),
+checks the manifest and archived linked ELFs and disassemblies. No participant
+is executed by this step. The private `../codec-trial-runs/p0-v1/` archive
+holds the linked images, caller and entry listings and holdout seed; never
+export these to participants. Only hashes and symbol addresses are public.
+
+The static link uses the original judge and flags plus `-static -Wl,-z,noexecstack`.
+The manifest seed is for future replays, not a claim about historical runs.
+Inputs, validation and ordering are fixed by the hashed [judge](../blind/judge.c):
+1..10, 64-byte aligned arrays, descending iterations, 50k then 1M, one
+warmup and 13 rotated repetitions per size. Score callable and materialized
+separately. If adding instrumentation changes layout, freeze a new image;
+never attribute old timings or addresses to it.
+
+## Preregistration for P1/P2a
+
+[Descriptor generator](split.py) v1 fixes 64 contexts per class. Fit on
+32 public contexts only; after freezing the profile and predictions policy,
+use the committed private seed to select 20 of the other 32 without replacement.
+Never generate the private partition while tuning. Each context yields a pair:
+
+| Class | Context | Pair |
+| --- | --- | --- |
+| port | operation, independent lanes, loop offset mod 64 | one vs two sweeps of the lanes per iteration |
+| latency | operation, chain length, loop offset mod 64 | one recurrence vs alternating two independent registers |
+| front | operation, body length, loop offset mod 64 | same eight-register rotation at offset vs offset + 7 |
+| forward | (store width, load width, load minus store), gap, store offset mod 64 | overlap vs load shifted +128 bytes |
+
+Integer forms are 64-bit register operations, with a distinct nonzero source
+for binary instructions and rotate immediate 7. Forward uses one hot aligned
+page, store at byte 256 + offset, one youngest producer, zero-extending narrow
+loads, independent integer adds for the gap. Only exact, contained and the
+listed partial overlap are in scope; unknown replay is unsupported, not a
+free operation. Freeze actual encodings, register mapping, scratch lifetime,
+inputs and linked probe generator **before** fitting; reject duplicate effective
+cases or cross-partition collisions. A changed generator requires a new freeze.
+
+Primary scenario is the idle sibling; controlled sibling arithmetic is separate.
+Use 24 alternating fresh process pairs per context, require ≥12 accepted pairs.
+Bootstrap 10,000 paired resamples with seed 123456789, percentile 95% interval
+on median ratios. Apply [§7](../../docs/design/90-native-cost-graph.md#7-validation-and-handoff)
+unchanged (including coverage, ties and inconclusive cases). Fit null A by
+nonnegative least squares on calibration cycles per iteration against retired
+instruction count and overlapping-pair count without intercept. Null B is the
+maximum of recurrence and resource floors. Compare pooled errors on identical
+supported cases only. No tuning after reveal; reserve a fresh split if needed.
+## 2026-12-23 — clock not qualified under contention
+
+9900X family 26 model 68, microcode `0xb404023`, Linux
+`7.0.11-76070011-generic`, powersave, CPU 3 / sibling 15. With 48 processes
+and 300 seconds of idle admission budget the sibling consumed 341/443 ticks
+in the observed windows. All 288 cells had positive unmultiplexed counts
+and no observed migration, but **all 288 were rejected for sibling activity**.
+No cycle estimate is admitted. At 16M iterations the observational median
+chain was 3.286 ns/iteration; the paired empty/chain ratio was 0.07059 and
+drifted +6.37%. This is not a substitute calibration.
+
+Raw environment, linked control, process order, times and counters:
+`../codec-trial-runs/p0-v1/cells.json` relative to checkout root, SHA-256
+`1a49ade4a11b8f02a05e753db019e282950551fb11b67cac767d1e611a88f185`.
+Retry on a quiet host with a new output path, not a wider acceptance band.

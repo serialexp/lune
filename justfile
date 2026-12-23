@@ -192,3 +192,13 @@ trial-revise provider:
 trial-bounds:
     python3 -B aot/bounds/search.py
     python3 -B -m unittest discover -s aot/bounds -v
+
+# Offline native-cost study. Reports are exclusive-create; no host policy changes.
+cost-clock report cpu="3" attempts="48" wait="0":
+    python3 -B aot/cost/qualify.py {{quote(report)}} --cpu {{quote(cpu)}} --attempts {{quote(attempts)}} --wait-idle {{quote(wait)}}
+
+cost-verify root="../codec-trial-runs":
+    python3 -B aot/cost/corpus.py verify {{quote(root)}} {{quote(root)}}/p0-v1 aot/cost/corpus.json
+
+cost-test:
+    python3 -B -m unittest discover -s aot/cost -v

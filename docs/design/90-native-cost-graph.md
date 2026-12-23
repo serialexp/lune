@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: proposed — SmallArray evidence exists; cost model and scheduler not implemented
+Status: partial — P0 corpus frozen; cycle qualification pending; no cost model or scheduler
 Owner: Bart + agents
 Last updated: 2026-12-23
 
@@ -11,10 +11,11 @@ Last updated: 2026-12-23
 - [x] **Reference workload.** [SmallArray](../../bench/small_array.lua) runs on the board. Its [packed contract](../../aot/blind/packet/TASK.md) has an independent judge and paired runner.
 - [x] **Alternative implementations.** [Independent trials](../../aot/blind/round-1.md), [private revisions](../../aot/blind/round-2.md) and [synthesis](../../aot/blind/synthesis.md) yielded measured x86-64 candidates.
 - [x] **Counterexample to instruction counting.** [Bounded enumeration](../../aot/bounds/README.md) found and tested ten shortest witnesses in a finite grammar.
+- [x] **P0 — Freeze the corpus.** [24 linked candidates](../../aot/cost/corpus.json), caller listings, hardware controls and [training/holdout protocol](../../aot/cost/README.md).
 
 ### Outstanding
 
-- [ ] **P0 — Establish a clock and corpus.** Freeze candidate bytes, environment and train/validation split; qualify cycle collection on the 9900X.
+- [ ] **P0 — Qualify the clock.** Require stable 9900X controls with a quiet sibling before cycle calibration.
 - [ ] **P1 — Measure instruction forms.** Audit external coverage and licences, generate probes, and publish a versioned local profile with uncertainty.
 - [ ] **P2a — Bound fixed traces.** Build the graph and independent bound checker. Freeze and test predictions before selecting new candidates.
 - [ ] **P2b — Conditional scheduling.** Only build the modulo solver if checked feasible schedules leave a material gap.
