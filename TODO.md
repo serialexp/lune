@@ -2,6 +2,17 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Pass a trace run's result by pointer (noted 2026-12-23)
+
+`enterSelectedTrace` (interp.zig) gets an `ExecResult` by value from
+`decodeResult` and hands it by value to `consumeNativeEntryHead`,
+`consumeEntryResult` and the lane consumers, so every field added to it is
+paid on every trace entry: F4a's cost spectral-norm 19 instructions on each
+of 59,679 entries (+0.83%, doc 89 §12 Round 31). perf also shows stalls
+there on wide loads of stack structs written just before. Keep one result
+on the VM or the caller's frame and pass `*const`. An entry costs about
+2,300 instructions in all, so measure with the entry-heavy rows.
+
 ## Retire a root whose attached child takes every lap (noted 2026-12-22)
 
 Doc 89 §6.19, array3d at size 300: once the grid's lane widens, every lap

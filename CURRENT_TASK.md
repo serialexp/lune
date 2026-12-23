@@ -11,7 +11,9 @@ DOC 89 PHASE 9 F1 LANDED (2026-12-22). Interpolation now loads and pins the actu
   F1 FOLLOW-UPS (2026-12-23): b713d234 checks both region contexts in pushInlinedFrames before dispatcher reload; 3253c2eb removes guard_tostring and reserves its wire ordinal.
   F3 (2026-12-23, doc 89 §6.18): freeze the leaf-relative multret end at the consumer boundary, include scratch above nreg and restore reg_top_pending after any pushes. A top alone also needs the resume funnel. Commit valid consumers, not side-trace entries. Wire v12, generated with binschema 9778a47 as before. GDB confirmed resumeChainEnd and loopLaneCommittedExit. At argument 300, records_script 27/33 → 28/33 committed, str_manip 0/1 → 1/1, each retaining one attachment refusal.
   GATES: just test; just hashgate 222/222 each on ReleaseFast and Debug; zig build wasm + viz pnpm test 130/130 and pnpm build. Region publication deletion now fails the nested-callee witness (7/7 F1 mutations caught).
-  NEXT: @kind-weasel sequences the implementation review, then @gentle-magpie runs the board against 6081c40c on the reviewed F3 code (explain rows worse than +0.5%); F4b (protected and metamethod frames) and F2 (glue) remain.
+  F4A BOARD (2026-12-23, board-r58 on 6081c40c): geomean -1.026% vs r52, every row worse than +0.5% explained in doc 89 §12 Round 31.
+  F4B WORKED OUT, NOT BUILT (2026-12-23): doc 89 §6.19 "F4b, worked out" (one `returnWiring` function for every push, `meta_keys` removed, tests, budget). No open design question.
+  NEXT: @kind-weasel sequences the implementation review of F3, then @gentle-magpie runs the board against 6081c40c on the reviewed F3 code (explain rows worse than +0.5%); then F4b (@amber-badger), then F2 (glue).
 
 DOC 89 PHASE 9 DESIGN HISTORY (2026-12-21). See docs/design/89-committed-exits.md §6.18 and §12 Round 29.
   COMMITS: 0c1aace (first draft of §6.18), ca9dc3e (first revision), 6ab648f (second revision, the current state).
