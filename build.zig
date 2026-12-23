@@ -195,6 +195,18 @@ pub fn build(b: *std.Build) void {
         }),
         .jit_unwind = jit_unwind_mod,
     };
+    // Opt-in native reference; never link the experiment into the VM.
+    if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
+        const reference = b.createModule(.{
+            .root_source_file = b.path("aot.zig"),
+            .target = target,
+            .link_libc = true,
+        });
+        runner.addImports(reference);
+        const tests = b.addTest(.{ .root_module = reference, .test_runner = runner.config() });
+        b.step("aot-test", "Test packed native references").dependOn(&b.addRunArtifact(tests).step);
+    }
+
     runner.addImports(mod);
     const mod_tests = b.addTest(.{ .root_module = mod, .filters = test_filters, .test_runner = runner.config() });
     mod_tests.use_llvm = true; // tail-call smoke test needs LLVM (see above)

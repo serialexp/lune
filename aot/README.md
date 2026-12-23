@@ -1,8 +1,8 @@
 # Mahina — native compilation, working backwards
 
-Status: experiment proposed; no compiler or native reference implemented here yet
+Status: packed native reference measured; compiler not started
 Owner: Bart
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 Start with the machine code we want to run. Measure it. Then work backwards
 until we can explain how ordinary Mahina source could produce it. **Do not
@@ -17,13 +17,13 @@ reference and a list of the facts that make it legal.
   `/home/bart/Projects/lune-aot`. The tracing JIT continues independently in `lune`.
 - [x] **Pick the first workload.** [SmallArray](../bench/small_array.lua) is
   already on the board and runs unchanged on Mahina, Lua and LuaJIT.
+- [x] **0 — Establish the packed reference.** Twelve x86-64 payloads, four
+  round-trip layouts and an independent length sweep. See [results](results.md).
+- [x] **1 — Explain the winner.** Recorded the instruction sequence, required
+  facts, counterexamples and size-dependent results on one Ryzen host.
 
 ### Outstanding
 
-- [ ] **0 — Establish the reference.** Validate and measure competing hand-written
-  x86-64 implementations, both as kernels and as complete round trips.
-- [ ] **1 — Explain the winner.** Record its disassembly, required facts, costs
-  and counterexamples. Identify what changes with input size and CPU features.
 - [ ] **2 — Reproduce it from hand-built IR.** Isolate instruction selection,
   register allocation and emission from frontend analysis. Account for each gap.
 - [ ] **3 — Derive that IR from unchanged source.** Test against the interpreter,
@@ -140,3 +140,63 @@ from measured native code rather than accepting a multiple of Rust time. Use
 this branch to test shared optimization machinery with different budgets.
 Whether the results justify changing the JIT is a later decision, not a
 prerequisite for the experiment.
+## Running the packed experiment
+
+On Linux x86-64 with the pinned Zig, run `just aot-test`, then `just aot-bench 3`
+(replace 3 with an available logical CPU). Build and run on the same host:
+`-mcpu=native` selects the supported instruction sets. `just test` remains the
+independent VM gate. Neither the reference nor the experiments enter the VM.
+
+- [Kernels](kernels.zig) emit the payload routine by hand. `scalar` is the
+  baseline; `movbe` changes only the load/swap. `unroll4`, `ssse3` and `avx2`
+  run full blocks then a scalar tail. Names ending in `10` check the count,
+  use a straight-line ten-word body and fall back to scalar otherwise.
+- [Harness](../aot.zig) uses Zig for validation, call sites, equality, checksum
+  and timing. Only the emitted payload instructions are independent of Zig's
+  optimizer. The same mapped function runs in both directions. The buffers
+  are reused; generation and mapping occur once per variant, not per call.
+- `payload` measures independent, cache-hot throughput, not latency. Read at
+  offset two from a 64-byte boundary (wire payload), write to an aligned
+  destination. Use edge words, then a multiplicative word sequence to make
+  block swaps observable. `roundtrip` uses the board mutation and a
+  whole-buffer comparison. `split_compare` changes only the comparison to
+  2 + 32 + 8 bytes. `wide_store` additionally writes the known first word
+  instead of one byte. That's legal only with the board's invariant low bytes;
+  it is not a general replacement for a byte store. `matched` keeps the wide
+  store and compares 2 + 4 + 4 + 16 + 16 bytes, following `split10`.
+- Output goes to stderr. `code` rows contain variant, byte count, one-off
+  emission + mapping time (ns), then instruction hex. For disassembly, decode
+  the hex with `xxd -r -p` and use `objdump -D -b binary -m i386:x86-64 -Mintel`
+  on the resulting file. Timing rows give total nanoseconds per batch, not
+  per word. Each group rotates variant order, discards one warmup per variant
+  and reports 13 thread CPU time samples. Setup of the three board buffers is once per batch.
+
+## Review — 2026-12-22
+
+Codex and Antigravity both flagged the difference between a byte/word kernel
+and a table operation. Adopt separate baselines. The first experiment accepts
+**disjoint, dense `u8` and `u32` buffers**; length checks precede all writes.
+The two directions share the same byte reversal on little-endian x86. A
+materialized round trip must write both destinations and check all 42 bytes.
+A fused implementation would need its own measurement, not this denominator.
+
+There is no unsigned 32-bit Mahina table lane: a zero-filled destination can
+widen through signed lanes to `i64`. A later table-facing measurement must
+include first widening, steady-state `i64` traffic, one-based indexing,
+presence, logical length, range and alias guards, and any packing/write-back.
+Do not treat out-of-domain numbers as truncating stores. Exercise the original
+board functions with holes, non-byte inputs, aliasing and out-of-range words
+when adding that adapter. It is deliberately outside this packed experiment.
+
+Adopt the proposed boundary tests, guarded buffers, CPU gating and aligned
+shuffle mask. Keep new encodings local to the experiment. Vary layout and
+compare strategy to investigate store forwarding, without claiming a cause
+from timings alone. Fixed-size sweeps measure predictable dispatch; they do
+not estimate mixed-size branch prediction. Report those separately if we
+select a dispatch policy. Keep compilation and mapping outside the hot loop.
+Post-implementation review: both reviewers identified the alignment difference;
+the sweep now uses the wire offset. Codex's repeated-block concern prompted the
+word pattern above. Antigravity's checksum concern is handled by explicitly
+rejecting uncalibrated round counts. Independent calls and native-only CPU
+selection are intentional: this is a throughput test on the build host, not a
+portable binary. The materialized board supplies the dependent comparison.
