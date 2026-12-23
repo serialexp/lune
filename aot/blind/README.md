@@ -93,7 +93,7 @@ After review, run `python3 -B paired.py OLD/entry.c NEW/entry.S REPORT.json
 paths and the private seed. This compiles once per entry and alternates order
 between pairs. Each execution gets a new sandbox and the unchanged judge.
 The Linux SMT sibling utilization is a coarse process-wide diagnostic from
-`/proc/stat`, not a correction to sample times. See [round two](round-2.md).
+`/proc/stat`, not a correction to sample times. See [round two](round-2.md) and the [Claude synthesis](synthesis.md).
 
 ## Historical register
 
