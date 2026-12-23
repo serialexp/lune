@@ -1,0 +1,27 @@
+name: Mahina native cost controls on AMD
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: clock only or full public observations after qualification (clock/full)
+        default: "clock"
+
+jobs:
+  profile:
+    runs-on: pt-amd
+    steps:
+      - uses: actions/checkout@v5
+      - name: Qualify C8a counters and optionally collect public pairs
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: /usr/bin/python3 -B aot/cost/runner.py native-cost-results --suite "${SUITE:-clock}"
+      - uses: actions/profile@v1
+        with:
+          path: native-cost-results/profile.json
+          name: native-cost-amd
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-cost-amd-raw
+          path: native-cost-results/

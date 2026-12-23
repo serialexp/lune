@@ -5,3 +5,6 @@ profiles:
   bench-suite:
     workflow: .gothab/workflows/profile-bench.yml
     job: profile
+  native-cost-amd:
+    workflow: .gothab/workflows/native-cost-amd.yml
+    job: profile

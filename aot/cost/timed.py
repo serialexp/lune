@@ -4,7 +4,6 @@ from collections import Counter
 import json
 from pathlib import Path
 from statistics import median
-import subprocess
 
 import probes
 import qualify
@@ -20,7 +19,7 @@ def order(context, repetition):
     return (a+1, a) if repetition%2 else (a, a+1)
 
 
-def decode(output, index, case, expected, cpu, ticks):
+def decode(output, index, case, expected, cpu, ticks, *, guest=False):
     chain, probe, identity, payload = output.split(b'\n', 3)
     actual, entry, page = (int(s, 0) for s in identity.split())
     if (actual, entry) != (index, case['entry']) or page <= 0 or page%4096:
@@ -32,22 +31,22 @@ def decode(output, index, case, expected, cpu, ticks):
         row = dict(zip(qualify.FIELDS, map(int, line.split()), strict=True))
         if (row['n'], row['chain']) != (n, control):
             raise ValueError('wrong batch size or order')
-        why = qualify.screen(row, cpu, ticks)
+        why = qualify.screen(row, cpu, ticks, guest=guest)
         if not why and abs(row['instructions']/(instructions*n)-1) > .005:
             why = 'instructions'
         rows.append(dict(row, rejected=why))
-    return dict(index=index, entry=entry, page=page, sibling_ticks=ticks, rows=rows)
+    return {'index': index, 'entry': entry, 'page': page, 'rows': rows,
+            'steal_ticks' if guest else 'sibling_ticks': ticks}
 
 
 def observe(exe, index, case, expected, cpu, sibling, disabled):
-    cmd = ['taskset', '-c', str(cpu), exe, str(index), str(int(disabled)), str(sibling)]
-    b, t = qualify.paired.sibling_ticks(cpu)
-    output = subprocess.check_output(cmd, timeout=15)
-    busy, total = qualify.paired.sibling_ticks(cpu)
-    return decode(output, index, case, expected, cpu, [busy-b, total-t])
+    cmd = ['taskset', '-c', str(cpu), exe, str(index), str(int(disabled)),
+           str(sibling if sibling is not None else -1)]
+    output, activity = qualify.window(cpu, sibling, cmd)
+    return decode(output, index, case, expected, cpu, activity, guest=sibling is None)
 
 
-def summarize(context, runs, model):
+def summarize(context, runs, model, *, target=qualify.TARGET):
     if len(runs) != PAIRS*2:
         raise ValueError('incomplete context')
     rejected = Counter()
@@ -58,7 +57,7 @@ def summarize(context, runs, model):
         if tuple(r['index'] for r in pair) != order(context, i):
             raise ValueError('wrong process order')
         reasons = {row['rejected'] for r in pair for row in r['rows'] if row['rejected']}
-        if model != qualify.TARGET:
+        if not qualify.matches(model, target):
             reasons.add('wrong_target')
         rejected.update(sorted(reasons))
         clean += not reasons
@@ -80,17 +79,25 @@ def summarize(context, runs, model):
                 rejected_pairs=dict(rejected), observational_thread_time=fallback)
 
 
-def collect(root, cpu, disabled=False, diagnostic=False):
+def collect(root, cpu, disabled=False, diagnostic=False, *, clock=None):
     env = qualify.environment(cpu)
-    threads = env['topology/thread_siblings_list'].split(',')
-    if len(threads) != 2 or str(cpu) not in threads:
-        raise ValueError('expected one SMT sibling')
-    sibling, = set(map(int, threads)) - {cpu}
+    if clock is not None:
+        qualify.check_c8a(env)
+        if (clock['target'] != qualify.C8A or clock['environment'] != env or
+                not clock['summary']['qualified'] or clock['forced_fallback'] or disabled):
+            raise ValueError('requires matching qualified C8a controls')
+        target, sibling = qualify.C8A, None
+    else:
+        threads = env['topology/thread_siblings_list'].split(',')
+        if len(threads) != 2 or str(cpu) not in threads:
+            raise ValueError('expected one SMT sibling')
+        sibling, = set(map(int, threads)) - {cpu}
+        target = qualify.TARGET
     root.mkdir(mode=0o700)
     manifest = probes.build(root, timed=True, diagnostic=diagnostic)
     cases = manifest['cases']
     expected = [probes.reference(c['kind'], c['spec'], TRIPS) for c in cases]
-    manifest.update(environment=env, sibling=sibling, forced_fallback=disabled,
+    manifest.update(target=target, environment=env, sibling=sibling, forced_fallback=disabled,
                     scenario='observational', pairs=PAIRS, minimum_pairs=MIN_PAIRS,
                     warmup=[CHAIN, 1_000_000], measured=[CHAIN, TRIPS],
                     initial_state=[0x1020304050607081+2*k for k in range(9)],
@@ -113,7 +120,7 @@ def collect(root, cpu, disabled=False, diagnostic=False):
                     runs.append(run)
                     raw.write(json.dumps(dict(run, context=context, repetition=i))+'\n')
             raw.flush()
-            summaries.append(summarize(context, runs, env['model name']))
+            summaries.append(summarize(context, runs, env['model name'], target=target))
     if qualify.environment(cpu) != env or qualify.trial.digest(exe.read_bytes()) != manifest['hashes']['probes']:
         raise ValueError('environment or timed image changed during collection')
     report = dict(observational_only=True, contexts=summaries,

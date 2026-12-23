@@ -16,6 +16,7 @@ import paired
 import trial
 
 TARGET = 'AMD Ryzen 9 9900X 12-Core Processor'
+C8A = 'c8a.large'
 SIZES = (1000000, 4000000, 16000000)
 FIELDS = 'n chain before after ns enabled running cycles instructions error sibling_ns'.split()
 FLAGS = [*trial.FLAGS, '-Wall', '-Wextra', '-Werror', '-no-pie']
@@ -34,9 +35,47 @@ def environment(cpu):
     files += ['cpufreq/' + f for f in ('scaling_driver', 'scaling_governor', 'scaling_min_freq',
                                       'scaling_max_freq', 'boost', 'energy_performance_preference')]
     boost = root.parent/'cpufreq/boost'
-    return {'global_boost': boost.read_text().strip() if boost.exists() else None, 'cpu': cpu, 'kernel': platform.release(), 'machine': platform.machine(),
-            **{k: info[k] for k in keys},
+    host = {}
+    for key, path in [('instance', '/sys/class/dmi/id/product_name'),
+                      ('manufacturer', '/sys/class/dmi/id/sys_vendor'),
+                      ('online', '/sys/devices/system/cpu/online'),
+                      ('perf_event_paranoid', '/proc/sys/kernel/perf_event_paranoid')]:
+        try:
+            host[key] = Path(path).read_text().strip()
+        except OSError:
+            host[key] = None
+    return {**host, 'global_boost': boost.read_text().strip() if boost.exists() else None,
+            'cpu': cpu, 'kernel': platform.release(), 'machine': platform.machine(),
+            **{k: info.get(k) for k in keys},
             **{f: (root/f).read_text().strip() if (root/f).exists() else None for f in files}}
+
+
+def check_c8a(env):
+    if not (env['manufacturer'] == 'Amazon EC2' and env['instance'] == C8A and
+            env['machine'] == 'x86_64' and env['vendor_id'] == 'AuthenticAMD' and
+            env['cpu family'] == '26' and (env['model name'] or '').startswith('AMD EPYC') and
+            env['model'] and env['stepping'] and env['online'] == '0-1' and
+            env['cpu'] == 1 and env['topology/thread_siblings_list'] == '1'):
+        raise ValueError('expected Amazon EC2 c8a.large, AMD EPYC family 26, CPU 1 without SMT')
+
+
+def ticks(cpu, sibling):
+    if sibling is not None:
+        return paired.sibling_ticks(cpu)
+    # No sibling on C8a. Retain guest steal ticks, not synthetic idle ticks.
+    for line in Path('/proc/stat').read_text().splitlines():
+        label, *fields = line.split()
+        if label == f'cpu{cpu}' and len(fields) >= 8:
+            values = list(map(int, fields[:8]))
+            return values[7], sum(values)
+    raise ValueError('missing guest CPU accounting')
+
+
+def window(cpu, sibling, cmd):
+    b, t = ticks(cpu, sibling)
+    output = subprocess.check_output(cmd, timeout=15)
+    busy, total = ticks(cpu, sibling)
+    return output, [busy-b, total-t]
 
 
 def reject(r, cpu):
@@ -52,11 +91,15 @@ def reject(r, cpu):
         return 'missing'
 
 
-def screen(r, cpu, ticks):
+def screen(r, cpu, ticks, *, guest=False):
     busy, total = ticks
     why = reject(r, cpu)
     if why:
         return why
+    if guest:
+        if r['sibling_ns'] != -1 or busy != 0 or total <= 0:
+            return 'guest_accounting'
+        return None
     if not (total > 0 and 0 <= busy <= .05*total and 0 <= r['sibling_ns'] <= .05*r['ns']):
         return 'sibling'
 
@@ -65,7 +108,13 @@ def drift(values):
     return median(values[-4:])/median(values[:4])-1
 
 
-def summarize(runs, cpu, model):
+def matches(model, target):
+    return ((target == TARGET and model == TARGET) or
+            (target == C8A and (model or '').startswith('AMD EPYC')))
+
+
+def summarize(runs, cpu, model, *, target=TARGET):
+    guest = target == C8A
     reasons = Counter()
     cells, times = defaultdict(list), defaultdict(list)
     for i, run in enumerate(runs):
@@ -77,7 +126,7 @@ def summarize(runs, cpu, model):
         ns = {}
         for r in run['rows']:
             key = r['n'], r['chain']
-            why = screen(r, cpu, run['sibling_ticks'])
+            why = screen(r, cpu, run['steal_ticks' if guest else 'sibling_ticks'], guest=guest)
             if why not in ('migration', 'clock'):
                 ns[key] = r['ns']/r['n']
             if why:
@@ -88,7 +137,7 @@ def summarize(runs, cpu, model):
             if (n, 0) in ns and (n, 1) in ns:
                 times[n].append((ns[n, 0]/ns[n, 1], ns[n, 1]))
     failures, summary = [], []
-    if model != TARGET:
+    if not matches(model, target):
         failures.append('wrong_target')
     for c in (0, 1):
         levels = []
@@ -129,10 +178,18 @@ def wait_for_idle(cpu, deadline):
             return
 
 
-def collect(cpu, disabled, attempts=12, wait=0):
+def collect(cpu, disabled, attempts=12, wait=0, *, target=TARGET):
     env = environment(cpu)
-    siblings = set(map(int, env['topology/thread_siblings_list'].split(','))) - {cpu}
-    sibling = siblings.pop() if len(siblings) == 1 else -1
+    if target == C8A:
+        check_c8a(env)
+        if wait:
+            raise ValueError('sibling admission is not applicable to C8a')
+        sibling = None
+    elif target == TARGET:
+        siblings = set(map(int, env['topology/thread_siblings_list'].split(','))) - {cpu}
+        sibling = siblings.pop() if len(siblings) == 1 else -1
+    else:
+        raise ValueError('unknown target')
     runs = []
     with tempfile.TemporaryDirectory() as d:
         exe = Path(d)/'clock'
@@ -143,19 +200,19 @@ def collect(cpu, disabled, attempts=12, wait=0):
         for i in range(attempts):
             if wait:
                 wait_for_idle(cpu, deadline)
-            b, t = paired.sibling_ticks(cpu)
-            output = subprocess.check_output(['taskset', '-c', str(cpu), exe, str(i%2), str(int(disabled)), str(sibling)],
-                                             text=True, timeout=15)
-            busy, total = paired.sibling_ticks(cpu)
-            runs.append(dict(sibling_ticks=[busy-b, total-t], rows=[
-                dict(zip(FIELDS, map(int, line.split()), strict=True)) for line in output.splitlines()]))
+            cmd = ['taskset', '-c', str(cpu), exe, str(i%2), str(int(disabled)),
+                   str(sibling if sibling is not None else -1)]
+            output, activity = window(cpu, sibling, cmd)
+            runs.append({'steal_ticks' if sibling is None else 'sibling_ticks': activity,
+                         'rows': [dict(zip(FIELDS, map(int, line.split()), strict=True))
+                                  for line in output.splitlines()]})
         if environment(cpu) != env:
             raise ValueError('environment changed during collection')
-        return dict(version=1, admission_seconds=wait, environment=env, flags=FLAGS, forced_fallback=disabled,
+        return dict(version=1, target=target, admission_seconds=wait, environment=env, flags=FLAGS, forced_fallback=disabled,
                     gcc=subprocess.check_output([trial.GCC, '-dumpfullversion'], text=True).strip(),
                     source=trial.digest((HERE/'clock.c').read_bytes()),
                     measurement=trial.digest((HERE/'measure.h').read_bytes()), binary=trial.digest(exe.read_bytes()),
-                    control=assembly, runs=runs, summary=summarize(runs, cpu, env['model name']))
+                    control=assembly, runs=runs, summary=summarize(runs, cpu, env['model name'], target=target))
 
 
 if __name__ == '__main__':

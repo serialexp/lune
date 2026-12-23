@@ -58,8 +58,9 @@ static int timed(char **args, struct input *input) {
     cpu_set_t mask;
     if (sched_getaffinity(0, sizeof mask, &mask) || CPU_COUNT(&mask) != 1) return 2;
     int index = number(args[0], probe_count);
-    int disabled = number(args[1], 2), sibling = number(args[2], CPU_SETSIZE);
-    if (CPU_ISSET(sibling, &mask)) return 2;
+    int disabled = number(args[1], 2);
+    int sibling = strcmp(args[2], "-1") ? number(args[2], CPU_SETSIZE) : -1;
+    if (sibling >= 0 && CPU_ISSET(sibling, &mask)) return 2;
     input->fn = probes[index];
     control(4000000, 1);
     reset(input);

@@ -46,7 +46,7 @@ runtime from `/proc/schedstat` (field 7 after the CPU label, ns); require
 its delta ≤5% of measured thread ns. Missing or regressing observations
 fail closed. This second screen conservatively includes setup; scheduler
 accounting may lag a running task. Neither screen proves isolation. Only
-the 9900X can qualify. Require at least nine accepted rows
+the 9900X can qualify under this desktop protocol. See below for C8a. Require at least nine accepted rows
 per cell, at least nine and ≥75% within 5% of median cycles/iteration,
 relative median absolute deviation ≤3%, and median instructions/iteration
 within 0.5% of 2 or 18. Within each body require largest/smallest median
@@ -246,3 +246,37 @@ Archive `../codec-trial-runs/p1-interactions-v1` relative to checkout root:
 - ELF `c49efde8926b48a51bc7f1c9e2c923da5ff5dac149546aa94e1c83cc8375e714`
 - Manifest `4994cf6d48d3deb53b3416786ffad4f08dec04bc029c82e2b5f01efe136bf18a`
 - Raw `65007376b0cb3d4e8074249ab8751b99a7e97620e08d9150cfab4fda7a81d51a`
+
+## Manual AMD runner — separate C8a target
+
+Requires a Gothab pool labelled `pt-amd` pinned to AWS `c8a.large` (EBS,
+no local disk requirement), both cores available, system Python 3.10+, GCC,
+GNU objdump and taskset. The existing `bench-suite` remains the default.
+
+```sh
+gt profile native-cost-amd                     # 48 processes, 288 control cells
+gt profile native-cost-amd --input suite=full  # fresh controls, then both public images
+```
+
+The [manual workflow](../../.gothab/workflows/native-cost-amd.yml) first
+records the guest fingerprint. Require Amazon EC2 DMI identity, exact SKU,
+x86-64 AMD EPYC family 26, CPUs 0–1 online and CPU 1 reporting only itself
+as a thread sibling. The Python process and compiler use CPU 0; individual
+measurement children use CPU 1. No host policy changes or elevated privileges.
+This does not reserve the CPUs against kernel or other guest activity.
+
+Use the desktop counter, scaling, stability and instruction gates unchanged.
+On this verified no-SMT target **only**, record `sibling_ns=-1` (not applicable)
+and `steal_ticks=[steal,total]` for CPU 1 from `/proc/stat` across each child.
+Require positive total ticks and zero observed steal. Guest accounting can
+miss interference, including interference invisible to the hypervisor's guest
+interface; a zero is not proof of isolation. Never pool EPYC and Ryzen data.
+
+The `native-cost-amd-raw` CI output retains the environment and clock report,
+including errno and independent thread times if the PMU is unavailable. The
+Gothab contract fails on unqualified controls and the driver skips both probe
+images. A full run requires all 128 public and 64 diagnostic contexts to meet
+the pair minimum. It retains both linked images, manifests, raw samples and
+summaries. No retries, calibration, holdout access or inference from GHz.
+The first real runner run must establish PMU availability and guest identity;
+local simulated controls do not establish either.

@@ -45,6 +45,7 @@ __attribute__((noipa)) static unsigned long control(unsigned n, int chain) {
 
 // Scheduler task runtime is reported in ns. Sample outside the perf group.
 static long sibling_runtime(int sibling) {
+    if (sibling < 0) return -1;
     FILE *f = fopen("/proc/schedstat", "r");
     if (!f) return -1;
     char line[4096];

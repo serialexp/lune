@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — P0 corpus frozen and P1 public and interaction images implemented; cycle qualification pending; no cost model or scheduler
+Status: partial — P0 corpus frozen and P1 images and manual C8a workflow implemented; cycle qualification pending; no cost model or scheduler
 Owner: Bart + agents
 Last updated: 2026-12-23
 
@@ -15,10 +15,11 @@ Last updated: 2026-12-23
 - [x] **P1 — Public probe image.** [Generate and check](../../aot/cost/probes.py) the four preregistered public classes without opening holdouts.
 - [x] **P1 — Timed public driver.** [Collect alternating process pairs](../../aot/cost/timed.py) with linked-image checks, P0 screens and observational fallback.
 - [x] **P1 — Interaction diagnostics.** [Check and time](../../aot/cost/interactions.py) mixed ordering, XMM/YMM shuffles and scalar/vector forwarding at line and page boundaries.
+- [x] **P0/P1 — Manual C8a workflow.** [Gate public observations](../../aot/cost/runner.py) on same-run controls on the pinned `pt-amd` pool.
 
 ### Outstanding
 
-- [ ] **P0 — Qualify the clock.** Require stable 9900X controls with a quiet sibling before cycle calibration.
+- [ ] **P0 — Qualify the clock.** Require stable target-specific controls before calibration. Verify guest PMU access on the first C8a run; keep the desktop quiet-sibling gate separate.
 - [ ] **P1 — Measure instruction forms.** Extend the source audit and probe coverage, freeze the expanded timed image, and publish a versioned local profile with uncertainty.
 - [ ] **P2a — Bound fixed traces.** Build the graph and independent bound checker. Freeze and test predictions before selecting new candidates.
 - [ ] **P2b — Conditional scheduling.** Only build the modulo solver if checked feasible schedules leave a material gap.
@@ -71,6 +72,8 @@ Model the packed case with disjoint `wire`, `values`, `out` and `checksum`. Labe
 4. Start with forwarding, multiply, shuffle and front-end probes. Require dispatch, op-cache delivery, branch throughput (including calls and returns), fusion and vector-state transitions for predictions of these loops. Sweep entry/loop offsets across 16/32/64-byte boundaries and verify actual linked placement. Use an idle-sibling control (pinned, observed sibling busy ≤5% over the batch) and, separately, a pinned deterministic arithmetic workload on the sibling with recorded duty cycle. Never stop other users' work to manufacture idle samples. Label uncontrolled runs observational. SMT modeling beyond this control is deferred.
 5. Generate dependent chains for operand latency, independent streams for throughput and mixed streams for shared resource contention. Vary chain length, unroll and register count; control for loop overhead, dependency-breaking idioms and dead work. Check bytes and outputs. Test integer/vector crossings, flag dependencies, partial writes, address modes and operand-sensitive division. Isolate one variable before attributing a penalty.
 6. Sweep store and load widths 1/2/4/8/16/32 bytes, relative displacement, order, issue-time separation (vary independent work and forced dependencies), alias distance, and cache-line/page boundaries. Include exact, contained, partial and disjoint cases, hot L1 controls, alignment changes and unrelated address controls. Guard buffer ends. Treat forwarding as a property of a producer/consumer pair, not a tax on every load. Keep isolated and sibling-busy observations separate. Never infer a hard hardware bound from an empirical median.
+
+**Additional target (Bart, 2026-12-23):** use a pinned `c8a.large` for ephemeral AMD measurements. This is a separate EPYC profile, not a substitute Ryzen calibration. The [runner protocol](../../aot/cost/README.md#manual-amd-runner--separate-c8a-target) checks the no-SMT topology and guest steal ticks instead of inventing an idle sibling. Sibling-load experiments remain on SMT hardware.
 
 Calibrate on probes, not final kernel timings. Track which combinations are measured, derived, or unknown. A measured throughput is a constraint on repeated use, not a latency to add to each instruction. Resource contention, dependency delays and extra work must not charge the same effect twice. A non-forwarding pair may cause queue blocking or replay of other operations. Model interaction rows by overlap, separation bin, address/data readiness and scenario. If issue offsets choose a bin, constrain that choice in the schedule and recheck it. Use the minimum over possible bins only for optimistic relaxation. If queue state or replay cannot be bounded, flag the prediction unsupported rather than assigning a constant delay. Store raw observations separately from fitted parameters. Fit a range when more than one resource model explains the data.
 
