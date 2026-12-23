@@ -7999,6 +7999,14 @@ pub const Vm = struct {
         }
         ts.setRegionContext(self.depth, leaf.call_seq);
         self.syncRegionCallerContext();
+        // The dispatcher will publish again when it reloads the top frame.
+        // Check here, before that reload can mask stale activation contexts.
+        if (std.debug.runtime_safety) {
+            const current = ts.region_policy.regionContext().?;
+            const caller = ts.region_policy.callerContext().?;
+            std.debug.assert(current.depth == self.depth and current.call_seq == leaf.call_seq);
+            std.debug.assert(caller.depth == self.depth - 1 and caller.call_seq == self.frames[self.depth - 2].call_seq);
+        }
         ts.frame_restore_exits +|= 1;
         ts.frame_restore_frames +|= frames.len;
         return .{ .resume_frame_motion = resume_pc };
