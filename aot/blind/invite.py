@@ -119,8 +119,15 @@ def invite(provider, root, *, revise=False):
         record.write_text(json.dumps(meta, indent=2))
         with tempfile.TemporaryFile() as stream:
             feed = {'stdin': subprocess.DEVNULL} if prompt in args else {'input': prompt.encode()}
-            subprocess.run(args, cwd=work, env={**os.environ, **overrides}, check=True,
-                           stdout=stream, timeout=1800, **feed)
+            try:
+                subprocess.run(args, cwd=work, env={**os.environ, **overrides}, check=True,
+                               stdout=stream, timeout=1800, **feed)
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+                # Grok and agy take the entire private prompt on argv.
+                meta['status'] = ('timeout' if isinstance(exc, subprocess.TimeoutExpired)
+                                  else f'exit {exc.returncode}')
+                record.write_text(json.dumps(meta, indent=2))
+                raise RuntimeError(f"{provider}: {meta['status']}; see {run}") from None
             stream.seek(0)
             answer, model, session = response(provider, stream)
         (run / 'answer.md').write_text(answer)

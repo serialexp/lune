@@ -80,3 +80,13 @@ class InviteTests(unittest.TestCase):
             (folder / 'entry.c').write_bytes(b'other')
             with self.assertRaisesRegex(ValueError, 'source'):
                 invite.feedback.revision('agy', root)
+
+    def test_timeout_does_not_print_private_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch('invite.subprocess.check_output', return_value='version'), \
+             patch('invite.subprocess.run', side_effect=invite.subprocess.TimeoutExpired(['private'], 1800)):
+            with self.assertRaisesRegex(RuntimeError, 'grok: timeout') as error:
+                invite.invite('grok', Path(tmp))
+            self.assertNotIn('private', str(error.exception))
+            record = next(Path(tmp).glob('*/run.json'))
+            self.assertEqual(json.loads(record.read_text())['status'], 'timeout')
