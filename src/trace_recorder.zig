@@ -1399,6 +1399,7 @@ pub const RecordingSession = struct {
     exit_resume_pc: u32 = 0,
     // A return may pop or replace a frame before its first failing op.
     exit_depth: u8 = 0,
+    exit_top: u16 = 0,
     exit_frames: [MAX_INLINE_DEPTH]FrameImage = undefined,
     /// Lazy capture's undo state, one entry per anchor-window slot: when
     /// `exit_undo_stamp[slot] == exit_seq`, the CURRENT bytecode rebound the
@@ -1781,6 +1782,13 @@ pub const RecordingSession = struct {
             }
             if (!proto.reg_live.available() or pc - 1 >= proto.code.len) return;
         }
+        // Freeze the producer's shadow NOW: recordOne consumes it, and
+        // the same bytecode may publish a different shadow for its caller.
+        self.exit_top = 0;
+        if (self.multret_top) |end| {
+            if (end >= 65535 or self.base_off + end > 65535 or self.base_off + end > self.reg_map.len) return;
+            self.exit_top = @intCast(end + 1);
+        }
         self.exit_depth = self.inline_depth;
         @memcpy(self.exit_frames[0..self.exit_depth], self.liveFrameImages());
         self.exit_resume_pc = pc - 1; // resume at the CURRENT bytecode
@@ -1855,7 +1863,7 @@ pub const RecordingSession = struct {
         if (!self.exit_snap_pending) return;
         self.exit_snap_pending = false;
         const rpc = self.exit_resume_pc;
-        if (self.exit_depth != 0) {
+        if (self.exit_depth != 0 or self.exit_top != 0) {
             self.exit_snap_by_ord.items[self.cur_ord] = try self.captureFrameRecord(rpc, false, null);
             return;
         }
@@ -1896,14 +1904,15 @@ pub const RecordingSession = struct {
     /// a post-state override, relative to that frame's window.
     fn captureFrameRecord(self: *RecordingSession, pc: u32, post: bool, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
         const stack = self.exit_frames[0..self.exit_depth];
-        const top = stack[stack.len - 1];
-        const nreg = top.proto.?.num_registers;
-        const end = top.base_off + nreg;
+        const base = if (stack.len == 0) 0 else stack[stack.len - 1].base_off;
+        const nreg = if (stack.len == 0) self.root_num_registers else stack[stack.len - 1].proto.?.num_registers;
+        const top = if (post) 0 else self.exit_top;
+        const end = base + @max(nreg, top -| 1);
         var len: usize = 0;
         for (self.exit_def_bits[0..(end + 63) / 64], 0..) |bits, wi| {
             var mask = bits;
             if (extra) |x| {
-                const abs = top.base_off + x.slot;
+                const abs = base + x.slot;
                 if (abs / 64 == wi) mask |= @as(u64, 1) << @intCast(abs % 64);
             }
             while (mask != 0) : (mask &= mask - 1) {
@@ -1911,7 +1920,7 @@ pub const RecordingSession = struct {
                 if (abs >= end) break;
                 const slot: u16 = @intCast(abs);
                 if (!trace_snapshot.recordSlotLive(self.anchor.proto, stack, pc, slot)) continue;
-                const ref = if (extra != null and abs == top.base_off + extra.?.slot) extra.?.ref else blk: {
+                const ref = if (extra != null and abs == base + extra.?.slot) extra.?.ref else blk: {
                     const binding = if (!post and self.exit_undo_stamp[abs] == self.exit_seq) self.exit_undo_prev[abs] else self.reg_map[abs];
                     if (binding.state != .def) continue;
                     break :blk try self.peelRecordRef(abs, binding.ref, !post);
@@ -1920,7 +1929,7 @@ pub const RecordingSession = struct {
                 len += 1;
             }
         }
-        return self.snap_builder.addFramed(pc, nreg, self.snap_scratch[0..len], post, stack) catch |e| switch (e) {
+        return self.snap_builder.addBoundary(pc, nreg, self.snap_scratch[0..len], post, stack, top) catch |e| switch (e) {
             error.SnapshotLimit => {
                 self.exit_snap_exhausted = true;
                 return 0;
@@ -7401,8 +7410,7 @@ pub const RecordingSession = struct {
             .pcall => try self.recBProtectedCall(eff, regs, proto, false),
             .xpcall => try self.recBProtectedCall(eff, regs, proto, true),
         }
-        // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
-        // precise mode refuses the shadow's producer outright, fail-closed.
+        // Doc 45 D2: inline-effects traces still exclude dynamic multret.
         if (was_dynamic_c and !inline_dynamic_c and self.active and self.precise)
             return self.abort(.nyi_opcode);
         // D1 publish — only a LIVE recording may leave a shadow (an aborting arm
@@ -12552,4 +12560,27 @@ test "F1 lazy capture retains the boundary frame after a pop and a register over
     try std.testing.expect(b.frames.items.len == 1 and b.frames.items[0].closure == closure);
     try std.testing.expect(b.slots.items.len == 2);
     try std.testing.expect(b.slots.items[0].slot == 0 and b.slots.items[1].slot == 3 and b.slots.items[1].ref == old);
+}
+
+test "F3 top: a lazy guard sees the consumer boundary, not its next result span" {
+    const a = std.testing.allocator;
+    const root = Proto{ .code = &.{Instr.opABC(.call, 0, bytecode.all_results, bytecode.all_results)}, .name = "both", .num_registers = 2, .maskable = true, .reg_live = .{ .words = 1, .bits = &.{3} } };
+    var s: RecordingSession = .{};
+    defer s.deinit(a);
+    try s.reset(a, .{ .proto = &root, .pc = 0, .proto_id = root.id }, 2);
+    s.options.committed_exits = true;
+    const old = try s.emit(.{ .op = .slot_load, .aux = 0 });
+    const new = try s.emit(.{ .op = .slot_load, .aux = 1 });
+    s.defineSlotAbs(2, old);
+    s.multret_top = 3;
+    try s.exitBoundary(&root, 1);
+    s.multret_top = 1;
+    s.defineSlotAbs(2, new);
+    _ = try s.emit(.{ .op = .guard_int, .a = old });
+    const b = &s.snap_builder;
+    try std.testing.expect(b.records.items.len == 1 and b.records.items[0].top == 4);
+    try std.testing.expect(b.slots.items.len == 1 and b.slots.items[0].slot == 2 and b.slots.items[0].ref == old);
+    s.multret_top = 65535;
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(!s.exit_snap_pending);
 }

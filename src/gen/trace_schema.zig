@@ -307,6 +307,7 @@ pub const SnapRecord = struct {
     slots_begin: u32,
     slots_len: u32,
     register_count: u16,
+    top: u16,
     frames_begin: u32,
     frames_len: u8,
     flags: u8,
@@ -326,6 +327,7 @@ pub const SnapRecord = struct {
         try enc.writeUint32(self.slots_begin, .little_endian);
         try enc.writeUint32(self.slots_len, .little_endian);
         try enc.writeUint16(self.register_count, .little_endian);
+        try enc.writeUint16(self.top, .little_endian);
         try enc.writeUint32(self.frames_begin, .little_endian);
         try enc.writeUint8(self.frames_len);
         try enc.writeUint8(self.flags);
@@ -344,6 +346,7 @@ pub const SnapRecord = struct {
         result.slots_begin = try dec.readUint32(.little_endian);
         result.slots_len = try dec.readUint32(.little_endian);
         result.register_count = try dec.readUint16(.little_endian);
+        result.top = try dec.readUint16(.little_endian);
         result.frames_begin = try dec.readUint32(.little_endian);
         result.frames_len = try dec.readUint8();
         result.flags = try dec.readUint8();
@@ -564,7 +567,7 @@ pub const Trace = struct {
         result.inline_effects = try dec.readUint8();
         const _len_40 = try dec.readUint32(.little_endian);
         const _cnt_41: usize = try binschema.checkedUsize(_len_40);
-        if (_cnt_41 > dec.remainingBytes() / 20) return error.IncompleteData;
+        if (_cnt_41 > dec.remainingBytes() / 22) return error.IncompleteData;
         const _buf_43 = try allocator.alloc(SnapRecord, _cnt_41);
         errdefer allocator.free(_buf_43);
         for (0.._buf_43.len) |_i_42| {

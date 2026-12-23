@@ -278,7 +278,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
                 const rec = t.exit_snapshots[ins.snap - 1];
                 // Doc 89 §6.18: a precise recording never inlines a call, so
                 // no record of it has a frame to push.
-                if (rec.frames_len != 0) return null;
+                if (rec.hasMotion()) return null;
                 // Bounded for a coherent record too: its empty vector is
                 // sliced like any other.
                 if (@as(usize, rec.slots_begin) + rec.slots_len > t.exit_snapshot_slots.len) return null;

@@ -20,7 +20,7 @@ const bytes = new Uint8Array(readFileSync(fixturePath));
 
 test("decodes the fixture header + trace count", () => {
   const file = decodeTraceFile(bytes);
-  expect(file.version).toBe(11); // v11: the entry state (`entry_frames`)
+  expect(file.version).toBe(12); // v12: pending multret top
   expect(file.traces.length).toBe(1);
   expect(file.traces[0].id).toBe(0); // the first trace minted in the run
 });
@@ -47,15 +47,15 @@ test("a file that isn't a .mahinatrace fails with a reason", () => {
   };
   expect(() => decodeTraceFile(new Uint8Array([5, 0, 0]))).toThrow("only 3 byte(s)");
   // A keyframe (snapshot v28) or any other version word.
-  expect(() => decodeTraceFile(withVersion(28, [0, 0, 0, 0]))).toThrow("version word 28, expected 11");
+  expect(() => decodeTraceFile(withVersion(28, [0, 0, 0, 0]))).toThrow("version word 28, expected 12");
   // The right version word, then a trace count the bytes can't hold.
-  expect(() => decodeTraceFile(withVersion(11, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
+  expect(() => decodeTraceFile(withVersion(12, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
   // A whole trace file with something after it.
   const padded = new Uint8Array(bytes.length + 3);
   padded.set(bytes);
   expect(() => decodeTraceFile(padded)).toThrow("3 byte(s) left over");
   // An empty cache is a valid file.
-  expect(decodeTraceFile(withVersion(11, [0, 0, 0, 0])).traces).toEqual([]);
+  expect(decodeTraceFile(withVersion(12, [0, 0, 0, 0])).traces).toEqual([]);
 });
 
 test("trace anchor + array shapes match the recorded counting loop", () => {
@@ -139,8 +139,8 @@ test("instructions carry the bytecode that emitted them (wire v6 source map)", (
 
 test("a file of the previous wire version is refused", () => {
   const old = bytes.slice();
-  new DataView(old.buffer).setUint32(0, 10, true);
-  expect(() => decodeTraceFile(old)).toThrow("version word 10, expected 11");
+  new DataView(old.buffer).setUint32(0, 11, true);
+  expect(() => decodeTraceFile(old)).toThrow("version word 11, expected 12");
 });
 
 test("a trace's inlined frame stacks survive encode and decode (wire v10)", () => {
@@ -153,6 +153,7 @@ test("a trace's inlined frame stacks survive encode and decode (wire v10)", () =
   t.exit_frames = frames;
   t.exit_snapshots[0].frames_begin = 0;
   t.exit_snapshots[0].frames_len = 2;
+  t.exit_snapshots[0].top = 65535;
   const got = decodeTraceFile(new TraceFileEncoder().encode(file)).traces[0];
   expect(got.exit_frames).toEqual(frames);
   expect(got.exit_snapshots).toEqual(t.exit_snapshots);

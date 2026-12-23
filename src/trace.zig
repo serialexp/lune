@@ -406,6 +406,11 @@ pub const CommittedTerminal = struct {
     /// `resume_pc` is a pc of its innermost frame's proto and the dispatcher
     /// must push its frames (`Vm.pushExitFrames`) before anything reads it.
     /// Read from the record rather than carried, so the two cannot disagree.
+    pub inline fn hasMotion(self: CommittedTerminal) bool {
+        const code = &self.trace.code;
+        return code.exit_snapshots[code.instrs[self.exit].snap - 1].hasMotion();
+    }
+
     pub inline fn framed(self: CommittedTerminal) bool {
         const code = &self.trace.code;
         return code.exit_snapshots[code.instrs[self.exit].snap - 1].frames_len != 0;
@@ -5825,6 +5830,7 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
             .committed => {
                 const rec = t.code.exit_snapshots[ins.snap - 1];
                 try w.print("  commit %{d:0>3} @pc{d}{s}{s}", .{ i, rec.resume_pc, if (rec.post) "+" else "", if (rec.coherent) " coherent" else "" });
+                if (rec.top != 0) try w.print(" top={d}", .{rec.top - 1});
                 // Doc 89 §6.18: the frames the exit pushes, outermost first.
                 // The resume pc is then the innermost one's.
                 for (t.code.exit_frames[rec.frames_begin..][0..rec.frames_len]) |f| {

@@ -7916,13 +7916,23 @@ pub const Vm = struct {
         // A raise never has frame motion: only `inline_effects` traces
         // raise, and their recording inlines no call.
         std.debug.assert(!code.inline_effects);
-        if (std.debug.runtime_safety) {
+        std.debug.assert(rec.hasMotion());
+        std.debug.assert(self.frames[self.depth - 1].closure.proto == code.anchor.proto);
+        const directive: EntryDirective = if (rec.frames_len == 0)
+            .{ .resume_frame_motion = rec.resume_pc }
+        else blk: {
             std.debug.assert(self.trace.exit_frames.snapshot_id == si);
-            std.debug.assert(self.frames[self.depth - 1].closure.proto == code.anchor.proto);
-            std.debug.assert(rec.register_count == rec.slabExtent(code.exit_frames) - code.exit_frames[rec.frames_begin + rec.frames_len - 1].base_off);
+            self.trace.dbg("frame-restore: trace={d} exit={d} snap={d} frames={d} resume_pc={d}", .{ t.id, exit, si, rec.frames_len, rec.resume_pc });
+            break :blk self.pushInlinedFrames(code.exit_frames[rec.frames_begin..][0..rec.frames_len], rec.resume_pc, entry_base);
+        };
+        // Only the consumer sees scratch above nreg. Never extend stack_top
+        // or publish a new call sequence for a top-only exit.
+        if (rec.top != 0) {
+            const leaf = &self.frames[self.depth - 1];
+            if (std.debug.runtime_safety) std.debug.assert(rec.validTop(leaf.closure.proto.code[rec.resume_pc]));
+            self.setPendingTop(leaf.base + (rec.top - 1));
         }
-        self.trace.dbg("frame-restore: trace={d} exit={d} snap={d} frames={d} resume_pc={d}", .{ t.id, exit, si, rec.frames_len, rec.resume_pc });
-        return self.pushInlinedFrames(code.exit_frames[rec.frames_begin..][0..rec.frames_len], rec.resume_pc, entry_base);
+        return directive;
     }
 
     /// Doc 89 §6.19 E7: `pushExitFrames` for a run that ended at framed
@@ -8067,7 +8077,7 @@ pub const Vm = struct {
                         ts.exit_side_committed_route_origins.getPtr(.routed).* +|= 1;
                         return self.routeExitSide(mode, tier, t.trace, .{ .completed = t.completed, .exit_instr = t.exit }, proto, regs, base, safe_to_arm, false, hops + 1);
                     }
-                    if (t.framed()) return self.pushExitFrames(t.trace, t.exit, base);
+                    if (t.hasMotion()) return self.pushExitFrames(t.trace, t.exit, base);
                 }
                 if (trace.isFramedAnchor(rpc))
                     return self.resumeAtFramedAnchor(mode, tier, rpc, chain.refusedChild(), proto, regs, base, safe_to_arm, hops + 1);
@@ -8112,7 +8122,7 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) ?EntryDirective {
         if (!committedRoutes(term.trace, term.exit)) {
-            if (term.framed()) return self.pushExitFrames(term.trace, term.exit, base);
+            if (term.hasMotion()) return self.pushExitFrames(term.trace, term.exit, base);
             return null;
         }
         if (term.trace.code.anchor.proto != proto) return null;
@@ -8177,7 +8187,7 @@ pub const Vm = struct {
         safe_to_arm: bool,
     ) ?EntryDirective {
         if (chain.committedExit()) |term| {
-            if (!term.framed()) return null;
+            if (!term.hasMotion()) return null;
             return self.resumeCommitted(mode, tier, .chain, term, proto, regs, base, safe_to_arm);
         }
         if (!trace.isFramedAnchor(@intCast(pc))) return null;
@@ -8348,7 +8358,7 @@ pub const Vm = struct {
                 // inside inlined calls left it: its `rpc` is a pc of the
                 // innermost frame's proto, not comparable with `P`.
                 const left = served != null or rpc != p or
-                    (if (chain.committedExit()) |term| term.framed() else false);
+                    (if (chain.committedExit()) |term| term.hasMotion() else false);
                 // Doc 89 §6.15 item 4: the chain ended in another committed
                 // exit that takes the resume action: serve it here too, up to
                 // `committed_route_hops` in a row.
@@ -8364,7 +8374,7 @@ pub const Vm = struct {
                         continue;
                     }
                     // Doc 89 §6.18: unrouted, it needs its frames.
-                    if (term.framed()) return self.pushExitFrames(term.trace, term.exit, base);
+                    if (term.hasMotion()) return self.pushExitFrames(term.trace, term.exit, base);
                 }
                 // No continuation ran to its `.link` but one deopted before
                 // it, resuming at `P` (its receipt charged): a wanted exit
@@ -8777,10 +8787,9 @@ pub const Vm = struct {
         std.debug.assert(ct.code.anchor.proto == proto);
         const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed);
         const rec = &ct.code.exit_snapshots[snapshot_id - 1];
-        // Doc 89 §6.18: `p` is an inlined callee's pc. The caller runs the
-        // resume action (§6.19 E8) or pushes the record's frames; nothing
-        // of the root's is armed there.
-        if (rec.frames_len != 0) return .{ .pc = p, .routes = committedRoutes(ct, exit_instr), .framed = true };
+        // Doc 89 §6.18: neither a callee's pc nor a pending top can arm a
+        // recording in the root. A top never routes to a side trace.
+        if (rec.hasMotion()) return .{ .pc = p, .routes = rec.top == 0 and committedRoutes(ct, exit_instr), .motion = true, .framed = rec.frames_len != 0 };
         std.debug.assert(rec.register_count == proto.num_registers);
         // Doc 89 §6.15 item 4: an exit that takes the exit-side resume
         // action arms nothing here; the caller runs the action
@@ -8801,10 +8810,10 @@ pub const Vm = struct {
 
     /// `consumeCommittedExit`'s answer: the record's resume pc, whether the
     /// exit takes the exit-side resume action there, and whether the record
-    /// is inside inlined frames, which an exit that does not route needs
-    /// pushed (`pushExitFrames`). Packed into
+    /// needs frame motion (including a top alone). Only physical frames
+    /// need their closures staged. Packed into
     /// one word, so it comes back in a register, not through a stack slot.
-    const CommittedResume = packed struct(u64) { pc: u32, routes: bool, framed: bool = false, _: u30 = 0 };
+    const CommittedResume = packed struct(u64) { pc: u32, routes: bool, framed: bool = false, motion: bool = false, _: u29 = 0 };
 
     /// Doc 89 §6.13 (Phase 4): exit `exit` of committed `owner` restored its
     /// record and the slab is coherent at the record's resume pc `p`. Arm
@@ -9204,8 +9213,8 @@ pub const Vm = struct {
             // page's run-once iteration is counted only by `localCompleted`.
             const committed = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, local_done);
             const resume_pc = committed.pc;
-            // Doc 89 §6.18: the exit is inside an inlined call.
-            if (committed.framed and !committed.routes) {
+            // Restore frames and/or the pending top before retirement.
+            if (committed.motion and !committed.routes) {
                 const d = self.pushExitFrames(ct, result.exit_instr, base);
                 wctx.dead.retire(&self.trace);
                 return d;
@@ -11523,7 +11532,7 @@ pub const Vm = struct {
         // the resume action below needs them as the push does. The frames
         // go up while the lease holds the record they are read from.
         if (committed.framed) ts.stageExitClosures(nr.snapshot_id, &nr.exit_closures);
-        if (committed.framed and !committed.routes) {
+        if (committed.motion and !committed.routes) {
             const d = self.pushExitFrames(ct, nr.exit_instr, base);
             self.leaveLoopLane(patch, outer);
             return d;

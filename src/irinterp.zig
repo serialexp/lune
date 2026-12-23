@@ -205,7 +205,9 @@ fn applySunkStore(t: *const Trace, p: trace_ir.IrInstr, refs: anytype) void {
 fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize, out: *ExecResult) void {
     // Attachable implies a snapshot. One in an inlined frame hands its
     // frames' closures to the child or the push (doc 89 §6.19 E2).
-    materializeExitRecord(t, regs, values, gi, t.exitSideSnapIdx(gi).?, out);
+    const si = t.exitSideSnapIdx(gi).?;
+    std.debug.assert(t.exit_snapshots[si - 1].top == 0);
+    materializeExitRecord(t, regs, values, gi, si, out);
 }
 
 /// Doc 56 §4.1 / doc 89 D3, tier-1a: apply exit `gi`'s deferred stores, then

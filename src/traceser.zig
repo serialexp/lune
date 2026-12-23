@@ -74,7 +74,9 @@ pub const schema = @import("gen/trace_schema.zig");
 ///
 /// v11 (doc 89 §6.19): the entry state. Each Trace record ends with `entry_pc`
 /// and `entry_frames`, the inlined frames open where the trace starts.
-pub const format_version: u32 = 11;
+///
+/// v12 (doc 89 §6.18 F3): SnapRecord.top carries a pending multret end.
+pub const format_version: u32 = 12;
 
 /// Map one trace constant. A `heap_ref` const is always a string — the only
 /// heap value a trace constant can be (tables/closures are never compile-time
@@ -165,6 +167,7 @@ fn toSchemaRecords(a: std.mem.Allocator, records: []const trace_snapshot.Snapsho
         .slots_begin = r.slots_begin,
         .slots_len = r.slots_len,
         .register_count = r.register_count,
+        .top = r.top,
         .frames_begin = r.frames_begin,
         .frames_len = r.frames_len,
         .flags = (if (r.coherent) snap_flag_coherent else 0) | (if (r.post) snap_flag_post else 0),

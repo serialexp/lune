@@ -3304,3 +3304,160 @@ test "F1 witness: losing a frame closure's native location refuses the descripto
         \\print(s)
     , "79\n", .{ .committed_exits = true, .inspect = Check.run });
 }
+
+// F3: switch the consumer, not the producer, on the last lap. Both
+// builtins have the same heap tag and arity. The guard_builtin after g
+// must resume at the call with g's dynamic results, not restart the lap.
+const TopCase = enum { short, wide, framed, chain, lane };
+
+fn checkTopProgram(comptime which: TopCase, source: [:0]const u8, expected: []const u8) !void {
+    const Check = struct {
+        fn setup(vm: *Vm) !void {
+            if (which == .chain) {
+                vm.trace.config.snapshot_budget.max_depth = 1;
+                vm.setRecordSafepointLines(true);
+            }
+        }
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!isExecuteMode(mode) or !vm.trace.config.committed_exits) return;
+            for (vm.trace.registry.cache.items) |t| {
+                const c = &t.code;
+                if (which == .chain and c.instrs[c.instrs.len - 1].op != .link) continue;
+                for (c.instrs, 0..) |ins, gi| {
+                    if (ins.op != .guard_builtin) continue;
+                    const si = c.exitSnapIdx(gi) orelse continue;
+                    const rec = c.exit_snapshots[si - 1];
+                    const leaf = if (rec.frames_len == 0) c.anchor.proto else c.exit_frames[rec.frames_begin + rec.frames_len - 1].proto.?;
+                    const call = leaf.code[rec.resume_pc];
+                    if (!bytecode.isMultretConsumer(call)) continue;
+                    try testing.expect((rec.frames_len != 0) == (which == .framed));
+                    const end = call.a + 1 + @as(u16, if (which == .wide) 8 else 2);
+                    try testing.expect((end > rec.register_count) == (which == .wide));
+                    const native = mode == .record_execute_native and nativegen.is_x64_linux;
+                    if (which == .lane and native and std.debug.runtime_safety) try testing.expect(vm.trace.loop_lane_entries > 0);
+                    if (which == .chain) {
+                        var replay = false;
+                        for (vm.trace.registry.cache.items) |root| {
+                            if (root.code.commit_refusal == .no_snapshot and root.code.anchor.pc == c.instrs[c.instrs.len - 1].aux) replay = true;
+                        }
+                        try testing.expect(replay);
+                    }
+                    {
+                        try testing.expect(c.deopt_mode == .committed and ins.snap == si);
+                        try testing.expect(rec.top == end + 1);
+                        try testing.expect(vm.trace.committed_exits > 0 and !vm.reg_top_pending);
+                        if (which == .framed) try testing.expect(vm.trace.frame_restore_exits > 0);
+                        if (which == .wide) {
+                            var next = rec.register_count;
+                            for (c.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]) |slot| {
+                                if (slot.slot == next) next += 1;
+                            }
+                            try testing.expect(next == end);
+                        }
+                        if (native) {
+                            if (which == .lane and std.debug.runtime_safety) try testing.expect(vm.trace.loop_lane_lean_committed > 0);
+                            if (t.native != .compiled) return error.NoNativeConsumer;
+                            const desc = t.native.compiled.restore orelse return error.NoNativeRestore;
+                            for (desc.exits, desc.fired) |exit, count| {
+                                if (exit.exit_instr == gi and count != 0) return;
+                            }
+                            return error.ConsumerGuardNotRestored;
+                        }
+                        return;
+                    }
+                }
+            }
+            return error.MissingDynamicConsumer;
+        }
+    };
+    for ([_]bool{ false, true }) |on| {
+        try expectProgramTuned(source, expected, .{ .setup = Check.setup, .committed_exits = on, .inspect = Check.run });
+    }
+}
+
+test "F3 top: the cold f(g()) guard restores a top without frames" {
+    try checkTopProgram(.short,
+        \\local function g(i) return i,i+1 end
+        \\local funcs,t,s = {},{0},0
+        \\for i=1,99 do funcs[i]=math.max end
+        \\funcs[100]=math.min
+        \\for i=1,100 do
+        \\  local fn=funcs[i]
+        \\  t[1]=t[1]+1
+        \\  s=s+fn(g(i))
+        \\end
+        \\print(s,t[1])
+    , "5149\t100\n");
+}
+
+test "F3 top: dynamic results extend beyond the fixed register window" {
+    try checkTopProgram(.wide,
+        \\local function g(i) return i,i+1,i+2,i+3,i+4,i+5,i+6,i+7 end
+        \\local funcs,t,s = {},{0},0
+        \\for i=1,99 do funcs[i]=math.max end
+        \\funcs[100]=math.min
+        \\for i=1,100 do
+        \\  local fn=funcs[i]
+        \\  t[1]=t[1]+1
+        \\  s=s+fn(g(i))
+        \\end
+        \\print(s,t[1])
+    , "5743\t100\n");
+}
+
+test "F3 top: the restored top is relative to the inlined consumer" {
+    try checkTopProgram(.framed,
+        \\local function g(i) return i,i+1 end
+        \\local function outer(fn, i, make)
+        \\  local v=fn(make(i))
+        \\  return v+1
+        \\end
+        \\local funcs,t,s = {},{0},0
+        \\for i=1,99 do funcs[i]=math.max end
+        \\funcs[100]=math.min
+        \\for i=1,100 do
+        \\  local fn=funcs[i]
+        \\  t[1]=t[1]+1
+        \\  s=s+outer(fn,i,g)
+        \\end
+        \\print(s,t[1])
+    , "5249\t100\n");
+}
+
+test "F3 top: a chained continuation restores a top without frames" {
+    try checkTopProgram(.chain,
+        \\local function g(i) return i,i+1 end
+        \\local funcs,t,s = {},{0},0
+        \\for i=1,99 do funcs[i]=math.max end
+        \\funcs[100]=math.min
+        \\local function inner(x) return x*2 end
+        \\local function twice(x) return inner(x)+1 end
+        \\for i=1,100 do
+        \\  for j=1,16 do s=s+twice(j) end
+        \\  local fn=funcs[i]
+        \\  t[1]=t[1]+1
+        \\  s=s+fn(g(i))
+        \\end
+        \\print(s,t[1])
+    , "33949\t100\n");
+}
+
+test "F3 top: a repeated loop enters the patched lane and exits with a top" {
+    try checkTopProgram(.lane,
+        \\local function g(i) return i,i+1 end
+        \\local function run(make, funcs, t)
+        \\  local s=0
+        \\  for i=1,100 do
+        \\    local fn=funcs[i]
+        \\    t[1]=t[1]+1
+        \\    s=s+fn(make(i))
+        \\  end
+        \\  return s
+        \\end
+        \\local funcs,t = {},{0}
+        \\for i=1,100 do funcs[i]=math.max end
+        \\run(g,funcs,t)
+        \\funcs[100]=math.min
+        \\print(run(g,funcs,t),t[1])
+    , "5149\t200\n");
+}

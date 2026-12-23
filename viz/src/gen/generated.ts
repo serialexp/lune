@@ -711,7 +711,7 @@ export class SourcePointDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame.
+ * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame. Wire v12: `top` is zero when absent, otherwise one plus the exclusive end of a pending multret span relative to the innermost frame.
  */
 export interface SnapRecordInput {
   /**
@@ -735,6 +735,11 @@ export interface SnapRecordInput {
    */
   register_count: number;
   /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  top: number;
+  /**
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
    */
@@ -752,7 +757,7 @@ export interface SnapRecordInput {
 }
 
 /**
- * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame.
+ * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame. Wire v12: `top` is zero when absent, otherwise one plus the exclusive end of a pending multret span relative to the innermost frame.
  */
 export interface SnapRecordOutput {
   /**
@@ -775,6 +780,11 @@ export interface SnapRecordOutput {
    * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
    */
   register_count: number;
+  /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  top: number;
   /**
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
@@ -809,6 +819,7 @@ export class SnapRecordEncoder extends BitStreamEncoder {
     this.writeUint32(value.slots_begin, "little_endian");
     this.writeUint32(value.slots_len, "little_endian");
     this.writeUint16(value.register_count, "little_endian");
+    this.writeUint16(value.top, "little_endian");
     this.writeUint32(value.frames_begin, "little_endian");
     this.writeUint8(value.frames_len);
     this.writeUint8(value.flags);
@@ -820,7 +831,7 @@ export class SnapRecordEncoder extends BitStreamEncoder {
    * Used for from_after_field computed lengths and buffer pre-allocation.
    */
   calculateSize(value: SnapRecord): number {
-    return 20; // resume_pc + slots_begin + slots_len + register_count + frames_begin + frames_len + flags
+    return 22; // resume_pc + slots_begin + slots_len + register_count + top + frames_begin + frames_len + flags
   }
 }
 
@@ -837,6 +848,7 @@ export class SnapRecordDecoder extends SeekableBitStreamDecoder {
     value.slots_begin = this.readUint32("little_endian");
     value.slots_len = this.readUint32("little_endian");
     value.register_count = this.readUint16("little_endian");
+    value.top = this.readUint16("little_endian");
     value.frames_begin = this.readUint32("little_endian");
     value.frames_len = this.readUint8();
     value.flags = this.readUint8();
@@ -1591,6 +1603,7 @@ export class TraceDecoder extends SeekableBitStreamDecoder {
       exit_snapshots__iter.slots_begin = this.readUint32("little_endian");
       exit_snapshots__iter.slots_len = this.readUint32("little_endian");
       exit_snapshots__iter.register_count = this.readUint16("little_endian");
+      exit_snapshots__iter.top = this.readUint16("little_endian");
       exit_snapshots__iter.frames_begin = this.readUint32("little_endian");
       exit_snapshots__iter.frames_len = this.readUint8();
       exit_snapshots__iter.flags = this.readUint8();
@@ -1834,6 +1847,7 @@ export class TraceFileDecoder extends SeekableBitStreamDecoder {
         traces__iter_exit_snapshots__iter.slots_begin = this.readUint32("little_endian");
         traces__iter_exit_snapshots__iter.slots_len = this.readUint32("little_endian");
         traces__iter_exit_snapshots__iter.register_count = this.readUint16("little_endian");
+        traces__iter_exit_snapshots__iter.top = this.readUint16("little_endian");
         traces__iter_exit_snapshots__iter.frames_begin = this.readUint32("little_endian");
         traces__iter_exit_snapshots__iter.frames_len = this.readUint8();
         traces__iter_exit_snapshots__iter.flags = this.readUint8();

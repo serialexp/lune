@@ -535,7 +535,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // (after tropt's remap). Any defect drops them all — fail-soft, since an
     // ordinary exit without a snapshot merely stays anchor-coherent.
     if (exit_owned) |o| {
-        if (!exitSnapshotsValid(fields.instrs, o, exit_by_ord, rootNumRegisters(rec), @intCast(rec.anchor.proto.code.len))) {
+        if (!exitSnapshotsValid(fields.instrs, o, exit_by_ord, rootNumRegisters(rec), rec.anchor.proto.code)) {
             if (rec.precise) return error.InvalidSnapshotMetadata;
             o.deinit(gpa);
             exit_owned = null;
@@ -668,11 +668,13 @@ pub fn exitSnapshotsValid(
     o: trace_snapshot.Builder.Owned,
     by_ord: []const ir.SnapIdx,
     register_count: u16,
-    code_len: u32,
+    root_code: []const @import("bytecode.zig").Instr,
 ) bool {
-    if (!trace_snapshot.validateFramed(o.snapshots, o.snapshot_slots, o.frames, code_len)) return false;
+    if (!trace_snapshot.validateFramed(o.snapshots, o.snapshot_slots, o.frames, @intCast(root_code.len))) return false;
     for (o.snapshots) |s| {
         if (s.frames_len == 0 and s.register_count != register_count) return false;
+        const leaf = if (s.frames_len == 0) root_code else o.frames[s.frames_begin + s.frames_len - 1].proto.?.code;
+        if (!s.validTop(leaf[s.resume_pc])) return false;
     }
     for (o.snapshot_slots) |ss| {
         if (ss.ref >= instrs.len) return false;

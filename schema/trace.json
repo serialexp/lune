@@ -56,12 +56,13 @@
     },
 
     "SnapRecord": {
-      "description": "One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame.",
+      "description": "One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame. Wire v12: `top` is zero when absent, otherwise one plus the exclusive end of a pending multret span relative to the innermost frame.",
       "sequence": [
         { "name": "resume_pc",      "type": "uint32" },
         { "name": "slots_begin",    "type": "uint32" },
         { "name": "slots_len",      "type": "uint32" },
         { "name": "register_count", "type": "uint16" },
+        { "name": "top", "type": "uint16" },
         { "name": "frames_begin",   "type": "uint32" },
         { "name": "frames_len",     "type": "uint8" },
         { "name": "flags",          "type": "uint8" }

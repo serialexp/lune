@@ -169,6 +169,9 @@ pub const Snapshot = struct {
     slots_len: u32,
     /// Innermost window width. Slots remain relative to the anchor.
     register_count: u16,
+    /// One plus the exclusive end of a pending multret span, relative to
+    /// the innermost frame. Zero means absent (not an empty result set).
+    top: u16 = 0,
     frames_begin: u32 = 0,
     frames_len: u8 = 0,
     /// Doc 63 §5.2: the slab already holds the state to resume with, so the
@@ -182,11 +185,20 @@ pub const Snapshot = struct {
     /// call's `C_B+1` (coherent, resuming past the call) has it set.
     post: bool = false,
 
-    /// A fixed-width frame ends at base + nreg. Derive this rather than
-    /// storing a second, potentially inconsistent, bound in each record.
+    pub inline fn hasMotion(self: Snapshot) bool {
+        return self.frames_len != 0 or self.top != 0;
+    }
+
+    pub fn validTop(self: Snapshot, ins: bytecode.Instr) bool {
+        if (!bytecode.isMultretConsumer(ins)) return self.top == 0;
+        const start = @as(u32, ins.a) + @intFromBool(ins.op == .call);
+        return !self.coherent and !self.post and self.top > start;
+    }
+
+    /// Slab writes may extend past the fixed frame; the VM's stack_top may not.
     pub fn slabExtent(self: Snapshot, frames: []const FrameRecord) u32 {
-        if (self.frames_len == 0) return self.register_count;
-        return frames[self.frames_begin + self.frames_len - 1].base_off + self.register_count;
+        const base = if (self.frames_len == 0) 0 else frames[self.frames_begin + self.frames_len - 1].base_off;
+        return base + @max(self.register_count, self.top -| 1);
     }
 };
 
@@ -336,8 +348,15 @@ pub const Builder = struct {
     /// Depth is bounded independently of the number of guest calls. Share
     /// consecutive equal stacks, even when the slot vector changed.
     pub fn addFramed(self: *Builder, pc: u32, nreg: u16, vec: []const SnapshotSlot, post: bool, stack: []const FrameRecord) Error!SnapIdx {
+        return self.addBoundary(pc, nreg, vec, post, stack, 0);
+    }
+
+    /// The dynamic end belongs to the boundary, not to the interned vector
+    /// or frame stack: either can be shared by records with different tops.
+    pub fn addBoundary(self: *Builder, pc: u32, nreg: u16, vec: []const SnapshotSlot, post: bool, stack: []const FrameRecord, top: u16) Error!SnapIdx {
         if (stack.len > max_frames or stack.len > self.budget.max_depth) return error.SnapshotLimit;
         const si = try self.addSparseExt(pc, nreg, vec, post);
+        self.records.items[si - 1].top = top;
         if (stack.len == 0) return si;
         const rec = &self.records.items[si - 1];
         rec.frames_len = @intCast(stack.len);
@@ -366,6 +385,7 @@ pub const Builder = struct {
         std.debug.assert(si != 0 and si <= self.records.items.len);
         if (self.records.items.len >= self.budget.max_records) return error.SnapshotLimit;
         var r = self.records.items[si - 1];
+        if (r.top != 0) return error.SnapshotLimit;
         r.resume_pc = resume_pc;
         r.post = post;
         try self.records.append(self.gpa, r);
@@ -406,7 +426,7 @@ pub const Builder = struct {
 
 /// Doc 56 §4.2: structural validation of exit snapshots. Each record's
 /// vector lies inside the flat array, names strictly ascending slots below
-/// `register_count` (each at most once), and resumes inside the anchor
+/// the slab extent (each at most once), and resumes inside the leaf
 /// proto's code; a coherent record (doc 63 §5.2) has no vector at all, and
 /// where one may be used is finalize's placement rule. Returns false rather
 /// than an error: the finalizer drops an ordinary trace's exit snapshots
@@ -437,6 +457,8 @@ pub fn validateFramed(snapshots: []const Snapshot, snapshot_slots: []const Snaps
         }
         if (s.frames_len != 0 and frames[s.frames_begin + s.frames_len - 1].proto.?.num_registers != s.register_count) return false;
         if (s.resume_pc >= limit) return false;
+        const extent = s.slabExtent(frames);
+        if (extent > 65535 or (s.top != 0 and (s.coherent or s.post))) return false;
         // A coherent record's offset is bounded too: its (empty) vector is
         // sliced like any other.
         if (s.slots_begin > snapshot_slots.len) return false;
@@ -446,10 +468,15 @@ pub fn validateFramed(snapshots: []const Snapshot, snapshot_slots: []const Snaps
         }
         if (snapshot_slots.len - s.slots_begin < s.slots_len) return false;
         const vec = snapshot_slots[s.slots_begin..][0..s.slots_len];
+        // The producer wrote every result outside the fixed window. None
+        // of that transient scratch can be inherited from an earlier lap.
+        var next = base + s.register_count;
         for (vec, 0..) |slot, k| {
-            if (slot.slot >= s.slabExtent(frames)) return false;
+            if (slot.slot == next) next += 1;
+            if (slot.slot >= extent) return false;
             if (k != 0 and vec[k - 1].slot >= slot.slot) return false;
         }
+        if (next != extent) return false;
     }
     return true;
 }
@@ -840,4 +867,23 @@ test "F1 frame stacks share independently of slots and survive compaction" {
     try std.testing.expect(c.frames.len == 1 and c.frames[0].closure == 5);
     for (c.snapshots) |s| try std.testing.expect(s.frames_begin == 0 and s.slabExtent(c.frames) == 13);
     try std.testing.expectError(error.SnapshotLimit, b.addFramed(0, 3, &.{}, false, &.{ stack[0], stack[0], stack[0], stack[0] }));
+}
+
+test "F3 top: the extension is dense and the fixed frame stays fixed" {
+    var s = Snapshot{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 3, .top = 6 };
+    const slots = [_]SnapshotSlot{ .{ .slot = 3, .ref = 0 }, .{ .slot = 4, .ref = 1 } };
+    try testing.expect(validateSparse(&.{s}, &slots, 1));
+    s.post = true;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
+    s.post = false;
+    s.slots_len = 1;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
+    s.slots_begin = 1;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
+    s.slots_len = 0;
+    s.top = 1;
+    try testing.expect(s.slabExtent(&.{}) == 3 and s.hasMotion());
+    try testing.expect(validateSparse(&.{s}, &slots, 1));
+    s.coherent = true;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
 }

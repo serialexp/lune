@@ -289,7 +289,7 @@ test "doc 56 exitSnapshotsValid rejects each malformed shape" {
         .{ .op = .guard_int, .a = 0, .ord = 1 }, // 2
         .{ .op = .loop }, // 3
     };
-    const Case = struct { snaps: [1]trace_snapshot.Snapshot, slots: [1]trace_snapshot.SnapshotSlot, by_ord: [2]ir.SnapIdx, regs: u16 = 4, code_len: u32 = 3 };
+    const Case = struct { snaps: [1]trace_snapshot.Snapshot, slots: [1]trace_snapshot.SnapshotSlot, by_ord: [2]ir.SnapIdx, regs: u16 = 4, guest: [3]bytecode.Instr = @splat(bytecode.Instr.opAB(.ret, 0, 1)) };
     const good: Case = .{
         .snaps = .{.{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 4 }},
         .slots = .{.{ .slot = 2, .ref = 1 }},
@@ -298,12 +298,19 @@ test "doc 56 exitSnapshotsValid rejects each malformed shape" {
     const S = struct {
         fn check(ins: []const ir.IrInstr, cs: Case) bool {
             var c = cs;
-            return finalizer.exitSnapshotsValid(ins, .{ .snapshots = &c.snaps, .snapshot_slots = &c.slots }, &c.by_ord, c.regs, c.code_len);
+            return finalizer.exitSnapshotsValid(ins, .{ .snapshots = &c.snaps, .snapshot_slots = &c.slots }, &c.by_ord, c.regs, &c.guest);
         }
     };
     try std.testing.expect(S.check(&instrs, good));
 
     var bad = good;
+    bad.snaps[0].top = 1;
+    try std.testing.expect(!S.check(&instrs, bad)); // stale on a fixed return
+    bad.guest[1] = bytecode.Instr.opAB(.ret, 0, bytecode.all_results);
+    try std.testing.expect(S.check(&instrs, bad)); // empty result, not absent
+    bad.snaps[0].top = 0;
+    try std.testing.expect(!S.check(&instrs, bad));
+    bad = good;
     bad.snaps[0].resume_pc = 3; // outside the anchor proto's code
     try std.testing.expect(!S.check(&instrs, bad));
     bad = good;
@@ -334,7 +341,7 @@ test "doc 56 exitSnapshotsValid rejects each malformed shape" {
     try std.testing.expect(!S.check(&instrs, good));
     instrs[1].ord = 1;
     // An empty ordinal table is invalid (it always holds ordinal 0).
-    try std.testing.expect(!finalizer.exitSnapshotsValid(&instrs, .{ .snapshots = &.{}, .snapshot_slots = &.{} }, &.{}, 4, 3));
+    try std.testing.expect(!finalizer.exitSnapshotsValid(&instrs, .{ .snapshots = &.{}, .snapshot_slots = &.{} }, &.{}, 4, &good.guest));
 }
 
 /// Which of `slots` the dead-φ filter keeps for `scratch`, as a bitmask.

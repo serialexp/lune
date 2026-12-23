@@ -2047,7 +2047,7 @@ pub fn consumeCommittedExit(
 /// E5): the legacy routes past the exit side record at the anchor, in the
 /// root's frame, where such an exit never stands.
 inline fn heatsWhenCommitted(owner: *const Trace, exit_instr: u32) bool {
-    return owner.code.exit_snapshots[owner.code.instrs[exit_instr].snap - 1].frames_len == 0 or
+    return !owner.code.exit_snapshots[owner.code.instrs[exit_instr].snap - 1].hasMotion() or
         owner.code.exitIsFramed(exit_instr);
 }
 
@@ -4105,7 +4105,7 @@ pub fn driveBurstCore(
 fn committedRecordResumesPast(t: *const Trace, r: trace_exec.ExecResult) bool {
     std.debug.assert(r.exit_reason == .committed);
     const rec = &t.code.exit_snapshots[r.snapshot_id - 1];
-    if (rec.frames_len != 0) return false;
+    if (rec.hasMotion()) return false;
     const exit_pc = guardExitPc(t.code.instrs[r.exit_instr]) orelse return false;
     return rec.resume_pc == exit_pc;
 }

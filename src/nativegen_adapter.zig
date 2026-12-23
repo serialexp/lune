@@ -220,6 +220,7 @@ fn emitAdapter(
 
     // 0. The inlined frames' closures.
     const s = t.exit_snapshots[si - 1];
+    std.debug.assert(s.top == 0);
     const frames = t.exit_frames[s.frames_begin..][0..s.frames_len];
     for (frames, 0..) |f, i| {
         const off: i32 = @as(i32, @offsetOf(NativeResult, "exit_closures")) + @as(i32, @intCast(i)) * 8;

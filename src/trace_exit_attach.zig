@@ -39,8 +39,8 @@
 //!      the loop-done continuation's own gate);
 //!   9. `P` is not the CONSUMER half of a multret pair
 //!      (`bytecode.isMultretConsumer`): tier-0 reads its count from the
-//!      transient `Vm.reg_top` its producer stamped, which no snapshot
-//!      carries.
+//!      transient `Vm.reg_top` its producer stamped, which no side-trace
+//!      entry carries (even when the exit record restores it).
 
 const std = @import("std");
 const bytecode = @import("bytecode.zig");
@@ -1109,7 +1109,7 @@ pub const CommitRefusal = enum(u8) {
     store_kind,
     store_unordered,
     store_operand,
-    /// The exit resumes at a multret consumer (until Phase 9).
+    /// The exit has a missing, stale or malformed multret top.
     multret_consumer,
     /// §6.16 R3: a one-shot trace with an exit after an effect that replay
     /// from the entry would repeat (`oneShotVerdict`). Recorded today only
@@ -1190,7 +1190,7 @@ fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusa
     };
     const rec = code.exit_snapshots[ins.snap - 1];
     const proto = if (rec.frames_len == 0) code.anchor.proto else code.exit_frames[rec.frames_begin + rec.frames_len - 1].proto.?;
-    if (isMultretConsumer(proto.code[rec.resume_pc])) return .multret_consumer;
+    if (!rec.validTop(proto.code[rec.resume_pc])) return .multret_consumer;
     return null;
 }
 

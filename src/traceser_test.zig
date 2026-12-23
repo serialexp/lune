@@ -240,8 +240,8 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 .deopt_mode = 2,
                 .inline_effects = 0,
                 .exit_snapshots = &.{
-                    .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .frames_begin = 0, .frames_len = 0, .flags = 0 },
-                    .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .frames_begin = std.math.maxInt(u32), .frames_len = 255, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
+                    .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .top = 65535, .frames_begin = 0, .frames_len = 0, .flags = 0 },
+                    .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .top = 0, .frames_begin = std.math.maxInt(u32), .frames_len = 255, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
                 },
                 .exit_snapshot_slots = &.{
                     .{ .slot = 0, .ref = 3 },
@@ -297,7 +297,7 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 // with the fact set.
                 .deopt_mode = 2,
                 .inline_effects = 1,
-                .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .frames_begin = 0, .frames_len = 0, .flags = 0 }},
+                .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .top = 0, .frames_begin = 0, .frames_len = 0, .flags = 0 }},
                 .exit_snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
                 .exit_frames = &.{},
                 .exit_snap_by_ord = &.{},
@@ -339,6 +339,7 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(u8, 0), t0.inline_effects);
     try testing.expectEqual(@as(usize, 2), t0.exit_snapshots.len);
     try testing.expectEqual(std.math.maxInt(u32), t0.exit_snapshots[1].resume_pc);
+    try testing.expectEqual(@as(u16, 65535), t0.exit_snapshots[0].top);
     try testing.expectEqual(@as(u16, 65535), t0.exit_snapshots[1].register_count);
     try testing.expectEqual(ser.snap_flag_coherent | ser.snap_flag_post, t0.exit_snapshots[1].flags);
     try testing.expectEqual(@as(u16, 65535), t0.exit_snapshot_slots[1].ref);
@@ -380,7 +381,7 @@ test "inlined frame stacks round-trip from a trace's own records (doc 89 §6.18,
     var b = trace_snapshot.Builder.init(gpa, .{});
     defer b.deinit();
     _ = try b.addFramed(1, 4, &.{.{ .slot = 0, .ref = 1 }}, false, &.{});
-    _ = try b.addFramed(2, 5, &.{.{ .slot = 12, .ref = 3 }}, false, &stack);
+    _ = try b.addBoundary(2, 5, &.{.{ .slot = 12, .ref = 3 }}, false, &stack, 4);
     _ = try b.addFramed(3, 5, &.{.{ .slot = 12, .ref = 4 }}, true, &stack);
     _ = try b.addFramed(4, 6, &.{}, false, &other);
     const owned = try b.finalize(gpa);
@@ -413,10 +414,10 @@ test "inlined frame stacks round-trip from a trace's own records (doc 89 §6.18,
         .{ .proto_id = 9, .base_off = 11, .caller_pc = 12, .closure = 13, .ret_dest = 14, .ret_count = 15, .protect = 2, .cont = 0, .phase = 0 },
     }), dec.exit_frames);
     try testing.expectEqualDeep(@as([]const schema.SnapRecord, &.{
-        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 4, .frames_begin = 0, .frames_len = 0, .flags = 0 },
-        .{ .resume_pc = 2, .slots_begin = 1, .slots_len = 1, .register_count = 5, .frames_begin = 0, .frames_len = 2, .flags = 0 },
-        .{ .resume_pc = 3, .slots_begin = 2, .slots_len = 1, .register_count = 5, .frames_begin = 0, .frames_len = 2, .flags = ser.snap_flag_post },
-        .{ .resume_pc = 4, .slots_begin = 3, .slots_len = 0, .register_count = 6, .frames_begin = 2, .frames_len = 1, .flags = 0 },
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 4, .top = 0, .frames_begin = 0, .frames_len = 0, .flags = 0 },
+        .{ .resume_pc = 2, .slots_begin = 1, .slots_len = 1, .register_count = 5, .top = 4, .frames_begin = 0, .frames_len = 2, .flags = 0 },
+        .{ .resume_pc = 3, .slots_begin = 2, .slots_len = 1, .register_count = 5, .top = 0, .frames_begin = 0, .frames_len = 2, .flags = ser.snap_flag_post },
+        .{ .resume_pc = 4, .slots_begin = 3, .slots_len = 0, .register_count = 6, .top = 0, .frames_begin = 2, .frames_len = 1, .flags = 0 },
     }), dec.exit_snapshots);
     // Wire v11 (doc 89 §6.19): the frames the trace starts in.
     try testing.expectEqual(@as(u32, 30), dec.entry_pc);
@@ -610,7 +611,7 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     try testing.expectEqual(@as(u8, 0), @intFromEnum(DeoptMode.entry_replay));
     try testing.expectEqual(@as(u8, 2), @intFromEnum(DeoptMode.committed));
     try testing.expectEqual(@as(usize, 2), @typeInfo(DeoptMode).@"enum".field_names.len);
-    try testing.expectEqual(@as(u32, 11), format_version);
+    try testing.expectEqual(@as(u32, 12), format_version);
 
     const ObsType = trace_ir.ObsType;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(ObsType.unknown));

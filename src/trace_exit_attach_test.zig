@@ -1513,3 +1513,20 @@ test "doc 89 §6.19 E5: what refuses an exit in inlined frames" {
         try testing.expectEqual(want, try x.verdictOf());
     }
 }
+
+test "F3 top: a valid consumer commits but never attaches, even after entry merge" {
+    var f: Fixture = .{};
+    f.init();
+    const c = committedCode(&f);
+    f.guest[3] = Instr.opABC(.call, 3, bytecode.all_results, 1);
+    const rec = &f.snaps[1];
+    for ([_]u16{ 0, 4 }) |top| {
+        rec.top = top;
+        try testing.expectEqual(@as(?attach.CommitRefusal, .multret_consumer), attach.commitEligible(&c, E_ADD));
+    }
+    rec.top = 5; // zero arguments
+    try testing.expect(attach.commitEligible(&c, E_ADD) == null);
+    try testing.expectEqual(Verdict.multret_consumer, attach.classify(&c, E_ADD));
+    f.instrs[E_ADD].snap = 0;
+    try testing.expectEqual(Verdict.multret_consumer, attach.classify(&c, E_ADD));
+}

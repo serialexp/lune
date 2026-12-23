@@ -21,7 +21,9 @@ loop that alternates phases.
 At its HEAD (dfa368b) `decode` returns a `Decoded(T)` that owns its memory
 (`decodeLeaky` is the old form), so regenerating with it breaks every
 caller. Migrate `traceser.zig` and the other schema users together with
-the pin.
+the pin. F3 (wire v12) still uses 9778a47: run both source CLI generators
+from that revision and retain the vendored runtimes; changing the schema
+does not require the API migration.
 
 ## A Ctrl-C before a child takes the terminal may be lost (noted 2026-12-22)
 
