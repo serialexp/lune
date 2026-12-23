@@ -187,3 +187,8 @@ trial-test:
 # One fresh request using only this provider's round-one evidence.
 trial-revise provider:
     python3 -B aot/blind/invite.py --revise {{quote(provider)}}
+
+# Local bounded search and real native witnesses; no provider calls.
+trial-bounds:
+    python3 -B aot/bounds/search.py
+    python3 -B -m unittest discover -s aot/bounds -v
