@@ -121,6 +121,17 @@ Raw environment, linked control, process order, times and counters:
 `1a49ade4a11b8f02a05e753db019e282950551fb11b67cac767d1e611a88f185`.
 Retry on a quiet host with a new output path, not a wider acceptance band.
 
+## 2026-12-24 — Ryzen clock qualified on CPU 3 / sibling 15
+
+With 48 processes and 60 seconds of admission budget, 190/288 cells
+survived; sibling activity rejected 98. In 1M/4M/16M order, empty controls
+had 32/31/30 samples and medians 1.00050/1.00056/1.00157 core cycles/trip;
+the 16-add controls had 32/33/32 samples and 16.00678/16.00853/16.00775.
+Worst relative MAD 0.121%. This qualifies the clock for this environment,
+not the individual probe contexts, a different machine or a fitted profile.
+`../codec-trial-runs/p0-v1/quiet-3-v3.json` SHA-256
+`f9ca75626f044bedf09441df212e035dcae5b499528ba8f2c49d6db82e63b443`.
+
 ## P1 — public correctness image
 
 Run `just cost-probes <new-directory>` with system Python 3, GCC and GNU
@@ -158,8 +169,8 @@ activity. The four remaining observations cannot qualify any class.
 
 This is an initial audit, not exhaustive coverage. No external model values
 enter the profile. The interaction image below adds shuffle, mixed streams and boundary
-coverage, then branch adjacency, calls and vector transitions. Scheduler
-pressure, controlled separation and wider alias-distance sweeps remain outstanding.
+coverage, branch adjacency, calls, vector transitions, operand readiness and
+fanout. Queue capacities, actual issue separations and replay remain unknown.
 
 ## P1 — public timed image v1
 
@@ -204,7 +215,7 @@ Archive `../codec-trial-runs/p1-timed-v1` relative to checkout root, SHA-256:
 - Manifest `b4bb795d9bacfccb0ccf79ea3559e5658406cd4e00b96ad135689c1663c962de`
 - Raw `71cb1010ced2e04f8ea36e3863372549b0cc79ee67b07f78fdbd4c2ad20d12b9`
 
-## P1 — interaction diagnostics v2
+## P1 — interaction diagnostics v3
 
 `just cost-interactions <new-directory> 3` uses the timed protocol above with
 an independent linked image and **no change to the preregistered split**.
@@ -244,13 +255,46 @@ correctness check only, run `/usr/bin/python3 -B aot/cost/probes.py --interactio
   `vzeroupper` with a three-byte NOP before that update, once or four times
   per trip. The VEX pairs control for clearing without legacy SSE. Compare
   both contrasts before attributing any difference to transition cost.
+- **18 readiness pairs:** store a qword at 1536 and reload at +0, +1 or
+  +128. In both arms multiply the previous load by the odd source 2 or 12
+  times, subtract the original and mask with 7. The result is zero because
+  an odd square is 1 modulo 8. Select that dependent zero vs a ready zero
+  for just the store index, store data (`lea`), or load index. Same bytes
+  in memory and same loop length, different dependency paths. These are
+  readiness interventions, not fixed issue-cycle distances.
+- **2 alias pairs:** delay the store index as above, then load at +4032 or
+  +4096. Both disjoint loads are on the second page, aligned to a line;
+  only the latter matches the store's page offset. The cache set and data
+  also change; this does not uniquely identify a disambiguation penalty.
+- **12 pressure pairs:** 16 serial multiplies and a low-nibble mask carry
+  the value 8 between trips. Feed that result or a ready 8 to 8/32/64/128
+  integer adds, XMM adds (one `vmovq` source for the low qword),
+  or indexed qword loads. Rotate six destinations. Loads cover distinct
+  addresses 1544 through at most 2560; only the last load per register is
+  live out. Check every linked operand and the full retired count, not
+  just live-outs. Scheduler, rename, retirement and load limits may overlap;
+  do not read queue capacity directly from a timing change.
 
 Two contiguous writable pages between inaccessible pages, with nonuniform
 input bytes. Verify all 8192 bytes plus the nine scalar results after each
 run. For shifted loads each byte walks out of the store range or is fixed;
 the reference needs at most 33 steps even for a million trips. No per-trip
-heap allocation or I/O. Budget 8 minutes and 64 MiB peak RSS for 96 contexts ×
+heap allocation or I/O. Budget 10 minutes and 64 MiB peak RSS for 128 contexts ×
 24 fresh process pairs, not a CI speed assertion.
+
+### v3 archive (128 contexts)
+
+2026-12-24, CPU 3/15: 226.66 s, 35,868 KiB peak RSS. Environment and
+measurement header matched the qualified Ryzen controls. All 6,144 outputs
+matched, all 12,288 retired counts within 0.5% including rejected cells.
+Sibling activity rejected 7,455 cells. 913/3,072 clean pairs; 34 contexts
+met the minimum (5 mixed, 13 boundary, 7 fusion, 5 calls, 1 transition,
+3 pressure). No readiness or alias pair group reached 12. Observations
+only; no fit. Archive `../codec-trial-runs/p1-interactions-v3`:
+
+- ELF `02c0b6e3f0fddfa7573cbc607aa9a0e2f6d1ea7c4aba81b6ef01ec1cccfc7c9f`
+- Manifest `d85d080348f8073d3a4307217ca56c209fdd79cd4e379cc25a4506078754b916`
+- Raw `2b69b68a501638bc0680e22f0e9613323a873f12e91db4436582c70b2ad037cd`
 
 ### v2 archive (96 contexts)
 
@@ -306,7 +350,7 @@ interface; a zero is not proof of isolation. Never pool EPYC and Ryzen data.
 The `native-cost-amd-raw` CI output retains the environment and clock report,
 including errno and independent thread times if the PMU is unavailable. The
 Gothab contract fails on unqualified controls and the driver skips both probe
-images. A full run requires all 128 public and 96 diagnostic contexts to meet
+images. A full run requires all 128 public and 128 diagnostic contexts to meet
 the pair minimum. It retains both linked images, manifests, raw samples and
 summaries. No retries, calibration, holdout access or inference from GHz.
 The first real runner run must establish PMU availability and guest identity;

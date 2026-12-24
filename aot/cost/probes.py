@@ -203,7 +203,7 @@ def build(root, *, timed=False, diagnostic=False):
         raise ValueError('extra output')
     sources = [HERE/'split.py', HERE/'probes.py', HERE/'probe_driver.c', asm, exe, root/'linked.txt']
     if diagnostic:
-        sources.extend(HERE/name for name in ('interactions.py', 'frontend.py'))
+        sources.extend(HERE/name for name in ('interactions.py', 'frontend.py', 'readiness.py'))
     if timed:
         sources.extend(HERE/name for name in ('measure.h', 'qualify.py', 'timed.py', '../blind/paired.py'))
     return dict(version=1, diagnostic=diagnostic, timed=timed, flags=flags, cases=rows, counts=COUNTS,

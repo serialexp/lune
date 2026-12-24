@@ -3,6 +3,7 @@ from itertools import product
 import struct
 
 import frontend
+import readiness
 
 SIZE = 8192
 STREAM = 13
@@ -30,6 +31,7 @@ def cases():
             addr = edge - width//2 if edge else 1536
             yield 'boundary', (width, load, addr, delta, shift)
     yield from frontend.cases()
+    yield from readiness.cases()
 
 
 def vector(width, i):
@@ -37,6 +39,8 @@ def vector(width, i):
 
 
 def setup(kind, spec):
+    if kind in readiness.KINDS:
+        return readiness.setup(kind, spec, SLOTS)
     if kind in frontend.KINDS:
         return frontend.setup(kind, SLOTS)
     if kind == 'boundary':
@@ -73,6 +77,8 @@ def access(width, address, store):
 
 
 def body(kind, spec):
+    if kind in readiness.KINDS:
+        return readiness.body(kind, spec)
     if kind in frontend.KINDS:
         return frontend.body(kind, spec)
     if kind == 'boundary':
@@ -116,7 +122,9 @@ def initial():
 
 def reference(kind, spec, rounds, state, source):
     page = initial()
-    if kind in frontend.KINDS:
+    if kind in readiness.KINDS:
+        readiness.apply(kind, spec, rounds, state, source, page, SLOTS)
+    elif kind in frontend.KINDS:
         frontend.apply(kind, spec, rounds, state, source, page, SLOTS)
     elif kind == 'boundary':
         width, load, addr, delta, shift = spec

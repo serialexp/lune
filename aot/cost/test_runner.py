@@ -91,7 +91,7 @@ class Runner(unittest.TestCase):
                   patch.object(qualify, 'collect', return_value=clock) as measure,
                   patch.object(timed, 'collect') as collect, redirect_stdout(io.StringIO())):
                 collect.side_effect = [dict(contexts=[dict(sufficient_pairs=True, clean_pairs=24)]*n)
-                                       for n in (128, 96)]
+                                       for n in (128, 128)]
                 root = Path(d)/'results'
                 runner.run(root, suite)
                 measure.assert_called_once_with(1, False, 48, target='c8a.large')

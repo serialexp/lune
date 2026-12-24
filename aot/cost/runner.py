@@ -25,7 +25,7 @@ def profile(suite, clock, reports):
               'clock.counter_errors': sum(row['error'] != 0 for run in clock['runs'] for row in run['rows'])}
     required = {'clock.qualified': 1, 'clock.cells': 6*ATTEMPTS}
     if suite == 'full':
-        for name, size in [('public', 128), ('interactions', 96)]:
+        for name, size in [('public', 128), ('interactions', 128)]:
             contexts = reports[name]['contexts'] if name in reports else []
             counts[f'{name}.contexts'] = len(contexts)
             counts[f'{name}.sufficient'] = sum(c['sufficient_pairs'] for c in contexts)

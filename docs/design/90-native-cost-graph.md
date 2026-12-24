@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — P0 corpus frozen and P1 images include front-end controls; manual C8a workflow implemented; cycle qualification pending; no cost model or scheduler
+Status: partial — Ryzen P0 clock qualified; P1 includes readiness and pressure probes; C8a qualification pending; no cost model or scheduler
 Owner: Bart + agents
 Last updated: 2026-12-24
 
@@ -12,15 +12,17 @@ Last updated: 2026-12-24
 - [x] **Alternative implementations.** [Independent trials](../../aot/blind/round-1.md), [private revisions](../../aot/blind/round-2.md) and [synthesis](../../aot/blind/synthesis.md) yielded measured x86-64 candidates.
 - [x] **Counterexample to instruction counting.** [Bounded enumeration](../../aot/bounds/README.md) found and tested ten shortest witnesses in a finite grammar.
 - [x] **P0 — Freeze the corpus.** [24 linked candidates](../../aot/cost/corpus.json), caller listings, hardware controls and [training/holdout protocol](../../aot/cost/README.md).
+- [x] **P0 — Qualify the Ryzen clock.** [CPU 3/15 controls](../../aot/cost/README.md#2026-12-24--ryzen-clock-qualified-on-cpu-3--sibling-15) met the six stability and scaling gates; retain per-pair screens.
 - [x] **P1 — Public probe image.** [Generate and check](../../aot/cost/probes.py) the four preregistered public classes without opening holdouts.
 - [x] **P1 — Timed public driver.** [Collect alternating process pairs](../../aot/cost/timed.py) with linked-image checks, P0 screens and observational fallback.
 - [x] **P1 — Interaction diagnostics.** [Check and time](../../aot/cost/interactions.py) mixed ordering, XMM/YMM shuffles and scalar/vector forwarding at line and page boundaries.
 - [x] **P1 — Front-end diagnostics.** [Compare](../../aot/cost/frontend.py) branch adjacency, calls vs inline adds and vector-state clearing with legacy and VEX controls.
+- [x] **P1 — Dependency controls.** [Contrast](../../aot/cost/readiness.py) address and data readiness, 4 KiB aliasing and integer/vector/load fanout without assuming queue capacities.
 - [x] **P0/P1 — Manual C8a workflow.** [Gate public observations](../../aot/cost/runner.py) on same-run controls on the pinned `pt-amd` pool.
 
 ### Outstanding
 
-- [ ] **P0 — Qualify the clock.** Require stable target-specific controls before calibration. Verify guest PMU access on the first C8a run; keep the desktop quiet-sibling gate separate.
+- [ ] **P0 — Qualify the C8a clock.** Require stable target-specific controls before calibration. Verify guest PMU access on the first C8a run; keep the desktop quiet-sibling gate separate.
 - [ ] **P1 — Measure instruction forms.** Extend the source audit and probe coverage, freeze the expanded timed image, and publish a versioned local profile with uncertainty.
 - [ ] **P2a — Bound fixed traces.** Build the graph and independent bound checker. Freeze and test predictions before selecting new candidates.
 - [ ] **P2b — Conditional scheduling.** Only build the modulo solver if checked feasible schedules leave a material gap.
