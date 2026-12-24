@@ -6769,32 +6769,52 @@ are counted and a test pins them (Rule #22).
 
 Each leaves the tree green, and each is a part of the end state.
 
-**10a — one-shot traces restore records after an effect (R6).** Today a
-one-shot trace merges every exit, which is exact only while no
-read-modify-write runs before one.
+**10a — one-shot traces restore records after an effect (R6, correctness
+half only).** Today an ordinary one-shot trace merges every exit, which is
+exact only while no read-modify-write runs before one.
 
-- *First, the rule.* A one-shot exit keeps its record once an effect the
-  replay would repeat wrongly precedes it: any effect except an append or
-  a store with no heap load before it (§6.16's table, whose argument still
-  holds). All earlier exits stay merged, `post` branch exits included, so
-  `fib` and the sibling handoff are untouched. This replaces
-  `oneShotVerdict`'s refusal. It needs findings B, C and D of round 19 for
-  correctness: a restored exit is never `.next_candidate`, in the lane, in
-  a descent and in the head burst.
-- *Then, serving.* Findings A, E, F, G and H: a child at a `P` that is a
-  `ret`, serving before recording, the lifecycle sites that key on a raw
-  `P`, the thrash rule for a head whose exit fires on every call, and the
-  recording refusals.
-- *Census first*: of the board's 75 one-shot traces, 17 hold a store; the
-  probe prints which have an exit behind it, and how often it fires.
+- *Census (2026-12-24, `bench/run.py` default `argv`, all 78 programs, 0
+  errors, `board-c3a4df2b.tsv`):* **0** `one_shot_record` refusals, and
+  **0 firings** of any one-shot exit behind a store or non-append effect.
+  Of 81 cached one-shot traces, 17 hold a state effect:
+  - 13 ordinary (`globals_script` 4, `ray` 1, `scimark-fft` 2, `scimark-lu`
+    1, `scimark-sor` 1, `scimark-sparse` 2, `meta_fields` 1, `p` 1): **0**
+    exit sites behind any store (all stores are sunk below the last guard).
+  - 2 ordinary (`lane_widen`, `grid_set`): 6 exit sites behind
+    `astore_append`, **0 firings** (all 61 exits are `exit=29`
+    `guard_lane`, before the append).
+  - 2 `inline_effects` (`binary-trees` `argv=['12']`, `BottomUpTree`): 8
+    exit sites behind `tnew`/`tset`, **0 firings** (all 228
+    `precise-resume`s are `guard_gc` *before* `tnew`: 164× `t=3 exit=0`,
+    64× `t=4 exit=6`).
+  - `ray`'s 179,889 `head zero-exit`s (`argv=['6', '64']`): **0** sit behind
+    a store.
+- *Scope (revised 2026-12-24 — option 2):* build the **correctness half**
+  now — it is part of the final design and `10c` cannot be correct without
+  it. A one-shot exit keeps its record once an effect the replay would
+  repeat wrongly precedes it: any effect except an append or a store with
+  no heap load before it (§6.16's table, whose argument still holds). All
+  earlier exits stay merged, `post` branch exits included, so `fib` and the
+  sibling handoff are untouched. This replaces `oneShotVerdict`'s refusal.
+  It includes findings B, C and D of round 19: a restored exit is never
+  `.next_candidate`, in the lane, in a descent, or in the head burst.
+- *Serving (findings A, E, F, G, H) deferred to `10c`.* Nothing on the
+  board exercises it today, so it moves to its own step inside `10c` right
+  after the first commit that puts one-shot stores inline, triggered by a
+  measurement: any board row > `+0.5%`, or a restored exit that fires hot
+  (`ray`'s `intersect()` `%131` at 15,142 firings and `globals_script`'s
+  `collide()` at 102 firings are the ones to watch). If neither shows up,
+  it goes to `TODO.md` with the numbers.
 - Files: trace_exit_attach.zig, trace_link.zig, trace_chain.zig, interp.zig,
   trace.zig, nativegen.zig.
-- Tests: one per finding A to H; a method that updates a field and then
-  branches; the same inside a descent and under the lane. Mutations: merge
-  past the effect; return `.next_candidate` after a restore; drop the
-  thrash rule; serve at the anchor instead of `P`.
-- Rows: call_small_fn, binary-trees, globals_script, ray, the scimark
-  `rand` callers. Budget: geomean ≤ +0.1%.
+- Tests: directed programs where a one-shot exit **really fires** (firing
+  count asserted!) after an append, a table creation, and a `tset`, each
+  counting its effects, on tier 0, 1a and native, with a GC between them and
+  an error raised at the exit; round-19 B, C, D tests; a fuzzer shape that
+  fires restored one-shot exits (printing its share of firing exits).
+  Mutations: merge past the effect; return `.next_candidate` after a
+  restore.
+- Rows: board unchanged (0% expected). Budget: geomean ≤ +0.1%.
 
 **10b — the memory pass.** §7.2's exhaustive table/op-class switch and
 §7.3's rules in `tropt`: forwarding, load-to-load, invalidation, and
@@ -6902,7 +6922,11 @@ keeps those two apart staying until the last one.
 5. `astore`, deleting `forwardArrayLoadRef`, `guardDistinctTables` on
    stores, `storeClearOfGmatchStates`, `traceHasHeapLoad`, `pending_stores`,
    and `10b`'s `has_sunk_stores` gate.
-6. Dead stores (D1).
+6. Serving restored one-shot exits (findings A, E, F, G, H) — **only if
+   triggered** by a board row > `+0.5%` or a hot restored exit (watch `ray`
+   `intersect()` `%131` and `globals_script` `collide()`). If neither shows
+   up, record in `TODO.md` with the numbers.
+7. Dead stores (D1).
 
 - Files: trace_recorder.zig, trace_finalize.zig, trace.zig, main.zig,
   tools/hashgate.py, tools/jit_board.py, and the 10 test files listed above.
@@ -7119,9 +7143,13 @@ attached child takes every lap". It is independent of Phase 10 (Q4).
   every loop that stores and can then exit, so it would no longer compare
   two exit models. Entry replay itself still goes in Phase 11.
 - **Q2 — serve one-shot exits (10a's second half) before stores move?**
-  **Decided: yes**, as R6 decided. The first half is what correctness
-  needs. The second is speed, for any function that updates a field and
-  then branches, and without it such a head loses its sibling handoff.
+  **Decided (revised 2026-12-24 after census): no — correctness half in
+  `10a`, serving deferred to `10c`.** The census found 0 firings behind any
+  store/effect across all 78 board programs (0% gain today), so serving
+  could not be measured against real traffic. Build restore + findings B, C,
+  D in `10a`; run serving inside `10c` right after the first commit that
+  moves one-shot stores inline, only if a board row regresses > `+0.5%` or
+  a restored exit fires hot (otherwise `TODO.md` with the numbers).
 - **Q3 — globals as hash values in Phase 10?** **Decided: yes, last (`10f`).**
   It is the globals half of §7's alias analysis, and it removes three
   mechanisms that exist only because a snapshot cannot be invalidated. If
