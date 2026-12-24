@@ -1,5 +1,5 @@
 """Batch checked plans and decode emitted bytes, not assembly text."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 import struct
@@ -54,7 +54,46 @@ def compile_all(exe, plans):
     return images
 
 
-def trace(image):
+def run(exe, plan, image, wire, checksum, rounds):
+    if (type(rounds) is not int or not 0 < rounds < 1 << 32 or not 0 <= checksum < plan.modulus or
+            len(wire) != 2+4*plan.count or wire[:2] != plan.count.to_bytes(2, 'big')):
+        raise ValueError('invalid countdown entry')
+    packet = b'RUN1\x01'+request(plan)+struct.pack('<IQ', rounds, checksum)+wire
+    result = subprocess.check_output([exe], input=packet, timeout=60)
+    if result[8:] != image.data:
+        raise ValueError('executed image differs from selection')
+    return struct.unpack('<Q', result[:8])[0]
+
+
+def block(listing, entry):
+    # The frozen witness decoder predates 4-byte lanes. VMOVD has MOV's
+    # memory effects but reads/writes only four bytes of the vector register.
+    pc = entry
+    for line in listing.splitlines():
+        fields = line.split('\t')
+        if len(fields) != 3:
+            continue
+        address, encoding, asm = fields
+        raw = bytes.fromhex(encoding)
+        if int(address.strip(' :'), 16) != pc or not raw:
+            raise ValueError('noncontiguous direct image')
+        text = ' '.join(asm.partition('#')[0].split())
+        if text.startswith('vmovd '):
+            op = sa.decode(pc, raw, 'mov '+text[6:])
+            def narrow(s):
+                if not s.space.startswith('ymm'): return s
+                if s.role == 'zero': return replace(s, start=4, size=28)
+                return replace(s, size=4)
+            op = replace(op, text=text, reads=tuple(map(narrow, op.reads)), writes=tuple(map(narrow, op.writes)))
+        else:
+            op = sa.decode(pc, raw, text)
+        yield op
+        if text == 'ret': return
+        pc += len(raw)
+    raise ValueError('unterminated direct image')
+
+
+def trace(image, words=10):
     # Logical constant IDs match the calibrated graph. The actual mapping is
     # position independent. Model the same ten-op SysV caller as the witnesses.
     base = 0x488800-(len(image.data)-48)
@@ -62,9 +101,10 @@ def trace(image):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/'body.bin'
         path.write_bytes(image.data)
-        listing = subprocess.check_output(['objdump', '-D', '-b', 'binary', '-m', 'i386:x86-64', '-Mintel',
+        listing = subprocess.check_output(['objdump', '-D', '-b', 'binary', '-m', 'i386:x86-64', '-Mintel', '--insn-width=16',
             f'--adjust-vma={base}', f'--start-address={entry}', f'--stop-address={base+image.end}', path], text=True)
-    body = list(sa.block(listing, entry, 'ret'))
+    body = list(block(listing, entry))
+    sizes = dict(sa.SIZES, wire=2+4*words, out=2+4*words, values=4*words)
     if (body[-1].pc+1 != base+image.end or
             [int(op.text.split()[1], 16) for op in body if op.text.startswith('jne ')] != [base+33]*2):
         raise ValueError('unexpected executable extent or failure branch')
@@ -76,7 +116,7 @@ def trace(image):
               (0x4044e4, '83eb01', 'sub ebx,0x1'), (0x4044e7, '75df', 'jne 4044c8')]
     boundary = [sa.decode(pc, bytes.fromhex(raw), text) for pc, raw, text in caller]
     return dict(binary=sha256(image.data).hexdigest(), body_range=[6, 6+len(body)],
-                **graph(boundary[:6]+body+boundary[6:], sa.SIZES))
+                **graph(boundary[:6]+body+boundary[6:], sizes))
 
 
 def compare(actual, witness):

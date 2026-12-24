@@ -48,6 +48,15 @@ def ryzen(root: Path) -> Profile:
     return Profile(peak, carry, packed, source)
 
 
+def packed_extractor(program):
+    # Only the profile knows which contracts were calibrated. Unsupported
+    # layouts remain eligible for emission and other scorers.
+    add = program.operations[-1]
+    if (program.words, program.operations[0].offset, add.slot, add.modulus) == (10, 2, 0, 1000000007):
+        return packed_paths
+    return lambda graph: Unsupported('outside calibrated packed contract')
+
+
 def packed_paths(graph):
     """Only for the verified two-block grammar, not arbitrary x86."""
     f = roundtrip_model.features(graph)

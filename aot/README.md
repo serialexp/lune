@@ -1,8 +1,8 @@
 # Mahina — native compilation, working backwards
 
-Status: hand-built packed IR lowers to verified native alternatives; source compiler not started
+Status: offline source specialization through native execution for private packed round trips
 Owner: Bart
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 
 Start with the machine code we want to run. Measure it. Then work backwards
 until we can explain how ordinary Mahina source could produce it. **Do not
@@ -22,17 +22,18 @@ reference and a list of the facts that make it legal.
 - [x] **1 — Explain the winner.** Recorded the instruction sequence, required
   facts, counterexamples and size-dependent results on one Ryzen host.
 - [x] **Offline selector.** [Generate and verify 48 alternatives](cost/README.md#offline-native-selection-v1)
-  with interchangeable dependency and count scorers. No source lowering yet.
+  with interchangeable dependency and count scorers.
 - [x] **2 — Reproduce the packed round trip from hand-built IR.** [Scalar effects,
   vector selection and allocation](cost/README.md#hand-built-packed-ir) reproduce all
   48 selector entries. The callable ABI helpers remain handwritten.
 - [x] **Direct emission.** [Machine IR, allocation and Zig encoding](cost/README.md#direct-native-emission)
   produce the same 48 bodies modulo relocation. Assembly remains a test oracle.
+- [x] **3 — Derive that IR from unchanged source.** [Bounded partial evaluation](cost/README.md#source-specialization)
+  infers private storage, lowers one symbolic iteration and tests native results
+  against the interpreter. Unsupported chunks are diagnosed, not interpreted.
 
 ### Outstanding
 
-- [ ] **3 — Derive that IR from unchanged source.** Test against the interpreter,
-  including inputs that invalidate each specialization.
 - [ ] **4 — Test generality.** Repeat from the native reference on an unrelated
   workload. Measure which optimizations pay for themselves under a JIT budget.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
@@ -41,8 +42,10 @@ reference and a list of the facts that make it legal.
 ## Offline optimizer
 
 [Design 90](../docs/design/90-native-cost-graph.md) defines the offline
-measurement, bounds and selection study. Run `just aot-direct <fresh-directory> both`
-to compare scoring policies over the same verified native implementations.
+measurement, bounds and selection study. Run
+`just aot-source bench/small_array.lua 50000 <fresh-directory> both` to derive
+and execute a native loop from source. Use `count` without the profile archive.
+`just aot-direct <fresh-directory> both` starts at the hand-built IR instead.
 Check [CPU findings by phenomenon](cost/FINDINGS.md) for measured effects,
 failed assumptions and outstanding questions before planning new experiments.
 

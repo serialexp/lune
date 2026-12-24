@@ -1318,9 +1318,9 @@ The lowerer supports 1–16 contiguous words in at most two blocks. The judge
 and calibrated scoring adapter still target the original ten-word contract.
 Separate sandbox fixtures exercise 1, 3 and 16 words, alternate byte positions,
 checksum slots, moduli and mismatch exits. The ten-word oracle is checked against
-unchanged `bench/small_array.lua` when the CLI is built. No Mahina source is
-parsed by the selector. The assembler is for offline witnesses, not a production
-backend. Direct encoding follows below; recovering these facts from source remains open.
+unchanged `bench/small_array.lua` when the CLI is built. This hand-built path
+remains the reference for [source specialization](#source-specialization).
+The assembler is for offline witnesses, not a production backend.
 
 ## Direct native emission
 
@@ -1384,3 +1384,63 @@ seeds and object metadata. The repeat under contention widened the million-trip
 rebuild ranges to 1.507–2.275 and 1.904–2.244 respectively. Neither run was
 isolated. No small speed difference is resolved. These are two already-known
 layouts, not a calibration, holdout test or end-to-end language comparison.
+
+## Source specialization
+
+```sh
+just aot-source-test
+just aot-source bench/small_array.lua 50000 <fresh-directory> both
+```
+
+This compiles a **closed chunk under the standard CLI bindings** with argument
+1 supplied as a positive decimal u32. Setup is evaluated once at compile time.
+The runtime counter is *not* constant-folded. The observable result is one
+printed integer, returned as `frontend.result` in each selection report. No
+source annotations, filename checks, VM table pointers or trace observations.
+This is not a general replacement for `mahina`, an ELF writer or a live JIT.
+
+1. [Parser bridge](../../aot_ast.zig) uses Mahina's parser and compiler to
+   reject malformed chunks, including errors in unreachable code. Only the
+   AST crosses into the [partial evaluator](source_eval.py). It evaluates
+   concrete initializers and assertions, respects lexical capture by cell,
+   resolves local helpers, tracks dense table identity and honors short circuit
+   evaluation. Only known builtins are available. External effects, dynamic
+   conditions without a proof, or unsupported operations stop compilation.
+2. [Packed effects](source_packed.py) specializes a final countdown feeding a
+   single output cell. Freeze other bindings, including captured cells. Analyze
+   one iteration with a symbolic counter and reduced carry. The first byte
+   update establishes the wire identity. Its initial bytes and BE16 count must
+   be valid, its header immutable, and the only payload change a low byte.
+   Treat **all** payload reads as arbitrary byte lanes, not their initial data.
+   Track base-256 digit provenance through multiply/add, exact binary64 division
+   by powers of two followed by floor, integer division and remainder. Four
+   ordered bytes fit u32; adding a reduced u32 carry stays below 2^33.
+3. Destination tables must be distinct, fixed-length and completely overwritten
+   before any use of their old contents. Prove the header and all output bytes
+   identical and the guarded sum reduced again. These facts are inductive:
+   neither an arbitrary new counter nor another iteration breaks them. The
+   source error arm is unreachable. The backend retains its comparison; a
+   native rejection is a hard error, never a replay after visible writes.
+4. The compiler owns three private buffers. The two destinations need no
+   initial copy; their *writes*, not zero-filled initializers, justify their
+   widths. [RUN1](../../aot_direct.zig) takes a plan and checked initial state,
+   re-emits it and runs a Zig countdown calling the native body. It returns the
+   result and emitted bytes for an identity check. No allocation per iteration.
+   The price model still describes the judge caller, **not** this runner.
+   Execute the first shortlisted plan per scorer; no shortlist means no run.
+   The dependency profile abstains outside its calibrated shape. Count works
+   across 1–16 words. There is no silent fallback between models.
+
+Budgets: 32 KiB source, 12 nested calls, 16,384 captured binding slots, 50,000
+analysis steps, 66 dense lanes or inner iterations, 64 alternatives and 40 body
+instructions. Analysis does not scale with the outer trip count. Execution is
+linear in trips, constant space. Both Zig tools are cached by `zig build aot-tools`.
+
+On unchanged source: 3,024 analysis steps → 24 scalar effects → the same 48
+image hashes, estimates and rankings as `direct-v2` for both models. Both picks
+and tier 0 returned **981878781** at 50,000 and **20553769** at 1,000,000 trips.
+See `../codec-trial-runs/source-v2` and `source-million-v1`. These checks are
+not language speed measurements. [Tests](test_source.py) change identifiers,
+control structure, widths, arithmetic spelling, payload, patch, initial carry,
+checksum slot and modulus; they also invalidate storage, arithmetic, binding,
+control-flow and entry assumptions. Generalization beyond this family is open.

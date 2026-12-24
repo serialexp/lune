@@ -197,6 +197,22 @@ pub fn build(b: *std.Build) void {
     };
     // Opt-in native reference; never link the experiment into the VM.
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
+        // Cache the offline tools independently of both the VM and the input
+        // program. Repeated source compilations should not rebuild Zig itself.
+        const tools = b.step("aot-tools", "Build the offline source and native bridges");
+        inline for (.{ .{ "aot-ast", "aot_ast.zig" }, .{ "aot-direct", "aot_direct.zig" } }) |tool| {
+            const bridge = b.addExecutable(.{
+                .name = tool[0],
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(tool[1]),
+                    .target = target,
+                    .optimize = .safe,
+                    .link_libc = true,
+                    .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
+                }),
+            });
+            tools.dependOn(&b.addInstallFile(bridge.getEmittedBin(), tool[0]).step);
+        }
         const reference = b.createModule(.{
             .root_source_file = b.path("aot.zig"),
             .target = target,
