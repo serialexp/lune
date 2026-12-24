@@ -1542,3 +1542,63 @@ test "clearCache (B1', task 27): pending frame-link arm requests do not survive 
     try testing.expectEqual(@as(?ExitKey, null), state.pending_ret_cont_arm);
     try testing.expectEqual(@as(?ExitKey, null), state.pending_call_head_arm);
 }
+
+test "glueCallerChainContains: walks a merged chain longer than MAX_GLUE_CALLER_CHAIN" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    const halt_code = [_]Instr{Instr.op0(.halt)};
+    const anchor_proto: Proto = .{ .name = "anchor", .code = &halt_code, .id = 1, .num_registers = 2 };
+    const parent_proto: Proto = .{ .name = "parent", .code = &halt_code, .id = 2, .num_registers = 2 };
+    const target_proto: Proto = .{ .name = "target", .code = &halt_code, .id = 3, .num_registers = 2 };
+    const anchor: trace.AnchorKey = .{ .proto = &anchor_proto, .pc = 0, .proto_id = anchor_proto.id };
+
+    var gm: trace_code.GlueMeta = .{
+        .pop_count = 1,
+        .total_pop_shift = 2,
+        .target_base_shift = 0,
+        .target_proto = &target_proto,
+    };
+    gm.pops[0] = .{ .parent_proto = &parent_proto, .parent_resume_pc = 0, .ret_dest = 0, .ret_count = 0, .shift = 2 };
+
+    // Build two separate chains (7 + 5 = 12 glues) and merge the tail of the
+    // first onto the head of the second so the merged chain exceeds 8 hops.
+    const count = 12;
+    var slots: [count][1]usize = @splat(.{0xDEAD});
+    var glues: [count]Trace = undefined;
+    for (&glues, 0..) |*g, i| {
+        g.* = .{
+            .id = @intCast(i + 1),
+            .code = .{
+                .anchor = anchor,
+                .instrs = &.{},
+                .consts = &.{},
+                .entry_slots = &.{},
+                .entry_guards = &.{},
+                .deopt_mode = .committed,
+                .glue = gm,
+            },
+            .native = .{ .compiled = .{
+                .page = undefined,
+                .gpa = gpa,
+                .slots = &slots[i],
+                .ordinary_entry = 0x100 + i,
+                .glue_caller_next_slot = 0,
+                .glue_prologue_fail = 0x200 + i,
+            } },
+        };
+    }
+
+    for (0..6) |i| try testing.expect(try state.armNativeLink(&glues[i], 0, &glues[i + 1], .glue_caller_next));
+    for (7..11) |i| try testing.expect(try state.armNativeLink(&glues[i], 0, &glues[i + 1], .glue_caller_next));
+    try testing.expect(try state.armNativeLink(&glues[6], 0, &glues[7], .glue_caller_next));
+
+    try testing.expect(state.glueCallerChainContains(&glues[0], 1));
+    try testing.expect(state.glueCallerChainContains(&glues[0], 8));
+    try testing.expect(state.glueCallerChainContains(&glues[0], 9));
+    try testing.expect(state.glueCallerChainContains(&glues[0], 12));
+    try testing.expect(!state.glueCallerChainContains(&glues[0], 99));
+    // Reversed edge into the chain must be rejected so the unbounded walk never cycles.
+    try testing.expect(!try state.armNativeLink(&glues[11], 0, &glues[0], .glue_caller_next));
+}

@@ -3945,6 +3945,7 @@ pub const TraceState = struct {
     pub const maybeStartContinuationWithSeq = trace_link_mod.maybeStartContinuationWithSeq;
     pub const findGlue = trace_link_mod.findGlue;
     pub const hasAnyGlueTraceAt = trace_link_mod.hasAnyGlueTraceAt;
+    pub const glueCallerChainContains = trace_link_mod.glueCallerChainContains;
     pub const maybeStartReplaySide = trace_link_mod.maybeStartReplaySide;
     pub const clearPendingExitAnchor = trace_link_mod.clearPendingExitAnchor;
     pub const noteTakenExit = trace_link_mod.noteTakenExit;

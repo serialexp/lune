@@ -3668,13 +3668,11 @@ fn glueCallerReaches(self: *const TraceState, from: *const Trace, target: *const
 /// parent's armed head glue tail-dispatched to a chained sibling without
 /// writing an intermediate ledger row.
 pub fn glueCallerChainContains(self: *const TraceState, head: *const Trace, target_id: u32) bool {
+    // Same unbounded walk as `glueCallerReaches`: chains of distinct exits can
+    // merge past `MAX_GLUE_CALLER_CHAIN`, and `arm` forbids cycles.
     var cur: *const Trace = head;
-    var steps: usize = 0;
-    while (steps < MAX_GLUE_CALLER_CHAIN) : (steps += 1) {
-        if (cur.id == target_id) return true;
-        cur = glueCallerNext(self, cur) orelse return false;
-    }
-    return false;
+    while (cur.id != target_id) cur = glueCallerNext(self, cur) orelse return false;
+    return true;
 }
 
 /// Doc 87 Phase 5c: append `glue` to the tail of `head`'s `glue_caller_next`
