@@ -365,10 +365,13 @@ mh_status mh_table_iter_free(mh_vm *vm, mh_table_iter *iter);
  * new one. Only a client's terminate ends anything: the host's current
  * outermost call, which returns MH_TERMINATED (ERRORS above).
  *
- * The session holds no history: an attach client cannot step back. Chunks
- * the host compiles are named as their mh_str name says; relative names
- * resolve against source_root, so give it the directory a client's paths
- * are relative to.
+ * The session records the host's calls from the attach on (from the end of
+ * the outermost call, when it is served inside one), so the client can step
+ * back through them. It cannot step back past a call of a host function
+ * registered with neither MH_FN_PURE nor MH_FN_EFFECT. Chunks the host
+ * compiles are named as their mh_str name says; relative names resolve
+ * against source_root, so give it the directory a client's paths are
+ * relative to.
  *
  * mh_debug_feed returns MH_ERR_API without taking any bytes when they would
  * put more than 16MB in the queue, and sets no last error (it may run on
