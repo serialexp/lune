@@ -2,6 +2,15 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## `canPromotePrecise` allows only loop anchors (noted 2026-12-24)
+
+In `src/trace_recorder.zig:9240–9243`, `recPreciseTset`'s `canPromotePrecise()`
+returns true only when `trace_code.anchorKind(self.anchor.pc) == .loop`. So a
+standalone dynamic table store (e.g. `st["k" .. x] = x`) in a one-shot head
+aborts with `.bad_type` instead of promoting the recording to precise mode,
+whereas `new_table` (`src/trace_recorder.zig:2342`) promotes one-shot heads
+directly. Found while writing the doc 89 §7.4 `10a` `tset` test.
+
 ## A Lua `__close` never runs after a stack overflow (noted 2026-12-24)
 
 Known issue in v0.2.0 (decided by @kind-weasel); to fix after the release.
