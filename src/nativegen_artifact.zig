@@ -148,8 +148,9 @@ pub const NativeResult = extern struct {
     /// `ExecResult.popped_frames`. The emitted sequence also READS both
     /// motion counters for its net-pushed floor.
     popped_frames: u64,
-    /// Doc 45 D6: one-based `TraceCode.exit_snapshots` index stamped by a precise
-    /// exit (`.committed` / `.raise`); 0 otherwise. Appended at
+    /// Doc 89: the stub passes a zero-based descriptor index to restoreExit,
+    /// which replaces it with the one-based `TraceCode.exit_snapshots` index
+    /// before returning (`.committed` / `.raise`); 0 otherwise. Appended at
     /// the ABI tail by the frozen-offset rule (every scalar `@offsetOf` is
     /// baked into exit stubs — append only, never insert). The wrapper inits
     /// it to 0 and marshals it into `ExecResult.snapshot_id`.

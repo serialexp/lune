@@ -142,9 +142,9 @@ pub fn restoreExit(
     regs: *const ExitRegs,
     spill: [*]const u64,
 ) callconv(.c) void {
-    const ei = desc.indexOf(result.exit_instr) orelse
-        @panic("committed exit without a restore entry");
+    const ei = result.snapshot_id; // RestoreTail.stamp, not yet the public id
     const e = desc.exits[ei];
+    if (std.debug.runtime_safety) std.debug.assert(e.exit_instr == result.exit_instr);
     desc.fired[ei] +%= 1;
     result.snapshot_id = e.snap;
     const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };

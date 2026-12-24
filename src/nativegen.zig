@@ -703,6 +703,16 @@ fn resolveEntryStubs(stubs: EntryStubs, base: usize, len: usize) error{InvalidSt
 const RestoreTail = struct {
     desc: *const artifact.ExitRestoreDesc,
     trampoline: usize,
+
+    // The descriptor and stubs both walk the body in instruction order.
+    // Carry the dense index in snapshot_id until restore replaces it with
+    // the public snapshot id. Keep exit_instr intact for the ledger, and
+    // rcx live for the raise status (a qword immediate would overlap it).
+    fn stamp(self: RestoreTail, a: *x64.Assembler, exit: usize, index: usize) !void {
+        if (index >= self.desc.exits.len or self.desc.exits[index].exit_instr != exit) return error.Unsupported;
+        try a.movRegImm32(.rax, @intCast(index));
+        try a.movMemReg32(.rdx, @offsetOf(NativeResult, "snapshot_id"), .rax);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1736,6 +1746,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 const ctx = seed_ctx.?;
                 const abi = ctx.frame_abi.?;
                 const room = trace_ir.RoomAux.decode(ins.aux);
+                if (room.fits(0, 0)) continue;
                 try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx))));
                 if (room.frames > 0) {
                     // depth > max_call_depth - frames (unsigned) → exit; a
@@ -3331,7 +3342,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     // inventory, so each one that restores has an entry.
                     std.debug.assert(ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
                     const rt = restore_tail orelse return error.Unsupported;
-                    if (rt.desc.find(@intCast(ei)) == null) return error.Unsupported;
+                    try rt.stamp(a, ei, committed_stubs);
                     committed_stubs += 1;
                     if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .tinsert or pins.op == .tremove or pins.op == .tmove or pins.op == .tsort or pins.op == .call_host or isStrAllocOp(pins.op)) {
                         try a.movMemReg32(.rdx, @offsetOf(NativeResult, "runtime_error"), .rcx);
@@ -3382,7 +3393,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             // iteration start has a descriptor entry.
             if (!t.exitReplaysEntry(ei)) {
                 std.debug.assert(ngalloc.committedExit(t, kinds, alloc.slots, alloc.slot_id_of_ref, ei));
-                std.debug.assert(restore_tail.?.desc.find(@intCast(ei)) != null);
+                try restore_tail.?.stamp(a, ei, committed_stubs);
                 committed_stubs += 1;
                 try a.jmp(committed_tail.?);
                 continue;

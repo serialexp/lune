@@ -3061,6 +3061,7 @@ pub fn opMayExitInBody(
         .int_lane => ins.ty == .int,
         .value_lane => ins.aux == VALUE_LANE,
         .narrow_lane => layout.fitsGuardExits(ins.aux),
+        .room => !trace_ir.RoomAux.decode(ins.aux).fits(0, 0),
         .truth_true => kinds[ins.a] == .nil or kinds[ins.a] == .bool,
         .truth_false => kinds[ins.a] != .nil,
         .dyn_table => isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a),
@@ -3077,7 +3078,7 @@ pub fn opMayExitInBody(
 /// inventory): never, always, or only for the operand shape named. Split out
 /// so the op-level inventory can be checked against the IR's exit sites
 /// (doc 89: every op that can exit natively is a `trace_ir.isExitSiteOp`).
-pub const BodyExit = enum { never, always, int_lane, value_lane, narrow_lane, truth_true, truth_false, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
+pub const BodyExit = enum { never, always, int_lane, value_lane, narrow_lane, room, truth_true, truth_false, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
 
 /// The op-level half of `opMayExitInBody`; see there.
 pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
@@ -3113,8 +3114,6 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // snew callouts exit on a null return (OOM, or — snew — the collapsed
         // tier-0 raise: invalid codepoint / negative count).
         .guard_gc,
-        // Doc 89 §6.12: the frame-room guard exits when a wall is reached.
-        .guard_room,
         .tostr_int,
         .tostr_num,
         .ssub,
@@ -3175,6 +3174,9 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // Only a narrow int lane's range check exits; i64, f64 and bool
         // lanes' `guard_fits` emits nothing (`layout.fitsGuardExits`).
         .guard_fits => .narrow_lane,
+        // A push into space freed by earlier logical returns may need
+        // neither frame nor register headroom. Lowering emits no branch.
+        .guard_room => .room,
         // A truth test on a proven kind folds: a non-bool, non-nil value is
         // always truthy, nil always falsy. Lowering's `.guard_true`/
         // `.guard_false` arms emit an exit exactly where these say.
@@ -3544,4 +3546,14 @@ pub fn computeSeedPlan(
         }
     }
     return plan;
+}
+
+test "doc 89 F2: a room guard without either wall has no native exit stub" {
+    var instrs = [_]trace_ir.IrInstr{.{ .op = .guard_room }};
+    var t: Trace = undefined;
+    t.instrs = &instrs;
+    for ([_]trace_ir.RoomAux{ .{ .frames = 0, .extent = 0 }, .{ .frames = 1, .extent = 0 }, .{ .frames = 0, .extent = 1 } }, 0..) |room, i| {
+        instrs[0].aux = room.encode();
+        try std.testing.expect(opMayExitInBody(&t, &.{}, &.{}, &.{}, 0) == (i != 0));
+    }
 }
