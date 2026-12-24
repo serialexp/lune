@@ -226,3 +226,7 @@ cost-isolated directory:
 # Replay the committed isolated evidence without running archived code.
 cost-evidence archive="../codec-trial-runs/isolated-ryzen-v1":
     /usr/bin/python3 -B aot/cost/evidence.py {{quote(archive)}}
+
+# Generate a create-only training profile after replaying the frozen archive.
+cost-profile output archive="../codec-trial-runs/isolated-ryzen-v1":
+    /usr/bin/python3 -B aot/cost/measured.py {{quote(archive)}} {{quote(output)}}

@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — isolated Ryzen P0 qualified and all 288 P1 contexts sampled; C8a qualification pending; no cost model or scheduler
+Status: partial — isolated Ryzen P0 qualified; public P1 measurements and null A fit recorded; C8a and predictive model pending
 Owner: Bart + agents
 Last updated: 2026-12-24
 
@@ -20,12 +20,14 @@ Last updated: 2026-12-24
 - [x] **P1 — Dependency controls.** [Contrast](../../aot/cost/readiness.py) address and data readiness, 4 KiB aliasing and integer/vector/load fanout without assuming queue capacities.
 - [x] **P1 — Operand diagnostics.** [Check](../../aot/cost/operands.py) carry preservation, byte/word writes vs zero-extension and operand magnitude in 32/64-bit signed and unsigned division in a separate image.
 - [x] **P0/P1 — Isolated Ryzen run.** [Reserve and release one physical core](../../aot/cost/README.md#isolated-ryzen-run); 6,909/6,912 pairs admitted with the original screens.
+- [x] **P1 — Freeze and replay isolated evidence.** [Verify](../../aot/cost/evidence.py) the recorded roots, clock, images and all process pairs before returning public training data only.
+- [x] **P1 — Measured loop profile and null A.** [Report](../../aot/cost/README.md#measured-ryzen-profile-v1) paired intervals, per-arm dispersion and the instruction/overlap baseline on the public split.
 - [x] **P0/P1 — Manual C8a workflow.** [Gate public observations](../../aot/cost/runner.py) on same-run controls on the pinned `pt-amd` pool.
 
 ### Outstanding
 
 - [ ] **P0 — Qualify the C8a clock.** Require stable target-specific controls before calibration. Verify guest PMU access on the first C8a run; keep the desktop quiet-sibling gate separate.
-- [ ] **P1 — Measure instruction forms.** Extend the source audit and probe coverage, freeze the expanded timed image, and publish a versioned local profile with uncertainty.
+- [ ] **P1 — Measure instruction forms.** Extend the source audit and probe coverage; derive operand and resource ranges from the measured loops, retaining unsupported cases.
 - [ ] **P2a — Bound fixed traces.** Build the graph and independent bound checker. Freeze and test predictions before selecting new candidates.
 - [ ] **P2b — Conditional scheduling.** Only build the modulo solver if checked feasible schedules leave a material gap.
 - [ ] **P3 — Select alternatives.** Search legal covers and register-feasible orders lazily; schedule only surviving small kernels.

@@ -49,7 +49,7 @@ this after `systemd-run` returns. A failed P0 gate skips all images. Inspect
 clock cells accepted. All 288 contexts reached at least 23/24 clean pairs:
 public 3,070/3,072, interactions 3,071/3,072, operands 768/768. Six cells
 failed the sibling screen. Verified raw order, counts, environment, image and
-raw hashes and release. No fitted costs or holdout observations.
+raw hashes and release. No fitting during collection or holdout observations.
 
 - Clock SHA-256 `8f78f57db5ea253cc489ebaa77b2ba1aa3a6a620073b4d5f38d43fe647eca858`
 - Reservation `00ff6b42fe12a049e0c7b95e742fa18fb2b10666f97fff80cdf4e1a9fb1b29cd`
@@ -68,6 +68,49 @@ summaries. No archived code is executed. Timed output bytes were checked at
 collection, not retained for replay. The per-arm samples returned to analysis
 are only the 3,070 whole clean **public** pairs, in A/B order even on BA rounds.
 Diagnostics are verified but never returned. No holdout is needed or opened.
+
+## Measured Ryzen profile v1
+
+`just cost-profile <new-file.json>` reruns evidence verification, then emits
+only the public calibration profile. Local file `../codec-trial-runs/ryzen-measured-v1.json`,
+SHA-256 `33ed622ee4bad3a507940fbee1773e0520cb5e0d2f42fb23af6a1bdfb9e19fdd`.
+Two generations compared byte-identically. Replay + analysis: 0.45 s,
+28,388 KiB peak RSS (offline budget 10 s / 64 MiB). The raw stream is read
+once per generation; retain at most 128 × 24 public cycle pairs. No kernel
+settings, counters, candidate timings or hidden descriptors needed at replay.
+
+The unit is **core cycles per complete loop trip**. Each arm has a median
+and relative MAD on the same accepted pairs. `cycles_per_body_op` divides by
+body length without subtracting branch overhead; not a standalone latency.
+The context statistic is the median of paired A/B ratios, not the ratio of
+medians. Bootstrap whole pairs with replacement (10,000 draws, seed 123456789).
+Sort ratios first and share resampled middle-rank histograms for equal sample
+counts. Inclusive linear interpolation at 2.5% and 97.5%; intersection with
+[0.97, 1.03] including endpoints is a tie. These are marginal intervals.
+
+| Public class | A faster | B faster | Tie |
+| --- | ---: | ---: | ---: |
+| One vs two sweeps | 32 | 0 | 0 |
+| One vs two recurrence chains | 0 | 32 | 0 |
+| Front end, offset vs offset + 7 | 2 | 2 | 28 |
+| Forwarding, overlapping vs disjoint | 0 | 16 | 16 |
+
+Sweeps change the amount of work. At fixed work, 32 register multiplies
+(context 46) took 96.076 cycles in one chain vs 48.040 in two. A 16-add
+loop went from 3.322 to 4.007 cycles at offsets 8→15, but 4.006 to 3.322
+at 24→31. With zero filler, the aligned 8→4 same-start reload tied its
+control (~1 cycle); the +2 contained reload took 7.938 vs 1.001 cycles
+(context 112), and the byte store with a qword reload at −2 took 14.014 vs
+1.001 (120). These are distinct placements and whole recurrences; no common
+per-load charge or fixed queue capacity follows.
+
+Null A fits 256 equally weighted arm medians by two-column NNLS without
+intercept: 0.408640 × linked retired instructions per trip (including loop
+control, validated against counters) + 3.151767 × overlapping store/load
+pairs. Median absolute percentage error **90.41% on training data**. Neither
+coefficient is a hardware parameter. No null B, holdout evaluation or
+prediction claim yet. Four distinguishable public front-end pairs do not
+meet the ten-pair threshold for validation; only unseen pairs count there.
 
 ## Clock protocol v1
 
