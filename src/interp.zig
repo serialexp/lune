@@ -6823,12 +6823,18 @@ pub const Vm = struct {
                 else => Value.nil(),
             };
             // Doc 43 §3.1 (P0a): supply an OPEN get_upval cell's backing slab
-            // index so the recorder can reject a snapshot that aliases the
-            // trace-writable window. Closed cells and non-upvalue ops → null.
+            // index only when the cell belongs to the executing thread's stack
+            // (`cell.owner == running`), so an open cell on another coroutine's
+            // stack is treated as non-local and takes the snapshot/uvload path
+            // instead of colliding with slots of the running stack.
             self.trace.rec_upval_open = switch (mi.op) {
-                .get_upval => switch (st.closure.upvalues[mi.b].loc) {
-                    .open => |idx| idx,
-                    .closed => null,
+                .get_upval => blk: {
+                    const cell = st.closure.upvalues[mi.b];
+                    const running: ?*object.GcHeader = if (self.current) |t| &t.header else null;
+                    break :blk switch (cell.loc) {
+                        .open => |idx| if (cell.owner == running) idx else null,
+                        .closed => null,
+                    };
                 },
                 else => null,
             };
