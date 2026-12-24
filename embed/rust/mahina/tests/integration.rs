@@ -909,6 +909,75 @@ fn an_error_out_of_an_entry_runs_the_pending_close_handlers() {
     assert_eq!(vm.eval("return 1", "t").unwrap()[0], Value::Int(1));
 }
 
+/// A VM that ran out of memory runs nothing more, and dropping it frees it,
+/// with whatever was alive in it: a task waiting on the host, a coroutine
+/// suspended with a variable to close, values and a script the host holds,
+/// a debugger's keyframes and records. No guest code runs then.
+#[test]
+fn dropping_a_vm_that_ran_out_of_memory_frees_it() {
+    for (nested, debugged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let drops = Rc::new(std::cell::Cell::new(0));
+        let closed = Rc::new(std::cell::Cell::new(0));
+        let vm = Vm::new().unwrap();
+        let (guard, c) = (DropGuard(drops.clone()), closed.clone());
+        vm.register_fn("count_close", FnKind::Effect, move |_vm, _args| {
+            let _ = &guard;
+            c.set(c.get() + 1);
+            Ok(vec![])
+        })
+        .unwrap();
+        vm.register_fn("relay", FnKind::Effect, |_vm, args| {
+            let f = args[0].as_function().map_err(|e| e.to_string())?.clone();
+            assert!(matches!(f.call::<_, ()>(()), Err(Error::Oom)));
+            // What the function returns does not matter: its caller ends.
+            Ok(vec![])
+        })
+        .unwrap();
+        register_start_op(&vm);
+        let dbg = debugged.then(|| {
+            let client = ScriptedClient {
+                feeder: Arc::new(Mutex::new(None)),
+                pending: Vec::new(),
+                log: Arc::new(Mutex::new(Vec::new())),
+                seq: 100,
+                plan: vec![],
+            };
+            let dbg = Debugger::attach(&vm, client, "/src").unwrap();
+            let mut bytes = dap_frame(1, "initialize", "{}");
+            bytes.extend(dap_frame(2, "attach", "{}"));
+            bytes.extend(dap_frame(3, "configurationDone", "{}"));
+            dbg.feeder().unwrap().feed(&bytes).unwrap();
+            dbg.poll().unwrap();
+            dbg
+        });
+        // Past the address space, so the allocation fails on every machine.
+        vm.eval(
+            "counted = setmetatable({}, { __close = count_close })
+function eat() local c <close> = counted return string.rep('x', 1 << 60) end
+co = coroutine.create(function() local c <close> = counted coroutine.yield() end)
+coroutine.resume(co)",
+            "lib",
+        )
+        .unwrap();
+        let step = vm.eval_step("local c <close> = counted await start_op()", "t").unwrap();
+        assert!(matches!(step, Step::Waiting(_)));
+        let co = vm.global("co").unwrap();
+        let script = vm.compile("return 1", "later").unwrap();
+
+        let src = if nested { "local c <close> = counted pcall(relay, eat)" } else { "local c <close> = counted eat()" };
+        assert!(matches!(vm.eval(src, "t"), Err(Error::Oom)));
+        assert!(matches!(vm.eval("return 1", "t"), Err(Error::Api(_))));
+        drop(dbg);
+        drop(step);
+        drop(script);
+        drop(vm);
+        // The value keeps the VM.
+        assert_eq!(drops.get(), 0);
+        drop(co);
+        assert_eq!((drops.get(), closed.get()), (1, 0), "nested {nested}, debugged {debugged}");
+    }
+}
+
 /// Doc 86 §9.6: stepping back across an entry that failed replays its
 /// `__close` handlers, with the host calls they made taken from the log.
 #[test]

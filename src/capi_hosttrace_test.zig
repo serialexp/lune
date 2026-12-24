@@ -270,8 +270,7 @@ test "doc 63: an error nothing may catch, from an entry nested in a traced call,
         errdefer std.debug.print("(traced {}) {s}\n", .{ traced, case.stop });
         const groups: c_uint = @as(u8, @bitCast(@import("mahina").system.Groups{ .env = true }));
         const box = try capi.createVm(testing.allocator, .{ .system = groups });
-        // `mh_vm_free` refuses a VM whose faulting frames are still live.
-        defer capi.destroyVm(box);
+        defer testing.expectEqual(Status.ok, capi.mh_vm_free(box)) catch unreachable;
         box.vm.trace.config.trace_host_calls = traced;
         var stop: Counter = .{};
         try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("hstop"), 0, &hostStop, &stop, null));

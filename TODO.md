@@ -2,16 +2,6 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
-## `mh_vm_free` refuses a VM a fatal error left (noted 2026-12-24)
-
-A non-catchable error (out of memory, an interrupt) marks the VM fatal and
-leaves its frames live, so `vmIdle` is false and `mh_vm_free` returns
-`MH_ERR_API` ("mh_vm_free while the VM is executing") though `mahina.h` says
-to free it: the VM leaks. Seen in `capi_close_test.zig`, whose fatal test
-frees with `destroyVm`. Wanted: the fatal path restores the entry's boundary
-as the others do, once the outermost entry has rendered it; a nested one
-must still refuse the free while its callback's caller runs.
-
 ## A stack overflow at a scope's end skips a `__close` that could run (noted 2026-12-24)
 
 When `ret_close`/`close` has no room to push a Lua handler's frame, the

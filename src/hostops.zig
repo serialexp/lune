@@ -414,9 +414,9 @@ pub const Outcome = struct {
 
 /// Settle a fault from guest code run at `entry_depth`/`entry_top`: run the
 /// guest code it has left to run (`Vm.escapeHostEntry`), tell the sink
-/// while the frames are live, then restore the boundary unless the fault
-/// leaves the VM unusable. A replay's rewind is not a fault: it goes on up
-/// to the driver (C3).
+/// while the frames are live, then restore the boundary, also for a fault
+/// that leaves the VM unusable (it can still be freed). A replay's rewind is
+/// not a fault: it goes on up to the driver (C3).
 fn settle(vm: *Vm, raised: Error, entry_depth: u32, entry_top: usize, sink: ?FaultSink) OpError!Outcome {
     const err = vm.escapeHostEntry(entry_depth, raised);
     if (err == error.DebugRewind) return error.DebugRewind;
@@ -428,14 +428,14 @@ fn settle(vm: *Vm, raised: Error, entry_depth: u32, entry_top: usize, sink: ?Fau
         error.GuestCallRefused => .refused,
         // Doc 86 §9.4: not a fault; the entry's boundary is restored.
         error.DebugTerminated => .terminated,
-        else => if (interp.catchable(err)) .raised else return .{ .status = .fatal, .err = err },
+        else => if (interp.catchable(err)) .raised else .fatal,
     };
     vm.pending_error = null;
     // Doc 61 §4.2: a host entry at depth > 0 runs inside a host function,
     // whose frame was in flight at entry; an error only leaves flags set.
     std.debug.assert(status != .raised or entry_depth == 0 or vm.frames[entry_depth - 1].in_flight);
     vm.unwindTo(entry_depth, entry_top);
-    return .{ .status = status };
+    return .{ .status = status, .err = if (status == .fatal) err else null };
 }
 
 /// `t[k]`, metamethods included (`mh_table_get`), parked.

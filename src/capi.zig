@@ -646,9 +646,10 @@ fn readonlyRefused(box: *VmBox) mh_status {
 
 /// Handle a fault from guest execution: run the guest code it has left to
 /// run (`Vm.escapeHostEntry`: the pending `__close` handlers), render the
-/// located message while the faulting frames are live, then either restore
-/// the boundary (catchable — the `pcall` recipe, doc 59 §3.6) or mark the VM
-/// fatal (non-catchable).
+/// located message while the faulting frames are live, then restore the
+/// boundary (the `pcall` recipe, doc 59 §3.6). A non-catchable fault also
+/// marks the VM fatal: it runs nothing more, but its boundary is restored
+/// too, so once the outermost entry returns it is idle and can be freed.
 fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, raised: interp.Error) mh_status {
     const vm = &box.vm;
     const err = vm.escapeHostEntry(entry_depth, raised);
@@ -686,14 +687,13 @@ fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, raised: interp.Er
         return .terminated;
     }
     renderFault(box, err);
-    if (!interp.catchable(err)) return markFatal(box, err);
     vm.pending_error = null;
     // Doc 61 §4.2: nothing to restore. A capi entry at depth > 0 runs inside
     // a host fn, so the surviving frame was in flight at entry, and an error
     // only ever leaves flags set.
     std.debug.assert(entry_depth == 0 or vm.frames[entry_depth - 1].in_flight);
     vm.unwindTo(entry_depth, entry_top);
-    return .err_runtime;
+    return if (interp.catchable(err)) .err_runtime else markFatal(box, err);
 }
 
 /// Render a runtime fault into `last_error`, Lua-style (`chunk:line: msg`)
@@ -924,7 +924,9 @@ pub export fn mh_vm_new(config: ?*const mh_config, out: ?**VmBox) mh_status {
 }
 
 /// Doc 63 §5.6 exempt: refuses while the VM is executing, so no trace can be
-/// suspended across it; otherwise the VM is gone.
+/// suspended across it; otherwise the VM is gone. A VM a fatal error ended
+/// is idle once its outermost entry returned (`guestFault`), and is freed
+/// like any other. Runs no guest code: nothing left to close is closed.
 pub export fn mh_vm_free(vm: ?*VmBox) mh_status {
     const box = vm orelse return .ok;
     // Freeing mid-callback (or with guest frames live) would free the stack
@@ -2795,6 +2797,7 @@ pub export fn mh_debug_detach(d: ?*DebugHandle) mh_status {
 test {
     _ = @import("capi_test.zig");
     _ = @import("capi_close_test.zig");
+    _ = @import("capi_fatal_test.zig");
     _ = @import("capi_hostcall_test.zig");
     _ = @import("capi_epoch_test.zig");
     _ = @import("capi_suspend_test.zig");

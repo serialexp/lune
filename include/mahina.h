@@ -53,7 +53,9 @@
  * then restored and reusable. A rare non-catchable fault (out of memory
  * inside the VM) poisons the VM: every later guest-running call returns
  * MH_ERR_API; free it. Inside a host callback it ends the callback's caller
- * too, as MH_EXIT does.
+ * too, as MH_EXIT does. mh_vm_free then works as for any VM, once the
+ * outermost entry has returned: everything is freed, and no guest code, a
+ * pending __close included, runs.
  *
  * SAFETY: like the Lua C API, this boundary is unsafe-by-construction —
  * tag bytes are validated, but a forged heap pointer in an mh_value is

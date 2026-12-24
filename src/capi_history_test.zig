@@ -681,3 +681,29 @@ test "doc 86 §9.6: stepping back from inside the __tostring of an entry's error
     try testing.expectEqual(@as(usize, 1), relay.in_live);
     try testing.expectEqual(@as(usize, 0), relay.elsewhere);
 }
+
+/// `poison()`: ask for the VM to be interrupted, which nothing may catch.
+fn poison(vm: ?*capi.VmBox, _: ?*anyopaque, _: ?[*]const mh_value, _: usize, _: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    vm.?.vm.heap.requestInterrupt();
+    nresults.* = 0;
+    return .ok;
+}
+
+test "doc 59 §3.6: a VM a fatal error ended is freed with its session's keyframes and host records" {
+    var f: Fixture = undefined;
+    try f.init(4);
+    // Asserts that the free is accepted.
+    defer f.deinit();
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("poison"), capi.MH_FN_EFFECT, &poison, null, null));
+    _ = try f.eval(work_src, "w");
+    try f.breakAt("w", 3);
+    f.script.plan = &.{ .@"continue", .{ .back = .{} } };
+    const work = try f.global("work");
+    // Steps back once, so a scratch box was made and used.
+    for (0..4) |_| _ = try f.call(work, &.{capi.mh_int(1)});
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_eval(f.box, s("work(1) poison() while true do end"), s("x"), null, 0, &n));
+    try testing.expectEqualStrings("interrupted", lastError(f.box));
+    try testing.expect(f.box.block.fatal);
+    try testing.expect(f.session.hist.?.keyframes.items.len > 1 and f.session.hist.?.log.len() > 0);
+}

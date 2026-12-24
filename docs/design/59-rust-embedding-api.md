@@ -555,6 +555,16 @@ entry returns. A fatal error in an entry nested in a host callback ends the
 callback's caller too, as `MH_EXIT` does: before, the callback's failure
 reached the guest as an error `pcall` could catch.
 
+**Follow-up (2026-12-24): a fatal error restores the boundary too.** It used
+to leave the faulting frames in place, so the VM never looked idle again and
+`mh_vm_free` refused it: the VM leaked, from the Rust crate as well. Every
+entry now unwinds to its own boundary whatever the error; a fatal one also
+sets `block.fatal`, which refuses every later entry. So the VM is idle once
+the outermost entry has returned, and is freed like any other, with
+suspended coroutines, waiting tasks, host refs and records in it, and
+without running guest code. Inside a callback, before or after a nested
+entry's fatal error, the free is still refused.
+
 ### 3.7 Host sources, output, and modes
 
 - `mh_config` is zero-default with **explicit tri-states** where "default

@@ -869,6 +869,31 @@ test "doc 86 P6a: a full queue takes nothing; a second attach and mh_vm_free are
     try testing.expectEqual(Status.err_api, capi.mh_vm_free(t.box));
 }
 
+/// `poison()`: ask for the VM to be interrupted, which nothing may catch.
+fn poison(vm: ?*capi.VmBox, _: ?*anyopaque, _: ?[*]const mh_value, _: usize, _: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    vm.?.vm.heap.requestInterrupt();
+    nresults.* = 0;
+    return .ok;
+}
+
+test "doc 86 P6a: a VM a fatal error ended lets go of its debugger, and is freed" {
+    var t: Attached = undefined;
+    try t.init();
+    defer t.deinit();
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(t.box, s("poison"), capi.MH_FN_EFFECT, &poison, null, null));
+    try t.connect(&.{});
+    _ = try t.eval("function spin() poison() while true do end end", "w");
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_eval(t.box, s("spin()"), s("x"), null, 0, &n));
+    try testing.expectEqualStrings("interrupted", lastError(t.box));
+    // Attached: still refused. Detached: gone at once, since no entry is
+    // left to end the session first.
+    try testing.expectEqual(Status.err_api, capi.mh_vm_free(t.box));
+    try testing.expectEqual(Status.ok, capi.mh_debug_detach(t.client.handle));
+    t.client.handle = null;
+    try testing.expect(t.box.debug_handle == null and t.box.vm.debug == null);
+}
+
 fn callInWrite(c: *Client, label: []const u8, _: Json) anyerror!void {
     _ = label;
     // Inside the host's write only feed and close may be called.
