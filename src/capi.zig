@@ -652,6 +652,8 @@ fn readonlyRefused(box: *VmBox) mh_status {
 /// too, so once the outermost entry returns it is idle and can be freed.
 fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, raised: interp.Error) mh_status {
     const vm = &box.vm;
+    const prev_fault = vm.swapUncaughtFault(null);
+    defer vm.restoreUncaughtFault(prev_fault);
     const err = vm.escapeHostEntry(entry_depth, raised);
     if (err == error.Exit) {
         // Doc 65 §7 (Q6): `os.exit` ends the program, never the host. The

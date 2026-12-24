@@ -530,3 +530,120 @@ test "D11: pcall bare fault and error perform constant allocations independent o
         try testing.expectEqual(@as(usize, 0), allocs_deep);
     }
 }
+
+test "doc 76 D11: uncaught_fault stays null and allocates nothing on pcall, xpcall, coroutine death, and uncaught without close" {
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    const src =
+        \\local function fail_bare() return nil + 1 end
+        \\local function id(e) return e end
+        \\local function down_xpcall(n)
+        \\  if n <= 0 then return xpcall(fail_bare, id) end
+        \\  return down_xpcall(n - 1)
+        \\end
+        \\local function down_co(n)
+        \\  if n <= 0 then
+        \\    local co = coroutine.create(function()
+        \\      local c <close> = setmetatable({}, { __close = function() end })
+        \\      error("co_err", 0)
+        \\    end)
+        \\    return coroutine.resume(co)
+        \\  end
+        \\  return down_co(n - 1)
+        \\end
+        \\function run_xpcall(n)
+        \\  local ok, msg = down_xpcall(n)
+        \\  assert(not ok and type(msg) == "string")
+        \\end
+        \\function run_co(n)
+        \\  local ok, msg = down_co(n)
+        \\  assert(not ok and msg == "co_err")
+        \\end
+        \\function run_uncaught_plain()
+        \\  error("plain_uncaught", 0)
+        \\end
+    ;
+    var diags = diag.Diagnostics.init(testing.allocator);
+    defer diags.deinit();
+    var tree = try parser.parse(testing.allocator, src, &diags);
+    defer tree.deinit();
+
+    var tracker = mem.TrackingAllocator.init(testing.allocator);
+    var vm = try Vm.init(tracker.allocator());
+    defer vm.deinit();
+    var chunk = try compiler.compile(testing.allocator, vm.heap, src, tree.root, &diags);
+    defer chunk.deinit();
+    _ = try vm.run(chunk.proto);
+
+    var scratch: [2]Value = undefined;
+    const xp_fn = vm.globals.get(try vm.heap.internValue("run_xpcall"));
+    _ = try vm.callValue(xp_fn, &.{Value.int(5)}, &scratch);
+    const b_xp_s = tracker.stats.alloc_count;
+    _ = try vm.callValue(xp_fn, &.{Value.int(5)}, &scratch);
+    const xp_s = tracker.stats.alloc_count - b_xp_s;
+    const b_xp_d = tracker.stats.alloc_count;
+    _ = try vm.callValue(xp_fn, &.{Value.int(150)}, &scratch);
+    const xp_d = tracker.stats.alloc_count - b_xp_d;
+    try testing.expectEqual(xp_s, xp_d);
+    try testing.expectEqual(@as(usize, 0), xp_d);
+    try testing.expect(vm.uncaught_fault == null);
+
+    // Coroutine error with <close>: `vm.uncaught_fault` must remain null and
+    // allocations must be depth-independent.
+    const co_fn = vm.globals.get(try vm.heap.internValue("run_co"));
+    _ = try vm.callValue(co_fn, &.{Value.int(5)}, &scratch);
+    const b_co_s = tracker.stats.alloc_count;
+    _ = try vm.callValue(co_fn, &.{Value.int(5)}, &scratch);
+    const co_s = tracker.stats.alloc_count - b_co_s;
+    const b_co_d = tracker.stats.alloc_count;
+    _ = try vm.callValue(co_fn, &.{Value.int(150)}, &scratch);
+    const co_d = tracker.stats.alloc_count - b_co_d;
+    try testing.expectEqual(co_s, co_d);
+    try testing.expect(vm.uncaught_fault == null);
+
+    // Top-level uncaught without `<close>`: `uncaught_fault` stays null and
+    // allocations are constant regardless of call depth (only the entry closure).
+    const helper_src =
+        \\DEPTH = 0
+        \\FAIL_NOW = false
+        \\function down_uncaught(n)
+        \\  if n <= 0 then
+        \\    if FAIL_NOW then error("plain_uncaught", 0) end
+        \\    return
+        \\  end
+        \\  return down_uncaught(n - 1)
+        \\end
+        \\pcall(function() error("plain_uncaught", 0) end)
+    ;
+    var h_tree = try parser.parse(testing.allocator, helper_src, &diags);
+    defer h_tree.deinit();
+    var h_chunk = try compiler.compile(testing.allocator, vm.heap, helper_src, h_tree.root, &diags);
+    defer h_chunk.deinit();
+    _ = try vm.run(h_chunk.proto);
+
+    const run_src = "down_uncaught(DEPTH)";
+    var r_tree = try parser.parse(testing.allocator, run_src, &diags);
+    defer r_tree.deinit();
+    var r_chunk = try compiler.compile(testing.allocator, vm.heap, run_src, r_tree.root, &diags);
+    defer r_chunk.deinit();
+
+    // Warm up at FAIL_NOW = true, shallow depth so GC growth / error string are warm.
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("FAIL_NOW"), Value.boolean(true));
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("DEPTH"), Value.int(5));
+    try testing.expectError(interp.Error.LuaError, vm.run(r_chunk.proto));
+    vm.abandonRun();
+
+    const b_unc_s = tracker.stats.alloc_count;
+    try testing.expectError(interp.Error.LuaError, vm.run(r_chunk.proto));
+    const unc_s = tracker.stats.alloc_count - b_unc_s;
+    try testing.expect(vm.uncaught_fault == null);
+    vm.abandonRun();
+
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("DEPTH"), Value.int(150));
+    const b_unc_d = tracker.stats.alloc_count;
+    try testing.expectError(interp.Error.LuaError, vm.run(r_chunk.proto));
+    const unc_d = tracker.stats.alloc_count - b_unc_d;
+    try testing.expectEqual(unc_s, unc_d);
+    try testing.expect(vm.uncaught_fault == null);
+    vm.abandonRun();
+}

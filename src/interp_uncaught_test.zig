@@ -4,7 +4,14 @@
 //! `__close` handlers. On every GC × trace-mode leg.
 
 const std = @import("std");
+const testing = std.testing;
 const util = @import("interp_testutil.zig");
+const interp = @import("interp.zig");
+const hostops = @import("hostops.zig");
+const value = @import("value.zig");
+const parser = @import("parser.zig");
+const compiler = @import("compiler.zig");
+const diag = @import("diag.zig");
 const expectProgram = util.expectProgram;
 
 /// Run `body` as a function's, once uncaught and once under `pcall`: both
@@ -354,6 +361,292 @@ test "doc 76 D9/D10: loop trace exits guard_room inside error slack without loop
     , "false\t10660\n");
 }
 
+fn compileChunk(vm: *interp.Vm, source: [:0]const u8) !compiler.Chunk {
+    const gpa = testing.allocator;
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, source, &diags);
+    defer tree.deinit();
+    try testing.expect(!diags.hasErrors());
+    return compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+}
+
+test "doc 76 D11 / uncaught_fault: pre-unwind traceback survives __close completion, __close replacement, and caller-freed frames" {
+    const gpa = testing.allocator;
+    const cases = [_]struct {
+        src: [:0]const u8,
+        want_msg: []const u8,
+    }{
+        .{
+            .src =
+                \\local function helper() local x = 1 + 2 return x end
+                \\local function boom() error("boom_msg", 0) end
+                \\local function inner()
+                \\  local c <close> = setmetatable({}, { __close = function() helper() end })
+                \\  boom()
+                \\end
+                \\local function outer() inner() end
+                \\outer()
+            ,
+            .want_msg = "boom_msg",
+        },
+        .{
+            .src =
+                \\local function helper() error("close_err", 0) end
+                \\local function boom() error("boom_msg", 0) end
+                \\local function inner()
+                \\  local c <close> = setmetatable({}, { __close = function() helper() end })
+                \\  boom()
+                \\end
+                \\local function outer() inner() end
+                \\outer()
+            ,
+            .want_msg = "close_err",
+        },
+    };
+    for (cases) |c| {
+        var vm = try interp.Vm.init(gpa);
+        defer vm.deinit();
+        var chunk = try compileChunk(&vm, c.src);
+        defer chunk.deinit();
+        const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+        try testing.expectEqual(interp.Error.LuaError, err);
+        try testing.expect(vm.uncaught_fault != null);
+
+        // Caller-allocated arena / gpa (as in wasm_entry.zig): `frames` must be
+        // duplicated so freeing it with `gpa` does not alias `vm.uncaught_fault`.
+        const fault = try vm.describeFault(err, gpa);
+        defer {
+            gpa.free(fault.frames);
+            gpa.free(fault.message);
+        }
+        try testing.expectEqualStrings(c.want_msg, fault.message);
+        try testing.expectEqual(@as(usize, 4), fault.frames.len);
+        try testing.expectEqualStrings("boom", fault.frames[0].name);
+        try testing.expectEqualStrings("inner", fault.frames[1].name);
+        try testing.expectEqualStrings("outer", fault.frames[2].name);
+        try testing.expect(fault.frames[3].main_chunk);
+        try testing.expectEqual(@as(u32, 2), fault.line);
+    }
+}
+
+test "doc 76 D11 / uncaught_fault: error object __tostring opens <close> and raises without leaving uncaught_fault" {
+    const gpa = testing.allocator;
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+    var chunk = try compileChunk(&vm,
+        \\local function inner()
+        \\  local obj = setmetatable({}, {
+        \\    __tostring = function()
+        \\      local t <close> = setmetatable({}, { __close = function() end })
+        \\      error("tostr_boom", 0)
+        \\    end,
+        \\  })
+        \\  error(obj)
+        \\end
+        \\local function outer() inner() end
+        \\outer()
+    );
+    defer chunk.deinit();
+    const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+    try testing.expectEqual(interp.Error.LuaError, err);
+    try testing.expect(vm.uncaught_fault == null);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const fault = try vm.describeFault(err, arena.allocator());
+    try testing.expect(vm.uncaught_fault == null);
+    try testing.expectEqualStrings("(error object is a table value)", fault.message);
+    try testing.expectEqual(@as(usize, 3), fault.frames.len);
+    try testing.expectEqualStrings("inner", fault.frames[0].name);
+    try testing.expectEqualStrings("outer", fault.frames[1].name);
+    try testing.expect(fault.frames[2].main_chunk);
+}
+
+test "doc 76 D11 / uncaught_fault: swallowed hostops.call with sink == null does not leak uncaught_fault" {
+    const gpa = testing.allocator;
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+
+    const Sink = struct {
+        msg: []const u8 = "",
+        top: []const u8 = "",
+        len: usize = 0,
+        arena: std.heap.ArenaAllocator,
+        fn onFault(ctx: *anyopaque, v: *interp.Vm, err: interp.Error) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const f = v.describeFault(err, self.arena.allocator()) catch @panic("oom");
+            self.msg = f.message;
+            self.top = if (f.frames.len > 0) f.frames[0].name else "";
+            self.len = f.frames.len;
+        }
+    };
+    var sink: Sink = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer sink.arena.deinit();
+
+    const H = struct {
+        fn swallow(ctx: *anyopaque, args: []const value.Value) anyerror!value.Value {
+            const v: *interp.Vm = @ptrCast(@alignCast(ctx));
+            var out: [1]value.Value = undefined;
+            const res = try hostops.call(v, .plain, .{ .value = args[0] }, &.{}, &out, null);
+            try testing.expectEqual(hostops.Status.raised, res.outcome.status);
+            // Must not leave the swallowed inner `uncaught_fault` behind once `settle` returns.
+            try testing.expect(v.uncaught_fault == null);
+            return value.Value.nil();
+        }
+    };
+    const native = try vm.heap.newNative(&H.swallow, "swallow");
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("swallow"), value.Value.heap(&native.header));
+
+    var setup = try compileChunk(&vm,
+        \\local function failing_with_close()
+        \\  local c <close> = setmetatable({}, { __close = function() end })
+        \\  error("inner_boom", 0)
+        \\end
+        \\local function outer_plain()
+        \\  error("outer_boom", 0)
+        \\end
+        \\function run_outer()
+        \\  swallow(failing_with_close)
+        \\  outer_plain()
+        \\end
+    );
+    defer setup.deinit();
+    _ = try vm.run(setup.proto);
+
+    const run_fn = vm.globals.get(try vm.heap.internValue("run_outer"));
+    var out: [1]value.Value = undefined;
+    const res = try hostops.call(&vm, .plain, .{ .value = run_fn }, &.{}, &out, .{ .ctx = &sink, .fault = &Sink.onFault });
+    try testing.expectEqual(hostops.Status.raised, res.outcome.status);
+    try testing.expect(vm.uncaught_fault == null);
+    try testing.expectEqualStrings("outer_boom", sink.msg);
+    try testing.expectEqualStrings("outer_plain", sink.top);
+    try testing.expectEqual(@as(usize, 2), sink.len);
+}
+
+test "doc 76 D11 / uncaught_fault: nested hostops.call inside outer __close keeps inner and outer tracebacks distinct" {
+    const gpa = testing.allocator;
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+
+    const Capture = struct {
+        inner_msg: []const u8 = "",
+        inner_top: []const u8 = "",
+        outer_msg: []const u8 = "",
+        outer_top: []const u8 = "",
+        outer_len: usize = 0,
+        arena: std.heap.ArenaAllocator,
+
+        fn onInner(ctx: *anyopaque, v: *interp.Vm, err: interp.Error) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const f = v.describeFault(err, self.arena.allocator()) catch @panic("oom");
+            self.inner_msg = f.message;
+            self.inner_top = if (f.frames.len > 0) f.frames[0].name else "";
+        }
+        fn onOuter(ctx: *anyopaque, v: *interp.Vm, err: interp.Error) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const f = v.describeFault(err, self.arena.allocator()) catch @panic("oom");
+            self.outer_msg = f.message;
+            self.outer_top = if (f.frames.len > 0) f.frames[0].name else "";
+            self.outer_len = f.frames.len;
+        }
+    };
+    var cap: Capture = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cap.arena.deinit();
+
+    const H = struct {
+        fn relay(ctx: *anyopaque, args: []const value.Value) anyerror!value.Value {
+            const v: *interp.Vm = @ptrCast(@alignCast(ctx));
+            var out: [1]value.Value = undefined;
+            const c = v.globals.get(v.heap.internValue("__cap_ptr") catch unreachable);
+            const ptr: *Capture = @ptrFromInt(@as(usize, @intCast(c.asInt())));
+            const res = try hostops.call(v, .plain, .{ .value = args[0] }, &.{}, &out, .{ .ctx = ptr, .fault = &Capture.onInner });
+            try testing.expectEqual(hostops.Status.raised, res.outcome.status);
+            return value.Value.nil();
+        }
+    };
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("__cap_ptr"), value.Value.int(@intCast(@intFromPtr(&cap))));
+    const native = try vm.heap.newNative(&H.relay, "relay");
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("relay"), value.Value.heap(&native.header));
+
+    var setup = try compileChunk(&vm,
+        \\local function inner_leaf()
+        \\  local ic <close> = setmetatable({}, { __close = function() end })
+        \\  error("inner_err", 0)
+        \\end
+        \\local function outer_leaf()
+        \\  local oc <close> = setmetatable({}, { __close = function() relay(inner_leaf) end })
+        \\  error("outer_err", 0)
+        \\end
+        \\function entry() outer_leaf() end
+    );
+    defer setup.deinit();
+    _ = try vm.run(setup.proto);
+
+    const entry_fn = vm.globals.get(try vm.heap.internValue("entry"));
+    var out: [1]value.Value = undefined;
+    const res = try hostops.call(&vm, .plain, .{ .value = entry_fn }, &.{}, &out, .{ .ctx = &cap, .fault = &Capture.onOuter });
+    try testing.expectEqual(hostops.Status.raised, res.outcome.status);
+    try testing.expect(vm.uncaught_fault == null);
+    try testing.expectEqualStrings("inner_err", cap.inner_msg);
+    try testing.expectEqualStrings("inner_leaf", cap.inner_top);
+    try testing.expectEqualStrings("outer_err", cap.outer_msg);
+    try testing.expectEqualStrings("outer_leaf", cap.outer_top);
+    try testing.expectEqual(@as(usize, 2), cap.outer_len);
+}
+
+test "doc 76 D11 / startTaskDrain: uncaught error in task drain clears uncaught_fault cleanly" {
+    const gpa = testing.allocator;
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+
+    const host = struct {
+        fn libCall(ctx: *anyopaque, index: i64, args: []const value.Value) anyerror!value.Value {
+            const v: *interp.Vm = @ptrCast(@alignCast(ctx));
+            const lib = try v.taskLib();
+            var out: [1]value.Value = undefined;
+            const n = try v.callValue(lib.get(value.Value.int(index)), args, &out);
+            return if (n >= 1) out[0] else value.Value.nil();
+        }
+        fn pending(ctx: *anyopaque, args: []const value.Value) anyerror!value.Value {
+            return libCall(ctx, 4, args);
+        }
+        fn settle(ctx: *anyopaque, args: []const value.Value) anyerror!value.Value {
+            return libCall(ctx, 5, args);
+        }
+    };
+    inline for (.{ .{ "pending", &host.pending }, .{ "settle", &host.settle } }) |nf| {
+        const native = try vm.heap.newNative(nf[1], nf[0]);
+        try vm.globals.set(vm.heap.gpa, try vm.heap.internValue(nf[0]), value.Value.heap(&native.header));
+    }
+
+    var chunk = try compileChunk(&vm,
+        \\local p = pending()
+        \\local async function f()
+        \\  await p
+        \\  error("drain_lost", 0)
+        \\end
+        \\f()
+        \\settle(p, true)
+    );
+    defer chunk.deinit();
+    const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+    try testing.expectEqual(interp.Error.LuaError, err);
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const fault = try vm.describeFault(err, arena.allocator());
+        try testing.expect(std.mem.indexOf(u8, fault.message, "drain_lost") != null);
+    }
+    vm.abandonRun();
+
+    // Subsequent top-level run works cleanly after uncaught task drain failure.
+    var ok_chunk = try compileChunk(&vm, "return 42");
+    defer ok_chunk.deinit();
+    try testing.expectEqual(@as(i64, 42), (try vm.run(ok_chunk.proto)).asInt());
+    try testing.expect(vm.uncaught_fault == null);
+}
+
 test "doc 76 D10 / findings 1-2: 66k returns inside slack and catchProtected cap" {
     try expectProgram(
         \\local t = {}
@@ -381,4 +674,27 @@ test "doc 76 D10 / findings 1-2: 66k returns inside slack and catchProtected cap
         "diff\t36\t33\n" ++
         "66k\tfalse\tdone\t65540\t65540\t65540\t65540\t65541\tfalse\t65540\n",
     );
+}
+test "doc 76 D11 / finding 4: bare runtime fault escaping past <close> records faulting instruction site" {
+    const src =
+        \\local function f()
+        \\  local c <close> = setmetatable({}, { __close = function() end })
+        \\  return nil + 1
+        \\end
+        \\f()
+    ;
+    var vm = try interp.Vm.init(testing.allocator);
+    defer vm.deinit();
+    var chunk = try compileChunk(&vm, src);
+    defer chunk.deinit();
+    const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+    try testing.expectEqual(interp.Error.LuaError, err);
+    try testing.expect(vm.uncaught_fault != null);
+    try testing.expectEqual(@as(u32, 3), vm.uncaught_fault.?.line);
+    try testing.expect(vm.uncaught_fault.?.start > 0 and vm.uncaught_fault.?.end > vm.uncaught_fault.?.start);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fault = try vm.describeFault(err, arena.allocator());
+    try testing.expectEqual(@as(u32, 3), fault.line);
+    try testing.expectEqual(@as(u32, 3), fault.frames[0].line);
 }

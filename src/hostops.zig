@@ -418,6 +418,8 @@ pub const Outcome = struct {
 /// that leaves the VM unusable (it can still be freed). A replay's rewind is
 /// not a fault: it goes on up to the driver (C3).
 fn settle(vm: *Vm, raised: Error, entry_depth: u32, entry_top: usize, sink: ?FaultSink) OpError!Outcome {
+    const prev_fault = vm.swapUncaughtFault(null);
+    defer vm.restoreUncaughtFault(prev_fault);
     const err = vm.escapeHostEntry(entry_depth, raised);
     if (err == error.DebugRewind) return error.DebugRewind;
     if (sink) |s| s.fault(s.ctx, vm, err);

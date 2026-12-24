@@ -506,6 +506,69 @@ test "doc 76 D9/D10: os.exit, refused yield, and fatal errors inside slack resto
     try testing.expect(e.box.block.fatal);
 }
 
+test "doc 76 D11 / uncaught_fault: host entry clears uncaught_fault across __close, __tostring, nested and swallowed relay" {
+    try onEach(struct {
+        fn run(e: Env) !void {
+            var relay: Relay = .{};
+            try ok(capi.mh_register_fn(e.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, null));
+            try ok(e.eval(
+                \\function boom_arith() local x = nil return x + 1 end
+                \\function inner_ok()
+                \\  local c <close> = closer('ok')
+                \\  boom_arith()
+                \\end
+                \\function inner_repl()
+                \\  local c <close> = setmetatable({}, { __close = function() error('repl', 0) end })
+                \\  boom_arith()
+                \\end
+                \\function outer_no_close()
+                \\  error('outer_plain')
+                \\end
+            ));
+            const arith_msg = "main:1: attempt to perform arithmetic on a nil value";
+            try e.expectFailed(e.eval("inner_ok()"), arith_msg, "ok=" ++ arith_msg);
+            try testing.expect(e.box.vm.uncaught_fault == null);
+
+            try e.expectFailed(e.eval("inner_repl()"), "repl", "");
+            try testing.expect(e.box.vm.uncaught_fault == null);
+
+            // Error object whose `__tostring` opens `<close>` and raises inside escapeHostEntry.
+            try e.expectFailed(
+                e.eval(
+                    \\local obj = setmetatable({}, {
+                    \\  __tostring = function()
+                    \\    local tc <close> = closer('t')
+                    \\    error('tostr_fail', 0)
+                    \\  end
+                    \\})
+                    \\error(obj)
+                ),
+                "(error object is a table value)",
+                "t=tostr_fail",
+            );
+            try testing.expect(e.box.vm.uncaught_fault == null);
+
+            // Swallowed nested relay with `<close>` followed by outer uncaught without `<close>`.
+            relay.pass_on = false;
+            try e.expectFailed(
+                e.eval("relay(inner_ok)\nouter_no_close()"),
+                "main:11: outer_plain",
+                "ok=" ++ arith_msg,
+            );
+            try testing.expect(e.box.vm.uncaught_fault == null);
+
+            // Nested failing host entry inside an outer `<close>`.
+            relay.pass_on = true;
+            try e.expectFailed(
+                e.eval("local a <close> = closer('a')\nlocal h <close> = setmetatable({}, { __close = function() relay(inner_ok) end })\nerror('top_err', 0)"),
+                "main:2: " ++ arith_msg,
+                "ok=" ++ arith_msg ++ "|a=main:2: " ++ arith_msg,
+            );
+            try testing.expect(e.box.vm.uncaught_fault == null);
+        }
+    }.run);
+}
+
 test "doc 76 D10 / mh_call: returning >= 65536 values inside error slack preserves full count through .S and Zig entries" {
     const bridge = struct {
         fn probe(_: ?*capi.VmBox, box_ptr: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, out: ?[*]mh_value, max_out: usize, nout: *usize) callconv(.c) Status {

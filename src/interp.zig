@@ -805,6 +805,19 @@ pub const SuspendedCoroutine = struct {
 /// (doc 73), as the step debugger shows the call chain.
 pub const BacktraceScope = enum { running, chain };
 
+/// Pre-unwind traceback and leaf site captured in `closeEscaped` when an
+/// uncaught catchable error unwinds frames holding `<close>` variables
+/// (doc 76 §6.5). Owned by `Vm.gpa` until cleared/restored by host entries,
+/// `beginTopLevelEpoch`, `abandonRun`, `closeUncaught`, or `Vm.deinit`.
+pub const UncaughtFault = struct {
+    frames: []FaultFrame,
+    chunk: []const u8 = "?",
+    proto_id: u32 = 0,
+    line: u32 = 0,
+    start: u32 = 0,
+    end: u32 = 0,
+};
+
 /// A located, human-readable description of a runtime error — what
 /// `describeFault` synthesizes from the faulting frame. `start`/`end` are byte
 /// offsets into the source (the faulting instruction's span); `line` is 1-based.
@@ -1251,6 +1264,9 @@ pub const Vm = struct {
     /// static text, no heap reference, so it is no GC root and is never
     /// cleared or serialized.
     fused_fault: ?FusedFault = null,
+    /// Pre-unwind traceback + leaf site for an escaping error with `<close>`
+    /// handlers (`closeEscaped`). Freed on clear / restore / deinit.
+    uncaught_fault: ?UncaughtFault = null,
     /// Doc 68 §5.1: the state a resumable native left when it signalled
     /// `error.ActivateNative`, for its activation's first step (or the Zig
     /// fallback, `nativeUnparkedFailed`) to take. Set and taken within one
@@ -1772,7 +1788,7 @@ pub const Vm = struct {
         self.fillNil(0, nreg);
         self.regSet(0, Value.heap(&results.header));
         try self.pushFrame(drain, 0, 0, 0);
-        return self.execWith(1, null);
+        return self.execWith(1, null) catch |err| return self.closeUncaught(err);
     }
 
     pub fn init(gpa: std.mem.Allocator) Error!Vm {
@@ -2040,6 +2056,7 @@ pub const Vm = struct {
             coroutine.load(self, &self.main_saved);
             self.current = null;
         }
+        self.clearUncaughtFault();
         self.trace.deinit();
         self.open_upvalues.deinit(self.gpa);
         if (self.effect_log_owned) {
@@ -2885,6 +2902,7 @@ pub const Vm = struct {
     /// `clearRetainingCapacity()` goes here too, after this same guard.
     fn beginTopLevelEpoch(self: *Vm) Error!void {
         if (self.depth != 0) return error.DirtyTopLevelEntry;
+        self.clearUncaughtFault();
         self.retireFinalCut(); // doc 21: the previous run's cut is stale now
         self.trace.disarmAllLinks();
         // Retire the whole trace cache at the epoch boundary (doc 17 H-2 part 3): a
@@ -3153,7 +3171,7 @@ pub const Vm = struct {
         const entry_top = self.stack_top;
         const entry_in_flight = entry_depth > 0 and self.frames[entry_depth - 1].in_flight;
         return self.metaToString(ev) catch |e| {
-            const final = self.closeEscaped(entry_depth, e);
+            const final = self.closeEscaped(entry_depth, e, false);
             self.reg_top_pending = false;
             self.unwindTo(entry_depth, entry_top);
             if (entry_depth > 0) self.frames[entry_depth - 1].in_flight = entry_in_flight;
@@ -3375,18 +3393,19 @@ pub const Vm = struct {
         // its line for the traceback header. With no frame (an embedder called
         // `error` itself) the value is all there is: no line, no frames.
         if (err == Error.LuaError) {
+            const captured = self.uncaught_fault;
+            const cs = if (captured == null) self.callSiteAt(1) else null;
             const message = if (self.pending_error) |ev|
                 try self.renderUncaughtError(ev, arena)
             else
                 try arena.dupe(u8, "error");
-            const cs = self.callSiteAt(1);
             return .{
                 .message = message,
-                .chunk = if (cs) |c| c.proto.chunk else "?",
-                .proto_id = if (cs) |c| c.proto.id else 0,
-                .line = if (cs) |c| c.line else 0,
-                .start = if (cs) |c| c.span.start else 0,
-                .end = if (cs) |c| c.span.end else 0,
+                .chunk = if (captured) |uf| uf.chunk else if (cs) |c| c.proto.chunk else "?",
+                .proto_id = if (captured) |uf| uf.proto_id else if (cs) |c| c.proto.id else 0,
+                .line = if (captured) |uf| uf.line else if (cs) |c| c.line else 0,
+                .start = if (captured) |uf| uf.start else if (cs) |c| c.span.start else 0,
+                .end = if (captured) |uf| uf.end else if (cs) |c| c.span.end else 0,
                 .self_located = true,
             };
         }
@@ -3539,7 +3558,14 @@ pub const Vm = struct {
             Error.GuestCallRefused,
             Error.Exit,
             => return out,
-            Error.Interrupted, Error.LuaError => {
+            Error.LuaError => {
+                out.frames = if (self.uncaught_fault) |uf|
+                    try arena.dupe(FaultFrame, uf.frames)
+                else
+                    try self.backtraceFrames(arena, .running);
+                return out;
+            },
+            Error.Interrupted => {
                 out.frames = try self.backtraceFrames(arena, .running);
                 return out;
             },
@@ -5013,6 +5039,7 @@ pub const Vm = struct {
     /// it has handled. The VM can run again.
     pub fn abandonRun(self: *Vm) void {
         std.debug.assert(self.depth_limit == max_call_depth and self.reg_limit == stack_slots);
+        self.clearUncaughtFault();
         self.pending_error = null;
         self.reg_top_pending = false;
         self.unwindTo(0, 0);
@@ -5317,14 +5344,35 @@ pub const Vm = struct {
         return outcome;
     }
 
+    /// Swap `Vm.uncaught_fault` across a nested host entry (paired with `restoreUncaughtFault`).
+    pub fn swapUncaughtFault(self: *Vm, next: ?UncaughtFault) ?UncaughtFault {
+        const prev = self.uncaught_fault;
+        self.uncaught_fault = next;
+        return prev;
+    }
+
+    /// Free any active `Vm.uncaught_fault` and restore the outer entry's `prev`.
+    pub fn restoreUncaughtFault(self: *Vm, prev: ?UncaughtFault) void {
+        self.clearUncaughtFault();
+        self.uncaught_fault = prev;
+    }
+
+    fn clearUncaughtFault(self: *Vm) void {
+        if (self.uncaught_fault) |uf| {
+            self.gpa.free(uf.frames);
+            self.uncaught_fault = null;
+        }
+    }
+
     /// Doc 76 §6.2: an error that leaves the main stack closes its pending
     /// to-be-closed variables, top frame first, as the `pcall` `lua.c` runs a
-    /// chunk under does. The frames stay, so the host still reports where the
-    /// error happened; an error a `__close` raises replaces it, reported as
-    /// raised (its own traceback is gone with the close's frames).
+    /// chunk under does. `closeEscaped` captures the pre-unwind traceback and
+    /// leaf site in `uncaught_fault` so the host still reports where the
+    /// error happened even if a `__close` replaces the error value.
     fn closeUncaught(self: *Vm, err: Error) Error {
         if (self.current != null) return err;
-        return self.closeEscaped(0, err);
+        self.clearUncaughtFault();
+        return self.closeEscaped(0, err, true);
     }
 
     /// Doc 76 §6.2, doc 59 §3.6: what every host entry does first with an
@@ -5338,7 +5386,7 @@ pub const Vm = struct {
     /// can call `os.exit`. An error nothing may catch runs nothing. The
     /// caller unwinds.
     pub fn escapeHostEntry(self: *Vm, entry_depth: u32, err: Error) Error {
-        const final = self.closeEscaped(entry_depth, err);
+        const final = self.closeEscaped(entry_depth, err, true);
         self.reg_top_pending = false;
         if (final != Error.LuaError) return final;
         const ev = self.pending_error orelse return final;
@@ -5353,16 +5401,41 @@ pub const Vm = struct {
         return final;
     }
 
+    /// Leaf call site `faultSummary` associates with `err` on the live stack.
+    fn faultLeafSite(self: *Vm, err: Error) ?CallSite {
+        if (err == Error.LuaError) return self.callSiteAt(1);
+        if (self.depth == 0) return null;
+        const frame = &self.frames[self.depth - 1];
+        const proto = frame.closure.proto;
+        if (frame.pc >= proto.code.len) return null;
+        if (native_act.kindOf(proto) != null and self.depth >= 2) return self.siteOf(self.depth - 2);
+        return self.siteOf(self.depth - 1);
+    }
+
     /// Close the pending to-be-closed variables of frames `[entry_depth,
     /// depth)`, which `err` is about to discard, as `pcall` does, and return
     /// the error it is then: with variables to close, a `LuaError` holding
     /// the value the closes got, since a close can write the registers and
-    /// tables `describeFault` would read a bare fault's message from. An
-    /// error nothing may catch closes nothing, and one raised by a close
-    /// skips the rest.
-    fn closeEscaped(self: *Vm, entry_depth: u32, err: Error) Error {
+    /// tables `describeFault` would read a bare fault's message from. When
+    /// `capture` is set, save the pre-unwind traceback and leaf site before
+    /// any frame is discarded so `describeFault` can report the original site
+    /// even if a `__close` replaces the error.
+    fn closeEscaped(self: *Vm, entry_depth: u32, err: Error, capture: bool) Error {
         if (!catchable(err) or !holdsTbc(self.frames[entry_depth..self.depth])) return err;
         const errval = self.pending_error orelse (self.synthErrorValue(err) catch |e| return e);
+        if (capture) {
+            const cs = self.faultLeafSite(err);
+            const frames = self.backtraceFrames(self.gpa, .running) catch |e| return e;
+            self.clearUncaughtFault();
+            self.uncaught_fault = .{
+                .frames = frames,
+                .chunk = if (cs) |c| c.proto.chunk else "?",
+                .proto_id = if (cs) |c| c.proto.id else 0,
+                .line = if (cs) |c| c.line else 0,
+                .start = if (cs) |c| c.span.start else 0,
+                .end = if (cs) |c| c.span.end else 0,
+            };
+        }
         // The closes run guest code: what faults in there is a new error.
         self.pending_error = null;
         self.reg_top_pending = false;
