@@ -26,6 +26,13 @@ def sample(i, ticks=(0, 1), **changes):
     return timed.decode(reading(i, **changes), i, dict(entry=256, instructions=4), b'\nstate', 3, ticks)
 
 
+def summarize(context, runs, model):
+    stats = timed.Context(context, model, qualify.TARGET)
+    for i in range(0, len(runs), 2):
+        stats.add(i//2, runs[i:i+2])
+    return stats.summary()
+
+
 class Measurements(unittest.TestCase):
     def test_reject(self):
         for changes, reason in [(dict(running=0), 'multiplexed'), (dict(cycles=0), 'missing'),
@@ -44,21 +51,65 @@ class Measurements(unittest.TestCase):
 
     def test_pairs(self):
         runs = [sample(i) for i in [2, 3, 3, 2]*12]
-        self.assertEqual(timed.summarize(1, runs, 'other')['rejected_pairs'], {'wrong_target': 24})
+        self.assertEqual(summarize(1, runs, 'other')['rejected_pairs'], {'wrong_target': 24})
         for i in range(0, 24, 2):
             runs[i] = sample(runs[i]['index'], error=13)
-        result = timed.summarize(1, runs, qualify.TARGET)
+        result = summarize(1, runs, qualify.TARGET)
         self.assertTrue(result['sufficient_pairs'])
         self.assertEqual(result['clean_pairs'], 12)
         self.assertEqual(result['observational_thread_time'][0]['samples'], 24)
         runs[24] = sample(2, before=0)
-        result = timed.summarize(1, runs, qualify.TARGET)
+        result = summarize(1, runs, qualify.TARGET)
         self.assertFalse(result['sufficient_pairs'])
         self.assertEqual(result['observational_thread_time'][0]['samples'], 23)
         with self.assertRaises(ValueError):
-            timed.summarize(1, runs[:-1], qualify.TARGET)
+            summarize(1, runs[:-1], qualify.TARGET)
         with self.assertRaises(ValueError):
-            timed.summarize(1, [runs[1], runs[0], *runs[2:]], qualify.TARGET)
+            summarize(1, [runs[1], runs[0], *runs[2:]], qualify.TARGET)
+
+    def test_repeated_or_missing_round(self):
+        stats = timed.Context(0, qualify.TARGET, qualify.TARGET)
+        stats.add(0, [sample(0), sample(1)])
+        for i in (0, 3):
+            with self.assertRaisesRegex(ValueError, 'order'):
+                stats.add(i, [sample(j) for j in timed.order(0, i)])
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            stats.summary()
+
+    def test_interleaved_drift_preserves_arm_chronology(self):
+        stats = [timed.Context(c, qualify.TARGET, qualify.TARGET) for c in range(8)]
+        for i, row in enumerate(timed.schedule(8)):
+            for c in row:
+                pair = [sample(j, ns=timed.TRIPS*(i+1 if j%2 else 1)) for j in timed.order(c, i)]
+                stats[c].add(i, pair)
+        for context in stats:
+            a, b = context.summary()['observational_thread_time']
+            self.assertEqual(a['ratio_drift'], 0)
+            self.assertEqual(b['ratio_drift'], 22.5/2.5-1)
+            self.assertEqual(b['probe_ns'], 12.5)
+
+    def test_balanced_rounds(self):
+        for count in (8, 80, 128):
+            rounds = timed.schedule(count)
+            self.assertEqual(rounds, timed.schedule(count))
+            self.assertEqual(len(rounds), 24)
+            for row in rounds:
+                self.assertEqual(sorted(row), list(range(count)))
+            for context in range(count):
+                positions = [i*count+row.index(context) for i, row in enumerate(rounds)]
+                for parity in (0, 1):
+                    quarters = [p%count*4//count for p in positions[parity::2]]
+                    self.assertEqual(sorted(quarters), sorted(list(range(4))*3))
+                self.assertTrue(all(b-a > count//2 for a, b in zip(positions, positions[1:])))
+            if count == 128:
+                self.assertEqual(rounds[0][:8], [88, 96, 8, 80, 72, 48, 40, 0])
+                for row in rounds:
+                    for start in range(0, count, 16):
+                        groups = [c//32 for c in row[start:start+16]]
+                        self.assertEqual(sorted(groups), sorted(list(range(4))*4))
+        for n in (0, 7, 127, 136):
+            with self.assertRaises(ValueError):
+                timed.schedule(n)
 
     def test_collection_contract(self):
         env = {'model name': qualify.TARGET, 'topology/thread_siblings_list': '3,15'}
@@ -68,12 +119,14 @@ class Measurements(unittest.TestCase):
             self.assertTrue(timed)
             (root/'probes').write_bytes(b'image')
             return dict(hashes={'probes': qualify.trial.digest(b'image')},
-                        cases=[dict(kind=k, spec=s) for k, s in list(probes.cases())[:2]])
+                        cases=[dict(kind=k, spec=s) for k, s in list(probes.cases())[:16]])
 
         def observe(exe, index, case, expected, cpu, sibling, disabled):
             self.assertTrue((exe.parent/'manifest.json').exists())
             self.assertEqual((cpu, sibling, disabled), (3, 15, False))
-            return sample(index)
+            if exe.parent.name == 'tampered' and index == 0:
+                (exe.parent/'manifest.json').write_text('{}')
+            return sample(index, error=13 if index == 7 else 0)
 
         with (tempfile.TemporaryDirectory() as d, patch.object(probes, 'build', build),
               patch.object(timed, 'observe', observe), patch.object(qualify, 'environment', return_value=env)):
@@ -82,8 +135,20 @@ class Measurements(unittest.TestCase):
             self.assertTrue(report['observational_only'])
             self.assertEqual(report['contexts'][0]['clean_pairs'], 24)
             runs = [json.loads(line) for line in (root/'runs.jsonl').read_text().splitlines()]
-            self.assertEqual([r['index'] for r in runs], [0, 1, 1, 0]*12)
-            self.assertEqual([r['repetition'] for r in runs], [i//2 for i in range(48)])
+            manifest = json.loads((root/'manifest.json').read_text())
+            self.assertEqual(manifest['context_rounds'], timed.schedule(8))
+            for name, digest in report['hashes'].items():
+                self.assertEqual(digest, qualify.trial.digest((root/name).read_bytes()))
+            self.assertEqual([(r['repetition'], r['context'], r['index']) for r in runs],
+                             [(i, c, j) for i, row in enumerate(manifest['context_rounds'])
+                              for c in row for j in timed.order(c, i)])
+            for c, summary in enumerate(report['contexts']):
+                records = [r for r in runs if r['context'] == c]
+                self.assertEqual(summary, summarize(c, records, qualify.TARGET))
+                self.assertEqual(summary['clean_pairs'], 0 if c == 3 else 24)
+            with self.assertRaisesRegex(ValueError, 'manifest changed'):
+                timed.collect(Path(d)/'tampered', 3)
+            self.assertFalse((Path(d)/'tampered/summary.json').exists())
             with self.assertRaises(FileExistsError):
                 timed.collect(root, 3)
             with patch.object(qualify, 'environment', side_effect=[env, dict(env, changed=True)]):

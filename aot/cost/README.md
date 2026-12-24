@@ -172,7 +172,7 @@ enter the profile. The interaction image below adds shuffle, mixed streams and b
 coverage, branch adjacency, calls, vector transitions, operand readiness and
 fanout. Queue capacities, actual issue separations and replay remain unknown.
 
-## P1 — public timed image v1
+## P1 — public timed image v1, striped collection
 
 `just cost-timed <new-directory> 3` collects **observations only**. Use
 `/usr/bin/python3 -B aot/cost/timed.py <new-directory> --cpu 3 --no-perf`
@@ -185,7 +185,7 @@ by a context meeting its pair minimum. No cycle fit or holdout access.
   Compare all nine registers and 4096 bytes after every timed probe. The
   forwarding reference needs at most nine steps: a shifted byte leaves the
   eight-byte store range within eight loads, then one final store suffices.
-- For each adjacent pair in manifest order run 24 fresh **process pairs**,
+- For each adjacent pair of manifest entries run 24 fresh **process pairs**,
   alternating AB and BA. Each child warms the P0 dependent chain (4M) and its
   assigned probe (1M), then measures the chain (4M) and the reset probe
   (1,000,001 trips; odd to exercise involutions). Fixed batch counts only.
@@ -201,9 +201,36 @@ by a context meeting its pair minimum. No cycle fit or holdout access.
 - `runs.jsonl` streams in process order. Only `summary.json` marks completion;
   a validation failure or changed environment leaves an incomplete directory.
   Work scales with processes × trips × body length; retain expected outputs
-  once per image and only one context's raw rows for analysis. Full workload:
+  once per image. Stream and hash the raw records, holding only the current
+  pair plus two series of at most 24 timing tuples per context. Full workload:
   128 contexts, 6,144 children, 12,288 cells. Offline budget 10 minutes and
   64 MiB peak RSS, not a test assertion.
+
+### Collection order `striped-v1` (both timed images)
+
+The manifest freezes `context_rounds` before sampling. Each of 24 rounds
+visits each context once. Keep the two fresh processes together, AB in even
+rounds and BA in odd rounds (zero-based). Read `runs.jsonl` by `context`
+and `repetition`, not chunks of 48. Summaries remain in context-ID order.
+Earlier manifests without `context_rounds` collected all 24 pairs of each
+context consecutively.
+
+Split each round into eight equal blocks. Block `b` in round `i` contains
+context IDs congruent to `b + 3*i` modulo 8, sorted by ascending SHA-256 of
+ASCII `round-v1:<i>:<context>` (decimal IDs). Each public block mixes four
+contexts from each class. Each context appears in every quarter three times
+per arm order, with more than half a round between visits. These are positions
+in the process sequence, not equal amounts of elapsed time. The order never
+depends on measurements. No retries, extra samples or changes to rejection.
+
+This spreads interference; it cannot create quiet time. Reassigning only the
+3,072 chronological pass/fail slots from the v3 archive to this schedule
+would distribute its 913 clean pairs across all contexts (previously 32 got
+none), but only 3 instead of 34 would reach 12. This is an illustration,
+not a hardware comparison: different probes take different amounts of time.
+A full image needs at least 1,536 clean pairs even with perfect balance.
+
+### Original public archive (context-major)
 
 2026-12-23, CPU 3/15: 210.91 s, 32,848 KiB peak RSS. All 6,144 outputs
 matched and all instruction counts were within tolerance. Sibling activity
@@ -282,7 +309,20 @@ the reference needs at most 33 steps even for a million trips. No per-trip
 heap allocation or I/O. Budget 10 minutes and 64 MiB peak RSS for 128 contexts ×
 24 fresh process pairs, not a CI speed assertion.
 
-### v3 archive (128 contexts)
+### v3 striped archive (128 contexts)
+
+2026-12-24, CPU 3/15: 205.31 s, 36,012 KiB peak RSS. Same ELF as v3.
+Verified all 6,144 outputs and process positions, all 12,288 instruction
+counts within 0.5%, and all per-context clean counts against the raw stream.
+Sibling activity rejected 5,230 cells. 1,451/3,072 pairs survived, 7–17 per
+context; 54/128 reached 12. None were empty. Different interference means
+we cannot attribute the higher total to order. Still insufficient for a full
+image. Archive `../codec-trial-runs/p1-interactions-v3-striped`:
+
+- Manifest `ba0771d40b14291036dc9fea67e105920c71a9b40b48f9c166a167d6b1f53e7f`
+- Raw `0797258013db9a69a421c4209b618ff3266217bdfa1a78eb32479161906e8f19`
+
+### v3 archive (128 contexts, context-major)
 
 2026-12-24, CPU 3/15: 226.66 s, 35,868 KiB peak RSS. Environment and
 measurement header matched the qualified Ryzen controls. All 6,144 outputs

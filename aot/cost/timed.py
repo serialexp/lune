@@ -1,6 +1,7 @@
 """Collect observational public P1 pairs. Never qualifies a clock or fits costs."""
 import argparse
 from collections import Counter
+from hashlib import sha256
 import json
 from pathlib import Path
 from statistics import median
@@ -17,6 +18,22 @@ TRIPS = 1_000_001
 def order(context, repetition):
     a = 2*context
     return (a+1, a) if repetition%2 else (a, a+1)
+
+
+def schedule(count):
+    """Move each context back three eighths per round; never split a pair."""
+    if not 8 <= count <= 128 or count%8:
+        raise ValueError('expected 8 equal context groups, at most 128 contexts')
+    rounds = []
+    for i in range(PAIRS):
+        row = []
+        for block in range(8):
+            # Stripe adjacent manifest contexts across blocks. Vary neighbours
+            # within the block without using a runtime RNG or private seed.
+            group = range((block+3*i)%8, count, 8)
+            row.extend(sorted(group, key=lambda c: qualify.trial.digest(f'round-v1:{i}:{c}'.encode())))
+        rounds.append(row)
+    return rounds
 
 
 def decode(output, index, case, expected, cpu, ticks, *, guest=False):
@@ -46,37 +63,46 @@ def observe(exe, index, case, expected, cpu, sibling, disabled):
     return decode(output, index, case, expected, cpu, activity, guest=sibling is None)
 
 
-def summarize(context, runs, model, *, target=qualify.TARGET):
-    if len(runs) != PAIRS*2:
-        raise ValueError('incomplete context')
-    rejected = Counter()
-    clean = 0
-    times = [[], []]
-    for i in range(PAIRS):
-        pair = runs[2*i:2*i+2]
-        if tuple(r['index'] for r in pair) != order(context, i):
+class Context:
+    """Keep counts and two timing series, not the raw process records."""
+    def __init__(self, context, model, target):
+        self.context = context
+        self.matches = qualify.matches(model, target)
+        self.rejected = Counter()
+        self.clean = self.pairs = 0
+        self.times = ([], [])
+
+    def add(self, repetition, pair):
+        if repetition >= PAIRS or repetition != self.pairs:
+            raise ValueError('wrong repetition order')
+        if tuple(r['index'] for r in pair) != order(self.context, repetition):
             raise ValueError('wrong process order')
         reasons = {row['rejected'] for r in pair for row in r['rows'] if row['rejected']}
-        if not qualify.matches(model, target):
+        if not self.matches:
             reasons.add('wrong_target')
-        rejected.update(sorted(reasons))
-        clean += not reasons
+        self.rejected.update(sorted(reasons))
+        self.clean += not reasons
+        self.pairs += 1
         for run in pair:
             chain, probe = run['rows']
             if all(row['rejected'] not in ('clock', 'migration') for row in run['rows']):
-                times[run['index']%2].append((probe['ns']/TRIPS, chain['ns']/CHAIN))
-    fallback = []
-    for values in times:
-        if len(values) < 9:
-            fallback.append(None)
-            continue
-        ns, chains = zip(*values)
-        ratios = [p/c for p, c in values]
-        fallback.append(dict(samples=len(values), probe_ns=median(ns), chain_ns=median(chains),
-                             probe_over_chain=median(ratios), ratio_drift=qualify.drift(ratios),
-                             chain_drift=qualify.drift(chains)))
-    return dict(context=context, clean_pairs=clean, sufficient_pairs=clean >= MIN_PAIRS,
-                rejected_pairs=dict(rejected), observational_thread_time=fallback)
+                self.times[run['index']%2].append((probe['ns']/TRIPS, chain['ns']/CHAIN))
+
+    def summary(self):
+        if self.pairs != PAIRS:
+            raise ValueError('incomplete context')
+        fallback = []
+        for values in self.times:
+            if len(values) < 9:
+                fallback.append(None)
+                continue
+            ns, chains = zip(*values)
+            ratios = [p/c for p, c in values]
+            fallback.append(dict(samples=len(values), probe_ns=median(ns), chain_ns=median(chains),
+                                 probe_over_chain=median(ratios), ratio_drift=qualify.drift(ratios),
+                                 chain_drift=qualify.drift(chains)))
+        return dict(context=self.context, clean_pairs=self.clean, sufficient_pairs=self.clean >= MIN_PAIRS,
+                    rejected_pairs=dict(self.rejected), observational_thread_time=fallback)
 
 
 def collect(root, cpu, disabled=False, diagnostic=False, *, clock=None):
@@ -99,6 +125,7 @@ def collect(root, cpu, disabled=False, diagnostic=False, *, clock=None):
     expected = [probes.reference(c['kind'], c['spec'], TRIPS) for c in cases]
     manifest.update(target=target, environment=env, sibling=sibling, forced_fallback=disabled,
                     scenario='observational', pairs=PAIRS, minimum_pairs=MIN_PAIRS,
+                    schedule='striped-v1', context_rounds=schedule(len(cases)//2),
                     warmup=[CHAIN, 1_000_000], measured=[CHAIN, TRIPS],
                     initial_state=[0x1020304050607081+2*k for k in range(9)],
                     source_register=probes.SOURCE, page_fill=0xa5, page_size=4096,
@@ -108,23 +135,29 @@ def collect(root, cpu, disabled=False, diagnostic=False, *, clock=None):
                         region_size=probes.interactions.SIZE,
                         initial_region=qualify.trial.digest(probes.interactions.initial()))
     path = root/'manifest.json'
-    path.write_text(json.dumps(manifest, indent=2)+'\n')
+    frozen = (json.dumps(manifest, indent=2)+'\n').encode()
+    path.write_bytes(frozen)
     exe = root/'probes'
-    summaries = []
-    with (root/'runs.jsonl').open('x') as raw:
-        for context in range(len(cases)//2):
-            runs = []
-            for i in range(PAIRS):
+    contexts = [Context(c, env['model name'], target) for c in range(len(cases)//2)]
+    digest = sha256()
+    with (root/'runs.jsonl').open('xb') as raw:
+        for i, row in enumerate(manifest['context_rounds']):
+            for context in row:
+                pair = []
                 for index in order(context, i):
                     run = observe(exe, index, cases[index], expected[index], cpu, sibling, disabled)
-                    runs.append(run)
-                    raw.write(json.dumps(dict(run, context=context, repetition=i))+'\n')
+                    pair.append(run)
+                    line = (json.dumps(dict(run, context=context, repetition=i))+'\n').encode()
+                    raw.write(line)
+                    digest.update(line)
+                contexts[context].add(i, pair)
             raw.flush()
-            summaries.append(summarize(context, runs, env['model name'], target=target))
+    if path.read_bytes() != frozen:
+        raise ValueError('manifest changed during collection')
     if qualify.environment(cpu) != env or qualify.trial.digest(exe.read_bytes()) != manifest['hashes']['probes']:
         raise ValueError('environment or timed image changed during collection')
-    report = dict(observational_only=True, contexts=summaries,
-                  hashes={p.name: qualify.trial.digest(p.read_bytes()) for p in (path, root/'runs.jsonl')})
+    report = dict(observational_only=True, contexts=[c.summary() for c in contexts],
+                  hashes={path.name: qualify.trial.digest(frozen), 'runs.jsonl': digest.hexdigest()})
     (root/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
     return report
 
