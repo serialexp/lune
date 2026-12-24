@@ -133,6 +133,30 @@ class CheckTest(unittest.TestCase):
         self.assertIn("closures", fuzz_jit.SHAPES)
         self.assertNotEqual(fuzz_jit.generate("closures", 0), fuzz_jit.generate("closures", 1))
 
+    def test_long_shape_is_registered_and_varies(self):
+        self.assertIn("long", fuzz_jit.SHAPES)
+        self.assertNotEqual(fuzz_jit.generate("long", 0), fuzz_jit.generate("long", 1))
+
+    def test_long_shape_exhausts_default_budgets(self):
+        self.assertTrue(os.path.exists(MAHINA), f"no mahina at {MAHINA}: zig build first")
+        flags = [*fuzz_jit.R.TIERS["jit"], "--dump-aborts", "--jit-stats"]
+        too_long = 0
+        no_snapshot = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "program.lua")
+            for seed in range(20):
+                with open(path, "w") as fh:
+                    fh.write(fuzz_jit.generate("long", seed))
+                rc, _, stderr = fuzz_jit.run_program(MAHINA, flags, path, 120)
+                self.assertEqual(0, rc)
+                text = stderr.decode(errors="replace")
+                if "too_long" in text:
+                    too_long += 1
+                if "no_snapshot=" in text:
+                    no_snapshot += 1
+        self.assertGreater(too_long, 0)
+        self.assertGreater(no_snapshot, 0)
+
     def test_variants_include_small_recorder_limits(self):
         v1 = fuzz_jit.variants("general", 17)
         v2 = fuzz_jit.variants("general", 17)

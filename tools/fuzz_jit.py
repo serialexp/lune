@@ -1005,6 +1005,117 @@ class Closures(Program):
         self.add("print(total, c1(0), f1(0), same_rc())")
 
 
+class Long(Program):
+    """Long loop bodies that stress default snapshot and record budgets.
+
+    Bodies vary live local fanout, chain length, branches, metamethods,
+    `<close>` bindings, and sunk table stores while keeping total iterations
+    small so seeds hit default `SnapshotLimit` (`max_slots` / `max_records`)
+    and `maxrecord` (`too_long`) with bounded run time.
+    """
+
+    def build(self):
+        self.add(
+            "local rec = { c = 0, n = 0, x = 1, y = 2.5, f1 = 0, f2 = 0, f3 = 0, "
+            "f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0, f11 = 0, f12 = 0 }"
+        )
+        self.add("local arr = {} for i = 1, 64 do arr[i] = i end")
+        # Keep __add pure on `cfg` when chosen so loop-invariant hoisting can
+        # collapse hoisted snapshots and leave post-limit exits snapshotless.
+        pure_add = self.chance(.75)
+        add_body = "return 10" if pure_add else "return t.v + n"
+        self.add(
+            "local cfg = setmetatable({ v = 3, hits = 0 }, { "
+            f"__add = function(t, n) {add_body} end, "
+            "__index = function(t, k) return (type(k) == 'number' and k or 1) * 2 end, "
+            "__lt = function(a, b) rec.x = rec.x + 1 return rec.n < 75 end, "
+            "__close = function(t) end })"
+        )
+        self.add("local cfgb = setmetatable({ v = 1, hits = 0 }, getmetatable(cfg))")
+        if self.chance(.5):
+            self.add("local function hstep(a, b) if a % 7 == 0 then return b + 2 end return b + 1 end")
+            has_helper = True
+        else:
+            has_helper = False
+
+        # Warm helper loop ensures the program enters traces cleanly even when
+        # the primary body hits `too_long` (`maxrecord = 2000`).
+        self.add("local function warm_up(n) local s = 0 for k = 1, n do s = (s + arr[k % 64 + 1]) % 100003 end return s end")
+        self.add("local warm = warm_up(120)")
+
+        regime = self.r.choice(["slots", "slots", "slots_close", "too_long", "medium"])
+        if regime in ("slots", "slots_close"):
+            n_live = self.r.randrange(205, 232)
+            chain_len = self.r.randrange(295, 410)
+        elif regime == "too_long":
+            n_live = self.r.randrange(24, 65)
+            chain_len = self.r.randrange(2050, 2400)
+        else:
+            n_live = self.r.randrange(60, 140)
+            chain_len = self.r.randrange(100, 240)
+
+        rounds = self.r.choice([140, 180, 220])
+        inner = self.r.choice([2, 3, 4])
+        n_sunk = self.r.randrange(9, 13)
+        use_lt = regime == "slots_close" or self.chance(.4)
+        use_close = regime == "slots_close" or self.chance(.25)
+        use_while = self.chance(.15)
+        bump_n = self.chance(.5)
+        mod_d = self.r.choice([3, 5, 7])
+        thresh = self.r.choice([600, 1000, 1500])
+
+        with self.block("local function run(cfg, cfgb, rec)"):
+            self.add("local cnt = 0")
+            with self.block(f"for r = 1, {rounds} do"):
+                with self.block(f"if r < {thresh} then"):
+                    loop_head = f"local j = 0 while j < {inner} do j = j + 1" if use_while else f"for j = 1, {inner} do"
+                    with self.block(loop_head):
+                        if pure_add or self.chance(.7):
+                            self.add("local x0 = cfg + 1")
+                        else:
+                            self.add("local x0 = arr[1] + 1")
+                        for k in range(1, n_live):
+                            step_k = "1" if pure_add else self.r.choice(["1", "1", "2"])
+                            self.add(f"local x{k} = x{k - 1} + {step_k}")
+                        self.add("local y = x0")
+                        step_kind = self.r.choice(["inc", "inc", "mixed", "guarded"])
+                        for m in range(chain_len):
+                            if step_kind == "inc":
+                                self.add("y = y + 1")
+                            elif step_kind == "guarded" and m % 12 == 0:
+                                self.add(f"if y % {self.r.choice([2, 3, 5])} == 0 then y = y + 2 else y = y + 1 end")
+                            elif step_kind == "mixed" and m % 17 == 0 and has_helper:
+                                self.add("y = hstep(y, y)")
+                            else:
+                                self.add(f"y = y + {self.r.choice(['1', '1', '2'])}")
+                        self.add("if j < 0 then")
+                        self.add("  cnt = cnt + y")
+                        for base in range(0, n_live, 30):
+                            chunk = " + ".join(f"x{k}" for k in range(base, min(base + 30, n_live)))
+                            self.add(f"  cnt = cnt + {chunk}")
+                        self.add("end")
+                        if use_close:
+                            self.add("do local c <close> = cfg end")
+                        self.add(f"local rem = (rec.n + j) % {mod_d}")
+                        if use_lt:
+                            self.add("if rem < 10 and cfg < cfgb then cnt = cnt + 1 end")
+                        else:
+                            self.add("if rem < 10 and rec.n < 75 then cnt = cnt + 1 end")
+                        if bump_n:
+                            self.add("rec.n = rec.n + 1")
+                        self.add("local c0 = rec.c + 1 + (rem - rem)")
+                        for s_idx in range(1, n_sunk + 1):
+                            self.add(f"local v{s_idx} = c0 + {s_idx}")
+                        self.add("rec.c = v1")
+                        for s_idx in range(1, n_sunk + 1):
+                            self.add(f"rec.f{s_idx} = v{s_idx}")
+            self.add(
+                "return rec.c, rec.f1, rec.f2, rec.f3, rec.f4, rec.f5, rec.f6, "
+                "rec.f7, rec.f8, rec.f9, rec.f10, rec.f11, rec.f12, cnt"
+            )
+        self.add("print(run(cfg, cfgb, rec), warm, cfg.hits, cfgb.hits)")
+
+
 SHAPES = {
     "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
     "frames": lambda rng: General(rng, "peeeoooo"),
@@ -1012,6 +1123,7 @@ SHAPES = {
     "multret": Multret,
     "memory": Memory,
     "closures": Closures,
+    "long": Long,
 }
 
 
