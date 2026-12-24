@@ -285,3 +285,7 @@ cost-distance output root="../codec-trial-runs/isolated-distance-v1":
 cost-crossed prefix root="../codec-trial-runs/isolated-crossed-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py --crossed {{quote(root)}}/crossed-v1 {{quote(prefix)}}-grid.json
     /usr/bin/python3 -B aot/cost/reader_results.py --interventions {{quote(root)}}/interventions-v1 {{quote(prefix)}}-controls.json
+
+# Regenerate the frozen predictions and score all pairs of full-loop replicas.
+cost-roundtrip output root="../codec-trial-runs":
+    /usr/bin/python3 -B aot/cost/roundtrip_results.py {{quote(root)}} {{quote(output)}}

@@ -35,6 +35,19 @@ The [instruction-count plus overlap baseline](README.md#measured-ryzen-profile-v
 had 90.41% median absolute percentage error across 256 public training arms.
 Do not reuse its fitted overlap coefficient as a forwarding penalty.
 
+**Whole-loop check.** [16 public replicas](README.md#full-round-trip-transfer-v1)
+measured **33.01 → 8.00 → 6.00–6.31 cycles** for 26 → 29 → 32–34 body
+instructions including the same ten caller instructions. A frozen maximum
+of packed-reader, checksum and delivery proxies picked 65 of 66 resolved
+pairs correctly, abstained on the other and on all 54 ties. Fewer instructions
+picked the wrong side of all 65 cross-group decisions. The packed path alone
+missed the 29→32–34 separation. Keep the carried checksum in the graph.
+
+This is known-case diagnostic evidence only. Ten overlapping cases all cost
+~2 cycles more than the proxy. No additive penalty follows. The model does
+not pick a winner inside the fast group; the measured register-mask variant
+beat the cleanup variant at equal count. No runtime selection or pruning.
+
 ## Store-to-load forwarding
 
 **Measured.** Changing the geometry changes the result even when a load is
@@ -241,7 +254,7 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
   `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
   `just cost-consumers`, `just cost-depth`, `just cost-vector-depth`,
   `just cost-composition`, `just cost-slots`, `just cost-interior`,
-  `just cost-spacing`, `just cost-endpoints` and `just cost-distance` each
+  `just cost-spacing`, `just cost-endpoints`, `just cost-distance` and `just cost-roundtrip` each
   take a fresh output path. `just cost-crossed` takes a fresh prefix for two reports.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.

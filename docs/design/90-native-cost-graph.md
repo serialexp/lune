@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — isolated Ryzen P0 qualified; public P1 homogeneous-loop constraints and null A fitted; 15 mixed P2a graphs with measured subloop proxies; C8a and predictive model pending
+Status: partial — isolated Ryzen P0 qualified; public P1 homogeneous-loop constraints and null A fitted; 16 complete round-trip proxy estimates measured; C8a and finite-window prediction pending
 Owner: Bart + agents
 Last updated: 2026-12-24
 
@@ -26,12 +26,13 @@ Last updated: 2026-12-24
 - [x] **P0/P1 — Manual C8a workflow.** [Gate public observations](../../aot/cost/runner.py) on same-run controls on the pinned `pt-amd` pool.
 - [x] **P2a — Mixed round-trip dependencies.** [Trace 15 linked bounds-v1 loops](../../aot/cost/README.md#mixed-smallarray-dependency-graphs-v1) including the timed caller, byte producers and carried state.
 - [x] **P1/P2a — Mixed path observations.** [Bind three checksum subloops and adjacent overlap controls](../../aot/cost/README.md#mixed-path-observations-v1) without treating probe throughput as lag.
+- [x] **P2a — Known whole-loop diagnostic.** [Freeze path proxies and measure all 120 pairs](../../aot/cost/README.md#full-round-trip-transfer-v1) across the bounds and synthesis round trips. Not a scheduling or validation gate.
 
 ### Outstanding
 
 - [ ] **P0 — Qualify the C8a clock.** Require stable target-specific controls before calibration. Verify guest PMU access on the first C8a run; keep the desktop quiet-sibling gate separate.
 - [ ] **P1 — Measure instruction forms.** Extend source audit and coverage for missing operand paths, front-end delivery, shared resources, queues and replay. Keep unsupported cases explicit.
-- [ ] **P2a — Bound fixed traces.** Extend graph coverage beyond bounds-v1 round trips, bind costs and build the independent bound checker. Freeze and test predictions before selecting new candidates.
+- [ ] **P2a — Bound fixed traces.** Extend graph coverage to the other eight corpus entries, bind costs and build the independent bound checker. Freeze and test predictions before selecting new candidates.
 - [ ] **P2b — Conditional scheduling.** Only build the modulo solver if checked feasible schedules leave a material gap.
 - [ ] **P3 — Select alternatives.** Search legal covers and register-feasible orders lazily; schedule only surviving small kernels.
 - [ ] **P4 — Test transfer.** Validate on held-out shapes and an unrelated workload; measure the cost of gathering each speculative fact.

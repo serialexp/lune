@@ -43,11 +43,17 @@ PINS = {
 
 
 def replay(root, image=readers):
-    summary = json.loads(evidence.checked(root/'summary.json', PINS[image]))
+    return replay_image(root, image, PINS[image])
+
+
+def replay_image(root, image, pin, environment=None):
+    summary = json.loads(evidence.checked(root/'summary.json', pin))
     m = json.loads(evidence.checked(root/'manifest.json', summary['manifest']))
     clock = json.loads(evidence.checked(root/'clock.json', m['hashes']['clock.json']))
     evidence.controls(clock)
     evidence.check_reservation(m.get('reservation'))
+    if environment is not None and environment != m['environment']:
+        raise ValueError('incompatible prediction host')
     entries = list(image.cases())
     expected = [sha256(image.reference(c, timed.TRIPS)).hexdigest() for c in entries]
     if (m['image'] != image.NAME or m['scenario'] != 'isolated-smt-idle' or

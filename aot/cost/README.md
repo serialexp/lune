@@ -1169,3 +1169,77 @@ linked public SmallArray callers have VPTEST→ZF→JNE, not the NOP consumer;
 see [graph assertions](test_dependencies.py). Do not add a slot correction,
 prune by this signal, or pursue finer NOP sweeps for these callers. Keep
 actual consumers in the graph and measure close candidates end to end.
+
+## Full round-trip transfer v1
+
+`just cost-roundtrip <fresh-file.json>` regenerates the frozen estimates and
+replays `../codec-trial-runs/isolated-roundtrip-v1` against the original public
+listings and calibration evidence. No participant executable or holdout is run.
+This is a **diagnostic transfer test on known examples**, not the finite-window
+predictor, a bound, or the §7 validation gate.
+
+**Before timing.** [Freeze](roundtrip_model.py) the 15 bounds-v1 success
+graphs and the synthesis graph's estimates, 120 unordered pairs, one-cycle
+abstention margin, environment and inputs. The prediction JSON SHA-256 was
+`6879acc53bf4c6743dcdbcd6841c669bebc73bb4db04ed0b7d27aafd2288d199`.
+The manifest also pins the model source. No final kernel times used for fitting.
+Historical rankings were known. The other eight corpus IDs lack these operand
+contracts; report them separately, not as ties.
+
+- Delivery proxy: total linked retired instructions including ten caller
+  instructions divided by the highest observed public training IPC (7.094).
+  This is neither a dispatch width nor a physical bound.
+- Checksum proxy: match the carried path to the [mixed probes](#mixed-path-observations-v1).
+  The synthesis conditional variant changes destination register and interleaves
+  independent work. Check its carried slice explicitly.
+- Packed proxy: require the wider overlapping load to reach the vector test
+  and flag consumer. Use the separated packed reader median for the first
+  width, once. The 32+16 and 32+32 cases extrapolate from 32+8. Register
+  reconstruction uses the disjoint 8+32 control, not an exact implementation.
+- Combined estimate: maximum of these three proxies, not their sum. Compare
+  removing either measured path and the prior fitted count/overlap null A
+  (wire overlaps only). None of these is the checked resource-floor null B.
+
+**Measurement.** [Generated replicas](roundtrip.py) use the bounds grammar
+and an independently transcribed 34-op comparator. Check every linked success
+instruction, operand, length, constant, branch target and caller/body offsets
+8/0 modulo 64 against the pinned paths, allowing relocation and local failure
+traps. This is a fresh instrumented image, not the judge ELF. Each candidate
+has one address across pairings. The timed batch includes fixed setup once,
+then 1,000,001 descending calls with aligned wire, values, output and checksum,
+including the real materialization and comparison. Validate the entire page
+and checksum via a closed-form oracle, plus short checks at 1, 2 and 17 trips.
+No allocation in the native loop. Preview with `python3 -B aot/cost/roundtrip.py
+<fresh-directory>`; reservation requires approval. Keep the acquisition and
+model sources frozen. CPUs released after 215.807 s, no clock rejections,
+2,880/2,880 clean pairs (24 per comparison). Summary SHA-256
+`ec248713a898112956e1b6d6cb5858f12d44d2492e7986995270e42b0f940f8a`.
+
+**Results.** Core cycles per complete round trip. Each ID contributes the
+median of its 15 arm medians. Ranges span IDs, not confidence intervals.
+
+| Body instructions | IDs | Combined | Measured | Median absolute % error |
+|---|---:|---:|---:|---:|
+| 26 | 10 | 31.008 | 33.009–33.010 | 6.06 |
+| 29 | 1 | 8.003 | 8.004 | 0.014 |
+| 32 | 2 | 5.921 | 6.077–6.105 | 2.80 |
+| 33 | 2 | 6.062 | 6.003–6.305 | 2.41 |
+| 34 | 1 | 6.203 | 6.003 | 3.32 |
+
+| Diagnostic | Median APE | Correct / wrong / abstain on 66 resolved | Called on 54 ties |
+|---|---:|---:|---:|
+| Fewer instructions (equal counts abstain) | — | 0 / 65 / 1 | 8 |
+| Null A | 36.34% | 60 / 5 / 1 | 0 |
+| Carry + delivery | 66.66% | 60 / 0 / 6 | 25 |
+| Packed + delivery | 6.06% | 60 / 0 / 6 | 0 |
+| Combined | 6.06% | 65 / 0 / 1 | 0 |
+
+Ten near-identical slow cases dominate pooled error. The checksum term fixes
+the 29-op estimate (31.32% error without it) and resolves its five comparisons
+against 32–34. All 45 pairs within 26 tied. The only missed decision was
+`early-clean-direct` vs `register` (both 33), median ratio 1.0473, paired
+95% interval [1.0333, 1.0671]. `early` and `early-direct` share one archived
+binary; retain both identities but do not count pairings as independent tests.
+The ~2-cycle residual on 26 is unexplained. Do not fit an extra constant or
+claim that calls alone caused it. Replay [scores](roundtrip_results.py) matched
+SHA-256 `9b2223400bc55079c7a0f6be6b7ba0fb7fa15c35cecab7608f0054790e6881b8`.
