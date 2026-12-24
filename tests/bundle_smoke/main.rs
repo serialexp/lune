@@ -5,12 +5,12 @@
 //! enough to tier up, a host-function round trip, strings, a table, a GC, and
 //! teardown. Prints `bundle-smoke ok` and exits 0 only if every check holds.
 
-use mahina::{Value, Vm};
+use mahina::{FnKind, Value, Vm};
 
 fn main() {
     let vm = Vm::new().expect("mh_vm_new");
 
-    vm.register_fn("host_add", |_vm, args| {
+    vm.register_fn("host_add", FnKind::Pure, |_vm, args| {
         let a = args[0].as_int().map_err(|e| format!("{e:?}"))?;
         let b = args[1].as_int().map_err(|e| format!("{e:?}"))?;
         Ok(vec![Value::Int(a + b)])
