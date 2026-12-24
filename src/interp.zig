@@ -181,6 +181,17 @@ pub const Error = error{
 /// handed to one frame stays valid while a nested call runs above it. 64Ki
 /// `Value` slots = 1 MiB.
 pub const stack_slots: usize = regwindow.stack_slots;
+/// Doc 76 §6.5 (D10): register slots reserved exclusively for error unwinding
+/// and `xpcall` message handlers so they have room even when normal execution
+/// filled `stack_slots`. Kept a multiple of 64 to match `gc_keep`/`tagMask`.
+pub const error_stack_slack: usize = 512;
+pub const total_stack_slots: usize = stack_slots + error_stack_slack;
+/// Doc 76 §6.5: register cap while running error `__close` and `xpcall`
+/// handlers (`total_stack_slots - 1`). Reserving the last slot ensures every
+/// frame (normal or slack) keeps `slot + 1 <= total_stack_slots`, so
+/// `closeUnwound` can always seat the single error value without overflowing
+/// the slab.
+pub const error_reg_limit: usize = total_stack_slots - 1;
 
 /// Maximum call depth for the tier-0 interpreter. `exec` runs on an explicit
 /// `Vm.frames` call-stack array of this fixed size (no host-stack recursion per
@@ -188,6 +199,10 @@ pub const stack_slots: usize = regwindow.stack_slots;
 /// `StackOverflow` — `pushFrame` is the single guard. Tier-0 is the correctness
 /// oracle, not the deep-recursion tier.
 pub const max_call_depth: u32 = 200;
+/// Doc 76 §6.5 (D9): Lua frame depth slack granted only while unwinding an
+/// error (`__close` handlers) or running an `xpcall` message handler.
+pub const error_depth_slack: u32 = 20;
+pub const max_error_call_depth: u32 = max_call_depth + error_depth_slack;
 
 /// Maximum nesting of native→VM reentry (`callValue`). Each level is a native
 /// (e.g. `pcall`/`table.sort`/`gsub`) that calls back into the dispatch loop on
@@ -447,11 +462,10 @@ pub const builtin_global_names = blk: {
 
 /// Result of running one frame: the `count` return values live at
 /// `regs[reg .. reg + count]` of that frame's window (i.e. `stack[base + reg]`).
-/// Packed into one word so `opRet` publishes it with a single 4-byte store:
-/// as two `u16` fields it was written half by half and then read back whole
-/// by the boundary (`callValue`'s `st.step` switch), a load that cannot be
-/// store-forwarded — the single biggest stall of an embedder call.
-pub const FrameResult = packed struct(u32) { reg: u16, count: u16 };
+/// Packed into one 64-bit word so `opRet` publishes it with a single 8-byte
+/// store (zero store-forwarding stall) while allowing result counts up to
+/// `total_stack_slots`.
+pub const FrameResult = packed struct(u64) { reg: u32, count: u32 };
 
 /// Doc 21 Phase A: the top-level result span published at a genuine finish.
 /// `stack_top` is the (possibly B-6-raised) value the description is valid
@@ -466,7 +480,9 @@ pub const OpenUpvalue = struct { index: usize, cell: *function.Upvalue };
 
 // Doc 61 §6: word-level helpers over the collector's keep-set (`Vm.gc_keep`).
 comptime {
-    std.debug.assert(stack_slots % 64 == 0);
+    std.debug.assert(stack_slots < error_reg_limit);
+    std.debug.assert(error_reg_limit < total_stack_slots);
+    std.debug.assert(total_stack_slots % 64 == 0);
 }
 
 /// The low `n` bits of a word (all of it for `n >= 64`).
@@ -620,9 +636,12 @@ pub const CallFrame = struct {
     /// `close`'s cursor (`closeStep`).
     ret_dest: u16 = 0,
     /// How many results the parent wants (the call instruction's `c`). Unused for
-    /// the bottom frame. In a `.finish_op` frame, the span of a `return f()`
-    /// its `ret_close` keeps (`closeStep`).
+    /// the bottom frame (`all_results = 65535`).
     ret_count: u16 = 0,
+    /// In a `.finish_op` frame, the span of a `return f()` its `ret_close`
+    /// keeps (`closeStep`), widened to `u32` so returns past 65,535 inside error
+    /// slack do not wrap. Fills the 4-byte alignment gap before `varargs_base`.
+    close_span: u32 = 0,
     /// Varargs cursor: absolute stack index of this frame's first `...` value.
     /// The extra arguments (beyond `proto.num_params`) are left in the *caller's*
     /// window by the `.call` layout and never relocated — the shared `stack` is a
@@ -1129,7 +1148,7 @@ pub const Vm = struct {
     /// and an 8-byte payload (scale-8) with no 16-byte index scaling and no
     /// 16-byte arithmetic-temporary spill. Both fixed-size and never reallocated
     /// (see `stack_slots`), so frame windows stay valid across nested calls.
-    /// `tags.len == payloads.len == stack_slots` always. Doc 73 §5.1: these
+    /// `tags.len == payloads.len == total_stack_slots` always. Doc 73 §5.1: these
     /// and the other `coroutine.SavedContext` fields describe whichever stack
     /// is running (`main_stack` or a coroutine's).
     tags: []u8,
@@ -1158,8 +1177,14 @@ pub const Vm = struct {
     /// the host keeps what it returns alive until it returns.
     host_out: []Value = &.{},
     host_out_top: usize = 0,
-    /// Current call depth (number of active frames; guarded by `max_call_depth`).
+    /// Current call depth (number of active frames; guarded by `depth_limit`).
     depth: u32 = 0,
+    /// Per-stack frame depth cap (`max_call_depth`, raised to
+    /// `max_error_call_depth` inside `enterErrorLimits`).
+    depth_limit: u32 = max_call_depth,
+    /// Per-stack register slot cap (`stack_slots`, raised to `error_reg_limit`
+    /// inside `enterErrorLimits`).
+    reg_limit: usize = stack_slots,
     /// High-water mark of live register slots across all active frames:
     /// `stack[0 .. stack_top]` is exactly the live window the collector scans.
     /// Raised atomically with each `pushFrame` and recomputed on every pop, so it
@@ -1187,7 +1212,7 @@ pub const Vm = struct {
     /// Behind a pointer (doc 73 P0): each coroutine owns its own array and a
     /// switch repoints this, so the array's address is stable but not fixed
     /// relative to `Vm` (native code and `hostcall_x64.S` load it).
-    frames: *[max_call_depth]CallFrame,
+    frames: *[max_error_call_depth]CallFrame,
     /// Next transient activation identity. Monotonic for this VM run; exhaustion
     /// is checked at frame push so a wrapped/duplicate identity is never exposed.
     next_call_seq: u64 = 0,
@@ -1920,7 +1945,7 @@ pub const Vm = struct {
     pub fn initBare(gpa: std.mem.Allocator) std.mem.Allocator.Error!Vm {
         const main_stack = try coroutine.Stack.init(gpa);
         errdefer main_stack.deinit(gpa);
-        const gc_keep = try gpa.alloc(u64, stack_slots / 64);
+        const gc_keep = try gpa.alloc(u64, total_stack_slots / 64);
         errdefer gpa.free(gc_keep);
         // Stable-address heap (see the `heap` field doc): native pages bake
         // pointers to its collection counters, so it cannot live inside the
@@ -2065,17 +2090,23 @@ pub const Vm = struct {
         self.payloads[i] = v.payload.bits;
     }
 
-    /// Total register slots the stack can hold. Used by the structural bounds
-    /// checks (`base + nreg > capacity` → StackOverflow).
+    /// Active register-slot capacity of the running stack (normal `stack_slots`,
+    /// or `error_reg_limit` inside `enterErrorLimits`).
     pub inline fn regCapacity(self: *const Vm) usize {
-        return self.payloads.len;
+        return self.reg_limit;
+    }
+
+    /// Active call-depth capacity of the running stack (normal `max_call_depth`,
+    /// or `max_error_call_depth` inside `enterErrorLimits`).
+    pub inline fn depthLimit(self: *const Vm) u32 {
+        return self.depth_limit;
     }
 
     /// Doc 89 §6.12: the room `guard_room` checks for a trace entered on a
-    /// frame based at `base` — frames left below `max_call_depth` and slots
-    /// left above `base`.
+    /// frame based at `base` — stays capped at `max_call_depth` / `stack_slots`
+    /// so traces decline to tier 0 inside error slack (doc 76 §6.5).
     pub fn roomAt(self: *const Vm, base: usize) irinterp.ExecCtx.Room {
-        return .{ .depth_left = max_call_depth -| self.depth, .slots_left = self.regCapacity() -| base };
+        return .{ .depth_left = max_call_depth -| self.depth, .slots_left = stack_slots -| base };
     }
 
     /// Nil-fill `count` registers starting at absolute index `from` — set the tag
@@ -2122,7 +2153,7 @@ pub const Vm = struct {
         if (ct.inputs.len == 0) return narrow;
         var count: usize = ct.entryWindow();
         for (ct.inputs) |seed| count = @max(count, @as(usize, seed.slot) + 1);
-        if (base + count > self.regCapacity()) return null;
+        if (base + count > stack_slots) return null;
         for (ct.inputs) |seed| {
             // Doc 43 P5: an `upvalue_cell` seed resolves `&cell.loc.closed` (a
             // `*Value`) — writer paths stash it raw (tagged `.int`, the
@@ -2525,7 +2556,7 @@ pub const Vm = struct {
         ctx.vm = self;
         ctx.closure = closure;
         ctx.base = base;
-        ctx.reg_capacity = self.regCapacity();
+        ctx.reg_capacity = stack_slots;
         ctx.proto = proto;
         ctx.call_seq = self.frames[self.depth - 1].call_seq;
         ctx.globals = self.trace.rec_globals_header;
@@ -3831,7 +3862,7 @@ pub const Vm = struct {
     /// `pushFrame` plus an explicit varargs cursor (`.call` computes it for vararg
     /// callees; everyone else uses the zero defaults via `pushFrame`).
     pub fn pushFrameVararg(self: *Vm, closure: *const Closure, base: usize, ret_dest: u16, ret_count: u16, varargs_base: usize, varargs_count: usize) Error!void {
-        if (self.depth >= max_call_depth) return Error.StackOverflow;
+        if (self.depth >= self.depthLimit()) return Error.StackOverflow;
         // Doc 21: a frame push implies the cut is already invalid — every
         // execution path reaching here started at a cold boundary that nulled
         // it (`beginTopLevelEpoch` for run/start, `callValue` entry for host
@@ -3871,7 +3902,7 @@ pub const Vm = struct {
     /// is `closure`'s image at generation `code_gen`.
     inline fn pushFrameImage(self: *Vm, closure: *const Closure, nreg: usize, base: usize, ret_dest: u16, ret_count: u16, varargs_base: usize, varargs_count: usize, code: []const Instr, code_gen: u64) void {
         std.debug.assert(self.final_cut == null);
-        std.debug.assert(self.depth < max_call_depth);
+        std.debug.assert(self.depth < self.depthLimit());
         std.debug.assert(base + nreg <= self.regCapacity());
         const call_seq = self.next_call_seq;
         if (call_seq == std.math.maxInt(u64)) @panic("VM call_seq space exhausted");
@@ -3921,7 +3952,7 @@ pub const Vm = struct {
     /// `stack_top` are never seen unrooted by the collector.
     inline fn bindAndPushClosure(self: *Vm, cl: *const Closure, args: []const Value) Error!usize {
         const cp = cl.proto;
-        if (self.depth >= max_call_depth) return Error.StackOverflow;
+        if (self.depth >= self.depthLimit()) return Error.StackOverflow;
         if (!cp.is_vararg or args.len <= cp.num_params) {
             // No surplus varargs ⇒ the separate arg region below the
             // window is redundant: bind params straight into the callee
@@ -4581,6 +4612,33 @@ pub const Vm = struct {
         return null;
     }
 
+    /// Saved `depth_limit` and `reg_limit` bracketed by `enterErrorLimits` /
+    /// `restore` during error `__close` unwinding and `xpcall` error handlers.
+    const ErrorLimits = struct {
+        prev_depth_limit: u32,
+        prev_reg_limit: usize,
+
+        fn restore(self: ErrorLimits, vm: *Vm) void {
+            vm.depth_limit = self.prev_depth_limit;
+            vm.reg_limit = self.prev_reg_limit;
+        }
+    };
+
+    /// Doc 76 §6.5 (D9/D10): grant depth and register slack on the current
+    /// stack for error `__close` handlers and `xpcall` message handlers,
+    /// restored on every exit edge via `defer limits.restore(self)`. Caps at
+    /// `error_reg_limit` (`total_stack_slots - 1`) so every frame leaves at
+    /// least one slot inside `total_stack_slots` for `closeUnwound`'s error.
+    fn enterErrorLimits(self: *Vm) ErrorLimits {
+        const prev: ErrorLimits = .{
+            .prev_depth_limit = self.depth_limit,
+            .prev_reg_limit = self.reg_limit,
+        };
+        self.depth_limit = max_error_call_depth;
+        self.reg_limit = error_reg_limit;
+        return prev;
+    }
+
     /// Doc 76 §6.3: before a catcher discards frames `[lo, depth)`, close
     /// their to-be-closed variables, top frame first, passing `err`. `keep`
     /// are values the catcher holds off the stack (an `xpcall` handler's
@@ -4592,6 +4650,8 @@ pub const Vm = struct {
     fn closeUnwound(self: *Vm, lo: u32, err: Value, keep: []Value, at_fault: bool) Error!?Value {
         const top = self.depth;
         if (!holdsTbc(self.frames[lo..top])) return null;
+        const err_limits = self.enterErrorLimits();
+        defer err_limits.restore(self);
         const slot = self.stack_top;
         if (slot + 1 + keep.len > self.regCapacity()) return Error.StackOverflow;
         self.regSet(slot, err);
@@ -4675,6 +4735,8 @@ pub const Vm = struct {
             out[0] = Value.boolean(false);
             var n: usize = 1;
             if (handler) |h| {
+                const err_limits = self.enterErrorLimits();
+                defer err_limits.restore(self);
                 // `callValue` lays the handler's window above the faulting
                 // registers and marks the top faulting frame in flight for
                 // its run (doc 61 §4.4).
@@ -4950,12 +5012,16 @@ pub const Vm = struct {
     /// multiple-result pair pending, as a host leaves the VM after an error
     /// it has handled. The VM can run again.
     pub fn abandonRun(self: *Vm) void {
+        std.debug.assert(self.depth_limit == max_call_depth and self.reg_limit == stack_slots);
         self.pending_error = null;
         self.reg_top_pending = false;
         self.unwindTo(0, 0);
     }
 
     pub fn unwindTo(self: *Vm, entry_depth: u32, entry_top: usize) void {
+        if (entry_depth == 0 and entry_top == 0) {
+            std.debug.assert(self.depth_limit == max_call_depth and self.reg_limit == stack_slots);
+        }
         self.closeUpvaluesFrom(entry_top);
         self.dropRegionActivationsFromDepth(entry_depth);
         self.depth = entry_depth;
@@ -5499,6 +5565,8 @@ pub const Vm = struct {
         const out = self.scratchOut(dst, self.regCapacity());
         var n: usize = 1;
         if (kind == .xpcall) {
+            const err_limits = self.enterErrorLimits();
+            defer err_limits.restore(self);
             // Lua runs the message handler before the stack unwinds, as a
             // call on top of the faulting frames, so `debug.traceback` in it
             // sees where the error happened. `callValue` marks the faulting
@@ -5593,7 +5661,7 @@ pub const Vm = struct {
     fn writeAcross(to: *const coroutine.SavedContext, dst: usize, want: u16, head: ?Value, vals: anytype) Error!usize {
         const h: usize = @intFromBool(head != null);
         const count: usize = if (want == bytecode.all_results) h + vals.n else want;
-        if (dst + count > to.tags.len) return Error.StackOverflow;
+        if (dst + count > to.reg_limit) return Error.StackOverflow;
         var k: usize = 0;
         while (k < count) : (k += 1) {
             const v = if (k < h) head.? else if (k - h < vals.n) vals.get(k - h) else Value.nil();
@@ -5632,7 +5700,7 @@ pub const Vm = struct {
         const native = co.body.heapType() == .native;
         const lead: usize = @intFromBool(native);
         const cl = if (native) try self.heap.newClosure(try self.nativeBodyProto(), 0) else Closure.fromHeader(co.body.asHeap());
-        if (lead + args.n + cl.proto.num_registers > stack_slots) return Error.StackOverflow;
+        if (lead + args.n + cl.proto.num_registers > co.saved.reg_limit) return Error.StackOverflow;
         // Staged in the coroutine's own scratch, idle until it runs; no
         // safepoint comes before the push roots them.
         const staged = co.saved.boundary_scratch[0 .. lead + args.n];
@@ -8100,6 +8168,7 @@ pub const Vm = struct {
                 .protect = protect,
             };
             if (finishes) {
+                self.frames[self.depth - 1].close_span = f.ret_count;
                 if (ts.glue) |g| self.glueMetaCall(g, cp);
                 caller.in_flight = true;
             }
@@ -10644,7 +10713,7 @@ pub const Vm = struct {
     /// matches at the top frame, whose proto is `proto`. `blackout`: see
     /// `TraceState.findGlue`; only a run path passes it.
     inline fn findGlueHere(self: *Vm, proto: *const Proto, post_pc: u32, match: trace.GlueMatch, blackout: bool) trace.GlueLookup {
-        const live = trace.LiveCall.fromFrames(self.frames[0..self.depth], proto.num_registers, self.frameWindow(0, self.regCapacity()));
+        const live = trace.LiveCall.fromFrames(self.frames[0..self.depth], proto.num_registers, self.frameWindow(0, stack_slots));
         return self.trace.findGlue(proto, post_pc, &live, match, blackout);
     }
 
@@ -10713,7 +10782,7 @@ pub const Vm = struct {
             .frame_ctl_ok = collected.frame_ctl_ok,
             .open_upvals = collected.open_upvals,
             .exit_src = exit_src,
-            .slab = self.frameWindow(0, self.regCapacity()),
+            .slab = self.frameWindow(0, stack_slots),
             .match = match,
         });
     }
@@ -11476,7 +11545,7 @@ pub const Vm = struct {
             return false;
         }
         const slot_bound: usize = gm.entrySlotBound(gct.code.anchor.proto.num_registers);
-        if (ancestor.base + slot_bound > self.regCapacity()) {
+        if (ancestor.base + slot_bound > stack_slots) {
             gd.capacity +|= 1;
             return false;
         }
@@ -14069,7 +14138,7 @@ pub const Vm = struct {
                 _ = payloads;
                 // `return f()`: the values wait in the multret span, which
                 // `closeStep` keeps covered and pending again for `ret`.
-                const span: u16 = if (instr.b == bytecode.all_results) blk: {
+                const span: u32 = if (instr.b == bytecode.all_results) blk: {
                     vm.reg_top_pending = false;
                     break :blk @intCast(vm.reg_top - (st.base + instr.a));
                 } else 0;
@@ -14095,7 +14164,7 @@ pub const Vm = struct {
     /// they may reach past the window, so `stack_top` covers them while the
     /// closes run, and they are pending again for the `ret`. An error
     /// leaves `stack_top` raised for the catcher, as a fault does.
-    inline fn closeStep(comptime mode: ExecMode, st: *ExecState, vm: *Vm, ins: *const Instr, cursor: u16, span: u16) HandlerResult {
+    inline fn closeStep(comptime mode: ExecMode, st: *ExecState, vm: *Vm, ins: *const Instr, cursor: u16, span: u32) HandlerResult {
         const self = vm;
         const p = st.frame.pc;
         const proto = st.proto;
@@ -14208,7 +14277,7 @@ pub const Vm = struct {
         // A fixed span always fits, so this is the window end.
         const callee_base = @max(base + st.proto.num_registers, base + a + 1 + nargs);
         const depth = self.depth;
-        if (depth >= max_call_depth) return parkErr(st, Error.StackOverflow);
+        if (depth >= self.depthLimit()) return parkErr(st, Error.StackOverflow);
         if (callee_base + cp.num_registers > self.regCapacity()) return parkErr(st, Error.StackOverflow);
         // Lay out the callee window: bind fixed params
         // (nil-fill any not supplied), nil the rest.
@@ -14788,7 +14857,7 @@ pub const Vm = struct {
                 // `return unpack(t)`) returns everything the
                 // immediately-preceding multret call left, from `a` up to
                 // `reg_top`.
-                const ret_count: u16 = if (instr.op != .halt and instr.b == bytecode.all_results) blk: {
+                const ret_count: u32 = if (instr.op != .halt and instr.b == bytecode.all_results) blk: {
                     self.reg_top_pending = false;
                     break :blk @intCast(self.reg_top - (base + a));
                 } else if (instr.op != .halt) instr.b else 0;
@@ -14933,7 +15002,7 @@ pub const Vm = struct {
                 const result = if (count >= 1) self.regGet(base + a) else Value.nil();
                 const phase = st.frame.ctl.phase;
                 const cursor = st.frame.ret_dest;
-                const span = st.frame.ret_count;
+                const span = st.frame.close_span;
                 if (self.returnNeedsRegionDrop())
                     self.trace.dropRegionActivation(st.frame.call_seq);
                 const depth = self.depth;
@@ -14968,7 +15037,7 @@ pub const Vm = struct {
         };
     }
 
-    inline fn finishOp(comptime mode: ExecMode, st: *ExecState, vm: *Vm, regs: RegWindow, result: Value, phase: u1, cursor: u16, span: u16) HandlerResult {
+    inline fn finishOp(comptime mode: ExecMode, st: *ExecState, vm: *Vm, regs: RegWindow, result: Value, phase: u1, cursor: u16, span: u32) HandlerResult {
         const p = st.frame.pc;
         const ins = &st.proto.code[p];
         const next = p + 1;
@@ -15530,7 +15599,7 @@ pub const Vm = struct {
     /// frame's return wiring, which a `.finish_op` frame does not use
     /// (`CallFrame.ret_dest`). Fails on the depth or register limit with
     /// nothing changed.
-    fn pushMetaFrame(self: *Vm, cl: *const Closure, args: []const Value, phase: u1, cursor: u16, span: u16) Error!void {
+    fn pushMetaFrame(self: *Vm, cl: *const Closure, args: []const Value, phase: u1, cursor: u16, span: u32) Error!void {
         // Doc 63 §5.6: guest code run on an instruction's behalf can change
         // anything a trace relies on, as it did through `callValue`.
         self.heap.bumpHostEpoch();
@@ -15541,7 +15610,7 @@ pub const Vm = struct {
         const f = &self.frames[self.depth - 1];
         f.ctl = .{ .cont = .finish_op, .phase = phase };
         f.ret_dest = cursor;
-        f.ret_count = span;
+        f.close_span = span;
     }
 
     /// Binary metamethod dispatch for an operator that faulted on its raw

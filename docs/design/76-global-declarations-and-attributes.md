@@ -501,10 +501,12 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   caps at `stack_slots = 65,536` (`n = 65,508` threshold unchanged). Both the
   main stack and coroutine `Stack`s allocate `total_stack_slots = stack_slots
   + error_stack_slack` (`65,536 + 512 = 66,048`, a multiple of 64 for
-  `gc_keep` and `tagMask`'s 64-byte SIMD blocks). Only error unwinding raises
-  the active register bound to `total_stack_slots`, so both `err_slot`/`keep`
-  and Lua `__close` frames always have slots above `65,536` without a
-  separate VM-rooted error field.
+  `gc_keep` and `tagMask`'s 64-byte SIMD blocks). Error unwinding raises the
+  active register bound to `error_reg_limit = total_stack_slots - 1` (`66,047`):
+  leaving the last slot (`total_stack_slots - 1`) unreservable by callee frames
+  guarantees `slot + 1 <= total_stack_slots` holds for every frame (normal or
+  slack), so `closeUnwound` can always seat the single error value without
+  overflowing the slab or a separate VM-rooted error field.
 - **D11 — Split `synthErrorText` off first (Q3):** split bare-fault message
   synthesis from `describeFault`'s `backtraceFrames` walk as its own commit
   before D9/D10/unwind, pinned by an allocation-count assertion at depth > 28
@@ -545,13 +547,23 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   `result_base` is `u32`; `trace_ir.RoomAux.extent` is `u23`; and
   `schema/trace.json` stores `FrameRef.base`, `varargs_base`,
   `OpenUpvalueRef.stack_index`, `Thread.ret_lo`, and `yield_lo` as `uint32`.
-  Only register offsets *within* a frame (`ret_dest`, bytecode operands,
-  `IrInstr.a`/`b`) are `u16`. Sizing `Vm.gc_keep` (`total_stack_slots / 64` =
-  1,032 `u64` words) and `coroutine.Stack` (`boundary_scratch`, `payloads`,
+  Register offsets *within* a frame (`ret_dest`, bytecode operands,
+  `IrInstr.a`/`b`) remain `u16`, while `FrameResult` (`packed struct(u64)
+  { reg: u32, count: u32 }`), `capi.ChainResult` (`{ status: u64, frame_result:
+  u64 }`), `src/asm/hostcall_x64.S`, `CallFrame.close_span: u32`, and
+  `opRet`/`opRetCloseSlow`/`closeStep`/`pushMetaFrame`/`opRetFinish`/`finishOp`
+  are widened to `u32` so returns of `>= 65,536` values inside error slack do
+  not wrap in ReleaseFast or panic in Debug (`CallFrame.ret_count: u16` keeps
+  `all_results = 65,535` for call wiring, `CF_SIZE = 88` is unchanged using
+  existing tail padding, and `.finish_op` keyframes still only cut outside
+  error slack where `close_span <= 65,535` fits `FrameRef.ret_count: u16`).
+  `catchProtected` caps `xpcall`'s caller scratch output at `self.regCapacity()`
+  rather than `total_stack_slots`, agreeing with `protectedCallSync` and
+  `callNative`. Sizing `Vm.gc_keep` (`total_stack_slots / 64` = 1,032 `u64`
+  words) and `coroutine.Stack` (`boundary_scratch`, `payloads`,
   `tags` at `66,048`, aligned by `stack_mem.block_align`, plus
   `frames: *[max_error_call_depth]CallFrame` = `220` entries per stack) keeps
-  `tagMask`'s `@Vector(64, u8)` aligned and in bounds. No `u16` truncation can
-  occur above `65,536`.
+  `tagMask`'s `@Vector(64, u8)` aligned and in bounds.
 - **Memory cost per stack (`src/coroutine.zig:55–60`, `CF_SIZE = 88`,
   `Value = 16 B`):**
 
@@ -573,8 +585,8 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
 - **Every "is there room" check reads the current limit, never the storage
   length:** split across the tree (including asm):
 
-  *Current limit (reads `depth_limit` / `reg_limit`, or `stack_slots` /
-  `max_call_depth` where the normal cap is deliberate):*
+  *Current limit (reads `depth_limit` / `reg_limit` (`66,047` in slack), or
+  `stack_slots` / `max_call_depth` where the normal cap is deliberate):*
   - `src/interp.zig:2070` (`regCapacity`) — returns `self.reg_limit`; `depthLimit`
     returns `self.depth_limit`.
   - `src/interp.zig:3810` (`pushFrameVararg`) — check `self.depthLimit()`.
@@ -606,15 +618,17 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
     4426, 4572, 5218, 5475, 14188, 14545, 14546, 14576, 14690, 14723, 15032`
     and `src/stdlib/table.zig:236`, `src/stdlib/string.zig:577` — all already
     read `regCapacity()` (`self.reg_limit`).
-  - `src/interp.zig:2078` (`roomAt`) and `2528` (`prepareNativeEpisode`) —
-    deliberately cap at `max_call_depth` (`200`) and `stack_slots` (`65,536`)
-    for traces (`irinterp.zig:1133`, `nativegen.zig:1754–1768, 3964, 4054`,
-    `nativegen_emit.zig:1243–1250, 1770–1785`, `interp.zig:10729, 11446`).
+  - `src/interp.zig` `roomAt` (`2078`), `seedTraceInputs` (`2125`),
+    `prepareNativeEpisode` (`2528`), `findGlueHere`, `maybeArmGlueWithSrc`, and
+    `tryRunGlueNative` — deliberately cap at `max_call_depth` (`200`) and
+    `stack_slots` (`65,536`) for traces (`irinterp.zig:1133`,
+    `nativegen.zig:1754–1768, 3964, 4054`,
+    `nativegen_emit.zig:1243–1250, 1770–1785`).
   - `src/trace_recorder.zig:10065, 10121` (`table.unpack` recording) — keep
     `regwindow.stack_slots` (`65,536`). Inside an error `__close` or `xpcall`
-    handler, `table.unpack` (`src/stdlib/table.zig:236`) and `string.byte`
+    handler, `table.unpack` (`src/stdlib/table.zig:236`) and `string.codepoint`
     (`src/stdlib/string.zig:577`) read `vm.regCapacity()`, so a guest inside an
-    unwinding handler sees `66,048` rather than `65,536`; a trace guarded at
+    unwinding handler sees `66,047` rather than `65,536`; a trace guarded at
     `65,536` simply declines/side-exits to tier 0, so **what a guest sees
     inside a handler is identical on tier 0, `--trace`, and `--jit-native`**.
 
@@ -625,8 +639,8 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   - `src/interp.zig:1190, 1923` (`Vm.frames`, `Vm.gc_keep`) —
     `max_error_call_depth` / `total_stack_slots / 64`.
   - `src/interp.zig:10623, 10692` (`findGlueHere`, `maybeArmGlueWithSrc`) —
-    `self.frameWindow(0, self.regCapacity())` stays in bounds because backing
-    lanes are `total_stack_slots`.
+    use `stack_slots` (`65,536`) so glues stay uniformly capped below the error
+    reserve on both tier 1a and native; backing lanes are `total_stack_slots`.
   - `src/interp.zig:4965–5043` (`fillKeep`, `tagMask`, `forEachKeptRegister`,
     `scrubDeadRegisters`) and `src/keyframeser.zig:472, 1148` — `total_stack_slots`
     is a multiple of 64.
@@ -647,14 +661,14 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   stack's `220` / `66,048` on return or yield. Within a stack, one shared
   helper (`enterErrorLimits`, returning a guard with `restore` called via
   `defer`) raises `(depth_limit, reg_limit)` to `(max_error_call_depth,
-  total_stack_slots)` around exactly three sites: `closeUnwound`,
+  error_reg_limit)` (`220`, `66,047`) around exactly three sites: `closeUnwound`,
   `catchProtected`'s `xpcall` handler call, and `protectedCallSync`'s `xpcall`
   handler call (`src/interp.zig:4653–4665`):
   - *Normal return of `__close` / nested `closeUnwound`:* `defer` restores
     `prev_*` (idempotent across nested `callClose` unwinds; `prev_*` is
-    already `220`/`66,048` inside nested `callClose` and `200`/`65,536` at the
+    already `220`/`66,047` inside nested `callClose` and `200`/`65,536` at the
     outermost unwind).
-  - *Overflow inside the slack (`depth == 220` or `base + nreg > 66,048`):*
+  - *Overflow inside the slack (`depth == 220` or `base + nreg > 66,047`):*
     `callValue` returns `Error.StackOverflow`, which is catchable; `callClose`
     catches it, runs `closeUnwound` for anything `__close` itself opened, and
     returns `"stack overflow"` to replace `err_slot` for remaining handlers;
@@ -929,19 +943,24 @@ Each commit builds cleanly and passes `just test` plus its focused tests before 
      `[]FaultFrame` allocation); existing `describeFault` tests in
      `interp_bytecode_test.zig` pass unchanged.
 2. **`feat(vm): add error-unwind depth slack and register-file reserve` (D9, D10)**
-   - Add `error_depth_slack = 20` (`max_error_call_depth = 220`) and
-     `error_stack_slack = 512` (`total_stack_slots = 66,048`) to `Vm`, `gc_keep`,
-     and `coroutine.Stack`; add per-stack `depth_limit`/`reg_limit` in `Vm` and
-     `coroutine.SavedContext`; switch `pushFrameVararg`, `pushFrameImage`,
-     `bindAndPushClosure`, `enterCallee`, `writeAcross` (`to.reg_limit`),
-     `startInto` (`co.saved.reg_limit`), and `keyframeser.zig:1041`
-     (`vm.depthLimit()`) to the current limit; export `VM_REG_LIMIT` in
-     `src/asm/offsets_x64.zig`, update `src/asm/hostcall_x64.S:194`, and
-     regenerate `src/asm/offsets_x64.inc`; keep `roomAt` and `ctx.reg_capacity`
-     at `200` / `65,536` for traces; add the shared `enterErrorLimits` helper
-     around `closeUnwound`, `catchProtected`'s `xpcall` handler, and
-     `protectedCallSync`'s `xpcall` handler (leaving `closeStep` and
-     `closeRaised` at normal `200` / `65,536` per `477cfbd5`).
+   - Add `error_depth_slack = 20` (`max_error_call_depth = 220`),
+     `error_stack_slack = 512` (`total_stack_slots = 66,048`), and
+     `error_reg_limit = total_stack_slots - 1` (`66,047`) to `Vm`, `gc_keep`,
+     and `coroutine.Stack`; widen `FrameResult`, `capi.ChainResult`,
+     `src/asm/hostcall_x64.S`, `CallFrame.close_span`, and
+     `opRet`/`opRetCloseSlow`/`closeStep`/`pushMetaFrame`/`opRetFinish`/`finishOp`
+     to `u32` (bridging `.finish_op` through `FrameRef.ret_count: u16`);
+     cap `catchProtected` `out` at `self.regCapacity()`; add per-stack
+     `depth_limit`/`reg_limit` in `Vm` and `coroutine.SavedContext`; switch
+     `pushFrameVararg`, `pushFrameImage`, `bindAndPushClosure`, `enterCallee`,
+     `writeAcross` (`to.reg_limit`), `startInto` (`co.saved.reg_limit`), and
+     `keyframeser.zig:1041` (`vm.depthLimit()`) to the current limit; export
+     `VM_REG_LIMIT` in `src/asm/offsets_x64.zig`, update
+     `src/asm/hostcall_x64.S:194`, and update `src/asm/offsets_x64.inc`; keep
+     `roomAt` and `ctx.reg_capacity` at `200` / `65,536` for traces; add the
+     shared `enterErrorLimits` helper around `closeUnwound`, `catchProtected`'s
+     `xpcall` handler, and `protectedCallSync`'s `xpcall` handler (leaving
+     `closeStep` and `closeRaised` at normal `200` / `65,536` per `477cfbd5`).
    - *Tests*: `xpcall` message handler runs at depth `200` (both bytecode
      `catchProtected` and Zig `protectedCallSync`) and overflows cleanly into
      `"error in error handling"` at `200 + slack`; `mahina_hostcall_entry` near

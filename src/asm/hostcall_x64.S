@@ -59,6 +59,7 @@
     EXPECT(TRACE_FAST_BLOCK_SIZE == 2, "the entry assumes a 16-bit fast_block")
     EXPECT(VM_NEXT_CALL_SEQ_SIZE == 8, "the entry assumes a 64-bit Vm.next_call_seq")
     EXPECT(VM_STACK_TOP_SIZE == 8, "the entry assumes a 64-bit Vm.stack_top")
+    EXPECT(VM_REG_LIMIT_SIZE == 8, "the entry assumes a 64-bit Vm.reg_limit")
     EXPECT(VM_PARKED_INLINE_LEN_SIZE == 4, "the entry assumes a 32-bit Vm.parked_inline_len")
     EXPECT(SLICE_SIZE == 16, "the entry assumes two-word slices")
     EXPECT(CF_CLOSURE_SIZE == 8 && CF_CALL_SEQ_SIZE == 8 && CF_BASE_SIZE == 8 && CF_PC_SIZE == 8, "the entry assumes 64-bit CallFrame closure, call_seq, base and pc")
@@ -72,9 +73,9 @@
     EXPECT(VALUE_SIZE == 16, "the entry assumes 16-byte values (it indexes them with shl 4)")
     EXPECT(TAG_NIL == 0, "the entry assumes nil is tag 0 (its nil fill stores zeros)")
     EXPECT(ARGS_MAX < 256, "the entry assumes an argument limit that fits a byte compare")
-    EXPECT(FRAMERESULT_SIZE == 4, "the entry assumes a 32-bit FrameResult")
-    EXPECT(FRAMERESULT_REG_BIT == 0 && FRAMERESULT_COUNT_BIT == 16, "the entry assumes FrameResult.reg in bits 0-15 and count in 16-31")
-    EXPECT(CHAINRESULT_SIZE == 8 && CHAINRESULT_STATUS == 0 && CHAINRESULT_FRAME_RESULT == 4, "the entry assumes ChainResult.status in eax and frame_result in the upper half of rax")
+    EXPECT(FRAMERESULT_SIZE == 8, "the entry assumes a 64-bit FrameResult")
+    EXPECT(FRAMERESULT_REG_BIT == 0 && FRAMERESULT_COUNT_BIT == 32, "the entry assumes FrameResult.reg in bits 0-31 and count in 32-63")
+    EXPECT(CHAINRESULT_SIZE == 16 && CHAINRESULT_STATUS == 0 && CHAINRESULT_FRAME_RESULT == 8, "the entry assumes ChainResult.status in rax and frame_result in rdx")
     EXPECT(MH_OK == 0, "the entry assumes MH_OK is 0")
 
 /* Bind the argument at rcx into the registers at rdi (tag lane) and rsi
@@ -191,7 +192,7 @@ FUNC_BEGIN(mahina_hostcall_entry)
     jae 4f
     add %r8, %rax
 4:  add VM(VM_STACK_TOP)(%rdi), %rax
-    cmp VM(VM_PAYLOADS + SLICE_LEN)(%rdi), %rax
+    cmp VM(VM_REG_LIMIT)(%rdi), %rax
     ja SYM(mahina_hostcall_slow)
 
     /* Input park capacity: the inline slots free after the idle clear must
@@ -379,12 +380,11 @@ FUNC_BEGIN(mahina_hostcall_entry)
     test %eax, %eax
     jnz .Lreturn
 
-    /* 7-8. produced = min(count, max_results), from the FrameResult in the
-     * upper half of rax; the results start at base + reg. */
-    mov %rax, %rcx
-    shr $(8 * CHAINRESULT_FRAME_RESULT + FRAMERESULT_COUNT_BIT), %rcx
-    shr $(8 * CHAINRESULT_FRAME_RESULT), %rax
-    movzwl %ax, %eax
+    /* 7-8. produced = min(count, max_results), from the FrameResult in
+     * rdx; the results start at base + reg. */
+    mov %rdx, %rcx
+    shr $FRAMERESULT_COUNT_BIT, %rcx
+    mov %edx, %eax
     mov 16(%rbp), %rdx
     cmp %rdx, %rcx
     cmova %rdx, %rcx

@@ -486,7 +486,7 @@ fn captureContext(a: std.mem.Allocator, vm: *const Vm) !schema.ThreadContext {
         .pc = @intCast(f.pc),
         .base = @intCast(f.base),
         .ret_dest = f.ret_dest,
-        .ret_count = f.ret_count,
+        .ret_count = if (f.ctl.cont == .finish_op) @intCast(f.close_span) else f.ret_count,
         .varargs_base = @intCast(f.varargs_base),
         .varargs_count = @intCast(f.varargs_count),
         .ctl = @bitCast(f.ctl),
@@ -1038,7 +1038,7 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
     for (ctx.stack, 0..) |sv, i| vm.regSet(i, try fromStackValue(sv, idmap));
     vm.stack_top = ctx.stack.len;
 
-    if (ctx.frames.len > vm.frames.len) return error.TooManyFrames;
+    if (ctx.frames.len > vm.depthLimit()) return error.TooManyFrames;
     var expected_base: usize = 0;
     for (ctx.frames, 0..) |fr, i| {
         const fh = idmap.get(fr.closure_id) orelse return error.UnresolvedHeapRef;
@@ -1112,7 +1112,10 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
         vm.frames[i].pc = fr.pc;
         vm.frames[i].ctl = ctl;
         vm.frames[i].visit_pc = fr.visit_pc;
-        if (ctl.cont == .finish_op) vm.frames[i - 1].in_flight = true;
+        if (ctl.cont == .finish_op) {
+            vm.frames[i].close_span = fr.ret_count;
+            vm.frames[i - 1].in_flight = true;
+        }
         expected_base = @as(usize, fr.base) + cl.proto.num_registers;
     }
     // `pushFrameVararg` raises this to each physical window end. The serialized

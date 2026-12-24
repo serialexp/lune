@@ -96,6 +96,8 @@ const expected = [_]Entry{
     .{ .name = "VM_DEPTH_SIZE", .value = width(Vm, "depth") },
     .{ .name = "VM_STACK_TOP", .value = off(Vm, "stack_top") },
     .{ .name = "VM_STACK_TOP_SIZE", .value = width(Vm, "stack_top") },
+    .{ .name = "VM_REG_LIMIT", .value = off(Vm, "reg_limit") },
+    .{ .name = "VM_REG_LIMIT_SIZE", .value = width(Vm, "reg_limit") },
     .{ .name = "VM_NEXT_CALL_SEQ", .value = off(Vm, "next_call_seq") },
     .{ .name = "VM_NEXT_CALL_SEQ_SIZE", .value = width(Vm, "next_call_seq") },
     .{ .name = "VM_NATIVE_REENTRY_DEPTH", .value = off(Vm, "native_reentry_depth") },
@@ -169,12 +171,12 @@ const expected = [_]Entry{
     .{ .name = "PARKED_INLINE_CAP", .value = @typeInfo(@FieldType(Vm, "parked_inline")).array.len },
     .{ .name = "ARGS_MAX", .value = target.args_max },
 
-    // FrameResult: a packed u32, reg in the low half, count in the high.
+    // FrameResult: a packed u64, reg in the low half, count in the high.
     .{ .name = "FRAMERESULT_SIZE", .value = @sizeOf(interp.FrameResult) },
     .{ .name = "FRAMERESULT_REG_BIT", .value = @bitOffsetOf(interp.FrameResult, "reg") },
     .{ .name = "FRAMERESULT_COUNT_BIT", .value = @bitOffsetOf(interp.FrameResult, "count") },
 
-    // ChainResult (§4.2), returned whole in rax, and the status it carries.
+    // ChainResult (§4.2), returned in rax/rdx, and the status it carries.
     .{ .name = "CHAINRESULT_SIZE", .value = @sizeOf(capi.ChainResult) },
     .{ .name = "CHAINRESULT_STATUS", .value = off(capi.ChainResult, "status") },
     .{ .name = "CHAINRESULT_FRAME_RESULT", .value = off(capi.ChainResult, "frame_result") },

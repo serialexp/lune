@@ -281,3 +281,104 @@ test "a __close's stack overflow closes the rest uncaught and in a coroutine too
     , "false\tmain:6: stack overflow\nmain:6: stack overflow\n" ++
         "false\tmain:6: stack overflow\nmain:6: stack overflow\n");
 }
+
+test "doc 76 D9/D10: xpcall handler runs up to depth 219 and overflows at 220" {
+    // `main` (0) -> `push(197)` (1..198) -> `fail` (199): depth = 200 (`xpcall` is native).
+    // Both bytecode `catchProtected` and Zig `protectedCallSync` (`call(xpcall, ...)`
+    // inside `string.gsub`) run up to `g(18)` (frames[219], depth 220) and overflow at `g(19)` (221).
+    try expectProgram(close_lib ++
+        \\local function g(m) if m > 0 then local r = g(m - 1) return r end return "ok" end
+        \\local function fail() error("boom", 0) end
+        \\print(xpcall(push, function() return g(18) end, 197, fail))
+        \\print(xpcall(push, function() return g(19) end, 197, fail))
+        \\print(string.gsub("x", "x", function()
+        \\  local a, b = xpcall(push, function() return g(18) end, 196, fail)
+        \\  local c, d = xpcall(push, function() return g(19) end, 196, fail)
+        \\  return tostring(a) .. "," .. b .. "|" .. tostring(c) .. "," .. d
+        \\end))
+        \\
+    , "false\tok\n" ++
+        "false\terror in error handling\n" ++
+        "false,ok|false,error in error handling\t1\n");
+}
+
+test "doc 76 D9/D10: coroutine keeps normal 200 and 65536 limits inside error slack" {
+    try expectProgram(close_lib ++
+        \\local function g(m) if m > 0 then local r = g(m - 1) return r end return "ok" end
+        \\local function co_work()
+        \\  local co = coroutine.create(function() return push(198, function() return 1 end) end)
+        \\  local ok, e = coroutine.resume(co)
+        \\  local co2 = coroutine.create(function() return push(197, function() return 1 end) end)
+        \\  local ok2, v2 = coroutine.resume(co2)
+        \\  -- Handler itself still runs in slack after the coroutines switch back.
+        \\  return tostring(ok) .. ":" .. tostring(e:find("stack overflow") ~= nil) .. ":" .. tostring(ok2) .. ":" .. tostring(v2) .. ":" .. g(5)
+        \\end
+        \\print(xpcall(push, co_work, 196, function() error("boom", 0) end))
+        \\-- `writeAcross`: both resume and return/yield refuse writes past 65,536 into a normal stack.
+        \\local t = {}
+        \\for i = 1, 65536 do t[i] = i end
+        \\-- Yield inside a vararg-elevated frame puts `yield_lo` near 65,536.
+        \\local co_hi = coroutine.create(function()
+        \\  local function park(...) return select("#", coroutine.yield("ready")) end
+        \\  return park(table.unpack(t, 1, 65500))
+        \\end)
+        \\assert(coroutine.resume(co_hi))
+        \\local pok, re = pcall(coroutine.resume, co_hi, table.unpack(t, 1, 100))
+        \\print(pok, tostring(re):find("stack overflow") ~= nil, coroutine.status(co_hi))
+        \\-- Return from a wrap function into an all_results slot near 65,536 also stops at 65,536.
+        \\local w_ret = coroutine.wrap(function() return table.unpack(t, 1, 100) end)
+        \\local function recv(...) return select("#", w_ret()) end
+        \\local w_ok, w_err = pcall(recv, table.unpack(t, 1, 65500))
+        \\print(w_ok, tostring(w_err):find("stack overflow") ~= nil)
+        \\
+    , "false\tfalse:true:true:198:ok\nfalse\ttrue\tsuspended\nfalse\ttrue\n");
+}
+
+test "doc 76 D9/D10: loop trace exits guard_room inside error slack without looping" {
+    try expectProgram(close_lib ++
+        \\local function hot_sum(n)
+        \\  local s = 0
+        \\  for i = 1, n do s = s + i end
+        \\  return s
+        \\end
+        \\local function work(k)
+        \\  return hot_sum(k)
+        \\end
+        \\-- Warm `work` + `hot_sum` at shallow depth so both compile with guard_room.
+        \\local w = 0
+        \\for r = 1, 12 do w = w + work(40) end
+        \\local function fail() error("boom", 0) end
+        \\local ok, res = xpcall(push, function() return w + work(40) end, 196, fail)
+        \\print(ok, res)
+        \\
+    , "false\t10660\n");
+}
+
+test "doc 76 D10 / findings 1-2: 66k returns inside slack and catchProtected cap" {
+    try expectProgram(
+        \\local t = {}
+        \\for i = 1, 66048 do t[i] = i end
+        \\local function fail() error("boom", 0) end
+        \\local function h500() return table.unpack(t, 1, 500) end
+        \\local function bc(...) return select("#", xpcall(fail, h500)) end
+        \\local function sync(...) return select("#", pcall(xpcall, fail, h500)) - 1 end
+        \\print("diff", bc(table.unpack(t, 1, 65490)), sync(table.unpack(t, 1, 65490)))
+        \\local function h_ret() return table.unpack(t, 1, 65540) end
+        \\local function h_rc()
+        \\  local c <close> = setmetatable({}, { __close = function() end })
+        \\  return table.unpack(t, 1, 65540)
+        \\end
+        \\local out = {}
+        \\local ok, err = xpcall(fail, function()
+        \\  local r1 = { h_ret() }
+        \\  local r2 = { h_rc() }
+        \\  local r3 = { xpcall(fail, h_rc) }
+        \\  out = { #r1, r1[#r1], #r2, r2[#r2], #r3, r3[1], r3[#r3] }
+        \\  return "done"
+        \\end)
+        \\print("66k", ok, err, table.unpack(out))
+    ,
+        "diff\t36\t33\n" ++
+        "66k\tfalse\tdone\t65540\t65540\t65540\t65540\t65541\tfalse\t65540\n",
+    );
+}

@@ -106,6 +106,8 @@ const Env = struct {
         try testing.expectEqual(@as(usize, 0), vm.stack_top);
         try testing.expectEqual(@as(u32, 0), vm.native_reentry_depth);
         try testing.expect(vm.pending_error == null and !vm.reg_top_pending);
+        try testing.expectEqual(mahina.interp.max_call_depth, vm.depth_limit);
+        try testing.expectEqual(mahina.interp.stack_slots, vm.reg_limit);
         try testing.expect(!self.box.block.fatal);
     }
 
@@ -408,6 +410,8 @@ test "doc 76 §6.2: a fatal error runs no __close handlers, and one raised in a 
         try testing.expectEqual(c.closes, closes_run);
         try testing.expectEqualStrings("", e.box.out_sink.written());
         // The VM is unusable, as after any fatal error (mahina.h, ERRORS).
+        try testing.expectEqual(mahina.interp.max_call_depth, e.box.vm.depth_limit);
+        try testing.expectEqual(mahina.interp.stack_slots, e.box.vm.reg_limit);
         try testing.expect(e.box.block.fatal);
         try testing.expectEqual(Status.err_api, e.eval("return 1"));
     };
@@ -449,4 +453,129 @@ test "doc 76 §6.2: an error out of a coroutine closes its variables once, then 
             ), message, "inner=boom|outer=" ++ message);
         }
     }.run);
+}
+
+test "doc 76 D9/D10: os.exit, refused yield, and fatal errors inside slack restore limits directly" {
+    try onEach(struct {
+        fn run(e: Env) !void {
+            // `push(k, f)` builds k+1 frames below f. At k = 197 under xpcall
+            // (`main` + `xpcall` + 198 `push` frames + `fail`), `fail` faults at
+            // depth 200 and `xpcall`'s handler runs inside depth slack (200..219).
+            try ok(e.eval(
+                \\function push(k, f) if k > 0 then return 1 + push(k - 1, f) end return f() end
+                \\function fail() error("boom", 0) end
+                \\function deep_quit(n) if n > 0 then return deep_quit(n - 1) end os.exit(7) end
+                \\yield_reached = false
+                \\function deep_yield(n) if n > 0 then return deep_yield(n - 1) end yield_reached = true coroutine.yield() end
+            ));
+            // Refused yield inside xpcall slack + inside an error __close's slack.
+            // Both reach `coroutine.yield()` past depth 200 rather than overflowing at 200.
+            try ok(e.eval(
+                \\local ok, e = xpcall(push, function() yield_reached = false return deep_yield(5) end, 196, fail)
+                \\assert(not ok and e == "error in error handling" and yield_reached)
+                \\yield_reached = false
+                \\local function run_deep()
+                \\  local c <close> = setmetatable({}, { __close = function() return deep_yield(5) end })
+                \\  error("inner", 0)
+                \\end
+                \\local co = coroutine.create(function() return push(196, run_deep) end)
+                \\local cok, cerr = coroutine.resume(co)
+                \\assert(not cok and tostring(cerr):find("attempt to yield") and yield_reached)
+            ));
+            try e.expectIdle();
+
+            // os.exit inside xpcall slack.
+            try testing.expectEqual(Status.exit, e.eval("xpcall(push, function() return deep_quit(5) end, 196, fail)"));
+            try testing.expectEqual(@as(c_int, 7), capi.mh_exit_status(e.box));
+            try e.expectIdle();
+        }
+    }.run);
+
+    // Fatal interrupt inside xpcall slack restores limits before turning fatal.
+    const e = try Env.init(0, false);
+    defer e.deinit();
+    try ok(capi.mh_register_fn(e.box, s("poison"), capi.MH_FN_EFFECT, &poison, null, null));
+    try testing.expectEqual(Status.err_runtime, e.eval(
+        \\local function push(k, f) if k > 0 then return 1 + push(k - 1, f) end return f() end
+        \\local function spin(n) if n > 0 then return spin(n - 1) end poison() while true do end end
+        \\xpcall(push, function() return spin(5) end, 196, function() error("x", 0) end)
+    ));
+    try testing.expectEqualStrings("interrupted", e.lastError());
+    try testing.expectEqual(mahina.interp.max_call_depth, e.box.vm.depth_limit);
+    try testing.expectEqual(mahina.interp.stack_slots, e.box.vm.reg_limit);
+    try testing.expect(e.box.block.fatal);
+}
+
+test "doc 76 D10 / mh_call: returning >= 65536 values inside error slack preserves full count through .S and Zig entries" {
+    const bridge = struct {
+        fn probe(_: ?*capi.VmBox, box_ptr: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, out: ?[*]mh_value, max_out: usize, nout: *usize) callconv(.c) Status {
+            const box: *capi.VmBox = @ptrCast(@alignCast(box_ptr.?));
+            if (nargs != 1) return .err_api;
+            const buf = testing.allocator.alloc(mh_value, 65545) catch return .err_oom;
+            defer testing.allocator.free(buf);
+            var n: usize = 0;
+            const st = capi.mh_call(box, args.?[0], null, 0, buf.ptr, buf.len, &n);
+            if (st != .ok) return st;
+            if (n != 65540) return .err_api;
+            var first: i64 = 0;
+            var last: i64 = 0;
+            if (capi.mh_value_int(buf[0], &first) != .ok or capi.mh_value_int(buf[n - 1], &last) != .ok) return .err_api;
+            if (max_out >= 1 and out != null) {
+                out.?[0] = capi.mh_int(if (first == 1 and last == 65540) @intCast(n) else -1);
+                nout.* = 1;
+            }
+            return .ok;
+        }
+    };
+
+    try onEach(struct {
+        fn run(e: Env) !void {
+            try ok(capi.mh_register_fn(e.box, s("probe_66k"), capi.MH_FN_EFFECT, &bridge.probe, e.box, null));
+            try ok(e.eval(
+                \\local big = {}
+                \\for i = 1, 66048 do big[i] = i end
+                \\local function fail() error("boom", 0) end
+                \\local function ret66k() return table.unpack(big, 1, 65540) end
+                \\local function rc66k()
+                \\  local c <close> = setmetatable({}, { __close = function() end })
+                \\  return table.unpack(big, 1, 65540)
+                \\end
+                \\local ok1, n1 = xpcall(fail, function() return probe_66k(ret66k) end)
+                \\local ok2, n2 = xpcall(fail, function() return probe_66k(rc66k) end)
+                \\assert(not ok1 and n1 == 65540)
+                \\assert(not ok2 and n2 == 65540)
+            ));
+            try e.expectIdle();
+        }
+    }.run);
+
+    // Also pin H1 fallback (`mhCallViaH1`) directly so unrecorded H1 + `.S` stay locked.
+    const e = try Env.init(0, false);
+    defer e.deinit();
+    try ok(capi.mh_register_fn(e.box, s("probe_h1"), capi.MH_FN_EFFECT, &struct {
+        fn call(_: ?*capi.VmBox, box_ptr: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, out: ?[*]mh_value, max_out: usize, nout: *usize) callconv(.c) Status {
+            const box: *capi.VmBox = @ptrCast(@alignCast(box_ptr.?));
+            if (nargs != 1) return .err_api;
+            const buf = testing.allocator.alloc(mh_value, 65545) catch return .err_oom;
+            defer testing.allocator.free(buf);
+            var n: usize = 0;
+            const st = capi.mhCallViaH1(box, args.?[0], null, 0, buf.ptr, buf.len, &n);
+            if (st != .ok) return st;
+            if (max_out >= 1 and out != null) {
+                var last: i64 = 0;
+                if (capi.mh_value_int(buf[n - 1], &last) != .ok) return .err_api;
+                out.?[0] = capi.mh_int(if (n == 65540 and last == 65540) 65540 else -1);
+                nout.* = 1;
+            }
+            return .ok;
+        }
+    }.call, e.box, null));
+    try ok(e.eval(
+        \\local big = {}
+        \\for i = 1, 66048 do big[i] = i end
+        \\local ok, n = xpcall(function() error("x", 0) end, function()
+        \\  return probe_h1(function() return table.unpack(big, 1, 65540) end)
+        \\end)
+        \\assert(not ok and n == 65540)
+    ));
 }

@@ -1390,11 +1390,11 @@ inline fn callClosure(box: *VmBox, cl: *const function.Closure, args: []const Va
     return .ok;
 }
 
-/// Doc 60 §4.2: what `mahina_hostcall_chain` returns to the `.S` entry, whole
-/// in `rax`. `status` comes first, so it is already in `eax`; on `MH_OK`
-/// `frame_result` (the upper half) is the packed `FrameResult`. Both offsets
-/// and the size are in the offsets file.
-pub const ChainResult = extern struct { status: u32, frame_result: u32 };
+/// Doc 60 §4.2: what `mahina_hostcall_chain` returns to the `.S` entry in
+/// `rax`/`rdx`. `status` comes first, so it is already in `eax`; on `MH_OK`
+/// `frame_result` (`rdx`) is the packed `FrameResult`. Both offsets and the
+/// size are in the offsets file.
+pub const ChainResult = extern struct { status: u64, frame_result: u64 };
 
 /// Doc 60 §4.1 layer 3: run the frame the `.S` entry just pushed at
 /// `frames[entry_depth]` (callee window at `base`). On an error, the fault
