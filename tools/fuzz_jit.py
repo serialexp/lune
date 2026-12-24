@@ -48,7 +48,7 @@ DEFAULT_OUT = os.path.join(ROOT, "zig-out", "fuzz")
 
 # Every event a looping function is installed for, so that one function can be
 # entered from any instruction that calls a handler.
-EVENTS = ("index", "newindex", "add", "sub", "unm", "len", "concat", "lt", "eq",
+EVENTS = ("index", "newindex", "add", "sub", "unm", "len", "concat", "lt", "le", "eq",
           "tostring", "close", "call")
 
 
@@ -140,7 +140,7 @@ class General(Program):
         self.add("local t = { 1, 2, 3, 4, 5, 6, 7 }")
         self.add("local u = { 1, 2.5, 3, 4.25, 5 }")
         self.add("local g1 = {} for i = 1, 64 do g1[i] = i end")
-        self.add("local rec = { x = 1, y = 2.5, n = 0 }")
+        self.add("local rec = { x = 1, y = 2.5, n = 0, c = 0 }")
         self.add("local cnt = 0")
         self.add("local function pick(ok, v, w) return v, w end")
         self.add("local function eh(e) return e + 0.5 end")
@@ -158,7 +158,7 @@ class General(Program):
             with self.block("do"):
                 self.main()
         self.add("local h = 0 for i = 1, 64 do h = (h * 31 + g1[i]) % 1000003 end")
-        self.add("print(h, rec.x, rec.y, cnt)")
+        self.add("print(h, rec.x, rec.y, rec.c, cnt)")
 
     def cond(self, v):
         m = self.r.choice([2, 3, 4, 5, 7])
@@ -212,6 +212,9 @@ class General(Program):
             f"{g}[i] = {x}", f"{g}.zz = {x}", f"{g}d[1][i] = {x}",
             f"{g}r[i][i % 5 + 1] = {x} % 1000", f"do local c <close> = {g} end",
             f"do local c <close> = {g} local d <close> = {g}b end",
+            f"if {g} < {g}b then rec.x = rec.x + 1 else rec.x = rec.x + 2 end",
+            f"if {g} <= {g}b then rec.x = rec.x + 1 else rec.x = rec.x + 2 end",
+            f"if {g} == {g}b then rec.x = rec.x + 1 else rec.x = rec.x + 2 end",
             f"if {g} < {g}b then cnt = cnt + 1 end",
             f"if not ({g} <= {g}b) then cnt = cnt + 2 end",
             f"if {g} ~= {g}b then cnt = cnt + 1 else cnt = cnt + 3 end",
@@ -308,6 +311,7 @@ class General(Program):
                  f"if {self.cond('k')} then return {f}w[1] end return {f}w[2] end }})")
 
     def handler_body(self, event):
+        self.add("rec.c = rec.c + 1")
         if event == "newindex":
             self.add("local i = i == 'zz' and rec.n or i")
         else:
@@ -324,8 +328,13 @@ class General(Program):
             scope = self.body(scope, nesting=1, returns=numeric)
             self.helpers = helpers
         if event in ("lt", "le", "eq"):
-            self.add(f"if {self.cond('i')} then return {self.cond('i')} end")
-            self.add("return a > 2")
+            if self.chance(.6):
+                thresh = self.r.choice([70, 75, 80, 90])
+                op_cmp = self.r.choice(["<", ">="])
+                self.add(f"return i {op_cmp} {thresh}")
+            else:
+                self.add(f"if {self.cond('i')} then return {self.cond('i')} end")
+                self.add("return a > 2")
         elif event == "tostring":
             self.add(f"if {self.cond('i')} then return 'ab' end")
             self.add("return 'c'")
@@ -386,6 +395,25 @@ class General(Program):
                 self.add(f"s = (s + {self.call(scope)} * {self.call(scope)}) % 100003")
             if in_coroutine and self.chance(.5):
                 self.add("if i % 50 == 0 then coroutine.yield(s) end")
+        objects = [f for f, kind in self.helpers if kind == "o"]
+        if objects and self.chance(.7):
+            g = self.r.choice(objects)
+            op = self.r.choice(["<", "<=", "=="])
+            k_lim = self.r.choice([85, 100, 120])
+            pads = " ".join("if k > 0 then p = p + 1 end" for _ in range(self.r.randrange(1, 5)))
+            self.add("rec.n = 0")
+            if self.chance(.5):
+                self.add(
+                    f"do local k, p = 0, 0 repeat k = k + 1 rec.n = k {pads} "
+                    f"if k >= {k_lim} then break end until {g} {op} {g}b "
+                    f"s = (s + k + p) % 100003 end"
+                )
+            else:
+                self.add(
+                    f"do local k, p = 0, 0 while {g} {op} {g}b do k = k + 1 rec.n = k {pads} "
+                    f"if k >= {k_lim} then break end end "
+                    f"s = (s + k + p) % 100003 end"
+                )
         self.add("return s, w" if in_coroutine else "print(s, w)")
 
 
@@ -432,6 +460,7 @@ class Glue(Program):
         early = self.r.choice(["q.n < 0", "q.n < 0", "q.n < 0", "q.n % 16 == 0", "q.n > 900"])
         effect = "" if self.chance(.6) else self.r.choice(["q.c = q.c + 1 ", "t[1] = 1 "])
         with self.block(f"local function h{h}({self.r.choice(['', 'o', 'o, k', 'o, k, z'])})"):
+            self.add("q.c = q.c + 1")
             self.add(f"if {early} then return {self.r.choice(['1', '1', '2.5'])} end")
             self.add(f"local s = 0 {self.sum_loop(self.r.randrange(2, 40))}")
             self.add(f"{effect}return s + {self.r.choice(['1', 'q.n', '0.5'])}")
@@ -609,7 +638,31 @@ def variants(shape, seed):
         "jit-tuned": [*jit, "--trace-silent-budget", str(rng.choice([1, 2, 3, 7, 50])),
                       "--trace-hotguard", str(rng.choice([2, 5, 10]))],
         "jit-no-lane": [*jit, "--jit-no-loop-lane"],
+        "trace-budget": [*R.TIERS["trace"],
+                         "--trace-max-records", str(rng.choice([2, 4, 6, 8, 10, 12, 16, 24, 32]))],
+        "jit-budget": [*jit,
+                       "--trace-max-records", str(rng.choice([3, 5, 7, 9, 13, 18, 26, 36])),
+                       "--trace-max-slots", str(rng.choice([32, 64, 128, 512, 65536]))],
+        "jit-limits": [*jit,
+                       "--trace-max-depth", str(rng.choice([1, 2, 3])),
+                       "--trace-max-length", str(rng.choice([40, 80, 160, 320])),
+                       "--trace-max-slots", str(rng.choice([16, 32, 64, 256]))],
     }
+
+
+def limit_flags_from_args(args):
+    """CLI limit switches passed through to every traced run."""
+    flags = []
+    for attr, flag in (
+        ("trace_max_records", "--trace-max-records"),
+        ("trace_max_slots", "--trace-max-slots"),
+        ("trace_max_depth", "--trace-max-depth"),
+        ("trace_max_length", "--trace-max-length"),
+    ):
+        value = getattr(args, attr, None)
+        if value is not None:
+            flags.extend([flag, str(value)])
+    return flags
 
 
 def run_program(mahina, flags, path, timeout):
@@ -621,7 +674,7 @@ def run_program(mahina, flags, path, timeout):
     return p.returncode, p.stdout, p.stderr
 
 
-def check(shape, seed, binaries, out, with_variants, timeout):
+def check(shape, seed, binaries, out, with_variants, timeout, limit_flags=()):
     """Run one program everywhere. Returns (path, tier 0's result, differences)."""
     path = os.path.join(out, f"{shape}-{seed}.lua")
     with open(path, "w") as fh:
@@ -635,7 +688,8 @@ def check(shape, seed, binaries, out, with_variants, timeout):
         for mode, flags in modes.items():
             if n == 0 and mode == "t0":
                 continue
-            got = run_program(binary, flags, path, timeout)
+            run_flags = flags if mode == "t0" else [*flags, *limit_flags]
+            got = run_program(binary, run_flags, path, timeout)
             # A program that raises must raise the same error everywhere. The
             # stderr of one that succeeds may carry diagnostics.
             same = got == want if want[0] != 0 else got[:2] == want[:2]
@@ -678,13 +732,22 @@ def main():
     ap.add_argument("--also-mahina", action="append", default=[], metavar="BIN",
                     help="another binary that must agree (repeatable; use it for a Debug build)")
     ap.add_argument("--variants", action="store_true",
-                    help="also run three more tiering settings, picked by the seed")
+                    help="also run extra tiering and small recorder-limit settings, picked by the seed")
+    ap.add_argument("--trace-max-records", type=int, metavar="N",
+                    help="override snapshot max_records for traced runs")
+    ap.add_argument("--trace-max-slots", type=int, metavar="N",
+                    help="override snapshot max_slots for traced runs")
+    ap.add_argument("--trace-max-depth", type=int, metavar="N",
+                    help="override snapshot max_depth for traced runs")
+    ap.add_argument("--trace-max-length", type=int, metavar="N",
+                    help="override max trace IR length for traced runs")
     ap.add_argument("--out", default=DEFAULT_OUT, help="where programs that differ are kept")
     ap.add_argument("--timeout", type=float, default=120, help="seconds before a run counts as hung")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     ap.add_argument("--show", action="store_true", help="print the programs and run nothing")
     args = ap.parse_args()
     shapes = args.shape or list(SHAPES)
+    limit_flags = limit_flags_from_args(args)
 
     if args.show:
         for seed in args.seeds:
@@ -705,7 +768,7 @@ def main():
         for shape in shapes:
             for start in range(args.seeds.start, args.seeds.stop, 256):
                 chunk = range(start, min(start + 256, args.seeds.stop))
-                results = pool.map(lambda s: check(shape, s, binaries, args.out, args.variants, args.timeout), chunk)
+                results = pool.map(lambda s: check(shape, s, binaries, args.out, args.variants, args.timeout, limit_flags), chunk)
                 for seed, (path, want, differences) in zip(chunk, results):
                     ran += 1
                     raised += want[0] not in (0, "timeout")

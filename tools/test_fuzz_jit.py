@@ -96,6 +96,26 @@ class CheckTest(unittest.TestCase):
             with self.assertRaises(fuzz_jit.argparse.ArgumentTypeError):
                 fuzz_jit.seed_range(bad)
 
+    def test_variants_include_small_recorder_limits(self):
+        v1 = fuzz_jit.variants("general", 17)
+        v2 = fuzz_jit.variants("general", 17)
+        self.assertEqual(v1, v2)
+        flat = " ".join(" ".join(flags) for flags in v1.values())
+        for flag in ("--trace-max-records", "--trace-max-slots", "--trace-max-depth", "--trace-max-length"):
+            self.assertIn(flag, flat)
+
+    def test_limit_flags_apply_only_to_traced_modes(self):
+        rec = self.binary("rec", "import json\nprint(json.dumps(flags))")
+        args = fuzz_jit.argparse.Namespace(
+            trace_max_records=7, trace_max_slots=64, trace_max_depth=2, trace_max_length=120)
+        lf = fuzz_jit.limit_flags_from_args(args)
+        _, want, differences = self.check(rec, limit_flags=lf)
+        self.assertEqual(b"[]\n", want[1])
+        self.assertEqual(["trace", "jit"], [d[1] for d in differences])
+        for _, _, got in differences:
+            for flag in lf:
+                self.assertIn(flag.encode(), got[1])
+
 
 if __name__ == "__main__":
     unittest.main()
