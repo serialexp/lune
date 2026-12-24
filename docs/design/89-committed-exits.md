@@ -1,6 +1,6 @@
 # 89 — Committed exits: retiring entry replay — Design
 
-Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0, P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve) and P2 (one mode: a precise recording is a committed trace with `inline_effects`; round 24 closed, both reviewers approve), and P3 (the lazy `guard_gc`, no forced loads, one own-effect rule; round 27 closed, both reviewers approve), the merge lift deferred on its census, and Phase 9's capacity check at an inlined call (`guard_room`) and F1 (records in inlined frames, 2026-12-22) and F4a (side traces that start inside inlined frames, plain calls, 2026-12-22, reviewed as built in round 31) and F3 (the multret top on an exit record, reviewed in round 32, 2026-12-23) and F4b (side traces that start inside protected and metamethod frames, 2026-12-23, reviewed and measured in round 34, 2026-12-24) and F2 (records in glue traces, built, reviewed and fixed in round 35, 2026-12-24, §6.18 "As built: F2"); committed exits are on by default (`--jit-no-committed-exits` turns them off); Phase 10 planned and not started (§7.1–§7.8), its review owed; Phase 9's leftovers, the rest of Phase 8 and Phase 11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
+Status: partial — Phases 0–7, the Phase 8 groundwork and §6.15 items 1–9 landed, `.link` admission included, the link contract's parts 1, 1b (its tests complete), 2, 3, 4 and 5, and increment 2's test list (round 13 closed, both reviewers approve), and §6.16 increments 1 and 2 (one-shot traces commit with every exit merged, stitched loop roots included; round 21 closed, both reviewers approve), and §6.17's P0, P1 (precise records in the one record store, one restore on both tiers; round 23 closed, both reviewers approve) and P2 (one mode: a precise recording is a committed trace with `inline_effects`; round 24 closed, both reviewers approve), and P3 (the lazy `guard_gc`, no forced loads, one own-effect rule; round 27 closed, both reviewers approve), the merge lift deferred on its census, and Phase 9's capacity check at an inlined call (`guard_room`) and F1 (records in inlined frames, 2026-12-22) and F4a (side traces that start inside inlined frames, plain calls, 2026-12-22, reviewed as built in round 31) and F3 (the multret top on an exit record, reviewed in round 32, 2026-12-23) and F4b (side traces that start inside protected and metamethod frames, 2026-12-23, reviewed and measured in round 34, 2026-12-24) and F2 (records in glue traces, built, reviewed and fixed in round 35, 2026-12-24, §6.18 "As built: F2"); committed exits are on by default (`--jit-no-committed-exits` turns them off); Phase 10 planned and not started (§7.1–§7.8; round-2 revision done, Q1–Q7 settled); Phase 9's leftovers, the rest of Phase 8 and Phase 11 outstanding. Revision 5 (five review rounds; Codex and Antigravity both APPROVE; §12), §6.15 approved in rounds 6–9, its implementation corrections in rounds 10–11, item 9 in round 12; item 8 as built in round 13 (runtime approved; test list approved after six passes and two confirmations, 2026-12-12); sibling roots at one header and the carried link contract in round 14; part 1b in round 15; part 4 as built in round 16; part 5 in round 17 (Codex only); two fixes found writing increment 2's tests in round 18. Antigravity was out of quota for rounds 17 and 18; Bart decided (2026-12-12) that Codex and a Claude reviewer carry the rounds from here, and the Claude reviewer approved both.
 Owner: Bart + agents
 Last updated: 2026-12-24 (Phase 10 planned, §7.1–§7.8; before that, F2 reviewed, fixed and measured, §12 Round 35; before that, F2 built and measured, §6.18 "As built: F2" and §12 Round 35; before that, F4b reviewed and measured, §12 Round 34; before that, F2 design settled, §6.18 and §12 Round 33; before that, F4b built, §6.19 "As built: F4b"; before that, F3 reviewed and measured, §12 Round 32; before that, F3 publication witnesses strengthened, §6.18; before that, F4b worked out in §6.19 and F4a's board explained in §12 Round 31; before that, F3 built, §6.18; before that, F4a reviewed as built, §12 Round 31; before that, Phase 9 F4a landed: §6.19 "As built"; before that, §6.19 written: side traces that start inside inlined frames, F4; before that, Phase 9 F1 landed, with three older bugs its measurement found: a loop closed inside a recursive call of its own function, a frame-link request that was never dropped, and `href` missing from the side exits; board geomean -0.907% against the board before F1; before that, 2026-12-21, §6.18, Phase 9's plan in three increments (F1 inlined frames, F3 multret top, F2 glue), revised twice in review round 29 (frame images per push site, closures carried in the exit result, every consumer, the collector's own slot rule, per-frame liveness), second confirmation owed; before that, round 28 closed on Phase 9's capacity check; `tostring()` with a Lua `__tostring` is a host barrier, fixing an object-id divergence older than this doc (tostring_meta at tier-0 speed until precise traces inline); before that, Phase 9's first slice landed: `guard_room`, the capacity check at an inlined call, fixing an inlined call that passed tier 0's depth and slab walls (older than this doc); before that, the merge lift measured and deferred: an effect loop resumes from a pre-effect exit at most 146 times a run on the board; before that, §6.17 P3 change 3 landed and round 27 closed, both reviewers approve: one own-effect rule, `post` records and raise-only exits outside it, a precise breach aborts, board geomean +0.037% with every structural column identical; before that, P3 change 2 landed and round 26 closed, both reviewers approve: a precise recording loads slots lazily, board geomean -0.054%, trace counts unchanged; before that, P3 change 1 landed and round 25 closed, both reviewers approve after three confirmations: a precise recording takes the lazy `guard_gc`, a host call guards before its `guard_native`, the four `head_walk_fail` qualifiers are gone, board geomean -0.101%; before that, §6.17 P2 landed: `precise` left `DeoptMode`, a precise recording commits with `TraceCode.inline_effects`, wire v9, counter blocks identical on 72 programs apart from the census; before that, §6.17 P1 landed: precise traces keep their records in the one record store and restore them through the generic restore on both tiers; round 23 closed with both reviewers approving after three confirmations; before that, §6.17, the precise unification design: a bug fix P0 and increments P1 to P3, approved by both reviewers in round 22 after six passes; before that: §6.16 increment 2 landed and round 21 closed with both reviewers approving: a stitched loop root commits as a one-shot trace, under native a committed trace with no page is skipped as an entry-replay one is, and a tier 1a walk that ran a stitched root's iteration twice, older than this doc, is fixed. Before that, §6.16 increment 1 landed: head and continuation traces with a `.terminal` tail commit, every exit merged; counter block identical on 76 programs apart from the commit census; rounds 20 and its confirmation, Codex and Claude: R3 also refuses a sunk `sgm_setpos` after another store, and the recorder's alias holes both reviewers reproduced around a gmatch state's cursor and a `_G` handle are fixed; the second confirmation found two more of the same kind, a store reaching `_G` through a `__newindex` hop or a fused index and a sunk store to a state's cells 1 and 2, fixed; a third confirmation one more, an inline store after the step to cells 1 and 2, fixed; Claude then approved; Codex, after three prompts refused on a content flag, found global reads and stores on trace following `_G`'s metatable and a coverage loss behind a gmatch step, fixed; a fifth pass found no wrong result and one coverage regression, fixed by guarding at the global read instead of routing it; a sixth pass had Codex approve and Claude find an older bug outside the recorder, a committed exit or exit adapter that restores a permutation of slab-resident slots writing one before it read it, fixed in both; a seventh pass (Claude only, Codex refused the prompt) approved that fix and found five older faults its fuzzing reached, a wrong result and a Debug panic from a link peel left open at the recording's anchor, close-time guards behind an inline store, a ledger replay case missing with committed exits off, and the precise materializer's unordered slab writes, all fixed; an eighth pass, both reviewers, rejected the peel fix: the peel's in-place rewind kept the discarded body's stores and allocation guard, so on Bart's decision the rewind is deleted and an abort inside a peel re-records the anchor without one; the same pass fixed a ledger-replay panic on a region tombstoned inside its own walk and a tier-1a chain walk that seeded a continuation before the loop's final store; five confirmations followed (2026-12-14), which turned the exit's lost recording request into a bounded owed retry, `ExitSideBudget.retry_refusals` and `retry_firings`, and both reviewers approve)
 
@@ -6592,9 +6592,10 @@ sinking:
 
 ### 7.1 Phase 10 plan: where the code stands (2026-12-24)
 
-Written against c3a4df2b, after Phases 7 to 9 and §6.17. §7 above is the
-decision and stands; this is how it lands. "Pass" below means `tropt`'s
-memory pass, new in increment 10b.
+Written against c3a4df2b, after Phases 7 to 9 and §6.17; revised in review
+round 2 (Rule Z-9) against `19f98383` and `.zig-cache/phase10-review/FINDINGS.md`
+(Q1–Q7 decided, §7.7). §7 above is the decision and stands; this is how it
+lands. "Pass" below means `tropt`'s memory pass, new in increment 10b.
 
 **What sinking is today.** `pending_stores` holds five kinds (`astore`,
 `hstore`, `gstore`, `ustore`, `sgm_setpos`), appended below the last guard
@@ -6638,10 +6639,16 @@ and `guard_gc` stays lazy (D8).
    hoisted reads), and what must be fast is the read-modify-write the
    recorder forwards today. §7.3 marks each rule accordingly.
 
-### 7.2 One table of memory effects
+### 7.2 One table of memory effects and `tropt` op classes
 
-A switch over `IrOp` with no `else`, beside `resumeClass`, replaces
-`tableWriteOf` and is the only thing the pass and LICM ask. For each op:
+A switch over `IrOp` with **no `else` and no `unreachable`**, beside
+`resumeClass`, replaces `tableWriteOf` and `kindOf`'s `unreachable` arms
+(`tropt.zig:223-224`) and is the only thing the memory pass, LICM, liveness,
+`in_pre`, and compaction ask (removing the `else => {}` shortcuts in
+`tropt.zig:1100-1117`). Adding a new `IrOp` is a compile error until it
+declares both its memory effect and its motion/lifetime class.
+
+**Memory effects.** For each op:
 
 - **reads**: which cells its result depends on;
 - **writes values**: array element, hash value, grid cell, upvalue cell,
@@ -6650,23 +6657,57 @@ A switch over `IrOp` with no `else`, beside `resumeClass`, replaces
 - **retags**: changes a metatable or the read-only bit.
 
 Value writes end forwarded values. Reshapes also end *addresses and shape
-facts*. They are separate because an in-place store must not cost the
-trace its `aref`s:
+facts*. Retags also end `load_meta`, `tis_frozen`, and `guard_table`'s
+metatable/writable facts. They are separate because an in-place store must
+not cost the trace its `aref`s:
 
-| Op | Value | Reshape | Retag |
-|---|---|---|---|
-| `astore`, `gstore` (in bounds) | that element | no | no |
-| `hstore` (present key) | that key | no | no |
-| `ustore` | that cell | no | no |
-| `sgm_setpos` | element 3 of the state | no | no |
-| `astore_append` | that element, the length | length only (capacity is guarded) | no |
-| `tset`, `tinsert`, `tremove`, `tmove`, `tsort` | any key of an aliasing table | yes | no |
-| `tfreeze`, `tsetmt` | none | no | yes |
-| `tnew`, `tclone` | none (a new object) | no | no |
-| `call_host` | everything reachable | yes | yes |
+| Op | Reads | Value | Reshape | Retag |
+|---|---|---|---|---|
+| `astore`, `gstore` (in bounds) | — | that element (if value not proven non-`nil`, may shrink `#t`, L1) | no | no |
+| `hstore` (present key) | — | that key | no | no |
+| `ustore` | — | that cell | no | no |
+| `sgm_setpos` | — | element 3 of the state | no | no |
+| `astore_append` | — | that element, the length | length only (capacity is guarded) | no |
+| `tset`, `tinsert`, `tremove`, `tmove`, `tsort` | input table(s) (`tmove` reads `a` and writes `b`; `tsort` reads/writes `a`) | any key of an aliasing table | yes | no |
+| `tfreeze`, `tsetmt` | — | none | no | yes |
+| `tnew` | — | none (a fresh empty table, no alias with older handles) | no | no |
+| `tclone` | input table `a` (array + hash cells, D1) | none (a fresh object, no alias with older handles — *not* a constant template, M4) | no | no |
+| `sencode` | string `a` | none (a fresh populated byte table, no alias with older handles — *not* empty, M4) | no | no |
+| `sdecode`, `tconcat`, `tbounds`, `sgsub` (when `repl` is table), `tnext` | input table(s) (array + hash cells, D1; `sgsub` also writes `match_scratch[0]`; `tnext` writes `heap.next_pair`) | none | no | no |
+| `call_host` | everything reachable | everything reachable | yes | yes |
 
 `tsort` with a comparator does not reach a trace (it is a host barrier).
-Everything else reads or is pure.
+Everything else reads only its explicit cell class (`aload`, `hload`, `uload`,
+`uvload`, `gload`, `load_meta`, `tis_frozen`, `alen`, `tlen`, `guard_absent`,
+`sgmatch`, `kvload`) or is pure.
+
+**`tropt` motion and lifetime class (all 144 `IrOp`s, exhaustive, no `unreachable`, no `else`):**
+
+| Class | Rule in `tropt` | Ops |
+|---|---|---|
+| `pure_move` | May move (LICM when invariant in a non-peeled `.loop`), may drop if dead, may merge/CSE (except `scp`, `sfindp`, `str2num_i`, `str2num_f`, math `fsqrt..fmodf_frac`, `slen` keep their existing no-fold/no-CSE opt-outs; `konst`/`slot_load` are preheader-cone leaves, never dropped while referenced) | `konst`, `slot_load`, `add`, `sub`, `mul`, `div`, `idiv`, `mod`, `rem`, `pow`, `flogb`, `fatan2`, `band`, `bor`, `bxor`, `shl`, `shr`, `sar`, `eq`, `ne`, `lt`, `le`, `ult`, `imin`, `imax`, `fmin`, `fmax`, `neg`, `not`, `bnot`, `iabs`, `fabs`, `fsqrt`, `fsin`, `fcos`, `fexp`, `flog`, `ftan`, `fasin`, `facos`, `ffloor`, `fceil`, `ftrunc`, `fmodf_frac`, `slen`, `scp`, `sfindp`, `str2num_i`, `str2num_f` |
+| `guard_merge` | May drop if always-pass or duplicate, may merge (`guard_table` AND-merges aux only with no intervening `retag` on a possible alias, T1; `guard_room` always hoists and folds into first), may hoist iff invariant and its §7.3 rule permits (`guard_absent` bounded by T2; `guard_table` by T1; `guard_step_up`/`guard_step_down`/`guard_for_nov`/`scodes_step`/`int_of_float` as `.cvt`). | `guard_int`, `guard_float`, `guard_number`, `guard_true`, `guard_false`, `guard_bool`, `guard_is_nil`, `guard_is_false`, `guard_is_true`, `guard_func`, `guard_builtin`, `guard_string`, `guard_sid`, `guard_uvslot`, `guard_lane`, `guard_bounds`, `guard_present`, `guard_fits`, `guard_append`, `guard_hash`, `guard_grid`, `guard_stride`, `guard_gcol`, `guard_gpresent`, `guard_absent`, `guard_table`, `guard_step_up`, `guard_step_down`, `guard_for_nov`, `scodes_step`, `int_of_float`, `guard_room` |
+| `guard_fixed` | Never dropped, never merged, never hoisted (must re-check live GC budget every iteration before the first alloc/host op). | `guard_gc` |
+| `mem_addr_load` | May drop if dead; may forward, CSE, or hoist only under §7.3 (never across a conflicting write, reshape, or retag). | `aref`, `href`, `uref`, `garow`, `gcell`, `aload`, `hload`, `uload`, `uvload`, `gload`, `load_meta`, `tis_frozen`, `alen`, `tlen` |
+| `store_effect` | Never hoisted, never merged, never dropped except by D1 (`astore_append`, `tset`, `tfreeze`, `tinsert`, `tremove`, `tmove`, `tsort`, `tsetmt` are never D1-dropped). `tmove` is also paired with its preceding `tbounds` (`heap.join_parts[0..2]`). | `astore`, `hstore`, `gstore`, `ustore`, `astore_append`, `tset`, `tfreeze`, `tinsert`, `tremove`, `tmove`, `tsort`, `tsetmt` |
+| `alloc_fixed` | Never dropped (preserves `next_obj_id` stream), never hoisted, never merged, never reordered across `guard_gc` or each other. `tconcat`, `sjoin`, `sfmt`, and `sgsub` are also paired with their staging/scratch peers below. | `tnew`, `tclone`, `sencode`, `tostr_int`, `tostr_num`, `ssub`, `srev`, `schar1`, `srep2`, `supper`, `slower`, `sdecode`, `sconcat`, `tconcat`, `sgsub`, `sfmt`, `sjoin` |
+| `neighbour_pinned` | **Must stay in place with its neighbour** — never hoisted, never dropped (always-live root, except `scap_int` drops only when unused), never merged, never reordered past its peer: (1) host tuple `guard_native, call_host, guard_host_epoch, host_result×nwanted`; (2) `match_scratch`: `smatch` → `scap_int`/`scap_str` (and ordered against `sgsub`); (3) gmatch cursor: `sgmatch`, `sgm_setpos` (S1); (4) shared `heap.next_pair`: `tnext` → `kvload`; (5) shared staging buffers: `tbounds` → `tconcat`/`tmove`, `sjpart` → `sjoin`, `sfmt_arg` → `sfmt`. | `guard_native`, `call_host`, `guard_host_epoch`, `host_result`, `smatch`, `scap_int`, `scap_str`, `sgmatch`, `sgm_setpos`, `tnext`, `kvload`, `tbounds`, `sjpart`, `sfmt_arg` |
+| `structural` | Fixed structural boundary or terminal; never moved, dropped, or merged. | `phi`, `preheader`, `loop`, `link`, `terminal` |
+
+*Double-checked count*: 49 + 32 + 1 + 14 + 12 + 17 + 14 + 5 = **144** (every variant in `src/trace_ir.zig` including `load_meta = 104`).
+
+**Which `tropt` passes run per trace shape** (replaces `tropt.zig:643`'s `op == .loop` assert and `trace_finalize.zig:430`'s skip list):
+
+| Trace shape | Fold / CSE / Guard dedup | Memory pass (fwd/L2L/T1/T2/L1/R1) & D1 | DCE | LICM + `.preheader` synthesis | `guard_room` fold |
+|---|---|---|---|---|---|
+| `loop` (ordinary) | yes | yes (gated by `!has_sunk_stores` until 10c) | yes | yes (`terminal == .loop`) | yes |
+| `peeled` (`rec.peel != null`) | yes (within each side of `.preheader`) | yes (no walk across the peel `.preheader`; gated by `!has_sunk_stores`) | yes (keeps existing `.preheader`!) | **no** (keeps recorder's single `.preheader`; avoids two-marker bug at `trace_finalize.zig:747`, `nativegen_alloc.zig:943`, `irinterp.zig:464`, `nativegen.zig:3251`) | no (stays in place; or fold within region) |
+| `link` (`rec.link_target != null`) | yes | yes (gated by `!has_sunk_stores`) | yes | **no** (no `.phi`s; LICM would hoist every `slot_load` and clear snaps) | no |
+| `terminal` / `one-shot` (`rec.terminal_close != null`) | yes | yes (gated by `!has_sunk_stores`) | yes | **no** (same as `link`) | no |
+| `glue` (`kind == .glue`) | yes (within its terminal class: `link` or `loop` or `terminal`) | yes (gated by `!has_sunk_stores`) | yes | only if `terminal == .loop` and not peeled | only if LICM runs |
+| `inline_effects` (`rec.precise`) | yes (respects `alloc_fixed` and `neighbour_pinned`) | yes (`has_sunk_stores` is false for inline table/host effects) | yes (never drops `alloc_fixed`, `store_effect`, or host tuple!) | only if `terminal == .loop` and not peeled (never hoists `alloc_fixed`, `store_effect`, or `neighbour_pinned`) | only if LICM runs |
+
+**Finalize invariants (unchanged, checked *after* `tropt`):** `trace_finalize.zig` and `nativegen.zig` keep enforcing `hostPlacementValid` (`trace_finalize.zig:1090-1137`, `nativegen.zig:262`), `gcGuardFirst` (`nativegen.zig:266`), `firstOwnEffectBreach` (`nativegen.zig:270`), and the mandatory-snapshot rule (`requiresPreciseSnapshot` / `isExitSiteOp`). One surgical adjustment for `inline_effects` loops with LICM: `tropt` clears `ord = 0, snap = 0` on hoisted preheader ops (`tropt.zig:1194-1197`), and only pure/read/guard ops preceding any effect may hoist, so a pre-`.preheader` (`i < body_start`) exit is strictly an entry-state exit with zero effects run. `trace_finalize.zig`'s mandatory-snapshot check and `nativegen.zig:294, 3331` exempt `i < preheader_idx` on `inline_effects` loops (note `isMergedInlineExit` returns false when `ord == 0`, so the exemption checks `preheader_idx` directly), and `irinterp.zig:2079`'s comment is updated because `body_start` can now be non-zero on an `inline_effects` loop (its `slot_load`s are still invariant if hoisted before `.preheader`).
 
 **Facts a reshape ends**, on any table that may alias the one reshaped:
 `aref`, `href`, `garow`, `gcell`; `guard_lane`, `guard_bounds`,
@@ -6699,21 +6740,22 @@ rules limit the others; each is a wrong result if it is missing.
 | M1 | A MUST forwards only if the stored value's static type is the one the load recorded; else it is a MAY. On a narrow lane the store's `guard_fits` makes it exact | `fwd_ahload` type check | safety | a float's bits read as an int |
 | M2 | A forwarded load drops its presence and type guards, and nothing else's | same | speed | the guards stay after the load is gone |
 | M3 | Load to load: the same walk, down to the previous load or the first MAY | `fwd_ahload` L2L | speed | 35 loads on the board are exact repeats |
-| M4 | A load from a table made on trace with no aliasing store folds to nil (`tnew`) or to the template's value (`tclone`). A reshape of a possible alias stops it | same | speed, with a safety half | `local t = {}; fill(t); return t.x` gives nil |
+| M4 | A load from a fresh `tnew` with no aliasing store folds to `nil`. `tclone(rtab)` clones a **dynamic runtime table** (no constant template, unlike LuaJIT's `IR_TDUP`) and `sencode(s)` allocates a populated byte table: for both, we know only that the result is a **fresh object** (no aliasing with older handles under A6 until it escapes) — loads from `tclone` or `sencode` do **not** fold to `nil` or a template value. A reshape of a possible alias stops folding | `lj_opt_mem.c:130, 189` (`tnew` only) | speed, with a safety half | `local t = {}; fill(t); return t.x` gives nil; `local c = table.clone(t); return c.x` wrongly returns nil (or stale constant) |
 | M5 | Nothing is forwarded across the back edge. A hoisted read needs NO against every store in the body, whatever the order | `lj_opt_loop` | safety | iteration 2 reads iteration 1's old value |
 | U1 | Same `uref` class: MUST. Two classes: NO, which entry checks (`upvalue_disjoint_check`) | `aa_uref` | speed | a captured counter reloads |
 | U2 | `uvload` (a cell found at run time) against any `ustore`: MAY | `aa_uref` | safety | two closures over one variable: the reader sees the old value |
 | G1 | A global is the hash value (`_G`, name), under A2, A4 and A7. Until 10f its value is an entry snapshot, which is a load at the top of the trace: any store that may name it ends it | globals are `HREFK` on the environment | safety | `function f(t) t.X = X + 1; return X end` with `t == _G` gives the old `X` |
 | S1 | The gmatch cursor is element 3 of the state table's array. `sgmatch` reads elements 1 to 3, and is never forwarded or moved | none | safety | a store to `state[3]` between two steps is lost |
-| L1 | A length ends at an append, at a store that may fill a hole (no live `guard_present`), and at any reshape of a possible alias | `lj_opt_fwd_alen` | safety | `t[#t+1] = 1; return #t` gives the old length |
-| T1 | `load_meta`, and `guard_table`'s metatable and read-only facts, end at a retag of a possible alias | `lj_opt_fwd_fload` | safety | `setmetatable(t, mt); return t.y` skips `__index`; `t.x = 1` after a freeze does not raise |
-| T2 | A metatable is a table: its fields follow A1 to A7, and an absent handler (`guard_absent`) ends at any insert that may alias | `lj_opt_fwd_href_nokey` | safety | `mt.__newindex = f; t.new = 1` stores raw |
+| L1 | A length (`alen` and `tlen`) ends at an append, at a store that may fill a hole (no live `guard_present`), at **any `astore` (or write) whose stored value is not proven non-`nil`** (`.nil` or `.unknown`, even when `guard_present` is live — a `.value`-lane `t[3] = nil` creates a hole and shrinks `#t`), and at any reshape of a possible alias | `lj_opt_fwd_alen` | safety | `t[#t+1] = 1; return #t` gives the old length; `local x = t[3]; t[3] = nil; return #t` gives 3, not 2 |
+| T1 | `load_meta`, **`tis_frozen`**, and `guard_table`'s metatable and read-only facts end at any `retag` (`tfreeze`, `tsetmt`, `call_host`) of a possible alias: `tropt`'s CSE (`815`), `guard_table` dedup/merge (`765`), and `hoistableRead` (`411`, plus `.guard_table`) all stop at the `retag` | `lj_opt_fwd_fload` | safety | `setmetatable(t, mt); return t.y` skips `__index`; `local a = table.isfrozen(t); table.freeze(u); return a, table.isfrozen(t)` returns `false, false` when `u == t`; `t[1] = 1; table.freeze(u); t[1] = 2` fails to raise |
+| T2 | A metatable is a table: its fields follow A1 to A7, and `guard_absent(t, k)` (used for **all** raw absent reads, not only metatable lookups) ends at **any store (`astore`, `hstore`, `sgm_setpos`), insert/append (`astore_append`, `tset`, `tinsert`), bulk mutation (`tremove`, `tmove`, `tsort`), or `call_host`** that may alias `(t, k)` under A1–A7, plus `tsetmt` on `t` via T1 when protecting a metatable lookup | `lj_opt_fwd_href_nokey` (`324-349`) | safety | `mt.__newindex = f; t.new = 1` stores raw; `u[80] = nil; ... local a = u[80]; u[i] = i*10` hoists/keeps `guard_absent` across an in-bounds `astore` hole fill and prints `0` instead of `8000` |
 | R1 | Addresses and shape facts end at a reshape of a possible alias (§7.2) | `lj_opt_fwd_hrefk` | safety | a store into the array part that `insert` just freed |
-| D1 | An earlier store to the same cell is dead only if no exit site, no read of that class that may alias, and no reshape or retag lies between, and never across the back edge | `lj_opt_dse_ahstore` | safety | an exit between the two sees neither value |
+| D1 | An earlier store to the same cell is dead only if no exit site, no read of that class that may alias (**including `sdecode`, `tconcat`, `tbounds`, `sgsub` with table `repl`, `tnext`, and `tclone`**), and no reshape or retag lies between, and never across the back edge | `lj_opt_dse_ahstore` | safety | an exit between the two sees neither value; a dead-store drop before `tconcat`/`sdecode`/`tclone` loses the element |
 
-A9, S1 and the int/float half of A7 are mahina's own. Where the recorder
-guards `a ~= b` today to keep forwarding across A4, the pass just stops,
-as LuaJIT does (Q5).
+A9, S1 and the int/float half of A7 are mahina's own. `tnext`/`kvload` read
+and write the single shared `heap.next_pair` buffer (`table_runtime.zig:496-525`)
+and are never forwarded, CSE'd, or hoisted. Where the recorder guards `a ~= b`
+today to keep forwarding across A4, the pass just stops, as LuaJIT does (Q5).
 
 **The walk.** The batch pass keeps one chain per cell class, and hash
 values with a constant key get a chain per key plus one shared chain for
@@ -6754,34 +6796,70 @@ read-modify-write runs before one.
 - Rows: call_small_fn, binary-trees, globals_script, ray, the scimark
   `rand` callers. Budget: geomean ≤ +0.1%.
 
-**10b — the memory pass.** §7.2's table and §7.3's rules in `tropt`:
-forwarding, load-to-load, invalidation, and `hoistableRead` on the same
-table. `tropt`'s header is rewritten first, since its premises (no side
-effects, every exit at the loop header) are already false. The pass then
-runs on the shapes `tropt` skips now: `.link`, peeled, one-shot and
-inline-effects traces (trace_finalize.zig ~430). For those a record is
-mandatory, so a record whose refs cannot be rooted fails the candidate
-instead of being dropped, and an OOM falls back to the unoptimized copy.
+**10b — the memory pass.** §7.2's exhaustive table/op-class switch and
+§7.3's rules in `tropt`: forwarding, load-to-load, invalidation, and
+`hoistableRead` on the same table. `tropt`'s header is rewritten first,
+since its premises (no side effects, every exit at the loop header) are
+already false. The pass then runs on the shapes `tropt` skips now per
+§7.2's pass matrix: `.link`, peeled (no LICM, keeps existing `.preheader`),
+one-shot (no LICM), and `inline_effects` traces (`trace_finalize.zig:430`),
+with `trace_finalize.zig` / `nativegen.zig:294, 3331` exempting hoisted
+pre-`.preheader` (`i < preheader_idx`) entry-state exits on `inline_effects`
+loops and updating `irinterp.zig:2079`. For mandatory-record shapes, a
+record whose refs cannot be rooted fails the candidate instead of being
+dropped, and an OOM falls back to the unoptimized copy.
 
-- Stores are still sunk here. The recorder has already forwarded or
-  guarded every load it emitted behind a pending store, so the pass sees
-  no load a sunk store should have changed. It must treat a sunk store as
-  sitting at its *ordinal*, not its position, when it walks; the test is a
-  load, a deferred store and a second load of one cell.
+- **No sunk-store ordinal relocation (Rule Z-7).** Moving stores inline
+  first would regress every read-modify-write loop (`nbody`, `meta_ops`,
+  `meta_calls`, `globals_script`) in the intermediate commit past the
+  `+0.5%` budget. Instead, `trace_finalize.zig` passes a single boolean
+  `has_sunk_stores = rec.pending_stores.items.len != 0` to `tropt`:
+  - Traces with `has_sunk_stores == true` **decline the new memory pass's
+    forwarding and DSE** and keep `tropt`'s existing `tableWrites`-based
+    `hoistableRead` (which scans all `instrs`, tail included, so T1/T2/L1/R1
+    remain sound with zero ordinal-walking code).
+  - Traces with `has_sunk_stores == false` (all pure/read-only loops and
+    `inline_effects` traces whose table/host effects are already inline)
+    get the full memory pass immediately.
+  - *What the board does in between:* zero regressions on sunk-store traces
+    (the recorder's forwarding stays active until `10c`); `inline_effects`,
+    `.link`, peeled, and one-shot traces immediately gain CSE/LICM (where
+    admitted) and T1/T2/L1/R1. In `10c` commits 2–5, each trace automatically
+    switches to the memory pass once all its store classes are inline; a
+    mixed trace holding both an already-inline class and a not-yet-moved
+    sunk class simply reloads the inline class (correct, temporary speed dip)
+    until `10c` step 5 deletes `pending_stores` and `has_sunk_stores` together.
 - Files: tropt.zig (split: the pass goes in its own file), trace_finalize.zig,
-  nativegen_prove.zig.
-- Tests: one per rule in §7.3, on a hand-built trace and as a program on
-  every tier with the aliasing case taken on a later run. A new `alias`
-  shape in tools/fuzz_jit.py: a few tables under many handles, every table
-  op, exits between. Step-count test at 2,000 instructions. Mutations: one
-  per safety rule, flipping its answer to NO; one per reshape and retag
-  entry in §7.2.
-- Rows: nbody (10 repeated loads of 106), meta_ops (9 of 38), meta_calls
-  (5 of 13), globals_script (6 of 79), array3d, handler_branches,
-  records_script; and the inline-effects loops, which get CSE and LICM for
-  the first time: tbl_ops, tbl_stack, sort_cmp, pairs_hash,
-  scimark-sparse. Budget: no row > +0.5%; compile instructions ≤ +5% on
-  ray, globals_script and nbody.
+  nativegen.zig (preheader exemption on `inline_effects` loops), irinterp.zig
+  (comment at 2079), nativegen_prove.zig.
+- Tests:
+  - One per rule in §7.3, on a hand-built trace and as a program on every
+    tier with the aliasing case taken on a later run — specifically including
+    **T1** (`tis_frozen` and `guard_table(WRITABLE)` across `tfreeze`/`tsetmt`
+    with `u == t`), **T2** (`guard_absent` across an in-bounds `astore` hole
+    fill, `u[80] = nil; ... u[i] = i*10` printing `8000`), **L1** (`#t` after
+    `.value`-lane `t[3] = nil` with live `guard_present`, printing `2`), and
+    **M4** (`tclone` and `sencode` do *not* fold to `nil` or a template).
+  - New trace shapes: `inline_effects` loop with `call_host` + unused
+    `host_result` + loop-invariant `guard_native` (must keep contiguous tuple
+    and pass `hostPlacementValid`), unused `tnew`/`tclone`/`sencode` (must not
+    be DCE'd), `inline_effects` one-shot, `.link`, and peeled trace with
+    `PHI_INTERNAL` + existing `.preheader` (must keep exactly one `.preheader`).
+  - `has_sunk_stores == true` gate test (confirms the new memory pass is
+    skipped rather than relocating sunk stores; no hand-built ordinal-walk test).
+  - New `alias` shape in `tools/fuzz_jit.py`: a few tables under many
+    handles, every table op, exits between. Step-count test at 2,000 instructions.
+  - Mutations: flip each **MAY / safety** rule's answer to `NO` (must fail
+    soundness tests); **MUST / speed** rules get op-count assertions plus
+    gate mutations flipping them to `MAY` (must verify forwarding still
+    triggers); one mutation per reshape and retag entry in §7.2; drop the
+    `neighbour_pinned` rule on `host_result` / `guard_native` / `tnext` /
+    `tbounds` / `smatch`.
+- Rows: inline-effects loops (`tbl_ops`, `tbl_stack`, `sort_cmp`,
+  `pairs_hash`, `scimark-sparse`) and non-sunk-store traces improve now;
+  sunk-store rows (`nbody`, `meta_ops`, `meta_calls`, `globals_script`,
+  `records_script`) stay flat until `10c` lifts `has_sunk_stores`. Budget:
+  no row > +0.5%; compile instructions ≤ +5% on ray, globals_script and nbody.
 
 **10c — stores in bytecode order.** One commit per cell class, each moving
 that class's stores inline and deleting its recorder forwarding and
@@ -6789,8 +6867,31 @@ aborts. The classes do not share cells except the gmatch cursor and array
 elements, so a mixed state is sound between commits, with the guard that
 keeps those two apart staying until the last one.
 
-1. The switch goes (Q1), and a candidate that would replay an inline store
-   is refused.
+1. The switch goes (Q1): remove `Config.committed_exits`, `src/main.zig:375`
+   (`--jit-no-committed-exits`), the stale help examples in
+   `tools/hashgate.py:101, 221` and `tools/jit_board.py:8, 219` (`fuzz_jit.py`
+   never passes it and `hashgate.py` defaults to no extra flags), and refuse
+   any candidate that would replay an inline store. All **31
+   `.committed_exits = false` test sites** across 10 files are handled
+   explicitly:
+   - *Retired (23 sites — assert `entry_replay`-only retry, loop-done,
+     region-bridge, anchor-reentry, or switch-off behaviour whose
+     committed-exit twins exist or cannot survive `10c`):*
+     - `interp_committed_test.zig` (8): `:458`, `:910`, `:2027`, `:2035`,
+       `:3797` (`:3793` is committed twin), `:3973` (`:3974` is on leg),
+       `:4020`, `:4726` (`:4727` is on leg).
+     - `interp_exit_side_test.zig` (3): `:1884`, `:1977`, `:2294`.
+     - `interp_lanes_test.zig` (2): `:256`, `:450`.
+     - `interp_native_test.zig` (3): `:992`, `:2279`, `:2562`.
+     - `interp_tier1a_test.zig` (2): `:283`, `:673`.
+     - `interp_meta_trace_test.zig` (1): `:820`.
+     - `interp_trace_test.zig` (4): `:7280`, `:7295`, `:7444`, `:7449`.
+   - *Converted (8 sites — drop `.committed_exits = false` and keep the
+     semantic/GC/counter test running under committed exits):*
+     - `interp_semantics_test.zig` (2): `:3719`, `:3723`.
+     - `interp_gc_test.zig` (2): `:197`, `:201`.
+     - `interp_phaseq_test.zig` (1): `:659`.
+     - `interp_trace_test.zig` (3): `:1037`, `:6747`, `:11784`.
 2. `sgm_setpos`, in ordinary and precise recordings alike (precise uses
    `tset` today). It gets its bytecode's record, which removes the last
    uncommitted trace on the board.
@@ -6799,23 +6900,32 @@ keeps those two apart staying until the last one.
 4. `hstore` and `gstore`, deleting `forwardHashLoadRef`. Precise
    recordings use `hstore` where they fall back to `tset` after a load.
 5. `astore`, deleting `forwardArrayLoadRef`, `guardDistinctTables` on
-   stores, `storeClearOfGmatchStates` and `traceHasHeapLoad`.
+   stores, `storeClearOfGmatchStates`, `traceHasHeapLoad`, `pending_stores`,
+   and `10b`'s `has_sunk_stores` gate.
 6. Dead stores (D1).
 
-- Files: trace_recorder.zig, trace_finalize.zig, trace.zig, main.zig, and
-  the test files that run the switch off (about fifteen).
+- Files: trace_recorder.zig, trace_finalize.zig, trace.zig, main.zig,
+  tools/hashgate.py, tools/jit_board.py, and the 10 test files listed above.
 - Tests: for each class, a read-modify-write with an exit behind it, taken
   on both tiers, inlined, in a glue, in a one-shot and in a peeled trace;
   an error raised behind a store; `guard_gc` behind a store (D8); the
-  snapshot budget at its limit and one over. The TODO.md cases that abort
-  now must record: `t[i] = t[i-1] + …` after a step, an array load after a
-  gmatch step, a grid store after a load. Mutations: emit a store before
-  its bytecode's last guard; publish an uncommitted candidate that holds
-  one; let D1 cross an exit.
-- Rows: nbody (69 stores), meta_ops, meta_fields, scimark-fft, -lu and -sor,
-  str_gmatch (commits), scimark-sparse (its 5 `store_after_load` aborts go).
-  Budget: geomean ≤ 0, no row > +0.5% unexplained. nbody is the row to
-  watch, for A4 without guards and for register pressure.
+  snapshot budget at its limit and one over (confirming an un-committed
+  candidate containing an inline store is **refused**, never replayed). The
+  TODO.md cases that abort now must record: `t[i] = t[i-1] + …` after a step,
+  an array load after a gmatch step, a grid store after a load. Mutations:
+  emit a store before its bytecode's last guard; publish an uncommitted
+  candidate that holds one; let D1 cross (a) an exit, (b) an aliasing read
+  (`aload`, `hload`, `uvload`, `sgmatch`, `sdecode`, `tconcat`, `tbounds`,
+  `sgsub`, `tnext`, `tclone`), (c) a reshape (`astore_append`, `tinsert`,
+  `tremove`, `tmove`, `tsort`) or retag (`tfreeze`, `tsetmt`, `call_host`),
+  and (d) the loop back-edge.
+- Rows (measured after step 5, once `has_sunk_stores` is gone): nbody (69
+  stores; 10 repeated loads), meta_ops, meta_calls, meta_fields,
+  globals_script, records_script, scimark-fft, -lu and -sor, str_gmatch
+  (commits), scimark-sparse (its 5 `store_after_load` aborts go). Budget:
+  geomean ≤ 0, no row > +0.5% unexplained. nbody is the row to watch, for A4
+  without guards and for register pressure (if > +0.5%, return numbers to
+  `@kind-weasel` before adding anything, Q5).
 
 **10d — delete exit-side stores.** With nothing sunk this is code no trace
 reaches: the two exit-side rows of §7.1's table and the three `store_*`
@@ -6833,14 +6943,86 @@ changes, so the board's code sizes must be equal or smaller.
   store test covers what it stood for.
 - Rows: compile time on nbody and ray. Budget: no row worse than +0.1%.
 
-**10e — one kind of recording.** General ops (`tset`, `tinsert`,
-`call_host` and the rest) are recorded in any recording. Each limit an
-`inline_effects` trace has is lifted in its own commit, while the flag
-still exists, and the flag goes last, when nothing reads it:
+**10e0 — effects raising or resuming in an inlined or glue frame**
+(prerequisite before `10e`; numbered `10e0` to keep `10e`–`10g` references
+stable). Unwind through snapshot frames on **both tier 1a and native** when
+an effect (`tset` on a frozen table, `tnew`/`sconcat` OOM, `tinsert`, etc.)
+raises `.raise` or exits `.committed` inside an inlined callee or after glue
+pops. `call_host` stays restricted to `inline_depth == 0 and glue_pops_used
+== 0` in `10e0`, so `nativegen_restore.zig:465` (`coherent` snapshots carry
+`frames_len == 0`) and `hostPlacementValid` need no coherent-frame extension
+here.
 
-1. inlined calls and glues (`exitBoundary`'s asserts, trace_recorder.zig
-   ~1804), which also lets a Lua `__tostring` inline again: its frame's
-   closure is minted on trace;
+- **Design (both executors + every consumer):**
+  - *Recorder (`trace_recorder.zig`):* lift `exitBoundary`'s `if (self.precise)`
+    asserts (`1804-1813`) so `inline_effects` recordings use the same
+    `exitRoot(self.glue_pops_used)` + `liveFrameImages()` path as ordinary
+    committed recordings (keeping the no-liveness-table fallback for
+    unmaskable protos). Lift the `.kind == .glue` aborts (`2341, 9336, 9365,
+    9428, 9456, 9491, 9527, 9582, 9620, 9652, 9763, 9802, 9869, 9935`;
+    `recBProtectedCall` at `9700` stays deferred to `10e`) and `!self.precise`
+    at `6114` for the inline-effect ops enabled here.
+  - *Finalize (`trace_finalize.zig:708-713`):* move `gm.exit_pushes` and
+    `gm.scratch_end` computation *out* of `if (!rec.precise)` so every
+    committed glue trace (including `inline_effects`) records them.
+  - *Native (`nativegen.zig:281`):* remove `if (rec.hasMotion()) return null;`
+    so `inline_effects` traces with inlined frames or glue pops compile to
+    native. Validate `snap.resume_pc` against the innermost frame's proto
+    when `rec.frames_len > 0` and bound `exit_frames`. `raise_tail`
+    (`nativegen.zig:3520`) already jumps through `rt.trampoline`, and
+    `nativegen_restore.zig:151, 478-485, 564` already populates
+    `result.exit_closures` for any non-coherent exit.
+  - *Tier 1a (`irinterp.zig:2111-2114`):* remove
+    `if (runtime_error != 0) assert(frames_len == 0)`.
+    `materializeExitRecord` (`irinterp.zig:228-262`) already stages
+    `out.exit_closures[0..s.frames_len]` and `out.closures_set = true` on
+    both `.committed` and `.raise`.
+  - *Consumers (`interp.zig`):*
+    - `pushExitFrames` (`7987-8011`): remove `assert(!code.inline_effects)`
+      (`7993`) and take `raise_err: ?Error`. Apply `pops` and
+      `pushInlinedFrames` (with closures staged via `stageExitFrames` /
+      `stageExitClosures`, **before** any GC-allocating call such as
+      `raisedError` or `parkErr`). Return `.resume_frame_motion` (setting
+      `pending_top` if `rec.top != 0`) when `raise_err == null`, or
+      `.raise_frame_motion_at = .{ .pc = rec.resume_pc, .err = err }` when
+      non-null (skipping `pending_top`, since a raise unwinds the frame).
+    - `consumeEntryResult` (`9186-9245`), `consumeHeadBurst` (`7343-7367`),
+      `consumePushedDescent` (`7602-7628`), and `consumeRowFreeFrameMotion`
+      (`7818-7843`): drop `frames_len == 0` / `activation_depth == 0` /
+      `pushed_frames == 0` / `popped_frames == 0` asserts on `.raise` and
+      `.committed and inline_effects`; check `snap.resume_pc` against the
+      innermost frame's proto (not `anchor.proto`); when `snap.hasMotion()`
+      or `result.popped_frames != 0`, route through `pushExitFrames(..., err)`
+      (or `null` for `.committed`) so `pcall`, `<close>`, and tracebacks
+      unwind from the inlined callee or popped glue frame instead of the
+      caller frame.
+    - **Loop-anchor dispatch arms (`interp.zig:12937, 13029, 15289`):**
+      currently all three `@panic` on `.raise_frame_motion_at`. Handle it
+      with `reloadTopFrame(st); st.frame.pc = r.pc; return parkErr(st, r.err);`
+      matching `13133` and `13221`. (`loopLaneLeanCommitted` at `11642`
+      already rejects `ct.code.inline_effects` and non-`.committed` exits.)
+- Files: trace_recorder.zig, trace_finalize.zig, nativegen.zig, irinterp.zig,
+  interp.zig.
+- Tests (tier 1a and native): `.raise` from `tset` on a frozen table, `tnew`
+  OOM, and `sconcat` OOM inside (a) an inlined callee of a **loop** trace
+  (covers `12937`/`13029`/`15289`), (b) an inlined callee of a head/one-shot
+  trace, and (c) a **glue** trace after frame pops — each with `pcall` and
+  `<close>` checking that the handler and traceback see the innermost frame;
+  `.committed` exit inside an inlined callee with an effect; and an explicit
+  assertion that `inline_effects` traces with `hasMotion()` compile to native
+  (`nativegen.zig:281`). Mutations: skip `pushExitFrames` on `.raise` (must
+  fail traceback/`<close>` test); leave `12937`/`13029`/`15289` panicking.
+- Budget: geomean ≤ +0.1%; no row > +0.5%.
+
+**10e — one kind of recording.** Built on `10e0`. General ops (`tset`,
+`tinsert`, `call_host` and the rest) are recorded in any recording. Each
+remaining limit an `inline_effects` trace has is lifted in its own commit,
+while the flag still exists, and the flag goes last, when nothing reads it:
+
+1. inlined calls and glues (re-enabling Lua `__tostring` inlining whose
+   frame closure is minted on trace, plus any remaining `recBProtectedCall` /
+   `call_host`-in-frame rules — extending coherent snapshots with frame
+   motion if `call_host` is admitted inside inlined/glue frames);
 2. `.link` closes and links into and out of the page (trace_link.zig ~1226,
    ~3268, ~3735; trace_chain.zig ~373, ~3530);
 3. peeling, and unrolling (`enterUnroll`, `maybeEnterPeel`);
@@ -6862,14 +7044,19 @@ still exists, and the flag goes last, when nothing reads it:
   Budget: geomean ≤ 0; total recorded traces and aborts do not rise.
 
 **10f — globals are hash values.** `get_global` records an `hload` on `_G`
-with its name as a constant key, and LICM hoists it when no store in the
-body may alias it. The generated code for a read-only global is then what
-the entry snapshot gives. `globalsStoreBars`, `alias_stores`,
-`guardNotGlobals`, `guardAliasStoresOf` and the `global_mutable` memo go.
+with its name as a constant key (through `hashGetShape(..., .raw = true)`,
+handling absent keys via `guard_absent` as well as present keys via
+`href`+`hload`), and LICM hoists it when no store in the body may alias it.
+The generated code for a read-only global is then what the entry snapshot
+gives. `globalsStoreBars`, `alias_stores`, `guardNotGlobals`,
+`guardAliasStoresOf` and the `global_mutable` memo go.
 
 - Tests: a store through a `_G` handle, a `__newindex` hop and a fused
-  store, to the same and to another name; `setmetatable(_G, …)`. Mutation:
-  hoist past an aliasing store.
+  store, to the same and to another name; an **absent (`nil`) global**
+  (`MISSING`, and with `setmetatable(_G, { __index = ... })`) when `_G` is
+  modified (`_G.MISSING = 1`), verifying `recGlobalLoad` uses full
+  `hashGetShape` rather than assuming `href`+`hload`. Mutation: hoist past
+  an aliasing store.
 - Rows: globals_script (9 `global_mutable` aborts), d2, d2_20, p, pairs_hash
   and str_long_keys (their alias guards, +0.50% and +0.40%). Budget:
   geomean ≤ 0, no row > +0.5%.
@@ -6897,6 +7084,7 @@ size and snapshot memory stay within §8's +10%.
 | `guard_gc` behind an inline store, guards first (D8) | 10c, tests |
 | Exit-side stores in the adapter (§6.15 item 2) | 10d |
 | `appliesAtExit` at a `post` record (§6.17 P3; round 27) | 10d, deleted |
+| Effects raising or resuming in inlined or glue frames (tier 1a & native) | 10e0 |
 | Precise's limits: peel, `.link`, chains, arms, merges; the name `rec.precise` | 10e |
 | `tostring()` with a Lua `__tostring` | 10e, 1 |
 | The merge lift | 10g |
@@ -6924,35 +7112,35 @@ do, because the root was recorded for the lane the array had before it
 widened. The fix is the general one in TODO.md, "Retire a root whose
 attached child takes every lap". It is independent of Phase 10 (Q4).
 
-### 7.7 Open questions
+### 7.7 Decisions (settled 2026-12-24)
 
 - **Q1 — remove `--jit-no-committed-exits` in 10c instead of Phase 11?**
-  Recommended: yes. With inline stores the switch would have to refuse
+  **Decided: yes.** With inline stores the switch would have to refuse
   every loop that stores and can then exit, so it would no longer compare
   two exit models. Entry replay itself still goes in Phase 11.
 - **Q2 — serve one-shot exits (10a's second half) before stores move?**
-  Recommended: yes, as R6 decided. The first half is what correctness
+  **Decided: yes**, as R6 decided. The first half is what correctness
   needs. The second is speed, for any function that updates a field and
   then branches, and without it such a head loses its sibling handoff.
-- **Q3 — globals as hash values in Phase 10?** Recommended: yes, last. It is
-  the globals half of §7's alias analysis, and it removes three mechanisms
-  that exist only because a snapshot cannot be invalidated. If 10f misses
-  its budget it is dropped alone; nothing after it depends on it.
-- **Q4 — when to do the array3d fix?** Recommended: its own design, not part
-  of Phase 10. It touches trace retirement and no file 10b to 10d change
+- **Q3 — globals as hash values in Phase 10?** **Decided: yes, last (`10f`).**
+  It is the globals half of §7's alias analysis, and it removes three
+  mechanisms that exist only because a snapshot cannot be invalidated. If
+  `10f` misses its budget it is dropped alone; nothing after it depends on it.
+- **Q4 — when to do the array3d fix?** **Decided: its own design, outside
+  Phase 10.** It touches trace retirement and no file `10b` to `10d` change
   heavily, so it can go before, after or beside them.
 - **Q5 — drop the recorder's alias guards, or keep them where they let a
-  load forward?** Recommended: drop. A guard costs two instructions a lap
+  load forward?** **Decided: drop.** A guard costs two instructions a lap
   and an exit that fires for good when two handles do meet; LuaJIT reloads
-  instead. nbody decides: if it regresses past +0.5% in 10c, bring the
-  numbers back before adding anything.
+  instead. `nbody` decides: if it regresses past `+0.5%` in `10c`, bring the
+  numbers back to `@kind-weasel` before adding anything.
 - **Q6 — a recording that exceeds the snapshot budget is refused once it
-  holds an inline store. Raise the budget?** Recommended: no. Nothing on the
+  holds an inline store. Raise the budget?** **Decided: no.** Nothing on the
   board reaches it. The boundary tests pin the behaviour, and the abort
   reason names the budget so a real program that hits it can be seen.
 - **Q7 — inline stores of heap values (tables, strings), which need a write
-  barrier and go through `tset` today?** Recommended: not in Phase 10. It is
-  a lowering, not an alias rule, and it can be added to the same table
+  barrier and go through `tset` today?** **Decided: no (not in Phase 10).**
+  It is a lowering, not an alias rule, and it can be added to the same table
   later. `tset` is 6.1% of tbl_stack and 1.3% of scimark-lu, and did not
   reach 0.2% on the thirteen other rows with a usable profile (sort_cmp and
   meta_calls gave none).
@@ -6960,16 +7148,20 @@ attached child takes every lap". It is independent of Phase 10 (Q4).
 ### 7.8 Risks
 
 - **A wrong NO is a silent wrong result.** Mitigation: the exhaustive
-  switch, one mutation per safety rule, the `alias` fuzz shape, and an
-  unknown pair always answering MAY.
+  144-op switch (no `unreachable`, no `else`), one mutation per safety rule,
+  the `alias` fuzz shape, and an unknown pair always answering MAY.
 - **More records to restore.** An exit behind a store in a one-shot trace
   restores a record where it replayed before. 10a measures it alone.
-- **Losing forwarding the recorder has.** 10b lands first and must forward
-  everything the recorder does, so 10c compares like with like; Q5 is the
-  one deliberate difference.
-- **10e is the widest.** Its first five commits each stand alone, and the
-  phase can stop between any two of them with the tree in a final shape
-  for what has landed.
+- **Losing forwarding the recorder has.** `10b` declines sunk-store traces
+  via `has_sunk_stores` (zero regressions and zero throwaway relocation
+  code, Rule Z-7); `10c` measures the full switch after step 5, when every
+  store class is inline. Q5 is the one deliberate difference (`nbody` > `+0.5%`
+  returns to `@kind-weasel`).
+- **Frame-motion raises (`10e0`) and unifying recordings (`10e`).** `10e0`
+  isolates snapshot-frame unwind on `.raise`/`.committed` across tier 1a,
+  native, all consumers, and loop-anchor dispatch arms before `10e` lifts
+  the remaining limits one commit at a time. The phase can stop between
+  any two commits with the tree in a final shape for what has landed.
 
 ## 8. Phasing and budget
 
