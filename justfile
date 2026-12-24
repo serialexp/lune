@@ -252,3 +252,7 @@ cost-consumers output root="../codec-trial-runs/isolated-consumers-v1":
 # Fixed-work dependency depth with paired source and branch controls.
 cost-depth output root="../codec-trial-runs/isolated-depth-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py --depth {{quote(root)}} {{quote(output)}}
+
+# Compare overlapping vector depth slopes with register recurrence costs.
+cost-vector-depth output root="../codec-trial-runs/isolated-vector-depth-v1":
+    /usr/bin/python3 -B aot/cost/vector_results.py {{quote(root)}} {{quote(output)}}

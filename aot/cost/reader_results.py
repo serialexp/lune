@@ -14,10 +14,12 @@ import measured
 import path_run
 import readers
 import timed
+import vector_depth
 
 SUMMARY = 'e2a6892ebed4346e915578157e96f224c34b2ed2ecfbee5c0a9f9c9bde553646'
 PINS = {
     readers: SUMMARY,
+    vector_depth: '5644a39bc80d88b8649f79bfe0d675b1fefac9be4abdbaea6f8c3c1b7870e693',
     consumers: 'd0a5afffe68ad236706cbbceabe9a5d1253c52d46ee89a6857d3fed47ad78bc8',
     depth: 'be6c8e8c1676717180932e370ad17e874c0149130de460d9dc35a4c55d5f9227',
 }

@@ -803,3 +803,47 @@ its flags are then unused. No packed stores or memory-source shuffles here.
 pairs (0.23 s, 28,580 KiB). Two generations matched SHA-256
 `80b8579a61b658626198043d294a696f0edb56719c301da8a00f67fdb8e66e32`.
 Reader and consumer reports retained their previous hashes.
+
+## Vector operation transfer v1
+
+`just cost-vector-depth <new-file.json>` replays `../codec-trial-runs/isolated-vector-depth-v1`.
+Summary SHA-256 `5644a39bc80d88b8649f79bfe0d675b1fefac9be4abdbaea6f8c3c1b7870e693`.
+Keep [vector_depth.py](vector_depth.py) and its acquisition dependencies frozen.
+`python3 -B aot/cost/vector_depth.py <fresh-directory>` prints the reservation
+command; execution requires host approval. The 260.085 s run released CPUs
+3/15. P0 accepted 288/288 cells. All 3,072 process pairs clean. 256 loops
+checked at 1, 2, 17 and 1,000,001 trips. No candidate or holdout timings.
+
+Use the preceding overlapping-load sweep at depths 0/1/2/4/8/16. All four
+register XMM forms use five-byte VEX3 encodings, verified in the linked
+image. Each mixed loop has 16 vector operations, 24 instructions, 108 bytes
+and identical instruction boundaries. Remaining slots read invariants.
+Arithmetic uses four dwords of 3; XOR is not a zero idiom. Shuffle rotates
+bytes within qwords. Test every possible counter byte for a nonzero result.
+At each depth pair the never-taken JE with a NOP, keeping VPTEST. At depth
+16 also pair the loaded and independent sources with JE. Separately carry
+one register accumulator across iterations, pairing 16 and 32 operations
+without the memory sequence or vector test. Report cycles per operation
+including control overhead, not an isolated hardware latency guarantee.
+
+[Analysis](vector_results.py): median of four placement medians (0/16/32/48).
+Slope = (cycles/trip at 16 − cycles/trip at 0) / 16. Depths and opcodes are
+separate contexts, not paired. Lag comparison uses the 32-op serialized arm.
+
+| XMM form | Serial 16 / 32 | JE slope | NOP slope | JE at depth 16, loaded / independent |
+|---|---:|---:|---:|---:|
+| `vpaddd` | 2.001 / 2.001 | 2.0005 | 2.0005 | 53.014 / 16.005 |
+| `vpxor` | 2.001 / 2.001 | 2.0005 | 2.0005 | 53.015 / 16.005 |
+| `vpshufb` | 2.001 / 2.001 | 2.0005 | 2.0005 | 53.015 / 16.005 |
+| `vpmulld` | 3.001 / 3.001 | 2.9941 | 2.9750 | 69.019 / 16.005 |
+
+All 96 branch pairs favoured NOP; all 16 source pairs favoured independent.
+But the multiply JE−NOP differences were 3.696, 3.840, 3.995, 3.001, 3.007
+and 4.001 cycles in depth order. Its NOP curve missed its endpoint line by
+up to 0.825 cycles vs ≤0.013 for the others. A universal two-cycle increment
+or four-cycle branch term is not supported. The slope tracks serialized cost
+across two observed cost classes; this cannot distinguish recovery mechanisms.
+
+Replay streams 6,144 records with 128 × 24 retained pairs (0.16 s, 29,232 KiB).
+Two outputs matched SHA-256 `b8442145f6eb327de476f282458a8965e9098a677938012e1017e4716d98025d`.
+The earlier shuffle-only report still reproduced byte for byte.

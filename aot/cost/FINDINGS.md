@@ -96,10 +96,20 @@ loads still present. With a disjoint store all 48 source comparisons tied.
 The ~4-cycle difference is for a never-taken dependent JE versus a NOP,
 not a generic branch penalty. Do not extrapolate this slope to packed code.
 
-**Unresolved.** Compare another vector operation at the same depth and
-measure its independent serialized lag. Check whether the slope follows
-operation latency or instruction count. Neither replay nor a general
-per-load cost has been established.
+**Transfer across operations.** [Four XMM forms](README.md#vector-operation-transfer-v1)
+separate count from serialized cost. Add, XOR and shuffle measured ~2 cycles
+per operation in register recurrences and ~2 cycles per additional dependent
+operation after the overlapping read. Multiply measured ~3 in both. At depth
+16 with JE, multiply took 69.019 cycles vs ~53.015 for the other three;
+all four took ~16.005 on an independent source. Same instruction count,
+lengths and placement. Use operand-specific lags, not a flat per-node tax.
+The four-cycle JE difference does **not** generalize: multiply showed ~3
+at depths 4 and 8 across all offsets. These are two measured cost classes,
+not proof of replay or a general per-load cost.
+
+**Unresolved.** Test mixed add/multiply chains at equal total serialized
+cost but different depths and orders, holding the full instruction multiset
+fixed. Compare those results before treating summed path lags as predictive.
 
 ## Mixed recurrences
 
@@ -166,7 +176,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
 - **Replay before rerunning.** From the project root, `just cost-evidence`
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
   `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
-  `just cost-consumers` and `just cost-depth` each take a fresh output path.
+  `just cost-consumers`, `just cost-depth` and `just cost-vector-depth` each
+  take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts
