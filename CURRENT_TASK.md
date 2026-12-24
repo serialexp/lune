@@ -26,7 +26,9 @@ DOC 89 PHASE 9 F1 LANDED (2026-12-22). Interpolation now loads and pins the actu
   PROTECTED CALLS AND GLUE: three gates with figures in TODO.md ("A `pcall` near two joined loops turns their glue off"). Not to be built before F2.
   F2 LANDED (2026-12-24): exits of glue traces restore their own record (doc 89 §6.18 "As built: F2"). Written and tested by @gentle-magpie in ~/Projects/lune-shadow-magpie-v2, read and landed by @amber-badger: fce01db5 (rows d2, d2_20, p), 8b091f2c (exit stubs pass their descriptor index), dfd787e9 (F2, trace wire v13).
     GATES on dfd787e9: just test; hashgate 234/234 on both builds; viz 131/131 and build; fuzz seeds 8000-8499 of every shape with --variants, no difference. Board .zig-cache/f4b-board/board-dfd787e9.tsv vs board-477cfbd5: +0.008% geomean, 646 of 647 traces commit (was 601); the two rows above +0.5% are explained in doc 89 §12 Round 35. Not pushed.
-  NEXT: F2's one review (Rule Z-9), started by @kind-weasel. After it: "A Lua `__close` never runs after a stack overflow" in TODO.md, when @kind-weasel says so.
+  F2 REVIEWED (2026-12-24, doc 89 §12 Round 35): fixes a7b5ec53..c3a4df2b. The stack-overflow `__close` fix is @bold-whale's (doc 76).
+  PHASE 10 PLANNED (2026-12-24, @amber-badger; doc 89 §7.1–§7.8): seven increments, the memory-effect table, the alias rules (B3), seven open questions with recommendations. No source changed. array3d 300 is not a Phase 10 matter (§7.6).
+  NEXT: the plan's pre-implementation review (Rule Z-9), arranged by @kind-weasel, and an answer on Q1 to Q7. Then increment 10a.
 
 DOC 89 PHASE 9 DESIGN HISTORY (2026-12-21). See docs/design/89-committed-exits.md §6.18 and §12 Round 29.
   COMMITS: 0c1aace (first draft of §6.18), ca9dc3e (first revision), 6ab648f (second revision, the current state).
