@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 import consumers
+import depth
 import evidence
 import measured
 import path_run
@@ -15,7 +16,11 @@ import readers
 import timed
 
 SUMMARY = 'e2a6892ebed4346e915578157e96f224c34b2ed2ecfbee5c0a9f9c9bde553646'
-PINS = {readers: SUMMARY, consumers: 'd0a5afffe68ad236706cbbceabe9a5d1253c52d46ee89a6857d3fed47ad78bc8'}
+PINS = {
+    readers: SUMMARY,
+    consumers: 'd0a5afffe68ad236706cbbceabe9a5d1253c52d46ee89a6857d3fed47ad78bc8',
+    depth: 'be6c8e8c1676717180932e370ad17e874c0149130de460d9dc35a4c55d5f9227',
+}
 
 
 def replay(root, image=readers):
@@ -69,15 +74,21 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--consumers', action='store_true')
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument('--consumers', action='store_const', const=consumers, dest='image')
+    choice.add_argument('--depth', action='store_const', const=depth, dest='image')
     args = parser.parse_args()
-    image = consumers if args.consumers else readers
+    image = args.image or readers
     result = report(replay(args.root, image), image)
     with args.output.open('x') as f:
         json.dump(result, f, sort_keys=True, indent=2, allow_nan=False)
         f.write('\n')
     for row in result['rows']:
         a = row['first']
-        shape = [] if args.consumers else [a['width'], a['work'], 'late' if a['late'] else 'adjacent', a['delay']]
+        shape = []
+        if image is readers:
+            shape = [a['width'], a['work'], 'late' if a['late'] else 'adjacent', a['delay']]
+        elif image is depth:
+            shape = [a['depth'], 'branch' if a['branch'] else 'nop']
         print(row['contrast'], *shape, 'linked' if a['overlap'] else 'disjoint', f"{row['a']:.3f} / {row['b']:.3f}",
               ' '.join(p['faster'] for p in row['placements']))

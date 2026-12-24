@@ -248,3 +248,7 @@ cost-readers output root="../codec-trial-runs/isolated-readers-v1":
 # Fixed-layout consumer cuts against the separated packed path.
 cost-consumers output root="../codec-trial-runs/isolated-consumers-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py --consumers {{quote(root)}} {{quote(output)}}
+
+# Fixed-work dependency depth with paired source and branch controls.
+cost-depth output root="../codec-trial-runs/isolated-depth-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py --depth {{quote(root)}} {{quote(output)}}

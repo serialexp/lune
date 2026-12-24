@@ -755,3 +755,51 @@ individual operations or identify the microarchitectural recovery mechanism.
 pairs (0.16 s, 29,332 KiB). Two generations matched SHA-256
 `82e6a1db2511916c50d32dac4e6bfe939f09872ffbea89be838287eea91e904f`;
 the original separated-reader report still reproduced byte for byte.
+
+## Vector dependency depth v1
+
+`just cost-depth <new-file.json>` replays `../codec-trial-runs/isolated-depth-v1`.
+Summary SHA-256 `be6c8e8c1676717180932e370ad17e874c0149130de460d9dc35a4c55d5f9227`.
+Freeze [depth.py](depth.py) and the path acquisition sources. The command
+`python3 -B aot/cost/depth.py <fresh-directory>` only prints the reservation
+command; execution requires host approval. The 193.700 s run released CPUs
+3/15. P0 admitted 288/288 cells, 2,880/2,880 clean measurement pairs.
+
+Every loop is 108 bytes and 24 instructions. After a counter byte store at
+2 (overlap) or 66 (disjoint), load a qword at 2. Execute 16 register XMM
+`vpshufb` operations, `vptest`, a never-taken `je` or equal-length NOP,
+then a dword `movbe` at 2 and loop control. The first d shuffles form a
+chain; the remaining 16−d each read only invariant inputs. The mask rotates
+each qword by one byte. At d=0 the test consumes the source directly. In
+source pairs, B starts the same chain from a preloaded independent qword
+instead of the first read. Branch pairs directly compare JE vs NOP on the
+overlapping dependent path. All instruction boundaries checked across 240
+loops. Verify the final vector, scalar and guarded region at 1, 2, 17 and
+1,000,001 trips. This is a synthetic probe, not the packed round trip.
+
+Core cycles/trip, medians across offsets 0, 16, 32, 48. First two columns
+are the direct branch pair; last two are independent arms of source pairs.
+
+| Depth | Loaded + JE | Loaded + NOP | Independent + JE | Independent + NOP |
+|---:|---:|---:|---:|---:|
+| 0 | 21.006 | 17.004 | 16.004 | 16.004 |
+| 1 | 23.006 | 19.006 | 16.004 | 16.004 |
+| 2 | 25.007 | 21.006 | 16.004 | 16.004 |
+| 4 | 29.007 | 25.019 | 16.004 | 16.004 |
+| 8 | 37.009 | 33.008 | 16.004 | 16.004 |
+| 16 | 53.013 | 49.012 | 16.004 | 16.004 |
+
+Across all placements the JE minus NOP arm medians differ by 3.985–4.002
+cycles. All 24 branch pairs favour NOP; all 48 overlapping source pairs
+favour independent. All 48 disjoint source pairs tie under the ±3% rule
+(~8.5 cycles through depth 8 and ~9.4 at 16). No direct disjoint branch
+pair. Depth points are separate contexts, not paired against one another.
+The descriptive `17 + 2d + 4 × branch` matches every overlapping dependent
+arm median within 0.023 cycles. This is not a fitted latency, proof of replay,
+or a prediction for another stream. The test remains even without a branch;
+its flags are then unused. No packed stores or memory-source shuffles here.
+
+[Replay](reader_results.py) streams 5,760 records and holds at most 120 × 24
+pairs (0.23 s, 28,580 KiB). Two generations matched SHA-256
+`80b8579a61b658626198043d294a696f0edb56719c301da8a00f67fdb8e66e32`.
+Reader and consumer reports retained their previous hashes.

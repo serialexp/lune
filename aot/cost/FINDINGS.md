@@ -86,11 +86,20 @@ both left 4.502. The first read and its dependent work matter here. Do not
 sum these differences or assume an unused load is free. The diagnostic cuts
 change program semantics and are not optimizations to apply to the kernel.
 
-**Unresolved.** Vary the depth of a dependent vector chain against equal
-independent work, with and without a branch consuming the result. Keep load
-addresses and instruction lengths matched. This can distinguish dependence
-depth from branch sensitivity; the measurements do not establish a replay
-mechanism or a general per-load cost.
+**Measured at fixed work.** [Vector depth sweep](README.md#vector-dependency-depth-v1):
+16 register shuffles every trip. With the overlapping qword as source, the
+first d shuffles chained into a vector test and the rest independent, the
+loop took about **17 + 2d cycles without the branch and 21 + 2d with it**
+at d = 0, 1, 2, 4, 8, 16. No threshold visible at these points. The same
+chain on an independent register stayed at 16.004 cycles with the overlapping
+loads still present. With a disjoint store all 48 source comparisons tied.
+The ~4-cycle difference is for a never-taken dependent JE versus a NOP,
+not a generic branch penalty. Do not extrapolate this slope to packed code.
+
+**Unresolved.** Compare another vector operation at the same depth and
+measure its independent serialized lag. Check whether the slope follows
+operation latency or instruction count. Neither replay nor a general
+per-load cost has been established.
 
 ## Mixed recurrences
 
@@ -156,8 +165,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
 
 - **Replay before rerunning.** From the project root, `just cost-evidence`
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
-  `just cost-graphs`, `just cost-mixed`, `just cost-readers` and
-  `just cost-consumers` each take a fresh output path.
+  `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
+  `just cost-consumers` and `just cost-depth` each take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts
