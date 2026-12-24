@@ -14,12 +14,14 @@ import evidence
 import measured
 import path_run
 import readers
+import slot_paths
 import timed
 import vector_depth
 
 SUMMARY = 'e2a6892ebed4346e915578157e96f224c34b2ed2ecfbee5c0a9f9c9bde553646'
 PINS = {
     readers: SUMMARY,
+    slot_paths: '52df685100ef2e827677524f2d52cb18664759d1cfb288e1076365b3ed6407d9',
     composition: 'ccc33058f01aec12e53d0aa312f22fa1f90eb0d5808bb3b5bae713fa1b9a8152',
     vector_depth: '5644a39bc80d88b8649f79bfe0d675b1fefac9be4abdbaea6f8c3c1b7870e693',
     consumers: 'd0a5afffe68ad236706cbbceabe9a5d1253c52d46ee89a6857d3fed47ad78bc8',
@@ -80,6 +82,7 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument('--consumers', action='store_const', const=consumers, dest='image')
+    choice.add_argument('--slots', action='store_const', const=slot_paths, dest='image')
     choice.add_argument('--depth', action='store_const', const=depth, dest='image')
     args = parser.parse_args()
     image = args.image or readers
@@ -94,5 +97,9 @@ if __name__ == '__main__':
             shape = [a['width'], a['work'], 'late' if a['late'] else 'adjacent', a['delay']]
         elif image is depth:
             shape = [a['depth'], 'branch' if a['branch'] else 'nop']
-        print(row['contrast'], *shape, 'linked' if a['overlap'] else 'disjoint', f"{row['a']:.3f} / {row['b']:.3f}",
+        if image is slot_paths:
+            shape = [a['chain'], 'JE' if a['branch'] else 'NOP']
+        else:
+            shape.append('linked' if a['overlap'] else 'disjoint')
+        print(row['contrast'], *shape, f"{row['a']:.3f} / {row['b']:.3f}",
               ' '.join(p['faster'] for p in row['placements']))

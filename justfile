@@ -260,3 +260,7 @@ cost-vector-depth output root="../codec-trial-runs/isolated-vector-depth-v1":
 # Test composition of serialized costs on a fixed add/multiply opcode stream.
 cost-composition output root="../codec-trial-runs":
     /usr/bin/python3 -B aot/cost/composition_results.py {{quote(root)}} {{quote(output)}}
+
+# Vary only the dependent slots within the fixed alternating opcode stream.
+cost-slots output root="../codec-trial-runs/isolated-slot-paths-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py --slots {{quote(root)}} {{quote(output)}}

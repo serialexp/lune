@@ -892,3 +892,45 @@ that any particular mechanism accounts for the NOP residuals.
 Replay streams 6,144 records and retains at most 128 × 24 pairs. Two reports
 matched SHA-256 `00cc9be4e7d2b6f7d2fb96de2cc5b6ef06d214cdcc4de25b3faa98025ca43105`.
 The vector-depth parent reproduced byte for byte.
+
+## Dependent slot placement v1
+
+`just cost-slots <new-file.json>` replays `../codec-trial-runs/isolated-slot-paths-v1`.
+Summary SHA-256 `52df685100ef2e827677524f2d52cb18664759d1cfb288e1076365b3ed6407d9`.
+Freeze [slot_paths.py](slot_paths.py), [vector_image.py](vector_image.py) and
+their acquisition dependencies. `python3 -B aot/cost/slot_paths.py <fresh-directory>`
+previews the reservation command; execution requires explicit host approval.
+The 236.746 s run released CPUs 3/15. P0 accepted 288/288 cells. All 3,072
+pairs clean. All 256 loops checked at 1, 2, 17 and 1,000,001 iterations.
+
+Reuse the composition stream, inputs and prediction. Every pair computes the
+same vector and scalar result. Vary register operands, never opcode order or
+instruction boundaries (24 instructions, 108 bytes). Slots 0–15 alternate A
+(`vpaddd`) and M (`vpmulld`). Starting from the earliest possible embedding,
+move just the last operation to its latest slot, then the interior operations
+to their latest slots, then the first. Separately compare earliest vs latest
+for the whole chain. Each contrast is independently paired; do not sum shifts.
+The two mixed chains sample opposite sides of the previous NOP residual.
+
+With JE all 64 comparisons tied under the paired ±3% rule. With NOP, 45/64
+tied. NOP cycles/trip below are medians across four placements in each direct
+A/B contrast, not a comparison between different chains:
+
+| Chain | Last only | Interior only | First only | Whole |
+|---|---:|---:|---:|---:|
+| AAAAAA | 30.012→30.010 | 30.010→29.258 | 29.249→30.009 | 30.012→30.009 |
+| MMMM | 29.007→29.007 | 29.007→29.007 | 29.008→29.008 | 29.007→29.008 |
+| MMAAA | 29.089→30.038 | 30.038→29.120 | 29.119→30.008 | 29.089→30.008 |
+| MAMAA | 30.097→30.013 | 30.013→29.031 | 29.031→30.008 | 30.081→30.008 |
+
+MMAAA: moving the last operation lost at four offsets, moving the interior
+won at four and moving the whole chain lost at three. MAMAA: moving the
+interior won at four and moving the first lost at four. Other NOP contrasts
+tied. For MAMAA, `1,2,3,4,14` → `1,10,11,12,14` holds both endpoints fixed.
+This rules out an endpoints-only explanation for that difference. Slot
+position is architectural order, not measured issue time or a port assignment.
+
+Replay streams 6,144 records, retaining at most 128 × 24 pairs (0.15 s,
+28,904 KiB). Two generations matched SHA-256
+`70fa1c413f96ff378da1e710c5361d3f3f49ab0a44887400d6294b51f426bb56`.
+The composition report still reproduced byte for byte.

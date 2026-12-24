@@ -116,10 +116,19 @@ absolute percentage error across all tested paths was 0.228% with JE and
 3.028% without. Both modes correctly ordered all 32 unequal-cost controls.
 Use the sum as a first estimate for these paths, not a universal ranking rule.
 
-**Unresolved.** The earliest matching slots were used for each chain. Hold
-chain order and depth fixed and vary just the slots carrying it in the same
-opcode stream. Check whether the roughly one-cycle split without JE follows
-where dependent work starts or ends, rather than modifying the lag table.
+**Position within a fixed stream matters.** [Dependent slot placement](README.md#dependent-slot-placement-v1)
+kept chain, arithmetic result, opcodes and layout fixed within each pair.
+With NOP, moving just the three interior operations of MAMAA (multiply,
+add, multiply, add, add) later cut 30.013 to 29.031 cycles, despite unchanged
+first and last slots. Moving the first later too took it back to 30.008.
+Moving the whole chain in one step tied. Both mixed chains benefited from
+the interior move at all four offsets. All 64 JE comparisons tied. A model
+using only total lag and endpoint positions misses the NOP split; do not
+change per-operation costs to compensate.
+
+**Unresolved.** Vary a single interior slot at a time with both endpoints
+fixed. Compare multiple chains and alignments before inferring a scheduling
+rule. These results do not identify issue times or a replay mechanism.
 
 ## Mixed recurrences
 
@@ -186,8 +195,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
 - **Replay before rerunning.** From the project root, `just cost-evidence`
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
   `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
-  `just cost-consumers`, `just cost-depth`, `just cost-vector-depth` and
-  `just cost-composition` each take a fresh output path.
+  `just cost-consumers`, `just cost-depth`, `just cost-vector-depth`,
+  `just cost-composition` and `just cost-slots` each take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts
