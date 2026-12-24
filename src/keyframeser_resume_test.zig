@@ -860,6 +860,69 @@ fn jitFinalSnapshot(gpa: std.mem.Allocator, source: [:0]const u8, ref: RefRun) !
     return try encodeSnapshot(gpa, &vm);
 }
 
+test "doc 89 G7: a keyframe after a glue return preserves the survivor and stable ids" {
+    const source =
+        \\local function work(t, r)
+        \\  local s = r
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local t, acc = {1,2,3,4,5,6,7,8}, 0
+        \\for r = 1, 200 do
+        \\  local v = work(t, r)
+        \\  if r > 150 then v = v + 1 end
+        \\  acc = acc + v
+        \\end
+        \\print(acc)
+    ;
+    const gpa = testing.allocator;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    for ([_]bool{ false, true }) |native| {
+        var diags = Diagnostics.init(gpa);
+        defer diags.deinit();
+        var tree = try mahina_parser.parse(gpa, source, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try mahina_compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+        defer chunk.deinit();
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        vm.trace.config.native_codegen = native and @import("nativegen.zig").is_x64_linux;
+        // Suspending every safepoint would abort the recording itself.
+        // Let it warm up, then cut just after the first cold branch.
+        vm.setSuspendCtl(.{ .after_safepoints = 1300 });
+        var result = try vm.start(chunk.proto);
+        while (result == .suspended and (vm.trace.frame_restore_pops == 0 or vm.depth != 1)) {
+            vm.setSuspendCtl(.{ .after_safepoints = vm.safepoint_seq + 1 });
+            result = try vm.exec();
+        }
+        try testing.expect(result == .suspended);
+        const mid = try encodeSnapshot(gpa, &vm);
+        defer gpa.free(mid);
+        const resumed = try restore(gpa, mid, .of(source), NativeRegistry.base());
+        defer {
+            resumed.deinit();
+            gpa.destroy(resumed);
+        }
+        try testing.expectEqual(vm.frames[0].call_seq, resumed.frames[0].call_seq);
+        try testing.expectEqual(vm.frames[0].closure.proto.id, resumed.frames[0].closure.proto.id);
+        try testing.expectEqual(vm.frames[0].pc, resumed.frames[0].pc);
+        resumed.out = &sink;
+        resumed.setSuspendCtl(null);
+        try testing.expect((try resumed.exec()) == .finished);
+        try testing.expectEqualStrings(ref.full_out, sink.buffered());
+        const final = try encodeSnapshot(gpa, resumed);
+        defer gpa.free(final);
+        try util.expectSameStateAcrossTiers(ref.final_snap, final);
+    }
+}
+
 test "doc 89 §6.19: a keyframe cut after a framed resume restores and finishes as tier 0 does" {
     // From lap 60 on, every other lap leaves the trace inside `f`, inside
     // `g`: tier 0 goes on in frames the exit pushed, and a cut there

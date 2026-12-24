@@ -259,7 +259,7 @@ fn materializeExitRecord(
         }
         if (s.frames_len != 0) out.closures_set = true;
     } else std.debug.assert(s.frames_len == 0);
-    const extent: u32 = if (std.debug.runtime_safety) s.slabExtent(t.exit_frames) else 0;
+    const extent: u32 = if (std.debug.runtime_safety) s.slabExtent(t) else 0;
     for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
         std.debug.assert(@as(usize, ss.ref) < gi);
         if (std.debug.runtime_safety) std.debug.assert(ss.slot < extent);

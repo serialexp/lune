@@ -3303,6 +3303,9 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
             // past the loop (`.exit_side` above), never `.loop_done_linked`,
             // which stays an entry-replay arm (the `else` below).
             .exit_side => parent_committed and child_ok,
+            // Caller mismatches precede both the register shift and any
+            // body work. Commitment only changes the latter’s exits.
+            .glue_caller_next => parent_committed and child_ok and parent.code.isGlue() and child.code.isGlue(),
             // Doc 89 §6.13 (Phase 8): a `.link` terminal is not an exit.
             // The committed continuation finished its body, wrote back its
             // slot-bound values and enters the inner root at its entry with
@@ -3329,6 +3332,9 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // single arm funnel — not just at the request sites — so the guarantee
     // survives future arm paths. (D12c's `.ret_cont`/`.call_head` kinds will
     // widen this switch as first-class branches.)
+    // A glue body cannot transfer until its slot writes and physical motion
+    // agree. Caller-chain misses precede the body; links finish the motion.
+    if (parent.code.isGlue() and kind != .link_terminal and kind != .glue_caller_next) return false;
     const head_parent = trace_mod.isOneShotAnchor(parent.code.anchor.pc);
     switch (kind) {
         .loop_done_linked => {
@@ -3433,6 +3439,9 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
                 parent.code.anchor.pc != child.code.anchor.pc) return false;
             if (c.glue_caller_next_slot == null) return false;
             if (!self.stubEnterable(child, .ordinary, parent.code.anchor.proto)) return false;
+            // A full caller miss follows these slots without returning to
+            // the VM. Enforce acyclicity even for direct arm requests.
+            if (glueCallerReaches(self, child, parent)) return false;
         },
     }
     defer self.syncNativeInvalidation();
@@ -3684,6 +3693,8 @@ fn armGlueCallerChain(self: *TraceState, head: *Trace, glue: *Trace) bool {
         cur = glueCallerNext(self, cur) orelse break;
     }
     if (cur == glue or steps + 1 >= MAX_GLUE_CALLER_CHAIN) return false;
+    // Reject before demoting a live set; the publication funnel checks
+    // the same invariant for direct requests.
     if (glueCallerReaches(self, glue, cur)) return false;
     if (!self.stubEnterable(glue, .ordinary, head.code.anchor.proto)) return false;
     // Demote any active silent set touching `cur` once so the newly chained

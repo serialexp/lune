@@ -863,7 +863,7 @@ pub fn carriedHomeRow(t: *const Trace, si: trace_ir.SnapIdx, slot: u16, load_ref
     // suspended, so its slots are live by its own frozen pc, not by the
     // innermost frame's `resume_pc`.
     const stack = t.exit_frames[rec.frames_begin..][0..rec.frames_len];
-    return trace_snapshot.recordSlotLive(t.anchor.proto, stack, rec.resume_pc, slot);
+    return trace_snapshot.recordSlotLive(rec.survivor(t), stack, rec.resume_pc, slot);
 }
 
 /// The slot id whose home carried-row slot `sid` is written from: the

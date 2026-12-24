@@ -43,7 +43,7 @@ test("loadBytes populates the store and auto-selects the first trace", () => {
   loadBytes("counting-loop.mahinatrace", bytes);
   expect(state.error).toBeNull();
   expect(state.fileName).toBe("counting-loop.mahinatrace");
-  expect(state.version).toBe(12); // v12: pending multret top
+  expect(state.version).toBe(13); // v13: glue pops
   expect(state.traces.length).toBe(1);
   expect(state.selected).toBe(0);
 

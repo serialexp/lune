@@ -575,6 +575,8 @@ pub const MAX_GLUE_PUSHES: usize = trace_types.MAX_INLINE_DEPTH;
 pub const GluePop = struct {
     parent_proto: *const bytecode.Proto,
     parent_resume_pc: u32,
+    return_pc: u32 = 0,
+    dynamic: bool = false,
     ret_dest: u16,
     ret_count: u16,
     /// `parent_proto.num_registers` (adjacency distance `frame.base - parent.base`).
@@ -612,6 +614,20 @@ pub const GlueMeta = struct {
     target_base_shift: u16,
     target_proto: *const bytecode.Proto,
 
+    /// Headroom for intermediate exits; the terminal may push fewer frames.
+    exit_pushes: u8 = 0,
+    scratch_end: u16 = 0,
+
+    pub fn sequenceCount(self: *const GlueMeta) u8 {
+        return @max(self.exit_pushes, self.push_count);
+    }
+
+    /// Both executors must be able to mint the deepest restoring prefix,
+    /// even when the terminal link itself is pop-only.
+    pub fn lastEntrySequence(self: *const GlueMeta) u64 {
+        return std.math.maxInt(u64) - @as(u64, self.sequenceCount());
+    }
+
     pub inline fn ancestorProto(self: *const GlueMeta) *const bytecode.Proto {
         return self.pops[self.pop_count - 1].parent_proto;
     }
@@ -627,7 +643,7 @@ pub const GlueMeta = struct {
 
     /// Upper bound on slots addressed across initial callee and pushed target frames.
     pub inline fn entrySlotBound(self: *const GlueMeta, initial_callee_nreg: u16) u16 {
-        return @max(self.total_pop_shift + initial_callee_nreg, self.flushLimit());
+        return @max(self.total_pop_shift + initial_callee_nreg, self.flushLimit(), self.scratch_end);
     }
 };
 
@@ -880,7 +896,9 @@ pub const TraceCode = struct {
             return;
         }
         const bytes = gpa.alloc(u8, (self.instrs.len + 7) / 8) catch return;
-        @memset(bytes, 0);
+        // A glue guard is never an anchor-relative source, even at
+        // inline depth zero: a real return may have preceded it.
+        @memset(bytes, if (self.isGlue()) 0xff else 0);
         for (self.exit_prov) |e| {
             if (e.index >= self.instrs.len) continue;
             const off = switch (e.prov) {
@@ -896,7 +914,7 @@ pub const TraceCode = struct {
     /// The oracle behind `isAnchorFrameGuard` (`noinline`: see
     /// `computeNumericForLoopDoneGuard`).
     noinline fn computeAnchorFrameGuard(self: *const TraceCode, idx: usize) bool {
-        if (idx >= self.instrs.len) return false;
+        if (self.isGlue() or idx >= self.instrs.len) return false;
         const prov = self.provAt(@intCast(idx)) orelse return true;
         return switch (prov) {
             .guard => |gp| gp.inline_depth == 0,
@@ -1389,7 +1407,7 @@ pub const TraceCode = struct {
         // An `inline_effects` trace's exits are terminal (doc 45 D6): its
         // records restore the exit's own state, never a bridge's hand-off
         // state.
-        if (self.inline_effects) return false;
+        if (self.inline_effects or self.isGlue()) return false;
         // Doc 44 D1/D12b: a ONE-SHOT trace (head or cont) is never a bridge
         // member — its branch guards (e.g. fib's base-case `jmp_if` guard)
         // carry `.branch_cond` provenance and slot-bound φs below them, so

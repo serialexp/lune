@@ -112,10 +112,8 @@ pub const BuildError = std.mem.Allocator.Error || error{
 /// when no exit restores natively (every exit is an ordinary deopt).
 pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) BuildError!?*ExitRestoreDesc {
     std.debug.assert(t.restoresRecords());
-    // `commitVerdict` refuses glue traces (rule 1), so no boxed
-    // pass-through ever reaches here. A peeled trace's steady-φ slots flush
-    // from their steady homes, as the deopt flush does (§6.14).
-    std.debug.assert(!t.isGlue());
+    // Glue is a one-pass link: even a boxed entry load can be copied
+    // from its invariant slab cell until the successful terminal flush.
     var b: Builder = .{ .gpa = gpa, .t = t, .kinds = kinds, .alloc = alloc };
     defer b.deinitScratch();
     const ok = b.run() catch |e| {
@@ -393,6 +391,7 @@ const Builder = struct {
         const t = self.t;
         const n = t.instrs.len;
         if (!try self.collectCarried()) return false;
+        if (t.isGlue() and self.carried.items.len != 0) return false;
         self.flush_stores = try exit_attach.flushStores(self.gpa, t);
         self.store_of = try self.gpa.alloc(u32, n);
         @memset(self.store_of, NO_STORE);
@@ -499,7 +498,7 @@ const Builder = struct {
         //    window's end: the slab `guard_room` proved is there.
         self.pending.clearRetainingCapacity();
         self.named.clearRetainingCapacity();
-        const extent = rec.slabExtent(t.exit_frames);
+        const extent = rec.slabExtent(t);
         for (snap_slots) |ss| {
             if (ss.slot >= extent) return false;
             const ref: usize = ss.ref;

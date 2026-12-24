@@ -488,7 +488,8 @@ test "doc 87 phase 1: mid-glue guard failure coarse-deopts cleanly to post_pc" {
             }
         }
     };
-    try expectParity(src, S.check);
+    try expectParityCommitted(src, S.check, false);
+    try expectParityCommitted(src, S.check, true);
 }
 
 test "doc 87 phase 1: dynamic all_results call arg breaks adjacency wall safely" {
@@ -1393,6 +1394,11 @@ test "doc 87 phase 5c: retiring a middle chained glue resets glue_caller_next to
             const slot = c1.glue_caller_next_slot orelse return error.TestUnexpectedResult;
             try testing.expectEqual(c2.ordinary_entry.?, c1.slots[slot]);
             try testing.expect(c1.glue_prologue_fail != 0);
+            // Attempt the reverse edge after the guest has stopped. A
+            // broken cycle wall must fail a bounded walk, not hang a VM.
+            const reversed = try vm.trace.armNativeLink(g2, 0, g1, .glue_caller_next);
+            try expectGlueChainEnds(vm, g1);
+            try testing.expect(!reversed);
             vm.trace.resetLinksTouching(g2);
             try testing.expectEqual(c1.glue_prologue_fail, c1.slots[slot]);
         }

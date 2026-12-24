@@ -558,7 +558,7 @@ fn classifyWith(code: *const TraceCode, idx: usize, ctx: Ctx) Verdict {
 /// The verdict and the resume pc in one pass: `.pc` exactly when the exit
 /// is attachable, its refusal otherwise.
 fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
-    if (code.inline_effects or code.peeled or trace_code.isOneShotAnchor(code.anchor.pc))
+    if (code.isGlue() or code.inline_effects or code.peeled or trace_code.isOneShotAnchor(code.anchor.pc))
         return .{ .refused = .trace_shape };
     if (usesOwnRecord(code, idx)) return attachOwnRecord(code, idx, ctx);
     if (mergedFramedRecord(code, idx)) |si| return attachMergedFramed(code, idx, si, ctx);
@@ -1088,7 +1088,7 @@ pub fn ancestorChainReachesGlueTarget(pops: []const trace_code.GluePop) bool {
 /// contract. Reported by `--jit-stats` ("committed:") and pinned by tests.
 pub const CommitRefusal = enum(u8) {
     /// The trace shape (`commitShapeRefusal`), in the order it is checked.
-    /// A glue trace (until Phase 9).
+    /// Malformed Shape A link.
     glue,
     /// A function-head trace not closed by a `.terminal` (§6.16 R1; none
     /// is recorded, so this fails closed).
@@ -1137,8 +1137,12 @@ pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
 /// before the candidate's `TraceCode` exists (commit is mandatory for a
 /// recording with inline effects, doc 89 §6.17 P2).
 pub fn shapeRefusal(anchor_pc: u32, instrs: []const trace_ir.IrInstr, is_glue: bool) ?CommitRefusal {
-    if (is_glue) return .glue;
     const n = instrs.len;
+    if (is_glue) {
+        if (n == 0 or trace_code.anchorKind(anchor_pc) != .loop) return .glue;
+        const last = instrs[n - 1];
+        if (last.op != .link or (last.a != @intFromEnum(trace_ir.LinkKind.glue_call) and last.a != @intFromEnum(trace_ir.LinkKind.glue_pop))) return .glue;
+    }
     // Doc 89 §6.16 R1: a one-shot trace (doc 44: head or continuation
     // anchor, closed by a `.terminal`) commits with every exit merged to
     // its entry (`mergeEntryExits`). The terminal is not an exit.
@@ -1189,7 +1193,7 @@ fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusa
         else => unreachable, // storeRule returns only the three store verdicts
     };
     const rec = code.exit_snapshots[ins.snap - 1];
-    const proto = if (rec.frames_len == 0) code.anchor.proto else code.exit_frames[rec.frames_begin + rec.frames_len - 1].proto.?;
+    const proto = rec.leaf(code).proto;
     if (!rec.validTop(proto.code[rec.resume_pc])) return .multret_consumer;
     return null;
 }
@@ -1483,7 +1487,7 @@ pub fn mergeEntryExits(code: *TraceCode) u32 {
 pub fn fillFacts(gpa: std.mem.Allocator, code: *const TraceCode, facts: []trace_code.ExitFacts) bool {
     std.debug.assert(facts.len == code.instrs.len);
     // An `inline_effects` trace attaches nothing (`attachWith`'s first test).
-    if (code.exit_snapshots.len == 0 or code.inline_effects) return true;
+    if (code.exit_snapshots.len == 0 or code.inline_effects or code.isGlue()) return true;
     const effects = Effects.build(gpa, code.instrs) catch return false;
     defer effects.deinit(gpa);
     const proto = code.anchor.proto;

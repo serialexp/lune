@@ -1586,3 +1586,154 @@ test "F3 top: a return span starts at A, not after a callee" {
         try testing.expectEqual(Verdict.multret_consumer, attach.classify(&c, E_ADD));
     }
 }
+
+test "doc 89 F2: Shape A link tails are eligible, not one-shot terminals" {
+    const Refusal = attach.CommitRefusal;
+    for ([_]trace_ir.LinkKind{ .glue_pop, .glue_call }) |kind| {
+        const body = [_]I{.{ .op = .link, .a = @backingInt(kind) }};
+        try testing.expectEqual(@as(?Refusal, null), attach.shapeRefusal(1, &body, true));
+        try testing.expectEqual(@as(?Refusal, .glue), attach.shapeRefusal(trace_code.FUNC_HEAD_PC, &body, true));
+    }
+    for ([_]I{ .{ .op = .loop }, .{ .op = .terminal }, .{ .op = .link, .a = @backingInt(trace_ir.LinkKind.inner_root) } }) |tail|
+        try testing.expectEqual(@as(?Refusal, .glue), attach.shapeRefusal(1, &.{tail}, true));
+    try testing.expectEqual(@as(?Refusal, .glue), attach.shapeRefusal(1, &.{}, true));
+}
+
+test "doc 89 F2: a recursive glue pop cannot masquerade as an anchor-relative guard" {
+    const gpa = testing.allocator;
+    var f: Fixture = .{};
+    f.init();
+    f.proto.num_registers = 6;
+    var c = committedCode(&f);
+    f.instrs[15] = .{ .op = .link, .a = @backingInt(trace_ir.LinkKind.inner_root), .aux = 1 };
+    // Positive control: the same branch provenance and boundary record of a
+    // non-glue link are accepted. No source identity or PC changes for the
+    // recursive glue case, only the activation identity after the pop.
+    try testing.expectEqual(Verdict.attachable, attach.classify(&c, E_BRANCH));
+    try testing.expect(c.isAnchorFrameGuard(E_BRANCH));
+    f.instrs[15].a = @backingInt(trace_ir.LinkKind.glue_pop);
+    c.glue = .{ .pop_count = 1, .total_pop_shift = 6, .target_base_shift = 0, .target_proto = &f.proto };
+    c.glue.?.pops[0] = .{ .parent_proto = &f.proto, .parent_resume_pc = 1, .shift = 6, .ret_dest = 0, .ret_count = 1 };
+    f.snaps[0].pops = 1;
+    try testing.expect(f.snaps[0].leaf(&c).proto == c.anchor.proto);
+    try testing.expectEqual(f.guardAt(E_BRANCH).source_pc, f.snaps[0].resume_pc);
+    for ([_]trace_ir.SnapIdx{ 1, 0 }) |own| {
+        f.instrs[E_BRANCH].snap = own;
+        try testing.expectEqual(Verdict.trace_shape, attach.classify(&c, E_BRANCH));
+        try testing.expect(!c.isAnchorFrameGuard(E_BRANCH));
+        try testing.expect(!c.isBridgeCandidate(E_BRANCH));
+        try testing.expect(c.exitResumePc(E_BRANCH) == null);
+        try testing.expect(!c.isGlueSeed(E_BRANCH));
+        var memo = c;
+        memo.buildFrameMemo(gpa);
+        @import("trace_finalize.zig").buildBridgeCandMemo(gpa, &memo);
+        memo.buildExitFacts(gpa);
+        defer gpa.free(memo.off_frame);
+        defer gpa.free(memo.bridge_cand);
+        defer gpa.free(memo.exit_facts);
+        try testing.expect(memo.off_frame_built and memo.bridge_cand_built and memo.exit_facts_built);
+        try testing.expect(!memo.isAnchorFrameGuard(E_BRANCH));
+        try testing.expect(!memo.isBridgeCandidate(E_BRANCH));
+        try testing.expect(!memo.exitIsFramed(E_BRANCH));
+        try testing.expect(!memo.isGlueSeed(E_BRANCH));
+        try expectFactsAgree(&c, &memo, E_BRANCH);
+
+        // Fail before the first allocation in each memo: classifiers must
+        // still reject the uncached exit, not try an anchor-side path.
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+        const fault = failing.allocator();
+        var uncached = c;
+        uncached.buildFrameMemo(fault);
+        @import("trace_finalize.zig").buildBridgeCandMemo(fault, &uncached);
+        uncached.buildExitFacts(fault);
+        defer fault.free(uncached.off_frame);
+        defer fault.free(uncached.bridge_cand);
+        defer fault.free(uncached.exit_facts);
+        try testing.expect(!uncached.off_frame_built and !uncached.bridge_cand_built and !uncached.exit_facts_built);
+        try testing.expect(!uncached.exitAttachable(E_BRANCH) and !uncached.isAnchorFrameGuard(E_BRANCH));
+        try testing.expect(!uncached.isBridgeCandidate(E_BRANCH) and !uncached.isGlueSeed(E_BRANCH));
+    }
+}
+
+test "doc 89 F2: body admission checks the survivor top, own effects and ordered stores" {
+    const gpa = testing.allocator;
+    var f: Fixture = .{};
+    f.init();
+    var c = committedCode(&f);
+    c.deopt_mode = .entry_replay; // admission, not the already-committed fast path
+    var caller_code: [12]Instr = @splat(Instr.op0(.halt));
+    caller_code[10] = Instr.opABC(.call, 3, bytecode.all_results, 1);
+    const caller: bytecode.Proto = .{ .name = "glue caller", .code = &caller_code, .num_registers = 6 };
+    c.glue = .{ .pop_count = 1, .total_pop_shift = 6, .target_base_shift = 0, .target_proto = &caller };
+    c.glue.?.pops[0] = .{ .parent_proto = &caller, .parent_resume_pc = 10, .shift = 6, .ret_dest = 0, .ret_count = 1 };
+    f.instrs[15] = .{ .op = .link, .a = @backingInt(trace_ir.LinkKind.glue_pop), .aux = 10 };
+    // %3 and %6 can decline too, not only the guards that follow them.
+    f.instrs[3].snap = 1;
+    f.instrs[6].snap = 2;
+    f.instrs[10].snap = 4;
+    f.instrs[12] = .{ .op = .konst, .aux = 0, .ord = 6 };
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(gpa, &c));
+    const rec = &f.snaps[3];
+    rec.pops = 1;
+    rec.resume_pc = 10; // this PC isn't in the anchor at all
+    try testing.expectEqual(@as(?attach.CommitRefusal, .multret_consumer), attach.commitVerdict(gpa, &c));
+    rec.top = 5;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(gpa, &c));
+    f.instrs[8].snap = 0; // `aref` itself has no failure
+    f.instrs[10].snap = 0; // but the value-producing `add` does
+    try testing.expectEqual(@as(?attach.CommitRefusal, .no_snapshot), attach.commitVerdict(gpa, &c));
+    f.instrs[10].snap = 4;
+    rec.top = 0;
+    rec.resume_pc = 9;
+
+    const si: trace_ir.SnapIdx = 4;
+    f.instrs[14] = .{ .op = .astore, .a = 8, .b = 6, .ord = 5 };
+    // Store 13 was sunk before the return; store 14 belongs to the caller's
+    // exiting bytecode. Inclusion is still by ordinal, not by frame.
+    try testing.expect(attach.appliesAtExit(&c, E_LATE, si, 13));
+    try testing.expect(!attach.appliesAtExit(&c, E_LATE, si, 14));
+    rec.post = true;
+    try testing.expect(attach.appliesAtExit(&c, E_LATE, si, 14));
+    f.instrs[14].ord = 6;
+    try testing.expect(!attach.appliesAtExit(&c, E_LATE, si, 14));
+    f.instrs[12] = .{ .op = .add, .a = 6, .b = 6, .ord = 6, .snap = 4 };
+    f.instrs[13].b = 12;
+    try testing.expectEqual(@as(?attach.CommitRefusal, .store_operand), attach.commitEligible(&c, E_LATE));
+    f.instrs[13].b = 6;
+    rec.post = false;
+    f.instrs[10] = .{ .op = .astore_append, .a = 8, .b = 6, .ord = 5, .snap = 4 };
+    try testing.expectEqual(@as(?attach.CommitRefusal, .own_effect), attach.commitEligible(&c, E_LATE));
+    rec.post = true;
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitEligible(&c, E_LATE));
+}
+
+test "doc 89 F2: an otherwise mergeable post-return branch keeps its post record" {
+    const gpa = testing.allocator;
+    var f: Fixture = .{};
+    f.init();
+    f.proto.num_registers = 6;
+    var body = [_]I{
+        .{ .op = .slot_load, .aux = 6 },
+        .{ .op = .guard_true, .a = 0, .ord = 2, .snap = 1 },
+        .{ .op = .link, .a = @backingInt(trace_ir.LinkKind.glue_pop), .aux = 1 },
+    };
+    var c = f.code();
+    c.instrs = &body;
+    c.glue = .{ .pop_count = 1, .total_pop_shift = 6, .target_base_shift = 0, .target_proto = &f.proto };
+    c.glue.?.pops[0] = .{ .parent_proto = &f.proto, .parent_resume_pc = 2, .shift = 6, .ret_dest = 0, .ret_count = 1 };
+    f.snaps[0].pops = 1;
+    var ord = [_]trace_ir.SnapIdx{ 0, 0, 1 };
+    c.exit_snap_by_ord = &ord;
+    // No effects, φ moves, or other exits can explain the different
+    // outcome. A logical pop alone still permits replay; post does not.
+    try testing.expectEqual(@as(?attach.CommitRefusal, null), attach.commitVerdict(gpa, &c));
+    c.deopt_mode = .committed;
+    try testing.expectEqual(@as(u32, 1), attach.mergeEntryExits(&c));
+    try testing.expect(c.exitReplaysEntry(1));
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 1), c.exit_snap_by_ord[2]);
+    body[1].snap = 1;
+    f.snaps[0].post = true;
+    try testing.expectEqual(@as(u32, 0), attach.mergeEntryExits(&c));
+    try testing.expect(!c.exitReplaysEntry(1));
+    try testing.expectEqual(@as(trace_ir.SnapIdx, 1), body[1].snap);
+}

@@ -1,6 +1,6 @@
-// Cross-language fixture test: a .mahinatrace encoded by the Zig VM
-// (mahina --emit-traces) must decode in TypeScript to the same structure.
-// This is the Zig-encode ↔ TS-decode proof for the binschema wire format.
+// The counting-loop fixture is a Zig VM recording migrated from v12 to v13
+// through the generated codecs (pops = 0, glue_pops = []). The structure of
+// the original recording must survive the wire change.
 //
 // The fixture is committed (viz/fixtures/counting-loop.mahinatrace); regenerate it
 // with:
@@ -20,7 +20,7 @@ const bytes = new Uint8Array(readFileSync(fixturePath));
 
 test("decodes the fixture header + trace count", () => {
   const file = decodeTraceFile(bytes);
-  expect(file.version).toBe(12); // v12: pending multret top
+  expect(file.version).toBe(13); // v13: glue pops
   expect(file.traces.length).toBe(1);
   expect(file.traces[0].id).toBe(0); // the first trace minted in the run
 });
@@ -47,15 +47,15 @@ test("a file that isn't a .mahinatrace fails with a reason", () => {
   };
   expect(() => decodeTraceFile(new Uint8Array([5, 0, 0]))).toThrow("only 3 byte(s)");
   // A keyframe (snapshot v28) or any other version word.
-  expect(() => decodeTraceFile(withVersion(28, [0, 0, 0, 0]))).toThrow("version word 28, expected 12");
+  expect(() => decodeTraceFile(withVersion(28, [0, 0, 0, 0]))).toThrow("version word 28, expected 13");
   // The right version word, then a trace count the bytes can't hold.
-  expect(() => decodeTraceFile(withVersion(12, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
+  expect(() => decodeTraceFile(withVersion(13, [9, 0, 0, 0]))).toThrow("not a .mahinatrace");
   // A whole trace file with something after it.
   const padded = new Uint8Array(bytes.length + 3);
   padded.set(bytes);
   expect(() => decodeTraceFile(padded)).toThrow("3 byte(s) left over");
   // An empty cache is a valid file.
-  expect(decodeTraceFile(withVersion(12, [0, 0, 0, 0])).traces).toEqual([]);
+  expect(decodeTraceFile(withVersion(13, [0, 0, 0, 0])).traces).toEqual([]);
 });
 
 test("trace anchor + array shapes match the recorded counting loop", () => {
@@ -139,8 +139,8 @@ test("instructions carry the bytecode that emitted them (wire v6 source map)", (
 
 test("a file of the previous wire version is refused", () => {
   const old = bytes.slice();
-  new DataView(old.buffer).setUint32(0, 11, true);
-  expect(() => decodeTraceFile(old)).toThrow("version word 11, expected 12");
+  new DataView(old.buffer).setUint32(0, 12, true);
+  expect(() => decodeTraceFile(old)).toThrow("version word 12, expected 13");
 });
 
 test("a trace's inlined frame stacks survive encode and decode (wire v10)", () => {
@@ -197,6 +197,42 @@ test("a trace carries its exit contract (wire v10)", () => {
   for (const s of t.exit_snapshots) expect(s.slots_begin + s.slots_len).toBeLessThanOrEqual(t.exit_snapshot_slots.length);
   // The loop inlines no call, so no record names a frame.
   expect(t.exit_frames).toEqual([]);
-  for (const s of t.exit_snapshots) expect(s.frames_len).toBe(0);
+  expect(t.glue_pops).toEqual([]);
+  for (const s of t.exit_snapshots) expect([s.frames_len, s.pops]).toEqual([0, 0]);
   expect(t.exit_snap_by_ord.length).toBe(t.src_by_ord.length);
+});
+
+test("wire v13 resolves the leaf and base of glue exits, including a partial pop without a push", () => {
+  const file = decodeTraceFile(bytes);
+  const t = file.traces[0];
+  const pops = [
+    { parent_proto_id: 70_001, parent_resume_pc: 4, shift: 6, ret_dest: 2, ret_count: 1 },
+    { parent_proto_id: 70_002, parent_resume_pc: 7, shift: 10, ret_dest: 4, ret_count: 3 },
+  ];
+  t.glue_pops = pops;
+  t.exit_snapshot_slots = [{ slot: 28, ref: 3 }, { slot: 12, ref: 4 }];
+  t.exit_frames = [{ proto_id: 801, base_off: 26, caller_pc: 8, closure: 2, ret_dest: 3, ret_count: 1, protect: 0, cont: 0, phase: 0 }];
+  const shared = { resume_pc: 1, slots_begin: 0, slots_len: 1, register_count: 5, top: 0, frames_begin: 0, frames_len: 1, flags: 0, pops: 1 };
+  t.exit_snapshots = [
+    shared,
+    { ...shared, resume_pc: 2, flags: 2 },
+    { ...shared, resume_pc: 19, slots_begin: 1, register_count: 6, frames_len: 0 },
+    { ...shared, resume_pc: 22, slots_len: 0, frames_len: 0, pops: 0 },
+    { ...shared, resume_pc: 23, slots_len: 0, frames_len: 0, pops: 2 },
+  ];
+  // Give five instructions own records and one a merged exit without one.
+  for (let i = 0; i < 6; i++) t.instrs[i].snap = i;
+  const got = decodeTraceFile(new TraceFileEncoder().encode(file)).traces[0];
+  expect(got.glue_pops).toEqual(pops);
+  expect(got.exit_snapshots).toEqual(t.exit_snapshots);
+  expect(got.exit_snapshot_slots).toEqual(t.exit_snapshot_slots);
+  expect(got.exit_frames).toEqual(t.exit_frames);
+  expect(traceToView(got).instrs.slice(0, 6).map((ins) => ins.resume)).toEqual([
+    null,
+    { protoId: 801, pc: 1, pops: 1, pushes: 1, survivorBase: 10, leafBase: 26 },
+    { protoId: 801, pc: 2, pops: 1, pushes: 1, survivorBase: 10, leafBase: 26 },
+    { protoId: 70_001, pc: 19, pops: 1, pushes: 0, survivorBase: 10, leafBase: 10 },
+    { protoId: t.anchor_proto_id, pc: 22, pops: 0, pushes: 0, survivorBase: 16, leafBase: 16 },
+    { protoId: 70_002, pc: 23, pops: 2, pushes: 0, survivorBase: 0, leafBase: 0 },
+  ]);
 });

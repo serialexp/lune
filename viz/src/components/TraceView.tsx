@@ -295,7 +295,14 @@ export default function TraceView() {
                         </For>
                       </td>
                       <td class="ty">{ins.ty}</td>
-                      <td class="snap">{ins.op.startsWith("guard") ? ins.snap : ""}</td>
+                      <td
+                        class="snap"
+                        title={ins.resume
+                          ? `Resume at ${ins.resume.protoId}:${ins.resume.pc} (+${ins.resume.leafBase}), ${ins.resume.pops} pop(s), ${ins.resume.pushes} push(es)`
+                          : undefined}
+                      >
+                        {ins.snap !== 0 || ins.op.startsWith("guard") ? ins.snap : ""}
+                      </td>
                     </tr>
                   );
                 }}

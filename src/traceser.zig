@@ -76,7 +76,10 @@ pub const schema = @import("gen/trace_schema.zig");
 /// and `entry_frames`, the inlined frames open where the trace starts.
 ///
 /// v12 (doc 89 §6.18 F3): SnapRecord.top carries a pending multret end.
-pub const format_version: u32 = 12;
+///
+/// v13 (doc 89 §6.18 F2): SnapRecord.pops counts the returns taken from the
+/// trace's ordered glue pop prefix, which names the parent protos and shifts.
+pub const format_version: u32 = 13;
 
 /// Map one trace constant. A `heap_ref` const is always a string — the only
 /// heap value a trace constant can be (tables/closures are never compile-time
@@ -153,6 +156,7 @@ pub fn toSchemaTrace(a: std.mem.Allocator, wt: WireTrace) !schema.Trace {
         .exit_snap_by_ord = t.exit_snap_by_ord,
         .entry_pc = t.entry_frames.leaf_pc,
         .entry_frames = try toSchemaFrames(a, t.entry_frames.items()),
+        .glue_pops = if (t.glue) |*glue| try toSchemaGluePops(a, glue.pops[0..glue.pop_count]) else &.{},
     };
 }
 
@@ -170,6 +174,7 @@ fn toSchemaRecords(a: std.mem.Allocator, records: []const trace_snapshot.Snapsho
         .top = r.top,
         .frames_begin = r.frames_begin,
         .frames_len = r.frames_len,
+        .pops = r.pops,
         .flags = (if (r.coherent) snap_flag_coherent else 0) | (if (r.post) snap_flag_post else 0),
     };
     return out;
@@ -193,6 +198,18 @@ fn toSchemaFrames(a: std.mem.Allocator, frames: []const trace_snapshot.FrameReco
         .protect = @intFromEnum(f.protect),
         .cont = @intFromEnum(f.cont),
         .phase = f.phase,
+    };
+    return out;
+}
+
+fn toSchemaGluePops(a: std.mem.Allocator, pops: []const trace_code.GluePop) ![]schema.GluePop {
+    const out = try a.alloc(schema.GluePop, pops.len);
+    for (pops, out) |p, *o| o.* = .{
+        .parent_proto_id = p.parent_proto.id,
+        .parent_resume_pc = p.parent_resume_pc,
+        .shift = p.shift,
+        .ret_dest = p.ret_dest,
+        .ret_count = p.ret_count,
     };
     return out;
 }

@@ -186,6 +186,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     const glue_unused_shift: u16 = if (@hasField(@TypeOf(rec.*), "glue_unused_shift")) rec.glue_unused_shift else 0;
     const flush_limit: usize = if (glue_meta) |gm| gm.flushLimit() else rootNumRegisters(rec);
     const orig_limit: u16 = rec.anchor_num_registers;
+    if (glue_unused_shift > orig_limit) return error.InvalidSnapshotMetadata;
     const actual_anchor_nreg: u16 = if (glue_meta != null) orig_limit - glue_unused_shift else orig_limit;
     const slot_bound: usize = @max(@as(usize, actual_anchor_nreg), flush_limit);
     // Doc 87 Phase 1/5b: rebase recorded slots for a Shape A glue trace.
@@ -194,6 +195,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // relocate to `>= slot_bound` so entry seeds and pushed-frame φ writebacks
     // stay strictly disjoint.
     if (glue_meta != null and (glue_unused_shift != 0 or slot_bound != orig_limit)) {
+        if (slot_bound > 65535) return error.InvalidSnapshotMetadata;
         const seed_delta: i32 = @as(i32, @intCast(slot_bound)) - @as(i32, orig_limit);
         const Rebase = struct {
             inline fn slot(v: u16, orig: u16, unused: u16, sdelta: i32) u16 {
@@ -204,7 +206,18 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
                 return @intCast(@as(i32, v) + sdelta);
             }
         };
+        // Only writers allocate a synthetic slot. Open-cell aliases name a
+        // real register; a second path to a closed cell verifies its writer.
+        var next_slot: usize = orig_limit;
         for (rec.input_seeds.items) |*seed| {
+            if (seed.kind == .upvalue_slot_alias) {
+                if (seed.slot < glue_unused_shift or seed.slot >= orig_limit) return error.InvalidSnapshotMetadata;
+            } else if (seed.kind == .upvalue_cell and seed.verify) {
+                if (seed.slot < orig_limit or seed.slot >= next_slot) return error.InvalidSnapshotMetadata;
+            } else {
+                if (seed.slot != next_slot or slot_bound + (next_slot - orig_limit) >= 65535) return error.InvalidSnapshotMetadata;
+                next_slot += 1;
+            }
             seed.slot = Rebase.slot(seed.slot, orig_limit, glue_unused_shift, seed_delta);
             if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
                 seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
@@ -317,7 +330,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     var exit_by_ord: []ir.SnapIdx = &.{};
     errdefer if (exit_owned) |o| o.deinit(gpa);
     errdefer if (exit_by_ord.len != 0) gpa.free(exit_by_ord);
-    if (glue_meta == null and (if (rec.peel) |p| p.records_ok else true) and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
+    if ((if (rec.peel) |p| p.records_ok else true) and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
         if (rec.precise) {
             const o = try rec.snap_builder.finalize(gpa);
             errdefer o.deinit(gpa);
@@ -330,6 +343,12 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             } else |_| o.deinit(gpa);
         } else |_| {}
     }
+    // Strip the unused reserved prefix once per flat element. Even above
+    // orig_limit these are real destinations, never synthetic inputs.
+    if (glue_unused_shift != 0) if (exit_owned) |o| {
+        for (o.snapshot_slots) |*ss| ss.slot = std.math.sub(u16, ss.slot, glue_unused_shift) catch return error.InvalidSnapshotMetadata;
+        for (o.frames) |*f| f.base_off = std.math.sub(u32, f.base_off, glue_unused_shift) catch return error.InvalidSnapshotMetadata;
+    };
     // A terminal trace merges every exit to entry. Inline records have no
     // consumer there, even via the ordinal map (attachment is anchor-only).
     if (rec.terminal_close != null) if (exit_owned) |o| {
@@ -535,7 +554,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // (after tropt's remap). Any defect drops them all — fail-soft, since an
     // ordinary exit without a snapshot merely stays anchor-coherent.
     if (exit_owned) |o| {
-        if (!exitSnapshotsValid(fields.instrs, o, exit_by_ord, rootNumRegisters(rec), rec.anchor.proto.code)) {
+        if (!validateExits(fields.instrs, o, exit_by_ord, if (glue_meta != null) rec.anchor.proto.num_registers else rootNumRegisters(rec), rec.anchor.proto.code, if (glue_meta) |*gm| gm else null)) {
             if (rec.precise) return error.InvalidSnapshotMetadata;
             o.deinit(gpa);
             exit_owned = null;
@@ -620,6 +639,12 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         if (std.debug.runtime_safety) assertGuardsFirst(&code);
         if (comptime jitdbg.enabled) commitRefusalCensus(rec, &code, options.committed_exits);
         settleCommitted(gpa, &code, options.committed_exits);
+        if (code.glue) |*gm| if (code.deopt_mode == .committed) {
+            for (code.exit_snapshots) |s| {
+                gm.exit_pushes = @max(gm.exit_pushes, s.frames_len);
+                if (s.top != 0) gm.scratch_end = @max(gm.scratch_end, @as(u16, @intCast(s.slabExtent(&code))));
+            }
+        };
     } else {
         // Doc 89 §6.17 P2: commit is mandatory for a recording with inline
         // effects, whatever `committed_exits` says: falling back to entry
@@ -670,10 +695,37 @@ pub fn exitSnapshotsValid(
     register_count: u16,
     root_code: []const @import("bytecode.zig").Instr,
 ) bool {
-    if (!trace_snapshot.validateFramed(o.snapshots, o.snapshot_slots, o.frames, @intCast(root_code.len))) return false;
+    return validateExits(instrs, o, by_ord, register_count, root_code, null);
+}
+
+fn validateExits(
+    instrs: []const IrInstr,
+    o: trace_snapshot.Builder.Owned,
+    by_ord: []const ir.SnapIdx,
+    register_count: u16,
+    root_code: []const @import("bytecode.zig").Instr,
+    glue: ?*const code_mod.GlueMeta,
+) bool {
+    if (glue) |gm| {
+        if (gm.pop_count == 0 or gm.pop_count > gm.pops.len or gm.push_count > gm.pushes.len or instrs.len == 0) return false;
+        const last = instrs[instrs.len - 1];
+        const kind: ir.LinkKind = if (gm.push_count == 0) .glue_pop else .glue_call;
+        if (last.op != .link or last.a != @intFromEnum(kind)) return false;
+        var shift: u32 = 0;
+        for (gm.pops[0..gm.pop_count]) |pop| {
+            if (pop.shift != pop.parent_proto.num_registers or pop.parent_resume_pc == 0 or pop.parent_resume_pc >= pop.parent_proto.code.len or
+                @as(u32, pop.ret_dest) + pop.ret_count > pop.shift) return false;
+            shift += pop.shift;
+        }
+        if (shift != gm.total_pop_shift or shift + register_count > 65535) return false;
+    }
+    if (!trace_snapshot.validateFramed(o.snapshots, o.snapshot_slots, o.frames, @intCast(root_code.len), glue)) return false;
     for (o.snapshots) |s| {
-        if (s.frames_len == 0 and s.register_count != register_count) return false;
-        const leaf = if (s.frames_len == 0) root_code else o.frames[s.frames_begin + s.frames_len - 1].proto.?.code;
+        const parent = if (s.pops == 0) null else glue.?.pops[s.pops - 1].parent_proto;
+        if (glue != null and s.pops == 0 and s.frames_len != 0 and
+            o.frames[s.frames_begin].base_off < @as(u32, glue.?.total_pop_shift) + register_count) return false;
+        if (s.frames_len == 0 and s.register_count != (if (parent) |p| p.num_registers else register_count)) return false;
+        const leaf = if (s.frames_len != 0) o.frames[s.frames_begin + s.frames_len - 1].proto.?.code else if (parent) |p| p.code else root_code;
         if (!s.validTop(leaf[s.resume_pc])) return false;
     }
     for (o.snapshot_slots) |ss| {

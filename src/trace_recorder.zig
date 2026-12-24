@@ -1448,6 +1448,7 @@ pub const RecordingSession = struct {
     exit_resume_pc: u32 = 0,
     // A return may pop or replace a frame before its first failing op.
     exit_depth: u8 = 0,
+    exit_pops: u8 = 0,
     exit_top: u16 = 0,
     exit_frames: [MAX_INLINE_DEPTH]FrameImage = undefined,
     /// Lazy capture's undo state, one entry per anchor-window slot: when
@@ -1781,10 +1782,8 @@ pub const RecordingSession = struct {
     /// snapshot pending. O(1): nothing is copied here. The snapshot is built
     /// only if the bytecode reaches a side-exit guard (`commitExitSnap`),
     /// from `reg_map` read through the undo log that `noteSlotWrite` fills
-    /// if the bytecode rebinds a slot first. A boundary is eligible only in
-    /// the anchor proto's own frame (exits inside an inlined frame are
-    /// deferred until frame reconstruction exists, doc 56 "Defer") and with
-    /// a liveness table (unknown liveness must never pin every slot).
+    /// if the bytecode rebinds a slot first. Check the real survivor and
+    /// every pushed window for liveness before freezing the boundary.
     fn exitBoundary(self: *RecordingSession, proto: *const Proto, pc: u32) std.mem.Allocator.Error!void {
         self.exit_snap_pending = false;
         if (self.exit_ord_overflow) return;
@@ -1812,17 +1811,18 @@ pub const RecordingSession = struct {
             std.debug.assert(proto == self.anchor.proto and self.base_off == 0);
             std.debug.assert(self.anchor_num_registers == proto.num_registers and pc - 1 < proto.code.len);
         } else {
-            if (self.kind == .glue) return;
+            if (self.kind == .glue and !self.options.committed_exits) return;
             // `pc` is post-increment; 0 names no bytecode (synthetic recorder
             // drives in unit tests), so there is no resume point to snapshot —
             // the bytecode's exits simply stay non-attachable.
             if (pc == 0) return;
-            if (self.root_num_registers != self.anchor.proto.num_registers) return;
+            if (self.root_num_registers != @as(u32, self.anchor.proto.num_registers) + self.glue_reserved_shift) return;
+            const root = self.exitRoot(self.glue_pops_used);
             if (self.inline_depth == 0) {
-                if (proto != self.anchor.proto or self.base_off != 0) return;
+                if (proto != root.proto or self.base_off != root.base) return;
             } else {
                 if (!self.options.committed_exits or self.base_off == 0 or self.base_off + proto.num_registers > 65535) return;
-                var caller = self.anchor.proto;
+                var caller = root.proto;
                 for (self.liveFrameImages()) |image| {
                     if (!caller.reg_live.available() or image.caller_pc >= caller.code.len) return;
                     caller = image.proto orelse return;
@@ -1838,6 +1838,7 @@ pub const RecordingSession = struct {
             if (end >= 65535 or self.base_off + end > 65535 or self.base_off + end > self.reg_map.len) return;
             self.exit_top = @intCast(end + 1);
         }
+        self.exit_pops = self.glue_pops_used;
         self.exit_depth = self.inline_depth;
         @memcpy(self.exit_frames[0..self.exit_depth], self.liveFrameImages());
         self.exit_resume_pc = pc - 1; // resume at the CURRENT bytecode
@@ -1912,7 +1913,7 @@ pub const RecordingSession = struct {
         if (!self.exit_snap_pending) return;
         self.exit_snap_pending = false;
         const rpc = self.exit_resume_pc;
-        if (self.exit_depth != 0 or self.exit_top != 0) {
+        if (self.kind == .glue or self.exit_depth != 0 or self.exit_top != 0) {
             self.exit_snap_by_ord.items[self.cur_ord] = try self.captureFrameRecord(rpc, false, null);
             return;
         }
@@ -1948,17 +1949,25 @@ pub const RecordingSession = struct {
         self.exit_snap_by_ord.items[self.cur_ord] = idx;
     }
 
+    fn exitRoot(self: *const RecordingSession, pops: u8) trace_snapshot.Survivor {
+        return .resolve(self.anchor.proto, self.glue_reserved_shift, self.glue_avail_pops[0..pops]);
+    }
+
     /// F1: sparse writes across the frozen stack. Iterate the definition
     /// bitmap, not every register; only the innermost numeric-for can have
     /// a post-state override, relative to that frame's window.
     fn captureFrameRecord(self: *RecordingSession, pc: u32, post: bool, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
         const stack = self.exit_frames[0..self.exit_depth];
-        const base = if (stack.len == 0) 0 else stack[stack.len - 1].base_off;
-        const nreg = if (stack.len == 0) self.root_num_registers else stack[stack.len - 1].proto.?.num_registers;
+        const root = self.exitRoot(self.exit_pops);
+        const leaf = root.leaf(stack);
+        const base = leaf.base;
+        const nreg = leaf.proto.num_registers;
+        if (pc >= leaf.proto.code.len) return 0;
         const top = if (post) 0 else self.exit_top;
         const end = base + @max(nreg, top -| 1);
         var len: usize = 0;
-        for (self.exit_def_bits[0..(end + 63) / 64], 0..) |bits, wi| {
+        const first = root.base / 64;
+        for (self.exit_def_bits[first..(end + 63) / 64], first..) |bits, wi| {
             var mask = bits;
             if (extra) |x| {
                 const abs = base + x.slot;
@@ -1968,7 +1977,7 @@ pub const RecordingSession = struct {
                 const abs = wi * 64 + @ctz(mask);
                 if (abs >= end) break;
                 const slot: u16 = @intCast(abs);
-                if (!trace_snapshot.recordSlotLive(self.anchor.proto, stack, pc, slot)) continue;
+                if (!trace_snapshot.recordSlotLive(root, stack, pc, slot)) continue;
                 const ref = if (extra != null and abs == base + extra.?.slot) extra.?.ref else blk: {
                     const binding = if (!post and self.exit_undo_stamp[abs] == self.exit_seq) self.exit_undo_prev[abs] else self.reg_map[abs];
                     if (binding.state != .def) continue;
@@ -1978,13 +1987,15 @@ pub const RecordingSession = struct {
                 len += 1;
             }
         }
-        return self.snap_builder.addBoundary(pc, nreg, self.snap_scratch[0..len], post, stack, top) catch |e| switch (e) {
+        const si = self.snap_builder.addBoundary(pc, nreg, self.snap_scratch[0..len], post, stack, top) catch |e| switch (e) {
             error.SnapshotLimit => {
                 self.exit_snap_exhausted = true;
                 return 0;
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
+        self.snap_builder.records.items[si - 1].pops = self.exit_pops;
+        return si;
     }
 
     /// Doc 89 §6.6: commit a POST record for the exit just emitted — the state
@@ -1996,7 +2007,7 @@ pub const RecordingSession = struct {
     /// record, or 0 when the budget refuses it (the exit then has no record
     /// and the trace is not commit-eligible). O(words + captured slots).
     fn addPostExitSnap(self: *RecordingSession, rpc: u32, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
-        if (self.exit_depth != 0) return self.captureFrameRecord(rpc, true, extra);
+        if (self.kind == .glue or self.exit_depth != 0) return self.captureFrameRecord(rpc, true, extra);
         const n = self.root_num_registers;
         const proto = self.anchor.proto;
         const live_row: ?[]const u64 = if (proto.maskable) proto.reg_live.row(rpc) else null;
@@ -5506,6 +5517,8 @@ pub const RecordingSession = struct {
             self.defineSlotAbs(new_base_off + @as(usize, pop.ret_dest) + k, ref);
         }
         self.base_off = new_base_off;
+        self.glue_avail_pops[self.glue_pops_used].return_pc = self.cur_pc - 1;
+        self.glue_avail_pops[self.glue_pops_used].dynamic = instr.b == bytecode.all_results;
         self.glue_pops_used += 1;
         self.cur_proto_id = pop.parent_proto.id;
         if (self.glue_max_open_upval_slot) |m| {
@@ -5768,10 +5781,15 @@ pub const RecordingSession = struct {
         if (si == 0 or self.precise or !cb.cond.isCondition()) return;
         const b: i64 = @as(i64, self.cur_pc) - 1;
         const p: i64 = if (jumped) b + 1 else cb.target;
-        const proto = if (self.exit_depth == 0) self.anchor.proto else self.exit_frames[self.exit_depth - 1].proto.?;
+        const proto = self.exitRoot(self.exit_pops).leaf(self.exit_frames[0..self.exit_depth]).proto;
         if (p < 0 or p >= @as(i64, @intCast(proto.code.len))) return;
         const ni = self.snap_builder.addShared(si, @intCast(p), true) catch |e| switch (e) {
-            error.SnapshotLimit => return,
+            error.SnapshotLimit => {
+                // A handler may already have returned. Its caller's comparison
+                // cannot be retried once the effect in the handler has run.
+                if (self.kind == .glue) self.instrs.items[gref].snap = 0;
+                return;
+            },
             error.OutOfMemory => return error.OutOfMemory,
         };
         self.instrs.items[gref].snap = ni;
@@ -12701,4 +12719,65 @@ test "F3 top: the largest slab end fits the map but not the biased encoding" {
     s.multret_top = 65535;
     try s.exitBoundary(&root, 1);
     try std.testing.expect(!s.exit_snap_pending);
+}
+
+test "doc 89 F2: a lazy exit captures the producer frame after inline depth is reused" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const callee = Proto{ .code = &.{Instr.op0(.halt)}, .id = 1, .name = "callee", .num_registers = 4 };
+    const caller = Proto{
+        .code = &.{ Instr.opABC(.call, 0, 0, 1), Instr.op0(.halt) },
+        .id = 2,
+        .name = "caller",
+        .num_registers = 4,
+        .reg_live = .{ .words = 1, .bits = &.{ 15, 15 } },
+    };
+    const producer = Proto{
+        .code = &.{Instr.opAB(.ret, 0, 1)},
+        .id = 3,
+        .name = "producer",
+        .num_registers = 2,
+        .reg_live = .{ .words = 1, .bits = &.{3} },
+    };
+    const replacement = Proto{
+        .code = &.{Instr.op0(.halt)},
+        .id = 4,
+        .name = "replacement",
+        .num_registers = 3,
+        .reg_live = .{ .words = 1, .bits = &.{7} },
+    };
+    var s: RecordingSession = .{};
+    defer s.deinit(gpa);
+    try s.reset(gpa, .{ .proto = &callee, .pc = 0, .proto_id = callee.id }, 8);
+    s.kind = .glue;
+    s.options.committed_exits = true;
+    s.glue_reserved_shift = 4;
+    s.glue_pops_used = 1;
+    s.glue_avail_pop_count = 1;
+    s.glue_avail_pops[0] = .{ .parent_proto = &caller, .parent_resume_pc = 1, .shift = 4, .ret_dest = 0, .ret_count = 1 };
+    const closure = try s.konst(Value.int(1));
+    const replacement_closure = try s.konst(Value.int(2));
+    const result = try s.konst(Value.int(42));
+    s.cur_pc = 1;
+    s.pushInlineFrame(.{ .call = .{ .a = 0, .c = 1 } }, &producer, closure, 4);
+    s.defineSlotAbs(4, result);
+    try s.exitBoundary(&producer, 1);
+    try testing.expect(s.exit_snap_pending);
+
+    // Drive the otherwise unobservable interval between freezing and lazy
+    // capture, without a VM switch or a second guest-bytecode boundary.
+    try s.recReturn(producer.code[0], null);
+    s.pushInlineFrame(.{ .call = .{ .a = 0, .c = 1 } }, &replacement, replacement_closure, 4);
+    try testing.expectEqual(&replacement, s.liveFrameImages()[0].proto.?);
+    try s.commitExitSnap();
+    const id = s.exit_snap_by_ord.items[s.cur_ord];
+    try testing.expect(id != 0);
+    const snap = s.snap_builder.records.items[id - 1];
+    try testing.expectEqual(@as(u8, 1), snap.pops);
+    try testing.expectEqual(@as(u8, 1), snap.frames_len);
+    try testing.expectEqual(@as(u16, 2), snap.register_count);
+    const image = s.snap_builder.frames.items[snap.frames_begin];
+    try testing.expectEqual(&producer, image.proto.?);
+    try testing.expectEqual(closure, image.closure);
+    try testing.expectEqual(@as(u32, 1), image.caller_pc);
 }

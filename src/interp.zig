@@ -7773,6 +7773,7 @@ pub const Vm = struct {
         // from the raw fields below.
         var nr: nativegen.NativeResult = undefined;
         nt.enterQuiet(regs, &nr);
+        if (std.debug.runtime_safety) ts.glue_probe.executed(ct, self.frames[self.depth - 1], nr.exit_instr, true);
         // What the predicate bought (no promoted sets ⇒ no silent state):
         std.debug.assert(nr.silent_active == 0);
         if (nr.pushed_frames > 0 or nr.ledger_len > 1) {
@@ -8026,6 +8027,14 @@ pub const Vm = struct {
     /// up over the entry frame at `entry_base`, and tier 0 resumes at
     /// `resume_pc` in the innermost.
     noinline fn pushInlinedFrames(self: *Vm, frames: []const FrameRecord, resume_pc: u32, entry_base: usize) EntryDirective {
+        const base = self.frames[self.depth - 1].base;
+        std.debug.assert(base == entry_base);
+        return self.installFrameImages(frames, resume_pc, entry_base, false);
+    }
+
+    /// Offsets are from the slab origin, not necessarily the current frame:
+    /// a glue exit may have popped only part of its reserved caller chain.
+    fn installFrameImages(self: *Vm, frames: []const FrameRecord, resume_pc: u32, entry_base: usize, comptime link: bool) EntryDirective {
         const ts = &self.trace;
         const closures = ts.exit_frames.closures[0..frames.len];
         const image_gen = ts.registry.entry_registry.image_gen;
@@ -8033,8 +8042,8 @@ pub const Vm = struct {
         std.debug.assert(!self.reg_top_pending);
         if (std.debug.runtime_safety) {
             const top = &self.frames[self.depth - 1];
-            std.debug.assert(top.base == entry_base and !top.in_flight);
-            std.debug.assert(ts.exec_heap == null or ts.exit_frames.next_obj_id == self.heap.next_obj_id);
+            std.debug.assert(top.base >= entry_base and !top.in_flight);
+            if (!link) std.debug.assert(ts.exec_heap == null or ts.exit_frames.next_obj_id == self.heap.next_obj_id);
         }
         for (frames, closures) |*f, closure| {
             const cl = Closure.fromHeader(@ptrFromInt(closure));
@@ -8060,6 +8069,7 @@ pub const Vm = struct {
                 self.glueCall(g, f.caller_pc - 1, cp, protect != .none, false);
             }
             self.pushFrameImage(cl, cp.num_registers, entry_base + f.base_off, f.ret_dest, f.ret_count, 0, 0, self.closureCode(cl, cp), image_gen);
+            if (link) ts.tickCallEntry();
             self.frames[self.depth - 1].ctl = .{
                 .cont = if (finishes) .finish_op else .none,
                 .phase = f.phase,
@@ -8071,7 +8081,6 @@ pub const Vm = struct {
             }
         }
         const leaf = &self.frames[self.depth - 1];
-        leaf.pc = resume_pc;
         std.debug.assert(resume_pc < leaf.closure.proto.code.len);
         if (std.debug.runtime_safety) {
             const extent = entry_base + frames[frames.len - 1].base_off + leaf.closure.proto.num_registers;
@@ -8081,18 +8090,28 @@ pub const Vm = struct {
             // from here keeps their slots in SSA values.
             for (self.open_upvalues.items) |ou| std.debug.assert(ou.index < entry_base + frames[0].base_off or ou.index >= extent);
         }
+        if (!link) {
+            ts.frame_restore_exits +|= 1;
+            ts.frame_restore_frames +|= frames.len;
+        }
+        return self.publishMotion(resume_pc);
+    }
+
+    fn publishMotion(self: *Vm, resume_pc: u32) EntryDirective {
+        const ts = &self.trace;
+        const leaf = &self.frames[self.depth - 1];
+        leaf.pc = resume_pc;
         ts.setRegionContext(self.depth, leaf.call_seq);
         self.syncRegionCallerContext();
         // The dispatcher will publish again when it reloads the top frame.
         // Check here, before that reload can mask stale activation contexts.
         if (std.debug.runtime_safety) {
             const current = ts.region_policy.regionContext().?;
-            const caller = ts.region_policy.callerContext().?;
             std.debug.assert(current.depth == self.depth and current.call_seq == leaf.call_seq);
-            std.debug.assert(caller.depth == self.depth - 1 and caller.call_seq == self.frames[self.depth - 2].call_seq);
+            if (ts.region_policy.callerContext()) |caller| {
+                std.debug.assert(self.depth > 1 and caller.depth == self.depth - 1 and caller.call_seq == self.frames[self.depth - 2].call_seq);
+            } else std.debug.assert(self.depth == 1);
         }
-        ts.frame_restore_exits +|= 1;
-        ts.frame_restore_frames +|= frames.len;
         return .{ .resume_frame_motion = resume_pc };
     }
 
@@ -8792,6 +8811,7 @@ pub const Vm = struct {
             // Doc 89 §6.18: before a drain, which hands its end up without
             // this result.
             self.trace.stageExitFrames(&result);
+            if (std.debug.runtime_safety) self.trace.glue_probe.executed(ct, self.frames[self.depth - 1], result.exit_instr, ran_native);
             if (std.debug.runtime_safety) self.trace.witness.root_entry.entered(ct, ownLaps(&self.trace, ct, result, ran_native));
             if (ran_native) {
                 if (self.consumeNativeEntryHead(mode, ct, proto, regs, base, pc, wctx, result, safe_to_arm)) |d| return d;
@@ -10730,7 +10750,7 @@ pub const Vm = struct {
             self.trace.glue_stats.declines.open_upval +|= 1;
             return null;
         }
-        if (gm.push_count > 0 and self.next_call_seq > std.math.maxInt(u64) - @as(u64, gm.push_count)) {
+        if (self.next_call_seq > gm.lastEntrySequence()) {
             self.trace.glue_stats.declines.call_seq +|= 1;
             return null;
         }
@@ -10766,55 +10786,105 @@ pub const Vm = struct {
         // Doc 89 §6.12: a glue trace's room is the entry frame's (its
         // `RoomAux` counts from the callee it returns from).
         const gres = irinterp.executeCtx(.{ .heap = self.heap, .room = self.roomAt(top_frame.base) }, &gct.code, glue_regs, gbuf);
+        if (gres.exit_reason == .committed) {
+            self.trace.stageExitFrames(&gres);
+            self.trace.glue_stats.declines.guard_exit +|= 1;
+            return self.resumeGlueRecord(gct, gres, false);
+        }
         if (gres.exit_instr >= gct.code.instrs.len or gct.code.instrs[gres.exit_instr].op != .link) {
+            if (std.debug.runtime_safety) self.trace.glue_probe.replay(gct.id, gres.exit_instr, top_frame.call_seq);
             self.trace.glue_stats.declines.guard_exit +|= 1;
             return .{ .resume_tier0 = post_pc };
         }
         gct.hit_count +|= 1;
         self.trace.glue_stats.hits +|= 1;
-        const target_pc: usize = @intCast(gct.code.instrs[gres.exit_instr].aux);
-        if (self.trace.regionProfitCount() != 0) {
-            var pi: usize = 0;
-            while (pi < gm.pop_count) : (pi += 1) {
-                self.trace.dropRegionActivation(self.frames[self.depth - 1 - pi].call_seq);
-            }
+        const target_pc: u32 = @intCast(gct.code.instrs[gres.exit_instr].aux);
+        var images: [trace_exec.MAX_INLINE_DEPTH]FrameRecord = undefined;
+        for (gm.pushes[0..gm.push_count], 0..) |call, i| {
+            const cl = Closure.fromHeader(self.regGet(ancestor.base + call.callee_slot).asHeap());
+            std.debug.assert(cl.proto == call.callee_proto);
+            self.trace.exit_frames.closures[i] = @intFromPtr(cl);
+            images[i] = .{
+                .proto_id = cl.proto.id, .proto = cl.proto, .closure = 0,
+                .base_off = call.base_off, .caller_pc = call.call_pc + 1,
+                .ret_dest = call.ret_dest, .ret_count = call.ret_count,
+            };
         }
-        self.depth = self.depth - gm.pop_count + gm.push_count;
-        if (gm.push_count > 0) {
-            var j: usize = 0;
-            while (j < gm.push_count) : (j += 1) {
-                const gcall = gm.pushes[j];
-                const caller_f = &self.frames[ancestor_idx + j];
-                const new_f = &self.frames[ancestor_idx + 1 + j];
-                caller_f.pc = gcall.call_pc + 1;
-                const new_cl = Closure.fromHeader(self.regGet(ancestor.base + gcall.callee_slot).asHeap());
-                std.debug.assert(new_cl.proto == gcall.callee_proto);
-                const new_seq = self.next_call_seq;
-                self.next_call_seq = new_seq + 1;
-                const new_base = ancestor.base + gcall.base_off;
-                const new_code = self.closureCode(new_cl, gcall.callee_proto);
-                new_f.* = .{
-                    .closure = new_cl,
-                    .call_seq = new_seq,
-                    .base = new_base,
-                    .pc = if (j + 1 == gm.push_count) target_pc else 0,
-                    .ret_dest = gcall.ret_dest,
-                    .ret_count = gcall.ret_count,
-                    .varargs_base = 0,
-                    .varargs_count = 0,
-                    .code_cache = new_code,
-                    .code_cache_gen = self.trace.registry.entry_registry.image_gen,
-                };
-                self.trace.tickCallEntry();
-            }
-            const leaf = &self.frames[self.depth - 1];
-            self.stack_top = leaf.base + gm.target_proto.num_registers;
-            return .{ .resume_frame_motion = target_pc };
-        } else {
-            ancestor.pc = target_pc;
-            self.stack_top = ancestor.base + gm.ancestorProto().num_registers;
-            return .{ .resume_frame_motion = target_pc };
+        return self.moveGlueFrames(gct, gm.pop_count, images[0..gm.push_count], target_pc, true);
+    }
+
+    /// With no live profit windows dropRegionActivation only clears the
+    /// current context. Both ordinary returns and glue publish the surviving
+    /// context immediately, so that store is dead. Census still sees each pop.
+    inline fn returnNeedsRegionDrop(self: *const Vm) bool {
+        return self.trace.regionProfitCount() != 0;
+    }
+
+    /// Slot writes have already happened relative to the terminal ancestor.
+    /// Move only the real prefix named at this boundary, then install images.
+    inline fn moveGlueFrames(self: *Vm, owner: *const trace.Trace, pops: u8, frames: []const FrameRecord, pc: u32, comptime link: bool) EntryDirective {
+        const gm = &owner.code.glue.?;
+        const ts = &self.trace;
+        const origin = self.frames[self.depth - 1 - gm.pop_count].base;
+        if (std.debug.runtime_safety) {
+            std.debug.assert(pops <= gm.pop_count and self.frames[self.depth - 1].closure.proto == owner.code.anchor.proto);
+            const expected = @import("trace_snapshot.zig").Survivor.resolve(owner.code.anchor.proto, gm.total_pop_shift, gm.pops[0..pops]);
+            const survivor = self.frames[self.depth - 1 - pops];
+            std.debug.assert(survivor.base == origin + expected.base and survivor.closure.proto == expected.proto);
         }
+        // With no census and no live region window, dropping each activation
+        // only invalidates a context that publishMotion immediately replaces.
+        if (ts.glue == null and !self.returnNeedsRegionDrop()) {
+            self.depth -= pops;
+        } else for (gm.pops[0..pops]) |pop| {
+            const f = &self.frames[self.depth - 1];
+            if (ts.glue) |g| g.ret(self.glueFrame(self.depth), pop.return_pc, .{
+                .dynamic = pop.dynamic, .vararg = f.closure.proto.is_vararg,
+                .land_proto = pop.parent_proto, .land_pc = pop.parent_resume_pc,
+            });
+            ts.dropRegionActivation(f.call_seq);
+            self.depth -= 1;
+        }
+        const root = &self.frames[self.depth - 1];
+        self.stack_top = root.base + root.closure.proto.num_registers;
+        if (!link) ts.frame_restore_pops +|= pops;
+        if (frames.len != 0) return self.installFrameImages(frames, pc, origin, link);
+        return self.publishMotion(pc);
+    }
+
+    /// Only the restored leaf is a continuation site. Never retry an
+    /// earlier caller cursor after committing the intervening effects.
+    fn resumeGlueRecord(self: *Vm, owner: *trace.Trace, result: trace_exec.ExecResult, comptime native: bool) EntryDirective {
+        const ts = &self.trace;
+        const exit = result.exit_instr;
+        const si = result.snapshot_id;
+        // Finalization validates the record and mergeEntryExits clears the
+        // name on replay. Both executors stamp .committed only for an own
+        // restoring exit, so no runtime policy choice depends on this check.
+        ts.countCommittedRestore(owner, exit, si, native);
+        ts.glue_committed_exits +|= 1;
+        if (std.debug.runtime_safety) ts.glue_probe.receipt(result, native);
+        const rec = owner.code.exit_snapshots[si - 1];
+        const frames = owner.code.exit_frames[rec.frames_begin..][0..rec.frames_len];
+        if (std.debug.runtime_safety and frames.len != 0) std.debug.assert(ts.exit_frames.snapshot_id == si);
+        const directive = self.moveGlueFrames(owner, rec.pops, frames, rec.resume_pc, false);
+        const leaf = &self.frames[self.depth - 1];
+        if (rec.top != 0) self.setPendingTop(leaf.base + (rec.top - 1));
+        if (std.debug.runtime_safety) ts.glue_probe.restore(owner.id, exit, si, rec.pops, rec.frames_len, leaf, rec.resume_pc);
+        if (trace_exit_attach.committedExitWorked(&owner.code, exit)) self.noteGlueResume(leaf, rec.resume_pc);
+        return directive;
+    }
+
+    inline fn noteGlueResume(self: *Vm, leaf: *CallFrame, pc: u32) void {
+        const ts = &self.trace;
+        const bit = trace.TraceState.FastBit;
+        const blocked = bit.exit_anchor | bit.replay_anchor | bit.call_anchor | bit.ret_anchor |
+            bit.vm_suspend | bit.vm_safepoint_lines | bit.recording | bit.jit_suspended;
+        if (pc == 0 or leaf.in_flight or self.reg_top_pending or ts.fast_block & blocked != 0 or ts.config.record_exec_log) return;
+        const proto = leaf.closure.proto;
+        std.debug.assert(!bytecode.isMultretConsumer(proto.code[pc]));
+        const img = self.cachedCodeFor(leaf, proto);
+        ts.onRetResume(proto, pc, leaf.base, leaf.call_seq, img);
     }
 
     /// Doc 87 Phase 1: execute a committed Shape A glue trace on tier 1a from
@@ -11000,6 +11070,9 @@ pub const Vm = struct {
 
         if (result.ledger_len == 0) @panic("glue burst: empty ledger");
         const ledger = ts.ledger_scratch[0..result.ledger_len];
+        // The ordinary dispatcher witness never sees this dedicated drain.
+        if (std.debug.runtime_safety and ledger.len == trace_exec.LEDGER_CAP and ledger[ledger.len - 1].outcome == .yielded)
+            ts.glue_probe.routes.yielded = true;
         if (comptime @import("jitdbg.zig").enabled) if (ts.config.debug_log) {
             ts.dbg("glue-burst: ct={d} pushed={d} popped={d} rows={d} silent={} exit_reason={s}", .{
                 ct.id, result.pushed_frames, result.popped_frames, ledger.len, result.silent_active != 0, @tagName(result.exit_reason),
@@ -11061,7 +11134,16 @@ pub const Vm = struct {
                         ts.accountTraceRun(owner, 1);
                         trace.TraceState.accountCandidateCharge(owner, .entered);
                     },
-                    .deopt => {
+                    .deopt, .committed => {
+                        // The armer refuses all body transfers from a glue;
+                        // the restore tail stamps its own exit and snapshot
+                        // and returns, never yields or follows a jump slot.
+                        // These are witnesses, not release routing decisions.
+                        if (std.debug.runtime_safety and row.kind == .committed) {
+                            std.debug.assert(i + 1 == ledger.len and row.outcome == .normal and row.reason == .committed);
+                            std.debug.assert(row.id == result.final_trace_id and row.exit == result.exit_instr and result.exit_reason == .committed);
+                            std.debug.assert(result.snapshot_id != 0 and owner.code.instrs[row.exit].snap == result.snapshot_id);
+                        }
                         if (allow_region) _ = ts.accountRegionProfit(exit_key, 0, dest);
                         ts.glue_stats.runs +|= 1;
                         ts.glue_stats.declines.guard_exit +|= 1;
@@ -11123,6 +11205,8 @@ pub const Vm = struct {
         const last = ledger[ledger.len - 1];
         const last_owner = ts.traceById(last.id) orelse @panic("glue burst: last owner did not resolve");
         if (last_owner.code.isGlue()) {
+            if (last.kind == .committed) return self.resumeGlueRecord(last_owner, result, true);
+            if (std.debug.runtime_safety and last.kind == .deopt) ts.glue_probe.replay(last_owner.id, last.exit, self.frames[self.depth - 1].call_seq);
             if (last.kind == .link_terminal) {
                 const target_pc: usize = @intCast(last_owner.code.instrs[last.exit].aux);
                 if (last.outcome != .yielded) ts.armGlueTerminalLink(last_owner, safe_to_arm);
@@ -11372,7 +11456,7 @@ pub const Vm = struct {
             gd.capacity +|= 1;
             return false;
         }
-        if (gm.push_count > 0 and self.next_call_seq > std.math.maxInt(u64) - @as(u64, gm.push_count)) {
+        if (self.next_call_seq > gm.lastEntrySequence()) {
             gd.call_seq +|= 1;
             return false;
         }
@@ -14748,7 +14832,7 @@ pub const Vm = struct {
                 // invalidates a matching region context, and `loadFrame`
                 // republishes the context for the parent right after: skip
                 // the dead store (doc 69 P3).
-                if (self.trace.regionProfitCount() != 0)
+                if (self.returnNeedsRegionDrop())
                     self.trace.dropRegionActivation(st.frame.call_seq);
                 self.depth = depth - 1;
                 const parent_cl = parent.closure;
@@ -14774,6 +14858,7 @@ pub const Vm = struct {
                 // its tag here, not before the pop, keeps nothing live
                 // across the calls above (a spill cost every return ~4
                 // instructions).
+                if (std.debug.runtime_safety) self.trace.glue_probe.returned(self.frames[depth - 1].call_seq, parent);
                 if (self.trace.config.enabled and self.frames[depth - 1].ctl.protect == .none and !st.proto.system)
                     self.trace.onRetResume(st.proto, @intCast(st.frame.pc), st.base, st.frame.call_seq, st.code);
                 if (mode == .fast and self.trace.pending_ret_anchor != null)
@@ -14825,7 +14910,7 @@ pub const Vm = struct {
                 const phase = st.frame.ctl.phase;
                 const cursor = st.frame.ret_dest;
                 const span = st.frame.ret_count;
-                if (self.trace.regionProfitCount() != 0)
+                if (self.returnNeedsRegionDrop())
                     self.trace.dropRegionActivation(st.frame.call_seq);
                 const depth = self.depth;
                 self.depth = depth - 1;
@@ -14835,6 +14920,7 @@ pub const Vm = struct {
                 const regs = loadFrame(st, vm, depth - 1, parent, parent_cl, parent.base, code);
                 self.stack_top = parent.base + regs.n;
                 parent.in_flight = false;
+                if (std.debug.runtime_safety) self.trace.glue_probe.finished(self.frames[depth - 1].call_seq);
                 return finishOp(mode, st, vm, regs, result, phase, cursor, span);
             }
         }.h;
@@ -17156,4 +17242,15 @@ test {
     _ = @import("interp_bool_test.zig");
     _ = @import("interp_template_test.zig");
     _ = @import("interp_glue_test.zig");
+    _ = @import("interp_glue_cont_test.zig");
+    _ = @import("interp_glue_motion_test.zig");
+    _ = @import("interp_glue_boundary_test.zig");
 }
+/// Exercise the VM's private motion boundary without exposing a runtime API.
+pub const GlueTest = if (builtin.is_test) struct {
+    pub const noteGlueResume = Vm.noteGlueResume;
+    pub const cachedCodeFor = Vm.cachedCodeFor;
+    pub const selectRunnableGlue = Vm.selectRunnableGlue;
+    pub const syncRegionCallerContext = Vm.syncRegionCallerContext;
+    pub const moveGlueFrames = Vm.moveGlueFrames;
+} else void;

@@ -1772,10 +1772,13 @@ pub const TraceState = struct {
     /// ended a fused span (an armed link entered the committed root, and
     /// `replayLedger` consumed its terminal row). No tiering path reads it.
     committed_exits_fused: u64 = 0,
-    /// Doc 89 §6.18: committed exits whose record had inlined frames, and the
-    /// frames `Vm.pushExitFrames` pushed for them. No tiering path reads them.
+    /// Doc 89 §6.18: exits that installed images and the number installed.
+    /// Pops count separately, including pop-only restores. Glue counts
+    /// every glue restore (even 0R0C). No tiering path reads these.
     frame_restore_exits: u64 = 0,
     frame_restore_frames: u64 = 0,
+    frame_restore_pops: u64 = 0,
+    glue_committed_exits: u64 = 0,
     /// Doc 89 §6.19 E7: runs that ended at a framed anchor with every child
     /// offered refusing (`Vm.refuseAtFramedAnchor`), and ones another child
     /// took over (`Vm.resumeAtFramedAnchor`). Diagnostics only.
@@ -2310,6 +2313,7 @@ pub const TraceState = struct {
     frame_anchors: FrameAnchors = .{},
     pending_glue: ?PendingGlue = null,
     glue_stats: GlueStats = .{},
+    glue_probe: if (std.debug.runtime_safety) @import("trace_glue_probe.zig").Probe else void = if (std.debug.runtime_safety) .{} else {},
     /// Doc 87 Phase 2: glue anchors gated only because their target loop had
     /// not compiled yet (`for_prep` rootless). Cleared as soon as that target
     /// loop commits so a ring closes on the very next round instead of waiting
@@ -2552,6 +2556,7 @@ pub const TraceState = struct {
     /// path (resolve through `slot[ei]` → flush carried homes → append → forced-yield
     /// → `jmp`), so eligibility is exactly the set of exits that path owns.
     fn siblingHandoffEligible(self: *const TraceState, t: *Trace, exit_instr: u32) bool {
+        if (t.code.isGlue()) return false;
         const c = switch (t.native) {
             .compiled => |*cc| cc,
             else => return false,
@@ -3915,6 +3920,7 @@ pub const TraceState = struct {
     pub const consumeGlueCommittedRow = trace_chain_mod.consumeGlueCommittedRow;
     pub const consumeGlueExitSideRow = trace_chain_mod.consumeGlueExitSideRow;
     pub const consumeCommittedExit = trace_chain_mod.consumeCommittedExit;
+    pub const countCommittedRestore = trace_chain_mod.countCommittedRestore;
     pub const stageExitFrames = trace_chain_mod.stageExitFrames;
     pub const stageExitClosures = trace_chain_mod.stageExitClosures;
     pub const notePeeledFirstSteadyExit = trace_chain_mod.notePeeledFirstSteadyExit;
@@ -4972,6 +4978,9 @@ pub const TraceState = struct {
     pub inline fn onRetResume(self: *TraceState, proto: *const Proto, resume_pc: u32, base: usize, call_seq: u64, img: []const Instr) void {
         if (img.ptr != proto.code.ptr) {
             if (trace_entry_registry.EntryRegistry.resumeSettled(proto, img, resume_pc)) {
+                if (std.debug.runtime_safety) {
+                    if (self.glue_probe.match(proto, resume_pc, base, call_seq)) |s| s.settled += 1;
+                }
                 if (std.debug.runtime_safety) std.debug.assert(self.resumeSettledHolds(proto, resume_pc));
                 return;
             }
@@ -5130,6 +5139,7 @@ pub const TraceState = struct {
         if (self.rec.active) return false;
         self.armWithPolicy(proto, contAnchorPc(pc), pending.force_ordinary);
         if (!self.rec.active) return false; // reset OOM-declined
+        if (std.debug.runtime_safety) self.glue_probe.attempt(proto, pc, base, call_seq);
         self.rec.kind = .cont;
         self.rec.anchor_abs_base = pending.base;
         return true;
@@ -5203,6 +5213,7 @@ pub const TraceState = struct {
     }
     fn consumeRecordingAbort(self: *TraceState) void {
         const notice = self.rec.takeAbortNotice() orelse return;
+        if (std.debug.runtime_safety and notice.kind == .cont) self.glue_probe.aborted(notice.anchor.proto, notice.anchor.pc);
         const reason = notice.reason;
         if (self.config.record_aborts) self.logAbort(notice);
         // Doc 38 unroll-first policy: a ROOT recording that chose to unroll an
@@ -5833,6 +5844,7 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
             .committed => {
                 const rec = t.code.exit_snapshots[ins.snap - 1];
                 try w.print("  commit %{d:0>3} @pc{d}{s}{s}", .{ i, rec.resume_pc, if (rec.post) "+" else "", if (rec.coherent) " coherent" else "" });
+                if (t.code.isGlue()) try w.print(" pops={d}", .{rec.pops});
                 if (rec.top != 0) try w.print(" top={d}", .{rec.top - 1});
                 // Doc 89 §6.18: the frames the exit pushes, outermost first.
                 // The resume pc is then the innermost one's.
@@ -5852,7 +5864,9 @@ pub fn writeTrace(w: *io.Writer, t: *const Trace) io.Writer.Error!void {
         if (t.code.inline_effects) continue;
         if (t.code.exitSnapIdx(i)) |si| {
             const rec = t.code.exit_snapshots[si - 1];
-            try w.print("  exit   %{d:0>3} @pc{d}:", .{ i, rec.resume_pc });
+            try w.print("  exit   %{d:0>3} @pc{d}", .{ i, rec.resume_pc });
+            if (t.code.isGlue()) try w.print(" pops={d}", .{rec.pops});
+            try w.writeAll(":");
             try writeSnapSlots(w, t.code.exit_snapshot_slots[rec.slots_begin..][0..rec.slots_len]);
         }
     }
@@ -5960,7 +5974,11 @@ fn writeHotCommittedExits(w: *io.Writer, ts: *const TraceState) io.Writer.Error!
         try w.print("    hot committed exit:   t={d} anchor pc={d} ei={d} -> pc {d}{s} fired={d}; at P:", .{
             h.t.id, trace_code.entryPc(h.t.code.rootPc()), h.ei, rec.resume_pc, if (rec.post) "+" else "", h.fired,
         });
-        if (rec.frames_len != 0) {
+        if (h.t.code.isGlue()) {
+            const leaf = rec.leaf(&h.t.code);
+            try w.print(" glue pops={d} pushes={d} p{d}", .{ rec.pops, rec.frames_len, leaf.proto.id });
+            if (ts.findTrace(leaf.proto, trace_code.contAnchorPc(rec.resume_pc))) |at| try w.print(" cont t={d}", .{at.id});
+        } else if (rec.frames_len != 0) {
             // Doc 89 §6.18 D6: `P` is a pc of the innermost frame's proto.
             const frames: EntryFrames = .ofRecord(rec, h.t.code.exit_frames);
             try w.print(" in inlined p{d} (depth {d})", .{ frames.leaf().proto_id, rec.frames_len });
@@ -6223,8 +6241,8 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
                 },
                 else => {},
             };
-            // Doc 89 §6.18: the VM funnel's work (`Vm.pushExitFrames`).
-            try w.print("    frame restores:       exits={d} frames={d}\n", .{ ts.frame_restore_exits, ts.frame_restore_frames });
+            // Doc 89 §6.18: the VM's restore work, excluding successful links.
+            try w.print("    frame restores:       exits={d} frames={d} pops={d} glue={d}\n", .{ ts.frame_restore_exits, ts.frame_restore_frames, ts.frame_restore_pops, ts.glue_committed_exits });
             try w.print("    framed anchors:       {d} (refused {d}) refusals={d} sibling serves={d}\n", .{ ts.frame_anchors.map.count(), ts.frame_anchors.refused, ts.framed_refusals, ts.framed_sibling_serves });
             try w.print("    committed native:     pages={d} restores={d} desc bytes={d}\n", .{ pages, restores, desc_bytes });
             try writeHotCommittedExits(w, ts);

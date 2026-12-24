@@ -25,8 +25,10 @@ export interface InstrRow {
   operands: string;
   /** Result/guard type name; omitted (empty) when `unknown`. */
   ty: string;
-  /** Deopt snapshot index — only meaningful for guards. */
+  /** One-based exit snapshot index (zero when there is no own record). */
   snap: number;
+  /** Restore location when the exit has an own record. */
+  resume: SnapshotResume | null;
   /** The guest bytecode whose recording emitted this instruction (wire v6
    *  `ord` → `src_by_ord`), or null for the entry prologue, the φ block and
    *  terminal, and traces recorded without the map. */
@@ -37,6 +39,13 @@ export interface InstrRow {
 export interface SourcePoint {
   protoId: number;
   pc: number;
+}
+
+export interface SnapshotResume extends SourcePoint {
+  pops: number;
+  pushes: number;
+  survivorBase: number;
+  leafBase: number;
 }
 
 export interface ConstRow {
@@ -155,9 +164,39 @@ export function floatToDisplay(v: number): string {
   return String(v);
 }
 
+/** Resolve the leaf of a record, not the source of the guard that names it.
+ *  For glue, offsets are relative to the terminal common ancestor. */
+function snapshotResume(
+  t: TraceOutput,
+  record: TraceOutput["exit_snapshots"][number],
+  survivorBases: number[],
+): SnapshotResume | null {
+  const { pops, frames_len: pushes } = record;
+  const survivorBase = survivorBases[pops];
+  if (survivorBase === undefined) return null;
+  const leaf = pushes === 0 ? undefined : t.exit_frames[record.frames_begin + pushes - 1];
+  if (pushes !== 0 && !leaf) return null;
+  const parent = t.glue_pops[pops - 1];
+  return {
+    protoId: leaf?.proto_id ?? parent?.parent_proto_id ?? t.anchor_proto_id,
+    pc: record.resume_pc,
+    pops,
+    pushes,
+    survivorBase,
+    leafBase: leaf?.base_off ?? survivorBase,
+  };
+}
+
 /** Build the structural view-model for a single decoded trace. */
 export function traceToView(t: TraceOutput): TraceView {
   const leaf = t.entry_frames.at(-1);
+  // B for each possible executed prefix: sum of the remaining shifts.
+  const survivorBases = new Array<number>(t.glue_pops.length + 1);
+  survivorBases[t.glue_pops.length] = 0;
+  for (let i = t.glue_pops.length - 1; i >= 0; i--) {
+    survivorBases[i] = survivorBases[i + 1] + t.glue_pops[i].shift;
+  }
+  const resumes = t.exit_snapshots.map((record) => snapshotResume(t, record, survivorBases));
   const instrs: InstrRow[] = t.instrs.map((ins, i) => {
     const op = irOpName(ins.op);
     const tyName = obsTypeName(ins.ty);
@@ -168,6 +207,7 @@ export function traceToView(t: TraceOutput): TraceView {
       operands: operandsOf(op, ins.a, ins.b, ins.aux),
       ty: tyName === "unknown" ? "" : tyName,
       snap: ins.snap,
+      resume: resumes[ins.snap - 1] ?? null,
       src: sp ? { protoId: sp.proto_id, pc: sp.pc } : null,
     };
   });

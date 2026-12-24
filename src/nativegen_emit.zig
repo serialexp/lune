@@ -1783,10 +1783,10 @@ pub fn emitInlineGlueEnter(
     try a.addRegImm32(.rcx, slot_bound);
     try a.cmpRegMem(.rcx, .r9, @offsetOf(Ctx, "reg_capacity"));
     try a.jcc(.a, decline);
-    // Step 9: call_seq headroom for pushed frames (`next_call_seq <= maxInt(u64) - push_count`).
-    if (gm.push_count > 0) {
+    // Step 9: sequence headroom for the link and every restoring exit.
+    if (gm.sequenceCount() > 0) {
         try a.movRegMem(.rcx, .r8, abi.vm_next_call_seq_off);
-        try a.movRegImm64(.r11, @bitCast(std.math.maxInt(u64) - @as(u64, gm.push_count)));
+        try a.movRegImm64(.r11, @bitCast(gm.lastEntrySequence()));
         try a.cmpRegReg(.rcx, .r11);
         try a.jcc(.a, decline);
     }

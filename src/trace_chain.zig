@@ -1940,9 +1940,7 @@ pub fn consumeCommittedRow(
     const worked = local == 0 and trace_exit_attach.committedExitWorked(&owner.code, e.exit);
     const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
     self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} worked={} forward={}", .{ owner.id, e.exit, snap, p, local, worked, forward });
-    self.committed_exits +|= 1;
-    self.committed_exits_fused +|= 1;
-    if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(e.exit));
+    self.countCommittedRestore(owner, e.exit, snap, true);
     self.accountCommittedLedgerRow(owner, local, e.exit, worked, forward, region_consumed);
     // Doc 89 §6.15 item 4: a committed row never took an adapter (that
     // firing writes an `.exit_side` row), so it is never an attempt. Item
@@ -2010,6 +2008,23 @@ pub fn consumeCommittedExit(
     snapshot_id: u32,
     completed: usize,
 ) u32 {
+    self.countCommittedRestore(owner, exit_instr, snapshot_id, false);
+    const rec = &owner.code.exit_snapshots[snapshot_id - 1];
+    // The progress bit decides only a lap-less receipt; asked only then.
+    const worked = completed == 0 and trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
+    // §6.15 item 5: the charge rule, read before `noteTakenExit` can make
+    // the exit wanted (review round 10).
+    const forward = TraceState.committedRoutes(owner, exit_instr);
+    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
+    if (heatsWhenCommitted(owner, exit_instr)) self.noteTakenExit(owner, exit_instr, completed, .legacy);
+    self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
+    if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
+    return @intCast(rec.resume_pc);
+}
+
+/// One restore receipt, independent of loop versus glue tiering policy.
+/// The native ledger contract is checked by its driver before dispatch.
+pub inline fn countCommittedRestore(self: *TraceState, owner: *const Trace, exit_instr: u32, snapshot_id: u32, comptime fused: bool) void {
     std.debug.assert(owner.code.deopt_mode == .committed);
     std.debug.assert(exit_instr < owner.code.instrs.len);
     // Safe-only: every committed exit passes here, and ReleaseFast still
@@ -2020,26 +2035,12 @@ pub fn consumeCommittedExit(
         std.debug.assert(snapshot_id >= 1 and snapshot_id <= owner.code.exit_snapshots.len);
         // Doc 89 §6.18: `P` is a pc of the innermost inlined frame's proto.
         const r = &owner.code.exit_snapshots[snapshot_id - 1];
-        const leaf: ?*const Proto = if (r.frames_len == 0)
-            owner.code.anchor.proto
-        else
-            owner.code.exit_frames[r.frames_begin + r.frames_len - 1].proto;
-        if (leaf) |lp| std.debug.assert(r.resume_pc < lp.code.len);
+        std.debug.assert(r.resume_pc < r.leaf(&owner.code).proto.code.len);
         std.debug.assert(trace_exit_attach.exitRestoresRecord(&owner.code, exit_instr));
     }
-    const rec = &owner.code.exit_snapshots[snapshot_id - 1];
-    // The progress bit decides only a lap-less receipt; asked only then.
-    const worked = completed == 0 and trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
-    // §6.15 item 5: the charge rule, read before `noteTakenExit` can make
-    // the exit wanted (review round 10).
-    const forward = TraceState.committedRoutes(owner, exit_instr);
-    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
     self.committed_exits +|= 1;
+    if (fused) self.committed_exits_fused +|= 1;
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(exit_instr));
-    if (heatsWhenCommitted(owner, exit_instr)) self.noteTakenExit(owner, exit_instr, completed, .legacy);
-    self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
-    if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
-    return @intCast(rec.resume_pc);
 }
 
 /// Whether committed exit `exit_instr` of `owner` counts towards hotness.
@@ -2276,6 +2277,7 @@ pub fn replayLedgerFrom(
         const entered_via_exit_side = exit_side_entry != null;
         const owner = self.traceById(e.id) orelse
             @panic("replayLedger: entry owner id did not resolve");
+        if (std.debug.runtime_safety and owner.code.isGlue()) std.debug.assert(e.kind == .prologue_fail);
         self.dbgNoteReplayRow(owner, e.exit);
         self.dbg("  row k={d} id={d} kind={s} exit={d} cum={d} outcome={s}", .{
             k, e.id, @tagName(e.kind), e.exit, e.cum, @tagName(e.outcome),
