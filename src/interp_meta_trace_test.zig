@@ -606,6 +606,50 @@ test "doc 77 §5.5: a store to another key leaves the chain read hoisted" {
     , "900\t300\n", .{ .inspect = expectChainHoisted });
 }
 
+/// An `hload` ran in a loop body and none was hoisted.
+fn expectHashReadInBody(vm: *Vm, mode: TraceMode) anyerror!void {
+    if (!optimized(mode)) return;
+    const pl = placementOf(vm, .hload);
+    try testing.expect(pl.body > 0);
+    try testing.expectEqual(@as(usize, 0), pl.pre);
+    if (mode == .record_execute_native) try testing.expect(vm.trace.native_entries > 0);
+}
+
+test "doc 77 §5.5: a read through a variable key stays in a loop that stores a constant key" {
+    // `k` never changes in the loop, so the cell is invariant, but `a.y` is
+    // that cell when k is 'y'. Every entry with 'x' is right either way.
+    try expectProgramTuned(
+        \\local function run(a, k, n)
+        \\  local s = 0
+        \\  for q = 1, n do
+        \\    a.y = q
+        \\    s = s + a[k]
+        \\  end
+        \\  return s
+        \\end
+        \\print(run({ x = 1, y = 2 }, 'x', 130))
+        \\print(run({ x = 1, y = 2 }, 'y', 130))
+    , "130\n8515\n", .{ .inspect = expectHashReadInBody });
+}
+
+test "doc 77 §5.5: a variable key read through an __index chain sees a store to that key" {
+    try expectProgramTuned(
+        \\local Base = { x = 1, y = 2 }
+        \\Base.__index = Base
+        \\local function run(o, k, n)
+        \\  local s = 0
+        \\  for q = 1, n do
+        \\    Base.y = q
+        \\    s = s + o[k]
+        \\  end
+        \\  return s
+        \\end
+        \\local o = setmetatable({}, Base)
+        \\print(run(o, 'x', 130))
+        \\print(run(o, 'y', 130))
+    , "130\n8515\n", .{ .inspect = expectHopsHoistedReadInBody });
+}
+
 test "doc 77 §5.5: the hoisted chain is read again at every entry" {
     // At i == 100 tier 0 replaces the `__index` table; the trace exits on
     // that branch, and the next entry runs its preheader against B.

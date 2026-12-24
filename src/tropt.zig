@@ -324,6 +324,15 @@ const TableWrites = struct {
     fn deinit(self: *TableWrites, gpa: std.mem.Allocator) void {
         self.hash_keys.deinit(gpa);
     }
+
+    /// May a hash store in the trace write the cell of canonical ref `key`,
+    /// in some table? Two refs prove two keys different only when both are
+    /// konsts: a key held in a slot can equal any key a store names.
+    fn mayWriteHashKey(self: *const TableWrites, instrs: []const IrInstr, key: Ref) bool {
+        if (self.hash_any) return true;
+        if (instrs[key].op != .konst) return self.hash_keys.count() != 0;
+        return self.hash_keys.contains(key);
+    }
 };
 
 const TableWrite = enum { none, hash, array, upvalue };
@@ -380,10 +389,11 @@ fn readsTableOperand(op: IrOp) bool {
 /// - an unseeded `href` (table, constant key) and its `guard_hash`: no
 ///   trace store changes a hash part's layout or population (`TableWrites`).
 ///   A seeded `href` is already resolved once per entry by the prologue.
-/// - `hload` through a hoisted `href`: unless a store in the trace names
-///   the same key. Keys are compared, not tables, so a store to any other
-///   key, in any table, leaves the read invariant (LuaJIT's `aa_ahref`
-///   rule for constant keys).
+/// - `hload` through a hoisted `href`: unless a store in the trace may name
+///   the same key (`TableWrites.mayWriteHashKey`). Keys are compared, not
+///   tables, so for a constant key a store to any other constant key, in any
+///   table, leaves the read invariant (LuaJIT's `aa_ahref` rule for constant
+///   keys). A key that is not a constant may equal every stored one.
 /// - `guard_absent` of an invariant table and key: a string key always (no
 ///   store inserts or deletes); another key only when the trace stores to
 ///   no array part.
@@ -414,8 +424,7 @@ fn hoistableRead(
         .hload => blk: {
             const ha = canon[ins.a];
             if (!hoist[ha] or instrs[ha].op != .href) break :blk false;
-            if (writes.hash_any) break :blk false;
-            break :blk !writes.hash_keys.contains(canon[instrs[ha].b]);
+            break :blk !writes.mayWriteHashKey(instrs, canon[instrs[ha].b]);
         },
         .guard_absent => blk: {
             if (!inv[canon[ins.a]] or !inv[canon[ins.b]]) break :blk false;
@@ -2234,4 +2243,53 @@ test "doc 56: a vector shared by two kept snapshots is remapped exactly once" {
     try testing.expectEqual(@as(trace.SnapIdx, 1), by_ord[2]);
     try testing.expectEqual(@as(trace.SnapIdx, 2), by_ord[3]);
     try testing.expectEqual(IrOp.mul, opt.instrs[slots[0].ref].op);
+}
+
+/// The doc 77 §5.5 loop `u[stored] = v; x = t[read]` over hash fields: is its
+/// `hload` hoisted? A key is a konst-pool index, or null for a loop-invariant
+/// slot. A null `stored` leaves the store out.
+fn hashReadHoisted(read: ?i32, stored: ?struct { key: ?i32 }) !bool {
+    const gpa = testing.allocator;
+    const keyInstr = struct {
+        fn of(key: ?i32, slot: i32) IrInstr {
+            return if (key) |k| .{ .op = .konst, .aux = k, .ty = .heap } else .{ .op = .slot_load, .aux = slot };
+        }
+    }.of;
+    var headers = [_]@import("object.zig").GcHeader{ .init(.string), .init(.string) };
+    const consts = [_]Value{ Value.heap(&headers[0]), Value.heap(&headers[1]) };
+    const store: IrInstr = if (stored != null) .{ .op = .hstore, .a = 8, .b = 4 } else .{ .op = .guard_hash, .a = 8 };
+    const instrs = trace.withPhis(&[_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 }, // %0 t
+        .{ .op = .slot_load, .aux = 1 }, // %1 u, which may be t
+        keyInstr(read, 2), // %2
+        keyInstr(if (stored) |s| s.key else null, 3), // %3
+        .{ .op = .slot_load, .aux = 4 }, // %4 v, carried
+        .{ .op = .guard_int, .a = 4 }, // %5
+        .{ .op = .guard_table, .a = 0 }, // %6
+        .{ .op = .guard_table, .a = 1 }, // %7
+        .{ .op = .href, .a = 1, .b = 3, .aux = -1 }, // %8
+        .{ .op = .guard_hash, .a = 8 }, // %9
+        store, // %10
+        .{ .op = .href, .a = 0, .b = 2, .aux = -1 }, // %11
+        .{ .op = .guard_hash, .a = 11 }, // %12
+        .{ .op = .hload, .a = 11, .ty = .int }, // %13
+        .{ .op = .loop }, // %14
+    }, &[_]SlotStore{.{ .slot = 4, .ref = 13 }});
+    var opt = try optimize(gpa, &instrs, &consts, .{});
+    defer freeOpt(gpa, &opt);
+    const marker = indexOfOp(opt.instrs, .preheader) orelse return false;
+    return indexOfOp(opt.instrs, .hload).? < marker;
+}
+
+test "doc 77 §5.5: a hash read is hoisted only over stores that cannot name its key" {
+    // Two constant keys are the same key or they are not.
+    try testing.expect(try hashReadHoisted(0, .{ .key = 1 }));
+    try testing.expect(!try hashReadHoisted(0, .{ .key = 0 }));
+    // A key in a slot may equal any stored key, constant or not.
+    try testing.expect(!try hashReadHoisted(null, .{ .key = 1 }));
+    try testing.expect(!try hashReadHoisted(null, .{ .key = null }));
+    try testing.expect(!try hashReadHoisted(0, .{ .key = null }));
+    // With no hash store in the trace, either kind of key hoists.
+    try testing.expect(try hashReadHoisted(0, null));
+    try testing.expect(try hashReadHoisted(null, null));
 }
