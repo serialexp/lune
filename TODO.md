@@ -2,6 +2,22 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## A glue that keeps a dead load never compiles natively (noted 2026-12-24)
+
+`trace_finalize` runs `tropt` only on traces without a link target, so a
+glue keeps every `slot_load` its recording made, used or not. One that no
+guard types is `.unknown` to `proveKinds`, which refuses the page. Seen
+with an argument the callee never reads: between two joined loops,
+`h(obj)` with `local function h()` and `obj` a captured table used nowhere
+else records one glue that runs on tier 1a (389 hits, 0 arms, 1 native
+bail; `[jit] proveKinds fail-at: ... op=slot_load ty=unknown`), and with
+`committed_exits` off the native leg never runs it. The same program with
+`h()`, or an `h` that reads its argument, compiles and arms. The output is
+right either way. Wanted: drop dead loads (at least) from glue and other
+linked traces, which skip all of `tropt` today, rather than teach
+`proveKinds` to accept them. Found making doc 87's glue-push tests assert
+that the glue ran.
+
 ## Avoid repeated motion checks on a committed exit (noted 2026-12-23)
 
 Doc 89 §12 Round 32: F3 adds 14 instructions a trip on `euler14-bit`'s
