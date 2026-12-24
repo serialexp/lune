@@ -934,3 +934,47 @@ Replay streams 6,144 records, retaining at most 128 × 24 pairs (0.15 s,
 28,904 KiB). Two generations matched SHA-256
 `70fa1c413f96ff378da1e710c5361d3f3f49ab0a44887400d6294b51f426bb56`.
 The composition report still reproduced byte for byte.
+
+## Single interior moves v1
+
+`just cost-interior <new-file.json>` replays `../codec-trial-runs/isolated-interior-v1`.
+Summary SHA-256 `992948d56d60ec83dcd809125c80aafecea825c80aca9fc96795584fd2aa49df`.
+Keep [interior.py](interior.py) and the slot image dependencies frozen.
+`python3 -B aot/cost/interior.py <fresh-directory>` previews the reservation;
+execution requires explicit host approval. The 238.033 s run released CPUs
+3/15. P0 admitted 288/288 cells. All 3,072 pairs clean. All 256 loops checked
+at 1, 2, 17 and 1,000,001 trips.
+
+The alternating stream is unchanged. Number its 16 vector slots from zero.
+Hold the first multiply at 1 and final add at 14. Move one of the three
+interior operations per pair, swapping register roles with independent work
+of the same opcode. Verify both changed slots, equal output and identical
+instruction boundaries. For each chain sweep the fourth operation first,
+then the third, then the second, retaining each latest slot for the next
+sweep. Compare each legal later position directly to the earliest with those
+neighbours, not to its preceding position. This covers one route through the
+joint space, not all combinations. Repeat the extreme moves with JE.
+
+NOP results, core cycles/trip. Brackets identify the moving slot. First value
+is the range of baseline medians across contrasts; the rest are individual
+alternative medians across offsets 0/16/32/48.
+
+| Chain | Slots | Baseline | Later positions and medians |
+|---|---|---:|---|
+| MMAAA | 1,3,4,[6],14 | 30.036–30.037 | 8:30.010, 10:30.010, 12:29.064 |
+| MMAAA | 1,3,[4],12,14 | 29.061–29.068 | 6:29.090, 8:29.073, 10:29.123 |
+| MMAAA | 1,[3],10,12,14 | 29.120–29.123 | 5:30.011, 7:30.009, 9:29.128 |
+| MAMAA | 1,2,3,[4],14 | 30.014–30.015 | 6:30.061, 8:30.008, 10:30.008, 12:29.099 |
+| MAMAA | 1,2,[3],12,14 | 29.100–29.102 | 5:30.012, 7:30.008, 9:30.012, 11:30.014 |
+| MAMAA | 1,[2],11,12,14 | 30.013–30.014 | 4:30.009, 6:30.009, 8:30.009, 10:29.033 |
+
+All 24 JE contexts tied. Of 104 NOP contexts, 12 favoured later, 15 earlier,
+77 tied. Later won all four offsets for each penultimate move to 12 and for
+MAMAA's second operation moving to 10. Earlier won 15/16 on MAMAA's middle
+multiply (slot 7 at offset 48 touched the tie band). All 20 additional middle
+contrasts with shifted neighbours tied. Keep the ±3% rule: e.g. MMAAA's
+3→5 shift is close to a cycle yet falls inside it. No issue-time inference.
+
+Replay streams 6,144 records, holding 128 × 24 pairs (0.15 s, 29,008 KiB).
+Two reports matched SHA-256 `8288ff7736753a9938566a958512cf7935050fc08399a86eeb076a1c15926651`.
+The previous slot report reproduced byte for byte.

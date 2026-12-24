@@ -126,9 +126,18 @@ the interior move at all four offsets. All 64 JE comparisons tied. A model
 using only total lag and endpoint positions misses the NOP split; do not
 change per-operation costs to compensate.
 
-**Unresolved.** Vary a single interior slot at a time with both endpoints
-fixed. Compare multiple chains and alignments before inferring a scheduling
-rule. These results do not identify issue times or a replay mechanism.
+**Single-operation moves.** [Interior sweeps](README.md#single-interior-moves-v1)
+kept endpoints at 1 and 14. Without JE, moving the penultimate add to 12
+from its earliest position saved ~0.9–1 cycle in both chains at all offsets.
+But for MAMAA, `1,2,3,12,14` → `1,2,11,12,14` took 29.100 → 30.014 cycles;
+then moving the second operation from 2 to 10 brought it back to 29.033.
+These are separate paired contrasts. All 24 JE controls tied. Neither the
+penultimate position alone nor a rule to move every dependency later suffices.
+
+**Unresolved.** Separate relative spacing from absolute position. Translate
+matched groups within the fixed endpoints and test the same gaps against
+different neighbours. The present sweeps do not identify actual issue times
+or a replay mechanism.
 
 ## Mixed recurrences
 
@@ -196,7 +205,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
   `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
   `just cost-consumers`, `just cost-depth`, `just cost-vector-depth`,
-  `just cost-composition` and `just cost-slots` each take a fresh output path.
+  `just cost-composition`, `just cost-slots` and `just cost-interior` each
+  take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts
