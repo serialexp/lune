@@ -3294,16 +3294,10 @@ pub const Vm = struct {
             return self.raiseLocatedError("host input is not valid UTF-8", 1);
     }
 
-    /// Build a located, human-readable description of a runtime error, read from
-    /// the un-popped top frame (`exec` does not unwind `self.frames` on error —
-    /// see the `frame.pc = cur_pc` sync in `exec`). The faulting instruction's
-    /// opcode and live operand *values* tell us the operation and the offending
-    /// type; its `Proto.spans[pc]` gives the source range and line.
-    ///
-    /// Call only immediately after `run`/`exec` returned `err`: it inspects live
-    /// registers, so nothing must have executed since. `arena` owns the returned
-    /// message.
-    pub fn describeFault(self: *Vm, err: Error, arena: std.mem.Allocator) std.mem.Allocator.Error!Fault {
+    /// Located fault text and source span without walking `backtraceFrames`.
+    /// Shared by `describeFault` and `synthErrorText` (doc 76 §6.5 D11) so a
+    /// bare runtime fault caught by `pcall` never allocates a `[]FaultFrame`.
+    fn faultSummary(self: *Vm, err: Error, arena: std.mem.Allocator) std.mem.Allocator.Error!Fault {
         // Doc 65 §4.5, §4.4: recording-level faults, not a place in the
         // program; the message is the whole report (`self_located`).
         if (err == Error.EffectLogLimit) return .{
@@ -3337,7 +3331,6 @@ pub const Vm = struct {
         if (err == Error.Interrupted) return .{
             .message = try arena.dupe(u8, "interrupted"),
             .self_located = true,
-            .frames = try self.backtraceFrames(arena, .running),
         };
         // Doc 65 §7: not a fault; a host that reports it anyway says what
         // happened.
@@ -3363,7 +3356,6 @@ pub const Vm = struct {
                 .line = if (cs) |c| c.line else 0,
                 .start = if (cs) |c| c.span.start else 0,
                 .end = if (cs) |c| c.span.end else 0,
-                .frames = try self.backtraceFrames(arena, .running),
                 .self_located = true,
             };
         }
@@ -3486,15 +3478,47 @@ pub const Vm = struct {
             },
         };
 
-        const frames = try self.backtraceFrames(arena, .running);
         // Doc 68 §5.1: a fault in a resumable native's activation (a call it
         // made that could not be made) is the native's, so it is located
         // where the native was called, as any native's fault is.
         if (native_act.kindOf(proto) != null and self.depth >= 2) {
             const site = self.siteOf(self.depth - 2);
-            return .{ .message = message, .chunk = site.proto.chunk, .proto_id = site.proto.id, .line = site.line, .start = site.span.start, .end = site.span.end, .frames = frames };
+            return .{ .message = message, .chunk = site.proto.chunk, .proto_id = site.proto.id, .line = site.line, .start = site.span.start, .end = site.span.end };
         }
-        return .{ .message = message, .chunk = proto.chunk, .proto_id = proto.id, .line = line, .start = span.start, .end = span.end, .frames = frames };
+        return .{ .message = message, .chunk = proto.chunk, .proto_id = proto.id, .line = line, .start = span.start, .end = span.end };
+    }
+
+    /// Build a located, human-readable description of a runtime error, read from
+    /// the un-popped top frame (`exec` does not unwind `self.frames` on error —
+    /// see the `frame.pc = cur_pc` sync in `exec`). The faulting instruction's
+    /// opcode and live operand *values* tell us the operation and the offending
+    /// type; its `Proto.spans[pc]` gives the source range and line.
+    ///
+    /// Call only immediately after `run`/`exec` returned `err`: it inspects live
+    /// registers, so nothing must have executed since. `arena` owns the returned
+    /// message.
+    pub fn describeFault(self: *Vm, err: Error, arena: std.mem.Allocator) std.mem.Allocator.Error!Fault {
+        var out = try self.faultSummary(err, arena);
+        switch (err) {
+            Error.EffectLogLimit,
+            Error.ProcNotRecordable,
+            Error.IoErrorModeMismatch,
+            Error.DebugTerminated,
+            Error.DebugRewind,
+            Error.GuestCallRefused,
+            Error.Exit,
+            => return out,
+            Error.Interrupted, Error.LuaError => {
+                out.frames = try self.backtraceFrames(arena, .running);
+                return out;
+            },
+            else => {
+                if (self.depth > 0 and self.frames[self.depth - 1].pc < self.frames[self.depth - 1].closure.proto.code.len) {
+                    out.frames = try self.backtraceFrames(arena, .running);
+                }
+                return out;
+            },
+        }
     }
 
     /// `Vm.fused_fault`: the activation that faulted, and the message's
@@ -4722,7 +4746,7 @@ pub const Vm = struct {
     }
 
     fn synthErrorText(self: *Vm, e: Error, a: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        const fault = try self.describeFault(e, a);
+        const fault = try self.faultSummary(e, a);
         // A raised value (`error`/`assert`/`badArg`) already carries its own
         // `chunk:line:`; intern it verbatim. A bare runtime fault (`nil + 1`,
         // indexing nil, a native's generic bad-argument) is reported by Lua with a

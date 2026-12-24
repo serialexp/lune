@@ -18,6 +18,7 @@ const function = @import("function.zig");
 const trace = @import("trace.zig");
 const irinterp = @import("irinterp.zig");
 const execlog = @import("execlog.zig");
+const mem = @import("mem.zig");
 const compiler = @import("compiler.zig");
 const io = @import("io.zig");
 const stdmath = @import("stdlib/math.zig");
@@ -481,4 +482,51 @@ test "concat joins strings and coerces numbers; result is interned" {
     const r = try vm.run(&proto); // inspect before deinit (heap result)
     try testing.expect(r.isHeap());
     try testing.expectEqualStrings("x=42", string.String.fromHeader(r.asHeap()).bytes());
+}
+
+test "D11: pcall bare fault and error perform constant allocations independent of call depth" {
+    const parser = @import("parser.zig");
+    const diag = @import("diag.zig");
+    const src =
+        \\local function fail_bare() return nil + 1 end
+        \\local function fail_err() error("x") end
+        \\local function down(n, fn)
+        \\  if n <= 0 then return pcall(fn) end
+        \\  return down(n - 1, fn)
+        \\end
+        \\function run_case(n, kind)
+        \\  local ok, msg = down(n, kind == 1 and fail_bare or fail_err)
+        \\  assert(not ok and type(msg) == "string")
+        \\end
+    ;
+    var diags = diag.Diagnostics.init(testing.allocator);
+    defer diags.deinit();
+    var tree = try parser.parse(testing.allocator, src, &diags);
+    defer tree.deinit();
+
+    var tracker = mem.TrackingAllocator.init(testing.allocator);
+    var vm = try Vm.init(tracker.allocator());
+    defer vm.deinit();
+    var chunk = try compiler.compile(testing.allocator, vm.heap, src, tree.root, &diags);
+    defer chunk.deinit();
+    _ = try vm.run(chunk.proto);
+
+    const run_fn = vm.globals.get(try vm.heap.internValue("run_case"));
+    const cases = [_]i64{ 1, 2 };
+    for (cases) |kind| {
+        var scratch: [2]Value = undefined;
+        // Warm up at shallow depth so error strings are already interned.
+        _ = try vm.callValue(run_fn, &.{ Value.int(5), Value.int(kind) }, &scratch);
+
+        const before_shallow = tracker.stats.alloc_count;
+        _ = try vm.callValue(run_fn, &.{ Value.int(5), Value.int(kind) }, &scratch);
+        const allocs_shallow = tracker.stats.alloc_count - before_shallow;
+
+        const before_deep = tracker.stats.alloc_count;
+        _ = try vm.callValue(run_fn, &.{ Value.int(150), Value.int(kind) }, &scratch);
+        const allocs_deep = tracker.stats.alloc_count - before_deep;
+
+        try testing.expectEqual(allocs_shallow, allocs_deep);
+        try testing.expectEqual(@as(usize, 0), allocs_deep);
+    }
 }
