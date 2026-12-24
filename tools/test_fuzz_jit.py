@@ -2,6 +2,7 @@
 """Tests for fuzz_jit.py: its programs and its comparison. `just fuzz` runs them."""
 
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -41,6 +42,38 @@ class GeneratorTest(unittest.TestCase):
                         rc, stdout, stderr = fuzz_jit.run_program(MAHINA, [], path, 120)
                         self.assertEqual((0, b""), (rc, stderr))
                         self.assertNotEqual(b"", stdout)
+
+    def test_programs_run_in_traces(self):
+        # Without a trace a program compares tier 0 with itself, and a shape
+        # that stops tracing would go on passing.
+        self.assertTrue(os.path.exists(MAHINA), f"no mahina at {MAHINA}: zig build first")
+        for shape in fuzz_jit.SHAPES:
+            with self.subTest(shape=shape):
+                entered, hash_traces = self.traced(shape, range(40))
+                self.assertGreaterEqual(len(entered), 30, f"seeds that entered a trace: {entered}")
+                if shape == "memory":
+                    # One trace that both stores and loads a hash field: the
+                    # case this shape is for.
+                    self.assertGreaterEqual(len(hash_traces), 8, f"seeds with such a trace: {hash_traces}")
+
+    def traced(self, shape, seeds):
+        """The seeds that entered a trace, and those with a hash load and store in one trace."""
+        entered, hash_traces = [], []
+        flags = [*fuzz_jit.R.TIERS["jit"], "--jit-stats", "--dump-traces"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "program.lua")
+            for seed in seeds:
+                with open(path, "w") as fh:
+                    fh.write(fuzz_jit.generate(shape, seed))
+                _, _, stderr = fuzz_jit.run_program(MAHINA, flags, path, 120)
+                text = stderr.decode(errors="replace")
+                if int(re.search(r"trace entries: +(\d+)", text)[1]) > 0:
+                    entered.append(seed)
+                for trace in re.split(r"^trace ", text, flags=re.M)[1:]:
+                    if {"hload", "hstore"} <= set(re.findall(r"^  %\d+ +(\w+)", trace, re.M)):
+                        hash_traces.append(seed)
+                        break
+        return entered, hash_traces
 
 
 class CheckTest(unittest.TestCase):

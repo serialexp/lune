@@ -22,6 +22,11 @@ Shapes:
               entered plainly, as a handler and protected
     multret   calls that take every result of another call, and whose callee
               changes, so a guard fails with the results pending (doc 89 §6.18)
+    memory    loads and stores through constant and variable keys, where a later
+              call passes one table twice or one key under two names
+
+A program that no trace covers only compares tier 0 with itself, so
+`tools/test_fuzz_jit.py` checks that the programs of every shape trace.
 
 This is a tool to run on purpose, after a change to the recorder or an
 executor. It is not part of `just test`: what it finds depends on the seeds.
@@ -616,11 +621,249 @@ class Multret(Program):
             self.add("s = (s + sum(data) + scan(data)) % 1000003")
 
 
+class Memory(Program):
+    """Loads and stores that may or may not name the same cell.
+
+    One body reads and writes three tables, fresh tables, a grid and upvalue
+    cells through constant and variable keys. It gets hot with every handle
+    and key distinct. Later calls pass the same table twice, or a variable
+    key equal to a constant one, so anything the JIT took for distinct on the
+    first call is not. Every call prints its result and the tables.
+
+    A program that traces nothing tests nothing here, so
+    `tools/test_fuzz_jit.py` checks that these commit hash loads and stores.
+    """
+
+    FIELDS = ("x", "y", "z")
+    INDICES = ("i", "j", "i + 1", "i + 2", "j + 1", "1", "2", "3", "m")
+    PARAMETERS = "a, b, c, k, l, i, j, m, v, w"
+
+    def build(self):
+        self.effects = self.chance(.35)
+        self.fresh_tables = self.chance(.35)
+        self.grid = self.chance(.2)
+        self.cells = self.chance(.25)
+        self.nils = self.chance(.2)
+        # How often a hash key is a variable, for the stores and for the loads.
+        # A program that only ever does one of the two reaches optimizations
+        # that a mixed one gives up on.
+        self.variable_store = self.r.choice([0, 0, .3, .6, 1])
+        self.variable_load = self.r.choice([0, .3, .6, 1, 1])
+        self.hash = self.r.choice([.3, .6, .9])
+        self.setup()
+        with self.block(f"local function body({self.PARAMETERS}, q)"):
+            self.body()
+        self.r.choice([self.straight, self.straight, self.swapped, self.protected, self.function_roots,
+                       self.recursive, self.local_table, self.type_change])()
+        self.calls()
+
+    def setup(self):
+        self.add("local kept, rare = {}, -1")
+        self.add("local mt = { __index = function(t, k) return 6 end }")
+        self.add("local function make(o) return { x = 1 + o, y = 2, z = 3 + o, 1, 2, 3 + o, 4, 5, 6, 7, 8 } end")
+        with self.block("local function show(t)"):
+            self.add("local r = {}")
+            self.add("for i = 1, #t do r[#r + 1] = tostring(rawget(t, i)) end")
+            self.add("for _, k in ipairs({ 'x', 'y', 'z', 'n1', 'n2' }) do r[#r + 1] = tostring(rawget(t, k)) end")
+            self.add("print(table.concat(r, ','))")
+        if self.cells:
+            self.add("local function cell() local n = 0 return function() return n end, function(x) n = x end end")
+            self.add("local get1, set1 = cell()")
+            self.add("local get2, set2 = cell()")
+        if self.grid:
+            self.add("local g, h = {}, {}")
+            self.add("for r = 1, 6 do g[r], h[r] = {}, {} for c = 1, 6 do g[r][c], h[r][c] = r * c, r + c end end")
+            self.add("g[1][1] = 1 h[1][1] = 2")
+
+    def table(self):
+        if self.fresh_tables and self.chance(.35):
+            return self.r.choice(["e", "f"])
+        return self.r.choice(["a", "a", "b", "c"])
+
+    def cell(self, variable):
+        """A table cell, whose key if in the hash part is variable that often."""
+        t = self.table()
+        if not self.chance(self.hash):
+            return f"{t}[{self.r.choice(self.INDICES)}]"
+        if self.chance(variable):
+            return f"{t}[{self.r.choice(['k', 'k', 'l'])}]"
+        return f"{t}.{self.r.choice(self.FIELDS)}"
+
+    def grid_cell(self):
+        return f"{self.r.choice('gh')}[{self.r.choice('ij2')}][{self.r.choice('ij3')}]"
+
+    def load(self):
+        if self.cells and self.chance(.3):
+            value = self.r.choice(["get1()", "get2()"])
+        elif self.grid and self.chance(.4):
+            value = self.grid_cell()
+        elif self.chance(.12):
+            value = f"#{self.table()}"
+        else:
+            value = self.cell(self.variable_load)
+            if self.nils or self.effects or value[0] in "ef":
+                value = f"({value} or 0)"
+        self.add(f"s = s + {value}{self.r.choice(['', ' * 2', ' * 3'])}")
+
+    def store(self):
+        if self.cells and self.chance(.3):
+            return self.add(self.r.choice(["set1(q)", "set2(q + 9)"]))
+        if self.grid and self.chance(.4):
+            return self.add(f"{self.grid_cell()} = {self.r.choice(['q', 'q + 5'])}")
+        value = self.r.choice(["q", "q + 7", "q * 2", "q + 100", "v", "v", "w", "3", "2.5", "-0.0"])
+        if self.nils and self.chance(.1):
+            value = "nil"
+        self.add(f"{self.cell(self.variable_store)} = {value}")
+
+    def effect(self):
+        t = self.table()
+        self.add(self.r.choice([
+            f"table.insert({t}, q)", f"table.insert({t}, 1, q)", f"{t}[#{t} + 1] = q",
+            f"if #{t} > 9 then table.remove({t}) end", f"table.move(a, 1, 3, 2, {t})", f"table.sort({t})",
+            f"{t}.n{self.r.choice('12')} = q", f"s = s + ({t}.{self.r.choice(['zz', 'n1'])} or 1)",
+            f"setmetatable({t}, {self.r.choice(['mt', 'mt', 'nil'])})",
+            f"s = s + (table.isfrozen({t}) and 1 or 0)", f"if q == rare then table.freeze({t}) end",
+            f"kept.t = {t}", "if kept.t then kept.t.x = q end", f"kept[1] = {t} kept[1][2] = q",
+            f"local d = table.clone({t}) d[1] = q s = s + (d[k] or 0) + ({t}[1] or 0)",
+            "local d = { q, x = q } kept.d = d d.x = q + 1 s = s + kept.d.x",
+            f"for _ in pairs({t}) do s = s + 1 end",
+            f"for n = 1, 3 do s = s + ({t}[n] or 0) {t}[n] = q end",
+            f"if q == rare then {t}.x = 1.5 end", "s = s + (q % 37 == 0 and 1 or 0)", "if v ~= 11 then s = s + 1 end",
+            f"s = s + select(2, pcall(function() return q + ({t}.y or 0) end))",
+            f"string.gsub('abc', '%w', function(m) {t}.y = q return m end)",
+            f"do local d <close> = setmetatable({{}}, {{ __close = function() {t}.x = q end }}) s = s + 1 end",
+        ]))
+
+    def probe(self):
+        """Two stores, then a load of the first one's cell: is it still there?"""
+        first, second = self.cell(self.variable_store), self.cell(self.variable_store)
+        self.add(f"{first} = q")
+        self.add(f"{second} = q + 1000")
+        self.add(f"s = s + ({first} or 0)")
+
+    def body(self):
+        self.add("local s = 0")
+        if self.fresh_tables:
+            self.add("local e = { x = 1, y = 2, z = 3, 1, 2, 3 }")
+            self.add(f"local f = {self.r.choice(['{}', '{ x = q }', 'table.clone(a)'])}")
+        if self.chance(.7):
+            # Stores before loads. The recorder delays a store that follows a
+            # load, and gives up on a load that may read a delayed store, so
+            # most programs in any other order trace nothing.
+            for _ in range(self.r.randrange(0, 4)):
+                self.store()
+            if self.chance(.6):
+                self.probe()
+            for _ in range(self.r.randrange(1, 5)):
+                self.load()
+            if self.effects:
+                self.effect()
+            if self.chance(.3):
+                self.store()
+        else:
+            for _ in range(self.r.randrange(3, 9)):
+                if self.effects and self.chance(.3):
+                    self.effect()
+                else:
+                    self.r.choice([self.load, self.store, self.probe])()
+            self.load()
+        self.add("return s")
+
+    def straight(self):
+        with self.block(f"local function run({self.PARAMETERS}, n)"):
+            self.add("local s = 0")
+            self.add(f"for q = 1, n do s = s + body({self.PARAMETERS}, q) end")
+            self.add("return s")
+
+    def swapped(self):
+        """Two of the handles and the two keys trade places every lap."""
+        with self.block(f"local function run({self.PARAMETERS}, n)"):
+            self.add("local s = 0")
+            with self.block("for q = 1, n do"):
+                self.add(f"if q % 2 == 0 then s = s + body({self.PARAMETERS}, q)")
+                self.add("else s = s + body(b, a, c, l, k, i, j, m, v, w, q) end")
+            self.add("return s")
+
+    def protected(self):
+        with self.block(f"local function run({self.PARAMETERS}, n)"):
+            self.add("local s, q = 0, 1")
+            with self.block("while q <= n do"):
+                self.add(f"s = s + (pcall(body, {self.PARAMETERS}, q) and 1 or 0) + body({self.PARAMETERS}, q)")
+                self.add("q = q + 1")
+            self.add("return s")
+
+    def function_roots(self):
+        """Callees that change, so the body is entered at its first instruction."""
+        self.add("local fs = { body, function(...) return body(...) end, body,")
+        self.add("  function(a, ...) local s = body(a, ...) return s end }")
+        with self.block(f"local function run({self.PARAMETERS}, n)"):
+            self.add("local s = 0")
+            self.add(f"for q = 1, n do s = s + fs[(q * q + q // 3) % 4 + 1]({self.PARAMETERS}, q) end")
+            self.add("return s")
+
+    def recursive(self):
+        with self.block(f"local function run({self.PARAMETERS}, n)"):
+            with self.block("local function go(q, s)"):
+                self.add("if q > n then return s end")
+                self.add("local v = q % 41 == 0 and 0.5 or v")
+                self.add(f"return go(q + 1, s + body({self.PARAMETERS}, q))")
+            self.add("return go(1, 0)")
+
+    def local_table(self):
+        """One handle is a table the loop itself makes now and then."""
+        with self.block(f"local function run({self.PARAMETERS}, n)"):
+            self.add("local s, b = 0, nil")
+            with self.block("for q = 1, n do"):
+                self.add("if not b then b = make(5) end")
+                self.add("local v = q > n - 5 and 1.5 or v")
+                self.add(f"s = s + b.x + body({self.PARAMETERS}, q)")
+                self.add("if q % 50 == 0 then b = nil end")
+            self.add("return s")
+
+    def type_change(self):
+        """A value that is an integer at the first entry and a float after it."""
+        with self.block(f"local function run({self.PARAMETERS}, n)"):
+            self.add("local s, q, x = 0, 1, 1")
+            with self.block("while q <= n do"):
+                self.add("a[i] = x")
+                self.add("x = x + 0.5")
+                self.add(f"s = s + (a[j] or 0) + x + body({self.PARAMETERS}, q)")
+                self.add("q = q + 1")
+            self.add("return s")
+
+    def arguments(self, distinct):
+        key = ["'x'", "'y'", "'z'"]
+        if distinct:
+            return f"A, B, C, {', '.join(self.r.sample(key, 2))}, 1, 3, 4, 11, 12"
+        return ", ".join([
+            "A", self.r.choice("AB"), self.r.choice("ABCCC"), self.r.choice(key), self.r.choice(key),
+            str(self.r.randrange(1, 5)), str(self.r.randrange(1, 5)), self.r.choice(["2", "4", "1.0", "3.0"]),
+            self.r.choice(["11", "11.5", "9", "-0.0"]), self.r.choice(["12", "2.5"])])
+
+    def calls(self):
+        self.add("local A, B, C = make(0), make(10), make(20)")
+        phases = [f"print(pcall(run, {self.arguments(True)}, 150))"]
+        for _ in range(self.r.randrange(4, 8)):
+            if self.chance(.25):
+                phases.append("A, B, C = make(1), make(2), make(3)")
+            phases.append(f"print(pcall(run, {self.arguments(self.chance(.15))}, {self.r.choice([3, 70, 130])}))")
+            phases.append("show(A) show(B) show(C)")
+        # Two names for one cell or one grid, from some later call on.
+        if self.cells:
+            phases.insert(self.r.randrange(1, len(phases)), "get2, set2 = get1, set1")
+        if self.grid:
+            phases.insert(self.r.randrange(1, len(phases)), "h = g")
+        phases.insert(self.r.randrange(1, len(phases)), "rare = 40")
+        for phase in phases:
+            self.add(phase)
+
+
 SHAPES = {
     "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
     "frames": lambda rng: General(rng, "peeeoooo"),
     "glue": Glue,
     "multret": Multret,
+    "memory": Memory,
 }
 
 
