@@ -134,10 +134,18 @@ then moving the second operation from 2 to 10 brought it back to 29.033.
 These are separate paired contrasts. All 24 JE controls tied. Neither the
 penultimate position alone nor a rule to move every dependency later suffices.
 
-**Unresolved.** Separate relative spacing from absolute position. Translate
-matched groups within the fixed endpoints and test the same gaps against
-different neighbours. The present sweeps do not identify actual issue times
-or a replay mechanism.
+**Adjacency alone is insufficient.** [Pair spacing](README.md#pair-spacing-v1)
+held the internal A→M distance at one. In NOP mode, `1,2,3,12,14` took
+~29.10 cycles; translating (2,3) to (4,5), (6,7) or (8,9) took ~30.01.
+With the penultimate add at 10 all ten tested layouts took ~30.01. Claude
+and Antigravity independently checked the archived evidence. The four
+borderline ties still showed the ~0.91-cycle gap; see the paired intervals.
+
+**Unresolved.** Translation also changes both outside gaps. Directly pair
+penultimate slots 10 and 12, include the earlier fast `1,10,11,12,14` where
+legal, reverse arm assignment and move endpoints before inferring a rule.
+The matched grid stopped at slot 9; its one fast layout is not unique across
+experiments. No issue timing or replay mechanism established.
 
 ## Mixed recurrences
 
@@ -205,8 +213,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
   `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
   `just cost-consumers`, `just cost-depth`, `just cost-vector-depth`,
-  `just cost-composition`, `just cost-slots` and `just cost-interior` each
-  take a fresh output path.
+  `just cost-composition`, `just cost-slots`, `just cost-interior` and
+  `just cost-spacing` each take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts

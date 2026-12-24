@@ -28,6 +28,17 @@ def checked(path, digest):
     return data
 
 
+def check_reservation(record):
+    # Validate archived facts, never the replay machine's current topology.
+    expected = dict(unit='mahina-cost.service', affinity=[CPU], partition={
+        'cpuset.cpus.partition': 'isolated',
+        'cpuset.cpus.effective': '3,15',
+        'cpuset.cpus.exclusive.effective': '3,15',
+    }, other_cpus=dict.fromkeys(('user.slice', 'system.slice', 'init.scope'), '0-2,4-14,16-23'))
+    if record != expected:
+        raise ValueError('wrong Ryzen reservation')
+
+
 def controls(clock):
     env = clock['environment']
     if (env['cpu'] != CPU or env['topology/thread_siblings_list'] != '3,15' or
@@ -94,7 +105,7 @@ def replay(stream, m, digest):
     stats = [timed.Context(i, m['environment']['model name'], qualify.TARGET)
              for i in range(len(m['cases'])//2)]
     public = ('public', 'mixed-v1', 'readers-v1', 'consumers-v1', 'depth-v1',
-              'vector-depth-v1', 'composition-v1', 'slot-paths-v1', 'interior-v1')
+              'vector-depth-v1', 'composition-v1', 'slot-paths-v1', 'interior-v1', 'spacing-v1')
     samples = [[] for _ in stats] if m['image'] in public else None
     raw = sha256()
     for i, row in enumerate(m['context_rounds']):
@@ -124,6 +135,7 @@ def replay(stream, m, digest):
 def verify(root):
     clock, reservation, summary = [json.loads(checked(root/name, digest)) for name, digest in PINS.items()]
     controls(clock)
+    check_reservation(reservation)
     for name, count in SIZES.items():
         path = root/name
         pins = summary[name]['hashes']

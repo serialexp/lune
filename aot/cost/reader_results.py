@@ -16,12 +16,14 @@ import measured
 import path_run
 import readers
 import slot_paths
+import spacing
 import timed
 import vector_depth
 
 SUMMARY = 'e2a6892ebed4346e915578157e96f224c34b2ed2ecfbee5c0a9f9c9bde553646'
 PINS = {
     readers: SUMMARY,
+    spacing: '2fc7076415e388c441f1585cb15cfb9b48647c3d89e336b2fdbd6ff26799c4c1',
     interior: '992948d56d60ec83dcd809125c80aafecea825c80aca9fc96795584fd2aa49df',
     slot_paths: '52df685100ef2e827677524f2d52cb18664759d1cfb288e1076365b3ed6407d9',
     composition: 'ccc33058f01aec12e53d0aa312f22fa1f90eb0d5808bb3b5bae713fa1b9a8152',
@@ -36,6 +38,7 @@ def replay(root, image=readers):
     m = json.loads(evidence.checked(root/'manifest.json', summary['manifest']))
     clock = json.loads(evidence.checked(root/'clock.json', m['hashes']['clock.json']))
     evidence.controls(clock)
+    evidence.check_reservation(m.get('reservation'))
     entries = list(image.cases())
     expected = [sha256(image.reference(c, timed.TRIPS)).hexdigest() for c in entries]
     if (m['image'] != image.NAME or m['scenario'] != 'isolated-smt-idle' or
@@ -85,6 +88,7 @@ if __name__ == '__main__':
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument('--consumers', action='store_const', const=consumers, dest='image')
     choice.add_argument('--interior', action='store_const', const=interior, dest='image')
+    choice.add_argument('--spacing', action='store_const', const=spacing, dest='image')
     choice.add_argument('--slots', action='store_const', const=slot_paths, dest='image')
     choice.add_argument('--depth', action='store_const', const=depth, dest='image')
     args = parser.parse_args()
@@ -100,9 +104,9 @@ if __name__ == '__main__':
             shape = [a['width'], a['work'], 'late' if a['late'] else 'adjacent', a['delay']]
         elif image is depth:
             shape = [a['depth'], 'branch' if a['branch'] else 'nop']
-        if image in (slot_paths, interior):
+        if image in (slot_paths, interior, spacing):
             shape = [a['chain'], 'JE' if a['branch'] else 'NOP']
-            if image is interior:
+            if image in (interior, spacing):
                 shape.extend((a['slots'], row['second']['slots']))
         else:
             shape.append('linked' if a['overlap'] else 'disjoint')

@@ -25,6 +25,7 @@ def replay(root):
     m = json.loads(evidence.checked(root/'manifest.json', summary['manifest']))
     clock = json.loads(evidence.checked(root/'clock.json', m['hashes']['clock.json']))
     evidence.controls(clock)
+    evidence.check_reservation(m.get('reservation'))
     entries = list(mp.cases())
     expected = [sha256(mp.reference(c, timed.TRIPS)).hexdigest() for c in entries]
     if (m['image'] != 'mixed-v1' or m['scenario'] != 'isolated-smt-idle' or

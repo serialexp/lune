@@ -31,6 +31,18 @@ def replay(m, runs, tail=b''):
 
 
 class Evidence(unittest.TestCase):
+    def test_reservation_contract(self):
+        partition = {'cpuset.cpus.partition': 'isolated', 'cpuset.cpus.effective': '3,15',
+                     'cpuset.cpus.exclusive.effective': '3,15'}
+        others = dict.fromkeys(('user.slice', 'system.slice', 'init.scope'), '0-2,4-14,16-23')
+        valid = dict(unit='mahina-cost.service', affinity=[3], partition=partition, other_cpus=others)
+        evidence.check_reservation(valid)
+        for bad in (None, {}, dict(valid, affinity=[3, 15]), dict(valid, unit='other.service'),
+                    dict(valid, other_cpus={}), dict(valid, other_cpus={**others, 'init.scope': '0-23'}),
+                    *(dict(valid, partition={**partition, key: 'invalid'}) for key in partition)):
+            with self.assertRaisesRegex(ValueError, 'reservation'):
+                evidence.check_reservation(bad)
+
     def test_pair_filter_and_canonical_order(self):
         m, runs = batch(12)
         summaries, pairs = replay(m, runs)

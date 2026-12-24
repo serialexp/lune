@@ -978,3 +978,51 @@ contrasts with shifted neighbours tied. Keep the ±3% rule: e.g. MMAAA's
 Replay streams 6,144 records, holding 128 × 24 pairs (0.15 s, 29,008 KiB).
 Two reports matched SHA-256 `8288ff7736753a9938566a958512cf7935050fc08399a86eeb076a1c15926651`.
 The previous slot report reproduced byte for byte.
+
+## Pair spacing v1
+
+`just cost-spacing <new-file.json>` replays `../codec-trial-runs/isolated-spacing-v1`.
+Summary SHA-256 `2fc7076415e388c441f1585cb15cfb9b48647c3d89e336b2fdbd6ff26799c4c1`.
+Keep [spacing.py](spacing.py) and acquisition dependencies frozen. Running
+`python3 -B aot/cost/spacing.py <fresh-directory>` previews the reservation;
+execution requires host approval. The 244.755 s run released CPUs 3/15.
+P0 admitted 288/288 cells. Sibling activity excluded context 39 repetition 7:
+3,071/3,072 pairs clean. All 256 loops checked at 1, 2, 17 and 1,000,001 trips.
+
+NOP only. MAMAA occupies `1,a,m,t,14` in the alternating stream, with
+`t` (penultimate add) at 10 or 12. Use the same ten legal `(a,m)` pairs
+for both tails: even a from 2 to 8, odd m from 3 to 9, a < m. Translate
+pairs with fixed internal distance or widen the gap at fixed a or fixed m.
+Each arm executes 24 instructions in 108 bytes; only register roles vary.
+
+| Comparison | t=10 | t=12 |
+|---|---|---|
+| Translate adjacent (2,3) to (4,5), (6,7) or (8,9) | 12 ties | 11 favour (2,3), 1 tie |
+| Keep a=2, move m=3 to 5, 7 or 9 | 12 ties | 9 favour (2,3), 3 ties |
+| Other contrasts | 40 ties | 40 ties |
+
+Only `1,2,3,12,14` in this grid had arm medians around 29.10 cycles/trip
+(29.097–29.105); the other 19 layouts ranged from 30.008 to 30.015.
+All 24 contexts involving that layout show the ~0.91-cycle separation.
+Four (17, 23, 54, 87) have upper paired interval endpoints just above 0.97
+and count as ties by the existing rule. The repeated reference is always
+arm A, with alternating run order but lower code address. Do not treat
+repeated contrasts as independent layout discoveries. Tail 10 vs 12 is a
+cross-context observation, not directly paired. No JE or candidate timing.
+
+**Independent verification (Claude and Antigravity).** Both inspected the
+linked image listing and recomputed raw statistics independently, finding
+adjacency insufficient. Claude checked the fast-arm indices and all 128
+median ratios, comparing the 64 tail-12 contexts to the report. Antigravity
+checked all 256 operand paths and reproduced all 128 per-context arm medians,
+ratios and sample counts, and all 32 row medians. Neither independently
+regenerated the bootstrap intervals or repeated hardware acquisition. Both
+flagged the missing `(10,11)` case and the changing outside gaps. Do not
+infer a necessary placement or intra-trip mechanism from batch means.
+Antigravity also noted that pinning the archive did not explicitly validate
+reservation fields. Replay now checks the archived unit, affinity, exclusive
+partition and all other CPU masks against the isolated Ryzen contract.
+
+Replay streams 6,144 records, retaining at most 128 × 24 pairs (0.19 s,
+28,696 KiB). Two reports matched SHA-256
+`1fc84bdf3bcec7d46dff753a402733a525566acc2bc187448f6a47c46b23e001`.

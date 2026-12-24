@@ -268,3 +268,7 @@ cost-slots output root="../codec-trial-runs/isolated-slot-paths-v1":
 # Change one interior dependency at a time and retain both endpoints.
 cost-interior output root="../codec-trial-runs/isolated-interior-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py --interior {{quote(root)}} {{quote(output)}}
+
+# Translate interior pairs and break adjacency under two fixed neighbours.
+cost-spacing output root="../codec-trial-runs/isolated-spacing-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py --spacing {{quote(root)}} {{quote(output)}}
