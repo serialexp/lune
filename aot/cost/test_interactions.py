@@ -68,7 +68,7 @@ class Interactions(unittest.TestCase):
     def test_linked_pairs_and_targets(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            cases = probes.build(root, diagnostic=True, timed=True)['cases']
+            cases = probes.build(root, image='interactions', timed=True)['cases']
             text = (root/'linked.txt').read_text()
         self.assertEqual(len(cases), 256)
         for a, b in zip(cases[::2], cases[1::2]):
@@ -93,12 +93,12 @@ class Interactions(unittest.TestCase):
     def test_timed_diagnostics(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            report = probes.build(root, diagnostic=True, timed=True)
+            report = probes.build(root, image='interactions', timed=True)
             self.assertIn('interactions.py', report['hashes'])
             self.assertIn('frontend.py', report['hashes'])
             self.assertIn('readiness.py', report['hashes'])
             with tempfile.TemporaryDirectory() as other:
-                self.assertEqual(report, probes.build(Path(other), diagnostic=True, timed=True))
+                self.assertEqual(report, probes.build(Path(other), image='interactions', timed=True))
             cpu = min(os.sched_getaffinity(0))
             for index in (0, 17, 18, 25, 26, 126, 127, 128, 159, 182, 183, 186, 187, 190, 191,
                           199, 211, 223, 230, 231, 238, 239, 246, 247, 254, 255):

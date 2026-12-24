@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — Ryzen P0 clock qualified; P1 includes readiness and pressure probes; C8a qualification pending; no cost model or scheduler
+Status: partial — Ryzen P0 clock qualified; P1 includes readiness, pressure and operand probes; C8a qualification pending; no cost model or scheduler
 Owner: Bart + agents
 Last updated: 2026-12-24
 
@@ -18,6 +18,7 @@ Last updated: 2026-12-24
 - [x] **P1 — Interaction diagnostics.** [Check and time](../../aot/cost/interactions.py) mixed ordering, XMM/YMM shuffles and scalar/vector forwarding at line and page boundaries.
 - [x] **P1 — Front-end diagnostics.** [Compare](../../aot/cost/frontend.py) branch adjacency, calls vs inline adds and vector-state clearing with legacy and VEX controls.
 - [x] **P1 — Dependency controls.** [Contrast](../../aot/cost/readiness.py) address and data readiness, 4 KiB aliasing and integer/vector/load fanout without assuming queue capacities.
+- [x] **P1 — Operand diagnostics.** [Check](../../aot/cost/operands.py) carry preservation, byte/word writes vs zero-extension and operand magnitude in 32/64-bit signed and unsigned division in a separate image.
 - [x] **P0/P1 — Manual C8a workflow.** [Gate public observations](../../aot/cost/runner.py) on same-run controls on the pinned `pt-amd` pool.
 
 ### Outstanding

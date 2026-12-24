@@ -213,4 +213,8 @@ cost-timed directory cpu="3":
 
 # Separate diagnostics; leave the preregistered public pairs alone.
 cost-interactions directory cpu="3":
-    /usr/bin/python3 -B aot/cost/timed.py {{quote(directory)}} --interactions --cpu {{quote(cpu)}}
+    /usr/bin/python3 -B aot/cost/timed.py {{quote(directory)}} --image interactions --cpu {{quote(cpu)}}
+
+# Register-only flag, partial-write and division diagnostics.
+cost-operands directory cpu="3":
+    /usr/bin/python3 -B aot/cost/timed.py {{quote(directory)}} --image operands --cpu {{quote(cpu)}}

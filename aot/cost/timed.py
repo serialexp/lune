@@ -105,7 +105,7 @@ class Context:
                     rejected_pairs=dict(self.rejected), observational_thread_time=fallback)
 
 
-def collect(root, cpu, disabled=False, diagnostic=False, *, clock=None):
+def collect(root, cpu, disabled=False, *, image='public', clock=None):
     env = qualify.environment(cpu)
     if clock is not None:
         qualify.check_c8a(env)
@@ -120,7 +120,7 @@ def collect(root, cpu, disabled=False, diagnostic=False, *, clock=None):
         sibling, = set(map(int, threads)) - {cpu}
         target = qualify.TARGET
     root.mkdir(mode=0o700)
-    manifest = probes.build(root, timed=True, diagnostic=diagnostic)
+    manifest = probes.build(root, timed=True, image=image)
     cases = manifest['cases']
     expected = [probes.reference(c['kind'], c['spec'], TRIPS) for c in cases]
     manifest.update(target=target, environment=env, sibling=sibling, forced_fallback=disabled,
@@ -130,7 +130,7 @@ def collect(root, cpu, disabled=False, diagnostic=False, *, clock=None):
                     initial_state=[0x1020304050607081+2*k for k in range(9)],
                     source_register=probes.SOURCE, page_fill=0xa5, page_size=4096,
                     expected=[qualify.trial.digest(data) for data in expected])
-    if diagnostic:
+    if image != 'public':
         manifest.update(page_fill='(i + (i >> 8)) & 255; bytes 128:160 = [15..0] twice',
                         region_size=probes.interactions.SIZE,
                         initial_region=qualify.trial.digest(probes.interactions.initial()))
@@ -167,8 +167,8 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--cpu', type=int, default=3)
     parser.add_argument('--no-perf', action='store_true')
-    parser.add_argument('--interactions', action='store_true')
+    parser.add_argument('--image', choices=probes.IMAGES, default='public')
     args = parser.parse_args()
-    result = collect(args.directory, args.cpu, args.no_perf, args.interactions)
+    result = collect(args.directory, args.cpu, args.no_perf, image=args.image)
     print('Observational only;', sum(c['sufficient_pairs'] for c in result['contexts']),
           'contexts met the pair minimum;', result['hashes'])

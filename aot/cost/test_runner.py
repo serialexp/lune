@@ -79,8 +79,9 @@ class Runner(unittest.TestCase):
     def test_full_contract_covers_generated_images(self):
         report = runner.profile('full', controls(), {})
         rules = {r['measurement']: r['value'] for r in report['contract']['rules']}
-        for name, entries in [('public', probes.cases()), ('interactions', probes.interactions.cases())]:
-            self.assertEqual(2*rules[name+'.sufficient'], len(list(entries)))
+        self.assertEqual(set(runner.CONTEXTS), set(probes.IMAGES))
+        for name, generate in probes.IMAGES.items():
+            self.assertEqual(2*rules[name+'.sufficient'], len(list(generate())))
 
     def test_full_gate(self):
         for suite, error in [('clock', 0), ('full', 13), ('full', 0)]:
@@ -91,12 +92,14 @@ class Runner(unittest.TestCase):
                   patch.object(qualify, 'collect', return_value=clock) as measure,
                   patch.object(timed, 'collect') as collect, redirect_stdout(io.StringIO())):
                 collect.side_effect = [dict(contexts=[dict(sufficient_pairs=True, clean_pairs=24)]*n)
-                                       for n in (128, 128)]
+                                       for n in (128, 128, 32)]
                 root = Path(d)/'results'
                 runner.run(root, suite)
                 measure.assert_called_once_with(1, False, 48, target='c8a.large')
                 self.assertEqual(affinity.call_args_list, [call(0, {0}), call(0, {0, 1})])
-                self.assertEqual(collect.call_count, 2 if suite == 'full' and not error else 0)
+                expected = ['public', 'interactions', 'operands'] if suite == 'full' and not error else []
+                self.assertEqual(collect.call_args_list, [call(root/name, 1, image=name, clock=clock)
+                                                          for name in expected])
                 report = json.loads((root/'profile.json').read_text())
                 counts = {m['name']: m['value'] for m in report['measurements']}
                 self.assertEqual(counts['clock.counter_errors'], 288 if error else 0)

@@ -206,7 +206,7 @@ by a context meeting its pair minimum. No cycle fit or holdout access.
   128 contexts, 6,144 children, 12,288 cells. Offline budget 10 minutes and
   64 MiB peak RSS, not a test assertion.
 
-### Collection order `striped-v1` (both timed images)
+### Collection order `striped-v1` (all timed images)
 
 The manifest freezes `context_rounds` before sampling. Each of 24 rounds
 visits each context once. Keep the two fresh processes together, AB in even
@@ -247,7 +247,7 @@ Archive `../codec-trial-runs/p1-timed-v1` relative to checkout root, SHA-256:
 `just cost-interactions <new-directory> 3` uses the timed protocol above with
 an independent linked image and **no change to the preregistered split**.
 These are known diagnostics, not additional validation pairs. For a short
-correctness check only, run `/usr/bin/python3 -B aot/cost/probes.py --interactions <new-directory>`.
+correctness check only, run `/usr/bin/python3 -B aot/cost/probes.py --image interactions <new-directory>`.
 
 - **9 mixed pairs:** 13 integer multiplies and 13 independent rotates, adds
   or YMM byte shuffles. Use 1, 2 or 4 chains per stream. Interleave vs group
@@ -362,6 +362,43 @@ Archive `../codec-trial-runs/p1-interactions-v1` relative to checkout root:
 - Manifest `4994cf6d48d3deb53b3416786ffad4f08dec04bc029c82e2b5f01efe136bf18a`
 - Raw `65007376b0cb3d4e8074249ab8751b99a7e97620e08d9150cfab4fda7a81d51a`
 
+## P1 — operand diagnostics v1
+
+`just cost-operands <new-directory> 3` uses the same striped protocol with
+32 contexts, 1,536 processes and a separate ELF. Short check only:
+`/usr/bin/python3 -B aot/cost/probes.py --image operands <new-directory>`.
+Each image has its own case IDs and manifest, at most 256 loops. The new
+image does not add cases to the training or validation split.
+
+- **8 carry pairs:** `bt` selects a set or clear bit (0 or 5) of the fixed
+  source. Move `inc` from before `bt` to between `bt` and `adc`. It writes
+  other arithmetic flags but preserves carry. Check both accumulators at
+  1/4/8/16 copies per trip. This tests placement, not an assumed merge cost.
+- **8 partial-write pairs:** write the low byte or word of r8, then read the
+  full register in an add. Contrast with zero-extension into r8d at the same
+  unrolls. Only the partial arm carries the previous high bits. Outputs differ
+  by design; byte `mov` is also one byte shorter than `movzx` per copy.
+- **16 division pairs:** 32/64-bit `div` (positive dividend) and `idiv`
+  (negative dividend), one or four independent divides per trip. Vary only
+  dividend magnitude at divisor 7, or divisor magnitude at a fixed wide
+  dividend. Explicit `movabs` keeps paired layouts equal. Clear edx or
+  sign-extend with `cdq`/`cqo` before each divide. Move the trip counter from
+  rdx to saved r15; verify the linked move and back edge. Accumulate both
+  quotient and remainder, including 32-bit destination zero-extension.
+  The contrast measures operand sensitivity, not dependent divide latency.
+
+References use closed forms independent of trip count. Keep the same guarded
+8 KiB region and output checks. Offline budget 3 minutes and 64 MiB peak RSS.
+
+2026-12-24, CPU 3/15: 50.68 s, 31,132 KiB peak RSS. All 1,536 outputs
+and process positions verified. Retired instructions within 0.5% on all
+3,072 cells. Sibling activity rejected 1,802 cells; 171/768 pairs survived,
+no context reached 12. No calibration. `../codec-trial-runs/p1-operands-v1`:
+
+- ELF `0533cd0a299978e5082b5a9311a1cd308278ec14b7f2bbd6ae3b2bf3544c751d`
+- Manifest `6689663889be17afc56394c2c64a882cd362a0106382190967b0abba21c92071`
+- Raw `ab61200d40d19ce0f430a5486be30977f074624e917dd6e23212317358397ea7`
+
 ## Manual AMD runner — separate C8a target
 
 Requires a Gothab pool labelled `pt-amd` pinned to AWS `c8a.large` (EBS,
@@ -370,7 +407,7 @@ GNU objdump and taskset. The existing `bench-suite` remains the default.
 
 ```sh
 gt profile native-cost-amd                     # 48 processes, 288 control cells
-gt profile native-cost-amd --input suite=full  # fresh controls, then both public images
+gt profile native-cost-amd --input suite=full  # fresh controls, then all three images
 ```
 
 The [manual workflow](../../.gothab/workflows/native-cost-amd.yml) first
@@ -389,9 +426,9 @@ interface; a zero is not proof of isolation. Never pool EPYC and Ryzen data.
 
 The `native-cost-amd-raw` CI output retains the environment and clock report,
 including errno and independent thread times if the PMU is unavailable. The
-Gothab contract fails on unqualified controls and the driver skips both probe
-images. A full run requires all 128 public and 128 diagnostic contexts to meet
-the pair minimum. It retains both linked images, manifests, raw samples and
+Gothab contract fails on unqualified controls and the driver skips all probe
+images. A full run requires all 128 public, 128 interaction and 32 operand
+contexts to meet the pair minimum. It retains linked images, manifests, raw samples and
 summaries. No retries, calibration, holdout access or inference from GHz.
 The first real runner run must establish PMU availability and guest identity;
 local simulated controls do not establish either.

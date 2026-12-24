@@ -9,6 +9,7 @@ import subprocess
 from qualify import FLAGS, HERE, trial
 import split
 import interactions
+import operands
 
 LANES = ('r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
 MASK = (1 << 64) - 1
@@ -23,7 +24,12 @@ def cases():
                 yield kind, spec
 
 
+IMAGES = {'public': cases, 'interactions': interactions.cases, 'operands': operands.cases}
+
+
 def body(kind, spec):
+    if kind in operands.KINDS:
+        return operands.body(kind, spec)
     if kind not in split.AXES:
         return interactions.body(kind, spec)
     op, count, offset, variant = spec
@@ -57,12 +63,17 @@ def assembly(entries):
             yield f'push {reg}'
         for k, reg in enumerate(regs):
             yield f'mov {reg},[rsi+{8*k}]'
-        before, after = interactions.setup(kind, spec) if kind not in split.AXES else ([], [])
-        yield from before
+        after = []
+        if kind == 'division':
+            yield f'counter{i}:\nmov r15,rdx'
+        elif kind not in split.AXES and kind not in operands.KINDS:
+            before, after = interactions.setup(kind, spec)
+            yield from before
         yield f'mov ecx,{SOURCE}\n.balign 64\n.fill {offset},1,0x90\nloop{i}:'
         for op in ops:
             yield f'{op}{i}' if op in ('call helper', 'je end') else op
-        yield f'dec rdx\njnz loop{i}\nend{i}:'
+        counter = 'r15' if kind == 'division' else 'rdx'
+        yield f'dec {counter}\njnz loop{i}\nend{i}:'
         yield from after
         for k, reg in enumerate(regs):
             yield f'mov [rsi+{8*k}],{reg}'
@@ -79,6 +90,9 @@ def assembly(entries):
 
 def reference(kind, spec, rounds):
     state = [0x1020304050607081 + 2*k for k in range(9)]
+    if kind in operands.KINDS:
+        operands.apply(kind, spec, rounds, state, SOURCE)
+        return struct.pack('<9Q', *state) + interactions.initial()
     if kind not in split.AXES:
         return interactions.reference(kind, spec, rounds, state, SOURCE)
     op, count, offset, variant = spec
@@ -122,7 +136,7 @@ def reference(kind, spec, rounds):
 
 def inspect(text, entries):
     labels = {name: int(addr, 16) for addr, name in re.findall(
-        r'^([0-9a-f]+) <(loop\d+|end\d+|helper\d+)>:', text, re.M)}
+        r'^([0-9a-f]+) <(loop\d+|end\d+|helper\d+|counter\d+)>:', text, re.M)}
     decoded = {}
     for line in text.splitlines():
         fields = line.split('\t')
@@ -150,7 +164,10 @@ def inspect(text, entries):
             limit = check(check(helper, 'add rax,rcx'), 'ret')
             extra = dict(helper=helper, helper_size=limit-helper, calls=calls)
         pc = start
-        for expected in [*ops, 'dec rdx', f'jne {start:x} <loop{i}>']:
+        if kind == 'division':
+            check(labels[f'counter{i}'], 'mov r15,rdx')
+        decrement = 'dec r15' if kind == 'division' else 'dec rdx'
+        for expected in [*ops, decrement, f'jne {start:x} <loop{i}>']:
             if expected == 'call helper':
                 expected = f'call {helper:x} <helper{i}>'
             elif expected == 'je end':
@@ -174,11 +191,14 @@ def check_dispatch(text, output, count):
     return count*8
 
 
-def build(root, *, timed=False, diagnostic=False):
+def build(root, *, timed=False, image='public'):
     frozen = json.loads((HERE/'corpus.json').read_text())
     if trial.digest((HERE/'split.py').read_bytes()) != frozen['generator']:
         raise ValueError('descriptor generator drift')
-    entries = list(interactions.cases() if diagnostic else cases())
+    if image not in IMAGES:
+        raise ValueError('unknown probe image')
+    diagnostic = image != 'public'
+    entries = list(IMAGES[image]())
     if not entries or len(entries)%2 or len(entries) > 256:
         raise ValueError('invalid image size')
     asm, exe = root/'probes.S', root/'probes'
@@ -203,10 +223,14 @@ def build(root, *, timed=False, diagnostic=False):
         raise ValueError('extra output')
     sources = [HERE/'split.py', HERE/'probes.py', HERE/'probe_driver.c', asm, exe, root/'linked.txt']
     if diagnostic:
-        sources.extend(HERE/name for name in ('interactions.py', 'frontend.py', 'readiness.py'))
+        sources.append(HERE/'interactions.py')
+        if image == 'operands':
+            sources.append(HERE/'operands.py')
+        else:
+            sources.extend(HERE/name for name in ('frontend.py', 'readiness.py'))
     if timed:
         sources.extend(HERE/name for name in ('measure.h', 'qualify.py', 'timed.py', '../blind/paired.py'))
-    return dict(version=1, diagnostic=diagnostic, timed=timed, flags=flags, cases=rows, counts=COUNTS,
+    return dict(version=1, image=image, diagnostic=diagnostic, timed=timed, flags=flags, cases=rows, counts=COUNTS,
                 gcc=subprocess.check_output([trial.GCC, '-dumpfullversion'], text=True).strip(),
                 hashes={p.name: trial.digest(p.read_bytes()) for p in sources})
 
@@ -214,9 +238,9 @@ def build(root, *, timed=False, diagnostic=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    parser.add_argument('--interactions', action='store_true')
+    parser.add_argument('--image', choices=IMAGES, default='public')
     args = parser.parse_args()
     args.directory.mkdir(mode=0o700)
-    report = build(args.directory, diagnostic=args.interactions)
+    report = build(args.directory, image=args.image)
     (args.directory/'manifest.json').write_text(json.dumps(report, indent=2)+'\n')
     print(len(report['cases']), 'public probes verified', report['hashes'])

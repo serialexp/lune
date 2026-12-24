@@ -9,6 +9,7 @@ import timed
 
 CPU = 1
 ATTEMPTS = 48
+CONTEXTS = {'public': 128, 'interactions': 128, 'operands': 32}
 
 
 def write(path, data):
@@ -25,7 +26,7 @@ def profile(suite, clock, reports):
               'clock.counter_errors': sum(row['error'] != 0 for run in clock['runs'] for row in run['rows'])}
     required = {'clock.qualified': 1, 'clock.cells': 6*ATTEMPTS}
     if suite == 'full':
-        for name, size in [('public', 128), ('interactions', 128)]:
+        for name, size in CONTEXTS.items():
             contexts = reports[name]['contexts'] if name in reports else []
             counts[f'{name}.contexts'] = len(contexts)
             counts[f'{name}.sufficient'] = sum(c['sufficient_pairs'] for c in contexts)
@@ -60,8 +61,8 @@ def run(root, suite):
         if clock['environment'] != env:
             raise ValueError('runner changed before controls')
         if suite == 'full' and clock['summary']['qualified']:
-            for name in ('public', 'interactions'):
-                reports[name] = timed.collect(root/name, CPU, diagnostic=name == 'interactions', clock=clock)
+            for name in CONTEXTS:
+                reports[name] = timed.collect(root/name, CPU, image=name, clock=clock)
     finally:
         os.sched_setaffinity(0, original)
     # Report failed admission as a failed Gothab contract, not a missing upload.
