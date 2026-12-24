@@ -230,3 +230,7 @@ cost-evidence archive="../codec-trial-runs/isolated-ryzen-v1":
 # Generate a create-only training profile after replaying the frozen archive.
 cost-profile output archive="../codec-trial-runs/isolated-ryzen-v1":
     /usr/bin/python3 -B aot/cost/measured.py {{quote(archive)}} {{quote(output)}}
+
+# Conditional training constraints, not a finite-window predictor.
+cost-calibrate output profile="../codec-trial-runs/ryzen-measured-v1.json":
+    /usr/bin/python3 -B aot/cost/calibrate.py {{quote(profile)}} {{quote(output)}}

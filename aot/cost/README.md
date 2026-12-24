@@ -112,6 +112,48 @@ coefficient is a hardware parameter. No null B, holdout evaluation or
 prediction claim yet. Four distinguishable public front-end pairs do not
 meet the ten-pair threshold for validation; only unseen pairs count there.
 
+## Ryzen constraint profile v1
+
+`just cost-calibrate <new-file.json>` consumes the exact measured-profile
+hash above. Local `../codec-trial-runs/ryzen-constraints-v1.json` SHA-256
+`6c93332f3a668152e5413101e6f4401ffac7e1336b02ad35735f145aac525a74`.
+Two builds compared byte-identically. One bounded profile read, linear scans
+and small group medians (0.03 s, 20,948 KiB; budget 5 s / 64 MiB). No raw
+process data, diagnostic timings or private cases enter this fit.
+
+| 64-bit form | Tied destination cycles | Eight-lane cycles/body op | Interpretation |
+| --- | ---: | ---: | --- |
+| `add dst,rcx` | 1.001 | 0.207–0.250 | Layout-sensitive loop demand |
+| `bswap dst` | 1.001 | 0.2073–0.2074 | Effective loop demand |
+| `imul dst,rcx` | 3.002 | 0.3755 | Recurrence alone can explain the stream |
+| `ror dst,7` | 1.001 | unknown | Only one/two-chain estimates |
+| `xor dst,rcx` | unknown | 0.2076 | No serialized probe; no estimate |
+
+Lag is the median of cycles per operation across single-chain arms. Stream
+cost uses the two placements of the longest eight-lane port arm (16 body ops).
+Ranges are min/median/max of arm medians, **not** confidence intervals or
+hard bounds. Combine chain depth × lag and length × effective demand by max,
+not addition. If the low stream cost × 8 is within or below 103% of the high
+lag, do not infer a separate bottleneck: center on recurrence and retain the
+stream in the upper scenario. This is a descriptive sensitivity rule, not a
+paired significance test. It cannot identify individual ports, untied source
+lags, flags or the cost of a mixed stream. Never treat null fields as zero.
+
+The audit scores 144/256 public arms; median absolute percentage error is
+0.031% vs null A's 64.65% on that same subset. Of those, 106 arms were not
+direct parameter inputs (0.080% vs 71.08%). All remain training data. The
+pooled figure hides the front-end gap: the 32 modeled add-layout arms have
+13.21% median and 18.89% maximum error. The model ignores alignment and so
+cannot distinguish the two arms of any placement pair. This is not null B,
+a finite-window prediction, or validation of candidate selection.
+
+Keep 16 forwarding groups keyed by store/load width, signed displacement
+and gap, each with two observed placements and paired disjoint controls.
+Distinguish exact, contained at start, contained at nonzero offset and partial
+coverage. Independent gap adds do not establish issue separation. Until
+readiness, drain and replay are bounded, no forwarding lag, ranking or
+prediction is exported. All 64 memory arms and 48 XOR arms remain unscored.
+
 ## Clock protocol v1
 
 Each process warms both loops for 4M iterations, then measures the Cartesian
