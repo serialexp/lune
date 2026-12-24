@@ -569,6 +569,35 @@ test "doc 76 D11 / uncaught_fault: host entry clears uncaught_fault across __clo
     }.run);
 }
 
+test "doc 76 D9/D10: post-overflow __close runs at its frame depth inside host entry" {
+    try onEach(struct {
+        fn run(e: Env) !void {
+            try ok(e.eval(
+                \\function deep() return 1 + deep() end
+                \\function mid(k, f) if k <= 0 then return f() end return mid(k - 1, f) end
+                \\function run_host_close()
+                \\  local up = "up_ok"
+                \\  local a <close> = setmetatable({}, { __close = function() log[#log + 1] = "a:" .. up end })
+                \\  local function inner()
+                \\    local b <close> = setmetatable({}, { __close = function()
+                \\      up = up .. "_b"
+                \\      log[#log + 1] = "b"
+                \\    end })
+                \\    return mid(190, deep)
+                \\  end
+                \\  return mid(2, inner)
+                \\end
+            ));
+            try e.expectFailed(
+                e.call(try e.global("run_host_close"), &.{}),
+                "main:1: stack overflow",
+                "b|a:up_ok_b",
+            );
+            try e.expectIdle();
+        }
+    }.run);
+}
+
 test "doc 76 D10 / mh_call: returning >= 65536 values inside error slack preserves full count through .S and Zig entries" {
     const bridge = struct {
         fn probe(_: ?*capi.VmBox, box_ptr: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, out: ?[*]mh_value, max_out: usize, nout: *usize) callconv(.c) Status {

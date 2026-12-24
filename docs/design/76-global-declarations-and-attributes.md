@@ -81,7 +81,7 @@ land; move whole phases to Done once everything inside them is checked.
   - [x] pending closes run on an uncaught top-level error
   - [x] a `__close` that yields (doc 68 P2: a Lua `__close` runs as a
     continuation frame)
-  - [ ] frame-by-frame unwind in `Vm.closeUnwound`, so Lua `__close`
+  - [x] frame-by-frame unwind in `Vm.closeUnwound`, so Lua `__close`
     handlers run after a stack overflow (§6.5, §8)
 - [ ] **Phase 6 — measured.** A table-store benchmark before and after the
   `readonly` check, and the suite (`just bench`) (§5.4).
@@ -560,8 +560,8 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   `catchProtected` caps `xpcall`'s caller scratch output at `self.regCapacity()`
   rather than `total_stack_slots`, agreeing with `protectedCallSync` and
   `callNative`. Sizing `Vm.gc_keep` (`total_stack_slots / 64` = 1,032 `u64`
-  words) and `coroutine.Stack` (`boundary_scratch`, `payloads`,
-  `tags` at `66,048`, aligned by `stack_mem.block_align`, plus
+  words) and `coroutine.Stack` (`boundary_scratch`, `payloads`, `tags` at
+  `66,048`, aligned by `stack_mem.block_align`, plus
   `frames: *[max_error_call_depth]CallFrame` = `220` entries per stack) keeps
   `tagMask`'s `@Vector(64, u8)` aligned and in bounds.
 - **Memory cost per stack (`src/coroutine.zig:55–60`, `CF_SIZE = 88`,
@@ -658,7 +658,7 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   usize` (default `stack_slots = 65,536`). Storing the limits in `SavedContext`
   means a coroutine resumed *inside* an error `__close` (`coroutine.resume(co)`)
   switches onto `co`'s own `200` / `65,536` limits and restores the outer
-  stack's `220` / `66,048` on return or yield. Within a stack, one shared
+  stack's `220` / `66,047` on return or yield. Within a stack, one shared
   helper (`enterErrorLimits`, returning a guard with `restore` called via
   `defer`) raises `(depth_limit, reg_limit)` to `(max_error_call_depth,
   error_reg_limit)` (`220`, `66,047`) around exactly three sites: `closeUnwound`,
@@ -823,14 +823,20 @@ Inside `closeUnwound(lo, err, keep, at_fault)` (after `defer`-raising limits to
      to `frames[i]`.
    - Rewind `frames[i].pc = fpc` (when `!f.in_flight` and `(i < orig_top - 1 or
      !at_fault)`) and mark `frames[i].in_flight = true`.
-   - Check `if (slot + 1 + keep.len > self.regCapacity()) return Error.StackOverflow;`
-     at `slot = new_top` *before* writing `err`/`keep` (an `xpcall` handler
-     running under `reg_limit = 66,048` can return up to `66,048 - dst` values,
-     and `slot` can exceed `dst`; if it fails, `defer` restores limits).
-   - Re-seat `err` and `keep` at `slot = new_top`, setting `self.depth = i + 1`
-     and `self.stack_top = slot + 1 + keep.len` (only moving Zig locals across
-     those non-allocating steps; no GC can run between dropping `i + 1` and
-     re-seating `err`/`keep`).
+   - Assert `slot + 1 <= self.tags.len` (always holds because every pushed
+     frame has `slot <= error_reg_limit == total_stack_slots - 1`). Separately,
+     if `slot + 1 + keep_len > self.tags.len` (e.g., an `xpcall` native handler
+     returning `> 512` values above a 65k-vararg frame), drop `keep`
+     (`keep_len = 0`), turn `Error.StackOverflow` into the current error (located
+     at frame `i` after rewinding `depth`/`pc`), and continue running frame `i`'s
+     `<close>` and all lower frames. Thus `closeUnwound` **never** returns a
+     catchable error; for a frame pushed right at `slot == 66,047`, `stack_top`
+     is `66,048` (`reg_limit + 1`), so `callClose` catches `StackOverflow` cleanly
+     and passes it down to lower handlers.
+   - Re-seat `err` and `keep[0..keep_len]` at `slot = new_top`, setting
+     `self.depth = i + 1` and `self.stack_top = slot + 1 + keep_len` (moving
+     only Zig locals across non-allocating steps, or seating `nil` before
+     `synthErrorValue(Error.StackOverflow)` allocates so GC sees no garbage).
 3. Run `closeFrameVars(i, fpc, 0, cursor, true, slot)`.
 4. Once `i` reaches `lo`, caller cleanup (`unwindTo`, `catchProtected`,
    `closeEscaped`, `leaveRunning`) closes `lo`'s own upvalues and region
@@ -842,8 +848,14 @@ Caller specifics (and `startTaskDrain`):
   `DebugHooks.onRaise` fires first on live frames; for `xpcall`, both
   `catchProtected` and `protectedCallSync` (`src/interp.zig:4653–4665`) raise
   limits via the shared `enterErrorLimits` `defer` helper and run `handler` on
-  top of live frames; then `closeUnwound` unwinds frame-by-frame down to `p`
-  (or `entry_depth`).
+  top of live frames (`catchProtected` caps `out` to caller's `self.regCapacity()`);
+  then `closeUnwound` unwinds frame-by-frame down to `p` (or `entry_depth`).
+  Because `closeUnwound` converts `keep` overflow into a handler-like error and
+  never fails with a catchable error, only non-catchable faults (`Interrupted`,
+  `OutOfMemory`, `DebugRewind`, `Exit`, etc.) propagate from `closeUnwound` and
+  do so immediately with the frames still live (`describeFault` names the
+  handler). No early discard or `catchExec`/`catchInCoroutine` retry loops are
+  needed.
 - **Uncaught top-level (`closeUncaught` in `exec`)**: `onRaise` ran in
   `catchExec`; `closeEscaped(0, err, true)` captures pre-unwind
   `uncaught_fault` if `holdsTbc`, then unwinds to `depth = 0`.
@@ -975,7 +987,9 @@ Each commit builds cleanly and passes `just test` plus its focused tests before 
      existing `477cfbd5` normal-close tests stay green (note below).
 3. **`fix(vm): capture uncaught fault traceback lazily before closeUnwound unwinds`**
    - Add VM-owned `uncaught_fault` cache captured in `Vm.closeEscaped(...,
-     capture = true)` only when `catchable(err)` and `holdsTbc(...)` hold; pass
+     capture = true)` using `faultLeafSite(err)` (faulting instruction site
+     for bare runtime faults, `callSiteAt(1)` for `LuaError`) only when
+     `catchable(err)` and `holdsTbc(...)` hold; pass
      `capture = false` from `uncaughtToString`; add `swapUncaughtFault` /
      `restoreUncaughtFault` around `capi.guestFault` and `hostops.settle`;
      clear in `beginTopLevelEpoch`, `abandonRun`, `closeUncaught`, and
@@ -999,8 +1013,9 @@ Each commit builds cleanly and passes `just test` plus its focused tests before 
    - Rewrite `Vm.closeUnwound` to read `fpc` and `closeCursor(i, self.depth)`
      first, drop `[i + 1 .. self.depth)` (`closeUpvaluesFrom`,
      `dropRegionActivationsFromDepth`, rewind `f.pc = fpc`, `f.in_flight = true`,
-     check `slot + 1 + keep.len > self.regCapacity()` before re-seating
-     `err`/`keep` at `new_top`), and run `closeFrameVars`.
+     assert `slot + 1 <= self.tags.len`, drop `keep` and substitute
+     `StackOverflow` when `slot + 1 + keep_len > self.tags.len` before re-seating
+     at `new_top`), and run `closeFrameVars` — never returning a catchable error.
    - *Tests (tier 0, `--trace`, `--jit-native`)*:
      - Shallow and depth-`200` `<close>` recovery across `pcall`, `xpcall`,
        uncaught, coroutine (`resume` & `wrap`), `coroutine.close`, `task`, and
@@ -1011,7 +1026,7 @@ Each commit builds cleanly and passes `just test` plus its focused tests before 
      - Register-heavy callee overflow (`stack_slots`) recovering for outer Lua
        `__close`; 65k-vararg `fi` using the register reserve; `xpcall` handler
        returning a large multret span when a `<close>` frame's `new_top` is
-       near `66,048`; handler overflow inside the `220`/`66,048` slack
+       near `66,048`; handler overflow inside the `220`/`66,047` slack
        replacing `err` for remaining handlers; mid-`close`/`ret_close` overflow
        asserting the **exact invocation count** of every handler (`477cfbd5`'s
        test checks only `n[1]`, which passes on double-close).

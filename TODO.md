@@ -11,30 +11,6 @@ aborts with `.bad_type` instead of promoting the recording to precise mode,
 whereas `new_table` (`src/trace_recorder.zig:2342`) promotes one-shot heads
 directly. Found while writing the doc 89 §7.4 `10a` `tset` test.
 
-## A Lua `__close` never runs after a stack overflow (noted 2026-12-24)
-
-Known issue in v0.2.0 (decided by @kind-weasel); to fix after the release.
-
-`local function deep() return 1 + deep() end
-pcall(function() local o <close> = v deep() end)`, with `v`'s `__close` a
-Lua function: Lua 5.4 runs it, mahina does not, however far out `o` is. The
-same holds uncaught, in a coroutine and out of a host entry, and for an
-`error` raised within a frame of the limit (`max_call_depth`, 200). A native
-`__close` runs. v0.1.4 does the same.
-
-Cause: `Vm.closeUnwound` runs the handlers on top of the frames that failed,
-which stay so that an uncaught error can report its traceback. At the limit
-no handler's frame fits, and each fails with a stack overflow of its own.
-For the same reason a register file with no slot left for the error itself
-(`closeUnwound`, `parkTemp`) closes nothing more.
-
-Wanted: capture the traceback first, then drop the frames above the one
-whose variables are being closed (their upvalues closed, their region
-activations dropped), so a handler runs at its own frame's depth, as Lua's
-does. Check with it: the debugger's stack during a handler, the collector's
-masks for a frame that is no longer below a call, and a replay's keyframes.
-`capi_close_test.zig`'s stack overflow test pins today's behaviour.
-
 ## A host function's `destroy` may call `mh_vm_free` (noted 2026-12-24)
 
 Read in the code, not tried. A `destroy` callback runs from the collector's

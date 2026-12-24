@@ -707,3 +707,34 @@ test "doc 59 §3.6: a VM a fatal error ended is freed with its session's keyfram
     try testing.expect(f.box.block.fatal);
     try testing.expect(f.session.hist.?.keyframes.items.len > 1 and f.session.hist.?.log.len() > 0);
 }
+
+test "doc 86 §9.6 / doc 76 D9: stepping back from inside a post-overflow __close handler" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var relay: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, &Calls.destroy));
+    _ = try f.eval(
+        \\function inner(x) return x * 3 end
+        \\function deep(n) if n > 0 then return 1 + deep(n - 1) end return 1 + deep(0) end
+        \\closer = setmetatable({}, { __close = function(_, e)
+        \\    n = relay(n)
+        \\    last = e
+        \\end })
+        \\function work()
+        \\    local c <close> = closer
+        \\    return deep(195)
+        \\end
+        \\n = 1
+    , "c");
+    try f.breakAt("c", 5);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .{ .back = .{} }, .{ .back = .{} } };
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, work, null, 0, null, 0, &n));
+    try testing.expect(std.mem.endsWith(u8, lastError(f.box), "stack overflow"));
+    try f.script.expectStops(&.{ 2, 5, 4, 2, 2, 5 }, &.{ false, false, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 1), relay.in_live);
+    try testing.expectEqual(@as(usize, 0), relay.elsewhere);
+}

@@ -647,7 +647,575 @@ test "doc 76 D11 / startTaskDrain: uncaught error in task drain clears uncaught_
     try testing.expect(vm.uncaught_fault == null);
 }
 
-test "doc 76 D10 / findings 1-2: 66k returns inside slack and catchProtected cap" {
+test "doc 76 D9/D10: post-overflow __close runs at frame depth across pcall, xpcall, uncaught, coroutine, coroutine.close, and task" {
+    // 1. pcall, xpcall, coroutine.resume, coroutine.wrap, coroutine.close, and hot native deep()
+    try expectProgram(
+        \\local function depth_lines()
+        \\  local tb = debug.traceback("", 1)
+        \\  local n = 0
+        \\  for _ in string.gmatch(tb, "\n") do n = n + 1 end
+        \\  return n
+        \\end
+        \\local function mid_plain(k, f)
+        \\  if k <= 0 then return f() end
+        \\  return mid_plain(k - 1, f)
+        \\end
+        \\local function deep()
+        \\  return 1 + deep()
+        \\end
+        \\local function run_chain(tag, use_xpcall)
+        \\  local log = {}
+        \\  local function inner()
+        \\    local c <close> = setmetatable({}, {
+        \\      __close = function(_, err)
+        \\        log[#log + 1] = "in:" .. depth_lines()
+        \\      end
+        \\    })
+        \\    return mid_plain(185, deep)
+        \\  end
+        \\  local function outer()
+        \\    local c <close> = setmetatable({}, {
+        \\      __close = function(_, err)
+        \\        log[#log + 1] = "out:" .. depth_lines()
+        \\      end
+        \\    })
+        \\    return mid_plain(3, inner)
+        \\  end
+        \\  local ok, res
+        \\  if use_xpcall then
+        \\    ok, res = xpcall(outer, function(e)
+        \\      local xdepth = depth_lines()
+        \\      log[#log + 1] = "xh:" .. (xdepth > 180 and "deep" or "shallow")
+        \\      return e
+        \\    end)
+        \\  else
+        \\    ok, res = pcall(outer)
+        \\  end
+        \\  print(tag, ok, tostring(res):find("stack overflow") ~= nil, table.concat(log, ","))
+        \\end
+        \\run_chain("pcall", false)
+        \\run_chain("xpcall", true)
+        \\
+        \\-- Native-warmed `deep()` overflowing repeatedly inside nested closes.
+        \\for r = 1, 14 do
+        \\  local ran = 0
+        \\  local function outer_traced()
+        \\    local c <close> = setmetatable({}, { __close = function() ran = ran + 1 end })
+        \\    return deep()
+        \\  end
+        \\  local ok = pcall(outer_traced)
+        \\  assert(not ok and ran == 1)
+        \\end
+        \\print("traced_ok")
+        \\
+        \\-- Coroutine resume + wrap.
+        \\local function run_co()
+        \\  local closed = 0
+        \\  local function body()
+        \\    local c <close> = setmetatable({}, { __close = function() closed = closed + 1 end })
+        \\    return mid_plain(190, deep)
+        \\  end
+        \\  local co = coroutine.create(body)
+        \\  local ok, err = coroutine.resume(co)
+        \\  print("coresume", ok, tostring(err):find("stack overflow") ~= nil, closed, coroutine.status(co))
+        \\  closed = 0
+        \\  local w = coroutine.wrap(body)
+        \\  local wok, werr = pcall(w)
+        \\  print("cowrap", wok, tostring(werr):find("stack overflow") ~= nil, closed)
+        \\end
+        \\run_co()
+        \\
+        \\-- coroutine.close at deep yield depth.
+        \\local c_log = {}
+        \\local function ydeep(n)
+        \\  if n <= 0 then return coroutine.yield("paused") end
+        \\  if n == 50 or n == 1 then
+        \\    local c <close> = setmetatable({}, { __close = function() c_log[#c_log + 1] = n .. ":" .. depth_lines() end })
+        \\    return ydeep(n - 1)
+        \\  end
+        \\  return ydeep(n - 1)
+        \\end
+        \\local co2 = coroutine.create(function() return ydeep(180) end)
+        \\local r2, v2 = coroutine.resume(co2)
+        \\assert(r2 and v2 == "paused")
+        \\local cok, cerr = coroutine.close(co2)
+        \\print("coclose", cok, cerr, table.concat(c_log, ","))
+    ,
+        "pcall\tfalse\ttrue\tin:11,out:6\n" ++
+        "xpcall\tfalse\ttrue\txh:deep,in:11,out:6\n" ++
+        "traced_ok\n" ++
+        "coresume\tfalse\ttrue\t1\tdead\n" ++
+        "cowrap\tfalse\ttrue\t1\n" ++
+        "coclose\ttrue\tnil\t1:184,50:135\n",
+    );
+
+    // Uncaught overflow with Lua `<close>` handlers across nested frames.
+    try util.expectProgramFault(
+        \\local function deep() return 1 + deep() end
+        \\local function mid(k, f) if k <= 0 then return f() end return mid(k - 1, f) end
+        \\local a <close> = setmetatable({}, { __close = function() print("outer") end })
+        \\local function middle()
+        \\  local b <close> = setmetatable({}, { __close = function() print("middle") end })
+        \\  return mid(190, deep)
+        \\end
+        \\middle()
+    , "middle\nouter\n", "main:1: stack overflow", .{ .fault_located = true });
+
+    // Async task overflow with Lua `<close>`.
+    const task_setup = struct {
+        fn install(vm: *interp.Vm) !void {
+            const host = struct {
+                fn libCall(ctx: *anyopaque, index: i64, args: []const value.Value) anyerror!value.Value {
+                    const v: *interp.Vm = @ptrCast(@alignCast(ctx));
+                    const lib = try v.taskLib();
+                    var out: [1]value.Value = undefined;
+                    const n = try v.callValue(lib.get(value.Value.int(index)), args, &out);
+                    return if (n >= 1) out[0] else value.Value.nil();
+                }
+                fn pending(ctx: *anyopaque, args: []const value.Value) anyerror!value.Value {
+                    return libCall(ctx, 4, args);
+                }
+                fn settle(ctx: *anyopaque, args: []const value.Value) anyerror!value.Value {
+                    return libCall(ctx, 5, args);
+                }
+            };
+            inline for (.{ .{ "pending", &host.pending }, .{ "settle", &host.settle } }) |nf| {
+                const native = try vm.heap.newNative(nf[1], nf[0]);
+                try vm.globals.set(vm.heap.gpa, try vm.heap.internValue(nf[0]), value.Value.heap(&native.header));
+            }
+        }
+    };
+    try util.expectProgramTuned(
+        \\local p = pending()
+        \\local function deep() return 1 + deep() end
+        \\local closed = false
+        \\local async function tfn()
+        \\  await p
+        \\  local c <close> = setmetatable({}, { __close = function() closed = true end })
+        \\  return deep()
+        \\end
+        \\local t = tfn()
+        \\settle(p, true)
+        \\local ok, err = pcall(function() return await t end)
+        \\print(ok, tostring(err):find("stack overflow") ~= nil, closed)
+    , "false\ttrue\ttrue\n", .{ .setup = &task_setup.install });
+}
+
+test "doc 76 D9/D10: closeUnwound detaches upvalues, clears JIT activations, and handles register-heavy and 65k vararg frames" {
+    const setup = struct {
+        fn install(vm: *interp.Vm) !void {
+            try util.installCollect(vm);
+            const H = struct {
+                fn single(_: *anyopaque, _: []const value.Value) anyerror!value.Value {
+                    return value.Value.int(0);
+                }
+                fn multi(_: *anyopaque, _: []const value.Value, out: []value.Value) anyerror!usize {
+                    const count = @min(@as(usize, 600), out.len);
+                    for (out[0..count], 0..) |*dst, k| dst.* = value.Value.int(@intCast(k + 1));
+                    return count;
+                }
+            };
+            const nat = try vm.heap.newNative(&H.single, "big_native_ret");
+            nat.multi = &H.multi;
+            try vm.globals.set(vm.gpa, try vm.heap.internValue("big_native_ret"), value.Value.heap(&nat.header));
+        }
+    };
+    try util.expectProgramTuned(
+        \\-- Upvalues in dropped frames are closed BEFORE cur_err/keep reuse slots,
+        \\-- and JIT loops inside dropped frames leave no stale region activations.
+        \\local getters = {}
+        \\local function deep() return 1 + deep() end
+        \\local function with_upval(k, f)
+        \\  local s = 0
+        \\  for j = 1, 20 do s = s + j end
+        \\  local captured = "v:" .. k .. ":" .. s
+        \\  getters[#getters + 1] = function() return captured end
+        \\  if k <= 0 then
+        \\    local c <close> = setmetatable({}, { __close = function()
+        \\      collect()
+        \\      captured = captured .. ":closed"
+        \\    end })
+        \\    return f()
+        \\  end
+        \\  local inner_val = "i:" .. k
+        \\  getters[#getters + 1] = function() return inner_val end
+        \\  if k == 2 then
+        \\    local c2 <close> = setmetatable({}, { __close = function(_, err)
+        \\      inner_val = inner_val .. ":c2"
+        \\    end })
+        \\    return with_upval(k - 1, f)
+        \\  end
+        \\  return with_upval(k - 1, f)
+        \\end
+        \\local ok, res = xpcall(function() return with_upval(4, deep) end, function(e) return "kept1", "kept2" end)
+        \\collect()
+        \\assert(not ok)
+        \\local vals = {}
+        \\for i = 1, #getters do vals[i] = getters[i]() end
+        \\print(table.concat(vals, "|"))
+        \\
+        \\-- Register-heavy callee overflowing 65,536 slots still runs outer Lua __close.
+        \\local args = {}
+        \\for i = 1, 200 do args[i] = "r" .. i end
+        \\local heavy_src = "return function(f, k) "
+        \\for i = 1, 200 do heavy_src = heavy_src .. "local v" .. i .. " = " .. i .. " " end
+        \\heavy_src = heavy_src .. "if k > 0 then return f(f, k - 1) end return v1 + v200 end"
+        \\local heavy = load(heavy_src)()
+        \\local h_closed = false
+        \\local hok, herr = pcall(function()
+        \\  local hc <close> = setmetatable({}, { __close = function()
+        \\    local function sub() return 42 end
+        \\    h_closed = (sub() == 42)
+        \\  end })
+        \\  return heavy(heavy, 400)
+        \\end)
+        \\print("heavy", hok, tostring(herr):find("stack overflow") ~= nil, h_closed)
+        \\
+        \\-- 65k-vararg frame with Lua `<close>` uses the 512-slot error register reserve.
+        \\local function mkargs(n)
+        \\  local t = {}
+        \\  for i = 1, n do t[i] = i end
+        \\  return t
+        \\end
+        \\local va_n = 65450
+        \\local va = mkargs(va_n)
+        \\local va_closed = false
+        \\local function fi(...)
+        \\  local first = ...
+        \\  local fc <close> = setmetatable({}, { __close = function(_, err)
+        \\    assert(first == 1)
+        \\    va_closed = true
+        \\  end })
+        \\  return deep()
+        \\end
+        \\local vok, verr = xpcall(function() return fi(table.unpack(va, 1, va_n)) end, function(e) return "xp_ok" end)
+        \\print("va65k", vok, verr, va_closed)
+        \\
+        \\-- Lua handler returning >512 values above 65,536 overflows inside the handler slack.
+        \\local big = mkargs(600)
+        \\local lok, lres, lerr = pcall(function()
+        \\  return xpcall(function() return fi(table.unpack(va, 1, va_n)) end, function() return table.unpack(big, 1, 600) end)
+        \\end)
+        \\print("lua_oversize", lok, lres, lerr)
+        \\
+        \\-- Native xpcall handler returning 600 values drops `keep`, turns overflow
+        \\-- into the error value, and runs BOTH `fi`'s and `outer`'s `<close>`.
+        \\local outer_err = "none"
+        \\local function outer_with_close()
+        \\  local oc <close> = setmetatable({}, { __close = function(_, e)
+        \\    outer_err = tostring(e):find("stack overflow") ~= nil and "so" or tostring(e)
+        \\  end })
+        \\  return fi(table.unpack(va, 1, va_n))
+        \\end
+        \\va_closed = false
+        \\local xok, xerr = xpcall(outer_with_close, big_native_ret)
+        \\print("oversize", xok, tostring(xerr):find("stack overflow") ~= nil, va_closed, outer_err)
+    ,
+        "v:4:210|i:4|v:3:210|i:3|v:2:210|i:2:c2|v:1:210|i:1|v:0:210:closed\n" ++
+        "heavy\tfalse\ttrue\ttrue\n" ++
+        "va65k\tfalse\txp_ok\ttrue\n" ++
+        "lua_oversize\ttrue\tfalse\terror in error handling\n" ++
+        "oversize\tfalse\ttrue\ttrue\tso\n",
+        .{ .setup = &setup.install },
+    );
+}
+
+test "doc 76 D9 / F5: handler overflow in slack, mid-close/ret_close single-fire count, and collect() at multret call site" {
+    try util.expectProgramTuned(
+        \\local function deep() return 1 + deep() end
+        \\
+        \\-- 1. Handler overflow inside the 220 slack replaces `err` for outer handlers.
+        \\local seen = {}
+        \\local function push_handler(n)
+        \\  if n <= 0 then return 1 end
+        \\  return 1 + push_handler(n - 1)
+        \\end
+        \\local ok1, err1 = pcall(function()
+        \\  local outer <close> = setmetatable({}, { __close = function(_, e)
+        \\    seen[#seen + 1] = "outer:" .. (tostring(e):find("stack overflow") ~= nil and "so" or tostring(e))
+        \\  end })
+        \\  local mid <close> = setmetatable({}, { __close = function()
+        \\    seen[#seen + 1] = "mid"
+        \\    return push_handler(225)
+        \\  end })
+        \\  error("boom", 0)
+        \\end)
+        \\print("hslack", ok1, tostring(err1):find("stack overflow") ~= nil, table.concat(seen, ","))
+        \\
+        \\-- 2. Mid-`close` and mid-`ret_close` overflow: every handler fires ONCE (never twice).
+        \\local counts = { a = 0, b = 0, ra = 0, rb = 0 }
+        \\local function mid_close()
+        \\  do
+        \\    local a <close> = setmetatable({}, { __close = function() counts.a = counts.a + 1 end })
+        \\    local b <close> = setmetatable({}, { __close = function()
+        \\      counts.b = counts.b + 1
+        \\      return deep()
+        \\    end })
+        \\  end
+        \\end
+        \\local function pair() return 10, 20 end
+        \\local function mid_ret_close()
+        \\  local ra <close> = setmetatable({}, { __close = function() counts.ra = counts.ra + 1 end })
+        \\  local rb <close> = setmetatable({}, { __close = function()
+        \\    counts.rb = counts.rb + 1
+        \\    return deep()
+        \\  end })
+        \\  return pair()
+        \\end
+        \\local ok_c = pcall(mid_close)
+        \\local ok_rc = pcall(mid_ret_close)
+        \\print("counts", ok_c, ok_rc, counts.a, counts.b, counts.ra, counts.rb)
+        \\
+        \\-- 3. `collect()` inside post-overflow __close at a `foo(1, deep())` multret call site:
+        \\-- `a` is an uncaptured local `<close>` before `c`; if `f.pc` wasn't rewound from `foo(...)`
+        \\-- (`call_pc + 1` with `multret_top == 0`), `collect()` inside `c`'s `__close` scrubs `a`.
+        \\local function foo(x, ...) return x, ... end
+        \\local function multret_site()
+        \\  local cap = { tag = "alive" }
+        \\  local a <close> = setmetatable({ name = "kept_a" }, {
+        \\    __close = function(self) print("a_local", self.name) end
+        \\  })
+        \\  local c_obj = setmetatable({ cap = cap }, {
+        \\    __close = function(self)
+        \\      collect()
+        \\      print("upval", self.cap.tag, cap.tag)
+        \\    end
+        \\  })
+        \\  local c <close> = c_obj
+        \\  return foo(1, deep())
+        \\end
+        \\local ok_m, err_m = pcall(multret_site)
+        \\print("msite", ok_m, tostring(err_m):find("stack overflow") ~= nil)
+    ,
+        "hslack\tfalse\ttrue\tmid,outer:so\n" ++
+        "counts\tfalse\tfalse\t1\t1\t1\t1\n" ++
+        "upval\talive\talive\n" ++
+        "a_local\tkept_a\n" ++
+        "msite\tfalse\ttrue\n",
+        .{ .setup = &util.installCollect },
+    );
+}
+
+test "doc 76 D9/D10: non-catchable error out of closeUnwound keeps __close frames live for describeFault" {
+    const gpa = testing.allocator;
+    const poison = struct {
+        fn call(ctx: *anyopaque, _: []const value.Value) anyerror!value.Value {
+            const v: *interp.Vm = @ptrCast(@alignCast(ctx));
+            v.heap.requestInterrupt();
+            return value.Value.nil();
+        }
+    }.call;
+
+    const cases = [_]struct { label: []const u8, src: [:0]const u8 }{
+        .{
+            .label = "pcall",
+            .src =
+            \\local function spin_handler() poison() while true do end end
+            \\local function inner()
+            \\  local c <close> = setmetatable({}, { __close = spin_handler })
+            \\  error("boom", 0)
+            \\end
+            \\pcall(inner)
+            ,
+        },
+        .{
+            .label = "xpcall",
+            .src =
+            \\local function spin_handler() poison() while true do end end
+            \\local function inner()
+            \\  local c <close> = setmetatable({}, { __close = spin_handler })
+            \\  error("boom", 0)
+            \\end
+            \\xpcall(inner, function(e) return e end)
+            ,
+        },
+        .{
+            .label = "protectedCallSync_callable",
+            .src =
+            \\local function spin_handler() poison() while true do end end
+            \\local function inner()
+            \\  local c <close> = setmetatable({}, { __close = spin_handler })
+            \\  error("boom", 0)
+            \\end
+            \\local callable = setmetatable({}, { __call = function() return inner() end })
+            \\pcall(callable)
+            ,
+        },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case={s}\n", .{c.label});
+        var vm = try interp.Vm.init(gpa);
+        defer vm.deinit();
+        const native = try vm.heap.newNative(&poison, "poison");
+        try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("poison"), value.Value.heap(&native.header));
+        var chunk = try compileChunk(&vm, c.src);
+        defer chunk.deinit();
+
+        const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+        try testing.expectEqual(interp.Error.Interrupted, err);
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const fault = try vm.describeFault(err, arena.allocator());
+        try testing.expect(fault.frames.len >= 3);
+        try testing.expectEqualStrings("spin_handler", fault.frames[0].name);
+        var saw_inner = false;
+        for (fault.frames) |fr| {
+            if (std.mem.eql(u8, fr.name, "inner")) saw_inner = true;
+        }
+        try testing.expect(saw_inner);
+    }
+
+    // Coroutine path (`catchInCoroutine`): an interrupt inside `__close` under
+    // `pcall` inside a coroutine cannot be caught inside the coroutine or by
+    // an outer `pcall(coroutine.resume, ...)`, and leaves the resumer's stack
+    // live for `describeFault`.
+    {
+        var vm = try interp.Vm.init(gpa);
+        defer vm.deinit();
+        const native = try vm.heap.newNative(&poison, "poison");
+        try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("poison"), value.Value.heap(&native.header));
+        var chunk = try compileChunk(&vm,
+            \\local function spin_handler() poison() while true do end end
+            \\local function inner()
+            \\  local c <close> = setmetatable({}, { __close = spin_handler })
+            \\  error("boom", 0)
+            \\end
+            \\local function run_co()
+            \\  pcall(function() pcall(inner) end)
+            \\end
+            \\local co = coroutine.create(run_co)
+            \\pcall(coroutine.resume, co)
+        );
+        defer chunk.deinit();
+
+        const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+        try testing.expectEqual(interp.Error.Interrupted, err);
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const fault = try vm.describeFault(err, arena.allocator());
+        try testing.expect(fault.frames.len >= 1);
+        try testing.expect(fault.frames[fault.frames.len - 1].main_chunk);
+    }
+
+    // OOM inside `__close` under `pcall` and `protectedCallSync`: `faultSummary`
+    // must locate the OOM at `eat_handler` (line 1), NOT at the `pcall` caller.
+    const oom_cases = [_]struct { label: []const u8, src: [:0]const u8 }{
+        .{
+            .label = "oom_pcall",
+            .src =
+            \\local function eat_handler() starve() local t = {} while true do t = { t } end end
+            \\local function inner()
+            \\  local c <close> = setmetatable({}, { __close = eat_handler })
+            \\  error("boom", 0)
+            \\end
+            \\pcall(inner)
+            ,
+        },
+        .{
+            .label = "oom_protectedCallSync",
+            .src =
+            \\local function eat_handler() starve() local t = {} while true do t = { t } end end
+            \\local function inner()
+            \\  local c <close> = setmetatable({}, { __close = eat_handler })
+            \\  error("boom", 0)
+            \\end
+            \\local callable = setmetatable({}, { __call = function() return inner() end })
+            \\pcall(callable)
+            ,
+        },
+    };
+    for (oom_cases) |c| {
+        errdefer std.debug.print("oom case={s}\n", .{c.label});
+        var fa = std.testing.FailingAllocator.init(gpa, .{});
+        const starve = struct {
+            fn call(ctx: *anyopaque, _: []const value.Value) anyerror!value.Value {
+                const v: *interp.Vm = @ptrCast(@alignCast(ctx));
+                const ptr = v.globals.get(v.heap.internValue("__fa_ptr") catch unreachable);
+                const f: *std.testing.FailingAllocator = @ptrFromInt(@as(usize, @intCast(ptr.asInt())));
+                f.fail_index = f.alloc_index;
+                return value.Value.nil();
+            }
+        }.call;
+        var vm = try interp.Vm.init(fa.allocator());
+        defer vm.deinit();
+        try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("__fa_ptr"), value.Value.int(@intCast(@intFromPtr(&fa))));
+        const native = try vm.heap.newNative(&starve, "starve");
+        try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("starve"), value.Value.heap(&native.header));
+        var chunk = try compileChunk(&vm, c.src);
+        defer chunk.deinit();
+
+        const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+        try testing.expectEqual(interp.Error.OutOfMemory, err);
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const fault = try vm.describeFault(err, arena.allocator());
+        try testing.expect(fault.frames.len >= 3);
+        try testing.expectEqualStrings("eat_handler", fault.frames[0].name);
+        try testing.expectEqual(@as(u32, 1), fault.line);
+    }
+
+    // Inside a coroutine, a native xpcall handler returning > 512 values above a
+    // 65k frame drops `keep`, turns overflow into the error value, and runs both
+    // inner and outer `<close>` handlers without escaping `xpcall`.
+    {
+        const setup = struct {
+            fn install(v: *interp.Vm) !void {
+                const H = struct {
+                    fn single(_: *anyopaque, _: []const value.Value) anyerror!value.Value {
+                        return value.Value.int(0);
+                    }
+                    fn multi(_: *anyopaque, _: []const value.Value, out: []value.Value) anyerror!usize {
+                        const count = @min(@as(usize, 600), out.len);
+                        for (out[0..count], 0..) |*dst, k| dst.* = value.Value.int(@intCast(k + 1));
+                        return count;
+                    }
+                };
+                const nat = try v.heap.newNative(&H.single, "big_native_ret");
+                nat.multi = &H.multi;
+                try v.globals.set(v.gpa, try v.heap.internValue("big_native_ret"), value.Value.heap(&nat.header));
+            }
+        };
+        try util.expectProgramTuned(
+            \\local function deep() return 1 + deep() end
+            \\local function mkargs(n)
+            \\  local t = {}
+            \\  for i = 1, n do t[i] = i end
+            \\  return t
+            \\end
+            \\local va_n = 65450
+            \\local va = mkargs(va_n)
+            \\local co = coroutine.create(function()
+            \\  local log = {}
+            \\  local function fi(...)
+            \\    local fc <close> = setmetatable({}, { __close = function(_, e)
+            \\      log[#log + 1] = "fi:" .. (tostring(e):find("stack overflow") ~= nil and "so" or tostring(e))
+            \\    end })
+            \\    return deep()
+            \\  end
+            \\  local function outer()
+            \\    local oc <close> = setmetatable({}, { __close = function(_, e)
+            \\      log[#log + 1] = "oc:" .. (tostring(e):find("stack overflow") ~= nil and "so" or tostring(e))
+            \\    end })
+            \\    return fi(table.unpack(va, 1, va_n))
+            \\  end
+            \\  local xok, xerr = xpcall(outer, big_native_ret)
+            \\  return xok, tostring(xerr):find("stack overflow") ~= nil, table.concat(log, ",")
+            \\end)
+            \\local cok, xok, is_so, log_s = coroutine.resume(co)
+            \\print("co_oversize", cok, xok, is_so, log_s)
+        ,
+            "co_oversize\ttrue\tfalse\ttrue\tfi:so,oc:so\n",
+            .{ .setup = &setup.install },
+        );
+    }
+}
+
+test "doc 76 §6.5 findings 1-4: 66k returns, catchProtected cap, inner slack close edge (ip=529..533), and closeEscaped bare-fault site" {
+    // Findings 1 & 2: normal caller caps xpcall handler results via regCapacity();
+    // inside error slack, opRet and opRetCloseSlow return >= 65536 values cleanly.
     try expectProgram(
         \\local t = {}
         \\for i = 1, 66048 do t[i] = i end
@@ -674,27 +1242,66 @@ test "doc 76 D10 / findings 1-2: 66k returns inside slack and catchProtected cap
         "diff\t36\t33\n" ++
         "66k\tfalse\tdone\t65540\t65540\t65540\t65540\t65541\tfalse\t65540\n",
     );
-}
-test "doc 76 D11 / finding 4: bare runtime fault escaping past <close> records faulting instruction site" {
-    const src =
-        \\local function f()
-        \\  local c <close> = setmetatable({}, { __close = function() end })
-        \\  return nil + 1
+
+    // Finding 3: inner_bare_verify2 edge ip = 529..533 inside error slack.
+    // Every `ip` must complete `pcall(outer)` cleanly and run both `o2` and `o1` in order.
+    try expectProgram(
+        \\local t = {}
+        \\for i = 1, 66048 do t[i] = i end
+        \\local obj = setmetatable({}, { __close = function() end })
+        \\local function run_ip(outer_pad, inner_pad)
+        \\  local log = {}
+        \\  local function inner(...)
+        \\    local c <close> = obj
+        \\    return nil + 1
+        \\  end
+        \\  local function outer(...)
+        \\    local o1 <close> = setmetatable({}, { __close = function() log[#log + 1] = "o1" end })
+        \\    local o2 <close> = setmetatable({}, { __close = function()
+        \\      log[#log + 1] = "o2"
+        \\      inner(table.unpack(t, 1, inner_pad))
+        \\    end })
+        \\    error("outer_err", 0)
+        \\  end
+        \\  local ok, err = pcall(outer, table.unpack(t, 1, outer_pad))
+        \\  return ok, tostring(err), table.concat(log, ",")
         \\end
-        \\f()
-    ;
-    var vm = try interp.Vm.init(testing.allocator);
-    defer vm.deinit();
-    var chunk = try compileChunk(&vm, src);
-    defer chunk.deinit();
-    const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
-    try testing.expectEqual(interp.Error.LuaError, err);
-    try testing.expect(vm.uncaught_fault != null);
-    try testing.expectEqual(@as(u32, 3), vm.uncaught_fault.?.line);
-    try testing.expect(vm.uncaught_fault.?.start > 0 and vm.uncaught_fault.?.end > vm.uncaught_fault.?.start);
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const fault = try vm.describeFault(err, arena.allocator());
-    try testing.expectEqual(@as(u32, 3), fault.line);
-    try testing.expectEqual(@as(u32, 3), fault.frames[0].line);
+        \\for ip = 529, 533 do
+        \\  local ok_in, err_in, log_s = run_ip(65483, ip)
+        \\  local kind = err_in:find("stack overflow") ~= nil and "so" or "arith"
+        \\  print(ip, ok_in, kind, log_s)
+        \\end
+    ,
+        "529\tfalse\tarith\to2,o1\n" ++
+        "530\tfalse\tso\to2,o1\n" ++
+        "531\tfalse\tso\to2,o1\n" ++
+        "532\tfalse\tso\to2,o1\n" ++
+        "533\tfalse\tso\to2,o1\n",
+    );
+
+    // Finding 4: bare runtime fault escaping past `<close>` records the faulting instruction site,
+    // not the caller site (`callSiteAt(1)`).
+    {
+        const src =
+            \\local function f()
+            \\  local c <close> = setmetatable({}, { __close = function() end })
+            \\  return nil + 1
+            \\end
+            \\f()
+        ;
+        var vm = try interp.Vm.init(testing.allocator);
+        defer vm.deinit();
+        var chunk = try compileChunk(&vm, src);
+        defer chunk.deinit();
+        const err: interp.Error = if (vm.run(chunk.proto)) |_| return error.TestUnexpectedResult else |e| e;
+        try testing.expectEqual(interp.Error.LuaError, err);
+        try testing.expect(vm.uncaught_fault != null);
+        try testing.expectEqual(@as(u32, 3), vm.uncaught_fault.?.line);
+        try testing.expect(vm.uncaught_fault.?.start > 0 and vm.uncaught_fault.?.end > vm.uncaught_fault.?.start);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const fault = try vm.describeFault(err, arena.allocator());
+        try testing.expectEqual(@as(u32, 3), fault.line);
+        try testing.expectEqual(@as(u32, 3), fault.frames[0].line);
+    }
 }

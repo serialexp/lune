@@ -410,3 +410,26 @@ test "doc 86 P2: a stop on the resumer's stack evaluates there, and steps from t
     try testing.expectEqual(@as(u32, 3), seen[1].line);
     try testing.expectEqual(Reason.ended, seen[2].reason);
 }
+
+test "doc 86 P2 / doc 76 D9: stack overflow with __close stops once and runs handlers at their own depth" {
+    _ = try expectErrorStops(
+        \\local function deep() return 1 + deep() end
+        \\local ran = 0
+        \\local ok, err = pcall(function()
+        \\  local a <close> = setmetatable({}, { __close = function() ran = ran + 1 end })
+        \\  local b <close> = setmetatable({}, { __close = function() ran = ran + 1 end })
+        \\  return deep()
+        \\end)
+        \\assert(not ok and ran == 2)
+    , both, &.{
+        .{ .line = 1, .caught = true, .text = "stack overflow" },
+    });
+    const ended = try expectErrorStops(
+        \\local function deep() return 1 + deep() end
+        \\local a <close> = setmetatable({}, { __close = function() local x = 1 + 1 end })
+        \\return deep()
+    , .{}, &.{
+        .{ .line = 1, .caught = false, .text = "stack overflow" },
+    });
+    try testing.expectEqual(@as(?interp.Error, error.LuaError), ended);
+}

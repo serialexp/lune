@@ -4674,27 +4674,71 @@ pub const Vm = struct {
     /// past a call (`coroutine.close`). Returns the error a `__close` raised
     /// last, or null if none did.
     fn closeUnwound(self: *Vm, lo: u32, err: Value, keep: []Value, at_fault: bool) Error!?Value {
-        const top = self.depth;
-        if (!holdsTbc(self.frames[lo..top])) return null;
+        const orig_top = self.depth;
+        if (!holdsTbc(self.frames[lo..orig_top])) return null;
         const err_limits = self.enterErrorLimits();
         defer err_limits.restore(self);
-        const slot = self.stack_top;
-        if (slot + 1 + keep.len > self.regCapacity()) return Error.StackOverflow;
-        self.regSet(slot, err);
-        for (keep, 0..) |v, k| self.regSet(slot + 1 + k, v);
-        self.stack_top = slot + 1 + keep.len;
         var raised = false;
-        var i = top;
+        var has_slot = false;
+        var prev_slot: usize = 0;
+        var keep_len = keep.len;
+        var i = orig_top;
         while (i > lo) {
             i -= 1;
-            const f = &self.frames[i];
-            if (f.closure.proto.tbc_vars.len == 0) continue;
-            const fpc: usize = if ((at_fault and i == top - 1) or f.in_flight) f.pc else f.pc -| 1;
-            if (try self.closeFrameVars(i, fpc, 0, self.closeCursor(i, top), true, slot)) raised = true;
+            const proto = self.frames[i].closure.proto;
+            if (proto.tbc_vars.len == 0) continue;
+            const fpc: usize = if ((at_fault and i == orig_top - 1) or self.frames[i].in_flight)
+                self.frames[i].pc
+            else
+                self.frames[i].pc -| 1;
+            const cursor = self.closeCursor(i, self.depth);
+            const slot = self.frames[i].base + proto.num_registers;
+            std.debug.assert(slot + 1 <= self.tags.len);
+            // Close open upvalues above `slot` before seating `err`/`keep` there.
+            self.closeUpvaluesFrom(slot);
+            self.dropRegionActivationsFromDepth(i + 1);
+            var overflowed_keep = false;
+            if (slot + 1 + keep_len > self.tags.len) {
+                // `keep` pushes past `total_stack_slots`: drop `keep` and turn
+                // the stack overflow into the current error, leaving `slot + 1`
+                // inside `tags.len` so this frame's `<close>` and lower ones still run.
+                keep_len = 0;
+                raised = true;
+                overflowed_keep = true;
+            }
+            if (!has_slot) {
+                if (!overflowed_keep) {
+                    self.regSet(slot, err);
+                    for (keep[0..keep_len], 0..) |v, k| self.regSet(slot + 1 + k, v);
+                } else {
+                    self.regSet(slot, Value.nil());
+                }
+                has_slot = true;
+            } else {
+                std.debug.assert(slot <= prev_slot);
+                if (!overflowed_keep) {
+                    for (0..1 + keep_len) |k| self.regSet(slot + k, self.regGet(prev_slot + k));
+                } else {
+                    self.regSet(slot, Value.nil());
+                }
+            }
+            prev_slot = slot;
+            self.depth = i + 1;
+            self.stack_top = slot + 1 + keep_len;
+            self.frames[i].pc = fpc;
+            self.frames[i].in_flight = true;
+            if (overflowed_keep) {
+                // Synthesize after rewinding depth/pc so the overflow is
+                // attributed to frame `i` like a `callClose` overflow.
+                self.regSet(slot, try self.synthErrorValue(Error.StackOverflow));
+            }
+            if (try self.closeFrameVars(i, fpc, 0, cursor, true, slot)) raised = true;
         }
-        for (keep, 0..) |*v, k| v.* = self.regGet(slot + 1 + k);
-        self.stack_top = slot;
-        return if (raised) self.regGet(slot) else null;
+        if (!has_slot) return null;
+        for (keep[0..keep_len], 0..) |*v, k| v.* = self.regGet(prev_slot + 1 + k);
+        const ret: ?Value = if (raised) self.regGet(prev_slot) else null;
+        self.stack_top = prev_slot;
+        return ret;
     }
 
     /// Doc 68 P2: the close cursor of frame `fi` (of `top` frames) when it
@@ -4777,12 +4821,10 @@ pub const Vm = struct {
                 };
             } else if (results.len > 0) results[0] = errval;
             // Doc 76 §6.3: the faulting frames' `__close`s get the error the
-            // call returns, and an error one raises replaces it.
+            // call returns, and an error one raises replaces it. Non-catchable
+            // faults propagate at once with the frames still live.
             const kept = results[0..@min(n, results.len)];
-            if (try self.closeUnwound(entry_depth, if (kept.len > 0) kept[0] else errval, kept, true)) |e2| {
-                n = 1;
-                if (results.len > 0) results[0] = e2;
-            }
+            const closed = try self.closeUnwound(entry_depth, if (kept.len > 0) kept[0] else errval, kept, true);
             // Discard the faulting (and handler) frames, closing their open
             // upvalues first so an escaped closure keeps its value once
             // `stack_top` drops below their slots.
@@ -4792,6 +4834,10 @@ pub const Vm = struct {
             self.stack_top = entry_top;
             if (entry_depth > 0) self.frames[entry_depth - 1].in_flight = entry_in_flight;
             self.retireFinalCut(); // doc 21: the unwind reuses the stack
+            if (closed) |e2| {
+                n = 1;
+                if (results.len > 0) results[0] = e2;
+            }
             return @min(out.len, 1 + n);
         };
         std.debug.assert(self.pending_error == null);
@@ -5364,11 +5410,12 @@ pub const Vm = struct {
         }
     }
 
-    /// Doc 76 §6.2: an error that leaves the main stack closes its pending
+    /// Doc 76 §6.2/§6.5: an error that leaves the main stack closes its pending
     /// to-be-closed variables, top frame first, as the `pcall` `lua.c` runs a
-    /// chunk under does. `closeEscaped` captures the pre-unwind traceback and
-    /// leaf site in `uncaught_fault` so the host still reports where the
-    /// error happened even if a `__close` replaces the error value.
+    /// chunk under does. Before `closeUnwound` unwinds frames above each
+    /// handler, `closeEscaped` captures the pre-unwind traceback and leaf site
+    /// in `uncaught_fault` so the host still reports where the original error
+    /// happened even if a `__close` replaces the error value.
     fn closeUncaught(self: *Vm, err: Error) Error {
         if (self.current != null) return err;
         self.clearUncaughtFault();
@@ -5585,7 +5632,8 @@ pub const Vm = struct {
         // Doc 86 §5.4: an error stop, before anything unwinds.
         if (self.debug) |d| d.onRaise(self, e, null);
         if (self.current != entry_ctx) return self.catchInCoroutine(e, entry_ctx, stop_depth);
-        if (!try self.catchProtected(e, stop_depth)) return e;
+        if (try self.catchProtected(e, stop_depth)) return;
+        return e;
     }
 
     /// Doc 68 §5/§7.1: catch error `e`, unwinding out of a dispatch bounded
@@ -5660,11 +5708,9 @@ pub const Vm = struct {
             };
         } else out[0] = errval;
         // Doc 76 §6.3: the discarded frames' `__close`s get the error the
-        // call returns, and an error one raises replaces it.
-        if (try self.closeUnwound(p, out[0], out[0..n], true)) |e2| {
-            out[0] = e2;
-            n = 1;
-        }
+        // call returns, and an error one raises replaces it. Non-catchable
+        // faults propagate at once with the frames still live.
+        const closed = try self.closeUnwound(p, out[0], out[0..n], true);
         // Discard the protected frame and the frames above it. Each sits
         // at or above the end of its window, so that is where their open
         // upvalues start; the parent (suspended at its `.call`) survives.
@@ -5678,6 +5724,10 @@ pub const Vm = struct {
         // partial iteration.
         self.trace.abortRaised();
         self.trace.clearPendingExitAnchor();
+        if (closed) |e2| {
+            out[0] = e2;
+            n = 1;
+        }
         self.regSet(dst - 1, Value.boolean(false));
         if (want == bytecode.all_results) {
             self.scatterScratch(dst, dst + n);
@@ -5836,12 +5886,11 @@ pub const Vm = struct {
     /// `err` again in the resumer. Returns and fails as `catchExec` does.
     noinline fn catchInCoroutine(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!void {
         @branchHint(.cold);
-        const caught = self.catchProtected(e, 1) catch |e2| {
-            // An `xpcall` handler's own fault that nothing may catch.
+        if (self.catchProtected(e, 1) catch |e2| {
+            // An `xpcall` handler's or `__close`'s non-catchable fault.
             self.leaveUntil(entry_ctx);
             return e2;
-        };
-        if (caught) return;
+        }) return;
         if (!catchable(e)) {
             self.leaveUntil(entry_ctx);
             return e;
