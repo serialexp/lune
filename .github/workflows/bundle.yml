@@ -313,6 +313,11 @@ jobs:
             echo "- lune commit: \`$(cat "$name/LUNE_COMMIT")\`"
             echo "- zig: \`$(cat "$name/ZIG_VERSION")\`"
             echo
+            # What changed, written by hand for the version.
+            if [ -f "docs/releases/$GITHUB_REF_NAME.md" ]; then
+              cat "docs/releases/$GITHUB_REF_NAME.md"
+              echo
+            fi
             echo "## CLI"
             echo
             echo "\`mahina-${GITHUB_REF_NAME}-<platform>\`: one \`mahina\` binary per platform with the trace visualiser built in."
