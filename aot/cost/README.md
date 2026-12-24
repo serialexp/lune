@@ -1064,3 +1064,43 @@ Replay streams 6,144 records with at most 128 × 24 pairs retained (0.64 s,
 29,360 KiB). Two reports matched SHA-256
 `72c8d0271135761e84e71d29dba08fdeab0a7610431296c8a421fc1d9cf88f23`.
 The spacing report reproduced byte for byte.
+
+## Eighteen-slot distance v1
+
+`just cost-distance <new-file.json>` replays `../codec-trial-runs/isolated-distance-v1`.
+Summary SHA-256 `13ef7ae602697cab9ae3721018917778607a0fcca3b27ddf4ff89718ecb305bf`.
+Freeze [distance.py](distance.py) and acquisition dependencies. Running
+`python3 -B aot/cost/distance.py <fresh-directory>` previews the reservation;
+execution requires approval. CPUs 3/15 released after 250.543 s. Clock controls
+had no rejections; sibling activity excluded one pair each in contexts 23 and
+123. Retained 3,070/3,072 pairs.
+
+NOP MAMAA, nine alternating add/multiply pairs, 118 bytes and 26 instructions
+per trip. For each M→A edge, compare slot distance 9 against 7 and 11 by
+moving only the producer or only the consumer. Also translate the edge alone,
+translate the entire prior layout, or shift the suffix starting at or after
+the consumer. Four offsets × both address assignments × 16 contrasts.
+The inherited 29-cycle prediction is unchanged, not refit to the longer loop.
+
+**All 128 contexts tied under the existing paired ±3% rule.** Ranges below
+are observed arm medians in core cycles/trip across all copies of each layout,
+not confidence intervals. Distance 11 is the shared endpoint of each edge's
+two sweeps. Distances 7 and 11 were each paired with 9, not with one another.
+
+| Edge and fixed slot | Distance 7 | Distance 9 | Distance 11 |
+|---|---:|---:|---:|
+| First M at 1 | 29.880–29.921 | 29.072–29.095 | 29.094–29.125 |
+| First A at 12 | 29.746–29.786 | 29.200–29.235 | 29.094–29.125 |
+| Second M at 3 | 29.090–29.113 | 29.172–29.269 | 29.130–29.225 |
+| Second A at 14 | 30.012–30.027 | 29.129–29.137 | 29.130–29.225 |
+
+Translating the entire chain by two slots kept both prior shapes below 29.27.
+The second-edge distance-seven layouts `1,2,3,10,16` and `1,2,7,14,16` are
+not directly paired. Compare these next with the intermediate `1,2,5,12,16`
+and one-slot-variable controls. Translation changes both neighbouring gaps;
+the data do not identify a scheduling threshold or validate a ranking rule.
+
+Replay streams 6,144 records with at most 128 × 24 pairs retained (0.19 s,
+29,356 KiB). Two reports matched SHA-256
+`3b5b59cd93f1c5bbe677168eb80662e02ec6fa98675930cb15bca2f2c27e270a`.
+The endpoint report reproduced byte for byte.

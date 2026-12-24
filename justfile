@@ -276,3 +276,7 @@ cost-spacing output root="../codec-trial-runs/isolated-spacing-v1":
 # Reverse both arms for direct MAMAA endpoint and penultimate-slot moves.
 cost-endpoints output root="../codec-trial-runs/isolated-endpoints-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py --endpoints {{quote(root)}} {{quote(output)}}
+
+# Translate the chain and sweep both multiply-to-add distances in 18 slots.
+cost-distance output root="../codec-trial-runs/isolated-distance-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py --distance {{quote(root)}} {{quote(output)}}

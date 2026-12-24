@@ -148,11 +148,15 @@ put each layout in both arms. The two fast layouts tied directly (29.10 vs
 only the `(1,2,3)` prefix of four tested; moving the final add 14→12 at
 penultimate 10 helped none. Reversing arms preserved all decisions.
 
-**Unresolved.** The two fast layouts are the only legal MAMAA embeddings
-with a multiply→add distance of nine slots in this 16-op alternating stream.
-That confounds distance with placement. Extend to 18 slots, translate the
-same distance away from either boundary, and compare distances 7/9/11 for
-both multiply→add edges within that new stream. No issue timing inferred.
+**Nine is not uniquely fast.** Only the two fast 16-op MAMAA layouts can
+place a multiply nine slots before its dependent add. In the [18-op sweep](README.md#eighteen-slot-distance-v1),
+both nine and eleven gave ~29.06–29.27 cycles/trip, including translated
+nine-slot layouts. Seven on the second edge gave 29.09–29.11 for
+`1,2,3,10,16` but 30.01–30.03 for `1,2,7,14,16`. These two were each
+compared with different nine-slot controls, not directly. All 128 paired
+decisions tied at ±3%. Next pair those seven-slot layouts directly and
+translate through `1,2,5,12,16` with fixed-neighbour controls. No general
+latency threshold or issue timing inferred.
 
 ## Mixed recurrences
 
@@ -221,7 +225,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
   `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
   `just cost-consumers`, `just cost-depth`, `just cost-vector-depth`,
   `just cost-composition`, `just cost-slots`, `just cost-interior`,
-  `just cost-spacing` and `just cost-endpoints` each take a fresh output path.
+  `just cost-spacing`, `just cost-endpoints` and `just cost-distance` each
+  take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts
