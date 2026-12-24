@@ -37,6 +37,18 @@ the box that `mh_vm_free` (and the other entries) refuse, a test for both
 moments, and a sentence in `include/mahina.h` that `destroy` must not use the
 VM, which it does not say today.
 
+## A comparison's exit may run its metamethod twice at the record limit (noted 2026-12-24)
+
+Read in the code, not tried. `retargetBranchExit` (`src/trace_recorder.zig`)
+moves a branch's exit past the comparison. When the trace already holds
+2,000 records, `addShared` refuses, and outside a glue the exit keeps the
+record that resumes AT the comparison, although `finishMetaCompare` may have
+returned from the handler already. If no later exit takes that record's
+place, tier 0 runs a Lua `__lt`, `__le` or `__eq` with an effect twice, for
+example at the end of `repeat ... until a < b`. Older than doc 89 F2, which
+clears the record for a glue. Likely the same line for every kind. Wanted: a
+test at the limit first (`max_records` is a config field), then the fix.
+
 ## A glue that keeps a dead load never compiles natively (noted 2026-12-24)
 
 `trace_finalize` runs `tropt` only on traces without a link target, so a
