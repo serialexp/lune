@@ -55,6 +55,20 @@ raw hashes and release. No fitted costs or holdout observations.
 - Reservation `00ff6b42fe12a049e0c7b95e742fa18fb2b10666f97fff80cdf4e1a9fb1b29cd`
 - Summary (includes manifest and raw hashes) `6a5ef5c5dda198d5f95cee2728dee6e631fc6890805cb9982003b35e4cff338a`
 
+## Isolated evidence freeze v1
+
+`just cost-evidence` verifies the private `isolated-ryzen-v1` archive against
+those three recorded roots. Preserve the acquisition sources at `76799d1c`:
+a changed generator, measurement header, driver or screen requires a new
+freeze. The roots bind all three manifests and raw streams. Check each ELF,
+assembly and listing against its manifest; reconstruct the public descriptors,
+linked operands, addresses and expected output hashes. Replay P0 from raw
+controls and each process in striped order, checking counters, rejections and
+summaries. No archived code is executed. Timed output bytes were checked at
+collection, not retained for replay. The per-arm samples returned to analysis
+are only the 3,070 whole clean **public** pairs, in A/B order even on BA rounds.
+Diagnostics are verified but never returned. No holdout is needed or opened.
+
 ## Clock protocol v1
 
 Each process warms both loops for 4M iterations, then measures the Cartesian

@@ -222,3 +222,7 @@ cost-operands directory cpu="3":
 # Explicit, temporary whole-core reservation on the 9900X. Run as the owner.
 cost-isolated directory:
     /usr/bin/python3 -B aot/cost/isolated.py {{quote(directory)}}
+
+# Replay the committed isolated evidence without running archived code.
+cost-evidence archive="../codec-trial-runs/isolated-ryzen-v1":
+    /usr/bin/python3 -B aot/cost/evidence.py {{quote(archive)}}
