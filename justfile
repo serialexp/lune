@@ -234,3 +234,6 @@ cost-profile output archive="../codec-trial-runs/isolated-ryzen-v1":
 # Conditional training constraints, not a finite-window predictor.
 cost-calibrate output profile="../codec-trial-runs/ryzen-measured-v1.json":
     /usr/bin/python3 -B aot/cost/calibrate.py {{quote(profile)}} {{quote(output)}}
+# Only previously judged linked listings; never read holdout material.
+cost-graphs output root="../codec-trial-runs/p0-v1":
+    /usr/bin/python3 -B aot/cost/smallarray.py {{quote(root)}} {{quote(output)}}

@@ -570,3 +570,35 @@ contexts to meet the pair minimum. It retains linked images, manifests, raw samp
 summaries. No retries, calibration, holdout access or inference from GHz.
 The first real runner run must establish PMU availability and guest identity;
 local simulated controls do not establish either.
+## Mixed SmallArray dependency graphs v1
+
+`just cost-graphs <new-file.json>` reads only the 15 known `bounds-v1`
+`linked.txt` files in the frozen P0 archive. Each listing must match its
+`corpus.json` digest. No code is executed and no timings enter this step.
+The hand-authored [frontend](smallarray.py) is specific to those linked
+images, not a decoder for arbitrary assembly. It follows the steady-state
+successful round trip from 0x4044c8 through argument setup, call, body, ret,
+result check and taken loop branch. The earlier correctness call is not timed.
+`body_range` is half-open. Keep program order, including overlapping output
+stores, exit targets and the stack slot. The graph is not a license to reorder.
+
+[Periodic RAW edges](dependencies.py) join a write slot to a read slot by
+zero-based operation and operand indices, byte range and iteration distance.
+Use the last writer of each byte; untouched bytes are invariant inputs.
+The judge supplies separate wire, values, out and checksum regions. RIP-relative
+constants use absolute addresses; the return slot is relative to the call.
+Distinguish address and data, partial writes, VEX and 32-bit zeroing, implicit
+multiply/divide operands and the consumed flags. This is architectural dataflow,
+not micro-ops: in particular RSP edges do not price the hardware stack engine.
+No WAR/WAW issue constraints or costs are inferred. All lags remain null.
+
+The 64-operation limit covers the largest observed 43-instruction caller plus
+body. Construction is linear in listing bytes and touched operand bytes; no
+iteration unrolling. All 15 graphs took 0.13 s, 20,960 KiB peak including just.
+Two generations matched SHA-256
+`00e556dd57045f29678dcf6c9231b79cd6cd1b16b6de8307298440b3bfafe5fb`.
+Tests cross-check each read byte by a reverse walk when listings are installed.
+Ten bodies read the changed byte through two overlapping loads; five rebuild
+it in registers. All fifteen carry the checksum store into the next addition.
+The other nine corpus entries, separate callable modes, cost binding, window
+simulation and checked bounds are outstanding. No ranking follows from this.
