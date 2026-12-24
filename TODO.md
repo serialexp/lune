@@ -910,6 +910,42 @@ more than tier 0. Four causes, by pass:
       priced on the board. `pcall_faults` leaves its loop by an error
       299,982 times, which is a different path. Needs Bart: whether a
       row in that idiom is wanted.
+- [ ] **A `pcall` near two joined loops turns their glue off** (measured
+      2026-12-23 at 1f9e3d8d; doc 87's "Defer" bullet). Probes: 40,000
+      rounds of two helpers that each loop over 16 elements, instructions
+      under `--trace --jit-native`. Without `pcall` they take 46-49 M, and
+      tier 0 takes 312-343 M. Three gates, independent of each other:
+      - [ ] **The helpers' caller itself runs under `pcall`**, as in
+            `pcall(main)`: 170.9 M. With one more function between the
+            `pcall` and that caller: 48.7 M. Probably the most common of
+            the three, since a program or an event handler is often started
+            that way. Every place that checks frames refuses a parent with
+            `ctl.protect` set: `collectGluePops`, the check before a glue
+            runs (`gd.frame_ctl` in `interp.zig`) and the frame-control wall
+            in `nativegen_emit.zig`. A glue neither pops the last parent nor
+            changes its `ctl`, so allowing `protect` (not `cont`) there
+            looks enough. Not tried. Test an error raised in the loop after
+            the glue: the `pcall` must still catch it.
+      - [ ] **A helper without a loop is called through `pcall` between
+            the two loops**: 219.5 M, against 47.4 M for a plain call.
+            `recBProtectedCall` aborts when `self.kind == .glue`. With only
+            that test removed (a probe build): 48.7 M, and 4,000 programs of
+            `tools/fuzz_jit.py` ran without a difference.
+            `buildGlueMeta` already refuses a protected frame that is still
+            open at the glue's end. Needs its own tests, an error inside the
+            helper included.
+      - [ ] **The looping helper is called through `pcall` or `xpcall`**:
+            189.0 M and 191.4 M. Lifting the gate above doesn't help. The
+            glue has to push and pop protected frames, on both executors.
+            Push: `GlueCall` carries `protect`, the frame gets it in `ctl`,
+            `R[a]` gets `true`, and for `xpcall` the handler moves to
+            `a + 1`, over the closure, so the closure must be read first.
+            Pop: `GluePop` carries `protect`, the three frame checks compare
+            it, and `recGlueReturn` writes `true` below the results.
+      No board row has any of these shapes (the entry above): the census
+      reads 0 for `ret_protected`, `land_protected` and `call_protected` on
+      every row, so the board can't show the gain. A committed glue (doc 89
+      §6.18, F2) changes the same code; do these after it.
 - [ ] **The loop lane's lean arm covers a numeric `for` only** (doc 87
       §5.6). A `while`, `repeat` or generic-`for` visit goes through the
       lane's native call and then the shared consumer
