@@ -26,6 +26,17 @@ does. Check with it: the debugger's stack during a handler, the collector's
 masks for a frame that is no longer below a call, and a replay's keyframes.
 `capi_close_test.zig`'s stack overflow test pins today's behaviour.
 
+## A host function's `destroy` may call `mh_vm_free` (noted 2026-12-24)
+
+Read in the code, not tried. A `destroy` callback runs from the collector's
+sweep, or from `destroyVm` itself. When no guest code is running at that
+moment (a collection the host asked for, or `mh_vm_free`), `vmIdle` is true,
+so an `mh_vm_free` made there is not refused and frees the VM under the
+sweep, or a second time. Not new. Wanted: a "collecting or freeing" mark on
+the box that `mh_vm_free` (and the other entries) refuse, a test for both
+moments, and a sentence in `include/mahina.h` that `destroy` must not use the
+VM, which it does not say today.
+
 ## A glue that keeps a dead load never compiles natively (noted 2026-12-24)
 
 `trace_finalize` runs `tropt` only on traces without a link target, so a
