@@ -12399,33 +12399,104 @@ test "inlined __index, __call and pcall callees raise tier 0's stack overflow at
 }
 
 test "retargetBranchExit: refusing addShared at max_records clears snap on non-glue comparison exit" {
-    const src =
-        \\local state = { calls = 0 }
-        \\local mt = {
-        \\  __lt = function(x, y)
-        \\    state.calls = state.calls + 1
-        \\    return state.calls >= 80
-        \\  end,
-        \\}
-        \\local a = setmetatable({}, mt)
-        \\local b = setmetatable({}, mt)
-        \\local function run()
-        \\  local k = 0
-        \\  repeat
-        \\    k = k + 1
-        \\  until a < b
-        \\  return k
-        \\end
-        \\print(run(), state.calls)
-    ;
-    for (1..40) |cap| {
-        const S = struct {
-            var limit: u32 = 0;
-            fn setup(vm: *Vm) anyerror!void {
-                vm.trace.config.snapshot_budget.max_records = limit;
-            }
-        };
-        S.limit = @intCast(cap);
-        try util.expectProgramTuned(src, "80\t80\n", .{ .setup = &S.setup });
+    const Case = struct {
+        src: [:0]const u8,
+        expected: []const u8,
+    };
+    const mkRepeat = struct {
+        fn make(comptime mm: []const u8, comptime op: []const u8) Case {
+            return .{
+                .src = "local state = { calls = 0 }\n" ++
+                    "local mt = {\n" ++
+                    "  " ++ mm ++ " = function(x, y)\n" ++
+                    "    state.calls = state.calls + 1\n" ++
+                    "    return state.calls >= 80\n" ++
+                    "  end,\n" ++
+                    "}\n" ++
+                    "local a = setmetatable({}, mt)\n" ++
+                    "local b = setmetatable({}, mt)\n" ++
+                    "local function run()\n" ++
+                    "  local k = 0\n" ++
+                    "  repeat\n" ++
+                    "    k = k + 1\n" ++
+                    "  until a " ++ op ++ " b\n" ++
+                    "  return k\n" ++
+                    "end\n" ++
+                    "print(run(), state.calls)",
+                .expected = "80\t80\n",
+            };
+        }
+    }.make;
+    const mkWhile = struct {
+        fn make(comptime mm: []const u8, comptime op: []const u8) Case {
+            return .{
+                .src = "local state = { calls = 0 }\n" ++
+                    "local mt = {\n" ++
+                    "  " ++ mm ++ " = function(x, y)\n" ++
+                    "    state.calls = state.calls + 1\n" ++
+                    "    return state.calls < 80\n" ++
+                    "  end,\n" ++
+                    "}\n" ++
+                    "local a = setmetatable({}, mt)\n" ++
+                    "local b = setmetatable({}, mt)\n" ++
+                    "local function run()\n" ++
+                    "  local k = 0\n" ++
+                    "  while a " ++ op ++ " b do\n" ++
+                    "    k = k + 1\n" ++
+                    "  end\n" ++
+                    "  return k\n" ++
+                    "end\n" ++
+                    "print(run(), state.calls)",
+                .expected = "79\t80\n",
+            };
+        }
+    }.make;
+    const mkIf = struct {
+        fn make(comptime mm: []const u8, comptime op: []const u8) Case {
+            return .{
+                .src = "local state = { calls = 0 }\n" ++
+                    "local mt = {\n" ++
+                    "  " ++ mm ++ " = function(x, y)\n" ++
+                    "    state.calls = state.calls + 1\n" ++
+                    "    return state.calls >= 80\n" ++
+                    "  end,\n" ++
+                    "}\n" ++
+                    "local a = setmetatable({}, mt)\n" ++
+                    "local b = setmetatable({}, mt)\n" ++
+                    "local function run()\n" ++
+                    "  local k = 0\n" ++
+                    "  while true do\n" ++
+                    "    k = k + 1\n" ++
+                    "    if a " ++ op ++ " b then break end\n" ++
+                    "  end\n" ++
+                    "  return k\n" ++
+                    "end\n" ++
+                    "print(run(), state.calls)",
+                .expected = "80\t80\n",
+            };
+        }
+    }.make;
+    const cases = [_]Case{
+        mkRepeat("__lt", "<"),
+        mkRepeat("__le", "<="),
+        mkRepeat("__eq", "=="),
+        mkWhile("__lt", "<"),
+        mkWhile("__le", "<="),
+        mkWhile("__eq", "=="),
+        mkIf("__lt", "<"),
+        mkIf("__le", "<="),
+        mkIf("__eq", "=="),
+    };
+    const S = struct {
+        var limit: u32 = 0;
+        fn setup(vm: *Vm) anyerror!void {
+            vm.trace.config.snapshot_budget.max_records = limit;
+        }
+    };
+    for (cases) |c| {
+        for (1..45) |cap| {
+            S.limit = @intCast(cap);
+            try util.expectProgramTuned(c.src, c.expected, .{ .setup = &S.setup });
+        }
     }
 }
