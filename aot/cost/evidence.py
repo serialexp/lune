@@ -93,7 +93,7 @@ def replay(stream, m, digest):
     # public training images; diagnostics never supply calibration samples.
     stats = [timed.Context(i, m['environment']['model name'], qualify.TARGET)
              for i in range(len(m['cases'])//2)]
-    samples = [[] for _ in stats] if m['image'] in ('public', 'mixed-v1') else None
+    samples = [[] for _ in stats] if m['image'] in ('public', 'mixed-v1', 'readers-v1') else None
     raw = sha256()
     for i, row in enumerate(m['context_rounds']):
         for c in row:

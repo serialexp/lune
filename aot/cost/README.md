@@ -651,3 +651,52 @@ null pending interaction, delivery, resource and window evidence.
 Replay streams 1,536 records and retains at most 32 × 24 pairs. Two reports
 matched `09212f167dc044001d33f7bc737de7ea27aeae138d251f5af87be117cdc468c4`
 (0.10 s, 23,360 KiB including just). No candidate times or holdouts enter.
+
+## Separated readers v1
+
+`just cost-readers <new-file.json>` replays `../codec-trial-runs/isolated-readers-v1`
+without executing archived code. Summary SHA-256
+`e2a6892ebed4346e915578157e96f224c34b2ed2ecfbee5c0a9f9c9bde553646`
+binds the manifest and raw stream. Keep [generator](readers.py) and
+[acquisition](path_run.py) frozen. `python3 -B aot/cost/path_run.py <new-directory>`
+prints the transient command; running it requires explicit host approval.
+The 208.313 s run released CPUs 3/15. P0 admitted 288/288 cells. All 256
+loops checked at 1, 2, 17 and 1,000,001 trips. All 3,072 process pairs clean.
+
+A counter byte store precedes an 8/16/32-byte vector load and a 4-byte
+`movbe` at offset 2. Overlap controls move only the store to offset 66.
+Spacing pairs move only `movbe`, keeping the other operations in order:
+1 vs 18 instructions between store and `movbe`, including the first load.
+The 17 additional instructions are either adds on four accumulators independent
+of both loads, or the 8+32, 16+32 or 32+8 packed shuffle, output stores,
+header and vector checks. Output slots use one guarded region. No checksum,
+call or return inside the probe loop. Checks branch to `ud2` on failure.
+
+Median of four placement medians, core cycles per trip, overlap vs disjoint
+pairs (offsets 0, 16, 32, 48). Different work rows are not directly paired.
+
+| Work | Second read | Overlap | Disjoint |
+|---|---|---:|---:|
+| None | adjacent | 14.004 | 1.001 |
+| Adds | separated | 16.004–16.005 | 5.002 |
+| Packed | adjacent | 31.008 | 4.002 |
+| Packed | separated | 31.008 | 4.502 |
+
+In the **direct spacing pairs**, all 12 packed overlap contexts tied. On
+disjoint data adjacent won 9/12; offset 16 tied for each width. Adds tied
+in all 16 spacing contexts (8/32 bytes × overlap/disjoint × four placements).
+
+**Readiness pairs** use the 8+32 separated path. Both arms multiply the
+counter by 3 four times, subtract the counter and mask to three bits. The
+result is always zero. Select it instead of an independent zero for one
+index: store data via LEA, store address, or second load address. All 12
+overlap contexts tied (~32.009 cycles with this extra work). Disjoint store
+address delay lost at offsets 16 and 32; the other ten disjoint contexts tied.
+The dependency is real; effective issue separation is not measured.
+
+[Report](reader_results.py) lists both arms, per-placement A/B ratios and
+paired bootstrap intervals; ties use the original ±3% rule. Bounded replay
+retains 128 × 24 pairs and streams 6,144 records (0.15 s, 29,064 KiB).
+Two generations matched SHA-256
+`97b8ee0b1ab45ba14b1a207e0d190a466fc1c97869dfef26978d7840f8261fc5`.
+No per-load penalty, replay mechanism or whole-loop prediction inferred.

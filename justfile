@@ -241,3 +241,6 @@ cost-graphs output root="../codec-trial-runs/p0-v1":
 # Replay isolated subloops against the known mixed graphs, not candidate timings.
 cost-mixed output root="../codec-trial-runs":
     /usr/bin/python3 -B aot/cost/mixed.py {{quote(root)}} {{quote(output)}}
+# Paired reader spacing, overlap and operand-readiness contrasts.
+cost-readers output root="../codec-trial-runs/isolated-readers-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py {{quote(root)}} {{quote(output)}}

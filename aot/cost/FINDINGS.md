@@ -56,12 +56,24 @@ These are different experiments, not interchangeable lag samples.
 base addresses. Two adjacent readers did **not** cost twice as much. Neither
 one tax per overlap nor one tax per store is established.
 
-**Unresolved.** The ten short bodies read immediately and again via `movbe`
-with **18 intervening instructions** between the store and second read. Test
-that spacing against adjacent and disjoint controls, varying independent work
-and address/data readiness separately. Program order is not issue time. We
-have not identified replay, queue blocking or the share of the kernel gap
-explained by forwarding. Reconstruction also changes first-word extraction.
+**Measured with intervening work.** [Separated readers](README.md#separated-readers-v1)
+put `movbe` either immediately after the vector read or after the packed
+shuffle, stores and checks. With overlap, both orders took **31.008 cycles**
+for all three vector widths. With no overlap, adjacent took 4.002 vs 4.502
+separated (9 of 12 placement pairs distinguishable). With 17 adds instead
+of the packed work, the separated overlap took ~16 cycles. Delaying store
+data, store address or the second address separately tied the matched ready
+control with overlap. These are paired order and readiness tests, not a
+paired comparison between different workloads.
+
+**Implication.** The bare 14-cycle result does not transfer to a busy loop.
+Counting intervening instructions or simply bringing the reads together
+misses the effect. Program order is not issue time.
+
+**Unresolved.** Keep both loads and their addresses fixed and vary whether
+the first load feeds the shuffle, output stores and checks. Separate data
+dependencies from memory traffic and branch work before attributing replay,
+queue blocking or a share of the kernel gap to forwarding.
 
 ## Mixed recurrences
 
@@ -127,7 +139,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
 
 - **Replay before rerunning.** From the project root, `just cost-evidence`
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
-  `just cost-graphs` and `just cost-mixed` each take a fresh output path.
+  `just cost-graphs`, `just cost-mixed` and `just cost-readers` each take a
+  fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts
