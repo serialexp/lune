@@ -847,3 +847,48 @@ across two observed cost classes; this cannot distinguish recovery mechanisms.
 Replay streams 6,144 records with 128 × 24 retained pairs (0.16 s, 29,232 KiB).
 Two outputs matched SHA-256 `b8442145f6eb327de476f282458a8965e9098a677938012e1017e4716d98025d`.
 The earlier shuffle-only report still reproduced byte for byte.
+
+## Mixed vector composition v1
+
+`just cost-composition <new-file.json>` checks `../codec-trial-runs/vector-depth-v1.json`
+and replays `isolated-composition-v1` under the same root. Summary SHA-256
+`ccc33058f01aec12e53d0aa312f22fa1f90eb0d5808bb3b5bae713fa1b9a8152`.
+Keep [composition.py](composition.py) and its acquisition dependencies frozen.
+`python3 -B aot/cost/composition.py <fresh-directory>` previews the reservation;
+execution requires explicit host approval. The 243.513 s run released CPUs
+3/15. P0 admitted 288/288 cells. One sibling rejection, 3,071/3,072 clean
+pairs. All 256 loops checked at 1, 2, 17 and 1,000,001 trips.
+
+Each loop contains the same architectural sequence of eight alternating pairs
+of XMM `vpaddd` (A) and `vpmulld` (M) between the overlapping qword read
+and VPTEST. Pick the earliest slots spelling the desired path; only those
+register operands chain from the read. Other operations read invariants.
+Same boundaries, 108 bytes and 24 instructions. Test JE and a two-byte NOP
+separately. Before timing, each manifest arm records a prediction from the
+prior rounded costs: **17 + 4 × JE + 2 × dependent A + 3 × dependent M**.
+No new coefficients. The branch is never taken. Chain length, order and
+which slots carry the dependency can vary together; opcode order does not.
+
+| Contrast | JE | NOP |
+|---|---|---|
+| Six A vs four M or any of ten 3A/2M permutations | 44/44 ties | 33 ties, 11 favour the alternative |
+| AAAMM vs MMAAA | 4/4 ties | 4/4 ties |
+| All A vs all M at equal depth 4, 5 or 6 | 12/12 favour A | 12/12 favour A |
+| AMAM vs AMAMAMAM | 4/4 favour shorter | 4/4 favour shorter |
+
+Each comparison uses the existing paired interval and ±3% rule at offsets
+0/16/32/48. Ties are not equality proofs or transitive. For 12-cycle paths,
+JE predicted 33 and observed arm medians across offsets were 33.009–33.226.
+NOP predicted 29 but six A took 30.012. Four M and MMAAA beat six A at all
+four offsets; MAAAM beat it at three. No direct comparison of JE vs NOP here.
+
+[Audit](composition_results.py) first takes the median of repeated arm medians
+for each chain, branch setting and offset so the six-add reference does not
+dominate. Across 144 such points median absolute percentage error was 0.357%,
+maximum 3.949%. Split by mode: JE 0.228% median / 0.704% maximum, NOP 3.028%
+/ 3.949%. This is a public transfer check, not holdout validation or evidence
+that any particular mechanism accounts for the NOP residuals.
+
+Replay streams 6,144 records and retains at most 128 × 24 pairs. Two reports
+matched SHA-256 `00cc9be4e7d2b6f7d2fb96de2cc5b6ef06d214cdcc4de25b3faa98025ca43105`.
+The vector-depth parent reproduced byte for byte.

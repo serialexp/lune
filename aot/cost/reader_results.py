@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from statistics import median
 
+import composition
 import consumers
 import depth
 import evidence
@@ -19,6 +20,7 @@ import vector_depth
 SUMMARY = 'e2a6892ebed4346e915578157e96f224c34b2ed2ecfbee5c0a9f9c9bde553646'
 PINS = {
     readers: SUMMARY,
+    composition: 'ccc33058f01aec12e53d0aa312f22fa1f90eb0d5808bb3b5bae713fa1b9a8152',
     vector_depth: '5644a39bc80d88b8649f79bfe0d675b1fefac9be4abdbaea6f8c3c1b7870e693',
     consumers: 'd0a5afffe68ad236706cbbceabe9a5d1253c52d46ee89a6857d3fed47ad78bc8',
     depth: 'be6c8e8c1676717180932e370ad17e874c0149130de460d9dc35a4c55d5f9227',
