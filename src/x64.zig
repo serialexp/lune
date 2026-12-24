@@ -187,7 +187,7 @@ pub const Assembler = struct {
     /// ModRM (+ SIB + displacement) for a `[base + disp]` memory operand. `reg` is
     /// the opcode's register field (a real register's low 3 bits, or a `/n`
     /// extension digit).
-    fn modrmMem(self: *Assembler, reg: u3, base: Reg, disp: i32) !void {
+    pub fn modrmMem(self: *Assembler, reg: u3, base: Reg, disp: i32) !void {
         const base_lo = base.lo();
         // mod: 00 = no disp (illegal for base rbp/r13 → forced to disp8 0);
         //      01 = disp8; 10 = disp32.
@@ -1185,7 +1185,8 @@ pub const Assembler = struct {
         return self.labels.items[l.id].?;
     }
 
-    fn recordFixup(self: *Assembler, l: Label) !void {
+    /// Append a final rel32 field for a branch or RIP-relative operand.
+    pub fn recordFixup(self: *Assembler, l: Label) !void {
         try self.fixups.append(self.gpa, .{ .at = self.code.items.len, .label = l.id });
         try self.imm32(0); // rel32 placeholder, patched in resolve()
     }

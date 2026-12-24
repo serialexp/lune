@@ -293,3 +293,16 @@ cost-roundtrip output root="../codec-trial-runs":
 # Offline native selection. Generate and judge the same domain for either scorer.
 aot-select output model="dependency":
     /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model {{quote(model)}}
+
+# Typed plan -> executable x86-64 image, independent of the assembly witness.
+aot-direct-build:
+    mkdir -p .zig-cache
+    zig build-exe -lc -O ReleaseSafe -mcpu=native --dep jit_unwind -Mroot=aot_direct.zig -Mjit_unwind=src/jit_unwind.zig -femit-bin=.zig-cache/aot-direct
+
+aot-direct output model="dependency": aot-direct-build
+    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model {{quote(model)}} --direct .zig-cache/aot-direct
+
+aot-direct-check output: aot-direct-build
+    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model both --direct .zig-cache/aot-direct --compare
+aot-direct-bench output cpu="3": aot-direct-build
+    /usr/bin/python3 -B aot/cost/direct_bench.py {{quote(output)}} {{quote(cpu)}}

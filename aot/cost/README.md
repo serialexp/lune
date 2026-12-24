@@ -1320,4 +1320,67 @@ Separate sandbox fixtures exercise 1, 3 and 16 words, alternate byte positions,
 checksum slots, moduli and mismatch exits. The ten-word oracle is checked against
 unchanged `bench/small_array.lua` when the CLI is built. No Mahina source is
 parsed by the selector. The assembler is for offline witnesses, not a production
-backend; direct encoding and recovering these facts from source remain open.
+backend. Direct encoding follows below; recovering these facts from source remains open.
+
+## Direct native emission
+
+```sh
+just aot-test
+just aot-direct <fresh-directory> both        # emit, execute, decode and rank
+just aot-direct-check <fresh-directory>      # additionally compare every assembly witness
+just aot-direct-bench <fresh-file.json> 3    # post-selection, pinned, no CPU reservation
+```
+
+The direct path needs Linux x86-64 with AVX2 and MOVBE, Zig 0.17.0 and
+GNU objdump. It does not use an assembler or linker to produce candidates.
+The check and benchmark additionally use the sandboxed GCC judge. The original
+`aot-select` remains the independent assembly path. Dependency scoring needs the
+public probe archive; `just aot-direct <fresh-directory> count` does not.
+
+- [Plan handoff](direct.py) sends `AOT1`, a one-byte batch size (1–64), then
+  11 bytes per plan: word count, first/last widths (zero last for one block),
+  patch and checksum offsets, rebuild/register-mask/cleanup bits, reduction
+  ordinal and little-endian u32 modulus. [Zig](../packed_native.zig) checks
+  bounds, cover, shifted reads and arithmetic legality before lowering. No
+  external machine code is accepted. The protocol is internal, not a file ABI.
+- [Machine values](../machine.zig) carry register bank, precolor and preference.
+  Last-use allocation handles destructive ties, implicit clobbers and shared
+  XMM/YMM names, rejecting spills. This is straight-line allocation, not a
+  scheduler: flags and ABI memory bases are implicit. The packed lowerer must
+  finish output stores before defining RDX. [Encoding](../machine_x64.zig)
+  extends the existing x64 assembler with VEX forms and a local constant pool.
+- The [exporter](../../aot_direct.zig) maps through `mapExecutable`, executes
+  2,048 deterministic scalar-oracle cases per plan (including mismatch writes
+  and red zones), then returns three little-endian u16s (entry, end, image
+  size) and the bytes. Map `round_trip.bin` **as a whole**, 64-byte aligned:
+  entry at 64, failure at 33, constants in the final 48 bytes. The report hash
+  covers this image, not a judge ELF. Exact extents, disjointness and a reduced
+  checksum remain caller obligations. Guard-page tests cover both buffer ends.
+- Decode the actual success bytes, adding the modeled ten-op judge caller and
+  normalizing pool addresses to the calibrated IDs. Comparison checks caller
+  and body encodings modulo resolved CALL and pool displacements, dependencies
+  and invariants. Both scorers kept the same shortlists. The 48-image direct
+  run took 1.28 s and 31,060 KiB peak RSS including validation, decoding and
+  both reports. This is offline tool time, not a JIT compilation budget.
+
+### Matched-caller check
+
+[Benchmark](direct_bench.py): link the Zig bytes including the pool into the
+judge scaffold, verify the bytes, failure stub, entry address and timed caller,
+then alternate arm order for eight matched seeds on Ryzen 9900X CPU 3. Each
+entry below is median [min, max] across eight process medians of 13 batches,
+ns/trip. Both layouts use 8+32, memory mask, no cleanup. The 135-byte reload
+body represents a count pick; the 160-byte rebuild body a dependency pick.
+
+| rounds | layout | direct Zig | assembly witness |
+|---:|---|---:|---:|
+| 50,000 | reload/direct | 6.339 [6.319,6.380] | 6.343 [6.317,6.696] |
+| 50,000 | rebuild/early | 1.160 [1.159,1.162] | 1.161 [1.157,1.163] |
+| 1,000,000 | reload/direct | 6.381 [6.360,6.389] | 6.385 [6.368,6.498] |
+| 1,000,000 | rebuild/early | 1.175 [1.172,1.187] | 1.173 [1.171,1.188] |
+
+Raw `../codec-trial-runs/direct-bench-v1.json`; v2 adds host, tool hashes,
+seeds and object metadata. The repeat under contention widened the million-trip
+rebuild ranges to 1.507–2.275 and 1.904–2.244 respectively. Neither run was
+isolated. No small speed difference is resolved. These are two already-known
+layouts, not a calibration, holdout test or end-to-end language comparison.

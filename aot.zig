@@ -3,6 +3,10 @@ pub const debug = @import("jit_unwind").debug;
 const std = @import("std");
 const k = @import("aot/kernels.zig");
 
+test {
+    _ = @import("aot/packed_native.zig");
+}
+
 fn decode(kernel: *const k.Kernel, wire: []const u8, values: []u32) bool {
     if (wire.len < 2) return false;
     const n = @as(usize, wire[0]) * 256 + wire[1];

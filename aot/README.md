@@ -26,11 +26,11 @@ reference and a list of the facts that make it legal.
 - [x] **2 — Reproduce the packed round trip from hand-built IR.** [Scalar effects,
   vector selection and allocation](cost/README.md#hand-built-packed-ir) reproduce all
   48 selector entries. The callable ABI helpers remain handwritten.
+- [x] **Direct emission.** [Machine IR, allocation and Zig encoding](cost/README.md#direct-native-emission)
+  produce the same 48 bodies modulo relocation. Assembly remains a test oracle.
 
 ### Outstanding
 
-- [ ] **Direct emission.** Replace offline assembly text with the existing Zig
-  encoder before connecting a source-to-machine-code path.
 - [ ] **3 — Derive that IR from unchanged source.** Test against the interpreter,
   including inputs that invalidate each specialization.
 - [ ] **4 — Test generality.** Repeat from the native reference on an unrelated
@@ -41,7 +41,7 @@ reference and a list of the facts that make it legal.
 ## Offline optimizer
 
 [Design 90](../docs/design/90-native-cost-graph.md) defines the offline
-measurement, bounds and selection study. Run `just aot-select <fresh-directory> both`
+measurement, bounds and selection study. Run `just aot-direct <fresh-directory> both`
 to compare scoring policies over the same verified native implementations.
 Check [CPU findings by phenomenon](cost/FINDINGS.md) for measured effects,
 failed assumptions and outstanding questions before planning new experiments.
