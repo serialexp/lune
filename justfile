@@ -289,3 +289,7 @@ cost-crossed prefix root="../codec-trial-runs/isolated-crossed-v1":
 # Regenerate the frozen predictions and score all pairs of full-loop replicas.
 cost-roundtrip output root="../codec-trial-runs":
     /usr/bin/python3 -B aot/cost/roundtrip_results.py {{quote(root)}} {{quote(output)}}
+
+# Offline native selection. Generate and judge the same domain for either scorer.
+aot-select output model="dependency":
+    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model {{quote(model)}}

@@ -1,6 +1,6 @@
 # Mahina — native compilation, working backwards
 
-Status: packed native reference measured; compiler not started
+Status: packed native reference measured; offline native selector running; source compiler not started
 Owner: Bart
 Last updated: 2026-12-24
 
@@ -21,6 +21,8 @@ reference and a list of the facts that make it legal.
   round-trip layouts and an independent length sweep. See [results](results.md).
 - [x] **1 — Explain the winner.** Recorded the instruction sequence, required
   facts, counterexamples and size-dependent results on one Ryzen host.
+- [x] **Offline selector.** [Generate and verify 48 alternatives](cost/README.md#offline-native-selection-v1)
+  with interchangeable dependency and count scorers. No source lowering yet.
 
 ### Outstanding
 
@@ -33,10 +35,11 @@ reference and a list of the facts that make it legal.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 
-## Cost model before compiler work
+## Offline optimizer
 
 [Design 90](../docs/design/90-native-cost-graph.md) defines the offline
-measurement, bounds and selection study before the hand-built IR milestone.
+measurement, bounds and selection study. Run `just aot-select <fresh-directory> both`
+to compare scoring policies over the same verified native implementations.
 Check [CPU findings by phenomenon](cost/FINDINGS.md) for measured effects,
 failed assumptions and outstanding questions before planning new experiments.
 

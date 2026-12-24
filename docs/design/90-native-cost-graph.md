@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — isolated Ryzen P0 qualified; public P1 homogeneous-loop constraints and null A fitted; 16 complete round-trip proxy estimates measured; C8a and finite-window prediction pending
+Status: partial — isolated Ryzen P0 qualified; public P1 homogeneous-loop constraints and null A fitted; offline selector with swappable proxy scorers; C8a and finite-window prediction pending
 Owner: Bart + agents
 Last updated: 2026-12-24
 
@@ -27,6 +27,7 @@ Last updated: 2026-12-24
 - [x] **P2a — Mixed round-trip dependencies.** [Trace 15 linked bounds-v1 loops](../../aot/cost/README.md#mixed-smallarray-dependency-graphs-v1) including the timed caller, byte producers and carried state.
 - [x] **P1/P2a — Mixed path observations.** [Bind three checksum subloops and adjacent overlap controls](../../aot/cost/README.md#mixed-path-observations-v1) without treating probe throughput as lag.
 - [x] **P2a — Known whole-loop diagnostic.** [Freeze path proxies and measure all 120 pairs](../../aot/cost/README.md#full-round-trip-transfer-v1) across the bounds and synthesis round trips. Not a scheduling or validation gate.
+- [x] **Offline selection prototype.** [Generate, judge and shortlist 48 native alternatives](../../aot/cost/README.md#offline-native-selection-v1) without pruning or depending on a validated scheduler.
 
 ### Outstanding
 
@@ -54,6 +55,8 @@ Bart and the research team, 2026-12-23: work backwards from measured native impl
 - Keep the three comparisons distinct: callable codec, materialized packed round trip, and actual Mahina tables. The latter may widen to signed `i64`, has presence metadata, and needs guards or proofs. A fused computation that omits required writes or comparison is not a faster packed entry. Keep extraction, encoding, validation, and search off the execution hot path.
 - Use a target-neutral graph and explicit target profiles. The first frontend is hand-authored, checked against disassembly and known memory regions. Do not pretend generic disassembly reveals aliasing, the source contract or all live-outs.
 - Use small deterministic, finite problems. Start with an exact enumerator for tiny graphs, then a constraint solver behind the same feasibility interface. An e-graph is an optional producer of equivalences later, not the scheduler and not a prerequisite. The [existing AOT plan](../../aot/README.md) resumes after the fixed-trace validation gate.
+
+**2026-12-24 — offline implementation decision (Bart).** Build the selection boundary now using a replaceable dependency scorer rather than waiting for a CPU simulator. This prototype retains all verified alternatives. Its shortlist is an experiment priority list, not authorization to prune, skip validation, or change the JIT. The predictive and scheduling gates below still apply.
 
 ## 3. What crosses each boundary
 

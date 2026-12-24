@@ -1243,3 +1243,45 @@ binary; retain both identities but do not count pairings as independent tests.
 The ~2-cycle residual on 26 is unexplained. Do not fit an extra constant or
 claim that calls alone caused it. Replay [scores](roundtrip_results.py) matched
 SHA-256 `9b2223400bc55079c7a0f6be6b7ba0fb7fa15c35cecab7608f0054790e6881b8`.
+
+## Offline native selection v1
+
+`just aot-select <fresh-directory> [dependency|count|both]` generates actual
+`entry.S` files and a `selection.json` report per model. `both` verifies once
+and writes `dependency/` and `count/`. Requires the Linux sandbox and pinned
+GCC from the trial; dependency scoring additionally needs the public Ryzen
+calibration archives. No privileged reservation, participant binaries,
+private seeds or timing-based selection. No runtime integration.
+
+- [Generator and verifier](optimize.py): 48 legal alternatives from the
+  existing packed grammar. Three measured two-block layouts × two masks ×
+  three checksum reductions × two cleanup choices, with a second prefix
+  strategy only on 8+32. Compile each separately in the sandbox, check linked
+  constants and the caller/body graph, run the original independent ABI judge
+  on that executable and discard its timings. A failure aborts the run.
+- [Evaluation and policy](selection.py): a scorer consumes a verified graph
+  read-only and returns a positive estimate and bottleneck or explicit
+  unsupported reason. Units and version travel with the report. All models
+  share one verification pass. At most 64 candidates and 40 body instructions;
+  one graph and binary at a time, bounded records per scorer, then sort by
+  estimate and stable ID. Keep the inclusive margin relative to the best,
+  not a chain of ties. Unknowns stay separate for measurement. Emit every
+  verified source, not just the shortlist. No pruning or claimed winner.
+- [Dependency model](path_score.py): the graph adapter recognizes only the
+  verified two-block family. The profile is built once from public probe
+  evidence, not candidate measurements. The scorer reproduces all 16 frozen
+  whole-loop estimates. Its one-cycle band is a policy, not a confidence
+  interval. Count uses zero margin in instructions. New scorers do not need
+  changes to enumeration, ABI checking, selection or assembly emission.
+
+On the full domain, both models produced identical source and binary hashes
+for each key. Separate and joint runs emitted identical respective reports.
+Dependency scoring kept four 8+32 reconstruction/early-reduction alternatives
+(5.921–6.203 estimated cycles). Count kept six 26-op bodies (36 with caller).
+Matching archived binary hashes **after** selection: three of the four had
+prior replica measurements around 6.00–6.31 cycles; all six count picks were
+~33.01. The register-mask plus cleanup combination has no such measurement.
+Do not infer an end-to-end speedup, generalization, or a winner among four.
+Standalone dependency run including 48 sandbox builds and judges: 27.48 s,
+30,180 KiB peak RSS. Under contention the joint run took 69.99 s, 30,560 KiB;
+this diagnostic workflow is not the budgeted production search in design 90.
