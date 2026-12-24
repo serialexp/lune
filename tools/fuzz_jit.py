@@ -24,6 +24,8 @@ Shapes:
               changes, so a guard fails with the results pending (doc 89 §6.18)
     memory    loads and stores through constant and variable keys, where a later
               call passes one table twice or one key under two names
+    closures  closure factories producing closed, open-here and foreign-coroutine
+              upvalues invoked in varying orders across warm and hot loops
 
 A program that no trace covers only compares tier 0 with itself, so
 `tools/test_fuzz_jit.py` checks that the programs of every shape trace.
@@ -858,12 +860,158 @@ class Memory(Program):
             self.add(phase)
 
 
+class Closures(Program):
+    """Closure factory returning closed, open-here and foreign-coroutine upvalues."""
+
+    def build(self):
+        self.add("local keep = {}")
+        self.add("local function mk_closed(init)")
+        self.add("  local y = init")
+        self.add("  return function(d) y = y + d return y end")
+        self.add("end")
+        self.add("local function mk_foreign(init)")
+        self.add("  local h")
+        self.add("  local co = coroutine.wrap(function()")
+        self.add("    local y = init")
+        self.add("    h = function(d) y = y + d return y end")
+        self.add("    while true do")
+        self.add("      coroutine.yield()")
+        self.add("    end")
+        self.add("  end)")
+        self.add("  co()")
+        self.add("  keep[#keep + 1] = co")
+        self.add("  return h, co")
+        self.add("end")
+        self.add("local function mk_ro_closed(v) return function() return v end end")
+        self.add("local function mk_ro_foreign(v)")
+        self.add("  local h")
+        self.add("  local co = coroutine.wrap(function()")
+        self.add("    local y = v")
+        self.add("    h = function() return y end")
+        self.add("    while true do coroutine.yield() end")
+        self.add("  end)")
+        self.add("  co()")
+        self.add("  keep[#keep + 1] = co")
+        self.add("  return h, co")
+        self.add("end")
+        self.add("local c1 = mk_closed(0)")
+        self.add("local f1, co1 = mk_foreign(0)")
+        self.add("local rc1 = mk_ro_closed(3)")
+        self.add("local rf1, rco1 = mk_ro_foreign(5)")
+
+        mutate_local = self.chance(.85)
+        ro_only = self.chance(.65)
+        with_glue = self.chance(.4)
+        in_pcall = self.chance(.3)
+        in_co = self.chance(.3)
+        ro_first = self.chance(.75)
+        hoist_callee = self.chance(.75)
+
+        if with_glue:
+            self.add("local function sumloop(n) local s = 0 for j = 1, n do s = s + j end return s end")
+            self.add("local function leaf(fn, d) return fn(d) end")
+
+        with self.block("local function run(ext, ro_ext, n, flip, yield_early)"):
+            self.add("local x = 0")
+            self.add("local rx = 7")
+            self.add("local function inc(d) x = x + d return x end")
+            self.add("local function rget() return rx end")
+            self.add("if yield_early then coroutine.yield(inc, rget) end")
+            if hoist_callee:
+                self.add("local h = ext or inc")
+                self.add("local rh = ro_ext or rget")
+            self.add("local s = 0")
+            with self.block("for i = 1, n do"):
+                if mutate_local or ro_only:
+                    self.add("x = x + i")
+                    if ro_only:
+                        self.add("rx = rx + 1")
+                    else:
+                        self.add("rx = rx + (i % 5)")
+                if hoist_callee:
+                    self.add("if flip and i > flip then h = inc rh = rget end")
+                else:
+                    self.add("local h = (flip and i > flip) and inc or (ext or inc)")
+                    self.add("local rh = (flip and i > flip) and rget or (ro_ext or rget)")
+                if ro_only:
+                    if in_pcall:
+                        self.add("local _, b = pcall(rh)")
+                    else:
+                        self.add("local b = rh()")
+                    if with_glue:
+                        self.add("s = (s + leaf(rh, 0) + sumloop(4) + b) % 1000003")
+                    else:
+                        self.add("s = (s + b) % 1000003")
+                else:
+                    if ro_first:
+                        if in_pcall:
+                            self.add("local _, b = pcall(rh)")
+                            self.add("local _, a = pcall(h, 1)")
+                        else:
+                            self.add("local b = rh()")
+                            self.add("local a = h(1)")
+                    else:
+                        if in_pcall:
+                            self.add("local _, a = pcall(h, 1)")
+                            self.add("local _, b = pcall(rh)")
+                        else:
+                            self.add("local a = h(1)")
+                            self.add("local b = rh()")
+                    if with_glue:
+                        self.add("s = (s + leaf(h, 1) + sumloop(4) + a + b) % 1000003")
+                    else:
+                        self.add("s = (s + a + b) % 1000003")
+            self.add("return (s + x + rx) % 1000003, inc, rget")
+
+        # Same-proto closed and foreign-open closures captured from `run` itself.
+        self.add("local _, same_c, same_rc = run(nil, nil, 3, nil, false)")
+        self.add("local same_co = coroutine.wrap(function() run(nil, nil, 1, nil, true) end)")
+        self.add("local same_f, same_rf = same_co()")
+        self.add("keep[#keep + 1] = same_co")
+
+        # Build sequence of closure kinds in randomized order.
+        # Sometimes test same-proto closed/foreign before open so root traces
+        # hit snapshot `.callee_upvalue` directly before open cells arrive.
+        if self.chance(.5):
+            first = self.r.choice(["same_closed", "same_foreign"])
+            rest = [m for m in ["closed", "same_closed", "foreign", "same_foreign"] if m != first]
+            self.r.shuffle(rest)
+            modes = [first, "open"] + rest
+        else:
+            modes = ["closed", "same_closed", "foreign", "same_foreign", "open"]
+            self.r.shuffle(modes)
+            if self.chance(.5):
+                modes.append("open")
+        self.add("local total = 0")
+        args_map = {
+            "closed": "c1, rc1",
+            "same_closed": "same_c, same_rc",
+            "foreign": "f1, rf1",
+            "same_foreign": "same_f, same_rf",
+            "open": "nil, nil",
+        }
+        for idx, m in enumerate(modes):
+            laps = self.r.choice([120, 200]) if m in ("same_closed", "same_foreign", "open") else self.r.choice([20, 120, 200])
+            flip = "nil" if self.chance(.75) else str(laps // 2)
+            arg = args_map[m]
+            reps = self.r.choice([4, 6]) if m in ("same_closed", "same_foreign", "open") else self.r.choice([3, 5])
+            if in_co and idx == len(modes) - 1:
+                self.add(f"local rco = coroutine.wrap(function() local acc = 0 for k = 1, {reps} do local v = run({arg}, {laps}, {flip}, false) acc = (acc + v) % 1000003 end return acc end)")
+                self.add("total = (total + rco()) % 1000003")
+            else:
+                self.add(f"for k = 1, {reps} do local v = run({arg}, {laps}, {flip}, false) total = (total + v) % 1000003 end")
+            if m == "foreign" and self.chance(.4):
+                self.add("co1() rco1()")
+        self.add("print(total, c1(0), f1(0), same_rc())")
+
+
 SHAPES = {
     "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
     "frames": lambda rng: General(rng, "peeeoooo"),
     "glue": Glue,
     "multret": Multret,
     "memory": Memory,
+    "closures": Closures,
 }
 
 

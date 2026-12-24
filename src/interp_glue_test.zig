@@ -1746,3 +1746,133 @@ test "doc 87: a glue pushes a __call handler's frame where tier 0 lays it" {
     // The span `[obj, args...]`, moved up one, ends past the caller's window.
     try expectEntered(.{ .how = "w = obj(k, 7, 8, 9)", .event = "__call", .into = .above_span });
 }
+
+test "doc 87: glue .upvalue and .caller_upvalue snapshot seeds decline when cell is open at or above ancestor base" {
+    // 1. Glue `.upvalue` seed: `1R1C` glue popping callee -> `driver` -> pushing `sum`.
+    // Phase 1 calls `mk_closed()` (closed upvalue `y`), so the glue records a
+    // snapshot `.upvalue` seed. Phase 2 passes a local open-on-driver closure
+    // (`x` lives in `driver`'s frame >= `ancestor.base`) mutated between the
+    // callee and the loop exit: glue entry must decline rather than reading a
+    // stale snapshot.
+    const src_upval =
+        \\local function sum(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function driver(a, ext, n)
+        \\  local x = 100
+        \\  local function open_callee(arr)
+        \\    local s = 0
+        \\    for i = 1, #arr do s = s + arr[i] end
+        \\    return s + x
+        \\  end
+        \\  local fn = ext or open_callee
+        \\  local total = 0
+        \\  for r = 1, n do
+        \\    x = x + 1
+        \\    total = total + fn(a) + sum(a)
+        \\  end
+        \\  return total, open_callee
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local _, closed = driver(a, nil, 1)
+        \\print((driver(a, closed, 80)))
+        \\print((driver(a, nil, 80)))
+    ;
+    const CheckUpval = struct {
+        fn check(vm: *Vm, _: TraceMode) !void {
+            var saw_glue_upval = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.isGlue()) continue;
+                for (t.code.inputs) |inp| {
+                    if (inp.kind == .upvalue) saw_glue_upval = true;
+                }
+            }
+            try testing.expect(saw_glue_upval);
+            try testing.expect(vm.trace.glue_stats.declines.seed > 0);
+        }
+    };
+    try expectParity(src_upval, CheckUpval.check);
+    try expectParityCommitted(src_upval, CheckUpval.check, false);
+
+    // 2. Glue `.caller_upvalue` seed (`2R1C` glue): pops `leaf` -> `inter` -> `driver` -> `sum`.
+    // `inter` reads its own upvalue `caller_depth = 1`. First phase uses closed
+    // `mk_inter(9)` (records `.caller_upvalue` seed), second uses `open_inter`
+    // capturing `driver`'s local `x` (`>= ancestor.base`).
+    const src_caller =
+        \\local function sum(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function leaf(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function driver(a, ext, n)
+        \\  local x = 100
+        \\  local function open_inter(arr)
+        \\    return leaf(arr) + x
+        \\  end
+        \\  local fn = ext or open_inter
+        \\  local total = 0
+        \\  for r = 1, n do
+        \\    x = x + 1
+        \\    total = total + fn(a) + sum(a)
+        \\  end
+        \\  return total, open_inter
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local _, closed = driver(a, nil, 1)
+        \\print((driver(a, closed, 80)))
+        \\print((driver(a, nil, 80)))
+    ;
+    const CheckCaller = struct {
+        fn check(vm: *Vm, _: TraceMode) !void {
+            var saw_caller_upval = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.isGlue()) continue;
+                for (t.code.inputs) |inp| {
+                    if (inp.kind == .caller_upvalue) saw_caller_upval = true;
+                }
+            }
+            try testing.expect(saw_caller_upval);
+            try testing.expect(vm.trace.glue_stats.declines.seed > 0);
+        }
+    };
+    try expectParity(src_caller, CheckCaller.check);
+    try expectParityCommitted(src_caller, CheckCaller.check, false);
+
+    // 3. Control: an open cell strictly below `ancestor.base` stays admissible on glue.
+    const src_below =
+        \\local function run_outer()
+        \\  local below_val = 42
+        \\  local function mk_callee()
+        \\    return function(a)
+        \\      local s = 0
+        \\      for i = 1, #a do s = s + a[i] end
+        \\      return s + below_val
+        \\    end
+        \\  end
+        \\  local function sum(a)
+        \\    local s = 0
+        \\    for i = 1, #a do s = s + a[i] end
+        \\    return s
+        \\  end
+        \\  local function driver(a, fn)
+        \\    local total = 0
+        \\    for r = 1, 80 do total = total + fn(a) + sum(a) end
+        \\    return total
+        \\  end
+        \\  local a = {}
+        \\  for i = 1, 16 do a[i] = i end
+        \\  return driver(a, mk_callee())
+        \\end
+        \\print(run_outer())
+    ;
+    try expectParity(src_below, null);
+}

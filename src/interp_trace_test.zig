@@ -4594,7 +4594,7 @@ test "recorder (hash field, doc 85): a native field records hload ty=.heap, pinn
     var n_builtin: usize = 0;
     for (t.code.instrs) |ins| switch (ins.op) {
         .guard_builtin => if (ins.a == ref) {
-            try testing.expectEqual(@as(i32, @intFromEnum(function.RecordedBuiltin.floor)), ins.aux);
+            try testing.expectEqual(@as(i32, @backingInt(function.RecordedBuiltin.floor)), ins.aux);
             n_builtin += 1;
         },
         .guard_func, .guard_table, .guard_string => try testing.expect(ins.a != ref),
@@ -4784,7 +4784,7 @@ test "recorder (array element, doc 85): a string element records a typed aload +
     var load: ?usize = null;
     for (t.code.instrs, 0..) |ins, i| {
         if (ins.op == .aload and ins.ty == .heap) {
-            try testing.expectEqual(@as(i32, @intFromEnum(array.Lane.value)), ins.aux);
+            try testing.expectEqual(@as(i32, @backingInt(array.Lane.value)), ins.aux);
             try testing.expect(load == null);
             load = i;
         }
@@ -5191,7 +5191,7 @@ test "recorder (assert, P4): statement-form assert records guard_builtin + guard
     var saw_builtin = false;
     var lt_ref: ?usize = null;
     for (t.code.instrs, 0..) |ins, i| {
-        if (ins.op == .guard_builtin and ins.aux == @intFromEnum(function.RecordedBuiltin.assert)) saw_builtin = true;
+        if (ins.op == .guard_builtin and ins.aux == @backingInt(function.RecordedBuiltin.assert)) saw_builtin = true;
         if (ins.op == .lt) lt_ref = i;
     }
     try testing.expect(saw_builtin);
@@ -6325,7 +6325,7 @@ test "recorder (head, doc 44 P0): a hot non-recursive call records a head trace 
     const last = t.code.instrs[t.code.instrs.len - 1];
     try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
     try testing.expectEqual(
-        @intFromEnum(trace.trace_ir.TerminalKind.return_interp),
+        @backingInt(trace.trace_ir.TerminalKind.return_interp),
         last.a,
     );
     // The end state publishes through φ writeback rows: `a + b` defines at
@@ -6369,14 +6369,14 @@ test "recorder (head, doc 44 P0): fib-shaped recursion records a head trace clos
                 heads += 1;
                 try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
                 try testing.expectEqual(
-                    @intFromEnum(trace.trace_ir.TerminalKind.self_call_interp),
+                    @backingInt(trace.trace_ir.TerminalKind.self_call_interp),
                     last.a,
                 );
             },
             .cont => {
                 conts += 1;
                 try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
-                switch (@as(trace.trace_ir.TerminalKind, @enumFromInt(@as(u16, @intCast(last.a))))) {
+                switch (@as(trace.trace_ir.TerminalKind, @fromBackingInt(@intCast(@as(u16, @intCast(last.a)))))) {
                     .self_call_interp => saw_cont_self_call = true,
                     .return_interp => saw_cont_return = true,
                     .call_interp, .backedge_interp => return error.TestUnexpectedResult, // no host calls or loops in fib
@@ -6485,7 +6485,7 @@ test "recorder (cont, doc 44 D12b): a hot NON-recursive call site forms a contin
         if (trace.anchorKind(t.code.anchor.pc) != .cont) continue;
         const last = t.code.instrs[t.code.instrs.len - 1];
         try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
-        if (last.a == @intFromEnum(trace.trace_ir.TerminalKind.return_interp))
+        if (last.a == @backingInt(trace.trace_ir.TerminalKind.return_interp))
             cont_return = true;
     }
     try testing.expect(cont_return);
@@ -7223,8 +7223,8 @@ fn loopLaneRun(source: [:0]const u8, comptime tune: fn (*Vm) void) !LoopLaneRun 
         var exits: u64 = 0;
         for (t.exit_counts) |c| exits += c;
         run.rows[i * 6 ..][0..6].* = .{
-            t.id,                   t.code.anchor.pc, t.code.instrs.len,
-            @intFromEnum(t.native), t.hit_count,      exits,
+            t.id,                  t.code.anchor.pc, t.code.instrs.len,
+            @backingInt(t.native), t.hit_count,      exits,
         };
     }
     return run;
@@ -7866,13 +7866,13 @@ test "descent gate publication (doc 54 P0): prepareNativeEpisode computes descen
     try testing.expectEqual(@as(u8, 1), ctx.descent_ok);
 
     // Live region receipts → closed; drained again → open.
-    try vm.trace.region_policy.region_profit.put(gpa, .{ .region_id = @enumFromInt(999), .activation = 1 }, .{
+    try vm.trace.region_policy.region_profit.put(gpa, .{ .region_id = @fromBackingInt(@intCast(999)), .activation = 1 }, .{
         .root_frame_depth = 1,
         .root_call_seq = 1,
     });
     vm.prepareNativeEpisode(cl, &proto, 0);
     try testing.expectEqual(@as(u8, 0), ctx.descent_ok);
-    _ = vm.trace.region_policy.region_profit.remove(.{ .region_id = @enumFromInt(999), .activation = 1 });
+    _ = vm.trace.region_policy.region_profit.remove(.{ .region_id = @fromBackingInt(@intCast(999)), .activation = 1 });
     vm.prepareNativeEpisode(cl, &proto, 0);
     try testing.expectEqual(@as(u8, 1), ctx.descent_ok);
 
@@ -8314,7 +8314,7 @@ test "recorder (head, doc 44 D4): a depth-0 multret-forwarding return closes wit
     const t = vm.trace.registry.cache.items[0];
     const last = t.code.instrs[t.code.instrs.len - 1];
     try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
-    try testing.expectEqual(@intFromEnum(trace.trace_ir.TerminalKind.return_interp), last.a);
+    try testing.expectEqual(@backingInt(trace.trace_ir.TerminalKind.return_interp), last.a);
     // Window [r2, r4): end + 1 = 5.
     try testing.expectEqual(@as(u16, 5), last.b);
 }
@@ -9321,7 +9321,7 @@ test "executor (tnew OOM, doc 45 D5): a one-shot allocation failure exits precis
     // was written yet this iteration) state.
     try testing.expectEqual(@as(usize, 0), oom.completed);
     try testing.expectEqual(trace_exec.ExitReason.raise, oom.exit_reason);
-    try testing.expectEqual(@as(u32, @intFromEnum(table_runtime.Status.out_of_memory)), oom.runtime_error);
+    try testing.expectEqual(@as(u32, @backingInt(table_runtime.Status.out_of_memory)), oom.runtime_error);
     try testing.expectEqual(@as(usize, tnew_idx.?), @as(usize, oom.exit_instr));
     try testing.expectEqual(t.instrs[tnew_idx.?].snap, oom.snapshot_id);
     try testing.expectEqual(@as(u32, 0), oom.activation_base);
@@ -10108,7 +10108,7 @@ test "recorder (precise deopt, doc 89 §6.10): an exec-log session runs a precis
     for (file.traces) |dt| {
         if (dt.id != pt.id) continue;
         found = true;
-        try testing.expectEqual(@intFromEnum(pt.code.deopt_mode), dt.deopt_mode);
+        try testing.expectEqual(@backingInt(pt.code.deopt_mode), dt.deopt_mode);
         try testing.expectEqual(pt.code.exit_snapshots.len, dt.exit_snapshots.len);
         for (pt.code.exit_snapshots, dt.exit_snapshots) |o, d| try testing.expectEqual(o.resume_pc, d.resume_pc);
         try testing.expectEqual(pt.code.exit_snapshot_slots.len, dt.exit_snapshot_slots.len);
@@ -10857,7 +10857,7 @@ fn countTerminals(vm: *Vm, kind: trace.trace_ir.TerminalKind) usize {
     for (vm.trace.registry.cache.items) |t| {
         const k = t.code.instrs.len;
         if (k == 0 or t.code.instrs[k - 1].op != .terminal) continue;
-        if (t.code.instrs[k - 1].a == @intFromEnum(kind)) n += 1;
+        if (t.code.instrs[k - 1].a == @backingInt(kind)) n += 1;
     }
     return n;
 }
@@ -11403,22 +11403,26 @@ test "inline seed prologue: an inlined closure's upvalues seed inline, and a cal
         \\for r = 1, 200 do b = b + run(five, 8) end
         \\local t = setmetatable({}, { __call = function(self, x) return x + 1 end })
         \\print(a, b, run(t, 8), run(make(2.5), 8))
-    , "21600\t36000\t44\t90\n", .{ .hotloop = 4, .hotexit = 4, .inspect = &struct {
-        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
-            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
-            var seen = false;
-            for (vm.trace.registry.cache.items) |ct| {
-                if (ct.native != .compiled) continue;
-                for (ct.code.inputs, 0..) |seed, i| {
-                    if (seed.kind == .callee_upvalue and (ct.native.compiled.seed_plan.bits >> @intCast(i)) & 1 != 0) seen = true;
+    , "21600\t36000\t44\t90\n", .{
+        .hotloop = 4,
+        .hotexit = 4,
+        .inspect = &struct {
+            fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+                if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+                var seen = false;
+                for (vm.trace.registry.cache.items) |ct| {
+                    if (ct.native != .compiled) continue;
+                    for (ct.code.inputs, 0..) |seed, i| {
+                        if (seed.kind == .callee_upvalue and (ct.native.compiled.seed_plan.bits >> @intCast(i)) & 1 != 0) seen = true;
+                    }
                 }
+                try testing.expect(seen);
+                // Hundreds of entries; only the callable table's may call out.
+                try testing.expect(vm.trace.seed_callouts >= 1);
+                try testing.expect(vm.trace.seed_callouts < 20);
             }
-            try testing.expect(seen);
-            // Hundreds of entries; only the callable table's may call out.
-            try testing.expect(vm.trace.seed_callouts >= 1);
-            try testing.expect(vm.trace.seed_callouts < 20);
-        }
-    }.inspect });
+        }.inspect,
+    });
 }
 
 test "inline seed prologue: a run of seeds checks its base once, and each seed still checks its own key" {
@@ -11448,23 +11452,27 @@ test "inline seed prologue: a run of seeds checks its base once, and each seed s
         \\t.z = 5
         \\G3 = 5
         \\print(run(t, u, v, mk(2, 3, 4), 4), run(v, v, v, one(1), 4))
-    , "5418000\t5745600\t25910\t26670\n13968\t18434\n", .{ .hotloop = 4, .hotexit = 4, .inspect = &struct {
-        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
-            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
-            var kinds: std.EnumSet(@FieldType(@import("trace.zig").InputSeed, "kind")) = .empty;
-            for (vm.trace.registry.cache.items) |ct| {
-                if (ct.native != .compiled) continue;
-                for (ct.code.inputs, 0..) |seed, i| {
-                    if (ct.native.compiled.seed_plan.isActive(i)) kinds.insert(seed.kind);
+    , "5418000\t5745600\t25910\t26670\n13968\t18434\n", .{
+        .hotloop = 4,
+        .hotexit = 4,
+        .inspect = &struct {
+            fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+                if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+                var kinds: std.EnumSet(@FieldType(@import("trace.zig").InputSeed, "kind")) = .empty;
+                for (vm.trace.registry.cache.items) |ct| {
+                    if (ct.native != .compiled) continue;
+                    for (ct.code.inputs, 0..) |seed, i| {
+                        if (ct.native.compiled.seed_plan.isActive(i)) kinds.insert(seed.kind);
+                    }
                 }
+                try testing.expect(kinds.contains(.hash_cell) and kinds.contains(.callee_upvalue));
+                try testing.expect(kinds.contains(.global) or kinds.contains(.callee_global));
+                // Hundreds of entries; only the few whose shapes drifted call out.
+                try testing.expect(vm.trace.seed_callouts >= 1);
+                try testing.expect(vm.trace.seed_callouts < 60);
             }
-            try testing.expect(kinds.contains(.hash_cell) and kinds.contains(.callee_upvalue));
-            try testing.expect(kinds.contains(.global) or kinds.contains(.callee_global));
-            // Hundreds of entries; only the few whose shapes drifted call out.
-            try testing.expect(vm.trace.seed_callouts >= 1);
-            try testing.expect(vm.trace.seed_callouts < 60);
-        }
-    }.inspect });
+        }.inspect,
+    });
 }
 
 test "--jit-counters: the counters print without coverage, and --jit-stats is them plus coverage" {
@@ -11936,16 +11944,18 @@ test "doc 89 §6.17 P3: an exit after a codes step, in the same iteration, sees 
         \\end
         \\print(n, m, st[2], st[3])
         \\
-    , "22650\t153\t453\t303\n", .{ .inspect = &struct {
-        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
-            if (mode == .off) return;
-            try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
-            if (mode == .record_only or vm.heap.gc_stress) return;
-            // The branch exits (about one per two characters) are the
-            // run's only frequent ones.
-            try testing.expect(vm.trace.precise_resumes >= 100);
-        }
-    }.inspect });
+    , "22650\t153\t453\t303\n", .{
+        .inspect = &struct {
+            fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+                if (mode == .off) return;
+                try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
+                if (mode == .record_only or vm.heap.gc_stress) return;
+                // The branch exits (about one per two characters) are the
+                // run's only frequent ones.
+                try testing.expect(vm.trace.precise_resumes >= 100);
+            }
+        }.inspect,
+    });
 }
 
 test "doc 89 §6.17 P3: a string.char decline after an effect of an earlier bytecode resumes and tier 0 raises" {
@@ -12499,4 +12509,392 @@ test "retargetBranchExit: refusing addShared at max_records clears snap on non-g
             try util.expectProgramTuned(c.src, c.expected, .{ .setup = &S.setup });
         }
     }
+}
+
+test "open upvalue snapshot: closed-then-open and foreign-then-open decline snapshot and specialize" {
+    const Case = struct {
+        name: []const u8,
+        src: [:0]const u8,
+        expected: []const u8,
+    };
+    const parity_only_cases = [_]Case{
+        .{
+            .name = "closed-then-open (set_upval)",
+            .src =
+            \\local function mk()
+            \\  local y = 0
+            \\  return function()
+            \\    y = y + 1
+            \\  end
+            \\end
+            \\local function run(g, n)
+            \\  local x = 0
+            \\  local function inc()
+            \\    x = x + 1
+            \\  end
+            \\  local h = g or inc
+            \\  for i = 1, n do
+            \\    x = x + i
+            \\    h()
+            \\  end
+            \\  return x
+            \\end
+            \\local g = mk()
+            \\for k = 1, 8 do print(run(g, 10)) end
+            \\for k = 1, 5 do print(run(nil, 200)) end
+            ,
+            .expected = "55\n55\n55\n55\n55\n55\n55\n55\n20300\n20300\n20300\n20300\n20300\n",
+        },
+        .{
+            .name = "foreign-then-open (set_upval)",
+            .src =
+            \\local g
+            \\local co = coroutine.wrap(function()
+            \\  local y = 0
+            \\  g = function()
+            \\    y = y + 1
+            \\  end
+            \\  coroutine.yield()
+            \\  return y
+            \\end)
+            \\co()
+            \\local function run(ext, n)
+            \\  local x = 0
+            \\  local function inc()
+            \\    x = x + 1
+            \\  end
+            \\  local h = ext or inc
+            \\  for i = 1, n do
+            \\    x = x + i
+            \\    h()
+            \\  end
+            \\  return x
+            \\end
+            \\for k = 1, 8 do print(run(g, 10)) end
+            \\for k = 1, 5 do print(run(nil, 200)) end
+            ,
+            .expected = "55\n55\n55\n55\n55\n55\n55\n55\n20300\n20300\n20300\n20300\n20300\n",
+        },
+    };
+    for (parity_only_cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        try expectProgram(c.src, c.expected);
+    }
+
+    const cases = [_]Case{
+        .{
+            .name = "foreign-then-open (read closure specializes)",
+            .src =
+            \\local g
+            \\local co = coroutine.wrap(function()
+            \\  local y = 0
+            \\  g = function() return y end
+            \\  coroutine.yield()
+            \\  return y
+            \\end)
+            \\co()
+            \\local function run(ext, n)
+            \\  local x = 0
+            \\  local function get() return x end
+            \\  local h = ext or get
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h()
+            \\  end
+            \\  return s
+            \\end
+            \\for k = 1, 8 do print(run(g, 10)) end
+            \\for k = 1, 5 do print(run(nil, 200)) end
+            ,
+            .expected = "0\n0\n0\n0\n0\n0\n0\n0\n20100\n20100\n20100\n20100\n20100\n",
+        },
+        .{
+            .name = "read-only snapshot callee_upvalue closed then open (same proto)",
+            .src =
+            \\local function run(g, n)
+            \\  local x = 0
+            \\  local function get() return x end
+            \\  local h = g or get
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h()
+            \\  end
+            \\  return s, get
+            \\end
+            \\local _, old = run(nil, 3)
+            \\for k = 1, 5 do print((run(old, 200))) end
+            \\for k = 1, 5 do print((run(nil, 200))) end
+            ,
+            .expected = "600\n600\n600\n600\n600\n20100\n20100\n20100\n20100\n20100\n",
+        },
+        .{
+            .name = "foreign-then-open (same proto)",
+            .src =
+            \\local function run(n, ext, y)
+            \\  local x = 0
+            \\  local function g() return x end
+            \\  local h = ext or g
+            \\  if y then coroutine.yield(g) end
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h()
+            \\  end
+            \\  return s, g
+            \\end
+            \\local co = coroutine.wrap(function() run(1, nil, true) end)
+            \\local old = co()
+            \\for k = 1, 5 do print((run(200, old))) end
+            \\for k = 1, 5 do print((run(200))) end
+            ,
+            .expected = "0\n0\n0\n0\n0\n20100\n20100\n20100\n20100\n20100\n",
+        },
+        .{
+            .name = "read-only snapshot callee_upvalue via callout fallback (mixed seeds)",
+            .src =
+            \\local ext_a = 1
+            \\local function run(g, n)
+            \\  local x = 0
+            \\  local function get() return x end
+            \\  local h = g or get
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h() + ext_a
+            \\  end
+            \\  return s, get
+            \\end
+            \\local _, old = run(nil, 3)
+            \\for k = 1, 5 do print((run(old, 200))) end
+            \\for k = 1, 5 do print((run(nil, 200))) end
+            ,
+            .expected = "800\n800\n800\n800\n800\n20300\n20300\n20300\n20300\n20300\n",
+        },
+    };
+    const S = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .record_execute or mode == .record_execute_native) {
+                var run_traces: usize = 0;
+                var alias_hits: u64 = 0;
+                for (vm.trace.registry.cache.items) |t| {
+                    if (std.mem.eql(u8, t.code.anchor.proto.name, "run")) {
+                        run_traces += 1;
+                        for (t.code.inputs) |inp| {
+                            if (inp.kind == .upvalue_slot_alias) {
+                                alias_hits += t.hit_count;
+                                break;
+                            }
+                        }
+                    }
+                }
+                try testing.expect(run_traces >= 2);
+                try testing.expect(alias_hits >= 5);
+            }
+        }
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        try util.expectProgramTuned(c.src, c.expected, .{ .inspect = &S.inspect });
+    }
+}
+
+test "open upvalue cross-thread (general-18516): foreign coroutine open upvalues do not trigger recUpvalSlotAlias assert or misread" {
+    // Regression for fuzz seed general-18516 (Fix 2a): a coroutine reading open
+    // upvalues living on main's stack must treat them as non-local rather than
+    // aliasing slots of the coroutine's own stack.
+    const src_18516 =
+        \\local _d1, _d2, _d3, _d4, _d5, _d6, _d7, _d8, _d9, _d10, _d11, _d12
+        \\local function pc(f, i, x) local _, v = pcall(f, i, x) return v end
+        \\local function f0() end
+        \\local m = { __lt = f0 }
+        \\local a, b = setmetatable({}, m), setmetatable({}, m)
+        \\local function f0G() return a < b end
+        \\local function f1(i, x) return x - x end
+        \\local function f2(i, x) f0G() return i - x end
+        \\local co = coroutine.wrap(function()
+        \\  local s, w = 0, 1.5
+        \\  for i = 1, 200 do
+        \\    w = pc(f2, i, s) % 1000
+        \\    s = (s + f1(i, s) * f1(i, w)) % 100003
+        \\  end
+        \\  return s
+        \\end)
+        \\print(co())
+    ;
+    try expectProgram(src_18516, "0\n");
+
+    // Two closures reaching different open upvalues on main's stack from a
+    // coroutine loop: a non-aborting value check so any stale `rel` read in
+    // ReleaseFast diverges visibly as well.
+    const src_multi =
+        \\local _d1, _d2, _d3, _d4, _d5, _d6, _d7, _d8, _d9, _d10, _d11, _d12
+        \\local a, b, c = 10, 20, 30
+        \\local function g1() return a + b end
+        \\local function g2() return b + c end
+        \\local function wrap(f) return f() end
+        \\local co = coroutine.wrap(function()
+        \\  local s = 0
+        \\  for i = 1, 200 do
+        \\    s = s + wrap(g1) + wrap(g2)
+        \\  end
+        \\  return s
+        \\end)
+        \\print(co())
+    ;
+    try expectProgram(src_multi, "16000\n");
+}
+
+test "open upvalue snapshot: native link transitions (sibling_handoff, loop_done_linked, call_head/ret_cont, framed)" {
+    // 1. sibling_handoff: anchor trace takes `(i % 2) == 0`, sibling trace takes `else -> x = x + 1; h()`.
+    // Entering `run(200, nil)` takes `sibling_handoff` at the branch; if the sibling's
+    // `.callee_upvalue` seed reads before `x = x + 1` without declining, `h()` sees stale `x`.
+    try expectProgram(
+        \\local function run(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    if (i % 2) == 0 then
+        \\      s = s + i
+        \\    else
+        \\      x = x + 1
+        \\      s = s + h()
+        \\    end
+        \\  end
+        \\  return s, get
+        \\end
+        \\local _, old = run(6)
+        \\for k = 1, 5 do print((run(200, old))) end
+        \\for k = 1, 5 do print((run(200))) end
+    ,
+        "10400\n10400\n10400\n10400\n10400\n15150\n15150\n15150\n15150\n15150\n",
+    );
+
+    // 2. loop_done_linked continuation entering open-on-running-stack callee
+    try expectProgram(
+        \\local function run(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local total = 0
+        \\  for outer = 1, n do
+        \\    local sub = 0
+        \\    for inner = 1, 20 do
+        \\      sub = sub + inner
+        \\    end
+        \\    x = x + 1
+        \\    total = total + sub + h()
+        \\  end
+        \\  return total, get
+        \\end
+        \\local _, old = run(2)
+        \\for k = 1, 5 do print((run(60, old))) end
+        \\for k = 1, 5 do print((run(60))) end
+    ,
+        "12720\n12720\n12720\n12720\n12720\n14430\n14430\n14430\n14430\n14430\n",
+    );
+
+    // 3. call_head / ret_cont recursive helper switching from closed same-proto to open
+    try expectProgram(
+        \\local function step(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local function rec(d, fn)
+        \\    if d <= 0 then
+        \\      x = x + 1
+        \\      return fn()
+        \\    end
+        \\    return rec(d - 1, fn) + fn()
+        \\  end
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    s = s + rec(3, h)
+        \\  end
+        \\  return s, get
+        \\end
+        \\local _, old = step(2)
+        \\for k = 1, 5 do print((step(90, old))) end
+        \\for k = 1, 5 do print((step(90))) end
+    ,
+        "720\n720\n720\n720\n720\n16380\n16380\n16380\n16380\n16380\n",
+    );
+
+    // 4. framed (`pcall`) entry recording closed snapshot then seeing open cell
+    try expectProgram(
+        \\local function run(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    x = x + 1
+        \\    local ok, v = pcall(h)
+        \\    if ok then s = s + v end
+        \\  end
+        \\  return s, get
+        \\end
+        \\local _, old = run(3)
+        \\for k = 1, 5 do print((run(200, old))) end
+        \\for k = 1, 5 do print((run(200))) end
+    ,
+        "600\n600\n600\n600\n600\n20100\n20100\n20100\n20100\n20100\n",
+    );
+}
+
+test "open upvalue decline: alternating closed, open, and foreign closures bounds traces and reports SEED_MISMATCH_DECLINE" {
+    const src =
+        \\local g_foreign
+        \\local co = coroutine.wrap(function()
+        \\  local yf = 10
+        \\  g_foreign = function() return yf end
+        \\  coroutine.yield()
+        \\  return yf
+        \\end)
+        \\co()
+        \\local function mk_closed(v)
+        \\  local yc = v
+        \\  return function() return yc end
+        \\end
+        \\local g_closed = mk_closed(5)
+        \\local function run(kind, n)
+        \\  local xo = 1
+        \\  local function g_open() return xo end
+        \\  local h = (kind == 0 and g_closed) or (kind == 1 and g_open) or g_foreign
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    xo = xo + 1
+        \\    s = s + h()
+        \\  end
+        \\  return s
+        \\end
+        \\local acc = 0
+        \\for outer = 1, 240 do
+        \\  acc = (acc * 3 + run(outer % 3, 80)) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    var ref_buf: [256]u8 = undefined;
+    var ref_sink = io.Writer.fixed(&ref_buf);
+    try util.runCapturedTuned(testing.allocator, src, &ref_sink, false, .off, .{});
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(vm.trace.seed_mismatch_declines > 0);
+                try testing.expectEqual(@as(u64, 0), vm.trace.seed_capacity_declines);
+                var max_per_anchor: usize = 0;
+                for (vm.trace.registry.cache.items) |t| {
+                    const n = vm.trace.countTracesAt(t.code.anchor);
+                    if (n > max_per_anchor) max_per_anchor = n;
+                }
+                try testing.expect(max_per_anchor > 0);
+                try testing.expect(max_per_anchor <= vm.trace.config.max_traces_per_anchor);
+            }
+        }
+    };
+    try util.expectProgramTuned(src, ref_sink.buffered(), .{ .inspect = &S.inspect });
 }

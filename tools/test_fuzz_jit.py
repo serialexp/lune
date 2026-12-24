@@ -129,6 +129,10 @@ class CheckTest(unittest.TestCase):
             with self.assertRaises(fuzz_jit.argparse.ArgumentTypeError):
                 fuzz_jit.seed_range(bad)
 
+    def test_closures_shape_is_registered_and_varies(self):
+        self.assertIn("closures", fuzz_jit.SHAPES)
+        self.assertNotEqual(fuzz_jit.generate("closures", 0), fuzz_jit.generate("closures", 1))
+
     def test_variants_include_small_recorder_limits(self):
         v1 = fuzz_jit.variants("general", 17)
         v2 = fuzz_jit.variants("general", 17)
