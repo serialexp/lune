@@ -600,5 +600,52 @@ Two generations matched SHA-256
 Tests cross-check each read byte by a reverse walk when listings are installed.
 Ten bodies read the changed byte through two overlapping loads; five rebuild
 it in registers. All fifteen carry the checksum store into the next addition.
-The other nine corpus entries, separate callable modes, cost binding, window
+The other nine corpus entries, separate callable modes, full cost binding, window
 simulation and checked bounds are outstanding. No ranking follows from this.
+## Mixed path observations v1
+
+`just cost-mixed <new-file.json>` replays `../codec-trial-runs/isolated-mixed-v1`
+(summary SHA-256 `286914a84d12262155155fb78910709398fe5902981b2d6adac36037132442e3`)
+against the frozen graphs, candidate ELF constants and Ryzen constraints. The
+register profile has **no exact lag match** for the memory-source reduction
+forms. Do not substitute register IMUL for a memory-source multiply or count
+zero-high XOR as a dependence on the old high half. [Bind](mixed.py) by
+intersecting forward and reverse reachability around the carried checksum
+edge and checking the entire reduction sequence, not by candidate name.
+
+[New probes](mixed_probes.py) are separate from the frozen acquisition images.
+`/usr/bin/python3 -B aot/cost/mixed_run.py <fresh-directory>` checks the host
+and prints the transient command; execution requires explicit host approval
+as above. The 52.726 s run released CPUs 3/15. P0: 288/288 cells admitted.
+64 loops checked at 1, 2, 17 and 1,000,001 trips; 768/768 striped process
+pairs clean. Four loop offsets (0, 16, 32, 48); median of placement medians
+in core cycles per **probe trip**, not latency or a hardware bound:
+
+| Probe | Linked | Disjoint store |
+|---|---:|---:|
+| Add checksum then two multiplies | 8.003 | 2.010 |
+| Add checksum then zero-high divide | 11.004 | 7.003 |
+| Multiply first, add and conditionally subtract | 3.472 | 2.484 |
+| Byte store then 4/8/16/32-byte read | 14.004 | 1.001 |
+| Byte store then adjacent 32- and 4-byte reads | 14.004 | 1.001 |
+
+Reductions use the low counter byte shifted left 24 bits and an initially
+zero checksum. The control redirects the store, so the next addition sees
+zero; operand magnitudes can differ, especially relevant to division. The
+byte probes move only the store by 64 bytes. `byte-36` denotes two adjacent
+reads, not a 36-byte access. Observations include setup inside the loop,
+branch and counter costs. Each placement reports the paired ratio and
+bootstrap interval under the measured-profile convention.
+
+Six graphs match the product path, five divide, four conditional. The ten
+26-instruction bodies have a first adjacent wider read and a second MOVBE
+with 18 intervening instructions. The 29-instruction
+body removes both overlaps but retains the product recurrence; pre-reduction
+also takes the multiplies off the recurrence. Do **not** charge two 14-cycle
+penalties, infer a replay delay, or use the adjacent pair as the separated
+case. These isolated paths do not establish the full gap. `full_cycles` stays
+null pending interaction, delivery, resource and window evidence.
+
+Replay streams 1,536 records and retains at most 32 × 24 pairs. Two reports
+matched `09212f167dc044001d33f7bc737de7ea27aeae138d251f5af87be117cdc468c4`
+(0.10 s, 23,360 KiB including just). No candidate times or holdouts enter.

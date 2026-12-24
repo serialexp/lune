@@ -237,3 +237,7 @@ cost-calibrate output profile="../codec-trial-runs/ryzen-measured-v1.json":
 # Only previously judged linked listings; never read holdout material.
 cost-graphs output root="../codec-trial-runs/p0-v1":
     /usr/bin/python3 -B aot/cost/smallarray.py {{quote(root)}} {{quote(output)}}
+
+# Replay isolated subloops against the known mixed graphs, not candidate timings.
+cost-mixed output root="../codec-trial-runs":
+    /usr/bin/python3 -B aot/cost/mixed.py {{quote(root)}} {{quote(output)}}

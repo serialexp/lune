@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — isolated Ryzen P0 qualified; public P1 homogeneous-loop constraints and null A fitted; 15 unpriced mixed P2a graphs; C8a and predictive model pending
+Status: partial — isolated Ryzen P0 qualified; public P1 homogeneous-loop constraints and null A fitted; 15 mixed P2a graphs with measured subloop proxies; C8a and predictive model pending
 Owner: Bart + agents
 Last updated: 2026-12-24
 
@@ -25,6 +25,7 @@ Last updated: 2026-12-24
 - [x] **P1 — Register constraints and forwarding observations.** [Fit tied lags and stream ranges](../../aot/cost/README.md#ryzen-constraint-profile-v1), compare on matched public arms and retain 16 geometry/gap groups without inventing replay lags.
 - [x] **P0/P1 — Manual C8a workflow.** [Gate public observations](../../aot/cost/runner.py) on same-run controls on the pinned `pt-amd` pool.
 - [x] **P2a — Mixed round-trip dependencies.** [Trace 15 linked bounds-v1 loops](../../aot/cost/README.md#mixed-smallarray-dependency-graphs-v1) including the timed caller, byte producers and carried state.
+- [x] **P1/P2a — Mixed path observations.** [Bind three checksum subloops and adjacent overlap controls](../../aot/cost/README.md#mixed-path-observations-v1) without treating probe throughput as lag.
 
 ### Outstanding
 

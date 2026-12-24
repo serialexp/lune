@@ -90,10 +90,10 @@ def validate(run, context, repetition, index, case):
 
 def replay(stream, m, digest):
     # A round interleaves all contexts. Keep only paired counters from the
-    # training image; the diagnostics can never supply calibration samples.
+    # public training images; diagnostics never supply calibration samples.
     stats = [timed.Context(i, m['environment']['model name'], qualify.TARGET)
              for i in range(len(m['cases'])//2)]
-    samples = [[] for _ in stats] if m['image'] == 'public' else None
+    samples = [[] for _ in stats] if m['image'] in ('public', 'mixed-v1') else None
     raw = sha256()
     for i, row in enumerate(m['context_rounds']):
         for c in row:
