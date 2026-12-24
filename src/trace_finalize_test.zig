@@ -1715,3 +1715,96 @@ test "doc 89 F2: guard_room fires before a pushed image at either one-short wall
         try t.expectEqual(@as(u64, 7), payloads[20]);
     }
 }
+
+test "doc 89 F2: glue seed density validation refuses gaps without rebasing and leaves scratch untouched" {
+    const gpa = std.testing.allocator;
+    var s: Scratch = .{ .snap_builder = trace_snapshot.Builder.init(gpa, .{}) };
+    defer s.snap_builder.deinit();
+    defer s.deinit(gpa);
+    try GlueScratch.init(gpa, &s);
+    // Keep all ancestor prefix slots live so glue_unused_shift == 0 and slot_bound == orig_limit (33).
+    s.glue_unused_shift = 0;
+    try s.input_seeds.append(gpa, .{ .kind = .global, .source = 1, .slot = 40 });
+    try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &s, .{}));
+    try std.testing.expectEqual(@as(u16, 33), s.input_seeds.items[0].slot);
+    try std.testing.expectEqual(@as(u16, 40), s.input_seeds.items[1].slot);
+    try std.testing.expectEqual(@as(i32, 32), s.instrs.items[0].aux);
+    try std.testing.expectEqual(@as(u16, 32), s.entry_slots.items[0]);
+}
+
+test "doc 89 F2: verifying upvalue_cell requires an upvalue_cell writer and assertWellFormed uses writer count" {
+    const gpa = std.testing.allocator;
+    {
+        var s: Scratch = .{ .snap_builder = trace_snapshot.Builder.init(gpa, .{}) };
+        defer s.snap_builder.deinit();
+        defer s.deinit(gpa);
+        try GlueScratch.init(gpa, &s);
+        GlueScratch.closeWithCall(&s);
+        // Slot 33 holds a .global writer, not an .upvalue_cell writer; must refuse without mutating `s`.
+        try s.input_seeds.append(gpa, .{ .kind = .upvalue_cell, .source = 1, .slot = 33, .callee_slot = 25, .verify = true });
+        try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &s, .{}));
+        try std.testing.expectEqual(@as(u16, 33), s.input_seeds.items[0].slot);
+        try std.testing.expectEqual(@as(u16, 25), s.input_seeds.items[1].callee_slot);
+    }
+    {
+        var s: Scratch = .{ .snap_builder = trace_snapshot.Builder.init(gpa, .{}) };
+        defer s.snap_builder.deinit();
+        defer s.deinit(gpa);
+        try GlueScratch.init(gpa, &s);
+        GlueScratch.closeWithCall(&s);
+        s.input_seeds.items[0] = .{ .kind = .upvalue_slot_alias, .source = 0, .slot = 14, .callee_slot = 15 };
+        try s.input_seeds.append(gpa, .{ .kind = .upvalue_cell, .source = 0, .slot = 33, .callee_slot = 25 });
+        try s.input_seeds.append(gpa, .{ .kind = .upvalue_cell, .source = 1, .slot = 33, .callee_slot = 25, .verify = true });
+        // Only 1 writer seed (at slot 33 -> 40); slot_load reading slot 33 passes assertWellFormed.
+        var candidate = try finalizer.finalize(gpa, &s, .{});
+        defer candidate.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 40), candidate.getCode().?.instrs[1].aux);
+    }
+}
+
+test "doc 89 F2: secondary glue seed and instruction slots below glue_unused_shift are refused cleanly" {
+    const gpa = std.testing.allocator;
+    const Case = enum {
+        callee_slot_upval_cell,
+        callee_slot_alias,
+        callee_slot_callee_upval,
+        table_reg_hash_cell,
+        ir_slot_load,
+        ir_uref,
+        ir_href,
+        ir_guard_uvslot,
+        entry_slot,
+    };
+    for ([_]Case{
+        .callee_slot_upval_cell,
+        .callee_slot_alias,
+        .callee_slot_callee_upval,
+        .table_reg_hash_cell,
+        .ir_slot_load,
+        .ir_uref,
+        .ir_href,
+        .ir_guard_uvslot,
+        .entry_slot,
+    }) |c| {
+        var s: Scratch = .{ .snap_builder = trace_snapshot.Builder.init(gpa, .{}) };
+        defer s.snap_builder.deinit();
+        defer s.deinit(gpa);
+        try GlueScratch.init(gpa, &s);
+        GlueScratch.closeWithCall(&s);
+        switch (c) {
+            .callee_slot_upval_cell => s.input_seeds.items[0] = .{ .kind = .upvalue_cell, .source = 0, .slot = 33, .callee_slot = 13 },
+            .callee_slot_alias => s.input_seeds.items[0] = .{ .kind = .upvalue_slot_alias, .source = 0, .slot = 14, .callee_slot = 13 },
+            .callee_slot_callee_upval => s.input_seeds.items[0] = .{ .kind = .callee_upvalue, .source = 0, .slot = 33, .callee_slot = 13 },
+            .table_reg_hash_cell => s.input_seeds.items[0] = .{ .kind = .hash_cell, .source = 0, .slot = 33, .table_reg = 13 },
+            .ir_slot_load => s.instrs.items[0] = .{ .op = .slot_load, .aux = 13 },
+            .ir_uref => s.instrs.items[0] = .{ .op = .uref, .aux = 13 },
+            .ir_href => s.instrs.items[0] = .{ .op = .href, .a = 0, .b = 0, .aux = 13 },
+            .ir_guard_uvslot => s.instrs.items[0] = .{ .op = .guard_uvslot, .a = 0, .aux = (ir.UvslotAux{ .index = 0, .slot = 13 }).encode() },
+            .entry_slot => s.entry_slots.items[0] = 13,
+        }
+        try std.testing.expectError(error.InvalidSnapshotMetadata, finalizer.finalize(gpa, &s, .{}));
+        // Validation refused before mutating `rec`: unrelated slots retain their pre-rebase values.
+        try std.testing.expectEqual(@as(i32, 33), s.instrs.items[1].aux);
+        try std.testing.expectEqual(@as(u16, 25), s.entry_slots.items[1]);
+    }
+}

@@ -140,6 +140,120 @@ pub fn phiWritebackKept(rec: anytype, slot: u16, live: ?[]const u64) bool {
     return (row[slot / 64] >> @intCast(slot % 64)) & 1 != 0;
 }
 
+inline fn seedIsWriter(seed: InputSeed) bool {
+    return seed.kind != .upvalue_slot_alias and !(seed.kind == .upvalue_cell and seed.verify);
+}
+
+fn countWriterSeeds(seeds: []const InputSeed) usize {
+    var count: usize = 0;
+    for (seeds) |seed| {
+        if (seedIsWriter(seed)) count += 1;
+    }
+    return count;
+}
+
+inline fn glueSlotValid(v: u16, orig: u16, unused: u16, nslot: usize) bool {
+    return if (v < orig) v >= unused else v < nslot;
+}
+
+fn isUpvalueCellWriterSlot(seeds: []const InputSeed, idx: usize, orig_limit: u16, slot: u16, bits: *const [4]u64) bool {
+    const w_idx = slot - orig_limit;
+    if (w_idx < 256) return (bits[w_idx >> 6] & (@as(u64, 1) << @intCast(w_idx & 63))) != 0;
+    var w: usize = 0;
+    for (seeds[0..idx]) |prev| {
+        if (!seedIsWriter(prev)) continue;
+        if (w == w_idx) return prev.kind == .upvalue_cell;
+        w += 1;
+    }
+    return false;
+}
+
+fn validateGlueInputs(rec: anytype, orig_limit: u16, unused: u16, slot_bound: usize) error{InvalidSnapshotMetadata}!usize {
+    if (slot_bound > 65535) return error.InvalidSnapshotMetadata;
+    var upval_cell_writers: [4]u64 = .{ 0, 0, 0, 0 };
+    var next_slot: usize = orig_limit;
+    for (rec.input_seeds.items, 0..) |seed, idx| {
+        if (seed.kind == .upvalue_slot_alias) {
+            if (seed.slot < unused or seed.slot >= orig_limit) return error.InvalidSnapshotMetadata;
+        } else if (seed.kind == .upvalue_cell and seed.verify) {
+            if (seed.slot < orig_limit or seed.slot >= next_slot) return error.InvalidSnapshotMetadata;
+            if (!isUpvalueCellWriterSlot(rec.input_seeds.items, idx, orig_limit, seed.slot, &upval_cell_writers)) {
+                return error.InvalidSnapshotMetadata;
+            }
+        } else {
+            const w_idx = next_slot - orig_limit;
+            if (seed.slot != next_slot or slot_bound + w_idx >= 65535) return error.InvalidSnapshotMetadata;
+            if (seed.kind == .upvalue_cell and w_idx < 256) {
+                upval_cell_writers[w_idx >> 6] |= @as(u64, 1) << @intCast(w_idx & 63);
+            }
+            next_slot += 1;
+        }
+        if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
+            seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
+        {
+            if (!glueSlotValid(seed.callee_slot, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        }
+        if (seed.kind == .hash_cell) {
+            if (!glueSlotValid(seed.table_reg, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        }
+    }
+    for (rec.instrs.items) |ins| {
+        if (ins.op == .slot_load or ins.op == .uref or (ins.op == .href and ins.aux >= 0)) {
+            if (ins.aux < 0 or ins.aux > std.math.maxInt(u16)) return error.InvalidSnapshotMetadata;
+            const raw: u16 = @intCast(ins.aux);
+            if (!glueSlotValid(raw, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        } else if (ins.op == .guard_uvslot) {
+            const ua = ir.UvslotAux.decode(ins.aux);
+            if (!glueSlotValid(ua.slot, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        }
+    }
+    for (rec.entry_slots.items) |es| {
+        if (!glueSlotValid(es, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+    }
+    return next_slot - orig_limit;
+}
+
+fn rebaseGlueInputs(rec: anytype, orig_limit: u16, unused: u16, actual_anchor_nreg: u16, slot_bound: usize) void {
+    const seed_delta: i32 = @as(i32, @intCast(slot_bound)) - @as(i32, orig_limit);
+    const Rebase = struct {
+        inline fn slot(v: u16, orig: u16, un: u16, sdelta: i32) u16 {
+            if (v < orig) {
+                std.debug.assert(v >= un);
+                return v - un;
+            }
+            return @intCast(@as(i32, v) + sdelta);
+        }
+    };
+    for (rec.input_seeds.items) |*seed| {
+        seed.slot = Rebase.slot(seed.slot, orig_limit, unused, seed_delta);
+        if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
+            seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
+        {
+            seed.callee_slot = Rebase.slot(seed.callee_slot, orig_limit, unused, seed_delta);
+        }
+        if (seed.kind == .hash_cell) {
+            seed.table_reg = Rebase.slot(seed.table_reg, orig_limit, unused, seed_delta);
+        }
+    }
+    for (rec.instrs.items) |*ins| {
+        if (ins.op == .slot_load or ins.op == .uref or (ins.op == .href and ins.aux >= 0)) {
+            const raw: u16 = @intCast(ins.aux);
+            ins.aux = @intCast(Rebase.slot(raw, orig_limit, unused, seed_delta));
+        } else if (ins.op == .uvload) {
+            var ua = ir.UvloadAux.decode(ins.aux);
+            ua.window = @intCast(actual_anchor_nreg);
+            ins.aux = ua.encode();
+        } else if (ins.op == .guard_uvslot) {
+            var ua = ir.UvslotAux.decode(ins.aux);
+            ua.slot = @intCast(Rebase.slot(ua.slot, orig_limit, unused, seed_delta));
+            ins.aux = ua.encode();
+        }
+    }
+    for (rec.entry_slots.items) |*es| {
+        es.* = Rebase.slot(es.*, orig_limit, unused, seed_delta);
+    }
+}
+
 /// `rec` is a mutable scratch pointer whose type is inferred at comptime.
 /// Structural typing avoids importing the legacy Recorder/coordinator cycle.
 /// No pointer into scratch survives. Appends sunk stores, phis and terminal:
@@ -189,62 +303,14 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     if (glue_unused_shift > orig_limit) return error.InvalidSnapshotMetadata;
     const actual_anchor_nreg: u16 = if (glue_meta != null) orig_limit - glue_unused_shift else orig_limit;
     const slot_bound: usize = @max(@as(usize, actual_anchor_nreg), flush_limit);
-    // Doc 87 Phase 1/5b: rebase recorded slots for a Shape A glue trace.
-    // Real frame slots (`< orig_limit`) strip `glue_unused_shift` (unused
-    // reserved ancestor prefix); synthetic input seed slots (`>= orig_limit`)
-    // relocate to `>= slot_bound` so entry seeds and pushed-frame φ writebacks
-    // stay strictly disjoint.
+    // Doc 87 Phase 1/5b: validate every glue's seeds and operands before any
+    // rewrite so a refusal leaves `rec` untouched, then rebase when needed.
+    const writer_count: usize = if (glue_meta != null)
+        try validateGlueInputs(rec, orig_limit, glue_unused_shift, slot_bound)
+    else
+        countWriterSeeds(rec.input_seeds.items);
     if (glue_meta != null and (glue_unused_shift != 0 or slot_bound != orig_limit)) {
-        if (slot_bound > 65535) return error.InvalidSnapshotMetadata;
-        const seed_delta: i32 = @as(i32, @intCast(slot_bound)) - @as(i32, orig_limit);
-        const Rebase = struct {
-            inline fn slot(v: u16, orig: u16, unused: u16, sdelta: i32) u16 {
-                if (v < orig) {
-                    std.debug.assert(v >= unused);
-                    return v - unused;
-                }
-                return @intCast(@as(i32, v) + sdelta);
-            }
-        };
-        // Only writers allocate a synthetic slot. Open-cell aliases name a
-        // real register; a second path to a closed cell verifies its writer.
-        var next_slot: usize = orig_limit;
-        for (rec.input_seeds.items) |*seed| {
-            if (seed.kind == .upvalue_slot_alias) {
-                if (seed.slot < glue_unused_shift or seed.slot >= orig_limit) return error.InvalidSnapshotMetadata;
-            } else if (seed.kind == .upvalue_cell and seed.verify) {
-                if (seed.slot < orig_limit or seed.slot >= next_slot) return error.InvalidSnapshotMetadata;
-            } else {
-                if (seed.slot != next_slot or slot_bound + (next_slot - orig_limit) >= 65535) return error.InvalidSnapshotMetadata;
-                next_slot += 1;
-            }
-            seed.slot = Rebase.slot(seed.slot, orig_limit, glue_unused_shift, seed_delta);
-            if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
-                seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
-            {
-                seed.callee_slot = Rebase.slot(seed.callee_slot, orig_limit, glue_unused_shift, seed_delta);
-            }
-            if (seed.kind == .hash_cell) {
-                seed.table_reg = Rebase.slot(seed.table_reg, orig_limit, glue_unused_shift, seed_delta);
-            }
-        }
-        for (rec.instrs.items) |*ins| {
-            if (ins.op == .slot_load or ins.op == .uref or (ins.op == .href and ins.aux >= 0)) {
-                const raw: u16 = @intCast(ins.aux);
-                ins.aux = @intCast(Rebase.slot(raw, orig_limit, glue_unused_shift, seed_delta));
-            } else if (ins.op == .uvload) {
-                var ua = ir.UvloadAux.decode(ins.aux);
-                ua.window = @intCast(actual_anchor_nreg);
-                ins.aux = ua.encode();
-            } else if (ins.op == .guard_uvslot) {
-                var ua = ir.UvslotAux.decode(ins.aux);
-                ua.slot = @intCast(Rebase.slot(ua.slot, orig_limit, glue_unused_shift, seed_delta));
-                ins.aux = ua.encode();
-            }
-        }
-        for (rec.entry_slots.items) |*es| {
-            es.* = Rebase.slot(es.*, orig_limit, glue_unused_shift, seed_delta);
-        }
+        rebaseGlueInputs(rec, orig_limit, glue_unused_shift, actual_anchor_nreg, slot_bound);
     }
 
     // Dead-at-every-resume slots get no φ (doc 61 §5, `phiLiveRow`).
@@ -408,7 +474,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         &.{};
     errdefer if (src_by_ord_owned.len != 0) gpa.free(src_by_ord_owned);
 
-    assertWellFormed(fields.instrs, fields.consts.len, slot_bound, slot_bound + rec.input_seeds.items.len, rec.precise);
+    assertWellFormed(fields.instrs, fields.consts.len, slot_bound, slot_bound + writer_count, rec.precise);
 
     var entry_guards: std.ArrayListUnmanaged(EntryGuard) = .empty;
     errdefer entry_guards.deinit(gpa);
