@@ -395,10 +395,11 @@ the other pending closes still run.
   ends, as lua.c's `pcall` around the chunk does. `Vm.exec` does it, so
   `run`, `start`, a resumed run and a REPL line share it: it closes the main
   stack's frames top first with the error value (a bare fault's located
-  message, as `pcall` gives), leaving the frames for the host's report. An
-  error a `__close` raises becomes the reported one; its traceback is the
-  original fault's, since the close's frames are gone by then (lua.c's
-  message handler runs again for it). Errors no `pcall` may catch (out of
+  message, as `pcall` gives), leaving the frames for the host's report,
+  which gives that same value: a close can change what the fault's message
+  is read from. An error a `__close` raises becomes the reported one; its
+  traceback is the original fault's, since the close's frames are gone by
+  then (lua.c's message handler runs again for it). Errors no `pcall` may catch (out of
   memory, an interrupt, `os.exit`) close nothing, as in 5.4.
 - Determinism: closes run in a fixed order at fixed points; nothing new for
   replay.

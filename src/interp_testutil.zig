@@ -114,6 +114,10 @@ pub const CapturedOpts = struct {
     /// test-only natives or globals.
     setup: ?*const fn (*Vm) anyerror!void = null,
     inspect: ?*const fn (*Vm, TraceMode) anyerror!void = null,
+    /// `expectProgramFault`: the expected message carries the fault's place
+    /// (`main:3: …`) even where the report keeps it apart, so the test pins
+    /// the line too.
+    fault_located: bool = false,
 };
 
 pub fn runCapturedTuned(
@@ -207,7 +211,11 @@ pub fn expectProgramFault(source: [:0]const u8, expected: []const u8, message: [
                 var arena = std.heap.ArenaAllocator.init(gpa);
                 defer arena.deinit();
                 const fault = try vm.describeFault(err, arena.allocator());
-                try testing.expectEqualStrings(message, fault.message);
+                const got = if (opts.fault_located and !fault.self_located)
+                    try std.fmt.allocPrint(arena.allocator(), "{s}:{d}: {s}", .{ fault.chunk, fault.line, fault.message })
+                else
+                    fault.message;
+                try testing.expectEqualStrings(message, got);
             }
             try testing.expectEqualStrings(expected, sink.buffered());
         }

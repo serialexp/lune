@@ -2,6 +2,19 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## The C API skips pending `__close` handlers when an error escapes (noted 2026-12-24)
+
+`mh_eval`/`mh_call` of a function that raises with a `<close>` variable
+open never runs its `__close`: `capi.guestFault` and `hostops.settle` go
+straight to `Vm.unwindTo`. Lua's `lua_pcall` runs them, and so do `pcall`
+and an uncaught error in `Vm.exec` (doc 76 §6.2). Reproduce: `mh_eval` of
+`closed = 0 local c <close> = setmetatable({}, {__close = function() closed
+= 1 end}) error('x')`, then `return closed` gives 0. A fix renders the
+message first or takes it from the value the closes got
+(`Vm.closeUncaught`), counts an error a `__close` raises as the entry's,
+and has to hold in a recorded entry and its replay (doc 86 §9.6), which
+settle through `hostops`.
+
 ## A glue that keeps a dead load never compiles natively (noted 2026-12-24)
 
 `trace_finalize` runs `tropt` only on traces without a link target, so a

@@ -3097,8 +3097,11 @@ pub const Vm = struct {
     /// to the plain rendering.
     fn renderUncaughtError(self: *Vm, ev: Value, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
         if (strBytes(ev) == null and !ev.isNumber()) {
-            const saved = self.pending_error;
-            defer self.pending_error = saved;
+            // The handler is guest code: what faults in there is a new
+            // error, so `ev` is not the one in flight meanwhile.
+            const slot = self.parkTemp(ev) catch return renderErrorValue(ev, arena);
+            self.pending_error = null;
+            defer self.pending_error = self.unparkTemp(slot);
             // The faulting frames are still live (the report reads them), so
             // the handler runs above them; a failing one is unwound back to
             // here, as `protectedCallSync` does, so the report is unchanged.
@@ -4538,9 +4541,7 @@ pub const Vm = struct {
     /// last, or null if none did.
     fn closeUnwound(self: *Vm, lo: u32, err: Value, keep: []Value, at_fault: bool) Error!?Value {
         const top = self.depth;
-        for (self.frames[lo..top]) |*f| {
-            if (f.closure.proto.tbc_vars.len != 0) break;
-        } else return null;
+        if (!holdsTbc(self.frames[lo..top])) return null;
         const slot = self.stack_top;
         if (slot + 1 + keep.len > self.regCapacity()) return Error.StackOverflow;
         self.regSet(slot, err);
@@ -5205,18 +5206,26 @@ pub const Vm = struct {
     /// chunk under does. The frames stay, so the host still reports where the
     /// error happened; an error a `__close` raises replaces it, reported as
     /// raised (its own traceback is gone with the close's frames). Returns the
-    /// error the run ends with.
+    /// error the run ends with: with variables to close, a `LuaError` holding
+    /// the value the closes got, since a close can write the registers and
+    /// tables `describeFault` would read a bare fault's message from.
     fn closeUncaught(self: *Vm, err: Error) Error {
-        if (!catchable(err) or self.current != null or self.depth == 0) return err;
-        const saved = self.pending_error;
-        const errval = saved orelse (self.synthErrorValue(err) catch |e| return e);
+        if (!catchable(err) or self.current != null or !holdsTbc(self.frames[0..self.depth])) return err;
+        const errval = self.pending_error orelse (self.synthErrorValue(err) catch |e| return e);
+        // The closes run guest code: what faults in there is a new error.
+        self.pending_error = null;
+        self.reg_top_pending = false;
         const raised = self.closeUnwound(0, errval, &.{}, true) catch |e| return e;
-        if (raised) |e2| {
-            self.pending_error = e2;
-            return Error.LuaError;
+        self.pending_error = raised orelse errval;
+        return Error.LuaError;
+    }
+
+    /// Has any of `frames` a to-be-closed variable, open or not?
+    fn holdsTbc(frames: []const CallFrame) bool {
+        for (frames) |*f| {
+            if (f.closure.proto.tbc_vars.len != 0) return true;
         }
-        self.pending_error = saved;
-        return err;
+        return false;
     }
 
     /// `exec`, bounded by a stop depth. The dispatch loop returns `.finished` the
@@ -5276,7 +5285,7 @@ pub const Vm = struct {
                 .yielded => unreachable,
                 // Doc 68 §5: a caught error resumes in the protected
                 // call's caller, in the general loop.
-                .err => if (!try self.catchExec(st.err.?, entry_ctx, stop_depth)) return st.err.?,
+                .err => try self.catchExec(st.err.?, entry_ctx, stop_depth),
             }
         }
         // The nested errdefers in `execWith` re-run ours on an error edge;
@@ -5316,8 +5325,8 @@ pub const Vm = struct {
                 // dispatch; its caller resumes after the call. Doc 73: or
                 // the coroutine it happened in dies, and its resumer
                 // resumes after the resume.
-                if (try self.catchExec(e, entry_ctx, stop_depth)) continue;
-                return e;
+                try self.catchExec(e, entry_ctx, stop_depth);
+                continue;
             };
             switch (step) {
                 .finished => |fr| {
@@ -5344,11 +5353,15 @@ pub const Vm = struct {
     /// coroutine dies and its resume returns `false, err` in its resumer.
     /// An error nothing may catch kills every coroutine between the running
     /// one and the entry context, and propagates from the entry context.
-    fn catchExec(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!bool {
+    ///
+    /// Returns once something caught it. Otherwise fails with the error the
+    /// dispatch ends with, which is not always `e`: a `wrap` function's call
+    /// raises its coroutine's error again, as a `LuaError`.
+    fn catchExec(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!void {
         // Doc 86 §5.4: an error stop, before anything unwinds.
         if (self.debug) |d| d.onRaise(self, e, null);
-        if (self.current == entry_ctx) return self.catchProtected(e, stop_depth);
-        return self.catchInCoroutine(e, entry_ctx, stop_depth);
+        if (self.current != entry_ctx) return self.catchInCoroutine(e, entry_ctx, stop_depth);
+        if (!try self.catchProtected(e, stop_depth)) return e;
     }
 
     /// Doc 68 §5/§7.1: catch error `e`, unwinding out of a dispatch bounded
@@ -5594,18 +5607,18 @@ pub const Vm = struct {
     /// `catchExec` in a coroutine the dispatch resumed: its own protected
     /// frames, above its body frame, come first; with none it dies, and its
     /// resume returns `false, err`, or its `wrap` function's call raises
-    /// `err` again in the resumer.
-    noinline fn catchInCoroutine(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!bool {
+    /// `err` again in the resumer. Returns and fails as `catchExec` does.
+    noinline fn catchInCoroutine(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!void {
         @branchHint(.cold);
         const caught = self.catchProtected(e, 1) catch |e2| {
             // An `xpcall` handler's own fault that nothing may catch.
             self.leaveUntil(entry_ctx);
             return e2;
         };
-        if (caught) return true;
+        if (caught) return;
         if (!catchable(e)) {
             self.leaveUntil(entry_ctx);
-            return false;
+            return e;
         }
         // The value comes from the faulting frames, still live.
         const raw = self.pending_error orelse self.synthErrorValue(e) catch |e2| {
@@ -5647,7 +5660,6 @@ pub const Vm = struct {
             self.leaveUntil(entry_ctx);
             return e2;
         };
-        return true;
     }
 
     /// Raise again, from the call of a `coroutine.wrap` function, the error
@@ -5673,9 +5685,7 @@ pub const Vm = struct {
     /// an error one raises becomes `co.death`, which `close` returns.
     pub fn closeCoroutine(self: *Vm, co: *coroutine.Thread) Error!void {
         std.debug.assert(co.status == .suspended);
-        for (co.saved.frames[0..co.saved.depth]) |*f| {
-            if (f.closure.proto.tbc_vars.len != 0) break;
-        } else return self.discardCoroutine(co);
+        if (!holdsTbc(co.saved.frames[0..co.saved.depth])) return self.discardCoroutine(co);
         const r = self.current;
         self.switchInto(co);
         co.death = self.closeUnwound(0, Value.nil(), &.{}, false) catch |e| {
@@ -17063,6 +17073,7 @@ test {
     _ = @import("interp_dispatch_test.zig");
     _ = @import("interp_gc_test.zig");
     _ = @import("interp_coroutine_test.zig");
+    _ = @import("interp_uncaught_test.zig");
     _ = @import("interp_task_test.zig");
     _ = @import("interp_aio_test.zig");
     _ = @import("interp_phaseq_test.zig");
