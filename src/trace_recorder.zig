@@ -5774,8 +5774,10 @@ pub const RecordingSession = struct {
     /// record shares the boundary vector (`Builder.addShared`). `post`: the
     /// branch bytecode counts toward the exit's work. Only a condition test's
     /// successor is retargeted (`??` and the rest keep resuming AT the
-    /// branch, which re-executing from its boundary state is exact too); so
-    /// is a branch whose record the budget refuses.
+    /// branch, which re-executing from its boundary state is exact too). If
+    /// `addShared` hits the budget, drop the guard's snapshot (`snap = 0`)
+    /// so the trace cannot commit a post-handler exit that resumes at the
+    /// comparison and re-runs the handler.
     fn retargetBranchExit(self: *RecordingSession, gref: Ref, cb: bytecode.CondBranch, jumped: bool) !void {
         const si = self.instrs.items[gref].snap;
         if (si == 0 or self.precise or !cb.cond.isCondition()) return;
@@ -5787,7 +5789,7 @@ pub const RecordingSession = struct {
             error.SnapshotLimit => {
                 // A handler may already have returned. Its caller's comparison
                 // cannot be retried once the effect in the handler has run.
-                if (self.kind == .glue) self.instrs.items[gref].snap = 0;
+                self.instrs.items[gref].snap = 0;
                 return;
             },
             error.OutOfMemory => return error.OutOfMemory,

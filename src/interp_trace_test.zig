@@ -12397,3 +12397,35 @@ test "inlined __index, __call and pcall callees raise tier 0's stack overflow at
         \\
     , "300\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\ttrue\t300\n198\tfalse\terr\n199\tfalse\terr\n", .{});
 }
+
+test "retargetBranchExit: refusing addShared at max_records clears snap on non-glue comparison exit" {
+    const src =
+        \\local state = { calls = 0 }
+        \\local mt = {
+        \\  __lt = function(x, y)
+        \\    state.calls = state.calls + 1
+        \\    return state.calls >= 80
+        \\  end,
+        \\}
+        \\local a = setmetatable({}, mt)
+        \\local b = setmetatable({}, mt)
+        \\local function run()
+        \\  local k = 0
+        \\  repeat
+        \\    k = k + 1
+        \\  until a < b
+        \\  return k
+        \\end
+        \\print(run(), state.calls)
+    ;
+    for (1..40) |cap| {
+        const S = struct {
+            var limit: u32 = 0;
+            fn setup(vm: *Vm) anyerror!void {
+                vm.trace.config.snapshot_budget.max_records = limit;
+            }
+        };
+        S.limit = @intCast(cap);
+        try util.expectProgramTuned(src, "80\t80\n", .{ .setup = &S.setup });
+    }
+}
