@@ -924,6 +924,45 @@ test "doc 89 F4b: an exit in a protected callee binds a child there, whatever th
     });
 }
 
+test "doc 89 F4b: a protected callee's return writes the call's true where its entry did not" {
+    // With `committed_exits` off the recorder leaves the call's own slot
+    // alone until the return, so the `true` is `returnWiring`'s
+    // `.protect_ok` alone; on, the call's entry has stored it already. The
+    // loops only move it: a test of it would guard its type, and leave the
+    // trace rather than show a wrong value. `prev` is the lap before's,
+    // since such a trace runs its last lap again in tier 0.
+    const Inspect = struct {
+        fn run(vm: *Vm, mode: TraceMode) !void {
+            if (!executes(mode)) return;
+            // Each of the three loops runs a trace with its call inlined.
+            var ran: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                if (t.hit_count == 0) continue;
+                for (t.code.instrs) |ins| {
+                    if (ins.op == .guard_func) break;
+                } else continue;
+                ran += 1;
+            }
+            try testing.expect(ran >= 3);
+        }
+    };
+    inline for (.{ false, true }) |committed| {
+        try expectProgramTuned(
+            \\local function f(i) return i + 1, i end
+            \\local function h(e) return e end
+            \\local prev, last, s
+            \\for i = 1, 3000 do prev = last; last = pcall(f, i) end
+            \\print(prev, last)
+            \\prev, last, s = nil, nil, 0
+            \\for i = 1, 3000 do local ok, v = pcall(f, i); prev = last; last = ok; s = s + v end
+            \\print(prev, last, s)
+            \\prev, last, s = nil, nil, 0
+            \\for i = 1, 3000 do local ok, v, w = xpcall(f, h, i); prev = last; last = ok; s = s + v + w end
+            \\print(prev, last, s)
+        , "true\ttrue\ntrue\ttrue\t4504500\ntrue\ttrue\t9006000\n", .{ .committed_exits = committed, .inspect = Inspect.run });
+    }
+}
+
 test "doc 89 F4b: an error raised past a framed exit reaches the protected call's caller" {
     try expectHandlers(&.{
         .{
