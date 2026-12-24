@@ -3087,8 +3087,12 @@ pub const Vm = struct {
         if (coerceConcat(ev, &nbuf)) |bytes| {
             return arena.dupe(u8, bytes);
         } else |_| {
-            return std.fmt.allocPrint(arena, "(error object is a {s} value)", .{ev.typeName()});
+            return arena.dupe(u8, errorObjectText(ev, &nbuf));
         }
+    }
+
+    fn errorObjectText(ev: Value, buf: *[64]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "(error object is a {s} value)", .{ev.typeName()}) catch unreachable;
     }
 
     /// `renderErrorValue` for an error nothing caught: like Lua's standalone
@@ -3096,26 +3100,34 @@ pub const Vm = struct {
     /// that text. A handler that fails, or returns a non-string, falls back
     /// to the plain rendering.
     fn renderUncaughtError(self: *Vm, ev: Value, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        if (strBytes(ev) == null and !ev.isNumber()) {
-            // The handler is guest code: what faults in there is a new
-            // error, so `ev` is not the one in flight meanwhile.
-            const slot = self.parkTemp(ev) catch return renderErrorValue(ev, arena);
-            self.pending_error = null;
-            defer self.pending_error = self.unparkTemp(slot);
-            // The faulting frames are still live (the report reads them), so
-            // the handler runs above them; a failing one is unwound back to
-            // here, as `protectedCallSync` does, so the report is unchanged.
-            const entry_depth = self.depth;
-            const entry_top = self.stack_top;
-            const entry_in_flight = entry_depth > 0 and self.frames[entry_depth - 1].in_flight;
-            if (self.metaToString(ev)) |s| {
-                if (s) |text| return arena.dupe(u8, strBytes(text).?);
-            } else |_| {
-                self.unwindTo(entry_depth, entry_top);
-                if (entry_depth > 0) self.frames[entry_depth - 1].in_flight = entry_in_flight;
-            }
-        }
-        return renderErrorValue(ev, arena);
+        const text = self.uncaughtToString(ev) catch null;
+        return if (text) |t| arena.dupe(u8, strBytes(t).?) else renderErrorValue(ev, arena);
+    }
+
+    /// The `__tostring` text of `ev`, the pending error nothing caught, or
+    /// null when it is a string or a number, or has no `__tostring`. The
+    /// handler is guest code and runs protected, above the faulting frames,
+    /// which the report still reads: an error in it unwinds back to here,
+    /// its own to-be-closed variables closed, and is returned. `ev` is the
+    /// pending error again after.
+    fn uncaughtToString(self: *Vm, ev: Value) Error!?Value {
+        if (strBytes(ev) != null or ev.isNumber()) return null;
+        const slot = try self.parkTemp(ev);
+        // What faults in there is a new error, so `ev` is not the one in
+        // flight meanwhile.
+        self.pending_error = null;
+        self.reg_top_pending = false;
+        defer self.pending_error = self.unparkTemp(slot);
+        const entry_depth = self.depth;
+        const entry_top = self.stack_top;
+        const entry_in_flight = entry_depth > 0 and self.frames[entry_depth - 1].in_flight;
+        return self.metaToString(ev) catch |e| {
+            const final = self.closeEscaped(entry_depth, e);
+            self.reg_top_pending = false;
+            self.unwindTo(entry_depth, entry_top);
+            if (entry_depth > 0) self.frames[entry_depth - 1].in_flight = entry_in_flight;
+            return final;
+        };
     }
 
     /// The native at the current call site (the `.call` that invoked the running
@@ -4000,7 +4012,8 @@ pub const Vm = struct {
     /// entry (`host_entry`) to the entry's boundary, as the live entry ran
     /// it: under the entry's reentry, which the restore counted, and the
     /// bounded dispatch of the main stack. Never through `exec`, whose task
-    /// drain and closing of an uncaught error the live entry did not run.
+    /// drain the live entry did not run, and whose closing of an uncaught
+    /// error is the entry's own to do (`escapeHostEntry`).
     /// Returns what `runHostEntry` did; the entry is left either way, as
     /// the live one is.
     pub fn resumeHostEntry(self: *Vm) Error!FrameResult {
@@ -4107,7 +4120,7 @@ pub const Vm = struct {
         }
         const nat = function.Native.fromHeader(regs.get(site.a).asHeap());
         const args = self.gatherScratch(frame.base + site.a + 1, frame.base + site.a + 1 + site.nargs);
-        const res = self.callHostNative(nat, args, site.nwanted, true) catch |e| return hostStatus(e);
+        const res = self.callHostNative(nat, args, site.nwanted, true) catch |e| return self.hostStatus(e);
         // A failure above leaves `in_flight` set and `pc` at B, as tier-0 does.
         var k: usize = 0;
         while (k < res.len) : (k += 1) regs.set(site.a + k, res[k]);
@@ -4126,16 +4139,29 @@ pub const Vm = struct {
         return function.Native.fromHeader(k.asHeap()).disturbs >= function.disturb_threshold;
     }
 
-    /// Doc 63 §5.8: the status a failed host call raises. A host call's failure
-    /// set is exactly these four (`capi.zig` stages nothing else).
-    fn hostStatus(e: Error) table_runtime.Status {
+    /// Doc 63 §5.8: the status a failed host call raises. The catchable
+    /// failures are exactly these three (`capi.zig` stages nothing else); an
+    /// error nothing may catch, which an entry nested in the call ended
+    /// with, is kept for `raisedError`.
+    fn hostStatus(self: *Vm, e: Error) table_runtime.Status {
         return switch (e) {
             error.OutOfMemory => .out_of_memory,
             error.TypeError => .type_error,
             error.LuaError => .lua_error,
             error.StackOverflow => .stack_overflow,
-            else => unreachable,
+            else => {
+                std.debug.assert(!catchable(e));
+                self.trace.host_error = e;
+                return .uncatchable;
+            },
         };
+    }
+
+    /// The error a trace's failed operation raises (`ExecResult.runtime_error`).
+    fn raisedError(self: *const Vm, runtime_error: u32) Error {
+        const status: table_runtime.Status = @enumFromInt(runtime_error);
+        if (status != .uncatchable) return table_runtime.toError(status);
+        return narrowError(self.trace.host_error);
     }
 
     /// `traced` (a traced call's shim, doc 63 §5.8) drops the recording
@@ -5205,17 +5231,52 @@ pub const Vm = struct {
     /// to-be-closed variables, top frame first, as the `pcall` `lua.c` runs a
     /// chunk under does. The frames stay, so the host still reports where the
     /// error happened; an error a `__close` raises replaces it, reported as
-    /// raised (its own traceback is gone with the close's frames). Returns the
-    /// error the run ends with: with variables to close, a `LuaError` holding
-    /// the value the closes got, since a close can write the registers and
-    /// tables `describeFault` would read a bare fault's message from.
+    /// raised (its own traceback is gone with the close's frames).
     fn closeUncaught(self: *Vm, err: Error) Error {
-        if (!catchable(err) or self.current != null or !holdsTbc(self.frames[0..self.depth])) return err;
+        if (self.current != null) return err;
+        return self.closeEscaped(0, err);
+    }
+
+    /// Doc 76 §6.2, doc 59 §3.6: what every host entry does first with an
+    /// error `err` its guest code raised, the frames above `entry_depth`
+    /// still live: run the guest code the error has left to run. That is the
+    /// pending `__close` handlers, then an error object's `__tostring`, whose
+    /// text becomes the pending error: the host sees an error as text, and
+    /// what renders it after this runs no guest code, so a replay, which
+    /// renders nothing, runs what the live entry ran (doc 86 §9.6). Returns
+    /// the error the entry ends with, which may be another kind: a handler
+    /// can call `os.exit`. An error nothing may catch runs nothing. The
+    /// caller unwinds.
+    pub fn escapeHostEntry(self: *Vm, entry_depth: u32, err: Error) Error {
+        const final = self.closeEscaped(entry_depth, err);
+        self.reg_top_pending = false;
+        if (final != Error.LuaError) return final;
+        const ev = self.pending_error orelse return final;
+        const text = self.uncaughtToString(ev) catch |e| blk: {
+            if (!catchable(e)) return e;
+            // Rendered here, so that the host's report does not run the
+            // failed handler again.
+            var buf: [64]u8 = undefined;
+            break :blk self.heap.internValue(errorObjectText(ev, &buf)) catch return Error.OutOfMemory;
+        };
+        if (text) |t| self.pending_error = t;
+        return final;
+    }
+
+    /// Close the pending to-be-closed variables of frames `[entry_depth,
+    /// depth)`, which `err` is about to discard, as `pcall` does, and return
+    /// the error it is then: with variables to close, a `LuaError` holding
+    /// the value the closes got, since a close can write the registers and
+    /// tables `describeFault` would read a bare fault's message from. An
+    /// error nothing may catch closes nothing, and one raised by a close
+    /// skips the rest.
+    fn closeEscaped(self: *Vm, entry_depth: u32, err: Error) Error {
+        if (!catchable(err) or !holdsTbc(self.frames[entry_depth..self.depth])) return err;
         const errval = self.pending_error orelse (self.synthErrorValue(err) catch |e| return e);
         // The closes run guest code: what faults in there is a new error.
         self.pending_error = null;
         self.reg_top_pending = false;
-        const raised = self.closeUnwound(0, errval, &.{}, true) catch |e| return e;
+        const raised = self.closeUnwound(entry_depth, errval, &.{}, true) catch |e| return e;
         self.pending_error = raised orelse errval;
         return Error.LuaError;
     }
@@ -7299,7 +7360,7 @@ pub const Vm = struct {
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
                     std.debug.assert(snap.resume_pc < proto.code.len);
-                    const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
+                    const err: Error = self.raisedError(result.runtime_error);
                     ts.dbg("head-burst precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc });
                     ts.precise_errors +|= 1;
                     return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
@@ -7560,7 +7621,7 @@ pub const Vm = struct {
                     const top_proto = self.frames[self.depth - 1].closure.proto;
                     std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
                     std.debug.assert(snap.resume_pc < top_proto.code.len);
-                    const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
+                    const err: Error = self.raisedError(result.runtime_error);
                     ts.dbg("pushed-descent precise-error: pushed={d} rows={d} trace={d} exit={d} raise_pc={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
                     ts.precise_errors +|= 1;
                     return .{ .raise_frame_motion_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
@@ -7759,7 +7820,7 @@ pub const Vm = struct {
             const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
             std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
-            const err: Error = table_runtime.toError(@enumFromInt(nr.runtime_error));
+            const err: Error = self.raisedError(nr.runtime_error);
             ts.dbg("quiet precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc });
             ts.precise_errors +|= 1;
             return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
@@ -9128,7 +9189,7 @@ pub const Vm = struct {
             // `.ok` cannot reach here: the executor sets `runtime_error`
             // only on failure. Today only `tnew` and the string helpers
             // fail (`out_of_memory`); doc 63's host call adds the rest.
-            const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
+            const err: Error = self.raisedError(result.runtime_error);
             self.trace.dbg("precise-error: trace={d} exit={d} snap={d} raise_pc={d} status={d}", .{ ct.id, result.exit_instr, result.snapshot_id, snap.resume_pc, result.runtime_error });
             self.trace.precise_errors +|= 1;
             wctx.dead.retire(&self.trace);

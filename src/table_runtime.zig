@@ -38,15 +38,20 @@ pub const Status = enum(u32) {
     lua_error = 3,
     /// Doc 63: `host_out` is exhausted.
     stack_overflow = 4,
+    /// Doc 63: an entry nested in the host call ended with an error nothing
+    /// may catch (`os.exit`, a fatal one), which ends the caller too. The
+    /// error itself is in the trace state's `host_error`.
+    uncatchable = 5,
 };
 
 /// The guest error a failure status raises, located at the failing
 /// bytecode. Exactly tier-0's error for the same failure: an OOM is
 /// uncatchable (doc 45 D5), and a host's `lua_error` leaves its pending value
-/// to the VM. `.ok` is not a failure.
+/// to the VM. `.ok` is not a failure, and `.uncatchable` is the VM's to
+/// decode (`Vm.raisedError`).
 pub fn toError(status: Status) error{ OutOfMemory, TypeError, LuaError, StackOverflow } {
     return switch (status) {
-        .ok => unreachable,
+        .ok, .uncatchable => unreachable,
         .out_of_memory => error.OutOfMemory,
         .type_error => error.TypeError,
         .lua_error => error.LuaError,
@@ -425,7 +430,8 @@ test "effect-shim status ABI ordinals" {
     // Doc 63 §5.8: the host-call statuses.
     try std.testing.expectEqual(@as(u32, 3), @intFromEnum(Status.lua_error));
     try std.testing.expectEqual(@as(u32, 4), @intFromEnum(Status.stack_overflow));
-    try std.testing.expectEqual(@as(usize, 5), std.enums.values(Status).len);
+    try std.testing.expectEqual(@as(u32, 5), @intFromEnum(Status.uncatchable));
+    try std.testing.expectEqual(@as(usize, 6), std.enums.values(Status).len);
 }
 
 test "every failure status decodes to tier-0's error" {

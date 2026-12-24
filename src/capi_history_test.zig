@@ -607,3 +607,77 @@ test "doc 86 §9.6: two nested entries that raise from a native at the same step
     try testing.expectEqual(@as(usize, 1), twice.in_live);
     try testing.expectEqual(@as(usize, 0), twice.elsewhere);
 }
+
+test "doc 86 §9.6: stepping back from inside a __close handler an entry's error ran" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var relay: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, &Calls.destroy));
+    _ = try f.eval(
+        \\function inner(x) return x * 3 end
+        \\closer = setmetatable({}, { __close = function(_, e)
+        \\    n = relay(n)
+        \\    last = e
+        \\end })
+        \\function work()
+        \\    local c <close> = closer
+        \\    error("boom")
+        \\end
+        \\n = 1
+    , "c");
+    try f.breakAt("c", 4);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .@"continue", .@"continue", .{ .back = .{} }, .{ .back = .{} }, .{ .back = .{} } };
+    var n: usize = 0;
+    for (0..2) |_| {
+        try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, work, null, 0, null, 0, &n));
+        try testing.expectEqualStrings("c:8: boom", lastError(f.box));
+    }
+    // Live at the uncaught raise at 8, then in the handler at 4, for each
+    // call; from there back to 3, out to 8, and to 7; forward past the raise
+    // to the live stop.
+    try f.script.expectStops(&.{ 8, 4, 8, 4, 3, 8, 7, 8, 4 }, &.{ false, false, false, false, true, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 2), relay.in_live);
+    try testing.expectEqual(@as(usize, 0), relay.elsewhere);
+    // Back across the end of a failed entry, through its handler.
+    f.script.stops = 0;
+    f.script.n = 0;
+    f.script.plan = &.{.reverse_continue};
+    try f.breakAt("q", 1);
+    try f.breakAt("c", 4);
+    try expectInt(try f.eval("return n", "q"), 9);
+    try f.script.expectStops(&.{ 1, 4, 1 }, &.{ false, true, false });
+    try f.script.expectNoFailure();
+}
+
+test "doc 86 §9.6: stepping back from inside the __tostring of an entry's error object" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var relay: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, &Calls.destroy));
+    _ = try f.eval(
+        \\function inner(x) return x * 3 end
+        \\object = setmetatable({}, { __tostring = function()
+        \\    n = relay(n)
+        \\    return "n" .. n
+        \\end })
+        \\function work()
+        \\    error(object)
+        \\end
+        \\n = 1
+    , "o");
+    try f.breakAt("o", 4);
+    f.script.plan = &.{ .@"continue", .{ .back = .{} }, .{ .back = .{} } };
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, try f.global("work"), null, 0, null, 0, &n));
+    try testing.expectEqualStrings("n3", lastError(f.box));
+    // Live at the raise at 7, then at 4; back to 3 and out to 7, before the
+    // raise; forward past it to the live stop.
+    try f.script.expectStops(&.{ 7, 4, 3, 7, 7, 4 }, &.{ false, false, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 1), relay.in_live);
+    try testing.expectEqual(@as(usize, 0), relay.elsewhere);
+}

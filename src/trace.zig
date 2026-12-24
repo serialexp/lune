@@ -1786,6 +1786,9 @@ pub const TraceState = struct {
     host_blacklists: u64 = 0,
     /// Doc 63 §5.8: host calls made by native code (`nativeHostCallFn`).
     native_host_calls: u64 = 0,
+    /// Doc 63 §5.8: the error of a traced host call that raised
+    /// `table_runtime.Status.uncatchable`, until the dispatcher raises it.
+    host_error: anyerror = error.OutOfMemory,
     /// Doc 64 §11 diagnostics (`--jit-stats` "region closes:" and "dispatch
     /// gates:" lines): region accumulator closes by `CloseReason`, and
     /// `gateAnchor` escalations by `GateReason`. No tiering path reads them.

@@ -412,11 +412,13 @@ pub const Outcome = struct {
     err: ?Error = null,
 };
 
-/// Settle a fault from guest code run at `entry_depth`/`entry_top`: tell
-/// the sink while the frames are live, then restore the boundary unless
-/// the fault leaves the VM unusable. A replay's rewind is not a fault: it
-/// goes on up to the driver (C3).
-fn settle(vm: *Vm, err: Error, entry_depth: u32, entry_top: usize, sink: ?FaultSink) OpError!Outcome {
+/// Settle a fault from guest code run at `entry_depth`/`entry_top`: run the
+/// guest code it has left to run (`Vm.escapeHostEntry`), tell the sink
+/// while the frames are live, then restore the boundary unless the fault
+/// leaves the VM unusable. A replay's rewind is not a fault: it goes on up
+/// to the driver (C3).
+fn settle(vm: *Vm, raised: Error, entry_depth: u32, entry_top: usize, sink: ?FaultSink) OpError!Outcome {
+    const err = vm.escapeHostEntry(entry_depth, raised);
     if (err == error.DebugRewind) return error.DebugRewind;
     if (sink) |s| s.fault(s.ctx, vm, err);
     const status: Status = switch (err) {
@@ -536,12 +538,12 @@ inline fn callIn(vm: *Vm, comptime mode: Mode, target: Target, args: []const Val
         .task => {},
     }
     for (args) |a| park(vm, a) catch return .{ .outcome = .{ .status = .oom } };
-    const callee = switch (target) {
-        .value => |v| v,
-        .task => |f| vm.taskFn(f) catch |e| return .{ .outcome = try settle(vm, e, vm.depth, vm.stack_top, sink) },
-    };
     const entry_depth = vm.depth;
     const entry_top = vm.stack_top;
+    const callee = switch (target) {
+        .value => |v| v,
+        .task => |f| vm.taskFn(f) catch |e| return .{ .outcome = try settle(vm, e, entry_depth, entry_top, sink) },
+    };
     var produced: usize = 0;
     if (mode != .plain and idle(vm) and vm.current == null and callee.isHeap() and callee.heapType() == .function) {
         const cl = function.Closure.fromHeader(callee.asHeap());

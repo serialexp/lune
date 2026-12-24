@@ -36,7 +36,12 @@
  *
  * ERRORS: failing calls return an mh_status and store a rendered message
  * retrievable with mh_last_error (borrowed until the next failing call).
- * After MH_ERR_RUNTIME the VM is fully restored and reusable. MH_EXIT is
+ * After MH_ERR_RUNTIME the VM is fully restored and reusable. An error that
+ * leaves a call runs the pending __close handlers of the frames it discards
+ * first, as pcall does, and an error one of them raises replaces it: the
+ * message is the final error's, for an error object the text its __tostring
+ * gives. os.exit and a non-catchable fault run no __close handler; either one
+ * inside a handler or a __tostring is what the call returns. MH_EXIT is
  * not a fault: the guest called os.exit (MH_SYSTEM_ENV), the call unwound
  * like an error, the VM is restored and reusable, and mh_exit_status gives
  * the status. Inside a host callback, a nested call that returns MH_EXIT
@@ -47,7 +52,8 @@
  * call made before that entry returns gets MH_TERMINATED at once; the VM is
  * then restored and reusable. A rare non-catchable fault (out of memory
  * inside the VM) poisons the VM: every later guest-running call returns
- * MH_ERR_API; free it.
+ * MH_ERR_API; free it. Inside a host callback it ends the callback's caller
+ * too, as MH_EXIT does.
  *
  * SAFETY: like the Lua C API, this boundary is unsafe-by-construction —
  * tag bytes are validated, but a forged heap pointer in an mh_value is

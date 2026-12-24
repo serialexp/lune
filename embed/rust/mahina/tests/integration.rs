@@ -844,6 +844,117 @@ fn a_replay_calls_a_pure_closure_against_the_scratch_vm() {
     *kept.borrow_mut() = None;
 }
 
+/// `closer(name, raise)` logs its name and the error it gets through the
+/// host's `note`; `fail` raises past two of them, the second raising too.
+const CLOSERS: &str = "function closer(name, raise)
+    return setmetatable({}, { __close = function(_, e)
+        seen = note(name .. ': ' .. e)
+        if raise then error(raise) end
+    end })
+end
+function shape(line, k) return k .. ' ' .. line end
+function fail()
+    local a <close> = closer('a')
+    local b <close> = closer('b', 'from b')
+    error('first')
+end
+";
+
+/// `note(line)`, an effect function: calls the guest's `shape` with the
+/// line and how many came before, keeps what it returned and returns it.
+fn register_note(vm: &Vm) -> Rc<RefCell<Vec<String>>> {
+    let notes = shared(Vec::new());
+    let n = notes.clone();
+    vm.register_fn("note", FnKind::Effect, move |vm, args| {
+        let shape = vm.global("shape").map_err(|e| e.to_string())?;
+        let k = n.borrow().len() as i64;
+        let out: Vec<Value> = shape.as_function().map_err(|e| e.to_string())?.call((&args[0], k)).map_err(|e| e.to_string())?;
+        n.borrow_mut().push(String::from_utf8(out[0].as_str().map_err(|e| e.to_string())?.as_bytes().to_vec()).unwrap());
+        Ok(out)
+    })
+    .unwrap();
+    notes
+}
+
+fn runtime_message<T>(r: Result<T, Error>) -> String {
+    match r {
+        Err(Error::Runtime(m)) => m,
+        other => panic!("expected a runtime error, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn an_error_out_of_an_entry_runs_the_pending_close_handlers() {
+    let vm = Vm::new().unwrap();
+    let notes = register_note(&vm);
+    vm.eval(CLOSERS, "lib").unwrap();
+    let fail = vm.global("fail").unwrap().as_function().unwrap().clone();
+    assert_eq!(runtime_message(fail.call::<_, ()>(())), "lib:4: from b");
+    assert_eq!(*notes.borrow(), ["0 b: lib:11: first", "1 a: lib:4: from b"]);
+
+    // An entry made by a host function closes its own frames, and the error
+    // the function passes on closes the outer entry's.
+    notes.borrow_mut().clear();
+    vm.register_fn("relay", FnKind::Plain, |_vm, args| {
+        let f = args[0].as_function().map_err(|e| e.to_string())?.clone();
+        f.call::<_, ()>(()).map_err(|e| match e {
+            Error::Runtime(m) => m,
+            other => other.to_string(),
+        })?;
+        Ok(vec![])
+    })
+    .unwrap();
+    assert_eq!(runtime_message(vm.eval("local o <close> = closer('o') relay(fail)", "t")), "t:1: lib:4: from b");
+    assert_eq!(*notes.borrow(), ["0 b: lib:11: first", "1 a: lib:4: from b", "2 o: t:1: lib:4: from b"]);
+    assert_eq!(vm.eval("return 1", "t").unwrap()[0], Value::Int(1));
+}
+
+/// Doc 86 §9.6: stepping back across an entry that failed replays its
+/// `__close` handlers, with the host calls they made taken from the log.
+#[test]
+fn a_replay_runs_the_close_handlers_of_an_entry_that_failed() {
+    let vm = Vm::new().unwrap();
+    let notes = register_note(&vm);
+    vm.eval(CLOSERS, "lib").unwrap();
+    vm.eval("function after()\n    local s = seen\n    return s\nend\n", "main.mah").unwrap();
+
+    let feeder = Arc::new(Mutex::new(None));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // The error stops at its raise, twice (`first`, `from b`). Then, at the
+    // breakpoint (line 3): back to line 2, and forward to the present.
+    let client = ScriptedClient {
+        feeder: feeder.clone(),
+        pending: Vec::new(),
+        log: log.clone(),
+        seq: 100,
+        plan: vec!["continue", "continue", "stepBack"],
+    };
+    let dbg = Debugger::attach(&vm, client, "/src").unwrap();
+    let f = dbg.feeder().unwrap();
+    *feeder.lock().unwrap() = Some(f.clone());
+    let mut bytes = dap_frame(1, "initialize", "{}");
+    bytes.extend(dap_frame(2, "attach", "{\"verifyFrontier\":true}"));
+    bytes.extend(dap_frame(3, "setBreakpoints", "{\"source\":{\"path\":\"/src/main.mah\"},\"breakpoints\":[{\"line\":3}]}"));
+    bytes.extend(dap_frame(4, "configurationDone", "{}"));
+    f.feed(&bytes).unwrap();
+    dbg.poll().unwrap();
+
+    let fail = vm.global("fail").unwrap().as_function().unwrap().clone();
+    assert_eq!(runtime_message(fail.call::<_, ()>(())), "lib:4: from b");
+    let after = vm.global("after").unwrap().as_function().unwrap().clone();
+    assert_eq!(after.call::<_, String>(()).unwrap(), "1 a: lib:4: from b");
+
+    let joined = log.lock().unwrap().join("\n");
+    assert!(joined.contains("history: back at the present"), "{joined}");
+    assert!(!joined.contains("differs from the live run"), "{joined}");
+    assert!(!joined.contains("diverged"), "{joined}");
+    // Called live only: the replay read what it returned from the log.
+    assert_eq!(*notes.borrow(), ["0 b: lib:11: first", "1 a: lib:4: from b"]);
+
+    *feeder.lock().unwrap() = None;
+    drop(dbg);
+}
+
 fn read_frame(s: &mut std::net::TcpStream) -> Option<String> {
     use std::io::Read;
     let mut header = Vec::new();

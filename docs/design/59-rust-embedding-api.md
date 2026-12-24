@@ -544,6 +544,17 @@ borrows it until the next failing call. Diagnostic-allocation failure
 degrades to a static message, never to a dirty VM. Structured diagnostics
 (spans/backtraces) are additive later — new functions, no ABI change.
 
+**Follow-up (2026-12-24): the error's own guest code runs first.** Before it
+renders, an entry runs the pending `__close` handlers of the frames it is
+about to discard (doc 76 §6.2) and then an error object's `__tostring`, both
+in `Vm.escapeHostEntry`, which the unrecorded entries (`capi.guestFault`)
+and the recorded ones (`hostops.settle`) share. The message is the one of the
+error the handlers end with. Rendering after that runs no guest code. An
+`os.exit` or a fatal error inside a handler or the `__tostring` is what the
+entry returns. A fatal error in an entry nested in a host callback ends the
+callback's caller too, as `MH_EXIT` does: before, the callback's failure
+reached the guest as an error `pcall` could catch.
+
 ### 3.7 Host sources, output, and modes
 
 - `mh_config` is zero-default with **explicit tri-states** where "default

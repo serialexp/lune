@@ -2,7 +2,7 @@
 
 Status: in progress (Phases 0, 2 and 3 landed)
 Owner: Bart
-Last updated: 2026-11-01
+Last updated: 2026-12-24
 
 ## Implementation status
 
@@ -401,6 +401,14 @@ the other pending closes still run.
   traceback is the original fault's, since the close's frames are gone by
   then (lua.c's message handler runs again for it). Errors no `pcall` may catch (out of
   memory, an interrupt, `os.exit`) close nothing, as in 5.4.
+- An error that leaves an entry of the C API does the same (2026-12-24;
+  until then the entry dropped the frames without closing them). Every
+  entry settles through `Vm.escapeHostEntry` before it reports the error or
+  unwinds: it closes the frames above the entry's own boundary, so an entry
+  made from inside a host function leaves the outer entry's variables to the
+  outer one. An error nothing may catch closes nothing, and one a `__close`
+  raises (it calls `os.exit`) skips the closes after it and is what the
+  entry ends with, both as under `pcall`.
 - Determinism: closes run in a fixed order at fixed points; nothing new for
   replay.
 
