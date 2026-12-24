@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""Program fuzzer: generated programs must print the same on every tier.
+
+Each (shape, seed) names one program. It runs on tier 0 (the bytecode
+interpreter), `--trace` (tier 1a) and `--trace --jit-native` (tier 1b), and
+the exit code and output of the traced runs must match tier 0's. A program
+that differs is named by its shape and seed and kept on disk.
+
+    tools/fuzz_jit.py 0-999                      # every shape, 1000 seeds each
+    tools/fuzz_jit.py 0-9999 --shape glue        # one shape (repeatable)
+    tools/fuzz_jit.py 1234 --shape glue --show   # print a program, run nothing
+    tools/fuzz_jit.py 0-999 --also-mahina BIN    # a second binary (a Debug build)
+    tools/fuzz_jit.py 0-999 --variants           # more tiering settings per seed
+
+Shapes:
+
+    general   branches, calls, closures, methods, metamethods, `pcall` and
+              loops nested in each other, a bit of everything
+    frames    hot branches inside `pcall`, `xpcall` and metamethod frames
+              (doc 89 §6.19)
+    glue      loops joined by returns and calls (doc 87); the same function is
+              entered plainly, as a handler and protected
+    multret   calls that take every result of another call, and whose callee
+              changes, so a guard fails with the results pending (doc 89 §6.18)
+
+This is a tool to run on purpose, after a change to the recorder or an
+executor. It is not part of `just test`: what it finds depends on the seeds.
+Turn what it finds into a test. `tools/test_fuzz_jit.py` tests the generator.
+
+Assumes mahina is built:  zig build -Doptimize=ReleaseFast  (or pass --mahina).
+`just fuzz` builds ReleaseFast and Debug and passes both.
+"""
+
+import argparse
+import concurrent.futures
+import contextlib
+import os
+import random
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bench"))
+import run as R  # noqa: E402
+
+DEFAULT_MAHINA = os.path.join(ROOT, "zig-out", "bin", "mahina")
+DEFAULT_OUT = os.path.join(ROOT, "zig-out", "fuzz")
+
+# Every event a looping function is installed for, so that one function can be
+# entered from any instruction that calls a handler.
+EVENTS = ("index", "newindex", "add", "sub", "unm", "len", "concat", "lt", "eq",
+          "tostring", "close", "call")
+
+
+class Program:
+    """The text of one program and the random choices that make it."""
+
+    def __init__(self, rng):
+        self.r = rng
+        self.lines = []
+        self.depth = 0
+        self.names = 0
+
+    def source(self):
+        self.build()
+        return "\n".join(self.lines) + "\n"
+
+    def add(self, line):
+        self.lines.append("  " * self.depth + line)
+
+    @contextlib.contextmanager
+    def block(self, head, end="end"):
+        self.add(head)
+        self.depth += 1
+        yield
+        self.depth -= 1
+        self.add(end)
+
+    def fresh(self, prefix):
+        self.names += 1
+        return f"{prefix}{self.names}"
+
+    def chance(self, p):
+        return self.r.random() < p
+
+    def loop(self, n, step):
+        """A loop over j = 1..n, of any kind, on one line."""
+        return self.r.choice([
+            f"for j = 1, {n} do {step} end",
+            f"for j = 1, {n} do {step} end",
+            f"for j = {n}, 1, -1 do {step} end",
+            f"local j = 0 while j < {n} do j = j + 1 {step} end",
+            f"local j = 0 repeat j = j + 1 {step} until j >= {n}",
+        ])
+
+    def handler_objects(self, f):
+        """Two objects whose every metamethod is `f`, and a table holding one."""
+        events = ", ".join(f"__{e} = {f}" for e in EVENTS)
+        self.add(f"local {f}m = {{ {events} }}")
+        self.add(f"local {f}o, {f}p = setmetatable({{}}, {f}m), setmetatable({{}}, {f}m)")
+        self.add(f"local {f}b = {{ {f}o }}")
+
+    def entry(self, f, k):
+        """An expression that enters `f` as a handler or protected."""
+        o = f"{f}o"
+        args = ", ".join([k, "7", "8", "9", "1"][:self.r.randrange(6)])
+        # The arguments of a `__call` shift by one, past the caller's window
+        # when there are enough of them.
+        return self.r.choice([
+            f"{o}[{k}]", f"{f}b[1][{k}]", f"({o} + {k})", f"({k} - {o})", f"(-{o})",
+            f"#{o}", f"({o} .. 'x')", f"({o} < {f}p and 1 or 2)",
+            f"({o} == {f}p and 1 or 2)", f"#`{{{o}}}`",
+            f"(select(2, pcall({f}, {o}, {k})))",
+            f"(select(2, xpcall({f}, eh, {o}, {k})))",
+            f"{o}({args})", f"{o}({args})", f"{o}({args})",
+        ])
+
+    def entry_statement(self, f, k):
+        o = f"{f}o"
+        return self.r.choice([
+            f"{o}[{k}] = 1", f"{f}b[1][{k}] = 1", f"do local c <close> = {o} end",
+            f"pcall({f}, {o})", f"xpcall({f}, eh, {o})", f"{f}({o})",
+        ])
+
+
+class General(Program):
+    """Helpers of the given kinds, called from branches in a hot loop.
+
+    Kinds: p plain function, e function that may raise, c pair of closures,
+    m method, o object with a metamethod per event, L looping function that
+    is also a handler.
+    """
+
+    def __init__(self, rng, kinds):
+        super().__init__(rng)
+        self.kinds = kinds
+        self.helpers = []  # (name, kind)
+
+    def build(self):
+        self.add("local t = { 1, 2, 3, 4, 5, 6, 7 }")
+        self.add("local u = { 1, 2.5, 3, 4.25, 5 }")
+        self.add("local g1 = {} for i = 1, 64 do g1[i] = i end")
+        self.add("local rec = { x = 1, y = 2.5, n = 0 }")
+        self.add("local cnt = 0")
+        self.add("local function pick(ok, v, w) return v, w end")
+        self.add("local function eh(e) return e + 0.5 end")
+        self.add("local function pc(f, i, x) local ok, v = pcall(f, i, x) if ok then return v end return v % 13 end")
+        self.add("local function xp(f, i, x) local ok, v = xpcall(f, eh, i, x) return v end")
+        for n in range(self.r.randrange(1, 5)):
+            self.helper(f"f{n}", self.r.choice(self.kinds))
+        if self.chance(.3):
+            with self.block("local co = coroutine.wrap(function()", "end)"):
+                self.main(in_coroutine=True)
+            self.add("for _ = 1, 3 do local ok, a, b = pcall(co) print(ok, a, b) end")
+        else:
+            self.main()
+        if self.chance(.3):
+            with self.block("do"):
+                self.main()
+        self.add("local h = 0 for i = 1, 64 do h = (h * 31 + g1[i]) % 1000003 end")
+        self.add("print(h, rec.x, rec.y, cnt)")
+
+    def cond(self, v):
+        m = self.r.choice([2, 3, 4, 5, 7])
+        k = self.r.randrange(m)
+        return self.r.choice([
+            f"t[{v} % 7 + 1] > {self.r.randrange(1, 7)}", f"{v} % {m} == {k}",
+            f"{v} % {m} ~= {k}", f"{v} < {self.r.choice([150, 700, 1500])}",
+            f"u[{v} % 5 + 1] > 2.7", f"t[{v} % {m} + 1] == {k + 1}",
+        ])
+
+    def expr(self, scope):
+        a, b = self.r.choice(scope), self.r.choice(scope)
+        return self.r.choice([
+            a, f"{a} + {b}", f"{a} * {self.r.choice(['2', '0.5', '3'])}", f"{a} - {b}",
+            self.r.choice(["1", "2", "3", "0.5"]), "u[i % 5 + 1]",
+            f"rec.{self.r.choice('xy')} + {a}", "g1[i % 64 + 1]",
+            f"{a} % 1000 + {b} % 77",
+        ])
+
+    def call(self, scope):
+        if not self.helpers:
+            return self.expr(scope)
+        f, kind = self.r.choice(self.helpers)
+        x = self.r.choice(scope)
+        if kind == "e" or (kind == "p" and self.chance(.6)):
+            return self.r.choice([
+                f"pc({f}, i, {x})", f"xp({f}, i, {x})", f"(pick(pcall({f}, i, {x})))",
+                f"(pick(xpcall({f}, eh, i, {x})))", f"(select(2, pcall({f}, i, {x})))",
+            ])
+        if kind == "p":
+            return f"{f}(i, {x})"
+        if kind == "c":
+            return f"{f}[i % 2 + 1](i, {x})"
+        if kind == "m":
+            return f"{f}:go(i, {x})"
+        if kind == "L":
+            return self.r.choice([f"{f}F(i)", f"{f}F(i)", f"{f}G(i)", self.entry(f, "i")])
+        return self.r.choice([
+            f"{f}[i]", f"({f} + i)", f"(i - {f})", f"(-{f})", f"#{f}",
+            f"({f} < {f}b and 1 or 2)", f"({f} <= {f}b and 3 or 4)",
+            f"({f} == {f}b and 5 or 6)", f"{f}d[1][i]", f"{f}r[i][i % 5 + 1]",
+            f"#`{{{f}}}`", f"({f} .. 'k')", f"({f} * 5)",
+        ])
+
+    def object_statement(self, scope):
+        objects = [f for f, kind in self.helpers if kind == "o"]
+        if not objects:
+            return
+        g, x = self.r.choice(objects), self.r.choice(scope)
+        self.add(self.r.choice([
+            f"{g}[i] = {x}", f"{g}.zz = {x}", f"{g}d[1][i] = {x}",
+            f"{g}r[i][i % 5 + 1] = {x} % 1000", f"do local c <close> = {g} end",
+            f"do local c <close> = {g} local d <close> = {g}b end",
+            f"if {g} < {g}b then cnt = cnt + 1 end",
+            f"if not ({g} <= {g}b) then cnt = cnt + 2 end",
+            f"if {g} ~= {g}b then cnt = cnt + 1 else cnt = cnt + 3 end",
+        ]))
+
+    def body(self, scope, counter=None, nesting=0, returns=False):
+        """Statements over the locals in `scope`; the locals after them."""
+        scope = list(scope)
+        for _ in range(self.r.randrange(1, 4)):
+            c = self.r.randrange(14)
+            if c >= 12:
+                self.object_statement(scope)
+            elif c <= 2:
+                v = self.fresh("v")
+                self.add(f"local {v} = {self.call(scope) if self.chance(.45) else self.expr(scope)}")
+                scope.append(v)
+            elif c <= 5 and nesting < 2:
+                self.add(f"if {self.cond('i')} then")
+                self.depth += 1
+                self.body(scope, counter, nesting + 1, returns)
+                if returns and self.chance(.6):
+                    self.add(f"do return {self.expr(scope)} end")
+                self.depth -= 1
+                if self.chance(.5):
+                    self.add("else")
+                    self.depth += 1
+                    self.body(scope, counter, nesting + 1, returns)
+                    self.depth -= 1
+                self.add("end")
+            elif c == 6:
+                self.add(f"g1[i % 64 + 1] = {self.expr(scope)} % 1000")
+            elif c == 7:
+                self.add(f"rec.{self.r.choice('xy')} = {self.expr(scope)} % 1000")
+            elif c == 8 and counter:
+                self.add(f"{counter} = {counter} + 1")
+            elif c == 9 and len(scope) > 1:
+                a, b = self.r.sample(scope, 2)
+                if a not in ("i", "j") and b not in ("i", "j"):
+                    self.add(f"{a}, {b} = {b}, {a}")
+            elif c == 10 and self.chance(.3):
+                self.add(f"local z = tostring({self.r.choice(scope)}) cnt = cnt + #z")
+            elif c == 11 and nesting < 2 and self.chance(.4):
+                with self.block(f"for j = 1, {self.r.randrange(1, 5)} do"):
+                    self.body(scope + ["j"], counter, nesting + 1)
+            else:
+                v = self.r.choice(scope)
+                if v not in ("i", "j"):
+                    self.add(f"{v} = {self.call(scope) if self.chance(.4) else self.expr(scope)}")
+        return scope
+
+    def helper(self, f, kind):
+        build = {"p": self.function, "e": self.function, "c": self.closures,
+                 "m": self.method, "o": self.object, "L": self.looping}[kind]
+        build(f, kind)
+        self.helpers.append((f, kind))
+
+    def function(self, f, kind):
+        with self.block(f"local function {f}(i, a)"):
+            scope = self.body(["i", "a"], returns=True)
+            if self.chance(.15):
+                self.add(f"if i % 11 == 3 and a ~= a + 1 and i > 4 then return {f}(i // 2, 1) end")
+            if kind == "e":
+                self.add(f"if i % {self.r.choice([97, 41, 311])} == 5 then error(i, 0) end")
+            second = f", {self.expr(scope)}" if self.chance(.4) else ""
+            self.add(f"return {self.expr(scope)}{second}")
+
+    def closures(self, f, _):
+        with self.block(f"local function {f}k(k)"):
+            self.add("local n = 0")
+            with self.block("return function(i, a)"):
+                scope = self.body(["i", "a", "k"], self.r.choice([None, "n"]), returns=True)
+                self.add(f"return {self.expr(scope)}")
+        self.add(f"local {f} = {{ {f}k(1), {f}k(100.5) }}")
+
+    def method(self, f, _):
+        with self.block(f"local {f}c = {{ go = function(self, i, a)", "end }"):
+            scope = self.body(["i", "a", "self.w"], returns=True)
+            self.add(f"return {self.expr(scope)}")
+        self.add(f"local {f} = setmetatable({{ w = 3 }}, {{ __index = {f}c }})")
+
+    def object(self, f, _):
+        self.add(f"local {f}m = {{}}")
+        for event, params in [
+            ("index", "o, i"), ("add", "o, i"), ("sub", "i, o"), ("mul", "o, q"),
+            ("unm", "o"), ("len", "o"), ("lt", "o, y"), ("le", "o, y"), ("eq", "o, y"),
+            ("concat", "o, q"), ("newindex", "o, i, a"), ("tostring", "o"), ("close", "o"),
+        ]:
+            with self.block(f"{f}m.__{event} = function({params})"):
+                self.handler_body(event)
+        self.add(f"local {f}, {f}b = setmetatable({{ v = 3 }}, {f}m), setmetatable({{ v = 1.5 }}, {f}m)")
+        self.add(f"local {f}d = {{ {f} }}")
+        self.add(f"local {f}w = {{ {{ 1, 2, 3, 4, 5 }}, {{ 5, 4.5, 3, 2, 1 }} }}")
+        self.add(f"local {f}r = setmetatable({{}}, {{ __index = function(_, k) "
+                 f"if {self.cond('k')} then return {f}w[1] end return {f}w[2] end }})")
+
+    def handler_body(self, event):
+        if event == "newindex":
+            self.add("local i = i == 'zz' and rec.n or i")
+        else:
+            self.add("local a = o.v")
+        if event not in ("index", "add", "sub", "newindex"):
+            self.add("local i = rec.n")
+        scope = ["i", "a"]
+        if self.chance(.5):
+            # Often a leaf: handlers that call each other's objects get deep.
+            helpers = self.helpers
+            if self.chance(.6):
+                self.helpers = []
+            numeric = event in ("index", "add", "sub", "mul", "unm", "len")
+            scope = self.body(scope, nesting=1, returns=numeric)
+            self.helpers = helpers
+        if event in ("lt", "le", "eq"):
+            self.add(f"if {self.cond('i')} then return {self.cond('i')} end")
+            self.add("return a > 2")
+        elif event == "tostring":
+            self.add(f"if {self.cond('i')} then return 'ab' end")
+            self.add("return 'c'")
+        elif event in ("newindex", "close"):
+            self.add(f"if {self.cond('i')} then cnt = cnt + 1 else rec.x = a end")
+        else:
+            self.add(f"if {self.cond('i')} then return {self.expr(scope)} end")
+            self.add(f"return {self.expr(scope)}")
+
+    def looping(self, f, _):
+        def loop(n):
+            step = f"s = (s + {self.r.choice(['g1[j]', 'g1[j % 64 + 1]', 'u[j % 5 + 1]', 'j'])}) % 1009"
+            if self.chance(.3):
+                step += f" if {self.cond('j')} then s = s + {self.r.choice(['1', '0.5', 'j'])} end"
+            return self.loop(n, step)
+
+        self.add(f"local {f}q = {{ n = 0 }}")
+        self.add(f"local function {f}L(n) local s = 0 {loop('n')} return s end")
+        with self.block(f"local function {f}()"):
+            if self.chance(.8):
+                skip = self.r.choice(["< 0", "% 2 == 0", "== 0"])
+                self.add(f"if {f}q.n {skip} then return {self.r.choice(['1', '2.5'])} end")
+            self.add(f"local s = 0 {loop(self.r.randrange(1, 40))} return s + {f}q.n % 10")
+        self.handler_objects(f)
+        for g in "FG":
+            with self.block(f"local function {f}{g}(i)"):
+                results = []
+                for _ in range(self.r.randrange(2, 6)):
+                    if self.chance(.45):
+                        self.add(self.r.choice([
+                            f"{f}q.n = {self.r.choice(['i', '-1', '0', 'i // 2'])}",
+                            self.entry_statement(f, "i"), self.entry_statement(f, "i"),
+                        ]))
+                    x = self.fresh("x")
+                    enter = self.r.choice([f"{f}()", f"{f}L({self.r.randrange(1, 30)})",
+                                           self.entry(f, "i"), self.entry(f, "i"), self.entry(f, "i")])
+                    self.add(f"local {x} = {enter}")
+                    results.append(x)
+                self.add("return " + " + ".join(results))
+
+    def main(self, in_coroutine=False):
+        n = self.r.choice([900, 2500, 4000])
+        self.add("local s, w = 0, 1.5")
+        head, end = self.r.choice([
+            (f"for i = 1, {n} do", "end"),
+            (f"local i = 0 while i < {n} do i = i + 1", "end"),
+            (f"for r = 1, {n // 40} do for i = 1, 40 do", "end end"),
+            (f"for r = 1, {n // 40} do for i, vv in ipairs(g1) do", "end end"),
+            (f"for r = 1, {n // 20} do for i = 1, 10 do s = s + {self.call(['i', 's'])} % 1000 end "
+             "for i = 1, 10 do", "end end"),
+        ])
+        with self.block(head, end):
+            self.add("rec.n = i")
+            scope = self.body(["i", "s", "w"])
+            self.add(f"s = (s + {self.call(scope)}) % 100003")
+            self.add(f"w = {self.call(scope)} % 1000")
+            if self.chance(.3):
+                self.add(f"s = (s + {self.call(scope)} * {self.call(scope)}) % 100003")
+            if in_coroutine and self.chance(.5):
+                self.add("if i % 50 == 0 then coroutine.yield(s) end")
+        self.add("return s, w" if in_coroutine else "print(s, w)")
+
+
+class Glue(Program):
+    """Helpers that loop, called one after another from a hot caller.
+
+    `h<n>` is entered plainly, as every kind of handler and protected, and
+    returns early or loops depending on `q.n`, so the depth at which a loop
+    starts keeps its proto but changes its frame.
+    """
+
+    def build(self):
+        self.add("local t = {} for i = 1, 64 do t[i] = i end")
+        self.add("local u = {} for i = 1, 64 do u[i] = i * 0.5 end")
+        self.add("local q = { n = 0, c = 0 }")
+        self.add("local function eh(e) return 1 end")
+        self.handlers = self.r.randrange(1, 4)
+        for h in range(self.handlers):
+            self.helper(h)
+        callers = self.r.randrange(1, 3)
+        for n in range(callers):
+            self.caller(n)
+        call = "f0(k)" if callers == 1 else self.r.choice(
+            ["f0(k) + f1(k)", "(k % 3 == 0 and f0 or f1)(k)"])
+        rounds, laps = self.r.choice([4, 20, 40]), self.r.choice([100, 40, 250])
+        hot = f"for r = 1, {rounds} do for k = 1, {laps} do a = (a + {call}) % 1000003 end end"
+        if self.chance(.2):
+            self.add(f"local co = coroutine.wrap(function() local a = 0 {hot} return a end)")
+            self.add("print(pcall(co))")
+        else:
+            self.add("local a = 0")
+            self.add(hot)
+            self.add("print(a)")
+        self.add("local s = 0 for i = 1, 64 do s = s + t[i] end print(s, q.c)")
+
+    def sum_loop(self, n):
+        step = f"s = s + {self.r.choice(['t[j]', 't[j]', 't[j]', 'u[j]', 'j'])}"
+        if self.chance(.15):
+            step += f" if j % {self.r.choice([2, 3, 7])} == 1 then s = s + 1 end"
+        return self.loop(n, step)
+
+    def helper(self, h):
+        self.add(f"local function in{h}(n) local s = 0 {self.sum_loop('n')} return s end")
+        early = self.r.choice(["q.n < 0", "q.n < 0", "q.n < 0", "q.n % 16 == 0", "q.n > 900"])
+        effect = "" if self.chance(.6) else self.r.choice(["q.c = q.c + 1 ", "t[1] = 1 "])
+        with self.block(f"local function h{h}({self.r.choice(['', 'o', 'o, k', 'o, k, z'])})"):
+            self.add(f"if {early} then return {self.r.choice(['1', '1', '2.5'])} end")
+            self.add(f"local s = 0 {self.sum_loop(self.r.randrange(2, 40))}")
+            self.add(f"{effect}return s + {self.r.choice(['1', 'q.n', '0.5'])}")
+        self.handler_objects(f"h{h}")
+        before = self.r.choice(["", f"local a = in{h}(9) "])
+        self.add(f"local function w{h}(k) {before}return h{h}(h{h}o, k) + 0 end")
+
+    def plain(self):
+        h = self.r.randrange(self.handlers)
+        return self.r.choice([f"in{h}({self.r.randrange(2, 40)})", f"in{h}({self.r.randrange(2, 40)})",
+                              f"h{h}(h{h}o, k)", f"w{h}(k)"])
+
+    def handled(self):
+        return self.entry(f"h{self.r.randrange(self.handlers)}", "k")
+
+    def caller(self, n):
+        with self.block(f"local function f{n}(k)"):
+            results = []
+            for _ in range(self.r.randrange(2, 7)):
+                if self.chance(.3):
+                    self.add(self.r.choice(["q.n = -1", "q.n = -1", "q.n = k"]))
+                if self.chance(.15):
+                    self.add(self.entry_statement(f"h{self.r.randrange(self.handlers)}", "k"))
+                    continue
+                x = self.fresh("x")
+                self.add(f"local {x} = {self.plain() if self.chance(.6) else self.handled()}")
+                results.append(x)
+            self.add("q.n = k")
+            self.add(f"local y = {self.handled() if self.chance(.6) else self.plain()}")
+            self.add("return " + " + ".join(results + ["y"]))
+
+
+class Multret(Program):
+    """Consumers that take every result of a producer, and change callee.
+
+    The count a producer returns changes too: a lap run on tier 0 just before
+    the failing guard leaves a different result count behind than the one the
+    exit must publish.
+    """
+
+    CONSUMERS = ("math.min", "math.max", "last", "third", "count", "total")
+
+    def build(self):
+        self.n = self.r.choice([100, 200, 400])
+        self.add("local t = {} for i = 1, 64 do t[i] = i end")
+        self.add("local seen = { 0 }")
+        self.add("local function eh(e) return 1 end")
+        self.add("local function last(...) return (select(-1, ...)) end")
+        self.add("local function third(a, b, c) return c or b or a end")
+        self.add("local function count(...) return select('#', ...) end")
+        self.add("local function total(...) local s = 0 for _, v in ipairs({ ... }) do s = s + v end return s end")
+        self.add("local function outer(fn, i, make) local v = fn(make(i)) return v + 1 end")
+        self.add("local function tail(fn, i, make) return fn(make(i)) end")
+        self.producers = []
+        for n in range(self.r.randrange(1, 4)):
+            self.producer(f"g{n}")
+        self.tables = self.r.randrange(1, 3)
+        for n in range(self.tables):
+            self.callees(f"fs{n}")
+        for n in range(self.tables):
+            self.add(f"local o{n} = setmetatable({{}}, {{ __index = function(_, k) "
+                     f"return fs{n}[k]({self.arguments('k')}) end }})")
+        self.r.choice([self.flat, self.laps, self.scan])()
+        self.add("print(s, seen[1])")
+
+    def values(self, most=10):
+        """1 to `most` results, some past any register window."""
+        n = self.r.choice([1, 1, 2, 2, 3, self.r.randrange(1, most + 1)])
+        return ", ".join(["i"] + [
+            self.r.choice([f"i + {k}", f"i - {k}", "i * 0.5", "t[i % 64 + 1]", str(k)]) for k in range(1, n)])
+
+    def producer(self, g):
+        def result():
+            inner = self.r.choice(self.producers) if self.producers and self.chance(.35) else None
+            if inner:
+                return self.r.choice([f"{inner}(i)", f"i, {inner}(i)", f"2, i, {inner}(i)"])
+            return self.values()
+
+        rare = self.r.choice([f"i == {self.n - 1}", f"i % {self.r.choice([2, 3, 10, 33])} == 0", None])
+        with self.block(f"local function {g}(i)"):
+            if rare:
+                self.add(f"if {rare} then return {result()} end")
+            self.add(f"return {result()}")
+        self.producers.append(g)
+
+    def callees(self, fs):
+        """One callee per index: one that is common and one that is not."""
+        a, b = self.r.sample(self.CONSUMERS, 2)
+        rare = self.r.choice([f"i == {self.n}", f"i == {self.n // 2}", f"i > {self.n // 2} and i % 2 == 0",
+                              f"i % {self.r.choice([7, 25])} == 0"])
+        self.add(f"local {fs} = {{}} for i = 1, {self.n} do {fs}[i] = ({rare}) and {a} or {b} end")
+
+    def arguments(self, i):
+        g = self.r.choice(self.producers)
+        return self.r.choice([f"{g}({i})", f"{g}({i})", f"{g}({i})", f"{i}, {g}({i})", f"1, {i}, {g}({i})"])
+
+    def consume(self, i):
+        n, g = self.r.randrange(self.tables), self.r.choice(self.producers)
+        call = f"fs{n}[{i}]({self.arguments(i)})"
+        return self.r.choice([
+            call, call, call, f"outer(fs{n}[{i}], {i}, {g})", f"tail(fs{n}[{i}], {i}, {g})", f"o{n}[{i}]",
+            f"(select(2, pcall(fs{n}[{i}], {self.arguments(i)})))",
+            f"(select(2, xpcall(outer, eh, fs{n}[{i}], {i}, {g})))",
+            f"#{{ {self.arguments(i)} }}", f"math.max({self.arguments(i)})",
+        ])
+
+    def lap(self, i):
+        """One iteration: effects, so an exit can't replay it, then consumers."""
+        for _ in range(self.r.randrange(1, 4)):
+            if self.chance(.7):
+                self.add("seen[1] = seen[1] + 1")
+            if self.chance(.15):
+                self.add(f"t[{i} % 64 + 1] = {i}")
+            self.add(f"s = (s + {self.consume(i)}) % 1000003")
+
+    def flat(self):
+        self.add("local s = 0")
+        with self.block(f"for i = 1, {self.n} do"):
+            if self.chance(.4):
+                self.add(self.loop(16, "s = s + j"))
+            self.lap("i")
+
+    def laps(self):
+        """The loop again and again, with a callee replaced between laps."""
+        with self.block("local function run()"):
+            self.add("local s = 0")
+            with self.block(f"for i = 1, {self.n} do"):
+                self.lap("i")
+            self.add("return s")
+        self.add("local s = 0")
+        with self.block(f"for r = 1, {self.r.choice([2, 5, 12])} do"):
+            self.add("s = s + run()")
+            self.add(f"fs0[{self.r.randrange(1, self.n + 1)}] = {self.r.choice(self.CONSUMERS)}")
+
+    def scan(self):
+        """A plain loop in one helper, then the consumers' loop in the next."""
+        self.add(f"local data = {{}} for i = 1, 16 do data[i] = i * {self.n // 16} end")
+        self.add("local function sum(d) local s = 0 for i = 1, #d do s = s + d[i] end return s end")
+        with self.block("local function scan(d)"):
+            self.add("local k, s = 1, 0")
+            with self.block("while k <= #d do"):
+                self.add("local i = d[k]")
+                self.lap("i")
+                self.add("k = k + 1")
+            self.add("return s")
+        rounds = self.r.choice([80, 200])
+        self.add("local s = 0")
+        with self.block(f"for r = 1, {rounds} do"):
+            if self.chance(.6):
+                self.add(f"if r == {rounds - 1} then data[16] = {self.n - 1} end")
+            if self.chance(.6):
+                self.add(f"if r == {rounds} then fs0[data[1]] = {self.r.choice(self.CONSUMERS)} end")
+            self.add("s = (s + sum(data) + scan(data)) % 1000003")
+
+
+SHAPES = {
+    "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
+    "frames": lambda rng: General(rng, "peeeoooo"),
+    "glue": Glue,
+    "multret": Multret,
+}
+
+
+def generate(shape, seed):
+    """The program for (shape, seed). The same pair always gives the same text."""
+    return SHAPES[shape](random.Random(f"{shape}/{seed}")).source()
+
+
+def variants(shape, seed):
+    """Tiering settings beyond the defaults, picked by the seed."""
+    rng = random.Random(f"{shape}/{seed}/variants")
+    jit = R.TIERS["jit"]
+    return {
+        "trace-hot": [*R.TIERS["trace"], "--trace-hotguard", "3"],
+        "jit-tuned": [*jit, "--trace-silent-budget", str(rng.choice([1, 2, 3, 7, 50])),
+                      "--trace-hotguard", str(rng.choice([2, 5, 10]))],
+        "jit-no-lane": [*jit, "--jit-no-loop-lane"],
+    }
+
+
+def run_program(mahina, flags, path, timeout):
+    """(exit code, stdout, stderr); the exit code is "timeout" if it hung."""
+    try:
+        p = subprocess.run([mahina, *flags, path], capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout", b"", b""
+    return p.returncode, p.stdout, p.stderr
+
+
+def check(shape, seed, binaries, out, with_variants, timeout):
+    """Run one program everywhere. Returns (path, tier 0's result, differences)."""
+    path = os.path.join(out, f"{shape}-{seed}.lua")
+    with open(path, "w") as fh:
+        fh.write(generate(shape, seed))
+    modes = dict(R.TIERS)
+    if with_variants:
+        modes.update(variants(shape, seed))
+    want = run_program(binaries[0], modes["t0"], path, timeout)
+    differences = []
+    for n, binary in enumerate(binaries):
+        for mode, flags in modes.items():
+            if n == 0 and mode == "t0":
+                continue
+            got = run_program(binary, flags, path, timeout)
+            # A program that raises must raise the same error everywhere. The
+            # stderr of one that succeeds may carry diagnostics.
+            same = got == want if want[0] != 0 else got[:2] == want[:2]
+            if not same:
+                differences.append((binary, mode, got))
+    # A program tier 0 can't finish in time has nothing to compare against.
+    if not differences and want[0] != "timeout":
+        os.remove(path)
+    return path, want, differences
+
+
+def seed_range(text):
+    first, dash, last = text.partition("-")
+    try:
+        lo = int(first)
+        hi = int(last) if dash else lo
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not SEED or FIRST-LAST") from None
+    if hi < lo:
+        raise argparse.ArgumentTypeError(f"{text!r} is an empty range")
+    return range(lo, hi + 1)
+
+
+def describe(result):
+    rc, stdout, stderr = result
+    text = f"exit {rc}, stdout {stdout[:200]!r}"
+    if stderr and rc != 0:
+        text += "\n        " + stderr.decode(errors="replace")[:600].strip().replace("\n", "\n        ")
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 epilog="shapes: " + ", ".join(SHAPES))
+    ap.add_argument("seeds", nargs="?", type=seed_range, default=seed_range("0-199"),
+                    metavar="FIRST-LAST", help="seeds to run, both ends included (default 0-199)")
+    ap.add_argument("--shape", action="append", choices=list(SHAPES),
+                    help="only programs of this shape (repeatable; default: every shape)")
+    ap.add_argument("--mahina", default=os.environ.get("MAHINA", DEFAULT_MAHINA))
+    ap.add_argument("--also-mahina", action="append", default=[], metavar="BIN",
+                    help="another binary that must agree (repeatable; use it for a Debug build)")
+    ap.add_argument("--variants", action="store_true",
+                    help="also run three more tiering settings, picked by the seed")
+    ap.add_argument("--out", default=DEFAULT_OUT, help="where programs that differ are kept")
+    ap.add_argument("--timeout", type=float, default=120, help="seconds before a run counts as hung")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
+    ap.add_argument("--show", action="store_true", help="print the programs and run nothing")
+    args = ap.parse_args()
+    shapes = args.shape or list(SHAPES)
+
+    if args.show:
+        for seed in args.seeds:
+            for shape in shapes:
+                print(f"-- {shape} {seed}\n{generate(shape, seed)}", end="")
+        return 0
+
+    binaries = [os.path.abspath(p) for p in [args.mahina, *args.also_mahina]]
+    for path in binaries:
+        if not os.path.exists(path):
+            sys.exit(f"mahina binary not found at {path}\n"
+                     f"  build it: zig build -Doptimize=ReleaseFast")
+    os.makedirs(args.out, exist_ok=True)
+
+    ran = differing = raised = unfinished = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        # A shape at a time, and a bounded number of programs queued.
+        for shape in shapes:
+            for start in range(args.seeds.start, args.seeds.stop, 256):
+                chunk = range(start, min(start + 256, args.seeds.stop))
+                results = pool.map(lambda s: check(shape, s, binaries, args.out, args.variants, args.timeout), chunk)
+                for seed, (path, want, differences) in zip(chunk, results):
+                    ran += 1
+                    raised += want[0] not in (0, "timeout")
+                    if want[0] == "timeout":
+                        unfinished += 1
+                        print(f"UNFINISHED {shape} seed {seed}: tier 0 ran out of time, kept {path}", flush=True)
+                    if differences:
+                        differing += 1
+                        print(f"DIFF {shape} seed {seed}, kept {path}", flush=True)
+                        print(f"    t0: {describe(want)}", flush=True)
+                        for binary, mode, got in differences:
+                            print(f"    {mode} ({os.path.relpath(binary, ROOT)}): {describe(got)}", flush=True)
+    modes = len(R.TIERS) + (len(variants("", 0)) if args.variants else 0)
+    print(f"fuzz {'FAILED' if differing or unfinished else 'ok'}: {ran} programs ({', '.join(shapes)}) "
+          f"x {modes} modes x {len(binaries)} binaries, {differing} differ, "
+          f"{unfinished} unfinished, {raised} end in a runtime error")
+    return 1 if differing or unfinished else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
