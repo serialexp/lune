@@ -70,10 +70,27 @@ paired comparison between different workloads.
 Counting intervening instructions or simply bringing the reads together
 misses the effect. Program order is not issue time.
 
-**Unresolved.** Keep both loads and their addresses fixed and vary whether
-the first load feeds the shuffle, output stores and checks. Separate data
-dependencies from memory traffic and branch work before attributing replay,
-queue blocking or a share of the kernel gap to forwarding.
+**Measured with matched consumers.** In the [8+32 packed path](README.md#packed-consumer-controls-v1),
+keep both reads, the stores and the checks, but feed the first shuffle and
+its XOR reference from an independent register: **31.008 → 18.005** cycles.
+Bypassing only the first comparison result at the vector OR gave **22.006**;
+changing only the data of the first two output stores left **31.008**.
+All three changes tied their controls without overlap. Replacing all five
+output stores with NOPs still took **31.008** with overlap, but reduced the
+disjoint loop from **4.502 to 3.526**. Replacing the vector branch alone
+left **27.007**; removing the unrelated header branch alone did not help.
+
+**Which read matters?** Redirecting just the first read to a disjoint line
+left 14.004 cycles; redirecting just the second left 31.008; redirecting
+both left 4.502. The first read and its dependent work matter here. Do not
+sum these differences or assume an unused load is free. The diagnostic cuts
+change program semantics and are not optimizations to apply to the kernel.
+
+**Unresolved.** Vary the depth of a dependent vector chain against equal
+independent work, with and without a branch consuming the result. Keep load
+addresses and instruction lengths matched. This can distinguish dependence
+depth from branch sensitivity; the measurements do not establish a replay
+mechanism or a general per-load cost.
 
 ## Mixed recurrences
 
@@ -139,8 +156,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
 
 - **Replay before rerunning.** From the project root, `just cost-evidence`
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
-  `just cost-graphs`, `just cost-mixed` and `just cost-readers` each take a
-  fresh output path.
+  `just cost-graphs`, `just cost-mixed`, `just cost-readers` and
+  `just cost-consumers` each take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts

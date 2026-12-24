@@ -700,3 +700,58 @@ retains 128 × 24 pairs and streams 6,144 records (0.15 s, 29,064 KiB).
 Two generations matched SHA-256
 `97b8ee0b1ab45ba14b1a207e0d190a466fc1c97869dfef26978d7840f8261fc5`.
 No per-load penalty, replay mechanism or whole-loop prediction inferred.
+
+## Packed consumer controls v1
+
+`just cost-consumers <new-file.json>` replays `../codec-trial-runs/isolated-consumers-v1`.
+Summary SHA-256 `d0a5afffe68ad236706cbbceabe9a5d1253c52d46ee89a6857d3fed47ad78bc8`.
+Keep [consumers.py](consumers.py) and the reader acquisition sources frozen.
+`python3 -B aot/cost/consumers.py <fresh-directory>` prints the reservation
+command; execution requires host approval. The 199.725 s run released CPUs
+3/15. P0 admitted 288/288 cells. All 3,072 pairs clean, 256 loops checked
+at 1, 2, 17 and 1,000,001 iterations, including the altered output bytes.
+
+A is always the original 8+32 packed reader loop with 18 intervening
+instructions before `movbe`; B changes one aspect. Run each comparison
+with the counter byte written at offset 2 (overlap) or 66 (disjoint).
+Both arms have the same instruction boundaries and 23 retired instructions
+per trip. Slots removed from B become one equal-length NOP each. The
+dependency controls retain the loads, output traffic, shuffles and checks;
+they are diagnostics, **not** equivalent implementations. Redirect controls
+alone change load addresses, to offset 194 with the same line displacement.
+
+Median of four placement medians in core cycles/trip. Columns show **B**;
+each row has its own paired original. Compare each to its own A, not other
+interventions. Original medians were 31.008 overlapping and 4.502 disjoint.
+
+| Intervention | Overlap | Disjoint |
+|---|---:|---:|
+| Independent qword for first shuffle and XOR reference | 18.005 | 4.502 |
+| Independent data for first two output stores | 31.008 | 4.502 |
+| Zero instead of first XOR result at vector OR | 22.006 | 4.502 |
+| Independent store data and zero at OR | 22.006 | 4.502 |
+| NOP first two stores | 31.008 | 4.002 |
+| NOP tail two stores | 31.008 | 4.002 |
+| NOP four vector stores | 31.008 | 3.924 |
+| NOP all five output stores | 31.008 | 3.526 |
+| NOP vector branch only | 27.007 | 4.502 |
+| NOP header branch only | 31.008 | 4.442 |
+| NOP both check branches | 27.007 | 4.457 |
+| NOP both comparisons and branches | 23.006 | 4.002 |
+| NOP all output stores and both checks | 23.006 | 3.128 |
+| Redirect first read only | 14.004 | 4.502 |
+| Redirect second read only | 31.008 | 4.502 |
+| Redirect both reads | 4.502 | 4.502 |
+
+All four offsets agreed on faster B versus tie in every overlap row. The
+first four disjoint dependency controls tied at every offset. Disjoint
+header branch removal lost at 16 and tied elsewhere; removing the first or
+tail stores or both checks won at three offsets and tied at 16. Report
+per-placement intervals, not a pooled significance claim. Removing a branch
+can also change fusion and speculation. These measurements cannot price
+individual operations or identify the microarchitectural recovery mechanism.
+
+[Replay](reader_results.py) streams 6,144 records, retaining at most 128 × 24
+pairs (0.16 s, 29,332 KiB). Two generations matched SHA-256
+`82e6a1db2511916c50d32dac4e6bfe939f09872ffbea89be838287eea91e904f`;
+the original separated-reader report still reproduced byte for byte.

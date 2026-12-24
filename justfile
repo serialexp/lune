@@ -244,3 +244,7 @@ cost-mixed output root="../codec-trial-runs":
 # Paired reader spacing, overlap and operand-readiness contrasts.
 cost-readers output root="../codec-trial-runs/isolated-readers-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py {{quote(root)}} {{quote(output)}}
+
+# Fixed-layout consumer cuts against the separated packed path.
+cost-consumers output root="../codec-trial-runs/isolated-consumers-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py --consumers {{quote(root)}} {{quote(output)}}
