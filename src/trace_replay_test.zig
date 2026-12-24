@@ -17,6 +17,7 @@ const execlog = @import("execlog.zig");
 const nativegen = @import("nativegen.zig");
 const irinterp = @import("irinterp.zig");
 const trace_exec = @import("trace_exec.zig");
+const trace_snapshot = @import("trace_snapshot.zig");
 const jitdbg = @import("jitdbg.zig");
 const Value = value.Value;
 const Proto = bytecode.Proto;
@@ -242,6 +243,175 @@ test "replayLedger M1 sub-case (c): fused [skip.deopt, ramp.prologue_fail] repla
     // The fused M1 recognition fired exactly once; no `.link` marker was replayed.
     try testing.expectEqual(@as(u64, 1), state.native_source_link_fused);
     try testing.expectEqual(@as(u64, 0), state.native_link_exits);
+}
+
+test "replayLedger M1 sub-case (f): fused [skip.deopt, committed_ramp.committed] consumes the ramp exit" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    // proto.code[1] is NOT a for_loop → skip's guard_true classifies as a
+    // source-branch guard; ramp's snapshot resumes at pc 3 (< code.len).
+    const proto = Proto{
+        .code = &.{ Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret) },
+        .name = "m1-committed",
+        .num_registers = 1,
+    };
+
+    const skip_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 2 },
+        .{ .op = .loop },
+    };
+    const skip_slots = try gpa.alloc(usize, skip_instrs.len);
+    defer gpa.free(skip_slots);
+    defer state.disarmAllLinks();
+    @memset(skip_slots, 0);
+    var skip: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&skip_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 121,
+        .native = .{ .compiled = .{ .page = undefined, .slots = skip_slots, .gpa = gpa } },
+    };
+
+    const ramp_snaps = [_]trace_snapshot.Snapshot{
+        .{ .resume_pc = 3, .slots_begin = 0, .slots_len = 0, .register_count = 1 },
+    };
+    const ramp_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 3, .snap = 1, .ord = 2 },
+        .{ .op = .link, .aux = 5 },
+    };
+    var ramp: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&ramp_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_snapshots = @constCast(&ramp_snaps),
+            .deopt_mode = .committed,
+        },
+        .id = 122,
+        .native = .{ .compiled = .{ .page = undefined, .gpa = gpa, .ordinary_entry = 0xBEEF } },
+    };
+    try state.registry.attach(&skip);
+    try state.registry.attach(&ramp);
+
+    try testing.expect(try state.armNativeLink(&skip, 0, &ramp, .ordinary_guard));
+
+    // Skip committed 9 laps then fired its armed source-branch guard into the
+    // committed `.link` ramp; the ramp exited mid-body via `.committed` with 0
+    // completed laps of its own.
+    const entries = [_]trace_exec.LedgerEntry{
+        .{ .cum = 9, .id = skip.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+        .{ .cum = 9, .id = ramp.id, .exit = 0, .reason = .committed, .kind = .committed, .outcome = .normal },
+    };
+    var regs = [_]Value{Value.int(0)};
+    var tr_regs = TestRegs{ .regs = &regs };
+    const r = state.driveDispatcherLedger(&skip, &entries, &proto, tr_regs.view(), false);
+
+    try testing.expectEqual(@as(usize, 0), r.completed);
+    try testing.expectEqual(@as(?u32, 3), r.resume_pc);
+    const ce = r.committedExit().?;
+    try testing.expectEqual(&ramp, ce.trace);
+    try testing.expectEqual(@as(u32, 0), ce.exit);
+    try testing.expectEqual(@as(usize, 0), ce.completed);
+    try testing.expectEqual(@as(u64, 1), skip.hit_count);
+    try testing.expectEqual(@as(u64, 1), state.native_source_link_fused);
+    try testing.expectEqual(@as(u64, 0), ramp.hit_count);
+    try testing.expectEqual(@as(u64, 1), state.committed_exits);
+    try testing.expectEqual(@as(u64, 1), state.committed_exits_fused);
+}
+
+test "replayLedgerSuffix M1 sub-case (f): silent ordinary_guard entry into committed ramp consumes the ramp exit" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    const proto = Proto{
+        .code = &.{ Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret) },
+        .name = "m1-silent-committed",
+        .num_registers = 1,
+    };
+    const skip_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 2 },
+        .{ .op = .loop },
+    };
+    var skip: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&skip_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 131,
+    };
+    const ramp_snaps = [_]trace_snapshot.Snapshot{
+        .{ .resume_pc = 3, .slots_begin = 0, .slots_len = 0, .register_count = 1 },
+    };
+    const ramp_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 3, .snap = 1, .ord = 2 },
+        .{ .op = .link, .aux = 5 },
+    };
+    var ramp: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&ramp_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_snapshots = @constCast(&ramp_snaps),
+            .deopt_mode = .committed,
+        },
+        .id = 132,
+    };
+    try state.registry.attach(&skip);
+    try state.registry.attach(&ramp);
+
+    const suffix_entries = [_]trace_exec.LedgerEntry{
+        .{ .cum = 5, .id = ramp.id, .exit = 0, .reason = .committed, .kind = .committed, .outcome = .normal },
+    };
+    var completed: usize = 0;
+    var resume_pc: u32 = 0;
+    var hops: usize = 0;
+    const dir = state.replayLedgerSuffix(
+        &suffix_entries,
+        .{
+            .cont = &ramp,
+            .link_pc = 5,
+            .prev_cum = 5,
+            .next_entry = .{ .via_ordinary_guard = .{ .parent = &skip, .source_local = 5 } },
+        },
+        &proto,
+        &completed,
+        &resume_pc,
+        &hops,
+        8,
+        .dispatcher_root,
+        false,
+        null,
+    );
+
+    switch (dir) {
+        .return_result => |cr| {
+            try testing.expectEqual(@as(usize, 0), cr.completed);
+            try testing.expectEqual(@as(?u32, 3), cr.resume_pc);
+            const ce = cr.committedExit().?;
+            try testing.expectEqual(&ramp, ce.trace);
+            try testing.expectEqual(@as(u32, 0), ce.exit);
+            try testing.expectEqual(@as(usize, 0), ce.completed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u64, 1), state.committed_exits);
+    try testing.expectEqual(@as(u64, 1), state.committed_exits_fused);
 }
 
 test "replayLedger dispatcher grammar: [I.loop_done_linked, C.prologue_fail] commits the loop-done, breaks the burst" {

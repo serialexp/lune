@@ -5136,3 +5136,55 @@ test "F1: an inlined comparison resumes the caller, not the metamethod's ret" {
         \\print(s)
     , "570\n", .{ .committed_exits = true, .inspect = expectNativeRestored });
 }
+
+test "M1 sub-case (f) VM: fused ordinary_guard into committed ramp under tight snapshot budget" {
+    const Setup = struct {
+        fn run(vm: *Vm) !void {
+            vm.trace.config.snapshot_budget.max_records = 18;
+            vm.trace.config.snapshot_budget.max_slots = 32;
+        }
+    };
+    const def_cfg = trace_mod.TraceConfig{};
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4, 5, 6, 7 }
+        \\local u = { 1, 2.5, 3, 4.25, 5 }
+        \\local rec = { x = 1, y = 2.5, n = 0, c = 0 }
+        \\local function pick(ok, v, w) return v, w end
+        \\local function eh(e) return e + 0.5 end
+        \\local function pc(f, i, x) local ok, v = pcall(f, i, x) if ok then return v end return v % 13 end
+        \\local function xp(f, i, x) local ok, v = xpcall(f, eh, i, x) return v end
+        \\local function f0(i, a)
+        \\  return a * 3
+        \\end
+        \\do
+        \\  local s, w = 0, 1.5
+        \\  for i = 1, 900 do
+        \\    rec.n = i
+        \\    if t[i % 3 + 1] == 3 then
+        \\      w = pc(f0, i, i)
+        \\    end
+        \\    if t[i % 7 + 1] > 1 then
+        \\      for j = 1, 4 do
+        \\        s = w + s
+        \\      end
+        \\      if i < 700 then
+        \\      end
+        \\    else
+        \\      local v4 = u[i % 5 + 1]
+        \\      s = xp(f0, i, v4)
+        \\    end
+        \\    if i % 2 == 1 then
+        \\      local v5 = (select(2, pcall(f0, i, w)))
+        \\      if i % 5 ~= 3 then
+        \\      end
+        \\    else
+        \\      if t[i % 3 + 1] == 1 then
+        \\      end
+        \\    end
+        \\    s = (s + (pick(pcall(f0, i, s)))) % 100003
+        \\    w = xp(f0, i, i) % 1000
+        \\  end
+        \\end
+        \\print(rec.n, rec.x)
+    , "900\t1\n", .{ .hotloop = def_cfg.hotloop, .setup = Setup.run, .committed_exits = true });
+}

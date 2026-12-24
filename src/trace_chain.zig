@@ -2402,6 +2402,11 @@ pub fn replayLedgerFrom(
             // the generic `.exit_side` arm below applies unchanged.
             .exit_side => if (row_local != 0)
                 @panic("replayLedger: silent M1 ramp exit_side committed iterations"),
+            // Doc 89 Phase 8: the ramp exited at one of its own body guards
+            // via `.committed`, committing zero loop laps of its own; the
+            // generic `.committed` arm below consumes and returns it.
+            .committed => if (row_local != 0)
+                @panic("replayLedger: silent M1 ramp committed iterations"),
             else => @panic("replayLedger: silent M1 successor has an invalid row kind"),
         };
         const local = if (ordinary_guard_entry != null and sibling_succ != null)
@@ -3055,6 +3060,15 @@ pub fn replayLedgerFrom(
                         cursor.prev_cum = e.cum;
                         continue;
                     }
+                    // Sub-case (f) (doc 89 Phase 8): the ramp exited at one of its
+                    // own body guards via `.committed` after advancing past the
+                    // shared anchor and left coherent at that guard's record. Zero
+                    // ramp laps ran (`cum` checked above), so advance `prev_cum`
+                    // here and let the generic `.committed` arm consume and return it.
+                    if (entries[k + 1].kind == .committed) {
+                        cursor.prev_cum = e.cum;
+                        continue;
+                    }
                     // Sub-case (a): the ramp reached its `.link` terminal. This is a
                     // coherent-anchor (prime-side) burst entry — charge the firing
                     // signal HERE, tied to confirmed M1 source-guard provenance (the
@@ -3065,7 +3079,7 @@ pub fn replayLedgerFrom(
                     // PC, and returns `run_inner_from(ramp)`. Any other successor kind
                     // is an unmodeled grammar → hard-stop.
                     if (entries[k + 1].kind != .link_terminal)
-                        @panic("replayLedger: fused M1 successor is not .link_terminal (a), .deopt (b), .prologue_fail (c), seed-decline (d), or .exit_side (e)");
+                        @panic("replayLedger: fused M1 successor is not .link_terminal (a), .deopt (b), .prologue_fail (c), seed-decline (d), .exit_side (e), or .committed (f)");
                     self.prime_side_chain_follows +|= 1;
                     cursor.prev_cum = e.cum;
                     continue;
