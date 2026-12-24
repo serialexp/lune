@@ -105,7 +105,7 @@ class Context:
                     rejected_pairs=dict(self.rejected), observational_thread_time=fallback)
 
 
-def collect(root, cpu, disabled=False, *, image='public', clock=None):
+def collect(root, cpu, disabled=False, *, image='public', clock=None, guard=None):
     env = qualify.environment(cpu)
     if clock is not None:
         qualify.check_c8a(env)
@@ -130,6 +130,8 @@ def collect(root, cpu, disabled=False, *, image='public', clock=None):
                     initial_state=[0x1020304050607081+2*k for k in range(9)],
                     source_register=probes.SOURCE, page_fill=0xa5, page_size=4096,
                     expected=[qualify.trial.digest(data) for data in expected])
+    if guard is not None:
+        manifest.update(scenario='isolated-smt-idle', reservation=guard())
     if image != 'public':
         manifest.update(page_fill='(i + (i >> 8)) & 255; bytes 128:160 = [15..0] twice',
                         region_size=probes.interactions.SIZE,
@@ -142,6 +144,8 @@ def collect(root, cpu, disabled=False, *, image='public', clock=None):
     digest = sha256()
     with (root/'runs.jsonl').open('xb') as raw:
         for i, row in enumerate(manifest['context_rounds']):
+            if guard is not None and guard() != manifest['reservation']:
+                raise ValueError('reservation changed')
             for context in row:
                 pair = []
                 for index in order(context, i):
@@ -152,6 +156,8 @@ def collect(root, cpu, disabled=False, *, image='public', clock=None):
                     digest.update(line)
                 contexts[context].add(i, pair)
             raw.flush()
+    if guard is not None and guard() != manifest['reservation']:
+        raise ValueError('reservation changed')
     if path.read_bytes() != frozen:
         raise ValueError('manifest changed during collection')
     if qualify.environment(cpu) != env or qualify.trial.digest(exe.read_bytes()) != manifest['hashes']['probes']:

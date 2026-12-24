@@ -2,7 +2,8 @@
 
 [Design and stop conditions](../../docs/design/90-native-cost-graph.md). This is an
 instrument qualification, **not** a profile. It doesn't time untrusted code or
-modify the VM, kernel settings, frequency policy or other workloads.
+modify the VM or frequency policy. Only the explicit isolated recipe below
+temporarily changes CPU availability to other workloads.
 
 ```sh
 just cost-test
@@ -15,6 +16,44 @@ The optional last argument budgets 300 seconds **total** to look for quiet
 250 ms lead-ins. After that, remaining attempts run unconditionally. Reports
 are create-only. Exit 1 with a report means do not calibrate. For a fallback
 drill use `python3 -B aot/cost/qualify.py /tmp/no-perf.json --no-perf`.
+
+## Isolated Ryzen run
+
+`just cost-isolated ../codec-trial-runs/<new-directory>` as the normal user,
+only with host-owner approval. This is specific to the 9900X with CPUs 0–23,
+SMT siblings 3/15 and systemd with cgroup v2 isolated partitions. Preview the
+exact service arguments with `/usr/bin/python3 -B aot/cost/isolated.py --dry-run
+<new-directory>`. The recipe asks sudo to launch that transient unit; never
+run repository code as root. For agent runs use the sudo approval tool for
+the printed systemd-run argv directly, and check release afterward.
+
+The top-level `mahina-cost.service` requests CPUs 3 and 15. Only its fixed
+pre-start `tee` runs as root, writing `isolated` to the service's own
+`cpuset.cpus.partition`. The kernel excludes both threads from ordinary
+workloads. The unprivileged worker, compiler and children use CPU 3 only.
+No other unit properties change. Verify `reservation.json`, both effective
+masks, sibling exclusion from user/system/init, and CPU affinity before and
+after controls and at each probe round. Keep the existing screens: interrupts,
+shared caches and package-level interference remain possible. Do not combine
+`isolated-smt-idle` and observational samples.
+
+Systemd removes the partition on service exit, failure or 13-minute timeout.
+Disconnecting the waiting client is not necessarily a service stop. To abort,
+stop only `mahina-cost.service` with host approval. Check that the cgroup
+has disappeared, `cpuset.cpus.isolated` is empty and `user.slice`,
+`system.slice` and `init.scope` have effective CPUs 0–23. The recipe checks
+this after `systemd-run` returns. A failed P0 gate skips all images. Inspect
+`clock.json` and `summary.json`; missing summaries are incomplete runs.
+
+2026-12-24, `../codec-trial-runs/isolated-ryzen-v1`: 479.732 s, all 288
+clock cells accepted. All 288 contexts reached at least 23/24 clean pairs:
+public 3,070/3,072, interactions 3,071/3,072, operands 768/768. Six cells
+failed the sibling screen. Verified raw order, counts, environment, image and
+raw hashes and release. No fitted costs or holdout observations.
+
+- Clock SHA-256 `8f78f57db5ea253cc489ebaa77b2ba1aa3a6a620073b4d5f38d43fe647eca858`
+- Reservation `00ff6b42fe12a049e0c7b95e742fa18fb2b10666f97fff80cdf4e1a9fb1b29cd`
+- Summary (includes manifest and raw hashes) `6a5ef5c5dda198d5f95cee2728dee6e631fc6890805cb9982003b35e4cff338a`
 
 ## Clock protocol v1
 

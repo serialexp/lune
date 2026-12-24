@@ -1,6 +1,6 @@
 # 90 — Native instruction costs and joint kernel selection — Design
 
-Status: partial — Ryzen P0 clock qualified; P1 includes readiness, pressure and operand probes; C8a qualification pending; no cost model or scheduler
+Status: partial — isolated Ryzen P0 qualified and all 288 P1 contexts sampled; C8a qualification pending; no cost model or scheduler
 Owner: Bart + agents
 Last updated: 2026-12-24
 
@@ -19,6 +19,7 @@ Last updated: 2026-12-24
 - [x] **P1 — Front-end diagnostics.** [Compare](../../aot/cost/frontend.py) branch adjacency, calls vs inline adds and vector-state clearing with legacy and VEX controls.
 - [x] **P1 — Dependency controls.** [Contrast](../../aot/cost/readiness.py) address and data readiness, 4 KiB aliasing and integer/vector/load fanout without assuming queue capacities.
 - [x] **P1 — Operand diagnostics.** [Check](../../aot/cost/operands.py) carry preservation, byte/word writes vs zero-extension and operand magnitude in 32/64-bit signed and unsigned division in a separate image.
+- [x] **P0/P1 — Isolated Ryzen run.** [Reserve and release one physical core](../../aot/cost/README.md#isolated-ryzen-run); 6,909/6,912 pairs admitted with the original screens.
 - [x] **P0/P1 — Manual C8a workflow.** [Gate public observations](../../aot/cost/runner.py) on same-run controls on the pinned `pt-amd` pool.
 
 ### Outstanding
@@ -76,6 +77,8 @@ Model the packed case with disjoint `wire`, `values`, `out` and `checksum`. Labe
 4. Start with forwarding, multiply, shuffle and front-end probes. Require dispatch, op-cache delivery, branch throughput (including calls and returns), fusion and vector-state transitions for predictions of these loops. Sweep entry/loop offsets across 16/32/64-byte boundaries and verify actual linked placement. Use an idle-sibling control (pinned, observed sibling busy ≤5% over the batch) and, separately, a pinned deterministic arithmetic workload on the sibling with recorded duty cycle. Never stop other users' work to manufacture idle samples. Label uncontrolled runs observational. SMT modeling beyond this control is deferred.
 5. Generate dependent chains for operand latency, independent streams for throughput and mixed streams for shared resource contention. Vary chain length, unroll and register count; control for loop overhead, dependency-breaking idioms and dead work. Check bytes and outputs. Test integer/vector crossings, flag dependencies, partial writes, address modes and operand-sensitive division. Isolate one variable before attributing a penalty.
 6. Sweep store and load widths 1/2/4/8/16/32 bytes, relative displacement, order, issue-time separation (vary independent work and forced dependencies), alias distance, and cache-line/page boundaries. Include exact, contained, partial and disjoint cases, hot L1 controls, alignment changes and unrelated address controls. Guard buffer ends. Treat forwarding as a property of a producer/consumer pair, not a tax on every load. Keep isolated and sibling-busy observations separate. Never infer a hard hardware bound from an empirical median.
+
+**Explicit desktop exception (Bart, 2026-12-24):** the opt-in isolated recipe may reserve 3/15 for the lifetime of one transient systemd unit. The kernel returns the CPUs when the unit cgroup is removed. Keep the idle-sibling tests, leave other services running and record this scenario separately. No permanent host changes.
 
 **Additional target (Bart, 2026-12-23):** use a pinned `c8a.large` for ephemeral AMD measurements. This is a separate EPYC profile, not a substitute Ryzen calibration. The [runner protocol](../../aot/cost/README.md#manual-amd-runner--separate-c8a-target) checks the no-SMT topology and guest steal ticks instead of inventing an idle sibling. Sibling-load experiments remain on SMT hardware.
 

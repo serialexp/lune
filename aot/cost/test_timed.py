@@ -146,6 +146,12 @@ class Measurements(unittest.TestCase):
                 records = [r for r in runs if r['context'] == c]
                 self.assertEqual(summary, summarize(c, records, qualify.TARGET))
                 self.assertEqual(summary['clean_pairs'], 0 if c == 3 else 24)
+            with patch('timed.observe', side_effect=observe) as child:
+                checks = iter([{'unit': 'dedicated'}, {'unit': 'lost'}])
+                with self.assertRaisesRegex(ValueError, 'reservation changed'):
+                    timed.collect(Path(d)/'lost', 3, guard=lambda: next(checks))
+                child.assert_not_called()
+                self.assertFalse((Path(d)/'lost/summary.json').exists())
             with self.assertRaisesRegex(ValueError, 'manifest changed'):
                 timed.collect(Path(d)/'tampered', 3)
             self.assertFalse((Path(d)/'tampered/summary.json').exists())

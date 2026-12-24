@@ -218,3 +218,7 @@ cost-interactions directory cpu="3":
 # Register-only flag, partial-write and division diagnostics.
 cost-operands directory cpu="3":
     /usr/bin/python3 -B aot/cost/timed.py {{quote(directory)}} --image operands --cpu {{quote(cpu)}}
+
+# Explicit, temporary whole-core reservation on the 9900X. Run as the owner.
+cost-isolated directory:
+    /usr/bin/python3 -B aot/cost/isolated.py {{quote(directory)}}
