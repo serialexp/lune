@@ -38,14 +38,14 @@ land; move whole phases to Done once everything inside them is checked.
   decided 2026-11-01 — as 5.4: no register, the constant in every use.
 - [x] **D9 — error-handling depth slack (`200 + 20`)** (§6.5): decided
   2026-12-24 — ordinary code and normal scope exits (`477cfbd5`) stay at
-  `max_call_depth = 200`; `closeUnwound` and `xpcall`'s message handler may
-  grow to `220`.
+  `max_call_depth = 200`; `closeUnwound` and `xpcall`'s message handler (both
+  `catchProtected` and `protectedCallSync`) may grow to `220`.
 - [x] **D10 — error-handling register reserve (`65,536 + 512`)** (§6.5):
   decided 2026-12-24 — stacks allocate `66,048` slots (`% 64 == 0`), normal
   code caps at `65,536`, and only error unwinding raises `reg_limit`.
 - [x] **D11 — split `synthErrorText` off first** (§6.5): decided
   2026-12-24 — own first commit removing the wasted `backtraceFrames`
-  walk from caught bare faults, pinned by allocation count.
+  walk from caught bare faults, pinned by allocation count (at depth > 28).
 - [x] **Phase 0 — syntax.** `global` reserved; attributes on `local` and
   `global` names (prefix and postfix); `global *`, `global <attrib> *`,
   `global function`; the AST to carry them (§3).
@@ -492,11 +492,11 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
 - **D9 — Error-handling depth slack (Q1):** ordinary code and normal scope
   exits (`close` / `ret_close` in `closeStep` and `closeRaised`, commit
   `477cfbd5`) keep `max_call_depth = 200`. While unwinding an error
-  (`closeUnwound`, and `xpcall`'s message handler in `catchProtected`), calls
-  may grow up to `max_call_depth + error_depth_slack` (`200 + 20 = 220`).
-  An overflow inside the slack is that handler's own error, caught by
-  `callClose` (or `catchProtected`'s `"error in error handling"` for `xpcall`)
-  and passed to the remaining handlers.
+  (`closeUnwound`, and `xpcall`'s message handler in both `catchProtected` and
+  `protectedCallSync`), calls may grow up to `max_call_depth +
+  error_depth_slack` (`200 + 20 = 220`). An overflow inside the slack is that
+  handler's own error, caught by `callClose` (or `"error in error handling"`
+  for `xpcall`) and passed to the remaining handlers.
 - **D10 — Error-handling register reserve above `65,536` (Q2):** ordinary code
   caps at `stack_slots = 65,536` (`n = 65,508` threshold unchanged). Both the
   main stack and coroutine `Stack`s allocate `total_stack_slots = stack_slots
@@ -507,7 +507,9 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   separate VM-rooted error field.
 - **D11 — Split `synthErrorText` off first (Q3):** split bare-fault message
   synthesis from `describeFault`'s `backtraceFrames` walk as its own commit
-  before D9/D10/unwind, pinned by an allocation-count assertion (Rule #22).
+  before D9/D10/unwind, pinned by an allocation-count assertion at depth > 28
+  (Rule #22; `MsgScratch.buf` is 2,048 B and `FaultFrame` is 72 B, so 28 or
+  fewer frames fit on the stack without hitting `gpa`).
 
 #### Where `TODO.md`'s proposal needs correction
 
@@ -550,18 +552,104 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
   `frames: *[max_error_call_depth]CallFrame` = `220` entries per stack) keeps
   `tagMask`'s `@Vector(64, u8)` aligned and in bounds. No `u16` truncation can
   occur above `65,536`.
+- **Memory cost per stack (`src/coroutine.zig:55–60`, `CF_SIZE = 88`,
+  `Value = 16 B`):**
+
+  | Region | Before (`65,536` / `200`) | After (`66,048` / `220`) | Raw delta | 4 KiB-page align | 16 KiB-page align |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `boundary_scratch` | 1,048,576 B | 1,056,768 B | +8,192 B | +8 KiB | +16 KiB |
+  | `payloads` | 524,288 B | 528,384 B | +4,096 B | +4 KiB | +16 KiB |
+  | `tags` | 65,536 B | 66,048 B | +512 B | +4 KiB | +16 KiB |
+  | `frames` | 17,600 B | 19,360 B | +1,760 B | +0 B | +0 B |
+  | **Total per `Stack`** | **1,656,000 B** | **1,670,560 B** | **+14,560 B** | **+16 KiB** (+0.99%) | **+48 KiB** (+2.9%) |
+
+  On demand-paged OSes, `Stack.gc_units` (`committedFloor(block_size, 4)`)
+  stays unchanged; `stack_pool` (`cap = 16`) holds at most +256 KiB virtual on
+  4 KiB-page hosts (+768 KiB on 16 KiB-page hosts). On wasm32 (`region_align =
+  16`, eagerly committed linear memory), each coroutine commits +14,560 B and
+  `gc_units` increases automatically. `Vm.gc_keep` grows from `1,024` to
+  `1,032` `u64` words (+64 B per VM), and adding `depth_limit: u32` +
+  `reg_limit: usize` adds up to 16 B aligned per `Vm` and `Thread.saved`.
+- **Every "is there room" check reads the current limit, never the storage
+  length:** split across the tree (including asm):
+
+  *Current limit (reads `depth_limit` / `reg_limit`, or `stack_slots` /
+  `max_call_depth` where the normal cap is deliberate):*
+  - `src/interp.zig:2070` (`regCapacity`) — returns `self.reg_limit`; `depthLimit`
+    returns `self.depth_limit`.
+  - `src/interp.zig:3810` (`pushFrameVararg`) — check `self.depthLimit()`.
+  - `src/interp.zig:3850` (`pushFrameImage`) — assert `self.depth < self.depthLimit()`
+    (otherwise the debug assert fires at depth 200 inside error slack).
+  - `src/interp.zig:3900` (`bindAndPushClosure`, which `pushMetaFrame` at
+    `15514` calls) — check `self.depthLimit()`.
+  - `src/interp.zig:14187` (`enterCallee`) — check `self.depthLimit()`.
+  - `src/interp.zig:5572` (`writeAcross`, used by `resumeInto:5596` and
+    `returnToResumer:5642`) — check `to.reg_limit`, **not** `to.tags.len`, so
+    an `all_results` resume/yield/return cannot write into a non-unwinding
+    stack's reserve.
+  - `src/interp.zig:5611` (`startInto`) — check `co.saved.reg_limit` (matches
+    `stack_slots` for a fresh coroutine, keeps the rule uniform).
+  - `src/asm/hostcall_x64.S:194` — compare against `VM(VM_REG_LIMIT)(%rdi)`,
+    **not** `VM(VM_PAYLOADS + SLICE_LEN)(%rdi)` (which becomes `66,048` and
+    breaks `capi_hostcall_test.zig:1346–1370`). Export `VM_REG_LIMIT` (and its
+    width check) in `src/asm/offsets_x64.zig`, and regenerate
+    `src/asm/offsets_x64.inc` because `depth_limit`/`reg_limit` in `Vm` and
+    `SavedContext` (`Vm.main_saved`) shift `VM_DEPTH`, `VM_FRAMES`, `VM_TAGS`,
+    and `VM_PAYLOADS`.
+  - `src/asm/hostcall_x64.S:151` — keeps `cmpl $MAX_CALL_DEPTH, VM(VM_DEPTH)(%rdi)`
+    (`200`), falling back to `mahina_hostcall_slow` -> `pushHostCall` ->
+    `bindAndPushClosure`, which checks `self.depthLimit()`.
+  - `src/keyframeser.zig:1037, 1041` (`restoreContext`) — `1037` already reads
+    `vm.regCapacity()` (`65,536`); change `1041` from `vm.frames.len` (`220`)
+    to `vm.depthLimit()` (`200`) so the pre-check matches `pushFrameVararg:1104`.
+  - `src/interp.zig:1746, 2890, 2926, 3820, 3851, 3911, 3931, 4297, 4367,
+    4426, 4572, 5218, 5475, 14188, 14545, 14546, 14576, 14690, 14723, 15032`
+    and `src/stdlib/table.zig:236`, `src/stdlib/string.zig:577` — all already
+    read `regCapacity()` (`self.reg_limit`).
+  - `src/interp.zig:2078` (`roomAt`) and `2528` (`prepareNativeEpisode`) —
+    deliberately cap at `max_call_depth` (`200`) and `stack_slots` (`65,536`)
+    for traces (`irinterp.zig:1133`, `nativegen.zig:1754–1768, 3964, 4054`,
+    `nativegen_emit.zig:1243–1250, 1770–1785`, `interp.zig:10729, 11446`).
+  - `src/trace_recorder.zig:10065, 10121` (`table.unpack` recording) — keep
+    `regwindow.stack_slots` (`65,536`). Inside an error `__close` or `xpcall`
+    handler, `table.unpack` (`src/stdlib/table.zig:236`) and `string.byte`
+    (`src/stdlib/string.zig:577`) read `vm.regCapacity()`, so a guest inside an
+    unwinding handler sees `66,048` rather than `65,536`; a trace guarded at
+    `65,536` simply declines/side-exits to tier 0, so **what a guest sees
+    inside a handler is identical on tier 0, `--trace`, and `--jit-native`**.
+
+  *Storage size (correctly sized to `total_stack_slots` / `max_error_call_depth`,
+  or unrelated budget):*
+  - `src/coroutine.zig:53, 57–60, 99–101, 241` (`Stack` and `SavedContext`) —
+    `total_stack_slots` / `max_error_call_depth`.
+  - `src/interp.zig:1190, 1923` (`Vm.frames`, `Vm.gc_keep`) —
+    `max_error_call_depth` / `total_stack_slots / 64`.
+  - `src/interp.zig:10623, 10692` (`findGlueHere`, `maybeArmGlueWithSrc`) —
+    `self.frameWindow(0, self.regCapacity())` stays in bounds because backing
+    lanes are `total_stack_slots`.
+  - `src/interp.zig:4965–5043` (`fillKeep`, `tagMask`, `forEachKeptRegister`,
+    `scrubDeadRegisters`) and `src/keyframeser.zig:472, 1148` — `total_stack_slots`
+    is a multiple of 64.
+  - `src/nativegen_emit.zig:1321, 1463, 1523, 1585, 1603, 1679, 1879` — index
+    `frames[depth - 1]` (or walk down `pop_count`), never compare against the
+    array length; bounded by `max_error_call_depth` (`220`) and gated by the
+    `200` walls.
+  - `src/trace_snapshot.zig:293` (`Budget.max_slots = 65536`) — unrelated
+    per-candidate snapshot admission budget.
+  - `src/interp.zig:5614` (`co.saved.boundary_scratch[0 .. lead + args.n]`) —
+    bounded by `startInto`'s `co.saved.reg_limit` check at `5611`.
+
 - **Per-stack limits & restoration on every exit:** `Vm` and `SavedContext`
   hold `depth_limit: u32` (default `max_call_depth = 200`) and `reg_limit:
-  usize` (default `stack_slots = 65,536`). `Vm.regCapacity()` returns
-  `self.reg_limit` (so ordinary allocation/capacity queries such as `hostcall`,
-  `table.unpack`, and `capi_hostcall_test.zig` continue to see `65,536` unless
-  unwinding), and `pushFrameVararg` / `pushMetaFrame` / `enterCallee` check
-  `self.depthLimit()`. Storing the limits in `SavedContext` means a coroutine
-  resumed *inside* an error `__close` (`coroutine.resume(co)`) switches onto
-  `co`'s own `200` / `65,536` limits and restores the outer stack's `220` /
-  `66,048` on return or yield. Within a stack, only `catchProtected`'s
-  `xpcall` handler call and `closeUnwound` raise the limits via a `defer` block
-  saving `(prev_depth_limit, prev_reg_limit)`:
+  usize` (default `stack_slots = 65,536`). Storing the limits in `SavedContext`
+  means a coroutine resumed *inside* an error `__close` (`coroutine.resume(co)`)
+  switches onto `co`'s own `200` / `65,536` limits and restores the outer
+  stack's `220` / `66,048` on return or yield. Within a stack, one shared
+  helper (`enterErrorLimits`, returning a guard with `restore` called via
+  `defer`) raises `(depth_limit, reg_limit)` to `(max_error_call_depth,
+  total_stack_slots)` around exactly three sites: `closeUnwound`,
+  `catchProtected`'s `xpcall` handler call, and `protectedCallSync`'s `xpcall`
+  handler call (`src/interp.zig:4653–4665`):
   - *Normal return of `__close` / nested `closeUnwound`:* `defer` restores
     `prev_*` (idempotent across nested `callClose` unwinds; `prev_*` is
     already `220`/`66,048` inside nested `callClose` and `200`/`65,536` at the
@@ -576,12 +664,13 @@ allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
     `canYield()` refuses `coroutine.yield` with a catchable error; `callClose`
     catches it cleanly and `defer` restores limits on unwind. (And resuming
     another coroutine inside `__close` swaps `SavedContext`, so `co` cannot see
-    slack.)
+    slack, and `writeAcross` checks `to.reg_limit`.)
   - *`os.exit` / `OutOfMemory` / `Interrupted` / `DebugTerminated` / fatal
     errors (`!catchable(e)`):* Zig `defer` runs on every error-return edge out
-    of `closeUnwound` and `catchProtected`, restoring `depth_limit` and
-    `reg_limit` to `200` and `65,536` before the error reaches the caller.
-    `unwindTo(0, 0)` and `abandonRun()` assert `200` / `65,536`.
+    of `closeUnwound`, `catchProtected`, and `protectedCallSync`, restoring
+    `depth_limit` and `reg_limit` to `200` and `65,536` before the error
+    reaches the caller. `unwindTo(0, 0)` and `abandonRun()` assert `200` /
+    `65,536`.
   - *Normal-exit `<close>` (`closeStep`, `closeRaised`, commit `477cfbd5`):*
     neither enters `closeUnwound` while pushing `__close` or running sibling
     vars in `closeRaised` (`closeFrameVars(..., unwinding = false)`), and
@@ -636,25 +725,63 @@ Two separate pieces of `describeFault` (`src/interp.zig`) read live frames:
   (no `backtraceFrames` walk) and full fault reporting so bare faults caught in
   a `pcall` loop skip the allocation too, while `error(msg)` in a `pcall` loop
   keeps zero traceback allocation and identical cost.
-- **Traceback slice (`[]FaultFrame` + leaf site)**: captured **only** in
-  `Vm.closeEscaped` (shared by `closeUncaught` for top-level chunks and
-  `escapeHostEntry` for C-API / host-op entries), and **only** when
-  `catchable(err)` and `holdsTbc(self.frames[entry_depth..self.depth])` are
-  both true. Before `closeUnwound` drops any frame, `closeEscaped` stores the
-  pre-unwind leaf metadata (`chunk`, `proto_id`, `line`, `start`, `end`,
-  `self_located`, original fault message) and `backtraceFrames(gpa, .running)`
-  into a VM-owned `uncaught_fault` cache (cleared on the next run, host entry,
-  `abandonRun`, or `Vm.deinit`). Caught errors (`pcall`/`xpcall`),
-  `coroutine.close`, dying coroutines (`catchInCoroutine`, `runSync` — which
-  publish only `co.death`), and uncaught errors without `<close>` variables pay
-  **zero** capture cost. When `main.zig`, `repl.zig`, `capi.zig`, or
-  `hostops.zig` later calls `describeFault`, it returns the captured `frames`
-  and leaf location while still rendering `self.pending_error` (preserving §6.2:
-  a `__close` that raises replaces the message while keeping the original
-  fault's traceback). Because `closeEscaped` has already unwound `[entry_depth
-  .. depth)`, `uncaughtToString` (`renderUncaughtError`) runs any error object's
-  `__tostring` at `entry_depth` instead of immediately failing with a second
-  `StackOverflow`.
+- **Traceback slice (`[]FaultFrame` + leaf site) — single owner and lifetime:**
+  captured **only** in `closeEscaped(..., capture = true)` (called by
+  `closeUncaught` for top-level chunks and `escapeHostEntry` for C-API /
+  host-op entries), and **only** when `catchable(err)` and
+  `holdsTbc(self.frames[entry_depth..self.depth])` are both true. Before
+  `closeUnwound` drops any frame, it stores the pre-unwind leaf metadata
+  (`chunk`, `proto_id`, `line`, `start`, `end`, `self_located`, original fault
+  message) and `backtraceFrames(gpa, .running)` into `Vm.uncaught_fault`.
+  Caught errors (`pcall`/`xpcall`), `coroutine.close`, dying coroutines
+  (`catchInCoroutine`, `runSync` — which publish only `co.death`), and uncaught
+  errors without `<close>` variables pay **zero** capture cost.
+
+  *One owner at a time (why not clear in `unwindTo` or every entry):*
+  - **`uncaughtToString` (`src/interp.zig:3125`)** is a protected `__tostring`
+    call on an already-escaping error, not a new escaping entry. It calls
+    `closeEscaped(entry_depth, e, false)` (never capturing), so a `__tostring`
+    that opens a `<close>` local and raises can neither overwrite the outer
+    fault's `uncaught_fault` in `escapeHostEntry` nor populate it mid-`describeFault`.
+    And because `unwindTo` itself never touches `uncaught_fault`, the internal
+    `unwindTo` calls in `uncaughtToString:3127` and `callClose:4553` cannot wipe
+    an active escape's traceback.
+  - **Host entries (`capi.guestFault` at `src/capi.zig:655` and `hostops.settle`
+    at `src/hostops.zig:421`)** own their capture for the duration of that Zig
+    frame via a single save/restore pair:
+    `const prev_fault = vm.swapUncaughtFault(null); defer vm.restoreUncaughtFault(prev_fault);`.
+    Every exit edge — normal `renderFault`, `sink == null`, a C callback that
+    swallows the error, a nested host entry failing inside a `__close` handler,
+    or `DebugRewind` — frees this entry's captured fault and restores the outer
+    one. A nested entry can neither overwrite an outer fault nor leak a stale
+    traceback into a later unrelated error.
+  - **Top-level `Vm.exec` escapes (`closeUncaught`)** return the error before
+    the caller invokes `describeFault`, so `Vm` owns that single slot until the
+    next `beginTopLevelEpoch` (covering `repl.zig:574, 586`, which calls
+    `unwindTo` instead of `abandonRun`), `abandonRun`, `closeUncaught`, or
+    `Vm.deinit`.
+  - **`describeFault`** snapshots/reads `self.uncaught_fault` *before* calling
+    `renderUncaughtError`, renders `self.pending_error` (preserving §6.2: a
+    `__close` that raises replaces the message while keeping the original
+    fault's traceback), and **dupes** `uncaught_fault.frames` (and any
+    `uncaught_fault`-owned `message` bytes) into `arena` — never returning a
+    slice borrowing VM-owned memory. Because `closeEscaped` has already unwound
+    `[entry_depth .. depth)`, `uncaughtToString` runs any error object's
+    `__tostring` at `entry_depth` instead of failing with a second
+    `StackOverflow`.
+
+- **All `describeFault` callers and `frames` ownership:**
+
+  | Caller | `arena` passed | Who owns & frees `fault.frames` |
+  | --- | --- | --- |
+  | `src/main.zig:959` | `fault_arena` | `fault_arena.deinit()` |
+  | `src/repl.zig:580` | `arena` | `arena.deinit()` |
+  | `src/capi.zig:706` | `arena` | `arena.deinit()` |
+  | `src/hostops.zig:423` (`FaultSink` -> `capi.zig:557`) | sink's arena | sink |
+  | `src/dap/adapter.zig:623` | `arena` | `arena.deinit()` |
+  | `src/wasm_entry.zig:589, 856` | `gpa` | `gpa.free(fault.frames)` at `596, 866` (`fault.message` handed to `res.diag`, freed by `mahina_free_result`) |
+  | `src/interp.zig:4725` (`synthErrorText`) | `MsgScratch` | split away in D11 (no longer calls `describeFault`) |
+  | Tests (`interp_testutil.zig:213`, `interp_bytecode_test.zig`, `interp_effects_test.zig`, `interp_aio_test.zig`) | test `arena` | `arena.deinit()` |
 
 #### Order of unwinding across all paths
 
@@ -682,6 +809,10 @@ Inside `closeUnwound(lo, err, keep, at_fault)` (after `defer`-raising limits to
      to `frames[i]`.
    - Rewind `frames[i].pc = fpc` (when `!f.in_flight` and `(i < orig_top - 1 or
      !at_fault)`) and mark `frames[i].in_flight = true`.
+   - Check `if (slot + 1 + keep.len > self.regCapacity()) return Error.StackOverflow;`
+     at `slot = new_top` *before* writing `err`/`keep` (an `xpcall` handler
+     running under `reg_limit = 66,048` can return up to `66,048 - dst` values,
+     and `slot` can exceed `dst`; if it fails, `defer` restores limits).
    - Re-seat `err` and `keep` at `slot = new_top`, setting `self.depth = i + 1`
      and `self.stack_top = slot + 1 + keep.len` (only moving Zig locals across
      those non-allocating steps; no GC can run between dropping `i + 1` and
@@ -693,19 +824,25 @@ Inside `closeUnwound(lo, err, keep, at_fault)` (after `defer`-raising limits to
 
 Caller specifics (and `startTaskDrain`):
 
-- **`pcall` / `xpcall` (`catchProtected`)**: `DebugHooks.onRaise` fires first on
-  live frames; for `xpcall`, `catchProtected` raises limits via `defer` and runs
-  `handler` on top of live frames (`p`); then `closeUnwound(p, out[0], out[0..n],
-  true)` unwinds frame-by-frame down to `p`.
+- **`pcall` / `xpcall` (`catchProtected`, `protectedCallSync`)**:
+  `DebugHooks.onRaise` fires first on live frames; for `xpcall`, both
+  `catchProtected` and `protectedCallSync` (`src/interp.zig:4653–4665`) raise
+  limits via the shared `enterErrorLimits` `defer` helper and run `handler` on
+  top of live frames; then `closeUnwound` unwinds frame-by-frame down to `p`
+  (or `entry_depth`).
 - **Uncaught top-level (`closeUncaught` in `exec`)**: `onRaise` ran in
-  `catchExec`; `closeEscaped(0, err)` captures pre-unwind `uncaught_fault` if
-  `holdsTbc`, then unwinds to `depth = 0`.
-- **Host entries (`escapeHostEntry` in `capi.zig` / `hostops.zig`)**:
-  `closeEscaped(entry_depth, err)` captures `uncaught_fault` (frames `[0 ..
-  depth)`) if `holdsTbc`, unwinds `[entry_depth .. depth)` so outer entries'
-  frames and `<close>` locals stay untouched, then runs `uncaughtToString` at
-  `entry_depth`. Subsequent `renderFault` reads `uncaught_fault`, and
-  `unwindTo(entry_depth, entry_top)` restores `entry_top`.
+  `catchExec`; `closeEscaped(0, err, true)` captures pre-unwind
+  `uncaught_fault` if `holdsTbc`, then unwinds to `depth = 0`.
+- **Host entries (`escapeHostEntry` in `capi.zig:655` / `hostops.zig:421`)**:
+  the caller brackets the escape with `swapUncaughtFault(null)` /
+  `defer restoreUncaughtFault(prev_fault)`. `closeEscaped(entry_depth, err, true)`
+  captures `uncaught_fault` (frames `[0 .. depth)`) if `holdsTbc`, unwinds
+  `[entry_depth .. depth)` so outer entries' frames and `<close>` locals stay
+  untouched, then runs `uncaughtToString` at `entry_depth` (which passes
+  `capture = false` on any internal fault). Subsequent `renderFault` /
+  `sink.fault` reads `uncaught_fault`, `unwindTo(entry_depth, entry_top)`
+  restores `entry_top`, and `defer` frees this entry's fault and restores any
+  outer one.
 - **Coroutines (`catchInCoroutine`, `runSync`, `coroutine.close`)**: internal
   `pcall` runs first (`lo = 1`); if uncaught inside the coroutine,
   `closeUnwound(0, raw, &.{}, true)` unwinds the coroutine's stack frame-by-frame,
@@ -784,40 +921,67 @@ Each commit builds cleanly and passes `just test` plus its focused tests before 
      and full `describeFault` (`backtraceFrames`); route `synthErrorText`
      (`synthErrorValue` / `faultText`) through the backtrace-free path.
    - *Tests*: allocation-count test (using `mem.TrackingAllocator`, no
-     wall-clock timers per Rule #22) showing `pcall(function() return nil + 1 end)`
-     and `pcall(error, "x")` perform constant allocations independent of call
-     depth (zero `[]FaultFrame` allocation); existing `describeFault` tests in
+     wall-clock timers per Rule #22) at **depth > 28** (e.g., depth 5 vs depth
+     150, because `MsgScratch.buf` is 2,048 B and `FaultFrame` is 72 B, so 28 or
+     fewer frames fit on the stack with zero `gpa` allocations even before D11)
+     showing `pcall(function() return nil + 1 end)` and `pcall(error, "x")`
+     perform constant allocations independent of call depth (zero
+     `[]FaultFrame` allocation); existing `describeFault` tests in
      `interp_bytecode_test.zig` pass unchanged.
 2. **`feat(vm): add error-unwind depth slack and register-file reserve` (D9, D10)**
    - Add `error_depth_slack = 20` (`max_error_call_depth = 220`) and
      `error_stack_slack = 512` (`total_stack_slots = 66,048`) to `Vm`, `gc_keep`,
      and `coroutine.Stack`; add per-stack `depth_limit`/`reg_limit` in `Vm` and
-     `coroutine.SavedContext`; keep `roomAt` and `ctx.reg_capacity` at `200` /
-     `65,536` for traces; raise/restore limits via `defer` only around
-     `xpcall`'s handler (`catchProtected`) and `closeUnwound` (leaving `closeStep`
-     and `closeRaised` at normal `200` / `65,536` per `477cfbd5`).
-   - *Tests*: `xpcall` message handler runs at depth `200` and overflows cleanly
-     into `"error in error handling"` at `200 + slack`; coroutine resumed inside
-     an error `__close` keeps normal limit `200`; `os.exit`, refused yield, and
-     fatal errors inside slack restore limits cleanly; loop trace inside error
-     slack exits `guard_room` to tier 0 without looping and produces identical
-     output on tier 0, `--trace`, and `--jit-native`; the 5 existing `477cfbd5`
-     normal-close tests stay green (note below).
+     `coroutine.SavedContext`; switch `pushFrameVararg`, `pushFrameImage`,
+     `bindAndPushClosure`, `enterCallee`, `writeAcross` (`to.reg_limit`),
+     `startInto` (`co.saved.reg_limit`), and `keyframeser.zig:1041`
+     (`vm.depthLimit()`) to the current limit; export `VM_REG_LIMIT` in
+     `src/asm/offsets_x64.zig`, update `src/asm/hostcall_x64.S:194`, and
+     regenerate `src/asm/offsets_x64.inc`; keep `roomAt` and `ctx.reg_capacity`
+     at `200` / `65,536` for traces; add the shared `enterErrorLimits` helper
+     around `closeUnwound`, `catchProtected`'s `xpcall` handler, and
+     `protectedCallSync`'s `xpcall` handler (leaving `closeStep` and
+     `closeRaised` at normal `200` / `65,536` per `477cfbd5`).
+   - *Tests*: `xpcall` message handler runs at depth `200` (both bytecode
+     `catchProtected` and Zig `protectedCallSync`) and overflows cleanly into
+     `"error in error handling"` at `200 + slack`; `mahina_hostcall_entry` near
+     `65,536` (existing `capi_hostcall_test.zig:1346–1370` stays green);
+     coroutine resumed inside an error `__close` keeps normal limit `200` and
+     `all_results` resume/yield near `65,536` refuses writes past `65,536`
+     (`writeAcross`); `os.exit`, refused yield, and fatal errors inside slack
+     restore `vm.depth_limit == max_call_depth` and `vm.reg_limit ==
+     stack_slots` (asserted directly, not only via a later overflow); loop
+     trace inside error slack exits `guard_room` to tier 0 without looping and
+     produces identical output on tier 0, `--trace`, and `--jit-native`; the 5
+     existing `477cfbd5` normal-close tests stay green (note below).
 3. **`fix(vm): capture uncaught fault traceback lazily before closeUnwound unwinds`**
-   - Add VM-owned `uncaught_fault` cache captured in `Vm.closeEscaped` only
-     when `catchable(err)` and `holdsTbc(...)` hold; update `describeFault` to
-     return it while rendering `pending_error`; wrap `startTaskDrain`'s `execWith`
-     in `closeUncaught` for uniformity.
+   - Add VM-owned `uncaught_fault` cache captured in `Vm.closeEscaped(...,
+     capture = true)` only when `catchable(err)` and `holdsTbc(...)` hold; pass
+     `capture = false` from `uncaughtToString`; add `swapUncaughtFault` /
+     `restoreUncaughtFault` around `capi.guestFault` and `hostops.settle`;
+     clear in `beginTopLevelEpoch`, `abandonRun`, `closeUncaught`, and
+     `Vm.deinit`; update `describeFault` to read `uncaught_fault` *before*
+     `renderUncaughtError` and dupe `uncaught_fault.frames` (and any owned
+     `message`) into `arena` while rendering `pending_error`; wrap
+     `startTaskDrain`'s `execWith` in `closeUncaught` for uniformity.
    - *Tests*: uncaught top-level and host-entry tests (`capi_close_test.zig`,
      `interp_uncaught_test.zig`) asserting pre-unwind traceback survives both
-     normal `__close` completion and `__close`-replaced errors;
+     normal `__close` completion and `__close`-replaced errors; error object
+     whose `__tostring` opens a `<close>` local and raises (both via
+     `escapeHostEntry` and via top-level `describeFault` with no outer
+     `<close>`); swallowed nested host-entry error with `<close>` (including
+     `sink == null`) followed by an outer uncaught error with no `<close>`;
+     nested host entry failing inside an outer escape's `__close`;
+     `describeFault` returning `arena`-owned `frames` freeable via
+     `gpa.free(fault.frames)` (matching `wasm_entry.zig:596, 866`);
      allocation-count test asserting caught `pcall`/`xpcall`, coroutine death,
      and uncaught without `<close>` allocate zero `uncaught_fault` state.
 4. **`fix(vm): unwind frames before calling each __close handler in closeUnwound`**
    - Rewrite `Vm.closeUnwound` to read `fpc` and `closeCursor(i, self.depth)`
      first, drop `[i + 1 .. self.depth)` (`closeUpvaluesFrom`,
      `dropRegionActivationsFromDepth`, rewind `f.pc = fpc`, `f.in_flight = true`,
-     re-seat `err`/`keep` at `new_top`), and run `closeFrameVars`.
+     check `slot + 1 + keep.len > self.regCapacity()` before re-seating
+     `err`/`keep` at `new_top`), and run `closeFrameVars`.
    - *Tests (tier 0, `--trace`, `--jit-native`)*:
      - Shallow and depth-`200` `<close>` recovery across `pcall`, `xpcall`,
        uncaught, coroutine (`resume` & `wrap`), `coroutine.close`, `task`, and
@@ -826,12 +990,16 @@ Each commit builds cleanly and passes `just test` plus its focused tests before 
        activation cleanup (`--jit-native`), and `debug.traceback()` depth inside
        `__close` vs inside `xpcall`.
      - Register-heavy callee overflow (`stack_slots`) recovering for outer Lua
-       `__close`; 65k-vararg `fi` using the register reserve; handler overflow
-       inside the `220`/`66,048` slack replacing `err` for remaining handlers;
-       mid-`close`/`ret_close` overflow (`closeCursor` must not double-close).
-     - GC-stress inside post-overflow `__close` at a `foo(1, deep())` call site
-       (`call_pc + 1` multret consumer), plus debugger/history tests
-       (`debug/error_test.zig`, `capi_history_test.zig`).
+       `__close`; 65k-vararg `fi` using the register reserve; `xpcall` handler
+       returning a large multret span when a `<close>` frame's `new_top` is
+       near `66,048`; handler overflow inside the `220`/`66,048` slack
+       replacing `err` for remaining handlers; mid-`close`/`ret_close` overflow
+       asserting the **exact invocation count** of every handler (`477cfbd5`'s
+       test checks only `n[1]`, which passes on double-close).
+     - Explicit `collect()` (and GC-stress) inside post-overflow `__close` at a
+       `foo(1, deep())` call site (`call_pc + 1` multret consumer), verifying
+       both the `<close>` local and a captured open upvalue survive; plus
+       debugger/history tests (`debug/error_test.zig`, `capi_history_test.zig`).
 
 #### Status of the five existing stack-overflow `__close` tests
 
