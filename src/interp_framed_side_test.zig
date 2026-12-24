@@ -764,16 +764,23 @@ fn entryFrameIs(want: EntryFrame, caller: *const bytecode.Proto, f: FrameRecord)
     };
 }
 
-/// Some framed trace starts in a frame `want` describes.
-fn expectEntryFrame(vm: *Vm, want: EntryFrame) !void {
+/// Some framed trace starts in a frame `want` describes and, with `at_ret`,
+/// at the `ret` of its innermost one.
+fn expectEntryFrame(vm: *Vm, want: EntryFrame, at_ret: bool) !void {
     for (vm.trace.registry.cache.items) |t| {
+        const entry = &t.code.entry_frames;
+        if (entry.isEmpty()) continue;
+        if (at_ret) switch (entry.leaf().proto.?.code[entry.leaf_pc].op) {
+            .ret, .ret_close => {},
+            else => continue,
+        };
         var caller = t.code.anchor.proto;
-        for (t.code.entry_frames.items()) |f| {
+        for (entry.items()) |f| {
             if (entryFrameIs(want, caller, f)) return;
             caller = f.proto.?;
         }
     }
-    std.debug.print("no child starts in {any}\n", .{want});
+    std.debug.print("no child starts in {any} (at its ret: {})\n", .{ want, at_ret });
     return error.TestNoSuchEntryFrame;
 }
 
@@ -782,6 +789,8 @@ const Handler = struct {
     name: []const u8,
     /// The frames its children start in, each in at least one of them.
     entry: []const EntryFrame,
+    /// Whether those children start at the innermost frame's `ret`.
+    at_ret: bool = false,
     want: Want = .{},
     /// The children allocate before they change anything. Under GC stress a
     /// collection is always due there, so they refuse every entry, and only
@@ -799,7 +808,7 @@ fn expectHandlers(comptime cases: []const Handler) !void {
             fn run(vm: *Vm, mode: TraceMode) !void {
                 if (!executes(mode) or (c.allocates and vm.heap.gc_stress)) return;
                 try checkFramed(vm, mode, c.want);
-                for (c.entry) |e| try expectEntryFrame(vm, e);
+                for (c.entry) |e| try expectEntryFrame(vm, e, c.at_ret);
             }
         };
         expectProgramTuned(c.source, c.expected, .{ .inspect = Inspect.run }) catch |e| {
@@ -853,7 +862,7 @@ test "doc 89 F4b: an exit in a protected callee binds a child there, whatever th
             .source =
             \\local t = { 1, 2, 3, 4 }
             \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
-            \\local function g(ok, v, w) if w then return 0 end return v end
+            \\local function g(ok, v, w) if ok ~= true or w then return 0 end return v end
             \\local s = 0
             \\for i = 1, 3000 do s = s + g(pcall(f, i)) end
             \\print(s)
@@ -905,7 +914,7 @@ test "doc 89 F4b: an exit in a protected callee binds a child there, whatever th
             \\local t = { 1, 2, 3, 4 }
             \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1, 2 end return 5, i end
             \\local function h(e) return e end
-            \\local function g(ok, a, b, c) return a + b * 2 + (c or 7) end
+            \\local function g(ok, a, b, c) if ok ~= true then return 0 end return a + b * 2 + (c or 7) end
             \\local s = 0
             \\for i = 1, 3000 do s = s + g(xpcall(f, h, i)) end
             \\print(s)
@@ -1371,10 +1380,27 @@ test "doc 89 F4b: an exit in a __close handler runs the closes below it" {
     });
 }
 
-test "doc 89 F4b: an exit on the type of a handler's result resumes at its ret" {
+test "doc 89 F4b: an exit on what a handler returned resumes at its ret" {
     try expectHandlers(&.{
+        // The rows' lanes alternate, which the fused read's second lookup
+        // finds after the handler returned the row.
         .{
             .name = "atret",
+            .entry = &.{ .{ .meta = .get_index2 } },
+            .at_ret = true,
+            .source =
+            \\local r = { { 1, 2, 3 }, { 40.5, 50.5, 60.5 } }
+            \\local o = setmetatable({}, { __index = function(_, k) return r[k % 2 + 1] end })
+            \\local s = 0
+            \\for i = 1, 3000 do s = s + o[i][1 + i % 3] end
+            \\print(s)
+            ,
+            .expected = "78750\n",
+        },
+        // The type is already found at the handler's own load, before its
+        // `ret`.
+        .{
+            .name = "atload",
             .entry = &.{ .{ .meta = .get_index } },
             .source =
             \\local u = { 1, 2.5 }
@@ -1452,7 +1478,7 @@ test "doc 89 F4b: a protected callee's many results reach an outer consumer" {
             .source =
             \\local t = { 1, 2, 3, 4 }
             \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1 end return 5, i end
-            \\local function g(ok, a, b) return a + b * 2 end
+            \\local function g(ok, a, b) if ok ~= true then return 0 end return a + b * 2 end
             \\local s = 0
             \\for i = 1, 3000 do s = s + g(pcall(f, i)) end
             \\print(s)
@@ -1467,9 +1493,8 @@ test "doc 89 F4b: a protected callee's many results reach an outer consumer" {
             \\local t = { 1, 2, 3, 4 }
             \\local function f(i) if t[i % 4 + 1] > 2 then return i, 1 end return 5, i end
             \\local function w(i) return pcall(f, i) end
-            \\local function g(ok, a, ok2, b, c) return a + b * 2 + c end
             \\local s = 0
-            \\for i = 1, 3000 do local a, b, c, d = pcall(w, i); s = s + c + d * 2 end
+            \\for i = 1, 3000 do local a, b, c, d = pcall(w, i); if a == true and b == true then s = s + c + d * 2 end end
             \\print(s)
             ,
             .expected = "6762750\n",

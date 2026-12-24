@@ -7,8 +7,10 @@
 
 const std = @import("std");
 const testing = std.testing;
+const bytecode = @import("bytecode.zig");
 const interp = @import("interp.zig");
 const io = @import("io.zig");
+const nativegen = @import("nativegen.zig");
 const trace = @import("trace.zig");
 const util = @import("interp_testutil.zig");
 
@@ -45,6 +47,7 @@ fn expectParityCommitted(
         try util.runCapturedTuned(gpa, source, &wm, false, mode, .{
             .hotloop = 4,
             .committed_exits = committed_exits,
+            .record_aborts = true,
             .inspect = inspect,
         });
         try testing.expectEqualStrings(w0.buffered(), wm.buffered());
@@ -1478,7 +1481,7 @@ test "doc 87: a glue trace seeds inline, and a drifted table falls back to the c
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
             var seeds: usize = 0;
             for (vm.trace.registry.cache.items) |t| {
                 if (!t.code.isGlue() or t.native != .compiled) continue;
@@ -1611,14 +1614,24 @@ test "doc 87: a comparison branch after a glue pop belongs to the caller" {
 }
 
 /// One way to enter `h`, which loops, from `frame` right after a loop of
-/// `inner` is left and `h` was called plainly at the same inline depth.
+/// `inner` is left and `h` was called plainly at the same inline depth. No call
+/// passes an argument `h` leaves unread: a glue is not optimized, and one that
+/// keeps a dead load does not compile.
 const Entered = struct {
     /// Statements that enter `h` for `obj` and may set `w`.
     how: []const u8,
     /// The metamethod `h` is, when `obj` needs one.
     event: []const u8 = "__index",
-    /// Whether a glue may push the frame: only a plain call's can be.
-    pushed: enum { no, adjacent, above_span } = .no,
+    into: enum {
+        /// The recording goes into `h` and finds at its loop that a glue
+        /// cannot push the frame (`buildGlueMeta`).
+        refused_frame,
+        /// The recording ends at the call, before there is a frame to push.
+        refused_call,
+        /// A glue pushes the frame: only a plain call's can be.
+        adjacent,
+        above_span,
+    } = .refused_frame,
 };
 
 fn expectEntered(comptime e: Entered) !void {
@@ -1637,7 +1650,7 @@ fn expectEntered(comptime e: Entered) !void {
         "local function frame(k)\n" ++
         "  local s = inner(20)\n" ++
         "  q.n = -1\n" ++
-        "  local v = h(obj)\n" ++
+        "  local v = h()\n" ++
         "  q.n = k\n" ++
         "  local w = 0\n" ++
         "  " ++ e.how ++ "\n" ++
@@ -1647,20 +1660,47 @@ fn expectEntered(comptime e: Entered) !void {
         "for r = 1, 10 do for k = 1, 40 do a = a + frame(k) end end\n" ++
         "print(a)\n";
     const S = struct {
-        fn check(vm: *Vm, _: TraceMode) !void {
+        fn check(vm: *Vm, mode: TraceMode) !void {
             var into_h: usize = 0;
+            var hits: u64 = 0;
+            var armed: usize = 0;
             for (vm.trace.registry.cache.items) |t| {
                 const gm = if (t.code.glue) |*g| g else continue;
                 for (gm.pushes[0..gm.push_count], 0..) |p, j| {
                     if (!std.mem.eql(u8, p.callee_proto.name, "h")) continue;
                     into_h += 1;
+                    hits += t.hit_count;
+                    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                        if (l.child == t) armed += 1;
+                    }
                     const caller_base = if (j == 0) 0 else gm.pushes[j - 1].base_off;
                     const caller = if (j == 0) gm.ancestorProto() else gm.pushes[j - 1].callee_proto;
                     const gap = p.base_off - caller_base - caller.num_registers;
-                    try testing.expectEqual(@as(u16, if (e.pushed == .above_span) 1 else 0), gap);
+                    try testing.expectEqual(@as(u16, if (e.into == .above_span) 1 else 0), gap);
                 }
             }
-            try testing.expectEqual(e.pushed != .no, into_h != 0);
+            switch (e.into) {
+                .adjacent, .above_span => {
+                    // 400 calls of `frame`. A native page that declined would
+                    // leave the push to tier 1a or tier 0.
+                    try testing.expect(into_h != 0);
+                    try testing.expect(hits >= 300);
+                    if (mode == .record_execute_native and nativegen.is_x64_linux)
+                        try testing.expect(armed != 0);
+                },
+                // Where the recordings that leave `inner`'s loop end.
+                .refused_frame, .refused_call => {
+                    try testing.expectEqual(@as(usize, 0), into_h);
+                    const at: bytecode.OpCode = if (e.into == .refused_call) .call else .for_loop;
+                    var ended: usize = 0;
+                    for (vm.trace.abort_log.items) |r| {
+                        if (!std.mem.eql(u8, r.proto.name, "inner") or trace.anchorKind(r.anchor_pc) != .loop) continue;
+                        try testing.expectEqual(at, r.op);
+                        ended += 1;
+                    }
+                    try testing.expect(ended != 0);
+                },
+            }
         }
     };
     errdefer std.debug.print("entered by: {s}\n", .{e.how});
@@ -1668,9 +1708,9 @@ fn expectEntered(comptime e: Entered) !void {
     try expectParityCommitted(src, S.check, false);
 }
 
-test "doc 87: a glue pushes no frame of a metamethod or a protected call" {
+test "doc 87: a glue pushes no frame of a metamethod" {
     // Each of these returns a value as a call does, or none, but its closure
-    // is not where a pushed call's is. The plain `h(obj)` before it, at the
+    // is not where a pushed call's is. The plain `h()` before it, at the
     // same depth, must not make it pass for a call.
     try expectEntered(.{ .how = "w = obj[k]" });
     try expectEntered(.{ .how = "w = box[1][k]" });
@@ -1684,14 +1724,19 @@ test "doc 87: a glue pushes no frame of a metamethod or a protected call" {
     try expectEntered(.{ .how = "local b = obj == other; if b then w = 1 end", .event = "__eq" });
     try expectEntered(.{ .how = "w = #`{obj}`", .event = "__tostring" });
     try expectEntered(.{ .how = "do local c <close> = obj end", .event = "__close" });
-    try expectEntered(.{ .how = "local ok, x = pcall(h, obj); w = x" });
-    try expectEntered(.{ .how = "pcall(h, obj)" });
-    try expectEntered(.{ .how = "local ok, x = xpcall(h, print, obj); w = x" });
+}
+
+test "doc 87: a glue recording ends at a protected call" {
+    // So no protected frame reaches `buildGlueMeta` here; that it refuses one
+    // is pinned by its unit test in `trace_recorder.zig`.
+    try expectEntered(.{ .how = "local ok, x = pcall(h); w = x", .into = .refused_call });
+    try expectEntered(.{ .how = "pcall(h)", .into = .refused_call });
+    try expectEntered(.{ .how = "local ok, x = xpcall(h, print); w = x", .into = .refused_call });
 }
 
 test "doc 87: a glue pushes a __call handler's frame where tier 0 lays it" {
-    try expectEntered(.{ .how = "w = h(obj)", .pushed = .adjacent });
-    try expectEntered(.{ .how = "w = obj(k); local x, y, z, u = 1, 2, 3, 4", .event = "__call", .pushed = .adjacent });
+    try expectEntered(.{ .how = "w = h()", .into = .adjacent });
+    try expectEntered(.{ .how = "w = obj(k); local x, y, z, u = 1, 2, 3, 4", .event = "__call", .into = .adjacent });
     // The span `[obj, args...]`, moved up one, ends past the caller's window.
-    try expectEntered(.{ .how = "w = obj(k, 7, 8, 9)", .event = "__call", .pushed = .above_span });
+    try expectEntered(.{ .how = "w = obj(k, 7, 8, 9)", .event = "__call", .into = .above_span });
 }

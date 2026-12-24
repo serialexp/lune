@@ -1186,9 +1186,10 @@ test "doc 77 §7: a compare handler whose answer turns runs once per iteration, 
 }
 
 /// What `expectExitContract` saw: guards inside a handler (route 1), guards
-/// of an instruction after its handler returned (route 2), and attachable
-/// exits after a handler at a later instruction (route 3).
-const ExitRoutes = struct { inlined: usize = 0, framed: usize = 0, mid: usize = 0, later_attachable: usize = 0 };
+/// of an instruction after its handler returned (route 2), those of them that
+/// attach at the handler's `ret`, and attachable exits after a handler at a
+/// later instruction (route 3).
+const ExitRoutes = struct { inlined: usize = 0, framed: usize = 0, mid: usize = 0, at_ret: usize = 0, later_attachable: usize = 0 };
 
 /// Doc 77 §7, read off each committed trace's exit provenance. Route 1: a
 /// guard at inline depth > 0 is coarse: it names no anchor source pc (which
@@ -1257,9 +1258,16 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
                     // the instruction is waiting for: never past the handler
                     // with its frame gone, which would run it again.
                     try testing.expect(c.exitIsFramed(e.index));
-                    const outer = exit_attach.exitFrames(c, e.index)[0];
-                    try testing.expect(outer.cont == .finish_op);
-                    try testing.expectEqual(gp.source_pc, outer.caller_pc);
+                    const frames = exit_attach.exitFrames(c, e.index);
+                    try testing.expect(frames[0].cont == .finish_op);
+                    try testing.expectEqual(gp.source_pc, frames[0].caller_pc);
+                    // An earlier pc would run the handler's tail again. A
+                    // handler that closes a variable leaves from the `ret`
+                    // of its `__close`, the innermost frame.
+                    const leaf = frames[frames.len - 1].proto.?;
+                    const at = leaf.code[c.exitResumePc(e.index).?].op;
+                    try testing.expect(at == .ret or at == .ret_close);
+                    seen.at_ret += 1;
                 }
                 continue;
             };
@@ -1271,7 +1279,7 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
 
 fn expectExitContract(vm: *Vm, mode: TraceMode) anyerror!void {
     const seen = try expectExitRoutes(vm, mode) orelse return;
-    if (mode != .record_only) try testing.expect(seen.framed > 0);
+    if (mode != .record_only) try testing.expect(seen.framed > 0 and seen.at_ret > 0);
 }
 
 fn expectExitRoutes(vm: *Vm, mode: TraceMode) !?ExitRoutes {
