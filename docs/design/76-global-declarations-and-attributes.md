@@ -67,10 +67,12 @@ land; move whole phases to Done once everything inside them is checked.
     native
   - [ ] a value with a `__close` recorded as the call, not an abort:
     general metamethod recording, doc 77 (its Phase 5)
-- [x] **`<close>` gaps against 5.4** (§6.2, TODO.md).
+- [ ] **`<close>` gaps against 5.4** (§6.2, §6.5, TODO.md).
   - [x] pending closes run on an uncaught top-level error
   - [x] a `__close` that yields (doc 68 P2: a Lua `__close` runs as a
     continuation frame)
+  - [ ] frame-by-frame unwind in `Vm.closeUnwound`, so Lua `__close`
+    handlers run after a stack overflow (§6.5, §8)
 - [ ] **Phase 6 — measured.** A table-store benchmark before and after the
   `readonly` check, and the suite (`just bench`) (§5.4).
   - [x] store microbenchmarks, user instructions, local (§5.4)
@@ -456,6 +458,242 @@ scope runs on tier 0. Recording the close as the call it is (a `__close`
 lookup guard and a call, at the scope exit it happens at) is what's left
 of Phase 3b.
 
+### 6.5 Unwinding frame-by-frame before `__close` (stack overflow recovery)
+
+Today `Vm.closeUnwound` (`src/interp.zig`) closes frames `lo .. top` top-first
+while keeping **every** failed frame live on `Vm.frames` and holding its error
+slot (`slot = self.stack_top`) above the highest failed window. A native
+`__close` runs inline via `callNative`, so it needs no VM frame; any Lua
+`__close` pushes a frame above `top` (`self.depth == max_call_depth` = 200) or
+past `regCapacity()` (`stack_slots` = 65,536) and fails immediately with
+`Error.StackOverflow` — whether the `<close>` local sits at depth 199 or depth 1.
+Even if `stack_slots` filled up in deep callees, `closeUnwound`'s upfront check
+(`slot + 1 + keep.len > self.regCapacity()`) fails before closing anything.
+
+Lua 5.4 avoids this in `luaD_pcall` / `luaF_close` (`ldo.c`, `lfunc.c`):
+`luaD_pcall` resets `L->ci` and `luaF_close` walks stack levels down to
+`level`, closing open upvalues (`luaF_closeupval`) and adjusting `L->top` to
+just above the level being closed before calling `callclosemethod`, while also
+reserving error headroom (`EXTRA_STACK` = 5 slots, and `luaE_checkcstack`
+allowing `LUAI_MAXCCALLS / 10 * 11` before `luaD_errerr`).
+
+#### Where `TODO.md`'s proposal needs correction
+
+1. **A Lua handler runs at depth `fi + 2`, not `fi`'s depth.** Dropping frames
+   `[fi + 1 .. depth)` leaves `frames[fi]` at index `fi` (depth `fi + 1`), so
+   `callClose` (`callValue`) pushes the `__close` frame at `fi + 1` (depth
+   `fi + 2`). Whenever `fi == max_call_depth - 1` (`199`, depth `200`) — either
+   because `ret_close`/`close` overflowed at depth 200 (`closeStep`) or
+   because frame `199` already held an open `<close>` and called a function that
+   tripped `depth >= max_call_depth` — `[200 .. 200)` is empty and drops nothing.
+   Running a Lua `__close` from frame `199` requires error-depth slack (§8 Q1).
+   The common case (`local o <close> = v; deep()`, `fi <= 198`) does recover all
+   frames of `deep()`.
+2. **Tracebacks are only captured for uncaught escapes, and only after
+   `xpcall`.** Capturing a backtrace unconditionally before `closeUnwound` would
+   violate zero-overhead caught errors and would miss `xpcall`'s ordering
+   (`xpcall`'s message handler runs *before* frames drop).
+3. **Register-file exhaustion in callers vs in `fi` itself.** Dropping frames
+   above `fi` reclaims their register windows so `err_slot` and `__close`'s
+   window fit below `65,536` whenever callers exhausted registers. If `fi`
+   itself filled all `65,536` slots (e.g. via varargs or a `ret_close`
+   multret span), dropping frames above `fi` frees nothing and `parkTemp` /
+   `slot` in `tags`/`payloads` still overflows (§8 Q2).
+4. **`capi_close_test.zig`'s test is at depth 200, not a shallow caller.**
+   `src/capi_close_test.zig` (`"a __close with no room for its frame fails
+   alone..."`) calls `at(197)` so `overflow()` itself sits at depth 200 with
+   no frames above it. Dropping frames above `fi` leaves that test intact
+   unless §8 Q1 adds depth slack.
+
+#### Lazy traceback capture and `pcall` cost
+
+Two separate pieces of `describeFault` (`src/interp.zig`) read live frames:
+
+- **Fault message text (`synthErrorValue` / `faultText`)**: needed whenever a
+  *bare runtime fault* (`pending_error == null`, e.g. `StackOverflow`,
+  `TypeError`, `DivisionByZero`) is caught by `pcall`/`xpcall`, kills a
+  coroutine, triggers `DebugHooks.onRaise`, or escapes uncaught with `<close>`
+  handlers. For an ordinary `error(msg)` / `assert` / `badArg`,
+  `raiseLocatedError` already set `pending_error` (reading only `callSiteAt(1)`,
+  $O(1)$) and `synthErrorValue` is never called. Note that `synthErrorText`
+  currently calls `describeFault`, which unconditionally runs `backtraceFrames`
+  and throws `.frames` away; splitting `describeFault` into message synthesis
+  (no `backtraceFrames` walk) and full fault reporting removes that wasted
+  allocation on bare faults caught in a `pcall` loop too (§8 Q3), while an
+  ordinary `error(msg)` caught by `pcall` in a loop stays at **zero**
+  traceback allocation and identical instruction cost.
+- **Traceback slice (`[]FaultFrame` + leaf site)**: captured **only** in
+  `Vm.closeEscaped` (the sole funnel shared by `closeUncaught` for top-level
+  chunks and `escapeHostEntry` for C-API / host-op entries), and **only** when
+  `catchable(err)` and `holdsTbc(self.frames[entry_depth..self.depth])` are
+  both true. Before `closeUnwound` drops any frame, `closeEscaped` stores the
+  pre-unwind leaf metadata (`chunk`, `proto_id`, `line`, `start`, `end`,
+  `self_located`, original fault message) and `backtraceFrames(gpa, .running)`
+  into a VM-owned `uncaught_fault` cache (cleared on the next run, host entry,
+  `abandonRun`, or `Vm.deinit`). Caught errors (`pcall`/`xpcall`),
+  `coroutine.close`, dying coroutines (`catchInCoroutine`, `runSync` — which
+  publish only `co.death`), and uncaught errors without `<close>` variables pay
+  **zero** capture cost. Later, when `main.zig`, `repl.zig`, `capi.zig`, or
+  `hostops.zig` calls `describeFault`, it returns the captured `frames` and leaf
+  location while still rendering `self.pending_error` (preserving §6.2: a
+  `__close` that raises replaces the message while keeping the original fault's
+  traceback). Because `closeEscaped` has already unwound `[entry_depth ..
+  depth)`, `uncaughtToString` (`renderUncaughtError`) runs any error object's
+  `__tostring` at `entry_depth` instead of immediately failing with a second
+  `StackOverflow`.
+
+#### Order of unwinding across all paths
+
+Inside `closeUnwound(lo, err, keep, at_fault)` (`i` descending from `top - 1`
+down to `lo`), before `closeFrameVars(i, ...)` runs on any frame `i` that holds
+`tbc_vars`:
+
+1. Read `fpc = if ((at_fault and i == top - 1) or f.in_flight) f.pc else f.pc -| 1`
+   and **`cursor = self.closeCursor(i, self.depth)` before dropping frame
+   `i + 1`**. (`closeCursor` checks `frames[i + 1].ctl.cont == .finish_op` to
+   skip the variable already closing in `closeStep`; dropping `i + 1` first
+   would make `closeCursor` return `null` and run that `__close` a second time.)
+2. Drop `[i + 1 .. self.depth)`:
+   - `new_top = frames[i].base + frames[i].closure.proto.num_registers` (never
+     dropping `frames[i]`'s own `varargs`, which reside below `frames[i].base`).
+     Pending multret values at `ret_close` above `new_top` are discarded since
+     unwinding never executes `ret`.
+   - `self.closeUpvaluesFrom(new_top)` closes and detaches every open upvalue
+     belonging to discarded frames `[i + 1 ..)` *before* their stack slots are
+     overwritten by `err_slot`/`keep` or the `__close` callee's window, while
+     keeping frame `i`'s own upvalues (`[frames[i].base .. new_top)`) open for
+     its `__close` handlers.
+   - `self.dropRegionActivationsFromDepth(i + 1)` drops every JIT region
+     activation on discarded frames and resyncs `region_context`/`caller_context`
+     to `frames[i]`.
+   - Re-seat `err` and `keep` at `slot = new_top`, setting `self.depth = i + 1`
+     and `self.stack_top = slot + 1 + keep.len` (only moving Zig locals across
+     those non-allocating steps; no GC can run between dropping `i + 1` and
+     re-seating `err`/`keep`).
+3. Run `closeFrameVars(i, fpc, 0, cursor, true, slot)`.
+4. Once `i` reaches `lo`, `unwindTo` / caller cleanup closes `lo`'s own upvalues
+   and region activations, restores `depth`/`stack_top`, and puts `keep` back.
+
+Caller specifics:
+
+- **`pcall` / `xpcall` (`catchProtected`)**: `DebugHooks.onRaise` fires first on
+  live frames; for `xpcall`, `handler` runs next on top of live frames (`p`);
+  then `closeUnwound(p, out[0], out[0..n], true)` unwinds frame-by-frame down to
+  `p`.
+- **Uncaught top-level (`closeUncaught` in `exec`)**: `onRaise` ran in
+  `catchExec`; `closeEscaped(0, err)` captures pre-unwind `uncaught_fault` if
+  `holdsTbc`, then unwinds to `depth = 0`.
+- **Host entries (`escapeHostEntry` in `capi.zig` / `hostops.zig`)**:
+  `closeEscaped(entry_depth, err)` captures `uncaught_fault` (frames `[0 ..
+  depth)`) if `holdsTbc`, unwinds `[entry_depth .. depth)` so outer entries'
+  frames and `<close>` locals stay untouched, then runs `uncaughtToString` at
+  `entry_depth`. Subsequent `renderFault` reads `uncaught_fault`, and
+  `unwindTo(entry_depth, entry_top)` restores `entry_top`.
+- **Coroutines (`catchInCoroutine`, `runSync`, `coroutine.close`)**: internal
+  `pcall` runs first (`lo = 1`); if uncaught inside the coroutine,
+  `closeUnwound(0, raw, &.{}, true)` unwinds the coroutine's stack frame-by-frame,
+  sets `co.death`, and leaves the coroutine `.dead` (with `coroutine.wrap`
+  re-raising in the resumer via `raiseWrapped`). `coroutine.close(co)` unwinds
+  with `lo = 0, err = nil, at_fault = false`.
+- **Tasks (`src/stdlib/task.lua`)**: each task runs in a coroutine driven by
+  `coroutine.resume`, so task failures unwind frame-by-frame in
+  `catchInCoroutine` before `idle` raises `error(e, 0)` on the main stack.
+  (`Vm.startTaskDrain` currently invokes `execWith(1, null)` without
+  `closeUncaught`; if `drain` ever holds `<close>`, routing it through
+  `closeUncaught` covers it too.)
+
+#### Debugger view and exception stops
+
+- **Exception stops (`onRaise`)**: `catchExec` calls `d.onRaise` *before*
+  `catchProtected` / `catchInCoroutine` / `closeUncaught` / `escapeHostEntry`,
+  so an exception stop on the original fault still inspects the full pre-unwind
+  stack (including all 200 frames of an overflow). An error raised *by* a
+  `__close` handler (`onRaise` or `onNativeRaise` in `callClose`) is a new
+  raise and sees only `[0 .. i]` plus the handler's frames, matching §5.4 of
+  doc 86.
+- **Stepping and stack inspection inside `__close`**: because `[i + 1 ..)` are
+  dropped before `callClose`, `backtraceFrames` and `debug.traceback()` inside
+  a `__close` see only `[0 .. i]` and the handler's frames (matching Lua 5.4,
+  instead of dead frames above `i`). For `frames[i]` itself, when `i < orig_top
+  - 1` (or `at_fault == false`) and `!f.in_flight`, rewinding `f.pc` from
+  `call_pc + 1` back to `fpc` (`call_pc`, matching `catchInCoroutine`'s wrap
+  adjustment) keeps `contextFrames` pointing at the `.call` line that triggered
+  the overflow rather than the instruction after it.
+
+#### Collector masks, keyframes, and replay compatibility
+
+- **`frameShape` and `frameMask` when `frames[i]` is no longer below a `.call`**:
+  Before this change, `frames[i]` (`i < orig_top - 1`) sat below frame `i + 1`,
+  so `frameShape(i)` returned `.suspended_call` at `pc = call_pc + 1` with
+  `limit = call.a`. Once `[i + 1 ..)` are dropped, `i == self.depth - 1` and
+  `callClose` -> `callValue` sets `frames[i].in_flight = true`. Leaving `f.pc`
+  at `call_pc + 1` exposes a soundness hazard: if `code[call_pc]` produced
+  multret results and `code[call_pc + 1]` is a multret consumer (`.call` with
+  `b == all_results`, e.g. `foo(1, deep())`), `frameMask`'s `.in_flight` arm
+  reads `f.multret_top` for `code[call_pc + 1]` — which never ran and holds
+  0 or a stale value — truncating the keep-mask below open `<close>` locals and
+  open upvalues so `collect()` sweeps them mid-handler! Rewinding `f.pc = fpc`
+  (`call_pc`) and marking `f.in_flight = true` across `closeFrameVars(i)` fixes
+  both: `frameShape(i)` sees `.in_flight` at `call_pc` both before and during
+  `callClose` (e.g. if `heap.internValue` collects for a non-callable handler),
+  `live_in[call_pc]` keeps every live local, open upvalue, and `<close>`
+  variable, `f.multret_top` is valid whenever `code[call_pc]` itself had `b ==
+  all_results`, and `assertFrameShapesKnown` holds throughout. (`ret_close` has
+  `callOperandsOf == null`, so `.in_flight` keeps `[0, num_registers)` whole.)
+- **Keyframes cut inside `__close`**: normal-exit `closeStep` handlers run in
+  a `.finish_op` continuation frame (`native_reentry_depth == 0`) with parent
+  `i` below them, untouched by `closeUnwound`. Error-unwinding handlers run
+  inside `callClose` -> `callValue`, which raises `native_reentry_depth` (`>= 1`,
+  or `>= 2` under `host_entry`), so `canCaptureHere` is `false` and no keyframe
+  is ever cut inside `closeUnwound`. `snapshot_format_version` (28) needs no
+  change.
+- **Replay of pre-change recordings**: saved keyframes (`version == 28`) and
+  pre-change effect/history logs for runs that did not hit a depth-limited
+  Lua `__close` (or inspect stack depth in `__close`) replay identically.
+  Recordings of runs where a stack overflow previously skipped Lua `__close`
+  handlers will now execute those handlers and diverge against the pre-change
+  log (`EffectLogExhausted` / `EffectKindMismatch` / replay divergence).
+
+#### Handler errors, handler overflow, and `parkTemp`
+
+- **Errors inside a `__close`**: unchanged — catchable errors (including a
+  second `StackOverflow` inside the handler) are caught in `callClose`, unwind
+  the handler's own frames via recursive `closeUnwound(i + 1, ...)`, and replace
+  `err_slot` for the outer `<close>` variables; non-catchable errors abort the
+  rest.
+- **Boundary at `depth == 200` and `stack_slots == 65,536`**: moving `err_slot`
+  into the per-frame loop resolves overflow from deeper callees; if `frames[i]`
+  *itself* is at `i == 199` or fills `65,536` slots (`fi_top == 65,536`, e.g.
+  `closeRaised` after `return huge_unpack()` or 65k varargs), whether extra
+  depth/register slack or a VM-rooted `err` field is reserved is settled in
+  §8 (Q1, Q2).
+
+#### Tests across tiers
+
+- **New tests (run on tier 0, `--trace`, and `--jit-native`)**:
+  - Shallow `<close>` (`pcall`, `xpcall`, uncaught, coroutine, `coroutine.wrap`,
+    `coroutine.close`, `task`, host entry) whose Lua `__close` runs after
+    `deep()` overflows `max_call_depth` (including traced native `deep()`).
+  - Multi-frame unwind verifying close order, upvalue closing before slot
+    reuse, region-activation drop (`--jit-native`), and `debug.traceback()` depth
+    inside `__close` vs inside `xpcall`'s message handler.
+  - Register-heavy callee exhaustion (`stack_slots`) recovering for outer Lua
+    `__close`; caught `pcall(error, ...)` and `pcall(nil + 1)` loops verifying no
+    traceback capture; uncaught overflow retaining full 200-frame traceback even
+    when `__close` replaces the error.
+  - Mid-`close` / `ret_close` overflow (`closeCursor` must not double-close).
+  - GC-stress inside post-overflow `__close` at a `foo(1, deep())` call site
+    (`call_pc + 1` multret consumer), plus debugger/history tests (`error_test.zig`,
+    `capi_history_test.zig`) checking exception-stop stack vs handler stack.
+- **Existing tests**:
+  - Under Q1(a)/Q2(a,c) (no slack above 200 / 65,536): `src/capi_close_test.zig`
+    (`at(197)`) and `src/interp_uncaught_test.zig` (4 overflow tests at
+    `push(197, f)` and `n = 65508`) test frame `199` / slot `65,536` itself and
+    keep passing untouched.
+  - Under Q1(b)/Q2(b) (Lua 5.4-style depth/register slack): those 5 existing
+    boundary tests pass at `197` / `65508` and move to the extended error
+    ceiling.
+
 ## 7. The language server
 
 - Completion offers `global`; semantic tokens mark it as a keyword and the
@@ -488,11 +726,50 @@ As built (`src/lsp/`):
 
 ## 8. Open questions for review
 
-None; Q1–Q4 became D5–D8 (2026-11-01). Of the two details to confirm
-against the reference sources: 5.5 checks and assigns the names of
-`global a, b = …` one at a time, last first (§3.3). Whether Luau refuses a
-store into a frozen table before `__newindex` dispatch (§5.1) is still to
-check, in Phase 4.
+Q1–Q4 became D5–D8 (2026-11-01); the `global a, b = …` evaluation order and
+frozen-table `__newindex` behavior are resolved. Three open questions remain
+for §6.5 (frame-by-frame `__close` unwind):
+
+1. **Q1 — Depth headroom at `max_call_depth` (`200`) when frame `199` itself
+   closes.** Dropping `[i + 1 ..)` frees frames for `i <= 198`, but if frame
+   `199` (at `depth == 200`) already opened a `<close>` local and then calls past
+   the limit or reaches `close`/`ret_close`, `[200 .. 200)` is empty and no
+   frame is freed:
+   - **(a) Keep `max_call_depth = 200` hard:** frame `199` fails pushing a Lua
+     `__close` with `"stack overflow"` (native `__close`s in the same scope
+     still get that error). Preserves all 5 existing overflow tests in
+     `capi_close_test.zig` (`at(197)`) and `interp_uncaught_test.zig`
+     (`push(197, f)`).
+   - **(b) Lua 5.4-style error depth slack:** cap normal execution at
+     `max_call_depth = 200` and size `Vm.frames` with extra slots (like 5.4's
+     `LUAI_MAXCCALLS / 10 * 11`, +20 frames) for `closeUnwound` and `xpcall`'s
+     message handler, so even depth-200 scopes run Lua `__close` handlers.
+     (Changes those 5 boundary tests to test the slack ceiling instead.)
+
+2. **Q2 — `parkTemp` / register-file headroom when frame `i` itself fills
+   `stack_slots` (`65,536`).** Moving `closeUnwound`'s `err_slot` / `keep`
+   reservation after dropping `[i + 1 ..)` fixes deeper-callee register
+   exhaustion, but if frame `i` itself ends at `65,536` (65k varargs or
+   `closeRaised` after `ret_close` of an oversized multret), `parkTemp` still
+   has no slot:
+   - **(a) Root `err` in a `Vm` field** (like `pending_error` in
+     `forEachRootHeader`, leaving `xpcall`'s `keep` slice on stack):
+     `closeUnwound` and `closeRaised` never fail on `parkTemp(err)` so native
+     `__close`s always run even at 65,536/65,536, while Lua `__close`s still
+     require `fi_top + handler.nreg <= 65,536` (preserving
+     `interp_uncaught_test.zig`'s varargs test at `n = 65508`).
+   - **(b) Reserve `EXTRA_STACK` above the normal push ceiling** inside
+     `stack_slots` (normal pushes stop below `65,536 - extra`, leaving `parkTemp`
+     + small Lua `__close` windows room at `n = 65508` — changing that test's
+     cutoff).
+   - **(c) Keep `parkTemp` on `stack_slots` unchanged** and only move
+     `closeUnwound`'s slot check below the frame-drop step.
+
+3. **Q3 — Split `synthErrorText` off from `describeFault`'s traceback walk in the
+   same change?** Splitting message synthesis from `backtraceFrames` makes bare
+   faults (`nil + 1`, `StackOverflow`) caught by `pcall` skip building and
+   discarding `[]FaultFrame` too (recommended cleanly alongside `uncaught_fault`),
+   rather than keeping `synthErrorText` calling `describeFault`.
 
 ## References
 
