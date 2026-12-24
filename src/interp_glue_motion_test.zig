@@ -732,3 +732,81 @@ test "doc 89 G7: a coroutine yields after a restored caller branch and resumes o
         try testing.expectEqualStrings("true\t42405\ntrue\t55950\n", sink.buffered());
     }
 }
+
+test "doc 89 F2: emitRoomGuard completes a 1-pop 1-push glue at max_call_depth and overflows one deeper" {
+    const trace_ir = @import("trace_ir.zig");
+    const d_limit = interp.max_call_depth - 3;
+    const src = std.fmt.comptimePrint(
+        \\local out = 0
+        \\local function callee(x)
+        \\  local s = 0
+        \\  for k = 1, 20 do s = s + x + k end
+        \\  return s
+        \\end
+        \\local function mid(n)
+        \\  local acc = 0
+        \\  for i = 1, n do acc = acc + i end
+        \\  return acc
+        \\end
+        \\local function outer(reps)
+        \\  for r = 1, reps do
+        \\    local v = mid(20)
+        \\    out = out + callee(v)
+        \\  end
+        \\  return out
+        \\end
+        \\local function descend(d, reps)
+        \\  if d > 1 then return descend(d - 1, reps) end
+        \\  return outer(reps)
+        \\end
+        \\for _, d in ipairs({{ {d}, {d} }}) do
+        \\  out = 0
+        \\  local ok, res = pcall(descend, d, 200)
+        \\  print(d, ok, ok and res or (string.find(tostring(res), "stack overflow", 1, true) and "stack overflow" or tostring(res)))
+        \\end
+    , .{ d_limit, d_limit + 1 });
+    const want = std.fmt.comptimePrint("{d}\ttrue\t882000\n{d}\tfalse\tstack overflow\n", .{ d_limit, d_limit + 1 });
+    const Inspect = struct {
+        fn check(vm: *interp.Vm, mode: util.TraceMode) !void {
+            if (mode == .off) return;
+            try testing.expect(vm.trace.glue_stats.hits > 0);
+            var found_glue = false;
+            for (vm.trace.registry.cache.items) |t| {
+                const gm = t.code.glue orelse continue;
+                if (gm.pop_count != 1 or gm.push_count != 1) continue;
+                var has_room_guard = false;
+                for (t.code.instrs, 0..) |ins, idx| {
+                    if (ins.op != .guard_room) continue;
+                    has_room_guard = true;
+                    try testing.expectEqual(@as(u8, 0), trace_ir.RoomAux.decode(ins.aux).frames);
+                    if (mode == .record_execute_native and nativegen.is_x64_linux) {
+                        if (t.native == .compiled) {
+                            if (t.native.compiled.restore) |desc| {
+                                if (desc.indexOf(@intCast(idx))) |di| {
+                                    try testing.expectEqual(@as(u64, 0), desc.fired[di]);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (has_room_guard) found_glue = true;
+            }
+            try testing.expect(found_glue);
+            if (std.debug.runtime_safety) {
+                for (vm.trace.glue_probe.sites()) |s| {
+                    const owner = vm.trace.traceById(s.owner) orelse continue;
+                    try testing.expect(owner.code.instrs[s.exit].op != .guard_room);
+                }
+            }
+        }
+    };
+    for ([_]util.TraceMode{ .off, .record_execute, .record_execute_native }) |mode| {
+        var buffer: [128]u8 = undefined;
+        var sink = io.Writer.fixed(&buffer);
+        try util.runCapturedTuned(testing.allocator, src, &sink, false, mode, .{
+            .hotloop = (@import("trace.zig").TraceConfig{}).hotloop,
+            .inspect = Inspect.check,
+        });
+        try testing.expectEqualStrings(want, sink.buffered());
+    }
+}
