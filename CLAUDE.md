@@ -7,6 +7,18 @@ lifecycle, determinism, GC/memory, and the snapshot/replay schema.
 
 ## Rules
 
+### Rule #1: Nothing performance-sensitive goes in Python.
+
+**Write performance-sensitive code in Zig from the start, including prototypes
+and offline experiments.** Compilation time counts. Source analysis, IR,
+legality checks, candidate generation, dependency graphs, scoring, selection,
+register allocation, code emission and execution all belong in Zig.
+
+Python is for the harness only: orchestration, collecting measurements, offline
+calibration, independent verification and reporting. The compiler and runtime
+must work without Python. If a harness task becomes performance-sensitive,
+move that work to Zig before extending it.
+
 ### Rule Z-1: Verify the Zig stdlib before relying on it — do not trust memory.
 
 We pin an exact Zig toolchain (`.zig-version`, currently the 0.17.0 release).
