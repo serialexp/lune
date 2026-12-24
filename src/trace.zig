@@ -1227,7 +1227,7 @@ pub const GlueLookup = struct {
 
     /// A candidate reached check `m`.
     pub inline fn reach(self: *GlueLookup, m: GlueMiss) void {
-        if (@intFromEnum(m) > @intFromEnum(self.miss)) self.miss = m;
+        if (@backingInt(m) > @backingInt(self.miss)) self.miss = m;
     }
 };
 
@@ -1754,6 +1754,11 @@ pub const TraceState = struct {
     /// `Vm.resumeAtFramedAnchor`): a child that did not fit the stack
     /// refused nothing. So every tier counts each decline, once.
     seed_capacity_declines: u64 = 0,
+    /// Entry declines from upvalue/alias mismatch (open cell at/above
+    /// `seed_base`, `upvalue_cell`, `upvalue_slot_alias`, or disjointness).
+    /// Separate from `seed_capacity_declines` so callers never infer mismatch
+    /// by elimination.
+    seed_mismatch_declines: u64 = 0,
     /// Doc 45 D6 diagnostic: tier-1a `.committed` exits consumed — a
     /// PRECISE trace's body guard failed, the executor materialized its
     /// per-bytecode snapshot into the guest registers, and the dispatcher
@@ -2900,14 +2905,13 @@ pub const TraceState = struct {
                 self.dbg_promotable_cycle_rows, self.dbg_other_replay_rows, replay_total,
             });
             jitdbg.log("  silent: candidates={d} spanning-residents={d} parked-residents={d} promotions={d} parked-reuses={d} demotions={d} bursts={d} transitions={d} hops={d} budget={d} barren={d} suffix={d} exit-side-ends={d}", .{
-                self.silent_promotion_candidates,               self.silent_spanning_residents,
-                self.silent_parked_residents,
-                self.registry.native_physical.silent_promotions,
-                self.silent_parked_reuses,
-                self.registry.native_physical.silent_demotions, self.silent_bursts_drained,
-                self.silent_transitions_total,                  self.silent_hops_total,
-                self.silent_budget_exhaustions,                 self.silent_barren_exhaustions,
-                self.silent_suffix_drains,                      self.silent_exit_side_ends,
+                self.silent_promotion_candidates, self.silent_spanning_residents,
+                self.silent_parked_residents,     self.registry.native_physical.silent_promotions,
+                self.silent_parked_reuses,        self.registry.native_physical.silent_demotions,
+                self.silent_bursts_drained,       self.silent_transitions_total,
+                self.silent_hops_total,           self.silent_budget_exhaustions,
+                self.silent_barren_exhaustions,   self.silent_suffix_drains,
+                self.silent_exit_side_ends,
             });
             jitdbg.log("  region maps: profit count={d} cap={d} source={d} dest={d} arrival={d} defs={d}", .{
                 self.region_policy.region_profit.count(),
@@ -3046,8 +3050,6 @@ pub const TraceState = struct {
             self.pending_region_rebuild = true;
         }
     }
-
-
 
     pub fn deinit(self: *TraceState) void {
         self.dbgDumpBurstStats(); // jitdbg-only burst-terminal telemetry (Part B)
@@ -3458,7 +3460,7 @@ pub const TraceState = struct {
         var it = self.registry.tracesAt(.{ .proto = proto, .pc = trace_code.FUNC_HEAD_PC, .proto_id = proto.id });
         while (it.next()) |t| {
             const last = t.code.instrs[t.code.instrs.len - 1];
-            if (last.op == .terminal and last.a == @intFromEnum(trace_ir.TerminalKind.self_call_interp)) return true;
+            if (last.op == .terminal and last.a == @backingInt(trace_ir.TerminalKind.self_call_interp)) return true;
         }
         return false;
     }
@@ -4053,7 +4055,7 @@ pub const TraceState = struct {
             const live_arr = &table_mod.Table.fromHeader(header).array;
             if (!live_arr.frozen) continue; // pre-commitment: no monotonicity, guard may pass later
             const live_lane = live_arr.lane;
-            const trace_lane: arr.Lane = @enumFromInt(ins.aux);
+            const trace_lane: arr.Lane = @fromBackingInt(@intCast(ins.aux));
             if (live_lane != trace_lane and !live_lane.canWidenTo(trace_lane)) return true;
         }
         return false;
@@ -5890,7 +5892,7 @@ pub fn writeAborts(w: *io.Writer, rows: []AbortRecord, anchors: *const FrameAnch
         fn lt(_: void, a: AbortRecord, b: AbortRecord) bool {
             if (a.count != b.count) return a.count > b.count;
             if (a.anchor_pc != b.anchor_pc) return a.anchor_pc < b.anchor_pc;
-            return @intFromEnum(a.op) < @intFromEnum(b.op);
+            return @backingInt(a.op) < @backingInt(b.op);
         }
     }.lt);
     try w.print("{s:>12}  {s:>6}  {s:>7}  {s:<14}  {s:>6}  {s:<16}  {s}\n", .{
@@ -6054,9 +6056,9 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
         const gs = ts.glue_stats;
         const gd = gs.declines;
         try w.print("    glue (doc 87):        wants={d} recordings={d} arms={d} runs={d} hits={d} declines(caller={d} adj={d} upv={d} ctl={d} cap={d} seq={d} fp={d} seed={d} guard={d} blk={d}) sibling-searches={d}\n", .{
-            gs.wants, gs.recordings, gs.arms, gs.runs, gs.hits,
-            gd.caller_mismatch, gd.adjacency, gd.open_upval, gd.frame_ctl,
-            gd.capacity, gd.call_seq, gd.fingerprint, gd.seed, gd.guard_exit, gd.blackout,
+            gs.wants,            gs.recordings,  gs.arms,       gs.runs,       gs.hits,
+            gd.caller_mismatch,  gd.adjacency,   gd.open_upval, gd.frame_ctl,  gd.capacity,
+            gd.call_seq,         gd.fingerprint, gd.seed,       gd.guard_exit, gd.blackout,
             gs.sibling_searches,
         });
     }
@@ -6287,7 +6289,7 @@ pub fn writeJitCounters(w: *io.Writer, ts: *const TraceState) io.Writer.Error!vo
         try w.print("    exit adapters:        built={d} native hops={d}; refused:", .{ ts.exit_adapter_builds, ts.exit_side_native_hops });
         var any_adapter_refused = false;
         for (std.enums.values(nativegen.adapter.Refusal)) |why| {
-            const c = ts.exit_adapter_refusals[@intFromEnum(why)];
+            const c = ts.exit_adapter_refusals[@backingInt(why)];
             if (c == 0) continue;
             try w.print(" {s}={d}", .{ @tagName(why), c });
             any_adapter_refused = true;

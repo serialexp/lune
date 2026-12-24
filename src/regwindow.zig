@@ -25,6 +25,11 @@ const Tag = value.Tag;
 
 /// Register slots per VM / coroutine stack (`Vm.regCapacity()`).
 pub const stack_slots: usize = 1 << 16;
+/// Doc 76 §6.5 (D10): register slots reserved exclusively for error unwinding
+/// and `xpcall` message handlers so they have room even when normal execution
+/// filled `stack_slots`. Kept a multiple of 64 to match `gc_keep`/`tagMask`.
+pub const error_stack_slack: usize = 512;
+pub const total_stack_slots: usize = stack_slots + error_stack_slack;
 
 pub const RegWindow = struct {
     /// The frame's tag lane: `tags[slot]` is `@intFromEnum(R[slot].tag)`.
@@ -52,13 +57,13 @@ pub const RegWindow = struct {
     /// Read `R[slot]` — gather `tags[slot]` + `payloads[slot]` into a `Value`
     /// (raw payload bits, no recanonicalization).
     pub inline fn get(self: RegWindow, slot: usize) Value {
-        return .{ .tag = @enumFromInt(self.tags[slot]), .payload = .{ .bits = self.payloads[slot] } };
+        return .{ .tag = @fromBackingInt(@intCast(self.tags[slot])), .payload = .{ .bits = self.payloads[slot] } };
     }
 
     /// Write `R[slot]` — scatter `v.tag` → `tags[slot]`, raw payload bits →
     /// `payloads[slot]`.
     pub inline fn set(self: RegWindow, slot: usize, v: Value) void {
-        self.tags[slot] = @intFromEnum(v.tag);
+        self.tags[slot] = @backingInt(v.tag);
         self.payloads[slot] = v.payload.bits;
     }
 
@@ -88,7 +93,7 @@ pub const RegWindow = struct {
 
     /// The tag of `R[slot]` without building a `Value`.
     pub inline fn tagAt(self: RegWindow, slot: usize) Tag {
-        return @enumFromInt(self.tags[slot]);
+        return @fromBackingInt(@intCast(self.tags[slot]));
     }
 
     /// The raw 8-byte payload bits of `R[slot]` (caller knows the tag).
@@ -98,25 +103,25 @@ pub const RegWindow = struct {
 
     /// `R[slot] = i` (an integer Value) writing both lanes directly.
     pub inline fn setInt(self: RegWindow, slot: usize, i: i64) void {
-        self.tags[slot] = @intFromEnum(Tag.int);
+        self.tags[slot] = @backingInt(Tag.int);
         self.payloads[slot] = @bitCast(i);
     }
 
     /// `R[slot] = f` (a float Value) writing both lanes directly.
     pub inline fn setFloat(self: RegWindow, slot: usize, f: f64) void {
-        self.tags[slot] = @intFromEnum(Tag.float);
+        self.tags[slot] = @backingInt(Tag.float);
         self.payloads[slot] = @bitCast(f);
     }
 
     /// `R[slot] = b` (a boolean Value) writing both lanes directly.
     pub inline fn setBool(self: RegWindow, slot: usize, b: bool) void {
-        self.tags[slot] = @intFromEnum(Tag.boolean);
+        self.tags[slot] = @backingInt(Tag.boolean);
         self.payloads[slot] = @intFromBool(b);
     }
 
     /// `R[slot] = nil` (tag nil, payload zero — mirrors `Value.nil()`).
     pub inline fn setNil(self: RegWindow, slot: usize) void {
-        self.tags[slot] = @intFromEnum(Tag.nil);
+        self.tags[slot] = @backingInt(Tag.nil);
         self.payloads[slot] = 0;
     }
 

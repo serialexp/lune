@@ -50,7 +50,7 @@ pub fn slotCoalesced(t: *const Trace, slot: u16) !bool {
 pub fn expectRegsEqual(expected: []const Value, actual: []const Value) !void {
     try testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |e, ac| {
-        try testing.expectEqual(@intFromEnum(e.tag), @intFromEnum(ac.tag));
+        try testing.expectEqual(@backingInt(e.tag), @backingInt(ac.tag));
         try testing.expectEqual(e.payload.bits, ac.payload.bits);
     }
 }
@@ -65,11 +65,11 @@ pub fn runNative(ct: CompiledTrace, regs: []Value) !trace_exec.ExecResult {
     const pays = try testing.allocator.alloc(u64, regs.len);
     defer testing.allocator.free(pays);
     for (regs, 0..) |v, i| {
-        tags[i] = @intFromEnum(v.tag);
+        tags[i] = @backingInt(v.tag);
         pays[i] = v.payload.bits;
     }
     const result = ct.run(RegWindow.of(tags, pays));
-    for (regs, 0..) |*v, i| v.* = .{ .tag = @enumFromInt(tags[i]), .payload = .{ .bits = pays[i] } };
+    for (regs, 0..) |*v, i| v.* = .{ .tag = @fromBackingInt(@intCast(tags[i])), .payload = .{ .bits = pays[i] } };
     return result;
 }
 /// Run `t` through both the IR-interpreter (the oracle) and the native compiler on
@@ -107,7 +107,7 @@ pub fn expectMatch(t: *const Trace, regs_init: []const Value) !void {
             }
         },
         .prologue_fail => try testing.expectEqual(@as(usize, 0), iresult.completed),
-        .seed_hash_decline, .seed_capacity_decline => return error.UnexpectedSeedDecline,
+        .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => return error.UnexpectedSeedDecline,
         .raise => return error.UnexpectedRaise,
         // Doc 56 Phase 3: exit-side materialization is tier-1a only until
         // Phase 4 gives native its own contract.
@@ -150,7 +150,7 @@ pub fn expectTablesEqual(ta: *table.Table, tb: *table.Table, len: i64) !void {
     while (k <= len) : (k += 1) {
         const va = ta.getInt(k);
         const vb = tb.getInt(k);
-        try testing.expectEqual(@intFromEnum(va.tag), @intFromEnum(vb.tag));
+        try testing.expectEqual(@backingInt(va.tag), @backingInt(vb.tag));
         try testing.expectEqual(va.payload.bits, vb.payload.bits);
     }
 }

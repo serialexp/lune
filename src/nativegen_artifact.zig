@@ -1141,7 +1141,7 @@ pub const CompiledTrace = struct {
         result.linked_loop_done = if (linked_loop_done) 1 else 0;
         result.final_trace_id = trace_exec.NO_TRACE_ID;
         result.entry_rbx = 0;
-        result.exit_reason = @intFromEnum(trace_exec.ExitReason.normal);
+        result.exit_reason = @backingInt(trace_exec.ExitReason.normal);
         result.exit_target = 0;
         // 2.3c-2a: fresh span → zero recorded transitions. Arrays stay `undefined`;
         // only `[0..ledger_len]` is ever read, and every appended slot is fully
@@ -1217,7 +1217,7 @@ pub const CompiledTrace = struct {
         if (raw > 0) return raw + 1;
         // Doc 89 §6.14: a committed body exit on the second trip restored
         // iteration 1 with its record.
-        if (result.exit_reason == @intFromEnum(trace_exec.ExitReason.committed) and result.exit_instr > self.peel_marker) return 1;
+        if (result.exit_reason == @backingInt(trace_exec.ExitReason.committed) and result.exit_instr > self.peel_marker) return 1;
         return 0;
     }
 
@@ -1255,22 +1255,24 @@ pub const CompiledTrace = struct {
                 // deopt all carry reason `.normal`, so the ledger `kind` is what tells them
                 // apart; nothing scalar cross-checks those three yet — the generic replay
                 // validates them structurally in 2.3c-2c.)
-                const term_kind: trace_exec.LedgerKind = @enumFromInt(result.ledger_kind[n - 1]);
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.prologue_fail)) ==
+                const term_kind: trace_exec.LedgerKind = @fromBackingInt(@intCast(result.ledger_kind[n - 1]));
+                std.debug.assert((result.exit_reason == @backingInt(trace_exec.ExitReason.prologue_fail)) ==
                     (term_kind == .prologue_fail));
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.seed_hash_decline)) ==
+                std.debug.assert((result.exit_reason == @backingInt(trace_exec.ExitReason.seed_hash_decline)) ==
                     (term_kind == .seed_hash_decline));
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.seed_capacity_decline)) ==
+                std.debug.assert((result.exit_reason == @backingInt(trace_exec.ExitReason.seed_capacity_decline)) ==
                     (term_kind == .seed_capacity_decline));
+                std.debug.assert((result.exit_reason == @backingInt(trace_exec.ExitReason.seed_mismatch_decline)) ==
+                    (term_kind == .seed_mismatch_decline));
                 // Doc 45 D6: the raise reason is likewise site-paired — its
                 // terminal tail stamps the reason then appends its own
                 // kind — and always carries a one-based snapshot id.
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.raise)) ==
+                std.debug.assert((result.exit_reason == @backingInt(trace_exec.ExitReason.raise)) ==
                     (term_kind == .raise));
                 if (term_kind == .raise) std.debug.assert(result.snapshot_id >= 1 and result.runtime_error != 0);
                 // Doc 89 §6.2: a committed exit's tail stamps `.committed`,
                 // appends its own kind, and `restoreExit` stamps the record.
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.committed)) ==
+                std.debug.assert((result.exit_reason == @backingInt(trace_exec.ExitReason.committed)) ==
                     (term_kind == .committed));
                 if (term_kind == .committed) std.debug.assert(result.snapshot_id >= 1);
                 // Doc 56 Phases 4–5: the exit adapter stamps `.exit_side`
@@ -1281,7 +1283,7 @@ pub const CompiledTrace = struct {
                 // flagged direct entry takes it; since Phase 6 that includes
                 // one that went silent first (the adapter's reporting path
                 // then writes a suffix row, doc 56 §4.8.2 item 7).
-                std.debug.assert((result.exit_reason == @intFromEnum(trace_exec.ExitReason.exit_side)) ==
+                std.debug.assert((result.exit_reason == @backingInt(trace_exec.ExitReason.exit_side)) ==
                     (term_kind == .exit_side));
                 if (term_kind == .exit_side) std.debug.assert(exit_side_ok);
             }
@@ -1303,9 +1305,9 @@ pub const CompiledTrace = struct {
                     .cum = result.ledger_cum[k],
                     .id = result.ledger_id[k],
                     .exit = result.ledger_exit[k],
-                    .reason = @enumFromInt(result.ledger_reason[k]),
-                    .kind = @enumFromInt(result.ledger_kind[k]),
-                    .outcome = @enumFromInt(result.ledger_outcome[k]),
+                    .reason = @fromBackingInt(@intCast(result.ledger_reason[k])),
+                    .kind = @fromBackingInt(@intCast(result.ledger_kind[k])),
+                    .outcome = @fromBackingInt(@intCast(result.ledger_outcome[k])),
                 };
             }
         }
@@ -1314,7 +1316,7 @@ pub const CompiledTrace = struct {
             .exit_instr = result.exit_instr,
             .final_trace_id = result.final_trace_id,
             .local_completed = local,
-            .exit_reason = @enumFromInt(result.exit_reason),
+            .exit_reason = @fromBackingInt(@intCast(result.exit_reason)),
             .ledger_len = result.ledger_len,
             .silent_active = result.silent_active,
             .silent_transitions = result.silent_transitions,
@@ -1334,7 +1336,7 @@ pub const CompiledTrace = struct {
             .activation_base = result.activation_base,
             .activation_depth = result.activation_depth,
             .frame_motion_taken = result.frame_motion_taken != 0,
-            .glue_motion_held = result.exit_reason == @intFromEnum(trace_exec.ExitReason.prologue_fail) and
+            .glue_motion_held = result.exit_reason == @backingInt(trace_exec.ExitReason.prologue_fail) and
                 result.glue_motion_held != 0,
         };
     }

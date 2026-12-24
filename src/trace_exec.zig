@@ -82,6 +82,11 @@ pub const ExitReason = enum(u32) {
     /// alone never tells a raise from a resume, so it is a reason of its
     /// own.
     raise = 8,
+    /// Native & tier-1a seed decline for upvalue/alias mismatch (a cell open
+    /// at or above `seed_base` on the running stack, or a failed cell/alias
+    /// relation). Distinct from `seed_capacity_decline` so callers know a
+    /// specialized sibling trace may succeed where this candidate declined.
+    seed_mismatch_decline = 9,
 };
 
 /// 2.3c-2a (doc 17): capacity of the per-transition native ledger carried in
@@ -331,6 +336,9 @@ pub const LedgerKind = enum(u32) {
     /// and the body exits `.raise`. Always terminal; the dispatcher parks
     /// the mapped error at the record's `resume_pc` without re-execution.
     raise = 15,
+    /// A seeded page's entry prologue declined on upvalue/alias mismatch
+    /// (`reason = .seed_mismatch_decline`, `exit_instr = -1`). Always terminal.
+    seed_mismatch_decline = 16,
 
     /// Whether a row of this kind proves the burst COMMITTED guest work at
     /// that exit, independent of the `cum` back-edge counter. `cum` counts
@@ -373,6 +381,7 @@ pub const LedgerKind = enum(u32) {
             .prologue_fail,
             .seed_hash_decline,
             .seed_capacity_decline,
+            .seed_mismatch_decline,
             .raise,
             // The laps it ends are already in `cum`; the exit itself commits
             // nothing further.
@@ -442,28 +451,30 @@ test "execution contract defaults" {
 }
 
 test "execution contract wire ordinals and capacity" {
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(ExitReason.normal));
-    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(ExitReason.prologue_fail));
-    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(ExitReason.seed_hash_decline));
-    try std.testing.expectEqual(@as(u32, 3), @intFromEnum(ExitReason.seed_capacity_decline));
-    try std.testing.expectEqual(@as(u32, 6), @intFromEnum(ExitReason.exit_side));
-    try std.testing.expectEqual(@as(u32, 7), @intFromEnum(ExitReason.committed));
-    try std.testing.expectEqual(@as(u32, 8), @intFromEnum(ExitReason.raise));
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(LedgerKind.link_terminal));
-    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(LedgerKind.loop_done_linked));
-    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(LedgerKind.deopt));
-    try std.testing.expectEqual(@as(u32, 3), @intFromEnum(LedgerKind.prologue_fail));
-    try std.testing.expectEqual(@as(u32, 4), @intFromEnum(LedgerKind.region_bridge));
-    try std.testing.expectEqual(@as(u32, 5), @intFromEnum(LedgerKind.seed_hash_decline));
-    try std.testing.expectEqual(@as(u32, 6), @intFromEnum(LedgerKind.seed_capacity_decline));
-    try std.testing.expectEqual(@as(u32, 7), @intFromEnum(LedgerKind.head_terminal));
-    try std.testing.expectEqual(@as(u32, 8), @intFromEnum(LedgerKind.ret_pop));
-    try std.testing.expectEqual(@as(u32, 9), @intFromEnum(LedgerKind.call_push));
-    try std.testing.expectEqual(@as(u32, 12), @intFromEnum(LedgerKind.exit_side));
-    try std.testing.expectEqual(@as(u32, 13), @intFromEnum(LedgerKind.interrupt));
-    try std.testing.expectEqual(@as(u32, 14), @intFromEnum(LedgerKind.committed));
-    try std.testing.expectEqual(@as(u32, 15), @intFromEnum(LedgerKind.raise));
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(LedgerOutcome.normal));
-    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(LedgerOutcome.yielded));
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(ExitReason.normal));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(ExitReason.prologue_fail));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(ExitReason.seed_hash_decline));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(ExitReason.seed_capacity_decline));
+    try std.testing.expectEqual(@as(u32, 6), @backingInt(ExitReason.exit_side));
+    try std.testing.expectEqual(@as(u32, 7), @backingInt(ExitReason.committed));
+    try std.testing.expectEqual(@as(u32, 8), @backingInt(ExitReason.raise));
+    try std.testing.expectEqual(@as(u32, 9), @backingInt(ExitReason.seed_mismatch_decline));
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(LedgerKind.link_terminal));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(LedgerKind.loop_done_linked));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(LedgerKind.deopt));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(LedgerKind.prologue_fail));
+    try std.testing.expectEqual(@as(u32, 4), @backingInt(LedgerKind.region_bridge));
+    try std.testing.expectEqual(@as(u32, 5), @backingInt(LedgerKind.seed_hash_decline));
+    try std.testing.expectEqual(@as(u32, 6), @backingInt(LedgerKind.seed_capacity_decline));
+    try std.testing.expectEqual(@as(u32, 7), @backingInt(LedgerKind.head_terminal));
+    try std.testing.expectEqual(@as(u32, 8), @backingInt(LedgerKind.ret_pop));
+    try std.testing.expectEqual(@as(u32, 9), @backingInt(LedgerKind.call_push));
+    try std.testing.expectEqual(@as(u32, 12), @backingInt(LedgerKind.exit_side));
+    try std.testing.expectEqual(@as(u32, 13), @backingInt(LedgerKind.interrupt));
+    try std.testing.expectEqual(@as(u32, 14), @backingInt(LedgerKind.committed));
+    try std.testing.expectEqual(@as(u32, 15), @backingInt(LedgerKind.raise));
+    try std.testing.expectEqual(@as(u32, 16), @backingInt(LedgerKind.seed_mismatch_decline));
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(LedgerOutcome.normal));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(LedgerOutcome.yielded));
     try std.testing.expectEqual(@as(usize, 32), LEDGER_CAP);
 }

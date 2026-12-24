@@ -310,6 +310,11 @@ pub const NativeSeedCtx = struct {
     /// The seed slots don't fit the register slab (`base + count > capacity`):
     /// nothing was written; the candidate itself is unusable at this depth.
     pub const SEED_CAPACITY_DECLINE: u64 = 3;
+    /// A snapshot/alias/upvalue-cell seed declined because a cell is open at
+    /// or above `seed_base` on the running stack, or an alias/cell relation
+    /// failed: nothing runs this candidate, and the caller may specialize a
+    /// sibling trace for the current upvalue shape (`countFingerprintMiss`).
+    pub const SEED_MISMATCH_DECLINE: u64 = 4;
 
     // (Values 16/17 were the doc 44 D11 `self_call_push_fn` PUSH_OK/
     // PUSH_DECLINE grammar — doc 54 P2 replaced the last helper-driven push
@@ -336,7 +341,8 @@ pub const NativeSeedCtx = struct {
     ret_resume_pc: u32 = 0,
     /// The C-ABI seeding twin (interp.zig `nativeSeedFn`): resolves the plan's
     /// ACTIVE seeds into the slab, returns SEED_OK / SEED_HASH_DECLINE /
-    /// SEED_CAPACITY_DECLINE. Installed once at VM init; never reassigned.
+    /// SEED_CAPACITY_DECLINE / SEED_MISMATCH_DECLINE. Installed once at VM init;
+    /// never reassigned.
     ///
     /// The plan travels BY VALUE (`plan_bits`, the `SeedPlan.bits` bitmap): the
     /// caller is JIT-emitted prologue code that bakes its arguments as imm64s at
@@ -352,7 +358,7 @@ pub const NativeSeedCtx = struct {
     /// slot; seed plans are a native-page concept (carried-heap rewrites) that
     /// never deactivates tier-1a's needs — and it is a plain Zig fn pointer (the
     /// callers are chain seams, not JIT-emitted code, so nothing is baked).
-    /// Same tri-state result grammar. Optional so hand-built test ctxs that only
+    /// Same four-state result grammar. Optional so hand-built test ctxs that only
     /// exercise the C-ABI prologue keep compiling; consumers fail closed.
     seed_tier1a_fn: ?*const fn (ctx: *const NativeSeedCtx, t: *const TraceCode) u64 = null,
     // (Doc 44 D11's `self_call_push_fn` C-ABI push helper lived here until
@@ -1056,7 +1062,7 @@ pub const TraceCode = struct {
     pub fn linkClosesIteration(self: *const TraceCode) bool {
         const n = self.instrs.len;
         if (n == 0 or self.instrs[n - 1].op != .link) return false;
-        return @as(trace_ir.LinkKind, @enumFromInt(self.instrs[n - 1].a)) == .enclosing_iteration;
+        return @as(trace_ir.LinkKind, @fromBackingInt(@intCast(self.instrs[n - 1].a))) == .enclosing_iteration;
     }
 
     /// Doc 56 §4.3: the resume pc `P` of an attachable exit (the branch

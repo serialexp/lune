@@ -450,7 +450,7 @@ const SeedStub = struct {
         _ = t;
         const tr: *TestRegs = @ptrCast(@alignCast(ctx.vm));
         const v = Value.int(2);
-        tr.tags[2] = @intFromEnum(v.tag);
+        tr.tags[2] = @backingInt(v.tag);
         tr.pays[2] = v.payload.bits;
         calls += 1;
         return rc;
@@ -572,6 +572,17 @@ test "B-iii chained hash-drift (doc 22 §B.6): SEED_HASH_DECLINE still chains on
         try testing.expectEqual(@as(usize, 2), SeedStub.calls);
         try testing.expect(chained == null);
         // Counted as native's decline is: a caller tells it from a refusal.
+        try testing.expectEqual(@as(u64, 1), state.seed_capacity_declines);
+    }
+
+    // --- 4. Mismatch decline: routes distinctly from capacity decline.
+    {
+        SeedStub.rc = trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
+        regs = .{ Value.int(0), Value.int(4) };
+        const chained = state.driveChain(trace_a, .{ .completed = 0, .exit_instr = 1 }, &proto, tr_regs.view(), .ir, .ordinary_header, &.{trace_a}, false, false);
+        try testing.expectEqual(@as(usize, 3), SeedStub.calls);
+        try testing.expect(chained == null);
+        try testing.expectEqual(@as(u64, 1), state.seed_mismatch_declines);
         try testing.expectEqual(@as(u64, 1), state.seed_capacity_declines);
     }
 }
@@ -1107,7 +1118,7 @@ test "driveChain ir_numeric_for_done: a longer candidate cannot invalidate the c
     // memory, and asserting on a decoded tag would panic instead of failing.
     try testing.expect(chained != null);
     try testing.expectEqual(@as(?u32, 1), chained.?.resume_pc);
-    try testing.expectEqual(@intFromEnum(value.Tag.int), tr_regs.tags[2]);
+    try testing.expectEqual(@backingInt(value.Tag.int), tr_regs.tags[2]);
     try testing.expectEqual(@as(u64, @bitCast(sentinel)), tr_regs.pays[2]);
 
     // And the caller's frame is still its own memory afterwards.

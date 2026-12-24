@@ -31,7 +31,8 @@ const table_runtime = @import("table_runtime.zig");
 const stralloc = @import("stralloc.zig");
 const string_mod = @import("string.zig");
 const Value = value.Value;
-const RegWindow = @import("regwindow.zig").RegWindow;
+const regwindow = @import("regwindow.zig");
+const RegWindow = regwindow.RegWindow;
 const Trace = trace_code.TraceCode;
 const NativeSeedCtx = trace_code.NativeSeedCtx;
 
@@ -466,7 +467,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
         };
         for (link_hit_counters, 0..) |*rec, ri| rec.* = .{
             .owner_id = trace_id,
-            .kind = @intFromEnum(@as(artifact.LinkHitKind, if (ri < n)
+            .kind = @backingInt(@as(artifact.LinkHitKind, if (ri < n)
                 .sibling_handoff
             else if (ri < n + RET_CONT_SLOTS)
                 .ret_cont
@@ -1062,26 +1063,29 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // see emitHrefCallout) to ≡0, so the call site is aligned with no fixup.
     var seed_hash_exit: ?x64.Label = null;
     var seed_capacity_exit: ?x64.Label = null;
+    var seed_mismatch_exit: ?x64.Label = null;
     var seed_fallback_stub: ?struct { fallback_l: x64.Label, seed_ok: x64.Label } = null;
     if (seed_plan.nonEmpty()) {
         const ctx = seed_ctx.?;
         const hash_l = try a.label();
         const cap_l = try a.label();
+        const mismatch_l = try a.label();
         const seed_ok = try a.label();
         try emitEntryClosures(a, ctx, t, seed_plan, cap_l);
         if (canInlineSeeds(t, seed_plan, ctx)) |count| {
             const fallback_l = try a.label();
-            const used_fallback = try emitInlineSeedPrologue(a, ctx, t, seed_plan, count, cap_l, fallback_l);
+            const used_fallback = try emitInlineSeedPrologue(a, ctx, t, seed_plan, count, cap_l, mismatch_l, fallback_l);
             a.bind(seed_ok);
             if (used_fallback) {
                 seed_fallback_stub = .{ .fallback_l = fallback_l, .seed_ok = seed_ok };
             }
         } else {
-            try emitSeedCallout(a, ctx, t, seed_plan, seed_ok, hash_l, cap_l);
+            try emitSeedCallout(a, ctx, t, seed_plan, seed_ok, hash_l, cap_l, mismatch_l);
             a.bind(seed_ok);
         }
         seed_hash_exit = hash_l;
         seed_capacity_exit = cap_l;
+        seed_mismatch_exit = mismatch_l;
     }
 
     // [RV-1] the entry checks on the slots that are not skippable (part 1b:
@@ -1802,8 +1806,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // pinned tiny (see the comptime assert below), so the byte
                 // zero-extend is exact where a 64-bit copy would not be.
                 comptime {
-                    std.debug.assert(@intFromEnum(table_runtime.Status.ok) == 0);
-                    for (std.enums.values(table_runtime.Status)) |s| std.debug.assert(@intFromEnum(s) < 256);
+                    std.debug.assert(@backingInt(table_runtime.Status.ok) == 0);
+                    for (std.enums.values(table_runtime.Status)) |s| std.debug.assert(@backingInt(s) < 256);
                 }
                 try a.movzxRegReg8(.rcx, .rax);
                 try emitCalloutRestore(a, alloc);
@@ -2537,8 +2541,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             .alen => {
                 comptime {
                     for (@typeInfo(arr.Lane).@"enum".field_values) |fv| {
-                        const l: arr.Lane = @enumFromInt(fv);
-                        const in_range = fv >= @intFromEnum(arr.Lane.i8) and fv <= @intFromEnum(arr.Lane.u8);
+                        const l: arr.Lane = @fromBackingInt(@intCast(fv));
+                        const in_range = fv >= @backingInt(arr.Lane.i8) and fv <= @backingInt(arr.Lane.u8);
                         std.debug.assert(l.scalarPresenceLane() == in_range);
                         std.debug.assert((trace_ir.AlenProbe.ofLane(l) == .bitmap) == in_range);
                     }
@@ -2551,14 +2555,14 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // probe below reads slot asize−1 through the right layout.
                 switch (probe) {
                     .bitmap => {
-                        try a.cmpByteMemImm(tbreg, ArrLayout.array_base + ArrLayout.lane, @intFromEnum(arr.Lane.i8));
+                        try a.cmpByteMemImm(tbreg, ArrLayout.array_base + ArrLayout.lane, @backingInt(arr.Lane.i8));
                         try jccNativeExit(a, exit_labels, i, .b); // below i8 → .value/.boolean (in-band)
-                        try a.cmpByteMemImm(tbreg, ArrLayout.array_base + ArrLayout.lane, @intFromEnum(arr.Lane.u8));
+                        try a.cmpByteMemImm(tbreg, ArrLayout.array_base + ArrLayout.lane, @backingInt(arr.Lane.u8));
                         try jccNativeExit(a, exit_labels, i, .a); // above u8 → grid
                     },
                     .value, .boolean => {
                         const lane: arr.Lane = if (probe == .value) .value else .boolean;
-                        try a.cmpByteMemImm(tbreg, ArrLayout.array_base + ArrLayout.lane, @intFromEnum(lane));
+                        try a.cmpByteMemImm(tbreg, ArrLayout.array_base + ArrLayout.lane, @backingInt(lane));
                         try jccNativeExit(a, exit_labels, i, .ne);
                     },
                 }
@@ -2990,7 +2994,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // SAME inline sequence in fall-through mode (doc 54 P2) and
                 // continue into their dedicated `.call_head` trailing slot.
                 if (trace_code.anchorKind(t.anchor.pc) == .head and
-                    @as(trace.TerminalKind, @enumFromInt(@as(u16, @intCast(term.a)))) == .self_call_interp)
+                    @as(trace.TerminalKind, @fromBackingInt(@intCast(@as(u16, @intCast(term.a))))) == .self_call_interp)
                 {
                     if (push_static) |ci| if (seed_ctx) |ctx| if (ctx.frame_abi) |abi| {
                         const decline = try a.label();
@@ -3006,7 +3010,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                         no_push = decline;
                     };
                 } else if (trace_code.anchorKind(t.anchor.pc) == .cont and
-                    @as(trace.TerminalKind, @enumFromInt(@as(u16, @intCast(term.a)))) == .self_call_interp)
+                    @as(trace.TerminalKind, @fromBackingInt(@intCast(@as(u16, @intCast(term.a))))) == .self_call_interp)
                 {
                     // Doc 54 P2: the cont push rides the same inline sequence
                     // as the head push (the C-ABI helper is deleted), in
@@ -3104,7 +3108,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 // ran its closes on trace, so its pop is a `ret`'s; its
                 // decline resumes tier 0 with the closes done
                 // (`interp.resumeClosedRet`), never re-executing them.
-                const term_kind: trace.TerminalKind = @enumFromInt(@as(u16, @intCast(term.a)));
+                const term_kind: trace.TerminalKind = @fromBackingInt(@intCast(@as(u16, @intCast(term.a))));
                 if (term_kind == .return_interp or term_kind == .return_closed_interp) {
                     // A dynamic `ret a, all_results` pops with the count the
                     // recorder resolved (`term.b` = the window's end + 1): the
@@ -3523,7 +3527,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             const l = tail.label orelse continue;
             a.bind(l);
             try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
-            try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intCast(@intFromEnum(tail.reason)));
+            try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intCast(@backingInt(tail.reason)));
             try emitLedgerAppend(a, trace_id, tail.kind);
             try a.movMemImm32(.rdx, @offsetOf(NativeResult, "final_trace_id"), @bitCast(trace_id));
             try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(rt.desc))));
@@ -3709,7 +3713,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     // 2.3c-0b: stamp the reason so a consumer distinguishes THIS (native prologue-fail,
     // no local progress) from a tier-1a clean completion — both otherwise show
     // `exit_instr == maxInt`. Only this stub writes a non-`.normal` reason.
-    try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intFromEnum(trace_exec.ExitReason.prologue_fail));
+    try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @backingInt(trace_exec.ExitReason.prologue_fail));
     // 2.3c-2a: record the prologue-fail as the terminal transition. `exit_instr` = -1 and
     // `exit_reason` = `.prologue_fail` are in memory; a chained child's entry-guard failure
     // after the parent committed thus shows up in the ledger with its own `trace_id` and
@@ -3756,20 +3760,27 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
     if (seed_hash_exit) |hash_l| {
         if (seed_fallback_stub) |fb| {
             a.bind(fb.fallback_l);
-            try emitSeedCallout(a, seed_ctx.?, t, seed_plan, fb.seed_ok, hash_l, seed_capacity_exit.?);
+            try emitSeedCallout(a, seed_ctx.?, t, seed_plan, fb.seed_ok, hash_l, seed_capacity_exit.?, seed_mismatch_exit.?);
         }
         a.bind(hash_l);
         try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
         try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), -1);
-        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intFromEnum(trace_exec.ExitReason.seed_hash_decline));
+        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @backingInt(trace_exec.ExitReason.seed_hash_decline));
         try emitLedgerAppend(a, trace_id, .seed_hash_decline);
         try emitReturn(a, frame, callee[0..callee_len], shared_exit, trace_id, null);
 
         a.bind(seed_capacity_exit.?);
         try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
         try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), -1);
-        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @intFromEnum(trace_exec.ExitReason.seed_capacity_decline));
+        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @backingInt(trace_exec.ExitReason.seed_capacity_decline));
         try emitLedgerAppend(a, trace_id, .seed_capacity_decline);
+        try emitReturn(a, frame, callee[0..callee_len], shared_exit, trace_id, null);
+
+        a.bind(seed_mismatch_exit.?);
+        try a.movMemReg(.rdx, @offsetOf(NativeResult, "completed"), .rbx);
+        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_instr"), -1);
+        try a.movMemImm32(.rdx, @offsetOf(NativeResult, "exit_reason"), @backingInt(trace_exec.ExitReason.seed_mismatch_decline));
+        try emitLedgerAppend(a, trace_id, .seed_mismatch_decline);
         try emitReturn(a, frame, callee[0..callee_len], shared_exit, trace_id, null);
     }
 
@@ -3984,6 +3995,7 @@ fn emitSeedCallout(
     seed_ok: x64.Label,
     hash_l: x64.Label,
     cap_l: x64.Label,
+    mismatch_l: x64.Label,
 ) !void {
     try a.push(.rdi);
     try a.push(.rsi);
@@ -3998,23 +4010,48 @@ fn emitSeedCallout(
     try a.pop(.rdx);
     try a.pop(.rsi);
     try a.pop(.rdi);
-    // Tri-state result, fail closed: SEED_OK runs the body, SEED_HASH_DECLINE
-    // takes the hash exit, and EVERYTHING else takes the capacity exit.
+    // Four-state result, fail closed: SEED_OK runs the body,
+    // SEED_HASH_DECLINE takes hash_l, SEED_MISMATCH_DECLINE takes mismatch_l,
+    // and EVERYTHING else takes cap_l.
     try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.SEED_OK));
     try a.jcc(.e, seed_ok);
     try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.SEED_HASH_DECLINE));
     try a.jcc(.e, hash_l);
+    try a.cmpRegImm32(.rax, @intCast(NativeSeedCtx.SEED_MISMATCH_DECLINE));
+    try a.jcc(.e, mismatch_l);
     try a.jmp(cap_l);
 }
 
-/// Seed `slot` with the value of the `Upvalue` cell in r10. Clobbers rax, r11.
-fn emitSeedFromCell(a: *x64.Assembler, slot: i32) !void {
+/// Seed `slot` from the `Upvalue` cell in `r10`, assuming the caller already
+/// established the cell is closed or open strictly below `seed_base`.
+/// Clobbers rax, r11.
+fn emitSeedFromCellRaw(a: *x64.Assembler, slot: i32) !void {
     try a.movRegMem(.r11, .r10, layout.UPVALUE_TAG_PTR_OFF);
     try a.movzxRegMem8(.rax, .r11, 0);
     try a.movByteMemReg(.rdi, slot, .rax);
     try a.movRegMem(.r11, .r10, layout.UPVALUE_PAYLOAD_PTR_OFF);
     try a.movRegMem(.rax, .r11, 0);
     try a.movMemReg(.rsi, slot * 8, .rax);
+}
+
+/// Seed `slot` with the value of the `Upvalue` cell in r10, declining via
+/// `mismatch_l` if the cell is open on the running stack at or above `seed_base`
+/// (`rsi` = `&running.payloads[seed_base]`, where `seed_base = ctx.base - below`).
+/// Clobbers rax, r11.
+fn emitSeedFromCell(a: *x64.Assembler, slot: i32, below: i32, mismatch_l: x64.Label) !void {
+    // Unsigned range test `(cell.payload - rsi) < (total_stack_slots + below - ctx.base) * 8`
+    // detects open cells in `[seed_base .. total_stack_slots)` of the running stack.
+    // Closed cells and foreign coroutine stacks occupy disjoint allocations outside it.
+    try a.movRegMem(.rax, .r10, layout.UPVALUE_PAYLOAD_PTR_OFF);
+    try a.subRegReg(.rax, .rsi);
+    const total_plus_below: i64 = @as(i64, @intCast(regwindow.total_stack_slots)) + @as(i64, below);
+    try a.movRegImm64(.r11, total_plus_below);
+    try a.subRegMem(.r11, .r8, @offsetOf(NativeSeedCtx, "base"));
+    try a.shlRegImm8(.r11, 3);
+    try a.cmpRegReg(.rax, .r11);
+    try a.jcc(.b, mismatch_l);
+
+    try emitSeedFromCellRaw(a, slot);
 }
 
 /// Emit straight-line inline seeding for all active seeds in `seed_plan`.
@@ -4039,6 +4076,7 @@ fn emitInlineSeedPrologue(
     seed_plan: SeedPlan,
     count: i32,
     cap_l: x64.Label,
+    mismatch_l: x64.Label,
     fallback_l: x64.Label,
 ) !bool {
     try a.movRegImm64(.r8, @bitCast(@as(u64, @intFromPtr(ctx))));
@@ -4047,8 +4085,8 @@ fn emitInlineSeedPrologue(
     // A glue's slots count from the ancestor's base, which its entry wall
     // proved to sit `total_pop_shift` below the callee's (`ctx.base`).
     // `emitEntryClosures` already made it for a framed trace.
+    const below: i32 = if (t.glue) |gm| gm.total_pop_shift else 0;
     if (t.entry_frames.isEmpty()) {
-        const below: i32 = if (t.glue) |gm| gm.total_pop_shift else 0;
         try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "base"));
         try a.addRegImm32(.rax, count - below);
         try a.cmpRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "reg_capacity"));
@@ -4057,11 +4095,16 @@ fn emitInlineSeedPrologue(
 
     var need_closure = false;
     var need_globals = false;
+    var need_upval_check = false;
     {
         var m = seed_plan.bits;
         while (m != 0) : (m &= m - 1) {
             switch (t.inputs[@ctz(m)].kind) {
-                .upvalue => need_closure = true,
+                .upvalue => {
+                    need_closure = true;
+                    if (t.glue != null) need_upval_check = true;
+                },
+                .callee_upvalue, .caller_upvalue => need_upval_check = true,
                 .globals, .global, .callee_global => need_globals = true,
                 else => {},
             }
@@ -4079,6 +4122,46 @@ fn emitInlineSeedPrologue(
         used_fallback = true;
     }
 
+    const use_ceiling = need_upval_check and ctx.frame_abi != null;
+    if (use_ceiling) {
+        const abi = ctx.frame_abi.?;
+        const slow_l = try a.label();
+        const done_l = try a.label();
+        try a.movRegMem(.rax, .r8, @offsetOf(NativeSeedCtx, "base"));
+        if (below != 0) try a.subRegImm32(.rax, below);
+        try a.movRegMem(.r10, .r8, @offsetOf(NativeSeedCtx, "vm"));
+        // open_upvalue_ceiling <= seed_base guarantees no open upvalue on this
+        // thread sits at or above seed_base, so raw cell reads suffice.
+        try a.cmpRegMem(.rax, .r10, abi.vm_open_upvalue_ceiling_off);
+        try a.jcc(.b, slow_l);
+        if (try emitInlineSeedBody(a, ctx, t, seed_plan, below, mismatch_l, fallback_l, false)) {
+            used_fallback = true;
+        }
+        try a.jmp(done_l);
+        a.bind(slow_l);
+        if (try emitInlineSeedBody(a, ctx, t, seed_plan, below, mismatch_l, fallback_l, true)) {
+            used_fallback = true;
+        }
+        a.bind(done_l);
+        return used_fallback;
+    }
+    if (try emitInlineSeedBody(a, ctx, t, seed_plan, below, mismatch_l, fallback_l, true)) {
+        used_fallback = true;
+    }
+    return used_fallback;
+}
+
+fn emitInlineSeedBody(
+    a: *x64.Assembler,
+    ctx: *const NativeSeedCtx,
+    t: *const Trace,
+    seed_plan: SeedPlan,
+    below: i32,
+    mismatch_l: x64.Label,
+    fallback_l: x64.Label,
+    per_cell_upval: bool,
+) !bool {
+    var used_fallback = false;
     // The nodes in r11: whose they are, and the shape checked for them.
     const Nodes = struct { base: union(enum) { globals, slot: u16 }, mask: u32, count: u32 };
     var held: ?Nodes = null;
@@ -4096,7 +4179,13 @@ fn emitInlineSeedPrologue(
             .upvalue => {
                 const cell_off: i32 = layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8;
                 try a.movRegMem(.r10, .r9, cell_off);
-                try emitSeedFromCell(a, slot_i32);
+                // Non-glue closures execute strictly above every cell they own;
+                // only glue runs below popped frames' upvalues (`ancestor.base`).
+                if (t.glue != null and per_cell_upval) {
+                    try emitSeedFromCell(a, slot_i32, below, mismatch_l);
+                } else {
+                    try emitSeedFromCellRaw(a, slot_i32);
+                }
                 held = null;
             },
             // The callee's own seed ran earlier in the array, or its slot is
@@ -4123,7 +4212,11 @@ fn emitInlineSeedPrologue(
                 }
                 held = null;
                 try a.movRegMem(.r10, .r10, layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8);
-                try emitSeedFromCell(a, slot_i32);
+                if (per_cell_upval) {
+                    try emitSeedFromCell(a, slot_i32, below, mismatch_l);
+                } else {
+                    try emitSeedFromCellRaw(a, slot_i32);
+                }
                 used_fallback = true;
             },
             .caller_upvalue => {
@@ -4137,7 +4230,11 @@ fn emitInlineSeedPrologue(
                 const back: i32 = (1 + @as(i32, seed.caller_depth)) * @as(i32, abi.frame_size);
                 try a.movRegMem(.r10, .rax, abi.frame_closure_off - back);
                 try a.movRegMem(.r10, .r10, layout.CLOSURE_CELLS_OFF + @as(i32, @intCast(seed.source)) * 8);
-                try emitSeedFromCell(a, slot_i32);
+                if (per_cell_upval) {
+                    try emitSeedFromCell(a, slot_i32, below, mismatch_l);
+                } else {
+                    try emitSeedFromCellRaw(a, slot_i32);
+                }
                 held = null;
             },
             .globals => {
@@ -4161,7 +4258,7 @@ fn emitInlineSeedPrologue(
                 }
                 try a.cmpByteMemImm(.r11, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
                 try a.jcc(.e, fallback_l);
-                try a.cmpByteMemImm(.r11, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
+                try a.cmpByteMemImm(.r11, node_off + layout.NODE_KEY_TAG_OFF, @backingInt(key.tag));
                 try a.jcc(.ne, fallback_l);
                 try a.cmpDwordMemImm(.r11, node_off + layout.NODE_KEY_ID_OFF, key_id);
                 try a.jcc(.ne, fallback_l);
@@ -4193,7 +4290,7 @@ fn emitInlineSeedPrologue(
                 }
                 try a.cmpByteMemImm(.r11, node_off + layout.NODE_VALUE_OFF + VALUE_TAG_OFF, TAG_NIL);
                 try a.jcc(.e, fallback_l);
-                try a.cmpByteMemImm(.r11, node_off + layout.NODE_KEY_TAG_OFF, @intFromEnum(key.tag));
+                try a.cmpByteMemImm(.r11, node_off + layout.NODE_KEY_TAG_OFF, @backingInt(key.tag));
                 try a.jcc(.ne, fallback_l);
                 try a.cmpDwordMemImm(.r11, node_off + layout.NODE_KEY_ID_OFF, key_id);
                 try a.jcc(.ne, fallback_l);

@@ -184,8 +184,8 @@ pub const stack_slots: usize = regwindow.stack_slots;
 /// Doc 76 §6.5 (D10): register slots reserved exclusively for error unwinding
 /// and `xpcall` message handlers so they have room even when normal execution
 /// filled `stack_slots`. Kept a multiple of 64 to match `gc_keep`/`tagMask`.
-pub const error_stack_slack: usize = 512;
-pub const total_stack_slots: usize = stack_slots + error_stack_slack;
+pub const error_stack_slack: usize = regwindow.error_stack_slack;
+pub const total_stack_slots: usize = regwindow.total_stack_slots;
 /// Doc 76 §6.5: register cap while running error `__close` and `xpcall`
 /// handlers (`total_stack_slots - 1`). Reserving the last slot ensures every
 /// frame (normal or slack) keeps `slot + 1 <= total_stack_slots`, so
@@ -572,7 +572,7 @@ pub const Protect = enum(u2) {
     /// How far the protected function's slot sits above `pcall`'s callee
     /// slot: past `f` for `pcall`, past `f, handler` for `xpcall`.
     pub fn shift(self: Protect) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -607,8 +607,6 @@ fn entrySignal(e: anyerror) ?EntryKind {
     if (e == error.ActivateNative) return .native_act;
     return null;
 }
-
-
 
 comptime {
     // Doc 68: the inline native push and the `.S` host-call frame write clear
@@ -1716,16 +1714,16 @@ pub const Vm = struct {
     /// then the host's.
     pub const TaskFn = enum(u8) { spawn = 1, wait, drain, pending, settle, tick, result, call, enter };
     comptime {
-        std.debug.assert(@intFromEnum(TaskFn.spawn) == @intFromEnum(ast.Intrinsic.task_spawn) + 1);
-        std.debug.assert(@intFromEnum(TaskFn.wait) == @intFromEnum(ast.Intrinsic.task_await) + 1);
-        std.debug.assert(@intFromEnum(TaskFn.drain) == @typeInfo(ast.Intrinsic).@"enum".field_names.len + 1);
+        std.debug.assert(@backingInt(TaskFn.spawn) == @backingInt(ast.Intrinsic.task_spawn) + 1);
+        std.debug.assert(@backingInt(TaskFn.wait) == @backingInt(ast.Intrinsic.task_await) + 1);
+        std.debug.assert(@backingInt(TaskFn.drain) == @typeInfo(ast.Intrinsic).@"enum".field_names.len + 1);
     }
-    const task_drain_index = @intFromEnum(TaskFn.drain);
+    const task_drain_index = @backingInt(TaskFn.drain);
 
     /// The task library's function `f`, loading the library if need be.
     pub fn taskFn(self: *Vm, f: TaskFn) Error!Value {
         const lib = try self.taskLib();
-        return lib.get(Value.int(@intFromEnum(f)));
+        return lib.get(Value.int(@backingInt(f)));
     }
 
     /// Doc 73 §7: the task library, compiled and run the first time a
@@ -1861,7 +1859,7 @@ pub const Vm = struct {
     /// `type(v)`'s result: the cached interned name, or a fresh intern in a
     /// bare VM (no cache).
     pub fn typeNameValue(self: *Vm, v: Value) std.mem.Allocator.Error!Value {
-        const cached = self.type_names[@intFromEnum(v.typeNameId())];
+        const cached = self.type_names[@backingInt(v.typeNameId())];
         if (!cached.isNil()) return cached;
         return self.heap.internValue(v.typeName());
     }
@@ -2097,13 +2095,13 @@ pub const Vm = struct {
 
     /// Read the register at absolute stack index `i` (gather both lanes).
     pub inline fn regGet(self: *const Vm, i: usize) Value {
-        return .{ .tag = @enumFromInt(self.tags[i]), .payload = .{ .bits = self.payloads[i] } };
+        return .{ .tag = @fromBackingInt(@intCast(self.tags[i])), .payload = .{ .bits = self.payloads[i] } };
     }
 
     /// Write the register at absolute stack index `i` (scatter both lanes; raw
     /// payload bits).
     pub inline fn regSet(self: *Vm, i: usize, v: Value) void {
-        self.tags[i] = @intFromEnum(v.tag);
+        self.tags[i] = @backingInt(v.tag);
         self.payloads[i] = v.payload.bits;
     }
 
@@ -2130,7 +2128,7 @@ pub const Vm = struct {
     /// lane to nil and zero the payload lane (mirrors `Value.nil()` exactly so a
     /// gathered slot is byte-identical to the AoS layout).
     pub inline fn fillNil(self: *Vm, from: usize, count: usize) void {
-        @memset(self.tags[from .. from + count], @intFromEnum(value.Tag.nil));
+        @memset(self.tags[from .. from + count], @backingInt(value.Tag.nil));
         @memset(self.payloads[from .. from + count], 0);
     }
 
@@ -2166,11 +2164,16 @@ pub const Vm = struct {
     /// byte-identical (zero-iteration exit → tier-0 re-runs). `upvalue`/`global`
     /// seeds never touch it (their staleness is caught by an ordinary guard on the
     /// trace, not at seed time).
-    fn seedTraceInputs(self: *Vm, ct: *const trace.TraceCode, base: usize, closure: *const function.Closure, proto: *const Proto, narrow: RegWindow, native_eligible: *bool) ?RegWindow {
-        if (ct.inputs.len == 0) return narrow;
+    const SeedInputsResult = union(enum) {
+        ok: RegWindow,
+        decline: DeclineReason,
+    };
+
+    fn seedTraceInputs(self: *Vm, ct: *const trace.TraceCode, base: usize, closure: *const function.Closure, proto: *const Proto, narrow: RegWindow, native_eligible: *bool) SeedInputsResult {
+        if (ct.inputs.len == 0) return .{ .ok = narrow };
         var count: usize = ct.entryWindow();
         for (ct.inputs) |seed| count = @max(count, @as(usize, seed.slot) + 1);
-        if (base + count > stack_slots) return null;
+        if (base + count > stack_slots) return .{ .decline = .capacity };
         for (ct.inputs) |seed| {
             // Doc 43 P5: an `upvalue_cell` seed resolves `&cell.loc.closed` (a
             // `*Value`) — writer paths stash it raw (tagged `.int`, the
@@ -2183,9 +2186,11 @@ pub const Vm = struct {
             // exists. Earlier seeds may already have written their (dead
             // scratch) slots; that is harmless, nothing runs this trace.
             if (seed.kind == .upvalue_cell) {
-                const bits = self.resolveUpvalueCellBits(base, closure, seed) orelse return null;
+                const bits = self.resolveUpvalueCellBits(base, closure, seed) orelse
+                    return .{ .decline = .mismatch };
                 if (seed.verify) {
-                    if (self.regGet(base + seed.slot).payload.bits != bits) return null;
+                    if (self.regGet(base + seed.slot).payload.bits != bits)
+                        return .{ .decline = .mismatch };
                 } else {
                     self.regSet(base + seed.slot, Value{ .tag = .int, .payload = .{ .bits = bits } });
                 }
@@ -2196,13 +2201,29 @@ pub const Vm = struct {
             // the whole candidate (same grammar as `upvalue_cell`, same reason:
             // nothing to re-derive from).
             if (seed.kind == .upvalue_slot_alias) {
-                if (!self.upvalueSlotAliasOk(base, seed)) return null;
+                if (!self.upvalueSlotAliasOk(base, seed))
+                    return .{ .decline = .mismatch };
                 continue;
             }
             const v = switch (seed.kind) {
                 .upvalue_cell, .upvalue_slot_alias => unreachable, // handled above
-                .upvalue => closure.upvalues[seed.source].get(),
-                .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
+                .upvalue => blk: {
+                    const cell = closure.upvalues[seed.source];
+                    if (ct.glue != null) {
+                        if (self.cellOpenAtOrAbove(cell, base))
+                            return .{ .decline = .mismatch };
+                    } else if (std.debug.runtime_safety) {
+                        std.debug.assert(!self.cellOpenAtOrAbove(cell, base));
+                    }
+                    break :blk cell.get();
+                },
+                .caller_upvalue => blk: {
+                    if (self.depth <= seed.caller_depth) break :blk Value.nil();
+                    const cell = self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, base))
+                        return .{ .decline = .mismatch };
+                    break :blk cell.get();
+                },
                 .lib_native => if (seed.source < self.lib_natives.len) (if (self.lib_natives[seed.source]) |n| Value.heap(&n.header) else Value.nil()) else Value.nil(),
                 .string_metatable => if (self.string_metatable) |smt| Value.heap(&smt.header) else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
@@ -2229,7 +2250,10 @@ pub const Vm = struct {
                     if (!callee_val.isHeap() or callee_val.heapType() != .function) break :blk Value.nil();
                     const callee_cl = function.Closure.fromHeader(callee_val.asHeap());
                     if (seed.source >= callee_cl.upvalues.len) break :blk Value.nil();
-                    break :blk callee_cl.upvalues[seed.source].get();
+                    const cell = callee_cl.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, base))
+                        return .{ .decline = .mismatch };
+                    break :blk cell.get();
                 },
                 // Doc 43 P4: a global read inside an inlined callee — the name
                 // was copied into the TRACE's const pool at record time (the
@@ -2242,8 +2266,23 @@ pub const Vm = struct {
             };
             self.regSet(base + seed.slot, v);
         }
-        if (ct.upvalue_disjoint_check and !self.upvalueClassesDisjoint(base, closure, ct)) return null;
-        return self.frameWindow(base, count);
+        if (ct.upvalue_disjoint_check and !self.upvalueClassesDisjoint(base, closure, ct))
+            return .{ .decline = .mismatch };
+        return .{ .ok = self.frameWindow(base, count) };
+    }
+
+    /// True iff `cell` is currently open on the RUNNING stack at or above
+    /// `min_slot` (`seed_base` — the lowest slot the trace may write or alias).
+    /// A snapshot seed (`.upvalue`, `.caller_upvalue`, `.callee_upvalue`) must
+    /// decline when true, because trace execution (including inlined or glue
+    /// frames) can mutate `min_slot..` after entry seeding and stale the
+    /// snapshot. Open cells on other coroutines or below `min_slot` stay valid.
+    inline fn cellOpenAtOrAbove(self: *const Vm, cell: *const function.Upvalue, min_slot: usize) bool {
+        const running: ?*object.GcHeader = if (self.current) |t| &t.header else null;
+        return switch (cell.loc) {
+            .open => |idx| cell.owner == running and idx >= min_slot,
+            .closed => false,
+        };
     }
 
     /// Doc 43 P5: resolve one `upvalue_cell` access path to the raw address of
@@ -2354,14 +2393,15 @@ pub const Vm = struct {
     /// - Resolves only the plan's ACTIVE seeds (§A.1b): a seed the carried-heap
     ///   rewrite made redundant is skipped entirely — its slab slot stays
     ///   unwritten and its validation cannot spuriously decline the entry.
-    /// - Returns the tri-state decline grammar instead of (null, *bool):
+    /// - Returns the four-state decline grammar instead of (null, *bool):
     ///   `SEED_CAPACITY_DECLINE` if the seed slots don't fit (before ANY slab
-    ///   write) or — doc 43 P5 — an `upvalue_cell` seed failed to resolve /
-    ///   verify (mid-loop; earlier seeds' dead-scratch slots may already be
-    ///   written, which is harmless since the decline means nothing runs this
-    ///   candidate), `SEED_HASH_DECLINE` if a hash_cell seed failed validation
-    ///   (the 0-bits slot is still written, exactly like the original, so
-    ///   tier-1a sees the same slab state), else `SEED_OK`.
+    ///   write), `SEED_MISMATCH_DECLINE` if an `upvalue_cell` /
+    ///   `upvalue_slot_alias` / snapshot-open-cell / disjointness check failed
+    ///   (mid-loop; earlier seeds' dead-scratch slots may already be written,
+    ///   which is harmless since the decline means nothing runs this candidate),
+    ///   `SEED_HASH_DECLINE` if a `hash_cell` seed failed validation (the
+    ///   0-bits slot is still written, exactly like the original, so tier-1a
+    ///   sees the same slab state), else `SEED_OK`.
     /// - Allocation-free and GC-safe: resolution + validation only (upvalue
     ///   reads, global lookups, hash-chain walks). Deliberately NOT a
     ///   `nativegen.BodyCallout` row — that enum answers "can a heap φ die
@@ -2410,10 +2450,10 @@ pub const Vm = struct {
             // must not run either (`uref` has nothing to re-derive from).
             if (seed.kind == .upvalue_cell) {
                 const bits = self.resolveUpvalueCellBits(seed_base, closure, seed) orelse
-                    return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+                    return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
                 if (seed.verify) {
                     if (self.regGet(seed_base + seed.slot).payload.bits != bits)
-                        return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+                        return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
                 } else {
                     self.regSet(seed_base + seed.slot, Value{ .tag = .int, .payload = .{ .bits = bits } });
                 }
@@ -2423,15 +2463,30 @@ pub const Vm = struct {
             // arm — whole-candidate decline, nothing to re-derive from.
             if (seed.kind == .upvalue_slot_alias) {
                 if (!self.upvalueSlotAliasOk(seed_base, seed))
-                    return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+                    return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
                 continue;
             }
             // The page copied it from the run's result (`emitEntryClosures`).
             if (seed.kind == .entry_closure) continue;
             const v = switch (seed.kind) {
                 .upvalue_cell, .upvalue_slot_alias, .entry_closure => unreachable, // handled above
-                .upvalue => closure.upvalues[seed.source].get(),
-                .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
+                .upvalue => blk: {
+                    const cell = closure.upvalues[seed.source];
+                    if (ct.glue != null) {
+                        if (self.cellOpenAtOrAbove(cell, seed_base))
+                            return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
+                    } else if (std.debug.runtime_safety) {
+                        std.debug.assert(!self.cellOpenAtOrAbove(cell, seed_base));
+                    }
+                    break :blk cell.get();
+                },
+                .caller_upvalue => blk: {
+                    if (self.depth <= seed.caller_depth) break :blk Value.nil();
+                    const cell = self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, seed_base))
+                        return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
+                    break :blk cell.get();
+                },
                 .lib_native => if (seed.source < self.lib_natives.len) (if (self.lib_natives[seed.source]) |n| Value.heap(&n.header) else Value.nil()) else Value.nil(),
                 .string_metatable => if (self.string_metatable) |smt| Value.heap(&smt.header) else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
@@ -2447,7 +2502,10 @@ pub const Vm = struct {
                     if (!callee_val.isHeap() or callee_val.heapType() != .function) break :blk Value.nil();
                     const callee_cl = function.Closure.fromHeader(callee_val.asHeap());
                     if (seed.source >= callee_cl.upvalues.len) break :blk Value.nil();
-                    break :blk callee_cl.upvalues[seed.source].get();
+                    const cell = callee_cl.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, seed_base))
+                        return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
+                    break :blk cell.get();
                 },
                 // Doc 43 P4: same as seedTraceInputs's callee_global arm — the
                 // name lives in the trace const pool, resolution is proto-free.
@@ -2460,7 +2518,7 @@ pub const Vm = struct {
         // Every upvalue seed is active (`computeSeedPlan`), so the proof sees
         // the same seeds as `seedTraceInputs`'s.
         if (ct.upvalue_disjoint_check and !self.upvalueClassesDisjoint(seed_base, closure, ct))
-            return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+            return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
         return if (ok) trace.NativeSeedCtx.SEED_OK else trace.NativeSeedCtx.SEED_HASH_DECLINE;
     }
 
@@ -2508,13 +2566,22 @@ pub const Vm = struct {
         const self: *Vm = @ptrCast(@alignCast(ctx.vm));
         const closure: *const function.Closure = @ptrCast(@alignCast(ctx.closure));
         const proto: *const Proto = @ptrCast(@alignCast(ctx.proto.?));
+        const seed_base: usize = if (ct.glue) |*gm| blk: {
+            if (self.depth < @as(usize, gm.pop_count) + 1) return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+            break :blk self.frames[self.depth - 1 - gm.pop_count].base;
+        } else ctx.base;
         var native_eligible = true;
-        _ = self.seedTraceInputs(ct, ctx.base, closure, proto, RegWindow.empty, &native_eligible) orelse
-            return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
-        return if (native_eligible)
-            trace.NativeSeedCtx.SEED_OK
-        else
-            trace.NativeSeedCtx.SEED_HASH_DECLINE;
+        return switch (self.seedTraceInputs(ct, seed_base, closure, proto, RegWindow.empty, &native_eligible)) {
+            .ok => if (native_eligible)
+                trace.NativeSeedCtx.SEED_OK
+            else
+                trace.NativeSeedCtx.SEED_HASH_DECLINE,
+            .decline => |why| switch (why) {
+                .capacity => trace.NativeSeedCtx.SEED_CAPACITY_DECLINE,
+                .mismatch => trace.NativeSeedCtx.SEED_MISMATCH_DECLINE,
+                .unusable => unreachable,
+            },
+        };
     }
 
     // (Doc 44 D11's `nativeSelfCallPush` C-ABI push helper lived here until
@@ -2658,7 +2725,7 @@ pub const Vm = struct {
         const payloads = self.payloads.ptr;
         const scratch = self.boundary_scratch.ptr;
         var i = lo;
-        while (i < hi) : (i += 1) scratch[i] = .{ .tag = @enumFromInt(tags[i]), .payload = .{ .bits = payloads[i] } };
+        while (i < hi) : (i += 1) scratch[i] = .{ .tag = @fromBackingInt(@intCast(tags[i])), .payload = .{ .bits = payloads[i] } };
         return self.boundary_scratch[lo..hi];
     }
 
@@ -2677,7 +2744,7 @@ pub const Vm = struct {
         const scratch = self.boundary_scratch.ptr;
         var i = lo;
         while (i < hi) : (i += 1) {
-            tags[i] = @intFromEnum(scratch[i].tag);
+            tags[i] = @backingInt(scratch[i].tag);
             payloads[i] = scratch[i].payload.bits;
         }
     }
@@ -2792,7 +2859,7 @@ pub const Vm = struct {
         if (bn.manual and bn.slot == null) return;
         const native = try self.heap.newNativeFrom(template);
         if (bn.slot) |s| {
-            const cell = &self.lib_natives[@intFromEnum(s)];
+            const cell = &self.lib_natives[@backingInt(s)];
             std.debug.assert(cell.* == null);
             cell.* = native;
         }
@@ -3039,7 +3106,7 @@ pub const Vm = struct {
     /// restorer refuses a real run's snapshot that lacks one; nil only in a
     /// hand-built VM, where calling it raises as any nil call does.
     pub fn libNative(self: *const Vm, comptime which: function.LibNative) Value {
-        const n = self.lib_natives[@intFromEnum(which)] orelse return Value.nil();
+        const n = self.lib_natives[@backingInt(which)] orelse return Value.nil();
         return Value.heap(&n.header);
     }
 
@@ -4162,7 +4229,7 @@ pub const Vm = struct {
     fn hostCallThunk(ctx: *anyopaque, record: *anyopaque, site: u32, regs: RegWindow) u32 {
         const self: *Vm = @ptrCast(@alignCast(ctx));
         const ct: *trace.Trace = @ptrCast(@alignCast(record));
-        return @intFromEnum(self.traceHostCall(ct, site, regs));
+        return @backingInt(self.traceHostCall(ct, site, regs));
     }
 
     /// Doc 63 §5.8: the C-ABI shim a native `call_host` calls
@@ -4177,7 +4244,7 @@ pub const Vm = struct {
         const site = ct.code.host_sites[site_ix];
         const frame = &self.frames[self.depth - 1];
         const regs = self.frameWindow(frame.base, @as(usize, site.a) + @max(@as(usize, site.nargs) + 1, site.nwanted));
-        return @intFromEnum(self.traceHostCall(ct, site_ix, regs));
+        return @backingInt(self.traceHostCall(ct, site_ix, regs));
     }
 
     /// Doc 63 §5.8: the shim a traced `call_host` runs. Mirrors tier-0's host
@@ -4240,7 +4307,7 @@ pub const Vm = struct {
 
     /// The error a trace's failed operation raises (`ExecResult.runtime_error`).
     fn raisedError(self: *const Vm, runtime_error: u32) Error {
-        const status: table_runtime.Status = @enumFromInt(runtime_error);
+        const status: table_runtime.Status = @fromBackingInt(@intCast(runtime_error));
         if (status != .uncatchable) return table_runtime.toError(status);
         return narrowError(self.trace.host_error);
     }
@@ -4282,7 +4349,6 @@ pub const Vm = struct {
         const produced = hb.call(hb.ctx, @ptrCast(self), args, buf) catch |e| return narrowError(e);
         return buf[0..@min(produced, n)];
     }
-
 
     /// `callHostNative`'s call under a debug session (doc 86 §9.6). Of a
     /// host function a replay cannot repeat, the session is told first, and
@@ -5168,7 +5234,7 @@ pub const Vm = struct {
     /// both register passes of a collection a linear scan of the tag bytes.
     inline fn tagMask(self: *const Vm, at: usize, tag: value.Tag) u64 {
         const block: @Vector(64, u8) = self.tags[at..][0..64].*;
-        return @bitCast(block == @as(@Vector(64, u8), @splat(@intFromEnum(tag))));
+        return @bitCast(block == @as(@Vector(64, u8), @splat(@backingInt(tag))));
     }
 
     /// `cb` on every kept register holding a heap value, in stack order. A
@@ -5542,10 +5608,12 @@ pub const Vm = struct {
             switch (@call(.never_inline, chainEntry(.fast), .{ &st, 0, undefined, self, st.regs.tags, st.regs.payloads })) {
                 .finished => {
                     self.trace.clearPendingExitAnchor();
-                    return .{ .finished = switch (st.step) {
-                        .finished => |fr| fr,
-                        else => unreachable, // chain `.finished` always stamps `.step`
-                    } };
+                    return .{
+                        .finished = switch (st.step) {
+                            .finished => |fr| fr,
+                            else => unreachable, // chain `.finished` always stamps `.step`
+                        },
+                    };
                 },
                 .suspended => {
                     self.trace.clearPendingExitAnchor();
@@ -5788,7 +5856,7 @@ pub const Vm = struct {
         var k: usize = 0;
         while (k < count) : (k += 1) {
             const v = if (k < h) head.? else if (k - h < vals.n) vals.get(k - h) else Value.nil();
-            to.tags[dst + k] = @intFromEnum(v.tag);
+            to.tags[dst + k] = @backingInt(v.tag);
             to.payloads[dst + k] = v.payload.bits;
         }
         return count;
@@ -6402,23 +6470,23 @@ pub const Vm = struct {
     fn buildSlowTable(comptime mode: ExecMode) [op_count]*const HandlerFn {
         var t: [op_count]*const HandlerFn = undefined;
         for (&t) |*h| h.* = noSlowPath;
-        t[@intFromEnum(bytecode.OpCode.get_global)] = opGetGlobalSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.get_index)] = opGetIndexSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.set_index)] = opSetIndexSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.get_field)] = opGetFieldSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.set_field)] = opSetFieldSlow(mode);
-        inline for (.{ .idiv, .mod, .idiv_rk, .mod_rk, .idiv_kr, .mod_kr }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opModIdivSlow(mode, op);
-        inline for (.{ .eq, .ne }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opEqNeSlow(mode, op);
-        inline for (.{ .eq_n, .ne_n }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opEqNSlow(mode, op);
-        inline for (.{ .lt, .le, .gt, .ge }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opCompareSlow(mode, op);
-        inline for (.{ .jlt, .jle, .jgt, .jge, .jlt_k, .jle_k, .jgt_k, .jge_k }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opJOrderSlow(mode, op);
-        inline for (.{ .jeq, .jeq_n }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opJEqSlow(mode, op);
-        t[@intFromEnum(bytecode.OpCode.itern)] = opIternSlow(mode);
-        inline for (.{ .add, .sub, .mul, .div, .add_rk, .sub_rk, .mul_rk, .div_rk, .add_kr, .sub_kr, .mul_kr, .div_kr }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
-        t[@intFromEnum(bytecode.OpCode.for_loop)] = opForLoopSlow(mode);
-        inline for (.{ .band, .bor, .bxor, .shl, .shr, .sar, .band_rk, .bor_rk, .bxor_rk, .shl_rk, .shr_rk }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
-        inline for (.{ .neg, .bnot }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opUnArithSlow(mode, op);
-        t[@intFromEnum(bytecode.OpCode.len)] = opLenSlow(mode);
+        t[@backingInt(bytecode.OpCode.get_global)] = opGetGlobalSlow(mode);
+        t[@backingInt(bytecode.OpCode.get_index)] = opGetIndexSlow(mode);
+        t[@backingInt(bytecode.OpCode.set_index)] = opSetIndexSlow(mode);
+        t[@backingInt(bytecode.OpCode.get_field)] = opGetFieldSlow(mode);
+        t[@backingInt(bytecode.OpCode.set_field)] = opSetFieldSlow(mode);
+        inline for (.{ .idiv, .mod, .idiv_rk, .mod_rk, .idiv_kr, .mod_kr }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opModIdivSlow(mode, op);
+        inline for (.{ .eq, .ne }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opEqNeSlow(mode, op);
+        inline for (.{ .eq_n, .ne_n }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opEqNSlow(mode, op);
+        inline for (.{ .lt, .le, .gt, .ge }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opCompareSlow(mode, op);
+        inline for (.{ .jlt, .jle, .jgt, .jge, .jlt_k, .jle_k, .jgt_k, .jge_k }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opJOrderSlow(mode, op);
+        inline for (.{ .jeq, .jeq_n }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opJEqSlow(mode, op);
+        t[@backingInt(bytecode.OpCode.itern)] = opIternSlow(mode);
+        inline for (.{ .add, .sub, .mul, .div, .add_rk, .sub_rk, .mul_rk, .div_rk, .add_kr, .sub_kr, .mul_kr, .div_kr }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
+        t[@backingInt(bytecode.OpCode.for_loop)] = opForLoopSlow(mode);
+        inline for (.{ .band, .bor, .bxor, .shl, .shr, .sar, .band_rk, .bor_rk, .bxor_rk, .shl_rk, .shr_rk }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
+        inline for (.{ .neg, .bnot }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opUnArithSlow(mode, op);
+        t[@backingInt(bytecode.OpCode.len)] = opLenSlow(mode);
         return t;
     }
 
@@ -6433,19 +6501,19 @@ pub const Vm = struct {
     fn buildColdTable(comptime mode: ExecMode) [op_count]*const HandlerFn {
         var t: [op_count]*const HandlerFn = undefined;
         for (&t) |*h| h.* = noSlowPath;
-        t[@intFromEnum(bytecode.OpCode.itern)] = opIternCall(mode);
-        t[@intFromEnum(bytecode.OpCode.set_index)] = opSetIndexAppend(mode);
-        t[@intFromEnum(bytecode.OpCode.new_table)] = opNewTableSized(mode);
-        t[@intFromEnum(bytecode.OpCode.ret)] = opCoroutineReturn(mode);
+        t[@backingInt(bytecode.OpCode.itern)] = opIternCall(mode);
+        t[@backingInt(bytecode.OpCode.set_index)] = opSetIndexAppend(mode);
+        t[@backingInt(bytecode.OpCode.new_table)] = opNewTableSized(mode);
+        t[@backingInt(bytecode.OpCode.ret)] = opCoroutineReturn(mode);
         // `ret_close` tail-calls `opRet` with its own instruction.
-        t[@intFromEnum(bytecode.OpCode.ret_close)] = opCoroutineReturn(mode);
-        t[@intFromEnum(bytecode.OpCode.halt)] = opCoroutineReturn(mode);
+        t[@backingInt(bytecode.OpCode.ret_close)] = opCoroutineReturn(mode);
+        t[@backingInt(bytecode.OpCode.halt)] = opCoroutineReturn(mode);
         return t;
     }
 
     inline fn coldTail(comptime mode: ExecMode, st: *ExecState, pc: usize, instr: *const Instr, vm: *Vm, tags: [*]u8, payloads: [*]u64) HandlerResult {
         const table_ = if (mode == .fast) &cold_table_fast else &cold_table_full;
-        return @call(.always_tail, table_[@intFromEnum(instr.op)], .{ st, pc, instr, vm, tags, payloads });
+        return @call(.always_tail, table_[@backingInt(instr.op)], .{ st, pc, instr, vm, tags, payloads });
     }
 
     /// `itern`'s lanes for a native iterator other than `next`, indexed by
@@ -6461,7 +6529,7 @@ pub const Vm = struct {
 
     inline fn iternLaneTail(comptime mode: ExecMode, lane: function.IternLane, st: *ExecState, pc: usize, instr: *const Instr, vm: *Vm, tags: [*]u8, payloads: [*]u64) HandlerResult {
         const table_ = if (mode == .fast) &itern_lanes_fast else &itern_lanes_full;
-        return @call(.always_tail, table_[@intFromEnum(lane)], .{ st, pc, instr, vm, tags, payloads });
+        return @call(.always_tail, table_[@backingInt(lane)], .{ st, pc, instr, vm, tags, payloads });
     }
 
     /// Where `set_index`'s append lane sends a store that is not an append:
@@ -6486,7 +6554,7 @@ pub const Vm = struct {
     /// instruction from the start.
     inline fn slowTail(comptime mode: ExecMode, st: *ExecState, pc: usize, instr: *const Instr, vm: *Vm, tags: [*]u8, payloads: [*]u64) HandlerResult {
         const table_ = if (mode == .fast) &slow_table_fast else &slow_table_full;
-        return @call(.always_tail, table_[@intFromEnum(instr.op)], .{ st, pc, instr, vm, tags, payloads });
+        return @call(.always_tail, table_[@backingInt(instr.op)], .{ st, pc, instr, vm, tags, payloads });
     }
 
     /// Doc 42 §4.2: the dispatch tail — the complete per-instruction prologue
@@ -6862,7 +6930,7 @@ pub const Vm = struct {
         // build, doc 42 §4.1 amendment. `*const Instr` is
         // register-sized on every target; the pointee is the code
         // image element just fetched (same hot cache line).
-        return @call(.always_tail, handlerTable(mode)[@intFromEnum(iptr.op)], .{ st, cur + 1, iptr, vm, tags, payloads });
+        return @call(.always_tail, handlerTable(mode)[@backingInt(iptr.op)], .{ st, cur + 1, iptr, vm, tags, payloads });
     }
 
     /// Doc 42 §4.1: the ORDINARY (non-musttail) entry into the handler chain.
@@ -7063,8 +7131,14 @@ pub const Vm = struct {
     /// epilogue to do. `resume_tier0` = the old `continue :outer` (pc possibly
     /// advanced by a chain resume); `switch_mode_at` = park pc and flip the
     /// dispatch mode (the old `frame.pc = pc; return .switch_mode`).
+    const DeclineReason = enum {
+        capacity,
+        mismatch,
+        unusable,
+    };
+
     const EntryDirective = union(enum) {
-        next_candidate,
+        next_candidate: DeclineReason,
         resume_tier0: usize,
         switch_mode_at: usize,
         /// Doc 44 D11/D12c: the native run moved real VM frames (self-call
@@ -7163,7 +7237,7 @@ pub const Vm = struct {
     /// `motion`: the native run moved frames (a pushed descent).
     fn terminalDirective(term: trace.trace_ir.IrInstr, comptime motion: bool) EntryDirective {
         const rpc: usize = @intCast(term.aux);
-        const closed = term.a == @intFromEnum(trace.trace_ir.TerminalKind.return_closed_interp);
+        const closed = term.a == @backingInt(trace.trace_ir.TerminalKind.return_closed_interp);
         if (motion) return if (closed) .{ .resume_frame_motion_closed_ret = rpc } else .{ .resume_frame_motion = rpc };
         return if (closed) .{ .resume_closed_ret = rpc } else .{ .resume_tier0 = rpc };
     }
@@ -7529,7 +7603,7 @@ pub const Vm = struct {
                             }
                         }
                         ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
-                        return .next_candidate;
+                        return .{ .next_candidate = .unusable };
                     }
                     // Real zero exit of the LAST owner — verbatim the scalar
                     // head zero-exit consumer, including the walk-local
@@ -7540,7 +7614,7 @@ pub const Vm = struct {
                         ts.head_walk_fail = .{ .trace_id = owner.id, .exit_instr = row.exit };
                     ts.noteTakenExit(owner, row.exit, seg_local, .legacy);
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
-                    return .next_candidate;
+                    return .{ .next_candidate = .unusable };
                 },
                 .prologue_fail => {
                     // A fused successor's hoisted entry-type guard failed:
@@ -7549,14 +7623,19 @@ pub const Vm = struct {
                     ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ owner.id, true, @tagName(row.reason), row.exit, row.cum });
                     ts.noteOneShotPrologueFail(owner);
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entry_refusal);
-                    return .next_candidate;
+                    return .{ .next_candidate = .unusable };
                 },
                 .seed_capacity_decline => {
                     // Verbatim scalar decline semantics: no receipt, no
-                    // strike — an entry-condition mismatch, not a failure.
+                    // strike — an entry-condition decline, not a failure.
                     ts.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ owner.id, owner.code.anchor.pc });
                     ts.seed_capacity_declines +|= 1;
-                    return .next_candidate;
+                    return .{ .next_candidate = .capacity };
+                },
+                .seed_mismatch_decline => {
+                    ts.dbg("seed-mismatch-decline: trace={d} anchor={d}", .{ owner.id, owner.code.anchor.pc });
+                    ts.seed_mismatch_declines +|= 1;
+                    return .{ .next_candidate = .mismatch };
                 },
                 // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
                 // a record (an ordinary committed one merges every exit).
@@ -7570,7 +7649,7 @@ pub const Vm = struct {
                     ts.dbg("head-burst precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
                     ts.precise_resumes +|= 1;
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
-                    if (snap.resume_pc == trace.entryPc(owner.code.anchor.pc)) return .next_candidate;
+                    if (snap.resume_pc == trace.entryPc(owner.code.anchor.pc)) return .{ .next_candidate = .unusable };
                     return .{ .resume_tier0 = @intCast(snap.resume_pc) };
                 },
                 .raise => {
@@ -7705,149 +7784,149 @@ pub const Vm = struct {
     ) EntryDirective {
         const ts = &self.trace;
         switch (row.kind) {
-                .head_terminal => {
-                    // The descent's LAST activation refused a further push
-                    // (depth/capacity wall, rebound callee, …) and ran the
-                    // plain terminal: a genuine completion of that
-                    // activation's body. Verbatim the scalar terminal
-                    // receipt; the reloaded leaf resumes AT the unexecuted
-                    // self-call, which tier-0 re-executes generically
-                    // (raising any overflow error with intact frames).
-                    if (row.outcome != .normal) @panic("pushed descent: yielded head_terminal");
-                    if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
-                        @panic("pushed descent: head_terminal row does not name a terminal instr");
-                    const term = owner.code.instrs[row.exit];
-                    ts.dbg("pushed-descent terminal: pushed={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, ledger_len, owner.id, term.aux });
-                    ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
-                    self.noteHostCallTerminal(term);
-                    // D12a: want retirement moved to the single funnel above
-                    // (keyed on the ENTERED trace, round-6 change 5 — a second
-                    // call here would double-fire with a different id).
-                    return terminalDirective(term, true);
-                },
-                .call_push => {
-                    // A cont page committed a real push but its call-head slot
-                    // missed (or the cap forced a cut before the jump). The new
-                    // top frame is the callee at pc 0. Record the deterministic
-                    // arm request only here, after observing the actual push;
-                    // the next selected head page supplies the child.
-                    if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
-                        @panic("pushed descent: yielded call_push below full cap");
-                    if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
-                        @panic("pushed descent: final call_push does not name a terminal instr");
-                    if (trace.anchorKind(owner.code.anchor.pc) != .cont)
-                        @panic("pushed descent: final call_push owner is not cont");
-                    ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
-                    // A cap cut followed an already armed slot, not a miss.
-                    if (row.outcome == .normal) {
-                        owner.call_head_watch_count +|= 1;
-                        if (owner.call_head_watch_count >= ts.config.hotguard) {
-                            owner.call_head_watch_count = 0;
-                            ts.fileCallHeadArm(owner, row.exit, self.frames[self.depth - 1].call_seq);
-                        }
+            .head_terminal => {
+                // The descent's LAST activation refused a further push
+                // (depth/capacity wall, rebound callee, …) and ran the
+                // plain terminal: a genuine completion of that
+                // activation's body. Verbatim the scalar terminal
+                // receipt; the reloaded leaf resumes AT the unexecuted
+                // self-call, which tier-0 re-executes generically
+                // (raising any overflow error with intact frames).
+                if (row.outcome != .normal) @panic("pushed descent: yielded head_terminal");
+                if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
+                    @panic("pushed descent: head_terminal row does not name a terminal instr");
+                const term = owner.code.instrs[row.exit];
+                ts.dbg("pushed-descent terminal: pushed={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, ledger_len, owner.id, term.aux });
+                ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
+                self.noteHostCallTerminal(term);
+                // D12a: want retirement moved to the single funnel above
+                // (keyed on the ENTERED trace, round-6 change 5 — a second
+                // call here would double-fire with a different id).
+                return terminalDirective(term, true);
+            },
+            .call_push => {
+                // A cont page committed a real push but its call-head slot
+                // missed (or the cap forced a cut before the jump). The new
+                // top frame is the callee at pc 0. Record the deterministic
+                // arm request only here, after observing the actual push;
+                // the next selected head page supplies the child.
+                if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
+                    @panic("pushed descent: yielded call_push below full cap");
+                if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
+                    @panic("pushed descent: final call_push does not name a terminal instr");
+                if (trace.anchorKind(owner.code.anchor.pc) != .cont)
+                    @panic("pushed descent: final call_push owner is not cont");
+                ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
+                // A cap cut followed an already armed slot, not a miss.
+                if (row.outcome == .normal) {
+                    owner.call_head_watch_count +|= 1;
+                    if (owner.call_head_watch_count >= ts.config.hotguard) {
+                        owner.call_head_watch_count = 0;
+                        ts.fileCallHeadArm(owner, row.exit, self.frames[self.depth - 1].call_seq);
                     }
-                    return .{ .resume_frame_motion = 0 };
-                },
-                .ret_pop => {
-                    // Doc 44 D12c: the final activation COMMITTED a native
-                    // frame pop (`return_interp` terminal, inline pop) — the top
-                    // frame is the popped-into CALLER and its `pc` is the
-                    // frozen one-past-call cursor the push wrote. Resume
-                    // there: that pc may hold a `jcont` patch, making the
-                    // continuation the very next episode (`.ret_cont` links
-                    // will later take this hop without leaving native). A
-                    // DECLINED final pop appends `head_terminal` instead and
-                    // takes the arm above (leaf re-executes its `ret`).
-                    if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
-                        @panic("pushed descent: yielded ret_pop below full cap");
-                    if (result.popped_frames == 0) @panic("pushed descent: ret_pop row without pops");
-                    if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
-                        @panic("pushed descent: ret_pop row does not name a terminal instr");
-                    ts.dbg("pushed-descent ret-pop: pushed={d} popped={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, result.popped_frames, ledger_len, owner.id, self.frames[self.depth - 1].pc });
-                    ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
-                    const resume_pc: u32 = @intCast(self.frames[self.depth - 1].pc);
-                    ts.noteRetContTransition(owner, resume_pc, self.frames[self.depth - 1].call_seq);
-                    // Tier-0's `opRet` counts each return toward the CALLER's
-                    // continuation anchor; a native pop that ends the episode
-                    // at a resume pc is that same return. Without the count a
-                    // continuation whose returns are all popped natively (a
-                    // borrowed pop — the frame's tier-0 push predates the
-                    // episode) never gets hot, and `noteRetContTransition`'s
-                    // arm request has no child to link.
-                    const top = &self.frames[self.depth - 1];
-                    if (top.ctl.protect == .none)
-                        ts.onRetResume(top.closure.proto, resume_pc, top.base, top.call_seq, self.cachedCodeFor(top, top.closure.proto));
-                    return .{ .resume_frame_motion = resume_pc };
-                },
-                .deopt => {
-                    // Guard deopt at some depth (normal), or a full-cap
-                    // `.yielded` cut: either way the deopt flush left the
-                    // LEAF window coherent at pc 0 and the leaf's own walk
-                    // owns the event's accounting on re-entry — charging it
-                    // here too would double-count one semantic failure.
-                    if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
-                        @panic("pushed descent: yielded row below full cap");
-                    assertOneShotReplays(owner, row.exit);
-                    // Doc 44 D12a (A2): the final real-guard deopt happened IN
-                    // the leaf activation — carry it as walk-local failer
-                    // evidence for the leaf's own upcoming walk, pinned to the
-                    // leaf frame's `call_seq` (consume-or-discard at the walk
-                    // start). Never for `.yielded` (a CUT, not a failure —
-                    // the last exit is armed and live, the D10 rationale) and
-                    // only for a real guard exit (the scalar provenance bar).
-                    if (row.outcome == .normal and row.exit != std.math.maxInt(u32)) {
-                        ts.pending_descent_fail = .{
-                            .exit = .{ .trace_id = owner.id, .exit_instr = row.exit },
-                            .call_seq = self.frames[self.depth - 1].call_seq,
-                        };
-                    }
-                    ts.dbg("pushed-descent deopt: pushed={d} rows={d} last t={d} exit={d} yielded={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, row.outcome == .yielded });
-                    return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
-                },
-                .prologue_fail => {
-                    // Arg types changed at some depth: the post-push re-entry
-                    // refused before touching regs. Leaf walk owns it.
-                    ts.dbg("pushed-descent prologue-fail: pushed={d} rows={d} last t={d}", .{ result.pushed_frames, ledger_len, owner.id });
-                    return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
-                },
-                .seed_capacity_decline, .seed_hash_decline => {
-                    // The post-push seed prologue declined. Both resume the
-                    // leaf at pc 0 — the hash decline explicitly must not
-                    // take the entry activation's scalar tier-1a rerun.
-                    ts.dbg("pushed-descent seed-decline: pushed={d} rows={d} last t={d} kind={s}", .{ result.pushed_frames, ledger_len, owner.id, @tagName(row.kind) });
-                    return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
-                },
-                // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
-                // a record (an ordinary committed one merges every exit).
-                .committed => {
-                    std.debug.assert(owner.code.inline_effects);
-                    std.debug.assert(result.exit_reason == .committed);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
-                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
-                    const top_proto = self.frames[self.depth - 1].closure.proto;
-                    std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
-                    std.debug.assert(snap.resume_pc < top_proto.code.len);
-                    ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d} loop={} pre={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
-                    ts.precise_resumes +|= 1;
-                    if (snap.resume_pc != trace.entryPc(owner.code.anchor.pc))
-                        ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
-                    return .{ .resume_frame_motion = @intCast(snap.resume_pc) };
-                },
-                .raise => {
-                    std.debug.assert(owner.code.inline_effects);
-                    std.debug.assert(result.exit_reason == .raise);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
-                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
-                    const top_proto = self.frames[self.depth - 1].closure.proto;
-                    std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
-                    std.debug.assert(snap.resume_pc < top_proto.code.len);
-                    const err: Error = self.raisedError(result.runtime_error);
-                    ts.dbg("pushed-descent precise-error: pushed={d} rows={d} trace={d} exit={d} raise_pc={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
-                    ts.precise_errors +|= 1;
-                    return .{ .raise_frame_motion_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
-                },
-                else => @panic("pushed descent: terminal row kind outside the head grammar"),
-            }
+                }
+                return .{ .resume_frame_motion = 0 };
+            },
+            .ret_pop => {
+                // Doc 44 D12c: the final activation COMMITTED a native
+                // frame pop (`return_interp` terminal, inline pop) — the top
+                // frame is the popped-into CALLER and its `pc` is the
+                // frozen one-past-call cursor the push wrote. Resume
+                // there: that pc may hold a `jcont` patch, making the
+                // continuation the very next episode (`.ret_cont` links
+                // will later take this hop without leaving native). A
+                // DECLINED final pop appends `head_terminal` instead and
+                // takes the arm above (leaf re-executes its `ret`).
+                if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
+                    @panic("pushed descent: yielded ret_pop below full cap");
+                if (result.popped_frames == 0) @panic("pushed descent: ret_pop row without pops");
+                if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
+                    @panic("pushed descent: ret_pop row does not name a terminal instr");
+                ts.dbg("pushed-descent ret-pop: pushed={d} popped={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, result.popped_frames, ledger_len, owner.id, self.frames[self.depth - 1].pc });
+                ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
+                const resume_pc: u32 = @intCast(self.frames[self.depth - 1].pc);
+                ts.noteRetContTransition(owner, resume_pc, self.frames[self.depth - 1].call_seq);
+                // Tier-0's `opRet` counts each return toward the CALLER's
+                // continuation anchor; a native pop that ends the episode
+                // at a resume pc is that same return. Without the count a
+                // continuation whose returns are all popped natively (a
+                // borrowed pop — the frame's tier-0 push predates the
+                // episode) never gets hot, and `noteRetContTransition`'s
+                // arm request has no child to link.
+                const top = &self.frames[self.depth - 1];
+                if (top.ctl.protect == .none)
+                    ts.onRetResume(top.closure.proto, resume_pc, top.base, top.call_seq, self.cachedCodeFor(top, top.closure.proto));
+                return .{ .resume_frame_motion = resume_pc };
+            },
+            .deopt => {
+                // Guard deopt at some depth (normal), or a full-cap
+                // `.yielded` cut: either way the deopt flush left the
+                // LEAF window coherent at pc 0 and the leaf's own walk
+                // owns the event's accounting on re-entry — charging it
+                // here too would double-count one semantic failure.
+                if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
+                    @panic("pushed descent: yielded row below full cap");
+                assertOneShotReplays(owner, row.exit);
+                // Doc 44 D12a (A2): the final real-guard deopt happened IN
+                // the leaf activation — carry it as walk-local failer
+                // evidence for the leaf's own upcoming walk, pinned to the
+                // leaf frame's `call_seq` (consume-or-discard at the walk
+                // start). Never for `.yielded` (a CUT, not a failure —
+                // the last exit is armed and live, the D10 rationale) and
+                // only for a real guard exit (the scalar provenance bar).
+                if (row.outcome == .normal and row.exit != std.math.maxInt(u32)) {
+                    ts.pending_descent_fail = .{
+                        .exit = .{ .trace_id = owner.id, .exit_instr = row.exit },
+                        .call_seq = self.frames[self.depth - 1].call_seq,
+                    };
+                }
+                ts.dbg("pushed-descent deopt: pushed={d} rows={d} last t={d} exit={d} yielded={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, row.outcome == .yielded });
+                return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
+            },
+            .prologue_fail => {
+                // Arg types changed at some depth: the post-push re-entry
+                // refused before touching regs. Leaf walk owns it.
+                ts.dbg("pushed-descent prologue-fail: pushed={d} rows={d} last t={d}", .{ result.pushed_frames, ledger_len, owner.id });
+                return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
+            },
+            .seed_capacity_decline, .seed_mismatch_decline, .seed_hash_decline => {
+                // The post-push seed prologue declined. Both resume the
+                // leaf at pc 0 — the hash decline explicitly must not
+                // take the entry activation's scalar tier-1a rerun.
+                ts.dbg("pushed-descent seed-decline: pushed={d} rows={d} last t={d} kind={s}", .{ result.pushed_frames, ledger_len, owner.id, @tagName(row.kind) });
+                return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
+            },
+            // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
+            // a record (an ordinary committed one merges every exit).
+            .committed => {
+                std.debug.assert(owner.code.inline_effects);
+                std.debug.assert(result.exit_reason == .committed);
+                std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
+                const top_proto = self.frames[self.depth - 1].closure.proto;
+                std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
+                std.debug.assert(snap.resume_pc < top_proto.code.len);
+                ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d} loop={} pre={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
+                ts.precise_resumes +|= 1;
+                if (snap.resume_pc != trace.entryPc(owner.code.anchor.pc))
+                    ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
+                return .{ .resume_frame_motion = @intCast(snap.resume_pc) };
+            },
+            .raise => {
+                std.debug.assert(owner.code.inline_effects);
+                std.debug.assert(result.exit_reason == .raise);
+                std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
+                const top_proto = self.frames[self.depth - 1].closure.proto;
+                std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
+                std.debug.assert(snap.resume_pc < top_proto.code.len);
+                const err: Error = self.raisedError(result.runtime_error);
+                ts.dbg("pushed-descent precise-error: pushed={d} rows={d} trace={d} exit={d} raise_pc={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
+                ts.precise_errors +|= 1;
+                return .{ .raise_frame_motion_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
+            },
+            else => @panic("pushed descent: terminal row kind outside the head grammar"),
+        }
     }
 
     /// Doc 54 P2: the row-free frame-motion consumer — the totals path of
@@ -7904,7 +7983,7 @@ pub const Vm = struct {
             const rec: *const nativegen.LinkHitCounter = @ptrFromInt(addr);
             std.debug.assert(rec.gen == ctx.episode_gen);
             std.debug.assert(rec.count > 0);
-            switch (@as(nativegen.LinkHitKind, @enumFromInt(rec.kind))) {
+            switch (@as(nativegen.LinkHitKind, @fromBackingInt(@intCast(rec.kind)))) {
                 .ret_cont => ts.ret_cont_link_hits +|= rec.count,
                 .call_head => ts.call_head_link_hits +|= rec.count,
                 // Doc 56 Phase 5: exit-side cells are never followed
@@ -8015,7 +8094,7 @@ pub const Vm = struct {
             ts.last_exit_instr = result.exit_instr; // full-path diagnostic parity
             return self.consumeHeadBurst(ct, result, ts.ledger_scratch[0..result.ledger_len], proto);
         }
-        const exit_reason: trace_exec.ExitReason = @enumFromInt(nr.exit_reason);
+        const exit_reason: trace_exec.ExitReason = @fromBackingInt(@intCast(nr.exit_reason));
         const exit_instr = nr.exit_instr;
         if (std.debug.runtime_safety) {
             // The scalar fields read below are the ones the decode reports.
@@ -8029,11 +8108,16 @@ pub const Vm = struct {
         std.debug.assert(nr.final_trace_id == ct.id);
         std.debug.assert(exit_reason != .seed_hash_decline);
         if (exit_reason == .seed_capacity_decline) {
-            // Verbatim the full path's handler: an entry-condition mismatch,
+            // Verbatim the full path's handler: an entry-condition decline,
             // not a guard failure — no receipt, no `last_exit_instr`.
             ts.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
             ts.seed_capacity_declines +|= 1;
-            return .next_candidate;
+            return .{ .next_candidate = .capacity };
+        }
+        if (exit_reason == .seed_mismatch_decline) {
+            ts.dbg("seed-mismatch-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
+            ts.seed_mismatch_declines +|= 1;
+            return .{ .next_candidate = .mismatch };
         }
         if (exit_reason == .raise) {
             std.debug.assert(ct.code.inline_effects);
@@ -8058,7 +8142,7 @@ pub const Vm = struct {
             ts.dbg("quiet precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(ct.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(ct, exit_instr) });
             ts.precise_resumes +|= 1;
             ts.onSideExitReceipt(ct, 0, exit_instr, 0, .deferred, .entered);
-            if (snap.resume_pc == trace.entryPc(ct.code.anchor.pc)) return .next_candidate;
+            if (snap.resume_pc == trace.entryPc(ct.code.anchor.pc)) return .{ .next_candidate = .unusable };
             return .{ .resume_tier0 = @intCast(snap.resume_pc) };
         }
         ts.last_exit_instr = exit_instr;
@@ -8116,7 +8200,7 @@ pub const Vm = struct {
             .deferred,
             if (exit_reason == .prologue_fail) .entry_refusal else .entered,
         );
-        return .next_candidate;
+        return .{ .next_candidate = .unusable };
     }
 
     /// Doc 56 Phases 3–4: consume a direct `.exit_side` exit of `ct`, from
@@ -8729,12 +8813,12 @@ pub const Vm = struct {
     /// Doc 84 §4.3: the kind test is inline; any other terminal (a plain
     /// `ret`, the usual one) makes no call.
     inline fn noteHostCallTerminal(self: *Vm, term: trace.IrInstr) void {
-        if (term.a != @intFromEnum(trace.trace_ir.TerminalKind.call_interp)) return;
+        if (term.a != @backingInt(trace.trace_ir.TerminalKind.call_interp)) return;
         self.fileHostCallTerminal(term);
     }
 
     noinline fn fileHostCallTerminal(self: *Vm, term: trace.IrInstr) void {
-        std.debug.assert(term.a == @intFromEnum(trace.trace_ir.TerminalKind.call_interp));
+        std.debug.assert(term.a == @backingInt(trace.trace_ir.TerminalKind.call_interp));
         const top = &self.frames[self.depth - 1];
         if (top.ctl.protect != .none) return;
         self.trace.onHostCallTerminal(top.closure.proto, @intCast(term.aux), top.base, top.call_seq, self.cachedCodeFor(top, top.closure.proto));
@@ -8826,12 +8910,16 @@ pub const Vm = struct {
         // `ct` (the ENTERED trace, not the decliner) here would discard
         // that prefix.
         if (result.ledger_len <= 1 and result.exit_reason == .seed_capacity_decline) {
-            // The native twin of `seedTraceInputs` returning null (the seed
-            // slots don't fit the register slab): the candidate itself is
-            // unusable at this depth — same directive as the VM-side wall.
+            // The native twin of `seedTraceInputs` returning `.capacity`: the
+            // candidate itself is unusable at this depth.
             self.trace.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
             self.trace.seed_capacity_declines +|= 1;
-            return .next_candidate;
+            return .{ .next_candidate = .capacity };
+        }
+        if (result.ledger_len <= 1 and result.exit_reason == .seed_mismatch_decline) {
+            self.trace.dbg("seed-mismatch-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
+            self.trace.seed_mismatch_declines +|= 1;
+            return .{ .next_candidate = .mismatch };
         }
         return null;
     }
@@ -8895,8 +8983,10 @@ pub const Vm = struct {
         var native_eligible = true;
         var trace_regs = if (native_page != null)
             regs
-        else
-            self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible) orelse return .next_candidate;
+        else switch (self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible)) {
+            .ok => |w| w,
+            .decline => |why| return .{ .next_candidate = why },
+        };
         // The entering trace's executor frame — pushed ONLY when the tier-1a
         // executor can actually run, i.e. no native page resolved
         // (`native_page == null` also covers exec-log, which forces the page
@@ -8923,7 +9013,7 @@ pub const Vm = struct {
         if (native_page == null) {
             values_mark = self.trace.valuesMark();
             buf = self.trace.valuesPush(ct.code.instrs.len) catch
-                return .next_candidate; // OOM: skip this trace, try next
+                return .{ .next_candidate = .unusable }; // OOM: skip this trace, try next
             buf_live = true;
         }
         {
@@ -9051,7 +9141,10 @@ pub const Vm = struct {
                 // oracle side-exits at the same `guard_table`/`guard_hash`).
                 self.trace.dbg("seed-hash-decline: trace={d} anchor={d} -> tier-1a rerun", .{ ct.id, ct.code.anchor.pc });
                 self.trace.seed_hash_declines +|= 1;
-                trace_regs = self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible) orelse return .next_candidate;
+                trace_regs = switch (self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible)) {
+                    .ok => |w| w,
+                    .decline => |why| return .{ .next_candidate = why },
+                };
                 // The downgrade is the one native road back onto the tier-1a
                 // executor, and native entries skip the entry push above — so
                 // take the frame here. The mark is fresh, not the entry's:
@@ -9061,7 +9154,7 @@ pub const Vm = struct {
                 // the stack is back at its entry state).
                 values_mark = self.trace.valuesMark();
                 buf = self.trace.valuesPush(ct.code.instrs.len) catch
-                    return .next_candidate; // OOM: same skip as the entry push
+                    return .{ .next_candidate = .unusable }; // OOM: same skip as the entry push
                 buf_live = true;
                 result = irinterp.executeCtx(ir_ctx, &ct.code, trace_regs, buf);
                 self.trace.stageExitFrames(&result);
@@ -9487,7 +9580,7 @@ pub const Vm = struct {
             wctx.dead.retire(&self.trace);
             if (trace.isOneShotAnchor(ct.code.anchor.pc) and
                 snap.resume_pc == trace.entryPc(ct.code.anchor.pc))
-                return .next_candidate;
+                return .{ .next_candidate = .unusable };
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = @intCast(snap.resume_pc) };
             }
@@ -9619,7 +9712,7 @@ pub const Vm = struct {
                 if (result.exit_reason == .prologue_fail) .entry_refusal else .entered,
             );
             wctx.dead.retire(&self.trace);
-            return .next_candidate;
+            return .{ .next_candidate = .unusable };
         }
         // Doc 45 D6: a PRECISE loop trace's remaining `.normal` exits are
         // ENTRY failures (`IrInstr.snap == 0`: ops ahead of the first
@@ -9670,7 +9763,7 @@ pub const Vm = struct {
                 }
                 return .{ .resume_tier0 = pc };
             }
-            return .next_candidate;
+            return .{ .next_candidate = .unusable };
         }
         if (ran_native) self.trace.dbg("receipt: pc={d} t={d} link_mode={} local={d} exit={d} ledger_len={d} completed={d}", .{ ct.code.anchor.pc, ct.id, ran_native_link_mode, local_done, result.exit_instr, result.ledger_len, result.completed });
         const linked_one_trip = ran_native and ran_native_link_mode and
@@ -10117,7 +10210,7 @@ pub const Vm = struct {
                 return served orelse self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
             }
         }
-        return .next_candidate;
+        return .{ .next_candidate = .unusable };
     }
 
     /// Doc 20 Phase 3: common patched-entry tail for `.jfor_loop` and
@@ -10258,7 +10351,7 @@ pub const Vm = struct {
         var directive: EntryDirective = undefined;
         if (one_shot and native_mode and self.trace.nativeFor(ct) == null) {
             self.trace.dbg("one-shot native-unsupported decline: trace={d}", .{ct.id});
-            directive = .next_candidate;
+            directive = .{ .next_candidate = .unusable };
         } else if (one_shot) {
             all_nonnative_declines = false;
             if (std.debug.runtime_safety and quiet_refused) std.debug.assert(self.headEpisodeQuiet(ct) == null);
@@ -10628,7 +10721,7 @@ pub const Vm = struct {
         if (directive == .next_candidate and self.laneDeclineSettled(patch, ct, proto, anchor_pc)) {
             self.assertLaneDeclineSettled(ct, proto, anchor_pc);
             if (std.debug.runtime_safety) ts.one_shot_lane_lean_declines +%= 1;
-            return .next_candidate;
+            return directive;
         }
         return self.finishOneShotLane(mode, patch, slot, closure, proto, regs, base, pc, ct, anchor_pc, directive);
     }
@@ -10992,9 +11085,12 @@ pub const Vm = struct {
         const ancestor = &self.frames[ancestor_idx];
         const glue_narrow = self.frameWindow(ancestor.base, slot_bound);
         var nat_elig = true;
-        const glue_regs = self.seedTraceInputs(&gct.code, ancestor.base, top_frame.closure, proto, glue_narrow, &nat_elig) orelse {
-            self.trace.glue_stats.declines.seed +|= 1;
-            return .{ .resume_tier0 = post_pc };
+        const glue_regs = switch (self.seedTraceInputs(&gct.code, ancestor.base, top_frame.closure, proto, glue_narrow, &nat_elig)) {
+            .ok => |w| w,
+            .decline => {
+                self.trace.glue_stats.declines.seed +|= 1;
+                return .{ .resume_tier0 = post_pc };
+            },
         };
         // Doc 89 §6.15 link contract part 3: every caller selected `gct`
         // through a typed lookup on this slab, and a seed writes no slot
@@ -11026,9 +11122,13 @@ pub const Vm = struct {
             std.debug.assert(cl.proto == call.callee_proto);
             self.trace.exit_frames.closures[i] = @intFromPtr(cl);
             images[i] = .{
-                .proto_id = cl.proto.id, .proto = cl.proto, .closure = 0,
-                .base_off = call.base_off, .caller_pc = call.call_pc + 1,
-                .ret_dest = call.ret_dest, .ret_count = call.ret_count,
+                .proto_id = cl.proto.id,
+                .proto = cl.proto,
+                .closure = 0,
+                .base_off = call.base_off,
+                .caller_pc = call.call_pc + 1,
+                .ret_dest = call.ret_dest,
+                .ret_count = call.ret_count,
             };
         }
         return self.moveGlueFrames(gct, gm.pop_count, images[0..gm.push_count], target_pc, true);
@@ -11060,8 +11160,10 @@ pub const Vm = struct {
         } else for (gm.pops[0..pops]) |pop| {
             const f = &self.frames[self.depth - 1];
             if (ts.glue) |g| g.ret(self.glueFrame(self.depth), pop.return_pc, .{
-                .dynamic = pop.dynamic, .vararg = f.closure.proto.is_vararg,
-                .land_proto = pop.parent_proto, .land_pc = pop.parent_resume_pc,
+                .dynamic = pop.dynamic,
+                .vararg = f.closure.proto.is_vararg,
+                .land_proto = pop.parent_proto,
+                .land_pc = pop.parent_resume_pc,
             });
             ts.dropRegionActivation(f.call_seq);
             self.depth -= 1;
@@ -11369,7 +11471,7 @@ pub const Vm = struct {
                         ts.glue_stats.runs +|= 1;
                         ts.glue_stats.declines.guard_exit +|= 1;
                     },
-                    .seed_hash_decline, .seed_capacity_decline => {
+                    .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => {
                         ts.glue_stats.declines.seed +|= 1;
                     },
                     .prologue_fail => {},
@@ -11824,7 +11926,7 @@ pub const Vm = struct {
         if (nr.pushed_frames != 0 or nr.silent_active != 0 or nr.ledger_len > 1) return null;
         // An ordinary exit: no seed decline, no precise reason, no exit
         // adapter, no prologue failure.
-        if (nr.exit_reason != @intFromEnum(trace_exec.ExitReason.normal)) return null;
+        if (nr.exit_reason != @backingInt(trace_exec.ExitReason.normal)) return null;
         // A linked run's loop-done chains into its continuation.
         if (link_mode) return null;
         // The final trace is the entered one, still published.
@@ -11856,7 +11958,7 @@ pub const Vm = struct {
         // the exit's own row only (a fused span ending in a committed root
         // replays its prefix through `driveDispatcherLedger`).
         if (nr.pushed_frames != 0 or nr.silent_active != 0 or nr.ledger_len != 1) return false;
-        if (nr.exit_reason != @intFromEnum(trace_exec.ExitReason.committed)) return false;
+        if (nr.exit_reason != @backingInt(trace_exec.ExitReason.committed)) return false;
         // Doc 89 §6.17 P2: an `inline_effects` trace's committed exit takes
         // `consumeEntryResult`'s arm for it (a record of its may have zero
         // work, which `consumeCommittedExit` asserts against).
@@ -12734,7 +12836,7 @@ pub const Vm = struct {
         slow = 2,
 
         inline fn of(b: bool) Lane {
-            return @enumFromInt(@intFromBool(b));
+            return @fromBackingInt(@intCast(@intFromBool(b)));
         }
     };
 
@@ -12773,10 +12875,10 @@ pub const Vm = struct {
     /// tag and truth (`asBool`).
     inline fn eqPrimLane(regs: RegWindow, b: u16, c: u16) bool {
         const t = regs.tagAt(b);
-        return switch (@as(bytecode.Prim, @enumFromInt(c))) {
+        return switch (@as(bytecode.Prim, @fromBackingInt(@intCast(c)))) {
             .nil => t == .nil,
-            .@"false" => t == .boolean and regs.bitsAt(b) == 0,
-            .@"true" => t == .boolean and regs.bitsAt(b) != 0,
+            .false => t == .boolean and regs.bitsAt(b) == 0,
+            .true => t == .boolean and regs.bitsAt(b) != 0,
         };
     }
 
@@ -13293,13 +13395,13 @@ pub const Vm = struct {
                     // at `cur_pc` re-runs the body on tier-0 from the same state —
                     // the function-entry deopt snapshot IS pc 0's register state.
                     .walk => |quiet_refused| self.enterPatchedTrace(mode, patch, slot, st.closure, st.proto, regs, st.base, cur_pc, quiet_refused),
-                    .canonical => return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
+                    .canonical => return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
                     .unpatch => {
                         // §R6-1 deferred-unpatch recovery, exactly the loop arms'
                         // discipline: complete the transaction, then run the
                         // canonical instruction.
                         self.trace.unpatchSlot(slot);
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                 };
                 self.refreshCodeAfter(st, &directive);
@@ -13313,7 +13415,7 @@ pub const Vm = struct {
                             st.frame.pc = cur_pc;
                             return .switch_mode;
                         }
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                     // A `.terminal` completion resumes AT the unexecuted
                     // ret/self-call; a guard-fail zero exit resumes at pc 0 —
@@ -13391,11 +13493,11 @@ pub const Vm = struct {
                     // the same state — the entry deopt snapshot IS this pc's
                     // register state.
                     .walk => |quiet_refused| self.enterPatchedTrace(mode, patch, slot, st.closure, st.proto, regs, st.base, cur_pc, quiet_refused),
-                    .canonical => return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
+                    .canonical => return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
                     .unpatch => {
                         // §R6-1 deferred-unpatch recovery.
                         self.trace.unpatchSlot(slot);
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                 };
                 self.refreshCodeAfter(st, &directive);
@@ -13406,7 +13508,7 @@ pub const Vm = struct {
                             st.frame.pc = cur_pc;
                             return .switch_mode;
                         }
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                     .resume_tier0 => |rpc| return resumeTier0(mode, st, rpc, vm),
                     .switch_mode_at => |rpc| {
@@ -13909,7 +14011,7 @@ pub const Vm = struct {
                 // dispatch just made (`dispatchPostGc` did not index it).
                 vm.safepoint_seq -= 1;
                 const regs: RegWindow = .{ .tags = tags, .payloads = payloads, .n = st.regs.n };
-                const next = switch (@as(native_act.Kind, @enumFromInt(instr.b))) {
+                const next = switch (@as(native_act.Kind, @fromBackingInt(@intCast(instr.b)))) {
                     .sort => stdtable.sortStep(vm, regs),
                     .gsub => stdstring.gsubStep(vm, regs),
                     .dofile => stdload.dofileStep(vm, regs),
@@ -14425,7 +14527,7 @@ pub const Vm = struct {
         var i: usize = 0;
         while (i < cp.num_registers) : (i += 1) {
             const fixed = i < nfix;
-            tags[callee_base + i] = if (fixed) tags[src + i] else @intFromEnum(nil.tag);
+            tags[callee_base + i] = if (fixed) tags[src + i] else @backingInt(nil.tag);
             payloads[callee_base + i] = if (fixed) payloads[src + i] else nil.payload.bits;
         }
         // Varargs cursor: a vararg callee handed more args
@@ -15437,9 +15539,12 @@ pub const Vm = struct {
                     // window's duration. Ordered after the fingerprint so a
                     // blacked-out candidate still counts as matched (no
                     // spurious side-trace pressure).
-                    any_fingerprint_matched = true;
                     if (ct.code.alloc_bound > 0 and
-                        (self.suspend_ctl != null or self.record_safepoint_lines)) continue;
+                        (self.suspend_ctl != null or self.record_safepoint_lines))
+                    {
+                        any_fingerprint_matched = true;
+                        continue;
+                    }
                     // Native safety net: under `--jit-native`, a trace that
                     // records but can't compile to native (unsupported op /
                     // type) would otherwise run on the tier-1a
@@ -15470,6 +15575,7 @@ pub const Vm = struct {
                         // no native restore: 5.3x tier 0's instructions
                         // on a loop whose trace bails in `proveKinds`.)
                         if (!ct.code.inline_effects) {
+                            any_fingerprint_matched = true;
                             saw_native_unsupported = true;
                             continue;
                         }
@@ -15492,7 +15598,9 @@ pub const Vm = struct {
                     self.trace.drainEntryPatchWork();
                     self.refreshCodeAfter(st, &directive);
                     switch (directive) {
-                        .next_candidate => {},
+                        .next_candidate => |why| {
+                            if (why != .mismatch) any_fingerprint_matched = true;
+                        },
                         .resume_tier0 => |npc| {
                             // A `call_interp` terminal filed a continuation
                             // anchor: only a `.full` prologue can arm it.
@@ -16002,8 +16110,6 @@ pub const Vm = struct {
         return self.raiseLocatedError("'__tostring' must return a string", 1);
     }
 
-
-
     /// Upper bound on `__index`/`__newindex` table-chain hops before we declare a
     /// loop. Deterministic and generous — real inheritance chains are a handful
     /// deep; this only fires on a (meta)table cycle, which would otherwise hang.
@@ -16474,7 +16580,7 @@ pub inline fn fastResult(vm: *const Vm, fast: function.FastBuiltin, regs: RegWin
     switch (fast) {
         .type => {
             // Nil only in a bare VM, which interns on the slow path.
-            const tv = vm.type_names[@intFromEnum(x.typeNameId())];
+            const tv = vm.type_names[@backingInt(x.typeNameId())];
             return if (tv.isNil()) null else tv;
         },
         .floor => return if (x.isNumber()) stdmath.floorOf(x) else null,
@@ -16907,7 +17013,7 @@ pub fn noteUnicodeVersion(self: *Vm) Error!void {
 /// other, so a replay under the other mode refuses (`IoErrorModeMismatch`).
 /// Called by the `io`/`os` natives before their own effect.
 pub fn noteIoErrorMode(self: *Vm) Error!void {
-    return pinSessionConstant(self, .io_error_mode, @intFromEnum(self.io_errors), &self.io_errors_pinned, Error.IoErrorModeMismatch);
+    return pinSessionConstant(self, .io_error_mode, @backingInt(self.io_errors), &self.io_errors_pinned, Error.IoErrorModeMismatch);
 }
 
 /// Log one `io`/`os` host operation's outcome (doc 65 §4.2) and commit it.

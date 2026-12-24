@@ -68,8 +68,8 @@ const isInnerLoopRoot = TraceState.isInnerLoopRoot;
 ///   seeded fast pointer is unusable; tier-1a re-derives cells from `href`
 ///   operands and side-exits at the same `guard_table`/`guard_hash` — this
 ///   is exactly the dispatcher's old `native_eligible=false` downgrade.
-/// - SEED_CAPACITY_DECLINE → decline, same directive as the VM-side wall
-///   (`seedTraceInputs` returning null).
+/// - SEED_CAPACITY_DECLINE / SEED_MISMATCH_DECLINE → decline, matching
+///   `seedTraceInputs`'s explicit decline reason.
 /// - No ctx / no twin installed (hand-built test TraceStates) → decline,
 ///   fail closed — byte-identical to the pre-B-iii skip.
 ///
@@ -87,9 +87,17 @@ pub fn seedForTier1a(self: *TraceState, t: *const Trace, proto: *const Proto) bo
     std.debug.assert(ctx.proto == @as(*const anyopaque, @ptrCast(proto)));
     const rc = f(ctx, &t.code);
     self.dbg("chain-seed: trace={d} inputs={d} rc={d}", .{ t.id, t.code.inputs.len, rc });
-    if (rc != NativeSeedCtx.SEED_CAPACITY_DECLINE) return true;
-    self.seed_capacity_declines +|= 1;
-    return false;
+    switch (rc) {
+        NativeSeedCtx.SEED_OK, NativeSeedCtx.SEED_HASH_DECLINE => return true,
+        NativeSeedCtx.SEED_MISMATCH_DECLINE => {
+            self.seed_mismatch_declines +|= 1;
+            return false;
+        },
+        else => {
+            self.seed_capacity_declines +|= 1;
+            return false;
+        },
+    }
 }
 
 /// Doc 22 §B.4/§B.5: which secondary entry stub an arm/link site wants to
@@ -551,10 +559,15 @@ pub fn driveChain(
             // the carried decline coherently.
             if (sresult.final_trace_id == sct.id and
                 (sresult.exit_reason == .seed_hash_decline or
-                    sresult.exit_reason == .seed_capacity_decline))
+                    sresult.exit_reason == .seed_capacity_decline or
+                    sresult.exit_reason == .seed_mismatch_decline))
             {
                 if (sresult.exit_reason == .seed_capacity_decline) {
                     self.seed_capacity_declines +|= 1;
+                    continue;
+                }
+                if (sresult.exit_reason == .seed_mismatch_decline) {
+                    self.seed_mismatch_declines +|= 1;
                     continue;
                 }
                 self.seed_hash_declines +|= 1;
@@ -2361,18 +2374,22 @@ pub fn replayLedgerFrom(
             // anchor exactly like the prologue-fail replay; a re-selection
             // of the decliner takes the dispatcher's direct-entry decline
             // handlers (H1 downgrade / next-candidate).
-            .seed_hash_decline, .seed_capacity_decline => {
+            .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => {
                 const reason_matches = (e.kind == .seed_hash_decline and
                     e.reason == .seed_hash_decline) or
                     (e.kind == .seed_capacity_decline and
-                        e.reason == .seed_capacity_decline);
+                        e.reason == .seed_capacity_decline) or
+                    (e.kind == .seed_mismatch_decline and
+                        e.reason == .seed_mismatch_decline);
                 if (!(is_last and ends_link and reason_matches and
                     e.exit == std.math.maxInt(u32) and e.outcome == .normal and row_local == 0))
                     @panic("replayLedger: silent M1 ramp seed-decline violates terminal contract");
-                if (e.kind == .seed_hash_decline)
-                    self.seed_hash_declines +|= 1
-                else
-                    self.seed_capacity_declines +|= 1;
+                switch (e.kind) {
+                    .seed_hash_decline => self.seed_hash_declines +|= 1,
+                    .seed_capacity_decline => self.seed_capacity_declines +|= 1,
+                    .seed_mismatch_decline => self.seed_mismatch_declines +|= 1,
+                    else => unreachable,
+                }
                 resume_pc.* = m1.parent.code.anchor.pc;
                 return .{ .return_result = .{
                     .completed = linked_completed.*,
@@ -2399,7 +2416,7 @@ pub fn replayLedgerFrom(
             .deopt => local,
             .link_terminal, .prologue_fail, .region_bridge => 0,
             // Doc 22 §B.2: declines happen before the body runs — zero work.
-            .seed_hash_decline, .seed_capacity_decline => 0,
+            .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => 0,
             // Doc 44 P0: head traces exit via shared_exit with a null slot
             // address — they are never armed, never fused, never chain members,
             // so a `.head_terminal` row can never reach the silent replay.
@@ -3002,7 +3019,8 @@ pub fn replayLedgerFrom(
                     // selection at the source's anchor; re-selecting the
                     // decliner takes the dispatcher's direct decline path.
                     if (entries[k + 1].kind == .seed_hash_decline or
-                        entries[k + 1].kind == .seed_capacity_decline)
+                        entries[k + 1].kind == .seed_capacity_decline or
+                        entries[k + 1].kind == .seed_mismatch_decline)
                     {
                         if (k + 2 != entries.len)
                             @panic("replayLedger: fused M1 sub-case (d) ramp seed-decline is not the last entry");
@@ -3010,7 +3028,9 @@ pub fn replayLedgerFrom(
                         const reason_matches = (se.kind == .seed_hash_decline and
                             se.reason == .seed_hash_decline) or
                             (se.kind == .seed_capacity_decline and
-                                se.reason == .seed_capacity_decline);
+                                se.reason == .seed_capacity_decline) or
+                            (se.kind == .seed_mismatch_decline and
+                                se.reason == .seed_mismatch_decline);
                         if (!(reason_matches and se.exit == std.math.maxInt(u32) and
                             se.outcome == .normal))
                             @panic("replayLedger: fused M1 sub-case (d) entry violates the seed-decline contract");
@@ -3255,20 +3275,24 @@ pub fn replayLedgerFrom(
             // and if selection re-picks the decliner the dispatcher's
             // direct-entry handlers apply the H1 downgrade (hash) or
             // next-candidate (capacity) there.
-            .seed_hash_decline, .seed_capacity_decline => {
+            .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => {
                 const reason_matches = (e.kind == .seed_hash_decline and
                     e.reason == .seed_hash_decline) or
                     (e.kind == .seed_capacity_decline and
-                        e.reason == .seed_capacity_decline);
+                        e.reason == .seed_capacity_decline) or
+                    (e.kind == .seed_mismatch_decline and
+                        e.reason == .seed_mismatch_decline);
                 if (!(reason_matches and e.exit == std.math.maxInt(u32) and
                     e.outcome == .normal and local == 0))
                     @panic("replayLedger: seed-decline entry violates its static contract");
                 if (!is_last)
                     @panic("replayLedger: seed-decline is terminal but not last");
-                if (e.kind == .seed_hash_decline)
-                    self.seed_hash_declines +|= 1
-                else
-                    self.seed_capacity_declines +|= 1;
+                switch (e.kind) {
+                    .seed_hash_decline => self.seed_hash_declines +|= 1,
+                    .seed_capacity_decline => self.seed_capacity_declines +|= 1,
+                    .seed_mismatch_decline => self.seed_mismatch_declines +|= 1,
+                    else => unreachable,
+                }
                 // Bridged/handoff successor decline: the bridge/handoff row
                 // published the successor's validated anchor into
                 // `resume_pc` and regs are still coherent there (the
@@ -3688,7 +3712,8 @@ pub fn driveBurstCore(
             // (Tier-1a never takes this: its seeding happens at the hop-top
             // `seedForTier1a`, and its hash guards side-exit in-body.)
             if (iresult.exit_reason == .seed_hash_decline or
-                iresult.exit_reason == .seed_capacity_decline)
+                iresult.exit_reason == .seed_capacity_decline or
+                iresult.exit_reason == .seed_mismatch_decline)
             {
                 return .{ .completed = linked_completed, .resume_pc = inner_pc };
             }

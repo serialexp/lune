@@ -956,7 +956,7 @@ fn publishExitAdapter(self: *TraceState, t: *Trace, exit_instr: u32) bool {
     const refused = nativegen.adapter.publish(&self.registry.mcode_arena, &t.code, t.id, ct, exit_instr) catch
         nativegen.adapter.Refused{ .why = .out_of_memory };
     if (refused) |r| {
-        self.exit_adapter_refusals[@intFromEnum(r.why)] +|= 1;
+        self.exit_adapter_refusals[@backingInt(r.why)] +|= 1;
         if (r.ref) |ref| {
             self.dbg("exit-adapter: trace={d} exit={d} refused: {s} (%{d})", .{ t.id, exit_instr, @tagName(r.why), ref });
         } else {
@@ -1290,9 +1290,8 @@ pub fn exitSideChainOutcome(self: *const TraceState, parent: *const Trace, exit_
     const t = self.traceById(term.trace_id) orelse return .misfit;
     const natural = chainEndsEnclosingLoop(parent, exit_instr, t, term.exit_instr);
     self.dbg("exit-side outcome: trace={d} exit={d} terminal t={d} e={d} for_done={} own_test={} -> {s}", .{
-        parent.id,                               exit_instr,                        t.id, term.exit_instr,
-        t.code.isNumericForLoopDoneGuard(term.exit_instr), t.code.isOwnLoopTest(term.exit_instr),
-        if (natural) "natural_stop" else "misfit",
+        parent.id,                                         exit_instr,                            t.id,                                      term.exit_instr,
+        t.code.isNumericForLoopDoneGuard(term.exit_instr), t.code.isOwnLoopTest(term.exit_instr), if (natural) "natural_stop" else "misfit",
     });
     return if (natural) .natural_stop else .misfit;
 }
@@ -2295,7 +2294,7 @@ pub fn rowSilentKind(kind: trace_exec.LedgerKind) ?nativegen.SilentSiteKind {
         .prologue_fail => null,
         // Doc 22 §B.2: seed declines are entry-condition mismatches, not
         // guard failures — there is no exit branch to patch.
-        .seed_hash_decline, .seed_capacity_decline => null,
+        .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => null,
         // Doc 44 P0: a head trace's terminal is a completion through
         // shared_exit (slot_addr = null) — there is no exit branch to patch.
         .head_terminal => null,
@@ -2491,7 +2490,6 @@ pub fn detectPromotableSetMembers(
     return result;
 }
 
-
 pub fn promoteSet(self: *TraceState, edges: []const PromotedEdge, region_key: RegionKey) !void {
     // Physical precedence (bounds, id space, region/exit ownership) is the
     // owner's `checkPromotable` — run it first so its errors keep priority
@@ -2557,7 +2555,7 @@ pub fn promoteResidentSet(self: *TraceState, edges: []const PromotedEdge, rid: R
     if (comptime jitdbg.enabled) {
         if (self.config.debug_log) {
             jitdbg.log("silent-promote: RESIDENT set={d} region={d} len={d}", .{
-                self.registry.native_physical.next_promoted_set_id - 1, @intFromEnum(rid), edges.len,
+                self.registry.native_physical.next_promoted_set_id - 1, @backingInt(rid), edges.len,
             });
         }
     }
@@ -2572,13 +2570,13 @@ fn residentProof(self: *TraceState, edges: []const PromotedEdge, rid: RegionId, 
     const def = self.region_policy.region_defs.getPtr(rid) orelse return error.InvalidPromotionRegion;
     if (!residentAuthorized(def)) {
         self.dbg("silent-resident: rid={d} unauthorized armable={} tombstoned={} topology={t} resident={} eligible={}", .{
-            @intFromEnum(rid), def.armable, def.tombstoned, def.topology, def.resident, recurrenceEligible(def),
+            @backingInt(rid), def.armable, def.tombstoned, def.topology, def.resident, recurrenceEligible(def),
         });
         return error.InvalidPromotionRegion;
     }
     for (edges) |edge| {
         if (!self.edgeMemberOfRegion(edge, rid, true)) {
-            self.dbg("silent-resident: rid={d} edge t={d} ei={d} is not a member", .{ @intFromEnum(rid), edge.parent.id, edge.exit });
+            self.dbg("silent-resident: rid={d} edge t={d} ei={d} is not a member", .{ @backingInt(rid), edge.parent.id, edge.exit });
             return error.InvalidPromotionRegion;
         }
     }
@@ -2611,7 +2609,7 @@ pub fn revalidateResidentSets(self: *TraceState) void {
         const set = phys.promoted_sets.items[i];
         if (!set.isResident()) continue;
         if (residentProof(self, set.edges, set.region_key.region_id, set.metadata)) |_| {} else |err| {
-            self.dbg("silent-resident: revalidation demotes rid={d} ({s})", .{ @intFromEnum(set.region_key.region_id), @errorName(err) });
+            self.dbg("silent-resident: revalidation demotes rid={d} ({s})", .{ @backingInt(set.region_key.region_id), @errorName(err) });
             phys.demoteSetReason(i, .trace_invalidation);
         }
     }
@@ -2638,8 +2636,8 @@ fn promotionSignature(edges: []const PromotedEdge, out: *[PROMOTED_SET_CAP]trace
         .child_id = e.child.id,
         .resume_pc = e.resume_pc,
         .cell = e.cell,
-        .kind = @intFromEnum(e.kind),
-        .arm_kind = @intCast(@intFromEnum(e.arm_kind)),
+        .kind = @backingInt(e.kind),
+        .arm_kind = @intCast(@backingInt(e.arm_kind)),
     };
     return out[0..edges.len];
 }
@@ -2683,11 +2681,11 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
         return;
     };
     const accum = self.region_policy.region_profit.get(key) orelse {
-        self.dbg("silent-consider: no accumulator rid={d}", .{@intFromEnum(key.region_id)});
+        self.dbg("silent-consider: no accumulator rid={d}", .{@backingInt(key.region_id)});
         return;
     };
     if (!accum.frozen) {
-        self.dbg("silent-consider: accumulator not frozen rid={d}", .{@intFromEnum(key.region_id)});
+        self.dbg("silent-consider: accumulator not frozen rid={d}", .{@backingInt(key.region_id)});
         return;
     }
     // Doc 88 §3.1: this episode already promoted its set. The detector
@@ -2695,7 +2693,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
     // says nothing about the region's candidate, which carries the set
     // across the close.
     if (self.registry.native_physical.keyOwnsSet(key)) {
-        self.dbg("silent-consider: episode owns its set rid={d}", .{@intFromEnum(key.region_id)});
+        self.dbg("silent-consider: episode owns its set rid={d}", .{@backingInt(key.region_id)});
         return;
     }
     // Parked-proof reuse (codex C′): a clean `.region_close` parked this
@@ -2725,18 +2723,18 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
         }
         if (self.promoteSet(parked, key)) |_| {
             self.silent_parked_reuses +|= 1;
-            self.dbg("silent-promote: parked reuse rid={d} len={d}", .{ @intFromEnum(key.region_id), parked.len });
+            self.dbg("silent-promote: parked reuse rid={d} len={d}", .{ @backingInt(key.region_id), parked.len });
             if (self.region_policy.region_defs.getPtr(key.region_id)) |d| {
                 d.no_candidate_runs = 0;
                 d.clearPromotionCandidate();
             }
             return;
         } else |_| {
-            self.dbg("silent-promote: parked proof stale rid={d}", .{@intFromEnum(key.region_id)});
+            self.dbg("silent-promote: parked proof stale rid={d}", .{@backingInt(key.region_id)});
         }
     }
     const detected = self.detectPromotableSet(entries, key) orelse {
-        self.dbg("silent-consider: no promotable set rid={d}", .{@intFromEnum(key.region_id)});
+        self.dbg("silent-consider: no promotable set rid={d}", .{@backingInt(key.region_id)});
         // Failed-opportunity settlement (doc 47 Increment B follow-up): a
         // full-cap yielded ledger for an ACTIVE frozen fallback region that
         // yields no promotable candidate means the region was admitted on
@@ -2747,7 +2745,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
             if (d.fallback_owner and !d.dormant and !d.tombstoned) {
                 d.no_candidate_runs +|= 1;
                 if (d.no_candidate_runs >= self.config.region_no_candidate_tombstone) {
-                    self.dbg("region: no-candidate tombstone rid={d}", .{@intFromEnum(key.region_id)});
+                    self.dbg("region: no-candidate tombstone rid={d}", .{@backingInt(key.region_id)});
                     self.invalidateRegion(key.region_id);
                 }
             }
@@ -2776,7 +2774,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
         "-";
     _ = def.observePromotionCandidate(sig, def.episode, epoch);
     self.dbg("silent-observe: rid={d} episode={d} len={d} streak={d} run={d} restart={s}", .{
-        @intFromEnum(key.region_id), def.episode, sig.len, def.promotion_streak, def.promotion_last_run, restart,
+        @backingInt(key.region_id), def.episode, sig.len, def.promotion_streak, def.promotion_last_run, restart,
     });
     const threshold = @max(self.config.promote_after, 1);
     if (def.promotion_last_run < threshold) {
@@ -2785,7 +2783,7 @@ pub fn considerSilentPromotion(self: *TraceState, entries: []const trace_exec.Le
         // resident.
         if (def.promotion_streak >= threshold) {
             self.dbg("silent-consider: spanning streak rid={d} streak={d} in-activation={d}", .{
-                @intFromEnum(key.region_id), def.promotion_streak, def.promotion_last_run,
+                @backingInt(key.region_id), def.promotion_streak, def.promotion_last_run,
             });
             _ = publishSpanningResident(self, detected, key);
         }
@@ -2851,7 +2849,7 @@ fn tryDormantAdmission(self: *TraceState, entries: []const trace_exec.LedgerEntr
         if (self.detectPromotableSet(entries, probe_key)) |edges| {
             self.gpa.free(edges);
             self.silent_rejects = saved_rejects;
-            if (winner == null or @intFromEnum(e.key_ptr.*) < @intFromEnum(winner.?))
+            if (winner == null or @backingInt(e.key_ptr.*) < @backingInt(winner.?))
                 winner = e.key_ptr.*;
         } else {
             self.silent_rejects = saved_rejects;
@@ -2861,7 +2859,7 @@ fn tryDormantAdmission(self: *TraceState, entries: []const trace_exec.LedgerEntr
     const rid = winner orelse return;
     const d = self.region_policy.region_defs.getPtr(rid).?;
     d.dormant = false;
-    self.dbg("region: dormant admission rid={d} failures={d}", .{ @intFromEnum(rid), d.admission_failures });
+    self.dbg("region: dormant admission rid={d} failures={d}", .{ @backingInt(rid), d.admission_failures });
     // The receipt maps are wholesale-built; rebuild so the admitted region
     // enters them. Safe here: the replay walk has returned (this runs from
     // the post-walk drain tail) and admission only ADDS armability — the
@@ -2947,7 +2945,7 @@ fn publishSpanningResident(self: *TraceState, edges: []const PromotedEdge, key: 
             d.clearPromotionCandidate();
         }
         self.pending_region_rebuild = true;
-        self.dbg("silent-consider: resident publication rejected rid={d} ({s})", .{ @intFromEnum(rid), @errorName(err) });
+        self.dbg("silent-consider: resident publication rejected rid={d} ({s})", .{ @backingInt(rid), @errorName(err) });
         return .rejected;
     };
     self.silent_spanning_residents +|= 1;
@@ -2962,7 +2960,7 @@ fn recurrenceSigMatches(d: *const RegionDef, entries: []const trace_exec.LedgerE
     if (d.recurrence_len == 0 or d.recurrence_len != entries.len) return false;
     for (entries, 0..) |row, i| {
         if (d.recurrence_ids[i] != row.id or d.recurrence_exits[i] != row.exit or
-            d.recurrence_kinds[i] != @intFromEnum(row.kind)) return false;
+            d.recurrence_kinds[i] != @backingInt(row.kind)) return false;
     }
     return true;
 }
@@ -2973,7 +2971,7 @@ fn recurrenceSigStore(d: *RegionDef, entries: []const trace_exec.LedgerEntry) vo
     for (entries, 0..) |row, i| {
         d.recurrence_ids[i] = row.id;
         d.recurrence_exits[i] = row.exit;
-        d.recurrence_kinds[i] = @intFromEnum(row.kind);
+        d.recurrence_kinds[i] = @backingInt(row.kind);
     }
 }
 
@@ -3023,7 +3021,7 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
     while (it.next()) |e| {
         if (!recurrenceEligible(e.value_ptr)) continue;
         if (!recurrenceSigMatches(e.value_ptr, entries)) continue;
-        if (matched == null or @intFromEnum(e.key_ptr.*) < @intFromEnum(matched.?))
+        if (matched == null or @backingInt(e.key_ptr.*) < @backingInt(matched.?))
             matched = e.key_ptr.*;
     }
     if (matched) |rid| {
@@ -3035,12 +3033,12 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
         }
         const d = self.region_policy.region_defs.getPtr(rid).?;
         self.dbg("recurrence: qualify rid={d} len={d} streak={d}/{d}", .{
-            @intFromEnum(rid), entries.len, d.recurrence_streak, self.config.recurrence_promote_after,
+            @backingInt(rid), entries.len, d.recurrence_streak, self.config.recurrence_promote_after,
         });
         if (d.recurrence_streak < @max(self.config.recurrence_promote_after, 1)) return;
         // Gates BEFORE any expensive work (doc 52, codex round 2 blocker 3).
         if (d.recurrence_probe_charges >= self.config.recurrence_probe_cap) {
-            self.dbg("recurrence: probe-cap rid={d}", .{@intFromEnum(rid)});
+            self.dbg("recurrence: probe-cap rid={d}", .{@backingInt(rid)});
             return;
         }
         // A region that already owns its resident set does NOTHING
@@ -3050,7 +3048,7 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
         // there is no cap on resident sets, so no other region holds this.
         if (self.registry.native_physical.regionHasResidentSet(rid)) {
             self.silent_rejects.region_owned +|= 1;
-            self.dbg("recurrence: threshold rid={d} held (resident set owned)", .{@intFromEnum(rid)});
+            self.dbg("recurrence: threshold rid={d} held (resident set owned)", .{@backingInt(rid)});
             return;
         }
         // Threshold probe: charged win-or-lose, same rule as owner resolution
@@ -3065,7 +3063,7 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
             // registry cannot produce the candidate (timing-note asymmetry).
             // Reset the streak — the charge above already counted.
             resetRecurrenceStreaks(self);
-            self.dbg("recurrence: threshold rid={d} probe failed", .{@intFromEnum(rid)});
+            self.dbg("recurrence: threshold rid={d} probe failed", .{@backingInt(rid)});
             return;
         };
         defer self.gpa.free(edges);
@@ -3075,7 +3073,7 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
         for (edges) |edge| {
             if (edge.parent.id == term.id and edge.exit == term.exit) {
                 resetRecurrenceStreaks(self);
-                self.dbg("recurrence: threshold rid={d} terminal is a candidate", .{@intFromEnum(rid)});
+                self.dbg("recurrence: threshold rid={d} terminal is a candidate", .{@backingInt(rid)});
                 return;
             }
         }
@@ -3086,7 +3084,7 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
                 else => self.silent_rejects.no_silent_site +|= 1,
             }
             resetRecurrenceStreaks(self);
-            self.dbg("recurrence: threshold rid={d} promotion rejected ({s})", .{ @intFromEnum(rid), @errorName(err) });
+            self.dbg("recurrence: threshold rid={d} promotion rejected ({s})", .{ @backingInt(rid), @errorName(err) });
             return;
         };
         // Success: the probe budget is a per-promotion-lifetime allowance —
@@ -3122,7 +3120,7 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
                 }
             }
             if (terminal_is_candidate) continue;
-            if (winner == null or @intFromEnum(e.key_ptr.*) < @intFromEnum(winner.?))
+            if (winner == null or @backingInt(e.key_ptr.*) < @backingInt(winner.?))
                 winner = e.key_ptr.*;
         } else {
             self.silent_rejects = saved_rejects;
@@ -3142,7 +3140,7 @@ fn tryRecurrencePromotion(self: *TraceState, entries: []const trace_exec.LedgerE
     recurrenceSigStore(d, entries);
     d.recurrence_streak = 1;
     self.dbg("recurrence: owner-resolve rid={d} len={d} charges={d}", .{
-        @intFromEnum(rid), entries.len, d.recurrence_probe_charges,
+        @backingInt(rid), entries.len, d.recurrence_probe_charges,
     });
 }
 
@@ -3523,7 +3521,7 @@ pub fn noteMembershipGrowth(self: *TraceState, parent: *Trace, slot_index: u32, 
             }
         }
         if (covered) continue;
-        self.dbg("membership growth: drops parked proof region={d}", .{@intFromEnum(p.region_id)});
+        self.dbg("membership growth: drops parked proof region={d}", .{@backingInt(p.region_id)});
         self.registry.native_physical.dropParkedProof(p.region_id);
     }
 }
@@ -3858,7 +3856,7 @@ pub fn disarmRegionLinks(self: *TraceState, id: RegionId, gated: ?AnchorKey) voi
         link.condemned = true;
         marked += 1;
     }
-    self.dbg("disarmRegionLinks: rid={d} resetting {d} of {d} armed links", .{ @intFromEnum(id), marked, phys.armed_links.items.len });
+    self.dbg("disarmRegionLinks: rid={d} resetting {d} of {d} armed links", .{ @backingInt(id), marked, phys.armed_links.items.len });
     if (marked != 0) phys.disarmCondemned(&self.registry.mcode_arena);
 }
 
@@ -3904,7 +3902,7 @@ pub fn disarmStaleRegionBridgeLinks(self: *TraceState, live_armable: []const Reg
             for (live_armable) |lid| {
                 if (lid == rid) break :blk true;
             }
-            self.dbg("bridge-disarm: stale region id={d} parent={d} ei={d}", .{ @intFromEnum(rid), link.parent.id, link.slot_index });
+            self.dbg("bridge-disarm: stale region id={d} parent={d} ei={d}", .{ @backingInt(rid), link.parent.id, link.slot_index });
             break :blk false;
         };
         if (!keep) self.disarmLinkAt(i);

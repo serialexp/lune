@@ -493,17 +493,20 @@ test "doc 89 §6.4 step 3: a carried slot dead at the exit is not restored, so i
         \\  s = s + x % 7
         \\end
         \\print(s)
-    , "6005\n", .{ .committed_exits = true, .inspect = struct {
-        fn f(vm: *Vm, mode: TraceMode) !void {
-            try expectNativeRestored(vm, mode);
-            if (!executes(mode)) return;
-            const t = try loopTrace(vm);
-            try testing.expectEqual(DeoptMode.committed, t.deopt_mode);
-            try testing.expectEqual(@as(?bool, true), try inPlace(t, 0)); // s
-            try testing.expectEqual(@as(?bool, true), try inPlace(t, 1)); // x
-            try testing.expectEqual(@as(?bool, true), try inPlace(t, 2)); // the index
-        }
-    }.f });
+    , "6005\n", .{
+        .committed_exits = true,
+        .inspect = struct {
+            fn f(vm: *Vm, mode: TraceMode) !void {
+                try expectNativeRestored(vm, mode);
+                if (!executes(mode)) return;
+                const t = try loopTrace(vm);
+                try testing.expectEqual(DeoptMode.committed, t.deopt_mode);
+                try testing.expectEqual(@as(?bool, true), try inPlace(t, 0)); // s
+                try testing.expectEqual(@as(?bool, true), try inPlace(t, 1)); // x
+                try testing.expectEqual(@as(?bool, true), try inPlace(t, 2)); // the index
+            }
+        }.f,
+    });
 }
 
 test "doc 89 §6.13: a committed page's exit adapter is armed and fuses into its child" {
@@ -929,7 +932,7 @@ test "doc 89 §6.10: a committed trace round-trips its mode, every resume pc and
             for (cache, file.traces) |t, d| {
                 const c = &t.code;
                 try testing.expectEqual(t.id, d.id);
-                try testing.expectEqual(@intFromEnum(c.deopt_mode), d.deopt_mode);
+                try testing.expectEqual(@backingInt(c.deopt_mode), d.deopt_mode);
                 for (c.instrs, d.instrs) |o, w| try testing.expectEqual(o.snap, w.snap);
                 try testing.expectEqualSlices(trace_ir.SnapIdx, c.exit_snap_by_ord, d.exit_snap_by_ord);
                 try testing.expectEqual(c.exit_snapshots.len, d.exit_snapshots.len);
@@ -1123,7 +1126,6 @@ test "doc 89 §6.15: an own-record exit restores carried aliases alike on both p
         \\print(s, a, b)
     , "926960\t45150\t45150\n", .{ .committed_exits = true, .inspect = expectOwnRecordBothPaths });
 }
-
 
 /// Doc 89 §6.15 item 5 (review round 10): the consumers of a `.committed`
 /// firing. Each classifies the firing once (`committedRoutes`), before its
@@ -1489,7 +1491,7 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
 
     // A live activation of a region that owns the exit (`ForwardTwin`'s
     // setup, `trace_gate_test.zig`, on the real trace).
-    const rid: trace_mod.RegionId = @enumFromInt(4000);
+    const rid: trace_mod.RegionId = @fromBackingInt(@intCast(4000));
     const key: trace_mod.RegionKey = .{ .region_id = rid, .activation = 3 };
     try ts.region_policy.region_defs.put(gpa, rid, .{
         .members = try gpa.dupe(trace_mod.StructuralEdgeId, &.{}),
@@ -2193,7 +2195,7 @@ const RefusalCollections = struct {
         if (exact and dropped > 0) masked_at_p += 1;
         // A slot the exit's record writes holds a heap value and is kept.
         for (a.slots[0..a.n]) |s| {
-            if (vm.tags[base + s] != @intFromEnum(@import("value.zig").Tag.heap_ref)) continue;
+            if (vm.tags[base + s] != @backingInt(@import("value.zig").Tag.heap_ref)) continue;
             const bit = base + s;
             if ((vm.gc_keep[bit / 64] >> @intCast(bit % 64)) & 1 == 0) continue;
             heap_at_p += 1;
@@ -2251,7 +2253,6 @@ test "doc 89 §6.15 failure path: a collection at P right after a bound child's 
         \\print(s, c, a[1], b[1])
     , "20247750\t0\t1\t2\n", .{ .committed_exits = true, .setup = RefusalCollections.setup, .inspect = RefusalCollections.inspect });
 }
-
 
 /// The armed exit-side link whose parent is a committed trace and whose
 /// exit attaches from its own record, or null.
@@ -3525,7 +3526,7 @@ fn installRetire(vm: *Vm) !void {
         fn call(ctx: *anyopaque, args: []const Value) anyerror!Value {
             const v: *Vm = @ptrCast(@alignCast(ctx));
             const ts = &v.trace;
-            const what: RetireWhat = @enumFromInt(@as(u8, @intCast(args[0].asInt())));
+            const what: RetireWhat = @fromBackingInt(@intCast(@as(u8, @intCast(args[0].asInt()))));
             const b = boundExitSide(ts) orelse return Value.nil();
             var buf: [8]*trace_mod.Trace = undefined;
             const at: ServerAt = switch (what) {
@@ -4272,14 +4273,20 @@ fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
     const p = parent.code.exitResumePc(ei).?;
     try testing.expectEqual(p, child.code.anchor.pc);
     const Entry = trace_exec.LedgerEntry;
-    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline }) |kind| {
-        const reason: trace_exec.ExitReason = if (kind == .seed_hash_decline) .seed_hash_decline else .seed_capacity_decline;
+    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline }) |kind| {
+        const reason: trace_exec.ExitReason = switch (kind) {
+            .seed_hash_decline => .seed_hash_decline,
+            .seed_capacity_decline => .seed_capacity_decline,
+            .seed_mismatch_decline => .seed_mismatch_decline,
+            else => unreachable,
+        };
         const rows = [_]Entry{
             .{ .cum = 3, .id = parent.id, .exit = ei, .reason = .exit_side, .kind = .exit_side, .outcome = .normal },
             .{ .cum = 3, .id = child.id, .exit = std.math.maxInt(u32), .reason = reason, .kind = kind, .outcome = .normal },
         };
         const hash0 = ts.seed_hash_declines;
         const cap0 = ts.seed_capacity_declines;
+        const mis0 = ts.seed_mismatch_declines;
         const refusals0 = child.consec_refusals;
         var lc: usize = 0;
         var rpc: u32 = 999;
@@ -4293,6 +4300,7 @@ fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
         try testing.expect(r.exitSide() == null);
         try testing.expectEqual(hash0 + @intFromBool(kind == .seed_hash_decline), ts.seed_hash_declines);
         try testing.expectEqual(cap0 + @intFromBool(kind == .seed_capacity_decline), ts.seed_capacity_declines);
+        try testing.expectEqual(mis0 + @intFromBool(kind == .seed_mismatch_decline), ts.seed_mismatch_declines);
         try testing.expectEqual(refusals0, child.consec_refusals);
         try testing.expect(ts.pending_exit_side_disarm == null);
         try testing.expect(ts.hasArmedExitSide(parent, ei, child));
@@ -4457,13 +4465,19 @@ fn expectFramedSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
     const p = l.parent.code.exitServePc(l.slot_index).?;
     try testing.expectEqual(p, l.child.code.anchor.pc);
     const Entry = trace_exec.LedgerEntry;
-    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline }) |kind| {
-        const reason: trace_exec.ExitReason = if (kind == .seed_hash_decline) .seed_hash_decline else .seed_capacity_decline;
+    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline }) |kind| {
+        const reason: trace_exec.ExitReason = switch (kind) {
+            .seed_hash_decline => .seed_hash_decline,
+            .seed_capacity_decline => .seed_capacity_decline,
+            .seed_mismatch_decline => .seed_mismatch_decline,
+            else => unreachable,
+        };
         const rows = [_]Entry{
             .{ .cum = 3, .id = l.parent.id, .exit = l.slot_index, .reason = .exit_side, .kind = .exit_side, .outcome = .normal },
             .{ .cum = 3, .id = l.child.id, .exit = std.math.maxInt(u32), .reason = reason, .kind = kind, .outcome = .normal },
         };
         const cap0 = ts.seed_capacity_declines;
+        const mis0 = ts.seed_mismatch_declines;
         var lc: usize = 0;
         var rpc: u32 = 999;
         var hops: usize = 0;
@@ -4474,6 +4488,7 @@ fn expectFramedSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
         try testing.expectEqual(p, r.resume_pc.?);
         try testing.expectEqual(@as(usize, 3), r.completed);
         try testing.expectEqual(cap0 + @intFromBool(kind == .seed_capacity_decline), ts.seed_capacity_declines);
+        try testing.expectEqual(mis0 + @intFromBool(kind == .seed_mismatch_decline), ts.seed_mismatch_declines);
         try testing.expect(ts.pending_exit_side_disarm == null);
         try testing.expect(ts.hasArmedExitSide(l.parent, l.slot_index, l.child));
     }
@@ -4961,7 +4976,7 @@ test "doc 89 §6.16: a committed one-shot trace round-trips through the trace fi
             for (cache, file.traces) |t, d| {
                 const c = &t.code;
                 try testing.expectEqual(t.id, d.id);
-                try testing.expectEqual(@intFromEnum(DeoptMode.committed), d.deopt_mode);
+                try testing.expectEqual(@backingInt(DeoptMode.committed), d.deopt_mode);
                 for (c.instrs, d.instrs) |o, w| try testing.expectEqual(o.snap, w.snap);
                 try testing.expectEqualSlices(trace_ir.SnapIdx, c.exit_snap_by_ord, d.exit_snap_by_ord);
                 try testing.expectEqual(c.exit_snapshots.len, d.exit_snapshots.len);

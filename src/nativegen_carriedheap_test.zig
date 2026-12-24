@@ -271,9 +271,9 @@ test "nativegen(doc22 A): hstore through a carried-heap root writes the CURRENT 
     try testing.expectEqual(iresult.completed, nresult.completed);
     // Scalar regs bit-equal; heap regs point at the CORRESPONDING object of each
     // universe (same tag, and bi resolves to the same element index).
-    try testing.expectEqual(@intFromEnum(iregs[1].tag), @intFromEnum(nregs[1].tag));
+    try testing.expectEqual(@backingInt(iregs[1].tag), @backingInt(nregs[1].tag));
     try testing.expectEqual(iregs[1].payload.bits, nregs[1].payload.bits);
-    try testing.expectEqual(@intFromEnum(iregs[2].tag), @intFromEnum(nregs[2].tag));
+    try testing.expectEqual(@backingInt(iregs[2].tag), @backingInt(nregs[2].tag));
     var idx_a: ?usize = null;
     var idx_b: ?usize = null;
     for (elems_a, 0..) |e, i| {
@@ -289,7 +289,7 @@ test "nativegen(doc22 A): hstore through a carried-heap root writes the CURRENT 
     for (elems_a, elems_b) |ea, eb| {
         const va = ea.get(key_val);
         const vb = eb.get(key_val);
-        try testing.expectEqual(@intFromEnum(va.tag), @intFromEnum(vb.tag));
+        try testing.expectEqual(@backingInt(va.tag), @backingInt(vb.tag));
         try testing.expectEqual(va.payload.bits, vb.payload.bits);
     }
 }
@@ -455,7 +455,7 @@ test "nativegen(doc63 §5.10.7): array reads through a carried-heap root match t
 
     var consts = [_]Value{ Value.int(2), Value.int(1) };
     var full: [CARRIED_ARRAY_LEN]I = undefined;
-    carriedArrayIr(&full, @intFromEnum(lane));
+    carriedArrayIr(&full, @backingInt(lane));
     var es = [_]u16{};
     const tr = Trace{ .anchor = undefined, .instrs = &full, .consts = &consts, .entry_slots = &es, .entry_guards = &.{} };
 
@@ -507,7 +507,7 @@ test "nativegen(doc22 A): a grid op rooted at a carried-heap slot bails (fail-cl
     // A grid root's lane/elem/stride checks exist only in the prologue, so a
     // per-iteration table has no sound grid form. `bi` is carried-heap (its
     // φ writes back a VALUE_LANE element) and read as a grid.
-    const gi: i32 = @intFromEnum(arr.Lane.i64);
+    const gi: i32 = @backingInt(arr.Lane.i64);
     var consts = [_]Value{Value.int(1)};
     var full = [_]I{
         .{ .op = .slot_load, .aux = 0 }, // 0: container
@@ -684,7 +684,7 @@ fn envSeedFn(ctx: *const trace.NativeSeedCtx, t: *const Trace, plan_bits: u64) c
     seed_env.calls += 1;
     seed_env.last_plan_bits = plan_bits;
     if (seed_env.ret == trace.NativeSeedCtx.SEED_OK) {
-        seed_env.tags.?[seed_env.slot] = @intFromEnum(value.Tag.int);
+        seed_env.tags.?[seed_env.slot] = @backingInt(value.Tag.int);
         seed_env.pays.?[seed_env.slot] = seed_env.cell_bits;
     }
     return seed_env.ret;
@@ -757,7 +757,7 @@ test "nativegen(doc22 B-ii): SEED_OK — prologue calls seed_fn once with the pl
     const pays = try gpa.alloc(u64, regs_init.len);
     defer gpa.free(pays);
     for (regs_init, 0..) |v, i| {
-        tags[i] = @intFromEnum(v.tag);
+        tags[i] = @backingInt(v.tag);
         pays[i] = v.payload.bits;
     }
     const cell = kt.fieldPtr(Value.int(99)).?;
@@ -770,7 +770,7 @@ test "nativegen(doc22 B-ii): SEED_OK — prologue calls seed_fn once with the pl
     // Slots 0..3 must match the oracle bit-for-bit. Slot 4 is the seeded scratch:
     // native holds the raw cell pointer, the oracle its untouched initial — excluded.
     for (0..4) |i| {
-        try testing.expectEqual(@intFromEnum(iregs[i].tag), tags[i]);
+        try testing.expectEqual(@backingInt(iregs[i].tag), tags[i]);
         try testing.expectEqual(iregs[i].payload.bits, pays[i]);
     }
 }
@@ -800,7 +800,7 @@ test "nativegen(doc22 B-ii): SEED_HASH_DECLINE — terminal before the body, reg
     const pays = try gpa.alloc(u64, regs_init.len);
     defer gpa.free(pays);
     for (regs_init, 0..) |v, i| {
-        tags[i] = @intFromEnum(v.tag);
+        tags[i] = @backingInt(v.tag);
         pays[i] = v.payload.bits;
     }
     seed_env = .{ .ret = trace.NativeSeedCtx.SEED_HASH_DECLINE };
@@ -816,7 +816,7 @@ test "nativegen(doc22 B-ii): SEED_HASH_DECLINE — terminal before the body, reg
     try testing.expectEqual(@as(usize, 0), ledger[0].cum);
     // The body never ran: every lane bit is exactly the entry state.
     for (regs_init, 0..) |v, i| {
-        try testing.expectEqual(@intFromEnum(v.tag), tags[i]);
+        try testing.expectEqual(@backingInt(v.tag), tags[i]);
         try testing.expectEqual(v.payload.bits, pays[i]);
     }
 }
@@ -848,7 +848,7 @@ test "nativegen(doc22 B-ii): SEED_CAPACITY_DECLINE — and any out-of-grammar re
 
     // (a) the declared capacity decline.
     for (regs_init, 0..) |v, i| {
-        tags[i] = @intFromEnum(v.tag);
+        tags[i] = @backingInt(v.tag);
         pays[i] = v.payload.bits;
     }
     seed_env = .{ .ret = trace.NativeSeedCtx.SEED_CAPACITY_DECLINE };
@@ -860,11 +860,20 @@ test "nativegen(doc22 B-ii): SEED_CAPACITY_DECLINE — and any out-of-grammar re
     try testing.expectEqual(@as(u32, 1), r.ledger_len);
     try testing.expectEqual(trace_exec.LedgerKind.seed_capacity_decline, ledger[0].kind);
     for (regs_init, 0..) |v, i| {
-        try testing.expectEqual(@intFromEnum(v.tag), tags[i]);
+        try testing.expectEqual(@backingInt(v.tag), tags[i]);
         try testing.expectEqual(v.payload.bits, pays[i]);
     }
 
-    // (b) fail-closed: a return outside {OK, HASH, CAPACITY} routes to the
+    // (a2) the declared mismatch decline.
+    seed_env = .{ .ret = trace.NativeSeedCtx.SEED_MISMATCH_DECLINE };
+    const rm = ct.runCapturingLedger(RegWindow.of(tags, pays), &ledger, .{});
+    try testing.expectEqual(@as(usize, 0), rm.completed);
+    try testing.expectEqual(trace_exec.ExitReason.seed_mismatch_decline, rm.exit_reason);
+    try testing.expectEqual(std.math.maxInt(u32), rm.exit_instr);
+    try testing.expectEqual(@as(u32, 1), rm.ledger_len);
+    try testing.expectEqual(trace_exec.LedgerKind.seed_mismatch_decline, ledger[0].kind);
+
+    // (b) fail-closed: a return outside {OK, HASH, CAPACITY, MISMATCH} routes to the
     // capacity exit (whose consumer — next-candidate — is sound for garbage).
     seed_env = .{ .ret = 77 };
     const rg = ct.runCapturingLedger(RegWindow.of(tags, pays), &ledger, .{});
@@ -910,7 +919,7 @@ test "nativegen(doc 89 §6.15 part 1b): a proven entry skips only the skippable 
         fn reset(t: *[n]u8, p: *[n]u64, ktab: *table.Table, i: Value) void {
             const init = [n]Value{ Value.heap(&ktab.header), i, Value.int(4), Value.int(0), Value.int(0) };
             for (init, 0..) |v, k| {
-                t[k] = @intFromEnum(v.tag);
+                t[k] = @backingInt(v.tag);
                 p[k] = v.payload.bits;
             }
         }
@@ -934,7 +943,7 @@ test "nativegen(doc 89 §6.15 part 1b): a proven entry skips only the skippable 
     // the seed (the deliberate refusal priority: no seed call, even when
     // the seed would decline too); the proven entry skipped that check,
     // so it seeds and reaches the body, whose loop guard exits.
-    for ([_]u64{ trace.NativeSeedCtx.SEED_OK, trace.NativeSeedCtx.SEED_HASH_DECLINE, trace.NativeSeedCtx.SEED_CAPACITY_DECLINE }) |ret| {
+    for ([_]u64{ trace.NativeSeedCtx.SEED_OK, trace.NativeSeedCtx.SEED_HASH_DECLINE, trace.NativeSeedCtx.SEED_CAPACITY_DECLINE, trace.NativeSeedCtx.SEED_MISMATCH_DECLINE }) |ret| {
         Leg.reset(&tags, &pays, kt, Value.float(1.5));
         seed_env = .{ .tags = &tags, .pays = &pays, .slot = 4, .cell_bits = @intFromPtr(cell), .ret = ret };
         const r = ct.run(RegWindow.of(&tags, &pays));
@@ -949,7 +958,7 @@ test "nativegen(doc 89 §6.15 part 1b): a proven entry skips only the skippable 
     try testing.expectEqual(@as(usize, 0), skipped.completed);
 
     // The seed's declines still end a proven entry, before the body.
-    inline for (.{ .{ trace.NativeSeedCtx.SEED_HASH_DECLINE, trace_exec.ExitReason.seed_hash_decline }, .{ trace.NativeSeedCtx.SEED_CAPACITY_DECLINE, trace_exec.ExitReason.seed_capacity_decline } }) |c| {
+    inline for (.{ .{ trace.NativeSeedCtx.SEED_HASH_DECLINE, trace_exec.ExitReason.seed_hash_decline }, .{ trace.NativeSeedCtx.SEED_CAPACITY_DECLINE, trace_exec.ExitReason.seed_capacity_decline }, .{ trace.NativeSeedCtx.SEED_MISMATCH_DECLINE, trace_exec.ExitReason.seed_mismatch_decline } }) |c| {
         Leg.reset(&tags, &pays, kt, Value.int(0));
         seed_env = .{ .ret = c[0] };
         const r = ct.runFromStub(RegWindow.of(&tags, &pays), proven);
@@ -1012,7 +1021,7 @@ test "nativegen(doc22 B-v §B.6): redundant-seed deactivation — a STALE hash s
     const pays_a = try gpa.alloc(u64, regs_a.len);
     defer gpa.free(pays_a);
     for (regs_a, 0..) |v, i| {
-        tags_a[i] = @intFromEnum(v.tag);
+        tags_a[i] = @backingInt(v.tag);
         pays_a[i] = v.payload.bits;
     }
     seed_env = .{};
@@ -1020,11 +1029,11 @@ test "nativegen(doc22 B-v §B.6): redundant-seed deactivation — a STALE hash s
     try testing.expectEqual(@as(usize, 0), seed_env.calls); // no prologue emitted
     try testing.expectEqual(iresult_a.completed, nresult_a.completed);
     for (0..4) |i| {
-        try testing.expectEqual(@intFromEnum(iregs_a[i].tag), tags_a[i]);
+        try testing.expectEqual(@backingInt(iregs_a[i].tag), tags_a[i]);
         try testing.expectEqual(iregs_a[i].payload.bits, pays_a[i]);
     }
     // The inactive seed's slot: bit-for-bit the entry value — never written.
-    try testing.expectEqual(@intFromEnum(regs_a[4].tag), tags_a[4]);
+    try testing.expectEqual(@backingInt(regs_a[4].tag), tags_a[4]);
     try testing.expectEqual(regs_a[4].payload.bits, pays_a[4]);
 
     // (b) Stale seed + an active upvalue seed → a PARTIAL plan: the prologue
@@ -1046,7 +1055,7 @@ test "nativegen(doc22 B-v §B.6): redundant-seed deactivation — a STALE hash s
     const pays_b = try gpa.alloc(u64, regs_b.len);
     defer gpa.free(pays_b);
     for (regs_b, 0..) |v, i| {
-        tags_b[i] = @intFromEnum(v.tag);
+        tags_b[i] = @backingInt(v.tag);
         pays_b[i] = v.payload.bits;
     }
     seed_env = .{ .tags = tags_b.ptr, .pays = pays_b.ptr, .slot = 5, .cell_bits = 1234 };
@@ -1055,14 +1064,14 @@ test "nativegen(doc22 B-v §B.6): redundant-seed deactivation — a STALE hash s
     try testing.expectEqual(ct_b.seed_plan.bits, seed_env.last_plan_bits); // bit 0 excluded
     try testing.expectEqual(iresult_a.completed, nresult_b.completed);
     for (0..4) |i| {
-        try testing.expectEqual(@intFromEnum(iregs_a[i].tag), tags_b[i]);
+        try testing.expectEqual(@backingInt(iregs_a[i].tag), tags_b[i]);
         try testing.expectEqual(iregs_a[i].payload.bits, pays_b[i]);
     }
     // Inactive stale-seed slot 4: entry bits. Active upvalue slot 5: the
     // twin's write landed (proves the callout serviced the partial plan).
-    try testing.expectEqual(@intFromEnum(regs_b[4].tag), tags_b[4]);
+    try testing.expectEqual(@backingInt(regs_b[4].tag), tags_b[4]);
     try testing.expectEqual(regs_b[4].payload.bits, pays_b[4]);
-    try testing.expectEqual(@intFromEnum(value.Tag.int), tags_b[5]);
+    try testing.expectEqual(@backingInt(value.Tag.int), tags_b[5]);
     try testing.expectEqual(@as(u64, 1234), pays_b[5]);
 }
 
