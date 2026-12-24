@@ -12898,3 +12898,185 @@ test "open upvalue decline: alternating closed, open, and foreign closures bound
     };
     try util.expectProgramTuned(src, ref_sink.buffered(), .{ .inspect = &S.inspect });
 }
+
+test "AbiEvict: linked_loop_done sunk stores keep ABI shadow when exit snapshots are absent" {
+    // 1. Minimal SnapshotLimit shape (general-22426-min): refused=no_snapshot
+    // still compiles a native linked_loop_done stub whose sunk hstore writes
+    // into an ABI-evicted address register; missing exit_read clobbers ExitResult
+    // and double-counts `cnt` on tier-0 replay.
+    const min_src =
+        \\local rec = { x = 1, y = 2.5, n = 0, c = 0 }
+        \\local cnt = 0
+        \\local f0m = {}
+        \\f0m.__index = function(o, i)
+        \\  local a = o.v
+        \\  return a * 2
+        \\end
+        \\f0m.__lt = function(o, y)
+        \\  rec.c = rec.c + 1
+        \\  local i = rec.n
+        \\  return i < 75
+        \\end
+        \\f0m.__close = function(o)
+        \\end
+        \\local f0, f0b = setmetatable({ v = 3 }, f0m), setmetatable({ v = 1.5 }, f0m)
+        \\local f0d = { f0 }
+        \\do
+        \\  local s = 0
+        \\  for r = 1, 200 do
+        \\    for i = 1, 10 do s = s + f0d[1][i] % 1000 end
+        \\    for i = 1, 10 do
+        \\      if i < 1500 then
+        \\        if i < 150 then end
+        \\        for j = 1, 2 do
+        \\          do local c <close> = f0 local d <close> = f0b end
+        \\          if f0 < f0b then cnt = cnt + 1 end
+        \\        end
+        \\      end
+        \\    end
+        \\  end
+        \\end
+        \\print(rec.x, rec.y, rec.c, cnt)
+    ;
+    const S = struct {
+        var max_records: u32 = 0;
+        var max_slots: u32 = 0;
+        fn setupRecords(vm: *Vm) anyerror!void {
+            vm.trace.config.snapshot_budget.max_records = max_records;
+        }
+        fn setupBoth(vm: *Vm) anyerror!void {
+            vm.trace.config.snapshot_budget.max_records = max_records;
+            vm.trace.config.snapshot_budget.max_slots = max_slots;
+        }
+    };
+    for (1..13) |cap| {
+        S.max_records = @intCast(cap);
+        try util.expectProgramTuned(min_src, "1\t2.5\t4000\t4000\n", .{ .setup = &S.setupRecords });
+    }
+
+    // 2. Live sunk hstore values evicted to ABI regs + `mod` evicting rdx:
+    // without shadowing, emitAbiRestore clobbers rdx/rdi/rsi before emitLinkedLoopDoneSnapshot,
+    // writing garbage (pointers/NativeResult fields) into table cells.
+    const multi_hstore_src =
+        \\local rec = { c = 0, n = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0, f11 = 0, f12 = 0 }
+        \\local function run(rec)
+        \\  local cnt = 0
+        \\  for r = 1, 200 do
+        \\    if r < 1000 then
+        \\      for j = 1, 3 do
+        \\        if j < 100 then end
+        \\        local rem = (rec.n + j) % 3
+        \\        if rem < 10 and rec.n < 75 then cnt = cnt + 1 end
+        \\        local c0 = rec.c + 1 + (rem - rem)
+        \\        local v1 = c0 + 1
+        \\        local v2 = c0 + 2
+        \\        local v3 = c0 + 3
+        \\        local v4 = c0 + 4
+        \\        local v5 = c0 + 5
+        \\        local v6 = c0 + 6
+        \\        local v7 = c0 + 7
+        \\        local v8 = c0 + 8
+        \\        local v9 = c0 + 9
+        \\        local v10 = c0 + 10
+        \\        local v11 = c0 + 11
+        \\        local v12 = c0 + 12
+        \\        rec.c = v1
+        \\        rec.f1 = v1
+        \\        rec.f2 = v2
+        \\        rec.f3 = v3
+        \\        rec.f4 = v4
+        \\        rec.f5 = v5
+        \\        rec.f6 = v6
+        \\        rec.f7 = v7
+        \\        rec.f8 = v8
+        \\        rec.f9 = v9
+        \\        rec.f10 = v10
+        \\        rec.f11 = v11
+        \\        rec.f12 = v12
+        \\      end
+        \\    end
+        \\  end
+        \\  return rec.c, rec.f1, rec.f2, rec.f3, rec.f4, rec.f5, rec.f6, rec.f7, rec.f8, rec.f9, rec.f10, rec.f11, rec.f12, cnt
+        \\end
+        \\print(run(rec))
+    ;
+    const expected_multi = "1200\t1200\t1201\t1202\t1203\t1204\t1205\t1206\t1207\t1208\t1209\t1210\t1211\t600\n";
+    S.max_slots = 32;
+    for (1..9) |cap| {
+        S.max_records = @intCast(cap);
+        try util.expectProgramTuned(multi_hstore_src, expected_multi, .{ .setup = &S.setupBoth });
+    }
+
+    // 3. Default snapshot limits (max_records=2000, max_slots=65536): enough
+    // hoisted guards before the `for j = 1, 3` exhaust the default slot budget
+    // so only hoisted snapshots emit (`exit_snapshots` compacts to empty).
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(
+        \\local rec = { c = 0, n = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0, f11 = 0, f12 = 0 }
+        \\local cfg = setmetatable({}, { __add = function(t, n) return 10 end })
+        \\local function run(cfg, rec)
+        \\  local cnt = 0
+        \\  for r = 1, 200 do
+        \\    if r < 1000 then
+        \\      for j = 1, 3 do
+        \\        local x0 = cfg + 1
+        \\
+    );
+    for (1..226) |k| {
+        try w.print("        local x{d} = x{d} + 1\n", .{ k, k - 1 });
+    }
+    try w.writeAll("        local y = x0\n");
+    for (0..290) |_| {
+        try w.writeAll("        y = y + 1\n");
+    }
+    try w.writeAll("        if j < 0 then\n          cnt = cnt + y\n");
+    for (0..226) |k| {
+        if (k % 30 == 0) try w.writeAll("          cnt = cnt");
+        try w.print(" + x{d}", .{k});
+        if (k % 30 == 29 or k == 225) try w.writeAll("\n");
+    }
+    try w.writeAll(
+        \\        end
+        \\        local rem = (rec.n + j) % 3
+        \\        if rem < 10 and rec.n < 75 then cnt = cnt + 1 end
+        \\        local c0 = rec.c + 1 + (rem - rem)
+        \\        local v1 = c0 + 1
+        \\        local v2 = c0 + 2
+        \\        local v3 = c0 + 3
+        \\        local v4 = c0 + 4
+        \\        local v5 = c0 + 5
+        \\        local v6 = c0 + 6
+        \\        local v7 = c0 + 7
+        \\        local v8 = c0 + 8
+        \\        local v9 = c0 + 9
+        \\        local v10 = c0 + 10
+        \\        local v11 = c0 + 11
+        \\        local v12 = c0 + 12
+        \\        rec.c = v1
+        \\        rec.f1 = v1
+        \\        rec.f2 = v2
+        \\        rec.f3 = v3
+        \\        rec.f4 = v4
+        \\        rec.f5 = v5
+        \\        rec.f6 = v6
+        \\        rec.f7 = v7
+        \\        rec.f8 = v8
+        \\        rec.f9 = v9
+        \\        rec.f10 = v10
+        \\        rec.f11 = v11
+        \\        rec.f12 = v12
+        \\      end
+        \\    end
+        \\  end
+        \\  return rec.c, rec.f1, rec.f2, rec.f3, rec.f4, rec.f5, rec.f6, rec.f7, rec.f8, rec.f9, rec.f10, rec.f11, rec.f12, cnt
+        \\end
+        \\print(run(cfg, rec))
+        \\
+    );
+    try w.writeByte(0);
+    const written = aw.written();
+    const default_src: [:0]const u8 = written[0 .. written.len - 1 :0];
+    try util.expectProgramTuned(default_src, expected_multi, .{});
+}

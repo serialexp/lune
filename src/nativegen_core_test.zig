@@ -544,3 +544,128 @@ test "Closure.upvalues' length sits where the inline seed prologue reads it" {
     const at: *const usize = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(&cl)) + @as(usize, @intCast(layout.CLOSURE_UPVALUES_LEN_OFF))));
     try std.testing.expectEqual(@as(usize, 3), at.*);
 }
+
+test "nativegen_alloc: AbiEvict shadows sunk stores under snapshotless linked_loop_done" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    const string = @import("string.zig");
+    const tbl = try table.Table.create(gpa);
+    defer tbl.destroy(gpa);
+    const key = try string.String.create(gpa, "k");
+    defer key.destroy(gpa);
+    const key_val = Value.heap(&key.header);
+    try tbl.set(gpa, key_val, Value.int(0));
+    const sm = tbl.hashSlotOf(key_val).?;
+
+    var live = [_]u64{ 0, 0, 0 };
+    var code = [_]bytecode.Instr{
+        bytecode.Instr.op0(.ret),
+        bytecode.Instr.opAx(.for_loop, 1, -2),
+        bytecode.Instr.op0(.ret),
+    };
+    const proto = bytecode.Proto{
+        .code = &code,
+        .name = "abi_evict_lld",
+        .num_registers = 6,
+        .reg_live = .{ .words = 1, .bits = &live },
+        .maskable = true,
+    };
+
+    var consts_arr = [_]Value{ Value.int(10), key_val };
+    const n_vals: usize = 8;
+
+    // Layout: slot_loads + guards, href + guard_hash, mod (enables divides / rdx eviction),
+    // then 8 distinct live `add` values (with no intervening callout/div) overflowing the
+    // 9 GP alloc regs into ABI regs {.rdx, .rdi, .rsi}, then lt + guard_true (aux=2),
+    // then 8 sunk hstores (writing the ABI-evicted value last), phi + loop.
+    // Zero exit_snapshots simulates SnapshotLimit compaction.
+    var instrs: std.ArrayList(I) = .empty;
+    defer instrs.deinit(gpa);
+
+    try instrs.appendSlice(gpa, &.{
+        .{ .op = .slot_load, .aux = 0 }, // 0: table
+        .{ .op = .guard_table, .a = 0 }, // 1
+        .{ .op = .slot_load, .aux = 1 }, // 2: i
+        .{ .op = .guard_int, .a = 2 }, // 3
+        .{ .op = .slot_load, .aux = 2 }, // 4: limit
+        .{ .op = .guard_int, .a = 4 }, // 5
+        .{ .op = .slot_load, .aux = 3 }, // 6: divisor
+        .{ .op = .guard_int, .a = 6 }, // 7
+        .{ .op = .konst, .aux = 0 }, // 8: 10
+        .{ .op = .konst, .aux = 1 }, // 9: key 42
+        .{ .op = .mod, .a = 2, .b = 6, .ty = .int }, // 10: evicts .rdx via divides
+    });
+    const href_ref: u16 = @intCast(instrs.items.len);
+    try instrs.append(gpa, .{ .op = .href, .a = 0, .b = 9, .aux = @import("trace_ir.zig").HrefAux.encode(sm.slot, sm.mask).? });
+    try instrs.append(gpa, .{ .op = .guard_hash, .a = href_ref, .aux = 1 });
+
+    var vals: [n_vals]u16 = undefined;
+    var prev: u16 = 2; // start from `i` (= 1)
+    for (0..n_vals) |k| {
+        const val_ref: u16 = @intCast(instrs.items.len);
+        try instrs.append(gpa, .{ .op = .add, .a = prev, .b = 8 }); // prev + 10
+        vals[k] = val_ref;
+        prev = val_ref;
+    }
+    const lt_ref: u16 = @intCast(instrs.items.len);
+    try instrs.append(gpa, .{ .op = .lt, .a = 2, .b = 4 });
+    const guard_idx: usize = instrs.items.len;
+    try instrs.append(gpa, .{ .op = .guard_true, .a = lt_ref, .aux = 2 }); // exit_pc 2 -> source pc 1 (for_loop)
+    for (0..n_vals) |k| {
+        try instrs.append(gpa, .{ .op = .hstore, .a = href_ref, .b = vals[k], .ord = 1 });
+    }
+    try instrs.append(gpa, .{ .op = .phi, .b = 2, .aux = 1 });
+    try instrs.append(gpa, .{ .op = .loop });
+
+    var es = [_]u16{};
+    const t = Trace{
+        .anchor = .{ .proto = &proto, .pc = 0, .proto_id = 0 },
+        .instrs = instrs.items,
+        .consts = &consts_arr,
+        .entry_slots = &es,
+        .entry_guards = &.{},
+        .exit_snapshots = &.{},
+    };
+    try testing.expect(t.nativeLinkedLoopDone(guard_idx));
+
+    const kinds = try gpa.alloc(nativegen.Kind, t.instrs.len);
+    defer gpa.free(kinds);
+    const slot_of = try gpa.alloc(i32, t.instrs.len);
+    defer gpa.free(slot_of);
+    try testing.expect(nativegen.proveKinds(gpa, &t, kinds, slot_of));
+    var alloc = nativegen.analyze(gpa, &t, kinds, slot_of) orelse return error.AnalyzeBailed;
+    defer alloc.deinit(gpa);
+    // At least one value was placed in an ABI register AND shadowed for exit stubs.
+    try testing.expect(alloc.abi_shadow[0] != null or alloc.abi_shadow[1] != null or alloc.abi_shadow[2] != null);
+    const xalloc = (try alloc.exitView(gpa)) orelse return error.ExpectedAbiShadow;
+    defer gpa.free(xalloc.loc);
+    switch (xalloc.loc[href_ref]) {
+        .reg => |r| try testing.expect(r != .rdi and r != .rsi and r != .rdx),
+        else => {},
+    }
+    for (vals) |vr| {
+        switch (xalloc.loc[vr]) {
+            .reg => |r| try testing.expect(r != .rdi and r != .rsi and r != .rdx),
+            else => {},
+        }
+    }
+
+    var arena = McodeArena.init(gpa);
+    defer arena.deinit();
+    var ct = compileInto(gpa, &arena, &t, 0, null, null) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+
+    const regs = [_]Value{ Value.heap(&tbl.header), Value.int(1), Value.int(1), Value.int(3), Value.nil(), Value.nil() };
+    var tags: [regs.len]u8 = undefined;
+    var pays: [regs.len]u64 = undefined;
+    for (regs, 0..) |v, idx| {
+        tags[idx] = @backingInt(v.tag);
+        pays[idx] = v.payload.bits;
+    }
+    const res = ct.runLinkedLoopDone(RegWindow.of(&tags, &pays));
+    try testing.expectEqual(@as(usize, 0), res.local_completed);
+    const got = tbl.get(key_val);
+    try testing.expect(got.isInt());
+    try testing.expectEqual(@as(i64, 81), got.asInt());
+}

@@ -2722,9 +2722,21 @@ const AbiEvict = struct {
         errdefer self.deinit(gpa);
         self.exit_read = try gpa.alloc(bool, n);
         @memset(self.exit_read, false);
-        if (firstExit(t)) |fe| markExitReads(t, fe, self.exit_read);
+        const fe = firstExit(t);
+        const lld = firstLinkedLoopDoneExit(t);
+        if (fe) |f| markExitReads(t, f, self.exit_read);
+        if (lld) |l| {
+            // Even when exit snapshots were dropped (SnapshotLimit /
+            // refused=no_snapshot) or start later in the body, an emitted
+            // linked_loop_done stub runs after `emitAbiRestore` and executes
+            // every sunk store below `l`.
+            if (fe == null or l < fe.?) markSunkStoresFrom(t, l, self.exit_read);
+        }
         for (t.instrs) |ins| {
-            if (ins.op == .phi) self.exit_read[ins.b] = true;
+            if (ins.op == .phi) {
+                self.exit_read[ins.b] = true;
+                if (t.peeled and ins.a != 0 and ins.a < n) self.exit_read[ins.a] = true;
+            }
         }
         self.callouts_below = try gpa.alloc(u32, n + 1);
         self.divs_below = try gpa.alloc(u32, n + 1);
@@ -2835,6 +2847,28 @@ pub fn firstExit(t: *const Trace) ?usize {
     return null;
 }
 
+/// First guard in the trace that emits a native `linked_loop_done` stub.
+/// Such a stub runs after `emitAbiRestore` even if the trace retains zero
+/// exit snapshots (`firstExit` is null).
+fn firstLinkedLoopDoneExit(t: *const Trace) ?usize {
+    if (t.deopt_mode == .committed) return null;
+    for (0..t.instrs.len) |i| {
+        if (t.nativeLinkedLoopDone(i)) return i;
+    }
+    return null;
+}
+
+/// Mark every operand (and address-token chain) read by sunk stores below
+/// `from`, which execute in exit stubs after `emitAbiRestore`.
+fn markSunkStoresFrom(t: *const Trace, from: usize, needed: []bool) void {
+    for (from + 1..t.instrs.len) |i| {
+        const ins = t.instrs[i];
+        if (!isSunkStoreOp(ins.op)) continue;
+        markStoreRead(t, needed, ins.a, i);
+        markStoreRead(t, needed, ins.b, i);
+    }
+}
+
 /// The values an exit reads where the body left them (doc 56 §4.2): every
 /// ref an exit snapshot restores, every closure its inlined frames name
 /// (doc 89 §6.18 D3a), and every value a sunk store below the
@@ -2853,12 +2887,7 @@ pub fn markExitReads(t: *const Trace, fe: usize, needed: []bool) void {
     for (t.exit_frames) |f| {
         if (f.closure < n) needed[f.closure] = true;
     }
-    for (fe + 1..n) |i| {
-        const ins = t.instrs[i];
-        if (!isSunkStoreOp(ins.op)) continue;
-        markStoreRead(t, needed, ins.a, i);
-        markStoreRead(t, needed, ins.b, i);
-    }
+    markSunkStoresFrom(t, fe, needed);
 }
 
 /// The deferred store ops `finalize` sinks below every guard (the
