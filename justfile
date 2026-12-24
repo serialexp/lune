@@ -280,3 +280,8 @@ cost-endpoints output root="../codec-trial-runs/isolated-endpoints-v1":
 # Translate the chain and sweep both multiply-to-add distances in 18 slots.
 cost-distance output root="../codec-trial-runs/isolated-distance-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py --distance {{quote(root)}} {{quote(output)}}
+
+# Replay the placement grid and mechanism controls into two fresh reports.
+cost-crossed prefix root="../codec-trial-runs/isolated-crossed-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py --crossed {{quote(root)}}/crossed-v1 {{quote(prefix)}}-grid.json
+    /usr/bin/python3 -B aot/cost/reader_results.py --interventions {{quote(root)}}/interventions-v1 {{quote(prefix)}}-controls.json

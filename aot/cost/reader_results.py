@@ -9,11 +9,14 @@ from statistics import median
 
 import composition
 import consumers
+import crossed
+import crossed_results
 import depth
 import distance
 import endpoints
 import evidence
 import interior
+import interventions
 import measured
 import path_run
 import readers
@@ -25,6 +28,8 @@ import vector_depth
 SUMMARY = 'e2a6892ebed4346e915578157e96f224c34b2ed2ecfbee5c0a9f9c9bde553646'
 PINS = {
     readers: SUMMARY,
+    interventions: 'fde27fa50435a62cca10fefd15d31a4c9f3f0bb973ed07d53c799d55e6f784d8',
+    crossed: '5ce5683be7ffed91ac1ab1a227dc25ede0dfa6e863d3b5190560a82c1a17178d',
     distance: '13ef7ae602697cab9ae3721018917778607a0fcca3b27ddf4ff89718ecb305bf',
     endpoints: '826e1eb0212069a8ce7e488dc4e7d0282cef1b63e6e2d4c8410b91df3ed3c7bf',
     spacing: '2fc7076415e388c441f1585cb15cfb9b48647c3d89e336b2fdbd6ff26799c4c1',
@@ -81,8 +86,11 @@ def report(samples, image=readers):
         del first['offset'], second['offset']
         rows.append(dict(contrast=contrast, first=first, second=second, placements=placements,
                          a=median(p['a'] for p in placements), b=median(p['b'] for p in placements)))
-    return dict(schema=image.NAME, summary=PINS[image], seed=measured.SEED, draws=measured.DRAWS,
-                units='core cycles per probe trip', rows=rows)
+    result = dict(schema=image.NAME, summary=PINS[image], seed=measured.SEED, draws=measured.DRAWS,
+                  units='core cycles per probe trip', rows=rows)
+    if image in (crossed, interventions):
+        result['counterbalanced'] = crossed_results.summarize(rows)
+    return result
 
 
 if __name__ == '__main__':
@@ -92,6 +100,8 @@ if __name__ == '__main__':
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument('--consumers', action='store_const', const=consumers, dest='image')
     choice.add_argument('--interior', action='store_const', const=interior, dest='image')
+    choice.add_argument('--crossed', action='store_const', const=crossed, dest='image')
+    choice.add_argument('--interventions', action='store_const', const=interventions, dest='image')
     choice.add_argument('--distance', action='store_const', const=distance, dest='image')
     choice.add_argument('--endpoints', action='store_const', const=endpoints, dest='image')
     choice.add_argument('--spacing', action='store_const', const=spacing, dest='image')
@@ -110,7 +120,9 @@ if __name__ == '__main__':
             shape = [a['width'], a['work'], 'late' if a['late'] else 'adjacent', a['delay']]
         elif image is depth:
             shape = [a['depth'], 'branch' if a['branch'] else 'nop']
-        if image in (slot_paths, interior, spacing, endpoints, distance):
+        if image in (crossed, interventions):
+            shape = [a['mode'], a['slots'][2:4], row['second']['slots'][2:4]]
+        elif image in (slot_paths, interior, spacing, endpoints, distance):
             shape = [a['chain'], 'JE' if a['branch'] else 'NOP']
             if image in (interior, spacing, endpoints, distance):
                 shape.extend((a['slots'], row['second']['slots']))

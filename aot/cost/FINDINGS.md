@@ -154,9 +154,25 @@ both nine and eleven gave ~29.06–29.27 cycles/trip, including translated
 nine-slot layouts. Seven on the second edge gave 29.09–29.11 for
 `1,2,3,10,16` but 30.01–30.03 for `1,2,7,14,16`. These two were each
 compared with different nine-slot controls, not directly. All 128 paired
-decisions tied at ±3%. Next pair those seven-slot layouts directly and
-translate through `1,2,5,12,16` with fixed-neighbour controls. No general
-latency threshold or issue timing inferred.
+decisions tied at ±3%. The direct comparison follows.
+
+**Placement depends on the consumer.** The [crossed grid and controls](README.md#crossed-placement-and-consumer-controls-v1)
+directly paired the seven-slot translations. Moving `(3,10)` to `(7,14)`
+cost 0.91–0.94 cycles in two images (13 wins for early, three ties). At
+fixed add 10, moving only the multiply 3→5 reproduced ~0.92 cycles; at add
+14 that move tied with a small difference in the opposite direction.
+Redirecting the scalar read or rotating chain registers preserved the gap.
+Redirecting the vector load, making VPTEST independent, or consuming its
+flags with JE reduced it below 0.10 cycles. JE raised total cost; it is not
+an optimization. These interventions do not identify an internal CPU event.
+
+**Model decision: stop the branchless slot sweep.** No distance or per-slot
+penalty. Preserve the load, true dependent work, flag producer and branch
+as a connected path. All 15 linked SmallArray callers use VPTEST→JNE, not
+the branchless probe. The largest arm-median gap in these two images was
+0.993 cycles, inside the existing one-cycle K=1 unresolved margin. Measure
+close survivors; do not infer a universal bound or import XMM JE timing
+into the YMM JNE paths.
 
 ## Mixed recurrences
 
@@ -226,7 +242,7 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
   `just cost-consumers`, `just cost-depth`, `just cost-vector-depth`,
   `just cost-composition`, `just cost-slots`, `just cost-interior`,
   `just cost-spacing`, `just cost-endpoints` and `just cost-distance` each
-  take a fresh output path.
+  take a fresh output path. `just cost-crossed` takes a fresh prefix for two reports.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts

@@ -85,6 +85,9 @@ class Dependencies(unittest.TestCase):
             self.assertEqual(len(ops) - result['body_range'][1], 4)
             self.assertEqual({v['space'] for v in result['invariants']},
                              {'wire', 'constants', 'r12', 'r13', 'r14', 'r15'})
+            test, = [edge for edge in spans(result, 'zf') if ops[edge[0]]['text'].startswith('vptest ')]
+            self.assertEqual(test[2], 0)
+            self.assertTrue(ops[test[1]]['text'].startswith('jne '))
             checksum, = spans(result, 'checksum')
             self.assertEqual(checksum[2:], (1, 0, 8))
             self.assertEqual(ops[checksum[0]]['text'], 'mov QWORD PTR [r8],rdx')

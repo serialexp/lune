@@ -1104,3 +1104,68 @@ Replay streams 6,144 records with at most 128 × 24 pairs retained (0.19 s,
 29,356 KiB). Two reports matched SHA-256
 `3b5b59cd93f1c5bbe677168eb80662e02ec6fa98675930cb15bca2f2c27e270a`.
 The endpoint report reproduced byte for byte.
+
+## Crossed placement and consumer controls v1
+
+`just cost-crossed <fresh-prefix>` creates `-grid.json` and `-controls.json`
+from `../codec-trial-runs/isolated-crossed-v1`. [Batch acquisition](crossed_run.py)
+previews one bounded reservation for both images when given a fresh directory;
+execution requires host approval. Keep [crossed.py](crossed.py),
+[interventions.py](interventions.py) and their acquisition dependencies frozen.
+CPUs 3/15 released after 472.860 s. Both clocks qualified without rejections;
+6,144/6,144 clean pairs total. Each image has 256 loops, 118 bytes and 26
+instructions per trip. Check loop offsets 0/16/32/48 and both arm assignments.
+
+| Image | Summary SHA-256 | Report SHA-256 (two identical replays) |
+|---|---|---|
+| crossed-v1 | `5ce5683be7ffed91ac1ab1a227dc25ede0dfa6e863d3b5190560a82c1a17178d` | `04b80ef501c3112e3b2fe58221d53fd27ad9f03c456a6e7be51e1498905164e5` |
+| interventions-v1 | `fde27fa50435a62cca10fefd15d31a4c9f3f0bb973ed07d53c799d55e6f784d8` | `2805b9f906d02fe23b64edd6e5fae083f73e21ec8855e24771e9c979e4669e93` |
+
+**Grid.** NOP MAMAA at `1,2,m,a,16` in the 18-slot alternating stream.
+Median of all context arm medians in cycles/trip, not independent samples.
+Bold diagonal: the same seven-slot M→A distance.
+
+| m \\ a | 10 | 12 | 14 |
+|---|---:|---:|---:|
+| 3 | **29.093** | 29.227 | 29.178 |
+| 5 | 30.012 | **29.985** | 29.130 |
+| 7 | 30.015 | 29.890 | **30.014** |
+
+Moving only the multiply 3→5 cost 0.906–0.924 cycles at add 10 but
+*saved* 0.030–0.092 at add 14 (the latter all ties). Moving only the add
+12→14 at multiply 5 saved 0.845–0.859, yet all eight tied. Neither a
+constant position tax nor a distance-only rule captures this grid.
+
+**Controls.** Late `(7,14)` minus early `(3,10)` or adjacent control `(5,14)`.
+Ranges are differences of arm medians across eight contexts, not bootstrap
+intervals. Wins use the original paired ratio interval and ±3% band; the
+remaining contexts tied, none favoured late. The 3% band on A/B is not
+reciprocal: reversing near-threshold arms can change a win to a tie. Never
+pool the repeated placements into a new significance test.
+
+| Intervention | Late − early | Early wins / 8 | Late − adjacent | Adjacent wins / 8 |
+|---|---:|---:|---:|---:|
+| Base, grid | .913–.942 | 5 | .872–.884 | 2 |
+| Base, second image | .920–.936 | 8 | .875–.901 | 2 |
+| JE consumes VPTEST | .068–.093 | 0 | .022–.057 | 0 |
+| VPTEST reads invariant | −.021 to −.006 | 0 | −.029 to −.015 | 0 |
+| Vector load disjoint | <.001 absolute | 0 | <.001 absolute | 0 |
+| Scalar load disjoint | .918–.941 | 7 | .881–.904 | 4 |
+| Common filler adds | .948–.993 | 8 | .887–.948 | 6 |
+| Common filler multiplies | .821–.846 | 0 | .848–.857 | 0 |
+| Rotate chain destinations | .906–.931 | 6 | .879–.892 | 3 |
+
+Only nine always-independent positions change in filler controls. Opcode
+order matches within every pair. Across modes compare effects descriptively,
+not as paired measurements. JE is never taken (upper zero lanes become 15);
+it raises both totals to ~33, not a speedup. Independent VPTEST leaves the
+chain live at exit. Disjoint controls change one address, not store or trip
+count. No hardware event here identifies replay or issue time.
+
+**Stop decision.** Every absolute within-context difference of arm medians
+was below one cycle (max 0.99323). That is not a bound on unseen layouts.
+Design 90 §6 already keeps one-cycle K=1 alternatives unresolved. All 15
+linked public SmallArray callers have VPTEST→ZF→JNE, not the NOP consumer;
+see [graph assertions](test_dependencies.py). Do not add a slot correction,
+prune by this signal, or pursue finer NOP sweeps for these callers. Keep
+actual consumers in the graph and measure close candidates end to end.
