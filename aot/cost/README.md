@@ -1026,3 +1026,41 @@ partition and all other CPU masks against the isolated Ryzen contract.
 Replay streams 6,144 records, retaining at most 128 × 24 pairs (0.19 s,
 28,696 KiB). Two reports matched SHA-256
 `1fc84bdf3bcec7d46dff753a402733a525566acc2bc187448f6a47c46b23e001`.
+
+## Counterbalanced endpoints v1
+
+`just cost-endpoints <new-file.json>` replays `../codec-trial-runs/isolated-endpoints-v1`.
+Summary SHA-256 `826e1eb0212069a8ce7e488dc4e7d0282cef1b63e6e2d4c8410b91df3ed3c7bf`.
+Freeze [endpoints.py](endpoints.py) and its acquisition dependencies. Running
+`python3 -B aot/cost/endpoints.py <fresh-directory>` previews the reservation;
+execution requires approval. CPUs 3/15 released after 247.450 s. Clock controls
+288/288 clean; one sibling rejection in context 54, 3,071/3,072 pairs retained.
+
+Same NOP MAMAA stream, 108 bytes and 24 instructions. Each of 16 contrasts
+runs at four offsets, with both lower/higher code-address assignments in
+separate copies, on top of alternating execution order. This tests arm bias,
+not identical absolute addresses. All 64 matched decisions reversed or tied
+as appropriate (32 A, 32 B, 64 ties across 128 contexts).
+
+| Change (zero-based dependent slots) | Core cycles/trip, rounded | Decisions across both assignments |
+|---|---|---|
+| `1,2,3,12,14` vs `1,10,11,12,14` | 29.10 vs 29.03 | 8 ties |
+| Late layout: second slot 10→2 | 29.03→30.02 | 8 favour 10 |
+| `1,2,3,10,14`: penultimate 10→12 | 30.01→29.10 | 8 favour 12 |
+| Same move with `(4,5)`, `(6,7)` or `(8,9)` inside | 30.01→30.01 | 24 ties |
+| Last 14→12 with penultimate 10, all four prefixes | 30.01→30.01 | 32 ties |
+| Late layout: first 1→3/5/7/9 | 29.03→30.01 | 32 favour 1 |
+| Early head `(1,2,3)`→`(3,4,5)` | 29.10→30.01 | 8 favour original |
+| Late tail `(10,11,12,14)`→`(8,9,10,12)` | 29.03→30.01 | 8 favour original |
+
+Across the slot, interior, spacing and endpoint reports, only two of 38 distinct
+NOP MAMAA layouts had row medians below 29.5 (descriptive split, not the
+paired decision rule). Both put eight independent instructions between a
+multiply and its dependent add. Of 126 legal embeddings, only these two can
+do that; see [enumeration](test_endpoints.py). This post-hoc pattern cannot
+separate distance from boundary placement. No JE or candidate timing here.
+
+Replay streams 6,144 records with at most 128 × 24 pairs retained (0.64 s,
+29,360 KiB). Two reports matched SHA-256
+`72c8d0271135761e84e71d29dba08fdeab0a7610431296c8a421fc1d9cf88f23`.
+The spacing report reproduced byte for byte.

@@ -105,7 +105,8 @@ def replay(stream, m, digest):
     stats = [timed.Context(i, m['environment']['model name'], qualify.TARGET)
              for i in range(len(m['cases'])//2)]
     public = ('public', 'mixed-v1', 'readers-v1', 'consumers-v1', 'depth-v1',
-              'vector-depth-v1', 'composition-v1', 'slot-paths-v1', 'interior-v1', 'spacing-v1')
+              'vector-depth-v1', 'composition-v1', 'slot-paths-v1', 'interior-v1', 'spacing-v1',
+              'endpoints-v1')
     samples = [[] for _ in stats] if m['image'] in public else None
     raw = sha256()
     for i, row in enumerate(m['context_rounds']):

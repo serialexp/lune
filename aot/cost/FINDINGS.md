@@ -141,11 +141,18 @@ With the penultimate add at 10 all ten tested layouts took ~30.01. Claude
 and Antigravity independently checked the archived evidence. The four
 borderline ties still showed the ~0.91-cycle gap; see the paired intervals.
 
-**Unresolved.** Translation also changes both outside gaps. Directly pair
-penultimate slots 10 and 12, include the earlier fast `1,10,11,12,14` where
-legal, reverse arm assignment and move endpoints before inferring a rule.
-The matched grid stopped at slot 9; its one fast layout is not unique across
-experiments. No issue timing or replay mechanism established.
+**Not a lower-address advantage.** [Counterbalanced endpoints](README.md#counterbalanced-endpoints-v1)
+put each layout in both arms. The two fast layouts tied directly (29.10 vs
+29.03 cycles/trip). Moving only the first multiply from 1 to 3/5/7/9 in
+`1,10,11,12,14` lost ~0.98 cycles. Moving the penultimate add 10→12 helped
+only the `(1,2,3)` prefix of four tested; moving the final add 14→12 at
+penultimate 10 helped none. Reversing arms preserved all decisions.
+
+**Unresolved.** The two fast layouts are the only legal MAMAA embeddings
+with a multiply→add distance of nine slots in this 16-op alternating stream.
+That confounds distance with placement. Extend to 18 slots, translate the
+same distance away from either boundary, and compare distances 7/9/11 for
+both multiply→add edges within that new stream. No issue timing inferred.
 
 ## Mixed recurrences
 
@@ -213,8 +220,8 @@ This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-prof
   verifies the original archive. `just cost-profile`, `just cost-calibrate`,
   `just cost-graphs`, `just cost-mixed`, `just cost-readers`,
   `just cost-consumers`, `just cost-depth`, `just cost-vector-depth`,
-  `just cost-composition`, `just cost-slots`, `just cost-interior` and
-  `just cost-spacing` each take a fresh output path.
+  `just cost-composition`, `just cost-slots`, `just cost-interior`,
+  `just cost-spacing` and `just cost-endpoints` each take a fresh output path.
   The default inputs live in `../codec-trial-runs/`. No reservation or
   private seed is needed for these offline commands.
 - **A qualified clock does not qualify every sample.** Only 54/128 contexts

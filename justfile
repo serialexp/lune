@@ -272,3 +272,7 @@ cost-interior output root="../codec-trial-runs/isolated-interior-v1":
 # Translate interior pairs and break adjacency under two fixed neighbours.
 cost-spacing output root="../codec-trial-runs/isolated-spacing-v1":
     /usr/bin/python3 -B aot/cost/reader_results.py --spacing {{quote(root)}} {{quote(output)}}
+
+# Reverse both arms for direct MAMAA endpoint and penultimate-slot moves.
+cost-endpoints output root="../codec-trial-runs/isolated-endpoints-v1":
+    /usr/bin/python3 -B aot/cost/reader_results.py --endpoints {{quote(root)}} {{quote(output)}}
