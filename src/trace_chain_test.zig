@@ -1613,3 +1613,82 @@ test "glueCallerChainContains: walks a merged chain longer than MAX_GLUE_CALLER_
     // Reversed edge into the chain must be rejected so the unbounded walk never cycles.
     try testing.expect(!try state.armNativeLink(&glues[11], 0, &glues[0], .glue_caller_next));
 }
+
+test "loop sibling_handoff rejects stitched loop roots (endsInTerminal) as parent or child" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    const proto = Proto{
+        .code = &.{ Instr.op0(.halt), Instr.op0(.ret) },
+        .name = "stitched-sibling-guard",
+        .num_registers = 1,
+    };
+    const loop_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .aux = 1 },
+        .{ .op = .loop },
+    };
+    const stitched_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .aux = 1 },
+        .{ .op = .terminal, .a = 0, .aux = 1 },
+    };
+    const loop_slots = try gpa.alloc(usize, loop_instrs.len);
+    defer gpa.free(loop_slots);
+    const stitched_slots = try gpa.alloc(usize, stitched_instrs.len);
+    defer gpa.free(stitched_slots);
+    defer state.disarmAllLinks();
+    @memset(loop_slots, 0);
+    @memset(stitched_slots, 0);
+
+    var loop_trace: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 1, .proto_id = proto.id },
+            .instrs = @constCast(&loop_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 801,
+        .native = .{ .compiled = .{ .page = undefined, .slots = loop_slots, .gpa = gpa, .ordinary_entry = 0xAA01 } },
+    };
+    var stitched_root: Trace = .{
+        .code = .{
+            .anchor = loop_trace.code.anchor,
+            .instrs = @constCast(&stitched_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .deopt_mode = .committed,
+        },
+        .id = 802,
+        .native = .{ .compiled = .{ .page = undefined, .slots = stitched_slots, .gpa = gpa, .ordinary_entry = 0xAA02 } },
+    };
+    try state.registry.attach(&loop_trace);
+    try state.registry.attach(&stitched_root);
+
+    // Neither direction may arm .sibling_handoff on a loop anchor when a side
+    // ends in .terminal (a stitched loop root has neither .loop nor .link, so
+    // replayLedgerFrom panics on any row emitted by it).
+    state.pending_sibling_arm = .{ .trace_id = loop_trace.id, .exit_instr = 0 };
+    state.tryArmSiblingHandoff(&stitched_root, true);
+    try testing.expectEqual(@as(?ExitKey, null), state.pending_sibling_arm);
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.armed_links.items.len);
+    try testing.expectEqual(@as(usize, 0), loop_slots[0]);
+
+    try testing.expect(!try state.armNativeLink(&loop_trace, 0, &stitched_root, .sibling_handoff));
+    try testing.expect(!try state.armNativeLink(&stitched_root, 0, &loop_trace, .sibling_handoff));
+    try testing.expect(!try state.armNativeLink(&loop_trace, 0, &stitched_root, .ordinary_guard));
+    try testing.expect(!try state.armNativeLink(&loop_trace, 0, &stitched_root, .region_bridge));
+    try testing.expect(!try state.armNativeLink(&loop_trace, 0, &stitched_root, .link_terminal));
+    // Neither committed nor entry-replay stitched root may charge the sibling watch.
+    state.pending_sibling_arm = null;
+    for (0..state.config.hotguard + 2) |_| state.noteSiblingTerminal(&stitched_root, 0);
+    try testing.expectEqual(@as(?ExitKey, null), state.pending_sibling_arm);
+
+    stitched_root.code.deopt_mode = .entry_replay;
+    stitched_root.sibling_reject_exit = std.math.maxInt(u32);
+    for (0..state.config.hotguard + 2) |_| state.noteSiblingTerminal(&stitched_root, 0);
+    try testing.expectEqual(@as(?ExitKey, null), state.pending_sibling_arm);
+    try testing.expect(!try state.armNativeLink(&stitched_root, 0, &loop_trace, .sibling_handoff));
+}

@@ -2623,6 +2623,7 @@ pub const TraceState = struct {
             }
             return true;
         }
+        if (t.code.endsInTerminal()) return false;
         if (!self.isSourceBranchGuardExit(t, exit_instr)) return false;
         if (t.code.anchorCondBranch(exit_instr) == null) return false;
         return true;

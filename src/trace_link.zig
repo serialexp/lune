@@ -2217,6 +2217,8 @@ fn promotedEdgeFromLinkHeld(self: *TraceState, link: NativeLink, held: usize, al
             break :blk served.entry_pc;
         },
         .sibling_handoff => blk: {
+            if (!trace_mod.isOneShotAnchor(link.parent.code.anchor.pc) and
+                (link.parent.code.endsInTerminal() or link.child.code.endsInTerminal())) return null;
             if (link.parent.code.anchor.proto != link.child.code.anchor.proto or
                 link.parent.code.anchor.pc != link.child.code.anchor.pc or
                 !exitIsPreEffect(link.parent, link.slot_index)) return null;
@@ -3334,6 +3336,15 @@ pub fn arm(self: *TraceState, request: ArmRequest) !bool {
     // agree. Caller-chain misses precede the body; links finish the motion.
     if (parent.code.isGlue() and kind != .link_terminal and kind != .glue_caller_next) return false;
     const head_parent = trace_mod.isOneShotAnchor(parent.code.anchor.pc);
+    // Loop-grammar links replay through `replayLedgerFrom`, which models only
+    // `.loop`/`.link` owners and panics on a stitched loop root's `.terminal`
+    // shape (`.head_terminal` or non-body `.deopt`/`.seed_*_decline`).
+    const is_loop_grammar_arm = switch (kind) {
+        .loop_done_linked, .link_terminal, .ordinary_guard, .region_bridge, .sibling_handoff => !head_parent,
+        .ret_cont, .call_head, .exit_side, .glue_caller_next => false,
+    };
+    if (is_loop_grammar_arm and (parent.code.endsInTerminal() or child.code.endsInTerminal()))
+        return false;
     switch (kind) {
         .loop_done_linked => {
             std.debug.assert(is_loopdone);
