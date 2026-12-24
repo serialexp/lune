@@ -2,6 +2,8 @@
 from itertools import product
 import struct
 
+import frontend
+
 SIZE = 8192
 STREAM = 13
 WIDTHS = (1, 2, 4, 8, 16, 32)
@@ -27,6 +29,7 @@ def cases():
         for (load, delta), edge, shift in product(shapes, (0, 2048, 4096), (0, 128)):
             addr = edge - width//2 if edge else 1536
             yield 'boundary', (width, load, addr, delta, shift)
+    yield from frontend.cases()
 
 
 def vector(width, i):
@@ -34,6 +37,8 @@ def vector(width, i):
 
 
 def setup(kind, spec):
+    if kind in frontend.KINDS:
+        return frontend.setup(kind, SLOTS)
     if kind == 'boundary':
         width = spec[0]
         if width < 16:
@@ -68,6 +73,8 @@ def access(width, address, store):
 
 
 def body(kind, spec):
+    if kind in frontend.KINDS:
+        return frontend.body(kind, spec)
     if kind == 'boundary':
         width, load, addr, delta, shift = spec
         start = addr + delta + shift
@@ -109,7 +116,9 @@ def initial():
 
 def reference(kind, spec, rounds, state, source):
     page = initial()
-    if kind == 'boundary':
+    if kind in frontend.KINDS:
+        frontend.apply(kind, spec, rounds, state, source, page, SLOTS)
+    elif kind == 'boundary':
         width, load, addr, delta, shift = spec
         start = addr + delta + shift
         value = page[SLOTS:SLOTS+width] if width >= 16 else state[8].to_bytes(8, 'little')

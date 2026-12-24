@@ -158,8 +158,8 @@ activity. The four remaining observations cannot qualify any class.
 
 This is an initial audit, not exhaustive coverage. No external model values
 enter the profile. The interaction image below adds shuffle, mixed streams and boundary
-coverage. Scheduler pressure, branch/fusion, vector transitions, controlled
-separation and wider alias-distance sweeps remain outstanding.
+coverage, then branch adjacency, calls and vector transitions. Scheduler
+pressure, controlled separation and wider alias-distance sweeps remain outstanding.
 
 ## P1 — public timed image v1
 
@@ -204,7 +204,7 @@ Archive `../codec-trial-runs/p1-timed-v1` relative to checkout root, SHA-256:
 - Manifest `b4bb795d9bacfccb0ccf79ea3559e5658406cd4e00b96ad135689c1663c962de`
 - Raw `71cb1010ced2e04f8ea36e3863372549b0cc79ee67b07f78fdbd4c2ad20d12b9`
 
-## P1 — interaction diagnostics v1
+## P1 — interaction diagnostics v2
 
 `just cost-interactions <new-directory> 3` uses the timed protocol above with
 an independent linked image and **no change to the preregistered split**.
@@ -228,13 +228,44 @@ correctness check only, run `/usr/bin/python3 -B aot/cost/probes.py --interactio
   page crossing. Compare the line and page placements before attributing a
   difference. A 16→8 pair includes `vmovq` back to XMM; a 32→16 pair uses
   the VEX load's implicit upper-half clearing. No forwarding penalty inferred.
+- **16 fusion pairs:** one or eight never-taken `je` branches after `test`
+  or `cmp` of the fixed nonzero source. Move one NOP from before the flag
+  producer to between producer and branch. The branch stays at the same
+  offset. Loop offsets 0/11/27/59 put the first test-branch across 16/32/64
+  byte boundaries or away from them. An unexpected taken branch skips the
+  accumulator. Adjacency is the intervention, not proof of fusion.
+- **12 call pairs:** 1/4/16 inline adds vs the same adds through direct
+  calls to a 64-byte-aligned `add; ret` leaf. Loop offsets 0/13/29/61.
+  Keep the stack aligned before calls; verify linked targets and helper
+  instructions. Count the dynamic path (three instructions per called add).
+  The comparison includes stack traffic and changed code footprint.
+- **4 transition pairs:** broadcast a qword to YMM and extract its upper
+  lane before a legacy `paddq` or VEX `vpaddq` accumulator update. Contrast
+  `vzeroupper` with a three-byte NOP before that update, once or four times
+  per trip. The VEX pairs control for clearing without legacy SSE. Compare
+  both contrasts before attributing any difference to transition cost.
 
 Two contiguous writable pages between inaccessible pages, with nonuniform
 input bytes. Verify all 8192 bytes plus the nine scalar results after each
 run. For shifted loads each byte walks out of the store range or is fixed;
 the reference needs at most 33 steps even for a million trips. No per-trip
-allocation or I/O. Budget 5 minutes and 64 MiB peak RSS for 64 contexts ×
+heap allocation or I/O. Budget 8 minutes and 64 MiB peak RSS for 96 contexts ×
 24 fresh process pairs, not a CI speed assertion.
+
+### v2 archive (96 contexts)
+
+2026-12-24, CPU 3/15: 161.97 s, 32,672 KiB peak RSS. All 4,608 outputs
+matched. Independently checked retired instructions within 0.5% for every
+cell, including rejected cells. Sibling activity rejected 7,498/9,216 cells;
+197/2,304 pairs survived. Only two mixed and four shuffle contexts met the
+12-pair minimum; none of the new front-end contexts did. No calibration.
+Archive `../codec-trial-runs/p1-interactions-v2` relative to checkout root:
+
+- ELF `86cfec0a4d48dca386027b2eab41a73ddc5f3656e5877254fda8318e19cb0425`
+- Manifest `f944632b8a9d594fe695dea64d00d5390145c73978dfdd319ec0b7d7dfcf4517`
+- Raw `97666566a5d9ffc3c85121d060e580aadbac8d37fbb6dbb1363b3a170e7506db`
+
+### v1 archive (first 64 contexts)
 
 2026-12-23, CPU 3/15: 130.47 s, 32,672 KiB peak RSS. All 3,072 outputs
 and retired instruction counts checked. Sibling activity rejected 5,910 of
@@ -275,7 +306,7 @@ interface; a zero is not proof of isolation. Never pool EPYC and Ryzen data.
 The `native-cost-amd-raw` CI output retains the environment and clock report,
 including errno and independent thread times if the PMU is unavailable. The
 Gothab contract fails on unqualified controls and the driver skips both probe
-images. A full run requires all 128 public and 64 diagnostic contexts to meet
+images. A full run requires all 128 public and 96 diagnostic contexts to meet
 the pair minimum. It retains both linked images, manifests, raw samples and
 summaries. No retries, calibration, holdout access or inference from GHz.
 The first real runner run must establish PMU availability and guest identity;

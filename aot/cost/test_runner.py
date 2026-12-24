@@ -76,6 +76,12 @@ class Runner(unittest.TestCase):
             self.assertIn('steal_ticks', run)
             self.assertTrue(all(row['sibling_ns'] == -1 and row['error'] for row in run['rows']))
 
+    def test_full_contract_covers_generated_images(self):
+        report = runner.profile('full', controls(), {})
+        rules = {r['measurement']: r['value'] for r in report['contract']['rules']}
+        for name, entries in [('public', probes.cases()), ('interactions', probes.interactions.cases())]:
+            self.assertEqual(2*rules[name+'.sufficient'], len(list(entries)))
+
     def test_full_gate(self):
         for suite, error in [('clock', 0), ('full', 13), ('full', 0)]:
             clock = controls(error)
@@ -85,7 +91,7 @@ class Runner(unittest.TestCase):
                   patch.object(qualify, 'collect', return_value=clock) as measure,
                   patch.object(timed, 'collect') as collect, redirect_stdout(io.StringIO())):
                 collect.side_effect = [dict(contexts=[dict(sufficient_pairs=True, clean_pairs=24)]*n)
-                                       for n in (128, 64)]
+                                       for n in (128, 96)]
                 root = Path(d)/'results'
                 runner.run(root, suite)
                 measure.assert_called_once_with(1, False, 48, target='c8a.large')

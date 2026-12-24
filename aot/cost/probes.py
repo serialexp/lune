@@ -60,7 +60,8 @@ def assembly(entries):
         before, after = interactions.setup(kind, spec) if kind not in split.AXES else ([], [])
         yield from before
         yield f'mov ecx,{SOURCE}\n.balign 64\n.fill {offset},1,0x90\nloop{i}:'
-        yield from ops
+        for op in ops:
+            yield f'{op}{i}' if op in ('call helper', 'je end') else op
         yield f'dec rdx\njnz loop{i}\nend{i}:'
         yield from after
         for k, reg in enumerate(regs):
@@ -68,6 +69,8 @@ def assembly(entries):
         for reg in reversed(LANES[4:]):
             yield f'pop {reg}'
         yield 'ret'
+        if 'call helper' in ops:
+            yield f'.balign 64\nhelper{i}:\nadd rax,rcx\nret'
     yield '.section .rodata\n.balign 8\n.global probes,probe_count\nprobes:'
     for i in range(len(entries)):
         yield f'.quad probe{i}'
@@ -119,7 +122,7 @@ def reference(kind, spec, rounds):
 
 def inspect(text, entries):
     labels = {name: int(addr, 16) for addr, name in re.findall(
-        r'^([0-9a-f]+) <(loop\d+|end\d+)>:', text, re.M)}
+        r'^([0-9a-f]+) <(loop\d+|end\d+|helper\d+)>:', text, re.M)}
     decoded = {}
     for line in text.splitlines():
         fields = line.split('\t')
@@ -131,17 +134,34 @@ def inspect(text, entries):
         offset, ops = body(kind, spec)
         if start%64 != offset:
             raise ValueError(f'bad placement: {i}')
-        pc = start
-        for expected in [*ops, 'dec rdx', f'jne {start:x} <loop{i}>']:
+
+        def check(pc, expected):
             data, actual = decoded[pc]
             if actual != expected:
                 raise ValueError(f'probe {i}: {actual} != {expected}')
-            pc += len(data)
+            return pc + len(data)
+
+        extra = {}
+        calls = ops.count('call helper')
+        if calls:
+            helper = labels[f'helper{i}']
+            if helper <= end or helper%64:
+                raise ValueError(f'bad helper placement: {i}')
+            limit = check(check(helper, 'add rax,rcx'), 'ret')
+            extra = dict(helper=helper, helper_size=limit-helper, calls=calls)
+        pc = start
+        for expected in [*ops, 'dec rdx', f'jne {start:x} <loop{i}>']:
+            if expected == 'call helper':
+                expected = f'call {helper:x} <helper{i}>'
+            elif expected == 'je end':
+                expected = f'je {end:x} <end{i}>'
+            pc = check(pc, expected)
         key = offset, tuple(ops)
         if pc != end or key in seen:
             raise ValueError(f'duplicate or invalid extent: {i}')
         seen.add(key)
-        rows.append(dict(kind=kind, spec=spec, address=start, size=end-start, instructions=len(ops)+2))
+        rows.append(dict(kind=kind, spec=spec, address=start, size=end-start,
+                         instructions=len(ops)+2+2*calls, **extra))
     return rows
 
 
@@ -183,7 +203,7 @@ def build(root, *, timed=False, diagnostic=False):
         raise ValueError('extra output')
     sources = [HERE/'split.py', HERE/'probes.py', HERE/'probe_driver.c', asm, exe, root/'linked.txt']
     if diagnostic:
-        sources.append(HERE/'interactions.py')
+        sources.extend(HERE/name for name in ('interactions.py', 'frontend.py'))
     if timed:
         sources.extend(HERE/name for name in ('measure.h', 'qualify.py', 'timed.py', '../blind/paired.py'))
     return dict(version=1, diagnostic=diagnostic, timed=timed, flags=flags, cases=rows, counts=COUNTS,
