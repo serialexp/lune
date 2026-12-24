@@ -1,6 +1,6 @@
 # Mahina — native compilation, working backwards
 
-Status: packed native reference measured; offline native selector running; source compiler not started
+Status: hand-built packed IR lowers to verified native alternatives; source compiler not started
 Owner: Bart
 Last updated: 2026-12-24
 
@@ -23,11 +23,14 @@ reference and a list of the facts that make it legal.
   facts, counterexamples and size-dependent results on one Ryzen host.
 - [x] **Offline selector.** [Generate and verify 48 alternatives](cost/README.md#offline-native-selection-v1)
   with interchangeable dependency and count scorers. No source lowering yet.
+- [x] **2 — Reproduce the packed round trip from hand-built IR.** [Scalar effects,
+  vector selection and allocation](cost/README.md#hand-built-packed-ir) reproduce all
+  48 selector entries. The callable ABI helpers remain handwritten.
 
 ### Outstanding
 
-- [ ] **2 — Reproduce it from hand-built IR.** Isolate instruction selection,
-  register allocation and emission from frontend analysis. Account for each gap.
+- [ ] **Direct emission.** Replace offline assembly text with the existing Zig
+  encoder before connecting a source-to-machine-code path.
 - [ ] **3 — Derive that IR from unchanged source.** Test against the interpreter,
   including inputs that invalidate each specialization.
 - [ ] **4 — Test generality.** Repeat from the native reference on an unrelated

@@ -2,7 +2,6 @@
 import argparse
 from pathlib import Path
 
-from search import body
 
 # Scalar support for the judge's mandatory callable ABI; never score it here.
 PREFIX = '''
@@ -11,8 +10,8 @@ PREFIX = '''
 .Lswap:
 .byte 3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12
 .byte 3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12
-.Lmagic: .quad 18446743945
-.Lmod: .quad 1000000007
+.Lmagic: .quad {magic}
+.Lmod: .quad {modulus}
 .text
 .globl decode
 decode:
@@ -57,11 +56,13 @@ round_trip:
 '''
 
 
-def emit(code):
-    return PREFIX + ''.join('    ' + op + '\n' for op in code) + '.section .note.GNU-stack,"",@progbits\n'
+def emit(code, *, magic=18446743945, modulus=1000000007):
+    prefix = PREFIX.format(magic=magic, modulus=modulus)
+    return prefix + ''.join('    ' + op + '\n' for op in code) + '.section .note.GNU-stack,"",@progbits\n'
 
 
 if __name__ == '__main__':
+    from search import body
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path)
     parser.add_argument('--patch', choices=('byte', 'word', 'rebuild'), default='byte')

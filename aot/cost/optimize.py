@@ -1,12 +1,10 @@
 """Generate, verify and shortlist complete native implementations offline."""
 import argparse
 from dataclasses import asdict
-from itertools import product
 import json
 import os
 from pathlib import Path
 import struct
-import sys
 import tempfile
 
 import corpus
@@ -15,22 +13,14 @@ from qualify import HERE, trial
 from selection import Candidate, InstructionCount, evaluate, select
 import smallarray
 
-sys.path.insert(0, str(HERE.parent/'bounds'))
-import search
-import witness
+from packed_ir import round_trip
+from packed_lower import plans
+from packed_x64 import emit as assembly
 
 
 def candidates():
-    # Only the three probed packed layouts. Enumerate independently of the
-    # scorer, including both cleanup choices and every reduction order.
-    for first, last in ((8, 32), (16, 32), (32, 8)):
-        layout = ((0, first), (40-last, last))
-        patches = ('byte', 'rebuild') if first == 8 else ('byte',)
-        for patch, mask, reduction, clean in product(patches, ('mem', 'reg'),
-                                                     ('direct', 'divide', 'early'), (False, True)):
-            ops = search.body(layout, mask, reduction, clean, patch)
-            key = f'{first}+{last}-{patch}-{mask}-{reduction}-vzu{int(clean)}'
-            yield Candidate(key, witness.emit(ops))
+    for plan in plans(round_trip()):
+        yield Candidate(plan.key, assembly(plan))
 
 
 def verify(candidate):

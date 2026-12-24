@@ -1254,7 +1254,7 @@ calibration archives. No privileged reservation, participant binaries,
 private seeds or timing-based selection. No runtime integration.
 
 - [Generator and verifier](optimize.py): 48 legal alternatives from the
-  existing packed grammar. Three measured two-block layouts × two masks ×
+  [hand-built IR](#hand-built-packed-ir). Three measured two-block layouts × two masks ×
   three checksum reductions × two cleanup choices, with a second prefix
   strategy only on 8+32. Compile each separately in the sandbox, check linked
   constants and the caller/body graph, run the original independent ABI judge
@@ -1285,3 +1285,39 @@ Do not infer an end-to-end speedup, generalization, or a winner among four.
 Standalone dependency run including 48 sandbox builds and judges: 27.48 s,
 30,180 KiB peak RSS. Under contention the joint run took 69.99 s, 30,560 KiB;
 this diagnostic workflow is not the budgeted production search in design 90.
+
+## Hand-built packed IR
+
+`just aot-select <fresh-directory> both` now starts from a [scalar program](packed_ir.py),
+not a list of layouts or a call to the old bounds generator. One byte update,
+BE32 reads into native slots, a BE16 header and BE32 writes, a full equality
+exit and a guarded modular accumulation describe the observable operations.
+The entry contract supplies exact extents, disjoint buffers, a positive u32
+counter and a reduced checksum. On mismatch, materialized writes remain visible
+but the checksum stays unchanged. The Python executor is a test oracle only.
+
+1. [Legalization](packed_lower.py) checks single definitions, uses, coverage,
+   guard order and matching lane mappings. It tries each leading vector width
+   with the narrowest fitting right-aligned suffix. Disjoint regions and
+   identical writes justify duplicate lanes. An eight-byte prefix may use a
+   shifted load only when the extra byte exists and the patched first word
+   also feeds the checksum. Reciprocal reductions require the integer error
+   inequality over the *actual* input range; division remains available.
+2. [Vector selection and allocation](packed_vectors.py) assign virtual values
+   for the original, shuffled, reconstructed and compared lanes. Last uses
+   release a shared XMM/YMM register; unsupported spills fail explicitly.
+   [SysV emission](packed_x64.py) uses fixed ABI and implicit scalar registers,
+   reusing RDX only after the final output store. The comparison precedes the
+   checksum update. Scalar callable helpers remain in the witness scaffold.
+3. The selector and both scorers are unchanged downstream. The ten-word run
+   reproduced both pre-IR reports byte-for-byte, including 48 source and linked
+   binary hashes. A source-domain digest guards that parity without requiring
+   the archived reports. No throughput improvement is claimed for identical code.
+
+The lowerer supports 1–16 contiguous words in at most two blocks. The judge
+and calibrated scoring adapter still target the original ten-word contract.
+Separate sandbox fixtures exercise 1, 3 and 16 words, alternate byte positions,
+checksum slots, moduli and mismatch exits. The ten-word oracle is checked against
+unchanged `bench/small_array.lua` when the CLI is built. No Mahina source is
+parsed by the selector. The assembler is for offline witnesses, not a production
+backend; direct encoding and recovering these facts from source remain open.
