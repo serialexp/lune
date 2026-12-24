@@ -1,9 +1,11 @@
-# Native cost study — P0, Linux x86-64
+# Native cost study — Linux x86-64
 
-[Design and stop conditions](../../docs/design/90-native-cost-graph.md). This is an
-instrument qualification, **not** a profile. It doesn't time untrusted code or
-modify the VM or frequency policy. Only the explicit isolated recipe below
-temporarily changes CPU availability to other workloads.
+**Start with [CPU findings by phenomenon](FINDINGS.md)** before adding probes
+or assigning costs. Update that record when a measurement changes a conclusion.
+This log covers qualification, public profiles and mixed-path experiments.
+[Design and stop conditions](../../docs/design/90-native-cost-graph.md).
+No VM or frequency policy changes. Only explicitly approved isolated runs
+temporarily change CPU availability to other workloads.
 
 ```sh
 just cost-test

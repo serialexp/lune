@@ -2,7 +2,7 @@
 
 Status: packed native reference measured; compiler not started
 Owner: Bart
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 Start with the machine code we want to run. Measure it. Then work backwards
 until we can explain how ordinary Mahina source could produce it. **Do not
@@ -37,6 +37,8 @@ reference and a list of the facts that make it legal.
 
 [Design 90](../docs/design/90-native-cost-graph.md) defines the offline
 measurement, bounds and selection study before the hand-built IR milestone.
+Check [CPU findings by phenomenon](cost/FINDINGS.md) for measured effects,
+failed assumptions and outstanding questions before planning new experiments.
 
 ## What we are trying to learn
 

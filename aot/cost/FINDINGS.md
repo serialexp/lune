@@ -1,0 +1,154 @@
+# Native CPU behaviour — findings by phenomenon
+
+Last updated: 2026-12-24 · AMD Ryzen 9 9900X (Zen 5), Linux x86-64
+
+Start here before designing a probe or assigning a cost. The [experiment
+log](README.md) owns methods, archive hashes and commands. [Design 90](../../docs/design/90-native-cost-graph.md)
+owns the model and validation gates. This page records what the evidence lets
+us conclude, including which shortcuts failed.
+
+| Question | Start here |
+|---|---|
+| Why did fewer instructions lose? | [Instruction count](#instruction-count) |
+| Is a store feeding a wider or displaced load? | [Store-to-load forwarding](#store-to-load-forwarding) |
+| What actually carries between iterations? | [Mixed recurrences](#mixed-recurrences) |
+| Is the limit latency or throughput? | [Register chains and resources](#register-chains-and-resources) |
+| Can placement alone change the result? | [Front-end delivery](#front-end-delivery) |
+| Can I reuse a measurement or model? | [Evidence boundaries](#evidence-boundaries) |
+
+Unless marked **ns**, numbers below are **core cycles** on the isolated
+Ryzen with the SMT sibling idle. A probe trip includes loop control. A trip
+is not an instruction latency, a guaranteed minimum or a candidate prediction.
+
+## Instruction count
+
+**Measured.** All ten shortest 26-instruction SmallArray bodies lost all 160
+paired comparisons against the 34-instruction reference at one million calls.
+For the 8+32 layout, direct reduction took 6.415 **ns/round**; reconstructing
+the prefix (29 instructions) took 1.576; reducing early (32) took 1.197 and
+1.285 in two blocks. The 32-instruction body was competitive, not a proven
+winner. These are earlier thread CPU timings, not isolated PMU cycles.
+[Whole-kernel comparisons](../bounds/README.md)
+
+**Implication.** Check the dependency graph before shortening a sequence.
+The [instruction-count plus overlap baseline](README.md#measured-ryzen-profile-v1)
+had 90.41% median absolute percentage error across 256 public training arms.
+Do not reuse its fitted overlap coefficient as a forwarding penalty.
+
+## Store-to-load forwarding
+
+**Measured.** Changing the geometry changes the result even when a load is
+entirely inside a store. Displacement is load start minus store start, in bytes.
+
+| Store → load | Displacement | Overlap / disjoint cycles per trip | Evidence |
+|---|---:|---:|---|
+| 8 → 4, contained at start | 0 | ~1 / ~1 | [Public, no filler](README.md#measured-ryzen-profile-v1) |
+| 8 → 4, contained off start | +2 | 7.938 / 1.001 | Public context 112 |
+| 1 → 8, partial | −2 | 14.014 / 1.001 | Public context 120 |
+| 1 → 4, 8, 16 or 32, partial | 0 | 14.004 / ~1.001 | [Mixed, one read](README.md#mixed-path-observations-v1) |
+| 1 → 32 then 4, both partial | 0, 0 | 14.004 / 1.001 | Mixed `byte-36`, two adjacent reads |
+
+The public loops feed the load result back into the next store. The mixed
+ones store a counter byte; the control moves only the store by 64 bytes.
+These are different experiments, not interchangeable lag samples.
+
+**Implication.** Track the youngest writer of each byte, not just equality of
+base addresses. Two adjacent readers did **not** cost twice as much. Neither
+one tax per overlap nor one tax per store is established.
+
+**Unresolved.** The ten short bodies read immediately and again via `movbe`
+with **18 intervening instructions** between the store and second read. Test
+that spacing against adjacent and disjoint controls, varying independent work
+and address/data readiness separately. Program order is not issue time. We
+have not identified replay, queue blocking or the share of the kernel gap
+explained by forwarding. Reconstruction also changes first-word extraction.
+
+## Mixed recurrences
+
+**Measured.** The same checksum store feeds the next iteration's addition in
+all 15 [linked round trips](README.md#mixed-smallarray-dependency-graphs-v1).
+The work between that addition and the store differs. [Isolated reduction
+probes](README.md#mixed-path-observations-v1) redirect the store in the control:
+
+| Reduction order | Graphs | Linked / control cycles per trip |
+|---|---:|---:|
+| Add, `imul`, high half of `mul`, store | 6 | 8.003 / 2.010 |
+| Add, divide with zero high half, store remainder | 5 | 11.004 / 7.003 |
+| Multiply first, then add, conditionally subtract and store | 4 | 3.472 / 2.484 |
+
+**Implication.** Work before the carried addition can overlap the previous
+iteration. The 29-instruction body avoids both wire overlaps but retains the
+product recurrence. The 32-instruction body moves both multiplies off it.
+Look for equivalent rearrangements only after proving the arithmetic ranges
+and required effects. The control also changes input magnitudes; subtracting
+columns does not isolate a store lag, especially for division.
+
+**Graph checks.** Include the timed caller, return slot, flags, implicit
+registers and all observable stores. `mov al,cl` preserves upper bytes; an
+`eax` write clears the upper half. `xor edx,edx` breaks the old high-half
+dependency. [Byte producer tracking](dependencies.py) distinguishes these;
+[the path matcher](mixed.py) checks operands, not candidate names. Architectural
+edges alone do not price stack handling, register renaming or issue policy.
+
+## Register chains and resources
+
+**Derived from homogeneous loops.** [Constraint profile](README.md#ryzen-constraint-profile-v1),
+64-bit register forms only. The stream column includes loop overhead.
+
+| Form | Tied destination cycles/op | Eight independent chains, cycles/op |
+|---|---:|---:|
+| `add dst,rcx` | 1.001 | 0.207–0.250 |
+| `bswap dst` | 1.001 | 0.2073–0.2074 |
+| `imul dst,rcx` | 3.002 | 0.3755 |
+| `ror dst,7` | 1.001 | unknown |
+| `xor dst,rcx` | unknown | 0.2076 |
+
+**Implication.** At fixed work, 32 multiplies took 96.076 cycles on one
+chain and 48.040 on two. Even at eight chains, 3.002 / 8 ≈ 0.375 cycles/op
+can explain the observed stream. Peak multiplier throughput remains unknown.
+Test more independence before inferring saturation. Combine concurrent
+recurrence and demand constraints by **maximum**, not sum. Do not transfer
+register timings to memory operands, other widths, flags or untied inputs.
+
+## Front-end delivery
+
+**Measured.** Moving a 16-add loop start from offset 8 to 15 increased cost
+from 3.322 to 4.007 cycles. Moving it from 24 to 31 decreased cost from
+4.006 to 3.322. A fixed padding rule cannot explain both. [Placement pairs](README.md#measured-ryzen-profile-v1)
+
+**Model limitation.** On the same 144 supported training arms the chain and
+stream model had 0.031% median error versus 64.65% for the count baseline.
+But the 32 modeled add-layout arms alone had **13.21%** median error. The
+model cannot distinguish placements. Sweep linked function entry and loop
+start independently before attributing the effect to a delivery mechanism.
+This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-profile-v1)
+
+## Evidence boundaries
+
+- **Replay before rerunning.** From the project root, `just cost-evidence`
+  verifies the original archive. `just cost-profile`, `just cost-calibrate`,
+  `just cost-graphs` and `just cost-mixed` each take a fresh output path.
+  The default inputs live in `../codec-trial-runs/`. No reservation or
+  private seed is needed for these offline commands.
+- **A qualified clock does not qualify every sample.** Only 54/128 contexts
+  reached the pair minimum in the [striped interaction run](README.md#v3-striped-archive-128-contexts).
+  The [isolated run](README.md#isolated-ryzen-run) admitted at least 23/24
+  pairs in every context. Scheduling and interference both changed across
+  experiments. Keep the screens; core reservation requires host approval.
+- **Check existing diagnostics before building more.** [Interactions](README.md#p1--interaction-diagnostics-v3)
+  cover mixed order, shuffles, boundary crossings, calls, fusion, vector
+  transitions, readiness, aliasing and fanout. [Operand probes](README.md#p1--operand-diagnostics-v1)
+  cover carry, partial writes and division. Verified outputs do not establish
+  port assignments, queue sizes or calibrated lags. Diagnostics are not fit inputs.
+- **Keep targets separate.** Do not pool Ryzen and [C8a](README.md#manual-amd-runner--separate-c8a-target)
+  or use the [local LLVM Zen 4 fallback](README.md#p1--source-audit-2026-12-23)
+  as Zen 5 evidence. No full-loop predictor or JIT selection rule is validated.
+
+## Updating this record
+
+When a result changes what we know, update the relevant phenomenon here in
+the same commit as the experiment log. Give the target, operand shape, units,
+control and source link. Separate observations from interpretations and name
+the experiment that could distinguish remaining explanations. If evidence
+reverses a conclusion, mark the old claim superseded and link its replacement.
+Keep raw data, hashes and run chronology in the log, not here.
