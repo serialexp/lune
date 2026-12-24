@@ -13980,7 +13980,8 @@ pub const Vm = struct {
     /// `cursor`, highest first. A Lua `__close` runs as a `.finish_op`
     /// frame carrying the variable's register as the cursor, and its return
     /// comes back here (`finishOp`); a native or callable one runs in place,
-    /// protected, and its error goes to the rest (`closeRaised`). With none
+    /// protected, and its error goes to the rest (`closeRaised`), as does the
+    /// stack overflow of a Lua one whose frame does not fit. With none
     /// left, `close` goes on to the next instruction and `ret_close` is the
     /// `ret` it fuses. `span` is how many values a `return f()` returns:
     /// they may reach past the window, so `stack_top` covers them while the
@@ -14004,9 +14005,12 @@ pub const Vm = struct {
             if (!v.isTruthy()) continue;
             const handler = self.metamethod(v, self.mm.close);
             if (handler.isHeap() and handler.heapType() == .function) {
-                self.pushMetaFrame(Closure.fromHeader(handler.asHeap()), &.{ v, Value.nil() }, 0, tv.reg, span) catch |e|
-                    return parkErr(st, e);
-                return enterMetaFrame(mode, st, vm);
+                if (self.pushMetaFrame(Closure.fromHeader(handler.asHeap()), &.{ v, Value.nil() }, 0, tv.reg, span))
+                    return enterMetaFrame(mode, st, vm)
+                else |e| if (!catchable(e)) return parkErr(st, e);
+                // No room for its frame, which is that `__close`'s own error:
+                // `callClose` meets the same overflow and returns it, for
+                // the rest.
             }
             if (self.callClose(v, Value.nil()) catch |e| return parkErr(st, e)) |err|
                 return parkErr(st, self.closeRaised(p, from, tv.reg, err));

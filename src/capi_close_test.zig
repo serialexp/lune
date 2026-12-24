@@ -223,6 +223,35 @@ test "doc 76 §6.2: a fault's message is of the fault, not of what a __close lef
     }.run);
 }
 
+test "doc 76 §6.2: a __close with no room for its frame fails alone, out of a host entry and in one" {
+    try onEach(struct {
+        fn run(e: Env) !void {
+            // Every frame, so not with a collection for each.
+            e.box.vm.heap.setGcStress(false);
+            try ok(e.eval(
+                \\function push(k, f) if k > 0 then return 1 + push(k - 1, f) end return f() end
+                \\b_closer = closer("b")
+                \\function overflow()
+                \\  -- A native `__close` needs no frame.
+                \\  local a <close> = setmetatable(log, { __close = table.insert })
+                \\  local b <close> = b_closer
+                \\  return 0
+                \\end
+                \\function at(k) return push(k, overflow) end
+            ));
+            const message = "main:7: stack overflow";
+            // The deepest call that still runs `overflow`: `b`'s handler has
+            // no frame left, and `a` gets its error, the entry's.
+            var args = [1]mh_value{capi.mh_int(197)};
+            try e.expectFailed(e.call(try e.global("at"), &args), message, message);
+            args[0] = capi.mh_int(196);
+            try ok(e.call(try e.global("at"), &args));
+            try ok(e.eval("log = {}"));
+            try ok(e.eval("local r, m = pcall(at, 196) assert(not r) assert(log[1] == m) log = {}"));
+        }
+    }.run);
+}
+
 test "doc 76 §6.2: the handlers get an error object itself, and the host the text of its __tostring" {
     try onEach(struct {
         fn run(e: Env) !void {
@@ -367,8 +396,7 @@ test "doc 76 §6.2: a fatal error runs no __close handlers, and one raised in a 
     for (cases) |c| for ([_]bool{ false, true }) |record| for ([_]bool{ false, true }) |pass_on| {
         errdefer std.debug.print("(recorded {}, passed on {}) in: {s}\n", .{ record, pass_on, c.src });
         const e = try Env.init(0, record);
-        // `mh_vm_free` refuses a VM whose faulting frames are still live.
-        defer capi.destroyVm(e.box);
+        defer e.deinit();
         var relay: Relay = .{ .pass_on = pass_on };
         try ok(capi.mh_register_fn(e.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, null));
         try ok(capi.mh_register_fn(e.box, s("poison"), capi.MH_FN_EFFECT, &poison, null, null));

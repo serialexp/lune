@@ -179,3 +179,105 @@ test "uncaught: a __close and a __tostring may catch errors of their own" {
         \\end }))
     , "", "xxx main:3: attempt to perform arithmetic on a nil value 3", .{});
 }
+
+/// `push(k, f)` calls `f` with `k` frames of its own below it. A `lua`
+/// variable's `__close` needs a frame; a `keep()` one's is a native, which
+/// puts the error it gets in the variable.
+const close_lib =
+    \\local function push(k, f) if k > 0 then return 1 + push(k - 1, f) end return f() end
+    \\local lua = setmetatable({}, { __close = function() end })
+    \\local function keep() return setmetatable({}, { __close = table.insert }) end
+    \\local n
+    \\
+;
+
+test "a __close whose frame does not fit fails with a stack overflow, and the scope's others get it" {
+    const shapes = [_][]const u8{
+        "local a <close> = n local b <close> = lua return 0",
+        "local a <close> = n local b <close> = lua return table.unpack({ 0, 1 })",
+        "do local a <close> = n local b <close> = lua end n.after = true return 0",
+        "local a <close> = n local b <close> = lua local c <close> = lua return 0",
+    };
+    // At 196 the last frame there is room for is `lua`'s; at 197 there is
+    // none for it; at 198 `f` itself does not fit, so nothing was opened.
+    // The block's `after` runs only when its closes did not fail.
+    inline for (shapes, .{ "nil", "nil", "true", "nil" }) |shape, after| {
+        errdefer std.debug.print("in: {s}\n", .{shape});
+        try expectProgram(close_lib ++ "local function f() " ++ shape ++ " end\n" ++
+            \\for k = 196, 198 do
+            \\  n = keep()
+            \\  local ok, e = pcall(push, k, f)
+            \\  print(k, ok, ok or e, n[1], n.after)
+            \\end
+            \\
+        , "196\ttrue\ttrue\tnil\t" ++ after ++ "\n" ++
+            "197\tfalse\tmain:5: stack overflow\tmain:5: stack overflow\tnil\n" ++
+            "198\tfalse\tmain:1: stack overflow\tnil\tnil\n");
+    }
+}
+
+test "a __close in a hot loop that overflows at a greater depth than it was traced at closes the rest" {
+    // The first runs record the loop with `lua`'s handler inlined; at 197
+    // the same trace is entered and the handler, first due at lap 151, has
+    // no room.
+    try expectProgram(close_lib ++
+        \\local function loop()
+        \\  local laps = 0
+        \\  for i = 1, 300 do
+        \\    local a <close> = i > 150 and n or nil
+        \\    local b <close> = i > 150 and lua or nil
+        \\    n.laps = i
+        \\  end
+        \\  return 0
+        \\end
+        \\for _, k in ipairs({ 5, 5, 196, 197 }) do
+        \\  n = keep()
+        \\  local ok, e = pcall(push, k, loop)
+        \\  print(k, ok, ok or e, n.laps, n[1])
+        \\end
+        \\
+    , "5\ttrue\ttrue\t300\tnil\n5\ttrue\ttrue\t300\tnil\n196\ttrue\ttrue\t300\tnil\n" ++
+        "197\tfalse\tmain:10: stack overflow\t151\tmain:10: stack overflow\n");
+}
+
+test "a __close that does not fit in the registers leaves room for a smaller one, which gets its error" {
+    // `n` values below `f`'s window: from some count on `wide`'s window runs
+    // past the end where `narrow`'s, a Lua function too, still fits.
+    try expectProgram(
+        \\local s
+        \\local narrow = setmetatable({}, { __close = function(_, e) s = e or "none" end })
+        \\local wide = setmetatable({}, { __close = function()
+        \\  local a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p = 1
+        \\  return a
+        \\end })
+        \\local function f(...) local a <close> = narrow local b <close> = wide return 0 end
+        \\local t = {}
+        \\for i = 1, 65536 do t[i] = i end
+        \\for n = 65502, 65508, 6 do
+        \\  s = nil
+        \\  local ok, e = pcall(f, table.unpack(t, 1, n))
+        \\  print(ok, e, s)
+        \\end
+        \\
+    , "true\t0\tnone\nfalse\tmain:7: stack overflow\tmain:7: stack overflow\n");
+}
+
+test "a __close's stack overflow closes the rest uncaught and in a coroutine too" {
+    // A string's `__close`, so that `print` needs no frame to show it.
+    try util.expectProgramFault(close_lib ++
+        \\getmetatable("").__close = print
+        \\push(197, function() local a <close> = "closed" local b <close> = lua return 0 end)
+        \\
+    , "closed\tmain:6: stack overflow\n", "main:6: stack overflow", .{ .fault_located = true });
+    try expectProgram(close_lib ++
+        \\n = keep()
+        \\local function f() local a <close> = n local b <close> = lua return 0 end
+        \\print(coroutine.resume(coroutine.create(function() return push(197, f) end)))
+        \\print(n[1])
+        \\n = keep()
+        \\print(pcall(coroutine.wrap(function() return push(197, f) end)))
+        \\print(n[1])
+        \\
+    , "false\tmain:6: stack overflow\nmain:6: stack overflow\n" ++
+        "false\tmain:6: stack overflow\nmain:6: stack overflow\n");
+}

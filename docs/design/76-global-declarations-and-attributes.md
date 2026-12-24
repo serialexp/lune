@@ -401,6 +401,12 @@ the other pending closes still run.
   traceback is the original fault's, since the close's frames are gone by
   then (lua.c's message handler runs again for it). Errors no `pcall` may catch (out of
   memory, an interrupt, `os.exit`) close nothing, as in 5.4.
+- A Lua `__close` whose frame does not fit when its scope ends fails with a
+  stack overflow, which is that handler's error like any other: the
+  scope's other variables still close, with it (2026-12-24; until then they
+  were skipped). After an overflow deeper in the program no Lua `__close`
+  has room at all, since the failed frames stay while the handlers run;
+  that is a known gap (TODO.md).
 - An error that leaves an entry of the C API does the same (2026-12-24;
   until then the entry dropped the frames without closing them). Every
   entry settles through `Vm.escapeHostEntry` before it reports the error or

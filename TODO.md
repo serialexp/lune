@@ -2,17 +2,29 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
-## A stack overflow at a scope's end skips a `__close` that could run (noted 2026-12-24)
+## A Lua `__close` never runs after a stack overflow (noted 2026-12-24)
 
-When `ret_close`/`close` has no room to push a Lua handler's frame, the
-overflow is raised with no close cursor, and the unwind takes the
-instruction as past every variable it closes: the others are skipped,
-though a handler nearer the root of the scope could still run. Found by
-review, reproduced under plain `pcall` with 198 frames below:
-`function f(k) if k > 0 then return 1 + f(k - 1) end local a <close> =
-counted local b <close> = setmetatable({}, {__close = function() end})
-return 0 end`, `pcall(f, 198)`: `counted`'s `__close` never runs. Lua runs
-it. Wanted: the raise leaves the cursor at the variable whose handler failed.
+Known issue in v0.2.0 (decided by @kind-weasel); to fix after the release.
+
+`local function deep() return 1 + deep() end
+pcall(function() local o <close> = v deep() end)`, with `v`'s `__close` a
+Lua function: Lua 5.4 runs it, mahina does not, however far out `o` is. The
+same holds uncaught, in a coroutine and out of a host entry, and for an
+`error` raised within a frame of the limit (`max_call_depth`, 200). A native
+`__close` runs. v0.1.4 does the same.
+
+Cause: `Vm.closeUnwound` runs the handlers on top of the frames that failed,
+which stay so that an uncaught error can report its traceback. At the limit
+no handler's frame fits, and each fails with a stack overflow of its own.
+For the same reason a register file with no slot left for the error itself
+(`closeUnwound`, `parkTemp`) closes nothing more.
+
+Wanted: capture the traceback first, then drop the frames above the one
+whose variables are being closed (their upvalues closed, their region
+activations dropped), so a handler runs at its own frame's depth, as Lua's
+does. Check with it: the debugger's stack during a handler, the collector's
+masks for a frame that is no longer below a call, and a replay's keyframes.
+`capi_close_test.zig`'s stack overflow test pins today's behaviour.
 
 ## A glue that keeps a dead load never compiles natively (noted 2026-12-24)
 
