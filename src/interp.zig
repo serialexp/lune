@@ -8991,7 +8991,14 @@ pub const Vm = struct {
             regs
         else switch (self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible)) {
             .ok => |w| w,
-            .decline => |why| return .{ .next_candidate = why },
+            .decline => |why| {
+                switch (why) {
+                    .capacity => self.trace.seed_capacity_declines +|= 1,
+                    .mismatch => self.trace.seed_mismatch_declines +|= 1,
+                    .unusable => {},
+                }
+                return .{ .next_candidate = why };
+            },
         };
         // The entering trace's executor frame — pushed ONLY when the tier-1a
         // executor can actually run, i.e. no native page resolved
@@ -9149,7 +9156,14 @@ pub const Vm = struct {
                 self.trace.seed_hash_declines +|= 1;
                 trace_regs = switch (self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible)) {
                     .ok => |w| w,
-                    .decline => |why| return .{ .next_candidate = why },
+                    .decline => |why| {
+                        switch (why) {
+                            .capacity => self.trace.seed_capacity_declines +|= 1,
+                            .mismatch => self.trace.seed_mismatch_declines +|= 1,
+                            .unusable => {},
+                        }
+                        return .{ .next_candidate = why };
+                    },
                 };
                 // The downgrade is the one native road back onto the tier-1a
                 // executor, and native entries skip the entry push above — so

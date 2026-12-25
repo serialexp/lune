@@ -12878,34 +12878,40 @@ test "open upvalue snapshot: native link transitions (sibling_handoff, loop_done
 }
 
 test "open upvalue decline: alternating closed, open, and foreign closures bounds traces and reports SEED_MISMATCH_DECLINE" {
+    // All three closures (closed, live open on the running frame, and foreign
+    // open on a yielded coroutine) share ONE proto (`g` inside `run`) so
+    // `guard_func` cannot separate them. Starting with `g_closed` records a
+    // snapshot `.callee_upvalue` trace first; alternating in live `g` must
+    // decline via `seed_mismatch_decline` rather than misreading stale state.
     const src =
-        \\local g_foreign
-        \\local co = coroutine.wrap(function()
-        \\  local yf = 10
-        \\  g_foreign = function() return yf end
-        \\  coroutine.yield()
-        \\  return yf
-        \\end)
-        \\co()
-        \\local function mk_closed(v)
-        \\  local yc = v
-        \\  return function() return yc end
-        \\end
-        \\local g_closed = mk_closed(5)
-        \\local function run(kind, n)
-        \\  local xo = 1
-        \\  local function g_open() return xo end
-        \\  local h = (kind == 0 and g_closed) or (kind == 1 and g_open) or g_foreign
+        \\local function run(mode, n, h_ext)
+        \\  local x = mode == 2 and 10 or (mode == 0 and 5 or 1)
+        \\  local function g() return x end
+        \\  if mode == 2 then
+        \\    coroutine.yield(g)
+        \\    return x
+        \\  end
+        \\  if mode == 0 then
+        \\    return g
+        \\  end
+        \\  local h = h_ext or g
         \\  local s = 0
         \\  for i = 1, n do
-        \\    xo = xo + 1
+        \\    x = x + 1
         \\    s = s + h()
         \\  end
         \\  return s
         \\end
+        \\local co = coroutine.wrap(function() return run(2, 0, nil) end)
+        \\local g_foreign = co()
+        \\local g_closed = run(0, 0, nil)
         \\local acc = 0
-        \\for outer = 1, 240 do
-        \\  acc = (acc * 3 + run(outer % 3, 80)) % 1000000007
+        \\for outer = 0, 239 do
+        \\  local m = outer % 3
+        \\  local r = (m == 0 and run(1, 80, g_closed))
+        \\         or (m == 1 and run(1, 80, nil))
+        \\         or run(1, 80, g_foreign)
+        \\  acc = (acc * 3 + r) % 1000000007
         \\end
         \\print(acc)
     ;
