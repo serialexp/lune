@@ -199,6 +199,12 @@ pub inline fn accountLegacyThrash(self: *TraceState, t: *Trace, completed: usize
 fn exitSideWaiting(self: *const TraceState, t: *const Trace, exit_instr: u32) bool {
     if (!self.exitSideNative()) return false;
     if (exit_instr >= t.exit_side.len or !t.code.exitAttachable(exit_instr)) return false;
+    // Doc 56 §4.8.3 R1: an exit whose ordinary cell holds a live arm (e.g.
+    // `.sibling_handoff`) cannot transition `.none -> .wanted` in
+    // `routeExitSide`; it is already served natively, not waiting for
+    // exit-side, and must not exempt zero-progress receipts from thrash
+    // accounting.
+    if (self.ordinaryArmLive(t, exit_instr)) return false;
     return switch (t.exit_side[exit_instr]) {
         .wanted => true,
         .none => exit_instr < t.exit_counts.len and t.exit_counts[exit_instr] < self.config.hotexit,

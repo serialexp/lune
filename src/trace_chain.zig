@@ -3174,7 +3174,8 @@ pub fn replayLedgerFrom(
                     // does not fit. A loop-root child is dispatchable and
                     // keeps its strike (exempting it too took `str_gmatch`
                     // +10.5% instructions).
-                    if ((entered_via_exit_side or entered_via_handoff) and !entered_via_bridge and ends_link) {
+                    const productive_cap_yield = e.outcome == .yielded and local == 0 and (e.cum > 0 or linked_completed.* > 0);
+                    if (productive_cap_yield or ((entered_via_exit_side or entered_via_handoff) and !entered_via_bridge and ends_link)) {
                         self.accountTraceRun(owner, local);
                     } else {
                         self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
@@ -3207,7 +3208,11 @@ pub fn replayLedgerFrom(
                 // whole inner loop).
                 if (isLoopDoneGuardIndex(owner, e.exit))
                     @panic("replayLedger: ordinary-mode inner loop-done in a linked fusion is unmodeled");
-                self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
+                if (e.outcome == .yielded and local == 0 and (e.cum > 0 or linked_completed.* > 0)) {
+                    self.accountTraceRun(owner, 0);
+                } else {
+                    self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
+                }
                 return .{ .return_result = .{
                     .completed = if (linked_completed.* > 0) linked_completed.* else local,
                     .resume_pc = cursor.link_pc,

@@ -1569,7 +1569,7 @@ pub fn reviveExitSideForAnchor(self: *TraceState, anchor: AnchorKey) void {
             continue;
         }
         _ = self.exit_side_waiting.swapRemove(i);
-        if (parent.exitSideAt(e) != .gave_up) continue;
+        if (parent.exitSideAt(e) != .gave_up or ordinaryArmLive(self, parent, e)) continue;
         reviveExitSide(self, parent, e);
         self.dbg("exit-side: trace={d} exit={d} revived by glue target commit at pc={d}", .{ parent.id, e, anchor.pc });
     }
@@ -1593,7 +1593,7 @@ pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
             continue;
         }
         _ = self.exit_side_waiting.swapRemove(i);
-        if (parent.exitSideAt(e) != .gave_up) continue;
+        if (parent.exitSideAt(e) != .gave_up or ordinaryArmLive(self, parent, e)) continue;
         reviveExitSide(self, parent, e);
         self.dbg("exit-side: trace={d} exit={d} revived by t={d} at pc={d}", .{ parent.id, e, t.id, w.pc });
     }

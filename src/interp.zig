@@ -7222,13 +7222,16 @@ pub const Vm = struct {
     }
 
     /// Doc 89 §6.19: the loop to enter when a run the ledger cap cut short
-    /// stopped at raw loop header `pc`, which has a trace. Nothing failed
-    /// there, so the run goes on natively. Resuming tier 0 would interpret
-    /// one lap per full ledger, and a call in that lap runs traces under
-    /// its own activation, which demotes the silent set the ledger has just
-    /// promoted: the cycle then never runs silently. Null when a collection
-    /// or an interrupt is due, which tier 0's next dispatch serves. A
-    /// marker loop needs none of this: its patched entry takes the resume.
+    /// stopped at raw loop header `pc`, which has a trace. Only called after
+    /// the capped burst made forward progress (`result.completed > 0 or
+    /// chain.completed > 0`): no path may re-enter native code on the same
+    /// iteration without progress. Resuming tier 0 on a productive cap-yield
+    /// would interpret one lap per full ledger, and a call in that lap runs
+    /// traces under its own activation, which demotes the silent set the
+    /// ledger has just promoted: the cycle then never runs silently. Null
+    /// when a collection or an interrupt is due, which tier 0's next dispatch
+    /// serves. A marker loop needs none of this: its patched entry takes the
+    /// resume.
     fn loopToReenter(self: *Vm, proto: *const Proto, pc: u32) ?EnterLoopAt {
         if (self.heap.shouldCollect()) return null;
         const ext = bytecode.loopExtentFor(proto, pc) orelse return null;
@@ -9887,7 +9890,8 @@ pub const Vm = struct {
             if ((armed_side or armed_cont or armed_glue) and mode == .fast) {
                 return .{ .switch_mode_at = pc }; // → .full
             }
-            if (capped and !armed_side and !armed_cont and !armed_glue and safe_to_arm) {
+            const made_progress = result.completed > 0 or chain.completed > 0;
+            if (capped and made_progress and !armed_side and !armed_cont and !armed_glue and safe_to_arm) {
                 if (self.loopToReenter(proto, @intCast(pc))) |e| return .{ .enter_loop_at = e };
             }
             return .{ .resume_tier0 = pc };

@@ -3414,3 +3414,149 @@ test "B-v (doc 22 §B.6): terminal seed-decline placement pin — a fused declin
     try testing.expectEqual(@as(u64, 1), state.seed_hash_declines);
     try testing.expectEqual(@as(u64, 0), state.seed_capacity_declines);
 }
+
+test "sibling_handoff cap-yield: armed exit is not waiting or revived, zero-progress strikes, productive cap-yield does not" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+    state.config.exit_side = true;
+    state.config.exit_side_native = true;
+
+    const proto = Proto{
+        .id = 47,
+        .code = &.{ Instr.op0(.ret), Instr.op0(.loop), Instr.op0(.ret), Instr.op0(.ret) },
+        .name = "sibling-cap-yield-rule",
+        .num_registers = 1,
+    };
+
+    const instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 1 },
+        .{ .op = .loop },
+    };
+    const exit_facts = [_]@import("trace_code.zig").ExitFacts{
+        .{ .attachable = true, .resume_pc = 1 },
+        .{},
+    };
+
+    const a_slots = try gpa.alloc(usize, instrs.len);
+    defer gpa.free(a_slots);
+    @memset(a_slots, 0);
+    var a_exit_side = [_]trace.ExitSide{ .none, .none };
+    var a_exit_counts = [_]u8{ 0, 0 };
+    var a: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_facts = @constCast(&exit_facts),
+            .exit_facts_built = true,
+        },
+        .id = 471,
+        .exit_side = &a_exit_side,
+        .exit_counts = &a_exit_counts,
+        .native = .{ .compiled = .{ .page = undefined, .slots = a_slots, .gpa = gpa, .ordinary_entry = 0xA001 } },
+    };
+
+    const b_slots = try gpa.alloc(usize, instrs.len);
+    defer gpa.free(b_slots);
+    defer state.disarmAllLinks();
+    @memset(b_slots, 0);
+    var b_exit_side = [_]trace.ExitSide{ .gave_up, .none };
+    var b_exit_counts = [_]u8{ 50, 0 };
+    var b: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_facts = @constCast(&exit_facts),
+            .exit_facts_built = true,
+        },
+        .id = 472,
+        .exit_side = &b_exit_side,
+        .exit_counts = &b_exit_counts,
+        .native = .{ .compiled = .{ .page = undefined, .slots = b_slots, .gpa = gpa, .ordinary_entry = 0xB002 } },
+    };
+
+    const root_instrs = [_]IrInstr{.{ .op = .loop }};
+    var root: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id },
+            .instrs = @constCast(&root_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 473,
+    };
+
+    try state.registry.attach(&a);
+    try state.registry.attach(&b);
+    try state.registry.attach(&root);
+
+    // Arm A <-> B as same-anchor sibling handoffs.
+    try testing.expect(state.publishSiblingArm(&a, 0, &b));
+    try testing.expect(state.publishSiblingArm(&b, 0, &a));
+    try testing.expect(state.ordinaryArmLive(&b, 0));
+
+    // (1) Inconsistent state guard: `reviveExitSideAt` must NOT reset an exit
+    // whose ordinary cell already holds a live arm back to `.none` / count 0.
+    try state.exit_side_waiting.append(gpa, .{
+        .proto_id = proto.id,
+        .pc = 1,
+        .exit = .{ .trace_id = b.id, .exit_instr = 0 },
+    });
+    state.reviveExitSideAt(&root);
+    try testing.expectEqual(trace.ExitSide.gave_up, b.exit_side[0]);
+    try testing.expectEqual(@as(u8, 50), b.exit_counts[0]);
+    try testing.expectEqual(@as(u64, 0), state.exit_side_revivals);
+
+    // (2) Even if an armed exit starts `.none` with `exit_counts == 0 < hotexit`
+    // (as under `hotguard < hotexit`), `exitSideWaiting` must return false
+    // because `ordinaryArmLive` is true — so a zero-progress full-cap `.yielded`
+    // burst reports `completed == 0` (preventing `loopToReenter`) AND strikes
+    // the anchor instead of excusing it forever.
+    b.exit_side[0] = .none;
+    b.exit_counts[0] = 0;
+    var zero_entries: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    for (&zero_entries, 0..) |*ent, idx| {
+        ent.* = .{
+            .cum = 0,
+            .id = if (idx % 2 == 0) a.id else b.id,
+            .exit = 0,
+            .reason = .normal,
+            .kind = .deopt,
+            .outcome = if (idx == trace_exec.LEDGER_CAP - 1) .yielded else .normal,
+        };
+    }
+    var regs = [_]Value{Value.int(0)};
+    var tr_regs = TestRegs{ .regs = &regs };
+    const r0 = state.driveDispatcherLedger(&a, &zero_entries, &proto, tr_regs.view(), false);
+    try testing.expectEqual(@as(usize, 0), r0.completed);
+    try testing.expectEqual(@as(?u32, 10), r0.resume_pc);
+    try testing.expectEqual(@as(?u32, 1), state.penalty.get(b.code.anchor));
+
+    // (3) A healthy productive full-cap `.yielded` burst whose terminal row
+    // happened to hand off with `local == 0` after committing earlier laps
+    // (`cum > 0`) must NOT strike the anchor.
+    state.removePenaltyAt(&b);
+    var prod_entries: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    for (&prod_entries, 0..) |*ent, idx| {
+        const cum: usize = if (idx == trace_exec.LEDGER_CAP - 1) 20 else @min(idx + 1, 20);
+        ent.* = .{
+            .cum = cum,
+            .id = if (idx % 2 == 0) a.id else b.id,
+            .exit = 0,
+            .reason = .normal,
+            .kind = .deopt,
+            .outcome = if (idx == trace_exec.LEDGER_CAP - 1) .yielded else .normal,
+        };
+    }
+    const r1 = state.driveDispatcherLedger(&a, &prod_entries, &proto, tr_regs.view(), false);
+    try testing.expectEqual(@as(?u32, 10), r1.resume_pc);
+    try testing.expectEqual(@as(?u32, null), state.penalty.get(b.code.anchor));
+}

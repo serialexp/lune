@@ -13919,3 +13919,220 @@ test "JIT: clean fresh-table loop elides all redundant guard_table ops via tropt
         }
     }.inspect });
 }
+
+test "sibling_handoff 0-progress cap-yield: 25-line hotguard=1 max_records=2 repro terminates and matches tier-0" {
+    const src: [:0]const u8 =
+        \\local t = { 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8 }
+        \\local p = {} for i = 1, 32 do p[i] = (i % 3 == 0) end
+        \\local h = { a = 1, b = 2, c = 3, m = 0 }
+        \\local x, c, f = 0, 0, 0.0
+        \\local function g(r, x0)
+        \\  local lx = x0
+        \\  for i = 1, 5 do
+        \\    if (i + r) % 2 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 1 end
+        \\    if i % 2 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 2 end
+        \\    p[i] = not p[i]
+        \\  end
+        \\  return lx
+        \\end
+        \\for r = 1, 1800 do
+        \\  local v = g(r, (r % 5 == 0 and x or 1))
+        \\  if r > 450 and r <= 1200 then
+        \\    if r % 2 == 0 then x = (x + v) % 2003 else c = (c + v) % 2003 end
+        \\  elseif r > 1200 then
+        \\    x = (x + v) % 2003
+        \\  else
+        \\    if r % 7 == 0 then x = (x + v) % 2003 end
+        \\  end
+        \\end
+        \\local ps = 0 for i = 1, 32 do if p[i] then ps = ps + i end end
+        \\print(x, c, f, h.a, h.m, ps)
+        \\
+    ;
+    const gpa = testing.allocator;
+    var buf0: [256]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+
+    const S = struct {
+        fn setup(vm: *Vm) !void {
+            vm.trace.config.snapshot_budget.max_records = 2;
+        }
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(vm.trace.sibling_handoff_fused > 0);
+            }
+        }
+    };
+    var bufn: [256]u8 = undefined;
+    var wn = io.Writer.fixed(&bufn);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .hotguard = 1,
+        .setup = &S.setup,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
+
+test "sibling_handoff 0-progress cap-yield: no-committed-exits hotguard=3 repro terminates and matches tier-0" {
+    const src: [:0]const u8 =
+        \\local t={3,1,4,1,5,9,2,6}
+        \\local p={} for i=1,30 do p[i]=i%3==0 end
+        \\local x,c,f=0,0,0.0
+        \\local j=1
+        \\local function g(r,x0)
+        \\  local x=x0
+        \\  for i=1,2 do
+        \\    if (i+j)%3==0 then x=x+t[i%8+1] else p[i]=not p[i] end
+        \\    if i%2==0 then x=x+t[i%8+1] else x=x+1 end
+        \\  end
+        \\  return x
+        \\end
+        \\for r=1,4000 do
+        \\  local v=g(r, r%4==0 and x or 1)
+        \\  if r>400 then x=(x+v)%2003 end
+        \\end
+        \\print(x,c,f)
+        \\
+    ;
+    const gpa = testing.allocator;
+    var buf0: [256]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(vm.trace.sibling_handoff_fused > 0);
+            }
+        }
+    };
+    var bufn: [256]u8 = undefined;
+    var wn = io.Writer.fixed(&bufn);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .hotguard = 3,
+        .committed_exits = false,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
+
+test "sibling_handoff 0-progress cap-yield: default-flags repro terminates and matches tier-0" {
+    const gpa = testing.allocator;
+    var src_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer src_buf.deinit(gpa);
+    try src_buf.appendSlice(gpa,
+        \\local p = {} for i = 1, 32 do p[i] = (i % 3 == 0) end
+        \\local abort_b1_t0, abort_b1_t1, abort_b2 = false, false, false
+        \\local inner_m = 1
+        \\local function poison() return coroutine.running() end
+        \\local function g(aa, bb)
+        \\  local lx = 0
+        \\  for i = 1, 5 do
+        \\    lx = lx + 1
+        \\    if aa[i] then
+        \\      if abort_b1_t0 then poison() end
+        \\      lx = lx + 3
+        \\    else
+        \\      if abort_b1_t1 then poison() end
+        \\      lx = lx + 1
+        \\    end
+        \\    local k = 0
+        \\    if bb[i] then
+        \\      lx = lx + 5
+        \\    else
+        \\      repeat
+        \\        k = k + 1
+        \\        if abort_b2 then poison() end
+        \\        lx = lx + 2
+        \\      until k >= inner_m
+        \\    end
+        \\    local 
+    );
+    for (1..161) |i| {
+        if (i > 1) try src_buf.appendSlice(gpa, ", ");
+        var num_buf: [16]u8 = undefined;
+        try src_buf.appendSlice(gpa, std.fmt.bufPrint(&num_buf, "v{d}", .{i}) catch unreachable);
+    }
+    try src_buf.appendSlice(gpa, " = ");
+    for (1..161) |i| {
+        if (i > 1) try src_buf.appendSlice(gpa, ", ");
+        try src_buf.appendSlice(gpa, "1");
+    }
+    try src_buf.appendSlice(gpa, "\n");
+    for (0..450) |_| {
+        try src_buf.appendSlice(gpa, "    lx = lx + 1\n");
+    }
+    try src_buf.appendSlice(gpa, "    if lx < 0 then lx = lx");
+    for (1..161) |i| {
+        var num_buf: [16]u8 = undefined;
+        try src_buf.appendSlice(gpa, std.fmt.bufPrint(&num_buf, " + v{d}", .{i}) catch unreachable);
+    }
+    try src_buf.appendSlice(gpa, " end\n    p[i] = not p[i]\n");
+    try src_buf.appendSlice(gpa,
+        \\  end
+        \\  return lx
+        \\end
+        \\local x = 0
+        \\local ft_a  = { false, false, false, false, false }
+        \\local ft_b  = { true,  true,  true,  true,  true  }
+        \\local a0_t1 = { false, false, false, true,  false }
+        \\local tt_a  = { false, true,  true,  true,  true  }
+        \\local a1_t0 = { false, true,  true,  true,  false }
+        \\local tf_a  = { false, true,  true,  true,  true  }
+        \\local tf_b  = { true,  true,  true,  true,  false }
+        \\local ff_a  = { false, false, false, false, false }
+        \\local ff_b  = { false, true,  true,  true,  true  }
+        \\for r = 1, 20 do coroutine.running(); x = (x + g(ft_a, ft_b)) % 2003 end
+        \\abort_b1_t0 = true
+        \\for r = 1, 20 do coroutine.running(); x = (x + g(a0_t1, ft_b)) % 2003 end
+        \\abort_b1_t0 = false
+        \\for r = 1, 25 do coroutine.running(); x = (x + g(tt_a, ft_b)) % 2003 end
+        \\abort_b1_t1 = true
+        \\for r = 1, 25 do coroutine.running(); x = (x + g(a1_t0, ft_b)) % 2003 end
+        \\abort_b1_t1 = false
+        \\for r = 1, 80 do coroutine.running(); x = (x + g(a0_t1, ft_b)) % 2003 end
+        \\abort_b2 = true
+        \\for r = 1, 25 do coroutine.running(); x = (x + g(tf_a, tf_b)) % 2003 end
+        \\abort_b2 = false
+        \\for r = 1, 60 do coroutine.running(); x = (x + g(tf_a, tf_b)) % 2003 end
+        \\inner_m = 300
+        \\x = (x + g(ff_a, ff_b)) % 2003
+        \\inner_m = 1
+        \\for r = 1, 80 do coroutine.running(); x = (x + g(a0_t1, ft_b)) % 2003 end
+        \\for r = 1, 500 do coroutine.running(); x = (x + g(ft_a, ft_b)) % 2003 end
+        \\local arm0_a = { true,  true,  true,  true,  true  }
+        \\local arm0_b = { true,  true,  true,  true,  false }
+        \\for r = 1, 50 do coroutine.running(); x = (x + g(arm0_a, arm0_b)) % 2003; x = (x + g(ft_a, ft_b)) % 2003 end
+        \\local hang_a = { false, false, false, false, true  }
+        \\local hang_b = { true,  true,  true,  true,  false }
+        \\x = (x + g(hang_a, hang_b)) % 2003
+        \\print(x)
+        \\
+    );
+    const src = try src_buf.toOwnedSliceSentinel(gpa, 0);
+    defer gpa.free(src);
+
+    var buf0: [64]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+    try testing.expectEqualStrings("1917\n", w0.buffered());
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(vm.trace.sibling_handoff_fused > 0);
+                try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_revivals);
+            }
+        }
+    };
+    var bufn: [64]u8 = undefined;
+    var wn = io.Writer.fixed(&bufn);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
