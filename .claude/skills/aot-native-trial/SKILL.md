@@ -1,6 +1,6 @@
 ---
 name: aot-native-trial
-description: Run or resume Mahina's native-first AOT experiments. Use before choosing a workload, contacting providers, writing a judge, comparing native code, bounding optimality, or deriving compiler changes from a benchmark. Also use after handoff or compaction on experiment/aot.
+description: Run or resume Mahina's native-first AOT experiments. Use before choosing a workload, contacting providers, writing a judge, comparing native code, bounding optimality, deriving compiler changes from a benchmark, or optimizing time to native code per mode. Also use after handoff or compaction on experiment/aot.
 ---
 
 # Work backwards from measured native code
@@ -131,12 +131,34 @@ Do not chase a residual that cannot change the decision. Run applicable `just`
 gates (`aot-test`, `aot-source-test`, `cost-test`, `test`); never use wall-clock
 assertions as correctness tests.
 
+### 6. Reach the same machine code faster, once per mode
+
+Every workload round includes this gate after source reproduction. It is
+compiler work, not another provider request. Freeze the best measured image,
+source, accepted domain, proof obligations, guards, recovery and caller.
+A first compilation timing is the baseline, not completion. Run **both** passes:
+
+1. **AOT:** profile cold unchanged source → callable code. Reduce the dominant
+   work (including proof and search), not just the final emission step.
+2. **JIT study:** repeat under a stated latency and work budget from the facts
+   available at the optimization trigger → installable code. Account for getting
+   those facts and for any work moved before or after the trigger. Stay offline;
+   label simulations, unavailable inputs and unmeasured costs explicitly.
+
+For each, follow `aot/README.md` → “Time to the same code”. Record a prediction,
+a measured attempt, evidence of identity and a stopping reason separately for
+AOT and JIT. Reuse shared improvements, but show each mode's baseline and delta.
+Do not close a round on source parity alone. If a mode cannot afford the target,
+record the limiting evidence. A different kernel, narrower contract or deferred
+work is not a faster compilation of the frozen target. Price alternatives only
+as a separate comparison afterwards.
+
 ## Leave a reproducible trail
 
 At each gate record the contract/version, commands, revisions, accepted and
 rejected evidence, private archive locations (not secrets), uncertainties and
 next decision. Keep trial reports with the cohort; update the cost log and
 findings by phenomenon when conclusions change. At a stop, put the **first
-unmet gate** in `CURRENT_TASK.md`. Do not resume at a later phase merely because
+unmet gate and mode** in `CURRENT_TASK.md`. Do not resume at a later phase merely because
 prototype files exist. Continue authorized work without asking for a vote at
 every step; stop for a real decision, missing authorization or an explicit pause.

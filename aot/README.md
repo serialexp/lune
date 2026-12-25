@@ -7,7 +7,10 @@ Last updated: 2026-12-25
 Start with the machine code we want to run. Measure it. Then work backwards
 until we can explain how ordinary Mahina source could produce it. **Do not
 start by designing an IR.** The first deliverable is a measured native
-reference and a list of the facts that make it legal.
+reference and a list of the facts that make it legal. Reproducing that code
+from unchanged source starts the last stage of **every workload round**:
+[reduce time to the same code](#time-to-the-same-code) separately for AOT
+and JIT.
 
 ## Implementation status
 
@@ -37,7 +40,12 @@ reference and a list of the facts that make it legal.
 
 ### Outstanding
 
-- [ ] **4b — Price alternatives.** Compare cheaper proofs or checked online
+- [ ] **4b — Pi, AOT compile speed.** Profile and reduce source-to-callable
+  cost for the frozen 1,152-byte image at 50M. [Baseline](grid.md#compilation-budget):
+  83.065 ms median; test whether certificate construction dominates.
+- [ ] **4c — Pi, JIT compile speed.** Bound trigger-to-install work for the same
+  image offline, including discovery and amortization. Record what fits.
+- [ ] **4d — Price alternatives.** Compare cheaper proofs or checked online
   translations against ordered accumulation under a JIT budget.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
@@ -153,6 +161,39 @@ analysis and variant search. A JIT can skip or bound expensive passes, but
 cannot switch off a prerequisite proof or recovery obligation. In the initial
 AOT subset, diagnose unsupported cases explicitly rather than silently timing
 an interpreter fallback.
+
+### Time to the same code
+
+Use [trial gate 6](../.claude/skills/aot-native-trial/SKILL.md) after the
+compiler reproduces the measured target. Pin the baseline revision and image
+**before** changing the compiler. For each mode, record the following in the
+workload report:
+
+| Question | AOT | JIT (offline experiment) |
+|---|---|---|
+| Where does timing start? | Unchanged source in memory, cold compiler state | Optimization trigger with only documented runtime facts |
+| Where does it stop? | Registered callable image | Code ready to install, including required guards and recovery metadata |
+| What constrains the pass? | Compile time, peak scratch and allocation budget across input sizes | Latency, bounded work and space per attempt, expected remaining calls |
+| What else counts? | Report any reusable preparation, cache fill and warm reuse separately | Charge discovery, invalidation, retries, exits and installation to whole-run cost |
+
+1. Profile the baseline by stage, from analysis and proof through selection,
+   emission and mapping. Identify the dominant work and a countable proxy.
+   State the budget, predicted improvement and what would disprove it before
+   changing the algorithm. Include the largest supported and rejection cases.
+2. Try to remove that work without weakening the proof. Measure matched
+   before/after runs on the same host, build settings and inputs. Report
+   median and spread, work counts and memory. Show cold costs even if reuse
+   helps. Never substitute a precomputed answer or an uncharged offline pass.
+3. Recheck the image modulo relocation, observable results, rejection and
+   recovery, and matched execution cost. Keep timing out of correctness tests.
+   Record the change retained or rejected, remaining bottleneck and why further
+   work would or would not change the decision. A measured miss is useful;
+   a missing measurement is still open.
+
+If the same target remains too expensive, keep that result visible. Compare
+other code shapes separately on total cost and break-even call count, not as
+compile-speed wins. A new best execution target goes back through source
+reproduction and both timing passes.
 
 ### Charge discovery to the optimization
 

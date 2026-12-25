@@ -58,5 +58,7 @@ recover the 5M compilation, or 84 for the 50M certificate at the same input.
 These are planning estimates from separate runs, not matched JIT timings.
 There is no profiling, invalidation or recompilation in this driver. A JIT
 would additionally owe dispatch, guards, exits, retries and any profiling;
-the scan does not pay for a single such call. Next compare a bounded online
-parity check with replay against ordered accumulation under identical callers.
+the scan does not pay for a single such call. Next [reduce time to this same image](README.md#time-to-the-same-code)
+from the `334fe17b` baseline, first for AOT and then under an offline JIT
+budget. Compare online parity checks with replay against ordered accumulation
+separately afterwards.
