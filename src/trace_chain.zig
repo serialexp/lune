@@ -1571,13 +1571,20 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
         @panic("drainGlueSilentPrefix: malformed silent result");
     if (result.silent_last_cell == 0)
         @panic("drainGlueSilentPrefix: missing silent terminal cell");
+    const phys = &self.registry.native_physical;
+    // Mirror `driveSilentBurst`: `last_set` and `touched.sets` point into
+    // promotion storage across `noteBarrenConsumed`, which may demote the
+    // region's set; defer demotions until `consumeGlueBurst`'s post-drain
+    // settlement barrier (`settleNativeCallProvenance` / `applyPendingDisarms`).
+    phys.enterReplayWalk();
+    defer phys.exitReplayWalk();
+
     const last_owner = self.silentCellOwner(result.silent_last_cell) orelse
         @panic("drainGlueSilentPrefix: silent terminal cell has no live promotion");
     const last_set = last_owner.set;
     const last_phase = last_owner.phase;
     const last_edge = last_set.edges[last_phase];
     if (last_edge.arm_kind == .exit_side) self.silent_exit_side_ends +|= 1;
-    const phys = &self.registry.native_physical;
     const touched = phys.collectTouched(result.silent_touched);
     for (touched.sets) |si| {
         const c = &phys.promotedSets()[si];

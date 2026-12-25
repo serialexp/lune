@@ -1876,3 +1876,45 @@ test "doc 87: glue .upvalue and .caller_upvalue snapshot seeds decline when cell
     ;
     try expectParity(src_below, null);
 }
+
+test "doc 87: glue silent prefix barren exhaustion settles cleanly without UAF" {
+    const src =
+        \\local t={3,1,4,1,5,9,2,6}
+        \\local p={} for i=1,30 do p[i]=i%3==0 end
+        \\local x,c,f=0,0,0.0
+        \\local function g(r,x0)
+        \\  local x=x0
+        \\  for i=1,3 do
+        \\    do local w=0 repeat w=w+1 if (i*r)%3==1 then break end x=(x*3+i)%1009 until w>=3 end
+        \\    do local w=0 repeat w=w+1 if r%7<3 then break end x=x+t[i%8+1] until w>=3 end
+        \\    p[i]=not p[i]
+        \\  end
+        \\  return x
+        \\end
+        \\for r=1,900 do local v=g(r, r%1==0 and x or 1) if r%3==0 then x=(x+v)%2003 end end
+        \\print(x,c,f)
+        \\for i=1,30 do io.write(tostring(p[i]),' ') end
+    ;
+    const gpa = testing.allocator;
+    var buf0: [4096]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.silent_barren_exhaustions > 0);
+            }
+        }
+    };
+    var buf_n: [4096]u8 = undefined;
+    var wn = io.Writer.fixed(&buf_n);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .hotguard = 2,
+        .committed_exits = false,
+        .exit_side_native = false,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
