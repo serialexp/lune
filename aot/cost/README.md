@@ -1502,3 +1502,22 @@ returned 625103884 at 257 trips. The earlier Python driver took 607 ms
 calibration, audit and reporting; those are not equivalent timed intervals.
 `../codec-trial-runs/zig-audit-v1` contains both full audits and
 `../codec-trial-runs/zig-source-v1` the two single-image source reports.
+
+### Transfer to scalar loops (2026-12-25)
+
+`just aot-test` compiles unchanged `bench/loop_nest_seq.lua` through the same
+[frontend and counted-loop boundary](../source_eval.zig) as SmallArray. The
+[scalar effects](../source_affine.zig) fold nested iteration and immutable
+reads, deriving `s → (s + 1506) % 1000003`. Tier 0 agrees at 0, 1, 2, 664,
+665 (first wrap), 1024 and 60000 trips (359730). No benchmark names or data
+enter the proof. The simpler packed countdown and ascending scalar loop both
+assume a supplied numeric first argument, including `arg and arg[1]`.
+
+The proof supports a nonnegative affine function of one reduced carry with a
+final positive u32 modulus. Every intermediate, including discarded work,
+must stay below 2^53 across the full carry domain. Reject table mutation,
+nonlinear products and arithmetic on the outer counter. Composing the map by
+squaring needs constant space and at most 32 rounds for a u32 trip count;
+it requires neither a prime modulus nor a modular inverse. The tests also
+compare a non-unit multiplier against direct iteration. This is an evaluator
+transfer test, not a new CLI mode, machine-code backend or price-model result.

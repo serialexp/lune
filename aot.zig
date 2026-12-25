@@ -8,6 +8,7 @@ test {
     _ = @import("aot/packed_native.zig");
     _ = @import("aot/packed_lower.zig");
     _ = @import("aot/selection.zig");
+    _ = @import("aot/source_affine.zig");
     _ = compiler;
 }
 

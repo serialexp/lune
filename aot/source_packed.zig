@@ -171,27 +171,11 @@ const Effects = struct {
 pub fn derive(gpa: std.mem.Allocator, source: [:0]const u8) !Loop {
     var tree = try eval.parse(gpa, source);
     defer tree.deinit();
-    const root = tree.root;
-    if (root.len < 2 or root[root.len - 2].data != .numeric_for or root[root.len - 1].data != .call) return error.ExpectedCountdown;
     var vm = try eval.Evaluator(Effects).init(gpa);
     defer vm.deinit();
-    try vm.block(root[0 .. root.len - 2]);
-    const loop = root[root.len - 2].data.numeric_for;
-    const start = try vm.expr(loop.start);
-    const stop = try vm.expr(loop.stop);
-    const step = try vm.expr(loop.step orelse return error.ExpectedCountdown);
-    if (start != .builtin or start.builtin != .input or stop != .integer or stop.integer != 1 or
-        step != .integer or step.integer != -1 or std.mem.eql(u8, loop.name, "_ENV")) return error.ExpectedCountdown;
-    const stmt = root[root.len - 1].data.call;
-    if (stmt.data != .call) return error.InvalidOutput;
-    const call = stmt.data.call;
-    if (call.callee.data != .name or call.args.len != 1 or call.args[0].data != .name) return error.InvalidOutput;
-    const printer = try vm.expr(call.callee);
-    if (printer != .builtin or printer.builtin != .output) return error.InvalidOutput;
-    const carry = vm.lookup(call.args[0].data.name) orelse return error.InvalidCarry;
-    if (!carry.mutable or carry.value != .integer or carry.value.integer < 0) return error.InvalidCarry;
+    const loop = try vm.prepareLoop(tree.root, .descending);
+    const carry = loop.carry;
     const initial = carry.value.integer;
-    try vm.freezeExcept(carry);
     carry.value = sym(.carry);
     var fx = Effects{ .carry = carry };
     vm.effects = &fx;

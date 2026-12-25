@@ -14,7 +14,7 @@ const max_steps = 50_000;
 const max_call_depth = 12;
 const max_captures = 16_384;
 const max_items = 66;
-const int_bound = 1 << 53;
+pub const int_bound = 1 << 53;
 
 pub const Builtin = enum { arg, tonumber, math, floor, assertion, output, first, input };
 const builtins = [_]struct { name: []const u8, value: Builtin }{
@@ -273,6 +273,40 @@ pub fn Evaluator(comptime Effects: type) type {
             closure.* = .{ .body = body, .captured = captured };
         }
 
+        pub const PreparedLoop = struct {
+            name: []const u8,
+            body: ast.Block,
+            carry: *Cell(Symbol),
+        };
+
+        /// Evaluate the prefix and loop bounds in source order. Only a direct
+        /// print of one live cell may observe state after the counted loop.
+        pub fn prepareLoop(vm: *Self, root: ast.Block, direction: enum { ascending, descending }) !PreparedLoop {
+            if (root.len < 2 or root[root.len - 2].data != .numeric_for or root[root.len - 1].data != .call) return error.ExpectedCountedLoop;
+            try vm.block(root[0 .. root.len - 2]);
+            const loop = root[root.len - 2].data.numeric_for;
+            const start = try vm.expr(loop.start);
+            const stop = try vm.expr(loop.stop);
+            const step: Val = if (loop.step) |s| try vm.expr(s) else .{ .integer = 1 };
+            if (std.mem.eql(u8, loop.name, "_ENV")) return error.ExpectedCountedLoop;
+            switch (direction) {
+                .ascending => if (start != .integer or start.integer != 1 or !isBuiltin(stop, .input) or
+                    step != .integer or step.integer != 1) return error.ExpectedCountup,
+                .descending => if (!isBuiltin(start, .input) or stop != .integer or stop.integer != 1 or
+                    step != .integer or step.integer != -1) return error.ExpectedCountdown,
+            }
+            const stmt = root[root.len - 1].data.call;
+            if (stmt.data != .call) return error.InvalidOutput;
+            const call = stmt.data.call;
+            if (call.callee.data != .name or call.args.len != 1 or call.args[0].data != .name) return error.InvalidOutput;
+            const printer = try vm.expr(call.callee);
+            if (printer != .builtin or printer.builtin != .output) return error.InvalidOutput;
+            const carry = vm.lookup(call.args[0].data.name) orelse return error.InvalidCarry;
+            if (!carry.mutable or carry.value != .integer or carry.value.integer < 0) return error.InvalidCarry;
+            try vm.freezeExcept(carry);
+            return .{ .name = loop.name, .body = loop.body, .carry = carry };
+        }
+
         /// Close over the stage boundary: only the selected live cell can still
         /// be assigned. The pinned list includes shadowed and escaped cells,
         /// without a graph traversal (closures can contain themselves).
@@ -453,7 +487,9 @@ pub fn Evaluator(comptime Effects: type) type {
                     if (b.op == .and_ or b.op == .or_) {
                         // The caller's input contract guarantees tonumber(arg[1])
                         // succeeds, so this common default arm is unreachable.
-                        if (b.op == .or_ and isBuiltin(a, .input)) return a;
+                        if (isBuiltin(a, .input) or isBuiltin(a, .arg)) {
+                            return if (b.op == .and_) self.expr(b.rhs) else a;
+                        }
                         if (a != .boolean) return error.UnprovenCondition;
                         return if (a.boolean == (b.op == .and_)) self.expr(b.rhs) else a;
                     }
