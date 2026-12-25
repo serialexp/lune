@@ -476,6 +476,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // ---- inputs ----
                 .slot_load => {
                     values[i] = regs.get(@intCast(ins.aux));
+                    if (std.debug.runtime_safety) std.debug.assert(!values[i].isRowView());
                     if (record) rec.value(i, values[i]);
                 },
                 .konst => {
@@ -661,7 +662,16 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .aload => {
                     const ar = t.instrs[ins.a];
                     const tbl = table.Table.fromHeader(values[ar.a].asHeap());
+                    if (ins.aux == @intFromEnum(arr.Lane.grid) or tbl.array.isGrid()) {
+                        if (record) rec.exit(i, .guard, values[ar.a]);
+                        break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                    }
                     const ev = tbl.getInt(values[ar.b].asInt());
+                    std.debug.assert(!ev.isRowView());
+                    if (ev.isRowView()) {
+                        if (record) rec.exit(i, .guard, values[ar.a]);
+                        break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                    }
                     if (ins.aux == @intFromEnum(arr.Lane.value)) {
                         const type_ok = switch (ins.ty) {
                             .int => ev.isInt(),
@@ -783,6 +793,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     const hr = t.instrs[ins.a];
                     const tbl = table.Table.fromHeader(values[hr.a].asHeap());
                     const fv = tbl.get(values[hr.b]);
+                    std.debug.assert(!fv.isRowView());
                     const type_ok = switch (ins.ty) {
                         .int => fv.isInt(),
                         .float => fv.isFloat(),
@@ -1599,7 +1610,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // monotonic widen would have moved it past `aux`).
                 .guard_lane => {
                     const tbl = table.Table.fromHeader(values[ins.a].asHeap());
-                    if (@intFromEnum(tbl.array.lane) == ins.aux) {
+                    if (ins.aux != @intFromEnum(arr.Lane.grid) and !tbl.array.isGrid() and @intFromEnum(tbl.array.lane) == ins.aux) {
                         if (record) rec.guardPass(i, values[ins.a]);
                     } else {
                         if (record) rec.exit(i, .guard, values[ins.a]);
@@ -1637,7 +1648,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .guard_present => {
                     const ar = t.instrs[ins.a];
                     const tbl = table.Table.fromHeader(values[ar.a].asHeap());
-                    if (!tbl.getInt(values[ar.b].asInt()).isNil()) {
+                    if (!tbl.array.isGrid() and !tbl.getInt(values[ar.b].asInt()).isNil()) {
                         if (record) rec.guardPass(i, values[ar.a]);
                     } else {
                         if (record) rec.exit(i, .guard, values[ar.a]);

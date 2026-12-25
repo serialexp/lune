@@ -1254,7 +1254,11 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `aref` pairs (table, index) into an address descriptor;
             // `astore`/`astore_append` read the `aref` (`a`) and the value (`b`).
             // `href` (table, key konst) and `hstore` (href, value) mirror them.
-            .aref, .astore, .astore_append, .href, .hstore => std.debug.assert(ins.a < i and ins.b < i),
+            .aref, .astore, .astore_append => {
+                std.debug.assert(ins.a < i and ins.b < i);
+                if (ins.op != .astore_append or ins.aux >= 0) std.debug.assert(ins.aux != ir.GRID_LANE);
+            },
+            .href, .hstore => std.debug.assert(ins.a < i and ins.b < i),
             // Grid cell access (doc 14, Phase 8): `garow` pairs (table,row),
             // `gcell` pairs (garow,col), `gstore` reads (gcell, value) — all two
             // prior operands. `gload` and the grid guards read one prior node.
@@ -1263,7 +1267,11 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `aload` and the array-access guards read one prior node
             // (the table value, or the `aref`). `guard_append` reads the `aref`.
             // `hload`/`guard_hash` read the `href` (`a`).
-            .aload, .guard_table, .guard_lane, .guard_present, .guard_fits, .guard_append, .hload, .guard_hash => {
+            .aload, .guard_lane => {
+                std.debug.assert(ins.a < i);
+                std.debug.assert(ins.aux != ir.GRID_LANE);
+            },
+            .guard_table, .guard_present, .guard_fits, .guard_append, .hload, .guard_hash => {
                 std.debug.assert(ins.a < i);
             },
             // Doc 77 §5.1: `load_meta` reads its table (`a`).

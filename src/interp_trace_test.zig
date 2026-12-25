@@ -13080,3 +13080,175 @@ test "AbiEvict: linked_loop_done sunk stores keep ABI shadow when exit snapshots
     const default_src: [:0]const u8 = written[0 .. written.len - 1 :0];
     try util.expectProgramTuned(default_src, expected_multi, .{});
 }
+
+test "row_view: whole-row grid reads never leak raw row_view in tier-1a or tier-1b" {
+    // 1. Exact f1.lua repro: pool of 400 inflated grids so each iteration visits
+    // an un-deflated `.grid` table even past hotloop.
+    try expectProgram(
+        \\local gs = {}
+        \\for i = 1, 400 do
+        \\  gs[i] = { { 1, 2, 3 }, { 4, i, 6 }, { 7, 8, 9 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local last
+        \\for i = 1, 400 do
+        \\  local g = gs[i]
+        \\  last = g[2]
+        \\end
+        \\local r = gs[400][2]
+        \\last[2] = 77
+        \\print(r[2], last[2])
+        \\r[2] = 5
+        \\print(last[2], gs[400][2][2])
+    , "77\t77\n5\t5\n");
+
+    // 2. `.precise` loop body (`inline_effects == true`): before the fix, this
+    // leaked a raw `row_view` even under `--trace --jit-native` because native
+    // bailed and tier-1a executed the UB-tainted trace.
+    try expectProgram(
+        \\local gs = {}
+        \\for i = 1, 400 do
+        \\  gs[i] = { { 1, 2, 3 }, { 4, i, 6 }, { 7, 8, 9 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local last, sink = nil, {}
+        \\for i = 1, 400 do
+        \\  local g = gs[i]
+        \\  local tmp = { i }
+        \\  sink[1] = tmp
+        \\  last = g[2]
+        \\end
+        \\local r = gs[400][2]
+        \\last[2] = 77
+        \\print(r[2], last[2])
+        \\r[2] = 5
+        \\print(last[2], gs[400][2][2])
+    , "77\t77\n5\t5\n");
+
+    // 3. Writes through both handles, #, ==, and setmetatable on both row and parent.
+    try expectProgram(
+        \\local gs = {}
+        \\for i = 1, 200 do
+        \\  gs[i] = { { 1, 2, 3 }, { 4, i, 6 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local rows = {}
+        \\for i = 1, 200 do
+        \\  local g = gs[i]
+        \\  rows[i] = g[2]
+        \\end
+        \\local rsum, gsum, eq = 0, 0, 0
+        \\for i = 1, 200 do
+        \\  local g = gs[i]
+        \\  local row = rows[i]
+        \\  if row == g[2] then eq = eq + 1 end
+        \\  rsum = rsum + #row
+        \\  gsum = gsum + #g
+        \\  row[2] = row[2] + 10
+        \\  g[2][3] = g[2][3] + i
+        \\end
+        \\local mt_row = { __index = function(_, k) return k * 100 end }
+        \\local mt_outer = { __index = function(_, k) return k * 1000 end }
+        \\setmetatable(rows[190], mt_row)
+        \\setmetatable(gs[190], mt_outer)
+        \\local a = gs[190]
+        \\print(rows[190] == a[2], #rows[190], #a, eq, rsum, gsum, a[2][2], a[2][3], a[2][9], a[9])
+    , "true\t3\t2\t200\t600\t400\t200\t196\t900\t9000\n");
+
+    // 4. Mixed plain + grid tables on absent reads, hash reads, rawget, present reads,
+    // and `{ __index = grid }` fused `get_index2` hops (`observedIndex`).
+    try expectProgram(
+        \\local function probe(t, k, rk)
+        \\  local miss_i = t[9]
+        \\  local miss_s = t.missing
+        \\  local miss_r = rawget(t, rk)
+        \\  local x = t[k]
+        \\  return (x[2] or 0) + (miss_i or 1) + (miss_s or 2) + (miss_r and miss_r[2] or 3)
+        \\end
+        \\local plain = { { 1, 10, 3 }, { 4, 20, 6 } }
+        \\local gs = {}
+        \\for i = 1, 100 do
+        \\  gs[i] = { { 1, 10, 3 }, { 4, 30, 6 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local acc = 0
+        \\for i = 1, 200 do
+        \\  local t = (i <= 100) and plain or gs[i - 100]
+        \\  acc = acc + probe(t, 2, 10)
+        \\  acc = acc + (t[2][2] == 20 and 0 or 1)
+        \\end
+        \\local proxies = {}
+        \\for i = 1, 120 do
+        \\  local g = { { 1, 2, 3 }, { 4, i, 6 } }
+        \\  g[1][2] = i
+        \\  proxies[i] = setmetatable({}, { __index = g })
+        \\end
+        \\local ps = 0
+        \\for i = 1, 120 do
+        \\  ps = ps + proxies[i][2][2]
+        \\end
+        \\print(acc, #gs[100], gs[100][2][2], ps)
+    , "6300\t2\t30\t7260\n");
+}
+
+test "row_view: irinterp guard_lane and aload reject GRID_LANE instead of exposing row_view" {
+    const gpa = testing.allocator;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+
+    const outer = try heap.newTable();
+    for (0..2) |ri| {
+        const row = try heap.newTable();
+        try row.set(gpa, Value.int(1), Value.int(@intCast(ri + 10)));
+        try row.set(gpa, Value.int(2), Value.int(@intCast(ri + 20)));
+        try outer.set(gpa, Value.int(@intCast(ri + 1)), Value.heap(&row.header));
+    }
+    try testing.expect(heap.inflateToGrid(outer));
+    try testing.expect(outer.array.isGrid());
+
+    const TraceCode = @import("trace_code.zig").TraceCode;
+    const grid_lane = trace_ir.GRID_LANE;
+
+    // 1. guard_lane(GRID_LANE) must fail-closed with a guard exit.
+    var gl_consts = [_]Value{};
+    var gl_instrs = [_]trace_ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0, .ty = .heap },
+        .{ .op = .guard_table, .a = 0 },
+        .{ .op = .guard_lane, .a = 0, .aux = grid_lane },
+        .{ .op = .loop },
+    };
+    const t_gl = TraceCode{
+        .anchor = undefined,
+        .instrs = &gl_instrs,
+        .consts = &gl_consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+    };
+    var regs_gl = [_]Value{Value.heap(&outer.header)};
+    var vals_gl: [gl_instrs.len]Value = undefined;
+    const r_gl = irinterp.executeValuesCtx(.{ .heap = &heap }, &t_gl, &regs_gl, &vals_gl);
+    try testing.expectEqual(@as(usize, 0), r_gl.completed);
+    try testing.expectEqual(@as(u32, 2), r_gl.exit_instr);
+
+    // 2. aload(GRID_LANE) must fail-closed with a guard exit instead of returning row_view.
+    var al_consts = [_]Value{Value.int(1)};
+    var al_instrs = [_]trace_ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0, .ty = .heap },
+        .{ .op = .konst, .aux = 0, .ty = .int },
+        .{ .op = .aref, .a = 0, .b = 1, .aux = grid_lane },
+        .{ .op = .aload, .a = 2, .aux = grid_lane, .ty = .heap },
+        .{ .op = .loop },
+    };
+    const t_al = TraceCode{
+        .anchor = undefined,
+        .instrs = &al_instrs,
+        .consts = &al_consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+    };
+    var regs_al = [_]Value{Value.heap(&outer.header)};
+    var vals_al: [al_instrs.len]Value = undefined;
+    const r_al = irinterp.executeValuesCtx(.{ .heap = &heap }, &t_al, &regs_al, &vals_al);
+    try testing.expectEqual(@as(usize, 0), r_al.completed);
+    try testing.expectEqual(@as(u32, 3), r_al.exit_instr);
+}

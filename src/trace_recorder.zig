@@ -258,9 +258,9 @@ pub fn obsTypeOf(v: Value) ObsType {
         .int => .int,
         .float => .float,
         .heap_ref => .heap,
-        // TODO(Phase 8, doc 14): the fused grid-index path observes grid rows
-        // directly; until it lands the recorder never sees a `row_view` operand
-        // (grids are disabled), so this is unreachable.
+        // A raw `row_view` must never enter a trace value or register: every
+        // array/table read path rejects `.grid` before calling `Table.getInt`
+        // or `Table.get` (grids are read on-trace only by fused `gload`).
         .row_view => unreachable,
     };
 }
@@ -3751,6 +3751,7 @@ pub const RecordingSession = struct {
         // `recordAbsentGet`'s, which proves "no `__index`".
         const meta_aux = metaAux(tbl);
         const lane = tbl.array.lane;
+        if (lane == .grid) return self.abort(.bad_type);
         const loaded = tbl.getInt(idx);
         if (loaded.isNil()) return self.recordAbsentGet(regs, f);
         if (!arr.ArrayPart.inArray(idx, tbl.array.asize)) {
@@ -4126,6 +4127,7 @@ pub const RecordingSession = struct {
         // nothing and records as on a metatable-free table.
         const meta_guarded = tbl.metatable != null and !f.raw;
         const lane = tbl.array.lane;
+        if (lane == .grid) return self.abort(.bad_type);
         // An absent key on a table whose `__newindex` is a table stores into
         // that table instead (doc 77 §6.2), and a function one takes the
         // value as an argument, whatever it is (Phase 4).
@@ -4474,6 +4476,7 @@ pub const RecordingSession = struct {
         var hops: u8 = 0;
         while (isTableValue(cur)) {
             const tbl = table_mod.Table.fromHeader(cur.asHeap());
+            if (tbl.array.isGrid()) return Value.nil();
             const raw = tbl.get(key);
             if (!raw.isNil()) return raw;
             const mt = tbl.metatable orelse return raw;
@@ -4876,6 +4879,7 @@ pub const RecordingSession = struct {
             if (self.landForward(f, try self.forwardArrayLoadRef(rtab, rkey, keyIndexOf(key).?, vtab.asHeap()))) return;
         } else if (self.landForward(f, try self.forwardHashLoadRef(rtab, rkey, vtab.asHeap()))) return;
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, f.tab_od, .neutral);
         self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rtab, .b = rkey }), .present, .loaded, .neutral);
         // Doc 77 §5.3: a raw miss on a table with a metatable reads nil only
@@ -4986,6 +4990,7 @@ pub const RecordingSession = struct {
         const vkey = frameKeyValue(regs, f);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
         // A metatable (doc 77 §5.3): a present field never consults it, and
         // `hload`'s fused tag check exits if the field is gone (a dead cell
         // reads nil), so the read records under `GUARD_TABLE_ANY_META`. A miss
@@ -5225,6 +5230,7 @@ pub const RecordingSession = struct {
         // (`recSetGlobal`); a store through a `_G` handle keeps the coarse rule.
         if (!f.own_global and self.globalsStoreBars(vtab)) return self.abort(.aliased_input);
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
         // A metatable (doc 77 §5.3): an overwrite of a present key never
         // consults `__newindex`, and `guard_hash` exits if the key has gone,
         // so the store records under ANY_META. An absent key with a
@@ -8020,6 +8026,7 @@ pub const RecordingSession = struct {
         const stv = regs.get(state_slot);
         if (!stv.isHeap() or stv.heapType() != .table) return self.abort(.bad_type);
         const st_tbl = table_mod.Table.fromHeader(stv.asHeap());
+        if (st_tbl.array.isGrid()) return self.abort(.bad_type);
         if (st_tbl.metatable != null) return self.abort(.has_metatable);
         const state_ref = try self.refOf(state_slot);
         // Fail-closed corner (§6): a SECOND composite step against the same

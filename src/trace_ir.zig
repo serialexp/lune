@@ -96,6 +96,11 @@ pub const GUARD_TABLE_NO_GRID: i32 = 4;
 /// passes regardless of its array lane. Guards merge by OR on it.
 pub const GUARD_TABLE_NOT_GRID: i32 = 8;
 
+/// `array.Lane.grid` ordinal. Scalar array IR ops (`guard_lane`, `aref`,
+/// `aload`, `astore`, `astore_append`) must never carry this lane, because
+/// reading a grid element yields a raw `row_view`.
+pub const GRID_LANE: i32 = @intFromEnum(array.Lane.grid);
+
 pub const IrOp = enum(u8) {
     // ---- inputs ----
     /// `aux` = tier-0 register read at trace entry (a loop-variant input).
