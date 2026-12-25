@@ -1941,6 +1941,18 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // above.)
             else => return false,
         }
+        if (std.debug.runtime_safety) {
+            switch (trace_ir.opSpec(ins.op).result) {
+                .none => std.debug.assert(kinds[i] == .none and !is_string[i]),
+                .ref => std.debug.assert((kinds[i] == .aref or kinds[i] == .href or (ins.op == .tnext and kinds[i] == .none)) and !is_string[i]),
+                .int => std.debug.assert(kinds[i] == .int and !is_string[i]),
+                .float => std.debug.assert(kinds[i] == .float and !is_string[i]),
+                .boolean => std.debug.assert(kinds[i] == .bool and !is_string[i]),
+                .string => std.debug.assert(kinds[i] == .heap and is_string[i]),
+                .table => std.debug.assert(kinds[i] == .heap and !is_string[i]),
+                .dynamic => {},
+            }
+        }
     }
 
     // Every loop-carried writeback must reference a boxable value. A raw table

@@ -13369,3 +13369,37 @@ test "grid_deflate: absent reads, rawget, ipairs EOF, and pure grid ops match ti
         \\print(s, tostring({}))
     );
 }
+
+test "JIT: string.encode in loop-carried string slot does not confuse Table as String" {
+    try util.expectProgram(
+        \\local function g(x)
+        \\  local s, acc = x, 0
+        \\  for i = 1, 2 do
+        \\    acc = acc + #s
+        \\    s = string.encode("abcdefgh")
+        \\  end
+        \\  return acc
+        \\end
+        \\local tot = 0
+        \\for k = 1, 200 do tot = tot + g("hi") end
+        \\print(tot)
+    , "2000\n");
+
+    try util.expectProgram(
+        \\local function roundtrip(x)
+        \\  local cur, acc = x, 0
+        \\  for i = 1, 4 do
+        \\    acc = acc + #cur
+        \\    if type(cur) == "string" then
+        \\      cur = string.encode(cur)
+        \\    else
+        \\      cur = string.decode(cur)
+        \\    end
+        \\  end
+        \\  return acc
+        \\end
+        \\local tot = 0
+        \\for k = 1, 150 do tot = tot + roundtrip("hello") end
+        \\print(tot)
+    , "3000\n");
+}

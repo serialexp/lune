@@ -1369,6 +1369,97 @@ pub fn isSideExitInstr(ins: IrInstr) bool {
     return isSideExitGuardOp(ins.op) or isTypedLoad(ins) or ins.op == .href;
 }
 
+/// Static guest-value result type of an `IrOp` — the single source of truth
+/// that the recorder (`isProvenStringRef`, `boolTyped`, `arithResultType`,
+/// fresh-table checks), finalizer (`tableGuardedBefore`), nativegen prover
+/// (Pass B safety witness), and nativegen allocator (`isStringProducerOp`,
+/// `isTransient`) all derive from. Every `IrOp` has an explicit entry in
+/// `opSpec` (exhaustive switch, no `else`), so adding a new op forces
+/// classifying its result type in one place.
+pub const ResultType = enum {
+    /// Produces no guest value (guards, stores/effects, staging ops, markers,
+    /// terminators).
+    none,
+    /// Produces an internal address/cursor token (`aref`, `href`, `uref`,
+    /// `garow`, `gcell`, or `tnext`). Not a guest `Value`.
+    ref,
+    /// Always produces an integer (`Value.int`).
+    int,
+    /// Always produces a float (`Value.float`).
+    float,
+    /// Always produces a boolean (`Value.boolean`).
+    boolean,
+    /// Always produces an interned `*String` (`Value.heap`, `ObjectType.string`).
+    string,
+    /// Always produces a `*Table` (`Value.heap`, `ObjectType.table`).
+    table,
+    /// Result type depends on the instruction's operands, `ty`, `aux`, or
+    /// runtime/pool data (`slot_load`, `konst`, `phi`, polymorphic arithmetic,
+    /// typed/polymorphic loads, `tremove`, `host_result`).
+    dynamic,
+};
+
+pub const OpSpec = struct {
+    result: ResultType,
+    /// True iff the op allocates a fresh, non-frozen, non-grid table (`tnew`,
+    /// `tclone`, `sencode`) — never `_G` and guaranteed to be a mutable table
+    /// at the point it is produced.
+    fresh_table: bool = false,
+};
+
+/// Single-source-of-truth result-type metadata for every `IrOp`.
+pub fn opSpec(op: IrOp) OpSpec {
+    return switch (op) {
+        // Inputs / SSA / polymorphic arithmetic / polymorphic loads
+        .slot_load, .konst, .phi => .{ .result = .dynamic },
+        .add, .sub, .mul, .idiv, .mod, .rem, .neg => .{ .result = .dynamic },
+        .aload, .hload, .uload, .gload, .uvload, .kvload, .tremove, .host_result => .{ .result = .dynamic },
+
+        // Always-float producers
+        .div, .pow => .{ .result = .float },
+        .fsqrt, .fsin, .fcos, .fabs, .fmin, .fmax => .{ .result = .float },
+        .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .ftrunc, .fmodf_frac => .{ .result = .float },
+        .str2num_f => .{ .result = .float },
+
+        // Always-int producers
+        .band, .bor, .bxor, .shl, .shr, .sar, .bnot => .{ .result = .int },
+        .int_of_float, .ffloor, .fceil, .iabs, .imin, .imax => .{ .result = .int },
+        .alen, .tlen, .slen => .{ .result = .int },
+        .scp, .scodes_step, .tbounds, .sfindp, .smatch, .sgmatch, .scap_int, .str2num_i => .{ .result = .int },
+
+        // Always-boolean producers
+        .not, .eq, .ne, .lt, .le, .ult, .tis_frozen => .{ .result = .boolean },
+
+        // Always-string producers (`*String` by construction)
+        .tostr_int, .tostr_num => .{ .result = .string },
+        .ssub, .srev, .schar1, .srep2, .supper, .slower, .sdecode => .{ .result = .string },
+        .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => .{ .result = .string },
+
+        // Always-table producers (`*Table` by construction)
+        .tnew, .tclone, .sencode => .{ .result = .table, .fresh_table = true },
+        .load_meta => .{ .result = .table },
+
+        // Internal address / cursor tokens (not guest values)
+        .aref, .href, .uref, .garow, .gcell, .tnext => .{ .result = .ref },
+
+        // Guards (produce no value)
+        .guard_int, .guard_float, .guard_number, .guard_true, .guard_false => .{ .result = .none },
+        .guard_table, .guard_lane, .guard_bounds, .guard_present, .guard_fits, .guard_append => .{ .result = .none },
+        .guard_func, .guard_hash, .guard_builtin => .{ .result = .none },
+        .guard_grid, .guard_stride, .guard_gcol, .guard_gpresent => .{ .result = .none },
+        .guard_string, .guard_gc, .guard_sid, .guard_absent => .{ .result = .none },
+        .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool => .{ .result = .none },
+        .guard_native, .guard_host_epoch => .{ .result = .none },
+        .guard_step_up, .guard_step_down, .guard_for_nov => .{ .result = .none },
+        .guard_uvslot, .guard_room => .{ .result = .none },
+
+        // Stores, effects, staging ops, markers, terminators (produce no value)
+        .astore, .astore_append, .hstore, .gstore, .sgm_setpos, .ustore => .{ .result = .none },
+        .tset, .call_host, .sfmt_arg, .tfreeze, .tinsert, .tmove, .tsort, .tsetmt => .{ .result = .none },
+        .loop, .preheader, .link, .terminal => .{ .result = .none },
+    };
+}
+
 /// The allocating string ops, whose native callout returns a `StrResult`
 /// and ends in `nativegen_emit.emitStrResultCheck`. A precise exit stub
 /// keys its decline/OOM split on this set, so it must match the emitters

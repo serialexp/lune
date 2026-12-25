@@ -247,7 +247,7 @@ pub fn isPlainWhileAnchor(proto: *const Proto, pc: u32) bool {
 /// `arith.zig`: `/` and `^` are always float; otherwise int iff both operands are
 /// int (matching tier-0's int/float promotion).
 pub fn arithResultType(op: IrOp, vb: Value, vc: Value) ObsType {
-    if (op == .div or op == .pow) return .float;
+    if (trace_ir.opSpec(op).result == .float) return .float;
     return if (vb.isInt() and vc.isInt()) .int else .float;
 }
 
@@ -2848,8 +2848,8 @@ pub const RecordingSession = struct {
     fn boolTyped(self: *const RecordingSession, ref: Ref) bool {
         if (self.konstValueOf(ref)) |kv| return kv.isBool();
         const ins = self.instrs.items[@intCast(ref)];
+        if (trace_ir.opSpec(ins.op).result == .boolean) return true;
         return switch (ins.op) {
-            .eq, .ne, .lt, .le, .not => true,
             .aload => ins.aux == @intFromEnum(arr.Lane.boolean) or
                 (ins.aux == @intFromEnum(arr.Lane.value) and ins.ty == .boolean),
             .hload, .uload, .kvload => ins.ty == .boolean,
@@ -5167,7 +5167,7 @@ pub const RecordingSession = struct {
         const gh = self.context.globals_header orelse return true;
         if (vtab.asHeap() == gh) return true;
         const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op == .tnew or tab_op == .tclone) return true;
+        if (trace_ir.opSpec(tab_op).fresh_table) return true;
         if (konst_key) |k| {
             if (!isStringKey(k)) return true;
             const id = objIdentity(k.asHeap());
@@ -7677,12 +7677,7 @@ pub const RecordingSession = struct {
     /// `guard_string`)? The tostr/snew producers stamp `ty = .heap` with
     /// string-typed results by construction.
     pub fn isProvenStringRef(self: *const RecordingSession, r: Ref) bool {
-        return switch (self.instrs.items[@intCast(r)].op) {
-            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .sdecode, .tconcat, .sgsub, .sfmt => true,
-            // Doc 30: an interned capture span is a string by construction.
-            .scap_str => true,
-            else => false,
-        };
+        return trace_ir.opSpec(self.instrs.items[@intCast(r)].op).result == .string;
     }
 
     /// Resolve a builtin STRING argument (doc 24 c3): a konst interned string
@@ -9272,7 +9267,7 @@ pub const RecordingSession = struct {
                         self.stampProv(try self.emit(.{ .op = .guard_string, .a = r }), .operand_type, od, .neutral),
                     .table => {
                         const top = self.instrs.items[@intCast(r)].op;
-                        if (top != .tnew and top != .tclone)
+                        if (!trace_ir.opSpec(top).fresh_table)
                             self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = metaAux(table_mod.Table.fromHeader(v.asHeap())) | GUARD_TABLE_ALLOW_GRID }), .operand_type, od, .neutral);
                     },
                     .function => {
@@ -9353,7 +9348,7 @@ pub const RecordingSession = struct {
             const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
             self.stampProv(rmt, .container_type, f.tab_od, .neutral);
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, f.tab_od, .neutral);
-        } else if (tab_op != .tnew and tab_op != .tclone) {
+        } else if (!trace_ir.opSpec(tab_op).fresh_table) {
             const aux: i32 = GUARD_TABLE_WRITABLE | (if (f.raw) GUARD_TABLE_ANY_META else 0);
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = aux }), .container_type, f.tab_od, .neutral);
         }
@@ -9389,7 +9384,7 @@ pub const RecordingSession = struct {
         }
         const rtab = try self.refOf(instr.c);
         const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
+        if (!trace_ir.opSpec(tab_op).fresh_table) {
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE }), .container_type, .c, .neutral);
         } else if (tab_op == .tnew and self.instrs.items[@intCast(rtab)].aux == 0 and instr.aux == 1 and n > 0 and n + 1 <= std.math.maxInt(u16)) {
             // Pre-size fresh table constructors directly in the observed run's
@@ -9789,7 +9784,7 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .table_insert);
         const rtab = try self.refOf(tab_slot);
         const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
+        if (!trace_ir.opSpec(tab_op).fresh_table) {
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         }
         const rpos: Ref = if (is_pos)
@@ -9847,7 +9842,7 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .table_remove);
         const rtab = try self.refOf(tab_slot);
         const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
+        if (!trace_ir.opSpec(tab_op).fresh_table) {
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         }
         const rpos: Ref = if (has_pos)
@@ -9909,7 +9904,7 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .table_move);
         const ra1 = try self.refOf(a1_slot);
         const a1_op = self.instrs.items[@intCast(ra1)].op;
-        if (a1_op != .tnew and a1_op != .tclone) {
+        if (!trace_ir.opSpec(a1_op).fresh_table) {
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra1, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
         }
         const rf = ((try self.resolveUnpackIntArg(f_slot, regs, .a2)) orelse return).ref;
@@ -9918,7 +9913,7 @@ pub const RecordingSession = struct {
         const ra2: Ref = if (has_a2) blk: {
             const r2 = try self.refOf(a2_slot);
             const a2_op = self.instrs.items[@intCast(r2)].op;
-            if (a2_op != .tnew and a2_op != .tclone) {
+            if (!trace_ir.opSpec(a2_op).fresh_table) {
                 self.stampProv(try self.emit(.{ .op = .guard_table, .a = r2, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
             }
             break :blk r2;
@@ -9955,7 +9950,7 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .table_sort);
         const rtab = try self.refOf(tab_slot);
         const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
+        if (!trace_ir.opSpec(tab_op).fresh_table) {
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         }
         if (instr.b == 2) {

@@ -548,54 +548,8 @@ pub const AnalyzeError = std.mem.Allocator.Error || error{
 /// and the loop marker produce no value.
 pub fn isTransient(op: trace_ir.IrOp) bool {
     return switch (op) {
-        .konst, .add, .sub, .mul, .div, .band, .bor, .bxor, .shl, .shr, .sar, .neg, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
-        // doc 57: `not` materializes its 0/1 bool result.
-        .not => true,
-        // aref materializes idx0 in a register; aload materializes the decoded bool.
-        .aref, .aload => true,
-        // int_of_float materializes the converted int limit in a register; alen
-        // the border int.
-        .int_of_float, .ffloor, .fceil, .alen, .tlen => true,
-        // fsqrt materializes the `@sqrt` result in a float home (XMM/spill);
-        // fsin/fcos/pow materialize their `fmath` kernel callout's result
-        // likewise.
-        .fsqrt, .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .ftrunc, .fmodf_frac, .pow => true,
-        // doc 25: int mod/idiv materialize the floor-adjusted idiv result in
-        // a GP home; the float lane its fmath kernel callout result in a
-        // float home.
-        .mod, .idiv, .rem => true,
-        // doc 24: tostr_* materialize the interned `*GcHeader` in a GP home;
-        // slen the cp_len int. The snew class (c3) likewise materializes its
-        // fresh-or-interned `*GcHeader` result in a GP home.
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt => true,
-        // doc 26: the case producers materialize their `*GcHeader` in a GP
-        // home like the snew class; scp its scalar codepoint int.
-        .supper, .slower, .sencode, .sdecode, .scp, .scodes_step => true,
-        // doc 30: the match/parse class materialize their status / index /
-        // scratch word / `*GcHeader` / parsed number in a home. sgm_setpos
-        // and guard_sid are value-less effects/guards — NOT here.
-        .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f => true,
-        // href materializes the seeded cell pointer in a register (like aref); hload
-        // materializes the decoded scalar field value. hstore/guard_hash are effects.
-        // Doc 43 P5: uref/uload are their closed-upvalue-cell twins (uref the
-        // seeded cell pointer, uload the decoded scalar); ustore is an effect.
-        .href, .hload, .uref, .uload, .tnext, .kvload => true,
-        // doc 77 §5.1: load_meta materializes the metatable's `*GcHeader`
-        // in a GP home (kind `.heap`).
-        .load_meta, .tis_frozen => true,
-        // doc 77 §6.6: uvload materializes the cell's value.
-        .uvload => true,
-        // grid (doc 14): garow materializes the row base (row0, like aref), gcell the
-        // flat cell index, gload the decoded int cell. gstore/the grid guards are
-        // effects/value-less.
-        .garow, .gcell, .gload => true,
-        // doc 45 D6: tnew materializes the fresh `*Table`'s `*GcHeader` in a
-        // GP home (kind `.heap`), like the snew producer class.
-        .tnew, .tclone, .tremove => true,
-        // doc 63: host_result materializes the result the shim wrote to the
-        // slab, by its kind.
-        .host_result => true,
-        else => false,
+        .slot_load, .phi => false,
+        else => trace_ir.opSpec(op).result != .none,
     };
 }
 
@@ -646,10 +600,7 @@ fn tablePinned(t: *const Trace, ref: u16) bool {
 /// treat as a string would be type confusion in the body's static string
 /// facts (`slen`, snew operands).
 pub fn isStringProducerOp(op: trace_ir.IrOp) bool {
-    return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sencode, .sdecode, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
-        else => false,
-    };
+    return trace_ir.opSpec(op).result == .string;
 }
 
 /// The home-less location konst `i` lowers to, or null when it needs a home:

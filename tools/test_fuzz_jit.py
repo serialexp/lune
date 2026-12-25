@@ -137,6 +137,10 @@ class CheckTest(unittest.TestCase):
         self.assertIn("long", fuzz_jit.SHAPES)
         self.assertNotEqual(fuzz_jit.generate("long", 0), fuzz_jit.generate("long", 1))
 
+    def test_strings_shape_is_registered_and_varies(self):
+        self.assertIn("strings", fuzz_jit.SHAPES)
+        self.assertNotEqual(fuzz_jit.generate("strings", 0), fuzz_jit.generate("strings", 1))
+
     def test_long_shape_exhausts_default_budgets(self):
         self.assertTrue(os.path.exists(MAHINA), f"no mahina at {MAHINA}: zig build first")
         flags = [*fuzz_jit.R.TIERS["jit"], "--dump-aborts", "--jit-stats"]

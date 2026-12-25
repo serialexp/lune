@@ -2026,6 +2026,7 @@ pub fn sgsubFillScratch(
 ) GsubScratchStatus {
     const s = sobj.bytes();
     const is_table = repl_hdr.type == .table;
+    if (!is_table and repl_hdr.type != .string) return .decline;
     const repl_tbl: ?*Table = if (is_table) Table.fromHeader(repl_hdr) else null;
     const repl_str: []const u8 = if (!is_table) String.fromHeader(repl_hdr).bytes() else "";
     const repl_has_pct = !is_table and std.mem.indexOfScalar(u8, repl_str, '%') != null;

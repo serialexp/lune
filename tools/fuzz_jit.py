@@ -1177,6 +1177,98 @@ class Long(Program):
         self.add("print(run(cfg, cfgb, rec), warm, cfg.hits, cfgb.hits)")
 
 
+class Strings(Program):
+    """String builtins and table-returning string ops in loop-carried slots."""
+
+    def build(self):
+        words = [
+            "hi", "abc", "hello", "abcdefgh", "mahina", "xyz123",
+            "AbCdEf", "foo_bar", "a1b2c3", "quux",
+        ]
+        seps = ["", "-", ":", ","]
+        w0 = self.r.choice(words)
+        w1 = self.r.choice(words)
+        w2 = self.r.choice(words)
+        sep = self.r.choice(seps)
+        outer = self.r.choice([120, 160, 200])
+        inner = self.r.choice([3, 4, 5, 6])
+        mode = self.r.choice([
+            "carry_encode", "carry_encode", "carry_encode_decode",
+            "carry_decode", "carry_mixed",
+        ])
+        use_gsub = self.chance(.6)
+        use_fmt = self.chance(.5)
+        use_tconcat = self.chance(.5)
+        use_rep = self.chance(.4)
+        use_char = self.chance(.4)
+        consumer = self.r.choice(["len", "len", "sub_len", "rev_len", "upper_len"])
+
+        self.add(f'local repl_tbl = {{ a = "A", b = "B", e = "E", h = "H", x = "X" }}')
+        self.add(f'local parts = {{ "{w0}", "{w1}", "{w2}" }}')
+
+        with self.block("local function step_str(init_v, s, k)"):
+            self.add("local cur = init_v")
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {inner} do"):
+                if mode == "carry_encode":
+                    if consumer == "len":
+                        self.add("acc = acc + #cur")
+                    elif consumer == "sub_len":
+                        self.add("acc = acc + #cur")
+                        self.add('if type(cur) == "string" then acc = acc + #string.sub(cur, 1, 2) end')
+                    elif consumer == "rev_len":
+                        self.add("acc = acc + #cur")
+                        self.add('if type(cur) == "string" then acc = acc + #string.reverse(cur) end')
+                    else:
+                        self.add("acc = acc + #cur")
+                        self.add('if type(cur) == "string" then acc = acc + #string.upper(cur) end')
+                    self.add(f'cur = string.encode("{w1}")')
+                elif mode == "carry_encode_decode":
+                    self.add("acc = acc + #cur")
+                    self.add('if type(cur) == "string" then')
+                    self.add("  cur = string.encode(cur)")
+                    self.add("else")
+                    self.add("  cur = string.decode(cur)")
+                    self.add("end")
+                elif mode == "carry_decode":
+                    self.add("acc = acc + #cur")
+                    self.add('if type(cur) == "table" then')
+                    self.add("  cur = string.decode(cur)")
+                    self.add("else")
+                    self.add(f'  cur = string.encode("{w2}")')
+                    self.add("end")
+                else:
+                    self.add("acc = acc + #cur")
+                    self.add("if i == 1 then")
+                    self.add(f'  cur = string.encode("{w1}")')
+                    self.add("else")
+                    self.add(f'  cur = string.lower("{w2}")')
+                    self.add("end")
+                if use_gsub:
+                    self.add('local g1 = string.gsub(s, "%a", repl_tbl)')
+                    self.add("acc = acc + #g1")
+                if use_fmt:
+                    self.add('local f1 = string.format("%s:%d", s, i)')
+                    self.add("acc = acc + #f1")
+                if use_tconcat:
+                    self.add(f'local tc = table.concat(parts, "{sep}")')
+                    self.add("acc = acc + #tc")
+                if use_rep:
+                    self.add("acc = acc + #string.rep(s, 2)")
+                if use_char:
+                    self.add("acc = acc + #string.char(65 + (k % 26))")
+            self.add("return acc")
+
+        self.add("local tot = 0")
+        with self.block(f"for k = 1, {outer} do"):
+            if mode == "carry_decode":
+                self.add(f'local init_v = string.encode("{w0}")')
+                self.add(f'tot = tot + step_str(init_v, "{w0}", k)')
+            else:
+                self.add(f'tot = tot + step_str("{w0}", "{w0}", k)')
+        self.add("print(tot)")
+
+
 SHAPES = {
     "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
     "frames": lambda rng: General(rng, "peeeoooo"),
@@ -1185,6 +1277,7 @@ SHAPES = {
     "memory": Memory,
     "closures": Closures,
     "long": Long,
+    "strings": Strings,
 }
 
 

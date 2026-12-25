@@ -1377,7 +1377,7 @@ fn funcGuardedBefore(instrs: []const IrInstr, at: usize, f: Ref) bool {
 /// Is `tab` a table by the time instruction `at` runs: a `load_meta`
 /// result, or covered by an earlier `guard_table`?
 fn tableGuardedBefore(instrs: []const IrInstr, at: usize, tab: Ref) bool {
-    if (instrs[tab].op == .load_meta or instrs[tab].op == .tnew or instrs[tab].op == .tclone or instrs[tab].op == .sencode) return true;
+    if (ir.opSpec(instrs[tab].op).result == .table) return true;
     for (instrs[0..at]) |g| {
         if (g.op == .guard_table and g.a == tab) return true;
     }
