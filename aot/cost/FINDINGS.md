@@ -14,6 +14,7 @@ us conclude, including which shortcuts failed.
 | What actually carries between iterations? | [Mixed recurrences](#mixed-recurrences) |
 | Is the limit latency or throughput? | [Register chains and resources](#register-chains-and-resources) |
 | Can placement alone change the result? | [Front-end delivery](#front-end-delivery) |
+| Can approximate arithmetic help prove an exact result? | [Filtering exact work](#filtering-exact-work) |
 | Can I reuse a measurement or model? | [Evidence boundaries](#evidence-boundaries) |
 
 Unless marked **ns**, numbers below are **core cycles** on the isolated
@@ -256,6 +257,30 @@ But the 32 modeled add-layout arms alone had **13.21%** median error. The
 model cannot distinguish placements. Sweep linked function entry and loop
 start independently before attributing the effect to a delivery mechanism.
 This is not holdout validation. [Coverage audit](README.md#ryzen-constraint-profile-v1)
+
+## Filtering exact work
+
+**Implication.** Use a cheap approximation to decide **when exact work can
+be skipped**, not to relax the required answer. First identify the smallest
+fact the next step needs. If a proven error interval lies entirely on one
+side of a decision boundary, use that decision. If any lane is ambiguous,
+replay the block exactly in the original order before committing its effects.
+
+**Measured.** In the [Leibniz certificate trial](../blind/proof/synthesis.md),
+a range check lets the compiler track prefix parity rather than the full sum
+between rounding ties. Splitting a block into 32 contiguous runs lets each
+SIMD lane advance one denominator stride. The synthesis used approximate
+reciprocals and a packed minimum to flag blocks near halfway cases. At 50M
+terms it took **0.161 ns/term** on the shared Ryzen. Median paired time was
+12.9% of the scalar control and 68.9% of the fastest exact packed submission.
+[Replacing division alone](../blind/proof/round-2.md) did not reliably help.
+
+**Limit.** These are ReleaseFast proof-stage timings, not compiler or runtime
+speedups. The judge checked the ordered corrections and rejections, not the
+universal error bound. Before transfer, prove that no tie can escape the
+filter, then vary the lane layout and filter independently and measure exact
+replay frequency. Check the [frozen images](../grid.md#gate-6--cold-compilation-profile)
+when measuring end-to-end compilation.
 
 ## Evidence boundaries
 

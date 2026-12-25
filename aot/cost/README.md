@@ -1546,4 +1546,6 @@ not compare these numbers to the earlier in-process series as an A/B.
 ## Grid certificate trial (2026-12-25)
 
 [Stage-only comparison](../blind/proof/synthesis.md): same answers, different
-proof algorithms. No execution-price calibration or compiler timing change.
+proof algorithms. See [Filtering exact work](FINDINGS.md#filtering-exact-work)
+for the transferable idea and its proof obligations. No execution-price
+calibration or compiler timing change.
