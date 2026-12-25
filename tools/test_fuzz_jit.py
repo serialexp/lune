@@ -157,6 +157,12 @@ class CheckTest(unittest.TestCase):
         self.assertGreater(too_long, 0)
         self.assertGreater(no_snapshot, 0)
 
+    def test_memory_shape_covers_grid_row_reads(self):
+        texts = [fuzz_jit.generate("memory", seed) for seed in range(40)]
+        self.assertTrue(any("local gs, rows, sink = {}, {}, {}" in t and "last[2] = 77" in t for t in texts))
+        self.assertTrue(any("xs[81] = dg" in t and "print(abs_cnt, tostring({}))" in t for t in texts))
+        self.assertTrue(all("print(tostring({}))" in t for t in texts))
+
     def test_variants_include_small_recorder_limits(self):
         v1 = fuzz_jit.variants("general", 17)
         v2 = fuzz_jit.variants("general", 17)

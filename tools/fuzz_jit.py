@@ -858,6 +858,67 @@ class Memory(Program):
         phases.insert(self.r.randrange(1, len(phases)), "rare = 40")
         for phase in phases:
             self.add(phase)
+        if self.grid:
+            self.grid_rows()
+        self.add("print(tostring({}))")
+
+    def grid_rows(self):
+        """Read whole rows of tables that are still grids and alias/mutate them."""
+        n_grids = self.r.choice([120, 180])
+        row_k = self.r.choice([1, 2, 3])
+        precise_body = self.chance(.5)
+        with self.block("do"):
+            self.add("local gs, rows, sink = {}, {}, {}")
+            self.add(f"for idx = 1, {n_grids} do gs[idx] = {{ {{ 1, 2, 3 }}, {{ 4, idx, 6 }}, {{ 7, 8, 9 }} }} gs[idx][1][2] = idx end")
+            self.add("local last")
+            with self.block(f"for idx = 1, {n_grids} do"):
+                self.add("local gt = gs[idx]")
+                if precise_body:
+                    self.add("local scratch = { idx } sink[1] = scratch")
+                self.add(f"local row = gt[{row_k}]")
+                self.add("rows[idx] = row")
+                self.add("last = row")
+            self.add("local rlen_sum, glen_sum, eq_cnt, miss_cnt = 0, 0, 0, 0")
+            with self.block(f"for idx = 1, {n_grids} do"):
+                self.add("local gt = gs[idx]")
+                self.add("local row = rows[idx]")
+                self.add(f"if gt[{row_k}] == row then eq_cnt = eq_cnt + 1 end")
+                self.add("rlen_sum = rlen_sum + #row")
+                self.add("glen_sum = glen_sum + #gt")
+                self.add("if idx % 29 == 0 and gt[9] == nil then miss_cnt = miss_cnt + 1 end")
+                self.add("row[2] = row[2] + 3")
+                self.add(f"gt[{row_k}][3] = gt[{row_k}][3] + idx")
+                if self.chance(.5):
+                    self.add("if idx % 37 == 0 then setmetatable(row, { __index = function(_, k) return k * 11 end }) end")
+                if self.chance(.5):
+                    self.add("if idx % 41 == 0 then setmetatable(gt, { __index = function(_, k) return k * 13 end }) end")
+            self.add(f"local tail_ref = gs[{n_grids}][{row_k}]")
+            self.add("last[2] = 77")
+            self.add(f"print(tail_ref[2], last[2], last[3], tail_ref == last, rlen_sum, glen_sum, eq_cnt, miss_cnt)")
+            self.add("tail_ref[2] = 5")
+            self.add(f"print(last[2], gs[{n_grids}][{row_k}][2], last[9] or -1, gs[{n_grids}][9] or -2)")
+            # Mixed plain + still-grid absent read / rawget / ipairs EOF: tier 0
+            # deflates the grid, shifting subsequent tostring({}) object ids.
+            probe_kind = self.r.choice(["field", "index", "rawget_str", "rawget_int", "ipairs_eof"])
+            self.add("local dg = { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } } dg[1][2] = 2")
+            self.add("local plain, xs = {}, {}")
+            self.add("for idx = 1, 80 do xs[idx] = plain end")
+            self.add("xs[81] = dg")
+            if probe_kind == "ipairs_eof":
+                self.add("local it = ipairs(plain)")
+            self.add("local abs_cnt = 0")
+            with self.block("for idx = 1, 81 do"):
+                if probe_kind == "field":
+                    self.add("if xs[idx].missing == nil then abs_cnt = abs_cnt + 1 end")
+                elif probe_kind == "index":
+                    self.add("if xs[idx][9] == nil then abs_cnt = abs_cnt + 1 end")
+                elif probe_kind == "rawget_str":
+                    self.add('if rawget(xs[idx], "missing") == nil then abs_cnt = abs_cnt + 1 end')
+                elif probe_kind == "rawget_int":
+                    self.add("if rawget(xs[idx], 9) == nil then abs_cnt = abs_cnt + 1 end")
+                else:
+                    self.add("if it(xs[idx], 9) == nil then abs_cnt = abs_cnt + 1 end")
+            self.add("print(abs_cnt, tostring({}))")
 
 
 class Closures(Program):

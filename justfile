@@ -81,12 +81,13 @@ hashgate *args: release
 
 # Args pass through: just fuzz 0-9999 --shape glue / --variants
 # Random programs that must print the same on every tier (tools/fuzz_jit.py), under
-# the ReleaseFast and the Debug CLI. Deliberate, not part of `just test`; run it
-# after a change to the recorder or an executor.
+# ReleaseFast, Debug, and ReleaseSafe CLIs. Deliberate, not part of `just test`;
+# run it after a change to the recorder or an executor.
 fuzz *args: release
     zig build --prefix zig-out-debug
+    zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
     python3 -m unittest discover -s tools -p test_fuzz_jit.py
-    python3 tools/fuzz_jit.py --also-mahina zig-out-debug/bin/mahina {{args}}
+    python3 tools/fuzz_jit.py --also-mahina zig-out-debug/bin/mahina --also-mahina zig-out-safe/bin/mahina {{args}}
 
 # Args pass through: just glue-census --filter loop_ring / --tsv out.tsv
 # Doc 87 Phase 0: what tier 0 does between one loop's trace and the next, for
