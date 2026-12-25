@@ -201,7 +201,7 @@ cost-clock report cpu="3" attempts="48" wait="0":
 cost-verify root="../codec-trial-runs":
     python3 -B aot/cost/corpus.py verify {{quote(root)}} {{quote(root)}}/p0-v1 aot/cost/corpus.json
 
-cost-test:
+cost-test: aot-source-test
     python3 -B -m unittest discover -s aot/cost -v
 
 # Build and validate the public training image; no calibration or holdout access.
@@ -311,7 +311,7 @@ aot-direct-bench output cpu="3": aot-direct-build
     /usr/bin/python3 -B aot/cost/direct_bench.py {{quote(output)}} {{quote(cpu)}}
 
 aot-source-test: build aot-direct-build
-    /usr/bin/python3 -B -m unittest discover -s aot/cost -p test_source.py -v
+    ./zig-out/bin/mahina aot/cost/test_source.mah
 
 aot-source source rounds output model="both": aot-direct-build
     .zig-cache/aot-compile source {{quote(model)}} {{quote(source)}} {{quote(rounds)}} {{quote(output)}}

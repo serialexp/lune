@@ -1392,6 +1392,13 @@ just aot-source-test
 just aot-source bench/small_array.lua 50000 <fresh-directory> both
 ```
 
+`aot-source-test` runs the Mahina harness with no Python. It uses the shared
+[JSON reader](../../tools/json.mah), `proc.run`, `mktemp`, `fd`, `test`,
+`sha256sum` and `objdump`. Compiler children get an empty `PATH`. The
+[protocol fixtures](source_protocol.mah) request verification of all plans at
+1, 3, 10 and 16 words and compare the first and last against tier 0.
+`cost-test` runs this gate before the remaining legacy Python tests.
+
 This compiles a **closed chunk under the standard CLI bindings** with argument
 1 supplied as a positive decimal u32. Setup is evaluated once at compile time.
 The runtime counter is *not* constant-folded. The observable result is one
@@ -1439,7 +1446,7 @@ On unchanged source: 3,024 analysis steps → 24 scalar effects → the same 48
 image hashes, estimates and rankings as `direct-v2` for both models. Both picks
 and tier 0 returned **981878781** at 50,000 and **20553769** at 1,000,000 trips.
 See `../codec-trial-runs/source-v2` and `source-million-v1`. These checks are
-not language speed measurements. [Tests](test_source.py) change identifiers,
+not language speed measurements. [Tests](test_source.mah) change identifiers,
 control structure, widths, arithmetic spelling, payload, patch, initial carry,
 checksum slot and modulus; they also invalidate storage, arithmetic, binding,
 control-flow and entry assumptions. Generalization beyond this family is open.

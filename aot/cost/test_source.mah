@@ -1,0 +1,274 @@
+-- Run from the repository root with just aot-source-test.
+local json = require("tools.json")
+local protocol = require("aot.cost.source_protocol")
+local compiler = ".zig-cache/aot-compile"
+
+local function run(cmd, reject)
+    cmd.timeout = 10
+    cmd.max_bytes = 65536
+    cmd.check = false
+    if cmd[1] == compiler or cmd[1] == ".zig-cache/aot-direct" then
+        cmd.env = { PATH = "" }
+    end
+    local r = proc.run(cmd)
+    assert(
+        not r.truncated and not r.timed_out and not r.signal and r.ok == not reject,
+        table.concat(cmd, " ") .. ": " .. string.decode(r.stderr)
+    )
+    if reject then
+        assert(r.code == 1, "unexpected exit from " .. cmd[1])
+        if cmd[1] ~= "test" then
+            assert(string.decode(r.stderr):match("^error: %w+"), "missing diagnostic")
+        end
+    end
+    return r.stdout
+end
+
+local function text(cmd)
+    return (string.decode(run(cmd)):gsub("%s+$", ""))
+end
+
+local function read(path)
+    local f = io.open(path, "r")
+    local s = f:read("a")
+    f:close()
+    return s
+end
+
+local function digest(path)
+    return text({ "sha256sum", path }):sub(1, 64)
+end
+
+local source = read("bench/small_array.lua")
+
+local function replace(s, old, new)
+    local i, j = s:find(old, 1, true)
+    assert(i, old)
+    return s:sub(1, i - 1) .. new .. s:sub(j + 1)
+end
+
+local function variant(n)
+    local payload = {}
+    for i = 1, n do
+        payload[i] = tostring(4294967296 - i)
+    end
+    local prefix = source:sub(1, source:find("-- Independent", 1, true) - 1)
+    return prefix .. string.format([[
+local src, dst, lanes = zeros(%d), zeros(%d), zeros(%d)
+assert(encode({ %s }, src))
+local acc = 96
+for k = rounds, 1, -1 do
+    src[#src] = k %% 256
+    assert(decode(src, lanes))
+    assert(encode(lanes, dst))
+    assert(same(dst, src))
+    acc = (acc + lanes[#lanes]) %% 97
+end
+print(acc)
+]], 2 + 4 * n, 2 + 4 * n, n, table.concat(payload, ", "))
+end
+
+local function report(dir, src)
+    local data = json.decode(read(dir .. "/selection.json"))
+    local loop = data.frontend
+    assert(data.schema == "offline-selection-v2" and loop.source_sha256 == digest(src))
+    local images = text({
+        "fd",
+        "-HI",
+        "-j1",
+        "^round_trip[.]bin$",
+        dir,
+    })
+    if #data.shortlist == 0 then
+        assert(images == "" and loop.result == json.null and loop.executed == json.null)
+    else
+        local key = data.shortlist[1]
+        assert(key == loop.executed and key == data.candidates[1].key)
+        assert(
+            images == dir .. "/" .. key .. "/round_trip.bin" and digest(images) == data.candidates[1].binary
+        )
+    end
+    return data
+end
+
+local function exercise(root)
+    local src = root .. "/input.mah"
+    local function write(s)
+        local f = io.open(src, "w")
+        f:write(s)
+        f:close()
+    end
+    local function compile(s, name)
+        write(s)
+        local dir = root .. "/" .. name
+        run({
+            compiler,
+            "source",
+            "both",
+            src,
+            "257",
+            dir,
+        })
+        return report(dir .. "/count", src), report(dir .. "/dependency", src)
+    end
+    local function reject(s)
+        write(s)
+        local dir = root .. "/invalid"
+        run(
+            {
+                compiler,
+                "source",
+                "both",
+                src,
+                "257",
+                dir,
+            },
+            true
+        )
+        run({ "test", "-e", dir }, true)
+    end
+    local count, dep = compile(source, "original")
+    local wire = "000a"
+    for i = 1, 10 do
+        wire = wire .. string.format("%08x", i)
+    end
+    for _, r in ipairs({ count, dep }) do
+        assert(#r.candidates == 48 and #r.shortlist == (r == count and 6 or 4))
+        assert(
+            r.frontend.result == 625103884 and #r.frontend.effects == 24 and r.frontend.initial_wire == wire
+        )
+    end
+    print("unchanged source and selected images: OK")
+    local expected = 96
+    for i = 1, 257 do
+        expected = (expected + 4294967040 + i % 256) % 97
+    end
+    for n = 1, 16 do
+        local changed = variant(n)
+            :gsub("decode", "unpack_be")
+            :gsub("floor%(x / 256%)", "(x // 256)")
+        local c, d = compile(changed, "width" .. n)
+        local loop = c.frontend
+        local add = loop.effects[#loop.effects].accumulate
+        assert(
+            loop.words == n and loop.effects[1].patch == 1 + 4 * n and add.slot == n - 1 and add.modulus == 97
+        )
+        assert(loop.result == expected and loop.analysis_steps < 50000)
+        assert(#d.shortlist == 0 and #d.unsupported == #d.candidates and #d.unsupported > 0)
+    end
+    print("1–16 words and scorer abstention: OK")
+    local patch = "left % 256"
+    local init = "local checksum = 0"
+    for _, edit in ipairs({
+        { "zeros(42), zeros(10)", "zeros(41), zeros(10)" },
+        { init, "out = wire\n" .. init },
+        { init, "wire[5] = 256\n" .. init },
+        { init, "wire[1] = 1\n" .. init },
+        { init, "local checksum = 1000000007" },
+        { patch, "left % 255" },
+        { "wire[j + 3]", "wire[j + 2]" },
+        { "x / 65536", "x / 65535" },
+        { "not same(wire, out)", "false" },
+        { "rounds, 1, -1", "rounds, 2, -1" },
+        { "print(checksum)", "print(checksum + 1)" },
+    }) do
+        reject(replace(source, edit[1], edit[2]))
+    end
+    for _, extra in ipairs({
+        "wire[44] = 0",
+        "local old = values[1]",
+        "local bad = true / 2",
+        "print(left)",
+        "floor = math.floor",
+        'if left == 17 then error("rare") end',
+    }) do
+        reject(replace(source, patch, patch .. "\n    " .. extra))
+    end
+    print("unproven facts: rejected")
+    for _, bad in ipairs({
+        "",
+        "\0",
+        string.rep(" ", 32769),
+        source .. " if",
+        variant(17),
+        "local function f() return f() end\nf()\n" .. source,
+        "for a=1,66 do for b=1,66 do for c=1,66 do end end end\n" .. source,
+    }) do
+        reject(bad)
+    end
+    assert(
+        compile(source .. string.rep(" ", 32768 - #source), "limit").frontend.result == 625103884
+    )
+    print("source and evaluation limits: OK")
+    for _, n in ipairs({ 10, 1, 3, 16 }) do
+        local c = compile(n == 10 and source or variant(n), "native" .. n)
+        local results = {}
+        for _, trips in ipairs({ "1", "257" }) do
+            local answer = text({ "zig-out/bin/mahina", src, trips })
+            assert(text({
+                    compiler,
+                    "run",
+                    "count",
+                    src,
+                    trips,
+                }) == answer)
+            results[tonumber(trips)] = assert(tonumber(answer))
+        end
+        protocol(c.frontend, results, run, root .. "/image.bin")
+    end
+    print("interpreter, native plans, invalid state and image identity: OK")
+    write(variant(3))
+    local out = root .. "/single"
+    for _, bad in ipairs({ "0", "-1", "4294967296" }) do
+        run(
+            {
+                compiler,
+                "source",
+                "count",
+                src,
+                bad,
+                out,
+            },
+            true
+        )
+        run({ "test", "-e", out }, true)
+    end
+    local cmd = {
+        compiler,
+        "source",
+        "count",
+        src,
+        "257",
+        out,
+    }
+    run(cmd)
+    run(cmd, true)
+    local single = report(out, src)
+    assert(single.frontend.words == 3 and single.frontend.result == expected)
+    print("single-model selection and exclusive output: OK")
+end
+
+local root = text({ "mktemp", "-d", ".zig-cache/source.XXXXXXXX" })
+assert(root:match("^%.zig%-cache/source%.%w+$"))
+local ok, err = pcall(exercise, root)
+-- Only this invocation's private, bounded fixture tree, children first.
+local paths = {}
+for path in text({
+    "fd",
+    "-HI",
+    "-j1",
+    "-0",
+    ".",
+    root,
+}):gmatch("[^%z]+") do
+    assert(path:sub(1, #root + 1) == root .. "/")
+    paths[#paths + 1] = path:gsub("/$", "")
+end
+table.sort(paths)
+for i = #paths, 1, -1 do
+    os.remove(paths[i])
+end
+os.remove(root)
+if not ok then
+    error(err)
+end
