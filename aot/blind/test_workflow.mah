@@ -1,0 +1,204 @@
+-- No live CLI can be reached: inject the version query and the entire launch.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local W = require("aot.blind.workloads")
+local scores = require("aot.blind.scores")
+local revision = require("aot.blind.revision")
+local invite = require("aot.blind.invitations").invite
+local codec = W.get("codec-v1")
+local pi = W.get("pi-v1")
+
+local function rejects(fn, ...)
+    assert(not pcall(fn, ...), "expected rejection")
+end
+
+local function raw(spec)
+    local lines = {}
+    for _, n in ipairs(spec.sizes) do
+        for i = 1, #spec.exports do
+            for j = 13, 1, -1 do
+                lines[#lines + 1] = string.format("%d %d %d\n", n, i - 1, n * j)
+            end
+        end
+    end
+    return table.concat(lines)
+end
+
+local function exercise(root)
+    local sample = {
+        note = '\0\n\r\t"\\測試',
+        measurements = { 1.25, 0, -1 },
+    }
+    local record = root .. "/record.json"
+    R.publish(record, sample)
+    rejects(R.publish, record, { note = "changed" })
+    local recovered = R.read(record)
+    assert(recovered.note == sample.note and recovered.measurements[1] == 1.25)
+    rejects(W.get, "../pi")
+    rejects(W.get, "pi")
+    rejects(F.export, codec, "aot/blind/packet")
+    for _, spec in ipairs({ codec, pi }) do
+        local dir = root .. "/" .. spec.id
+        F.export(spec, dir)
+        rejects(F.export, spec, dir)
+        assert(F.cmd({
+                "/usr/bin/ls",
+                "-A",
+                dir,
+                env = { LC_ALL = "C" },
+            }) == "TASK.md\n" .. spec.header)
+        local packet = F.packet(spec)
+        assert(
+            F.read(dir .. "/TASK.md") == packet["TASK.md"]
+                and F.read(dir .. "/" .. spec.header) == packet[spec.header]
+        )
+        local valid = raw(spec)
+        local report = scores.summarize(spec, valid)
+        local row = report["50000"]
+        assert(
+            row.median_ns[spec.exports[1]] == 7 and row.raw_batch_ns[spec.exports[1]][1] == 650000
+        )
+        if spec == codec then
+            assert(row.callable_ns == 14)
+        else
+            assert(not row.callable_ns)
+        end
+        rejects(scores.summarize, spec, valid .. "50000 0 1\n")
+        rejects(scores.summarize, spec, valid .. "50000 0 0\n")
+        rejects(scores.summarize, spec, valid .. "bad\n")
+        rejects(scores.summarize, spec, raw(spec == pi and codec or pi))
+        rejects(scores.summarize, spec, "")
+    end
+    local calls = 0
+    local function version()
+        return "mock-v1"
+    end
+    local function mock(cmd)
+        calls = calls + 1
+        local work = cmd.cwd
+        local provider = cmd[1]
+        if provider == "/usr/bin/env" then
+            assert(cmd[2] == "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
+            provider = cmd[3]
+        elseif provider == "bwrap" then
+            provider = "codex"
+        end
+        assert(cmd.timeout == 1800 and cmd.stderr == "null" and cmd.check == false)
+        local prompt = cmd.stdin or cmd[#cmd]
+        assert(prompt:find("pi.h", 1, true) and not prompt:find("codec.h", 1, true))
+        assert(not prompt:find("judge.zig", 1, true) and not prompt:find("38192746", 1, true))
+        assert(F.cmd({
+                "/usr/bin/ls",
+                "-A",
+                work,
+                env = { LC_ALL = "C" },
+            }) == (provider == "claude" and "TASK.md\npi.h" or ""))
+        if provider == "grok" then
+            return { timed_out = true }
+        end
+        local event = '{"type":"result","result":"answer","session_id":"mock"}'
+        if provider == "agy" then
+            assert(not cmd.stdin)
+            event = '{"event":"result","result":{"response":"answer"}}'
+        elseif provider == "codex" then
+            assert(cmd.stdin and cmd[#cmd] == "-")
+            event = '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'
+        end
+        return { ok = true, stdout = string.encode(event) }
+    end
+    local old = pi.hashes["pi.h"]
+    pi.hashes["pi.h"] = "wrong"
+    rejects(invite, pi, "claude", root, 1, mock, version)
+    pi.hashes["pi.h"] = old
+    local dir = invite(pi, "claude", root, 1, mock, version)
+    assert(calls == 1 and F.read(dir .. "/answer.md") == "answer")
+    rejects(invite, pi, "claude", root, 1, mock, version)
+    rejects(invite, pi, "grok", root, 1, mock, version)
+    assert(R.read(root .. "/grok-r1/run.json").status == "timeout")
+    assert(not F.read(root .. "/grok-r1/run.json"):find("pi.h\n\n", 1, true))
+    rejects(invite, pi, "grok", root, 1, mock, version)
+    assert(calls == 2)
+    local sha = F.digest("source")
+    F.write(root .. "/grok-r1/entry.c", "source")
+    rejects(revision.pin, pi, "grok", root, "entry.c", sha)
+    F.write(dir .. "/entry.c", "source")
+    rejects(revision.pin, pi, "claude", root, "entry.c", "wrong")
+    revision.pin(pi, "claude", root, "entry.c", sha)
+    rejects(revision.pin, pi, "claude", root, "entry.c", sha)
+    local r = {
+        workload = pi.id,
+        model = "claude",
+        provenance = "blind",
+        seed = 38192746,
+        logical_cpu = 3,
+        entry_sha256 = sha,
+        packet_sha256 = pi.hashes,
+        judge_sha256 = "judge",
+        object_sha256 = "obj",
+        gcc = "13.3.0",
+        flags = { "-O3" },
+        disassembly = "only own code",
+        scores = scores.summarize(pi, raw(pi)),
+    }
+    for i = 1, 5 do
+        R.publish(dir .. "/score-" .. i .. ".json", r)
+    end
+    local path = dir .. "/score-5.json"
+    for _, key in ipairs({
+        "model",
+        "provenance",
+        "workload",
+        "seed",
+        "entry_sha256",
+        "object_sha256",
+        "disassembly",
+    }) do
+        local saved = r[key]
+        r[key] = "wrong"
+        F.write(path, R.encode(r))
+        rejects(invite, pi, "claude", root, 2, mock, version)
+        r[key] = saved
+    end
+    local values = r.scores["50000"].raw_batch_ns.leibniz
+    local last = table.remove(values)
+    F.write(path, R.encode(r))
+    rejects(invite, pi, "claude", root, 2, mock, version)
+    values[13] = last
+    r.scores["50000"].median_ns.leibniz = 38192746
+    F.write(path, R.encode(r))
+    local second = invite(pi, "claude", root, 2, mock, version)
+    assert(calls == 3)
+    local feedback = F.read(second .. "/prompt.txt")
+    assert(feedback:find("only own code", 1, true) and feedback:find("ns per term", 1, true))
+    rejects(invite, pi, "claude", root, 2, mock, version)
+    assert(calls == 3)
+    for _, provider in ipairs({ "agy", "codex" }) do
+        local attempt = invite(pi, provider, root, 1, mock, version)
+        assert(F.read(attempt .. "/answer.md") == "answer")
+        local metadata = R.read(attempt .. "/run.json")
+        assert(not table.concat(metadata.argv, " "):find("Native Leibniz", 1, true))
+    end
+    assert(calls == 5)
+    local order = {}
+    local runner = {
+        compiled = function(_, path, cb)
+            return cb(path, {})
+        end,
+        measure = function(exe)
+            order[#order + 1] = exe
+            return raw(pi)
+        end,
+    }
+    local cpu = 0 -- topology only, never pins or launches a candidate
+    local comparison = scores.compare(pi, runner, "A", "B", cpu, 1, 2)
+    assert(table.concat(order) == "ABBA" and #comparison.pairs == 2)
+    rejects(scores.compare, pi, runner, "A", "B", cpu, 1, 51)
+end
+
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-test-XXXXXXXX" })
+local ok, err = pcall(exercise, root)
+F.cmd({ "rm", "-r", "--", root })
+if not ok then
+    error(err)
+end
+print("packet export, mock invitations, private revisions and score protocol: OK")

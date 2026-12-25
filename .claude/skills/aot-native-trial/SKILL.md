@@ -24,10 +24,10 @@ vocabulary decide which implementations compete.
    `aot/bounds/README.md`. For CPU work read `aot/cost/FINDINGS.md` first,
    then `aot/cost/README.md` and `docs/design/90-native-cost-graph.md`.
 3. State the current phase, evidence already admissible, missing evidence and
-   next action. Check that the recipes target **this cohort**. The original
-   `trial-*` launchers pin SmallArray packet and feedback hashes; `trial-bounds`
-   searches its grammar. Running those unchanged for another task would send
-   the wrong question or prove the wrong bound.
+   next action. Check `aot/blind/workloads.mah` for **this cohort**. `codec-v1`
+   pins historical SmallArray feedback; `pi-v1` has its own archive and pins.
+   `just trial-bounds` still searches only the SmallArray grammar. Never treat
+   that as a bound for another workload.
 4. If the workload is new, extend the existing workflow with a versioned packet,
    contract-specific oracle and bounds, preserving old cohorts and their replay.
    Reuse invitation, isolation, records, pairing and feedback mechanisms. No
@@ -57,8 +57,8 @@ No provider calls from tests. Fail closed if the judge or isolation is missing.
 
 ### 2. Independent first round
 
-Use the authorized providers through the checked `just trial-claude`,
-`just trial-agy`, `just trial-grok`, `just trial-codex` routes for this packet.
+Use the authorized providers through the checked `just trial-claude ID`,
+`just trial-agy ID`, `just trial-grok ID`, `just trial-codex ID` routes for this packet.
 Each is **one manual paid request**, not a retry loop. Do not substitute local
 workers, several instances of one model, a reviewer or a resumed chat. Respect
 an explicitly named subset. If a route is unavailable, record the gap.
@@ -86,7 +86,9 @@ Do not select the best run, pool unlike blocks or call a reversal a win.
 Affinity is not isolation. Never reserve cores or change host policy without
 specific approval. Keep private seeds and holdouts sealed.
 
-`just trial-revise <provider>` must select the pinned accepted source, not the
+Use `just trial-score` and `just trial-pair` as documented in
+`aot/blind/README.md`. For new cohorts, after manual review use `just trial-pin`
+to bind the accepted entry. `just trial-revise ID PROVIDER` must select that pin, not the
 latest directory. Fresh request: original packet plus **only their own** source,
 disassembly and timing summary, or a sanitized failure category. No rankings,
 raw diagnostics, suggestions or other entries. One revision per provider; a

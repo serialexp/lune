@@ -1,0 +1,61 @@
+-- Explicit actions only. No scoring path imports the paid launcher.
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get(arg[2])
+local action = arg[1]
+if action == "export" then
+    assert(#arg == 3)
+    F.export(spec, arg[3])
+    return
+end
+if action == "invite" or action == "revise" or action == "pin" then
+    local provider = arg[3]
+    assert(require("aot.blind.providers").valid(provider), "unknown provider")
+    local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive
+    if action == "pin" then
+        assert(#arg == 5)
+        F.private(root)
+        require("aot.blind.revision").pin(spec, provider, root, arg[4], arg[5])
+    else
+        assert(#arg == 3)
+        require("aot.blind.invitations").invite(spec, provider, root, action == "invite" and 1 or 2)
+    end
+    return
+end
+assert((action == "score" or action == "pair") and #arg == 8, "unknown action or arguments")
+local cpu, seed = tonumber(arg[3]), tonumber(arg[4])
+assert(
+    math.type(cpu) == "integer"
+        and cpu >= 0
+        and math.type(seed) == "integer"
+        and seed >= 1
+        and seed <= 4294967295,
+    "invalid cpu or seed"
+)
+local path = arg[5]
+local runner = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+local R = require("aot.blind.records")
+local result
+if action == "score" then
+    local source, model, provenance = arg[6], arg[7], arg[8]
+    assert(
+        provenance == "blind"
+            or provenance == "synthesis"
+            or provenance == "control"
+            or provenance == "historical",
+        "invalid provenance"
+    )
+    result = runner.compiled(spec, source, function(exe, meta)
+        meta.logical_cpu = cpu
+        meta.seed = seed
+        meta.model = model
+        meta.provenance = provenance
+        meta.status = "pending manual audit"
+        meta.scores = scores.summarize(spec, runner.measure(exe, cpu, seed))
+        return meta
+    end)
+else
+    result = scores.compare(spec, runner, arg[6], arg[7], cpu, seed, tonumber(arg[8]))
+end
+R.publish(path, result)
+print(spec.id, action, path, "ns per " .. spec.unit)

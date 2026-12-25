@@ -1,17 +1,32 @@
 # Operator notes — never send this directory to a researcher
 
-This is a manual trial. Each shortcut makes **one paid CLI request** using
-that provider's default model. No automated retries, scoring or synthesis.
-From the worktree root choose one: `just trial-claude`, `just trial-agy`,
-`just trial-grok` or `just trial-codex`. `just trial-test` uses mocked CLI
-responses and local compiler tests; it does not contact providers.
+## Workload-aware workflow
 
-The [launcher](invite.py) pins the v1 packet hashes and reproduces the
-accepted first-round prompts and flags. Model defaults and CLI versions can
-drift. It prints a new private directory under `~/Projects/codec-trial-runs/`
-with the prompt, invocation metadata and, on completion, answer. Review the
-answer manually before extracting source. A failed run retains its attempt
-record. Never send the run directory to another entrant.
+All commands run at the project root. The [registry](workloads.mah) binds each
+versioned ID to exactly two public files and their SHA-256 digests, an ABI,
+private judge, score dimensions, units and archive. No default workload.
+
+| ID | Public packet | Score | Archive under `~/Projects/` |
+| --- | --- | --- | --- |
+| `codec-v1` | [TASK.md](packet/TASK.md) + `codec.h` | ns/call at 50k and 1M; callable and round trip | `codec-trial-runs` |
+| `pi-v1` | [TASK.md](pi/TASK.md) + `pi.h` | ns/term at 50k and 5M; one whole call per sample | `pi-v1-trial-runs` |
+
+First run `just trial-test`. It uses mock CLI responses, trusted local controls
+and real sandbox tests, never providers. Establish the operator's native reference
+and verify it independently **before** requesting submissions. A control is not
+that reference. To add a workload, supply a new ID, packet, oracle and control;
+register its trusted build in `build.zig` (`trial-tools`) and test the timing
+protocol and failure cases. Never change a frozen packet in place. `just trial-bounds` still
+belongs exclusively to the SmallArray grammar, not arbitrary registered tasks.
+
+Each of `just trial-claude ID`, `just trial-agy ID`, `just trial-grok ID` and
+`just trial-codex ID` makes **one paid CLI request** with that provider's default
+model. No automatic retries, scoring or synthesis. The [launcher](invitations.mah)
+uses the [provider profiles](providers.mah), checks the packet and prints the
+private run directory. A new `<provider>-r1` or `<provider>-r2` directory reserves
+one attempt, including a failed call. Never remove it to retry. Retain the exact
+prompt, invocation metadata and answer separately from the public packet. Review
+the answer manually before extracting any source. Do not share run directories.
 
 Bubblewrap isolates scoring, **not the chat**. The prompts use a fresh temp
 working directory, no resume and provider-specific restrictions. Claude gets
@@ -22,20 +37,27 @@ switch. Record any uncertainty, tool use or unexpected context separately.
 
 ## Private revision
 
-`just trial-revise grok` (or `agy`, `claude`, `codex`) makes **one new request**
-using the same profile with the original packet plus only the selected
-provider's accepted round-one source, disassembly and timing summary. It does
-not resume a thread or pick the most recent run. [The cohort](feedback.py)
-pins the exact source hashes, including the second Codex entry. The five
-private score reports must match that source and agree on the disassembly.
-No seed, ranking, other submissions or operator notes are sent. This replays
-round two, not an automatic next round. As before, provider memory controls
-vary; inspect the resulting answer and provenance before scoring.
+For a new cohort, put only the reviewed `entry.c` or `entry.S` in that
+provider's round-one directory. Record `score-1.json` through `score-5.json`
+there with the **provider key** as model and `blind` as provenance. After audit,
+`just trial-pin ID PROVIDER entry.S SHA256` (or `entry.c`) checks the source and
+creates `accepted.json` once. The historical `codec-v1` cohort instead keeps its
+four original directory/source/hash pins, including `codex-02`. Its revision
+route replays that cohort, not a new first-round response.
+
+`just trial-revise ID PROVIDER` is **one new paid request**, never a resume.
+[Feedback](revision.mah) verifies the baseline, packet, five matching reports,
+conditions and disassembly. It recomputes medians from raw samples rather than
+trusting stored summaries. Only that entrant's own source, disassembly and
+summary accompany the task. No seed, ranking, raw reports or other solutions.
+An invalid baseline stops the request. Never send raw failure diagnostics.
+Grok and Antigravity take the prompt on argv; oversized prompts fail before
+reservation. Treat process visibility on the operator host accordingly.
 
 ## Handoff
 
-1. From `aot/blind`, run `python3 trial.py export /tmp/new-packet` with a
-   fresh destination. It writes only `TASK.md` and `codec.h`. Attach those
+1. Run `just trial-export ID /absolute/fresh-directory` from the root with a
+   destination outside the checkout. It writes only `TASK.md` and the registered header. Attach those
    two files (or their exact text) to a **new, tools-off, memory-off session**
    outside this project. No repo access, Git, browsing, project instructions,
    prior thread, shared forum, summaries, retrieval or hints. If that cannot
@@ -49,8 +71,8 @@ vary; inspect the resulting answer and provenance before scoring.
    seed, flags and judge for every contender. Example for the **control**:
 
    ```sh
-   python3 trial.py score control/entry.c /tmp/control-report.json \
-     --cpu 3 --model control --provenance control --seed 1234
+   just trial-score codec-v1 aot/blind/control/entry.c ../codec-control.json control control 1234 3
+   just trial-score pi-v1 aot/blind/pi/control/entry.c ../pi-control.json control control 1234 3
    ```
 
    For a participant change the paths, model and provenance (`blind`,
@@ -67,10 +89,11 @@ vary; inspect the resulting answer and provenance before scoring.
 ## Scope and verification
 
 Linux x86-64, Ubuntu GCC 13.3.0 layout, Bubblewrap with user namespaces,
-`prlimit`, `taskset`, static libc, Python 3.12.
-`python3 -B -m unittest -v test_trial` exercises real compilation and execution of C and generated
-assembly, negative cases, packet contents, and mount/environment isolation.
-No VM build required. The source limit is 1 MiB. Compilation, object inspection,
+`prlimit`, `taskset`, static libc, pinned Zig and the Mahina CLI. Python 3.12
+is used only by the retained codec regression suite in `trial-test`; the
+original Python modules are historical references for the existing study.
+The [sandbox](sandbox.mah) uses a trusted [stdio shim](redirect.zig) to retain
+file-backed output limits. The source limit is 1 MiB. Compilation, object inspection,
 link and execution use separate namespace invocations with no network or
 checkout. The static runtime sees only the executable and bounded scratch.
 No fallback to host execution. Resource limits are per process, not a VM.
@@ -78,7 +101,15 @@ Only run reviewed cooperative submissions: object checks are a filter, not an
 ISA verifier, and native code shares the judge's address space. Never treat
 this as a secure service for adversarial uploads.
 
-The judge validates both directions independently with seeded inputs, guard
+The [Pi judge](pi/judge.zig) checks binary64 bits and FP controls for zero,
+short and boundary inputs, seeded cases and the timed calls, through 50M terms.
+It uses a literal ordered oracle. The [C control](pi/control/entry.c) exercises
+the public ABI only. The private judge is built separately from submissions
+with the same x86-64-v3 ISA ceiling. Each prompt is capped at 128 KiB including
+the terminating NUL for argv-based profiles; CLI capture is capped at 16 MiB
+and each JSONL event at 4 MiB. A truncated stream is not a submission.
+
+The codec judge validates both directions independently with seeded inputs, guard
 pages, offset buffers, malformed lengths, unsigned boundaries and maximum count.
 It also checks arbitrary initial payloads/checksums and both board checksums.
 Scoring times only allocation-free repeated calls, not setup or the oracle.
@@ -88,8 +119,8 @@ first word are constant is valid. Keep this contract frozen within a cohort.
 
 ## Paired timing
 
-After review, run `python3 -B paired.py OLD/entry.c NEW/entry.S REPORT.json
---seed COHORT_SEED --cpu 3 --pairs 16` from this directory with actual source
+After review, run `just trial-pair ID OLD/entry.c NEW/entry.S REPORT.json
+COHORT_SEED 3 16` from the project root with actual source
 paths and the private seed. This compiles once per entry and alternates order
 between pairs. Each execution gets a new sandbox and the unchanged judge.
 The Linux SMT sibling utilization is a coarse process-wide diagnostic from

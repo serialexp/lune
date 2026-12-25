@@ -1,0 +1,292 @@
+-- Run from the repository root: zig-out/bin/mahina aot/blind/test_providers.mah
+-- Everything below is mock data. Never spawn a provider from tests.
+local p = require("aot.blind.providers")
+local json = require("tools.json")
+local body = "TASK.md\n\nmock task\ncodec.h\n\nmock header\n\nmock feedback"
+local work = "/nonexistent/mock cwd"
+local system = "Solve the task in the supplied packet. Return your submission as text."
+local prefix = "Text-only submission. No tools. Respond directly with the requested file as a fenced code block and brief notes.\n\n"
+local home = os.getenv("HOME"):gsub("/+$", "")
+
+local function sameArray(actual, expected)
+    assert(#actual == #expected, "array length differs")
+    for i, arg in ipairs(expected) do
+        assert(actual[i] == arg, "array differs at index " .. i)
+    end
+end
+
+local function request(provider, expectedPrompt, expectedArgv)
+    assert(p.valid(provider) == true)
+    local prepared = p.prompt(provider, body)
+    assert(prepared == expectedPrompt)
+    local argv, env = p.request(provider, work, prepared)
+    sameArray(argv, expectedArgv)
+    if provider == "claude" then
+        assert(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY == "1")
+        env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = nil
+    end
+    assert(next(env) == nil, "unexpected environment override")
+    return argv
+end
+
+request("claude", body, {
+    "claude",
+    "-p",
+    "--safe-mode",
+    "--restricted",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--output-format",
+    "json",
+    "--system-prompt",
+    system,
+    "--tools",
+    "",
+})
+local agyArgv = request("agy", prefix .. body, {
+    "agy",
+    "--disable-slash-commands",
+    "--settings",
+    '{"toolPermission": "strict", "permissions": {"deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]}}',
+    "--output-format",
+    "stream-json",
+    "--print-timeout",
+    "12m",
+    "--print",
+    prefix .. body,
+})
+assert(json.decode(agyArgv[4], "strict").toolPermission == "strict")
+request("grok", prefix .. body, {
+    "grok",
+    "--no-memory",
+    "--no-subagents",
+    "--disable-web-search",
+    "--tools",
+    "AskUserQuestion",
+    "--deny",
+    "*",
+    "--permission-mode",
+    "dontAsk",
+    "--verbatim",
+    "--output-format",
+    "stream-json",
+    "-p",
+    prefix .. body,
+})
+request("codex", body, {
+    "bwrap",
+    "--bind",
+    "/",
+    "/",
+    "--ro-bind",
+    "/dev/null",
+    home .. "/.codex/AGENTS.md",
+    "--tmpfs",
+    home .. "/Projects",
+    "--chdir",
+    work,
+    "--",
+    "codex",
+    "exec",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--skip-git-repo-check",
+    "--ephemeral",
+    "--sandbox",
+    "read-only",
+    "--disable",
+    "memories",
+    "--disable",
+    "shell_tool",
+    "--disable",
+    "shell_snapshot",
+    "--disable",
+    "hooks",
+    "--disable",
+    "multi_agent",
+    "--disable",
+    "skill_search",
+    "--enable",
+    "skip_host_skill_discovery",
+    "-c",
+    'web_search="disabled"',
+    "-c",
+    "project_doc_max_bytes=0",
+    "-c",
+    'developer_instructions="' .. system .. ' Do not use tools."',
+    "--json",
+    "-",
+})
+assert(p.valid("Claude") == false and p.valid(nil) == false and p.valid({}) == false)
+assert(not pcall(p.prompt, "unknown", body))
+assert(not pcall(p.request, "unknown", work, body))
+assert(not pcall(p.response, "unknown", "{}"))
+
+local events = { claude = [[
+{"type":"system","subtype":"init","model":"generic","session_id":"claude-id"}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"partial"}]}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}}
+{"type":"result","subtype":"success","is_error":false,"result":"  source\n","modelUsage":{"specific":{},"secondary":{} }}
+]], grok = '{"type":"system","session_id":"grok-id","model":"grok-model"}\r\n' .. '{"type":"result","result":"  source\\n"}', agy = [[
+{"event":"step_update","conversation_id":"old-id","step_update":{"step_type":"user_input"}}
+{"event":"step_update","step_update":{"step_type":"agent_response","text":"partial"}}
+{"event":"result","result":{"error":false,"response":"  source\n","conversation_id":"agy-id"}}
+]], codex = [[
+{"type":"thread.started","thread_id":"codex-id"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"reasoning","text":"private"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"earlier"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"  source\n"}}
+{"type":"item.updated","item":{"type":"agent_message","text":"partial"}}
+{"type":"turn.completed","usage":{}}
+]] }
+
+for provider, stream in pairs(events) do
+    local answer, model, session = p.response(provider, stream)
+    assert(answer == "  source\n" and session == provider .. "-id", provider)
+    if provider == "claude" then
+        table.sort(model)
+        sameArray(model, { "secondary", "specific" })
+    elseif provider == "grok" then
+        assert(model == "grok-model")
+    else
+        assert(model == nil)
+    end
+end
+
+do
+    local answer, model, session = p.response(
+        "grok",
+        '{"type":"system","model":"grok-model","session_id":"id"}\n'
+            .. '{"type":"result","result":"source","modelUsage":{},"session_id":null}'
+    )
+    assert(answer == "source" and model == "grok-model" and session == nil)
+end
+
+local function rejects(provider, stream, expected)
+    local ok, err = pcall(p.response, provider, stream)
+    assert(not ok and err:find(expected, 1, true), provider .. ": expected " .. expected)
+end
+
+local rejected = {
+    {
+        "claude",
+        '{"type":"assistant","message":{"content":[{"type":"web_search_tool_result"}]}}',
+        "unexpected tool use",
+    },
+    { "claude", '{"type":"result","result":"partial","is_error":true}', "provider reported an error" },
+    {
+        "claude",
+        '{"type":"result","subtype":"error_max_turns","result":"partial"}',
+        "provider reported an error",
+    },
+    {
+        "claude",
+        '{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}',
+        "unexpected tool use",
+    },
+    {
+        "claude",
+        '{"type":"user","message":{"content":[{"type":"tool_result"}]}}',
+        "unexpected tool use",
+    },
+    {
+        "claude",
+        '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"server_tool_use"}}}',
+        "unexpected tool use",
+    },
+    {
+        "claude",
+        '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta"}}}',
+        "unexpected tool use",
+    },
+    {
+        "agy",
+        '{"event":"result","result":{"error":"failed","response":"partial"}}',
+        "provider reported an error",
+    },
+    {
+        "agy",
+        '{"event":"step_update","step_update":{"step_type":"run_command"}}',
+        "unexpected Antigravity action",
+    },
+    { "grok", '{"type":"tool_use"}', "unexpected tool use" },
+    { "grok", '{"type":"tool_result"}', "unexpected tool use" },
+    { "grok", '{"type":"error","message":"private provider error"}', "provider reported an error" },
+    {
+        "codex",
+        '{"type":"item.completed","item":{"type":"command_execution"}}',
+        "unexpected Codex action",
+    },
+    { "codex", '{"type":"item.completed","item":{"type":"error"}}', "provider reported an error" },
+    { "codex", '{"type":"turn.failed"}', "provider reported an error" },
+}
+for _, row in ipairs(rejected) do
+    -- A failure invalidates the whole response, even after otherwise valid text.
+    local provider, badEvent, why = row[1], row[2], row[3]
+    local valid = events[provider]:gsub("\n$", "")
+    rejects(provider, valid .. "\n" .. badEvent, why)
+end
+
+for _, stream in ipairs({
+    "[]", "[{}]", "null", "true", '"event"', "{}", "\n", " \t\r", '{"type":3}',
+}) do
+    rejects("grok", stream, "malformed CLI event")
+end
+for _, stream in ipairs({
+    '{type:"result",result:"source"}',
+    '{"type":"result","result":"source",}',
+    '{"type":"result","result":"source"}/*comment*/',
+    '{"type":"error","type":"result","result":"source"}',
+    '{"type":"result","result":"private truncated text',
+}) do
+    rejects("grok", stream, "invalid JSON")
+end
+rejects("agy", '{"type":"result","result":{"response":"source"}}', "malformed CLI event")
+rejects("agy", '{"event":"result","result":[]}', "malformed CLI event")
+rejects(
+    "codex",
+    '{"type":"item.completed","item":{"type":"agent_message","text":1}}',
+    "malformed CLI event"
+)
+rejects("codex", '{"type":"item.completed"}', "malformed CLI event")
+rejects("claude", '{"type":"result","result":null}', "malformed CLI event")
+rejects("claude", '{"type":"result","result":"source","is_error":"false"}', "malformed CLI event")
+rejects(
+    "claude",
+    '{"type":"result","result":"source","modelUsage":["model"]}',
+    "malformed CLI event"
+)
+rejects(
+    "grok",
+    '{"type":"assistant","message":{"content":{"block":{"type":"tool_use"}}}}',
+    "malformed CLI event"
+)
+rejects("grok", '{"type":"assistant","message":{"content":[null]}}', "malformed CLI event")
+rejects("grok", '{"type":"result","result":"source"}\n\n', "malformed CLI event")
+rejects("grok", '{"type":"result","result":"  \\t\\n\\u00a0\\u3000"}', "no completed answer")
+rejects(
+    "claude",
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]}}',
+    "no completed answer"
+)
+rejects(
+    "codex",
+    '{"type":"item.updated","item":{"type":"agent_message","text":"partial"}}',
+    "no completed answer"
+)
+rejects(
+    "agy",
+    '{"event":"step_update","step_update":{"step_type":"agent_response"}}',
+    "no completed answer"
+)
+
+-- Event limit is in UTF-8 bytes, not Mahina code points, and includes LF.
+local open = '{"type":"result","result":"'
+local close = '"}'
+local room = 4 * 1024 * 1024 - rawlen(open) - rawlen(close)
+local unicode = string.rep("é", (room - 1) // 2) .. string.rep("x", (room - 1) % 2)
+assert(p.response("grok", open .. unicode .. close .. "\n") == unicode)
+rejects("grok", open .. unicode .. "x" .. close .. "\n", "oversized CLI event")
+assert(p.response("grok", open .. unicode .. "x" .. close) == unicode .. "x")
+print("provider profile and response mocks passed")

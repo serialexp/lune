@@ -1,0 +1,98 @@
+-- Private, bounded local records. Never pass process diagnostics to an entrant.
+local F = {}
+
+function F.cmd(argv)
+    argv.check = false
+    argv.timeout = 15
+    local r = proc.run(argv)
+    assert(r.ok and not r.truncated, "failed: " .. argv[1])
+    return (string.decode(r.stdout):gsub("\n$", ""))
+end
+
+function F.digest(data)
+    return F.cmd({ "/usr/bin/sha256sum", stdin = data }):sub(1, 64)
+end
+
+function F.read(path)
+    local s = F.cmd({
+        "/usr/bin/stat",
+        "-c",
+        "%F %s",
+        env = { LC_ALL = "C" },
+        "--",
+        path,
+    })
+    local size = tonumber(s:match("^regular file (%d+)$"))
+    assert(size and size <= 1048576, "expected bounded regular file")
+    local f = assert(io.open(path, "r"))
+    local data = f:read("a")
+    f:close()
+    assert(rawlen(data) == size, "file changed during read")
+    return data
+end
+
+function F.write(path, data)
+    local f = assert(io.open(path, "w"))
+    f:write(data)
+    f:close()
+end
+
+-- Link a private, complete report into place without overwriting old evidence.
+function F.publish(path, data)
+    local temp = F.cmd({ "mktemp", "--", path .. ".XXXXXXXX" })
+    local ok, err = pcall(function()
+        F.write(temp, data)
+        F.cmd({
+            "ln",
+            "-T",
+            "--",
+            temp,
+            path,
+        })
+    end)
+    F.cmd({ "unlink", "--", temp })
+    if not ok then
+        error(err)
+    end
+end
+
+function F.private(path)
+    F.cmd({
+        "mkdir",
+        "-p",
+        "-m700",
+        "--",
+        path,
+    })
+    assert(F.cmd({
+            "stat",
+            "-c",
+            "%F:%a:%u",
+            env = { LC_ALL = "C", PATH = "/usr/bin" },
+            "--",
+            path,
+        }) == "directory:700:" .. F.cmd({ "id", "-u" }), "private archive required")
+end
+
+function F.packet(spec)
+    local files = {}
+    for _, name in ipairs({ "TASK.md", spec.header }) do
+        local data = F.read(spec.packet .. "/" .. name)
+        assert(F.digest(data) == spec.hashes[name], "packet changed; register a new cohort")
+        files[name] = data
+    end
+    return files
+end
+
+function F.export(spec, target)
+    local files = F.packet(spec)
+    local path = F.cmd({ "realpath", "-m", "--", target }) .. "/"
+    local checkout = F.cmd({ "pwd", "-P" }) .. "/"
+    assert(path:sub(1, #checkout) ~= checkout, "export outside checkout")
+    F.cmd({ "mkdir", "-m700", "--", target })
+    for name, data in pairs(files) do
+        F.write(target .. "/" .. name, data)
+    end
+end
+
+return F

@@ -1,0 +1,302 @@
+-- Invitation profiles and stdout filtering. The caller owns the prompt
+-- inputs, temporary cwd, launch, capture limit and archive.
+local json = require("tools.json")
+local p = {}
+local system = "Solve the task in the supplied packet. Return your submission as text."
+local prefix = "Text-only submission. No tools. Respond directly with the requested file "
+    .. "as a fenced code block and brief notes.\n\n"
+local agySettings = '{"toolPermission": "strict", "permissions": {"deny": '
+    .. '["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]}}'
+local maxEventBytes = 4 * (1 << 20) -- Same 4 * trial.LIMIT ceiling, including any LF.
+
+function p.valid(provider)
+    return provider == "claude" or provider == "agy" or provider == "grok" or provider == "codex"
+end
+
+function p.prompt(provider, body)
+    assert(p.valid(provider), "unknown provider")
+    assert(type(body) == "string", "expected prompt text")
+    if provider == "agy" or provider == "grok" then
+        return prefix .. body
+    end
+    return body
+end
+
+-- Agy and Grok take the final prompt on argv; Claude and Codex read it from stdin.
+function p.request(provider, work, prompt)
+    assert(p.valid(provider), "unknown provider")
+    assert(type(work) == "string" and work ~= "", "expected working directory")
+    assert(type(prompt) == "string", "expected prompt text")
+    if provider == "claude" then
+        return {
+            "claude",
+            "-p",
+            "--safe-mode",
+            "--restricted",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+            "--system-prompt",
+            system,
+            "--tools",
+            "",
+        },
+            { CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1" }
+    elseif provider == "agy" then
+        return {
+            "agy",
+            "--disable-slash-commands",
+            "--settings",
+            agySettings,
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            "12m",
+            "--print",
+            prompt,
+        },
+            {}
+    elseif provider == "grok" then
+        return {
+            "grok",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--tools",
+            "AskUserQuestion",
+            "--deny",
+            "*",
+            "--permission-mode",
+            "dontAsk",
+            "--verbatim",
+            "--output-format",
+            "stream-json",
+            "-p",
+            prompt,
+        },
+            {}
+    end
+    -- Reproduce the accepted second Codex run: hide global rules and Projects.
+    local home = os.getenv("HOME")
+    assert(home and home:sub(1, 1) == "/", "Codex requires an absolute HOME")
+    home = home:gsub("/+$", "")
+    return {
+        "bwrap",
+        "--bind",
+        "/",
+        "/",
+        "--ro-bind",
+        "/dev/null",
+        home .. "/.codex/AGENTS.md",
+        "--tmpfs",
+        home .. "/Projects",
+        "--chdir",
+        work,
+        "--",
+        "codex",
+        "exec",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--sandbox",
+        "read-only",
+        "--disable",
+        "memories",
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "shell_snapshot",
+        "--disable",
+        "hooks",
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "skill_search",
+        "--enable",
+        "skip_host_skill_discovery",
+        "-c",
+        'web_search="disabled"',
+        "-c",
+        "project_doc_max_bytes=0",
+        "-c",
+        'developer_instructions="' .. system .. ' Do not use tools."',
+        "--json",
+        "-",
+    },
+        {}
+end
+
+-- tools.json represents both objects and arrays as tables. The lexical check
+-- on the event disambiguates the top level; key types check nested containers
+-- (empty containers have no keys and are indistinguishable there).
+local function malformed(ok)
+    assert(ok, "malformed CLI event")
+end
+
+local function container(value, keyType)
+    malformed(type(value) == "table" and value ~= json.null)
+    for key in pairs(value) do
+        malformed(type(key) == keyType)
+    end
+    return value
+end
+
+local function text(value)
+    malformed(type(value) == "string")
+    return value
+end
+
+local function tag(value)
+    malformed(type(value) == "string" and value ~= "")
+    return value
+end
+
+local function provenance(value, previous)
+    if value == nil then
+        return previous
+    elseif value == json.null then
+        return nil
+    end
+    return text(value)
+end
+
+local function noError(value)
+    assert(value == nil or value == json.null or value == false, "provider reported an error")
+end
+
+local toolTags = {
+    tool_use = true,
+    tool_result = true,
+    tool_call = true,
+    server_tool_use = true,
+    input_json_delta = true,
+}
+
+local function checkTag(kind)
+    assert(not toolTags[kind] and not kind:match("_tool_result$"), "unexpected tool use")
+    assert(
+        kind ~= "error" and kind ~= "turn.failed" and not kind:match("^error_"),
+        "provider reported an error"
+    )
+    return kind
+end
+
+local function checkBlock(value)
+    checkTag(tag(container(value, "string").type))
+end
+
+local function checkMessage(message)
+    message = container(message, "string")
+    if message.content ~= nil then
+        -- Some CLI versions use a plain text message instead of block arrays.
+        if type(message.content) == "string" then
+            return
+        end
+        for _, block in ipairs(container(message.content, "number")) do
+            checkBlock(block)
+        end
+    end
+end
+
+function p.response(provider, stream)
+    assert(p.valid(provider), "unknown provider")
+    assert(type(stream) == "string", "expected JSONL text")
+    local answer, model, session
+    -- Consume each line once even on Unicode streams; no repeated slicing or
+    -- code-point indexing into the entire capture. Allow an unterminated last line.
+    for line, lf in stream:gmatch("([^\n]*)(\n?)") do
+        if line == "" and lf == "" then
+            break
+        end
+        assert(rawlen(line) + #lf <= maxEventBytes, "oversized CLI event")
+        malformed(line:match("^[ \t\r]*{"))
+        local event = json.decode(line, "strict")
+        local kind = event.type
+        if provider == "agy" then
+            kind = event.event
+        end
+        checkTag(tag(kind))
+        malformed(
+            event.is_error == nil or event.is_error == json.null or type(event.is_error) == "boolean"
+        )
+        noError(event.is_error)
+        noError(event.error)
+        if provider == "codex" then
+            session = provenance(event.thread_id, session)
+            if event.item ~= nil or kind:match("^item%.") then
+                local item = container(event.item, "string")
+                local itemKind = checkTag(tag(item.type))
+                assert(
+                    itemKind == "agent_message" or itemKind == "reasoning",
+                    "unexpected Codex action"
+                )
+                if kind == "item.completed" and itemKind == "agent_message" then
+                    answer = text(item.text)
+                end
+            end
+        elseif provider == "agy" then
+            session = provenance(event.conversation_id, session)
+            if event.step_update ~= nil or kind == "step_update" then
+                local step = container(event.step_update, "string")
+                local stepKind = checkTag(tag(step.step_type))
+                assert(
+                    stepKind == "user_input" or stepKind == "agent_response",
+                    "unexpected Antigravity action"
+                )
+            end
+            if kind == "result" then
+                local result = container(event.result, "string")
+                noError(result.error)
+                session = provenance(result.conversation_id, session)
+                answer = text(result.response)
+            end
+        else
+            session = provenance(event.session_id, session)
+            model = provenance(event.model, model)
+            if event.modelUsage ~= nil and event.modelUsage ~= json.null then
+                -- Retain only the model names, not the usage values.
+                local names = {}
+                for name in pairs(container(event.modelUsage, "string")) do
+                    names[#names + 1] = name
+                end
+                if #names > 0 then
+                    model = names
+                end
+            end
+            if event.message ~= nil then
+                checkMessage(event.message)
+            end
+            if kind == "stream_event" then
+                local inner = container(event.event, "string")
+                checkTag(tag(inner.type))
+                if inner.content_block ~= nil then
+                    checkBlock(inner.content_block)
+                end
+                if inner.delta ~= nil then
+                    checkBlock(inner.delta)
+                end
+                if inner.message ~= nil then
+                    checkMessage(inner.message)
+                end
+            elseif kind == "result" then
+                if event.subtype ~= nil then
+                    checkTag(tag(event.subtype))
+                end
+                answer = text(event.result)
+            end
+        end
+    end
+    -- Preserve the original answer bytes, but reject whitespace-only answers.
+    assert(
+        answer
+            and answer:find(
+                "[^%s\u{1c}-\u{1f}\u{85}\u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}]"
+            ),
+        "no completed answer"
+    )
+    return answer, model, session
+end
+
+return p

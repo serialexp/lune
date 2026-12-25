@@ -1,0 +1,126 @@
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local P = require("aot.blind.providers")
+local revision = require("aot.blind.revision")
+local M = {}
+
+local function launch(provider, work, argv, env, prompt, run)
+    local cmd = {}
+    -- An explicit proc.run env replaces the environment. Apply just the
+    -- profile's overrides, without copying inherited variables into records.
+    if next(env) then
+        cmd[1] = "/usr/bin/env"
+        for k, v in pairs(env) do
+            cmd[#cmd + 1] = k .. "=" .. v
+        end
+    end
+    for _, value in ipairs(argv) do
+        cmd[#cmd + 1] = value
+    end
+    if provider == "claude" or provider == "codex" then
+        cmd.stdin = prompt
+    end
+    cmd.cwd = work
+    cmd.timeout = 1800
+    cmd.check = false
+    cmd.max_bytes = 16777216
+    cmd.stderr = "null"
+    local result = run(cmd)
+    if result.timed_out then
+        return nil, "timeout"
+    end
+    if not result.ok then
+        return nil, "provider failed"
+    end
+    if result.truncated then
+        return nil, "response limit exceeded"
+    end
+    return string.decode(result.stdout)
+end
+
+local function version(provider, work)
+    return F.cmd({ provider, "--version", cwd = work })
+end
+
+function M.invite(spec, provider, root, round, runProcess, getVersion)
+    assert(P.valid(provider) and (round == 1 or round == 2), "invalid provider or round")
+    local packet = F.packet(spec)
+    F.private(root)
+    local body = "TASK.md\n\n"
+        .. packet["TASK.md"]
+        .. "\n"
+        .. spec.header
+        .. "\n\n"
+        .. packet[spec.header]
+    if round == 2 then
+        body = body .. revision.prompt(spec, provider, root)
+    end
+    local prompt = P.prompt(provider, body)
+    -- Linux limits individual argv strings to 32 pages including the NUL.
+    if provider == "agy" or provider == "grok" then
+        assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
+    end
+    local work = F.cmd({ "mktemp", "-d", "/tmp/trial-XXXXXXXX" })
+    local run = root .. "/" .. provider .. "-r" .. round
+    local ok, err = pcall(function()
+        if provider == "claude" then
+            for name, data in pairs(packet) do
+                F.write(work .. "/" .. name, data)
+            end
+        end
+        local argv, env = P.request(provider, work, prompt)
+        local meta = {
+            workload = spec.id,
+            packet_sha256 = spec.hashes,
+            provider = provider,
+            round = round,
+            utc = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+            version = (getVersion or version)(provider, work),
+            cwd = work,
+            argv = {},
+            env_overrides = env,
+            status = "attempted",
+        }
+        for i, arg in ipairs(argv) do
+            meta.argv[i] = arg == prompt and "<prompt>" or arg
+        end
+        -- mkdir is the exclusive per-provider attempt reservation. Failures
+        -- after this point consume the round; never pick a new name and retry.
+        F.cmd({ "mkdir", "-m700", "--", run })
+        print(run)
+        F.write(run .. "/prompt.txt", prompt)
+        local path = run .. "/run.json"
+        F.write(path, R.encode(meta))
+        local called, stream, reason = pcall(
+            launch,
+            provider,
+            work,
+            argv,
+            env,
+            prompt,
+            runProcess or proc.run
+        )
+        local accepted, answer, model, session = false
+        if called and stream then
+            accepted, answer, model, session = pcall(P.response, provider, stream)
+        end
+        if not accepted then
+            meta.status = called and not stream and reason or "invalid or failed response"
+            F.write(path, R.encode(meta))
+            error("invitation failed; inspect private run metadata")
+        end
+        F.write(run .. "/answer.md", answer)
+        meta.status = "unscored; review isolation and source"
+        meta.model = model
+        meta.session = session
+        F.write(path, R.encode(meta))
+    end)
+    -- A fresh directory created above, never a path supplied by an entrant.
+    F.cmd({ "rm", "-r", "--", work })
+    if not ok then
+        error(err)
+    end
+    return run
+end
+
+return M

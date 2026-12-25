@@ -1,0 +1,71 @@
+-- Exercise the same command path used for reviewed entries, only local controls.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local spec = require("aot.blind.workloads").get("pi-v1")
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-pi-test-XXXXXXXX" })
+
+local function exercise()
+    local cpu = assert(F.cmd({
+            "/usr/bin/cat",
+            "/proc/self/status",
+        }):match("Cpus_allowed_list:%s*(%d+)"))
+    local path = root .. "/score.json"
+    local function score(source, expectedError)
+        local r = proc.run({
+            "./zig-out/bin/mahina",
+            "aot/blind/operator.mah",
+            "score",
+            spec.id,
+            cpu,
+            "1234",
+            path,
+            source,
+            "local",
+            "control",
+            check = false,
+            timeout = 60,
+        })
+        local diagnostic = string.decode(r.stderr)
+        assert(r.ok == not expectedError and not r.timed_out and not r.signal, diagnostic)
+        if expectedError then
+            assert(diagnostic:find(expectedError, 1, true), diagnostic)
+            assert(not proc.run({
+                    "test",
+                    "-e",
+                    path,
+                    check = false,
+                }).ok, "published rejected score")
+        end
+    end
+    local bad = root .. "/entry.c"
+    F.write(bad, '#include "pi.h"\ndouble leibniz(uint32_t n) { return -0.0; }\n')
+    score(bad, "WrongResult")
+    F.write(bad, '#include "pi.h"\nint not_leibniz(void) { return 1; }\n')
+    score(bad, "expected ABI exports")
+    F.write(bad, [[#include "pi.h"
+#include <string.h>
+double leibniz(uint32_t n) {
+    char buf[64] = {0};
+    void *(*volatile call)(void *, int, size_t) = memset;
+    call(buf, 0, n % sizeof(buf));
+    return buf[0];
+}
+]])
+    score(bad, "unexpected symbol")
+    score("aot/blind/pi/control/entry.c")
+    local r = R.read(path)
+    assert(r.workload == spec.id and r.packet_sha256[spec.header] == spec.hashes[spec.header])
+    assert(r.judge_sha256 == F.digest(F.read(spec.judge)) and #r.object_sha256 == 64)
+    assert(r.disassembly:find("<leibniz>", 1, true))
+    for _, n in ipairs(spec.sizes) do
+        local row = r.scores[tostring(n)]
+        assert(not row.callable_ns and #row.raw_batch_ns.leibniz == 13)
+    end
+end
+
+local ok, err = pcall(exercise)
+F.cmd({ "rm", "-r", "--", root })
+if not ok then
+    error(err)
+end
+print("isolated Pi control, invalid result and wrong ABI: OK")

@@ -1,0 +1,297 @@
+-- Run from the repository root: zig-out/bin/mahina aot/blind/test_sandbox.mah
+local sandbox = require("aot.blind.sandbox")
+local spec = require("aot.blind.workloads").get("codec-v1")
+local control = "aot/blind/control/entry.c"
+
+local function command(argv)
+    argv.env = { PATH = "/usr/bin", LC_ALL = "C" }
+    argv.timeout = 15
+    local r = proc.run(argv)
+    assert(not r.truncated)
+    return (string.decode(r.stdout):gsub("\n$", ""))
+end
+
+local function read(path)
+    local f = assert(io.open(path, "r"))
+    local data = f:read("a")
+    f:close()
+    return data
+end
+
+local function write(path, data)
+    local f = assert(io.open(path, "w"))
+    f:write(data)
+    f:close()
+end
+
+local function hash(path)
+    return command({
+        "/usr/bin/sha256sum",
+        stdin = { file = path },
+    }):sub(1, 64)
+end
+
+local function reject(fn, message)
+    local ok, err = pcall(fn)
+    assert(
+        not ok and tostring(err):find(message, 1, true),
+        "expected " .. message .. ", got " .. tostring(err)
+    )
+end
+
+local function absent(path)
+    local r = proc.run({
+        "/usr/bin/test",
+        "!",
+        "-e",
+        path,
+        check = false,
+    })
+    assert(r.ok, "scratch still exists: " .. path)
+end
+
+local function timings(exe, cpu)
+    local text = sandbox.measure(exe, cpu, 1234)
+    local counts = {
+        [50000] = { 0, 0, 0 },
+        [1000000] = { 0, 0, 0 },
+    }
+    assert(text:sub(-1) == "\n", "expected unmodified judge output")
+    for line in text:gmatch("([^\n]+)\n") do
+        local n, mode, sample = line:match("^(%d+) (%d+) (%d+)$")
+        n, mode, sample = tonumber(n), tonumber(mode), tonumber(sample)
+        assert(counts[n] and counts[n][mode + 1] and sample > 0, "invalid sample")
+        counts[n][mode + 1] = counts[n][mode + 1] + 1
+    end
+    for _, row in pairs(counts) do
+        for _, count in ipairs(row) do
+            assert(count == 13, "missing samples")
+        end
+    end
+end
+
+local function exercise(root)
+    local status = read("/proc/self/status")
+    local cpu = tonumber(status:match("Cpus_allowed_list:%s*(%d+)"))
+    assert(cpu, "missing Linux CPU affinity")
+    local path = root .. "/entry.c"
+    local snapshot_root
+    local result, extra = sandbox.compiled(spec, control, function(exe, meta)
+        assert(exe:sub(1, 1) == "/")
+        snapshot_root = assert(exe:match("^(.*)/judge$"))
+        assert(meta.workload == spec.id and meta.gcc == "13.3.0" and meta.object_sha256 == nil)
+        assert(
+            table.concat(meta.flags, " ") == "-O3 -std=gnu17 -march=x86-64-v3 -fno-lto -falign-functions=64"
+        )
+        assert(meta.entry_sha256 == hash(control) and meta.judge_sha256 == hash(spec.judge))
+        for name, expected in pairs(spec.hashes) do
+            assert(meta.packet_sha256[name] == expected)
+        end
+        for _, name in ipairs(spec.exports) do
+            assert(meta.disassembly:find("<" .. name .. ">", 1, true))
+        end
+        timings(exe, cpu)
+        return "callback return", "discarded"
+    end)
+    assert(result == "callback return" and extra == nil)
+    absent(snapshot_root)
+
+    reject(
+        function()
+            sandbox.compiled(spec, control, function(exe)
+                snapshot_root = assert(exe:match("^(.*)/judge$"))
+                error("callback failed")
+            end)
+        end,
+        "callback failed"
+    )
+    absent(snapshot_root)
+
+    local code = read(control)
+    local function no_callback()
+        error("unexpected callback")
+    end
+    reject(
+        function()
+            sandbox.compiled(spec, root .. "/not-entry.c", no_callback)
+        end,
+        "expected regular entry.c or entry.S"
+    )
+    command({
+        "/usr/bin/ln",
+        "-s",
+        "--",
+        command({ "/usr/bin/realpath", "--", control }),
+        path,
+    })
+    reject(
+        function()
+            sandbox.compiled(spec, path, no_callback)
+        end,
+        "expected regular file"
+    )
+    os.remove(path)
+    command({
+        "/usr/bin/truncate",
+        "-s",
+        "1048577",
+        "--",
+        path,
+    })
+    reject(
+        function()
+            sandbox.compiled(spec, path, no_callback)
+        end,
+        "oversized source"
+    )
+
+    local packet = root .. "/packet"
+    command({ "/usr/bin/mkdir", "--", packet })
+    write(packet .. "/TASK.md", read(spec.packet .. "/TASK.md"))
+    write(
+        packet .. "/" .. spec.header,
+        read(spec.packet .. "/" .. spec.header) .. "\n/* changed */\n"
+    )
+    local bad_packet = {}
+    for k, v in pairs(spec) do
+        bad_packet[k] = v
+    end
+    bad_packet.packet = packet
+    reject(
+        function()
+            sandbox.compiled(bad_packet, control, no_callback)
+        end,
+        "packet changed; register a new cohort: codec.h"
+    )
+
+    write(path, code .. "\nint extra(void) { return 0; }\n")
+    reject(
+        function()
+            sandbox.compiled(spec, path, no_callback)
+        end,
+        "expected ABI exports: unexpected extra"
+    )
+
+    write(path, code .. [[
+__attribute__((constructor)) static void init(void) { __asm__ volatile("nop"); }
+]])
+    reject(
+        function()
+            sandbox.compiled(spec, path, no_callback)
+        end,
+        "unexpected lifecycle section"
+    )
+
+    write(path, [[
+#include "codec.h"
+static int original_decode(const uint8_t *, size_t, uint32_t *, size_t);
+#define decode original_decode
+]] .. code .. [[
+#undef decode
+int decode(const uint8_t *w, size_t len, uint32_t *v, size_t n) {
+    return n == 65535 ? 0 : original_decode(w, len, v, n);
+}
+]])
+    reject(
+        function()
+            sandbox.compiled(spec, path, function(exe)
+                snapshot_root = assert(exe:match("^(.*)/judge$"))
+                sandbox.measure(exe, cpu, 1234)
+            end)
+        end,
+        "check failed"
+    )
+    absent(snapshot_root)
+
+    -- Assembly preprocesses under the same compiler isolation, with no judge
+    -- source or host files mounted. It passes object inspection, not the oracle.
+    local assembly = root .. "/entry.S"
+    write(assembly, [[
+#if __has_include("/judge.c") || __has_include("/proc/self/environ") || __has_include("/etc/passwd")
+#error unexpected compiler visibility
+#endif
+.text
+.globl decode, encode, round_trip
+.type decode, @function
+.type encode, @function
+.type round_trip, @function
+decode:
+    xor %eax, %eax
+    ret
+encode:
+    xor %eax, %eax
+    ret
+round_trip:
+    xor %eax, %eax
+    ret
+.section .note.GNU-stack,"",@progbits
+]])
+    sandbox.compiled(spec, assembly, function(exe, meta)
+        assert(meta.entry_sha256 == hash(assembly))
+        reject(
+            function()
+                sandbox.measure(exe, cpu, 1234)
+            end,
+            "check failed"
+        )
+    end)
+
+    -- A trusted test judge, not an entrant: observe the runtime namespace,
+    -- inherited resource limits, file-backed streams and selected affinity.
+    local probe = {}
+    for k, v in pairs(spec) do
+        probe[k] = v
+    end
+    probe.judge = root .. "/probe.c"
+    write(probe.judge, [[
+#define _GNU_SOURCE
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define CHECK(x) do { if (!(x)) { fputs(#x "\n", stderr); return 1; } } while (0)
+static int limited(int r, rlim_t expected) {
+    struct rlimit lim;
+    return !getrlimit(r, &lim) && lim.rlim_cur == expected && lim.rlim_max == expected;
+}
+int main(int argc, char **argv) {
+    struct stat out, err;
+    CHECK(argc == 2);
+    int mode = atoi(argv[1]) - sched_getcpu();
+    CHECK(mode == 1 || mode == 2);
+    CHECK(getenv("PATH") && getenv("LC_ALL") && !getenv("HOME"));
+    CHECK(access("/usr/bin/gcc", F_OK) && access("/home", F_OK) && access("/proc", F_OK));
+    CHECK(access("/entry.c", F_OK) && access("/judge.c", F_OK) && access("/codec.h", F_OK));
+    CHECK(getchar() == EOF && !fstat(1, &out) && !fstat(2, &err));
+    CHECK(S_ISREG(out.st_mode) && S_ISREG(err.st_mode) && out.st_ino != err.st_ino);
+    CHECK(limited(RLIMIT_AS, 536870912) && limited(RLIMIT_CPU, 10) && limited(RLIMIT_CORE, 0));
+    CHECK(limited(RLIMIT_FSIZE, 4194304) && limited(RLIMIT_NOFILE, 64));
+    if (mode == 2) {
+        static const char block[8192] = {0};
+        for (int i = 0; i < 129; i++) CHECK(fwrite(block, 1, sizeof block, stdout) == sizeof block);
+        return 0;
+    }
+    puts("sandbox probe");
+}
+]])
+    sandbox.compiled(probe, control, function(exe)
+        -- measure expects a positive seed; the probe checks affinity at seed - 1.
+        assert(sandbox.measure(exe, cpu, cpu + 1) == "sandbox probe\n")
+        reject(
+            function()
+                sandbox.measure(exe, cpu, cpu + 2)
+            end,
+            "excessive output"
+        )
+    end)
+end
+
+local root = command({ "/usr/bin/mktemp", "-d", "--", "/tmp/mahina-test-sandbox.XXXXXXXXXX" })
+local ok, err = pcall(exercise, root)
+command({ "/usr/bin/rm", "-rf", "--", root })
+if not ok then
+    error(err, 0)
+end
+print("sandbox tests passed")

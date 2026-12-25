@@ -213,6 +213,33 @@ pub fn build(b: *std.Build) void {
             });
             tools.dependOn(&b.addInstallFile(bridge.getEmittedBin(), tool[0]).step);
         }
+        // Only trusted helpers enter the build graph. Entrants are compiled
+        // and linked separately by the isolated operator workflow.
+        const trial_tools = b.step("trial-tools", "Build native trial judge and stdio helper");
+        const redirect = b.addExecutable(.{
+            .name = "trial-redirect",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("aot/blind/redirect.zig"),
+                .target = target,
+                .optimize = .safe,
+                .link_libc = true,
+                .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
+            }),
+        });
+        trial_tools.dependOn(&b.addInstallFile(redirect.getEmittedBin(), "trial-redirect").step);
+        const pi = b.createModule(.{
+            .root_source_file = b.path("aot/blind/pi/judge.zig"),
+            .target = target,
+            .optimize = .fast,
+            .link_libc = true,
+            .stack_protector = false,
+        });
+        runner.addImports(pi);
+        const judge = b.addObject(.{ .name = "trial-pi", .root_module = pi });
+        trial_tools.dependOn(&b.addInstallFile(judge.getEmittedBin(), "trial-pi.o").step);
+        const judge_tests = b.addTest(.{ .root_module = pi, .test_runner = runner.config() });
+        b.step("trial-judge-test", "Test the native trial oracle").dependOn(&b.addRunArtifact(judge_tests).step);
+
         const reference = b.createModule(.{
             .root_source_file = b.path("aot.zig"),
             .target = target,

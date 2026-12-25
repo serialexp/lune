@@ -1,0 +1,65 @@
+-- Only registered IDs select paths, packet bytes, ABI and timing semantics.
+local root = "aot/blind/"
+local specs = {
+    ["pi-v1"] = {
+        packet = root .. "pi",
+        header = "pi.h",
+        hashes = {
+            ["TASK.md"] = "68de3122abc81a8af87c1d50f0ec8e54d548f85ef3e7e0737ccce126196394e1",
+            ["pi.h"] = "9105b8cf1aad638fb29256b774165ef13371b41008b2284619eaab37f86a8a42",
+        },
+        judge = root .. "pi/judge.zig",
+        object = ".zig-cache/trial-pi.o",
+        exports = { "leibniz" },
+        sizes = { 50000, 5000000 },
+        unit = "term",
+        archive = "pi-v1-trial-runs",
+    },
+    ["codec-v1"] = {
+        packet = root .. "packet",
+        header = "codec.h",
+        hashes = {
+            ["TASK.md"] = "5c048175ee342feea2d8644cc3fbe5068a486f4240b9d074157b484f2cec7062",
+            ["codec.h"] = "8066df87dc4536d64dacf1d81798076630a4ee6541474d7c8500e6234e57cc4c",
+        },
+        judge = root .. "judge.c",
+        exports = { "decode", "encode", "round_trip" },
+        imports = { memcpy = true, memmove = true, memcmp = true, memset = true },
+        sizes = { 50000, 1000000 },
+        unit = "call",
+        callable = { "decode", "encode" },
+        archive = "codec-trial-runs",
+        -- The original cohort predates per-workload round directories.
+        historical = {
+            claude = {
+                "claude-01",
+                "entry.c",
+                "a9f5c7a2d83b7cafb444667551c92499d0ac9d76f7ac26b69279f087604c931e",
+            },
+            agy = {
+                "agy-03",
+                "entry.c",
+                "72b40759ac0d67b1baab7d5b530adc952b74131f7351623bd8ea14e834d7dd4a",
+            },
+            grok = {
+                "grok-03",
+                "entry.S",
+                "a3c61bbca7483fc7e2a1eb937592350b087c294963e32c11d94ce6da9c3fb001",
+            },
+            codex = {
+                "codex-02",
+                "entry.S",
+                "11c700341b82926ad61f4ff1844dcc0bf3fd75e869f77f37de34e07c8fe85907",
+            },
+        },
+    },
+}
+local M = {}
+
+function M.get(id)
+    local spec = assert(specs[id], "unknown workload; supply a registered versioned ID")
+    spec.id = id
+    return spec
+end
+
+return M

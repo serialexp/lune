@@ -170,24 +170,47 @@ aot-build:
 # Emit instruction bytes, setup times and interleaved samples to stderr.
 aot-bench cpu="0": aot-build
     taskset -c {{cpu}} .zig-cache/small-array
-# One fresh packet-only request. Never score, retry, or forward responses.
-trial-claude:
-    python3 -B aot/blind/invite.py claude
+# Manual, one fresh paid request. Explicit cohort; never pick a default packet.
+trial-claude workload: build
+    ./zig-out/bin/mahina aot/blind/operator.mah invite {{quote(workload)}} claude
 
-trial-agy:
-    python3 -B aot/blind/invite.py agy
+trial-agy workload: build
+    ./zig-out/bin/mahina aot/blind/operator.mah invite {{quote(workload)}} agy
 
-trial-grok:
-    python3 -B aot/blind/invite.py grok
+trial-grok workload: build
+    ./zig-out/bin/mahina aot/blind/operator.mah invite {{quote(workload)}} grok
 
-trial-codex:
-    python3 -B aot/blind/invite.py codex
+trial-codex workload: build
+    ./zig-out/bin/mahina aot/blind/operator.mah invite {{quote(workload)}} codex
 
-trial-test:
+trial-revise workload provider: build
+    ./zig-out/bin/mahina aot/blind/operator.mah revise {{quote(workload)}} {{quote(provider)}}
+
+# Pin a manually audited first-round source in its provider's private directory.
+trial-pin workload provider file sha256: build
+    ./zig-out/bin/mahina aot/blind/operator.mah pin {{quote(workload)}} {{quote(provider)}} {{quote(file)}} {{quote(sha256)}}
+
+trial-export workload target: build
+    ./zig-out/bin/mahina aot/blind/operator.mah export {{quote(workload)}} {{quote(target)}}
+
+# Trusted code only. Submitted source never enters this build.
+_trial-tools: build
+    zig build trial-tools -Dcpu=x86_64_v3 --prefix .zig-cache
+
+trial-score workload source report model provenance seed cpu="3": _trial-tools
+    @./zig-out/bin/mahina aot/blind/operator.mah score {{quote(workload)}} {{quote(cpu)}} {{quote(seed)}} {{quote(report)}} {{quote(source)}} {{quote(model)}} {{quote(provenance)}}
+
+trial-pair workload old new report seed cpu="3" pairs="16": _trial-tools
+    @./zig-out/bin/mahina aot/blind/operator.mah pair {{quote(workload)}} {{quote(cpu)}} {{quote(seed)}} {{quote(report)}} {{quote(old)}} {{quote(new)}} {{quote(pairs)}}
+
+# Only mocks and local controls; no provider CLI calls.
+trial-test: _trial-tools
+    zig build trial-judge-test -Dcpu=x86_64_v3 --summary all
+    ./zig-out/bin/mahina aot/blind/test_providers.mah
+    ./zig-out/bin/mahina aot/blind/test_workflow.mah
+    ./zig-out/bin/mahina aot/blind/test_sandbox.mah
+    ./zig-out/bin/mahina aot/blind/test_pi.mah
     python3 -B -m unittest discover -s aot/blind -v
-# One fresh request using only this provider's round-one evidence.
-trial-revise provider:
-    python3 -B aot/blind/invite.py --revise {{quote(provider)}}
 
 # Local bounded search and real native witnesses; no provider calls.
 trial-bounds:

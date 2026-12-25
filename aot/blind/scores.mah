@@ -1,0 +1,136 @@
+-- Judge protocol: one row per timed sample, size / zero-based mode / ns.
+local M = {}
+
+function M.summarize(spec, text)
+    local scores = {}
+    for _, n in ipairs(spec.sizes) do
+        local groups = {}
+        for _, name in ipairs(spec.exports) do
+            groups[name] = {}
+        end
+        scores[tostring(n)] = { raw_batch_ns = groups }
+    end
+    for line in (text .. "\n"):gmatch("([^\n]+)\n") do
+        local n, mode, elapsed = line:match("^(%d+) (%d+) (%d+)$")
+        local row = assert(scores[n], "invalid timing row")
+        local name = assert(spec.exports[tonumber(mode) + 1], "invalid mode")
+        local x = tonumber(elapsed)
+        assert(math.type(x) == "integer" and x > 0 and x <= 10000000000, "invalid elapsed time")
+        local group = row.raw_batch_ns[name]
+        assert(#group < 13, "excess samples")
+        group[#group + 1] = x
+    end
+    return M.reduce(spec, scores)
+end
+
+-- Recompute archived summaries from raw samples before using them as feedback.
+function M.reduce(spec, scores)
+    for _, n in ipairs(spec.sizes) do
+        local row = scores[tostring(n)]
+        row.median_ns, row.range_ns = {}, {}
+        for _, mode in ipairs(spec.exports) do
+            local group = row.raw_batch_ns[mode]
+            assert(#group == 13, "incomplete samples")
+            for _, x in ipairs(group) do
+                assert(math.type(x) == "integer" and x > 0 and x <= 10000000000, "invalid sample")
+            end
+            local sorted = { table.unpack(group) }
+            table.sort(sorted)
+            row.median_ns[mode] = sorted[7] / n
+            row.range_ns[mode] = { sorted[1] / n, sorted[13] / n }
+        end
+        if spec.callable then
+            row.callable_ns = 0
+            for _, mode in ipairs(spec.callable) do
+                row.callable_ns = row.callable_ns + row.median_ns[mode]
+            end
+        end
+    end
+    return scores
+end
+
+local function sibling(cpu)
+    local topology = assert(
+        io.open("/sys/devices/system/cpu/cpu" .. cpu .. "/topology/thread_siblings_list", "r")
+    )
+    local names = {}
+    for item in topology:read("l"):gmatch("[^,]+") do
+        local lo, hi = item:match("^(%d+)%-(%d+)$")
+        for i = tonumber(lo or item), tonumber(hi or item) do
+            if i ~= cpu then
+                names["cpu" .. i] = true
+            end
+        end
+    end
+    topology:close()
+    return function()
+        local stat = assert(io.open("/proc/stat", "r"))
+        local busy, total = 0, 0
+        for line in stat:lines() do
+            local key = line:match("^(cpu%d*) ")
+            if not key then
+                break
+            end
+            if names[key] then
+                local i = 0
+                for s in line:sub(#key + 1):gmatch("%d+") do
+                    i = i + 1
+                    if i > 8 then
+                        break
+                    end
+                    total = total + tonumber(s)
+                    if i ~= 4 and i ~= 5 then
+                        busy = busy + tonumber(s)
+                    end
+                end
+            end
+        end
+        stat:close()
+        return busy, total
+    end
+end
+
+function M.compare(spec, runner, old, new, cpu, seed, count)
+    assert(math.type(count) == "integer" and count >= 1 and count <= 50, "expected 1..50 pairs")
+    local ticks = sibling(cpu)
+    return runner.compiled(spec, old, function(a, ma)
+        return runner.compiled(spec, new, function(b, mb)
+            assert(
+                ma.judge_sha256 == mb.judge_sha256 and ma.object_sha256 == mb.object_sha256,
+                "judge changed"
+            )
+            local result = {
+                workload = spec.id,
+                logical_cpu = cpu,
+                seed = seed,
+                old = ma,
+                new = mb,
+                pairs = {},
+            }
+            local function timed(exe)
+                local x, y = ticks()
+                local raw = runner.measure(exe, cpu, seed)
+                local u, v = ticks()
+                local row = { scores = M.summarize(spec, raw) }
+                if v > y then
+                    row.sibling_busy = (u - x) / (v - y)
+                end
+                return row
+            end
+            for i = 1, count do
+                local pair = {}
+                if i % 2 == 1 then
+                    pair.old = timed(a)
+                    pair.new = timed(b)
+                else
+                    pair.new = timed(b)
+                    pair.old = timed(a)
+                end
+                result.pairs[i] = pair
+            end
+            return result
+        end)
+    end)
+end
+
+return M

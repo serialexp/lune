@@ -1,0 +1,124 @@
+-- The only crossing from private scores to a revision prompt. Select one
+-- provider's accepted baseline, never a directory chosen by recency.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local scores = require("aot.blind.scores")
+local M = {}
+
+local function firstRound(spec, provider, root)
+    local dir = root .. "/" .. provider .. "-r1"
+    local meta = R.read(dir .. "/run.json")
+    assert(
+        meta.workload == spec.id
+            and meta.provider == provider
+            and meta.round == 1
+            and R.encode(meta.packet_sha256) == R.encode(spec.hashes)
+            and meta.status == "unscored; review isolation and source",
+        "wrong or incomplete first round"
+    )
+    return dir
+end
+
+local function baseline(spec, provider, root)
+    if spec.historical then
+        local old = assert(spec.historical[provider])
+        return root .. "/" .. old[1], old[2], old[3]
+    end
+    local dir = firstRound(spec, provider, root)
+    local pin = R.read(dir .. "/accepted.json")
+    assert(pin.file == "entry.c" or pin.file == "entry.S", "invalid baseline name")
+    return dir, pin.file, pin.sha256
+end
+
+function M.pin(spec, provider, root, file, sha)
+    assert(not spec.historical, "historical baselines are frozen")
+    assert(file == "entry.c" or file == "entry.S", "invalid source name")
+    local dir = firstRound(spec, provider, root)
+    assert(F.digest(F.read(dir .. "/" .. file)) == sha, "source digest mismatch")
+    R.publish(dir .. "/accepted.json", { file = file, sha256 = sha })
+end
+
+function M.prompt(spec, provider, root)
+    local dir, name, sha = baseline(spec, provider, root)
+    local source = F.read(dir .. "/" .. name)
+    assert(F.digest(source) == sha, "baseline changed")
+    local reports = {}
+    for i = 1, 5 do
+        local r = R.read(dir .. "/score-" .. i .. ".json")
+        local first = reports[1] or r
+        assert(
+            r.entry_sha256 == sha and r.disassembly == first.disassembly and type(r.disassembly) == "string",
+            "mixed sources or objects"
+        )
+        assert(r.workload == spec.id or spec.historical and r.workload == nil, "wrong workload")
+        if spec.historical then
+            assert(r.model == first.model, "mixed providers")
+        else
+            assert(r.model == provider and r.provenance == "blind", "wrong provider or provenance")
+        end
+        assert(
+            math.type(r.logical_cpu) == "integer"
+                and r.logical_cpu >= 0
+                and math.type(r.seed) == "integer"
+                and r.seed > 0
+                and r.seed <= 4294967295
+                and r.gcc == "13.3.0"
+                and type(r.judge_sha256) == "string"
+                and (not spec.object or type(r.object_sha256) == "string"),
+            "missing measurement metadata"
+        )
+        assert(
+            r.logical_cpu == first.logical_cpu
+                and r.seed == first.seed
+                and r.judge_sha256 == first.judge_sha256
+                and r.object_sha256 == first.object_sha256
+                and r.gcc == first.gcc
+                and R.encode(r.flags) == R.encode(first.flags),
+            "mixed measurement conditions"
+        )
+        for key, digest in pairs(spec.hashes) do
+            assert(r.packet_sha256[key] == digest, "wrong packet")
+        end
+        scores.reduce(spec, r.scores)
+        reports[i] = r
+    end
+    local lines = {
+        "\nRound 2. Improve your previous submission under the same contract. Try to make both scores faster. Return one complete replacement file in a single fenced code block and brief notes on the changes and tradeoffs. No tools. Your previous submission passed the correctness checks.",
+        "Your measurements: ns per "
+            .. spec.unit
+            .. ", median [min, max] across five runs of 13 samples each. Shared host; small differences may be noise.",
+    }
+    local metrics = { table.unpack(spec.exports) }
+    if spec.callable then
+        metrics[#metrics + 1] = "callable_ns"
+    end
+    for _, n in ipairs(spec.sizes) do
+        lines[#lines + 1] = n .. " " .. spec.unit .. "s:"
+        for _, metric in ipairs(metrics) do
+            local values = {}
+            for i, r in ipairs(reports) do
+                local row = r.scores[tostring(n)]
+                local x = metric == "callable_ns" and row.callable_ns or row.median_ns[metric]
+                assert(type(x) == "number" and x > 0 and x < math.huge, "invalid measurement")
+                values[i] = x
+            end
+            table.sort(values)
+            lines[#lines + 1] = string.format(
+                "%s: %.3f [%.3f, %.3f]",
+                metric,
+                values[3],
+                values[1],
+                values[5]
+            )
+        end
+    end
+    return table.concat(lines, "\n")
+        .. "\nYour previous "
+        .. name
+        .. ":\n"
+        .. source
+        .. "\nYour object disassembly:\n"
+        .. reports[1].disassembly
+end
+
+return M

@@ -1,0 +1,326 @@
+-- Local compilation and execution only. The workload spec and callback are
+-- operator code; the entry is data. Nothing here launches a provider.
+local M = {}
+local gcc = "/usr/bin/gcc"
+local flags = {
+    "-O3",
+    "-std=gnu17",
+    "-march=x86-64-v3",
+    "-fno-lto",
+    "-falign-functions=64",
+}
+local limit = 1048576
+local tool_dirs = {
+    "/usr/include",
+    "/usr/lib/gcc",
+    "/usr/libexec/gcc",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib64",
+}
+local tools = { "gcc", "ld", "as", "nm", "objdump", "readelf" }
+local lifecycle = { ".init", ".fini", ".ctors", ".dtors", ".preinit" }
+
+local function append(dst, items)
+    for _, value in ipairs(items) do
+        dst[#dst + 1] = value
+    end
+end
+
+local function host(argv)
+    argv.env = { PATH = "/usr/bin", LC_ALL = "C" }
+    argv.timeout = 15
+    argv.max_bytes = 8192
+    local r = proc.run(argv)
+    assert(not r.truncated, "excessive host tool output: " .. argv[1])
+    return (string.decode(r.stdout):gsub("\n$", ""))
+end
+
+local function with_scratch(fn)
+    local root = host({ "/usr/bin/mktemp", "-d", "--", "/tmp/mahina-trial.XXXXXXXXXX" })
+    local ok, value = pcall(fn, root)
+    host({ "/usr/bin/rm", "-rf", "--", root })
+    if not ok then
+        error(value, 0)
+    end
+    return value
+end
+
+-- stat and dd don't follow a symlink at the final component. dd's nonblock
+-- also prevents hanging on a FIFO substituted between the check and copy.
+local function regular_size(path)
+    local info = host({
+        "/usr/bin/stat",
+        "-c",
+        "%f %s",
+        "--",
+        path,
+    })
+    local mode, size = info:match("^(%x+) (%d+)$")
+    assert(mode and tonumber(mode, 16) // 4096 == 8, "expected regular file: " .. path)
+    return tonumber(size)
+end
+
+local function snapshot(src, dst, cap)
+    local size = regular_size(src)
+    assert(not cap or size <= cap, "oversized source")
+    local argv = {
+        "/usr/bin/dd",
+        "if=" .. src,
+        "of=" .. dst,
+        "conv=excl",
+        "status=none",
+    }
+    local input_flags = "iflag=nofollow,nonblock"
+    if cap then
+        input_flags = input_flags .. ",count_bytes,fullblock"
+        argv[#argv + 1] = "count=" .. tostring(cap + 1)
+    end
+    argv[#argv + 1] = input_flags
+    host(argv)
+    assert(not cap or regular_size(dst) <= cap, "oversized source")
+end
+
+local function digest(path)
+    -- Hash the bytes of the private snapshot, not the original path.
+    local hash = host({
+        "/usr/bin/sha256sum",
+        stdin = { file = path },
+    }):match("^(%x+)  %-$")
+    assert(hash and #hash == 64, "invalid sha256sum output")
+    return hash
+end
+
+local function read_bytes(path, count)
+    local f = assert(io.open(path, "rb"))
+    local ok, data = pcall(function()
+        return f:read(count)
+    end)
+    f:close()
+    if not ok then
+        error(data, 0)
+    end
+    return data
+end
+
+local function sandbox(command, files, toolchain, output, cpu)
+    local redirect = host({ "/usr/bin/pwd", "-P" }) .. "/.zig-cache/trial-redirect"
+    return with_scratch(function(root)
+        local stdout, stderr = root .. "/stdout", root .. "/stderr"
+        local argv = {
+            redirect,
+            stdout,
+            stderr,
+            "/usr/bin/prlimit",
+            "--as=536870912",
+            "--cpu=10",
+            "--core=0",
+            "--fsize=4194304",
+            "--nofile=64",
+            "--",
+        }
+        if cpu ~= nil then
+            append(argv, { "/usr/bin/taskset", "-c", tostring(cpu) })
+        end
+        append(argv, {
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--new-session",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--setenv",
+            "LC_ALL",
+            "C",
+            "--size",
+            "67108864",
+            "--tmpfs",
+            "/tmp",
+            "--chdir",
+            "/tmp",
+        })
+        if toolchain then
+            for _, dir in ipairs(tool_dirs) do
+                append(argv, { "--ro-bind", dir, dir })
+            end
+            for _, tool in ipairs(tools) do
+                local path = "/usr/bin/" .. tool
+                append(argv, { "--ro-bind", path, path })
+            end
+            append(argv, {
+                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
+            })
+        end
+        for name, path in pairs(files) do
+            append(argv, { "--ro-bind", path, "/" .. name })
+        end
+        if output then
+            -- Each product path is new in a private directory. Its empty inode
+            -- is the only writable host mount, and this mount is not used at runtime.
+            host({
+                "/usr/bin/dd",
+                "if=/dev/null",
+                "of=" .. output,
+                "conv=excl",
+                "status=none",
+            })
+            host({ "/usr/bin/chmod", "700", "--", output })
+            append(argv, { "--bind", output, "/product" })
+        end
+        append(argv, { "--remount-ro", "/", "--" })
+        append(argv, command)
+        argv.env = { PATH = "/usr/bin" }
+        argv.check = false
+        argv.timeout = 45
+        argv.stdout = "null"
+        argv.stderr = "null"
+        local r = proc.run(argv)
+        if not r.ok then
+            local detail = ""
+            if r.code ~= 125 then
+                local data = read_bytes(stderr, 2048)
+                if data then
+                    local ok, text = pcall(string.decode, data)
+                    detail = ok and text or "(non-UTF-8 diagnostic)"
+                end
+            end
+            local why = r.timed_out and "timeout" or r.signal or tostring(r.code)
+            error("sandbox exit " .. why .. ": " .. detail)
+        end
+        local data = read_bytes(stdout, limit + 1)
+        assert(not data or #data <= limit, "excessive output")
+        return data and string.decode(data) or ""
+    end)
+end
+
+local function inspect_object(obj, exports, imports)
+    local function tool(name, args)
+        local command = { "/usr/bin/" .. name }
+        append(command, args)
+        command[#command + 1] = "/entry.o"
+        return sandbox(command, { ["entry.o"] = obj }, true)
+    end
+    local expected, actual = {}, {}
+    for _, name in ipairs(exports) do
+        expected[name] = true
+    end
+    for row in tool("nm", { "-g", "--format=posix" }):gmatch("[^\r\n]+") do
+        local name, kind = row:match("^(%S+)%s+(%S+)")
+        if not (kind == "U" and imports and imports[name]) then
+            assert(kind == "T", "unexpected symbol: " .. row)
+            actual[name] = true
+        end
+    end
+    for name in pairs(expected) do
+        assert(actual[name], "expected ABI exports: missing " .. name)
+    end
+    for name in pairs(actual) do
+        assert(expected[name], "expected ABI exports: unexpected " .. name)
+    end
+    local sections = tool("readelf", { "-SW" })
+    for _, section in ipairs(lifecycle) do
+        assert(not sections:find(section, 1, true), "unexpected lifecycle section: " .. section)
+    end
+    return tool("objdump", { "-dr", "-Mintel" })
+end
+
+local function packet_snapshot(spec, root)
+    local header = spec.header
+    assert(
+        type(header) == "string" and header:match("^[%w_][%w_.-]*%.h$"),
+        "invalid packet header name"
+    )
+    assert(spec.hashes["TASK.md"] and spec.hashes[header], "missing packet hashes")
+    local packet = root .. "/packet"
+    host({ "/usr/bin/mkdir", "-m700", "--", packet })
+    local hashes = {}
+    for name, expected in pairs(spec.hashes) do
+        assert(type(name) == "string" and name:match("^[%w_][%w_.-]*$"), "invalid packet filename")
+        local path = packet .. "/" .. name
+        snapshot(spec.packet .. "/" .. name, path)
+        local actual = digest(path)
+        assert(actual == expected, "packet changed; register a new cohort: " .. name)
+        hashes[name] = actual
+    end
+    return packet .. "/" .. header, hashes
+end
+
+function M.compiled(spec, source, callback)
+    local name = source:match("([^/]+)$")
+    assert(name == "entry.c" or name == "entry.S", "expected regular entry.c or entry.S")
+    return with_scratch(function(root)
+        local src, obj, exe = root .. "/" .. name, root .. "/entry.o", root .. "/judge"
+        snapshot(source, src, limit)
+        local entry_hash = digest(src)
+        local header, packet_hashes = packet_snapshot(spec, root)
+        local judge = root .. (spec.object and "/judge.zig" or "/judge.c")
+        snapshot(spec.judge, judge)
+        local judge_hash = digest(judge)
+        local judge_object, object_hash
+        if spec.object then
+            judge_object = root .. "/judge.o"
+            snapshot(spec.object, judge_object)
+            object_hash = digest(judge_object)
+        end
+
+        local version = sandbox({ gcc, "-dumpfullversion" }, {}, true):match("^%s*(%S+)%s*$")
+        assert(version == "13.3.0", "wrong trial toolchain")
+        local compile = { gcc }
+        append(compile, flags)
+        append(compile, { "-c", "/" .. name, "-o", "/product" })
+        sandbox(compile, { [name] = src, [spec.header] = header }, true, obj)
+        local disassembly = inspect_object(obj, spec.exports, spec.imports)
+
+        local link = { gcc }
+        append(link, flags)
+        append(link, { "-static", "-Wl,-z,noexecstack" })
+        local files = { ["entry.o"] = obj }
+        if judge_object then
+            append(link, { "/judge.o", "/entry.o", "-lm" })
+            files["judge.o"] = judge_object
+        else
+            append(link, { "/judge.c", "/entry.o" })
+            files["judge.c"] = judge
+            files[spec.header] = header
+        end
+        append(link, { "-o", "/product" })
+        sandbox(link, files, true, exe)
+
+        local recorded_flags = {}
+        append(recorded_flags, flags)
+        return callback(exe, {
+            gcc = version,
+            flags = recorded_flags,
+            entry_sha256 = entry_hash,
+            packet_sha256 = packet_hashes,
+            judge_sha256 = judge_hash,
+            object_sha256 = object_hash,
+            disassembly = disassembly,
+            workload = spec.id,
+        })
+    end)
+end
+
+function M.measure(exe, cpu, seed)
+    assert(
+        type(exe) == "string" and exe:sub(1, 1) == "/",
+        "expected absolute judge executable path"
+    )
+    assert(
+        type(cpu) == "number" and math.type(cpu) == "integer" and cpu >= 0,
+        "invalid logical CPU"
+    )
+    assert(
+        type(seed) == "number" and math.type(seed) == "integer" and seed >= 1 and seed <= 4294967295,
+        "invalid judge seed"
+    )
+    regular_size(exe)
+    return sandbox({ "/judge", tostring(seed) }, { judge = exe }, false, nil, cpu)
+end
+
+return M
