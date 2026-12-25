@@ -140,6 +140,10 @@ guards, recovery and caller. The first compilation timing is the baseline.
 1. Profile cold AOT compilation from source to callable code. Optimize the
    dominant work and verify the same image modulo relocation. Follow
    `aot/README.md` → “Time to the same code” for measurements and stop criteria.
+   For grid folds see `aot/grid.md` → “Gate 6”: run `just aot-profile` with a
+   fresh directory and save the instrumented compiler before editing. Use the
+   saved binary as the baseline for alternating pairs. Extend the Mahina runner
+   with frozen fixtures and stage adapters for other transformations.
 2. Identify which steps still fit tighter budgets using measured AOT costs
    and work bounds. Separate required proofs from optional search. A different
    kernel, narrower contract or deferred work is not a compile-speed win.

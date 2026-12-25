@@ -145,12 +145,18 @@ fn emit(a: *Asm, p: *const grid.Plan) !void {
 }
 
 pub fn build(gpa: std.mem.Allocator, fold: grid.Fold, limit: u32, budget: u32) !Kernel {
+    return buildObserved(gpa, fold, limit, budget, {});
+}
+
+pub fn buildObserved(gpa: std.mem.Allocator, fold: grid.Fold, limit: u32, budget: u32, observer: anytype) !Kernel {
     if (!pages.is_x64_linux or !std.Target.x86.featureSetHas(@import("builtin").cpu.features, .avx2)) return error.UnsupportedTarget;
     try checkControls();
     const plan = try grid.prove(fold, limit, budget);
+    if (@TypeOf(observer) != void) observer.mark(.prove);
     var a = Asm.init(gpa);
     defer a.deinit();
     try emit(&a, &plan);
+    if (@TypeOf(observer) != void) observer.mark(.emit);
     return .{ .page = try pages.mapExecutable(a.code.items), .limit = limit, .corrections = plan.count };
 }
 

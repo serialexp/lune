@@ -1,0 +1,42 @@
+-- Gate 6: validate each observation before it contributes to a distribution.
+local M = {}
+M.fields = {
+    "corrections", "bytes", "allocs", "peak", "compile", "derive", "prove", "emit", "map", "run",
+}
+
+function M.parse(line, case, digest)
+    assert(digest == case.image, "native image changed")
+    local words = {}
+    for word in line:gmatch("%S+") do
+        words[#words + 1] = word
+    end
+    assert(#words == #M.fields + 2 and words[1] == "grid1", "invalid sample")
+    assert(words[2] == case.bits, "result bits changed")
+    local row = {}
+    for i, key in ipairs(M.fields) do
+        local v = words[i + 2]
+        assert(v:match("^%d+$") and #v <= 15, "invalid " .. key)
+        row[key] = tonumber(v)
+    end
+    assert(row.compile == row.derive + row.prove + row.emit + row.map, "stage mismatch")
+    return row
+end
+
+function M.stats(rows, field, baseline)
+    local values = {}
+    for i, row in ipairs(rows) do
+        local value = row[field]
+        if baseline then
+            assert(baseline[i][field] > 0, "zero denominator")
+            value = value / baseline[i][field]
+        end
+        values[i] = value
+    end
+    table.sort(values)
+    local n = #values
+    assert(n > 0)
+    local median = (values[(n + 1) // 2] + values[(n + 2) // 2]) / 2
+    return median, values[1], values[n]
+end
+
+return M

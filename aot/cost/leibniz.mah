@@ -1,0 +1,23 @@
+-- Frozen before instrumenting 334fe17b. Inputs equal certificate limits.
+return {
+    source = "bench/pi_leibniz.lua",
+    digest = "ecca4342fa018fb146d1e73bfd35798bc9909b9b183d433715c94975163dceed",
+    name = "leibniz",
+    cases = {
+        {
+            n = "50000",
+            bits = "400921f0d7e9688c",
+            image = "cc00e51178133cc3b8df8c0c47acc1d764593b10eb1e6246e411610c51b650ea",
+        },
+        {
+            n = "5000000",
+            bits = "400921fb396c3a5f",
+            image = "88e50c6e9ae1af9ff291089bd18f36d32aa297669c49240a3e81fbf1cb4a0cfb",
+        },
+        {
+            n = "50000000",
+            bits = "400921fb5194ff42",
+            image = "40d806b7225848ebf251a1588454d0d54f0b2fd487b12e1813d948b17572a488",
+        },
+    },
+}

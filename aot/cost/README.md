@@ -1535,3 +1535,10 @@ isolated calibration, model validation, compiler speedups or JIT policy.
 The offline callable reaches the direct-division witness byte for byte. The
 50M certificate costs 83.065 ms median from source; do not count this as free
 setup or infer a live-JIT win. No new execution-price calibration.
+
+## Cold compiler stages (2026-12-25)
+
+[Gate 6 harness, frozen Leibniz inputs and measurements](../grid.md#gate-6--cold-compilation-profile).
+`just aot-profile <fresh-directory> 3 [saved-compiler]` measures fresh processes,
+not a warmed sequence. Use the paired mode to evaluate compiler changes; do
+not compare these numbers to the earlier in-process series as an A/B.

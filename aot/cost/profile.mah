@@ -1,0 +1,81 @@
+-- One frozen workload, one or two binaries, twelve samples each per input.
+local F = require("aot.blind.files")
+local S = require("aot.cost.compile_samples")
+local root, cpu, baseline, workload = arg[1], arg[2], arg[3], arg[4]
+assert(#arg == 4 and cpu:match("^%d+$") and workload:match("^%w+$"))
+local spec = require("aot.cost." .. workload)
+
+local function hash(path)
+    return F.cmd({ "sha256sum", "--", path }):sub(1, 64)
+end
+
+assert(hash(spec.source) == spec.digest, "source changed")
+local binaries = { B = ".zig-cache/aot-compile" }
+if baseline ~= "" then
+    binaries.A = baseline
+end
+local labels = binaries.A and { "A", "B" } or { "B" }
+F.cmd({ "mkdir", "-m700", "--", root })
+local report = {}
+
+local function note(line)
+    report[#report + 1] = line
+    print(line)
+end
+
+note("source=" .. spec.digest .. " cpu=" .. cpu .. " samples=12; ns median [min,max]")
+local hashes = {}
+for _, label in ipairs(labels) do
+    hashes[label] = hash(binaries[label])
+    note(label .. " compiler=" .. hashes[label])
+end
+local raw = { "limit pair arm protocol bits " .. table.concat(S.fields, " ") }
+
+local function sample(case, i, label)
+    local image = root .. "/" .. case.n .. "-" .. i .. label .. ".bin"
+    local line = F.cmd({
+        "taskset",
+        "-c",
+        cpu,
+        binaries[label],
+        "grid-sample",
+        spec.name,
+        spec.source,
+        case.n,
+        case.n,
+        image,
+    })
+    local row = S.parse(line, case, hash(image))
+    raw[#raw + 1] = case.n .. " " .. i .. " " .. label .. " " .. line
+    return row
+end
+
+for _, case in ipairs(spec.cases) do
+    local rows = {
+        A = {},
+        B = {},
+    }
+    for i = 1, 12 do
+        local order = binaries.A and i % 2 == 0 and { "B", "A" } or labels
+        for _, label in ipairs(order) do
+            rows[label][i] = sample(case, i, label)
+        end
+    end
+    note("n=" .. case.n .. " image=" .. case.image .. " bits=" .. case.bits)
+    for _, label in ipairs(labels) do
+        for _, key in ipairs(S.fields) do
+            note(string.format("%s %s %.1f [%.0f,%.0f]", label, key, S.stats(rows[label], key)))
+        end
+    end
+    if binaries.A then
+        for _, key in ipairs({ "compile", "run" }) do
+            note(string.format("paired B/A %s %.4f [%.4f,%.4f]", key, S.stats(rows.B, key, rows.A)))
+        end
+    end
+end
+assert(hash(spec.source) == spec.digest, "source changed during run")
+for _, label in ipairs(labels) do
+    assert(hash(binaries[label]) == hashes[label], "compiler changed during run")
+end
+F.write(root .. "/samples.txt", table.concat(raw, "\n") .. "\n")
+F.publish(root .. "/summary.txt", table.concat(report, "\n") .. "\n")

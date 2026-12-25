@@ -62,3 +62,53 @@ the scan does not pay for a single such call. Next [reduce time to this same ima
 from the `334fe17b` AOT baseline. Record which proof steps fit tighter budgets
 and what a JIT could reuse. Online parity checks with replay would change the
 kernel; price them against ordered accumulation separately afterwards.
+
+## Gate 6 — cold compilation profile
+
+```sh
+just aot-profile .zig-cache/fresh-profile 3
+# After changing the compiler, supply a saved executable from the first build:
+just aot-profile .zig-cache/fresh-pairs 3 .zig-cache/profile-leibniz-v1/baseline
+```
+
+Use a fresh directory each time. In this checkout set
+`ZIG_LOCAL_CACHE_DIR=.zig-cache/gate-direct` if the default build cache is
+missing `embed_assets`. Save `.zig-cache/aot-compile` before changing it. Both
+arms must support `grid-sample`. The optional fourth argument selects a grid
+fixture module under `aot/cost/` (default `leibniz`). The [fixture](cost/leibniz.mah)
+pins source, result bits and full image hashes from the uninstrumented compiler;
+none of these are compiler inputs. The [Mahina runner](cost/profile.mah) checks
+every sample, saves images and `samples.txt`, and publishes `summary.txt` last.
+Only use completed directories. With a baseline it alternates AB/BA for twelve
+pairs per size and reports the median of paired current/baseline ratios.
+
+Each sample starts a fresh Safe compiler process pinned to CPU 3. Monotonic
+elapsed time begins with source in memory. Derivation includes parsing and
+validation; proof includes target checks; emission includes fixups; mapping
+includes registration and assembler cleanup. One checked native call follows
+on its own clock. Process startup, image I/O and hashing are excluded. The
+tracking allocator counts compiler heap requests, not stack or executable
+pages. No sampling inside the proof loop. Space is bounded by the source cap,
+256 corrections, and twelve images per size per arm; the present proof checks
+`limit - 2` terms after the prefix.
+
+Prediction: certification dominates at 5M and 50M. First instrumented baseline
+(`.zig-cache/profile-leibniz-v1`, 12 fresh processes per row), milliseconds:
+
+| Terms | Compile median [min, max] | Derive | Prove | Emit | Map | Run |
+|---:|---:|---:|---:|---:|---:|---:|
+| 50k | .335 [.235, 1.322] | .230 | .085 | .014 | .010 | .010 |
+| 5M | 7.202 [6.021, 9.030] | .207 | 6.955 | .029 | .023 | .985 |
+| 50M | 78.893 [70.030, 83.651] | .228 | 78.563 | .032 | .038 | 9.861 |
+
+Stage medians are independent. All 36 images and answers matched; each compile
+made 55 allocations and peaked at 24,337 tracked bytes. This is a new baseline,
+not a speedup over the earlier in-process measurements. At 50k derivation is
+largest. At 50M even free emission would leave nearly the entire cost intact.
+
+**Potential JIT use:** a known bounded trip count and proven alternating fold
+could allow reuse of a certificate across calls. Entry still needs range and
+floating-point control checks; failure before any effects permits the original
+loop. There is no optional plan search to skip. The linear proof costs more
+than a single execution at every measured size; observation cannot replace
+it. Certificate lifetime, invalidation and reuse frequency remain unknown.

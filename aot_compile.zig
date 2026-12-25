@@ -45,12 +45,47 @@ fn benchmark(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, model: cost
     try std.Io.File.stdout().writeStreamingAll(io, message);
 }
 
-fn gridAction(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, args: anytype, bench: bool) !void {
+// One fresh compiler process per sample. The harness owns repetition, image
+// verification and aggregation. No timers or counters inside the proof loop.
+const Sample = struct {
+    const Stage = enum { derive, prove, emit, map, run };
+    last: u64,
+    ns: [5]u64 = undefined,
+
+    pub fn mark(self: *Sample, stage: Stage) void {
+        const end = now();
+        self.ns[@backingInt(stage)] = end - self.last;
+        self.last = end;
+    }
+};
+
+fn gridSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, limit: u32, n: u32, path: []const u8) !void {
+    var tracker = @import("src/mem.zig").TrackingAllocator.init(gpa);
+    defer tracker.assertNoLeaks();
+    const start = now();
+    var sample = Sample{ .last = start };
+    var kernel = try @import("aot/source_grid.zig").compileObserved(tracker.allocator(), text, name, limit, 50_000_000, &sample);
+    defer kernel.deinit();
+    sample.mark(.map);
+    const total = sample.last - start;
+    const bits: u64 = @bitCast(try kernel.run(n));
+    sample.mark(.run);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = kernel.page.code, .flags = .{ .exclusive = true } });
+    var buf: [512]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "grid1 {x} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        bits,         kernel.corrections, kernel.page.code.len, tracker.stats.alloc_count, tracker.stats.peak_bytes,
+        total,        sample.ns[0],       sample.ns[1],         sample.ns[2],              sample.ns[3],
+        sample.ns[4],
+    }));
+}
+
+fn gridAction(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, args: anytype, bench: bool, sample: bool) !void {
     const grid = @import("aot/source_grid.zig");
     const limit = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedLimit, 10);
     const n = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
     const path = if (bench) "" else args.next() orelse return error.ExpectedOutput;
     if (args.next() != null) return error.ExtraArgument;
+    if (sample) return gridSample(io, gpa, text, name, limit, n, path);
     var times: [11]u64 = undefined;
     var check: ?u64 = null;
     var events: usize = 0;
@@ -82,7 +117,8 @@ pub fn main(init: std.process.Init) !void {
     const bench = eql(u8, action, "bench");
     const run = eql(u8, action, "run");
     const grid_bench = eql(u8, action, "grid-bench");
-    const grid = grid_bench or eql(u8, action, "grid");
+    const sample = eql(u8, action, "grid-sample");
+    const grid = sample or grid_bench or eql(u8, action, "grid");
     if (!grid and !audit and !bench and !run and !eql(u8, action, "source")) return error.ExpectedAction;
     const wanted = args.next() orelse return error.ExpectedModel;
     const both = eql(u8, wanted, "both");
@@ -97,7 +133,7 @@ pub fn main(init: std.process.Init) !void {
         buf[data.len] = 0;
         break :blk buf[0..data.len :0];
     } else null;
-    if (grid) return gridAction(io, gpa, text.?, wanted, &args, grid_bench);
+    if (grid) return gridAction(io, gpa, text.?, wanted, &args, grid_bench, sample);
     const rounds = if (bench or audit) 1 else try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
     if (rounds == 0) return error.InvalidCountdown;
     const root = if (bench or run) "" else args.next() orelse return error.ExpectedOutput;

@@ -124,6 +124,38 @@ local function grid(root)
     }
     assert(text(cmd) == "bits=400921fb5194ff42 corrections=46")
     run({ "cmp", oracle, image })
+    local samples = require("aot.cost.compile_samples")
+    local case = require("aot.cost.leibniz").cases[3]
+    local sample = root .. "/sample.bin"
+    local line = text({
+        compiler,
+        "grid-sample",
+        cmd[3],
+        cmd[4],
+        cmd[5],
+        cmd[6],
+        sample,
+    })
+    local row = samples.parse(line, case, digest(sample))
+    assert(row.bytes == 1152 and row.corrections == 46 and row.peak > 0 and row.allocs > 0)
+    assert(not pcall(samples.parse, line, case, "wrong"))
+    assert(not pcall(samples.parse, line .. " 1", case, case.image))
+    assert(not pcall(samples.parse, "grid1 0 1 2 3 4 5 1 1 1 1 1", case, case.image))
+    assert(
+        not pcall(samples.parse, "grid1 " .. case.bits .. " 1 2 3 4 5 1 1 1 1 1", case, case.image)
+    )
+    local median, low, high = samples.stats(
+        {
+            { x = 6 },
+            { x = 2 },
+        },
+        "x",
+        {
+            { x = 2 },
+            { x = 4 },
+        }
+    )
+    assert(median == 1.75 and low == 0.5 and high == 3)
     run(cmd, true)
     cmd[7] = root .. "/reject.bin"
     cmd[6] = "50000001"

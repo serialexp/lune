@@ -157,7 +157,13 @@ pub fn derive(gpa: std.mem.Allocator, source: [:0]const u8, name: []const u8) !g
 }
 
 pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, name: []const u8, limit: u32, budget: u32) !native.Kernel {
-    return native.build(gpa, try derive(gpa, source, name), limit, budget);
+    return compileObserved(gpa, source, name, limit, budget, {});
+}
+
+pub fn compileObserved(gpa: std.mem.Allocator, source: [:0]const u8, name: []const u8, limit: u32, budget: u32, observer: anytype) !native.Kernel {
+    const fold = try derive(gpa, source, name);
+    if (@TypeOf(observer) != void) observer.mark(.derive);
+    return native.buildObserved(gpa, fold, limit, budget, observer);
 }
 
 const t = std.testing;
