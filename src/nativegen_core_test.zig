@@ -862,3 +862,83 @@ test "nativegen: homeless, pin_only, and snapshot-only slots keep explicit Loc.n
     var ct = compileInto(gpa, &arena, &t, 0, null, null) orelse return error.NativeBailedUnexpectedly;
     defer ct.deinit();
 }
+
+test "nativegen: one-shot lane_in_body still emits prologue NOT_GRID check" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var code = [_]bytecode.Instr{.{ .op = .ret }};
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 3 };
+    // One-shot (`FUNC_HEAD_PC`), `!inline_effects` trace with a default
+    // `guard_table` (`aux = 0` -> `s.not_grid = true`) and a later `guard_lane`
+    // (`s.lane = .i64`, `s.lane_in_body = true`). A body guard (`guard_true` #6)
+    // precedes `guard_lane` #7: when entered with a grid table and `r1 = 99`,
+    // the prologue MUST reject the grid table (`.prologue_fail`) before the
+    // body runs and reaches `guard_true` #6 (`.normal`).
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: t (table)
+        .{ .op = .slot_load, .aux = 1 }, // 1: x (int)
+        .{ .op = .guard_table, .a = 0, .aux = 0 }, // 2: not_grid = true
+        .{ .op = .guard_int, .a = 1 }, // 3
+        .{ .op = .konst, .aux = 0 }, // 4: 10
+        .{ .op = .lt, .a = 1, .b = 4 }, // 5: x < 10
+        .{ .op = .guard_true, .a = 5 }, // 6: body guard before guard_lane
+        .{ .op = .guard_lane, .a = 0, .aux = @intFromEnum(arr.Lane.i64) }, // 7: lane_in_body
+        .{ .op = .konst, .aux = 1 }, // 8: 1
+        .{ .op = .aref, .a = 0, .b = 8, .aux = @intFromEnum(arr.Lane.i64) }, // 9
+        .{ .op = .guard_bounds, .a = 9 }, // 10
+        .{ .op = .guard_present, .a = 9 }, // 11
+        .{ .op = .aload, .a = 9, .aux = @intFromEnum(arr.Lane.i64), .ty = .int }, // 12
+        .{ .op = .phi, .b = 12, .aux = 2 }, // 13
+        .{ .op = .terminal, .a = 0, .aux = 0 }, // 14
+    };
+    var consts_arr = [_]Value{ Value.int(10), Value.int(1) };
+    var t = Trace{
+        .anchor = .{ .proto = &proto, .pc = trace.FUNC_HEAD_PC, .proto_id = proto.id },
+        .instrs = &instrs,
+        .consts = &consts_arr,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+    };
+
+    // Confirm analyze places the table slot into the Bug 8 regime
+    // (`s.not_grid and !s.no_grid and s.lane >= 0 and s.lane != GRID_LANE and s.lane_in_body`).
+    const kinds = try gpa.alloc(@import("nativegen_artifact.zig").Kind, instrs.len);
+    defer gpa.free(kinds);
+    const slot_of = try gpa.alloc(i32, instrs.len);
+    defer gpa.free(slot_of);
+    try testing.expect(nativegen.proveKinds(gpa, &t, kinds, slot_of));
+    var al = nativegen.analyze(gpa, &t, kinds, slot_of) orelse return error.AnalyzeBailed;
+    defer al.deinit(gpa);
+    const s0 = al.slots[@intCast(al.slot_id_of_ref[0])];
+    try testing.expect(s0.not_grid);
+    try testing.expect(!s0.no_grid);
+    try testing.expectEqual(@as(i32, @intFromEnum(arr.Lane.i64)), s0.lane);
+    try testing.expect(s0.lane_in_body);
+
+    var arena = McodeArena.init(gpa);
+    defer arena.deinit();
+    var ct = compileInto(gpa, &arena, &t, 0, null, null) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+
+    const tbl = try table.Table.create(gpa);
+    defer tbl.destroy(gpa);
+    tbl.array = try arr.ArrayPart.initGrid(gpa, 2, 4, .f64);
+
+    var regs = [_]Value{ Value.heap(&tbl.header), Value.int(99), Value.nil() };
+    const res = try util.runNative(ct, &regs);
+    // Without `or s.lane_in_body` in nativegen.zig's prologue NOT_GRID gate,
+    // execution skips the grid check and fails at body `guard_true` #6 with `.normal`.
+    try testing.expectEqual(@TypeOf(res.exit_reason).prologue_fail, res.exit_reason);
+
+    // Control: a non-grid table passes the prologue NOT_GRID check and exits
+    // at body `guard_true` #6 (`.normal`), proving the prologue check specifically
+    // rejected the `.grid` lane.
+    const plain = try table.Table.create(gpa);
+    defer plain.destroy(gpa);
+    try plain.set(gpa, Value.int(1), Value.int(42));
+    var plain_regs = [_]Value{ Value.heap(&plain.header), Value.int(99), Value.nil() };
+    const plain_res = try util.runNative(ct, &plain_regs);
+    try testing.expectEqual(@TypeOf(plain_res.exit_reason).normal, plain_res.exit_reason);
+    try testing.expectEqual(@as(u32, 6), plain_res.exit_instr);
+}
