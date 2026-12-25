@@ -1063,7 +1063,56 @@ class Closures(Program):
                 self.add(f"for k = 1, {reps} do local v = run({arg}, {laps}, {flip}, false) total = (total + v) % 1000003 end")
             if m == "foreign" and self.chance(.4):
                 self.add("co1() rco1()")
-        self.add("print(total, c1(0), f1(0), same_rc())")
+        # Rotate and reassign same-proto callbacks in loop-carried slots:
+        # covers `.callee_upvalue` (read-only closed/nested), `.upvalue_slot_alias`
+        # (open-here vs outer-activation alias), and `.upvalue_cell` (mutable closed).
+        rot_kind = self.r.choice(["ro_swap", "ro_nested", "ro_return", "slot_alias", "mutable_cell", "all"])
+        rot_n = self.r.choice([120, 180, 250])
+        self.add("local rot_sum = 0")
+        if rot_kind in ("ro_swap", "all"):
+            self.add("local function mk_add(k) return function(x) return x + k end end")
+            self.add("local rf_a, rf_b, rf_inv = mk_add(1), mk_add(100), mk_add(7)")
+            self.add("local r3 = mk_add(13)")
+            with self.block(f"for i = 1, {rot_n} do"):
+                self.add("rot_sum = (rot_sum + rf_a(i) + rf_inv(1)) % 1000003")
+                if self.chance(.5):
+                    self.add("rf_a, rf_b = rf_b, rf_a")
+                else:
+                    self.add("rf_a, rf_b, r3 = rf_b, r3, rf_a")
+        if rot_kind in ("ro_nested", "all"):
+            self.add("local function mk_nest(k) local function inn(x) return x + k end return function(x) return inn(x) end end")
+            self.add("local nf_a, nf_b = mk_nest(2), mk_nest(50)")
+            with self.block(f"for i = 1, {rot_n} do"):
+                self.add("rot_sum = (rot_sum + nf_a(i)) % 1000003")
+                self.add("nf_a, nf_b = nf_b, nf_a")
+        if rot_kind in ("ro_return", "all"):
+            self.add("local function mk_step(k) local nxt; local function fn(x) return x + k, nxt end return fn, function(p) nxt = p end end")
+            self.add("local sf_a, set_a = mk_step(3)")
+            self.add("local sf_b, set_b = mk_step(40)")
+            self.add("set_a(sf_b) set_b(sf_a)")
+            with self.block(f"for i = 1, {rot_n} do"):
+                self.add("local dv; dv, sf_a = sf_a(i)")
+                self.add("rot_sum = (rot_sum + dv) % 1000003")
+        if rot_kind in ("slot_alias", "all"):
+            with self.block("local function rot_alias(other)"):
+                self.add("local a = 10")
+                self.add("local function rd() return a end")
+                self.add("if other == nil then return rot_alias(rd) end")
+                self.add("local fa, fb = rd, other")
+                self.add("local acc = 0")
+                with self.block(f"for i = 1, {rot_n} do"):
+                    self.add("acc = (acc + fa()) % 1000003")
+                    self.add("a = i")
+                    self.add("fa, fb = fb, fa")
+                self.add("return acc")
+            self.add("rot_sum = (rot_sum + rot_alias(nil)) % 1000003")
+        if rot_kind in ("mutable_cell", "all"):
+            self.add("local mc_a, mc_b = mk_closed(0), mk_closed(5)")
+            with self.block(f"for i = 1, {rot_n} do"):
+                self.add("rot_sum = (rot_sum + mc_a(1)) % 1000003")
+                self.add("mc_a, mc_b = mc_b, mc_a")
+            self.add("rot_sum = (rot_sum + mc_a(0) * 17 + mc_b(0) * 31) % 1000003")
+        self.add("print(total, c1(0), f1(0), same_rc(), rot_sum)")
 
 
 class Long(Program):

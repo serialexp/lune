@@ -141,6 +141,12 @@ class CheckTest(unittest.TestCase):
         self.assertIn("strings", fuzz_jit.SHAPES)
         self.assertNotEqual(fuzz_jit.generate("strings", 0), fuzz_jit.generate("strings", 1))
 
+    def test_closures_shape_rotates_callbacks(self):
+        texts = [fuzz_jit.generate("closures", seed) for seed in range(40)]
+        self.assertTrue(any("rf_a, rf_b = rf_b, rf_a" in t for t in texts))
+        self.assertTrue(any("rot_alias(nil)" in t for t in texts))
+        self.assertTrue(any("mc_a, mc_b = mc_b, mc_a" in t for t in texts))
+
     def test_long_shape_exhausts_default_budgets(self):
         self.assertTrue(os.path.exists(MAHINA), f"no mahina at {MAHINA}: zig build first")
         flags = [*fuzz_jit.R.TIERS["jit"], "--dump-aborts", "--jit-stats"]

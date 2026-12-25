@@ -1808,3 +1808,40 @@ test "doc 89 F2: secondary glue seed and instruction slots below glue_unused_shi
         try std.testing.expectEqual(@as(u16, 25), s.entry_slots.items[1]);
     }
 }
+
+test "loopSeedsClean rejects carried callee seeds on .loop traces" {
+    // Carried slot 0 (written by phi from slot 1); slot 2 invariant; slot 3 identity phi.
+    const instrs = [_]ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0 }, // 0
+        .{ .op = .slot_load, .aux = 1 }, // 1
+        .{ .op = .slot_load, .aux = 2 }, // 2
+        .{ .op = .slot_load, .aux = 3 }, // 3
+        .{ .op = .phi, .b = 1, .aux = 0 }, // 4: slot 0 carried
+        .{ .op = .phi, .b = 3, .aux = 3 }, // 5: slot 3 identity writeback
+        .{ .op = .loop },
+    };
+    // Direct carried callee seeds: all three kinds must be rejected.
+    try std.testing.expect(!finalizer.loopSeedsClean(&instrs, &.{
+        .{ .kind = .callee_upvalue, .source = 0, .slot = 10, .callee_slot = 0 },
+    }));
+    try std.testing.expect(!finalizer.loopSeedsClean(&instrs, &.{
+        .{ .kind = .upvalue_slot_alias, .source = 0, .slot = 2, .callee_slot = 0 },
+    }));
+    try std.testing.expect(!finalizer.loopSeedsClean(&instrs, &.{
+        .{ .kind = .upvalue_cell, .source = 0, .slot = 10, .callee_slot = 0 },
+    }));
+    // Transitive carried callee chain (carried 0 -> synthetic 10 -> consumer).
+    try std.testing.expect(!finalizer.loopSeedsClean(&instrs, &.{
+        .{ .kind = .callee_upvalue, .source = 0, .slot = 10, .callee_slot = 0 },
+        .{ .kind = .callee_upvalue, .source = 0, .slot = 11, .callee_slot = 10 },
+    }));
+    // Invariant callee slot 2, identity-written slot 3, anchor upvalue_cell, and
+    // hash_cell on a carried table slot are all accepted.
+    try std.testing.expect(finalizer.loopSeedsClean(&instrs, &.{
+        .{ .kind = .callee_upvalue, .source = 0, .slot = 10, .callee_slot = 2 },
+        .{ .kind = .callee_upvalue, .source = 0, .slot = 11, .callee_slot = 3 },
+        .{ .kind = .upvalue_slot_alias, .source = 0, .slot = 0, .callee_slot = 2 },
+        .{ .kind = .upvalue_cell, .source = 0, .slot = 12, .callee_slot = code.UPVALUE_CELL_ANCHOR },
+        .{ .kind = .hash_cell, .source = 0, .slot = 13, .table_reg = 0 },
+    }));
+}

@@ -162,6 +162,16 @@ pub const AbortReason = enum {
     /// `route_global_reads`, so scalar global reads load from the globals
     /// table per iteration from the start, and the store then records.
     global_mutable,
+    /// A `.loop` close found a per-entry seed (`.callee_upvalue`,
+    /// `.upvalue_slot_alias`, or non-anchor `.upvalue_cell`) whose `callee_slot`
+    /// is transitively loop-carried (written after the call by a back-edge φ).
+    /// Memoizes the carried callee slot(s) for this anchor
+    /// (`TraceState.carried_callee_memo`) and retries without penalty so
+    /// read-only and slot-alias upvalues of those callees route through
+    /// per-iteration `uvload` / `guard_uvslot` (and mutable closed cells refuse
+    /// cleanly via `.cross_frame`), while invariant callees at the same anchor
+    /// keep their entry seeds.
+    carried_callee,
     /// Doc 44 D12b: a `.cont` (continuation-anchor) recording met a loop
     /// back-edge — at the tier-0 back-edge funnel (`onBackEdge`), or at the
     /// recorder's own link sites (`recForPrepLink` running-loop path,
@@ -930,6 +940,44 @@ pub const RecordingSession = struct {
     /// More is no error: the rest are the least-hit ones, and a link they
     /// alone would fit falls back to unrolling, as with no root.
     pub const max_inner_roots = 8;
+
+    /// Per-anchor set of register slots whose inlined callee closures are
+    /// loop-carried (written after the call by a back-edge φ). Slots 0..63 are
+    /// tracked individually so invariant callees at the same anchor keep fast
+    /// entry seeds; any slot >= 64 sets `overflow` and routes all depth->0
+    /// `slot_load` callees at that anchor.
+    pub const CarriedCalleeSet = struct {
+        low: u64 = 0,
+        overflow: bool = false,
+
+        pub fn isEmpty(self: CarriedCalleeSet) bool {
+            return self.low == 0 and !self.overflow;
+        }
+
+        pub fn contains(self: CarriedCalleeSet, slot: u16) bool {
+            if (self.overflow) return true;
+            if (slot >= 64) return false;
+            return (self.low & (@as(u64, 1) << @intCast(slot))) != 0;
+        }
+
+        pub fn add(self: *CarriedCalleeSet, slot: u16) void {
+            if (slot < 64) {
+                self.low |= @as(u64, 1) << @intCast(slot);
+            } else {
+                self.overflow = true;
+            }
+        }
+
+        pub fn merge(self: *CarriedCalleeSet, other: CarriedCalleeSet) void {
+            self.low |= other.low;
+            self.overflow = self.overflow or other.overflow;
+        }
+
+        pub fn hasNewBitsOver(self: CarriedCalleeSet, prev: CarriedCalleeSet) bool {
+            return (self.low & ~prev.low) != 0 or (self.overflow and !prev.overflow);
+        }
+    };
+
     pub const AbortNotice = struct {
         reason: AbortReason,
         anchor: AnchorKey,
@@ -944,6 +992,8 @@ pub const RecordingSession = struct {
         /// (`trace_link.maybeArmExitSide`): the exit a continuation names
         /// as its source.
         exit_src: ?ExitKey = null,
+        /// Carried callee slot(s) discovered at loop close when `reason == .carried_callee`.
+        carried_callees: CarriedCalleeSet = .{},
     };
 
     /// The notice for aborting the recording in flight with `reason`. Reads
@@ -960,6 +1010,7 @@ pub const RecordingSession = struct {
             .force_ordinary = self.force_ordinary,
             .glue_waiting_target = self.glue_untraced_for,
             .exit_src = if (self.kind == .continuation) self.side_src else null,
+            .carried_callees = if (reason == .carried_callee) self.pending_carried_callees else .{},
         };
     }
     pub const PeelNotice = union(enum) { enter: struct { anchor_pc: u32, marker: usize }, close: struct { anchor_pc: u32, begin: usize, end: usize } };
@@ -1346,6 +1397,11 @@ pub const RecordingSession = struct {
     /// (they cannot be stored — v1 is scalar-only — and the callee-loading
     /// machinery depends on their `slot_load` shape).
     route_upvalue_reads: bool = false,
+    /// Carried callee slots memoized for this anchor (`TraceState.carried_callee_memo`).
+    /// Seeded at arm time; `recCalleeUpval` and `upvalAccessPathSlot` treat
+    /// these slots as computed callees so upvalues read per iteration.
+    carried_callee_slots: CarriedCalleeSet = .{},
+    pending_carried_callees: CarriedCalleeSet = .{},
     /// Doc 81 §7: the names (interned strings) whose global value this
     /// recording baked into a per-entry snapshot. A later `set_global` to one
     /// aborts `.global_mutable`. A store to any other name leaves every
@@ -1604,7 +1660,71 @@ pub const RecordingSession = struct {
                 },
             }
         }
+        // Post-body carried-callee seed check (once the loop body is complete):
+        // a per-entry seed keyed on `callee_slot` assumes the closure in that
+        // slot is invariant across iterations, which is false once a back-edge
+        // φ overwrites it (or a transitive parent callee slot).
+        if (self.link_target == null) {
+            const carried_callees = self.findCarriedCalleeSeeds();
+            if (!carried_callees.isEmpty()) {
+                if (carried_callees.hasNewBitsOver(self.carried_callee_slots)) {
+                    self.pending_carried_callees = carried_callees;
+                    self.abort(.carried_callee);
+                } else {
+                    self.abort(.cross_frame);
+                }
+                return false;
+            }
+        }
         return true;
+    }
+
+    /// Inspect the completed `.loop` body and return the set of carried anchor
+    /// callee slots that any `.callee_upvalue`, `.upvalue_slot_alias`, or
+    /// non-anchor `.upvalue_cell` seed transitively depends on. Zero heap
+    /// allocation.
+    fn findCarriedCalleeSeeds(self: *const RecordingSession) CarriedCalleeSet {
+        if (self.input_seeds.items.len == 0) return .{};
+        const finalizer = @import("trace_finalize.zig");
+        var live_buf: [finalizer.PHI_LIVE_WORDS]u64 = undefined;
+        const live = finalizer.phiLiveRow(self, &live_buf);
+        const instrs = self.instrs.items;
+
+        var hit: CarriedCalleeSet = .{};
+        var tainted_syn: [MAX_TRACE_INPUTS]u16 = undefined;
+        var tainted_root: [MAX_TRACE_INPUTS]u16 = undefined;
+        var tainted_len: usize = 0;
+
+        for (self.input_seeds.items) |seed| {
+            const dep_slot: ?u16 = switch (seed.kind) {
+                .callee_upvalue, .upvalue_slot_alias => seed.callee_slot,
+                .upvalue_cell => if (seed.callee_slot != UPVALUE_CELL_ANCHOR) seed.callee_slot else null,
+                else => null,
+            };
+            const dep = dep_slot orelse continue;
+            const root_slot: ?u16 = blk: {
+                if (dep < self.root_num_registers) {
+                    const reg = self.reg_map[dep];
+                    if (reg.state != .def) break :blk null;
+                    if (!finalizer.phiWritebackKept(self, dep, live)) break :blk null;
+                    const wb = instrs[reg.ref];
+                    if (wb.op == .slot_load and wb.aux == @as(i32, dep)) break :blk null;
+                    break :blk dep;
+                }
+                for (tainted_syn[0..tainted_len], 0..) |syn, k| {
+                    if (syn == dep) break :blk tainted_root[k];
+                }
+                break :blk null;
+            };
+            const rslot = root_slot orelse continue;
+            hit.add(rslot);
+            if (seed.kind == .callee_upvalue and tainted_len < MAX_TRACE_INPUTS) {
+                tainted_syn[tainted_len] = seed.slot;
+                tainted_root[tainted_len] = rslot;
+                tainted_len += 1;
+            }
+        }
+        return hit;
     }
 
     /// Doc 89 §6.8: the guards a loop close emits (the carried loads' types,
@@ -2852,7 +2972,7 @@ pub const RecordingSession = struct {
         return switch (ins.op) {
             .aload => ins.aux == @intFromEnum(arr.Lane.boolean) or
                 (ins.aux == @intFromEnum(arr.Lane.value) and ins.ty == .boolean),
-            .hload, .uload, .kvload => ins.ty == .boolean,
+            .hload, .uload, .uvload, .kvload => ins.ty == .boolean,
             else => false,
         };
     }
@@ -10964,6 +11084,7 @@ pub const RecordingSession = struct {
         const callee_ir = self.instrs.items[callee_ref];
         if (callee_ir.op != .slot_load) return self.recComputedCalleeUpval(dest, source, callee_ref, resolved);
         const callee_slot: u16 = @intCast(callee_ir.aux);
+        if (self.carried_callee_slots.contains(callee_slot)) return self.recComputedCalleeUpval(dest, source, callee_ref, resolved);
 
         // Dedup: (callee_upvalue << 32) | (callee_slot << 16) | source.
         // Two different inlined callees might both read upvalue index 0, so the
@@ -11149,7 +11270,9 @@ pub const RecordingSession = struct {
         const callee_ref = self.frames[self.inline_depth - 1].callee orelse return null;
         const callee_ir = self.instrs.items[callee_ref];
         if (callee_ir.op != .slot_load) return null;
-        return @intCast(callee_ir.aux);
+        const slot: u16 = @intCast(callee_ir.aux);
+        if (self.carried_callee_slots.contains(slot)) return null;
+        return slot;
     }
 
     /// Get-or-create the alias class for an observed closed cell, seen through
@@ -11817,6 +11940,8 @@ pub const RecordingSession = struct {
         self.string_mt_ref = null;
         self.route_global_reads = false; // doc 81 §7: arm() seeds the anchor memo after reset
         self.route_upvalue_reads = false; // doc 43 P5: arm() seeds the anchor memo after reset
+        self.carried_callee_slots = .{};
+        self.pending_carried_callees = .{};
         self.precise = false; // doc 45 D2: arm() seeds the anchor memo after reset
         self.force_ordinary = false; // A1' (task 27): arm() sets it from the pending's policy
         self.host_snap = 0;

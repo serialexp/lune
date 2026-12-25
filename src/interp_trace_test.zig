@@ -13403,3 +13403,137 @@ test "JIT: string.encode in loop-carried string slot does not confuse Table as S
         \\print(tot)
     , "3000\n");
 }
+
+test "JIT: loop-carried callee closures read upvalues per iteration (callee_upvalue, upvalue_slot_alias, upvalue_cell)" {
+    // 1. Carried callee with read-only closed upvalue (.callee_upvalue):
+    // must match tier 0 on both tiers AND stay traced via uvload.
+    const carried_ro_src =
+        \\local function make_adder(k)
+        \\  return function(x) return x + k end
+        \\end
+        \\local f, g = make_adder(1), make_adder(100)
+        \\local s = 0
+        \\for i = 1, 100 do
+        \\  s = s + f(i)
+        \\  f, g = g, f
+        \\end
+        \\print(s)
+    ;
+    try util.expectProgram(carried_ro_src, "10100\n");
+    {
+        const gpa = testing.allocator;
+        const parser = @import("parser.zig");
+        const diag = @import("diag.zig");
+        var diags = diag.Diagnostics.init(gpa);
+        defer diags.deinit();
+        var tree = try parser.parse(gpa, carried_ro_src, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try compiler.compile(gpa, vm.heap, carried_ro_src, tree.root, &diags);
+        defer chunk.deinit();
+        try testing.expect(!diags.hasErrors());
+        _ = try vm.run(chunk.proto);
+        try testing.expectEqualStrings("10100\n", sink.buffered());
+        try testing.expect(vm.trace.carried_callee_memo.count() >= 1);
+        var saw_uvload = false;
+        for (vm.trace.registry.cache.items) |t| {
+            for (t.code.instrs) |ins| {
+                if (ins.op == .uvload) saw_uvload = true;
+            }
+        }
+        try testing.expect(saw_uvload);
+    }
+
+    // 2. Carried callee with open upvalue aliasing anchor vs outer activation (.upvalue_slot_alias).
+    try util.expectProgram(
+        \\local function run(other)
+        \\  local a = 10
+        \\  local function read() return a end
+        \\  if other == nil then return run(read) end
+        \\  local f, g = read, other
+        \\  local s = 0
+        \\  for i = 1, 100 do
+        \\    s = s + f()
+        \\    a = i
+        \\    f, g = g, f
+        \\  end
+        \\  return s
+        \\end
+        \\print(run(nil))
+    , "2960\n");
+
+    // 2b. Two carried closures BOTH aliasing the same anchor slot stay traced via guard_uvslot.
+    const both_alias_src =
+        \\local a = 1
+        \\local function r1() return a + 1 end
+        \\local function r2() return a + 1 end
+        \\local f, g = r1, r2
+        \\local s = 0
+        \\for i = 1, 120 do
+        \\  a = i
+        \\  s = s + f()
+        \\  f, g = g, f
+        \\end
+        \\print(s)
+    ;
+    try util.expectProgram(both_alias_src, "7380\n");
+
+    // 3. Carried callee mutating a closed upvalue cell (.upvalue_cell).
+    try util.expectProgram(
+        \\local function make_ctr()
+        \\  local c = 0
+        \\  return function() c = c + 1; return c end
+        \\end
+        \\local f, g = make_ctr(), make_ctr()
+        \\for i = 1, 250 do
+        \\  f()
+        \\  f, g = g, f
+        \\end
+        \\print(f(), g())
+    , "126\t126\n");
+
+    // 4. Transitive nested closure chain (carried f -> upvalue inner -> upvalue k).
+    try util.expectProgram(
+        \\local function make_nested(k)
+        \\  local function inner(x) return x + k end
+        \\  return function(x) return inner(x) end
+        \\end
+        \\local f, g = make_nested(3), make_nested(50)
+        \\local s = 0
+        \\for i = 1, 120 do
+        \\  s = s + f(i)
+        \\  f, g = g, f
+        \\end
+        \\print(s)
+    , "10440\n");
+
+    // 5. Callback reassigned via inlined return, plus an invariant sibling callee
+    // in the same loop (invariant keeps its entry seed; carried routes via uvload).
+    try util.expectProgram(
+        \\local function make_inv(k) return function() return k end end
+        \\local function make_step(k)
+        \\  local nxt
+        \\  local function fn(x) return x + k, nxt end
+        \\  return fn, function(p) nxt = p end
+        \\end
+        \\local inv = make_inv(5)
+        \\local fa, set_a = make_step(1)
+        \\local fb, set_b = make_step(20)
+        \\set_a(fb)
+        \\set_b(fa)
+        \\local s = 0
+        \\for i = 1, 120 do
+        \\  local v
+        \\  v, fa = fa(i)
+        \\  s = s + v + inv()
+        \\end
+        \\print(s)
+    , "9120\n");
+}

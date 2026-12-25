@@ -555,6 +555,7 @@ pub const DbgTerminalKey = struct {
 /// backoff is a later increment — see the lifecycle doc). `recordInstr` and the
 /// state machine fill these in (Increment B).
 pub const AbortReason = trace_recorder_mod.AbortReason;
+pub const CarriedCalleeSet = trace_recorder_mod.RecordingSession.CarriedCalleeSet;
 
 /// One aggregated abort, accumulated in `TraceState.abort_log` when
 /// `config.record_aborts`. Rows are deduped by `(anchor.pc, reason, op)` so a
@@ -1646,6 +1647,10 @@ pub const TraceState = struct {
     /// `route_global_reads`. Grows monotonically, bounded by the number of
     /// distinct global-storing loops.
     global_mutable_memo: AnchorMap(void) = .empty,
+    /// Per-anchor set of loop-carried callee slots discovered at `.loop` close
+    /// (`AbortReason.carried_callee`). Seeded on retry so those callees read
+    /// upvalues per iteration via `uvload` / `guard_uvslot`.
+    carried_callee_memo: AnchorMap(CarriedCalleeSet) = .empty,
     /// Doc 47 increment A: anchors where a recording aborted inside a link
     /// peel (`AbortReason.link_peel`). The retry records with
     /// `no_link_peel` and closes the plain `.link` at the inner loop's
@@ -3073,6 +3078,7 @@ pub const TraceState = struct {
         self.unroll_fail.deinit(self.gpa);
         self.upvalue_mutable_memo.deinit(self.gpa);
         self.global_mutable_memo.deinit(self.gpa);
+        self.carried_callee_memo.deinit(self.gpa);
         self.link_peel_memo.deinit(self.gpa);
         self.precise_anchor_memo.deinit(self.gpa);
         self.penalty.deinit(self.gpa);
@@ -4320,6 +4326,7 @@ pub const TraceState = struct {
         self.rec.start(self.gpa, key, num_registers, self.config.debug_log) catch return false;
         self.rec.route_upvalue_reads = self.upvalue_mutable_memo.contains(key);
         self.rec.route_global_reads = self.global_mutable_memo.contains(key);
+        self.rec.carried_callee_slots = self.carried_callee_memo.get(key) orelse .{};
         self.rec.no_link_peel = self.link_peel_memo.contains(key);
         return true;
     }
@@ -5255,6 +5262,22 @@ pub const TraceState = struct {
         // was snapshotted.
         if (reason == .global_mutable) {
             self.global_mutable_memo.put(self.gpa, notice.anchor, {}) catch {};
+        }
+        if (reason == .carried_callee) {
+            if (self.carried_callee_memo.getOrPut(self.gpa, notice.anchor)) |gop| {
+                const prev = if (gop.found_existing) gop.value_ptr.* else CarriedCalleeSet{};
+                if (notice.carried_callees.hasNewBitsOver(prev)) {
+                    var next = prev;
+                    next.merge(notice.carried_callees);
+                    gop.value_ptr.* = next;
+                    if (notice.exit_src) |src| self.oweExitSideRetry(src);
+                    self.rearmUnpenalized(notice.anchor);
+                    self.dbg("carried-callee retry: anchor pc={d} mask=0x{x} overflow={}", .{
+                        notice.anchor.pc, next.low, next.overflow,
+                    });
+                    return;
+                }
+            } else |_| {}
         }
         // Doc 45 D2: `.needs_precise` is a non-penalizing cancellation, not a
         // strike — the shape isn't untraceable, it just needs the anchor

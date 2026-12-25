@@ -140,6 +140,34 @@ pub fn phiWritebackKept(rec: anytype, slot: u16, live: ?[]const u64) bool {
     return (row[slot / 64] >> @intCast(slot % 64)) & 1 != 0;
 }
 
+fn isCarriedPhiSlot(instrs: []const ir.IrInstr, slot: u16) bool {
+    for (instrs) |ins| {
+        if (ins.op != .phi or ins.aux < 0) continue;
+        if (@as(u16, @intCast(ins.aux)) != slot) continue;
+        const b = instrs[ins.b];
+        if (b.op == .slot_load and b.aux == ins.aux) continue;
+        return true;
+    }
+    return false;
+}
+
+/// Fail-closed finalization invariant for `.loop` traces: no `.callee_upvalue`,
+/// `.upvalue_slot_alias`, or non-anchor `.upvalue_cell` seed may depend
+/// (directly or transitively through another `.callee_upvalue` seed) on a
+/// loop-carried `phi` slot. Zero heap allocation.
+pub fn loopSeedsClean(instrs: []const ir.IrInstr, inputs: []const InputSeed) bool {
+    for (inputs) |seed| {
+        const dep_slot: ?u16 = switch (seed.kind) {
+            .callee_upvalue, .upvalue_slot_alias => seed.callee_slot,
+            .upvalue_cell => if (seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR) seed.callee_slot else null,
+            else => null,
+        };
+        const dep = dep_slot orelse continue;
+        if (isCarriedPhiSlot(instrs, dep)) return false;
+    }
+    return true;
+}
+
 inline fn seedIsWriter(seed: InputSeed) bool {
     return seed.kind != .upvalue_slot_alias and !(seed.kind == .upvalue_cell and seed.verify);
 }
@@ -525,6 +553,9 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     else
         try gpa.dupe(InputSeed, rec.input_seeds.items);
     errdefer if (inputs_owned.len != 0) gpa.free(inputs_owned);
+    if (fields.instrs.len > 0 and fields.instrs[fields.instrs.len - 1].op == .loop and !loopSeedsClean(fields.instrs, inputs_owned)) {
+        return error.InvalidSnapshotMetadata;
+    }
 
     // Doc 48: commit the recorder's lane pins against the COMMITTED index
     // space. tropt compaction is an index-lifetime transition (codex
