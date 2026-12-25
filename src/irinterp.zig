@@ -1274,7 +1274,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // calls, so every tier joins through `Heap.internJoin`.
                 .sfmt_arg => {
                     if (ctx.heap) |heap| {
-                        if (ins.b < gc.fmt_max) {
+                        if (ins.b < gc.stage_max) {
                             heap.fmt_args[ins.b] = values[ins.a];
                             continue;
                         }
@@ -1763,7 +1763,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .tnew => {
                     if (ctx.heap) |heap| {
                         var out_tbl: *table.Table = undefined;
-                        switch (table_runtime.tnew(heap, &out_tbl, @bitCast(ins.aux))) {
+                        switch (table_runtime.tnew(heap, &out_tbl)) {
                             .ok => {
                                 values[i] = Value.heap(&out_tbl.header);
                                 if (record) rec.value(i, values[i]);
@@ -1785,6 +1785,25 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                             const kv = values[ins.b];
                             const vv = values[@intCast(ins.aux)];
                             switch (table_runtime.tset(heap, tv.asHeap(), @intFromEnum(kv.tag), kv.payload.bits, @intFromEnum(vv.tag), vv.payload.bits)) {
+                                .ok => {
+                                    values[i] = Value.nil();
+                                    if (record) rec.value(i, Value.nil());
+                                    continue;
+                                },
+                                else => |status| {
+                                    runtime_error = @intFromEnum(status);
+                                },
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tset_run => {
+                    if (ctx.heap) |heap| {
+                        const tv = values[ins.a];
+                        if (tv.isHeap() and tv.heapType() == .table and ins.b >= 1 and ins.b <= gc.stage_max and ins.aux >= 1) {
+                            switch (table_runtime.tsetRun(heap, tv.asHeap(), @as(i64, ins.aux), ins.b)) {
                                 .ok => {
                                     values[i] = Value.nil();
                                     if (record) rec.value(i, Value.nil());

@@ -533,21 +533,7 @@ pub const ArrayPart = extern struct {
         self.asize = end;
     }
 
-    /// Pre-allocate a fresh part (`cap == 0`) with an observed constructor's
-    /// target `lane`, `cap`, and `frozen` flag (`tnew` hint from `recSetList`),
-    /// leaving `asize = 0` so subsequent `tset` writes fill `1..n` with one
-    /// allocation and zero `convertInto` churn. OOM-atomic.
-    pub fn preallocateHint(self: *ArrayPart, gpa: std.mem.Allocator, lane: Lane, cap: usize, frozen: bool) std.mem.Allocator.Error!void {
-        std.debug.assert(self.cap == 0 and self.asize == 0 and self.lane == .value and !self.frozen);
-        std.debug.assert(lane != .grid);
-        if (cap == 0) return;
-        const storage = try allocStorage(gpa, lane, cap);
-        self.lane = lane;
-        self.frozen = frozen;
-        self.cap = cap;
-        self.data = storage.data;
-        self.present = storage.present;
-    }
+
 
     /// A fresh part (`cap == 0`) as a byte array: keys `1 .. bytes.len` hold
     /// `bytes` in the `u8` lane. The end state of `storeRun(1, …)` with the

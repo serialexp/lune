@@ -1008,6 +1008,10 @@ pub const IrOp = enum(u8) {
     /// PC: a side trace at a full stack would only exit again), like
     /// `guard_gc`. Produces no value. Wire ordinal 144.
     guard_room,
+    /// Positional constructor run store (`set_list`, doc 72): `a` = table,
+    /// `b` = count `1..gc.stage_max` (staged in `heap.fmt_args[0..b]`),
+    /// `aux` = 1-based start key `k0 >= 1`. Calls `table_runtime.tsetRun`. Wire ordinal 145.
+    tset_run,
 };
 
 /// `guard_room`'s `aux` (doc 89 §6.12): the frames pushed past the trace's
@@ -1455,7 +1459,7 @@ pub fn opSpec(op: IrOp) OpSpec {
 
         // Stores, effects, staging ops, markers, terminators (produce no value)
         .astore, .astore_append, .hstore, .gstore, .sgm_setpos, .ustore => .{ .result = .none },
-        .tset, .call_host, .sfmt_arg, .tfreeze, .tinsert, .tmove, .tsort, .tsetmt => .{ .result = .none },
+        .tset, .tset_run, .call_host, .sfmt_arg, .tfreeze, .tinsert, .tmove, .tsort, .tsetmt => .{ .result = .none },
         .loop, .preheader, .link, .terminal => .{ .result = .none },
     };
 }
@@ -1483,7 +1487,7 @@ pub fn isStrAllocOp(op: IrOp) bool {
 /// Allocating producers (`tostr_*`, `snew`, …) only intern and are not here.
 pub fn isStateEffectOp(op: IrOp) bool {
     return switch (op) {
-        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
+        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
         .call_host => true,
         else => false,
     };
@@ -1515,7 +1519,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .sdecode, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
-        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
+        .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
         else => false,
     };
@@ -1635,6 +1639,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         // ssub's third operand rides aux as a ref (codex #4); scp shares the
         // encoding (doc 26 D3), as do doc 30's sfindp/smatch.
         .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .tset_run => try w.print("%{d}  n={d}  k0={d}", .{ ins.a, ins.b, ins.aux }),
         .tremove => try w.print("%{d}  %{d}  spec=0x{x}", .{ ins.a, ins.b, @as(u32, @bitCast(ins.aux)) }),
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),

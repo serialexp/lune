@@ -492,7 +492,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
     // lane, readonly bit, or hash seed survives a mutation.
     var has_table_mut = false;
     for (t.instrs) |ins| {
-        if (ins.op == .tset or ins.op == .tfreeze or ins.op == .tinsert or ins.op == .tremove or ins.op == .tmove or ins.op == .tsort or ins.op == .tsetmt) {
+        if (ins.op == .tset or ins.op == .tset_run or ins.op == .tfreeze or ins.op == .tinsert or ins.op == .tremove or ins.op == .tmove or ins.op == .tsort or ins.op == .tsetmt) {
             has_table_mut = true;
             break;
         }
@@ -987,9 +987,9 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 is_string[i] = true;
             },
             .sfmt_arg => {
-                if (ins.a >= i or ins.b >= gc.fmt_max) return false;
+                if (ins.a >= i or ins.b >= gc.stage_max) return false;
                 switch (kinds[ins.a]) {
-                    .int, .float, .bool, .nil, .heap, .ptr => {},
+                    .int, .float, .bool, .nil, .heap, .ptr, .func, .native => {},
                     else => return false,
                 }
                 kinds[i] = .none;
@@ -1191,6 +1191,13 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 }
                 // General table stores may widen any table's array lane; force
                 // any subsequent array access to re-establish its lane guard.
+                @memset(root_bind, .{});
+                kinds[i] = .none;
+            },
+            .tset_run => {
+                if (!t.inline_effects) return false;
+                if (ins.a >= i or ins.b == 0 or ins.b > gc.stage_max or ins.aux < 1) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 @memset(root_bind, .{});
                 kinds[i] = .none;
             },
@@ -2053,7 +2060,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // doc 26: scp reads string (a) + start index (b) — its END index ref
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
-        .sfmt_arg => .{ .a = true, .b = false },
+        .sfmt_arg, .tset_run => .{ .a = true, .b = false },
         .ssub, .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset, .tinsert, .tremove, .tmove, .tsetmt => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower, .sencode, .sdecode => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern

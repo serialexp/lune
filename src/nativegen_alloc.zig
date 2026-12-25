@@ -3135,6 +3135,7 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // Doc 45 D6: tnew exits on a non-.ok Status (OOM → `.raise`).
         .tnew,
         .tset,
+        .tset_run,
         .tclone,
         .tinsert,
         .tremove,
@@ -3353,6 +3354,8 @@ pub const BodyCallout = enum {
     tnew,
     /// `table_runtime.tset` (doc 45 D3/D5): precise-only general table store.
     tset,
+    /// `table_runtime.tsetRun` (doc 72): precise-only positional constructor store.
+    tset_run,
     /// `table_runtime.tclone`: precise-only shallow table clone.
     tclone,
     /// `table_runtime.tinsertAppend` / `tinsertAt`: precise-only array insert.
@@ -3394,7 +3397,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .sfindp, .smatch, .sgmatch, .scap_str, .str2num, .sgm_setpos => false,
         // Doc 45 D6: tnew allocates (≤1 link, guard_gc-budgeted) but never
         // collects — see the enum row.
-        .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort, .tlen => false,
+        .tnew, .tset, .tset_run, .tclone, .tinsert, .tremove, .tmove, .tsort, .tlen => false,
         .host_call => true,
     };
 }
@@ -3467,6 +3470,7 @@ pub fn bodyCalloutOf(
         // Doc 45 D6: precise-only table allocation callout.
         .tnew => .tnew,
         .tset => .tset,
+        .tset_run => .tset_run,
         .tclone => .tclone,
         .tinsert => .tinsert,
         .tremove => .tremove,

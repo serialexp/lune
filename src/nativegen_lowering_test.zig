@@ -3710,7 +3710,7 @@ test "opSpec exhaustive over IrOp and verified against stralloc/table_runtime re
         // Verify table_runtime fresh-table producers return `.table`.
         if (op == .tnew) {
             var out_t: *table.Table = undefined;
-            try testing.expectEqual(table_rt.Status.ok, table_rt.tnew(&heap, &out_t, 0));
+            try testing.expectEqual(table_rt.Status.ok, table_rt.tnew(&heap, &out_t));
             try testing.expectEqual(object.ObjectType.table, out_t.header.type);
             try testing.expectEqual(trace.ResultType.table, spec.result);
         } else if (op == .tclone) {

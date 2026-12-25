@@ -169,7 +169,7 @@ fn detectDeadCarries(
             },
             // Doc 30 one-ref ops: sgmatch (aux = konst id imm), the scratch
             // projections (b = slot imm), str2num, guard_sid (aux = konst id).
-            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg, .kvload => {
+            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg, .tset_run, .kvload => {
                 uses[ins.a] += 1;
             },
             // Doc 30 sgm_setpos: state + new-pos.
@@ -332,7 +332,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             // sfindp/smatch ditto.
             .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
             // Doc 30 one-ref ops (aux/b are immediates, never refs).
-            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg, .kvload => ins.a == idx,
+            .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg, .tset_run, .kvload => ins.a == idx,
             .sgm_setpos => ins.a == idx or ins.b == idx,
             .aref, .astore, .astore_append, .href, .hstore,
             .garow, .gcell, .gstore, .guard_gcol => ins.a == idx or ins.b == idx,

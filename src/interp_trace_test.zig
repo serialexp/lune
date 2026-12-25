@@ -8560,7 +8560,7 @@ fn expectNoGuardAfterOwnEffect(vm: *Vm, mode: TraceMode) !void {
             }
             switch (ins.op) {
                 .tnew, .tclone => effect_seen = true,
-                .tset => {
+                .tset, .tset_run => {
                     effect_seen = true;
                     stores += 1;
                 },
@@ -11855,10 +11855,8 @@ const P3OwnEffect = struct {
         \\end
         \\print(n)
     ;
-    /// `set_list`'s `tset`s follow one another in one bytecode. The
-    /// constructor's `tnew` pre-sizes the array, so they never allocate and
-    /// every failure lands on the `tnew` (TODO.md: tier 0 would raise at
-    /// `set_list`); the recording still holds them after an own effect.
+    /// `set_list` lowers to one `tset_run` calling `Table.storeRun`, so
+    /// array allocation OOMs at `set_list`, matching tier 0.
     const set_list_source: [:0]const u8 =
         \\local n = 0
         \\for i = 1, 120 do
@@ -11880,8 +11878,35 @@ const P3OwnEffect = struct {
         // program under a failing allocator parks at that pc with an OOM.
         try testing.expectEqual(@as(usize, 1), pack.npcs);
         try testing.expect(try tier0Parks(pack_source, pack.pcs[0]));
-        const set_list = try P1Precise.sweepOom(set_list_source, .tset, tier, false, 30);
+        const set_list = try P1Precise.sweepOom(set_list_source, .tset_run, tier, false, 30);
         try testing.expect(set_list.through_precise >= 20);
+        // Both `new_table` (`tnew`) and `set_list` (`tset_run`) allocate on
+        // `heap.gpa`, parking at their own bytecodes (on tier 0, `set_list`
+        // grows through `vm.gpa` so `heap.gpa` injection only sees `new_table`).
+        try testing.expectEqual(@as(usize, 2), set_list.npcs);
+        const parser = @import("parser.zig");
+        const diag = @import("diag.zig");
+        var diags = diag.Diagnostics.init(testing.allocator);
+        defer diags.deinit();
+        var tree = try parser.parse(testing.allocator, set_list_source, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(testing.allocator);
+        defer vm.deinit();
+        var chunk = try compiler.compile(testing.allocator, vm.heap, set_list_source, tree.root, &diags);
+        defer chunk.deinit();
+        var saw_new_table = false;
+        var saw_set_list = false;
+        for (set_list.pcs[0..set_list.npcs]) |pc| {
+            switch (chunk.proto.code[pc].op) {
+                .new_table => {
+                    saw_new_table = true;
+                    try testing.expect(try tier0Parks(set_list_source, pc));
+                },
+                .set_list => saw_set_list = true,
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expect(saw_new_table and saw_set_list);
     }
 
     /// Whether a tier-0 run of `source` with a one-shot allocation failure
@@ -11917,11 +11942,18 @@ test "doc 89 §6.17 P3: a raising tset after an effect of its own bytecode raise
     try P3OwnEffect.checkRaises(.native);
 }
 
-test "doc 89 §6.17 P3: set_list's tsets after its first are recorded, outside the own-effect rule" {
+test "doc 89 §6.17 P3: set_list records one tset_run matching tier-0 storeRun" {
     try util.expectProgramTuned(P3OwnEffect.set_list_source ++ "\n", "600\n", .{ .inspect = &struct {
         fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
             if (mode == .off) return;
-            try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
+            var saw_tset_run = false;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (!ct.code.inline_effects) continue;
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .tset_run) saw_tset_run = true;
+                }
+            }
+            if (!vm.heap.gc_stress) try testing.expect(saw_tset_run);
         }
     }.inspect });
 }
@@ -13537,3 +13569,107 @@ test "JIT: loop-carried callee closures read upvalues per iteration (callee_upva
         \\print(s)
     , "9120\n");
 }
+
+test "JIT: tset_run matches tier-0 array lanes, frozen bit, grid inflation, and keyframe bytes across all constructor shapes" {
+    const ktu = @import("keyframeser_testutil.zig");
+    const gpa = testing.allocator;
+
+    const cases = [_][:0]const u8{
+        // 1. Deopt between new_table and set_list (former TnewHint grid-inflation divergence):
+        //    on the failing iteration tier 0 finishes set_list on a fresh cap==0 table.
+        \\local flag = {}
+        \\for i = 1, 100 do flag[i] = 1 end
+        \\flag[80] = 1.5
+        \\local function make(n)
+        \\  local out = {}
+        \\  for i = 1, n do
+        \\    local a = flag[i]
+        \\    out[i] = { a, 2 }
+        \\  end
+        \\  return out
+        \\end
+        \\local m = make(100)
+        \\m[1][1] = 9
+        \\print(m[1][1], m[80][2], tostring({}))
+        ,
+        // 2. Varying integer widths inside one traced loop (u8, i8, i16, i32, i64):
+        //    each table's lane and frozen bit must depend only on its own runtime values.
+        \\local vals = { 1, 200, -5, 1000, 100000, 5000000000 }
+        \\res = {}
+        \\for i = 1, 180 do
+        \\  local v = vals[(i % 6) + 1]
+        \\  res[i] = { v, v + 1, v + 2 }
+        \\end
+        \\print(res[1][1], res[6][3], tostring({}))
+        ,
+        // 3. Mixed types, nil holes, float widening, closures/natives:
+        //    {1, "a"} starts narrow (frozen=true, lane=.value), {"a", 1} starts .value (frozen=false).
+        \\local function f1() return 1 end
+        \\local vals = { 1, "a", 1.5, f1, math.abs, nil }
+        \\res = {}
+        \\for i = 1, 150 do
+        \\  local a = vals[(i % 6) + 1]
+        \\  local b = vals[((i + 2) % 6) + 1]
+        \\  res[i] = { a, b, i }
+        \\end
+        \\print(#res, res[1][3], tostring({}))
+        ,
+        // 4. Full 64-element set_list batch (gc.stage_max == bytecode.set_list_batch):
+        \\res = {}
+        \\for i = 1, 80 do
+        \\  res[i] = {
+        \\    i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        \\    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        \\    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+        \\    49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+        \\  }
+        \\end
+        \\print(#res[80], res[80][1], res[80][64], tostring({}))
+        ,
+    };
+
+    const runOne = struct {
+        fn call(alloc: std.mem.Allocator, src: [:0]const u8, mode: TraceMode) !struct { out: []u8, snap: []u8, entries: u64 } {
+            const parser = @import("parser.zig");
+            const diag = @import("diag.zig");
+            const keyframeser = @import("keyframeser.zig");
+            var diags = diag.Diagnostics.init(alloc);
+            defer diags.deinit();
+            var tree = try parser.parse(alloc, src, &diags);
+            defer tree.deinit();
+            var vm = try Vm.init(alloc);
+            defer vm.deinit();
+            var buf: [4096]u8 = undefined;
+            var sink = io.Writer.fixed(&buf);
+            vm.out = &sink;
+            configTraceMode(&vm, mode);
+            vm.trace.config.hotloop = 8;
+            vm.trace.config.hotguard = 2;
+            var chunk = try compiler.compile(alloc, vm.heap, src, tree.root, &diags);
+            defer chunk.deinit();
+            try testing.expect(!diags.hasErrors());
+            _ = try vm.run(chunk.proto);
+            return .{
+                .out = try alloc.dupe(u8, sink.buffered()),
+                .snap = try keyframeser.encodeSnapshot(alloc, &vm),
+                .entries = vm.trace.entries,
+            };
+        }
+    }.call;
+
+    const modes = [_]TraceMode{ .record_execute, .record_execute_noopt, .record_execute_native };
+    for (cases) |src| {
+        const ref = try runOne(gpa, src, .off);
+        defer gpa.free(ref.out);
+        defer gpa.free(ref.snap);
+        for (modes) |mode| {
+            const got = try runOne(gpa, src, mode);
+            defer gpa.free(got.out);
+            defer gpa.free(got.snap);
+            try testing.expectEqualStrings(ref.out, got.out);
+            try testing.expect(got.entries > 0);
+            try ktu.expectSameStateAcrossTiers(ref.snap, got.snap);
+        }
+    }
+}
+

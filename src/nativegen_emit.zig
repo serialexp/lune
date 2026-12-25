@@ -3357,6 +3357,33 @@ pub fn emitTset(
     try jccNativeExit(a, exit_labels, i, .ne);
 }
 
+/// Positional constructor store `tset_run` via `table_runtime.tsetRun(heap, hdr, k0, n)`.
+/// Values `0..n-1` were staged in `heap.fmt_args` by preceding `sfmt_arg` ops.
+pub fn emitTsetRun(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    std.debug.assert(alloc.callout_save_count != 0);
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+    try a.movRegImm32(.rdx, @intCast(ins.aux));
+    try a.movRegImm32(.rcx, ins.b);
+    const runtime = @import("table_runtime.zig");
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tsetRun))));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try a.movzxRegReg8(.rcx, .rax);
+    try emitCalloutRestore(a, alloc);
+    try a.cmpRegImm32(.rcx, 0);
+    try jccNativeExit(a, exit_labels, i, .ne);
+}
+
 /// Common tri-state `MutStatus` tail after a callout:
 /// - `rax == 0x000` (.ok): falls through
 /// - `rax == 0x001` (.out_of_memory): exits with `rcx = 1` → `.raise`

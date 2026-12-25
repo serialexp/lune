@@ -1255,7 +1255,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             },
             .sfmt_arg => {
                 std.debug.assert(ins.a < i);
-                std.debug.assert(@as(usize, ins.b) < gc.fmt_max);
+                std.debug.assert(@as(usize, ins.b) < gc.stage_max);
             },
             // Doc 30 str2num: unary on a proven-string ref.
             .str2num_i, .str2num_f => std.debug.assert(ins.a < i),
@@ -1348,6 +1348,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             .tnew => std.debug.assert(precise),
             // Doc 45 D3 `tset`/`tinsert`/`tmove`: precise-only ternary table ops.
             .tset, .tinsert, .tmove => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
+            .tset_run => std.debug.assert(precise and ins.a < i and ins.b >= 1 and ins.b <= gc.stage_max and ins.aux >= 1),
             .tremove => std.debug.assert(precise and ins.a < i and ins.b < i),
             .tclone, .tfreeze, .tsort, .sencode => std.debug.assert(precise and ins.a < i),
             .tsetmt => std.debug.assert(precise and ins.a < i and ins.b < i),
@@ -1382,7 +1383,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tlen, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tlen, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };

@@ -103,6 +103,9 @@ pub inline fn stringUnits(len: usize) usize {
 pub const join_max = 32;
 /// Maximum format arguments (past the format string) staged by recorded `string.format`.
 pub const fmt_max = 32;
+/// Scratch capacity for staged callout arguments (`string.format` up to `fmt_max`
+/// and `tset_run` up to `bytecode.set_list_batch = 64`).
+pub const stage_max = 64;
 
 pub const MatchScratch = extern struct {
     /// `*const String` of the subject the last match op ran on (`scap_str`
@@ -276,7 +279,7 @@ pub const Heap = struct {
     /// Transient argument staging for recorded `string.format` (`sfmt_arg` →
     /// `sfmt`). Plain memory like `join_parts`/`match_scratch`: no roots, no
     /// serialization, valid only within the trace iteration that wrote them.
-    fmt_args: [fmt_max]Value = @splat(Value.nil()),
+    fmt_args: [stage_max]Value = @splat(Value.nil()),
     /// Mirror of `Vm.string_metatable` and `Vm.mm.tostring` so heap-only shims
     /// (`sformatFillScratch`) can guard against a user-installed
     /// `getmetatable("").__tostring` without importing `interp`. Not a root

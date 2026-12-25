@@ -203,7 +203,7 @@ fn compileImpl(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, arena: ?*
                 // Doc 45 D6: tnew calls `Heap.newTable` — heap mandatory. (Its
                 // body carries a guard_gc too, so this row is belt on top of
                 // that suspender.)
-                .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort => return null,
+                .tnew, .tset, .tset_run, .tclone, .tinsert, .tremove, .tmove, .tsort => return null,
                 // Doc 30: the match/scratch class bakes `heap.match_scratch`
                 // addresses (scap_int) or passes the heap to the shims
                 // (smatch/sgmatch/scap_str). sfindp, str2num_* and sgm_setpos
@@ -845,6 +845,7 @@ const emitTlenCallout = emit.emitTlenCallout;
 const emitGuardAbsent = emit.emitGuardAbsent;
 const emitTnext = emit.emitTnext;
 const emitTset = emit.emitTset;
+const emitTsetRun = emit.emitTsetRun;
 const emitTinsert = emit.emitTinsert;
 const emitTremove = emit.emitTremove;
 const emitTmove = emit.emitTmove;
@@ -1650,13 +1651,13 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                         try a.xorRegReg(.rax, .rax);
                         try a.movMemReg(.rcx, VALUE_PAYLOAD_OFF, .rax);
                     },
-                    .int, .bool, .heap, .ptr => |k| {
+                    .int, .bool, .heap, .ptr, .func, .native => |k| {
                         try placeToReg(a, .rax, placeOfRef(alloc, ins.a));
                         try a.movRegImm64(.rcx, @bitCast(@as(u64, slot_addr)));
                         const tag: u8 = switch (k) {
                             .int => TAG_INT,
                             .bool => TAG_BOOL,
-                            .heap, .ptr => TAG_HEAP,
+                            .heap, .ptr, .func, .native => TAG_HEAP,
                             else => unreachable,
                         };
                         try a.movByteMemImm(.rcx, VALUE_TAG_OFF, tag);
@@ -1799,7 +1800,6 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(h))));
                 try a.movRegReg(.rsi, .rsp);
                 try a.addRegImm32(.rsi, out_disp);
-                try a.movRegImm64(.rdx, @as(u32, @bitCast(ins.aux)));
                 try a.subRegImm32(.rsp, 8);
                 try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&table_runtime.tnew))));
                 try a.callReg(.rax);
@@ -1830,6 +1830,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 }
             },
             .tset => try emitTset(a, alloc, kinds, heap.?, ins, i, exit_labels),
+            .tset_run => try emitTsetRun(a, alloc, heap.?, ins, i, exit_labels),
             .tclone => {
                 const h = heap.?;
                 std.debug.assert(alloc.callout_save_count != 0);
@@ -3353,7 +3354,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     const rt = restore_tail orelse return error.Unsupported;
                     try rt.stamp(a, ei, committed_stubs);
                     committed_stubs += 1;
-                    if (pins.op == .tnew or pins.op == .tset or pins.op == .tclone or pins.op == .tinsert or pins.op == .tremove or pins.op == .tmove or pins.op == .tsort or pins.op == .call_host or isStrAllocOp(pins.op)) {
+                    if (pins.op == .tnew or pins.op == .tset or pins.op == .tset_run or pins.op == .tclone or pins.op == .tinsert or pins.op == .tremove or pins.op == .tmove or pins.op == .tsort or pins.op == .call_host or isStrAllocOp(pins.op)) {
                         try a.movMemReg32(.rdx, @offsetOf(NativeResult, "runtime_error"), .rcx);
                         try a.cmpDwordMemImm(.rdx, @offsetOf(NativeResult, "runtime_error"), 0);
                         try a.jcc(.ne, raise_tail.?);

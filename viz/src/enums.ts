@@ -164,6 +164,7 @@ export const IR_OP_NAMES = [
   "sdecode", // 142 string.decode(t) — validate byte array table and intern UTF-8 string
   "tlen", // 143 general #t / rawlen(t) via Table.length()
   "guard_room", // 144 frame-room guard before an inlined push — aux=RoomAux (frames, extent)
+  "tset_run", // 145 positional constructor run store (set_list) — a=table, b=count, aux=k0
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];

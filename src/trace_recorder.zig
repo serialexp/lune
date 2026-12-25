@@ -9506,41 +9506,20 @@ pub const RecordingSession = struct {
         const tab_op = self.instrs.items[@intCast(rtab)].op;
         if (!trace_ir.opSpec(tab_op).fresh_table) {
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE }), .container_type, .c, .neutral);
-        } else if (tab_op == .tnew and self.instrs.items[@intCast(rtab)].aux == 0 and instr.aux == 1 and n > 0 and n + 1 <= std.math.maxInt(u16)) {
-            // Pre-size fresh table constructors directly in the observed run's
-            // target lane (mirroring tier-0's `ArrayPart.storeRun`) so mixed or
-            // multi-element constructors (`{ item, left, right }`, `{ x, y, z }`)
-            // never allocate a throwaway narrow array and `convertInto` on element 2.
-            var all_non_nil = true;
-            var first_val: Value = Value.nil();
-            var ri: usize = 0;
-            while (ri < n) : (ri += 1) {
-                const v = regs.get(@intCast(@as(usize, instr.a) + ri));
-                if (v.isNil()) {
-                    all_non_nil = false;
-                    break;
-                }
-                if (ri == 0) first_val = v;
-            }
-            if (all_non_nil) {
-                const commit = arr.ArrayPart.laneForValue(first_val);
-                var lane = commit;
-                ri = 1;
-                while (ri < n) : (ri += 1) {
-                    const v = regs.get(@intCast(@as(usize, instr.a) + ri));
-                    if (!arr.ArrayPart.laneFits(lane, v)) lane = arr.ArrayPart.widenTarget(lane, v);
-                }
-                if (lane != .grid and (lane == .value or n >= 2)) {
-                    const hint = table_runtime.TnewHint.encode(lane, @intCast(n + 1), commit.isNarrow());
-                    self.instrs.items[@intCast(rtab)].aux = @bitCast(hint);
-                }
-            }
         }
-        const k0: i64 = instr.aux;
         const rvals = (try self.pinOperandRun(instr.a, n, regs)) orelse return self.abort(.bad_type);
-        for (rvals, 0..) |rval, vi| {
-            const rkey = try self.konst(Value.int(k0 + @as(i64, @intCast(vi))));
-            _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
+        comptime std.debug.assert(gc.stage_max >= bytecode.set_list_batch and gc.stage_max >= gc.fmt_max);
+        if (n > 0 and n <= gc.stage_max and instr.aux >= 1) {
+            for (rvals, 0..) |rval, vi| {
+                _ = try self.emit(.{ .op = .sfmt_arg, .a = rval, .b = @intCast(vi) });
+            }
+            _ = try self.emit(.{ .op = .tset_run, .a = rtab, .b = @intCast(n), .aux = instr.aux });
+        } else {
+            const k0: i64 = instr.aux;
+            for (rvals, 0..) |rval, vi| {
+                const rkey = try self.konst(Value.int(k0 + @as(i64, @intCast(vi))));
+                _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
+            }
         }
     }
 

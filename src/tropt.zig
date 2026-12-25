@@ -220,7 +220,7 @@ fn kindOf(op: IrOp) OpKind {
         // contract (ordered effect roots, no CSE/DCE/hoist/sink) is "the
         // optimizer must not touch me". Doc 63's host-call ops are
         // precise-only for the same reason.
-        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => unreachable,
+        .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => unreachable,
         .guard_native, .call_host, .guard_host_epoch, .host_result => unreachable,
         // Doc 24 D4: allocating interned-string producers. `.alloc` is a
         // side-effecting VALUE-PRODUCING root class: allocation events are
