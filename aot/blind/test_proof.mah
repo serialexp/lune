@@ -37,6 +37,11 @@ local function exercise()
     )
     assert(not pcall(revision.prompt, spec, "claude", root))
     assert(not pcall(revision.prompt, spec, "grok", root))
+    local function timeout()
+        return { timed_out = true }
+    end
+    assert(not pcall(invite, spec, "grok", root, 1, timeout, version))
+    assert(revision.prompt(spec, "grok", root):find("timed out", 1, true))
     local source = F.read(spec.packet .. "/control/entry.zig")
     local path = dir .. "/entry.zig"
     F.write(path, source)

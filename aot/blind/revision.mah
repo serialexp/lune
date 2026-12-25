@@ -15,7 +15,8 @@ local function firstRound(spec, provider, root, allowFailure)
             and meta.round == 1
             and R.encode(meta.packet_sha256) == R.encode(spec.hashes)
             and (meta.status == "unscored; review isolation and source"
-                or allowFailure and meta.status == "invalid or failed response"),
+                or allowFailure
+                    and (meta.status == "invalid or failed response" or meta.status == "timeout")),
         "wrong or incomplete first round"
     )
     return dir, meta.status
@@ -128,6 +129,9 @@ end
 function M.prompt(spec, provider, root)
     if spec.zig then
         local _, status = firstRound(spec, provider, root, true)
+        if status == "timeout" then
+            return "\nRound 2. Your first request timed out. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
+        end
         if status == "invalid or failed response" then
             return "\nRound 2. Your first response failed response validation. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
         end
