@@ -46,6 +46,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bench"))
@@ -3613,6 +3614,114 @@ class Mutate(Program):
         self.add("print(acc, err_cnt, oid, l1, i1, p1, c1, l2, i2, p2, c2, tostring({}))")
 
 
+class Regions(Program):
+    """Short branchy nested loops and callees with multi-phase regime shifts.
+
+    Designed to make trace regions, exit-side chains, glue bursts, and silent
+    sets form, promote, get demoted by phase changes or disuse, and re-form.
+    """
+
+    def build(self):
+        self.add("local t = { 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8 }")
+        self.add("local p = {} for i = 1, 32 do p[i] = (i % 3 == 0) end")
+        self.add("local h = { a = 1, b = 2, c = 3, m = 0 }")
+        self.add("local x, c, f = 0, 0, 0.0")
+        outer_n = self.r.choice([600, 900, 1200, 1800, 2500])
+        inner_n = self.r.choice([2, 3, 4, 5, 8])
+        phase1 = self.r.choice([outer_n // 4, outer_n // 3, 200, 350])
+        phase2 = self.r.choice([outer_n // 2, (outer_n * 2) // 3, min(outer_n - 50, phase1 + 250)])
+        p_mod1 = self.r.choice([2, 3, 4, 5, 7])
+        p_mod2 = self.r.choice([3, 5, 7, 11])
+        use_repeat = self.chance(.65)
+        use_while = self.chance(.45)
+        use_flip_bool = self.chance(.75)
+        use_second_helper = self.chance(.5)
+        use_pcall = self.chance(.25)
+        use_type_shift = self.chance(.35)
+        use_mt_call = self.chance(.25)
+
+        if use_second_helper:
+            with self.block("local function h2(r, y)"):
+                self.add(f"local s = y")
+                with self.block(f"for k = 1, {self.r.choice([2, 3, 4])} do"):
+                    self.add(f"if (r + k) % {p_mod2} == 0 then break end")
+                    self.add("s = (s + t[(k % 12) + 1]) % 2003")
+                    if self.chance(.5):
+                        self.add("h.a = (h.a + k) % 997")
+                self.add("return s")
+
+        if use_mt_call:
+            self.add("local mt_o = setmetatable({ v = 1 }, { __call = function(o, k) o.v = (o.v + k) % 997; return o.v end })")
+
+        with self.block("local function g(r, x0)"):
+            self.add("local lx = x0")
+            with self.block(f"for i = 1, {inner_n} do"):
+                if use_repeat:
+                    rep_lim = self.r.choice([2, 3, 4])
+                    with self.block("do"):
+                        self.add("local w = 0")
+                        with self.block("repeat", f"until w >= {rep_lim}"):
+                            self.add("w = w + 1")
+                            self.add(f"if (i * r) % {p_mod1} == 1 then break end")
+                            self.add("lx = (lx * 3 + i) % 1009")
+                    if self.chance(.6):
+                        with self.block("do"):
+                            self.add("local w = 0")
+                            with self.block("repeat", f"until w >= {rep_lim}"):
+                                self.add("w = w + 1")
+                                self.add(f"if r % {p_mod2} < {self.r.choice([2, 3])} then break end")
+                                self.add("lx = lx + t[(i % 12) + 1]")
+                if use_while:
+                    w_lim = self.r.choice([2, 3, 4])
+                    self.add("local ww = 0")
+                    with self.block(f"while ww < {w_lim} do"):
+                        self.add("ww = ww + 1")
+                        self.add(f"if (r + ww) % {p_mod1} == 0 then break end")
+                        self.add("lx = (lx + t[((i + ww) % 12) + 1]) % 2003")
+                if not use_repeat and not use_while:
+                    self.add(f"if (i + r) % {p_mod1} == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 1 end")
+                    self.add("if i % 2 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 2 end")
+                if use_flip_bool:
+                    self.add("p[i] = not p[i]")
+                    if self.chance(.4):
+                        self.add("if p[i] then lx = lx + 1 else lx = lx + 2 end")
+                if use_second_helper and self.chance(.5):
+                    self.add("lx = h2(r + i, lx)")
+                if use_mt_call and self.chance(.5):
+                    self.add("lx = (lx + mt_o(i)) % 2003")
+            self.add("return lx")
+
+        if use_pcall:
+            with self.block("local function g_wrap(r, x0)"):
+                self.add(f"if r == {phase1} or r == {phase2} then error('phase') end")
+                self.add("return g(r, x0)")
+
+        with self.block(f"for r = 1, {outer_n} do"):
+            arg_mod = self.r.choice([1, 2, 3, 4, 5])
+            arg_expr = f"(r % {arg_mod} == 0 and x or 1)"
+            if use_pcall:
+                self.add(f"local ok, v = pcall(g_wrap, r, {arg_expr})")
+                self.add("if ok then x = (x + v) % 2003 else c = c + 1 end")
+            else:
+                self.add(f"local v = g(r, {arg_expr})")
+                # Multi-phase regime shifts: warm up -> phase1 shift -> phase2 shift (demote & re-promote!)
+                self.add(f"if r > {phase1} and r <= {phase2} then")
+                self.add(f"  if r % {p_mod1} == 0 then x = (x + v) % 2003 else c = (c + v) % 2003 end")
+                self.add(f"elseif r > {phase2} then")
+                self.add("  x = (x + v) % 2003")
+                if use_type_shift:
+                    self.add("  f = f + (v % 7) * 0.25")
+                self.add("else")
+                self.add(f"  if r % {p_mod2} == 0 then x = (x + v) % 2003 end")
+                self.add("end")
+            if use_second_helper:
+                self.add(f"if r % {p_mod2} == 1 then c = (c + h2(r, c)) % 2003 end")
+            if self.chance(.3):
+                self.add(f"if r == {phase1} then h.m = 1 elseif r == {phase2} then h.m = 2 end")
+        self.add("local ps = 0 for i = 1, 32 do if p[i] then ps = ps + i end end")
+        self.add("print(x, c, f, h.a, h.m, ps, tostring({}))")
+
+
 SHAPES = {
     "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
     "frames": lambda rng: General(rng, "peeeoooo"),
@@ -3624,12 +3733,55 @@ SHAPES = {
     "strings": Strings,
     "aliases": Aliases,
     "mutate": Mutate,
+    "regions": Regions,
 }
 
 
 def generate(shape, seed):
     """The program for (shape, seed). The same pair always gives the same text."""
     return SHAPES[shape](random.Random(f"{shape}/{seed}")).source()
+
+
+OPTIONAL_TRACE_FLAGS = (
+    "--trace-hotloop",
+    "--trace-barren-budget",
+    "--trace-promote-after",
+    "--trace-freeze-windows",
+    "--trace-resident-disuse",
+    "--trace-hotexit",
+)
+
+_SUPPORTED_FLAGS_CACHE = {}
+
+
+def probe_supported_flags(binary):
+    """Probe which optional region-churn trace CLI flags `binary` accepts."""
+    key = os.path.abspath(binary)
+    cached = _SUPPORTED_FLAGS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    found = set()
+    for flag in OPTIONAL_TRACE_FLAGS:
+        try:
+            p = subprocess.run([binary, flag, "2", "-e", ""], capture_output=True, timeout=5)
+            if p.returncode == 0:
+                found.add(flag)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    res = frozenset(found)
+    _SUPPORTED_FLAGS_CACHE[key] = res
+    return res
+
+
+def shared_supported_flags(binaries):
+    """Intersection of optional CLI flags accepted by every binary in `binaries`."""
+    if not binaries:
+        return frozenset()
+    acc = None
+    for b in binaries:
+        s = probe_supported_flags(b)
+        acc = s if acc is None else (acc & s)
+    return acc or frozenset()
 
 
 def variants(shape, seed):
@@ -3651,6 +3803,102 @@ def variants(shape, seed):
                        "--trace-max-length", str(rng.choice([40, 80, 160, 320])),
                        "--trace-max-slots", str(rng.choice([16, 32, 64, 256]))],
     }
+
+
+def random_configs(shape, seed, count=4, supported=frozenset()):
+    """Draw `count` deterministic random JIT/trace flag combinations per seed.
+
+    Biased toward low hot/promote/silent/barren/disuse thresholds and flag
+    combinations that make regions form, get demoted, and re-form frequently.
+    """
+    rng = random.Random(f"{shape}/{seed}/configs")
+    out = {}
+    for idx in range(count):
+        profile = rng.choices(
+            ["region_churn", "tight_limits", "flag_ablation"],
+            weights=[50, 25, 25],
+            k=1,
+        )[0]
+        use_native = True if profile == "flag_ablation" else (rng.random() < 0.85)
+        flags = list(R.TIERS["jit"] if use_native else R.TIERS["trace"])
+
+        if profile == "region_churn":
+            flags += ["--trace-hotguard", str(rng.choice([1, 1, 2, 2, 3, 4, 6, 10]))]
+            flags += ["--trace-silent-budget", str(rng.choice([0, 1, 1, 2, 2, 3, 4, 6, 8, 16, 64]))]
+            if "--trace-hotloop" in supported and rng.random() < 0.85:
+                flags += ["--trace-hotloop", str(rng.choice([2, 4, 6, 8, 12, 20, 56]))]
+            if "--trace-barren-budget" in supported and rng.random() < 0.85:
+                flags += ["--trace-barren-budget", str(rng.choice([1, 1, 2, 2, 3, 4, 8, 16, 64]))]
+            if "--trace-promote-after" in supported and rng.random() < 0.85:
+                flags += ["--trace-promote-after", str(rng.choice([1, 1, 2, 2, 3, 4]))]
+            if "--trace-freeze-windows" in supported and rng.random() < 0.8:
+                flags += ["--trace-freeze-windows", str(rng.choice([1, 1, 2]))]
+            if "--trace-resident-disuse" in supported and rng.random() < 0.8:
+                flags += ["--trace-resident-disuse", str(rng.choice([1, 2, 4, 8, 16, 64]))]
+            if "--trace-hotexit" in supported and rng.random() < 0.8:
+                flags += ["--trace-hotexit", str(rng.choice([1, 2, 3, 5, 10]))]
+            if rng.random() < 0.6:
+                flags += ["--trace-max-records", str(rng.choice([2, 3, 4, 6, 8, 12, 24]))]
+            if rng.random() < 0.5:
+                flags += ["--trace-max-slots", str(rng.choice([12, 16, 24, 32, 64, 128]))]
+            if rng.random() < 0.45:
+                flags += ["--trace-max-depth", str(rng.choice([1, 2, 3]))]
+            if rng.random() < 0.45:
+                flags += ["--trace-max-length", str(rng.choice([40, 60, 80, 120, 240]))]
+        elif profile == "tight_limits":
+            flags += ["--trace-hotguard", str(rng.choice([1, 2, 3, 5, 10]))]
+            flags += ["--trace-silent-budget", str(rng.choice([1, 2, 4, 8, 32]))]
+            flags += ["--trace-max-records", str(rng.choice([1, 2, 3, 4, 6, 8, 12]))]
+            flags += ["--trace-max-slots", str(rng.choice([8, 12, 16, 24, 32, 64]))]
+            flags += ["--trace-max-depth", str(rng.choice([1, 2, 3]))]
+            flags += ["--trace-max-length", str(rng.choice([30, 40, 60, 80, 120]))]
+            if "--trace-hotloop" in supported and rng.random() < 0.7:
+                flags += ["--trace-hotloop", str(rng.choice([3, 6, 12, 24]))]
+            if "--trace-barren-budget" in supported and rng.random() < 0.7:
+                flags += ["--trace-barren-budget", str(rng.choice([1, 2, 4, 8]))]
+            if "--trace-promote-after" in supported and rng.random() < 0.7:
+                flags += ["--trace-promote-after", str(rng.choice([1, 2, 4]))]
+            if "--trace-resident-disuse" in supported and rng.random() < 0.6:
+                flags += ["--trace-resident-disuse", str(rng.choice([1, 3, 8, 32]))]
+            if "--trace-hotexit" in supported and rng.random() < 0.6:
+                flags += ["--trace-hotexit", str(rng.choice([1, 2, 4, 10]))]
+        else:
+            # flag_ablation: always toggle at least one --jit-no-* / --trace-no-opt switch
+            flags += ["--trace-hotguard", str(rng.choice([1, 1, 2, 3, 8, 50]))]
+            flags += ["--trace-silent-budget", str(rng.choice([0, 1, 2, 4, 16, 4096]))]
+            if "--trace-hotloop" in supported and rng.random() < 0.7:
+                flags += ["--trace-hotloop", str(rng.choice([2, 4, 8, 16, 56]))]
+            if "--trace-barren-budget" in supported and rng.random() < 0.7:
+                flags += ["--trace-barren-budget", str(rng.choice([1, 2, 4, 16, 64]))]
+            if "--trace-promote-after" in supported and rng.random() < 0.6:
+                flags += ["--trace-promote-after", str(rng.choice([1, 2]))]
+            if rng.random() < 0.55:
+                flags += ["--trace-max-records", str(rng.choice([2, 4, 6, 12]))]
+            if rng.random() < 0.55:
+                flags += ["--trace-max-slots", str(rng.choice([16, 24, 64]))]
+
+        if use_native:
+            ablate = []
+            if rng.random() < (0.45 if profile == "flag_ablation" else 0.30):
+                ablate.append("--jit-no-committed-exits")
+            if rng.random() < (0.45 if profile == "flag_ablation" else 0.30):
+                ablate.append("--jit-no-exit-side-native")
+            if rng.random() < (0.35 if profile == "flag_ablation" else 0.20):
+                ablate.append("--jit-no-loop-lane")
+            if rng.random() < 0.15:
+                ablate.append("--trace-no-opt")
+            if profile == "flag_ablation" and not ablate:
+                ablate.append(rng.choice([
+                    "--jit-no-committed-exits",
+                    "--jit-no-exit-side-native",
+                    "--jit-no-loop-lane",
+                ]))
+            flags += ablate
+        elif rng.random() < 0.25:
+            flags.append("--trace-no-opt")
+
+        out[f"cfg-{idx}"] = flags
+    return out
 
 
 def limit_flags_from_args(args):
@@ -3695,47 +3943,80 @@ def read_keyframe_digest(kf_path):
     return hashlib.sha256(normalize_keyframe(raw)).hexdigest()
 
 
-def run_program(mahina, flags, path, timeout):
-    """(exit code, stdout, stderr); the exit code is "timeout" if it hung."""
+def run_program_timed(mahina, flags, path, timeout):
+    """((exit code, stdout, stderr), elapsed_sec); exit code is 'timeout' if expired."""
+    t0 = time.monotonic()
     try:
         p = subprocess.run([mahina, *flags, path], capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return "timeout", b"", b""
-    return p.returncode, p.stdout, p.stderr
+        return ("timeout", b"", b""), time.monotonic() - t0
+    return (p.returncode, p.stdout, p.stderr), time.monotonic() - t0
+
+
+def run_program(mahina, flags, path, timeout):
+    """(exit code, stdout, stderr); the exit code is "timeout" if it hung."""
+    res, _ = run_program_timed(mahina, flags, path, timeout)
+    return res
 
 
 def run_with_keyframe(mahina, flags, path, timeout, kf_path):
     """Run one mode, optionally capturing and hashing its final keyframe."""
     run_flags = [*flags, "--emit-keyframe", kf_path] if kf_path else flags
-    res = run_program(mahina, run_flags, path, timeout)
+    res, elapsed = run_program_timed(mahina, run_flags, path, timeout)
     digest = read_keyframe_digest(kf_path) if res[0] == 0 else None
     if res[0] != 0 and kf_path and os.path.exists(kf_path):
         try:
             os.remove(kf_path)
         except OSError:
             pass
-    return res, digest
+    return res, digest, elapsed
 
 
-def check(shape, seed, binaries, out, with_variants, timeout, limit_flags=(), check_keyframes=True):
-    """Run one program everywhere. Returns (path, tier 0's result, differences)."""
-    path = os.path.join(out, f"{shape}-{seed}.lua")
-    with open(path, "w") as fh:
-        fh.write(generate(shape, seed))
-    modes = dict(R.TIERS)
+def compute_hang_timeout(t0_elapsed, timeout, hang_timeout=6.0, hang_mult=25.0):
+    """Sensible per-mode hang limit once tier 0 has already finished in `t0_elapsed`."""
+    if hang_timeout is None:
+        return timeout
+    return min(timeout, max(hang_timeout, t0_elapsed * hang_mult))
+
+
+def check_detailed(shape, seed, binaries, out, with_variants, timeout, limit_flags=(),
+                   check_keyframes=True, num_configs=0, supported_flags=frozenset(),
+                   hang_timeout=6.0, hang_mult=25.0, include_base_tiers=True, source_file=None):
+    """Run one program everywhere.
+
+    Returns `(path, want, t0_elapsed, details)` where each entry of `details` is
+    `(binary, mode, run_flags, got)`. When tier 0 finishes cleanly and a traced
+    mode exceeds `compute_hang_timeout`, `got[0]` is `"hang"` (distinct from
+    tier-0 `"timeout"` for slow programs).
+    """
+    if source_file is not None:
+        path = source_file
+    else:
+        path = os.path.join(out, f"{shape}-{seed}.lua")
+        with open(path, "w") as fh:
+            fh.write(generate(shape, seed))
+    modes = dict(R.TIERS) if include_base_tiers else {"t0": R.TIERS["t0"]}
     if with_variants:
         modes.update(variants(shape, seed))
+    if num_configs > 0:
+        modes.update(random_configs(shape, seed, count=num_configs, supported=supported_flags))
     kf_base = os.path.join(out, f".{shape}-{seed}") if check_keyframes else None
-    want, want_kf = run_with_keyframe(
+    want, want_kf, t0_elapsed = run_with_keyframe(
         binaries[0], modes["t0"], path, timeout, f"{kf_base}-0-t0.kf" if kf_base else None)
-    differences = []
+    mode_timeout = timeout if want[0] == "timeout" else compute_hang_timeout(
+        t0_elapsed, timeout, hang_timeout=hang_timeout, hang_mult=hang_mult)
+    details = []
     for n, binary in enumerate(binaries):
         for mode, flags in modes.items():
             if n == 0 and mode == "t0":
                 continue
             run_flags = flags if mode == "t0" else [*flags, *limit_flags]
             kf_path = f"{kf_base}-{n}-{mode}.kf" if kf_base else None
-            got, got_kf = run_with_keyframe(binary, run_flags, path, timeout, kf_path)
+            t_lim = timeout if mode == "t0" else mode_timeout
+            got, got_kf, elapsed = run_with_keyframe(binary, run_flags, path, t_lim, kf_path)
+            if got[0] == "timeout" and want[0] != "timeout":
+                got = ("hang", b"",
+                       f"hung: exceeded {t_lim:.1f}s (t0 finished in {t0_elapsed:.2f}s)".encode())
             # A program that raises must raise the same error everywhere. The
             # stderr of one that succeeds may carry diagnostics.
             same = got == want if want[0] != 0 else got[:2] == want[:2]
@@ -3743,10 +4024,21 @@ def check(shape, seed, binaries, out, with_variants, timeout, limit_flags=(), ch
                 same = False
                 got = (got[0], got[1], f"keyframe differs: t0={want_kf} got={got_kf}".encode())
             if not same:
-                differences.append((binary, mode, got))
+                details.append((binary, mode, run_flags, got))
     # A program tier 0 can't finish in time has nothing to compare against.
-    if not differences and want[0] != "timeout":
+    if source_file is None and not details and want[0] != "timeout":
         os.remove(path)
+    return path, want, t0_elapsed, details
+
+
+def check(shape, seed, binaries, out, with_variants, timeout, limit_flags=(), check_keyframes=True,
+          num_configs=0, supported_flags=frozenset(), hang_timeout=6.0, hang_mult=25.0):
+    """Run one program everywhere. Returns (path, tier 0's result, differences)."""
+    path, want, _, details = check_detailed(
+        shape, seed, binaries, out, with_variants, timeout, limit_flags=limit_flags,
+        check_keyframes=check_keyframes, num_configs=num_configs,
+        supported_flags=supported_flags, hang_timeout=hang_timeout, hang_mult=hang_mult)
+    differences = [(binary, mode, got) for binary, mode, _, got in details]
     return path, want, differences
 
 
@@ -3764,10 +4056,17 @@ def seed_range(text):
 
 def describe(result):
     rc, stdout, stderr = result
+    if rc == "hang":
+        msg = stderr.decode(errors="replace").strip() if stderr else "hung"
+        return f"HANG ({msg})"
     text = f"exit {rc}, stdout {stdout[:200]!r}"
     if stderr and (rc != 0 or stderr.startswith(b"keyframe differs:")):
         text += "\n        " + stderr.decode(errors="replace")[:600].strip().replace("\n", "\n        ")
     return text
+
+
+def format_flags(flags):
+    return " ".join(flags) if flags else "(tier 0)"
 
 
 def main():
@@ -3777,11 +4076,17 @@ def main():
                     metavar="FIRST-LAST", help="seeds to run, both ends included (default 0-199)")
     ap.add_argument("--shape", action="append", choices=list(SHAPES),
                     help="only programs of this shape (repeatable; default: every shape)")
+    ap.add_argument("--file", metavar="LUA",
+                    help="fuzz an existing Lua file across random configurations/variants instead of generating")
     ap.add_argument("--mahina", default=os.environ.get("MAHINA", DEFAULT_MAHINA))
     ap.add_argument("--also-mahina", action="append", default=[], metavar="BIN",
                     help="another binary that must agree (repeatable; use it for a Debug build)")
     ap.add_argument("--variants", action="store_true",
                     help="also run extra tiering and small recorder-limit settings, picked by the seed")
+    ap.add_argument("--configs", type=int, default=0, metavar="N",
+                    help="also run N random JIT/trace flag configurations per seed (region-churn biased)")
+    ap.add_argument("--configs-only", action="store_true",
+                    help="with --configs N, compare t0 directly against the N random configs (skip fixed trace/jit)")
     ap.add_argument("--trace-max-records", type=int, metavar="N",
                     help="override snapshot max_records for traced runs")
     ap.add_argument("--trace-max-slots", type=int, metavar="N",
@@ -3791,7 +4096,13 @@ def main():
     ap.add_argument("--trace-max-length", type=int, metavar="N",
                     help="override max trace IR length for traced runs")
     ap.add_argument("--out", default=DEFAULT_OUT, help="where programs that differ are kept")
-    ap.add_argument("--timeout", type=float, default=120, help="seconds before a run counts as hung")
+    ap.add_argument("--timeout", type=float, default=120, help="seconds before tier 0 counts as slow/unfinished")
+    ap.add_argument("--hang-timeout", type=float, default=6.0, metavar="SEC",
+                    help="minimum seconds before a traced mode counts as a HANG once tier 0 finishes (default 6.0)")
+    ap.add_argument("--hang-mult", type=float, default=25.0, metavar="X",
+                    help="traced mode hang limit scales as max(--hang-timeout, t0_sec * X) (default 25.0)")
+    ap.add_argument("--no-keyframes", action="store_true",
+                    help="skip --emit-keyframe byte-identity checks")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     ap.add_argument("--show", action="store_true", help="print the programs and run nothing")
     args = ap.parse_args()
@@ -3810,31 +4121,50 @@ def main():
             sys.exit(f"mahina binary not found at {path}\n"
                      f"  build it: zig build -Doptimize=ReleaseFast")
     os.makedirs(args.out, exist_ok=True)
+    supported = shared_supported_flags(binaries) if args.configs > 0 else frozenset()
+    include_base = not (args.configs_only and args.configs > 0)
 
-    ran = differing = raised = unfinished = 0
+    ran = differing = hung = raised = unfinished = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # A shape at a time, and a bounded number of programs queued.
-        for shape in shapes:
+        run_shapes = [os.path.splitext(os.path.basename(args.file))[0]] if args.file else shapes
+        src_file = os.path.abspath(args.file) if args.file else None
+        for shape in run_shapes:
             for start in range(args.seeds.start, args.seeds.stop, 256):
                 chunk = range(start, min(start + 256, args.seeds.stop))
-                results = pool.map(lambda s: check(shape, s, binaries, args.out, args.variants, args.timeout, limit_flags), chunk)
-                for seed, (path, want, differences) in zip(chunk, results):
+                results = pool.map(
+                    lambda s: check_detailed(
+                        shape, s, binaries, args.out, args.variants, args.timeout,
+                        limit_flags=limit_flags, check_keyframes=not args.no_keyframes,
+                        num_configs=args.configs, supported_flags=supported,
+                        hang_timeout=args.hang_timeout, hang_mult=args.hang_mult,
+                        include_base_tiers=include_base, source_file=src_file),
+                    chunk,
+                )
+                for seed, (path, want, t0_elapsed, details) in zip(chunk, results):
                     ran += 1
                     raised += want[0] not in (0, "timeout")
                     if want[0] == "timeout":
                         unfinished += 1
-                        print(f"UNFINISHED {shape} seed {seed}: tier 0 ran out of time, kept {path}", flush=True)
-                    if differences:
-                        differing += 1
-                        print(f"DIFF {shape} seed {seed}, kept {path}", flush=True)
+                        print(f"SLOW/UNFINISHED {shape} seed {seed}: tier 0 exceeded {args.timeout:.1f}s, kept {path}", flush=True)
+                    if details:
+                        has_hang = any(got[0] == "hang" for _, _, _, got in details)
+                        has_diff = any(got[0] != "hang" for _, _, _, got in details)
+                        if has_hang:
+                            hung += 1
+                        if has_diff:
+                            differing += 1
+                        tag = "HANG+DIFF" if (has_hang and has_diff) else ("HANG" if has_hang else "DIFF")
+                        print(f"{tag} {shape} seed {seed} (t0 {t0_elapsed:.2f}s), kept {path}", flush=True)
                         print(f"    t0: {describe(want)}", flush=True)
-                        for binary, mode, got in differences:
-                            print(f"    {mode} ({os.path.relpath(binary, ROOT)}): {describe(got)}", flush=True)
-    modes = len(R.TIERS) + (len(variants("", 0)) if args.variants else 0)
-    print(f"fuzz {'FAILED' if differing or unfinished else 'ok'}: {ran} programs ({', '.join(shapes)}) "
+                        for binary, mode, run_flags, got in details:
+                            print(f"    {mode} ({os.path.relpath(binary, ROOT)}) [flags: {format_flags(run_flags)}]: {describe(got)}", flush=True)
+    modes = (len(R.TIERS) if include_base else 1) + (len(variants("", 0)) if args.variants else 0) + max(0, args.configs)
+    failed = differing or hung or unfinished
+    print(f"fuzz {'FAILED' if failed else 'ok'}: {ran} programs ({', '.join(run_shapes)}) "
           f"x {modes} modes x {len(binaries)} binaries, {differing} differ, "
-          f"{unfinished} unfinished, {raised} end in a runtime error")
-    return 1 if differing or unfinished else 0
+          f"{hung} hung, {unfinished} slow/unfinished, {raised} end in a runtime error")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

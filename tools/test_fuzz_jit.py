@@ -225,6 +225,40 @@ class CheckTest(unittest.TestCase):
         self.assertTrue(any("__newindex = function(" in t for t in texts))
         self.assertTrue(all("tostring({})" in t for t in texts))
 
+    def test_regions_shape_is_registered_and_varies(self):
+        self.assertIn("regions", fuzz_jit.SHAPES)
+        texts = [fuzz_jit.generate("regions", seed) for seed in range(40)]
+        self.assertEqual(len(texts), len(set(texts)))
+        self.assertTrue(any("for r = 1," in t for t in texts))
+        self.assertTrue(all("tostring({})" in t for t in texts))
+
+    def test_random_configs_are_deterministic_and_include_thresholds_and_switches(self):
+        sup = frozenset(fuzz_jit.OPTIONAL_TRACE_FLAGS)
+        c1 = fuzz_jit.random_configs("glue", 42, count=8, supported=sup)
+        c2 = fuzz_jit.random_configs("glue", 42, count=8, supported=sup)
+        self.assertEqual(c1, c2)
+        flat = " ".join(" ".join(flags) for flags in c1.values())
+        for flag in ("--trace-hotguard", "--trace-silent-budget", "--trace-hotloop", "--trace-barren-budget"):
+            self.assertIn(flag, flat)
+        self.assertTrue(any(sw in flat for sw in (
+            "--jit-no-committed-exits", "--jit-no-exit-side-native", "--jit-no-loop-lane")))
+        # Without optional flags advertised, none of them are emitted.
+        c_plain = fuzz_jit.random_configs("glue", 42, count=8, supported=frozenset())
+        flat_plain = " ".join(" ".join(flags) for flags in c_plain.values())
+        for flag in fuzz_jit.OPTIONAL_TRACE_FLAGS:
+            self.assertNotIn(flag, flat_plain)
+
+    def test_traced_hang_is_reported_apart_from_slow_tier0(self):
+        # Fast tier 0, endless loop on --jit-native -> reported as 'hang' (not 'timeout').
+        hanger = self.binary("hanger", "import time\nif '--jit-native' in flags:\n    time.sleep(60)\nprint(1)")
+        _, want, _, details = fuzz_jit.check_detailed(
+            "glue", 7, [hanger], self.tmp, with_variants=False, timeout=10.0,
+            check_keyframes=False, hang_timeout=0.3, hang_mult=5.0)
+        self.assertEqual(0, want[0])
+        self.assertEqual([("jit", "hang")], [(m, g[0]) for _, m, _, g in details])
+        self.assertIn("--jit-native", fuzz_jit.format_flags(details[0][2]))
+        self.assertIn("HANG", fuzz_jit.describe(details[0][3]))
+
     def test_keyframe_difference_is_detected_and_safepoint_seq_is_normalized(self):
         # Identical stdout, differing payload bytes in --trace -> flagged as a difference.
         kf_diff = self.binary("kf_diff", """
