@@ -387,7 +387,7 @@ test "replayLedgerSuffix M1 sub-case (f): silent ordinary_guard entry into commi
             .cont = &ramp,
             .link_pc = 5,
             .prev_cum = 5,
-            .next_entry = .{ .via_ordinary_guard = .{ .parent = &skip, .source_local = 5 } },
+            .next_entry = .{ .via_ordinary_guard = .{ .parent = &skip } },
         },
         &proto,
         &completed,
