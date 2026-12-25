@@ -1508,8 +1508,9 @@ test "B-3b silent ordinary guard preserves M1 ramp deopt and prologue contracts"
     try expectRegionAccumEqual(oracle_prologue_accum, state.region_policy.region_profit.get(key).?);
 
     // Row-0 ramp deopt may itself be an armed Part-S handoff source. Rebuild
-    // the suppressed source row with local=9: the ramp sibling production must
-    // inherit that delta, continue normally, and never take the terminal-M1 arm.
+    // the suppressed source row with local=9: the source row already billed its
+    // 9 iterations, so the ramp sibling production runs with local=0 (no double
+    // count onto `ramp`), continues normally, and never takes the terminal-M1 arm.
     tags[2] = @intFromEnum(value.Tag.int);
     payloads[2] = @bitCast(@as(i64, 1));
     const sibling = try makeB3LinkTrace(gpa, &state, &proto, 63, 10, 10);
@@ -1589,7 +1590,7 @@ test "B-3b silent ordinary guard preserves M1 ramp deopt and prologue contracts"
         else => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(sibling, handoff_driver);
-    try testing.expectEqual(ramp_hits_before + 1, ramp.hit_count);
+    try testing.expectEqual(ramp_hits_before, ramp.hit_count);
 
     // A ramp `.link_terminal` is the other non-terminal M1 successor shape.
     // It keeps its ordinary row receipt and link/follow steering while consuming

@@ -670,6 +670,214 @@ test "replayLedgerSuffix M1 sub-case (g): silent ordinary_guard entry into ramp 
     try testing.expectEqual(@as(u64, 1), target.hit_count);
 }
 
+test "replayLedger M1 ramp sibling_handoff: advances prev_cum so skip iterations are not double-counted onto ramp" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+    state.config.min_useful = 3;
+
+    const proto = Proto{
+        .id = 46,
+        .code = &.{ Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret) },
+        .name = "m1-sibling-prev-cum",
+        .num_registers = 1,
+    };
+
+    const skip_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 2 },
+        .{ .op = .loop },
+    };
+    const skip_slots = try gpa.alloc(usize, skip_instrs.len);
+    defer gpa.free(skip_slots);
+    @memset(skip_slots, 0);
+    var skip: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&skip_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 161,
+        .native = .{ .compiled = .{ .page = undefined, .slots = skip_slots, .gpa = gpa } },
+    };
+
+    const ramp_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 3 },
+        .{ .op = .link, .aux = 5 },
+    };
+    const ramp_slots = try gpa.alloc(usize, ramp_instrs.len);
+    defer gpa.free(ramp_slots);
+    defer state.disarmAllLinks();
+    @memset(ramp_slots, 0);
+    var ramp: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&ramp_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 162,
+        .native = .{ .compiled = .{ .page = undefined, .slots = ramp_slots, .gpa = gpa, .ordinary_entry = 0xBEEF } },
+    };
+
+    const nxt_instrs = [_]IrInstr{
+        .{ .op = .guard_int, .a = 0 },
+        .{ .op = .loop },
+    };
+    var nxt: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&nxt_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 163,
+        .native = .{ .compiled = .{ .page = undefined, .gpa = gpa, .ordinary_entry = 0xCAFE } },
+    };
+
+    try state.registry.attach(&skip);
+    try state.registry.attach(&ramp);
+    try state.registry.attach(&nxt);
+
+    try testing.expect(try state.armNativeLink(&skip, 0, &ramp, .ordinary_guard));
+    try testing.expect(state.publishSiblingArm(&ramp, 0, &nxt));
+
+    // Skip committed 7 laps then jumped to ramp; ramp committed 0 laps and
+    // handed off to sibling nxt, which committed 3 laps before deopting.
+    // Without advancing `cursor.prev_cum` at the M1 ramp-handoff `continue`,
+    // ramp's row would re-count skip's 7 laps (`ramp.hit_count == 1`).
+    const entries = [_]trace_exec.LedgerEntry{
+        .{ .cum = 7, .id = skip.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+        .{ .cum = 7, .id = ramp.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+        .{ .cum = 10, .id = nxt.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+    };
+    var regs = [_]Value{Value.int(0)};
+    var tr_regs = TestRegs{ .regs = &regs };
+    const r = state.driveDispatcherLedger(&skip, &entries, &proto, tr_regs.view(), false);
+
+    try testing.expectEqual(@as(usize, 3), r.completed);
+    try testing.expectEqual(@as(?u32, 10), r.resume_pc);
+    try testing.expectEqual(@as(u64, 1), state.native_source_link_fused);
+    try testing.expectEqual(@as(u64, 1), state.sibling_handoff_fused);
+    try testing.expectEqual(@as(u64, 1), skip.hit_count);
+    try testing.expectEqual(@as(u64, 0), ramp.hit_count);
+    try testing.expectEqual(@as(u32, 0), ramp.short_trip_iters);
+    try testing.expectEqual(@as(u64, 1), nxt.hit_count);
+}
+
+test "replayLedgerSuffix M1 ramp sibling_handoff: silent suffix does not credit source_local onto ramp" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+    state.config.min_useful = 3;
+
+    const proto = Proto{
+        .id = 47,
+        .code = &.{ Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret), Instr.op0(.ret) },
+        .name = "m1-silent-sibling-prev-cum",
+        .num_registers = 1,
+    };
+
+    const skip_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 2 },
+        .{ .op = .loop },
+    };
+    var skip: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&skip_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 171,
+    };
+
+    const ramp_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 3 },
+        .{ .op = .link, .aux = 5 },
+    };
+    const ramp_slots = try gpa.alloc(usize, ramp_instrs.len);
+    defer gpa.free(ramp_slots);
+    defer state.disarmAllLinks();
+    @memset(ramp_slots, 0);
+    var ramp: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&ramp_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 172,
+        .native = .{ .compiled = .{ .page = undefined, .slots = ramp_slots, .gpa = gpa, .ordinary_entry = 0xBEEF } },
+    };
+
+    const nxt_instrs = [_]IrInstr{
+        .{ .op = .guard_int, .a = 0 },
+        .{ .op = .loop },
+    };
+    var nxt: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&nxt_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 173,
+        .native = .{ .compiled = .{ .page = undefined, .gpa = gpa, .ordinary_entry = 0xCAFE } },
+    };
+
+    try state.registry.attach(&skip);
+    try state.registry.attach(&ramp);
+    try state.registry.attach(&nxt);
+
+    try testing.expect(state.publishSiblingArm(&ramp, 0, &nxt));
+
+    const suffix_entries = [_]trace_exec.LedgerEntry{
+        .{ .cum = 7, .id = ramp.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+        .{ .cum = 10, .id = nxt.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+    };
+    var completed: usize = 0;
+    var resume_pc: u32 = 10;
+    var hops: usize = 0;
+    const dir = state.replayLedgerSuffix(
+        &suffix_entries,
+        .{
+            .cont = &ramp,
+            .link_pc = 5,
+            .prev_cum = 7,
+            .next_entry = .{ .via_ordinary_guard = .{ .parent = &skip } },
+        },
+        &proto,
+        &completed,
+        &resume_pc,
+        &hops,
+        8,
+        .dispatcher_root,
+        false,
+        null,
+    );
+
+    switch (dir) {
+        .return_result => |cr| {
+            try testing.expectEqual(@as(usize, 3), cr.completed);
+            try testing.expectEqual(@as(?u32, 10), cr.resume_pc);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u64, 1), state.sibling_handoff_fused);
+    try testing.expectEqual(@as(u64, 0), ramp.hit_count);
+    try testing.expectEqual(@as(u32, 0), ramp.short_trip_iters);
+    try testing.expectEqual(@as(u64, 1), nxt.hit_count);
+}
+
 test "replayLedger dispatcher grammar: [I.loop_done_linked, C.prologue_fail] commits the loop-done, breaks the burst" {
     // 2c-E (dispatcher gate widening): once I.loopdone → C.ordinary_entry is armed,
     // a dispatcher-rooted native run of the inner can fuse into a continuation whose

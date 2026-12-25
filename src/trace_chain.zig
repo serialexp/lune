@@ -966,7 +966,7 @@ pub const BurstCursor = struct {
 
 pub const FrozenFast = struct { key: RegionKey, accum: *RegionAccum };
 
-pub const OrdinaryGuardEntry = struct { parent: *Trace, source_local: usize };
+pub const OrdinaryGuardEntry = struct { parent: *Trace };
 
 /// Doc 56 Phase 5: the armed exit whose adapter entered the successor.
 pub const ExitSideEntry = struct { parent: *Trace, exit: u32 };
@@ -1015,7 +1015,6 @@ pub fn applyEdgeCursorTransition(
     child: *Trace,
     edge_exit: u32,
     edge_resume_pc: u32,
-    edge_local: usize,
     resume_pc: *u32,
 ) void {
     switch (kind) {
@@ -1033,7 +1032,6 @@ pub fn applyEdgeCursorTransition(
         .sibling_handoff => cursor.next_entry = .via_handoff,
         .ordinary_guard => cursor.next_entry = .{ .via_ordinary_guard = .{
             .parent = parent,
-            .source_local = edge_local,
         } },
         // Doc 56 Phase 5: `cont`/`link_pc` stay as they are — the child's
         // own `.link` sets them when it closes the iteration.
@@ -1212,9 +1210,6 @@ pub fn driveSilentBurst(
     }
     if (result.ledger_len > trace_exec.LEDGER_CAP)
         @panic("driveSilentBurst: suffix ledger exceeds cap");
-    const last_edge_local = last_set.summary[last_phase].last_local;
-    if (last_edge_local > std.math.maxInt(usize))
-        @panic("driveSilentBurst: last edge local exceeds usize");
     self.silent_provenance.clearRetainingCapacity();
 
     // The ordinal space is call-global and monotonic across every live cycle, so
@@ -1500,7 +1495,6 @@ pub fn driveSilentBurst(
             last_edge.child,
             last_edge.exit,
             last_edge.resume_pc,
-            @intCast(last_edge_local),
             resume_pc,
         );
         return self.replayLedgerSuffix(
@@ -2338,8 +2332,8 @@ pub fn replayLedgerFrom(
 
         // A suppressed M1 source row and its ramp successor form one replay
         // production. Terminal ramp failures have no independent region row;
-        // a ramp sibling handoff does, but reporting deliberately carries the
-        // source row's local delta into it by not advancing `prev_cum`.
+        // a ramp sibling handoff does, with `local == 0` because the source
+        // row already billed its own committed iterations.
         if (ordinary_guard_entry) |m1| switch (e.kind) {
             .deopt => {
                 if (!ends_link or e.reason != .normal or e.outcome != .normal or row_local != 0)
@@ -2415,10 +2409,7 @@ pub fn replayLedgerFrom(
                 @panic("replayLedger: silent M1 ramp region_bridge committed iterations"),
             else => @panic("replayLedger: silent M1 successor has an invalid row kind"),
         };
-        const local = if (ordinary_guard_entry != null and sibling_succ != null)
-            ordinary_guard_entry.?.source_local
-        else
-            row_local;
+        const local = row_local;
         // Doc 89 §6.15 item 5: a committed row's charge rule, read once
         // before its arm below consumes it (review round 10).
         const committed_forward = e.kind == .committed and TraceState.committedRoutes(owner, e.exit);
@@ -2614,7 +2605,7 @@ pub fn replayLedgerFrom(
                     @panic("replayLedger: exit_side successor does not serve the exit");
                 self.exit_side_fused +|= 1;
                 if (std.debug.runtime_safety) self.witness.fusions.note(owner.id, e.exit, 1);
-                applyEdgeCursorTransition(cursor, .exit_side, owner, succ, e.exit, target.entry_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .exit_side, owner, succ, e.exit, target.entry_pc, resume_pc);
             },
             .region_bridge => {
                 // A bridge commits its distinct cross-anchor snapshot before
@@ -2672,7 +2663,7 @@ pub fn replayLedgerFrom(
                 self.accountTraceRun(owner, @max(local, 1));
                 accountCandidateCharge(owner, .entered);
                 self.native_region_bridge_fused +|= 1;
-                applyEdgeCursorTransition(cursor, .region_bridge, owner, succ, e.exit, edge.succ_anchor_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .region_bridge, owner, succ, e.exit, edge.succ_anchor_pc, resume_pc);
             },
             .link_terminal => {
                 // A continuation reached its single-contract `.link` terminal.
@@ -2752,7 +2743,7 @@ pub fn replayLedgerFrom(
                 if (std.debug.runtime_safety) self.witness.fusions.note(owner.id, e.exit, 1);
                 // Advance the link cursor; the `.link` marker itself takes no
                 // `onSideExit` (only the bodies that commit iterations do).
-                applyEdgeCursorTransition(cursor, .link_terminal, owner, succ, e.exit, owner_inner_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .link_terminal, owner, succ, e.exit, owner_inner_pc, resume_pc);
             },
             .loop_done_linked => {
                 // An inner root reached its numeric-`for` loop-done in LINKED
@@ -2869,7 +2860,7 @@ pub fn replayLedgerFrom(
                 // 2c-E: the armed `I.loopdone → C.ordinary_entry` edge actually
                 // fired in native code — the consumer-side proof of the arm.
                 self.native_loopdone_link_fused +|= 1;
-                applyEdgeCursorTransition(cursor, .loop_done_linked, owner, succ, e.exit, post_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .loop_done_linked, owner, succ, e.exit, post_pc, resume_pc);
             },
             .deopt => {
                 // The shared `deopt_exit` flush: an ordinary per-guard side exit.
@@ -2933,7 +2924,7 @@ pub fn replayLedgerFrom(
                         // successor row anchor-entered, so a terminal deopt or
                         // prologue-fail on it resumes THERE — never at a `link_pc`
                         // left behind by earlier linked rows in the same burst.
-                        applyEdgeCursorTransition(cursor, .sibling_handoff, owner, sibling_succ.?, e.exit, owner.code.anchor.pc, local, resume_pc);
+                        applyEdgeCursorTransition(cursor, .sibling_handoff, owner, sibling_succ.?, e.exit, owner.code.anchor.pc, resume_pc);
                         continue;
                     }
                     if (e.outcome != .normal)
@@ -2981,8 +2972,10 @@ pub fn replayLedgerFrom(
                         // treating it as this M1's terminal.
                         if (k + 2 < entries.len) {
                             if (self.traceById(entries[k + 2].id)) |nxt| {
-                                if (self.hasArmedSiblingHandoff(succ, entries[k + 1].exit, nxt))
+                                if (self.hasArmedSiblingHandoff(succ, entries[k + 1].exit, nxt)) {
+                                    cursor.prev_cum = e.cum;
                                     continue;
+                                }
                             }
                         }
                         if (k + 2 != entries.len)
