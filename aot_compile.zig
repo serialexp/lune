@@ -51,6 +51,8 @@ const Sample = struct {
     const Stage = enum { derive, prove, emit, map, run };
     last: u64,
     ns: [5]u64 = undefined,
+    strategy: @import("aot/grid.zig").Strategy,
+    stats: @import("aot/grid.zig").Stats = .{},
 
     pub fn mark(self: *Sample, stage: Stage) void {
         const end = now();
@@ -59,11 +61,11 @@ const Sample = struct {
     }
 };
 
-fn gridSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, limit: u32, n: u32, path: []const u8) !void {
+fn gridSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, limit: u32, n: u32, path: []const u8, strategy: @import("aot/grid.zig").Strategy) !void {
     var tracker = @import("src/mem.zig").TrackingAllocator.init(gpa);
     defer tracker.assertNoLeaks();
     const start = now();
-    var sample = Sample{ .last = start };
+    var sample = Sample{ .last = start, .strategy = strategy };
     var kernel = try @import("aot/source_grid.zig").compileObserved(tracker.allocator(), text, name, limit, 50_000_000, &sample);
     defer kernel.deinit();
     sample.mark(.map);
@@ -77,6 +79,8 @@ fn gridSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []co
         total,        sample.ns[0],       sample.ns[1],         sample.ns[2],              sample.ns[3],
         sample.ns[4],
     }));
+    const s = sample.stats;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "work {d} {d} {d} {d} {d}\n", .{ s.scalar, s.exact, s.tie_blocks, s.attempted, s.replayed }));
 }
 
 fn gridAction(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, args: anytype, bench: bool, sample: bool) !void {
@@ -84,8 +88,15 @@ fn gridAction(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []co
     const limit = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedLimit, 10);
     const n = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
     const path = if (bench) "" else args.next() orelse return error.ExpectedOutput;
+    if (sample) {
+        const mode = args.next() orelse "filtered";
+        if (args.next() != null) return error.ExtraArgument;
+        inline for (.{ .scalar, .exact, .filtered }) |strategy| {
+            if (eql(u8, mode, @tagName(strategy))) return gridSample(io, gpa, text, name, limit, n, path, strategy);
+        }
+        return error.ExpectedStrategy;
+    }
     if (args.next() != null) return error.ExtraArgument;
-    if (sample) return gridSample(io, gpa, text, name, limit, n, path);
     var times: [11]u64 = undefined;
     var check: ?u64 = null;
     var events: usize = 0;

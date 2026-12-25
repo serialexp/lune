@@ -275,12 +275,13 @@ terms it took **0.161 ns/term** on the shared Ryzen. Median paired time was
 12.9% of the scalar control and 68.9% of the fastest exact packed submission.
 [Replacing division alone](../blind/proof/round-2.md) did not reliably help.
 
-**Limit.** These are ReleaseFast proof-stage timings, not compiler or runtime
-speedups. The judge checked the ordered corrections and rejections, not the
-universal error bound. Before transfer, prove that no tie can escape the
-filter, then vary the lane layout and filter independently and measure exact
-replay frequency. Check the [frozen images](../grid.md#gate-6--cold-compilation-profile)
-when measuring end-to-end compilation.
+**Compiler transfer.** The trial times above are ReleaseFast proof-only.
+With an [independently bounded filter](../grid-proof.md), the [Safe compiler](../grid.md#compiler-transfer)
+used 7.56% of the saved scalar compiler’s paired cold time at 50M. Against
+exact SIMD parity alone it used 64.6%, replaying 1.29% of attempted terms.
+At 50k the filter did not engage. All images stayed byte-identical. This
+supports the combined filter and lane layout, not a separate attribution to
+one instruction, a runtime speedup or a worst-case latency bound.
 
 ## Evidence boundaries
 

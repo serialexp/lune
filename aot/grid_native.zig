@@ -151,7 +151,10 @@ pub fn build(gpa: std.mem.Allocator, fold: grid.Fold, limit: u32, budget: u32) !
 pub fn buildObserved(gpa: std.mem.Allocator, fold: grid.Fold, limit: u32, budget: u32, observer: anytype) !Kernel {
     if (!pages.is_x64_linux or !std.Target.x86.featureSetHas(@import("builtin").cpu.features, .avx2)) return error.UnsupportedTarget;
     try checkControls();
-    const plan = try grid.prove(fold, limit, budget);
+    const plan = if (@TypeOf(observer) == void)
+        try grid.certify(fold, limit, budget, .filtered, null)
+    else
+        try grid.certify(fold, limit, budget, observer.strategy, &observer.stats);
     if (@TypeOf(observer) != void) observer.mark(.prove);
     var a = Asm.init(gpa);
     defer a.deinit();

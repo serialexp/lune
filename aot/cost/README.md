@@ -1549,3 +1549,11 @@ not compare these numbers to the earlier in-process series as an A/B.
 proof algorithms. See [Filtering exact work](FINDINGS.md#filtering-exact-work)
 for the transferable idea and its proof obligations. No execution-price
 calibration or compiler timing change.
+
+## Grid compiler transfer (2026-12-25)
+
+[Proof](../grid-proof.md) and [matched Safe compiler comparisons](../grid.md#compiler-transfer).
+Raw samples, images and summaries under `.zig-cache/transfer-{exact,filtered,compare}-v3/`;
+saved compiler SHA-256 prefix `8a4826d87bf2`, current `a2465c0df1e3`. The earlier
+v1/v2 development measurements preceded the final rejection-counter change;
+not pooled. No native execution cost-model change.

@@ -4,13 +4,17 @@ M.fields = {
     "corrections", "bytes", "allocs", "peak", "compile", "derive", "prove", "emit", "map", "run",
 }
 
+M.work = { "scalar", "exact", "tie_blocks", "attempted", "replayed" }
+
 function M.parse(line, case, digest)
     assert(digest == case.image, "native image changed")
     local words = {}
     for word in line:gmatch("%S+") do
         words[#words + 1] = word
     end
-    assert(#words == #M.fields + 2 and words[1] == "grid1", "invalid sample")
+    local base = #M.fields + 2
+    local measured = #words == base + 1 + #M.work and words[base + 1] == "work"
+    assert((#words == base or measured) and words[1] == "grid1", "invalid sample")
     assert(words[2] == case.bits, "result bits changed")
     local row = {}
     for i, key in ipairs(M.fields) do
@@ -19,6 +23,16 @@ function M.parse(line, case, digest)
         row[key] = tonumber(v)
     end
     assert(row.compile == row.derive + row.prove + row.emit + row.map, "stage mismatch")
+    if measured then
+        for i, key in ipairs(M.work) do
+            local v = words[base + 1 + i]
+            assert(v:match("^%d+$") and #v <= 8, "invalid work")
+            row[key] = tonumber(v)
+        end
+        assert(row.replayed <= row.attempted and row.replayed <= row.exact)
+        assert(row.scalar + row.exact + row.attempted - row.replayed == tonumber(case.n) - 2)
+        assert(row.tie_blocks * 16 <= row.exact)
+    end
     return row
 end
 

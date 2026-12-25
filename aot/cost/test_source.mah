@@ -137,6 +137,26 @@ local function grid(root)
         sample,
     })
     local row = samples.parse(line, case, digest(sample))
+    assert(row.attempted > row.replayed and row.replayed > 0 and row.tie_blocks > 0)
+    local legacy = line:match("^([^\n]+)")
+    assert(samples.parse(legacy, case, digest(sample)).scalar == nil)
+    assert(not pcall(samples.parse, legacy .. "\nwork 0 0 0 0 0", case, case.image))
+    for _, mode in ipairs({ "scalar", "exact" }) do
+        local path = root .. "/" .. mode .. ".bin"
+        local output = text({
+            compiler,
+            "grid-sample",
+            cmd[3],
+            cmd[4],
+            cmd[5],
+            cmd[6],
+            path,
+            mode,
+        })
+        local other = samples.parse(output, case, digest(path))
+        assert(other[mode] == 49999998 and other.attempted == 0)
+        run({ "cmp", oracle, path })
+    end
     assert(row.bytes == 1152 and row.corrections == 46 and row.peak > 0 and row.allocs > 0)
     assert(not pcall(samples.parse, line, case, "wrong"))
     assert(not pcall(samples.parse, line .. " 1", case, case.image))

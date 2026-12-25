@@ -359,8 +359,8 @@ aot-grid-bench source function limit n cpu="3": aot-direct-build
     taskset -c {{quote(cpu)}} .zig-cache/aot-compile grid-bench {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}}
 
 # Fresh-process gate 6 samples. Optional saved compiler is A; current is B.
-aot-profile output cpu="3" baseline="" workload="leibniz": build aot-direct-build
-    ./zig-out/bin/mahina aot/cost/profile.mah {{quote(output)}} {{quote(cpu)}} {{quote(baseline)}} {{quote(workload)}}
+aot-profile output cpu="3" baseline="" workload="leibniz" mode="filtered": build aot-direct-build
+    ./zig-out/bin/mahina aot/cost/profile.mah {{quote(output)}} {{quote(cpu)}} {{quote(baseline)}} {{quote(workload)}} {{quote(mode)}}
 
 aot-compile-bench source="bench/small_array.lua" model="both" cpu="3": aot-direct-build
     taskset -c {{quote(cpu)}} .zig-cache/aot-compile bench {{quote(model)}} {{quote(source)}}

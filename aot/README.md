@@ -38,14 +38,13 @@ transfer to the independently developed JIT.
 - [x] **4a — Repeat from native code.** [Alternating quotient folds](grid.md)
   reproduce the complete measured grid image from unchanged function source.
 
+- [x] **4b — Pi, AOT compile speed.** [Exact parity and certified filtering](grid-proof.md)
+  preserve the frozen images, including all 1,152 bytes at 50M.
+- [x] **4c — Pi, tighter budgets and JIT notes.** [Cold comparisons and limits](grid.md#compiler-transfer)
+  distinguish typical cost from worst-case work. No JIT implementation or simulation.
+
 ### Outstanding
 
-- [ ] **4b — Pi, AOT compile speed.** Profile and reduce source-to-callable
-  cost for the frozen 1,152-byte image at 50M. [Baseline](grid.md#compilation-budget):
-  83.065 ms median; test whether certificate construction dominates.
-- [ ] **4c — Pi, tighter budgets and JIT notes.** Identify affordable steps
-  from AOT measurements and record potential JIT uses and blockers in
-  [the fold report](grid.md). No JIT implementation or simulation.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 

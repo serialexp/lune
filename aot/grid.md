@@ -89,7 +89,7 @@ includes registration and assembler cleanup. One checked native call follows
 on its own clock. Process startup, image I/O and hashing are excluded. The
 tracking allocator counts compiler heap requests, not stack or executable
 pages. No sampling inside the proof loop. Space is bounded by the source cap,
-256 corrections, and twelve images per size per arm; the present proof checks
+256 corrections, and twelve images per size per arm; the original scalar proof checks
 `limit - 2` terms after the prefix.
 
 Prediction: certification dominates at 5M and 50M. First instrumented baseline
@@ -109,7 +109,7 @@ largest. At 50M even free emission would leave nearly the entire cost intact.
 **Potential JIT use:** a known bounded trip count and proven alternating fold
 could allow reuse of a certificate across calls. Entry still needs range and
 floating-point control checks; failure before any effects permits the original
-loop. There is no optional plan search to skip. The linear proof costs more
+loop. There is no optional plan search to skip. The original scalar proof costs more
 than a single execution at every measured size; observation cannot replace
 it. Certificate lifetime, invalidation and reuse frequency remain unknown.
 
@@ -120,3 +120,67 @@ reciprocal approach at 8.041 ms for 50M in the isolated ReleaseFast judge.
 This is not a replacement for the cold Safe baseline above. The application
 for a future JIT is a smaller potential certificate cost, not permission to
 skip the proof. Linear worst-case work and exact replay remain budget risks.
+
+## Compiler transfer
+
+[A: literal, B: exact parity, C: certified filter](grid-proof.md). The normal
+compiler uses C with B replay and A fallback. The judge retains A. Prediction
+before transfer: B beats A at 5M and 50M; C improves on B at 50M but has no
+advantage at 50k. No added heap allocation; cap scratch independently of n.
+
+```sh
+export ZIG_LOCAL_CACHE_DIR=.zig-cache/gate-direct
+base=.zig-cache/profile-leibniz-v1/baseline
+just aot-profile .zig-cache/fresh-ab 3 "$base" leibniz exact
+just aot-profile .zig-cache/fresh-ac 3 "$base" leibniz filtered
+just aot-profile .zig-cache/fresh-bc 3 '' leibniz compare
+```
+
+`compare` uses the same binary in both arms. In each report A/B mean left/right
+in that comparison, not global strategy names. To recreate the pre-transfer
+baseline use the instrumented driver from `b8b6251f` built separately. Without a
+saved compiler, use `scalar`, `exact` or `filtered` for single-arm diagnostics.
+
+### Results (2026-12-25)
+
+Ryzen 9900X, CPU 3, Safe, 12 alternating fresh-process pairs per cell.
+Cold compile medians in **ms**; ratios are medians of paired times [min,max],
+not ratios of separately computed medians. Each row is a distinct block.
+
+| Terms | Comparison | Left → right ms | Right / left |
+|---:|---|---:|---:|
+| 50k | A → B | .326 → .193 | .635 [.377,1.278] |
+| 50k | A → C | .297 → .215 | .715 [.075,1.854] |
+| 50k | B → C | .230 → .229 | .931 [.685,1.494] |
+| 5M | A → B | 8.257 → 1.297 | .169 [.138,.232] |
+| 5M | A → C | 9.734 → .966 | .100 [.094,.116] |
+| 5M | B → C | 1.296 → .994 | .764 [.677,.825] |
+| 50M | A → B | 95.115 → 11.014 | .116 [.114,.143] |
+| 50M | A → C | 94.378 → 7.121 | .0756 [.0726,.0768] |
+| 50M | B → C | 10.991 → 7.175 | .646 [.633,.706] |
+
+C replayed 170,496 of 4,868,928 attempted terms at 5M (3.50%), and
+643,584 of 49,868,928 at 50M (1.29%). At 50k it used only B; no filter
+win claimed. The B → C comparison measures the whole filter including lane
+layout and replay, not the separate contribution of each instruction.
+Keep C: it reduced compile time in every B → C pair at both large limits.
+The 50M proof itself fell from 94.126 to 6.895 ms in the A → C block.
+
+All 216 images and result bits matched. Same 55 allocations and 24,337 peak
+tracked bytes; the 50M image still has 46 corrections. In A → C the checked
+native call medians for C were .0099, .985 and 9.940 ms; paired runtime
+ratios 1.000, 1.001 and 1.012. No runtime speedup claimed. For a 50M limit
+with stride 2 and intercept 3, all strategies reject on the first post-prefix
+term. Tests also cover a valid fold requiring scalar fallback and rejection
+within a tie block when the event buffer is full.
+
+### Budget implications
+
+At 5M, C's median fits a 1 ms **planning** budget but its observed maximum
+exceeds it. At 50M even C is several milliseconds. Under tight latency limits
+bound work up front, reuse a certificate only under unchanged fold facts and
+within its range, or decline the specialization. The filter can replay every
+block and the scalar path can still be linear. A future JIT would owe entry
+and floating-point checks, invalidation, recovery and discovery costs. No JIT
+simulation, installation or one-call profitability inference. Further work
+at the large limit should target the remaining linear scan, not emission.
