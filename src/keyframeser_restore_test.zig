@@ -1977,9 +1977,10 @@ test "doc 73: coroutines round-trip through a keyframe, and malformed thread rec
     }
 }
 
-/// `snap` with `edit` applied to the bound values of its one bound native.
+/// Edit only the named closure: other libraries also bind native upvalues.
 fn editBound(
     a: std.mem.Allocator,
+    name: []const u8,
     snap: schema.SnapshotFile,
     comptime edit: fn (a: std.mem.Allocator, bound: *[]const schema.SnapValue, main_id: u32) anyerror!void,
 ) !schema.SnapshotFile {
@@ -1990,7 +1991,7 @@ fn editBound(
     }
     var hit = false;
     for (objects) |*o| {
-        if (o.body != .HeapNative or o.body.HeapNative.bound.len == 0) continue;
+        if (o.body != .HeapNative or !std.mem.eql(u8, o.body.HeapNative.name, name)) continue;
         try testing.expect(!hit);
         hit = true;
         try edit(a, &o.body.HeapNative.bound, main_id.?);
@@ -2052,10 +2053,16 @@ test "doc 73: wrap functions round-trip through a keyframe, and malformed bound 
         fn number(al: std.mem.Allocator, b: *[]const schema.SnapValue, _: u32) anyerror!void {
             b.* = try al.dupe(schema.SnapValue, &.{sInt(1)});
         }
+        fn aliasMarkers(al: std.mem.Allocator, b: *[]const schema.SnapValue, _: u32) anyerror!void {
+            b.* = try al.dupe(schema.SnapValue, &.{ b.*[0], b.*[0] });
+        }
         fn mainThread(al: std.mem.Allocator, b: *[]const schema.SnapValue, main_id: u32) anyerror!void {
             b.* = try al.dupe(schema.SnapValue, &.{sRef(main_id)});
         }
     };
+    for ([_][]const u8{ "json.encode", "json.decode" }) |name| {
+        try expectRestoreError(try editBound(a, name, snap, E.aliasMarkers), .of(source), error.InvalidNative);
+    }
     const cases = .{
         .{ E.none, error.InvalidNative },
         .{ E.twice, error.InvalidNative },
@@ -2063,7 +2070,7 @@ test "doc 73: wrap functions round-trip through a keyframe, and malformed bound 
         .{ E.mainThread, error.InvalidNative },
     };
     inline for (cases) |c| {
-        try expectRestoreError(try editBound(a, snap, c[0]), .of(source), c[1]);
+        try expectRestoreError(try editBound(a, "@coroutine_wrap_fn", snap, c[0]), .of(source), c[1]);
     }
 }
 

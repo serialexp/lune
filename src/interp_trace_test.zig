@@ -11698,7 +11698,7 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
         \\print(f(300))
         \\print({})
         \\
-    , "89801.5\t300\ntable: 0x240\n", .{ .inspect = &P1Precise.executed });
+    , "89801.5\t300\ntable: 0x248\n", .{ .inspect = &P1Precise.executed });
 }
 
 test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {

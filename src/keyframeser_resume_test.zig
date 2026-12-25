@@ -147,6 +147,17 @@ fn expectResumeWith(gpa: std.mem.Allocator, source: [:0]const u8, ctl: SuspendCt
 // Corpus: nested calls + loops + closures/upvalues + tables. Each is replayed at
 // two cuts — one anywhere mid-run (depth gate off), one forced *inside a call*.
 const f2c_corpus = [_][:0]const u8{
+    // Native upvalues, not mutable globals, identify JSON's sentinels.
+    \\local enc, dec, null = json.encode, json.decode, json.null
+    \\local data = dec('[null,[],{}]')
+    \\package.loaded.json = nil
+    \\json = nil
+    \\local function check()
+    \\  assert(dec('null') == null and data[1] == null)
+    \\  print(enc(data))
+    \\end
+    \\check()
+    ,
     // Doc 18 §T: a 0-indexed array fill + pairs walk (slot-0 array part). A
     // mid-fill cut captures an array whose key 0 is array-resident (v7
     // positional serialization incl. the identity slot 0); resume must

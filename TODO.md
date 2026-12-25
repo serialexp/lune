@@ -2,6 +2,13 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Wide hexadecimal float rounding in `tonumber` (2026-12-25)
+
+`tonumber('0x10000000000000801p0') - 2.0^64` returns 0 instead of 4096.
+The literal is one unit above the halfway point; `src/numeral.zig:parseFloat`
+delegates to Zig's float parser. Check lexer parity and carry discarded bits
+through rounding. `json.decode('0x10000000000000801')` handles this correctly.
+
 ## `canPromotePrecise` allows only loop anchors (noted 2026-12-24)
 
 In `src/trace_recorder.zig:9240–9243`, `recPreciseTset`'s `canPromotePrecise()`

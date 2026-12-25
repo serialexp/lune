@@ -48,6 +48,7 @@ const bc_names = @import("bc_names.zig");
 const ast = @import("ast.zig");
 const stdmath = @import("stdlib/math.zig");
 const stdtable = @import("stdlib/table.zig");
+const stdjson = @import("stdlib/json.zig");
 const native_act = @import("native_act.zig");
 const stdbase = @import("stdlib/base.zig");
 const stdbasic = @import("stdlib/basic.zig");
@@ -323,7 +324,7 @@ pub const mahina_version = "mahina 0.0.0";
 pub const base_natives = core_natives ++ stdmath.natives ++ stdtable.natives ++
     stdbase.natives ++ stdbasic.natives ++ stdstring.natives ++ stderrors.natives ++
     stddebug.natives ++ stdload.natives ++ stdpackage.natives ++ stdio.natives ++ stdos.natives ++
-    stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives;
+    stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives ++ stdjson.natives;
 
 comptime {
     // `pure ⇒ !effect` (doc 17, H-4 / 9-A(i)). `pure` and `effect` are independent
@@ -2758,6 +2759,7 @@ pub const Vm = struct {
             if (bn.groups == system.Groups.none) try self.defineNative(bn, template);
         }
         for (base_constants) |c| try self.defineConstant(c);
+        try stdjson.install(self);
         // `arg` is a real (initially empty) table so the lint, tests, the wasm
         // host, and keyframe restore all see a table; `arg[i]` is nil until the
         // CLI host fills it from process args (`main.zig`, at the host boundary).
@@ -2857,7 +2859,11 @@ pub const Vm = struct {
         // `package.searchers`, which `installPackageRuntime` places into an array).
         // One with a `slot` is created here, into its slot only.
         if (bn.manual and bn.slot == null) return;
-        const native = try self.heap.newNativeFrom(template);
+        // Library initializers fill any bound cells before the VM can run.
+        const native = if (bn.bound == 0)
+            try self.heap.newNativeFrom(template)
+        else
+            try self.heap.newBoundNative(template, bn.bound);
         if (bn.slot) |s| {
             const cell = &self.lib_natives[@backingInt(s)];
             std.debug.assert(cell.* == null);

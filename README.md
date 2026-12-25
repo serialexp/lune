@@ -52,6 +52,30 @@ rejects a `.mah` file that claims `luajit=compatible`.
 Today every program in the tree is still valid Lua, so nothing is `.mah` yet.
 Files move over as they start using mahina-only features.
 
+## JSON
+
+The native `json` library is available in every VM, also as `require("json")`.
+
+```lua
+local config = json.decode([[{name: '東京', items: [1, null,], /* JSON5 */}]])
+assert(config.items[2] == json.null)
+assert(json.decode('{"x":null}', "strict").x == json.null)
+print(json.encode(config))
+```
+
+`decode` accepts JSON, JSONC and JSON5 by default. Use `"strict"` for JSON-only
+protocols. Both modes reject duplicate keys and unpaired surrogate escapes.
+`json.null` is a frozen, truthy sentinel, even at the root and in objects;
+`nil` still means a missing key. Arrays start at 1. Decoded `[]` is a fresh
+mutable array that encodes back to `[]`; use `json.empty_array` to explicitly
+emit `[]` instead of the `{}` produced by a plain empty table.
+
+`encode` writes strict JSON, without calling metamethods. It accepts dense
+one-based arrays and string-keyed objects, not mixed or sparse tables.
+`nil` encodes as `null`. Cycles and nonfinite numbers raise errors. Nesting is
+limited to 64 containers and encoded output to 16 MiB. Use `pcall` to handle
+codec errors.
+
 ## Performance
 
 Ongoing campaign: every benchmark ≤1.2× LuaJIT. Current board (2026-08-27,
