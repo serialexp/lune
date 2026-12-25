@@ -9,11 +9,31 @@ assert(json.decode("false") == false and json.decode("[]")[1] == nil)
 for _, bad in ipairs({
     "",
     "01",
-    "1.",
     "1e",
-    "+1",
     "true false",
-    "[1,]",
+    "[1,,]",
+    "{,}",
+    "// no value",
+    "[1 /* missing close ]",
+    "1/*/",
+    "{x:1, \\u0078:2}",
+    "{\\u0030x:1}",
+    "{x\\u002d:1}",
+    "{😀:0}",
+    "{\u{301}a:1}",
+    "{a-b:1}",
+    "'\\08'",
+    "'\\9'",
+    "'\\x0'",
+    "'a\rb'",
+    ".",
+    "+.",
+    "0x",
+    "0x1p2",
+    "-01",
+    "+ 1",
+    "NaNx",
+    "undefined",
     '{"a":false,"a":2}',
     "{1:2}",
     "[",
@@ -25,5 +45,51 @@ for _, bad in ipairs({
     string.rep("[", 65) .. string.rep("]", 65),
 }) do
     assert(not pcall(json.decode, bad), bad)
+    assert(not pcall(json.decode, bad, "strict"), bad)
 end
-print("JSON reader: OK")
+assert(json.decode(' {"z": [null, false]} ', "strict").z[1] == json.null)
+assert(not pcall(json.decode, "true", "strcit"))
+for _, extended in ipairs({
+    "1.",
+    "+1",
+    "[1,]",
+    "{a:1}",
+    "'abc'",
+    "NaN",
+    "Infinity",
+    "0x1",
+    ".5",
+    "/* comment */true",
+    "1// eof",
+    '"\\x41"',
+    '"\\q"',
+    '"\0"',
+    "\u{feff}true",
+}) do
+    assert(pcall(json.decode, extended), extended)
+    assert(not pcall(json.decode, extended, "strict"), extended)
+end
+local config = json.decode([[
+// JSONC, including comment markers inside a URL
+{ "url" /* key */ : "https://example.org/*x*/", "flags": [true, // first
+false,], } // eof]])
+assert(config.url == "https://example.org/*x*/" and config.flags[2] == false)
+local obj = json.decode([[
+{ $x_1: 'a\'b"', true: null, 東京: +0xff, \u0061b\u0063: -.5, café: 1.e2,
+  á: '\x41\v\0\q', 𐐀2: -0Xf, }
+]])
+assert(obj["$x_1"] == "a'b\"" and obj["true"] == json.null and obj["東京"] == 255)
+assert(obj.abc == -0.5 and obj["café"] == 100 and obj["𐐀2"] == -15)
+assert(obj["a\u{301}"] == "A\v\0q")
+assert(json.decode("'a\\\r\nb\\\nc\\\u{2028}d'") == "abcd")
+assert(json.decode("\u{a0}// text\u{2029}\u{2005}42\u{3000}") == 42)
+assert(json.decode("0x007fffffffffffffff") == math.maxinteger)
+assert(math.type(json.decode("-0x8000000000000000")) == "integer")
+assert(json.decode("-0xffffffffffffffff") < 0)
+assert(json.decode("0x10000000000000000") > math.maxinteger)
+local nums = json.decode("[+Infinity, -Infinity, NaN, +NaN, -NaN, 0xffffffffffffffff]")
+assert(nums[1] == math.huge and nums[2] == -math.huge and nums[6] > 0)
+for i = 3, 5 do
+    assert(nums[i] ~= nums[i])
+end
+print("JSON, JSONC and JSON5 reader: OK")

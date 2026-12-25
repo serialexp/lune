@@ -1,4 +1,6 @@
--- Strict JSON reader for tool reports. Arrays are one-based; preserve nulls.
+-- decode(text) accepts JSON, JSONC and JSON5 in one pass. Use decode(text, "strict")
+-- for JSON-only protocols. Both reject duplicate keys and non-scalar escapes.
+-- Arrays are one-based; preserve nulls.
 local json = {
     null = {},
 }
@@ -13,7 +15,41 @@ local escapes = {
     t = "\t",
 }
 
-function json.decode(text)
+local ranges
+
+local function identifierChar(cp, first)
+    if not cp then
+        return false
+    end
+    if cp < 128 then
+        return cp == 36
+            or cp == 95
+            or cp >= 65 and cp <= 90
+            or cp >= 97 and cp <= 122
+            or not first and cp >= 48 and cp <= 57
+    end
+    ranges = ranges or require("tools.json_identifiers")
+    local lo, hi = 0, #ranges // 3 - 1
+    while lo <= hi do
+        local mid = (lo + hi) // 2
+        local i = mid * 3 + 1
+        if cp < ranges[i] then
+            hi = mid - 1
+        elseif cp > ranges[i + 1] then
+            lo = mid + 1
+        else
+            return not first or ranges[i + 2] == 1
+        end
+    end
+    return false
+end
+
+local whitespace = "^[ \n\t\r\v\f\u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]+"
+local lineEnd = "[\r\n\u{2028}\u{2029}]"
+
+function json.decode(text, mode)
+    assert(mode == nil or mode == "strict", "unknown JSON mode")
+    local relaxed = mode == nil
     local pos = 1
     local function need(ok)
         if not ok then
@@ -29,22 +65,77 @@ function json.decode(text)
         return false
     end
     local function space()
-        take("^[ \n\t\r]+")
+        if not relaxed then
+            take("^[ \n\t\r]+")
+            return
+        end
+        while true do
+            take(whitespace)
+            if take("^//") then
+                pos = text:find(lineEnd, pos) or #text + 1
+            elseif take("^/%*") then
+                local _, stop = text:find("*/", pos, true)
+                need(stop)
+                pos = stop + 1
+            else
+                return
+            end
+        end
     end
     local function hex()
         need(take("^%x%x%x%x"))
         return tonumber(text:sub(pos - 4, pos - 1), 16)
     end
-    local function quoted()
-        need(take('^"'))
+    local function unicode()
+        local cp = hex()
+        if cp >= 55296 and cp <= 56319 then
+            need(take("^\\u"))
+            local low = hex()
+            need(low >= 56320 and low <= 57343)
+            cp = 65536 + (cp - 55296) * 1024 + low - 56320
+        end
+        need(cp < 55296 or cp > 57343)
+        return cp
+    end
+    local function identifier()
+        local start, parts = pos, nil
+        local first = true
+        while true do
+            if take("^\\u") then
+                parts = parts or {}
+                parts[#parts + 1] = text:sub(start, pos - 3)
+                local cp = unicode()
+                need(identifierChar(cp, first))
+                parts[#parts + 1] = string.char(cp)
+                start = pos
+            elseif take(first and "^[%a_$][%w_$]*" or "^[%w_$]+") then
+                -- Consume each ASCII run without allocating a string per character.
+            elseif identifierChar(text:codepoint(pos), first) then
+                pos = pos + 1
+            else
+                break
+            end
+            first = false
+        end
+        need(not first)
+        local tail = text:sub(start, pos - 1)
+        if not parts then
+            return tail
+        end
+        parts[#parts + 1] = tail
+        return table.concat(parts)
+    end
+    local function quoted(quote)
+        pos = pos + 1
+        local special = not relaxed and '["\\\0-\31]' or quote == '"' and '["\\\r\n]' or "['\\\r\n]"
         local parts
         while true do
             local start = pos
-            local stop = text:find('["\\%z\1-\31]', pos)
+            local stop = text:find(special, pos)
             need(stop)
             pos = stop + 1
             local chunk = text:sub(start, stop - 1)
-            if text:sub(stop, stop) == '"' then
+            if text:sub(stop, stop) == quote then
                 if not parts then
                     return chunk
                 end
@@ -57,26 +148,29 @@ function json.decode(text)
             local key = text:sub(pos, pos)
             pos = pos + 1
             if key == "u" then
-                local cp = hex()
-                if cp >= 55296 and cp <= 56319 then
-                    need(take("^\\u"))
-                    local low = hex()
-                    need(low >= 56320 and low <= 57343)
-                    cp = 65536 + (cp - 55296) * 1024 + low - 56320
-                end
-                need(cp < 55296 or cp > 57343)
-                parts[#parts + 1] = string.char(cp)
-            else
-                need(escapes[key])
+                parts[#parts + 1] = string.char(unicode())
+            elseif escapes[key] then
                 parts[#parts + 1] = escapes[key]
+            elseif relaxed and key == "x" then
+                need(take("^%x%x"))
+                parts[#parts + 1] = string.char(tonumber(text:sub(pos - 2, pos - 1), 16))
+            elseif relaxed and key == "0" then
+                need(not take("^%d"))
+                parts[#parts + 1] = "\0"
+            elseif relaxed and key:find(lineEnd) then
+                if key == "\r" then
+                    take("^\n")
+                end
+            else
+                need(relaxed and key ~= "" and not key:find("%d"))
+                parts[#parts + 1] = key == "v" and "\v" or key
             end
         end
     end
     local function value(depth)
-        space()
         local c = text:sub(pos, pos)
-        if c == '"' then
-            return quoted()
+        if c == '"' or relaxed and c == "'" then
+            return quoted(c)
         end
         if c == "{" or c == "[" then
             need(depth < 64)
@@ -87,21 +181,31 @@ function json.decode(text)
             if take(close) then
                 return result
             end
-            repeat
+            while true do
                 local key = #result + 1
                 if c == "{" then
-                    space()
-                    key = quoted()
+                    local q = text:sub(pos, pos)
+                    if q == '"' or relaxed and q == "'" then
+                        key = quoted(q)
+                    else
+                        need(relaxed)
+                        key = identifier()
+                    end
                     space()
                     need(result[key] == nil and take("^:"))
+                    space()
                 end
                 result[key] = value(depth + 1)
                 space()
                 if take(close) then
                     return result
                 end
-            until not take("^,")
-            need(false)
+                need(take("^,"))
+                space()
+                if relaxed and take(close) then
+                    return result
+                end
+            end
         end
         if take("^true") then
             return true
@@ -113,10 +217,43 @@ function json.decode(text)
             return json.null
         end
         local start = pos
-        take("^%-")
-        need(take("^0") or take("^[1-9]%d*"))
+        local negative = take("^%-")
+        if relaxed then
+            if not negative then
+                take("^%+")
+            end
+            if take("^Infinity") then
+                return negative and -math.huge or math.huge
+            end
+            if take("^NaN") then
+                return math.huge - math.huge
+            end
+            if take("^0[xX]") then
+                local digits = pos
+                take("^0+")
+                local significant = pos
+                take("^%x+")
+                need(pos > digits)
+                -- Preserve exact signed integers, but don't let tonumber wrap wider literals.
+                local literal = text:sub(start, pos - 1)
+                local width = pos - significant
+                if width > 16
+                    or width == 16
+                        and text:sub(significant, pos - 1)
+                            > (negative and "8000000000000000" or "7fffffffffffffff") then
+                    literal = literal .. "p0"
+                end
+                local n = tonumber(literal)
+                need(n and math.abs(n) < math.huge)
+                return n
+            end
+        end
+        local whole = take("^0") or take("^[1-9]%d*")
         if take("^%.") then
-            need(take("^%d+"))
+            local fraction = take("^%d+")
+            need(whole and fraction or relaxed and (whole or fraction))
+        else
+            need(whole)
         end
         if take("^[Ee]") then
             take("^[+-]")
@@ -126,6 +263,7 @@ function json.decode(text)
         need(n and math.abs(n) < math.huge)
         return n
     end
+    space()
     local result = value(0)
     space()
     need(pos == #text + 1)

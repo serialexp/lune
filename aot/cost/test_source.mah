@@ -69,7 +69,7 @@ print(acc)
 end
 
 local function report(dir, src)
-    local data = json.decode(read(dir .. "/selection.json"))
+    local data = json.decode(read(dir .. "/selection.json"), "strict")
     local loop = data.frontend
     assert(data.schema == "offline-selection-v2" and loop.source_sha256 == digest(src))
     local images = text({
