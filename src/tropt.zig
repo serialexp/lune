@@ -560,12 +560,14 @@ fn guardKeyAux(op: IrOp, aux: i32) i32 {
 /// unfrozen if either wanted it (`GUARD_TABLE_WRITABLE`, OR), and a
 /// metatable allowed only if both allowed one (`GUARD_TABLE_ANY_META`,
 /// AND), so a trace with any access that relies on "no metatable" still
-/// checks for one (doc 77 §4.1, Q4), and marked `no_grid` if either wanted
-/// it (`GUARD_TABLE_NO_GRID`, OR).
+/// checks for one (doc 77 §4.1, Q4), marked `no_grid` if either wanted
+/// it (`GUARD_TABLE_NO_GRID`, OR), and a `.grid` table allowed only if both
+/// allowed one (`GUARD_TABLE_ALLOW_GRID`, AND), so any op requiring deflation
+/// still rejects `.grid` after deduplication.
 pub fn mergeTableGuardAux(kept: i32, folded: i32) i32 {
-    const or_bits = (kept | folded) & (trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_NO_GRID | trace.GUARD_TABLE_NOT_GRID);
-    const any_meta = kept & folded & trace.GUARD_TABLE_ANY_META;
-    return or_bits | any_meta;
+    const or_bits = (kept | folded) & (trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_NO_GRID);
+    const and_bits = kept & folded & (trace.GUARD_TABLE_ANY_META | trace.GUARD_TABLE_ALLOW_GRID);
+    return or_bits | and_bits;
 }
 
 /// The unoptimized path: dupe the recorder's arrays verbatim into owned slices
@@ -2097,6 +2099,13 @@ test "doc 77 Q4: guard_table auxes merge writable by OR and any-metatable by AND
     try testing.expectEqual(@as(i32, W), mergeTableGuardAux(M, W));
     try testing.expectEqual(@as(i32, W), mergeTableGuardAux(W | M, 0));
     try testing.expectEqual(@as(i32, W | M), mergeTableGuardAux(W | M, M));
+    const G = trace.GUARD_TABLE_ALLOW_GRID;
+    try testing.expectEqual(@as(i32, G), mergeTableGuardAux(G, G));
+    try testing.expectEqual(@as(i32, 0), mergeTableGuardAux(G, 0));
+    try testing.expectEqual(@as(i32, 0), mergeTableGuardAux(0, G));
+    try testing.expectEqual(@as(i32, W), mergeTableGuardAux(G, W));
+    try testing.expectEqual(@as(i32, W | M | G), mergeTableGuardAux(W | M | G, M | G));
+    try testing.expectEqual(@as(i32, W | M), mergeTableGuardAux(W | M | G, M));
 }
 
 /// Doc 77 Q4: the one guard left on a table after tropt merges `first`

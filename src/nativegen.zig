@@ -1166,11 +1166,13 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
             try a.cmpByteMemImm(preg, NO_GRID_OFF, 0);
             try a.jcc(.e, prologue_fail);
         }
-        // A non-grid guard for table stdlib ops: `array.lane != .grid`.
-        // Also emit in the prologue when `lane_in_body` deferred the lane check
+        // Default non-grid guard (`array.lane != .grid`) unless every covering
+        // `guard_table` opted in to `GUARD_TABLE_ALLOW_GRID`, `s.no_grid` already
+        // proves `!isGrid()`, or a hoisted prologue `s.lane` check already pinned
+        // a non-grid lane. Also emit when `lane_in_body` deferred the lane check
         // (one-shot anchors), otherwise an earlier op before the lane guard
         // would skip the `.grid` check.
-        if (s.not_grid and (s.lane < 0 or s.lane == GRID_LANE or s.lane_in_body)) {
+        if (s.not_grid and !s.no_grid and (s.lane < 0 or s.lane == GRID_LANE or s.lane_in_body)) {
             try a.cmpByteMemImm(preg, ArrLayout.array_base + ArrLayout.lane, GRID_LANE);
             try a.jcc(.e, prologue_fail);
         }
@@ -1402,7 +1404,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                         try a.cmpByteMemImm(tbl_reg, NO_GRID_OFF, 0);
                         try jccNativeExit(a, exit_labels, i, .e);
                     }
-                    if (ins.aux & trace.GUARD_TABLE_NOT_GRID != 0) {
+                    if (ins.aux & trace.GUARD_TABLE_ALLOW_GRID == 0 and ins.aux & trace.GUARD_TABLE_NO_GRID == 0) {
                         try a.cmpByteMemImm(tbl_reg, ArrLayout.array_base + ArrLayout.lane, GRID_LANE);
                         try jccNativeExit(a, exit_labels, i, .e);
                     }

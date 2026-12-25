@@ -13209,11 +13209,33 @@ test "row_view: irinterp guard_lane and aload reject GRID_LANE instead of exposi
     const TraceCode = @import("trace_code.zig").TraceCode;
     const grid_lane = trace_ir.GRID_LANE;
 
-    // 1. guard_lane(GRID_LANE) must fail-closed with a guard exit.
+    // 0. Default guard_table (aux = 0) must reject a `.grid` table so ops
+    // whose tier-0 counterpart calls deflateGrid cannot skip deflation.
+    var gt_consts = [_]Value{};
+    var gt_instrs = [_]trace_ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0, .ty = .heap },
+        .{ .op = .guard_table, .a = 0 },
+        .{ .op = .loop },
+    };
+    const t_gt = TraceCode{
+        .anchor = undefined,
+        .instrs = &gt_instrs,
+        .consts = &gt_consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+    };
+    var regs_gt = [_]Value{Value.heap(&outer.header)};
+    var vals_gt: [gt_instrs.len]Value = undefined;
+    const r_gt = irinterp.executeValuesCtx(.{ .heap = &heap }, &t_gt, &regs_gt, &vals_gt);
+    try testing.expectEqual(@as(usize, 0), r_gt.completed);
+    try testing.expectEqual(@as(u32, 1), r_gt.exit_instr);
+
+    // 1. guard_lane(GRID_LANE) must fail-closed with a guard exit even when
+    // guard_table carries GUARD_TABLE_ALLOW_GRID.
     var gl_consts = [_]Value{};
     var gl_instrs = [_]trace_ir.IrInstr{
         .{ .op = .slot_load, .aux = 0, .ty = .heap },
-        .{ .op = .guard_table, .a = 0 },
+        .{ .op = .guard_table, .a = 0, .aux = trace_ir.GUARD_TABLE_ALLOW_GRID },
         .{ .op = .guard_lane, .a = 0, .aux = grid_lane },
         .{ .op = .loop },
     };
@@ -13251,4 +13273,99 @@ test "row_view: irinterp guard_lane and aload reject GRID_LANE instead of exposi
     const r_al = irinterp.executeValuesCtx(.{ .heap = &heap }, &t_al, &regs_al, &vals_al);
     try testing.expectEqual(@as(usize, 0), r_al.completed);
     try testing.expectEqual(@as(u32, 3), r_al.exit_instr);
+}
+
+fn expectModesMatchTier0(source: [:0]const u8) !void {
+    var base_buf: [256]u8 = undefined;
+    var base_sink = io.Writer.fixed(&base_buf);
+    try util.runCapturedTuned(testing.allocator, source, &base_sink, false, .off, .{});
+    const expected = base_sink.buffered();
+    try testing.expect(expected.len > 0);
+    try expectProgram(source, expected);
+}
+
+test "grid_deflate: absent reads, rawget, ipairs EOF, and pure grid ops match tier-0 object ids" {
+    // 1. Exact absent-get-skips-grid-deflate repro: plain[1..80] then grid[81],
+    // absent string field read must side-exit and deflate g so tostring({}) id matches tier 0.
+    try expectModesMatchTier0(
+        \\local g = {}
+        \\for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\for i = 1, 4 do for j = 1, 4 do g[i][j] = i * j end end
+        \\local plain, xs = {}, {}
+        \\for i = 1, 80 do xs[i] = plain end
+        \\xs[81] = g
+        \\local n = 0
+        \\for i = 1, 81 do
+        \\  if xs[i].missing == nil then n = n + 1 end
+        \\end
+        \\print(n, tostring({}))
+    );
+
+    // 2. Absent numeric read (indexResolve) and rawget absent string/numeric reads.
+    try expectModesMatchTier0(
+        \\local function make_grid()
+        \\  local g = {}
+        \\  for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\  for i = 1, 4 do for j = 1, 4 do g[i][j] = i + j end end
+        \\  return g
+        \\end
+        \\local plain = {}
+        \\local xs1, xs2, xs3 = {}, {}, {}
+        \\for i = 1, 80 do
+        \\  xs1[i] = plain
+        \\  xs2[i] = plain
+        \\  xs3[i] = plain
+        \\end
+        \\xs1[81] = make_grid()
+        \\xs2[81] = make_grid()
+        \\xs3[81] = make_grid()
+        \\local n1, n2, n3 = 0, 0, 0
+        \\for i = 1, 81 do
+        \\  if xs1[i][9] == nil then n1 = n1 + 1 end
+        \\end
+        \\for i = 1, 81 do
+        \\  if rawget(xs2[i], "missing") == nil then n2 = n2 + 1 end
+        \\end
+        \\for i = 1, 81 do
+        \\  if rawget(xs3[i], 9) == nil then n3 = n3 + 1 end
+        \\end
+        \\print(n1, n2, n3, tostring({}))
+    );
+
+    // 3. Direct ipairs_iter EOF on mixed empty plain tables + grid: nInextN
+    // calls iterableArg which deflates the grid; trace EOF must side-exit.
+    try expectModesMatchTier0(
+        \\local g = {}
+        \\for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\for i = 1, 4 do for j = 1, 4 do g[i][j] = i * j end end
+        \\local plain, xs = {}, {}
+        \\for i = 1, 80 do xs[i] = plain end
+        \\xs[81] = g
+        \\local it = ipairs(plain)
+        \\local n = 0
+        \\for i = 1, 81 do
+        \\  if it(xs[i], 9) == nil then n = n + 1 end
+        \\end
+        \\print(n, tostring({}))
+    );
+
+    // 4. Grid-preserving pure ops (#, rawlen, type, getmetatable, rawequal, ==,
+    // loading/storing a grid reference, fused g[i][j]) must NOT deflate the grid
+    // and must keep identical object ids across all modes.
+    try expectModesMatchTier0(
+        \\local g = {}
+        \\for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\for i = 1, 4 do for j = 1, 4 do g[i][j] = i * j end end
+        \\local xs = {}
+        \\for i = 1, 100 do xs[i] = g end
+        \\local s = 0
+        \\for i = 1, 100 do
+        \\  local t = xs[i]
+        \\  s = s + #t + rawlen(t) + t[2][3]
+        \\  if type(t) == "table" and getmetatable(t) == nil and rawequal(t, g) and t == g then
+        \\    s = s + 1
+        \\  end
+        \\end
+        \\print(s, tostring({}))
+    );
 }

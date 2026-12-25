@@ -89,12 +89,18 @@ pub const GUARD_TABLE_ANY_META: i32 = 2;
 /// entry for an invariant table. Guards on one table merge by OR on it.
 pub const GUARD_TABLE_NO_GRID: i32 = 4;
 
-/// `guard_table`'s `aux` bit for ops whose tier-0 native (`tableArg` /
-/// `iterableArg`) deflates a grid table: the table must NOT currently be in
-/// the `.grid` array lane (`!tbl.array.isGrid()`). Unlike `GUARD_TABLE_NO_GRID`
-/// (which checks the permanent `no_grid` mark), any ordinary non-grid table
-/// passes regardless of its array lane. Guards merge by OR on it.
-pub const GUARD_TABLE_NOT_GRID: i32 = 8;
+/// `guard_table`'s `aux` bit for a table that may still be in the `.grid`
+/// array lane: by default (bit unset), `guard_table` rejects `.grid` tables
+/// (`!tbl.array.isGrid()`) so any recorded op whose tier-0 counterpart calls
+/// `deflateGrid` (reads, `rawget`, `ipairs`/`pairs`/`next`, `table.*`, stores,
+/// etc.) cannot silently skip deflation and shift later object ids. Ops that
+/// do not deflate a grid on tier 0 (`#t`, `rawlen`, `type`, `getmetatable`,
+/// `rawequal`, `==`, loading/carrying a table reference) or are immediately
+/// followed by a stricter guard that already rejects `.grid` (`guard_lane`,
+/// `guard_hash`/`href`, `load_meta`, `GUARD_TABLE_NO_GRID`) explicitly opt in
+/// with `GUARD_TABLE_ALLOW_GRID`. Guards on one table merge by AND on this bit
+/// (tropt): the merged guard allows a grid only if every guard it absorbed did.
+pub const GUARD_TABLE_ALLOW_GRID: i32 = 8;
 
 /// `array.Lane.grid` ordinal. Scalar array IR ops (`guard_lane`, `aref`,
 /// `aload`, `astore`, `astore_append`) must never carry this lane, because
@@ -176,7 +182,9 @@ pub const IrOp = enum(u8) {
     /// table must also not be frozen (doc 76 §5), or tier-0 raises;
     /// `GUARD_TABLE_ANY_META`, a metatable is allowed (doc 77 §4.1);
     /// `GUARD_TABLE_NO_GRID`, the table is marked `no_grid` (a fused store's
-    /// container, doc 14). 0 means a metatable-free table, frozen or not.
+    /// container, doc 14); `GUARD_TABLE_ALLOW_GRID`, a `.grid` table is allowed
+    /// (by default `.grid` side-exits so tier-0 `deflateGrid` is never skipped).
+    /// 0 means a metatable-free, non-grid table, frozen or not.
     guard_table,
     /// `a`=table value ref, `aux`=lane → the table's array lane equals `aux`
     /// (bails if a monotonic widen moved it past the recorded lane).

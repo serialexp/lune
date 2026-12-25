@@ -128,8 +128,10 @@ pub const SlotInfo = struct {
     /// `GUARD_TABLE_NO_GRID`, so the prologue also checks once that the table
     /// is marked `no_grid` (a fused store's container, doc 14).
     no_grid: bool = false,
-    /// For a `.ptr` (table) invariant slot: a covering `guard_table` carries
-    /// `GUARD_TABLE_NOT_GRID`, so the prologue checks once that `array.lane != .grid`.
+    /// For a `.ptr` (table) invariant slot: at least one covering `guard_table`
+    /// lacks `GUARD_TABLE_ALLOW_GRID`, so the prologue checks once that
+    /// `array.lane != .grid`. False when no `guard_table` covers the slot (e.g.
+    /// a `guard_grid`-only slot) or every covering guard carries `ALLOW_GRID`.
     not_grid: bool = false,
     /// For a `.func` (cross-frame callee snapshot) invariant slot: the recorded
     /// `Proto.id` its covering `guard_func` pins, checked once in the prologue
@@ -1282,6 +1284,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var has_aref = false;
         var guards: u32 = 0;
         var any_meta_guards: u32 = 0;
+        var allow_grid_guards: u32 = 0;
         for (t.instrs) |g| {
             if (g.op == .aref and g.a == lr) has_aref = true;
             if (g.op == .guard_lane and g.a == lr) {
@@ -1292,12 +1295,13 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
             if (g.op == .guard_table and g.a == lr) {
                 guards += 1;
                 if (g.aux & trace.GUARD_TABLE_ANY_META != 0) any_meta_guards += 1;
+                if (g.aux & trace.GUARD_TABLE_ALLOW_GRID != 0) allow_grid_guards += 1;
                 if (g.aux & trace.GUARD_TABLE_WRITABLE != 0) s.writable = true;
                 if (g.aux & trace.GUARD_TABLE_NO_GRID != 0) s.no_grid = true;
-                if (g.aux & trace.GUARD_TABLE_NOT_GRID != 0) s.not_grid = true;
             }
         }
         s.meta_ok = guards != 0 and any_meta_guards == guards;
+        s.not_grid = guards != 0 and allow_grid_guards != guards;
         if (has_aref and s.lane < 0) return error.Bail; // array access without a pinned lane
     }
     // A `.ptr` table accessed as a GRID (doc 14) carries no `guard_lane`; instead a
