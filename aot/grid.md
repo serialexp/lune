@@ -112,3 +112,11 @@ floating-point control checks; failure before any effects permits the original
 loop. There is no optional plan search to skip. The linear proof costs more
 than a single execution at every measured size; observation cannot replace
 it. Certificate lifetime, invalidation and reuse frequency remain unknown.
+
+## Proof-stage competition
+
+[Grid proof v1](blind/proof/synthesis.md) measured a parity-only, guarded
+reciprocal approach at 8.041 ms for 50M in the isolated ReleaseFast judge.
+This is not a replacement for the cold Safe baseline above. The application
+for a future JIT is a smaller potential certificate cost, not permission to
+skip the proof. Linear worst-case work and exact replay remain budget risks.

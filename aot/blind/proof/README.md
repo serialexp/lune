@@ -30,3 +30,6 @@ host; median sibling busy 11.2%, peak 98.2%. Keep the same private seed and
 judge object for submissions. Five rotated processes for each valid response,
 16 alternating pairs for revisions and synthesis. One fresh attempt per
 provider per round, then one separate Claude synthesis. No retries or repairs.
+
+[Initial submissions](round-1.md) · [Private revisions](round-2.md) ·
+[Separate synthesis, direct comparisons and transfer checks](synthesis.md).

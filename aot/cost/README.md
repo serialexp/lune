@@ -1542,3 +1542,8 @@ setup or infer a live-JIT win. No new execution-price calibration.
 `just aot-profile <fresh-directory> 3 [saved-compiler]` measures fresh processes,
 not a warmed sequence. Use the paired mode to evaluate compiler changes; do
 not compare these numbers to the earlier in-process series as an A/B.
+
+## Grid certificate trial (2026-12-25)
+
+[Stage-only comparison](../blind/proof/synthesis.md): same answers, different
+proof algorithms. No execution-price calibration or compiler timing change.
