@@ -17,6 +17,7 @@ release:
 # stale and you debug a binary that predates your changes (costs a few seconds,
 # saves a debugging detour).
 test: build check-jit-boundaries fmt-check check-release-lib
+    ./zig-out/bin/mahina tools/test_json.mah
     zig build test
 
 # The ReleaseFast library must build. `src/asm/offsets_x64.inc` has a block of
@@ -30,11 +31,11 @@ check-release-lib:
 # The repo's own mahina sources are in the one standard style (doc 83 §9).
 # Fix with `just fmt`.
 fmt-check: build
-    ./zig-out/bin/mahina fmt --check bench tests viz src
+    ./zig-out/bin/mahina fmt --check bench tests viz src tools aot
 
 # Format the repo's mahina sources in place.
 fmt: build
-    ./zig-out/bin/mahina fmt bench tests viz src
+    ./zig-out/bin/mahina fmt bench tests viz src tools aot
 
 # Enforce the implemented JIT dependency boundaries, including scanner tests.
 check-jit-boundaries:

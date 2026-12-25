@@ -1,0 +1,29 @@
+local json = require("tools.json")
+local data = json.decode(
+    ' {"a":[false, null, true, -2.45e+2, 0], "b":{}, "\\u00e9":"雪\\n\\ud83d\\ude00\\\\\\\""} \n'
+)
+assert(#data.a == 5 and data.a[1] == false and data.a[2] == json.null and data.a[3])
+assert(data.a[4] == -245 and data.a[5] == 0 and next(data.b) == nil)
+assert(data["é"] == '雪\n😀\\"')
+assert(json.decode("false") == false and json.decode("[]")[1] == nil)
+for _, bad in ipairs({
+    "",
+    "01",
+    "1.",
+    "1e",
+    "+1",
+    "true false",
+    "[1,]",
+    '{"a":false,"a":2}',
+    "{1:2}",
+    "[",
+    '"',
+    '"a\nb"',
+    '"\\x"',
+    '"\\uD800"',
+    '"\\udc00"',
+    string.rep("[", 65) .. string.rep("]", 65),
+}) do
+    assert(not pcall(json.decode, bad), bad)
+end
+print("JSON reader: OK")

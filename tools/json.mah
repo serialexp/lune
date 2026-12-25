@@ -1,0 +1,135 @@
+-- Strict JSON reader for tool reports. Arrays are one-based; preserve nulls.
+local json = {
+    null = {},
+}
+local escapes = {
+    ['"'] = '"',
+    ["\\"] = "\\",
+    ["/"] = "/",
+    b = "\b",
+    f = "\f",
+    n = "\n",
+    r = "\r",
+    t = "\t",
+}
+
+function json.decode(text)
+    local pos = 1
+    local function need(ok)
+        if not ok then
+            error("invalid JSON at character " .. pos)
+        end
+    end
+    local function take(pattern)
+        local start, stop = text:find(pattern, pos)
+        if start then
+            pos = stop + 1
+            return true
+        end
+        return false
+    end
+    local function space()
+        take("^[ \n\t\r]+")
+    end
+    local function hex()
+        need(take("^%x%x%x%x"))
+        return tonumber(text:sub(pos - 4, pos - 1), 16)
+    end
+    local function quoted()
+        need(take('^"'))
+        local parts
+        while true do
+            local start = pos
+            local stop = text:find('["\\%z\1-\31]', pos)
+            need(stop)
+            pos = stop + 1
+            local chunk = text:sub(start, stop - 1)
+            if text:sub(stop, stop) == '"' then
+                if not parts then
+                    return chunk
+                end
+                parts[#parts + 1] = chunk
+                return table.concat(parts)
+            end
+            need(text:sub(stop, stop) == "\\")
+            parts = parts or {}
+            parts[#parts + 1] = chunk
+            local key = text:sub(pos, pos)
+            pos = pos + 1
+            if key == "u" then
+                local cp = hex()
+                if cp >= 55296 and cp <= 56319 then
+                    need(take("^\\u"))
+                    local low = hex()
+                    need(low >= 56320 and low <= 57343)
+                    cp = 65536 + (cp - 55296) * 1024 + low - 56320
+                end
+                need(cp < 55296 or cp > 57343)
+                parts[#parts + 1] = string.char(cp)
+            else
+                need(escapes[key])
+                parts[#parts + 1] = escapes[key]
+            end
+        end
+    end
+    local function value(depth)
+        space()
+        local c = text:sub(pos, pos)
+        if c == '"' then
+            return quoted()
+        end
+        if c == "{" or c == "[" then
+            need(depth < 64)
+            pos = pos + 1
+            local close = c == "{" and "^}" or "^%]"
+            local result = {}
+            space()
+            if take(close) then
+                return result
+            end
+            repeat
+                local key = #result + 1
+                if c == "{" then
+                    space()
+                    key = quoted()
+                    space()
+                    need(result[key] == nil and take("^:"))
+                end
+                result[key] = value(depth + 1)
+                space()
+                if take(close) then
+                    return result
+                end
+            until not take("^,")
+            need(false)
+        end
+        if take("^true") then
+            return true
+        end
+        if take("^false") then
+            return false
+        end
+        if take("^null") then
+            return json.null
+        end
+        local start = pos
+        take("^%-")
+        need(take("^0") or take("^[1-9]%d*"))
+        if take("^%.") then
+            need(take("^%d+"))
+        end
+        if take("^[Ee]") then
+            take("^[+-]")
+            need(take("^%d+"))
+        end
+        local n = tonumber(text:sub(start, pos - 1))
+        need(n and math.abs(n) < math.huge)
+        return n
+    end
+    local result = value(0)
+    space()
+    need(pos == #text + 1)
+    return result
+end
+
+return json
