@@ -6,7 +6,7 @@ local scores = require("aot.blind.scores")
 local validName = require("aot.blind.sandbox").validName
 local M = {}
 
-local function firstRound(spec, provider, root)
+local function firstRound(spec, provider, root, allowFailure)
     local dir = root .. "/" .. provider .. "-r1"
     local meta = R.read(dir .. "/run.json")
     assert(
@@ -14,10 +14,11 @@ local function firstRound(spec, provider, root)
             and meta.provider == provider
             and meta.round == 1
             and R.encode(meta.packet_sha256) == R.encode(spec.hashes)
-            and meta.status == "unscored; review isolation and source",
+            and (meta.status == "unscored; review isolation and source"
+                or allowFailure and meta.status == "invalid or failed response"),
         "wrong or incomplete first round"
     )
-    return dir
+    return dir, meta.status
 end
 
 local function baseline(spec, provider, root)
@@ -125,6 +126,12 @@ function M.evidence(spec, provider, dir, name, sha)
 end
 
 function M.prompt(spec, provider, root)
+    if spec.zig then
+        local _, status = firstRound(spec, provider, root, true)
+        if status == "invalid or failed response" then
+            return "\nRound 2. Your first response failed response validation. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
+        end
+    end
     local dir, name, sha = baseline(spec, provider, root)
     local item = M.evidence(spec, provider, dir, name, sha)
     local lines = {

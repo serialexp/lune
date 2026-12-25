@@ -52,7 +52,10 @@ route replays that cohort, not a new first-round response.
 conditions and disassembly. It recomputes medians from raw samples rather than
 trusting stored summaries. Only that entrant's own source, disassembly and
 summary accompany the task. No seed, ranking, raw reports or other solutions.
-An invalid baseline stops the request. Never send raw failure diagnostics.
+An invalid baseline stops the request. For the Zig cohort only, an archived
+`invalid or failed response` instead permits the one private revision with a
+fixed response-validation category and no source or timing. This is not a
+repeat of the first attempt. Never send raw failure diagnostics.
 Grok and Antigravity take the prompt on argv; oversized prompts fail before
 reservation. Treat process visibility on the operator host accordingly.
 

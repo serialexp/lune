@@ -23,6 +23,20 @@ local function exercise()
             return "mock"
         end
     )
+    local invite = require("aot.blind.invitations").invite
+    local function version()
+        return "mock"
+    end
+    local function invalid()
+        return { ok = true, stdout = string.encode("not a response") }
+    end
+    assert(not pcall(invite, spec, "codex", root, 1, invalid, version))
+    local retry = revision.prompt(spec, "codex", root)
+    assert(
+        retry:find("failed response validation", 1, true) and not retry:find("not a response", 1, true)
+    )
+    assert(not pcall(revision.prompt, spec, "claude", root))
+    assert(not pcall(revision.prompt, spec, "grok", root))
     local source = F.read(spec.packet .. "/control/entry.zig")
     local path = dir .. "/entry.zig"
     F.write(path, source)
