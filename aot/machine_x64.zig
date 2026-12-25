@@ -5,13 +5,13 @@ const x = @import("../src/x64.zig");
 const m = @import("machine.zig");
 const Asm = x.Assembler;
 pub const start = 64;
-const RM = union(enum) { reg: u4, mem: m.Mem, rip: x.Label };
+pub const RM = union(enum) { reg: u4, mem: m.Mem, rip: x.Label };
 
-fn bytes(a: *Asm, data: []const u8) !void {
+pub fn bytes(a: *Asm, data: []const u8) !void {
     try a.code.appendSlice(a.gpa, data);
 }
 
-fn vex(a: *Asm, map: u2, pp: u2, w: bool, wide: bool, opcode: u8, reg: u4, v: u4, rm: RM) !void {
+pub fn vex(a: *Asm, map: u2, pp: u2, w: bool, wide: bool, opcode: u8, reg: u4, v: u4, rm: RM) !void {
     const b = switch (rm) {
         .reg => |r| r >= 8,
         .mem => |mem| @backingInt(mem.base) >= 8,
@@ -36,7 +36,7 @@ fn vex(a: *Asm, map: u2, pp: u2, w: bool, wide: bool, opcode: u8, reg: u4, v: u4
     }
 }
 
-fn literal(a: *Asm, value: u64) !void {
+pub fn literal(a: *Asm, value: u64) !void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &buf, value, .little);
     try bytes(a, &buf);
