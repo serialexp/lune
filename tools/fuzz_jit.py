@@ -1319,6 +1319,115 @@ class Strings(Program):
         self.add("print(tot)")
 
 
+class Aliases(Program):
+    """Fresh tables (`tnew`, `tclone`, `sencode`) mutated through aliases
+    (`table.freeze`, `setmetatable` with `__newindex`/`__index`) after trace
+    recording.
+
+    Catches stale fresh-table guard elision and stale alias facts across both
+    direct stores, `rawset`, and `table.*` mutators, while printing final state
+    and a fresh object ID (`tostring({})`).
+    """
+
+    def build(self):
+        origin = self.r.choice(["tnew_empty", "tnew_list", "tclone_plain", "tclone_meta", "sencode"])
+        escape = self.r.choice(["bucket_array", "bucket_hash", "nested_ctor"])
+        mutation = self.r.choice(["freeze", "setmt_newindex", "setmt_index"])
+        op = self.r.choice(["tset_arr", "tset_hash", "rawset", "tinsert", "tremove", "tsort"])
+        trigger = self.r.randint(130, 170)
+        iters = trigger + self.r.randint(25, 60)
+        control = self.r.choice([True, False])
+
+        self.add("local hits = 0")
+        self.add("local mt_ni = { __newindex = function(t, k, v) hits = hits + 1 rawset(t, k, (v or 0) + 10) end }")
+        self.add("local mt_idx = { __index = function(t, k) hits = hits + 1 return 77 end }")
+        self.add("local out = { last = 0, acc = 0 }")
+
+        # Keep loop locals inside `run()` (no mutable upvalues) and wrap the whole
+        # loop in `pcall(run)` so tnew/escape/freeze/store stay in ONE traced loop.
+        with self.block("local function run()"):
+            self.add("local src = { 3, 1, 2 }")
+            self.add("local mt_plain = {}")
+            self.add("local src_m = setmetatable({ 3, 1, 2 }, mt_plain)")
+            self.add("local k = {}")
+            self.add(f"for i = 1, {iters} do k[i] = 1 end")
+            if self.r.choice([True, False]):
+                self.add(f"k[{trigger}] = 2")
+            else:
+                self.add(f"for i = {trigger}, {iters}, {self.r.choice([1, 2, 3])} do k[i] = 2 end")
+            if escape == "bucket_array":
+                self.add("local b = { {} }")
+            elif escape == "bucket_hash":
+                self.add("local b = { a = {} }")
+                self.add(f"local fk = {{}} for i = 1, {iters} do fk[i] = (k[i] == 1) and 'a' or 'b' end")
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {iters} do"):
+                if origin == "tnew_empty":
+                    self.add("local t = {}")
+                elif origin == "tnew_list":
+                    self.add("local t = { 3, 1, 2 }")
+                elif origin == "tclone_plain":
+                    self.add("local t = table.clone(src)")
+                elif origin == "tclone_meta":
+                    self.add("local t = table.clone(src_m)")
+                else:
+                    self.add('local t = string.encode("cba")')
+
+                if control:
+                    self.add("local unescaped = { i, i + 1 }")
+                    self.add("local decoy = {}")
+                    self.add("table.freeze(decoy)")
+                    self.add("unescaped[3] = i + 2")
+                    self.add("acc = acc + unescaped[3]")
+
+                if escape == "bucket_array":
+                    self.add("b[2] = t")
+                    self.add("local u = b[k[i]]")
+                elif escape == "bucket_hash":
+                    self.add("b.b = t")
+                    self.add("local u = b[fk[i]]")
+                else:
+                    self.add("local pair = { {}, t }")
+                    self.add("local u = pair[k[i]]")
+
+                if mutation == "freeze":
+                    self.add("table.freeze(u)")
+                elif mutation == "setmt_newindex":
+                    self.add("setmetatable(u, mt_ni)")
+                else:
+                    self.add("setmetatable(u, mt_idx)")
+
+                if op == "tset_arr":
+                    self.add("t[5] = 99")
+                    self.add("acc = acc + t[5]")
+                elif op == "tset_hash":
+                    self.add("t.extra = 99")
+                    self.add("acc = acc + t.extra")
+                elif op == "rawset":
+                    self.add("rawset(t, 5, 99)")
+                    self.add("acc = acc + rawget(t, 5)")
+                elif op == "tinsert":
+                    self.add("table.insert(t, 99)")
+                    self.add("acc = acc + #t")
+                elif op == "tremove":
+                    self.add("table.remove(t)")
+                    self.add("acc = acc + #t")
+                else:
+                    self.add("table.sort(t)")
+                    self.add("acc = acc + #t")
+
+                if mutation == "setmt_index":
+                    self.add("acc = acc + (t.missing or 0)")
+                self.add("out.last = i")
+                self.add("out.acc = acc")
+                if escape == "bucket_array":
+                    self.add("b[1] = {}")
+                elif escape == "bucket_hash":
+                    self.add("b.a = {}")
+        self.add("local ok = pcall(run)")
+        self.add("print(ok, out.last, hits, out.acc, tostring({}))")
+
+
 SHAPES = {
     "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
     "frames": lambda rng: General(rng, "peeeoooo"),
@@ -1328,6 +1437,7 @@ SHAPES = {
     "closures": Closures,
     "long": Long,
     "strings": Strings,
+    "aliases": Aliases,
 }
 
 

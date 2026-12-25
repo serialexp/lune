@@ -459,6 +459,10 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         tropt.optimize(gpa, instrs, consts, exit_for_opt) catch |e| switch (e) {
             error.OutOfMemory => try tropt.dupe(gpa, instrs, consts, entry),
         }
+    else if (options.optimize and rec.precise)
+        tropt.elideTableGuards(gpa, instrs, consts, entry, exit_for_opt) catch |e| switch (e) {
+            error.OutOfMemory => try tropt.dupe(gpa, instrs, consts, entry),
+        }
     else
         try tropt.dupe(gpa, instrs, consts, entry);
     errdefer {

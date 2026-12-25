@@ -13679,3 +13679,243 @@ test "JIT: tset_run matches tier-0 array lanes, frozen bit, grid inflation, and 
     }
 }
 
+test "JIT: fresh-table alias freeze and setmetatable preserve guards and match tier 0 (including keyframes)" {
+    const ktu = @import("keyframeser_testutil.zig");
+    const gpa = testing.allocator;
+
+    const cases = [_][:0]const u8{
+        // 1. tnew escaped into bucket, frozen via alias, then t[1] = 99 (pcall outside loop):
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok, err = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = { i }
+        \\    b[2] = t
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    t[1] = 99
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 2. tnew escaped into bucket, setmetatable(__newindex) via alias, then t[1] = 99:
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local hits = 0
+        \\local mt = { __newindex = function(t, key, v) hits = hits + 1 rawset(t, key, v + 10) end }
+        \\local sum = 0
+        \\for i = 1, 200 do
+        \\  local t = {}
+        \\  b[2] = t
+        \\  local u = b[k[i]]
+        \\  setmetatable(u, mt)
+        \\  t[1] = 99
+        \\  sum = sum + (t[1] or 0)
+        \\  b[1] = {}
+        \\end
+        \\print(hits, sum, tostring({}))
+        ,
+        // 3. tclone escaped into bucket, frozen via alias, then rawset(t, 1, 99):
+        \\local src = { 10, 20 }
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = table.clone(src)
+        \\    b[2] = t
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    rawset(t, 1, 99)
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 4. tclone escaped into bucket, setmetatable(__newindex) via alias, then t.x = 7:
+        \\local src = { 10, 20 }
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local hits, sum = 0, 0
+        \\local mt = { __newindex = function(t, key, v) hits = hits + 1 rawset(t, key, v + 5) end }
+        \\for i = 1, 200 do
+        \\  local t = table.clone(src)
+        \\  b[2] = t
+        \\  local u = b[k[i]]
+        \\  setmetatable(u, mt)
+        \\  t.x = 7
+        \\  sum = sum + t.x
+        \\  b[1] = {}
+        \\end
+        \\print(hits, sum, tostring({}))
+        ,
+        // 5. sencode escaped into bucket, frozen via alias, then t[1] = 99:
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = string.encode("abc")
+        \\    b[2] = t
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    t[1] = 99
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 6. tnew escaped via nested constructor ({ {}, t } -> sfmt_arg + tset_run) and frozen via alias:
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = { i }
+        \\    local pair = { {}, t }
+        \\    local u = pair[k[i]]
+        \\    table.freeze(u)
+        \\    t[1] = 99
+        \\    last = i
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 7. Back-edge carried table frozen via alias on a late iteration:
+        \\local prev = { 1 }
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    b[2] = prev
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    prev[1] = i
+        \\    prev = { i }
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, prev[1], tostring({}))
+        ,
+        // 8. Table library mutators (insert, remove, sort) after alias freeze on fresh table:
+        \\local function run_op(which)
+        \\  local b = { {} }
+        \\  local k = {}
+        \\  for i = 1, 200 do k[i] = 1 end
+        \\  k[120] = 2
+        \\  local last = 0
+        \\  local ok = pcall(function()
+        \\    for i = 1, 200 do
+        \\      local t = { 3, 1, 2 }
+        \\      b[2] = t
+        \\      local u = b[k[i]]
+        \\      table.freeze(u)
+        \\      if which == 1 then table.insert(t, 4)
+        \\      elseif which == 2 then table.remove(t)
+        \\      else table.sort(t) end
+        \\      last = i
+        \\      b[1] = {}
+        \\    end
+        \\  end)
+        \\  return ok, last
+        \\end
+        \\local ok1, l1 = run_op(1)
+        \\local ok2, l2 = run_op(2)
+        \\local ok3, l3 = run_op(3)
+        \\print(ok1, l1, ok2, l2, ok3, l3, tostring({}))
+        ,
+    };
+
+    const runOne = struct {
+        fn call(alloc: std.mem.Allocator, src: [:0]const u8, mode: TraceMode) !struct { out: []u8, snap: []u8 } {
+            const parser = @import("parser.zig");
+            const diag = @import("diag.zig");
+            const keyframeser = @import("keyframeser.zig");
+            var diags = diag.Diagnostics.init(alloc);
+            defer diags.deinit();
+            var tree = try parser.parse(alloc, src, &diags);
+            defer tree.deinit();
+            var vm = try Vm.init(alloc);
+            defer vm.deinit();
+            var buf: [4096]u8 = undefined;
+            var sink = io.Writer.fixed(&buf);
+            vm.out = &sink;
+            configTraceMode(&vm, mode);
+            vm.trace.config.hotloop = 8;
+            vm.trace.config.hotguard = 2;
+            var chunk = try compiler.compile(alloc, vm.heap, src, tree.root, &diags);
+            defer chunk.deinit();
+            try testing.expect(!diags.hasErrors());
+            _ = try vm.run(chunk.proto);
+            return .{
+                .out = try alloc.dupe(u8, sink.buffered()),
+                .snap = try keyframeser.encodeSnapshot(alloc, &vm),
+            };
+        }
+    }.call;
+
+    const modes = [_]TraceMode{ .record_execute_noopt, .record_execute, .record_execute_native };
+    for (cases) |src| {
+        const ref = try runOne(gpa, src, .off);
+        defer gpa.free(ref.out);
+        defer gpa.free(ref.snap);
+        for (modes) |mode| {
+            if (mode == .record_execute_native and comptime !@import("nativegen.zig").is_x64_linux) continue;
+            const got = try runOne(gpa, src, mode);
+            defer gpa.free(got.out);
+            defer gpa.free(got.snap);
+            try testing.expectEqualStrings(ref.out, got.out);
+            try ktu.expectSameStateAcrossTiers(ref.snap, got.snap);
+        }
+    }
+}
+
+test "JIT: clean fresh-table loop elides all redundant guard_table ops via tropt.elideTableGuards" {
+    const src: [:0]const u8 =
+        \\local sum = 0
+        \\for i = 1, 150 do
+        \\  local t = { i, i + 1, i + 2 }
+        \\  t[4] = i + 3
+        \\  sum = sum + t[1] + t[4]
+        \\end
+        \\print(sum)
+    ;
+    try util.expectProgramTuned(src ++ "\n", "23100\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+            if (mode != .record_execute and mode != .record_execute_native) return;
+            if (vm.heap.gc_stress) return;
+            var saw_tnew = false;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (!ct.code.inline_effects) continue;
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .tnew) saw_tnew = true;
+                    if (ins.op == .guard_table) {
+                        const target_op = ct.code.instrs[ins.a].op;
+                        try testing.expect(!trace_ir.opSpec(target_op).fresh_table);
+                    }
+                }
+            }
+            try testing.expect(saw_tnew);
+        }
+    }.inspect });
+}

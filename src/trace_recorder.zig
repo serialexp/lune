@@ -9386,9 +9386,7 @@ pub const RecordingSession = struct {
                     .string => if (!self.isProvenStringRef(r))
                         self.stampProv(try self.emit(.{ .op = .guard_string, .a = r }), .operand_type, od, .neutral),
                     .table => {
-                        const top = self.instrs.items[@intCast(r)].op;
-                        if (!trace_ir.opSpec(top).fresh_table)
-                            self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = metaAux(table_mod.Table.fromHeader(v.asHeap())) | GUARD_TABLE_ALLOW_GRID }), .operand_type, od, .neutral);
+                        self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .operand_type, od, .neutral);
                     },
                     .function => {
                         const cl = function.Closure.fromHeader(v.asHeap());
@@ -9461,14 +9459,13 @@ pub const RecordingSession = struct {
             return self.abort(fallback_abort);
         }
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
         if (ni_key_ref) |kref| {
             const aux: i32 = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META;
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = aux }), .container_type, f.tab_od, .neutral);
             const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
             self.stampProv(rmt, .container_type, f.tab_od, .neutral);
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, f.tab_od, .neutral);
-        } else if (!trace_ir.opSpec(tab_op).fresh_table) {
+        } else {
             const aux: i32 = GUARD_TABLE_WRITABLE | (if (f.raw) GUARD_TABLE_ANY_META else 0);
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = aux }), .container_type, f.tab_od, .neutral);
         }
@@ -9503,10 +9500,7 @@ pub const RecordingSession = struct {
             return self.abort(.nyi_opcode);
         }
         const rtab = try self.refOf(instr.c);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (!trace_ir.opSpec(tab_op).fresh_table) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE }), .container_type, .c, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE }), .container_type, .c, .neutral);
         const rvals = (try self.pinOperandRun(instr.a, n, regs)) orelse return self.abort(.bad_type);
         comptime std.debug.assert(gc.stage_max >= bytecode.set_list_batch and gc.stage_max >= gc.fmt_max);
         if (n > 0 and n <= gc.stage_max and instr.aux >= 1) {
@@ -9882,10 +9876,7 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_insert);
         const rtab = try self.refOf(tab_slot);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (!trace_ir.opSpec(tab_op).fresh_table) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         const rpos: Ref = if (is_pos)
             ((try self.resolveUnpackIntArg(@intCast(@as(usize, instr.a) + 2), regs, .a2)) orelse return).ref
         else
@@ -9940,10 +9931,7 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_remove);
         const rtab = try self.refOf(tab_slot);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (!trace_ir.opSpec(tab_op).fresh_table) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         const rpos: Ref = if (has_pos)
             ((try self.resolveUnpackIntArg(pos_slot, regs, .a2)) orelse return).ref
         else blk: {
@@ -10002,19 +9990,13 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_move);
         const ra1 = try self.refOf(a1_slot);
-        const a1_op = self.instrs.items[@intCast(ra1)].op;
-        if (!trace_ir.opSpec(a1_op).fresh_table) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra1, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra1, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
         const rf = ((try self.resolveUnpackIntArg(f_slot, regs, .a2)) orelse return).ref;
         const re = ((try self.resolveUnpackIntArg(e_slot, regs, .a3)) orelse return).ref;
         const rtpos = ((try self.resolveUnpackIntArg(tpos_slot, regs, .none)) orelse return).ref;
         const ra2: Ref = if (has_a2) blk: {
             const r2 = try self.refOf(a2_slot);
-            const a2_op = self.instrs.items[@intCast(r2)].op;
-            if (!trace_ir.opSpec(a2_op).fresh_table) {
-                self.stampProv(try self.emit(.{ .op = .guard_table, .a = r2, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
-            }
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = r2, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
             break :blk r2;
         } else blk: {
             if (instr.b == 5) {
@@ -10048,10 +10030,7 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_sort);
         const rtab = try self.refOf(tab_slot);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (!trace_ir.opSpec(tab_op).fresh_table) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         if (instr.b == 2) {
             _ = try self.pinPrim(try self.refOf(comp_slot), regs.get(comp_slot), .a2);
         }

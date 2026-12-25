@@ -193,6 +193,23 @@ class CheckTest(unittest.TestCase):
             for flag in lf:
                 self.assertIn(flag.encode(), got[1])
 
+    def test_aliases_shape_generates_freeze_and_setmetatable_through_aliases(self):
+        saw_freeze = False
+        saw_setmt = False
+        saw_tclone = False
+        saw_sencode = False
+        for seed in range(40):
+            src = fuzz_jit.generate("aliases", seed)
+            if "table.freeze(u)" in src:
+                saw_freeze = True
+            if "setmetatable(u," in src:
+                saw_setmt = True
+            if "table.clone(" in src:
+                saw_tclone = True
+            if "string.encode(" in src:
+                saw_sencode = True
+        self.assertTrue(saw_freeze and saw_setmt and saw_tclone and saw_sencode)
+
     def test_keyframe_difference_is_detected_and_safepoint_seq_is_normalized(self):
         # Identical stdout, differing payload bytes in --trace -> flagged as a difference.
         kf_diff = self.binary("kf_diff", """
