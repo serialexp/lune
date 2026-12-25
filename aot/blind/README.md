@@ -104,7 +104,8 @@ this as a secure service for adversarial uploads.
 The [Pi judge](pi/judge.zig) checks binary64 bits and FP controls for zero,
 short and boundary inputs, seeded cases and the timed calls, through 50M terms.
 It uses a literal ordered oracle. The [C control](pi/control/entry.c) exercises
-the public ABI only. The private judge is built separately from submissions
+the public ABI only. The [operator reference](pi/reference/README.md) is a
+separate, non-competing submission. The private judge is built separately from submissions
 with the same x86-64-v3 ISA ceiling. Each prompt is capped at 128 KiB including
 the terminating NUL for argv-based profiles; CLI capture is capped at 16 MiB
 and each JSONL event at 4 MiB. A truncated stream is not a submission.
