@@ -240,6 +240,18 @@ pub fn build(b: *std.Build) void {
         const judge_tests = b.addTest(.{ .root_module = pi, .test_runner = runner.config() });
         b.step("trial-judge-test", "Test the native trial oracle").dependOn(&b.addRunArtifact(judge_tests).step);
 
+        const pi_bounds = b.createModule(.{
+            .root_source_file = b.path("aot/bounds/pi/search.zig"),
+            .target = target,
+            .optimize = .safe,
+        });
+        runner.addImports(pi_bounds);
+        const search = b.addExecutable(.{ .name = "pi-bounds", .root_module = pi_bounds });
+        const search_tests = b.addTest(.{ .root_module = pi_bounds, .test_runner = runner.config() });
+        const bounds_step = b.step("pi-bounds", "Check the full Pi grid and native grammar");
+        bounds_step.dependOn(&b.addRunArtifact(search).step);
+        bounds_step.dependOn(&b.addRunArtifact(search_tests).step);
+
         const reference = b.createModule(.{
             .root_source_file = b.path("aot.zig"),
             .target = target,

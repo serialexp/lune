@@ -61,6 +61,13 @@ double leibniz(uint32_t n) {
     assert(r.workload == spec.id and r.packet_sha256[spec.header] == spec.hashes[spec.header])
     assert(r.judge_sha256 == F.digest(F.read(spec.judge)) and #r.object_sha256 == 64)
     assert(r.disassembly:find("<leibniz>", 1, true))
+    path = root .. "/grid.json"
+    score("aot/bounds/pi/entry.S")
+    local grid = R.read(path)
+    assert(grid.object_sha256 == r.object_sha256)
+    local _, divides = grid.disassembly:gsub("vdivpd", "")
+    local _, adds = grid.disassembly:gsub("vaddpd", "")
+    assert(divides == 8 and adds == 16)
     for _, n in ipairs(spec.sizes) do
         local row = r.scores[tostring(n)]
         assert(not row.callable_ns and #row.raw_batch_ns.leibniz == 13)

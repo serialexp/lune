@@ -209,12 +209,16 @@ trial-pair workload old new report seed cpu="3" pairs="16": _trial-tools
 
 # Only mocks and local controls; no provider CLI calls.
 trial-test: _trial-tools
-    zig build trial-judge-test -Dcpu=x86_64_v3 --summary all
+    zig build trial-judge-test pi-bounds -Dcpu=x86_64_v3 --summary all
     ./zig-out/bin/mahina aot/blind/test_providers.mah
     ./zig-out/bin/mahina aot/blind/test_workflow.mah
     ./zig-out/bin/mahina aot/blind/test_sandbox.mah
     ./zig-out/bin/mahina aot/blind/test_pi.mah
     python3 -B -m unittest discover -s aot/blind -v
+
+# Pi-specific full-domain certificate; independent of the codec grammar.
+trial-pi-bounds:
+    zig build pi-bounds -Dcpu=x86_64_v3 --summary all
 
 # Local bounded search and real native witnesses; no provider calls.
 trial-bounds:

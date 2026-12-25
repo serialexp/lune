@@ -1,6 +1,6 @@
 # Native CPU behaviour — findings by phenomenon
 
-Last updated: 2026-12-24 · AMD Ryzen 9 9900X (Zen 5), Linux x86-64
+Last updated: 2026-12-25 · AMD Ryzen 9 9900X (Zen 5), Linux x86-64
 
 Start here before designing a probe or assigning a cost. The [experiment
 log](README.md) owns methods, archive hashes and commands. [Design 90](../../docs/design/90-native-cost-graph.md)
@@ -233,6 +233,16 @@ can explain the observed stream. Peak multiplier throughput remains unknown.
 Test more independence before inferring saturation. Combine concurrent
 recurrence and demand constraints by **maximum**, not sum. Do not transfer
 register timings to memory operands, other widths, flags or untied inputs.
+
+## Ordered binary64 sums
+
+**Measured, shared host.** [Pi v1](../bounds/pi/README.md) admits an exact
+packed grid translation with sparse corrections. On the 9900X, at 5M terms
+it measured .197–.199 ns/term across four paired blocks, versus .208–.210
+for the guarded polynomial revision in the two blocks against it. A scalar
+addition recurrence is not inherent in the result contract. No isolated
+packed-divider price or general reassociation rule follows. Compare matched
+loops with and without online tie detection before assigning its cost.
 
 ## Front-end delivery
 

@@ -1521,3 +1521,11 @@ squaring needs constant space and at most 32 rounds for a u32 trip count;
 it requires neither a prime modulus nor a modular inverse. The tests also
 compare a non-unit multiplier against direct iteration. This is an evaluator
 transfer test, not a new CLI mode, machine-code backend or price-model result.
+## Pi v1 — native transfer (2026-12-25)
+
+[Bound, witness, paired data and replay](../bounds/pi/README.md). The operator
+was frozen in `837a1d20`, before the two provider rounds. Synthesis failed
+object inspection; no synthesis timing. The subsequent 32-plan search uses
+an exact fixed-grid certificate and measured the winner against Antigravity
+R2 and Claude R1. These are experiment-only thread CPU measurements, not
+isolated calibration, model validation, compiler speedups or JIT policy.
