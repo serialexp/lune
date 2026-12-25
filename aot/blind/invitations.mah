@@ -43,7 +43,11 @@ local function version(provider, work)
 end
 
 function M.invite(spec, provider, root, round, runProcess, getVersion)
-    assert(P.valid(provider) and (round == 1 or round == 2), "invalid provider or round")
+    local synthesis = round == "synthesis" and provider == "claude"
+    assert(
+        P.valid(provider) and (round == 1 or round == 2 or synthesis),
+        "invalid provider or round"
+    )
     local packet = F.packet(spec)
     F.private(root)
     local body = "TASK.md\n\n"
@@ -52,7 +56,9 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
         .. spec.header
         .. "\n\n"
         .. packet[spec.header]
-    if round == 2 then
+    if synthesis then
+        body = body .. require("aot.blind.synthesis").prompt(spec, root)
+    elseif round == 2 then
         body = body .. revision.prompt(spec, provider, root)
     end
     local prompt = P.prompt(provider, body)
@@ -61,7 +67,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
         assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
     end
     local work = F.cmd({ "mktemp", "-d", "/tmp/trial-XXXXXXXX" })
-    local run = root .. "/" .. provider .. "-r" .. round
+    local run = root .. "/" .. (synthesis and "synthesis" or provider .. "-r" .. round)
     local ok, err = pcall(function()
         if provider == "claude" then
             for name, data in pairs(packet) do

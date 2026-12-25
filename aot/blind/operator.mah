@@ -7,6 +7,12 @@ if action == "export" then
     F.export(spec, arg[3])
     return
 end
+if action == "synthesize" then
+    assert(#arg == 2)
+    local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive
+    require("aot.blind.invitations").invite(spec, "claude", root, "synthesis")
+    return
+end
 if action == "invite" or action == "revise" or action == "pin" then
     local provider = arg[3]
     assert(require("aot.blind.providers").valid(provider), "unknown provider")

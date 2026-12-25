@@ -183,6 +183,10 @@ trial-grok workload: build
 trial-codex workload: build
     ./zig-out/bin/mahina aot/blind/operator.mah invite {{quote(workload)}} codex
 
+# Separate paid request, after both blind rounds and manual manifest review.
+trial-synthesize workload: build
+    ./zig-out/bin/mahina aot/blind/operator.mah synthesize {{quote(workload)}}
+
 trial-revise workload provider: build
     ./zig-out/bin/mahina aot/blind/operator.mah revise {{quote(workload)}} {{quote(provider)}}
 

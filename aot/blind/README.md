@@ -54,6 +54,20 @@ An invalid baseline stops the request. Never send raw failure diagnostics.
 Grok and Antigravity take the prompt on argv; oversized prompts fail before
 reservation. Treat process visibility on the operator host accordingly.
 
+## Separate synthesis
+
+After sealing both rounds, review every accepted source and listing for identity
+or prompt leaks. In the private archive create `synthesis-inputs.json` with
+`workload` and an `entries` array in neutral order. Each item pins `provider`,
+`round` (1 or 2), `file` and `sha256`. Include all accepted submissions from
+both rounds, never the operator or a failed attempt. Both rounds need the same
+five `score-N.json` records per included entry. From the project root,
+`just trial-synthesize ID` makes **one paid, fresh Claude request** in its own
+`synthesis` directory. The packet adds numbered sources, object disassemblies
+and recomputed timings only. No provider metadata, private notes, rankings or
+seed. Score the audited result with provenance `synthesis`, then pair against
+each latest valid entry. Do not use this route for historical codec replay.
+
 ## Handoff
 
 1. Run `just trial-export ID /absolute/fresh-directory` from the root with a

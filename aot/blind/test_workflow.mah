@@ -179,6 +179,35 @@ local function exercise(root)
         assert(not table.concat(metadata.argv, " "):find("Native Leibniz", 1, true))
     end
     assert(calls == 5)
+    -- Synthesis is a separate one-shot request, never a third private revision.
+    local manifest = {
+        workload = pi.id,
+        entries = {
+            { provider = "claude", round = 1, file = "entry.c", sha256 = sha },
+            { provider = "claude", round = 2, file = "entry.S", sha256 = F.digest("new source") },
+        },
+    }
+    R.publish(root .. "/synthesis-inputs.json", manifest)
+    rejects(invite, pi, "codex", root, "synthesis", mock, version)
+    rejects(invite, pi, "claude", root, "synthesis", mock, version)
+    F.write(second .. "/entry.S", "new source")
+    r.entry_sha256 = manifest.entries[2].sha256
+    r.seed = 42
+    for i = 1, 5 do
+        R.publish(second .. "/score-" .. i .. ".json", r)
+    end
+    rejects(invite, pi, "claude", root, "synthesis", mock, version)
+    r.seed = 38192746
+    for i = 1, 5 do
+        F.write(second .. "/score-" .. i .. ".json", R.encode(r))
+    end
+    local synth = invite(pi, "claude", root, "synthesis", mock, version)
+    local packet = F.read(synth .. "/prompt.txt")
+    assert(packet:find("Entry 1 (entry.c)", 1, true) and packet:find("Entry 2 (entry.S)", 1, true))
+    assert(packet:find("new source", 1, true) and not packet:find("claude", 1, true))
+    assert(not packet:find("Round 2", 1, true) and not packet:find(sha, 1, true))
+    rejects(invite, pi, "claude", root, "synthesis", mock, version)
+    assert(calls == 6)
     local order = {}
     local runner = {
         compiled = function(_, path, cb)

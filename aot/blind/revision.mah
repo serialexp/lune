@@ -38,8 +38,8 @@ function M.pin(spec, provider, root, file, sha)
     R.publish(dir .. "/accepted.json", { file = file, sha256 = sha })
 end
 
-function M.prompt(spec, provider, root)
-    local dir, name, sha = baseline(spec, provider, root)
+function M.evidence(spec, provider, dir, name, sha)
+    assert(name == "entry.c" or name == "entry.S")
     local source = F.read(dir .. "/" .. name)
     assert(F.digest(source) == sha, "baseline changed")
     local reports = {}
@@ -82,12 +82,7 @@ function M.prompt(spec, provider, root)
         scores.reduce(spec, r.scores)
         reports[i] = r
     end
-    local lines = {
-        "\nRound 2. Improve your previous submission under the same contract. Try to make both scores faster. Return one complete replacement file in a single fenced code block and brief notes on the changes and tradeoffs. No tools. Your previous submission passed the correctness checks.",
-        "Your measurements: ns per "
-            .. spec.unit
-            .. ", median [min, max] across five runs of 13 samples each. Shared host; small differences may be noise.",
-    }
+    local lines = {}
     local metrics = { table.unpack(spec.exports) }
     if spec.callable then
         metrics[#metrics + 1] = "callable_ns"
@@ -112,13 +107,40 @@ function M.prompt(spec, provider, root)
             )
         end
     end
+    local first = reports[1]
+    return {
+        source = source,
+        timings = table.concat(lines, "\n"),
+        disassembly = first.disassembly,
+        conditions = R.encode({
+            first.logical_cpu,
+            first.seed,
+            first.judge_sha256,
+            first.object_sha256 or "",
+            first.gcc,
+            first.flags,
+        }),
+    }
+end
+
+function M.prompt(spec, provider, root)
+    local dir, name, sha = baseline(spec, provider, root)
+    local item = M.evidence(spec, provider, dir, name, sha)
+    local lines = {
+        "\nRound 2. Improve your previous submission under the same contract. Try to make both scores faster. Return one complete replacement file in a single fenced code block and brief notes on the changes and tradeoffs. No tools. Your previous submission passed the correctness checks.",
+        "Your measurements: ns per "
+            .. spec.unit
+            .. ", median [min, max] across five runs of 13 samples each. Shared host; small differences may be noise.",
+    }
     return table.concat(lines, "\n")
+        .. "\n"
+        .. item.timings
         .. "\nYour previous "
         .. name
         .. ":\n"
-        .. source
+        .. item.source
         .. "\nYour object disassembly:\n"
-        .. reports[1].disassembly
+        .. item.disassembly
 end
 
 return M
