@@ -1210,6 +1210,16 @@ pub fn driveSilentBurst(
     }
     if (result.ledger_len > trace_exec.LEDGER_CAP)
         @panic("driveSilentBurst: suffix ledger exceeds cap");
+    const last_edge = last_set.edges[last_phase];
+    // Doc 87: under same-frame `driveBurstCore` (`glue_ok == 0`), an armed
+    // silent jump into a glue trace declines immediately at the glue prologue
+    // with a single-row `.prologue_fail` suffix. Mirror the non-silent
+    // `.exit_side` / `.loop_done_linked` lookahead by excluding that declined
+    // terminal jump from `followed`.
+    const glue_terminal_declined = result.ledger_len == 1 and
+        last_edge.child.code.isGlue() and
+        self.ledger_scratch[0].id == last_edge.child.id and
+        self.ledger_scratch[0].kind == .prologue_fail;
     self.silent_provenance.clearRetainingCapacity();
 
     // The ordinal space is call-global and monotonic across every live cycle, so
@@ -1288,7 +1298,7 @@ pub fn driveSilentBurst(
             // its successor. Its materialization/work still happened, but replay
             // would not charge a fused/follow counter for that terminal row.
             const is_terminal = c == last_set and phase == last_phase;
-            const followed = fires - @intFromBool(result.ledger_len == 0 and is_terminal);
+            const followed = fires - @intFromBool(is_terminal and (result.ledger_len == 0 or glue_terminal_declined));
             region_work +|= cell.region_work;
             if (cell.selection_work > std.math.maxInt(usize))
                 @panic("driveSilentBurst: selection summary exceeds usize");
@@ -1466,7 +1476,6 @@ pub fn driveSilentBurst(
     // expansion loop above (doc 52 P1) — the entry-set-attributed global
     // credit that used to live here misattributed under mixed firing.
 
-    const last_edge = last_set.edges[last_phase];
     if (last_edge.arm_kind == .exit_side) self.silent_exit_side_ends +|= 1;
     if (result.silent_cum > std.math.maxInt(usize))
         @panic("driveSilentBurst: silent cumulative count exceeds usize");
@@ -3235,6 +3244,18 @@ pub fn replayLedgerFrom(
                     @panic("replayLedger: prologue_fail entry violates its static contract");
                 if (!is_last)
                     @panic("replayLedger: prologue_fail is terminal but not last");
+                // Doc 87: inside same-frame `driveBurstCore`, `glue_ok == 0`
+                // forces any armed glue target (`.exit_side` or legacy
+                // `.loop_done_linked`) to decline pre-commit with
+                // `.prologue_fail`. When the jump into the glue was the last
+                // edge of a silent prefix, the non-silent lookahead in
+                // `.exit_side` / `.loop_done_linked` never ran; mirror it here
+                // without charging a refusal strike or disarming the exit.
+                if (owner.code.isGlue()) {
+                    if (resume_pc.* != owner.code.anchor.pc)
+                        @panic("replayLedger: glue prologue-fail resume mismatches its anchor");
+                    return .{ .break_burst = .entered };
+                }
                 // A-vii-d.1: bridged successor prologue-fail — checked
                 // BEFORE the `ends_link` split (codex post-landing
                 // blocker; same reasoning as the bridged `.deopt` arm: a

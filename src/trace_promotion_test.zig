@@ -4132,3 +4132,88 @@ test "an armed bridge out of a `.loop` source commits the carried homes its loca
     try testing.expectEqual(@as(i64, 5), @as(i64, @bitCast(payloads[0]))); // E: the stepped i
     try testing.expectEqual(@as(i64, 104), @as(i64, @bitCast(payloads[2]))); // the carried acc
 }
+
+test "doc 87: driveSilentBurst with terminal loop_done_linked into glue prologue_fail excludes declined jump from fused count" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    code[1] = Instr.op0(.for_loop);
+    const proto = Proto{ .id = 1806, .code = &code, .name = "doc87-silent-glue", .num_registers = 4, .reg_live = .{ .words = 1, .bits = &all_dead_rows }, .maskable = true };
+    const glue = try makeB3LinkTrace(gpa, &state, &proto, 1, 2, 1);
+    glue.code.glue = .{ .pop_count = 1, .push_count = 1, .total_pop_shift = 0, .target_base_shift = 0, .target_proto = &proto };
+    const inner = try makeB3LoopDoneTrace(gpa, &state, &proto, 2, 1);
+    try testing.expect(try state.armNativeLink(glue, 0, inner, .link_terminal));
+    try testing.expect(try state.armNativeLink(inner, 5, glue, .loop_done_linked));
+
+    const rid: RegionId = @enumFromInt(1806);
+    const key: RegionKey = .{ .region_id = rid, .activation = 88 };
+    try installB3PromotionRegion(&state, key, &.{ glue, inner });
+    const observed = [_]trace_exec.LedgerEntry{
+        b3ObservedRow(glue, 0, .link_terminal),
+        b3ObservedRow(inner, 5, .loop_done_linked),
+        b3ObservedRow(glue, 0, .link_terminal),
+    };
+    const edges = state.detectPromotableSet(&observed, key) orelse return error.TestUnexpectedResult;
+    defer gpa.free(edges);
+    try state.promoteSet(edges, key);
+    const set = &state.registry.native_physical.promoted_sets.items[0];
+    set.summary[0] = .{
+        .region_work = 0,
+        .selection_work = 0,
+        .qualifying_rows = 0,
+        .productive_firings = 0,
+        .last_local = 0,
+        .last_productive_ordinal = 0,
+        .firings = 1,
+        .last_ordinal = 2,
+    };
+    set.summary[1] = .{
+        .region_work = 2,
+        .selection_work = 2,
+        .qualifying_rows = 2,
+        .productive_firings = 2,
+        .last_local = 1,
+        .last_productive_ordinal = 3,
+        .firings = 2,
+        .last_ordinal = 3,
+    };
+    state.ledger_scratch[0] = .{
+        .cum = 2,
+        .id = glue.id,
+        .exit = std.math.maxInt(u32),
+        .reason = .prologue_fail,
+        .kind = .prologue_fail,
+        .outcome = .normal,
+    };
+    state.region_policy.setContext(1, key.activation);
+
+    var completed: usize = 0;
+    var resume_pc: u32 = 0;
+    var hops: usize = 0;
+    const dir = state.driveSilentBurst(.{
+        .completed = 2,
+        .exit_instr = std.math.maxInt(u32),
+        .exit_reason = .prologue_fail,
+        .ledger_len = 1,
+        .silent_active = 1,
+        .silent_transitions = 3,
+        .silent_budget = state.config.silent_budget,
+        .barren_budget = state.config.max_barren_run,
+        .silent_cell = @intFromPtr(&set.metadata[1]),
+        .silent_cum = 2,
+        .silent_last_cell = @intFromPtr(&set.metadata[1]),
+        .silent_touched = touchFired(&state),
+    }, &proto, &completed, &resume_pc, &hops, 8, .inner_call, false, null);
+
+    switch (dir) {
+        .break_burst => |ck| try testing.expectEqual(trace.ChargeKind.entered, ck),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 2), resume_pc);
+    // 2 loop_done_linked firings, 1 declined terminal into glue => 1 fused, not 2.
+    try testing.expectEqual(@as(u64, 1), state.native_loopdone_link_fused);
+    try testing.expectEqual(@as(u32, 0), glue.consec_refusals);
+}

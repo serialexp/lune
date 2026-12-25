@@ -878,6 +878,116 @@ test "replayLedgerSuffix M1 ramp sibling_handoff: silent suffix does not credit 
     try testing.expectEqual(@as(u64, 1), nxt.hit_count);
 }
 
+test "replayLedgerSuffix doc 87: silent exit_side or loop_done_linked terminal into glue prologue_fail breaks burst chargelessly" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    var code: [8]Instr = @splat(Instr.op0(.ret));
+    const proto = Proto{ .id = 48, .code = &code, .name = "silent-glue-decline", .num_registers = 1 };
+
+    const inner_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 5 },
+        .{ .op = .loop },
+    };
+    var inner: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id },
+            .instrs = @constCast(&inner_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 181,
+    };
+    const glue_instrs = [_]IrInstr{
+        .{ .op = .link, .aux = 2 },
+    };
+    var glue: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 5, .proto_id = proto.id },
+            .instrs = @constCast(&glue_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .glue = .{ .total_pop_shift = 0, .target_base_shift = 0, .target_proto = &proto },
+        },
+        .id = 182,
+    };
+    try state.registry.attach(&inner);
+    try state.registry.attach(&glue);
+
+    const suffix_entries = [_]trace_exec.LedgerEntry{
+        .{
+            .cum = 4,
+            .id = glue.id,
+            .exit = std.math.maxInt(u32),
+            .reason = .prologue_fail,
+            .kind = .prologue_fail,
+            .outcome = .normal,
+        },
+    };
+
+    // Case 1: silent `.exit_side` edge into glue declining at `glue_ok == 0`.
+    var completed: usize = 0;
+    var resume_pc: u32 = 5;
+    var hops: usize = 0;
+    const dir_es = state.replayLedgerSuffix(
+        &suffix_entries,
+        .{
+            .cont = &inner,
+            .link_pc = 5,
+            .prev_cum = 4,
+            .next_entry = .{ .via_exit_side = .{ .parent = &inner, .exit = 0 } },
+        },
+        &proto,
+        &completed,
+        &resume_pc,
+        &hops,
+        8,
+        .inner_call,
+        false,
+        null,
+    );
+    switch (dir_es) {
+        .break_burst => |ck| try testing.expectEqual(trace.ChargeKind.entered, ck),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 5), resume_pc);
+    try testing.expectEqual(@as(u64, 0), glue.hit_count);
+    try testing.expectEqual(@as(u32, 0), glue.consec_refusals);
+    try testing.expectEqual(@as(?u32, null), state.penalty.get(glue.code.anchor));
+    try testing.expectEqual(@as(?trace.ExitKey, null), state.pending_exit_side_disarm);
+
+    // Case 2: silent legacy `.loop_done_linked` edge into glue declining at `glue_ok == 0`.
+    resume_pc = 5;
+    hops = 0;
+    const dir_ld = state.replayLedgerSuffix(
+        &suffix_entries,
+        .{
+            .cont = &glue,
+            .link_pc = 5,
+            .prev_cum = 4,
+            .next_entry = .ordinary,
+        },
+        &proto,
+        &completed,
+        &resume_pc,
+        &hops,
+        8,
+        .inner_call,
+        false,
+        null,
+    );
+    switch (dir_ld) {
+        .break_burst => |ck| try testing.expectEqual(trace.ChargeKind.entered, ck),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 5), resume_pc);
+    try testing.expectEqual(@as(u32, 0), glue.consec_refusals);
+}
+
 test "replayLedger dispatcher grammar: [I.loop_done_linked, C.prologue_fail] commits the loop-done, breaks the burst" {
     // 2c-E (dispatcher gate widening): once I.loopdone → C.ordinary_entry is armed,
     // a dispatcher-rooted native run of the inner can fuse into a continuation whose
