@@ -781,3 +781,84 @@ test "nativegen: MutStatus and Status callouts emit 32-bit zero-extending copy a
         try testing.expectEqualSlices(u8, &.{ 0x89, 0xC1 }, after[0..2]);
     }
 }
+
+test "nativegen: homeless, pin_only, and snapshot-only slots keep explicit Loc.none through callout mask" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const ngalloc = @import("nativegen_alloc.zig");
+    const ngart = @import("nativegen_artifact.zig");
+    const prove = @import("nativegen_prove.zig");
+    const snap_mod = @import("trace_snapshot.zig");
+    const gpa = testing.allocator;
+
+    var code_words = [_]bytecode.Instr{bytecode.Instr.op0(.halt)};
+    var proto = bytecode.Proto{
+        .code = &code_words,
+        .name = "loc_none_callout",
+        .id = 9102,
+        .num_registers = 4,
+    };
+
+    // Slot 0: carried float input to `fsin` (body callout -> runs `noteLoc` over all slots).
+    // Slot 1: invariant `pin_only` (`guard_is_nil` only; no body reads).
+    // Slot 2: invariant `.none`-kinded snapshot-only load (referenced only in exit snapshot).
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_float, .a = 0, .aux = 0, .snap = 1 },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .guard_is_nil, .a = 2, .aux = 0, .snap = 1 },
+        .{ .op = .slot_load, .aux = 2 },
+        .{ .op = .fsin, .a = 0 },
+        .{ .op = .phi, .a = 0, .b = 5, .aux = 0 },
+        .{ .op = .loop },
+    };
+    var snap_slots = [_]snap_mod.SnapshotSlot{
+        .{ .slot = 2, .ref = 4 },
+    };
+    var snaps = [_]snap_mod.Snapshot{
+        .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 1, .register_count = 4 },
+    };
+    var t = Trace{
+        .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id },
+        .instrs = &instrs,
+        .consts = &.{},
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .deopt_mode = .committed,
+        .exit_snapshots = &snaps,
+        .exit_snapshot_slots = &snap_slots,
+    };
+
+    const kinds = try gpa.alloc(ngart.Kind, instrs.len);
+    defer gpa.free(kinds);
+    const slot_of = try gpa.alloc(i32, instrs.len);
+    defer gpa.free(slot_of);
+    try testing.expect(prove.proveKinds(gpa, &t, kinds, slot_of));
+    var alloc = ngalloc.analyze(gpa, &t, kinds, slot_of) orelse return error.NativeBailedUnexpectedly;
+    defer alloc.deinit(gpa);
+
+    try testing.expect(alloc.callout_save_count != 0);
+    var saw_pin = false;
+    var saw_dead = false;
+    for (alloc.slots) |s| {
+        if (s.slot == 1) {
+            try testing.expect(s.pin_only);
+            try testing.expectEqual(ngalloc.Loc.none, s.home);
+            saw_pin = true;
+        } else if (s.slot == 2) {
+            try testing.expectEqual(ngart.Kind.none, s.kind);
+            try testing.expectEqual(ngalloc.Loc.none, s.home);
+            saw_dead = true;
+        }
+    }
+    try testing.expect(saw_pin);
+    try testing.expect(saw_dead);
+    try testing.expectEqual(ngalloc.Loc.none, alloc.loc[2]);
+    try testing.expectEqual(ngalloc.Loc.none, alloc.loc[4]);
+    try testing.expect(!ngalloc.locEql(.none, .none));
+    try testing.expect(!ngalloc.locEql(.none, .{ .spill = 0 }));
+
+    var arena = McodeArena.init(gpa);
+    defer arena.deinit();
+    var ct = compileInto(gpa, &arena, &t, 0, null, null) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+}

@@ -205,7 +205,7 @@ fn emitAdapter(
     const n = t.instrs.len;
     const loc = try gpa.alloc(Loc, n);
     defer gpa.free(loc);
-    for (loc) |*l| l.* = .{ .spill = 0 }; // never read: only placed refs are
+    for (loc) |*l| l.* = .none; // never read: only placed refs are
     const kinds = try gpa.alloc(Kind, n);
     defer gpa.free(kinds);
     @memset(kinds, .none);

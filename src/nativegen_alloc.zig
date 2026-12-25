@@ -44,6 +44,10 @@ const abi_stress = @import("build_options").abi_stress;
 
 /// Where a value lives during the loop body.
 pub const Loc = union(enum) {
+    /// No physical location: homeless/pin-only/snapshot-only slots and
+    /// value-less instructions (guards, terminators, const-key `aref`s).
+    /// Replaces `undefined` homes and fake `.{ .spill = 0 }` placeholders.
+    none,
     reg: Reg, // a general-purpose register (int/bool/ptr/aref)
     xmm: Reg, // an XMM register (float) — same 0..15 index space, disjoint pool
     spill: u32, // frame slot index; byte displacement = index * 8 (kind-agnostic 8-B cell)
@@ -104,7 +108,7 @@ pub const SlotInfo = struct {
     slot: u16,
     class: SlotClass,
     kind: Kind, // box tag at commit/flush (int/ptr for carried/invariant; store_ref's for write_only)
-    home: Loc, // valid for carried/invariant
+    home: Loc = .none, // `.none` when homeless, `pin_only`, or `kind == .none`
     load_ref: i32, // the slot_load ref, or -1
     store_ref: i32, // the exit_store ref feeding it, or -1
     /// For a `.ptr` (table) invariant slot: the bool-lane ordinal its `guard_lane`
@@ -567,9 +571,9 @@ pub fn isCommutative(op: trace_ir.IrOp) bool {
 
 /// Whether two `Loc`s name the same physical home (register or spill slot).
 pub fn locEql(x: Loc, y: Loc) bool {
-    // A flags compare or an immediate (int or pooled float) has no home, so it
-    // shares one with nothing.
-    if (x == .flags or y == .flags or x == .imm or y == .imm or x == .fk or y == .fk) return false;
+    // `.none`, flags compares, and immediates (int or pooled float) have no
+    // home, so they share one with nothing.
+    if (x == .none or y == .none or x == .flags or y == .flags or x == .imm or y == .imm or x == .fk or y == .fk) return false;
     return Place.eql(locToPlace(x), locToPlace(y));
 }
 
@@ -742,7 +746,7 @@ pub fn findOrAddSlot(slots: *std.ArrayListUnmanaged(SlotInfo), gpa: std.mem.Allo
         .slot = slot,
         .class = undefined,
         .kind = .none,
-        .home = undefined,
+        .home = .none,
         .load_ref = -1,
         .store_ref = -1,
         .lane = -1,
@@ -1491,7 +1495,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // --- allocation: pin slot homes, then linear-scan the transients ---
     const loc = try gpa.alloc(Loc, n);
     errdefer gpa.free(loc);
-    for (loc) |*l| l.* = .{ .spill = 0 }; // placeholder for value-less refs (guards/loop)
+    for (loc) |*l| l.* = .none; // explicit no-location for value-less refs (guards/loop/const-aref)
 
     var free: u16 = comptime blk: {
         var m: u16 = 0;
@@ -1551,14 +1555,11 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         }
         if (s.prologue_only and (s.home == .reg or s.home == .xmm)) try evictable.append(gpa, @intCast(sid));
     }
-    // Resolve slot_load refs to their slot home. A `.none` (snapshot-only)
-    // slot has no home — its loc stays the value-less placeholder, and every
-    // consumer (there are none in the body; no exit's restore writes it)
-    // must never read it.
+    // Resolve slot_load refs to their slot home (`.none` for homeless,
+    // `pin_only`, and snapshot-only `.none`-kinded slots).
     for (t.instrs, 0..) |ins, i| {
         if (ins.op != .slot_load) continue;
         const s = slots.items[@intCast(slot_id_of_ref[i])];
-        if (s.kind == .none or s.pin_only) continue;
         loc[i] = s.home;
     }
 
@@ -2148,9 +2149,10 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var seen: u16 = 0;
         var seen_xmm: u16 = 0;
         for (slots.items) |s| {
-            // A `.none` (snapshot-only) slot has no home: its `home` is
-            // undefined, exactly as the allocation loop above leaves it.
-            if (s.class.homeless() or s.pin_only or s.kind == .none) continue;
+            if (s.class.homeless() or s.pin_only or s.kind == .none) {
+                std.debug.assert(s.home == .none);
+                continue;
+            }
             switch (s.home) {
                 .reg => |r| {
                     const b = regBit(r);
@@ -2163,7 +2165,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     seen_xmm |= b;
                 },
                 .spill, .slab => {},
-                .flags, .imm, .fk => unreachable, // a slot home is a register or a cell
+                .none, .flags, .imm, .fk => unreachable, // a materialized slot home is a register or a cell
             }
         }
         // Computed homes (preheader values + internal φs) are also register-disjoint
@@ -2182,7 +2184,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     seen_xmm |= b;
                 },
                 .spill => {},
-                .flags, .imm, .fk, .slab => unreachable, // a computed home is a register or a frame cell
+                .none, .flags, .imm, .fk, .slab => unreachable, // a computed home is a register or a frame cell
             }
         }
         // [Phase 2] Invariant array-base homes are register-disjoint from slot homes,
@@ -2207,6 +2209,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 .reg => |r| std.debug.assert(home_reg_mask & regBit(r) == 0),
                 .xmm => |r| std.debug.assert(home_xmm_mask & regBit(r) == 0),
                 .spill, .flags, .imm, .fk => {},
+                .none => std.debug.assert(kinds[i] == .none or prove.arefConstIdx(t, i) != null),
                 .slab => unreachable, // only a slot home is a slab cell
             }
         }
@@ -2247,13 +2250,13 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     switch (l) {
                         .reg => |r| gp.* |= regBit(r),
                         .xmm => |r| xmm.* |= regBit(r),
-                        .spill, .flags, .imm, .fk, .slab => {},
+                        .none, .spill, .flags, .imm, .fk, .slab => {},
                     }
                 }
             }.f;
             for (loc) |l| noteLoc(l, &gp_used, &xmm_used);
             for (slots.items) |s| {
-                if (!s.class.homeless()) noteLoc(s.home, &gp_used, &xmm_used);
+                noteLoc(s.home, &gp_used, &xmm_used);
                 for ([_]?Reg{ s.data_home, s.present_home, s.len_home }) |maybe| {
                     if (maybe) |r| gp_used |= regBit(r);
                 }
@@ -2443,9 +2446,9 @@ pub inline fn locToPlace(l: Loc) Place {
         .xmm => |r| .{ .xmm = r },
         .spill => |idx| .{ .mem = .frame(@as(i32, @intCast(idx)) * 8) },
         .slab => |slot| .{ .mem = .{ .base = .rsi, .disp = @as(i32, slot) * 8 } },
-        // Only its guard reads a flags compare, and that guard branches on
-        // the flags without asking for a place.
-        .flags => unreachable,
+        // `.none` has no location, and only its guard reads a flags compare
+        // (branching on flags without asking for a place).
+        .none, .flags => unreachable,
         .imm => |v| .{ .imm = v },
         .fk => |bits| .{ .fk = bits },
     };
