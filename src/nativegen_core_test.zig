@@ -669,3 +669,115 @@ test "nativegen_alloc: AbiEvict shadows sunk stores under snapshotless linked_lo
     try testing.expect(got.isInt());
     try testing.expectEqual(@as(i64, 81), got.asInt());
 }
+
+test "nativegen: emitCopyReturn masks ABI-undefined upper bits for every narrow return width" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const ngemit = @import("nativegen_emit.zig");
+    const trt = @import("table_runtime.zig");
+    const gpa = testing.allocator;
+
+    const run = struct {
+        fn copy(alloc: std.mem.Allocator, comptime Ret: type, raw_rax: u64) !u64 {
+            var a = x64.Assembler.init(alloc);
+            defer a.deinit();
+            // SysV arg0 (rdi) = poisoned raw_rax -> rax; emitCopyReturn -> rcx -> rax; ret.
+            try a.movRegReg(.rax, .rdi);
+            try ngemit.emitCopyReturn(&a, .rcx, .rax, Ret);
+            try a.movRegReg(.rax, .rcx);
+            try a.ret();
+            try a.resolve();
+            var page = try mapExecutable(a.code.items);
+            defer page.deinit();
+            const f: *const fn (u64) callconv(.c) u64 = @ptrCast(page.code.ptr);
+            return f(raw_rax);
+        }
+    }.copy;
+
+    // u32 enum (MutStatus / Status): upper 32 bits must be zeroed.
+    try testing.expectEqual(@as(u64, 0), try run(gpa, trt.MutStatus, 0xDEAD_BEEF_0000_0000));
+    try testing.expectEqual(@as(u64, 1), try run(gpa, trt.MutStatus, 0xDEAD_BEEF_0000_0001));
+    try testing.expectEqual(@as(u64, 0x100), try run(gpa, trt.MutStatus, 0xDEAD_BEEF_0000_0100));
+    try testing.expectEqual(@as(u64, 0x8000_0005), try run(gpa, trt.Status, 0xCAFE_BABE_8000_0005));
+    // bool / u8 / i8 / u16 / i16 / i32 / u64 / i64:
+    try testing.expectEqual(@as(u64, 0), try run(gpa, bool, 0xFFFF_FFFF_FFFF_FF00));
+    try testing.expectEqual(@as(u64, 1), try run(gpa, bool, 0xFFFF_FFFF_FFFF_FF01));
+    try testing.expectEqual(@as(u64, 0xAB), try run(gpa, u8, 0xFFFF_FFFF_FFFF_FFAB));
+    try testing.expectEqual(@as(u64, @bitCast(@as(i64, -5))), try run(gpa, i8, 0x1234_5678_9ABC_DEFB));
+    try testing.expectEqual(@as(u64, 0x1234), try run(gpa, u16, 0xFFFF_FFFF_FFFF_1234));
+    try testing.expectEqual(@as(u64, @bitCast(@as(i64, -2))), try run(gpa, i16, 0x1234_5678_9ABC_FFFE));
+    try testing.expectEqual(@as(u64, @bitCast(@as(i64, -1))), try run(gpa, i32, 0x0000_0000_FFFF_FFFF));
+    try testing.expectEqual(@as(u64, 0x1234_5678_9ABC_DEF0), try run(gpa, u64, 0x1234_5678_9ABC_DEF0));
+}
+
+test "nativegen: MutStatus and Status callouts emit 32-bit zero-extending copy after call" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gc = @import("gc.zig");
+    const trt = @import("table_runtime.zig");
+    const gpa = testing.allocator;
+
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+
+    var code_words = [_]bytecode.Instr{ bytecode.Instr.op0(.halt), bytecode.Instr.op0(.halt) };
+    var proto = bytecode.Proto{
+        .code = &code_words,
+        .name = "mut_status_width",
+        .id = 9101,
+        .num_registers = 4,
+    };
+
+    // Precise loop trace calling `tinsertAppend` (MutStatus = enum(u32)) and
+    // `tnew` (Status = enum(u32)), verifying the emitted instruction immediately
+    // after `call rax; add rsp, 8` is 32-bit `mov ecx, eax` (0x89 0xC1) rather
+    // than 64-bit `mov rcx, rax` (0x48 0x89 0xC1) or 8-bit `movzx rcx, al`.
+    var instrs = [_]I{
+        .{ .op = .guard_gc, .aux = 2, .snap = 1 },
+        .{ .op = .tnew, .aux = 0, .snap = 1 },
+        .{ .op = .konst, .aux = 0 },
+        .{ .op = .tinsert, .a = 1, .b = 1, .aux = 2, .snap = 2 },
+        .{ .op = .loop },
+    };
+    var consts_arr = [_]Value{Value.int(7)};
+    var snaps = [_]@import("trace_snapshot.zig").Snapshot{
+        .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 0, .register_count = 4 },
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 0, .register_count = 4 },
+    };
+    var t = Trace{
+        .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id },
+        .instrs = &instrs,
+        .consts = &consts_arr,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .deopt_mode = .committed,
+        .inline_effects = true,
+        .exit_snapshots = &snaps,
+        .exit_snapshot_slots = &.{},
+    };
+    var arena = McodeArena.init(gpa);
+    defer arena.deinit();
+    var ct = compileInto(gpa, &arena, &t, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+
+    // Locate `movabs rax, <fn_addr>; call rax; add rsp, 8` for both `tnew` and `tinsertAppend`,
+    // and assert the very next instruction is `mov ecx, eax` (89 C1).
+    const code = ct.page.code;
+    for ([_]usize{ @intFromPtr(&trt.tnew), @intFromPtr(&trt.tinsertAppend) }) |fn_addr| {
+        var pat: [19]u8 = undefined;
+        // 48 B8 <imm64>  (movabs rax, fn_addr)
+        pat[0] = 0x48;
+        pat[1] = 0xB8;
+        std.mem.writeInt(u64, pat[2..10], fn_addr, .little);
+        // FF D0          (call rax)
+        pat[10] = 0xFF;
+        pat[11] = 0xD0;
+        // 48 81 C4 08 00 00 00  (add rsp, 8)
+        pat[12] = 0x48;
+        pat[13] = 0x81;
+        pat[14] = 0xC4;
+        std.mem.writeInt(u32, pat[15..19], 8, .little);
+        const pos = std.mem.indexOf(u8, code, &pat) orelse return error.CalloutSequenceNotFound;
+        const after = code[pos + pat.len ..];
+        try testing.expect(after.len >= 2);
+        try testing.expectEqualSlices(u8, &.{ 0x89, 0xC1 }, after[0..2]);
+    }
+}

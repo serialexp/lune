@@ -827,6 +827,7 @@ const isNumericForLoopDoneGuard = emit.isNumericForLoopDoneGuard;
 pub const isCompositeBridgeCandidate = emit.isCompositeBridgeCandidate;
 const CALLOUT_SAVED_GP = emit.CALLOUT_SAVED_GP;
 const emitCalloutSave = emit.emitCalloutSave;
+const emitCopyCalloutReturn = emit.emitCopyCalloutReturn;
 const emitCalloutRestore = emit.emitCalloutRestore;
 const emitFloatCallout = emit.emitFloatCallout;
 const emitFloorCeilCallout = emit.emitFloorCeilCallout;
@@ -1805,16 +1806,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.callReg(.rax);
                 try a.addRegImm32(.rsp, 8);
                 // Stash the u32 Status (eax) in rcx BEFORE the restore
-                // (emitCalloutRestore deliberately never touches rax/rcx).
-                // `movzx` from al: the SysV upper 32 bits of rax are
-                // unspecified for a u32 return, and Status ordinals are
-                // pinned tiny (see the comptime assert below), so the byte
-                // zero-extend is exact where a 64-bit copy would not be.
-                comptime {
-                    std.debug.assert(@backingInt(table_runtime.Status.ok) == 0);
-                    for (std.enums.values(table_runtime.Status)) |s| std.debug.assert(@backingInt(s) < 256);
-                }
-                try a.movzxRegReg8(.rcx, .rax);
+                // (emitCalloutRestore deliberately never touches rax/rcx),
+                // zero-extending from the exact ABI width of `tnew`'s return.
+                comptime std.debug.assert(@backingInt(table_runtime.Status.ok) == 0);
+                try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(table_runtime.tnew));
                 try emitCalloutRestore(a, alloc);
                 try a.cmpRegImm32(.rcx, 0);
                 try jccNativeExit(a, exit_labels, i, .ne); // non-.ok → precise error stub
@@ -1844,7 +1839,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&table_runtime.tclone))));
                 try a.callReg(.rax);
                 try a.addRegImm32(.rsp, 8);
-                try a.movzxRegReg8(.rcx, .rax);
+                try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(table_runtime.tclone));
                 try emitCalloutRestore(a, alloc);
                 try a.cmpRegImm32(.rcx, 0);
                 try jccNativeExit(a, exit_labels, i, .ne);
@@ -1927,8 +1922,7 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.host_call_fn.?))));
                 try a.callReg(.rax);
                 try a.addRegImm32(.rsp, 8);
-                // The u32 Status, zero-extended from al (tnew's reasoning).
-                try a.movzxRegReg8(.rcx, .rax);
+                try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(ctx.host_call_fn.?));
                 try emitCalloutRestore(a, alloc);
                 try a.cmpRegImm32(.rcx, 0);
                 try jccNativeExit(a, exit_labels, i, .ne);
@@ -4013,6 +4007,7 @@ fn emitSeedCallout(
     try a.movRegImm64(.rdx, @bitCast(seed_plan.bits));
     try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(ctx.seed_fn))));
     try a.callReg(.rax);
+    try emitCopyCalloutReturn(a, .rax, .rax, @TypeOf(ctx.seed_fn));
     try a.pop(.rdx);
     try a.pop(.rsi);
     try a.pop(.rdi);
