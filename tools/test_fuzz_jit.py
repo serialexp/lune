@@ -186,12 +186,40 @@ class CheckTest(unittest.TestCase):
         args = fuzz_jit.argparse.Namespace(
             trace_max_records=7, trace_max_slots=64, trace_max_depth=2, trace_max_length=120)
         lf = fuzz_jit.limit_flags_from_args(args)
-        _, want, differences = self.check(rec, limit_flags=lf)
+        _, want, differences = self.check(rec, limit_flags=lf, check_keyframes=False)
         self.assertEqual(b"[]\n", want[1])
         self.assertEqual(["trace", "jit"], [d[1] for d in differences])
         for _, _, got in differences:
             for flag in lf:
                 self.assertIn(flag.encode(), got[1])
+
+    def test_keyframe_difference_is_detected_and_safepoint_seq_is_normalized(self):
+        # Identical stdout, differing payload bytes in --trace -> flagged as a difference.
+        kf_diff = self.binary("kf_diff", """
+print("ok")
+if "--emit-keyframe" in flags:
+    kf = flags[flags.index("--emit-keyframe") + 1]
+    body = b"B" * 20 if "--trace" in flags and "--jit-native" not in flags else b"A" * 20
+    with open(kf, "wb") as fh:
+        fh.write(body + b"\\x01" * 8 + b"\\x00" * 46)
+""")
+        path, _, diffs = self.check(kf_diff)
+        self.assertEqual(["trace"], [d[1] for d in diffs])
+        self.assertIn(b"keyframe differs:", diffs[0][2][2])
+        self.assertTrue(os.path.exists(path))
+
+        # Differing ONLY in the 8-byte safepoint_seq at [-54:-46] -> ignored, passes.
+        kf_seq = self.binary("kf_seq", """
+print("ok")
+if "--emit-keyframe" in flags:
+    kf = flags[flags.index("--emit-keyframe") + 1]
+    seq = b"\\x02" * 8 if "--jit-native" in flags else b"\\x01" * 8
+    with open(kf, "wb") as fh:
+        fh.write(b"A" * 20 + seq + b"\\x00" * 46)
+""")
+        path2, _, diffs2 = self.check(kf_seq)
+        self.assertEqual([], diffs2)
+        self.assertFalse(os.path.exists(path2))
 
 
 if __name__ == "__main__":

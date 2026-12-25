@@ -41,6 +41,7 @@ Assumes mahina is built:  zig build -Doptimize=ReleaseFast  (or pass --mahina).
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import os
 import random
 import subprocess
@@ -1371,6 +1372,33 @@ def limit_flags_from_args(args):
     return flags
 
 
+def normalize_keyframe(raw):
+    """Zero vm_state.safepoint_seq (the only tier-dependent SnapshotFile field).
+
+    CLI runs have empty host_roots (12 zero bytes) and host_entry (1 zero byte)
+    followed backwards by 33 fixed VmState tail bytes and the 8-byte u64
+    safepoint_seq, so safepoint_seq sits at raw[-54:-46].
+    """
+    if len(raw) < 58 or raw[-13:] != b"\x00" * 13:
+        return raw
+    return raw[:-54] + (b"\x00" * 8) + raw[-46:]
+
+
+def read_keyframe_digest(kf_path):
+    """Read, normalize, hash, and delete a keyframe file; None if not written."""
+    if not kf_path or not os.path.exists(kf_path):
+        return None
+    try:
+        with open(kf_path, "rb") as fh:
+            raw = fh.read()
+    finally:
+        try:
+            os.remove(kf_path)
+        except OSError:
+            pass
+    return hashlib.sha256(normalize_keyframe(raw)).hexdigest()
+
+
 def run_program(mahina, flags, path, timeout):
     """(exit code, stdout, stderr); the exit code is "timeout" if it hung."""
     try:
@@ -1380,7 +1408,20 @@ def run_program(mahina, flags, path, timeout):
     return p.returncode, p.stdout, p.stderr
 
 
-def check(shape, seed, binaries, out, with_variants, timeout, limit_flags=()):
+def run_with_keyframe(mahina, flags, path, timeout, kf_path):
+    """Run one mode, optionally capturing and hashing its final keyframe."""
+    run_flags = [*flags, "--emit-keyframe", kf_path] if kf_path else flags
+    res = run_program(mahina, run_flags, path, timeout)
+    digest = read_keyframe_digest(kf_path) if res[0] == 0 else None
+    if res[0] != 0 and kf_path and os.path.exists(kf_path):
+        try:
+            os.remove(kf_path)
+        except OSError:
+            pass
+    return res, digest
+
+
+def check(shape, seed, binaries, out, with_variants, timeout, limit_flags=(), check_keyframes=True):
     """Run one program everywhere. Returns (path, tier 0's result, differences)."""
     path = os.path.join(out, f"{shape}-{seed}.lua")
     with open(path, "w") as fh:
@@ -1388,17 +1429,23 @@ def check(shape, seed, binaries, out, with_variants, timeout, limit_flags=()):
     modes = dict(R.TIERS)
     if with_variants:
         modes.update(variants(shape, seed))
-    want = run_program(binaries[0], modes["t0"], path, timeout)
+    kf_base = os.path.join(out, f".{shape}-{seed}") if check_keyframes else None
+    want, want_kf = run_with_keyframe(
+        binaries[0], modes["t0"], path, timeout, f"{kf_base}-0-t0.kf" if kf_base else None)
     differences = []
     for n, binary in enumerate(binaries):
         for mode, flags in modes.items():
             if n == 0 and mode == "t0":
                 continue
             run_flags = flags if mode == "t0" else [*flags, *limit_flags]
-            got = run_program(binary, run_flags, path, timeout)
+            kf_path = f"{kf_base}-{n}-{mode}.kf" if kf_base else None
+            got, got_kf = run_with_keyframe(binary, run_flags, path, timeout, kf_path)
             # A program that raises must raise the same error everywhere. The
             # stderr of one that succeeds may carry diagnostics.
             same = got == want if want[0] != 0 else got[:2] == want[:2]
+            if same and want[0] == 0 and check_keyframes and got_kf != want_kf:
+                same = False
+                got = (got[0], got[1], f"keyframe differs: t0={want_kf} got={got_kf}".encode())
             if not same:
                 differences.append((binary, mode, got))
     # A program tier 0 can't finish in time has nothing to compare against.
@@ -1422,7 +1469,7 @@ def seed_range(text):
 def describe(result):
     rc, stdout, stderr = result
     text = f"exit {rc}, stdout {stdout[:200]!r}"
-    if stderr and rc != 0:
+    if stderr and (rc != 0 or stderr.startswith(b"keyframe differs:")):
         text += "\n        " + stderr.decode(errors="replace")[:600].strip().replace("\n", "\n        ")
     return text
 
