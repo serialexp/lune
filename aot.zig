@@ -2,11 +2,13 @@
 pub const debug = @import("jit_unwind").debug;
 const std = @import("std");
 const k = @import("aot/kernels.zig");
+pub const compiler = @import("aot/compiler.zig");
 
 test {
     _ = @import("aot/packed_native.zig");
     _ = @import("aot/packed_lower.zig");
     _ = @import("aot/selection.zig");
+    _ = compiler;
 }
 
 fn decode(kernel: *const k.Kernel, wire: []const u8, values: []u32) bool {

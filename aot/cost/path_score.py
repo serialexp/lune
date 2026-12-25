@@ -1,4 +1,4 @@
-"""Profile-backed scorer and the packed graph adapter. No final candidate timings."""
+"""Offline profile replay and independent witness oracle for the Zig scorers."""
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -46,15 +46,6 @@ def ryzen(root: Path) -> Profile:
              if k in mixed.mp.CHAINS}
     source = sha256((mixed.CONSTRAINTS+mixed.SUMMARY+reader_results.SUMMARY).encode()).hexdigest()
     return Profile(peak, carry, packed, source)
-
-
-def packed_extractor(program):
-    # Only the profile knows which contracts were calibrated. Unsupported
-    # layouts remain eligible for emission and other scorers.
-    add = program.operations[-1]
-    if (program.words, program.operations[0].offset, add.slot, add.modulus) == (10, 2, 0, 1000000007):
-        return packed_paths
-    return lambda graph: Unsupported('outside calibrated packed contract')
 
 
 def packed_paths(graph):

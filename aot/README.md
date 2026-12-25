@@ -1,6 +1,6 @@
 # Mahina — native compilation, working backwards
 
-Status: offline source specialization through native execution for private packed round trips
+Status: in-process Zig source compiler for private packed round trips
 Owner: Bart
 Last updated: 2026-12-25
 
@@ -42,10 +42,25 @@ reference and a list of the facts that make it legal.
 ## Offline optimizer
 
 [Design 90](../docs/design/90-native-cost-graph.md) defines the offline
-measurement, bounds and selection study. Run
-`just aot-source bench/small_array.lua 50000 <fresh-directory> both` to derive
-and execute a native loop from source. Use `count` without the profile archive.
-`just aot-direct <fresh-directory> both` starts at the hand-built IR instead.
+measurement, bounds and selection study. [The compiler](compiler.zig) runs
+entirely in Zig. Neither scoring policy requires the calibration archive.
+
+```sh
+just aot-run bench/small_array.lua 50000                  # print only the result
+just aot-source bench/small_array.lua 50000 <fresh-directory> both
+just aot-compile-bench                                   # compilation only
+just aot-direct <fresh-directory> both                    # audit hand-built IR
+just aot-direct-check <fresh-directory>                   # independent judge
+```
+
+From a Zig root in this tree, import `aot/compiler.zig`, call
+`var exe = try compiler.compile(gpa, source, .{});`, `defer exe.deinit();`,
+then `try exe.run(rounds)` as often as needed. The root supplies `jit_unwind`
+as in `build.zig` and installs its `debug`. Provide sentinel-terminated source
+and a positive u32 round count. Source and profile need not outlive compilation.
+See [compiler boundaries](cost/README.md#in-process-zig-compiler) for the
+scorer interface, supported inputs, scratch budget and audit workflow.
+
 Check [CPU findings by phenomenon](cost/FINDINGS.md) for measured effects,
 failed assumptions and outstanding questions before planning new experiments.
 

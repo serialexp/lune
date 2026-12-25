@@ -1246,7 +1246,7 @@ SHA-256 `9b2223400bc55079c7a0f6be6b7ba0fb7fa15c35cecab7608f0054790e6881b8`.
 
 ## Offline native selection v1
 
-`just aot-select <fresh-directory> [dependency|count|both]` generates actual
+The original independent oracle (`just aot-witness <fresh-directory> [dependency|count|both]`) generates actual
 `entry.S` files and a `selection.json` report per model. `both` verifies once
 and writes `dependency/` and `count/`. Requires the Linux sandbox and pinned
 GCC from the trial; dependency scoring additionally needs the public Ryzen
@@ -1288,7 +1288,7 @@ this diagnostic workflow is not the budgeted production search in design 90.
 
 ## Hand-built packed IR
 
-`just aot-select <fresh-directory> both` now starts from a [scalar program](packed_ir.py),
+`just aot-witness <fresh-directory> both` starts from a [scalar program](packed_ir.py),
 not a list of layouts or a call to the old bounds generator. One byte update,
 BE32 reads into native slots, a BE16 header and BE32 writes, a full equality
 exit and a guarded modular accumulation describe the observable operations.
@@ -1326,16 +1326,16 @@ The assembler is for offline witnesses, not a production backend.
 
 ```sh
 just aot-test
-just aot-direct <fresh-directory> both        # emit, execute, decode and rank
+just aot-direct <fresh-directory> both        # rank, emit and audit all images
 just aot-direct-check <fresh-directory>      # additionally compare every assembly witness
 just aot-direct-bench <fresh-file.json> 3    # post-selection, pinned, no CPU reservation
 ```
 
-The direct path needs Linux x86-64 with AVX2 and MOVBE, Zig 0.17.0 and
-GNU objdump. It does not use an assembler or linker to produce candidates.
-The check and benchmark additionally use the sandboxed GCC judge. The original
-`aot-select` remains the independent assembly path. Dependency scoring needs the
-public probe archive; `just aot-direct <fresh-directory> count` does not.
+The native path needs Linux x86-64 with AVX2 and MOVBE and Zig 0.17.0.
+Only independent verification and matched-caller benchmarking use GNU objdump
+and the sandboxed GCC judge. `aot-witness` retains the assembly oracle. Only
+replaying the calibration oracle needs the public probe archive. The following
+protocol and disassembly notes describe the verification harness, not compilation.
 
 - [Plan handoff](direct.py) sends `AOT1`, a one-byte batch size (1–64), then
   11 bytes per plan: word count, first/last widths (zero last for one block),
@@ -1399,14 +1399,13 @@ printed integer, returned as `frontend.result` in each selection report. No
 source annotations, filename checks, VM table pointers or trace observations.
 This is not a general replacement for `mahina`, an ELF writer or a live JIT.
 
-1. [Parser bridge](../../aot_ast.zig) uses Mahina's parser and compiler to
-   reject malformed chunks, including errors in unreachable code. Only the
-   AST crosses into the [partial evaluator](source_eval.py). It evaluates
+1. The [partial evaluator](../source_eval.zig) uses Mahina's parser and compiler
+   to reject malformed chunks, including errors in unreachable code. It evaluates
    concrete initializers and assertions, respects lexical capture by cell,
    resolves local helpers, tracks dense table identity and honors short circuit
    evaluation. Only known builtins are available. External effects, dynamic
    conditions without a proof, or unsupported operations stop compilation.
-2. [Packed effects](source_packed.py) specializes a final countdown feeding a
+2. [Packed effects](../source_packed.zig) specializes a final countdown feeding a
    single output cell. Freeze other bindings, including captured cells. Analyze
    one iteration with a symbolic counter and reduced carry. The first byte
    update establishes the wire identity. Its initial bytes and BE16 count must
@@ -1423,9 +1422,9 @@ This is not a general replacement for `mahina`, an ELF writer or a live JIT.
    native rejection is a hard error, never a replay after visible writes.
 4. The compiler owns three private buffers. The two destinations need no
    initial copy; their *writes*, not zero-filled initializers, justify their
-   widths. [RUN1](../../aot_direct.zig) takes a plan and checked initial state,
-   re-emits it and runs a Zig countdown calling the native body. It returns the
-   result and emitted bytes for an identity check. No allocation per iteration.
+   widths. [Executable.run](../compiler.zig) starts a fresh countdown over the
+   already mapped body, with no allocation per iteration. The independent
+   RUN1 protocol remains available for differential tests only.
    The price model still describes the judge caller, **not** this runner.
    Execute the first shortlisted plan per scorer; no shortlist means no run.
    The dependency profile abstains outside its calibrated shape. Count works
@@ -1444,3 +1443,55 @@ not language speed measurements. [Tests](test_source.py) change identifiers,
 control structure, widths, arithmetic spelling, payload, patch, initial carry,
 checksum slot and modulus; they also invalidate storage, arithmetic, binding,
 control-flow and entry assumptions. Generalization beyond this family is open.
+
+## In-process Zig compiler
+
+`just aot-run bench/small_array.lua 50000` compiles and executes without a
+report. The [driver](../../aot_compile.zig) reads the source once; the
+[compiler](../compiler.zig) accepts source in memory and returns an owning
+executable. No AST serialization, archive replay, subprocesses, external
+disassembler, per-candidate executable mappings or verification runs on this
+path. The compiler uses the existing native mapping and unwind registry.
+
+- [Scalar effects](../packed_ir.zig) and [legalization](../packed_lower.zig)
+  check region ownership, full materialization, extraction order, shifted
+  reads and reciprocal bounds before pricing. The candidate budget is fixed.
+- Each legal plan gets physical registers and a [machine graph](../machine_graph.zig).
+  The graph models the judge caller and tracks reaching definitions byte by
+  byte, including implicit operands, XMM/YMM overlap and loop-carried bytes.
+  Each search reuses 64 KiB of stack scratch for graph storage, plus bounded
+  construction and ranking buffers. No heap allocation per candidate. Work is
+  linear in the byte accesses in each period, plus sorting at most 64 indices.
+- [Selection](../selection.zig) accepts a scorer callback, model, profile and
+  optional margin. A null estimate is unsupported, never a slow candidate.
+  The default [profile](../score.zig) is precomputed from the pinned public
+  calibration archive. Exact ties break by stable name. The inclusive band
+  is relative to the best, not the previous record. No score proves legality.
+- `aot-source` exports a v2 report per requested model, with all estimates but
+  only the selected image. Unemitted candidates have null binary fields. If
+  every candidate is unsupported the report records that, with no result or
+  image. The in-process API and `aot-run` return `UnsupportedModel` instead.
+- `aot-select` (alias `aot-direct`) starts at hand-built IR and deliberately
+  emits and verifies *all* images. `aot-direct-check` compares every image
+  against independent assembly and checks both rankings, estimates, bottlenecks,
+  shortlists and profile identity. Python under `cost/` is harness code only.
+- `just aot-compile-bench [source] [model] [cpu]` times 101 fresh compilations
+  in one process (ReleaseSafe, monotonic wall clock). This includes parsing,
+  validation, specialization, ranking, emission and mapping, and excludes file
+  reads, reporting, execution and destruction. Each sample's result is checked
+  outside the timed interval. There are no timing thresholds in tests.
+Compilation measurements (2026-12-25, CPU 3, 101 samples per row):
+
+| Input | Model | Plans | First | Median | p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unchanged SmallArray | dependency | 48 | 728 µs | 351 µs | 486 µs |
+| Unchanged SmallArray | count | 48 | 364 µs | 333 µs | 362 µs |
+| 16 words, padded to 32 KiB | count | 12 | 553 µs | 143 µs | 202 µs |
+
+The last case exercises the input and lane limits, not the largest search:
+it has two full vectors, payload 1…16 and no setup self-tests. All three
+returned 625103884 at 257 trips. The earlier Python driver took 607 ms
+(dependency) and 325 ms (count) median **including** work now confined to
+calibration, audit and reporting; those are not equivalent timed intervals.
+`../codec-trial-runs/zig-audit-v1` contains both full audits and
+`../codec-trial-runs/zig-source-v1` the two single-image source reports.

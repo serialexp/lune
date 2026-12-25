@@ -198,9 +198,9 @@ pub fn build(b: *std.Build) void {
     // Opt-in native reference; never link the experiment into the VM.
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         // Cache the offline tools independently of both the VM and the input
-        // program. Repeated source compilations should not rebuild Zig itself.
+        // program. Repeated source compilations should not rebuild the tools.
         const tools = b.step("aot-tools", "Build the offline source and native bridges");
-        inline for (.{ .{ "aot-ast", "aot_ast.zig" }, .{ "aot-direct", "aot_direct.zig" } }) |tool| {
+        inline for (.{ .{ "aot-compile", "aot_compile.zig" }, .{ "aot-direct", "aot_direct.zig" } }) |tool| {
             const bridge = b.addExecutable(.{
                 .name = tool[0],
                 .root_module = b.createModule(.{
@@ -219,7 +219,13 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         runner.addImports(reference);
-        const tests = b.addTest(.{ .root_module = reference, .test_runner = runner.config() });
+        // The evaluator imports the real parser and bytecode compiler. Their
+        // transitive VM tests belong to the sharded test step, not this one.
+        const tests = b.addTest(.{
+            .root_module = reference,
+            .test_runner = runner.config(),
+            .filters = &.{ "aot.", "src.x64." },
+        });
         b.step("aot-test", "Test packed native references").dependOn(&b.addRunArtifact(tests).step);
     }
 

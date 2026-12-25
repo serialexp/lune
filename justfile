@@ -290,19 +290,21 @@ cost-crossed prefix root="../codec-trial-runs/isolated-crossed-v1":
 cost-roundtrip output root="../codec-trial-runs":
     /usr/bin/python3 -B aot/cost/roundtrip_results.py {{quote(root)}} {{quote(output)}}
 
-# Offline native selection. Generate and judge the same domain for either scorer.
-aot-select output model="dependency":
+# Independent assembly oracle only. Neither compiler nor runtime invokes it.
+aot-witness output model="dependency":
     /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model {{quote(model)}}
 
 # Typed plan -> executable x86-64 image, independent of the assembly witness.
 aot-direct-build:
     zig build aot-tools --prefix .zig-cache
 
-aot-direct output model="dependency": aot-direct-build
-    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model {{quote(model)}} --direct .zig-cache/aot-direct
+aot-select output model="dependency": aot-direct-build
+    .zig-cache/aot-compile audit {{quote(model)}} {{quote(output)}}
+
+alias aot-direct := aot-select
 
 aot-direct-check output: aot-direct-build
-    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model both --direct .zig-cache/aot-direct --compare
+    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model both --direct .zig-cache/aot-compile --compare
 
 aot-direct-bench output cpu="3": aot-direct-build
     /usr/bin/python3 -B aot/cost/direct_bench.py {{quote(output)}} {{quote(cpu)}}
@@ -311,4 +313,10 @@ aot-source-test: build aot-direct-build
     /usr/bin/python3 -B -m unittest discover -s aot/cost -p test_source.py -v
 
 aot-source source rounds output model="both": aot-direct-build
-    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model {{quote(model)}} --direct .zig-cache/aot-direct --source {{quote(source)}} --rounds {{quote(rounds)}}
+    .zig-cache/aot-compile source {{quote(model)}} {{quote(source)}} {{quote(rounds)}} {{quote(output)}}
+
+aot-run source rounds model="dependency": aot-direct-build
+    .zig-cache/aot-compile run {{quote(model)}} {{quote(source)}} {{quote(rounds)}}
+
+aot-compile-bench source="bench/small_array.lua" model="both" cpu="3": aot-direct-build
+    taskset -c {{quote(cpu)}} .zig-cache/aot-compile bench {{quote(model)}} {{quote(source)}}
