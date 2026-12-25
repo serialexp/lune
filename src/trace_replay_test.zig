@@ -414,6 +414,262 @@ test "replayLedgerSuffix M1 sub-case (f): silent ordinary_guard entry into commi
     try testing.expectEqual(@as(u64, 1), state.committed_exits_fused);
 }
 
+test "replayLedger M1 sub-case (g): fused [skip.deopt, ramp.region_bridge, target.deopt] follows the bridge" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+    state.config.min_useful = 3;
+
+    var code: [30]Instr = undefined;
+    @memset(code[0..], Instr.op0(.halt));
+    code[13] = Instr.opAx(.jmp_if_true, 0, 0);
+    const proto = Proto{ .id = 44, .code = &code, .name = "m1-region-bridge", .num_registers = 1 };
+
+    const skip_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 2 },
+        .{ .op = .loop },
+    };
+    const skip_slots = try gpa.alloc(usize, skip_instrs.len);
+    defer gpa.free(skip_slots);
+    @memset(skip_slots, 0);
+    var skip: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 29, .proto_id = proto.id },
+            .instrs = @constCast(&skip_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 141,
+        .native = .{ .compiled = .{ .page = undefined, .slots = skip_slots, .gpa = gpa } },
+    };
+
+    const guard_prov: ExitProvenance = .{ .guard = .{
+        .source_proto_id = proto.id,
+        .source_pc = 13,
+        .role = .branch_cond,
+        .operand = .a,
+        .polarity = .taken,
+    } };
+    var ramp_prov = [_]ExitProvEntry{.{ .index = 3, .prov = guard_prov }};
+    var ramp_instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .konst, .aux = 0 },
+        .{ .op = .add, .a = 0, .b = 1, .ty = .int },
+        .{ .op = .guard_true, .a = 0, .aux = 14 },
+        .{ .op = .phi, .b = 2, .aux = 0 },
+        .{ .op = .link, .aux = 7 },
+    };
+    const ramp_slots = try gpa.alloc(usize, ramp_instrs.len);
+    defer gpa.free(ramp_slots);
+    defer state.disarmAllLinks();
+    @memset(ramp_slots, 0);
+    var ramp: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 29, .proto_id = proto.id },
+            .instrs = &ramp_instrs,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_prov = &ramp_prov,
+        },
+        .id = 142,
+        .native = .{ .compiled = .{ .page = undefined, .slots = ramp_slots, .gpa = gpa, .ordinary_entry = 0xBEEF } },
+    };
+    var target_instrs = [_]IrInstr{ .{ .op = .guard_int, .a = 0 }, .{ .op = .loop } };
+    var target: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 20, .proto_id = proto.id },
+            .instrs = &target_instrs,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 143,
+        .native = .{ .compiled = .{ .page = undefined, .gpa = gpa, .ordinary_entry = 0xCAFE } },
+    };
+    var snap_arena = std.heap.ArenaAllocator.init(gpa);
+    defer snap_arena.deinit();
+    try util.snapshotBranchGuardsFromPhis(snap_arena.allocator(), &ramp.code);
+
+    try state.registry.attach(&skip);
+    try state.registry.attach(&ramp);
+    try state.registry.attach(&target);
+
+    try testing.expect(try state.armNativeLink(&skip, 0, &ramp, .ordinary_guard));
+    const rid: RegionId = @enumFromInt(94);
+    try state.registry.native_physical.armed_links.append(gpa, .{
+        .parent = &ramp,
+        .slot_index = 3,
+        .child = &target,
+        .kind = .region_bridge,
+        .region_id = rid,
+    });
+    try state.region_policy.region_defs.put(gpa, rid, .{
+        .members = try gpa.dupe(StructuralEdgeId, &.{.{
+            .anchor_proto_id = proto.id,
+            .anchor_pc = ramp.code.anchor.pc,
+            .exit = guard_prov,
+            .succ_anchor_proto_id = proto.id,
+            .succ_anchor_pc = target.code.anchor.pc,
+        }}),
+        .member_points = try gpa.dupe(ProgramPoint, &.{}),
+        .owner = ramp.code.anchor,
+        .classifier = .{ .kind = .cross_trace_cycle, .member_count = 2 },
+        .armable = true,
+    });
+
+    const entries = [_]trace_exec.LedgerEntry{
+        .{ .cum = 6, .id = skip.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+        .{ .cum = 6, .id = ramp.id, .exit = 3, .reason = .normal, .kind = .region_bridge, .outcome = .normal },
+        .{ .cum = 10, .id = target.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+    };
+    var regs = [_]Value{Value.int(0)};
+    var tr_regs = TestRegs{ .regs = &regs };
+    const r = state.driveDispatcherLedger(&skip, &entries, &proto, tr_regs.view(), false);
+
+    try testing.expectEqual(@as(usize, 4), r.completed);
+    try testing.expectEqual(@as(?u32, 20), r.resume_pc);
+    try testing.expectEqual(@as(u64, 1), state.native_source_link_fused);
+    try testing.expectEqual(@as(u64, 1), state.native_region_bridge_fused);
+    try testing.expectEqual(@as(u64, 1), skip.hit_count);
+    try testing.expectEqual(@as(u64, 0), ramp.hit_count);
+    try testing.expectEqual(@as(u64, 1), target.hit_count);
+}
+
+test "replayLedgerSuffix M1 sub-case (g): silent ordinary_guard entry into ramp region_bridge follows the bridge" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+    state.config.min_useful = 3;
+
+    var code: [30]Instr = undefined;
+    @memset(code[0..], Instr.op0(.halt));
+    code[13] = Instr.opAx(.jmp_if_true, 0, 0);
+    const proto = Proto{ .id = 45, .code = &code, .name = "m1-silent-region-bridge", .num_registers = 1 };
+
+    const skip_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 2 },
+        .{ .op = .loop },
+    };
+    var skip: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 29, .proto_id = proto.id },
+            .instrs = @constCast(&skip_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 151,
+    };
+
+    const guard_prov: ExitProvenance = .{ .guard = .{
+        .source_proto_id = proto.id,
+        .source_pc = 13,
+        .role = .branch_cond,
+        .operand = .a,
+        .polarity = .taken,
+    } };
+    var ramp_prov = [_]ExitProvEntry{.{ .index = 3, .prov = guard_prov }};
+    var ramp_instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .konst, .aux = 0 },
+        .{ .op = .add, .a = 0, .b = 1, .ty = .int },
+        .{ .op = .guard_true, .a = 0, .aux = 14 },
+        .{ .op = .phi, .b = 2, .aux = 0 },
+        .{ .op = .link, .aux = 7 },
+    };
+    var ramp: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 29, .proto_id = proto.id },
+            .instrs = &ramp_instrs,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_prov = &ramp_prov,
+        },
+        .id = 152,
+    };
+    var target_instrs = [_]IrInstr{ .{ .op = .guard_int, .a = 0 }, .{ .op = .loop } };
+    var target: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 20, .proto_id = proto.id },
+            .instrs = &target_instrs,
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 153,
+    };
+    var snap_arena = std.heap.ArenaAllocator.init(gpa);
+    defer snap_arena.deinit();
+    try util.snapshotBranchGuardsFromPhis(snap_arena.allocator(), &ramp.code);
+
+    try state.registry.attach(&skip);
+    try state.registry.attach(&ramp);
+    try state.registry.attach(&target);
+    defer state.disarmAllLinks();
+    const rid: RegionId = @enumFromInt(95);
+    try state.registry.native_physical.armed_links.append(gpa, .{
+        .parent = &ramp,
+        .slot_index = 3,
+        .child = &target,
+        .kind = .region_bridge,
+        .region_id = rid,
+    });
+    try state.region_policy.region_defs.put(gpa, rid, .{
+        .members = try gpa.dupe(StructuralEdgeId, &.{.{
+            .anchor_proto_id = proto.id,
+            .anchor_pc = ramp.code.anchor.pc,
+            .exit = guard_prov,
+            .succ_anchor_proto_id = proto.id,
+            .succ_anchor_pc = target.code.anchor.pc,
+        }}),
+        .member_points = try gpa.dupe(ProgramPoint, &.{}),
+        .owner = ramp.code.anchor,
+        .classifier = .{ .kind = .cross_trace_cycle, .member_count = 2 },
+        .armable = true,
+    });
+
+    const suffix_entries = [_]trace_exec.LedgerEntry{
+        .{ .cum = 6, .id = ramp.id, .exit = 3, .reason = .normal, .kind = .region_bridge, .outcome = .normal },
+        .{ .cum = 10, .id = target.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .normal },
+    };
+    var completed: usize = 0;
+    var resume_pc: u32 = 29;
+    var hops: usize = 0;
+    const dir = state.replayLedgerSuffix(
+        &suffix_entries,
+        .{
+            .cont = &ramp,
+            .link_pc = 7,
+            .prev_cum = 6,
+            .next_entry = .{ .via_ordinary_guard = .{ .parent = &skip } },
+        },
+        &proto,
+        &completed,
+        &resume_pc,
+        &hops,
+        8,
+        .dispatcher_root,
+        false,
+        null,
+    );
+
+    switch (dir) {
+        .return_result => |cr| {
+            try testing.expectEqual(@as(usize, 4), cr.completed);
+            try testing.expectEqual(@as(?u32, 20), cr.resume_pc);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u64, 1), state.native_region_bridge_fused);
+    try testing.expectEqual(@as(u64, 0), ramp.hit_count);
+    try testing.expectEqual(@as(u64, 1), target.hit_count);
+}
+
 test "replayLedger dispatcher grammar: [I.loop_done_linked, C.prologue_fail] commits the loop-done, breaks the burst" {
     // 2c-E (dispatcher gate widening): once I.loopdone → C.ordinary_entry is armed,
     // a dispatcher-rooted native run of the inner can fuse into a continuation whose
