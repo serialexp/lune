@@ -10,6 +10,7 @@ test {
     _ = @import("aot/selection.zig");
     _ = @import("aot/source_affine.zig");
     _ = @import("aot/grid_native.zig");
+    _ = @import("aot/source_grid.zig");
     _ = compiler;
 }
 

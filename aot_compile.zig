@@ -45,6 +45,34 @@ fn benchmark(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, model: cost
     try std.Io.File.stdout().writeStreamingAll(io, message);
 }
 
+fn gridAction(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, args: anytype, bench: bool) !void {
+    const grid = @import("aot/source_grid.zig");
+    const limit = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedLimit, 10);
+    const n = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
+    const path = if (bench) "" else args.next() orelse return error.ExpectedOutput;
+    if (args.next() != null) return error.ExtraArgument;
+    var times: [11]u64 = undefined;
+    var check: ?u64 = null;
+    var events: usize = 0;
+    for (times[0..if (bench) @as(usize, 11) else 1]) |*elapsed| {
+        const start = now();
+        var kernel = try grid.compile(gpa, text, name, limit, 50_000_000);
+        elapsed.* = now() - start;
+        defer kernel.deinit();
+        const bits: u64 = @bitCast(try kernel.run(n));
+        if (bits != (check orelse bits)) return error.UnstableResult;
+        check = bits;
+        events = kernel.corrections;
+        if (!bench) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = kernel.page.code, .flags = .{ .exclusive = true } });
+    }
+    var buf: [256]u8 = undefined;
+    if (bench) {
+        std.mem.sortUnstable(u64, &times, {}, less);
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "compile_ns min={d} median={d} max={d}\n", .{ times[0], times[5], times[10] }));
+    }
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "bits={x} corrections={d}\n", .{ check.?, events }));
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     defer args.deinit();
@@ -53,10 +81,12 @@ pub fn main(init: std.process.Init) !void {
     const audit = eql(u8, action, "audit");
     const bench = eql(u8, action, "bench");
     const run = eql(u8, action, "run");
-    if (!audit and !bench and !run and !eql(u8, action, "source")) return error.ExpectedAction;
+    const grid_bench = eql(u8, action, "grid-bench");
+    const grid = grid_bench or eql(u8, action, "grid");
+    if (!grid and !audit and !bench and !run and !eql(u8, action, "source")) return error.ExpectedAction;
     const wanted = args.next() orelse return error.ExpectedModel;
     const both = eql(u8, wanted, "both");
-    if (!both and !eql(u8, wanted, "count") and !eql(u8, wanted, "dependency")) return error.ExpectedModel;
+    if (!grid and !both and !eql(u8, wanted, "count") and !eql(u8, wanted, "dependency")) return error.ExpectedModel;
     const io = init.io;
     const gpa = std.heap.c_allocator;
     var buf: [32769]u8 = undefined;
@@ -67,6 +97,7 @@ pub fn main(init: std.process.Init) !void {
         buf[data.len] = 0;
         break :blk buf[0..data.len :0];
     } else null;
+    if (grid) return gridAction(io, gpa, text.?, wanted, &args, grid_bench);
     const rounds = if (bench or audit) 1 else try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
     if (rounds == 0) return error.InvalidCountdown;
     const root = if (bench or run) "" else args.next() orelse return error.ExpectedOutput;

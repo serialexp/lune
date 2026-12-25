@@ -91,7 +91,51 @@ local function report(dir, src)
     return data
 end
 
+local function grid(root)
+    local obj, oracle, image = root .. "/grid.o", root .. "/oracle.bin", root .. "/grid.bin"
+    -- Independent GAS/ld image, with the same data alignment as the direct emitter.
+    run({
+        "gcc",
+        "-march=x86-64-v3",
+        "-c",
+        "aot/bounds/pi/entry.S",
+        "-o",
+        obj,
+    })
+    run({
+        "ld",
+        "-Ttext=0",
+        "--section-start=.rodata=0x1c0",
+        "--oformat=binary",
+        "-e",
+        "leibniz",
+        obj,
+        "-o",
+        oracle,
+    })
+    local cmd = {
+        compiler,
+        "grid",
+        "leibniz",
+        "bench/pi_leibniz.lua",
+        "50000000",
+        "50000000",
+        image,
+    }
+    assert(text(cmd) == "bits=400921fb5194ff42 corrections=46")
+    run({ "cmp", oracle, image })
+    run(cmd, true)
+    cmd[7] = root .. "/reject.bin"
+    cmd[6] = "50000001"
+    run(cmd, true)
+    cmd[5] = "50000001"
+    run(cmd, true)
+    run({ "test", "-e", cmd[7] }, true)
+    print("alternating fold: exact linked image, maximum input and domain guards: OK")
+end
+
 local function exercise(root)
+    grid(root)
     local src = root .. "/input.mah"
     local function write(s)
         local f = io.open(src, "w")

@@ -1,6 +1,6 @@
 # Mahina — native compilation, working backwards
 
-Status: in-process Zig source compiler for private packed round trips
+Status: in-process Zig source compiler for private packed round trips and certified alternating folds
 Owner: Bart
 Last updated: 2026-12-25
 
@@ -32,10 +32,13 @@ reference and a list of the facts that make it legal.
   infers private storage, lowers one symbolic iteration and tests native results
   against the interpreter. Unsupported chunks are diagnosed, not interpreted.
 
+- [x] **4a — Repeat from native code.** [Alternating quotient folds](grid.md)
+  reproduce the complete measured grid image from unchanged function source.
+
 ### Outstanding
 
-- [ ] **4 — Test generality.** Repeat from the native reference on an unrelated
-  workload. Measure which optimizations pay for themselves under a JIT budget.
+- [ ] **4b — Price alternatives.** Compare cheaper proofs or checked online
+  translations against ordered accumulation under a JIT budget.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 

@@ -350,5 +350,12 @@ aot-source source rounds output model="both": aot-direct-build
 aot-run source rounds model="dependency": aot-direct-build
     .zig-cache/aot-compile run {{quote(model)}} {{quote(source)}} {{quote(rounds)}}
 
+# Callable-only specialization. The explicit limit is a checked contract.
+aot-grid source function limit n image: aot-direct-build
+    .zig-cache/aot-compile grid {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}} {{quote(image)}}
+
+aot-grid-bench source function limit n cpu="3": aot-direct-build
+    taskset -c {{quote(cpu)}} .zig-cache/aot-compile grid-bench {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}}
+
 aot-compile-bench source="bench/small_array.lua" model="both" cpu="3": aot-direct-build
     taskset -c {{quote(cpu)}} .zig-cache/aot-compile bench {{quote(model)}} {{quote(source)}}

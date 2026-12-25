@@ -33,6 +33,12 @@ const builtin_names: [builtins.len][]const u8 = names: {
 /// Owns the returned AST arena, but borrows `source` as the parser does. Compile
 /// the entire chunk (including dead arms) without running any bytecode.
 pub fn parse(gpa: Allocator, source: [:0]const u8) !ast.Ast {
+    return parseWithGlobals(gpa, source, &builtin_names);
+}
+
+/// Callable extraction can validate a surrounding host chunk without giving
+/// the symbolic evaluator access to any of its additional host bindings.
+pub fn parseWithGlobals(gpa: Allocator, source: [:0]const u8, globals: []const []const u8) !ast.Ast {
     if (source.len == 0 or source.len > max_source or std.mem.findScalar(u8, source, 0) != null) return error.InvalidSource;
     var diags = Diagnostics.init(gpa);
     defer diags.deinit();
@@ -46,7 +52,7 @@ pub fn parse(gpa: Allocator, source: [:0]const u8) !ast.Ast {
     var heap = Heap.init(gpa);
     defer heap.deinit();
     var chunk = compiler.compileWithOptions(gpa, &heap, source, tree.root, &diags, .{
-        .known_globals = &builtin_names,
+        .known_globals = globals,
     }) catch |err| switch (err) {
         error.CompileError => return error.InvalidSource,
         error.OutOfMemory => return error.OutOfMemory,

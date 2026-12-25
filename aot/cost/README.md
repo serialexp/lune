@@ -1529,3 +1529,9 @@ object inspection; no synthesis timing. The subsequent 32-plan search uses
 an exact fixed-grid certificate and measured the winner against Antigravity
 R2 and Claude R1. These are experiment-only thread CPU measurements, not
 isolated calibration, model validation, compiler speedups or JIT policy.
+## Grid source transfer (2026-12-25)
+
+[Proof obligations, commands, image identity and compilation budget](../grid.md).
+The offline callable reaches the direct-division witness byte for byte. The
+50M certificate costs 83.065 ms median from source; do not count this as free
+setup or infer a live-JIT win. No new execution-price calibration.
