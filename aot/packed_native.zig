@@ -114,11 +114,17 @@ pub const Kernel = struct {
     }
 };
 
+/// One assignment policy for both pricing and final emission. RDX is only
+/// defined after the output stores; no callee-saved registers are available.
+pub fn allocate(program: *const m.Program) !m.Allocation {
+    return m.allocate(program, 0x605, 0xffff);
+}
+
 pub fn build(gpa: std.mem.Allocator, plan: Plan) !Kernel {
     const has = std.Target.x86.featureSetHas;
     if (!pages.is_x64_linux or !has(builtin.cpu.features, .avx2) or !has(builtin.cpu.features, .movbe)) return error.UnsupportedTarget;
     const program = try lower(plan);
-    const regs = try m.allocate(&program, 0x605, 0xffff); // rax, rdx, r9, r10; no callee saves
+    const regs = try allocate(&program);
     var a = x.Assembler.init(gpa);
     defer a.deinit();
     const end = try enc.emit(&a, &program, &regs, plan.magic(), plan.modulus);

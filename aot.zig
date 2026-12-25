@@ -5,6 +5,8 @@ const k = @import("aot/kernels.zig");
 
 test {
     _ = @import("aot/packed_native.zig");
+    _ = @import("aot/packed_lower.zig");
+    _ = @import("aot/selection.zig");
 }
 
 fn decode(kernel: *const k.Kernel, wire: []const u8, values: []u32) bool {
