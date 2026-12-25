@@ -5,6 +5,9 @@ tracing JIT and a time-travel trace visualiser, written in Zig. Start with
 `docs/design/00-architecture.md`; the companion docs (`01`–`04`) own the trace
 lifecycle, determinism, GC/memory, and the snapshot/replay schema.
 
+For AOT experiments, load the `aot-native-trial` skill
+(`.claude/skills/aot-native-trial/SKILL.md`) before starting or resuming work.
+
 ## Rules
 
 ### Rule #1: Zig for performance-sensitive work, Mahina for scripts. No new Python.

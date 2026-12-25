@@ -1,5 +1,7 @@
 Native cost study: read [CPU findings by phenomenon](aot/cost/FINDINGS.md) before new probes or model changes. Update it alongside the [experiment log](aot/cost/README.md) when conclusions change.
 
+EXPERIMENT/AOT — PAUSED (2026-12-25). Load `aot-native-trial` before resuming. Phase 4 starts with a new native reference and frozen contract, NOT another evaluator extension. The scalar prototype below is not phase 4 evidence. The uncommitted `aot/periodic/` and `justfile` experiment used local workers, not the blind provider protocol; the queued run was cancelled. No official cohort started. Do not count those submissions or run that judge. Await Bart's direction.
+
 EXPERIMENT/AOT — scalar transfer (2026-12-25). `just aot-test` exercises unchanged bench/loop_nest_seq.lua via shared counted-loop preparation and aot/source_affine.zig. Derived (s+1506)%1000003; tier 0 matched through 60000 trips. See aot/cost/README.md §Transfer to scalar loops. Test-only Zig path, not an aot-run mode. Next boundary: counter-dependent reads/writes (bench/loop_ring.lua); no live JIT or holdout changes.
 
 EXPERIMENT/AOT — source harness (2026-12-25). `just aot-source-test` now runs in Mahina without Python. `tools/json.mah` reads reports; the source harness checks 1–16 words and the AOT1/RUN1 protocol against tier 0. `just cost-test` runs it plus 149 remaining legacy tests. `just test` and `just aot-test` passed (gate-direct cache). Migrate remaining Python as touched per CLAUDE.md; no live JIT or holdout changes.
