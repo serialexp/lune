@@ -9,8 +9,8 @@ until we can explain how ordinary Mahina source could produce it. **Do not
 start by designing an IR.** The first deliverable is a measured native
 reference and a list of the facts that make it legal. Reproducing that code
 from unchanged source starts the last stage of **every workload round**:
-[reduce time to the same code](#time-to-the-same-code) separately for AOT
-and JIT.
+[reduce time to the same code](#time-to-the-same-code) in AOT, then record what might
+transfer to the independently developed JIT.
 
 ## Implementation status
 
@@ -43,10 +43,9 @@ and JIT.
 - [ ] **4b — Pi, AOT compile speed.** Profile and reduce source-to-callable
   cost for the frozen 1,152-byte image at 50M. [Baseline](grid.md#compilation-budget):
   83.065 ms median; test whether certificate construction dominates.
-- [ ] **4c — Pi, JIT compile speed.** Bound trigger-to-install work for the same
-  image offline, including discovery and amortization. Record what fits.
-- [ ] **4d — Price alternatives.** Compare cheaper proofs or checked online
-  translations against ordered accumulation under a JIT budget.
+- [ ] **4c — Pi, tighter budgets and JIT notes.** Identify affordable steps
+  from AOT measurements and record potential JIT uses and blockers in
+  [the fold report](grid.md). No JIT implementation or simulation.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 
@@ -166,15 +165,9 @@ an interpreter fallback.
 
 Use [trial gate 6](../.claude/skills/aot-native-trial/SKILL.md) after the
 compiler reproduces the measured target. Pin the baseline revision and image
-**before** changing the compiler. For each mode, record the following in the
-workload report:
-
-| Question | AOT | JIT (offline experiment) |
-|---|---|---|
-| Where does timing start? | Unchanged source in memory, cold compiler state | Optimization trigger with only documented runtime facts |
-| Where does it stop? | Registered callable image | Code ready to install, including required guards and recovery metadata |
-| What constrains the pass? | Compile time, peak scratch and allocation budget across input sizes | Latency, bounded work and space per attempt, expected remaining calls |
-| What else counts? | Report any reusable preparation, cache fill and warm reuse separately | Charge discovery, invalidation, retries, exits and installation to whole-run cost |
+**before** changing the compiler. Measure cold compilation from unchanged source
+in memory to a registered callable image. Report preparation, cache fill and
+warm reuse separately.
 
 1. Profile the baseline by stage, from analysis and proof through selection,
    emission and mapping. Identify the dominant work and a countable proxy.
@@ -193,9 +186,18 @@ workload report:
 If the same target remains too expensive, keep that result visible. Compare
 other code shapes separately on total cost and break-even call count, not as
 compile-speed wins. A new best execution target goes back through source
-reproduction and both timing passes.
+reproduction and the AOT compile-speed pass.
 
-### Charge discovery to the optimization
+### Record potential JIT applications
+
+For each workload, use the measured AOT stage costs and work bounds to say
+which transformations could fit tighter budgets, what optional search could
+be skipped and which proofs remain mandatory. Record the input facts a JIT
+would need, possible guards, recovery obligations and unknown costs. If no
+transfer looks plausible, explain the blocker. Do not implement or simulate a
+JIT pass here. These notes are for later integration, not performance claims.
+
+### Future JIT evaluation (outside the AOT round)
 
 Before adding a counter, name the decision it changes. Prefer facts already in
 object metadata. Otherwise sample during warmup, retire profiling when the
@@ -209,6 +211,9 @@ guards, exits and recompilation against time saved over the whole run. A faster
 inner loop that loses overall is not a reason to enable a pass in the JIT.
 
 ## Decisions
+
+Bart, 2026-12-25: every workload includes an AOT compile-speed pass and a
+record of potential JIT applications. JIT development continues independently.
 
 Bart, 2026-12-22: keep JIT development moving independently; work backwards
 from measured native code rather than accepting a multiple of Rust time. Use

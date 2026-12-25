@@ -59,6 +59,6 @@ These are planning estimates from separate runs, not matched JIT timings.
 There is no profiling, invalidation or recompilation in this driver. A JIT
 would additionally owe dispatch, guards, exits, retries and any profiling;
 the scan does not pay for a single such call. Next [reduce time to this same image](README.md#time-to-the-same-code)
-from the `334fe17b` baseline, first for AOT and then under an offline JIT
-budget. Compare online parity checks with replay against ordered accumulation
-separately afterwards.
+from the `334fe17b` AOT baseline. Record which proof steps fit tighter budgets
+and what a JIT could reuse. Online parity checks with replay would change the
+kernel; price them against ordered accumulation separately afterwards.
