@@ -214,6 +214,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_workflow.mah
     ./zig-out/bin/mahina aot/blind/test_sandbox.mah
     ./zig-out/bin/mahina aot/blind/test_pi.mah
+    ./zig-out/bin/mahina aot/blind/test_proof.mah
     python3 -B -m unittest discover -s aot/blind -v
 
 # Pi-specific full-domain certificate; independent of the codec grammar.

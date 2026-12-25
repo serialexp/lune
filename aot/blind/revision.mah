@@ -3,6 +3,7 @@
 local F = require("aot.blind.files")
 local R = require("aot.blind.records")
 local scores = require("aot.blind.scores")
+local validName = require("aot.blind.sandbox").validName
 local M = {}
 
 local function firstRound(spec, provider, root)
@@ -26,20 +27,20 @@ local function baseline(spec, provider, root)
     end
     local dir = firstRound(spec, provider, root)
     local pin = R.read(dir .. "/accepted.json")
-    assert(pin.file == "entry.c" or pin.file == "entry.S", "invalid baseline name")
+    assert(validName(spec, pin.file), "invalid baseline name")
     return dir, pin.file, pin.sha256
 end
 
 function M.pin(spec, provider, root, file, sha)
     assert(not spec.historical, "historical baselines are frozen")
-    assert(file == "entry.c" or file == "entry.S", "invalid source name")
+    assert(validName(spec, file), "invalid source name")
     local dir = firstRound(spec, provider, root)
     assert(F.digest(F.read(dir .. "/" .. file)) == sha, "source digest mismatch")
     R.publish(dir .. "/accepted.json", { file = file, sha256 = sha })
 end
 
 function M.evidence(spec, provider, dir, name, sha)
-    assert(name == "entry.c" or name == "entry.S")
+    assert(validName(spec, name))
     local source = F.read(dir .. "/" .. name)
     assert(F.digest(source) == sha, "baseline changed")
     local reports = {}

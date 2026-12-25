@@ -9,6 +9,7 @@ private judge, score dimensions, units and archive. No default workload.
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
 | `codec-v1` | [TASK.md](packet/TASK.md) + `codec.h` | ns/call at 50k and 1M; callable and round trip | `codec-trial-runs` |
+| `grid-proof-v1` | [TASK.md](proof/TASK.md) + `proof.h` | Zig certificate ns/term at 5M and 50M | `grid-proof-v1-trial-runs` |
 | `pi-v1` | [TASK.md](pi/TASK.md) + `pi.h` | ns/term at 50k and 5M; one whole call per sample | `pi-v1-trial-runs` |
 
 First run `just trial-test`. It uses mock CLI responses, trusted local controls
@@ -37,10 +38,11 @@ switch. Record any uncertainty, tool use or unexpected context separately.
 
 ## Private revision
 
-For a new cohort, put only the reviewed `entry.c` or `entry.S` in that
+For a new cohort, put only the reviewed `entry.c` or `entry.S` (only
+`entry.zig` for [grid-proof-v1](proof/README.md)) in that
 provider's round-one directory. Record `score-1.json` through `score-5.json`
 there with the **provider key** as model and `blind` as provenance. After audit,
-`just trial-pin ID PROVIDER entry.S SHA256` (or `entry.c`) checks the source and
+`just trial-pin ID PROVIDER entry.S SHA256` (or the corresponding filename) checks the source and
 creates `accepted.json` once. The historical `codec-v1` cohort instead keeps its
 four original directory/source/hash pins, including `codex-02`. Its revision
 route replays that cohort, not a new first-round response.

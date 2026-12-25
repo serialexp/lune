@@ -1,0 +1,59 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("grid-proof-v1")
+local runner = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+local revision = require("aot.blind.revision")
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-proof-XXXXXXXX" })
+
+local function exercise()
+    local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+    local dir = require("aot.blind.invitations").invite(
+        spec,
+        "claude",
+        root,
+        1,
+        function(cmd)
+            assert(cmd.stdin:find("proof.h", 1, true) and not cmd.stdin:find("oracle.zig", 1, true))
+            return {
+                ok = true,
+                stdout = string.encode('{"type":"result","result":"answer","session_id":"mock"}'),
+            }
+        end,
+        function()
+            return "mock"
+        end
+    )
+    local source = F.read(spec.packet .. "/control/entry.zig")
+    local path = dir .. "/entry.zig"
+    F.write(path, source)
+    revision.pin(spec, "claude", root, "entry.zig", F.digest(source))
+    assert(not runner.validName(spec, "entry.c"))
+    assert(not runner.validName(require("aot.blind.workloads").get("pi-v1"), "entry.zig"))
+    local function run(file)
+        return runner.compiled(spec, file, function(exe, meta)
+            assert(meta.flags[1] == "zig-0.17.0" and meta.disassembly:find("<certify>", 1, true))
+            return scores.summarize(spec, runner.measure(exe, cpu, 1234))
+        end)
+    end
+    run(path)
+    run(spec.packet .. "/reference/entry.zig")
+    local bad = root .. "/entry.zig"
+    for _, pair in ipairs({
+        { "return count;", "return 0;", "WrongCount" },
+        { "| k;", "| (k + 1);", "WrongEvent" },
+        { "return 0xffffffff;", "return 0;", "ExpectedRejection" },
+        { "var count: u32 = 0;", "@as([*]u64, @ptrCast(out))[256] = 1; var count: u32 = 0;", "Overwrite" },
+    }) do
+        local pos = assert(source:find(pair[1], 1, true))
+        F.write(bad, source:sub(1, pos - 1) .. pair[2] .. source:sub(pos + #pair[1]))
+        local ok, err = pcall(run, bad)
+        assert(not ok and tostring(err):find(pair[3], 1, true), tostring(err))
+    end
+end
+
+local ok, err = pcall(exercise)
+F.cmd({ "rm", "-r", "--", root })
+if not ok then
+    error(err)
+end
+print("Zig proof packet, controls, rejection and exact event checks: OK")

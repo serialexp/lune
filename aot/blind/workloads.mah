@@ -1,6 +1,21 @@
 -- Only registered IDs select paths, packet bytes, ABI and timing semantics.
 local root = "aot/blind/"
 local specs = {
+    ["grid-proof-v1"] = {
+        packet = root .. "proof",
+        header = "proof.h",
+        hashes = {
+            ["TASK.md"] = "9b21449ad635753c02f996b2eecfa5a057188f8ff915eda82b9b1387e9772497",
+            ["proof.h"] = "b5c3563fbbb886823316ea7f53137c6346b95e56d31e45297ee7b041ac0e46b2",
+        },
+        zig = true,
+        judge = "aot_proof_judge.zig",
+        object = ".zig-cache/trial-proof.o",
+        exports = { "certify" },
+        sizes = { 5000000, 50000000 },
+        unit = "term",
+        archive = "grid-proof-v1-trial-runs",
+    },
     ["pi-v1"] = {
         packet = root .. "pi",
         header = "pi.h",

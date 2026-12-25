@@ -144,6 +144,16 @@ local function sandbox(command, files, toolchain, output, cpu)
             "--chdir",
             "/tmp",
         })
+        if command[1] == "/zig" then
+            -- Zig resolves itself through readlink; no procfs or host processes.
+            append(argv, {
+                "--symlink",
+                "/zig",
+                "/proc/self/exe",
+                "--dev",
+                "/dev",
+            })
+        end
         if toolchain then
             for _, dir in ipairs(tool_dirs) do
                 append(argv, { "--ro-bind", dir, dir })
@@ -250,9 +260,49 @@ local function packet_snapshot(spec, root)
     return packet .. "/" .. header, hashes
 end
 
+function M.validName(spec, name)
+    if spec.zig then
+        return name == "entry.zig"
+    end
+    return name == "entry.c" or name == "entry.S"
+end
+
+local zigFlags = {
+    "build-obj",
+    "-j1",
+    "-O",
+    "ReleaseFast",
+    "-mcpu=x86_64_v3",
+    "-fllvm",
+    "-fno-compiler-rt",
+    "-fno-ubsan-rt",
+    "-fno-lld",
+    "-fno-stack-protector",
+    "-fstrip",
+    "--zig-lib-dir",
+    "/libzig",
+    "--global-cache-dir",
+    "/tmp/global",
+    "--cache-dir",
+    "/tmp/local",
+}
+
+local function compileZig(src, obj)
+    local home = assert(os.getenv("HOME")) .. "/bin/zig-x86_64-linux-0.17.0"
+    local files = { zig = home .. "/zig", libzig = home .. "/lib", ["entry.zig"] = src }
+    assert(sandbox({ "/zig", "version" }, files, false) == "0.17.0\n", "wrong Zig version")
+    local command = { "/zig" }
+    append(command, zigFlags)
+    append(command, { "/entry.zig", "-femit-bin=/product" })
+    sandbox(command, files, false, obj)
+end
+
 function M.compiled(spec, source, callback)
     local name = source:match("([^/]+)$")
-    assert(name == "entry.c" or name == "entry.S", "expected regular entry.c or entry.S")
+    assert(
+        M.validName(spec, name),
+        "expected regular entry.c or entry.S for GCC, entry.zig for Zig"
+    )
     return with_scratch(function(root)
         local src, obj, exe = root .. "/" .. name, root .. "/entry.o", root .. "/judge"
         snapshot(source, src, limit)
@@ -273,7 +323,11 @@ function M.compiled(spec, source, callback)
         local compile = { gcc }
         append(compile, flags)
         append(compile, { "-c", "/" .. name, "-o", "/product" })
-        sandbox(compile, { [name] = src, [spec.header] = header }, true, obj)
+        if spec.zig then
+            compileZig(src, obj)
+        else
+            sandbox(compile, { [name] = src, [spec.header] = header }, true, obj)
+        end
         local disassembly = inspect_object(obj, spec.exports, spec.imports)
 
         local link = { gcc }
@@ -292,6 +346,10 @@ function M.compiled(spec, source, callback)
         sandbox(link, files, true, exe)
 
         local recorded_flags = {}
+        if spec.zig then
+            append(recorded_flags, { "zig-0.17.0" })
+            append(recorded_flags, zigFlags)
+        end
         append(recorded_flags, flags)
         return callback(exe, {
             gcc = version,

@@ -240,6 +240,17 @@ pub fn build(b: *std.Build) void {
         const judge_tests = b.addTest(.{ .root_module = pi, .test_runner = runner.config() });
         b.step("trial-judge-test", "Test the native trial oracle").dependOn(&b.addRunArtifact(judge_tests).step);
 
+        const proof = b.createModule(.{
+            .root_source_file = b.path("aot_proof_judge.zig"),
+            .target = target,
+            .optimize = .fast,
+            .link_libc = true,
+            .stack_protector = false,
+        });
+        runner.addImports(proof);
+        const proof_judge = b.addObject(.{ .name = "trial-proof", .root_module = proof });
+        trial_tools.dependOn(&b.addInstallFile(proof_judge.getEmittedBin(), "trial-proof.o").step);
+
         const pi_bounds = b.createModule(.{
             .root_source_file = b.path("aot/bounds/pi/search.zig"),
             .target = target,
