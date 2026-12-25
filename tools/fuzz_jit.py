@@ -1428,6 +1428,2191 @@ class Aliases(Program):
         self.add("print(ok, out.last, hits, out.acc, tostring({}))")
 
 
+class Mutate(Program):
+    """Loops that warm up and mutate an assumed property late, often through an alias."""
+
+    PROPS = (
+        "value_type",
+        "table_lane",
+        "grid_state",
+        "frozen",
+        "metatable",
+        "hash_key",
+        "table_len",
+        "closure_id",
+        "coroutine",
+        "string_table",
+        "pcall_error",
+        "compound",
+        "dual_mutate",
+        "inlined_nest",
+    )
+
+    ALIASES = ("direct", "local_alias", "table_field", "upvalue", "handler", "callee")
+
+    def pick_switch(self, inlined_call=False):
+        regime = self.r.choice(["pre", "at_record", "post_near", "post_late", "periodic"])
+        if regime == "pre":
+            sw = self.r.choice([1, 2, 3, 5, 10, 20])
+            n = self.r.choice([160, 190, 220]) if inlined_call else self.r.choice([120, 150, 180])
+        elif regime == "at_record":
+            sw = self.r.choice([55, 56, 57, 58, 59, 60, 113, 116] if inlined_call else [55, 56, 57, 58, 59, 60])
+            n = self.r.choice([180, 210, 240]) if inlined_call else self.r.choice([130, 160, 190])
+        elif regime == "post_near":
+            sw = self.r.choice([72, 95, 128, 145] if inlined_call else [65, 72, 81, 95])
+            n = self.r.choice([200, 230, 260]) if inlined_call else self.r.choice([140, 170, 200])
+        elif regime == "post_late":
+            sw = self.r.choice([140, 165, 190, 210] if inlined_call else [115, 140, 165])
+            n = self.r.choice([240, 260, 280]) if inlined_call else self.r.choice([180, 210, 230])
+        else:
+            sw = self.r.choice([65, 125, 145] if inlined_call else [60, 75, 90])
+            n = self.r.choice([210, 250]) if inlined_call else self.r.choice([160, 200])
+        return regime, sw, n
+
+    def emit_obs_helper(self):
+        with self.block("local function obs_tbl(t)"):
+            self.add('if type(t) ~= "table" then return type(t), (type(t) == "string" and #t or 0), 0, 0 end')
+            self.add("local ok_l, len = pcall(function() return #t end)")
+            self.add("local ic, pc, pi = 0, 0, 0")
+            with self.block("local ok_i = pcall(function()", "end)"):
+                with self.block("for idx, v in ipairs(t) do"):
+                    self.add('local n = type(v) == "number" and math.floor(v * 8) or (type(v) == "string" and #v or (v == true and 1 or 0))')
+                    self.add("ic = (ic + idx * (n + 1)) % 1000003")
+            with self.block("local ok_p = pcall(function()", "end)"):
+                with self.block("for k, v in pairs(t) do"):
+                    self.add("pi = pi + 1")
+                    self.add('local kn = type(k) == "number" and math.floor(k) or (type(k) == "string" and #k or 7)')
+                    self.add('local vn = type(v) == "number" and math.floor(v * 8) or (type(v) == "string" and #v or (v == true and 1 or 0))')
+                    self.add("pc = (pc * 31 + pi * 17 + kn * 7 + vn) % 1000003")
+            self.add("return ok_l and len or -1, ok_i and ic or -1, ok_p and pc or -1, pi")
+
+    def emit_selector(self, n, sw, regime, persist=False):
+        """Pre-built 1/2 selector array so alias mutations can be branchless."""
+        self.add("local sel = {}")
+        self.add(f"for i = 1, {n} do sel[i] = 1 end")
+        if persist:
+            self.add(f"for i = {sw}, {n} do sel[i] = 2 end")
+        elif regime == "periodic":
+            step = self.r.choice([7, 11, 13])
+            self.add(f"for i = {sw}, {n}, {step} do sel[i] = 2 end")
+        else:
+            self.add(f"sel[{sw}] = 2")
+            if self.chance(.35) and sw + 1 <= n:
+                self.add(f"sel[{sw + 1}] = 2")
+
+    def emit_alias_setup(self, alias_kind, box_name, mut_body_fn, guard_two=None, suffix="", pre_mut_fn=None):
+        """Emit helper for routing a mutation on `u` through `alias_kind`.
+
+        When `guard_two` is True, the mutation runs only under `if idx == 2 then`,
+        so warmup (`idx == 1`) compiles a non-precise optimized trace even when the
+        mutation itself is precise-only or untraceable; when False, it runs on
+        `box[1]` (`dummy`) during recording so the mutation op itself is traced.
+        When `pre_mut_fn` is set, it runs unconditionally on `u` before the guard
+        so the inlined handler/callee also executes a live inline store on every
+        iteration.
+        """
+        if guard_two is None:
+            guard_two = self.chance(.5)
+
+        def emit_maybe_guarded(idx_var, u_var):
+            if pre_mut_fn is not None:
+                pre_mut_fn(u_var)
+            if guard_two:
+                with self.block(f"if {idx_var} == 2 then"):
+                    mut_body_fn(u_var)
+            else:
+                mut_body_fn(u_var)
+
+        if alias_kind == "upvalue":
+            fn = f"uv_mut{suffix}"
+            with self.block(f"local function {fn}(idx)"):
+                self.add(f"local u = {box_name}[idx]")
+                emit_maybe_guarded("idx", "u")
+            return lambda idx_expr: self.add(f"{fn}({idx_expr})")
+        if alias_kind == "handler":
+            ev = self.r.choice(["__add", "__index", "__call", "__newindex"])
+            tr = f"trig{suffix}"
+            with self.block(f"local {tr} = setmetatable({{}}, {{", "})"):
+                sig = f"{ev} = function(_, idx, _nv)" if ev == "__newindex" else f"{ev} = function(_, idx)"
+                with self.block(sig, "end,"):
+                    self.add(f"local u = {box_name}[idx]")
+                    emit_maybe_guarded("idx", "u")
+                    if ev != "__newindex":
+                        self.add("return idx")
+            if ev == "__add":
+                return lambda idx_expr: self.add(f"local _ = {tr} + ({idx_expr})")
+            if ev == "__index":
+                return lambda idx_expr: self.add(f"local _ = {tr}[{idx_expr}]")
+            if ev == "__newindex":
+                return lambda idx_expr: self.add(f"{tr}[{idx_expr}] = 1")
+            return lambda idx_expr: self.add(f"{tr}({idx_expr})")
+        if alias_kind == "callee":
+            fn = f"mut_callee{suffix}"
+            with self.block(f"local function {fn}(u, idx)"):
+                emit_maybe_guarded("idx", "u")
+                self.add("return idx")
+            return lambda idx_expr: self.add(f"{fn}({box_name}[{idx_expr}], {idx_expr})")
+        if alias_kind == "local_alias":
+            def invoke(idx_expr):
+                self.add(f"local _idx{suffix} = {idx_expr}")
+                self.add(f"local alias_u{suffix} = {box_name}[_idx{suffix}]")
+                emit_maybe_guarded(f"_idx{suffix}", f"alias_u{suffix}")
+            return invoke
+        if alias_kind == "table_field":
+            def invoke(idx_expr):
+                self.add(f"local _idx{suffix} = {idx_expr}")
+                self.add(f"local au{suffix} = {box_name}[_idx{suffix}]")
+                emit_maybe_guarded(f"_idx{suffix}", f"au{suffix}")
+            return invoke
+        def invoke(idx_expr):
+            self.add(f"local _idx{suffix} = {idx_expr}")
+            self.add(f"local u{suffix} = {box_name}[_idx{suffix}]")
+            emit_maybe_guarded(f"_idx{suffix}", f"u{suffix}")
+        return invoke
+
+    def emit_side_branch(self, var_i, acc_var, enabled):
+        if not enabled:
+            return
+        d = self.r.choice([3, 5, 7])
+        self.add(f"if {var_i} % {d} == 0 then {acc_var} = ({acc_var} + 3) % 1000003 else {acc_var} = ({acc_var} + 1) % 1000003 end")
+
+    def build(self):
+        prop = self.r.choice(self.PROPS)
+        alias_kind = self.r.choice(self.ALIASES)
+        ctrl = self.r.choice(["flat", "nested", "inlined", "side_branch"])
+        regime, sw, n = self.pick_switch(inlined_call=(alias_kind in ("upvalue", "handler", "callee") or ctrl == "inlined"))
+
+        self.emit_obs_helper()
+
+        if prop == "value_type":
+            self._build_value_type(alias_kind, ctrl, regime, sw, n)
+        elif prop == "table_lane":
+            self._build_table_lane(alias_kind, ctrl, regime, sw, n)
+        elif prop == "grid_state":
+            self._build_grid_state(alias_kind, ctrl, regime, sw, n)
+        elif prop == "frozen":
+            self._build_frozen(alias_kind, ctrl, regime, sw, n)
+        elif prop == "metatable":
+            self._build_metatable(alias_kind, ctrl, regime, sw, n)
+        elif prop == "hash_key":
+            self._build_hash_key(alias_kind, ctrl, regime, sw, n)
+        elif prop == "table_len":
+            self._build_table_len(alias_kind, ctrl, regime, sw, n)
+        elif prop == "closure_id":
+            self._build_closure_id(alias_kind, ctrl, regime, sw, n)
+        elif prop == "coroutine":
+            self._build_coroutine(alias_kind, ctrl, regime, sw, n)
+        elif prop == "string_table":
+            self._build_string_table(alias_kind, ctrl, regime, sw, n)
+        elif prop == "pcall_error":
+            self._build_pcall_error(alias_kind, ctrl, regime, sw, n)
+        elif prop == "dual_mutate":
+            self._build_dual_mutate(alias_kind, ctrl, regime, sw, n)
+        elif prop == "inlined_nest":
+            self._build_inlined_nest(alias_kind, ctrl, regime, sw, n)
+        else:
+            self._build_compound(alias_kind, ctrl, regime, sw, n)
+
+    def _build_value_type(self, alias_kind, ctrl, regime, sw, n):
+        if self.chance(.35):
+            op_kind = self.r.choice(["sfmt_type_drift", "tonum_drift", "bitwise_drift", "tostr_mt_drift", "for_limit_drift"])
+            self.emit_selector(n, sw, regime, persist=False)
+            if op_kind == "for_limit_drift":
+                lim_new = self.r.choice(["64.5", "65.0", "12.5", "0.0"])
+                step_new = self.r.choice(["1.0", "2.0", "0.5"])
+                self.add("local cfg = { lim = 64.0, step = 1.0 }")
+                self.add("local dummy = { lim = 64.0, step = 1.0 }")
+                self.add("local box = { dummy, cfg }")
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.lim = {lim_new}; {u}.step = {step_new}"))
+                self.add("local acc = 0")
+                with self.block(f"for outer = 1, {min(n, 90)} do"):
+                    self.add("local lim, stp = cfg.lim, cfg.step")
+                    with self.block("for j = 1.0, lim, stp do"):
+                        if ctrl == "side_branch":
+                            self.add("if math.floor(j) % 2 == 0 then acc = (acc + math.floor(j * 2)) % 1000003 else acc = (acc + math.floor(j) + 1) % 1000003 end")
+                        else:
+                            self.add("acc = (acc + math.floor(j * 2)) % 1000003")
+                    invoke(f"sel[outer]")
+                self.add("print(acc, cfg.lim, cfg.step, tostring({}))")
+                return
+            if op_kind == "tostr_mt_drift":
+                self.add("local t = { 1, 2 }")
+                self.add("local dummy = { 1, 2 }")
+                self.add("local box = { dummy, t }")
+                self.add('local tmt = { __tostring = function(x) return "TS_" .. #x end }')
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"setmetatable({u}, tmt)"))
+                self.add("local acc = 0")
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local s1 = tostring(t)")
+                    invoke("sel[i]")
+                    self.add("local s2 = tostring(t)")
+                    self.add("acc = (acc + #s1 + #s2) % 1000003")
+                self.add("print(acc, tostring(t), tostring({}))")
+                return
+            if op_kind == "sfmt_type_drift":
+                new_v = self.r.choice(["3.5", '"abc"', "false", "nil", "{ 1 }"])
+                self.add("local box = { { v = 7 }, { v = 7 } }")
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.v = {new_v}"))
+                self.add('local function call_fmt(x, i) return string.format("%s:%d", x, i) end')
+                self.add("local acc, err_cnt = 0, 0")
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local ok, s = pcall(call_fmt, box[2].v, i)")
+                    self.add("if ok then acc = (acc + #s + (string.codepoint(s, 1) or 0)) % 1000003 else err_cnt = err_cnt + 1 end")
+                    invoke("sel[i]")
+                self.add("print(acc, err_cnt, type(box[2].v), tostring({}))")
+                return
+            if op_kind == "tonum_drift":
+                vals = self.r.choice([('"42"', '"3.5"'), ('"42"', '"bad"'), ('"42"', '42.25'), ('7', '-0.0')])
+                self.add(f"local box = {{ {{ v = {vals[0]} }}, {{ v = {vals[0]} }} }}")
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.v = {vals[1]}"))
+                self.add("local acc = 0")
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local v = box[2].v")
+                    self.add("local nv = tonumber(v)")
+                    self.add('local mt = math.type(nv) == "integer" and 1 or (math.type(nv) == "float" and 2 or 3)')
+                    self.add("acc = (acc + mt * 17 + (nv and math.floor(nv * 4) or 0)) % 1000003")
+                    invoke("sel[i]")
+                self.add("print(acc, tostring(tonumber(box[2].v)), math.type(tonumber(box[2].v)), tostring({}))")
+                return
+            self.add("local box = { { v = 13 }, { v = 13 } }")
+            new_bv = self.r.choice(["2.5", "1125899906842624", '"9"', "true"])
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.v = {new_bv}"))
+            self.add("local function do_bit(x, i) return ((x & 255) | (i << 1)) ~ (x // 2) end")
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local ok, r = pcall(do_bit, box[2].v, i)")
+                self.add("if ok then acc = (acc + math.floor(r)) % 1000003 else err_cnt = err_cnt + 1 end")
+                invoke("sel[i]")
+            self.add("print(acc, err_cnt, type(box[2].v), tostring({}))")
+            return
+        start_ty = self.r.choice(["int", "float", "bool"])
+        new_ty = self.r.choice(["float", "string", "bool", "nil", "bigint", "int"])
+        if new_ty == start_ty:
+            new_ty = "float" if start_ty == "int" else "string"
+        init_val = {"int": "7", "float": "1.25", "bool": "true"}[start_ty]
+        mut_val = {
+            "float": "3.5",
+            "string": '"drift"',
+            "bool": "false",
+            "nil": "nil",
+            "bigint": "1125899906842624",
+            "int": "19",
+        }[new_ty]
+        self.add(f"local box = {{ dummy = {init_val}, v = {init_val} }}")
+        self.add(f"local v = {init_val}")
+        self.emit_selector(n, sw, regime, persist=self.chance(.5))
+        if alias_kind == "upvalue":
+            self.add(f"local function flip(idx) if idx == 2 then box.v = {mut_val} end end")
+            trigger = lambda idx: self.add(f"flip({idx})")
+        elif alias_kind == "handler":
+            self.add(f"local tr = setmetatable({{}}, {{ __add = function(_, idx) if idx == 2 then box.v = {mut_val} end return idx end }})")
+            trigger = lambda idx: self.add(f"local _ = tr + {idx}")
+        elif alias_kind == "callee":
+            self.add(f"local function set_box(b, idx) if idx == 2 then b.v = {mut_val} end end")
+            trigger = lambda idx: self.add(f"set_box(box, {idx})")
+        else:
+            trigger = lambda idx: self.add(f"if {idx} == 2 then box.v = {mut_val} end")
+
+        if ctrl == "inlined":
+            with self.block("local function consume(x, i)"):
+                self.add('if type(x) == "number" then return math.floor(x * 4) + i end')
+                self.add('if type(x) == "string" then return #x * 17 + i end')
+                self.add('if x == true then return 11 + i elseif x == false then return 23 + i end')
+                self.add("return 31 + i")
+        self.add("local acc, err_cnt = 0, 0")
+        reps = 2 if ctrl == "nested" else 1
+        with self.block(f"for outer = 1, {reps} do"):
+            self.add(f"box.v = {init_val}; v = {init_val}")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                if ctrl == "inlined":
+                    self.add("acc = (acc + consume(v, i)) % 1000003")
+                else:
+                    self.add('if type(v) == "number" then acc = (acc + math.floor(v * 4) + i) % 1000003')
+                    self.add('elseif type(v) == "string" then acc = (acc + #v * 17 + i) % 1000003')
+                    self.add("elseif v == true then acc = (acc + 11 + i) % 1000003")
+                    self.add("else acc = (acc + 29 + i) % 1000003 end")
+                trigger("sel[i]")
+                self.add("v = box.v")
+        self.add("local ok_a = pcall(function() return v + 1 end)")
+        self.add("if not ok_a then err_cnt = err_cnt + 1 end")
+        self.add("local t1, t2, t3, t4 = obs_tbl(v)")
+        self.add("print(acc, type(v), err_cnt, t1, t2, t3, t4, tostring({}))")
+
+    def _build_table_lane(self, alias_kind, ctrl, regime, sw, n):
+        mode = self.r.choice([
+            "persistent_widen", "fresh_row_hint", "fresh_row_hint",
+            "append_mutate", "tclone_mut", "tmove_alias", "tsort_mut", "store_alias_load",
+        ])
+        if mode == "store_alias_load":
+            sal_kind = self.r.choice(["alias_tbl_const_idx", "same_tbl_var_idx", "alias_rawset", "alias_tmove", "alias_tinsert"])
+            self.add("local arr = { 10, 20, 30, 40, 50, 60 }")
+            self.add("local dummy = { 10, 20, 30, 40, 50, 60 }")
+            self.add("local box = { dummy, arr }")
+            self.emit_selector(n, sw, regime, persist=False)
+            self.add("local acc = 0")
+            if sal_kind == "same_tbl_var_idx":
+                self.add("local kbox = { 2, 1 }")
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local k1 = 1")
+                    self.add("local k2 = kbox[sel[i]]")
+                    self.add("arr[k1] = i")
+                    self.add("arr[k2] = 999")
+                    self.add("acc = (acc + arr[k1] + arr[2]) % 1000003")
+            elif sal_kind == "alias_tbl_const_idx":
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}[1] = 999"), guard_two=False)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local s_idx = sel[i]")
+                    self.add("arr[1] = i")
+                    invoke("s_idx")
+                    self.add("acc = (acc + arr[1] + dummy[1]) % 1000003")
+            elif sal_kind == "alias_rawset":
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"rawset({u}, 1, 999)"), guard_two=False)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("arr[1] = i")
+                    invoke("sel[i]")
+                    self.add("acc = (acc + arr[1] + rawget(arr, 1)) % 1000003")
+            elif sal_kind == "alias_tmove":
+                self.add("local src_m = { 777, 888, 999 }")
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"table.move(src_m, 1, 2, 1, {u})"), guard_two=False)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("arr[1] = i")
+                    invoke("sel[i]")
+                    self.add("acc = (acc + arr[1] + arr[2]) % 1000003")
+            else:
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"table.insert({u}, 1, 999); table.remove({u})"), guard_two=False)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("arr[1] = i")
+                    invoke("sel[i]")
+                    self.add("acc = (acc + arr[1] + arr[2]) % 1000003")
+            self.add("local l1, i1, p1, c1 = obs_tbl(arr)")
+            self.add("print(acc, arr[1], arr[2], l1, i1, p1, c1, tostring({}))")
+            return
+        if mode == "tclone_mut":
+            self.add("local src = { 10, 20, 30, 40, x = 5 }")
+            self.add("local dummy = { 10, 20, 30, 40, x = 5 }")
+            self.add("local box = { dummy, src }")
+            self.emit_selector(n, sw, regime, persist=False)
+            mut_choice = self.r.choice(["freeze", "setmt", "widen", "hash_del", "hole"])
+            self.add("local cmt = { __index = function() return 88 end }")
+            def emit_cm(u):
+                if mut_choice == "freeze":
+                    self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+                elif mut_choice == "setmt":
+                    self.add(f"setmetatable({u}, cmt)")
+                elif mut_choice == "widen":
+                    self.add(f'{u}[2] = "wide"')
+                elif mut_choice == "hash_del":
+                    self.add(f"{u}.x = nil")
+                else:
+                    self.add(f"{u}[2] = nil")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_cm)
+            self.add("local acc, frz_cnt, last_c = 0, 0, nil")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local c = table.clone(src)")
+                self.add("if table.isfrozen(c) then frz_cnt = frz_cnt + 1 else c[1] = i end")
+                self.add("acc = (acc + #c + (c.x or 0) + (c.missing or 0)) % 1000003")
+                self.add("last_c = c")
+                invoke("sel[i]")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(last_c)")
+            self.add("print(acc, frz_cnt, getmetatable(last_c) ~= nil, oid, l1, i1, p1, c1, tostring({}))")
+            return
+        if mode == "tmove_alias":
+            self.add("local a1 = { 1, 2, 3, 4, 5, 6 }")
+            self.add("local a2 = { 10, 20, 30, 40, 50, 60 }")
+            self.add("local box = { a2, a1 }")
+            self.emit_selector(n, sw, regime, persist=False)
+            mut_choice = self.r.choice(["overlap_self", "freeze_dst", "widen_src", "setmt_dst"])
+            self.add("local mmt = { __newindex = function(t, k, v) rawset(t, k, v) end }")
+            self.add("local st = { acc = 0, err_cnt = 0 }")
+            with self.block("local function do_move(s, d)"):
+                self.add("table.move(s, 1, 4, 2, d)")
+                self.add("return #d + (type(d[2]) == 'number' and d[2] or 7)")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "st.acc", ctrl == "side_branch")
+                if mut_choice == "overlap_self":
+                    self.add("local dst = box[sel[i]]")
+                    self.add("table.move(a1, 1, 4, 2, dst)")
+                    self.add("a1[1] = (i % 97) + 1")
+                    self.add("st.acc = (st.acc + (dst[2] or 0) + (dst[5] or 0)) % 1000003")
+                else:
+                    if mut_choice == "freeze_dst":
+                        self.add("if sel[i] == 2 and not table.isfrozen(a2) then table.freeze(a2) end")
+                    elif mut_choice == "widen_src":
+                        self.add('if sel[i] == 2 then a1[2] = "str" end')
+                    else:
+                        self.add("if sel[i] == 2 then setmetatable(a2, mmt) end")
+                    self.add("local ok, v = pcall(do_move, a1, a2)")
+                    self.add("if ok then st.acc = (st.acc + v) % 1000003 else st.err_cnt = st.err_cnt + 1 end")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(a1)")
+            self.add("local l2, i2, p2, c2 = obs_tbl(a2)")
+            self.add("print(st.acc, st.err_cnt, oid, l1, i1, p1, c1, l2, i2, tostring({}))")
+            return
+        if mode == "tsort_mut":
+            self.add("local t = { 5, 2, 8, 1, 4 }")
+            self.add("local dummy = { 5, 2, 8, 1, 4 }")
+            self.add("local box = { dummy, t }")
+            self.emit_selector(n, sw, regime, persist=False)
+            mut_choice = self.r.choice(["put_str", "put_float", "freeze", "setmt"])
+            self.add("local smt = { __index = function() return 1 end }")
+            def emit_sm(u):
+                if mut_choice == "put_str":
+                    self.add(f'{u}[3] = "z"')
+                elif mut_choice == "put_float":
+                    self.add(f"{u}[3] = 2.5")
+                elif mut_choice == "freeze":
+                    self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+                else:
+                    self.add(f"setmetatable({u}, smt)")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_sm)
+            self.add("local function call_tsort(tbl) table.sort(tbl); return true end")
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local ok = pcall(call_tsort, t)")
+                self.add("if ok then acc = (acc + (type(t[1]) == 'number' and math.floor(t[1] * 4) or 9) + #t) % 1000003 else err_cnt = err_cnt + 1 end")
+                self.add("if not table.isfrozen(t) and type(t[1]) == 'number' then t[1] = (i % 11) + 1 end")
+                invoke("sel[i]")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+            self.add("print(acc, err_cnt, oid, l1, i1, p1, c1, tostring({}))")
+            return
+        if mode == "append_mutate":
+            mut_kind = self.r.choice(["hash_add", "widen_head", "setmt", "freeze", "hole_head"])
+            init_el = self.r.choice(["i", "i * 0.5", "i % 2 == 0", "i % 200"])
+            self.add("local arr, dummy = {}, {}")
+            self.add("local box = { dummy, arr }")
+            self.emit_selector(n, sw, regime, persist=False)
+            self.add("local amt = { __newindex = function(t, k, v) rawset(t, k, v) end }")
+            def emit_am(u):
+                if mut_kind == "hash_add":
+                    self.add(f"{u}.h = 7")
+                elif mut_kind == "widen_head":
+                    self.add(f'{u}[1] = "widen"')
+                elif mut_kind == "setmt":
+                    self.add(f"setmetatable({u}, amt)")
+                elif mut_kind == "freeze":
+                    self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+                else:
+                    self.add(f"{u}[1] = nil")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_am)
+            self.add("local st = { acc = 0, ok_cnt = 0, err_cnt = 0 }")
+            with self.block("local function app_step(t, i)"):
+                self.add(f"t[i] = {init_el}")
+                self.add("return #t")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "st.acc", ctrl == "side_branch")
+                if mut_kind == "freeze":
+                    self.add("local ok, ln = pcall(app_step, arr, i)")
+                    self.add("if ok then st.ok_cnt = st.ok_cnt + 1; st.acc = (st.acc + ln) % 1000003 else st.err_cnt = st.err_cnt + 1 end")
+                else:
+                    self.add(f"arr[i] = {init_el}")
+                    self.add("st.ok_cnt = st.ok_cnt + 1")
+                    self.add("st.acc = (st.acc + #arr) % 1000003")
+                invoke("sel[i]")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(arr)")
+            self.add("print(st.acc, st.ok_cnt, st.err_cnt, oid, l1, i1, p1, c1, tostring(arr), tostring({}))")
+            return
+        if mode == "fresh_row_hint":
+            widen_val = self.r.choice(['"wide"', "1.5", "true", "{ 9 }"])
+            hint_sw = self.r.choice([55, 56, 57, 58, 59]) if self.chance(.6) else sw
+            hint_n = max(n, hint_sw + 80)
+            self.add("local ys = {}")
+            self.add(f"for i = 1, {hint_n} do ys[i] = (i % 7) + 1 end")
+            self.add(f"ys[1] = {widen_val}")
+            win = self.r.choice([2, 3, 4])
+            for off in range(win):
+                if hint_sw + off <= hint_n:
+                    self.add(f"ys[{hint_sw + off}] = {widen_val}")
+            self.add("local rows = {}")
+            self.add("local acc = 0")
+            if ctrl == "inlined":
+                self.add("local function mk_row(y) return { 1, y } end")
+            with self.block(f"for i = 1, {hint_n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                if ctrl == "inlined":
+                    self.add("rows[i] = mk_row(ys[i])")
+                else:
+                    self.add("rows[i] = { 1, ys[i] }")
+                if self.chance(.4):
+                    self.add("acc = (acc + rows[i][1]) % 1000003")
+            start = min(hint_n - 10, max(hint_sw + win, 60))
+            if start < 1:
+                start = 1
+            n = hint_n
+            self.add("local m = {}")
+            with self.block(f"for i = {start}, {n} do"):
+                self.add(f"m[i - {start - 1}] = rows[i]")
+            self.add("m[1][1] = 9")
+            self.add("local r1 = m[1]")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(r1)")
+            self.add("local l2, i2, p2, c2 = obs_tbl(m)")
+            self.add("print(acc, r1[1], tostring(r1[2]), oid, l1, i1, p1, c1, l2, i2, tostring({}))")
+            return
+
+        start_lane = self.r.choice(["int", "u8", "bool", "float", "empty"])
+        widen_to = self.r.choice(["float", "string", "table", "bool", "bigint"])
+        widen_expr = {
+            "float": "2.5",
+            "string": '"widen"',
+            "table": "{ 3, 4 }",
+            "bool": "true",
+            "bigint": "1000000",
+        }[widen_to]
+        init_tbl = {
+            "int": "{ 1000, 2000, 3000, 4000 }",
+            "u8": "{ 1, 2, 3, 4 }",
+            "bool": "{ true, false, true, false }",
+            "float": "{ 1.5, 2.5, 3.5, 4.5 }",
+            "empty": "{}",
+        }[start_lane]
+        self.add(f"local arr = {init_tbl}")
+        if start_lane == "empty":
+            self.add("for k = 1, 4 do arr[k] = k end")
+        self.add("local dummy = { 1, 2, 3, 4 }")
+        self.add("local box = { dummy, arr }")
+        self.emit_selector(n, sw, regime, persist=False)
+        wpos = self.r.choice([1, 2, 4])
+        invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}[{wpos}] = {widen_expr}"))
+        if ctrl == "inlined":
+            with self.block("local function read_el(t, k)"):
+                self.add("local v = t[k]")
+                self.add('if type(v) == "number" then return math.floor(v * 4) end')
+                self.add('if type(v) == "string" then return #v * 13 end')
+                self.add('if type(v) == "table" then return #v * 7 end')
+                self.add("return v == true and 5 or 2")
+        self.add("local acc = 0")
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            if ctrl == "nested":
+                with self.block("for j = 1, 4 do"):
+                    self.add("local v = arr[j]")
+                    self.add('if type(v) == "number" then acc = (acc + math.floor(v * 4)) % 1000003')
+                    self.add('elseif type(v) == "string" then acc = (acc + #v * 13) % 1000003')
+                    self.add('elseif type(v) == "table" then acc = (acc + #v * 7) % 1000003')
+                    self.add("else acc = (acc + (v == true and 5 or 2)) % 1000003 end")
+            else:
+                self.add("local idx = (i % 4) + 1")
+                if ctrl == "inlined":
+                    self.add("acc = (acc + read_el(arr, idx)) % 1000003")
+                else:
+                    self.add("local v = arr[idx]")
+                    self.add('if type(v) == "number" then acc = (acc + math.floor(v * 4)) % 1000003')
+                    self.add('elseif type(v) == "string" then acc = (acc + #v * 13) % 1000003')
+                    self.add('elseif type(v) == "table" then acc = (acc + #v * 7) % 1000003')
+                    self.add("else acc = (acc + (v == true and 5 or 2)) % 1000003 end")
+            invoke("sel[i]")
+            self.add(f"local va = arr[{wpos}]")
+            self.add('if type(va) == "number" then acc = (acc + math.floor(va * 2)) % 1000003')
+            self.add('elseif type(va) == "string" then acc = (acc + #va * 5) % 1000003')
+            self.add('elseif type(va) == "table" then acc = (acc + #va * 3) % 1000003')
+            self.add("else acc = (acc + (va == true and 9 or 1)) % 1000003 end")
+        self.add("local l1, i1, p1, c1 = obs_tbl(arr)")
+        self.add("print(acc, l1, i1, p1, c1, tostring(arr), tostring({}))")
+
+    def _build_grid_state(self, alias_kind, ctrl, regime, sw, n):
+        sub = self.r.choice(["absent_get", "row_view", "deflate_mid_loop", "plain_to_grid_op", "grid_sal"])
+        if sub == "grid_sal":
+            self.add("local g1 = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } }")
+            self.add("local g2 = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } }")
+            self.add("g1[1][1] = 1; g2[1][1] = 1")
+            self.add("local box = { g2, g1 }")
+            self.emit_selector(n, sw, regime, persist=False)
+            self.add("local acc = 0")
+            if self.chance(.5):
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}[2][2] = 999"), guard_two=False)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local s_idx = sel[i]")
+                    self.add("g1[2][2] = i")
+                    invoke("s_idx")
+                    self.add("acc = (acc + g1[2][2] + g2[2][2]) % 1000003")
+            else:
+                self.add("local rbox = { 3, 2 }")
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local r2 = rbox[sel[i]]")
+                    self.add("g1[2][2] = i")
+                    self.add("g1[r2][2] = 999")
+                    self.add("acc = (acc + g1[2][2] + g1[3][2]) % 1000003")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(g1)")
+            self.add("print(acc, g1[2][2], oid, l1, i1, p1, c1, tostring({}))")
+            return
+        if sub == "plain_to_grid_op":
+            op = self.r.choice([
+                "rawget_row", "rawget_str", "rawset_row", "rawset_str", "rawlen",
+                "tlen", "getmt", "setmt", "tfreeze", "tisfrozen", "tclone",
+                "tinsert", "tremove", "tmove_src", "tmove_dst", "tnext", "sgsub_repl",
+            ])
+            self.add("local g = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } }")
+            self.add("g[1][2] = 22")
+            self.add("local plain = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } }")
+            self.add("plain.tag = 1")
+            self.add("local xs = {}")
+            self.add(f"for i = 1, {n} do xs[i] = plain end")
+            self.add(f"xs[{sw}] = g")
+            self.add("local dst_t = { 1, 2, 3, 4 }")
+            self.add("local pmt = { __index = function() return 7 end }")
+            self.add("local acc, last_v = 0, nil")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local t = xs[i]")
+                if op == "rawget_row":
+                    self.add("local r = rawget(t, 2)")
+                    self.add("if type(r) == 'table' then acc = (acc + (r[1] or 0)) % 1000003; last_v = r end")
+                elif op == "rawget_str":
+                    self.add("if rawget(t, 'missing') == nil then acc = acc + 1 end")
+                elif op == "rawset_row":
+                    self.add("local nw = { i, 2, 3, 4 }; rawset(t, 1, nw); acc = (acc + #t) % 1000003")
+                elif op == "rawset_str":
+                    self.add("rawset(t, 'k', i); acc = (acc + (t.k or 0)) % 1000003")
+                elif op == "rawlen":
+                    self.add("acc = (acc + rawlen(t)) % 1000003")
+                elif op == "tlen":
+                    self.add("acc = (acc + #t) % 1000003")
+                elif op == "getmt":
+                    self.add("if getmetatable(t) == nil then acc = acc + 1 end")
+                elif op == "setmt":
+                    self.add("setmetatable(t, pmt); acc = (acc + 1) % 1000003")
+                elif op == "tfreeze":
+                    self.add(f"local c = (i == {sw} and t or {{ 1, 2 }})")
+                    self.add("if not table.isfrozen(c) then table.freeze(c) end; acc = acc + 1")
+                elif op == "tisfrozen":
+                    self.add("if not table.isfrozen(t) then acc = acc + 1 end")
+                elif op == "tclone":
+                    self.add("local c = table.clone(t); acc = (acc + #c) % 1000003; last_v = c")
+                elif op == "tinsert":
+                    self.add("if #t < 8 then table.insert(t, { 1, 2, 3, 4 }) end; acc = (acc + #t) % 1000003")
+                elif op == "tremove":
+                    self.add("if #t > 2 then local rm = table.remove(t); last_v = rm end; acc = (acc + #t) % 1000003")
+                elif op == "tmove_src":
+                    self.add("table.move(t, 1, 2, 1, dst_t); acc = (acc + #dst_t) % 1000003")
+                elif op == "tmove_dst":
+                    self.add("table.move(dst_t, 1, 2, 1, t); acc = (acc + #t) % 1000003")
+                elif op == "tnext":
+                    self.add("local k, v = next(t, nil); acc = (acc + (type(k) == 'number' and k or 7)) % 1000003; last_v = v")
+                else:
+                    self.add('local s, cnt = string.gsub("a-b", "%a", t); acc = (acc + #s + cnt) % 1000003')
+            self.add("local oid = tostring({})")
+            self.add("if type(last_v) == 'table' and type(last_v[2]) == 'number' then last_v[2] = 77 end")
+            self.add("local l1, i1, p1, c1 = obs_tbl(g)")
+            self.add("print(acc, oid, l1, i1, p1, c1, tostring({}))")
+            return
+        rows_n = self.r.choice([4, 6])
+        cols_n = self.r.choice([4, 6])
+        self.add("local g = {}")
+        self.add(f"for r = 1, {rows_n} do g[r] = {{ 1, 2, 3, 4, 5, 6 }} end")
+        self.add(f"for r = 1, {rows_n} do for c = 1, {cols_n} do g[r][c] = r * c end end")
+
+        if sub == "absent_get":
+            self.add("local plain = { a = 1 }")
+            self.add("local xs = {}")
+            self.add(f"for i = 1, {n} do xs[i] = plain end")
+            self.add(f"xs[{sw}] = g")
+            self.add("local acc, miss = 0, 0")
+            if ctrl == "inlined":
+                self.add("local function check_miss(t) return t.missing == nil and 1 or 0 end")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                if ctrl == "inlined":
+                    self.add("miss = miss + check_miss(xs[i])")
+                else:
+                    self.add("if xs[i].missing == nil then miss = miss + 1 end")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(g)")
+            self.add("print(acc, miss, oid, l1, i1, p1, c1, tostring(g), tostring({}))")
+            return
+
+        if sub == "row_view":
+            # Bank of inflated grids so grids remain inflated during recording and
+            # late iterations (a single grid deflates on its very first bare row read).
+            row_k = self.r.choice([1, 2, 3])
+            self.add("local gs, rows_out, sink = {}, {}, {}")
+            with self.block(f"for k = 1, {n} do"):
+                self.add("local m = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } }")
+                self.add("m[1][1] = k")
+                self.add("gs[k] = m")
+            if self.chance(.4):
+                self.add("local plain2d = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } }")
+                self.add("plain2d.tag = 1")
+                self.add(f"for k = {sw}, {n} do gs[k] = plain2d end")
+            self.add("local acc, eq_cnt, rlen_sum, last = 0, 0, 0, nil")
+            if ctrl == "inlined":
+                self.add(f"local function read_row(gt) return gt[{row_k}] end")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local gt = gs[i]")
+                if self.chance(.5):
+                    self.add("local scratch = { i }; sink[1] = scratch")
+                if ctrl == "inlined":
+                    self.add("local row = read_row(gt)")
+                else:
+                    self.add(f"local row = gt[{row_k}]")
+                self.add("rows_out[i] = row")
+                self.add("last = row")
+            with self.block(f"for i = 1, {n} do"):
+                self.add("local gt = gs[i]")
+                self.add("local row = rows_out[i]")
+                self.add(f"if gt[{row_k}] == row then eq_cnt = eq_cnt + 1 end")
+                self.add("rlen_sum = rlen_sum + #row")
+                self.add("row[2] = row[2] + 3")
+                self.add("acc = (acc + row[1] + row[2]) % 1000003")
+            self.add("local oid = tostring({})")
+            self.add(f"local tail_ref = gs[{n}][{row_k}]")
+            self.add("last[2] = 77")
+            self.add(f"local g1_ref = gs[1][{row_k}]")
+            self.add("local r1 = rows_out[1]")
+            self.add("r1[3] = 88")
+            self.add(f"local l1, i1, p1, c1 = obs_tbl(gs[{n}])")
+            self.add(f"print(acc, eq_cnt, rlen_sum, tail_ref[2], last[2], tail_ref == last, g1_ref[3], r1[3], oid, l1, i1, p1, c1, tostring({{}}))")
+            return
+
+        deflate_op = self.r.choice(["hash_write", "row_string", "row_widen", "setmt", "freeze"])
+        self.add("local dummy = {}")
+        self.add(f"for r = 1, {rows_n} do dummy[r] = {{ 1, 2, 3, 4, 5, 6 }} end")
+        self.add("local box = { dummy, g }")
+        self.emit_selector(n, sw, regime, persist=False)
+        self.add("local gmt = { __index = function() return 42 end }")
+        def emit_def(u):
+            if deflate_op == "hash_write":
+                self.add(f"{u}.tag = 9")
+            elif deflate_op == "row_string":
+                self.add(f'{u}[1] = "flat"')
+            elif deflate_op == "row_widen":
+                self.add(f'{u}[1] = {{ 1.5, "w", 3, 4 }}')
+            elif deflate_op == "setmt":
+                self.add(f"setmetatable({u}, gmt)")
+            else:
+                self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+        invoke = self.emit_alias_setup(alias_kind, "box", emit_def)
+        with self.block("local function step_grid(gt, r, c)"):
+            self.add("local row = gt[r]")
+            self.add('if type(row) == "table" then')
+            self.add("  local cur = row[c]")
+            self.add('  if type(cur) == "number" then row[c] = cur + 1; return math.floor(cur) end')
+            self.add("  return 7")
+            self.add("end")
+            self.add("return #row")
+        self.add("local acc, err_cnt = 0, 0")
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            self.add(f"local r = (i % {rows_n}) + 1")
+            self.add(f"local c = (i % {cols_n}) + 1")
+            self.add("local ok, v = pcall(step_grid, g, r, c)")
+            self.add("if ok then acc = (acc + v) % 1000003 else err_cnt = err_cnt + 1 end")
+            invoke("sel[i]")
+        self.add("local oid = tostring({})")
+        self.add("local l1, i1, p1, c1 = obs_tbl(g)")
+        self.add("print(acc, err_cnt, oid, l1, i1, p1, c1, tostring(g), tostring({}))")
+
+    def _build_frozen(self, alias_kind, ctrl, regime, sw, n):
+        lifetime = self.r.choice(["per_iter_fresh", "per_iter_fresh", "persistent"])
+        fresh_src = self.r.choice(["tnew", "tclone", "sencode"])
+        write_op = self.r.choice(["astore", "hstore", "tinsert", "tremove", "tsort"])
+
+        self.emit_selector(n, sw, regime, persist=False)
+        self.add("local src = { 5, 2, 4, 1 }")
+        self.add("local box = { {}, nil }")
+        if lifetime == "persistent":
+            self.add("local pt = { 5, 2, 4, 1, x = 0 }")
+            self.add("box[2] = pt")
+
+        invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end"), guard_two=(False if lifetime == "per_iter_fresh" else None))
+
+        def emit_write(tvar):
+            if write_op == "astore":
+                self.add(f"{tvar}[1] = 99")
+            elif write_op == "hstore":
+                self.add(f"{tvar}.x = i")
+            elif write_op == "tinsert":
+                self.add(f"table.insert({tvar}, i)")
+            elif write_op == "tremove":
+                self.add(f"if #{tvar} > 1 then table.remove({tvar}) else {tvar}[1] = 99 end")
+            else:
+                self.add(f"table.sort({tvar})")
+
+        self.add("local st = { acc = 0, ok_cnt = 0, last_t = nil }")
+
+        if lifetime == "per_iter_fresh":
+            with self.block("local function run_fresh()"):
+                self.add("local acc = 0")
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("box[1] = {}")
+                    if fresh_src == "tnew":
+                        self.add("local t = { 5, 2, 4, 1 }")
+                    elif fresh_src == "tclone":
+                        self.add("local t = table.clone(src)")
+                    else:
+                        self.add('local t = string.encode("dcba")')
+                    self.add("box[2] = t")
+                    invoke("sel[i]")
+                    emit_write("t")
+                    self.add("acc = (acc + (t[1] or 0) + #t) % 1000003")
+                    self.add("st.ok_cnt = i")
+                    self.add("st.last_t = t")
+                self.add("st.acc = acc")
+            self.add("local ok, err = pcall(run_fresh)")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(st.last_t)")
+            self.add("print(ok, err ~= nil, st.acc, st.ok_cnt, oid, l1, i1, p1, c1, tostring({}))")
+        else:
+            with self.block("local function run_pers()"):
+                self.add("local acc = 0")
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("box[1] = {}")
+                    invoke("sel[i]")
+                    emit_write("pt")
+                    self.add("acc = (acc + (pt[1] or 0) + #pt) % 1000003")
+                    self.add("st.ok_cnt = i")
+                self.add("st.acc = acc")
+            self.add("local ok, err = pcall(run_pers)")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(pt)")
+            self.add("print(ok, err ~= nil, st.acc, st.ok_cnt, oid, l1, i1, p1, c1, tostring(pt), tostring({}))")
+
+    def _build_metatable(self, alias_kind, ctrl, regime, sw, n):
+        lifetime = self.r.choice(["per_iter_fresh", "persistent"])
+        mt_mode = self.r.choice(["add", "remove", "alter", "swap", "protect_mt"])
+        if lifetime == "per_iter_fresh":
+            mt_mode = "add"
+        if mt_mode == "protect_mt":
+            self.add("local mt = { a = 1 }")
+            self.add("local dummy_mt = { a = 1 }")
+            self.add("local t = setmetatable({ 1, 2 }, mt)")
+            self.add("local box = { dummy_mt, mt }")
+            self.emit_selector(n, sw, regime, persist=False)
+            prot_op = self.r.choice(["add_lock", "remove_mt_from_t", "swap_mt_to_locked"])
+            self.add('local locked_mt = { __metatable = "LOCKED" }')
+            if prot_op == "add_lock":
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f'{u}.__metatable = "LOCKED"'))
+            elif prot_op == "remove_mt_from_t":
+                self.add("local tbox = { setmetatable({}, dummy_mt), t }")
+                invoke = self.emit_alias_setup(alias_kind, "tbox", lambda u: self.add(f"setmetatable({u}, nil)"))
+            else:
+                self.add("local tbox = { setmetatable({}, dummy_mt), t }")
+                invoke = self.emit_alias_setup(alias_kind, "tbox", lambda u: self.add(f"if type(getmetatable({u})) ~= 'string' then setmetatable({u}, locked_mt) end"))
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local g1 = getmetatable(t)")
+                self.add('acc = (acc + (type(g1) == "table" and 3 or (type(g1) == "string" and #g1 * 11 or 1))) % 1000003')
+                invoke("sel[i]")
+                self.add("local g2 = getmetatable(t)")
+                self.add('acc = (acc + (type(g2) == "table" and 5 or (type(g2) == "string" and #g2 * 13 or 2))) % 1000003')
+            self.add("local oid = tostring({})")
+            self.add("print(acc, tostring(getmetatable(t)), oid, tostring({}))")
+            return
+        fresh_src = self.r.choice(["tnew", "tclone", "sencode"])
+
+        self.emit_selector(n, sw, regime, persist=False)
+        self.add("local hst = { hits = 0 }")
+        self.add("local acc, err_cnt = 0, 0")
+        with self.block("local mt1 = {", "}"):
+            self.add("__index = function(t, k) hst.hits = hst.hits + 1; return 11 end,")
+            self.add("__newindex = function(t, k, v) hst.hits = hst.hits + 3 end,")
+            self.add("__add = function(t, x) hst.hits = hst.hits + 5; return x + 10 end,")
+            self.add("__len = function(t) hst.hits = hst.hits + 7; return 99 end,")
+        with self.block("local mt2 = {", "}"):
+            self.add("__index = function(t, k) hst.hits = hst.hits + 100; return 29 end,")
+            self.add("__newindex = function(t, k, v) hst.hits = hst.hits + 200 end,")
+            self.add("__add = function(t, x) hst.hits = hst.hits + 300; return x + 40 end,")
+            self.add("__len = function(t) hst.hits = hst.hits + 400; return 44 end,")
+        self.add("local src = { 1, 2 }")
+        self.add("local box = { {}, nil }")
+        if lifetime == "persistent":
+            if mt_mode == "add":
+                self.add("local pt = { 1, 2 }")
+            else:
+                self.add("local pt = setmetatable({ 1, 2 }, mt1)")
+            self.add("box[2] = pt")
+
+        def emit_mt_mut(u):
+            if mt_mode == "add":
+                self.add(f"setmetatable({u}, mt1)")
+            elif mt_mode == "remove":
+                self.add(f"setmetatable({u}, nil)")
+            elif mt_mode == "swap":
+                self.add(f"setmetatable({u}, mt2)")
+            else:
+                self.add(f"local m = getmetatable({u})")
+                with self.block("if m then"):
+                    self.add("m.__index = mt2.__index")
+                    self.add("m.__newindex = mt2.__newindex")
+                    self.add("m.__len = mt2.__len")
+
+        invoke = self.emit_alias_setup(alias_kind, "box", emit_mt_mut, guard_two=(False if lifetime == "per_iter_fresh" else None))
+        op_use = self.r.choice(["newindex", "index", "len", "add", "call", "eq_lt", "concat", "mix"])
+        self.add("local function try_add(x, i) return x + i end")
+        self.add("local function try_call(x, i) return x(i) end")
+        self.add('local function try_concat(x) return x .. "!" end')
+        self.add("local function try_lt(a, b) return a < b end")
+        self.add("local peer = setmetatable({ 1, 2 }, mt1)")
+        self.add("mt1.__call = function(t, x) hst.hits = hst.hits + 50; return x + 7 end")
+        self.add("mt2.__call = function(t, x) hst.hits = hst.hits + 500; return x + 70 end")
+        self.add('mt1.__concat = function(a, b) hst.hits = hst.hits + 11; return "m1" .. tostring(b) end')
+        self.add('mt2.__concat = function(a, b) hst.hits = hst.hits + 110; return "m2" .. tostring(b) end')
+        self.add("mt1.__eq = function(a, b) hst.hits = hst.hits + 13; return true end")
+        self.add("mt2.__eq = function(a, b) hst.hits = hst.hits + 130; return false end")
+        self.add("mt1.__lt = function(a, b) hst.hits = hst.hits + 17; return true end")
+        self.add("mt2.__lt = function(a, b) hst.hits = hst.hits + 170; return false end")
+        if mt_mode == "mutate_field" and self.chance(.4):
+            self.add("local fb = { missing = 19 }")
+            self.add("mt1.__index = fb")
+        self.add("local last_t = nil")
+
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            self.add("box[1] = {}")
+            if lifetime == "per_iter_fresh":
+                if fresh_src == "tnew":
+                    self.add("local t = { 1, 2 }")
+                elif fresh_src == "tclone":
+                    self.add("local t = table.clone(src)")
+                else:
+                    self.add('local t = string.encode("ab")')
+                self.add("box[2] = t")
+                tvar = "t"
+            else:
+                tvar = "pt"
+                self.add("local pre_m = pt.missing")
+                self.add("if pre_m then acc = (acc + pre_m) % 1000003 end")
+                self.add("acc = (acc + #pt) % 1000003")
+            invoke("sel[i]")
+            inner_reps = 3 if (ctrl == "nested" and lifetime == "persistent") else 1
+            if inner_reps > 1:
+                with self.block(f"for j = 1, {inner_reps} do"):
+                    if op_use in ("newindex", "mix"):
+                        self.add(f"{tvar}.z = i + j")
+                    if op_use in ("index", "mix"):
+                        self.add(f"local v = {tvar}.missing")
+                        self.add("if v then acc = (acc + v) % 1000003 end")
+                    if op_use in ("len", "mix"):
+                        self.add(f"acc = (acc + #{tvar}) % 1000003")
+                    if op_use == "add":
+                        self.add(f"local ok, r = pcall(try_add, {tvar}, i + j)")
+                        self.add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+                    if op_use == "call":
+                        self.add(f"local ok, r = pcall(try_call, {tvar}, i + j)")
+                        self.add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+                    if op_use == "concat":
+                        self.add(f"local ok, r = pcall(try_concat, {tvar})")
+                        self.add("if ok then acc = (acc + #r) % 1000003 else err_cnt = err_cnt + 1 end")
+                    if op_use == "eq_lt":
+                        self.add(f"if {tvar} == peer then acc = (acc + 3) % 1000003 end")
+                        self.add(f"local ok, r = pcall(try_lt, {tvar}, peer)")
+                        self.add("if ok then acc = (acc + (r and 7 or 1)) % 1000003 else err_cnt = err_cnt + 1 end")
+            else:
+                if op_use in ("newindex", "mix"):
+                    self.add(f"{tvar}.z = i")
+                if op_use in ("index", "mix"):
+                    self.add(f"local v = {tvar}.missing")
+                    self.add("if v then acc = (acc + v) % 1000003 end")
+                if op_use in ("len", "mix"):
+                    self.add(f"acc = (acc + #{tvar}) % 1000003")
+                if op_use == "add":
+                    self.add(f"local ok, r = pcall(try_add, {tvar}, i)")
+                    self.add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+                if op_use == "call":
+                    self.add(f"local ok, r = pcall(try_call, {tvar}, i)")
+                    self.add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+                if op_use == "concat":
+                    self.add(f"local ok, r = pcall(try_concat, {tvar})")
+                    self.add("if ok then acc = (acc + #r) % 1000003 else err_cnt = err_cnt + 1 end")
+                if op_use == "eq_lt":
+                    self.add(f"if {tvar} == peer then acc = (acc + 3) % 1000003 end")
+                    self.add(f"local ok, r = pcall(try_lt, {tvar}, peer)")
+                    self.add("if ok then acc = (acc + (r and 7 or 1)) % 1000003 else err_cnt = err_cnt + 1 end")
+            self.add(f"last_t = {tvar}")
+
+        self.add("local oid = tostring({})")
+        self.add("local l1, i1, p1, c1 = obs_tbl(last_t)")
+        self.add("print(acc, hst.hits, err_cnt, oid, l1, i1, p1, c1, tostring({}))")
+
+    def _build_hash_key(self, alias_kind, ctrl, regime, sw, n):
+        sub = self.r.choice(["varkey_store", "delete_readd", "rehash_burst", "chained_field", "next_mutate", "pairs_mutate", "hash_sal"])
+        if sub == "hash_sal":
+            h_kind = self.r.choice(["alias_tbl_same_key", "same_tbl_var_key", "alias_rawset"])
+            self.add("local t = { x = 1, y = 2, z = 3 }")
+            self.add("local dummy = { x = 1, y = 2, z = 3 }")
+            self.add("local box = { dummy, t }")
+            self.emit_selector(n, sw, regime, persist=False)
+            self.add("local acc = 0")
+            if h_kind == "same_tbl_var_key":
+                self.add('local kbox = { "y", "x" }')
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local k2 = kbox[sel[i]]")
+                    self.add("t.x = i")
+                    self.add("t[k2] = 999")
+                    self.add("acc = (acc + t.x + t.y) % 1000003")
+            elif h_kind == "alias_tbl_same_key":
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.x = 999"), guard_two=False)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("local s_idx = sel[i]")
+                    self.add("t.x = i")
+                    invoke("s_idx")
+                    self.add("acc = (acc + t.x + dummy.x) % 1000003")
+            else:
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f'rawset({u}, "x", 999)'), guard_two=False)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                    self.add("t.x = i")
+                    invoke("sel[i]")
+                    self.add('acc = (acc + t.x + rawget(t, "x")) % 1000003')
+            self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+            self.add("print(acc, t.x, t.y, l1, i1, p1, c1, tostring({}))")
+            return
+        if sub == "pairs_mutate":
+            self.add("local t = { a = 1, b = 2, c = 3, d = 4 }")
+            self.add("local dummy = { a = 1, b = 2, c = 3, d = 4 }")
+            self.add("local box = { dummy, t }")
+            self.emit_selector(n, sw, regime, persist=False)
+            pm_op = self.r.choice(["delete", "rehash", "setmt", "val_widen_str", "val_widen_tbl"])
+            self.add("local pmt = { __pairs = function(tbl) local done = false; return function() if done then return nil end done = true; return 'pm', 99 end end }")
+            def emit_pm(u):
+                if pm_op == "delete":
+                    self.add(f"{u}.b = nil")
+                elif pm_op == "rehash":
+                    self.add(f'for j = 1, 16 do {u}["pk" .. j] = j end')
+                elif pm_op == "val_widen_str":
+                    self.add(f'{u}.c = "wide_val"')
+                elif pm_op == "val_widen_tbl":
+                    self.add(f"{u}.c = {{ 7, 8 }}")
+                else:
+                    self.add(f"setmetatable({u}, pmt)")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_pm)
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                with self.block("for k, v in pairs(t) do"):
+                    self.add("local vn = type(v) == 'number' and v or (type(v) == 'string' and #v or 11)")
+                    self.add("acc = (acc + #k * 13 + vn) % 1000003")
+                invoke("sel[i]")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+            self.add("print(acc, oid, l1, i1, p1, c1, tostring(t), tostring({}))")
+            return
+        if sub == "chained_field":
+            self.add("local inner1 = { c = 5, d = 11 }")
+            self.add("local inner2 = { c = 99, d = 23 }")
+            self.add("local outer = { b = inner1 }")
+            self.add("local dummy = { b = inner1 }")
+            self.add("local box = { dummy, outer }")
+            self.emit_selector(n, sw, regime, persist=False)
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.b = inner2"))
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local pre = outer.b.c")
+                invoke("sel[i]")
+                self.add("local post = outer.b.c")
+                self.add("outer.b.d = i")
+                self.add("acc = (acc + pre + post + outer.b.d) % 1000003")
+            self.add("local l1, i1, p1, c1 = obs_tbl(outer.b)")
+            self.add("print(acc, inner1.d, inner2.d, l1, i1, p1, c1, tostring({}))")
+            return
+        if sub == "next_mutate":
+            self.add("local t = { a = 1, b = 2, c = 3, d = 4 }")
+            self.add("local dummy = { a = 1, b = 2, c = 3, d = 4 }")
+            self.add("local box = { dummy, t }")
+            self.emit_selector(n, sw, regime, persist=False)
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.b = nil; {u}.e = 55"))
+            self.add("local function call_next(tbl, k) return next(tbl, k) end")
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local k1, v1 = next(t, nil)")
+                invoke("sel[i]")
+                self.add("local ok, k2, v2 = pcall(call_next, t, k1)")
+                self.add("if ok then acc = (acc + (v1 or 0) + (v2 or 0)) % 1000003 else err_cnt = err_cnt + 1 end")
+            self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+            self.add("print(acc, err_cnt, l1, i1, p1, c1, tostring(t), tostring({}))")
+            return
+        self.add("local t = { x = 1, y = 2, z = 3, w = 4 }")
+        self.add("local dummy = { x = 1, y = 2, z = 3, w = 4 }")
+        self.add("local box = { dummy, t }")
+        self.emit_selector(n, sw, regime, persist=False)
+
+        if sub == "varkey_store":
+            k_init = self.r.choice(['"y"', '"y"', '"x"'])
+            self.add(f"local k = {k_init}")
+            self.add('local kbox = { "x", "y" }')
+            self.add("local acc = 0")
+            if ctrl == "inlined":
+                self.add("local function step_h(tbl, key, i) tbl.y = i; return (tbl[key] or 0) + (tbl.x or 0) end")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                if k_init != '"y"':
+                    self.add(f"if i == {sw} then k = kbox[2] end")
+                if ctrl == "inlined":
+                    self.add("acc = (acc + step_h(t, k, i)) % 1000003")
+                else:
+                    self.add("t.y = i")
+                    self.add("acc = (acc + (t[k] or 0) + (t.x or 0)) % 1000003")
+                if self.chance(.4) and alias_kind != "direct":
+                    self.add(f"if i == {sw} then box[2].x = i * 2 end")
+            self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+            self.add("print(acc, t.y, t[k], l1, i1, p1, c1, tostring(t), tostring({}))")
+            return
+
+        if sub == "delete_readd":
+            readd_at = min(n, sw + self.r.choice([5, 12, 20]))
+            self.add("local sel_re = {}")
+            self.add(f"for i = 1, {n} do sel_re[i] = 1 end")
+            self.add(f"sel_re[{readd_at}] = 2")
+            invoke_del = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.y = nil"))
+            self.add('local k = "y"')
+            self.add("local acc = 0")
+            if ctrl == "inlined":
+                self.add("local function read_hk(tbl, key) return (tbl.y or 13) + (tbl[key] or 29) end")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                if ctrl == "nested":
+                    with self.block("for j = 1, 4 do"):
+                        self.add("acc = (acc + (t.y or 13) + (t[k] or 29) + j) % 1000003")
+                elif ctrl == "inlined":
+                    self.add("acc = (acc + read_hk(t, k)) % 1000003")
+                else:
+                    self.add("local v = t.y")
+                    self.add("local vk = t[k]")
+                    self.add("acc = (acc + (v or 13) + (vk or 29)) % 1000003")
+                invoke_del("sel[i]")
+                self.add("acc = (acc + (t.y or 31) + (t[k] or 37)) % 1000003")
+                self.add("if sel_re[i] == 2 then box[2].y = i * 3 end")
+                self.add("acc = (acc + (t.y or 41)) % 1000003")
+            self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+            self.add("print(acc, tostring(t.y), l1, i1, p1, c1, tostring(t), tostring({}))")
+            return
+
+        burst = self.r.choice([12, 24])
+        def emit_rehash(u):
+            self.add(f'for j = 1, {burst} do {u}["rk" .. j] = j * 3 end')
+            self.add(f"{u}.y = 777")
+        invoke = self.emit_alias_setup(alias_kind, "box", emit_rehash)
+        self.add('local k = "y"')
+        self.add("local acc = 0")
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            self.add("acc = (acc + (t.y or 0) + (t[k] or 0) + (t.z or 0)) % 1000003")
+            invoke("sel[i]")
+            self.add("acc = (acc + (t.y or 0) + (t[k] or 0)) % 1000003")
+            self.add("t.z = (t.z + 1) % 997")
+        self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self.add("print(acc, t.y, t.z, l1, i1, p1, c1, tostring(t), tostring({}))")
+
+    def _build_table_len(self, alias_kind, ctrl, regime, sw, n):
+        init_len = self.r.choice([6, 10, 14])
+        op = self.r.choice(["shrink_remove", "shrink_nil", "hole", "insert_front", "move_shift", "ipairs_mutate"])
+        if op == "ipairs_mutate":
+            sub_m = self.r.choice(["shrink", "hole", "widen_str", "setmt", "freeze"])
+            self.add("local t, dummy = {}, {}")
+            self.add(f"for k = 1, {init_len} do t[k] = k * 3; dummy[k] = k end")
+            self.add("local box = { dummy, t }")
+            self.emit_selector(n, sw, regime, persist=False)
+            self.add("local imt = { __ipairs = function(tbl) local function it(a, i) i = i + 1; if i <= 2 then return i, 777 end end return it, tbl, 0 end }")
+            def emit_im(u):
+                if sub_m == "shrink":
+                    self.add(f"if #{u} > 2 then table.remove({u}) end")
+                elif sub_m == "hole":
+                    self.add(f"{u}[3] = nil")
+                elif sub_m == "widen_str":
+                    self.add(f'{u}[2] = "str"')
+                elif sub_m == "setmt":
+                    self.add(f"setmetatable({u}, imt)")
+                else:
+                    self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_im)
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                with self.block("for idx, v in ipairs(t) do"):
+                    self.add('if type(v) == "number" then acc = (acc + idx * v) % 1000003 else acc = (acc + idx * #v) % 1000003 end')
+                invoke("sel[i]")
+            self.add("local oid = tostring({})")
+            self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+            self.add("print(acc, #t, oid, l1, i1, p1, c1, tostring(t), tostring({}))")
+            return
+        self.add("local t, dummy = {}, {}")
+        self.add(f"for k = 1, {init_len} do t[k] = k * 3; dummy[k] = k end")
+        self.add("local box = { dummy, t }")
+        self.emit_selector(n, sw, regime, persist=False)
+
+        def emit_len_mut(u):
+            if op == "shrink_remove":
+                self.add(f"if #{u} > 2 then table.remove({u}) end")
+            elif op == "shrink_nil":
+                self.add(f"if #{u} > 2 then {u}[#{u}] = nil end")
+            elif op == "hole":
+                self.add(f"if #{u} >= 4 then {u}[2] = nil end")
+            elif op == "insert_front":
+                self.add(f"table.insert({u}, 1, 99)")
+            else:
+                self.add(f"if #{u} >= 4 then table.move({u}, 2, #{u}, 1); {u}[#{u}] = nil end")
+
+        invoke = self.emit_alias_setup(alias_kind, "box", emit_len_mut)
+        self.add("local acc = 0")
+        if ctrl == "inlined":
+            self.add("local function probe_len(tbl) local l = #tbl return l * 7 + (tbl[1] or 0) + (tbl[l] or 0) end")
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            if ctrl == "nested":
+                with self.block("for j = 1, 4 do"):
+                    self.add("local len = #t")
+                    self.add("acc = (acc + len * 7 + (t[j] or 0) + (t[len] or 0)) % 1000003")
+            elif ctrl == "inlined":
+                self.add("acc = (acc + probe_len(t)) % 1000003")
+            else:
+                self.add("local len = #t")
+                self.add("acc = (acc + len * 7 + (t[1] or 0) + (t[len] or 0)) % 1000003")
+            invoke("sel[i]")
+            self.add("if #t >= 1 then t[1] = ((t[1] or 0) + 1) % 997 end")
+        self.add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self.add("print(acc, #t, l1, i1, p1, c1, tostring(t), tostring({}))")
+
+    def _build_closure_id(self, alias_kind, ctrl, regime, sw, n):
+        sub = self.r.choice([
+            "ro_swap", "slot_alias", "mutable_cell", "nested_chain",
+            "return_rebind", "alias_field_swap", "builtin_swap", "upval_alias_write",
+            "multret_drift",
+        ])
+        if sub == "multret_drift":
+            new_ret = self.r.choice(["return i", "return", "return i, i + 1, i + 2"])
+            self.add("local function f2(i) return i, i * 2 + 1 end")
+            self.add(f"local function fn_alt(i) {new_ret} end")
+            self.add("local function sum3(a, b, c) return (a or 0) + (b or 5) + (c or 11) end")
+            self.add("local cb = { f = f2 }")
+            self.add("local dummy = { f = f2 }")
+            self.add("local box = { dummy, cb }")
+            self.emit_selector(n, sw, regime, persist=False)
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.f = fn_alt"))
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local a, b, c = cb.f(i)")
+                self.add("local s = sum3(1, cb.f(i))")
+                self.add("local pk = { 9, cb.f(i) }")
+                self.add("acc = (acc + (a or 3) + (b or 7) + (c or 13) + s + #pk + (pk[2] or 0)) % 1000003")
+                invoke("sel[i]")
+            self.add("print(acc, tostring({}))")
+            return
+        if sub == "builtin_swap":
+            self.add("local function lua_fn(x) return math.floor(x) + 17 end")
+            pair = self.r.choice([
+                ("math.floor", "math.ceil"),
+                ("math.abs", "lua_fn"),
+                ("lua_fn", "math.floor"),
+            ])
+            self.add(f"local f, g = {pair[0]}, {pair[1]}")
+            self.add("local cb = { f = f }")
+            self.add("local dummy = { f = f }")
+            self.add("local box = { dummy, cb }")
+            self.emit_selector(n, sw, regime, persist=False)
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.f = g"))
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local x = i * 0.5 - 10.25")
+                self.add("local fn = cb.f")
+                self.add("acc = (acc + math.floor(fn(x) * 4)) % 1000003")
+                invoke("sel[i]")
+            self.add("print(acc, tostring({}))")
+            return
+        if sub == "upval_alias_write":
+            with self.block("local function mk_pair(init)"):
+                self.add("local v = init")
+                self.add("return function() return v end, function(x) v = x end")
+            self.add("local rd, wr = mk_pair(5)")
+            self.add("local dummy_rd, dummy_wr = mk_pair(5)")
+            self.add("local box = { { wr = dummy_wr }, { wr = wr } }")
+            self.emit_selector(n, sw, regime, persist=False)
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.wr(77)"), guard_two=False)
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("wr(i)")
+                invoke("sel[i]")
+                self.add("local post = rd()")
+                self.add("acc = (acc + post + dummy_rd()) % 1000003")
+            self.add("print(acc, rd(), dummy_rd(), tostring({}))")
+            return
+        if sub == "alias_field_swap":
+            self.add("local function mk_cb(k) local c = k return function(x) c = c + 1; return x + c end end")
+            self.add("local f1, f2 = mk_cb(1), mk_cb(50)")
+            self.add("local cb = { f = f1 }")
+            self.add("local dummy = { f = f1 }")
+            self.add("local box = { dummy, cb }")
+            self.emit_selector(n, sw, regime, persist=False)
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.f = f2"))
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                if ctrl == "nested":
+                    with self.block("for j = 1, 3 do"):
+                        self.add("acc = (acc + cb.f(i + j)) % 1000003")
+                else:
+                    self.add("local fn = cb.f")
+                    self.add("acc = (acc + fn(i)) % 1000003")
+                invoke("sel[i]")
+            self.add("print(acc, cb.f(0), f1(0), f2(0), tostring({}))")
+            return
+        if sub == "ro_swap":
+            self.add("local function mk_add(k) return function(x) return x + k end end")
+            self.add("local f, g, inv = mk_add(1), mk_add(100), mk_add(7)")
+            self.add("local acc = 0")
+            swap_always = self.chance(.6)
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("acc = (acc + f(i) + inv(1)) % 1000003")
+                if swap_always:
+                    self.add("f, g = g, f")
+                else:
+                    self.add(f"if i >= {sw} then f, g = g, f end")
+            self.add("print(acc, f(0), g(0), tostring({}))")
+            return
+
+        if sub == "slot_alias":
+            with self.block("local function run_sa(other)"):
+                self.add("local a = 10")
+                self.add("local function rd() return a end")
+                self.add("if other == nil then return run_sa(rd) end")
+                self.add("local f, g = rd, other")
+                self.add("local s = 0")
+                swap_always = self.chance(.6)
+                with self.block(f"for i = 1, {n} do"):
+                    self.emit_side_branch("i", "s", ctrl == "side_branch")
+                    self.add("s = (s + f()) % 1000003")
+                    self.add("a = i")
+                    if swap_always:
+                        self.add("f, g = g, f")
+                    else:
+                        self.add(f"if i >= {sw} then f, g = g, f end")
+                self.add("return s")
+            self.add("print(run_sa(nil), tostring({}))")
+            return
+
+        if sub == "mutable_cell":
+            self.add("local function mk_ctr(c0) local c = c0 return function() c = c + 1; return c end end")
+            self.add("local f, g = mk_ctr(0), mk_ctr(10)")
+            self.add("local acc = 0")
+            swap_always = self.chance(.6)
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("acc = (acc + f()) % 1000003")
+                if swap_always:
+                    self.add("f, g = g, f")
+                else:
+                    self.add(f"if i >= {sw} then f, g = g, f end")
+            self.add("print(acc, f(), g(), tostring({}))")
+            return
+
+        if sub == "nested_chain":
+            self.add("local function mk_nest(k) local function inn(x) return x + k end return function(x) return inn(x) end end")
+            self.add("local f, g = mk_nest(3), mk_nest(50)")
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("acc = (acc + f(i)) % 1000003")
+                self.add("f, g = g, f")
+            self.add("print(acc, f(0), g(0), tostring({}))")
+            return
+
+        self.add("local function mk_step(k) local nxt; local function fn(x) return x + k, nxt end return fn, function(p) nxt = p end end")
+        self.add("local fa, sa = mk_step(2)")
+        self.add("local fb, sb = mk_step(37)")
+        self.add("sa(fb); sb(fa)")
+        self.add("local acc = 0")
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            self.add("local v; v, fa = fa(i)")
+            self.add("acc = (acc + v) % 1000003")
+        self.add("print(acc, tostring({}))")
+
+    def _build_coroutine(self, alias_kind, ctrl, regime, sw, n):
+        sub = self.r.choice(["swap_co", "close_foreign_uv"])
+        if sub == "swap_co":
+            with self.block("local function mk_co(k)"):
+                with self.block("return coroutine.create(function()", "end)"):
+                    self.add("local s = k")
+                    with self.block(f"for step = 1, {n + 10} do"):
+                        self.add("s = (s + step + k) % 1000003")
+                        self.add("coroutine.yield(s)")
+            self.add("local c1, c2 = mk_co(3), mk_co(41)")
+            self.add("local box = { c1, c2 }")
+            self.emit_selector(n, sw, regime, persist=True)
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local co = box[sel[i]]")
+                self.add("local ok, v = coroutine.resume(co)")
+                self.add("if ok and v then acc = (acc + v) % 1000003 else err_cnt = err_cnt + 1 end")
+            self.add("print(acc, err_cnt, coroutine.status(c1), coroutine.status(c2), tostring({}))")
+            return
+
+        with self.block("local function mk_uv_co(init)"):
+            self.add("local reader, writer")
+            with self.block("local co = coroutine.create(function()", "end)"):
+                self.add("local x = init")
+                self.add("reader = function() return x end")
+                self.add("writer = function(d) x = x + d; return x end")
+                self.add("coroutine.yield(x)")
+                self.add("x = x + 100")
+                self.add("return x")
+            self.add("coroutine.resume(co)")
+            self.add("return co, reader, writer")
+        self.add("local co, rd, wr = mk_uv_co(5)")
+        self.add("local dummy_co = coroutine.create(function() coroutine.yield(1) end)")
+        self.add("coroutine.resume(dummy_co)")
+        self.add("local box = { dummy_co, co }")
+        self.emit_selector(n, sw, regime, persist=False)
+        invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"if coroutine.status({u}) == 'suspended' then coroutine.resume({u}) end"))
+        self.add("local acc = 0")
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            self.add("acc = (acc + rd() + wr(1)) % 1000003")
+            invoke("sel[i]")
+        self.add("print(acc, rd(), coroutine.status(co), tostring({}))")
+
+    def _build_string_table(self, alias_kind, ctrl, regime, sw, n):
+        w1 = self.r.choice(["hi", "abc", "hello"])
+        w2 = self.r.choice(["abcdefgh", "mahina01", "xyz12345"])
+        st_kind = self.r.choice(["carry", "carry", "carry", "carry", "sdecode_mut", "tconcat_mut", "sgsub_repl_mut", "gmatch_mut", "scodes_mut", "sjoin_mt_mut"])
+        if st_kind == "gmatch_mut":
+            self.add(f'local s = string.rep("ab12 cd34 ", {n})')
+            self.add('local it, st = string.gmatch(s, "(%a+)(%d+)")')
+            self.add('local it_d, st_d = string.gmatch(s, "(%a+)(%d+)")')
+            self.add("local box = { st_d, st }")
+            self.emit_selector(n, sw, regime, persist=False)
+            gm_mut = self.r.choice(["reset_pos", "swap_subj", "swap_pat", "freeze_st", "setmt_st"])
+            self.add('local s2 = string.rep("xy99 ", 200)')
+            self.add("local gmt = { __index = function() return 1 end }")
+            def emit_gm(u):
+                if gm_mut == "reset_pos":
+                    self.add(f"{u}[3] = 0")
+                elif gm_mut == "swap_subj":
+                    self.add(f"{u}[1] = s2")
+                elif gm_mut == "swap_pat":
+                    self.add(f'{u}[2] = "(%a+)"')
+                elif gm_mut == "freeze_st":
+                    self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+                else:
+                    self.add(f"setmetatable({u}, gmt)")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_gm)
+            self.add("local function step_gm(f, state) return f(state) end")
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local ok, a, b = pcall(step_gm, it, st)")
+                self.add("if ok and a then acc = (acc + #a + (string.codepoint(a, 1) or 0) + (b and #b or 0)) % 1000003 elseif not ok then err_cnt = err_cnt + 1 end")
+                invoke("sel[i]")
+            self.add("print(acc, err_cnt, st[3], table.isfrozen(st), tostring({}))")
+            return
+        if st_kind == "scodes_mut":
+            self.add('local holder = { s = "abcdefghij" }')
+            self.add('local dummy = { s = "abcdefghij" }')
+            self.add("local box = { dummy, holder }")
+            self.emit_selector(n, sw, regime, persist=False)
+            new_s = self.r.choice(['"a\\u{00e9}\\u{4e2d}\\u{1f600}"', '""', '"0123456789abcdef"'])
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.s = {new_s}"))
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {min(n, 90)} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                with self.block("for pos, cp in string.codes(holder.s) do"):
+                    self.add("acc = (acc + pos * 7 + cp) % 1000003")
+                invoke("sel[i]")
+            self.add("print(acc, #holder.s, tostring({}))")
+            return
+        if st_kind == "sjoin_mt_mut":
+            self.add("local box = { { v = 7 }, { v = 7 } }")
+            self.emit_selector(n, sw, regime, persist=False)
+            self.add('local tmt = { __tostring = function() return "TMPL" end }')
+            new_v = self.r.choice(['"hello"', "3.5", "false", "nil", "setmetatable({}, tmt)"])
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.v = {new_v}"))
+            self.add("local acc = 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local x = box[2].v")
+                self.add("local s = `${i}:${x}:end`")
+                self.add("acc = (acc + #s + (string.codepoint(s, 1) or 0)) % 1000003")
+                invoke("sel[i]")
+            self.add("print(acc, type(box[2].v), tostring({}))")
+            return
+        if st_kind == "sgsub_repl_mut":
+            self.add('local repl = { a = "AA", b = "BB", c = "CC" }')
+            self.add('local dummy = { a = "AA", b = "BB", c = "CC" }')
+            self.add("local box = { dummy, repl }")
+            self.emit_selector(n, sw, regime, persist=False)
+            mut_choice = self.r.choice(["val_num", "val_tbl", "val_false", "del_key", "setmt", "freeze", "swap_to_str"])
+            self.add('local gmt = { __index = function(_, k) return "MT_" .. k end }')
+            self.add("local holder = { r = repl }")
+            def emit_gs(u):
+                if mut_choice == "val_num":
+                    self.add(f"{u}.a = 42")
+                elif mut_choice == "val_tbl":
+                    self.add(f"{u}.a = {{ 1 }}")
+                elif mut_choice == "val_false":
+                    self.add(f"{u}.a = false")
+                elif mut_choice == "del_key":
+                    self.add(f"{u}.a = nil")
+                elif mut_choice == "setmt":
+                    self.add(f"setmetatable({u}, gmt)")
+                elif mut_choice == "freeze":
+                    self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+                else:
+                    self.add(f'if {u} == repl then holder.r = "XX" end')
+            if mut_choice == "swap_to_str":
+                invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f'if {u} == repl then holder.r = "XX" end'))
+            else:
+                invoke = self.emit_alias_setup(alias_kind, "box", emit_gs)
+            self.add('local function call_sgsub(r) return string.gsub("a-b-c-d", "%a", r) end')
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local ok, s, cnt = pcall(call_sgsub, holder.r)")
+                self.add("if ok then acc = (acc + #s + cnt * 7 + (string.codepoint(s, 1) or 0)) % 1000003 else err_cnt = err_cnt + 1 end")
+                invoke("sel[i]")
+            self.add("local l1, i1, p1, c1 = obs_tbl(repl)")
+            self.add("print(acc, err_cnt, l1, i1, p1, c1, tostring({}))")
+            return
+        if st_kind == "sdecode_mut":
+            self.add('local buf = string.encode("abcdef")')
+            self.add('local dummy = string.encode("abcdef")')
+            self.add("local box = { dummy, buf }")
+            self.emit_selector(n, sw, regime, persist=False)
+            mut_choice = self.r.choice(["change_byte", "widen_str", "shrink", "freeze"])
+            def emit_sd(u):
+                if mut_choice == "change_byte":
+                    self.add(f"{u}[1] = 90")
+                elif mut_choice == "widen_str":
+                    self.add(f'{u}[2] = "bad"')
+                elif mut_choice == "shrink":
+                    self.add(f"if #{u} > 2 then table.remove({u}) end")
+                else:
+                    self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_sd)
+            self.add("local function call_sdec(b) return string.decode(b) end")
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local ok, s = pcall(call_sdec, buf)")
+                self.add("if ok then acc = (acc + #s + (string.codepoint(s, 1) or 0)) % 1000003 else err_cnt = err_cnt + 1 end")
+                invoke("sel[i]")
+            self.add("local l1, i1, p1, c1 = obs_tbl(buf)")
+            self.add("print(acc, err_cnt, l1, i1, p1, c1, tostring({}))")
+            return
+        if st_kind == "tconcat_mut":
+            self.add('local parts = { "aa", "bb", "cc", "dd" }')
+            self.add('local dummy = { "aa", "bb", "cc", "dd" }')
+            self.add("local box = { dummy, parts }")
+            self.emit_selector(n, sw, regime, persist=False)
+            mut_choice = self.r.choice(["put_num", "put_tbl", "setmt_tostr", "shrink"])
+            self.add('local ts_mt = { __tostring = function() return "MT" end }')
+            def emit_tc(u):
+                if mut_choice == "put_num":
+                    self.add(f"{u}[2] = 123")
+                elif mut_choice == "put_tbl":
+                    self.add(f"{u}[2] = {{ 1 }}")
+                elif mut_choice == "setmt_tostr":
+                    self.add(f"{u}[2] = setmetatable({{}}, ts_mt)")
+                else:
+                    self.add(f"if #{u} > 1 then table.remove({u}) end")
+            invoke = self.emit_alias_setup(alias_kind, "box", emit_tc)
+            if self.chance(.5):
+                self.add('local function call_tcat(t) return table.concat(t, ",", 1, #t) end')
+            else:
+                self.add('local function call_tcat(t) return table.concat(t, ",") end')
+            self.add("local acc, err_cnt = 0, 0")
+            with self.block(f"for i = 1, {n} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                self.add("local ok, s = pcall(call_tcat, parts)")
+                self.add("if ok then acc = (acc + #s + (string.codepoint(s, 1) or 0)) % 1000003 else err_cnt = err_cnt + 1 end")
+                invoke("sel[i]")
+            self.add("local l1, i1, p1, c1 = obs_tbl(parts)")
+            self.add("print(acc, err_cnt, l1, i1, p1, c1, tostring({}))")
+            return
+        if ctrl == "nested" or self.chance(.65):
+            inner = self.r.choice([2, 3, 4, 6])
+            outer = self.r.choice([120, 160, 200])
+            mode = self.r.choice(["encode_only", "encode_only", "encode_decode", "alias_swap"])
+            with self.block("local function step_st(init_x)"):
+                self.add("local cur, acc = init_x, 0")
+                with self.block(f"for i = 1, {inner} do"):
+                    self.add("acc = acc + #cur")
+                    if mode == "encode_only":
+                        self.add(f'cur = string.encode("{w2}")')
+                    elif mode == "encode_decode":
+                        self.add('if type(cur) == "string" then cur = string.encode(cur) else cur = string.decode(cur) end')
+                    else:
+                        self.add(f'local enc = string.encode("{w2}")')
+                        self.add(f'local box = {{ "{w2}", enc }}')
+                        self.add("cur = box[(i % 2) + 1]")
+                self.add("return acc, cur")
+            self.add("local tot, last_c = 0, nil")
+            with self.block(f"for k = 1, {outer} do"):
+                self.add(f'local a, c = step_st("{w1}")')
+                self.add("tot = tot + a; last_c = c")
+            self.add("local l1, i1, p1, c1 = obs_tbl(last_c)")
+            self.add("print(tot, type(last_c), l1, i1, p1, c1, tostring({}))")
+            return
+
+        self.emit_selector(n, sw, regime, persist=True)
+        self.add(f'local box = {{ "{w1}", string.encode("{w2}") }}')
+        self.add(f'local cur = "{w1}"')
+        self.add("local acc = 0")
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            self.add("acc = (acc + #cur) % 1000003")
+            self.add('if type(cur) == "string" then acc = (acc + #string.sub(cur, 1, 2)) % 1000003 else acc = (acc + (cur[1] or 0)) % 1000003 end')
+            self.add("cur = box[sel[i]]")
+        self.add("local l1, i1, p1, c1 = obs_tbl(cur)")
+        self.add("print(acc, type(cur), l1, i1, p1, c1, tostring({}))")
+
+    def _build_pcall_error(self, alias_kind, ctrl, regime, sw, n):
+        err_kind = self.r.choice(["explicit", "metamethod", "frozen_write", "bad_arith", "nested_inner_throw"])
+        if err_kind == "nested_inner_throw":
+            self.emit_selector(n, sw, regime, persist=False)
+            self.add("local st = { boom = false, cnt = 0 }")
+            self.add("local dummy = { boom = false, cnt = 0 }")
+            self.add("local box = { dummy, st }")
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.boom = true"))
+            with self.block("local function inner_work(outer)"):
+                self.add("local s = 0")
+                with self.block("for j = 1, 70 do"):
+                    self.add('if st.boom and j == 62 then error("inner_boom") end')
+                    self.add("s = (s + j) % 1000003")
+                    self.add("st.cnt = st.cnt + 1")
+                self.add("return s")
+            self.add("local acc, ok_c, err_c = 0, 0, 0")
+            outer_lim = min(n, 100)
+            clear_at = min(outer_lim, sw + 6)
+            with self.block(f"for i = 1, {outer_lim} do"):
+                self.emit_side_branch("i", "acc", ctrl == "side_branch")
+                invoke("sel[i]")
+                self.add(f"if i == {clear_at} then st.boom = false end")
+                self.add("local ok, v = pcall(inner_work, i)")
+                self.add("if ok then ok_c = ok_c + 1; acc = (acc + v) % 1000003 else err_c = err_c + 1 end")
+            self.add("local l1, i1, p1, c1 = obs_tbl(st)")
+            self.add("print(acc, ok_c, err_c, st.cnt, l1, i1, p1, c1, tostring({}))")
+            return
+        use_xpcall = self.chance(.4)
+        self.emit_selector(n, sw, regime, persist=False)
+        self.add("local state = { flag = false, v = 1, n = 0 }")
+        self.add("local dummy = { flag = false, v = 1, n = 0 }")
+        self.add("local box = { dummy, state }")
+        self.add("local eh_st = { n = 0 }")
+        self.add("local function eh(e) eh_st.n = eh_st.n + 1; state.n = state.n + 1; return type(e) end")
+
+        if err_kind == "frozen_write":
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end"))
+            with self.block("local function work(st, i)"):
+                self.add("st.v = st.v + 1")
+                self.add("return st.v + i")
+        elif err_kind == "metamethod":
+            self.add("local mm = { __add = function(a, b) if state.flag then error('mm_boom') end return a.v + b end }")
+            self.add("local mo = setmetatable({ v = 5 }, mm)")
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.flag = true"))
+            with self.block("local function work(st, i)"):
+                self.add("local r = mo + i")
+                self.add("st.n = st.n + 1")
+                self.add("return r")
+        elif err_kind == "bad_arith":
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f'{u}.v = "not_a_num"'))
+            with self.block("local function work(st, i)"):
+                self.add("return st.v + i")
+        else:
+            invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self.add(f"{u}.flag = true"))
+            with self.block("local function inner_err(st, i)"):
+                self.add('if st.flag then error("boom") end')
+                self.add("return st.v + i")
+            with self.block("local function work(st, i)"):
+                self.add("return inner_err(st, i)")
+
+        self.add("local acc, ok_cnt, err_cnt = 0, 0, 0")
+        clear_after = self.chance(.5) and err_kind in ("explicit", "metamethod")
+        clear_at = min(n, sw + 4)
+        with self.block(f"for i = 1, {n} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            invoke("sel[i]")
+            if clear_after:
+                self.add(f"if i == {clear_at} then state.flag = false end")
+            if use_xpcall:
+                self.add("local ok, res = xpcall(work, eh, state, i)")
+            else:
+                self.add("local ok, res = pcall(work, state, i)")
+            self.add("if ok then ok_cnt = ok_cnt + 1; acc = (acc + res) % 1000003 else err_cnt = err_cnt + 1 end")
+        self.add("local l1, i1, p1, c1 = obs_tbl(state)")
+        self.add("print(acc, ok_cnt, err_cnt, eh_st.n, l1, i1, p1, c1, tostring(state), tostring({}))")
+
+    def _emit_named_mut(self, mut_op, u):
+        """Emit a single mutation operation on target table `u`."""
+        if mut_op == "widen_arr":
+            self.add(f'{u}[2] = "wide"')
+        elif mut_op == "widen_float":
+            self.add(f"{u}[2] = 2.5")
+        elif mut_op == "store_alias_arr":
+            self.add(f"{u}[1] = 999")
+        elif mut_op == "hstore_alias":
+            self.add(f"{u}.y = 99")
+        elif mut_op == "freeze_arr":
+            self.add(f"if not table.isfrozen({u}) then table.freeze({u}) end")
+        elif mut_op == "setmt_arr":
+            self.add(f"setmetatable({u}, cmt)")
+        elif mut_op == "remove_mt":
+            self.add(f"setmetatable({u}, nil)")
+        elif mut_op == "shrink_arr":
+            self.add(f"if #{u} > 2 then table.remove({u}) end")
+        elif mut_op == "del_hash":
+            self.add(f"{u}.y = nil")
+        elif mut_op == "rehash":
+            self.add(f'for rk = 1, 16 do {u}["k" .. rk] = rk * 3 end')
+        elif mut_op == "throw_flag":
+            self.add(f"{u}.flag = true")
+        elif mut_op == "swap_cb":
+            self.add(f"{u}.f = f2")
+        elif mut_op == "grid_deflate":
+            self.add(f'local gr = {u}[1]; gr[2] = "defl"')
+        else:
+            self.add(f'{u}.s = string.encode("abcdefgh")')
+
+    def _build_dual_mutate(self, alias_kind, ctrl, regime, sw, n):
+        """Two distinct properties mutated at two switch points in one loop via inlined handlers/callees."""
+        pool = [
+            "widen_arr", "widen_float", "store_alias_arr", "hstore_alias",
+            "freeze_arr", "setmt_arr", "shrink_arr", "del_hash", "rehash",
+            "throw_flag", "swap_cb", "swap_str_tbl", "grid_deflate",
+            "upval_alias_type", "global_alias_type",
+        ]
+        m1 = self.r.choice(pool)
+        m2 = self.r.choice([m for m in pool if m != m1])
+        # Bias strongly toward inlined handlers and callees.
+        a1 = self.r.choice(["handler", "handler", "callee", "callee", "upvalue", alias_kind])
+        a2 = self.r.choice(["handler", "handler", "callee", "callee", "upvalue", "local_alias"])
+        dn = self.r.choice([220, 250, 280])
+        sw1 = self.r.choice([10, 56, 58, 75, 114, 130, 155])
+        gap = self.r.choice([0, 1, 2, 5, 25, 45, 70])
+        sw2 = min(dn - 4, sw1 + gap)
+
+        self.add("local sel1, sel2 = {}, {}")
+        self.add(f"for i = 1, {dn} do sel1[i] = 1; sel2[i] = 1 end")
+        self.add(f"sel1[{sw1}] = 2")
+        self.add(f"sel2[{sw2}] = 2")
+        if regime == "periodic":
+            self.add(f"for i = {sw1}, {dn}, 17 do sel1[i] = 2 end")
+            self.add(f"for i = {sw2}, {dn}, 19 do sel2[i] = 2 end")
+
+        # Use int-lane arrays (1000..) so inline u[1] = 999 never widens during recording.
+        self.add("local arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+        self.add("local d_arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+        self.add("local h = { x = 3, y = 7, z = 11, flag = false }")
+        self.add("local d_h = { x = 3, y = 7, z = 11, flag = false }")
+        self.add("local function mk_fn(k) local st = { c = k } return function(v) st.c = (st.c + 1) % 997; return v + st.c end end")
+        self.add("local f1, f2 = mk_fn(1), mk_fn(40)")
+        self.add('local cb = { f = f1, s = "hello" }')
+        self.add('local d_cb = { f = f1, s = "hello" }')
+        self.add("local g, d_g = {}, {}")
+        self.add("for r = 1, 8 do g[r] = { 1000 + r, 2000 + r, 3000 + r }; d_g[r] = { 1000 + r, 2000 + r, 3000 + r } end")
+        self.add("local hst = { hits = 0 }")
+        self.add("local cmt = { __index = function() hst.hits = hst.hits + 1; return 77 end, __len = function() return 42 end }")
+        self.add("_G.__mf_glob = 10")
+        self.add("local d_glob = { __mf_glob = 10 }")
+        # Closed-upvalue pair: one closure updates/reads via inline ustore, another mutates type via alias.
+        with self.block("local function mk_uv_pair()"):
+            self.add("local uv = 5")
+            self.add("local function step_uv(k) if type(uv) == 'number' then uv = (uv + k) % 997; return uv else return #uv + k end end")
+            self.add("local function mut_uv(nv) uv = nv end")
+            self.add("return step_uv, mut_uv")
+        self.add("local uv_step, uv_mut_real = mk_uv_pair()")
+        self.add("local _, uv_mut_dummy = mk_uv_pair()")
+        self.add("local uv_box = { { fn = uv_mut_dummy }, { fn = uv_mut_real } }")
+
+        def box_for(m, bname):
+            if m in ("widen_arr", "widen_float", "store_alias_arr", "freeze_arr", "setmt_arr", "shrink_arr"):
+                self.add(f"local {bname} = {{ d_arr, arr }}")
+                return "arr"
+            if m in ("del_hash", "rehash", "throw_flag", "hstore_alias"):
+                self.add(f"local {bname} = {{ d_h, h }}")
+                return "h"
+            if m == "grid_deflate":
+                self.add(f"local {bname} = {{ d_g, g }}")
+                return "g"
+            if m == "upval_alias_type":
+                self.add(f"local {bname} = uv_box")
+                return "uv"
+            if m == "global_alias_type":
+                self.add(f"local {bname} = {{ d_glob, _G }}")
+                return "glob"
+            self.add(f"local {bname} = {{ d_cb, cb }}")
+            return "cb"
+
+        t1 = box_for(m1, "box1")
+        t2 = box_for(m2, "box2")
+
+        def emit_dual_mut(m, u):
+            if m == "upval_alias_type":
+                self.add(f'{u}.fn("uv_str")')
+            elif m == "global_alias_type":
+                self.add(f'{u}.__mf_glob = "glob_str"')
+            else:
+                self._emit_named_mut(m, u)
+
+        def pre_for(tname, m):
+            # Live inline same-lane store inside the inlined handler/callee so the
+            # trace body always contains an inlined store with alias disambiguation.
+            if m in ("store_alias_arr", "hstore_alias", "freeze_arr"):
+                return None
+            if tname == "arr":
+                return lambda u: self.add(f"{u}[5] = 4321")
+            if tname == "h":
+                return lambda u: self.add(f"{u}.z = 29")
+            return None
+
+        inv1 = self.emit_alias_setup(
+            a1, "box1", lambda u: emit_dual_mut(m1, u),
+            guard_two=(m1 not in ("store_alias_arr", "hstore_alias")),
+            suffix="_1",
+            pre_mut_fn=pre_for(t1, m1),
+        )
+        inv2 = self.emit_alias_setup(
+            a2, "box2", lambda u: emit_dual_mut(m2, u),
+            guard_two=(m2 not in ("store_alias_arr", "hstore_alias")),
+            suffix="_2",
+            pre_mut_fn=pre_for(t2, m2),
+        )
+
+        need_pcall = ("freeze_arr" in (m1, m2)) or ("throw_flag" in (m1, m2))
+        uses_str = ("swap_str_tbl" in (m1, m2))
+        uses_uv = ("upval_alias_type" in (m1, m2))
+        uses_glob = ("global_alias_type" in (m1, m2))
+        with self.block("local function body_step(i)"):
+            if "throw_flag" in (m1, m2):
+                self.add("if h.flag then error('dual_boom') end")
+            self.add("arr[1] = 1000 + (i % 97)")
+            self.add("h.x = (h.x + 1) % 997")
+            inv1("sel1[i]")
+            self.add("local a1v = arr[1]")
+            self.add("local a2v = arr[2]")
+            self.add('local an = a1v + (type(a2v) == "number" and math.floor(a2v * 4) or (type(a2v) == "string" and #a2v or 5))')
+            self.add("local hv = (h.x or 0) + (h.y or 13) + (h.z or 0)")
+            self.add("local fn = cb.f")
+            self.add("local fv = fn(i % 7)")
+            inv2("sel2[i]")
+            self.add("local a1v_post = arr[1]")
+            self.add("local hv_post = (h.y or 17)")
+            self.add("local gv = g[1][2]")
+            self.add('local gn = type(gv) == "number" and gv or #gv')
+            extra = ""
+            if uses_str:
+                self.add("local sv = cb.s")
+                self.add("local sn = #sv")
+                extra += " + sn"
+            if uses_uv:
+                self.add("local uv_r = uv_step(i % 5)")
+                extra += " + uv_r"
+            if uses_glob:
+                self.add('local gl_v = _G.__mf_glob; local gl_n = type(gl_v) == "number" and gl_v or #gl_v')
+                self.add('if type(_G.__mf_glob) == "number" then _G.__mf_glob = (_G.__mf_glob + 1) % 997 end')
+                extra += " + gl_n"
+            self.add(f"return (an + a1v_post + hv + hv_post + fv + gn{extra}) % 1000003")
+
+        # Keep 6 carried locals live across guards & inlined frames to stress delta snapshots.
+        self.add("local acc, err_cnt = 0, 0")
+        self.add("local s1, s2, s3, s4, s5, s6 = 1, 2, 3, 4, 5, 6")
+        with self.block(f"for i = 1, {dn} do"):
+            self.emit_side_branch("i", "acc", ctrl == "side_branch")
+            if need_pcall:
+                self.add("local ok, r = pcall(body_step, i)")
+                self.add("if ok then acc = (acc + r) % 1000003; s1 = (s1 + r) % 997 else err_cnt = err_cnt + 1; s2 = (s2 + 7) % 997 end")
+            else:
+                # Inline directly into loop (no #arr, no new_table) so inv1/inv2 truly inline!
+                self.add("arr[1] = 1000 + (i % 97)")
+                self.add("h.x = (h.x + 1) % 997")
+                self.add("s1 = (s1 + i) % 997")
+                inv1("sel1[i]")
+                self.add("local a1v = arr[1]")
+                self.add("local a2v = arr[2]")
+                self.add('local an = a1v + (type(a2v) == "number" and math.floor(a2v * 4) or (type(a2v) == "string" and #a2v or 5))')
+                self.add("s2 = (s2 + an) % 997")
+                self.add("local hv = (h.x or 0) + (h.y or 13) + (h.z or 0)")
+                self.add("s3 = (s3 + hv) % 997")
+                self.add("local fn = cb.f")
+                self.add("local fv = fn(i % 7)")
+                self.add("s4 = (s4 + fv) % 997")
+                inv2("sel2[i]")
+                self.add("local a1v_post = arr[1]")
+                self.add("local hv_post = (h.y or 17)")
+                self.add("local gv = g[1][2]")
+                self.add('local gn = type(gv) == "number" and gv or #gv')
+                self.add("s5 = (s5 + a1v_post + hv_post) % 997")
+                self.add("s6 = (s6 + gn) % 997")
+                extra = ""
+                if uses_str:
+                    self.add("local sv = cb.s")
+                    extra += " + #sv"
+                if uses_uv:
+                    self.add("local uv_r = uv_step(i % 5)")
+                    extra += " + uv_r"
+                if uses_glob:
+                    self.add('local gl_v = _G.__mf_glob; local gl_n = type(gl_v) == "number" and gl_v or #gl_v')
+                    self.add('if type(_G.__mf_glob) == "number" then _G.__mf_glob = (_G.__mf_glob + 1) % 997 end')
+                    extra += " + gl_n"
+                self.add(f"acc = (acc + an + a1v_post + hv + hv_post + fv + gn{extra}) % 1000003")
+        self.add("local oid = tostring({})")
+        self.add("local l1, i1, p1, c1 = obs_tbl(arr)")
+        self.add("local l2, i2, p2, c2 = obs_tbl(h)")
+        self.add("local l3, i3, p3, c3 = obs_tbl(g)")
+        self.add("print(acc, err_cnt, hst.hits, s1, s2, s3, s4, s5, s6, tostring(_G.__mf_glob), oid, l1, i1, p1, c1, l2, i2, p2, c2, l3, i3, tostring({}))")
+
+    def _build_inlined_nest(self, alias_kind, ctrl, regime, sw, n):
+        """Nested loops where mutations happen inside the inner loop (and optionally outer too) via inlined handlers/callees."""
+        nest_mode = self.r.choice(["inner_inlined_mut", "inner_and_outer_dual", "inner_carried_callee"])
+        outer_n = self.r.choice([55, 70, 90])
+        inner_n = self.r.choice([16, 24, 48])
+        total_steps = outer_n * inner_n
+        # Switch inside the inner loop after both inner and outer have warmed up.
+        sw_step = self.r.choice([
+            min(total_steps - 2, max(2, inner_n * 2 + 5)),
+            min(total_steps - 2, max(2, 57)),
+            min(total_steps - 2, max(2, total_steps // 2 + 7)),
+            min(total_steps - 2, max(2, (total_steps * 3) // 4 + 3)),
+        ])
+        a_in = self.r.choice(["handler", "handler", "callee", "callee", "upvalue", alias_kind])
+
+        if nest_mode == "inner_carried_callee":
+            self.add("local isel = {}")
+            self.add(f"for k = 1, {total_steps} do isel[k] = 1 end")
+            self.add(f"isel[{sw_step}] = 2")
+            self.add("local function mk_c(base) local st = { n = base } return function(x) st.n = (st.n + x) % 997; return st.n end end")
+            self.add("local f1, f2 = mk_c(3), mk_c(71)")
+            self.add("local cbox = { { f = f1, tag = 1 }, { f = f1, tag = 2 } }")
+            inv = self.emit_alias_setup(a_in, "cbox", lambda u: self.add(f"{u}.f = f2"), guard_two=True)
+            self.add("local f, g = f1, f2")
+            self.add("local acc, step = 0, 0")
+            with self.block(f"for i = 1, {outer_n} do"):
+                self.add("local outer_fn = cbox[2].f")
+                self.add("acc = (acc + outer_fn(i)) % 1000003")
+                with self.block(f"for j = 1, {inner_n} do"):
+                    self.add("step = step + 1")
+                    self.add("local s = isel[step]")
+                    self.add("acc = (acc + f(j) + cbox[2].f(j)) % 1000003")
+                    inv("s")
+                    self.add("if s == 2 then f, g = g, f end")
+                self.add("acc = (acc + f(i) + cbox[2].f(1)) % 1000003")
+            self.add("print(acc, f(1), g(1), cbox[2].f(1), tostring({}))")
+            return
+
+        pool = [
+            "widen_arr", "widen_float", "store_alias_arr", "hstore_alias",
+            "setmt_arr", "shrink_arr", "del_hash", "rehash", "swap_cb",
+            "freeze_arr", "grid_deflate",
+        ]
+        m_in = self.r.choice(pool)
+        m_out = self.r.choice([m for m in pool if m != m_in]) if nest_mode == "inner_and_outer_dual" else None
+        sw_out = self.r.choice([10, 45, 57, min(outer_n - 2, 65)])
+
+        self.add("local isel = {}")
+        self.add(f"for k = 1, {total_steps} do isel[k] = 1 end")
+        self.add(f"isel[{sw_step}] = 2")
+        if m_out is not None:
+            self.add("local osel = {}")
+            self.add(f"for k = 1, {outer_n} do osel[k] = 1 end")
+            self.add(f"osel[{sw_out}] = 2")
+
+        self.add("local arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+        self.add("local d_arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+        self.add("local h = { x = 3, y = 7, z = 11, flag = false }")
+        self.add("local d_h = { x = 3, y = 7, z = 11, flag = false }")
+        self.add("local function mk_fn(k) local st = { c = k } return function(v) st.c = (st.c + 1) % 997; return v + st.c end end")
+        self.add("local f1, f2 = mk_fn(1), mk_fn(40)")
+        self.add('local cb = { f = f1, s = "hello" }')
+        self.add('local d_cb = { f = f1, s = "hello" }')
+        self.add("local g, d_g = {}, {}")
+        self.add("for r = 1, 8 do g[r] = { 1000 + r, 2000 + r, 3000 + r }; d_g[r] = { 1000 + r, 2000 + r, 3000 + r } end")
+        self.add("local hst = { hits = 0 }")
+        self.add("local cmt = { __index = function() hst.hits = hst.hits + 1; return 77 end, __len = function() return 42 end }")
+
+        def box_for(m, bname):
+            if m in ("widen_arr", "widen_float", "store_alias_arr", "freeze_arr", "setmt_arr", "shrink_arr"):
+                self.add(f"local {bname} = {{ d_arr, arr }}")
+                return "arr"
+            if m in ("del_hash", "rehash", "throw_flag", "hstore_alias"):
+                self.add(f"local {bname} = {{ d_h, h }}")
+                return "h"
+            if m == "grid_deflate":
+                self.add(f"local {bname} = {{ d_g, g }}")
+                return "g"
+            self.add(f"local {bname} = {{ d_cb, cb }}")
+            return "cb"
+
+        t_in = box_for(m_in, "box_in")
+        pre_in = None
+        if m_in not in ("store_alias_arr", "hstore_alias", "freeze_arr"):
+            if t_in == "arr":
+                pre_in = lambda u: self.add(f"{u}[5] = 4321")
+            elif t_in == "h":
+                pre_in = lambda u: self.add(f"{u}.z = 29")
+
+        inv_in = self.emit_alias_setup(
+            a_in, "box_in", lambda u: self._emit_named_mut(m_in, u),
+            guard_two=(m_in not in ("store_alias_arr", "hstore_alias")),
+            suffix="_in",
+            pre_mut_fn=pre_in,
+        )
+        inv_out = None
+        if m_out is not None:
+            a_out = self.r.choice(["handler", "callee", "upvalue", "local_alias"])
+            box_for(m_out, "box_out")
+            inv_out = self.emit_alias_setup(
+                a_out, "box_out", lambda u: self._emit_named_mut(m_out, u),
+                guard_two=(m_out not in ("store_alias_arr", "hstore_alias")),
+                suffix="_out",
+            )
+
+        need_pcall = (m_in == "freeze_arr") or (m_out == "freeze_arr")
+        if need_pcall:
+            with self.block("local function inner_write(i, j, s)"):
+                self.add("arr[1] = 1000 + ((i + j) % 97)")
+                inv_in("s")
+                self.add("return arr[1]")
+            if inv_out is not None:
+                with self.block("local function outer_mut(s)"):
+                    inv_out("s")
+                    self.add("return 1")
+
+        self.add("local acc, err_cnt, step = 0, 0, 0")
+        with self.block(f"for i = 1, {outer_n} do"):
+            # Outer pre-read before inner loop (tests outer assumption invalidated inside inner loop)
+            self.add("local pre_a2 = arr[2]")
+            self.add("local pre_hy = h.y or 13")
+            self.add('acc = (acc + (type(pre_a2) == "number" and math.floor(pre_a2) or #pre_a2) + pre_hy) % 1000003')
+            with self.block(f"for j = 1, {inner_n} do"):
+                self.add("step = step + 1")
+                if need_pcall:
+                    self.add("local ok, wv = pcall(inner_write, i, j, isel[step])")
+                    self.add("if ok then acc = (acc + wv) % 1000003 else err_cnt = err_cnt + 1 end")
+                else:
+                    self.add("arr[1] = 1000 + ((i + j) % 97)")
+                    inv_in("isel[step]")
+                self.add("local a1v = arr[1]")
+                self.add("local a2v = arr[2]")
+                self.add('local an = a1v + (type(a2v) == "number" and math.floor(a2v * 4) or (type(a2v) == "string" and #a2v or 5))')
+                self.add("local hv = (h.x or 0) + (h.y or 13) + (h.z or 0)")
+                self.add("local fv = cb.f(j % 7)")
+                self.add("local gv = g[1][2]")
+                self.add('local gn = type(gv) == "number" and gv or #gv')
+                self.add("acc = (acc + an + hv + fv + gn) % 1000003")
+            if inv_out is not None:
+                if need_pcall:
+                    self.add("local ok_o = pcall(outer_mut, osel[i])")
+                    self.add("if not ok_o then err_cnt = err_cnt + 1 end")
+                else:
+                    inv_out("osel[i]")
+            # Outer post-read after inner loop (tests inner->outer state & loop-done bridge)
+            self.add("local post_a2 = arr[2]")
+            self.add("local post_hy = h.y or 19")
+            self.add('acc = (acc + (type(post_a2) == "number" and math.floor(post_a2) or #post_a2) + post_hy + cb.f(i % 5)) % 1000003')
+        self.add("local oid = tostring({})")
+        self.add("local l1, i1, p1, c1 = obs_tbl(arr)")
+        self.add("local l2, i2, p2, c2 = obs_tbl(h)")
+        self.add("local l3, i3, p3, c3 = obs_tbl(g)")
+        self.add("print(acc, err_cnt, hst.hits, oid, l1, i1, p1, c1, l2, i2, p2, c2, l3, i3, tostring({}))")
+
+    def _build_compound(self, alias_kind, ctrl, regime, sw, n):
+        """Multi-trace linked/sibling/nested loop with late aliased mutation (outer or inner)."""
+        nested_silent = self.chance(.65)
+        mutate_in_inner = nested_silent and self.chance(.5)
+        outer_n = self.r.choice([80, 100, 120]) if nested_silent else self.r.choice([220, 300])
+        inner_n = self.r.choice([12, 32, 64]) if nested_silent else 1
+        sw_c = min(outer_n, max(2, sw if sw <= outer_n else outer_n // 2 + 12))
+        mut_op = self.r.choice([
+            "widen_arr", "freeze_arr", "setmt_arr", "del_hash", "rehash",
+            "swap_cb", "shrink_arr", "swap_str_tbl", "throw_flag",
+        ])
+        if mutate_in_inner:
+            total = outer_n * inner_n
+            sw_in = min(total - 1, max(2, (sw_c - 1) * inner_n + (inner_n // 2)))
+            self.add("local isel = {}")
+            self.add(f"for k = 1, {total} do isel[k] = 1 end")
+            self.add(f"isel[{sw_in}] = 2")
+        else:
+            self.emit_selector(outer_n, sw_c, regime, persist=False)
+        self.add("local arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+        self.add("local d_arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+        self.add("local h = { x = 3, y = 7, z = 11, flag = false }")
+        self.add("local d_h = { x = 3, y = 7, z = 11, flag = false }")
+        self.add("local function mk_fn(k) local st = { c = k } return function(v) st.c = (st.c + 1) % 997; return v + st.c end end")
+        self.add("local f1, f2 = mk_fn(1), mk_fn(40)")
+        self.add('local cb = { f = f1, s = "hello" }')
+        self.add('local d_cb = { f = f1, s = "hello" }')
+        self.add("local cmt = { __index = function() return 77 end, __len = function() return 42 end }")
+        if mut_op in ("widen_arr", "freeze_arr", "setmt_arr", "shrink_arr"):
+            self.add("local box = { d_arr, arr }")
+        elif mut_op in ("del_hash", "rehash", "throw_flag"):
+            self.add("local box = { d_h, h }")
+        else:
+            self.add("local box = { d_cb, cb }")
+
+        invoke = self.emit_alias_setup(alias_kind, "box", lambda u: self._emit_named_mut(mut_op, u))
+        avoid_len = alias_kind in ("handler", "callee", "upvalue")
+        with self.block("local function step_work(i, j)"):
+            self.add("if h.flag then error('compound_boom') end")
+            self.add("local idx = ((i + j) % 4) + 1")
+            self.add("local av = arr[idx]")
+            self.add('local an = type(av) == "number" and av or (type(av) == "string" and #av or 5)')
+            self.add("local hv = (h.x or 0) + (h.y or 13)")
+            self.add("local fn = cb.f")
+            self.add("local fv = fn(idx)")
+            self.add("local sv = cb.s")
+            self.add("local sn = #sv")
+            if mut_op == "freeze_arr":
+                self.add("arr[1] = 1000 + ((i + j) % 97)")
+            if avoid_len:
+                self.add("if (i + j) % 2 == 0 then return an + hv + fv + sn else return an * 2 + hv + sn end")
+            else:
+                self.add("if (i + j) % 2 == 0 then return an + hv + fv + sn + #arr else return an * 2 + hv + sn end")
+
+        self.add("local acc, err_cnt, step = 0, 0, 0")
+        with self.block(f"for i = 1, {outer_n} do"):
+            if nested_silent:
+                with self.block(f"for j = 1, {inner_n} do"):
+                    self.add("step = step + 1")
+                    if mut_op in ("freeze_arr", "throw_flag"):
+                        self.add("local ok, r = pcall(step_work, i, j)")
+                        self.add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+                    else:
+                        self.add("acc = (acc + step_work(i, j)) % 1000003")
+                    if mutate_in_inner:
+                        invoke("isel[step]")
+            else:
+                if mut_op in ("freeze_arr", "throw_flag"):
+                    self.add("local ok, r = pcall(step_work, i, 1)")
+                    self.add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+                else:
+                    self.add("acc = (acc + step_work(i, 1)) % 1000003")
+            if not mutate_in_inner:
+                invoke("sel[i]")
+        self.add("local oid = tostring({})")
+        self.add("local l1, i1, p1, c1 = obs_tbl(arr)")
+        self.add("local l2, i2, p2, c2 = obs_tbl(h)")
+        self.add("print(acc, err_cnt, oid, l1, i1, p1, c1, l2, i2, p2, c2, tostring({}))")
+
+
 SHAPES = {
     "general": lambda rng: General(rng, "ppcmeeoooLLLL"),
     "frames": lambda rng: General(rng, "peeeoooo"),
@@ -1438,6 +3623,7 @@ SHAPES = {
     "long": Long,
     "strings": Strings,
     "aliases": Aliases,
+    "mutate": Mutate,
 }
 
 

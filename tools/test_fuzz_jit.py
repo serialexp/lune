@@ -210,6 +210,21 @@ class CheckTest(unittest.TestCase):
                 saw_sencode = True
         self.assertTrue(saw_freeze and saw_setmt and saw_tclone and saw_sencode)
 
+    def test_mutate_shape_covers_properties_and_aliases(self):
+        self.assertIn("mutate", fuzz_jit.SHAPES)
+        texts = [fuzz_jit.generate("mutate", seed) for seed in range(160)]
+        self.assertTrue(any("table.freeze(" in t for t in texts))
+        self.assertTrue(any("setmetatable(" in t for t in texts))
+        self.assertTrue(any("string.encode(" in t for t in texts))
+        self.assertTrue(any("coroutine.create(" in t for t in texts))
+        self.assertTrue(any("local function uv_mut" in t for t in texts))
+        self.assertTrue(any("local trig" in t and "setmetatable(" in t for t in texts))
+        self.assertTrue(any("local function mut_callee" in t for t in texts))
+        self.assertTrue(any("local sel1, sel2" in t for t in texts))
+        self.assertTrue(any("local isel = {}" in t for t in texts))
+        self.assertTrue(any("__newindex = function(" in t for t in texts))
+        self.assertTrue(all("tostring({})" in t for t in texts))
+
     def test_keyframe_difference_is_detected_and_safepoint_seq_is_normalized(self):
         # Identical stdout, differing payload bytes in --trace -> flagged as a difference.
         kf_diff = self.binary("kf_diff", """
