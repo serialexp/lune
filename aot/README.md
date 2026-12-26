@@ -47,9 +47,11 @@ transfer to the independently developed JIT.
   reductions and a cyclic overwrite from unchanged source to the measured
   [fractional witness](bounds/ring/README.md), with both arguments dynamic.
 
+- [x] **5b — Ring compilation speed and JIT notes.** [Matched cold runs](ring.md#final-verification-after-review)
+  preserve the 57,248-byte image and separate the uncached recovery cost.
+
 ### Outstanding
 
-- [ ] **5b — Ring compilation speed and JIT notes.** Preserve the frozen image.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 

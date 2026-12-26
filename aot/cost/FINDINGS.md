@@ -319,6 +319,12 @@ exact residue when total weight times M is below 2^64. Signed weights need a
 new proof. Account for the table footprint and fallback range separately;
 this is not a general price for multiplication or a JIT policy.
 
+The [source transfer](../ring.md#final-verification-after-review) shows the
+other side of the trade: 2% behind the matched witness on the two cached
+bands but 2.82× at length 4096. Never extend the cached result to uncached
+lengths. One strict lower reciprocal per modulus can produce all the exact
+upward fractions; check that the discarded error is smaller than 1/M.
+
 ## Updating this record
 
 When a result changes what we know, update the relevant phenomenon here in

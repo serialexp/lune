@@ -1570,3 +1570,9 @@ Zig only. `just aot-ring bench/loop_ring.lua 20000 64 <fresh.bin>` compiles the
 whole checksum; `just aot-profile <fresh-dir> 3 '' ring` collects four cases.
 The matched caller in `just aot-ring-compare <fresh-file> 3` uses a separate
 public input stream and includes length 4096, unlike the blind ranking.
+## Ring cold compilation (2026-12-26)
+
+[Matched cold measurements and recovery](../ring.md#final-verification-after-review).
+`.zig-cache/ring-profile-v3`, compiler `c9b90d1b5dbc` → `866d459eca6e`;
+96 identical images, 13–19% lower paired cold compilation medians. Keep
+`.zig-cache/ring-transfer-v3.txt` separate from the blind caller timings.

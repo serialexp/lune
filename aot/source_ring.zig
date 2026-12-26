@@ -264,11 +264,8 @@ const Proof = struct {
             if (delta.prior_coeff != 1 or delta.prior != sink.slot) return bad;
             delta.prior_coeff = 0;
             if (!delta.only(&.{ .constant, .index, .element, .moment })) return bad;
-            const increment = try delta.scanDelta(max_length, self.period - 1);
-            const prior_steps = Range{ .lo = 0, .hi = max_length - 1 };
-            sink.prior = try sink.initial.range.binary(.add, try increment.binary(.mul, prior_steps));
-            const final_steps = Range{ .lo = 1, .hi = max_length };
-            const result_range = try sink.initial.range.binary(.add, try increment.binary(.mul, final_steps));
+            sink.prior = try sink.initial.range.binary(.add, try delta.scanPrefix(max_length - 1, self.period - 1));
+            const result_range = try sink.initial.range.binary(.add, try delta.scanPrefix(max_length, self.period - 1));
             sink.result = try .integrate(sink.initial, delta, result_range);
         }
         // Recheck every intermediate (including unused locals) for any
@@ -463,7 +460,10 @@ fn binary(op: ast.BinaryOp, lhs: Value, rhs: Value) Error!Value {
 }
 
 pub fn derive(gpa: std.mem.Allocator, source: [:0]const u8) !Fold {
-    var tree = try eval.parse(gpa, source);
+    // Parser, bytecode validation and symbolic proof have one lifetime.
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var tree = try eval.parse(scratch.allocator(), source);
     defer tree.deinit();
     var proof = Proof{};
     return proof.chunk(tree.root);
@@ -569,4 +569,11 @@ test "ring proof retains the zero-trip seed and accepts zero coefficients" {
     const prefix = prelude ++ "local c = 29 for r=1,n do ";
     try testing.expectEqual(expected, try derive(testing.allocator, prefix ++ "c=(0*c)%9" ++ end_round));
     try testing.expectEqual(expected, try derive(testing.allocator, prefix ++ "c=0%9" ++ end_round));
+}
+test "weighted scan bounds sum the indices instead of repeating the maximum" {
+    const prefix = "local n=tonumber(arg[1]) local t=tonumber(arg[2]) local a={} for i=1,t do a[i]=i%13 end " ++ begin_round ++ "local s=0 for j=1,t do s=s+a[j]*j*";
+    const suffix = " end c=(31*c+s)%1000000007 a[r%t+1]=r%13 end print(c)";
+    const spec = try derive(testing.allocator, prefix ++ "70000000" ++ suffix);
+    try testing.expectEqual(@as(u32, 70000000), spec.slope);
+    try testing.expectError(error.UnsafeIntermediate, derive(testing.allocator, prefix ++ "90000000" ++ suffix));
 }

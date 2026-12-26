@@ -132,16 +132,18 @@ pub const Number = struct {
         return result;
     }
 
-    pub fn scanDelta(self: Number, length_max: i64, element_max: i64) Error!Range {
-        // Independently bound the per-iteration increment. This pass must not
-        // recover a delta by subtracting unrelated endpoint bounds of the prior.
-        var range = Range{ .lo = self.get(.constant), .hi = self.get(.constant) };
-        for ([_]Axis{ .index, .element, .moment }) |axis| {
+    pub fn scanPrefix(self: Number, length_max: i64, element_max: i64) Error!Range {
+        // Bound every prefix, including the empty one. The index visits
+        // each position once, so its total is triangular, not length².
+        const triangle = @divExact(length_max * (length_max + 1), 2);
+        var range = Range{ .lo = 0, .hi = 0 };
+        for ([_]Axis{ .constant, .index, .element, .moment }) |axis| {
             const k = self.get(axis);
             const max: i64 = switch (axis) {
-                .index => length_max,
-                .element => element_max,
-                .moment => length_max * element_max,
+                .constant => length_max,
+                .index => triangle,
+                .element => length_max * element_max,
+                .moment => triangle * element_max,
                 else => unreachable,
             };
             range = try range.binary(.add, try (Range{ .lo = k, .hi = k }).binary(.mul, .{ .lo = 0, .hi = max }));

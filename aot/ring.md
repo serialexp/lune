@@ -30,8 +30,8 @@ residue field. Pick a zero-mean slope so the offset recurrence closes. At a
 block boundary the weight changes by L*t. Solve the resulting cyclic affine
 recurrence, match the transient at t and subtract the ordinary endpoint.
 Dividing by B−1 yields the [five terms](blind/ring/round-1.md); the slope
-column includes L. Fermat powers are only candidates: verify each inverse by
-multiplication. Reject a singular precomputed cycle. If an uncached cycle
+column includes L. Extended Euclid admits units even over composite moduli.
+Reject a singular precomputed cycle. If an uncached cycle
 cannot be solved, the exact O(n+t) recovery uses the previous-write rule.
 
 There are at most 15 phases. For each, bound the monotone reciprocal drift
@@ -41,6 +41,7 @@ uncached bound `(2*(M−1)+4095+2)*M` fits below 2^64. No heap allocation per
 coefficient, no source-dependent unbounded search. Preparation uses 88 rows,
 1024 low powers and 977 high powers regardless of n or t. Execution never
 calls the interpreter. The domain is checked outside the native body.
+
 ## Initial transfer and gate 6 plan
 
 The 10fs table bytes (56,968 bytes of rows and powers) independently matched
@@ -63,3 +64,80 @@ coefficient construction (88 cyclic solves, 4,664 row fractions plus 977 high
 powers). Reject a change if it alters the image, weakens validation, moves
 work to execution, or fails to improve paired costs. Measure the separate
 large-length recovery cost too. No warm cache.
+## Time to the same code
+
+`just aot-profile <fresh-dir> 3 .zig-cache/ring-profile-v1/baseline ring`,
+12 alternating fresh-process pairs per row. Baseline `d2bd05d4` and candidate
+`28a9068256b6` (binary SHA prefix); raw `.zig-cache/ring-profile-v2`.
+Times in µs, medians [min,max]. The two arguments are supplied only **after**
+compilation; none of these is a different specialized program.
+
+| n,t | before | after | paired after/before |
+| --- | --- | --- | --- |
+| 20000,64 | 217 [205,274] | 181 [166,246] | .856 |
+| 80000,16 | 224 [192,296] | 183 [164,213] | .848 |
+| 1000000,4096 | 216 [186,426] | 179 [158,240] | .808 |
+| 0,1 | 193 [180,214] | 168 [160,237] | .883 |
+
+All 96 complete images and results matched. Shared parse lifetime reduced
+tracked allocator transactions from 61 to 7 at a peak cost of 57,248 → 65,534
+bytes, excluding stack and executable mappings. The parser and bytecode
+validation still run. Derivation is still largest at 99–108 µs. Coefficient
+preparation fell from 74–82 to 55–58 µs. Instead of dividing a wide numerator
+for every coefficient, divide once for `R=floor((2^128−1)/M)`. Its high limb
+underestimates the product quotient by at most one, corrected by subtraction.
+For x>0, `floor(x*R/2^64)+1` is exactly the required ceiling: strict downward
+error ≤ x/2^64 < 1/M. Handle zero separately. Tests compare to full division,
+including even moduli. No cache or new execution obligation.
+
+The matched v2 execution block (`.zig-cache/ring-transfer-v2.txt`) measured
+2.152 → 2.230 and 1.977 → 2.055 ns/call (witness → source). The PIC image
+remains about 4% behind here. For length 4096, 314 → 1371 ns: the general
+fallback still reconstructs dynamic-field invariants and a full row, unlike
+the witness with fixed arithmetic constants. This is not parity across all
+lengths. The initial cold zero-trip run was 341 ns versus 431 ns in the new
+block; paired ratios .77–2.52, no timing claim for a single short call.
+
+## Final verification after review
+
+Two conservative rejections were corrected. Prefix bounds now sum the index
+triangle instead of charging the maximum index on every visit (70M slope
+accepted, 90M rejected). Extended Euclid replaces a prime-only inverse
+candidate; a composite `10007*10009` with invertible cycles now works.
+These expand legal variants, not the input contract of the benchmark.
+
+Final candidate `866d459eca6e` vs the original saved compiler, same protocol,
+`.zig-cache/ring-profile-v3`, not pooled with v2. All 96 images and results
+matched again. Allocations and peak as in v2. Derivation 88–94 µs; preparation
+45–46 µs vs 69 µs before. The allocator change lowers transaction count, not
+a demonstrated isolated improvement in derivation time.
+
+| n,t | before µs [range] | after µs [range] | paired ratio |
+| --- | --- | --- | --- |
+| 20000,64 | 175 [150,201] | 154 [126,177] | .869 |
+| 80000,16 | 180 [163,224] | 149 [134,252] | .810 |
+| 1000000,4096 | 182 [172,211] | 153 [133,173] | .824 |
+| 0,1 | 185 [173,235] | 155 [145,178] | .839 |
+
+`.zig-cache/ring-transfer-v3.txt`: witness → AOT, ns/call, 2.113 → 2.152
+and 1.956 → 1.994. At length 4096, 302.7 → 853.2 (2.82×). The recovery
+address is not in the frozen image; these timings include the revised helper.
+Further recovery work needs a separate execution experiment to price keeping
+basis data in the image versus rebuilding it. It is not a compile-speed win.
+
+## Tighter budgets and potential JIT use
+
+The initial 200 µs median target is met, not a worst-case guarantee. A 100 µs cap
+cannot count on even source derivation, and the table build alone takes most of a 50 µs budget. The executable occupies 57,248 bytes for a checksum that takes only a
+few ns on repeated short-length calls. Against the linear control a roughly
+155 µs build needs about four 20k-round calls or one 80k-round call to pay for
+itself, ignoring the control's own preparation. This does not price a JIT.
+
+A future trace could maintain only the weighted sum if it proves aliasing,
+exact numeric semantics and the absence of effectful reads. The full transform
+also requires the initialization, phase, trip and carry proofs and either a
+private table or reconstruction on exit. Guard inputs, bindings and array
+identity before effects; after an observable write resume at the right round,
+not from entry. Optional grammar search can be skipped; correctness checks
+cannot. Observation cannot establish purity. Unknowns include table retention,
+side exits, recovery cost and reuse across lengths. No JIT pass or simulation.

@@ -23,6 +23,15 @@ const Series = [15]u32;
 const Affine = struct { u: Series, v: Series };
 const Field = struct {
     m: u32,
+    reciprocal: u64,
+    tail: u64,
+
+    fn init(m: u32) Field {
+        // Strict lower approximation to 1/m. Its 64-bit prefix suffices
+        // for products; keep the next limb for exact coefficient rounding.
+        const r = ~@as(u128, 0) / m;
+        return .{ .m = m, .reciprocal = @intCast(r >> 64), .tail = @truncate(r) };
+    }
 
     fn add(f: Field, x: u32, y: u32) u32 {
         const s = x + y;
@@ -32,7 +41,10 @@ const Field = struct {
         return if (x >= y) x - y else x + f.m - y;
     }
     fn mul(f: Field, x: u32, y: u32) u32 {
-        return @intCast(@as(u64, x) * y % f.m);
+        const product = @as(u64, x) * y;
+        const q: u64 = @intCast((@as(u128, product) * f.reciprocal) >> 64);
+        const r = product - q * f.m;
+        return @intCast(if (r >= f.m) r - f.m else r);
     }
     fn pow(f: Field, base: u32, exponent: u32) u32 {
         var x = base;
@@ -45,13 +57,30 @@ const Field = struct {
         return a;
     }
     fn inverse(f: Field, x: u32) !u32 {
-        // Verify the candidate; no assumption that a source modulus is prime.
-        const candidate = f.pow(x, f.m - 2);
-        if (f.mul(candidate, x) != 1) return error.SingularCycle;
-        return candidate;
+        // Extended Euclid works for every unit, not just prime moduli.
+        // Signed coefficients alternate and grow at most to m/gcd(x,m).
+        var a = f.m;
+        var b = x;
+        var prev: i64 = 0;
+        var curr: i64 = 1;
+        while (b != 0) {
+            const q = a / b;
+            const remainder = a % b;
+            const next = prev - q * curr;
+            a = b;
+            b = remainder;
+            prev = curr;
+            curr = next;
+        }
+        if (a != 1) return error.SingularCycle;
+        return @intCast(if (prev < 0) prev + f.m else prev);
     }
     fn fraction(f: Field, x: u32) u64 {
-        return @intCast(((@as(u128, x) << 64) + f.m - 1) / f.m);
+        // For x>0 the approximation is strictly below x*2^64/m by
+        // at most x/2^64 < 1/m. Thus floor + 1 is the exact ceiling,
+        // including integral quotients (even m).
+        const hi: u64 = @intCast((@as(u128, x) * f.tail) >> 64);
+        return x * f.reciprocal + hi + @as(u64, @intFromBool(x != 0));
     }
 };
 
@@ -97,7 +126,7 @@ const Basis = struct {
     }
 
     fn init(s: Fold) !Basis {
-        const f = Field{ .m = s.modulus };
+        const f = Field.init(s.modulus);
         var b = Basis{ .spec = s, .field = f, .ordinary = undefined, .geometric = undefined, .mean = f.mul(s.period - 1, try f.inverse(2)), .inv_base = try f.inverse(s.base), .unscale = try f.inverse(s.base - 1) };
         b.ordinary = try b.potential(1, b.mean);
         b.geometric = try b.potential(s.base, 0);
@@ -213,7 +242,7 @@ pub fn fallback(fold: *const Fold, n: u32, t: u32) callconv(.c) u32 {
 }
 
 fn evaluate(s: Fold, scale: u32, row: *const [64]u64, n: u32, t: u32) u32 {
-    const f = Field{ .m = s.modulus };
+    const f = Field.init(s.modulus);
     const j = n % t;
     const p = (n *% scale) >> 28;
     const q = ((n / t) *% scale) >> 28;
@@ -246,4 +275,33 @@ test "private overwrite: fail closed on invalid phase, range and inverse" {
     s = example;
     s.modulus = 1 << 25;
     try std.testing.expectError(error.SingularCycle, prepare(s));
+}
+test "reciprocal products and upward fractions match full-width division" {
+    for ([_]u32{ 1 << 24, (1 << 24) + 1, 998244353, 1_000_000_007, 0x7ffffffe, 0x7fffffff }) |m| {
+        const f = Field.init(m);
+        var state: u32 = 1;
+        for (0..4096) |i| {
+            state = state *% 1664525 +% 1013904223;
+            const x: u32 = switch (i) {
+                0 => 0,
+                1 => 1,
+                2 => m - 1,
+                3 => m / 2,
+                else => state % m,
+            };
+            const y = m - 1 - x;
+            try std.testing.expectEqual((@as(u64, x) * y) % m, f.mul(x, y));
+            try std.testing.expectEqual((@as(u64, x) * x) % m, f.mul(x, x));
+            try std.testing.expectEqual(((@as(u128, x) << 64) + m - 1) / m, f.fraction(x));
+        }
+    }
+}
+test "invertible block recurrences over a composite modulus" {
+    var s = example;
+    s.modulus = 100160063;
+    const plan = try prepare(s);
+    for (1..89) |i| {
+        const t: u32 = @intCast(i);
+        try std.testing.expectEqual(literal(s, 1201, t), evaluate(s, plan.bucket_mul, &plan.rows[i - 1], 1201, t));
+    }
 }
