@@ -8,7 +8,7 @@ whole count after argument parsing and clamping, before formatting. Integer
 limits 2 through the default 4,000,000 include the board's 1,000,000. This
 is a trial domain, not a claim about all inputs accepted by the script.
 Anything outside it would require fallback before effects. A caller retaining
-the table would be a different contract. No provider requests yet.
+the table would be a different contract. [Round one](round-1.md) is sealed.
 
 ## Why this reference works
 
