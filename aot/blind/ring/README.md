@@ -64,3 +64,5 @@ using 65,336 bytes of read-only data and at most four recurrence steps. The
 first Zig compile exceeded the sandbox memory limit; materializing the derived
 coefficients as literals fit the **unchanged** limit. This trades setup and
 storage for execution. No compiler-speed, general optimality or JIT claim.
+
+[Independent attempts and matched comparison](round-1.md).
