@@ -1,12 +1,93 @@
--- The executable and all coefficients are independent of both arguments.
-local image = "8eac0a556219dcb8901653ebacd6070f5fcd999c017b391ecbf9f29d7cfa3b31"
+-- One public cold-compile fixture per ring-v2 region, not the timing batches.
+-- These answers come from aot/blind/ring/common.zig's independent oracle.
+-- The source test also checks the small cases against the unchanged tier-0 script.
+-- Executable SHA-256 shared by all inputs; repin when the target image changes.
+local image = "5452c0fabf7e0c48f8e008e2ffcbb3cc330a1041cec36aaab81ed9fea612934a"
+local cases = {
+    { region = "t=1", n = "1000000", t = "1", bits = "305891777" },
+    {
+        region = "t=456",
+        n = "25",
+        t = "456",
+        bits = "937647585",
+        tier0 = true,
+    },
+    {
+        region = "t=911",
+        n = "25",
+        t = "911",
+        bits = "158992667",
+        tier0 = true,
+    },
+    {
+        region = "t=1366",
+        n = "1366",
+        t = "1366",
+        bits = "169286016",
+        tier0 = true,
+    },
+    {
+        region = "t=1821",
+        n = "35",
+        t = "1821",
+        bits = "628929963",
+        tier0 = true,
+    },
+    { region = "t=2276", n = "554223", t = "2276", bits = "665612340" },
+    {
+        region = "t=2731",
+        n = "360",
+        t = "2731",
+        bits = "887492178",
+        tier0 = true,
+    },
+    { region = "t=3186", n = "235067", t = "3186", bits = "550502499" },
+    {
+        region = "t=3641",
+        n = "32",
+        t = "3641",
+        bits = "744471889",
+        tier0 = true,
+    },
+    { region = "t=4096", n = "1000000", t = "4096", bits = "783696491" },
+    { region = "mixed", n = "543210", t = "1973", bits = "841427676" },
+    {
+        region = "n<t",
+        n = "257",
+        t = "3079",
+        bits = "31491275",
+        tier0 = true,
+    },
+    {
+        region = "n~t",
+        n = "257",
+        t = "257",
+        bits = "887883215",
+        tier0 = true,
+    },
+    {
+        region = "n=0",
+        n = "0",
+        t = "4096",
+        bits = "0",
+        tier0 = true,
+    },
+    { region = "n=111111", n = "111111", t = "16", bits = "271504426" },
+    { region = "n=222222", n = "222222", t = "91", bits = "739081647" },
+    { region = "n=333333", n = "333333", t = "1023", bits = "496080852" },
+    { region = "n=444444", n = "444444", t = "2048", bits = "689212566" },
+    { region = "n=555555", n = "555555", t = "13", bits = "67065093" },
+    { region = "n=666666", n = "666666", t = "321", bits = "86542868" },
+    { region = "n=777777", n = "777777", t = "8", bits = "179011466" },
+    { region = "n=888888", n = "888888", t = "9", bits = "48929340" },
+    { region = "n=1000000", n = "1000000", t = "4095", bits = "728170982" },
+}
+for _, case in ipairs(cases) do
+    case.image = image
+end
 return {
     source = "bench/loop_ring.lua",
     digest = "5b45b9ce11f0700795176aa5e707d279c00f5906211e5f6096e08e1002a7a13b",
-    cases = {
-        { n = "20000", t = "64", bits = "865981136", image = image },
-        { n = "80000", t = "16", bits = "905003143", image = image },
-        { n = "1000000", t = "4096", bits = "783696491", image = image },
-        { n = "0", t = "1", bits = "0", image = image },
-    },
+    image = image,
+    cases = cases,
 }

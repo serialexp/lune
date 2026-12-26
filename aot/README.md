@@ -52,7 +52,7 @@ transfer to the independently developed JIT.
 
 ### Outstanding
 
-- [ ] **Ring full-domain trial.** Steps 5/5b above describe the historical v1 image only. Transfer the [full-range hybrid](bounds/ring/full.md) and repeat compilation measurements under [v2](blind/ring-v2/README.md).
+- [ ] **Ring full-domain trial.** Steps 5/5b above describe the historical v1 image only. [V2 source transfer](ring-v2.md) measured; optimize cold compilation of that image.
 
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.

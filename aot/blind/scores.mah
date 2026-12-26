@@ -49,7 +49,7 @@ function M.reduce(spec, scores)
     return scores
 end
 
-local function sibling(cpu)
+function M.sibling(cpu)
     local topology = assert(
         io.open("/sys/devices/system/cpu/cpu" .. cpu .. "/topology/thread_siblings_list", "r")
     )
@@ -92,7 +92,7 @@ end
 
 function M.compare(spec, runner, old, new, cpu, seed, count)
     assert(math.type(count) == "integer" and count >= 1 and count <= 50, "expected 1..50 pairs")
-    local ticks = sibling(cpu)
+    local ticks = M.sibling(cpu)
     return runner.compiled(spec, old, function(a, ma)
         return runner.compiled(spec, new, function(b, mb)
             assert(

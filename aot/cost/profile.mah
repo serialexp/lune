@@ -9,6 +9,7 @@ local spec = require("aot.cost." .. workload)
 local ring = workload == "ring"
 if ring then
     assert(mode == "filtered", "grid strategy not valid for ring")
+    S.requireRingImage(spec.image)
     mode = "ring"
 end
 local fields = S.fieldsFor(spec.cases[1])
@@ -42,13 +43,21 @@ for _, label in ipairs(labels) do
     note(label .. " compiler=" .. hashes[label])
 end
 local raw = {
-    "n pair arm protocol bits "
+    (ring and "region n t" or "n")
+        .. " pair arm protocol bits "
         .. table.concat(fields, " ")
         .. (ring and "" or " " .. table.concat(S.work, " ")),
 }
 
 local function sample(case, i, label)
-    local image = root .. "/" .. case.n .. "-" .. i .. label .. ".bin"
+    local image = root
+        .. "/"
+        .. case.n
+        .. (ring and "-" .. case.t or "")
+        .. "-"
+        .. i
+        .. label
+        .. ".bin"
     local cmd = {
         "taskset",
         "-c",
@@ -79,12 +88,23 @@ local function sample(case, i, label)
         cmd[#cmd + 1] = mode
     end
     local line = F.cmd(cmd)
-    local row = S.parse(line, case, hash(image))
+    local bytes
+    if ring then
+        bytes = tonumber(F.cmd({
+                "stat",
+                "-c",
+                "%s",
+                "--",
+                image,
+            }))
+    end
+    local row = S.parse(line, case, hash(image), bytes)
     if not ring and not row.scalar then
         assert(label == "A" and baseline ~= "", "missing counters")
         line = line .. " - - - - -"
     end
-    raw[#raw + 1] = case.n .. " " .. i .. " " .. label .. " " .. line:gsub("\nwork ", " ")
+    local input = ring and case.region .. " " .. case.n .. " " .. case.t or case.n
+    raw[#raw + 1] = input .. " " .. i .. " " .. label .. " " .. line:gsub("\nwork ", " ")
     return row
 end
 
@@ -100,7 +120,8 @@ for _, case in ipairs(spec.cases) do
         end
     end
     note(
-        "n="
+        (ring and "region=" .. case.region .. " " or "")
+            .. "n="
             .. case.n
             .. (ring and " t=" .. case.t or "")
             .. " image="

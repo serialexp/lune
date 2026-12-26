@@ -15,7 +15,17 @@ function M.fieldsFor(case)
     return fields
 end
 
-function M.parse(line, case, digest)
+function M.requireRingImage(image)
+    assert(
+        type(image) == "string" and #image == 64 and image:match("^[0-9a-f]+$"),
+        "ring2 native image hash not pinned"
+    )
+end
+
+function M.parse(line, case, digest, imageBytes)
+    if case.t then
+        M.requireRingImage(case.image)
+    end
     assert(digest == case.image, "native image changed")
     local words = {}
     for word in line:gmatch("%S+") do
@@ -25,7 +35,7 @@ function M.parse(line, case, digest)
     local base = #fields + 2
     local measured = #words == base + 1 + #M.work and words[base + 1] == "work"
     if case.t then
-        assert(#words == base and words[1] == "ring1", "invalid ring sample")
+        assert(#words == base and words[1] == "ring2", "invalid ring sample")
     else
         assert((#words == base or measured) and words[1] == "grid1", "invalid sample")
     end
@@ -38,7 +48,8 @@ function M.parse(line, case, digest)
     end
     assert(row.compile == row.derive + row.prove + row.emit + row.map, "stage mismatch")
     if case.t then
-        assert(row.rows == 88, "changed coefficient domain")
+        assert(row.rows == 4096, "changed coefficient domain")
+        assert(row.bytes > 0 and row.bytes == imageBytes, "incorrect native image size")
     end
     if measured then
         for i, key in ipairs(M.work) do

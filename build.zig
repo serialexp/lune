@@ -6,6 +6,27 @@ const builtin = @import("builtin");
 // and must catch drift loudly rather than discover it as a mystery miscompile.
 const pinned_zig_version = "0.17.0";
 
+// One input-independent stencil. The runtime compiler fills every source-
+// dependent byte; no invocation of LLVM or the linker on a Mahina compile.
+fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
+    const obj = b.addObject(.{ .name = "cyclic", .use_llvm = true, .root_module = b.createModule(.{
+        .root_source_file = b.path("aot/ring_template.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } }),
+        .optimize = .fast,
+        .pic = true,
+        .strip = true,
+        .stack_protector = false,
+    }) });
+    const link = b.addSystemCommand(&.{ "ld", "--no-undefined", "-T" });
+    link.addFileArg(b.path("aot/ring_template.ld"));
+    link.addFileArg(obj.getEmittedBin());
+    link.addArg("-o");
+    const elf = link.addOutputFileArg("cyclic.elf");
+    const copy = b.addSystemCommand(&.{ "objcopy", "-O", "binary", "-j", ".text" });
+    copy.addFileArg(elf);
+    module.addAnonymousImport("ring-template", .{ .root_source_file = copy.addOutputFileArg("cyclic.bin") });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -211,6 +232,7 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });
+            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) addRingTemplate(b, bridge.root_module);
             tools.dependOn(&b.addInstallFile(bridge.getEmittedBin(), tool[0]).step);
         }
         // Only trusted helpers enter the build graph. Entrants are compiled
@@ -293,12 +315,23 @@ pub fn build(b: *std.Build) void {
         full_step.dependOn(&b.addInstallArtifact(generator, .{}).step);
         full_step.dependOn(&b.addRunArtifact(full_tests).step);
 
-        // Independent, trusted witness only. Never linked into the compiler.
-        const witness_file = b.addWriteFiles().add("witness.zig", @embedFile("aot/bounds/ring/coeff.zig") ++
-            "\nconst shift = 10;\nconst fractional = true;\nconst paired = false;\n" ++ @embedFile("aot/bounds/ring/evaluate.zig") ++
-            "\nexport fn matchedRing(n:u32,t:u32,_:*const anyopaque) u32 { return @call(.always_inline, ring, .{n,t}); }\n");
-        const witness = b.addObject(.{ .name = "ring-witness", .root_module = b.createModule(.{
-            .root_source_file = witness_file,
+        // Build the independent full hybrid exactly as in bounds/ring/full.mah.
+        // It is linked into the trusted comparison executable only.
+        const generated_rows = b.addRunArtifact(generator).captureStdErr(.{});
+        const witness_exports = b.addWriteFiles().add("exports.zig",
+            \\export fn ring(n: u32, t: u32) u32 { return evaluate(true, true, n, t); }
+            \\export fn matchedRow(t: u32, out: *[3]u32) void {
+            \\    const row = rows[t - 1];
+            \\    out.* = .{ row.a, row.anchors[0], row.anchors[1] };
+            \\}
+        );
+        const concat = b.addSystemCommand(&.{"cat"});
+        concat.addFileArg(b.path("aot/bounds/ring/coeff.zig"));
+        concat.addFileArg(b.path("aot/bounds/ring/full.zig"));
+        concat.addFileArg(generated_rows);
+        concat.addFileArg(witness_exports);
+        const witness = b.addObject(.{ .name = "ring-witness", .use_llvm = true, .root_module = b.createModule(.{
+            .root_source_file = concat.captureStdOut(.{ .basename = "witness.zig" }),
             .target = target,
             .optimize = .fast,
             .stack_protector = false,
@@ -310,15 +343,23 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
         });
+        addRingTemplate(b, matched);
+        matched.addImport("ring_common", b.createModule(.{
+            .root_source_file = b.path("aot/blind/ring/common.zig"),
+        }));
         matched.addObject(witness);
-        const comparison = b.addExecutable(.{ .name = "ring-compare", .root_module = matched });
-        b.step("ring-compare", "Compare independent calls to the reference and source image").dependOn(&b.addInstallArtifact(comparison, .{}).step);
+        const comparison = b.addExecutable(.{ .name = "ring-compare", .root_module = matched, .use_llvm = true });
+        b.step("ring-compare", "Build the 23-region full hybrid/source comparison").dependOn(&b.addInstallArtifact(comparison, .{}).step);
+        const check_comparison = b.addRunArtifact(comparison);
+        check_comparison.addArgs(&.{ "--check", "42" }); // public correctness seed, never timed
+        b.step("ring-compare-check", "Check full hybrid/source parity without timing").dependOn(&check_comparison.step);
 
         const reference = b.createModule(.{
             .root_source_file = b.path("aot.zig"),
             .target = target,
             .link_libc = true,
         });
+        addRingTemplate(b, reference);
         runner.addImports(reference);
         // The evaluator imports the real parser and bytecode compiler. Their
         // transitive VM tests belong to the sharded test step, not this one.

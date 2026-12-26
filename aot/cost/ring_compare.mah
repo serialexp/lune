@@ -1,36 +1,101 @@
 local F = require("aot.blind.files")
 local S = require("aot.cost.compile_samples")
-assert(#arg == 2 and arg[2]:match("^%d+$"))
-local data = F.cmd({
-    "taskset",
-    "-c",
-    arg[2],
-    "zig-out/bin/ring-compare",
-    stderr = "merge",
-})
-F.publish(arg[1], data .. "\n")
-local rows = {}
-for line in data:gmatch("[^\n]+") do
-    local t, count, pair, a, b = line:match("^(%d+) (%d+) (%d+) (%d+) (%d+)$")
-    assert(t and tonumber(a) > 0 and tonumber(b) > 0)
-    rows[t] = rows[t] or {}
-    local i = tonumber(pair) + 1
-    rows[t][i] = rows[t][i] or {}
-    table.insert(rows[t][i], {
-        witness = tonumber(a) / tonumber(count),
-        source = tonumber(b) / tonumber(count),
-    })
+local scores = require("aot.blind.scores")
+local W = require("aot.blind.workloads").get("ring-v2")
+local pairs, samples = 16, 13
+local count = W.sizes[1]
+
+local function summarize(data)
+    local rows = {}
+    local line_index = 0
+    for line in data:gmatch("[^\n]+") do
+        local mode, size, pair, a, b = line:match("^(%d+) (%d+) (%d+) (%d+) (%d+)$")
+        mode, size, pair, a, b = tonumber(mode),
+            tonumber(size),
+            tonumber(pair),
+            tonumber(a),
+            tonumber(b)
+        assert(
+            mode == line_index // (pairs * samples) and W.modes[mode + 1],
+            "invalid region order"
+        )
+        assert(
+            size == count and pair == line_index // samples % pairs,
+            "invalid pair or batch size"
+        )
+        assert(a and a > 0 and b and b > 0, "invalid timing sample")
+        rows[mode + 1] = rows[mode + 1] or {}
+        local group = rows[mode + 1]
+        group[pair + 1] = group[pair + 1] or {}
+        table.insert(group[pair + 1], { witness = a / count, source = b / count })
+        line_index = line_index + 1
+    end
+    assert(line_index == #W.modes * pairs * samples, "missing timing samples")
+    return rows
 end
-for _, t in ipairs({ "64", "16", "4096" }) do
+
+local data, output
+if #arg == 2 and arg[1] == "--summarize" then
+    data = F.read(arg[2])
+else
+    assert(
+        #arg == 3 and arg[2]:match("^%d+$") and arg[3]:match("^%d+$"),
+        "expected output seed cpu"
+    )
+    output = arg[1]
+    local ticks = scores.sibling(tonumber(arg[3]))
+    local busy_before, total_before = ticks()
+    local child = proc.run({
+        "taskset",
+        "-c",
+        arg[3],
+        "zig-out/bin/ring-compare",
+        "--measure",
+        arg[2],
+        check = false,
+        timeout = 30,
+        max_bytes = 524288,
+    })
+    local busy_after, total_after = ticks()
+    assert(
+        child.ok and not child.truncated,
+        "ring comparison failed: " .. string.decode(child.stderr)
+    )
+    data = string.format(
+        "# cpu=%d sibling_busy_ticks=%d sibling_total_ticks=%d\n",
+        tonumber(arg[3]),
+        busy_after - busy_before,
+        total_after - total_before
+    )
+        .. string.decode(child.stdout)
+end
+local header, body = data:match("^(#[^\n]+)\n(.*)$")
+local rows = summarize(body or data)
+if header then
+    local cpu, busy, total = header:match(
+        "^# cpu=(%d+) sibling_busy_ticks=(%d+) sibling_total_ticks=(%d+)$"
+    )
+    busy, total = tonumber(busy), tonumber(total)
+    assert(cpu and busy and total and busy <= total, "invalid sibling activity metadata")
+    print(
+        "logical CPU",
+        cpu,
+        "whole-process sibling busy fraction",
+        total > 0 and busy / total or "n/a"
+    )
+end
+if output then
+    F.publish(output, data)
+end
+print("region arm median min max (ns/call for both arms; source/witness ratio)")
+for i, name in ipairs(W.modes) do
     local medians = {}
-    assert(#rows[t] == 16)
-    for i, samples in ipairs(rows[t]) do
-        assert(#samples == 13)
-        local a = S.stats(samples, "witness")
-        local b = S.stats(samples, "source")
-        medians[i] = { witness = a, source = b, ratio = b / a }
+    for j, observations in ipairs(rows[i]) do
+        local a = S.stats(observations, "witness")
+        local b = S.stats(observations, "source")
+        medians[j] = { witness = a, source = b, ratio = b / a }
     end
     for _, key in ipairs({ "witness", "source", "ratio" }) do
-        print(t, key, S.stats(medians, key))
+        print(name, key, S.stats(medians, key))
     end
 end

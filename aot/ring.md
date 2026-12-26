@@ -3,8 +3,8 @@
 [Source](../bench/loop_ring.lua) · [frozen contract](blind/ring/TASK.md) ·
 [measured independent witness](bounds/ring/README.md) · [operator algebra](blind/ring/reference/README.md)
 
-This is the historical v1 transfer, not a full-domain optimum. [V2](blind/ring-v2/README.md)
-reopens selection before another transfer and compile-speed pass.
+This is the historical v1 transfer, not a full-domain optimum. [V2](ring-v2.md)
+replaces the uncached recovery path with full-domain phase reconstruction.
 
 ## From the witness to obligations
 

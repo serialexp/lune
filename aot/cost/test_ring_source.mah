@@ -3,68 +3,183 @@ return function(root, compiler, run, text, digest, read, replace)
     local spec = require("aot.cost.ring")
     local samples = require("aot.cost.compile_samples")
     assert(digest(spec.source) == spec.digest)
+    local cli = "./zig-out/bin/mahina"
+
+    local function parserChecks()
+        local pin = string.rep("a", 64)
+        local fixture = { t = "1", bits = "5", image = pin }
+        local line = "ring2 5 4096 65537 7 65537 10 1 2 3 4 0"
+        assert(samples.parse(line, fixture, pin, 65537).rows == 4096)
+        assert(
+            samples.parse(replace(line, "4096 65537", "4096 70000"), fixture, pin, 70000).bytes == 70000
+        )
+        assert(not pcall(samples.parse, line, fixture, string.rep("b", 64), 65537))
+        assert(not pcall(samples.parse, line, fixture, pin, 65538))
+        assert(not pcall(samples.parse, line, fixture, pin))
+        for _, change in ipairs({
+            { "ring2", "ring1" },
+            { "ring2", "grid1" },
+            { " 4096 ", " 88 " },
+            { " 4096 ", " 4095 " },
+            { "4096 65537", "4096 0" },
+            { "ring2 5", "ring2 6" },
+            { " 10 1 2", " 11 1 2" },
+            { " 10 1 2", " -1 1 2" },
+        }) do
+            assert(
+                not pcall(samples.parse, replace(line, change[1], change[2]), fixture, pin, 65537)
+            )
+        end
+        assert(not pcall(samples.parse, line .. "\nwork 0 0 0 0 0", fixture, pin, 65537))
+        fixture.image = "TBD"
+        assert(not pcall(samples.parse, line, fixture, "TBD", 65537))
+        assert(not pcall(samples.requireRingImage, string.rep("g", 64)))
+    end
+    parserChecks()
+
+    local seen = {}
+    assert(#spec.cases == 23)
     for _, case in ipairs(spec.cases) do
-        local image = root .. "/ring-" .. case.n .. ".bin"
-        local cmd = {
+        assert(not seen[case.region], "duplicate ring region")
+        seen[case.region] = case
+        if case.tier0 then
+            assert(case.bits == text({ cli, spec.source, case.n, case.t }), case.region)
+        end
+    end
+    for i = 0, 9 do
+        local n = tostring(1000000 * i // 9)
+        local t = tostring(1 + 455 * i)
+        assert(seen["n=" .. n].n == n and seen["t=" .. t].t == t)
+    end
+    assert(tonumber(seen["n<t"].n) < tonumber(seen["n<t"].t))
+    assert(math.abs(tonumber(seen["n~t"].n) - tonumber(seen["n~t"].t)) <= 1)
+    assert(seen.mixed and seen["n=0"].t == "4096")
+
+    samples.requireRingImage(spec.image)
+    local function compile(source, n, t, image)
+        return {
             compiler,
             "ring-sample",
-            spec.source,
-            case.n,
-            case.t,
+            source,
+            n,
+            t,
             image,
         }
-        local line = text(cmd)
-        local row = samples.parse(line, case, digest(image))
-        assert(row.allocs > 0 and row.peak > 0 and row.bytes > 56968)
-        assert(not pcall(samples.parse, line, case, "wrong"))
-        assert(not pcall(samples.parse, replace(line, " 88 ", " 87 "), case, case.image))
-        assert(not pcall(samples.parse, replace(line, "ring1", "grid1"), case, case.image))
-        run(cmd, true)
     end
+    local function observe(cmd)
+        local line = text(cmd)
+        local image = cmd[6]
+        local size = tonumber(text({
+                "stat",
+                "-c",
+                "%s",
+                "--",
+                image,
+            }))
+        return line, digest(image), size
+    end
+    local function check(case, line, hash, size)
+        local row = samples.parse(line, case, hash, size)
+        assert(row.allocs > 0 and row.peak > 0)
+    end
+    for _, case in ipairs(spec.cases) do
+        local image = root .. "/ring-" .. case.n .. "-" .. case.t .. ".bin"
+        check(case, observe(compile(spec.source, case.n, case.t, image)))
+    end
+    local control = root .. "/ring-1000000-1.bin"
+    run(compile(spec.source, "1", "2", control), true)
+    assert(digest(control) == spec.image, "overwrote existing image")
+
     local out = root .. "/reject-ring.bin"
+    local function reject(cmd)
+        run(cmd, true)
+        run({ "test", "-e", out }, true)
+    end
     for _, pair in ipairs({
         { "1000001", "1" },
         { "0", "0" },
         { "1", "4097" },
+        { "-1", "1" },
+        { "1", "-1" },
+        { "4294967296", "1" },
+        { "1", "4294967296" },
+        { "1.5", "4" },
+        { "1", "4.5" },
+        { "", "1" },
+        { "1", "" },
     }) do
-        run(
-            {
-                compiler,
-                "ring-sample",
-                spec.source,
-                pair[1],
-                pair[2],
-                out,
-            },
-            true
-        )
-        run({ "test", "-e", out }, true)
+        reject(compile(spec.source, pair[1], pair[2], out))
     end
+    reject({
+        compiler,
+        "ring-sample",
+        spec.source,
+        "1",
+        "4",
+    })
+    local extra = compile(spec.source, "1", "4", out)
+    extra[#extra + 1] = "unexpected"
+    reject(extra)
+
     local src = root .. "/changed.mah"
-    local function check(content, invalid)
+    local original = read(spec.source)
+    local function write(content)
         local f = assert(io.open(src, "w"))
         f:write(content)
         f:close()
-        local cmd = {
-            compiler,
-            "ring-sample",
-            src,
-            "417",
-            "37",
-            out,
-        }
-        if invalid then
-            run(cmd, true)
-            run({ "test", "-e", out }, true)
-        else
-            local value = text(cmd):match("^ring1 (%d+)")
-            assert(value == text({ "./zig-out/bin/mahina", src, "417", "37" }))
-            assert(digest(out) ~= spec.cases[1].image)
-        end
     end
-    local original = read(spec.source)
-    check(replace(original, "round % TRIPS + 1", "round % TRIPS + 2"), true)
-    check(replace(original, "round % 13", "round % 7"), true)
-    check(replace(original, "check * 31", "check * 17"), false)
-    print("cyclic overwrite: frozen image, varied carry and guards: OK")
+    for _, change in ipairs({
+        { "round % TRIPS + 1", "round % TRIPS + 2" },
+        { "round % 13", "round % 7" },
+        { "s = s + t[i] * i", "s = s + t[i] * i * i" },
+        { "local function sum(t)", "local function sum(t)\n    t[1] = 42" },
+        { "print(check)", "print(check)\nprint(data)" },
+        { "% 1000000007", "% 0" },
+    }) do
+        write(replace(original, change[1], change[2]))
+        reject(compile(src, "417", "37", out))
+    end
+
+    -- Check both sides of the direct/general split and the wrap transition.
+    for i, pair in ipairs({
+        { "7", "8" },
+        { "8", "8" },
+        { "9", "8" },
+        { "8", "9" },
+        { "9", "9" },
+        { "10", "9" },
+    }) do
+        local n, t = pair[1], pair[2]
+        local image = root .. "/ring-transition-" .. i .. ".bin"
+        local bits = text({ cli, spec.source, n, t })
+        check(
+            { t = t, bits = bits, image = spec.image },
+            observe(compile(spec.source, n, t, image))
+        )
+    end
+
+    -- A comment is semantically inert; genuine carry/weight changes must not
+    -- reuse the source image. Check changed results independently against tier 0.
+    write("-- equivalent source\n" .. original)
+    local n, t = "417", "37"
+    local expected = text({ cli, spec.source, n, t })
+    check(
+        { t = t, bits = expected, image = spec.image },
+        observe(compile(src, n, t, root .. "/ring-equivalent.bin"))
+    )
+    for i, change in ipairs({
+        { "check * 31", "check * 17", n, t },
+        { "s = s + t[i] * i", "s = s + t[i] * (i + 2)", n, t },
+        { "local check = 0", "local check = 42", "0", "4096" },
+    }) do
+        local vN, vT = change[3], change[4]
+        write(replace(original, change[1], change[2]))
+        local path = root .. "/ring-changed-" .. i .. ".bin"
+        local line, hash, size = observe(compile(src, vN, vT, path))
+        local bits = text({ cli, src, vN, vT })
+        assert(bits ~= text({ cli, spec.source, vN, vT }))
+        assert(hash ~= spec.image)
+        check({ t = vT, bits = bits, image = hash }, line, hash, size)
+    end
+    print("cyclic overwrite: 23 frozen regions, source variants and guards: OK")
 end

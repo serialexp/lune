@@ -10,12 +10,12 @@ const Rng = shared.Rng;
 const anchor_count = 10;
 const variants = 16;
 const copies = 16;
-const batch_count = variants * copies;
+pub const batch_count = variants * copies;
 const mixed_mode = anchor_count;
 const short_mode = mixed_mode + 1;
 const transition_mode = short_mode + 1;
 const fixed_n_mode = transition_mode + 1;
-const mode_count = fixed_n_mode + anchor_count;
+pub const mode_count = fixed_n_mode + anchor_count;
 const Timings = [mode_count][shared.samples]u64;
 const TimingBuffer = [mode_count * shared.samples * 28]u8;
 extern fn ring(n: u32, t: u32) u32;
@@ -23,7 +23,8 @@ extern fn ring(n: u32, t: u32) u32;
 comptime {
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64 or !builtin.abi.isGnu())
         @compileError("ring judge requires Linux x86-64 with the GNU libc ABI");
-    if (!builtin.is_test) @export(&runMain, .{ .name = "main" });
+    if (!builtin.is_test and !@hasDecl(@import("root"), "ring_v2_input_consumer"))
+        @export(&runMain, .{ .name = "main" });
 }
 
 fn nAnchor(i: u32) u32 {
@@ -118,11 +119,11 @@ fn fillPairs(mode: usize, rng: *Rng) [variants]Input {
     }
 }
 
-const Oracle = struct {
+pub const Oracle = struct {
     cases: [mode_count * variants]struct { input: Input, expected: u32 } = undefined,
     used: usize = 0,
 
-    fn lookup(self: *Oracle, input: Input) u32 {
+    pub fn lookup(self: *Oracle, input: Input) u32 {
         for (self.cases[0..self.used]) |previous| {
             if (same(input, previous.input)) return previous.expected;
         }
@@ -145,26 +146,36 @@ fn modeRng(mode: usize, seed: u32) Rng {
     return .{ .state = ((0x200 + @as(u64, mode)) << 32) | seed };
 }
 
+pub const Batch = struct {
+    inputs: [batch_count]Input,
+    expected: [batch_count]u32,
+};
+
+// Both the isolated judge and the trusted source/witness comparison use
+// exactly this stream, shuffle, and independent oracle.
+pub fn makeBatch(mode: usize, seed: u32, oracle: *Oracle, batch: *Batch) void {
+    var rng = modeRng(mode, seed);
+    const pairs = fillPairs(mode, &rng);
+    var answers: [variants]u32 = undefined;
+    for (pairs, &answers) |pair, *answer| answer.* = oracle.lookup(pair);
+    for (makeOrder(&rng), &batch.inputs, &batch.expected) |slot, *input, *answer| {
+        input.* = pairs[slot];
+        answer.* = answers[slot];
+    }
+}
+
 fn judge(entry: shared.Entry, seed: u32) !Timings {
     try shared.preflight(entry, seed);
     var oracle: Oracle = .{};
     var timings: Timings = undefined;
     for (&timings, 0..) |*row, mode| {
-        var rng = modeRng(mode, seed);
-        const pairs = fillPairs(mode, &rng);
-        var answers: [variants]u32 = undefined;
-        for (pairs, &answers) |pair, *answer| answer.* = oracle.lookup(pair);
-        var inputs: [batch_count]Input = undefined;
-        var expected: [batch_count]u32 = undefined;
+        var batch: Batch = undefined;
+        makeBatch(mode, seed, &oracle, &batch);
         var actual: [batch_count]u32 = undefined;
-        for (makeOrder(&rng), &inputs, &expected) |slot, *input, *answer| {
-            input.* = pairs[slot];
-            answer.* = answers[slot];
-        }
         shared.Fp.prepare();
-        shared.callBatch(entry, &inputs, &actual);
-        try shared.checkBatch(&inputs, &actual, &expected);
-        for (row) |*elapsed| elapsed.* = try shared.sample(entry, &inputs, &actual, &expected);
+        shared.callBatch(entry, &batch.inputs, &actual);
+        try shared.checkBatch(&batch.inputs, &actual, &batch.expected);
+        for (row) |*elapsed| elapsed.* = try shared.sample(entry, &batch.inputs, &actual, &batch.expected);
     }
     return timings;
 }
@@ -275,6 +286,20 @@ test "ring-v2 distinct seeded pairs and sixteen copies in every shuffled batch" 
         }
         try std.testing.expect(moved > batch_count / 2);
         try std.testing.expectEqual(@as([variants]usize, @splat(16)), counts);
+    }
+}
+
+test "ring-v2 exposed batch preserves shuffled inputs and oracle answers" {
+    var oracle: Oracle = .{};
+    var batch: Batch = undefined;
+    for (0..mode_count) |mode| {
+        makeBatch(mode, 42, &oracle, &batch);
+        var rng = modeRng(mode, 42);
+        const pairs = fillPairs(mode, &rng);
+        for (makeOrder(&rng), batch.inputs, batch.expected) |slot, input, expected| {
+            try std.testing.expectEqual(pairs[slot], input);
+            try std.testing.expectEqual(oracle.lookup(input), expected);
+        }
     }
 }
 

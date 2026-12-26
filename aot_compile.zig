@@ -104,7 +104,7 @@ fn ringSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, args: anyt
     sample.mark(.run);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = kernel.page.code, .flags = .{ .exclusive = true } });
     var buf: [256]u8 = undefined;
-    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "ring1 {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "ring2 {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
         result,       plan.rows.len, kernel.page.code.len, tracker.stats.alloc_count, tracker.stats.peak_bytes,
         total,        sample.ns[0],  sample.ns[1],         sample.ns[2],              sample.ns[3],
         sample.ns[4],

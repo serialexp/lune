@@ -343,6 +343,12 @@ for eight direct rows. Compared with its uniform control, t=1 drops to
 reduces transition time to 0.733× the strict control. No single ordering
 wins every control. Carry the full region vector, not a hot-path score.
 
+The [full-domain lowering](../ring-v2.md) removed per-call recovery. The
+source image still costs 1.10–1.13× the fixed-constant witness on mixed
+inputs and 1.26–1.27× on prefixes. A position-independent base and dynamic
+reciprocal corrections differ from constant specialization. This comparison
+does not identify either change as the sole cause.
+
 ## Updating this record
 
 When a result changes what we know, update the relevant phenomenon here in

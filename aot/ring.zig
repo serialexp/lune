@@ -2,22 +2,9 @@
 //! table domain and the arithmetic domain are independent of observed inputs.
 const std = @import("std");
 
-pub const Fold = extern struct {
-    period: u32,
-    base: u32,
-    modulus: u32,
-    intercept: u32,
-    slope: u32,
-    initial: u32,
-};
-
-pub const Plan = struct {
-    fold: Fold,
-    bucket_mul: u32,
-    rows: [88][64]u64,
-    low: [1024]u32,
-    high: [977]u64,
-};
+const layout = @import("ring_layout.zig");
+pub const Fold = layout.Fold;
+pub const Plan = layout.Plan;
 
 const Series = [15]u32;
 const Affine = struct { u: Series, v: Series };
@@ -140,7 +127,7 @@ const Basis = struct {
         return f.add(f.mul(weight, a.u[phase]), a.v[phase]);
     }
 
-    fn row(self: *const Basis, t: u32, bucket_mul: u32) ![64]u64 {
+    fn row(self: *const Basis, plan: *Plan, t: u32) !void {
         const s = self.spec;
         const f = self.field;
         const p = s.period;
@@ -160,9 +147,13 @@ const Basis = struct {
         const corrected = f.sub(f.add(f.mul(a, transient), f.sub(self.at(g, t, d), self.at(g, t, next))), w);
         const span = f.mul(t, s.slope);
         const seed = f.sub(f.add(corrected, f.sub(self.at(g, 0, 0), self.at(g, 0, d))), f.mul(span, h[1]));
-        var out: [64]u64 = @splat(0);
+        const homogeneous = f.mul(self.unscale, f.mul(seed, f.pow(self.inv_base, t)));
+        const scale = f.mul(self.unscale, s.slope);
+        plan.rows[t - 1] = .{ .a = homogeneous, .anchors = .{ f.mul(scale, h[0]), f.mul(scale, h[p / 2]) } };
+        if (t > plan.tiny.len) return;
+        const out = &plan.tiny[t - 1];
         for (0..p) |i| {
-            const slot = (@as(u32, @intCast(i)) *% bucket_mul) >> 28;
+            const slot = (@as(u32, @intCast(i)) *% plan.bucket_mul) >> 28;
             const prev = (i + p - d) % p;
             const du = f.sub(f.sub(g.u[i], g.u[prev]), f.sub(o.u[i], o.u[prev]));
             const dv = f.sub(f.sub(g.v[i], g.v[prev]), f.sub(o.v[i], o.v[prev]));
@@ -171,11 +162,76 @@ const Basis = struct {
             out[32 + slot] = f.fraction(f.mul(self.unscale, f.mul(s.slope, du)));
             out[48 + slot] = f.fraction(f.mul(self.unscale, f.add(f.mul(w, du), dv)));
         }
-        out[5] = f.fraction(f.mul(self.unscale, f.mul(seed, f.pow(self.inv_base, t))));
+        out[5] = f.fraction(homogeneous);
         out[15] = ((@as(u64, 1) << 32) + t - 1) / t;
-        return out;
+    }
+
+    fn shared(self: *const Basis, plan: *Plan) void {
+        const s = self.spec;
+        const f = self.field;
+        const p = s.period;
+        const g = &self.geometric;
+        const o = &self.ordinary;
+        const w = f.add(s.intercept, s.slope);
+        const scale = f.mul(self.unscale, s.slope);
+        const half = f.mul(self.mean, (s.modulus + 1) / 2);
+        plan.quadratic = f.sub(0, f.mul(scale, half));
+        const linear = f.add(f.mul(self.mean, s.intercept), f.mul(half, s.slope));
+        plan.seed = f.add(f.add(w, f.mul(s.base - 1, s.initial)), f.sub(self.at(g, 0, 1), self.at(g, 0, 0)));
+        plan.offset = f.mul(self.unscale, f.sub(f.sub(self.at(o, 0, 0), self.at(o, 0, 1)), w));
+        plan.negative_scale = s.modulus - self.unscale;
+        // Whole periods contribute an arithmetic progression. A partial
+        // period adds its own total and one weight shift for each full one.
+        const shift = s.slope * p;
+        var sum: u32 = 0;
+        var residues: u32 = 0;
+        for (0..p) |i| {
+            const r: u32 = @intCast(i);
+            sum += (s.intercept + r * s.slope) * r;
+            residues += r;
+            plan.initial_sum[i] = .{ .slope = shift * residues, .constant = sum };
+        }
+        plan.prefix_quadratic = shift * residues;
+        for (plan.initial_sum[0..p]) |*term| term.slope += sum;
+        for (plan.walks[0..p], 0..) |*walk, i| walk.* = route(p, @intCast(i));
+        for (0..p) |d| {
+            for (0..p) |i| {
+                const prev = (i + p - d) % p;
+                const du = f.sub(f.sub(g.u[i], g.u[prev]), f.sub(o.u[i], o.u[prev]));
+                const dv = f.sub(f.sub(g.v[i], g.v[prev]), f.sub(o.v[i], o.v[prev]));
+                plan.lines[d][i] = .{ .slope = f.mul(scale, du), .constant = f.mul(self.unscale, f.add(f.mul(w, du), dv)) };
+                const block = &plan.blocks[d][i];
+                block.linear = f.sub(0, f.add(f.mul(self.unscale, linear), f.mul(scale, o.u[i * d % p])));
+                const walk = plan.walks[i];
+                const anchor = walk.index * (p / 2);
+                for (&block.force, 0..) |*v, k| {
+                    const forward = walk.start >= 0;
+                    if (if (forward) k == 0 or k > walk.start else k >= -walk.start) continue;
+                    const at_phase = if (forward) anchor + k else anchor + p - k;
+                    const delta = f.sub(g.u[at_phase * d % p], g.u[(at_phase + p - 1) * d % p]);
+                    v.* = f.mul(scale, if (forward) delta else f.sub(0, delta));
+                }
+            }
+        }
     }
 };
+
+fn route(p: u32, b: u32) layout.Walk {
+    var best: u32 = 17;
+    var answer: layout.Walk = undefined;
+    for ([_]u32{ 0, 1 }) |index| {
+        const distance = (b + p - index * (p / 2)) % p;
+        if (distance + 1 < best) {
+            best = distance + 1;
+            answer = .{ .index = index, .start = @intCast(distance), .step = -1 };
+        }
+        if (p - distance < best) {
+            best = p - distance;
+            answer = .{ .index = index, .start = -@as(i32, @intCast(best)), .step = 1 };
+        }
+    }
+    return answer;
+}
 fn validate(s: Fold) !u32 {
     if (s.period < 2 or s.period > 15 or s.modulus < 1 << 24 or s.modulus > 0x7fffffff or
         s.base < 2 or s.base >= s.modulus or s.initial >= s.modulus or s.slope >= s.modulus or s.intercept >= s.modulus) return error.UnsupportedFold;
@@ -194,30 +250,48 @@ fn validate(s: Fold) !u32 {
         if (seen & mask != 0 or (last *% scale) >> 28 != slot) return error.PhaseCollision;
         seen |= mask;
     }
+    // Four terms per block, one can include both the anchor and force.
+    // The prefix's ordinary sum is formed in integers, before reduction.
+    if (s.period > 13 or 5 * @as(u128, s.modulus) * s.modulus >= 1 << 64 or total > 0xffffffff or
+        (2 * total + s.modulus + 4098) * s.modulus >= 1 << 64) return error.UnsupportedFold;
     return scale;
 }
 
 pub fn prepare(s: Fold) !Plan {
     const scale = try validate(s);
     const b = try Basis.init(s);
-    var plan = Plan{ .fold = s, .bucket_mul = scale, .rows = undefined, .low = undefined, .high = undefined };
+    var plan = std.mem.zeroes(Plan);
+    plan.fold = s;
+    plan.bucket_mul = scale;
+    plan.reciprocal = b.field.reciprocal;
+    b.shared(&plan);
     var x: u32 = 1;
     for (&plan.low) |*v| {
         v.* = x;
         x = b.field.mul(x, s.base);
     }
     const stride = x;
-    x = 1;
-    for (&plan.high) |*v| {
+    x = b.field.pow(b.inv_base, 16384);
+    for (&plan.middle) |*v| {
         v.* = b.field.fraction(x);
         x = b.field.mul(x, stride);
     }
-    for (&plan.rows, 1..) |*r, t| r.* = try b.row(@intCast(t), scale);
+    const wide = x;
+    x = 1;
+    for (&plan.high) |*v| {
+        v.* = b.field.fraction(x);
+        x = b.field.mul(x, wide);
+    }
+    x = b.unscale;
+    for (&plan.prefix) |*v| {
+        v.* = b.field.fraction(x);
+        x = b.field.mul(x, stride);
+    }
+    for (1..plan.rows.len + 1) |t| try b.row(&plan, @intCast(t));
     return plan;
 }
 
-// Exact recovery for short prefixes and noninvertible uncached cycles.
-// Updating after each checksum preserves the read-before-write dependency.
+// Independent incremental oracle for tests.
 fn literal(s: Fold, n: u32, t: u32) u32 {
     var sum: u64 = 0;
     for (1..t + 1) |i| sum += (s.intercept + i * s.slope) * (i % s.period);
@@ -230,15 +304,6 @@ fn literal(s: Fold, n: u32, t: u32) u32 {
         sum = sum - w * old + w * (i % s.period);
     }
     return @intCast(check);
-}
-
-pub fn fallback(fold: *const Fold, n: u32, t: u32) callconv(.c) u32 {
-    const s = fold.*;
-    if (n < t) return literal(s, n, t);
-    const b = Basis.init(s) catch return literal(s, n, t);
-    const scale = validate(s) catch return literal(s, n, t);
-    const row = b.row(t, scale) catch return literal(s, n, t);
-    return evaluate(s, scale, &row, n, t);
 }
 
 fn evaluate(s: Fold, scale: u32, row: *const [64]u64, n: u32, t: u32) u32 {
@@ -255,12 +320,9 @@ const example = Fold{ .base = 31, .period = 13, .modulus = 1_000_000_007, .inter
 test "private overwrite: coefficients preserve different reductions and wrap phases" {
     for ([_]Fold{ example, .{ .base = 17, .period = 7, .modulus = 998244353, .intercept = 3, .slope = 2, .initial = 91 }, .{ .base = 5, .period = 4, .modulus = 1_000_000_007, .intercept = 2, .slope = 0, .initial = 42 } }) |s| {
         const plan = try prepare(s);
-        for (1..89) |i| {
+        for (1..9) |i| {
             const t: u32 = @intCast(i);
-            for ([_]u32{ t, t + 1, 2 * t, 13 * t + 3, 2001 }) |n| try std.testing.expectEqual(literal(s, n, t), evaluate(s, plan.bucket_mul, &plan.rows[i - 1], n, t));
-        }
-        for ([_]u32{ 89, 256, 4096 }) |t| {
-            for ([_]u32{ 0, t - 1, t, t + 1, 19001, 1_000_000 }) |n| try std.testing.expectEqual(literal(s, n, t), fallback(&s, n, t));
+            for ([_]u32{ t, t + 1, 2 * t, 13 * t + 3, 2001 }) |n| try std.testing.expectEqual(literal(s, n, t), evaluate(s, plan.bucket_mul, &plan.tiny[i - 1], n, t));
         }
     }
 }
@@ -300,8 +362,29 @@ test "invertible block recurrences over a composite modulus" {
     var s = example;
     s.modulus = 100160063;
     const plan = try prepare(s);
-    for (1..89) |i| {
+    for (1..9) |i| {
         const t: u32 = @intCast(i);
-        try std.testing.expectEqual(literal(s, 1201, t), evaluate(s, plan.bucket_mul, &plan.rows[i - 1], 1201, t));
+        try std.testing.expectEqual(literal(s, 1201, t), evaluate(s, plan.bucket_mul, &plan.tiny[i - 1], 1201, t));
     }
+}
+test "four-term walks never exceed the biased exponent domain" {
+    for (2..14) |period| {
+        const p: u32 = @intCast(period);
+        for (0..period) |i| {
+            const w = route(p, @intCast(i));
+            try std.testing.expect(w.index <= 1);
+            try std.testing.expect(w.start >= -4 and w.start <= 3);
+            try std.testing.expect(w.start + 3 * w.step >= -4 and w.start + 3 * w.step <= 3);
+            try std.testing.expectEqual(@as(i32, @intCast(i)), @mod(@as(i32, @intCast(w.index * (p / 2))) + w.start, @as(i32, @intCast(p))));
+        }
+    }
+}
+
+test "full hybrid rejects unproved sums and five-product overflow" {
+    var s = example;
+    s.slope = 100;
+    try std.testing.expectError(error.UnsupportedFold, prepare(s));
+    s = example;
+    s.modulus = 0x7fffffff;
+    try std.testing.expectError(error.UnsupportedFold, prepare(s));
 }

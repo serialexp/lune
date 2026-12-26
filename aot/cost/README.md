@@ -1590,3 +1590,8 @@ cannot select a full-domain target. Do not reuse the old 88-row bound as one.
 [Bound, controls, two-seed paired results](../bounds/ring/full.md).
 `just trial-ring-full <fresh-directory>`; CPU 3, 16 AB/BA pairs per block.
 Private `~/Projects/ring-v2-trial-runs/full-{1,2}`. No provider requests.
+## Ring v2 source transfer (2026-12-26)
+
+[All 23 regions, two streams, independent rows and cold baseline](../ring-v2.md).
+`just aot-ring-compare <fresh-output> <seed> 3`; the prior v1 recipe signature
+and 88-row image are historical. No submitted code enters the compiler.
