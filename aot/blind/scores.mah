@@ -5,7 +5,7 @@ function M.summarize(spec, text)
     local scores = {}
     for _, n in ipairs(spec.sizes) do
         local groups = {}
-        for _, name in ipairs(spec.exports) do
+        for _, name in ipairs(spec.modes) do
             groups[name] = {}
         end
         scores[tostring(n)] = { raw_batch_ns = groups }
@@ -13,7 +13,7 @@ function M.summarize(spec, text)
     for line in (text .. "\n"):gmatch("([^\n]+)\n") do
         local n, mode, elapsed = line:match("^(%d+) (%d+) (%d+)$")
         local row = assert(scores[n], "invalid timing row")
-        local name = assert(spec.exports[tonumber(mode) + 1], "invalid mode")
+        local name = assert(spec.modes[tonumber(mode) + 1], "invalid mode")
         local x = tonumber(elapsed)
         assert(math.type(x) == "integer" and x > 0 and x <= 10000000000, "invalid elapsed time")
         local group = row.raw_batch_ns[name]
@@ -28,7 +28,7 @@ function M.reduce(spec, scores)
     for _, n in ipairs(spec.sizes) do
         local row = scores[tostring(n)]
         row.median_ns, row.range_ns = {}, {}
-        for _, mode in ipairs(spec.exports) do
+        for _, mode in ipairs(spec.modes) do
             local group = row.raw_batch_ns[mode]
             assert(#group == 13, "incomplete samples")
             for _, x in ipairs(group) do

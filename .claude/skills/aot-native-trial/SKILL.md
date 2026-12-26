@@ -43,8 +43,13 @@ Choose an unrelated unchanged program for the behavior it exercises. Read it;
 check representative and boundary answers against tier 0. Specify what is
 observable, what varies at runtime, valid inputs, failure behavior, ABI, ISA,
 allowed transformations and memory, caller, units and input distribution.
-Distinguish whole-program, per-call and per-iteration contracts. Justify any
-narrowing. A fixed answer for the board argument proves nothing. Do not forbid
+Distinguish whole-program, per-call and per-iteration contracts. A candidate cannot narrow the domain. Only Bart may change it.
+Score both endpoints and systematic interiors (~10 anchors per independent
+axis, all values for smaller ranges), cross axes, and time private mixed
+holdouts and recovery regimes. Correctness-only coverage is not enough.
+Freeze the sampling rule before invitations. Report every region separately,
+including failures, through bounds, source transfer and compilation work.
+Never promote a subset win to a domain win. A fixed answer for the board argument proves nothing. Do not forbid
 a legal faster algorithm merely because the current compiler cannot express it.
 
 Write and measure our best native code **before seeing other submissions**.
@@ -92,7 +97,11 @@ to bind the accepted entry. `just trial-revise ID PROVIDER` must select that pin
 latest directory. Fresh request: original packet plus **only their own** source,
 disassembly and timing summary, or a sanitized failure category. No rankings,
 raw diagnostics, suggestions or other entries. One revision per provider; a
-timeout consumes the attempt. No repair or third round. Rejudge unchanged;
+timeout consumes the attempt. No repair or third round within a cohort. If the scoring question changes,
+version the packet and judge, rescore unchanged sources and reference, and
+obtain explicit authorization for any new requests. Keep one fresh private
+lane per authorized version, including synthesis separately, with only its
+own new scores and evidence or a sanitized failure. Never reset old attempts. Rejudge unchanged;
 compare each revision to its own baseline and retain the last valid entry.
 
 ### 4. Synthesize separately, then try to beat it

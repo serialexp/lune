@@ -1,5 +1,8 @@
 # Loop ring v1 — native reference and contract
 
+Historical scoring only: see [full-domain revisions](../ring-v2/README.md).
+For byte-pinned v1 judge replay use commit `5af2542b` before shared-oracle extraction.
+
 [Source](../../../bench/loop_ring.lua) · [packet](TASK.md) · [ABI](ring.h)
 
 The two helpers read every slot; the caller overwrites one slot **after** both

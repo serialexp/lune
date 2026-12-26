@@ -8,10 +8,21 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
+| `ring-v2` | [revisions](ring-v2/README.md) | 23 full-range regions, ns/call | `ring-v2-trial-runs` |
 | `ring-v1` | [TASK.md](ring/TASK.md) + `ring.h` | Zig ns/call, 256 and 512 varying calls | `ring-v1-trial-runs` |
 | `codec-v1` | [TASK.md](packet/TASK.md) + `codec.h` | ns/call at 50k and 1M; callable and round trip | `codec-trial-runs` |
 | `grid-proof-v1` | [TASK.md](proof/TASK.md) + `proof.h` | Zig certificate ns/term at 5M and 50M | `grid-proof-v1-trial-runs` |
 | `pi-v1` | [TASK.md](pi/TASK.md) + `pi.h` | ns/term at 50k and 5M; one whole call per sample | `pi-v1-trial-runs` |
+
+New cohorts must declare a coverage plan. [Coverage](coverage.mah) generates
+separate timing modes for ten evenly spaced anchors including both bounds of
+each independent nonnegative integer axis (all values if smaller), plus
+mixed regimes. Cross axes and include private seeded inputs, transitions and
+recovery paths. Test the actual judge inputs against that plan. Extend the
+plan for other domain types; do not exempt new IDs. A missing region fails
+reduction and feedback. A candidate may specialize but never narrow its
+domain. Carry the same regions through bounds and compiler comparisons.
+V1 packets remain replayable, not evidence for unmeasured regions.
 
 First run `just trial-test`. It uses mock CLI responses, trusted local controls
 and real sandbox tests, never providers. Establish the operator's native reference

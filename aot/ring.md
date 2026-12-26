@@ -3,6 +3,9 @@
 [Source](../bench/loop_ring.lua) · [frozen contract](blind/ring/TASK.md) ·
 [measured independent witness](bounds/ring/README.md) · [operator algebra](blind/ring/reference/README.md)
 
+This is the historical v1 transfer, not a full-domain optimum. [V2](blind/ring-v2/README.md)
+reopens selection before another transfer and compile-speed pass.
+
 ## From the witness to obligations
 
 | Native effect | Necessary proof | Counterexample / recovery |

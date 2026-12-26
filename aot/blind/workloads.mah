@@ -1,6 +1,48 @@
 -- Only registered IDs select paths, packet bytes, ABI and timing semantics.
 local root = "aot/blind/"
 local specs = {
+    ["ring-v2"] = {
+        packet = root .. "ring-v2",
+        header = "ring.h",
+        hashes = {
+            ["TASK.md"] = "fd92284b5e9cb8ac9508f056b523e3adc183e115102177ee8146f6d088cdbb91",
+            ["ring.h"] = "038ed29bdff99d1bcc07d14b32c2f4fc4a47f1fbad276e56feb08d0340587b3b",
+        },
+        zig = true,
+        judge = root .. "ring-v2/judge.zig",
+        object = ".zig-cache/trial-ring-v2.o",
+        exports = { "ring" },
+        sizes = { 256 },
+        unit = "call",
+        archive = "ring-v2-trial-runs",
+        coverage = {
+            axes = {
+                { "t", 1, 4096 },
+                { "n", 0, 1000000 },
+            },
+            mixed = { "mixed", "n<t", "n near t" },
+        },
+        revisions = {
+            ["claude-r1"] = {
+                provider = "claude",
+                sha = "831306ce15416cd924eae84b0d197204b3d287005c37fe4b1e94474b5739b47a",
+            },
+            ["claude-r2"] = {
+                provider = "claude",
+                sha = "0e831a8d29d77bdb80ff11475d31b8466edb2b4897c78631f70a5271b0b5abf9",
+            },
+            ["grok-r2"] = {
+                provider = "grok",
+                sha = "885ae38e44a8390bb21ccf80571c166ac244e076e2bf853fb7a1e1aded1a4ce7",
+            },
+            ["synthesis"] = {
+                provider = "claude",
+                sha = "1c5650e85d5e114babebccd4912b1dd9717193b3bf102a8f3439e5505c375d61",
+            },
+            ["agy-r2"] = { provider = "agy", failure = "build" },
+            ["codex-r2"] = { provider = "codex", failure = "response" },
+        },
+    },
     ["ring-v1"] = {
         packet = root .. "ring",
         header = "ring.h",
@@ -89,6 +131,15 @@ local M = {}
 
 function M.get(id)
     local spec = assert(specs[id], "unknown workload; supply a registered versioned ID")
+    if spec.coverage then
+        spec.modes = require("aot.blind.coverage").modes(spec.coverage)
+    else
+        assert(
+            id == "ring-v1" or id == "pi-v1" or id == "grid-proof-v1" or id == "codec-v1",
+            "coverage plan required"
+        )
+        spec.modes = spec.exports
+    end
     spec.id = id
     return spec
 end

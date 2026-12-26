@@ -43,6 +43,12 @@ local function version(provider, work)
 end
 
 function M.invite(spec, provider, root, round, runProcess, getVersion)
+    local lane
+    if spec.revisions then
+        assert(round == 2, "revision-only cohort")
+        lane = provider
+        provider = assert(spec.revisions[lane], "unknown revision lane").provider
+    end
     local synthesis = round == "synthesis" and provider == "claude"
     assert(
         P.valid(provider) and (round == 1 or round == 2 or synthesis),
@@ -59,7 +65,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
     if synthesis then
         body = body .. require("aot.blind.synthesis").prompt(spec, root)
     elseif round == 2 then
-        body = body .. revision.prompt(spec, provider, root)
+        body = body .. revision.prompt(spec, provider, root, lane)
     end
     local prompt = P.prompt(provider, body)
     -- Linux limits individual argv strings to 32 pages including the NUL.
@@ -67,7 +73,9 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
         assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
     end
     local work = F.cmd({ "mktemp", "-d", "/tmp/trial-XXXXXXXX" })
-    local run = root .. "/" .. (synthesis and "synthesis" or provider .. "-r" .. round)
+    local run = root
+        .. "/"
+        .. (lane and "revision-" .. lane or synthesis and "synthesis" or provider .. "-r" .. round)
     local ok, err = pcall(function()
         if provider == "claude" then
             for name, data in pairs(packet) do
@@ -80,6 +88,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
             packet_sha256 = spec.hashes,
             provider = provider,
             round = round,
+            lane = lane,
             utc = os.date("!%Y-%m-%dT%H:%M:%SZ"),
             version = (getVersion or version)(provider, work),
             cwd = work,

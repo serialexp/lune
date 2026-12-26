@@ -2,6 +2,12 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Trial coverage audit (2026-12-26)
+
+Review historical SmallArray, Pi and grid-proof timing distributions against
+[the full-range rule](aot/blind/README.md). Preserve old evidence and separate
+any new protocol. No new provider authorization for those workloads.
+
 ## AOT uncached cyclic reductions (2026-12-26)
 
 [Ring transfer](aot/ring.md#final-verification-after-review): at length 4096,

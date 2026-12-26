@@ -15,7 +15,7 @@ end
 local function raw(spec)
     local lines = {}
     for _, n in ipairs(spec.sizes) do
-        for i = 1, #spec.exports do
+        for i = 1, #spec.modes do
             for j = 13, 1, -1 do
                 lines[#lines + 1] = string.format("%d %d %d\n", n, i - 1, n * j)
             end
@@ -185,6 +185,37 @@ local function exercise(root)
     end
     local summary = revision.prompt(ring, "claude", acceptedRoot)
     assert(summary:find("512 calls:", 1, true) and summary:find("ring: 7.000", 1, true))
+    local v2 = W.get("ring-v2")
+    assert(#v2.modes == 23 and v2.modes[1] == "t=1" and v2.modes[10] == "t=4096")
+    assert(v2.modes[14] == "n=0" and v2.modes[23] == "n=1000000")
+    rejects(scores.summarize, v2, raw(ring))
+    rejects(scores.summarize, v2, raw(v2):gsub("256 22 %d+\n", ""))
+    rejects(invite, v2, "claude", root, 1, answer, mockVersion)
+    rejects(invite, v2, "claude", root, "synthesis", answer, mockVersion)
+    rejects(invite, v2, "claude", root, 2, answer, mockVersion)
+    rejects(revision.prompt, v2, "grok", root, "claude-r1")
+    assert(revision.prompt(v2, "agy", root, "agy-r2"):find("did not compile", 1, true))
+    assert(revision.prompt(v2, "codex", root, "codex-r2"):find("response validation", 1, true))
+    local fixture = root .. "/baseline-claude-r1"
+    F.private(fixture)
+    F.write(fixture .. "/entry.zig", "source")
+    rejects(invite, v2, "claude-r1", root, 2, answer, mockVersion)
+    local pin = v2.revisions["claude-r1"]
+    local saved = pin.sha
+    pin.sha = sha
+    evidence.workload = v2.id
+    evidence.provenance = "historical"
+    evidence.packet_sha256 = v2.hashes
+    evidence.scores = scores.summarize(v2, raw(v2))
+    for i = 1, 5 do
+        R.publish(fixture .. "/score-" .. i .. ".json", evidence)
+    end
+    local revised = invite(v2, "claude-r1", root, 2, answer, mockVersion)
+    local prompt = F.read(revised .. "/prompt.txt")
+    assert(prompt:find("n=1000000: 7.000", 1, true) and not prompt:find("38192746", 1, true))
+    assert(R.read(revised .. "/run.json").lane == "claude-r1")
+    rejects(invite, v2, "claude-r1", root, 2, answer, mockVersion)
+    pin.sha = saved
     local path = dir .. "/score-5.json"
     for _, key in ipairs({
         "model",

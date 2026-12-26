@@ -119,7 +119,15 @@ export fn ring(_: u32, _: u32) u32 {
     return 0;
 }
 ]], "BadFpControls")
-    run(spec.packet .. "/reference/entry.zig")
+    local reference = spec.packet .. "/reference/entry.zig"
+    run(reference)
+    local full = require("aot.blind.workloads").get("ring-v2")
+    runner.compiled(full, reference, function(exe)
+        local rows = scores.summarize(full, runner.measure(exe, cpu, 1234))
+        for _, mode in ipairs(full.modes) do
+            assert(#rows["256"].raw_batch_ns[mode] == 13)
+        end
+    end)
 end
 
 check_tier_zero()

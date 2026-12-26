@@ -52,6 +52,8 @@ transfer to the independently developed JIT.
 
 ### Outstanding
 
+- [ ] **Ring full-domain trial.** Steps 5/5b above describe the historical v1 image only. Reopen native selection, bounds, transfer and compilation under [v2](blind/ring-v2/README.md).
+
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 
@@ -217,6 +219,8 @@ guards, exits and recompilation against time saved over the whole run. A faster
 inner loop that loses overall is not a reason to enable a pass in the JIT.
 
 ## Decisions
+
+Bart, 2026-12-26: candidates cannot narrow the domain. Score both bounds and systematic interior samples for every independent input, not only board cases. Report regions separately.
 
 Bart, 2026-12-25: every workload includes an AOT compile-speed pass and a
 record of potential JIT applications. JIT development continues independently.
