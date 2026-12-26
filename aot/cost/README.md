@@ -1563,3 +1563,10 @@ not pooled. No native execution cost-model change.
 controls](../bounds/ring/README.md). CPU 3, Ryzen 9900X, Zig 0.17 x86-64-v3.
 The independent 10fs witness ties the synthesis on two timed length bands.
 Eight matched reduction controls, 128 pairs, separate from cost-model validation.
+## Ring source transfer (2026-12-26)
+
+[Proof, exact coefficient comparison and cold baseline](../ring.md). In-process
+Zig only. `just aot-ring bench/loop_ring.lua 20000 64 <fresh.bin>` compiles the
+whole checksum; `just aot-profile <fresh-dir> 3 '' ring` collects four cases.
+The matched caller in `just aot-ring-compare <fresh-file> 3` uses a separate
+public input stream and includes length 4096, unlike the blind ranking.

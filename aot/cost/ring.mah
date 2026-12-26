@@ -1,0 +1,12 @@
+-- The executable and all coefficients are independent of both arguments.
+local image = "8eac0a556219dcb8901653ebacd6070f5fcd999c017b391ecbf9f29d7cfa3b31"
+return {
+    source = "bench/loop_ring.lua",
+    digest = "5b45b9ce11f0700795176aa5e707d279c00f5906211e5f6096e08e1002a7a13b",
+    cases = {
+        { n = "20000", t = "64", bits = "865981136", image = image },
+        { n = "80000", t = "16", bits = "905003143", image = image },
+        { n = "1000000", t = "4096", bits = "783696491", image = image },
+        { n = "0", t = "1", bits = "0", image = image },
+    },
+}

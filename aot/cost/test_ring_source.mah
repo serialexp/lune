@@ -1,0 +1,70 @@
+-- Caller supplies the same isolated CLI runner as the other source tests.
+return function(root, compiler, run, text, digest, read, replace)
+    local spec = require("aot.cost.ring")
+    local samples = require("aot.cost.compile_samples")
+    assert(digest(spec.source) == spec.digest)
+    for _, case in ipairs(spec.cases) do
+        local image = root .. "/ring-" .. case.n .. ".bin"
+        local cmd = {
+            compiler,
+            "ring-sample",
+            spec.source,
+            case.n,
+            case.t,
+            image,
+        }
+        local line = text(cmd)
+        local row = samples.parse(line, case, digest(image))
+        assert(row.allocs > 0 and row.peak > 0 and row.bytes > 56968)
+        assert(not pcall(samples.parse, line, case, "wrong"))
+        assert(not pcall(samples.parse, replace(line, " 88 ", " 87 "), case, case.image))
+        assert(not pcall(samples.parse, replace(line, "ring1", "grid1"), case, case.image))
+        run(cmd, true)
+    end
+    local out = root .. "/reject-ring.bin"
+    for _, pair in ipairs({
+        { "1000001", "1" },
+        { "0", "0" },
+        { "1", "4097" },
+    }) do
+        run(
+            {
+                compiler,
+                "ring-sample",
+                spec.source,
+                pair[1],
+                pair[2],
+                out,
+            },
+            true
+        )
+        run({ "test", "-e", out }, true)
+    end
+    local src = root .. "/changed.mah"
+    local function check(content, invalid)
+        local f = assert(io.open(src, "w"))
+        f:write(content)
+        f:close()
+        local cmd = {
+            compiler,
+            "ring-sample",
+            src,
+            "417",
+            "37",
+            out,
+        }
+        if invalid then
+            run(cmd, true)
+            run({ "test", "-e", out }, true)
+        else
+            local value = text(cmd):match("^ring1 (%d+)")
+            assert(value == text({ "./zig-out/bin/mahina", src, "417", "37" }))
+            assert(digest(out) ~= spec.cases[1].image)
+        end
+    end
+    local original = read(spec.source)
+    check(replace(original, "round % TRIPS + 1", "round % TRIPS + 2"), true)
+    check(replace(original, "round % 13", "round % 7"), true)
+    check(replace(original, "check * 31", "check * 17"), false)
+    print("cyclic overwrite: frozen image, varied carry and guards: OK")
+end

@@ -83,6 +83,34 @@ fn gridSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []co
     try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "work {d} {d} {d} {d} {d}\n", .{ s.scalar, s.exact, s.tie_blocks, s.attempted, s.replayed }));
 }
 
+fn ringSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, args: anytype) !void {
+    const n = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
+    const t = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedLength, 10);
+    const path = args.next() orelse return error.ExpectedOutput;
+    if (args.next() != null) return error.ExtraArgument;
+    var tracker = @import("src/mem.zig").TrackingAllocator.init(gpa);
+    defer tracker.assertNoLeaks();
+    const start = now();
+    var sample = Sample{ .last = start, .strategy = .scalar };
+    const fold = try @import("aot/source_ring.zig").derive(tracker.allocator(), text);
+    sample.mark(.derive);
+    const plan = try @import("aot/ring.zig").prepare(fold);
+    sample.mark(.prove);
+    var kernel = try @import("aot/ring_native.zig").build(tracker.allocator(), &plan, &sample);
+    defer kernel.deinit();
+    sample.mark(.map);
+    const total = sample.last - start;
+    const result = try kernel.run(n, t);
+    sample.mark(.run);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = kernel.page.code, .flags = .{ .exclusive = true } });
+    var buf: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "ring1 {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        result,       plan.rows.len, kernel.page.code.len, tracker.stats.alloc_count, tracker.stats.peak_bytes,
+        total,        sample.ns[0],  sample.ns[1],         sample.ns[2],              sample.ns[3],
+        sample.ns[4],
+    }));
+}
+
 fn gridAction(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []const u8, args: anytype, bench: bool, sample: bool) !void {
     const grid = @import("aot/source_grid.zig");
     const limit = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedLimit, 10);
@@ -130,10 +158,11 @@ pub fn main(init: std.process.Init) !void {
     const grid_bench = eql(u8, action, "grid-bench");
     const sample = eql(u8, action, "grid-sample");
     const grid = sample or grid_bench or eql(u8, action, "grid");
-    if (!grid and !audit and !bench and !run and !eql(u8, action, "source")) return error.ExpectedAction;
-    const wanted = args.next() orelse return error.ExpectedModel;
+    const ring = eql(u8, action, "ring-sample");
+    if (!ring and !grid and !audit and !bench and !run and !eql(u8, action, "source")) return error.ExpectedAction;
+    const wanted = if (ring) "" else args.next() orelse return error.ExpectedModel;
     const both = eql(u8, wanted, "both");
-    if (!grid and !both and !eql(u8, wanted, "count") and !eql(u8, wanted, "dependency")) return error.ExpectedModel;
+    if (!ring and !grid and !both and !eql(u8, wanted, "count") and !eql(u8, wanted, "dependency")) return error.ExpectedModel;
     const io = init.io;
     const gpa = std.heap.c_allocator;
     var buf: [32769]u8 = undefined;
@@ -144,6 +173,7 @@ pub fn main(init: std.process.Init) !void {
         buf[data.len] = 0;
         break :blk buf[0..data.len :0];
     } else null;
+    if (ring) return ringSample(io, gpa, text.?, &args);
     if (grid) return gridAction(io, gpa, text.?, wanted, &args, grid_bench, sample);
     const rounds = if (bench or audit) 1 else try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
     if (rounds == 0) return error.InvalidCountdown;

@@ -367,6 +367,13 @@ aot-grid source function limit n image: aot-direct-build
 aot-grid-bench source function limit n cpu="3": aot-direct-build
     taskset -c {{quote(cpu)}} .zig-cache/aot-compile grid-bench {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}}
 
+aot-ring-compare output cpu="3": build
+    zig build ring-compare -Dcpu=x86_64_v3
+    ./zig-out/bin/mahina aot/cost/ring_compare.mah {{quote(output)}} {{quote(cpu)}}
+
+aot-ring source n t image: aot-direct-build
+    .zig-cache/aot-compile ring-sample {{quote(source)}} {{quote(n)}} {{quote(t)}} {{quote(image)}}
+
 # Fresh-process gate 6 samples. Optional saved compiler is A; current is B.
 aot-profile output cpu="3" baseline="" workload="leibniz" mode="filtered": build aot-direct-build
     ./zig-out/bin/mahina aot/cost/profile.mah {{quote(output)}} {{quote(cpu)}} {{quote(baseline)}} {{quote(workload)}} {{quote(mode)}}

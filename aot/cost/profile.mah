@@ -6,6 +6,12 @@ local mode = arg[5] or "filtered"
 assert(mode == "filtered" or mode == "exact" or mode == "scalar" or mode == "compare")
 assert((#arg == 4 or #arg == 5) and cpu:match("^%d+$") and workload:match("^%w+$"))
 local spec = require("aot.cost." .. workload)
+local ring = workload == "ring"
+if ring then
+    assert(mode == "filtered", "grid strategy not valid for ring")
+    mode = "ring"
+end
+local fields = S.fieldsFor(spec.cases[1])
 
 local function hash(path)
     return F.cmd({ "sha256sum", "--", path }):sub(1, 64)
@@ -36,7 +42,9 @@ for _, label in ipairs(labels) do
     note(label .. " compiler=" .. hashes[label])
 end
 local raw = {
-    "limit pair arm protocol bits " .. table.concat(S.fields, " ") .. " " .. table.concat(S.work, " "),
+    "n pair arm protocol bits "
+        .. table.concat(fields, " ")
+        .. (ring and "" or " " .. table.concat(S.work, " ")),
 }
 
 local function sample(case, i, label)
@@ -53,14 +61,26 @@ local function sample(case, i, label)
         case.n,
         image,
     }
-    if mode == "compare" then
+    if ring then
+        cmd = {
+            "taskset",
+            "-c",
+            cpu,
+            binaries[label],
+            "ring-sample",
+            spec.source,
+            case.n,
+            case.t,
+            image,
+        }
+    elseif mode == "compare" then
         cmd[#cmd + 1] = label == "A" and "exact" or "filtered"
     elseif label == "B" then
         cmd[#cmd + 1] = mode
     end
     local line = F.cmd(cmd)
     local row = S.parse(line, case, hash(image))
-    if not row.scalar then
+    if not ring and not row.scalar then
         assert(label == "A" and baseline ~= "", "missing counters")
         line = line .. " - - - - -"
     end
@@ -79,7 +99,15 @@ for _, case in ipairs(spec.cases) do
             rows[label][i] = sample(case, i, label)
         end
     end
-    note("n=" .. case.n .. " image=" .. case.image .. " bits=" .. case.bits)
+    note(
+        "n="
+            .. case.n
+            .. (ring and " t=" .. case.t or "")
+            .. " image="
+            .. case.image
+            .. " bits="
+            .. case.bits
+    )
     for _, label in ipairs(labels) do
         if rows[label][1].scalar then
             for _, key in ipairs(S.work) do
@@ -90,7 +118,7 @@ for _, case in ipairs(spec.cases) do
                 note(label .. " " .. key .. " " .. value)
             end
         end
-        for _, key in ipairs(S.fields) do
+        for _, key in ipairs(fields) do
             note(string.format("%s %s %.1f [%.0f,%.0f]", label, key, S.stats(rows[label], key)))
         end
     end

@@ -43,11 +43,13 @@ transfer to the independently developed JIT.
 - [x] **4c — Pi, tighter budgets and JIT notes.** [Cold comparisons and limits](grid.md#compiler-transfer)
   distinguish typical cost from worst-case work. No JIT implementation or simulation.
 
+- [x] **5 — Changing private arrays.** [Loop ring](ring.md) lowers pure
+  reductions and a cyclic overwrite from unchanged source to the measured
+  [fractional witness](bounds/ring/README.md), with both arguments dynamic.
+
 ### Outstanding
 
-- [ ] **5 — Changing private arrays.** [Loop ring](blind/ring/README.md):
-  measure the whole checksum with runtime round count and length, then bound
-  the native result before source transfer and the compile-speed pass.
+- [ ] **5b — Ring compilation speed and JIT notes.** Preserve the frozen image.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 

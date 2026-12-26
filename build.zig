@@ -278,6 +278,27 @@ pub fn build(b: *std.Build) void {
         ring_step.dependOn(&b.addInstallArtifact(ring_search, .{}).step);
         ring_step.dependOn(&b.addRunArtifact(ring_tests).step);
 
+        // Independent, trusted witness only. Never linked into the compiler.
+        const witness_file = b.addWriteFiles().add("witness.zig", @embedFile("aot/bounds/ring/coeff.zig") ++
+            "\nconst shift = 10;\nconst fractional = true;\nconst paired = false;\n" ++ @embedFile("aot/bounds/ring/evaluate.zig") ++
+            "\nexport fn matchedRing(n:u32,t:u32,_:*const anyopaque) u32 { return @call(.always_inline, ring, .{n,t}); }\n");
+        const witness = b.addObject(.{ .name = "ring-witness", .root_module = b.createModule(.{
+            .root_source_file = witness_file,
+            .target = target,
+            .optimize = .fast,
+            .stack_protector = false,
+        }) });
+        const matched = b.createModule(.{
+            .root_source_file = b.path("aot_ring_compare.zig"),
+            .target = target,
+            .optimize = .fast,
+            .link_libc = true,
+            .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
+        });
+        matched.addObject(witness);
+        const comparison = b.addExecutable(.{ .name = "ring-compare", .root_module = matched });
+        b.step("ring-compare", "Compare independent calls to the reference and source image").dependOn(&b.addInstallArtifact(comparison, .{}).step);
+
         const reference = b.createModule(.{
             .root_source_file = b.path("aot.zig"),
             .target = target,

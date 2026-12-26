@@ -188,6 +188,7 @@ end
 
 local function exercise(root)
     grid(root)
+    require("aot.cost.test_ring_source")(root, compiler, run, text, digest, read, replace)
     local src = root .. "/input.mah"
     local function write(s)
         local f = io.open(src, "w")

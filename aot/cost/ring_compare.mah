@@ -1,0 +1,36 @@
+local F = require("aot.blind.files")
+local S = require("aot.cost.compile_samples")
+assert(#arg == 2 and arg[2]:match("^%d+$"))
+local data = F.cmd({
+    "taskset",
+    "-c",
+    arg[2],
+    "zig-out/bin/ring-compare",
+    stderr = "merge",
+})
+F.publish(arg[1], data .. "\n")
+local rows = {}
+for line in data:gmatch("[^\n]+") do
+    local t, count, pair, a, b = line:match("^(%d+) (%d+) (%d+) (%d+) (%d+)$")
+    assert(t and tonumber(a) > 0 and tonumber(b) > 0)
+    rows[t] = rows[t] or {}
+    local i = tonumber(pair) + 1
+    rows[t][i] = rows[t][i] or {}
+    table.insert(rows[t][i], {
+        witness = tonumber(a) / tonumber(count),
+        source = tonumber(b) / tonumber(count),
+    })
+end
+for _, t in ipairs({ "64", "16", "4096" }) do
+    local medians = {}
+    assert(#rows[t] == 16)
+    for i, samples in ipairs(rows[t]) do
+        assert(#samples == 13)
+        local a = S.stats(samples, "witness")
+        local b = S.stats(samples, "source")
+        medians[i] = { witness = a, source = b, ratio = b / a }
+    end
+    for _, key in ipairs({ "witness", "source", "ratio" }) do
+        print(t, key, S.stats(medians, key))
+    end
+end
