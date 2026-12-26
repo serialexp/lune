@@ -8,6 +8,7 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
+| `sieve-v1` | [operator reference](sieve-v1/README.md) | 14 regions, ns/call | `sieve-v1-trial-runs` |
 | `ring-v2` | [revisions](ring-v2/README.md) | 23 full-range regions, ns/call | `ring-v2-trial-runs` |
 | `ring-v1` | [TASK.md](ring/TASK.md) + `ring.h` | Zig ns/call, 256 and 512 varying calls | `ring-v1-trial-runs` |
 | `codec-v1` | [TASK.md](packet/TASK.md) + `codec.h` | ns/call at 50k and 1M; callable and round trip | `codec-trial-runs` |

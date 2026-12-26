@@ -219,6 +219,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_pi.mah
     ./zig-out/bin/mahina aot/blind/test_proof.mah
     ./zig-out/bin/mahina aot/blind/test_ring.mah
+    ./zig-out/bin/mahina aot/blind/test_sieve.mah
     python3 -B -m unittest discover -s aot/blind -v
 
 # Enumerate the bounded ring grammar and judge each standalone witness.

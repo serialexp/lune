@@ -185,6 +185,16 @@ local function exercise(root)
     end
     local summary = revision.prompt(ring, "claude", acceptedRoot)
     assert(summary:find("512 calls:", 1, true) and summary:find("ring: 7.000", 1, true))
+    local sieve = W.get("sieve-v1")
+    assert(#sieve.modes == 14 and sieve.modes[1] == "n=2" and sieve.modes[10] == "n=4000000")
+    assert(sieve.modes[11] == "n=1000000" and sieve.modes[14] == "square")
+    rejects(scores.summarize, sieve, raw(sieve):gsub("8 13 %d+\n", ""))
+    local sieve_run = invite(sieve, "claude", root .. "/sieve", 1, answer, mockVersion)
+    local packet = F.packet(sieve)
+    assert(
+        F.read(sieve_run .. "/prompt.txt")
+            == "TASK.md\n\n" .. packet["TASK.md"] .. "\nsieve.h\n\n" .. packet["sieve.h"]
+    )
     local v2 = W.get("ring-v2")
     assert(#v2.modes == 23 and v2.modes[1] == "t=1" and v2.modes[10] == "t=4096")
     assert(v2.modes[14] == "n=0" and v2.modes[23] == "n=1000000")

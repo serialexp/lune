@@ -1,6 +1,28 @@
 -- Only registered IDs select paths, packet bytes, ABI and timing semantics.
 local root = "aot/blind/"
 local specs = {
+    ["sieve-v1"] = {
+        packet = root .. "sieve-v1",
+        header = "sieve.h",
+        hashes = {
+            ["TASK.md"] = "440a7f5efb776c1c01d7dd66418b06979974c190e0130441e206d2a5edf43a0f",
+            ["sieve.h"] = "a0e921a4c37327a944e17450f2f42b29c906f90ecceb150b6c0d3dd97d56cb21",
+        },
+        zig = true,
+        rejection_feedback = true,
+        judge = root .. "sieve-v1/judge.zig",
+        object = ".zig-cache/trial-sieve-v1.o",
+        exports = { "sieve" },
+        sizes = { 8 },
+        unit = "call",
+        archive = "sieve-v1-trial-runs",
+        coverage = {
+            axes = {
+                { "n", 2, 4000000 },
+            },
+            mixed = { "n=1000000", "mixed", "small", "square" },
+        },
+    },
     ["ring-v2"] = {
         packet = root .. "ring-v2",
         header = "ring.h",

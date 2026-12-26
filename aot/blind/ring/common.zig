@@ -195,7 +195,7 @@ pub fn preflight(entry: Entry, seed: u32) !void {
     }) |input| try check(entry, input, incremental(input));
 }
 
-fn now() error{ClockFailed}!u64 {
+pub fn now() error{ClockFailed}!u64 {
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) != 0) return error.ClockFailed;
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));

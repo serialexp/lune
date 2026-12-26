@@ -1,0 +1,62 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("sieve-v1")
+local runner = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+local cpu = assert(tonumber(F.cmd({
+            "cat",
+            "/proc/self/status",
+        }):match("Cpus_allowed_list:%s*(%d+)")))
+
+for _, pair in ipairs({
+    { 1, 1 },
+    { 2, 1 },
+    { 3, 2 },
+    { 4, 2 },
+    { 25, 9 },
+    { 1000, 168 },
+    { 1000000, 78498 },
+    { 4000000, 283146 },
+}) do
+    local n, want = table.unpack(pair)
+    local line = F.cmd({ "./zig-out/bin/mahina", "bench/sieve_int.lua", tostring(n) })
+    assert(line == string.format("Primes up to %8d %8d", math.max(2, n), want))
+end
+
+local function run(path)
+    runner.compiled(spec, path, function(exe, meta)
+        assert(meta.disassembly:find("<sieve>", 1, true))
+        for _, seed in ipairs({ 1, 4294967295 }) do
+            local row = scores.summarize(spec, runner.measure(exe, cpu, seed))["8"]
+            for _, mode in ipairs(spec.modes) do
+                assert(#row.raw_batch_ns[mode] == 13)
+            end
+        end
+    end)
+end
+
+local function exercise(root)
+    local reference = spec.packet .. "/reference/entry.zig"
+    run(reference)
+    local function rejects(code, expected)
+        local path = root .. "/entry.zig"
+        F.write(path, code)
+        local ok, err = pcall(run, path)
+        assert(not ok and tostring(err):find(expected, 1, true), tostring(err))
+    end
+    rejects("export fn wrong(_: u32) u32 { return 1; }", "expected ABI exports: missing sieve")
+    rejects("export fn sieve(_: u32) u32 { return 78498; }", "WrongResult")
+    rejects([[export fn sieve(_: u32) u32 {
+        const changed: u32 = 0x3f80;
+        asm volatile ("ldmxcsr (%[control])" : : [control] "r" (&changed), : .{ .memory = true });
+        return 1;
+    }
+]], "BadFpControls")
+end
+
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-sieve-XXXXXXXX" })
+local ok, err = pcall(exercise, root)
+F.cmd({ "rm", "-r", "--", root })
+if not ok then
+    error(err)
+end
+print("Sieve tier zero, isolated reference, score coverage and rejection controls: OK")
