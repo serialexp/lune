@@ -1595,3 +1595,10 @@ Private `~/Projects/ring-v2-trial-runs/full-{1,2}`. No provider requests.
 [All 23 regions, two streams, independent rows and cold baseline](../ring-v2.md).
 `just aot-ring-compare <fresh-output> <seed> 3`; the prior v1 recipe signature
 and 88-row image are historical. No submitted code enters the compiler.
+
+## Ring v2 cold compilation (2026-12-26)
+
+[Stage medians, all 23 fixtures and JIT notes](../ring-v2.md#gate-6--cold-compilation-to-identical-bytes).
+`d0d32a7f` vs batched row preparation, CPU 3, private
+`~/Projects/ring-v2-trial-runs/cold-2/`. 552 identical images, 536–679 µs
+cold medians after the change. No change to the execution comparison.

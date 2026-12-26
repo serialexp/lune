@@ -8,13 +8,12 @@ Review historical SmallArray, Pi and grid-proof timing distributions against
 [the full-range rule](aot/blind/README.md). Preserve old evidence and separate
 any new protocol. No new provider authorization for those workloads.
 
-## AOT uncached cyclic reductions (2026-12-26)
+## AOT cyclic constant specialization (2026-12-26)
 
-[Ring transfer](aot/ring.md#final-verification-after-review): at length 4096,
-853 ns vs 303 ns for the fixed-constant witness. Price retaining proved basis
-values and computing only requested phases against the extra image footprint.
-Keep both inputs dynamic, measure mixed lengths, and re-freeze any new image
-before a new compile-speed pass. No live JIT change.
+[V2](aot/ring-v2.md) retired v1's uncached path. To isolate the remaining
+prefix and mixed gaps, compare constant-divisor lowering and plan addressing
+independently with both arguments dynamic. Re-freeze any new target before
+another compile-speed pass. No live JIT change.
 
 ## A recorded builtin that declines aborts where it could stitch (noted 2026-12-21)
 

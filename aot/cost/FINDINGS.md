@@ -349,6 +349,11 @@ inputs and 1.26–1.27× on prefixes. A position-independent base and dynamic
 reciprocal corrections differ from constant specialization. This comparison
 does not identify either change as the sole cause.
 
+Batching the independent cyclic denominators and rolling powers cut cold
+compilation 53–55% across 23 fixtures at identical bytes. Preparation still
+costs 457–577 µs, far more than emission and mapping together. Charge the
+full table to compilation even if only one length is used at runtime.
+
 ## Updating this record
 
 When a result changes what we know, update the relevant phenomenon here in

@@ -69,6 +69,8 @@ test "ring native prefix, direct and reconstructed paths match the independent s
     if (comptime !supported) return error.SkipZigTest;
     for ([_]ring.Fold{
         measured_fold,
+        // Even lengths have unit multiplier: reconstruct from mean-zero anchors.
+        .{ .base = 16777258, .period = 13, .modulus = 16777259, .intercept = 0, .slope = 1, .initial = 7 },
         .{ .base = 5, .period = 4, .modulus = 1_000_000_007, .intercept = 2, .slope = 0, .initial = 42 },
         .{ .base = 31, .period = 13, .modulus = 100160063, .intercept = 1, .slope = 1, .initial = 7 },
         .{ .base = 17, .period = 7, .modulus = 998244353, .intercept = 3, .slope = 2, .initial = 91 },

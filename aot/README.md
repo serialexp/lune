@@ -50,9 +50,11 @@ transfer to the independently developed JIT.
 - [x] **5b — Ring compilation speed and JIT notes.** [Matched cold runs](ring.md#final-verification-after-review)
   preserve the 57,248-byte image and separate the uncached recovery cost.
 
-### Outstanding
+- [x] **5c — Ring full-domain trial.** Steps 5/5b describe v1 only.
+  [V2 transfer and cold compilation](ring-v2.md) cover 4096 lengths and
+  23 regions. Batch inversion cuts cold compilation 53–55% at fixed bytes.
 
-- [ ] **Ring full-domain trial.** Steps 5/5b above describe the historical v1 image only. [V2 source transfer](ring-v2.md) measured; optimize cold compilation of that image.
+### Outstanding
 
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.

@@ -89,3 +89,80 @@ cut median compile cost by at least 30% in each region, with no change to
 the image or allocation count. Reuse row storage for prefix products, no
 per-length heap scratch. Check composite nonunits and the special base-one
 case separately. Reject the optimization on any image or legality change.
+
+## Gate 6 — cold compilation to identical bytes
+
+Against `d0d32a7f`, run `just aot-profile <fresh-directory> 3 ../ring-v2-trial-runs/compiler-baseline ring`. A is the saved compiler above,
+B is `febbde7cc74c`. Twelve alternating AB/BA pairs of fresh processes per
+public fixture. The fixtures name regions, not execution distributions:
+both compilers always build all lengths. All 552 files independently hashed
+to `5452c0fabf7e`, with identical answers, seven allocations and 65,534
+tracked peak bytes. No cache fill, lazy work or warm reuse. The independent
+4096-row and domain check also passed. Compile and preparation medians in µs;
+paired ratios are medians [min,max]. Run is one cold invocation, not the
+batched execution experiment above. Every run interval includes parity.
+
+| Fixture | A compile | B compile | B prepare | Compile B/A | Run B/A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| t=1 | 1205.0 | 562.6 | 465.1 | 0.4663 [0.4487,0.5109] | 1.0000 [0.7407,1.5000] |
+| t=456 | 1189.5 | 563.4 | 460.6 | 0.4698 [0.3886,0.6375] | 0.9444 [0.6931,1.2857] |
+| t=911 | 1191.3 | 554.4 | 462.7 | 0.4645 [0.4306,0.5064] | 1.1250 [0.6306,1.2857] |
+| t=1366 | 1472.6 | 669.2 | 570.5 | 0.4599 [0.4310,0.7218] | 1.0000 [0.8264,1.3000] |
+| t=1821 | 1475.4 | 667.8 | 571.7 | 0.4525 [0.4422,0.4821] | 1.0000 [0.7921,1.3100] |
+| t=2276 | 1345.9 | 618.1 | 515.6 | 0.4635 [0.4252,0.5789] | 1.0000 [0.7769,1.1000] |
+| t=2731 | 1467.6 | 679.3 | 576.7 | 0.4611 [0.4379,0.4973] | 1.1050 [0.8108,1.2500] |
+| t=3186 | 1199.3 | 564.3 | 460.9 | 0.4588 [0.4491,0.5289] | 0.9199 [0.7000,1.2500] |
+| t=3641 | 1215.6 | 547.9 | 464.2 | 0.4576 [0.4348,0.4701] | 0.9444 [0.7778,1.1571] |
+| t=4096 | 1186.7 | 535.8 | 457.1 | 0.4546 [0.4441,0.4668] | 1.0056 [0.7273,1.4429] |
+| mixed | 1189.8 | 545.9 | 467.0 | 0.4551 [0.4347,0.4722] | 0.9450 [0.7000,1.1000] |
+| n<t | 1472.0 | 670.3 | 571.5 | 0.4558 [0.4192,0.5059] | 1.0000 [0.8182,1.3750] |
+| n~t | 1343.9 | 639.3 | 529.3 | 0.4614 [0.3877,0.5552] | 1.0050 [0.8901,1.2857] |
+| n=0 | 1221.3 | 575.6 | 461.1 | 0.4664 [0.4504,0.5158] | 1.0572 [0.7778,1.1833] |
+| n=111111 | 1178.2 | 536.6 | 458.3 | 0.4550 [0.4361,0.4798] | 1.1111 [0.8750,1.4286] |
+| n=222222 | 1258.1 | 575.0 | 475.6 | 0.4551 [0.3604,0.6064] | 1.0050 [0.6667,2.2000] |
+| n=333333 | 1196.4 | 558.4 | 462.1 | 0.4679 [0.4258,0.7284] | 1.0556 [0.7273,1.4286] |
+| n=444444 | 1199.0 | 553.2 | 462.6 | 0.4623 [0.4439,0.8706] | 1.0050 [0.8889,1.7100] |
+| n=555555 | 1190.1 | 544.3 | 461.0 | 0.4562 [0.4408,0.4643] | 1.0495 [0.7778,1.2500] |
+| n=666666 | 1451.2 | 658.3 | 568.1 | 0.4541 [0.4333,0.4667] | 1.0000 [0.6923,1.2100] |
+| n=777777 | 1479.3 | 668.7 | 572.5 | 0.4486 [0.4381,0.4621] | 1.1111 [0.7000,1.3750] |
+| n=888888 | 1482.3 | 678.8 | 571.1 | 0.4576 [0.4361,0.4876] | 0.9959 [0.5687,1.2100] |
+| n=1000000 | 1192.8 | 550.6 | 461.4 | 0.4639 [0.4151,0.5402] | 1.0000 [0.8333,1.2625] |
+
+**Keep the change.** Paired median cuts of 53–55% beat the 30% prediction
+in every region. Preparation fell from 1,097–1,381 to 457–577 µs. B's
+other stage medians: derive 65–98 µs, emit 2.4–3.4 µs, map 10–14 µs.
+
+Roll `a = base^t` and `a^period` forward, and inverse powers backward.
+Store each denominator and the product preceding it in the unfinished row.
+One inversion of the total suffices: on the reverse pass multiply its
+reciprocal by the preceding product to get the row inverse, then by the
+current denominator instead to advance the running reciprocal. A product is
+a unit iff each factor is a unit, including for composite moduli. Substitute
+one for the denominator when `a=1` and retain the separately checked zero-mean
+solve there. Tests exercise that path through both direct and reconstructed
+rows, and reject a nonunit after basis construction.
+
+The ordinary 4096-row path now uses two power calls and one inverse in
+aggregate instead of three powers and one inverse per row. Compute forces
+once per residue (780 bytes fixed stack scratch). After finding the cycle
+origin, replay only through the second anchor except for the eight direct
+rows. The remaining O(length bound × period) work dominates; no optional
+search remains. Further reductions would not change the measured execution
+ranking or the decision to retain this preparation algorithm.
+
+### Potential JIT use, not measured
+
+The private-array proof, read-before-write ordering and affine carry are
+reusable. Guard the argument bounds, numeric representation, invariant
+weights, period, base and modulus before effects. Escape, aliasing, an
+observable intermediate write or a failed arithmetic/unit proof rules out
+this substitution. Resume the original loop from untouched state on entry
+failure; a mid-loop transfer would need the live slots, phase and carry,
+not just the final checksum. No such transfer was implemented.
+
+At a hypothetical 100 µs budget even preparation alone is too expensive.
+Emission and mapping fit in isolation; source derivation can use nearly the
+whole budget. Reusing an already proved immutable plan could avoid rebuilding
+all rows, but cache ownership, invalidation and replay would need pricing.
+A smaller specialized table changes the target and needs a fresh execution
+comparison. Neither option permits skipping proofs based on observed inputs.

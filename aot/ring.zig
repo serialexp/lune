@@ -127,18 +127,64 @@ const Basis = struct {
         return f.add(f.mul(weight, a.u[phase]), a.v[phase]);
     }
 
-    fn row(self: *const Basis, plan: *Plan, t: u32) !void {
+    // Store a power, denominator and prefix product in the unfinished
+    // output row. A product is a unit iff every factor is a unit, even
+    // over a composite modulus. A=1 has a distinct mean-zero solution.
+    fn rows(self: *const Basis, plan: *Plan) !void {
+        const s = self.spec;
+        const p = s.period;
+        const f = self.field;
+        var forces: [13]Series = @splat(@splat(0));
+        for (forces[0..p], 0..) |*series, d| {
+            for (series[0..p], 0..) |*v, i| v.* = f.sub(self.geometric.u[(i + 1) * d % p], self.geometric.u[i * d % p]);
+        }
+        const stride = f.pow(s.base, p);
+        var a: u32 = 1;
+        var ap: u32 = 1;
+        var product: u32 = 1;
+        for (&plan.rows) |*r| {
+            a = f.mul(a, s.base);
+            ap = f.mul(ap, stride);
+            const den = if (a == 1) 1 else f.sub(1, ap);
+            r.* = .{ .a = a, .anchors = .{ den, product } };
+            product = f.mul(product, den);
+        }
+        var reciprocal = try f.inverse(product);
+        var inv_a = f.pow(self.inv_base, plan.rows.len);
+        var t: u32 = plan.rows.len;
+        while (t > 0) : (t -= 1) {
+            const r = plan.rows[t - 1];
+            const inv_den = f.mul(reciprocal, r.anchors[1]);
+            reciprocal = f.mul(reciprocal, r.anchors[0]);
+            const force = &forces[t % p];
+            const h = if (r.a == 1) try self.cycle(1, force.*) else self.solve(force, r.a, inv_den, t <= plan.tiny.len);
+            self.row(plan, t, r.a, inv_a, &h);
+            inv_a = f.mul(inv_a, s.base);
+        }
+    }
+
+    // Only direct rows need the entire cycle. The other rows consume
+    // h[0], h[1] and h[floor(p/2)], so stop the replay at that anchor.
+    fn solve(self: *const Basis, force: *const Series, a: u32, inv_den: u32, direct: bool) Series {
+        const f = self.field;
+        const p = self.spec.period;
+        var x: u32 = 0;
+        for (force[0..p]) |delta| x = f.add(f.mul(a, x), delta);
+        var h: Series = undefined;
+        h[0] = f.mul(x, inv_den);
+        const end = if (direct) p else p / 2 + 1;
+        for (1..end) |i| h[i] = f.add(f.mul(a, h[i - 1]), force[i - 1]);
+        return h;
+    }
+
+    fn row(self: *const Basis, plan: *Plan, t: u32, a: u32, inv_a: u32, h: *const Series) void {
         const s = self.spec;
         const f = self.field;
         const p = s.period;
         const d = t % p;
-        const a = f.pow(s.base, t);
         const mean = f.mul(self.mean, f.add(f.mul(s.intercept, t), f.mul(s.slope, t * (t + 1) / 2)));
         const g = &self.geometric;
         const o = &self.ordinary;
-        var force: Series = @splat(0);
-        for (force[0..p], 0..) |*v, i| v.* = f.sub(g.u[((i + 1) * d) % p], g.u[i * d % p]);
-        const h = try self.cycle(a, force);
         const next = (d + 1) % p;
         const initial = f.add(mean, f.sub(self.at(o, t, next), self.at(o, 0, 1)));
         const w = f.add(s.intercept, s.slope);
@@ -147,7 +193,7 @@ const Basis = struct {
         const corrected = f.sub(f.add(f.mul(a, transient), f.sub(self.at(g, t, d), self.at(g, t, next))), w);
         const span = f.mul(t, s.slope);
         const seed = f.sub(f.add(corrected, f.sub(self.at(g, 0, 0), self.at(g, 0, d))), f.mul(span, h[1]));
-        const homogeneous = f.mul(self.unscale, f.mul(seed, f.pow(self.inv_base, t)));
+        const homogeneous = f.mul(self.unscale, f.mul(seed, inv_a));
         const scale = f.mul(self.unscale, s.slope);
         plan.rows[t - 1] = .{ .a = homogeneous, .anchors = .{ f.mul(scale, h[0]), f.mul(scale, h[p / 2]) } };
         if (t > plan.tiny.len) return;
@@ -287,7 +333,7 @@ pub fn prepare(s: Fold) !Plan {
         v.* = b.field.fraction(x);
         x = b.field.mul(x, stride);
     }
-    for (1..plan.rows.len + 1) |t| try b.row(&plan, @intCast(t));
+    try b.rows(&plan);
     return plan;
 }
 
@@ -387,4 +433,22 @@ test "full hybrid rejects unproved sums and five-product overflow" {
     s = example;
     s.modulus = 0x7fffffff;
     try std.testing.expectError(error.UnsupportedFold, prepare(s));
+}
+test "batch inversion preserves mean-zero cycles and rejects nonunits" {
+    var s = example;
+    // -1 has order two. For odd period the geometric cycle is a unit,
+    // and even lengths require the separate mean-zero solve.
+    s.modulus = 16777259;
+    s.base = s.modulus - 1;
+    const plan = try prepare(s);
+    for (1..9) |i| {
+        const t: u32 = @intCast(i);
+        try std.testing.expectEqual(literal(s, 123, t), evaluate(s, plan.bucket_mul, &plan.tiny[i - 1], 123, t));
+    }
+    s = example;
+    // 2 has order two modulo 3: 1-2^13 is a unit, 1-2^26 is not.
+    s.base = 2;
+    s.modulus = 3 * 10000019;
+    _ = try Basis.init(s);
+    try std.testing.expectError(error.SingularCycle, prepare(s));
 }
