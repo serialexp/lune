@@ -8,13 +8,6 @@ Review historical SmallArray, Pi and grid-proof timing distributions against
 [the full-range rule](aot/blind/README.md). Preserve old evidence and separate
 any new protocol. No new provider authorization for those workloads.
 
-## AOT caller placement (2026-12-26)
-
-[Shared check](aot/ring-v2.md#late-specialization-supersedes-the-original-image):
-identical SmallArray dependency images showed different caller timings. Control
-for code alignment and stack/buffer placement independently of the compiler
-binary before attributing changes to the generated loop.
-
 ## A recorded builtin that declines aborts where it could stitch (noted 2026-12-21)
 
 Doc 89 round 28's second confirmation (Claude reviewer): `recBuiltin`

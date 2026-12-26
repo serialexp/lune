@@ -251,6 +251,13 @@ loops with and without online tie detection before assigning its cost.
 from 3.322 to 4.007 cycles. Moving it from 24 to 31 decreased cost from
 4.006 to 3.322. A fixed padding rule cannot explain both. [Placement pairs](README.md#measured-ryzen-profile-v1)
 
+**Check the caller too.** With identical mapped bytes, moving the packed
+caller's indirect call from offset 38 to 54 modulo 64 reduced the dependency
+case's paired median time by 22.8%; count stayed flat. Buffer alignment alone
+was ineffective. [Caller controls](README.md#packed-caller-placement) fix
+function alignment across relinks, not internal offsets across code changes.
+Do not charge this difference to the generated instructions.
+
 **Model limitation.** On the same 144 supported training arms the chain and
 stream model had 0.031% median error versus 64.65% for the count baseline.
 But the 32 modeled add-layout arms alone had **13.21%** median error. The

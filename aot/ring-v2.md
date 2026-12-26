@@ -193,7 +193,7 @@ the latter; mixed 0.939 and prefix 0.832. The 48 alternatives under both
 scorers, other images, answers, work counts and allocations were unchanged.
 Packed dependency execution was slower in these processes (1.287 and 1.134,
 second range 0.860–1.947); the caller moved but the selected bytes did not.
-Track this separately from emitted-code speed. Pi 50M compile/run 1.001/1.001.
+See [caller controls](cost/README.md#packed-caller-placement), separate from emitted-code speed. Pi 50M compile/run 1.001/1.001.
 
 Gate 6 prediction: preparation still dominates. Hoisting phase-only affine
 terms out of the row loop and cancelling a power with its inverse should

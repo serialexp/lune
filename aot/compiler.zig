@@ -20,7 +20,9 @@ pub const Executable = struct {
     }
 
     /// Repeated invocations share code but never share mutable program state.
-    pub fn run(self: *const Executable, rounds: u32) !u64 {
+    /// Fix caller placement modulo a cache line across unrelated relinks.
+    /// The indirect call runs once per trip; see cost/README.md, Packed caller placement.
+    pub fn run(self: *const Executable, rounds: u32) align(64) !u64 {
         if (rounds == 0) return error.InvalidCountdown;
         var left = rounds;
         var wire = self.loop.wire;

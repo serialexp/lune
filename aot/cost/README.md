@@ -1613,3 +1613,41 @@ cross-compiler comparison, not the other way around.
 
 
 [Fixed-image follow-up](../ring-v2.md#gate-6-after-binding): `shared-3`, CPU 3, 522–654 µs after phase hoisting; 552 identical images.
+## Packed caller placement
+
+2026-12-26, Zen 5 CPU 3, `33a377b3`, `~/Projects/ring-v2-trial-runs/`.
+Freeze with `just aot-baseline .zig-cache/packed-placement`, then compare
+`just aot-recheck .zig-cache/packed-placement <fresh> 3`. Baseline `67ad72a6b06c`,
+64-byte stack buffers `0834080b0d6f`, both `b6cc63064700`, function alignment
+alone `b0d96489a6fe` (compiler SHA-256 prefixes). `objdump -d
+--disassemble=aot.compiler.Executable.run` shows entry/loop/call moved from
+`104d930/104d9d0/104d9e6` to `104d980/104da20/104da36` for function alone.
+Same stack offsets and loop instructions. This moves the caller, not the
+304-byte mapped image. It does not isolate a particular front-end mechanism.
+
+Private `check-packed.mah`, `check-short.mah` and `check-count.mah`: 16
+alternating pairs per block, exact checksum and image hash checked every time.
+Ratios are second/first median [min,max], not pooled across orders.
+
+| packed archive | model, trips | first → second | run ratio |
+|---|---|---|---|
+| 8 | dependency 10M | base → function | 0.775 [0.231,0.924] |
+| 9 | dependency 10M | base → both | 0.766 [0.697,1.016] |
+| 10 | dependency 10M | function → both | 0.988 [0.217,1.133] |
+| 11 | dependency 10M | both → base | 1.289 [0.196,1.367] |
+| 12 | dependency 10M | function → base | 1.299 [0.935,2.440] |
+| 13 | dependency 1M | base → function | 0.746 [0.345,1.066] |
+| 14 | dependency 1M | base → both | 0.971 [0.285,1.647] |
+| 15 | dependency 1M | function → base | 1.285 [0.701,1.872] |
+| 16 | dependency 1M | both → base | 1.235 [0.471,2.083] |
+| 17 | count 10M | base → function | 1.001 [0.922,1.053] |
+| 18 | count 10M | function → base | 1.003 [0.949,1.060] |
+
+Buffers alone (exploratory median 0.994) did not explain the effect.
+`shared-4` with both reversed direction on dependency (1.045; sibling busy
+53/55 ticks). `shared-5` with function only: dependency 0.772 [0.205,0.989]
+(4/39 ticks), count 0.999, width medians 0.970–1.010, Pi 1.000–1.004,
+ring batches 0.985–1.005. No changed alternatives, images or work. Width 16
+cold 1.097 [0.732,1.909] is inconclusive; alignment changes no compile work.
+Keep only the common caller alignment to stabilize its offset across relinks.
+No kernel speedup, claim about all placements, or new scorer coefficient.
