@@ -221,6 +221,11 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_ring.mah
     python3 -B -m unittest discover -s aot/blind -v
 
+# Enumerate the bounded ring grammar and judge each standalone witness.
+trial-ring-bounds output: _trial-tools
+    zig build ring-bounds -Dcpu=x86_64_v3 --summary all
+    ./zig-out/bin/mahina aot/bounds/ring/witnesses.mah {{quote(output)}}
+
 # Pi-specific full-domain certificate; independent of the codec grammar.
 trial-pi-bounds:
     zig build pi-bounds -Dcpu=x86_64_v3 --summary all

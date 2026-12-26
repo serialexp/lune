@@ -1557,3 +1557,9 @@ Raw samples, images and summaries under `.zig-cache/transfer-{exact,filtered,com
 saved compiler SHA-256 prefix `8a4826d87bf2`, current `a2465c0df1e3`. The earlier
 v1/v2 development measurements preceded the final rejection-counter change;
 not pooled. No native execution cost-model change.
+## Ring native bounds (2026-12-26)
+
+[Trial and operator](../blind/ring/README.md) · [finite search and matched
+controls](../bounds/ring/README.md). CPU 3, Ryzen 9900X, Zig 0.17 x86-64-v3.
+The independent 10fs witness ties the synthesis on two timed length bands.
+Eight matched reduction controls, 128 pairs, separate from cost-model validation.

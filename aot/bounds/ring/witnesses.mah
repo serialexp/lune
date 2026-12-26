@@ -1,0 +1,48 @@
+-- Assemble only in-tree trusted fragments, then exercise the frozen sandbox.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local S = require("aot.blind.scores")
+local spec = require("aot.blind.workloads").get("ring-v1")
+local sandbox = require("aot.blind.sandbox")
+local root = assert(arg[1])
+assert(#arg == 1 and root ~= "")
+local enumeration = proc.run({ "zig-out/bin/ring-bounds", stderr = "merge" })
+assert(enumeration.ok and not enumeration.truncated)
+local src = "aot/bounds/ring/"
+local coeff = F.read(src .. "coeff.zig")
+local evaluate = F.read(src .. "evaluate.zig")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+F.cmd({ "mkdir", "-m700", "--", root })
+local count = 0
+for line in string.decode(enumeration.stdout):gmatch("[^\n]+") do
+    local k, frac, pair, size, products = line:match("^plan (%d+) (%a+) (%a+) (%d+) (%d+)$")
+    assert(k and (frac == "true" or frac == "false") and (pair == "true" or pair == "false"))
+    local name = k .. (frac == "true" and "f" or "r") .. (pair == "true" and "p" or "s")
+    local dir = root .. "/" .. name
+    F.cmd({ "mkdir", "-m700", "--", dir })
+    local settings = string.format(
+        "\nconst shift = %s;\nconst fractional = %s;\nconst paired = %s;\n",
+        k,
+        frac,
+        pair
+    )
+    local file = dir .. "/entry.zig"
+    F.publish(file, coeff .. settings .. evaluate)
+    sandbox.compiled(spec, file, function(exe, meta)
+        -- Frozen LLVM layout: the first return ends the table path; the
+        -- preceding out-of-line fallback jump contains no products.
+        local body = assert(meta.disassembly:match("<ring>:(.-)\tret"))
+        local _, actual = body:gsub("\ti?mulx?%s", "")
+        assert(actual == tonumber(products), "product count differs from plan")
+        meta.scores = S.summarize(spec, sandbox.measure(exe, cpu, 1234))
+        meta.logical_cpu = cpu
+        meta.seed = 1234
+        meta.bytes_budget = tonumber(size)
+        meta.products = tonumber(products)
+        meta.provenance = "bounded witness validation"
+        R.publish(dir .. "/validation.json", meta)
+        print(name, size, products, meta.entry_sha256:sub(1, 12))
+    end)
+    count = count + 1
+end
+assert(count == 8)

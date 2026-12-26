@@ -1,6 +1,6 @@
 # Native CPU behaviour — findings by phenomenon
 
-Last updated: 2026-12-25 · AMD Ryzen 9 9900X (Zen 5), Linux x86-64
+Last updated: 2026-12-26 · AMD Ryzen 9 9900X (Zen 5), Linux x86-64
 
 Start here before designing a probe or assigning a cost. The [experiment
 log](README.md) owns methods, archive hashes and commands. [Design 90](../../docs/design/90-native-cost-graph.md)
@@ -307,6 +307,17 @@ one instruction, a runtime speedup or a worst-case latency bound.
 - **Keep targets separate.** Do not pool Ryzen and [C8a](README.md#manual-amd-runner--separate-c8a-target)
   or use the [local LLVM Zen 4 fallback](README.md#p1--source-audit-2026-12-23)
   as Zen 5 evidence. No full-loop predictor or JIT selection rule is validated.
+
+## Exact modular sums via fixed-point coefficients
+
+On Ryzen 9900X, [ring controls](../bounds/ring/README.md) replaced two
+reciprocal remainder sequences with two high products. At fixed table layout
+and radix this reduced whole-call medians by 11.7–15.5% across eight cells.
+For nonnegative weights, round each coefficient divided by M **up** to a
+64-bit fraction. Wrapping sums followed by a high multiply by M recover the
+exact residue when total weight times M is below 2^64. Signed weights need a
+new proof. Account for the table footprint and fallback range separately;
+this is not a general price for multiplication or a JIT policy.
 
 ## Updating this record
 

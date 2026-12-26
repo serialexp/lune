@@ -266,6 +266,18 @@ pub fn build(b: *std.Build) void {
         bounds_step.dependOn(&b.addRunArtifact(search).step);
         bounds_step.dependOn(&b.addRunArtifact(search_tests).step);
 
+        const ring_bounds = b.createModule(.{
+            .root_source_file = b.path("aot/bounds/ring/search.zig"),
+            .target = target,
+            .optimize = .safe,
+        });
+        runner.addImports(ring_bounds);
+        const ring_search = b.addExecutable(.{ .name = "ring-bounds", .root_module = ring_bounds });
+        const ring_tests = b.addTest(.{ .root_module = ring_bounds, .test_runner = runner.config() });
+        const ring_step = b.step("ring-bounds", "Enumerate ring witnesses and check their domain");
+        ring_step.dependOn(&b.addInstallArtifact(ring_search, .{}).step);
+        ring_step.dependOn(&b.addRunArtifact(ring_tests).step);
+
         const reference = b.createModule(.{
             .root_source_file = b.path("aot.zig"),
             .target = target,
