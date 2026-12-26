@@ -325,6 +325,18 @@ bands but 2.82× at length 4096. Never extend the cached result to uncached
 lengths. One strict lower reciprocal per modulus can produce all the exact
 upward fractions; check that the discarded error is smaller than 1/M.
 
+The [23-region rescore](../blind/ring-v2/README.md) reverses the native
+comparison. The submitted synthesis (not the compiler witness) took 6088 ns
+per mixed call versus 12.33 for the bounded-replay operator. Its 2.19 ns at
+t=1 is real but does not price constructing an uncached row. Evaluate table
+coverage and the recovery algorithm before comparing local instruction costs.
+
+The [revisions](../blind/ring-v2/revisions.md) replace per-call construction
+with two or three anchors per length and bounded phase reconstruction. The
+new synthesis takes 7.75 ns mixed but loses at t=1 and near n=t to the
+three-anchor variant. The comparison changes several factors at once;
+measure controlled variants before attributing differences to anchor count.
+
 ## Updating this record
 
 When a result changes what we know, update the relevant phenomenon here in

@@ -115,7 +115,7 @@ each latest valid entry. Do not use this route for historical codec replay.
    `historical` or `synthesis`). Reports are exclusive-create and include
    hashes, disassembly, raw thread CPU samples, medians and ranges. Rotate
    submission order between repeated trials; report spread, not best-of-N.
-   Keep the two scores separate. The operator, not the model, records identity.
+   Keep every scored region separate. The operator, not the model, records identity.
 4. Audit the disassembly and source for actual materialization, comparison,
    ABI, ISA, no undefined behavior and no harness interference. A passing
    test is not a proof. Return only that participant's own scores or a brief

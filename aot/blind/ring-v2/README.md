@@ -54,3 +54,5 @@ independent witness, **not** the original submission's fallback.
 | n=777777 | 12.29 | 5344.11 | 5541.12 | 4779.66 | 5494.35 |
 | n=888888 | 11.89 | 6433.11 | 6625.89 | 5649.02 | 6557.63 |
 | n=1000000 | 10.72 | 5772.06 | 5856.59 | 5029.14 | 5848.85 |
+
+[Six revision outcomes, paired comparisons and second seed](revisions.md).

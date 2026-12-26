@@ -1576,3 +1576,12 @@ public input stream and includes length 4096, unlike the blind ranking.
 `.zig-cache/ring-profile-v3`, compiler `c9b90d1b5dbc` → `866d459eca6e`;
 96 identical images, 13–19% lower paired cold compilation medians. Keep
 `.zig-cache/ring-transfer-v3.txt` separate from the blind caller timings.
+## Ring full-domain revisions (2026-12-26)
+
+[Protocol and 23 separate scores](../blind/ring-v2/README.md), `563c94ae`.
+Same Ryzen, CPU 3 and ISA. Private `~/Projects/ring-v2-trial-runs/` holds
+`measure.mah`, `report.mah`, `pair.mah` and raw evidence. The unmodified
+operator led the original entries on 22 regions; the old two-score ranking
+cannot select a full-domain target. Do not reuse the old 88-row bound as one.
+
+[Revisions](../blind/ring-v2/revisions.md): mixed 8.06 / 7.75 ns for revised Claude R1 / synthesis. Matched ratio 0.962, synthesis ahead in 15/16. No fresh synthesis, no retries.
