@@ -1585,3 +1585,8 @@ operator led the original entries on 22 regions; the old two-score ranking
 cannot select a full-domain target. Do not reuse the old 88-row bound as one.
 
 [Revisions](../blind/ring-v2/revisions.md): mixed 8.06 / 7.75 ns for revised Claude R1 / synthesis. Matched ratio 0.962, synthesis ahead in 15/16. No fresh synthesis, no retries.
+## Ring full-range native hybrid (2026-12-26)
+
+[Bound, controls, two-seed paired results](../bounds/ring/full.md).
+`just trial-ring-full <fresh-directory>`; CPU 3, 16 AB/BA pairs per block.
+Private `~/Projects/ring-v2-trial-runs/full-{1,2}`. No provider requests.

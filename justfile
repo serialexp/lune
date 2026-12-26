@@ -226,6 +226,11 @@ trial-ring-bounds output: _trial-tools
     zig build ring-bounds -Dcpu=x86_64_v3 --summary all
     ./zig-out/bin/mahina aot/bounds/ring/witnesses.mah {{quote(output)}}
 
+# Full-domain ring grammar, independent generator and sandboxed controls.
+trial-ring-full output: _trial-tools
+    zig build ring-full -Dcpu=x86_64_v3 --summary all
+    ./zig-out/bin/mahina aot/bounds/ring/full.mah {{quote(output)}}
+
 # Pi-specific full-domain certificate; independent of the codec grammar.
 trial-pi-bounds:
     zig build pi-bounds -Dcpu=x86_64_v3 --summary all

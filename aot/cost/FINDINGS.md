@@ -337,6 +337,12 @@ new synthesis takes 7.75 ns mixed but loses at t=1 and near n=t to the
 three-anchor variant. The comparison changes several factors at once;
 measure controlled variants before attributing differences to anchor count.
 
+The [independent hybrid](../bounds/ring/full.md) trades an extra power digit
+for eight direct rows. Compared with its uniform control, t=1 drops to
+0.337× but fixed large lengths cost 1.013–1.039×. Equality in the prefix
+reduces transition time to 0.733× the strict control. No single ordering
+wins every control. Carry the full region vector, not a hot-path score.
+
 ## Updating this record
 
 When a result changes what we know, update the relevant phenomenon here in

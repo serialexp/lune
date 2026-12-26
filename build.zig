@@ -283,6 +283,16 @@ pub fn build(b: *std.Build) void {
         ring_step.dependOn(&b.addInstallArtifact(ring_search, .{}).step);
         ring_step.dependOn(&b.addRunArtifact(ring_tests).step);
 
+        const full_file = b.addWriteFiles().add("full_search.zig", @embedFile("aot/bounds/ring/coeff.zig") ++
+            @embedFile("aot/bounds/ring/full.zig") ++ @embedFile("aot/bounds/ring/full_search.zig"));
+        const full = b.createModule(.{ .root_source_file = full_file, .target = target, .optimize = .safe });
+        runner.addImports(full);
+        const full_step = b.step("ring-full", "Check the full-domain phase bound and build the witness generator");
+        const generator = b.addExecutable(.{ .name = "ring-full", .root_module = full });
+        const full_tests = b.addTest(.{ .root_module = full, .test_runner = runner.config() });
+        full_step.dependOn(&b.addInstallArtifact(generator, .{}).step);
+        full_step.dependOn(&b.addRunArtifact(full_tests).step);
+
         // Independent, trusted witness only. Never linked into the compiler.
         const witness_file = b.addWriteFiles().add("witness.zig", @embedFile("aot/bounds/ring/coeff.zig") ++
             "\nconst shift = 10;\nconst fractional = true;\nconst paired = false;\n" ++ @embedFile("aot/bounds/ring/evaluate.zig") ++

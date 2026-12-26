@@ -1,0 +1,48 @@
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local S = require("aot.blind.scores")
+local W = require("aot.blind.workloads").get("ring-v2")
+local sandbox = require("aot.blind.sandbox")
+local root = assert(arg[1])
+assert(#arg == 1 and root ~= "")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+local generated = proc.run({ "zig-out/bin/ring-full", stderr = "merge", max_bytes = 524288 })
+assert(generated.ok and not generated.truncated)
+local src = "aot/bounds/ring/"
+local body = F.read(src .. "coeff.zig")
+    .. F.read(src .. "full.zig")
+    .. string.decode(generated.stdout)
+F.cmd({ "mkdir", "-m700", "--", root })
+for _, plan in ipairs({
+    { "hybrid", true, true },
+    { "strict", true, false },
+    { "uniform", false, true },
+}) do
+    local dir = root .. "/" .. plan[1]
+    F.cmd({ "mkdir", "-m700", "--", dir })
+    local file = dir .. "/entry.zig"
+    F.publish(
+        file,
+        body
+            .. "export fn ring(n:u32,t:u32) u32 { return evaluate("
+            .. tostring(plan[2])
+            .. ","
+            .. tostring(plan[3])
+            .. ",n,t); }\n"
+    )
+    sandbox.compiled(W, file, function(exe, meta)
+        local size = 0
+        for line in meta.sections:gmatch("[^\n]+") do
+            local bytes, flags = line:match("%]%s+%S+%s+%S+%s+%x+%s+%x+%s+(%x+)%s+%x+%s+(%a+)")
+            if flags and flags:find("A") and not flags:find("X") then
+                size = size + tonumber(bytes, 16)
+            end
+        end
+        assert(size >= 4096 * 12 and size <= 65536, "static data outside budget")
+        meta.scores = S.summarize(W, sandbox.measure(exe, cpu, 1234))
+        meta.logical_cpu, meta.seed = cpu, 1234
+        meta.provenance = "full-range witness validation"
+        R.publish(dir .. "/validation.json", meta)
+        print(plan[1], size, meta.entry_sha256:sub(1, 12))
+    end)
+end
