@@ -127,6 +127,34 @@ const Basis = struct {
         return f.add(f.mul(weight, a.u[phase]), a.v[phase]);
     }
 
+    // For each displacement, split the row seed into an affine term
+    // multiplied by base^t and an affine remainder. span = t*slope.
+    const Phase = struct {
+        force: Series,
+        start: u32,
+        slope: u32,
+        rest: u32,
+        delta: u32,
+    };
+
+    fn phaseTerms(self: *const Basis, plan: *const Plan, d: usize) Phase {
+        const f = self.field;
+        const p = self.spec.period;
+        const g = &self.geometric;
+        const o = &self.ordinary;
+        const next: u32 = @intCast((d + 1) % p);
+        const w = f.add(self.spec.intercept, self.spec.slope);
+        var force: Series = @splat(0);
+        for (force[0..p], 0..) |*v, i| v.* = f.sub(g.u[(i + 1) * d % p], g.u[i * d % p]);
+        return .{
+            .force = force,
+            .start = f.add(plan.seed, f.sub(self.at(o, 0, next), self.at(o, 0, 1))),
+            .slope = o.u[next],
+            .rest = f.sub(f.sub(self.at(g, 0, 0), self.at(g, 0, next)), w),
+            .delta = f.sub(g.u[d], g.u[next]),
+        };
+    }
+
     // Store a power, denominator and prefix product in the unfinished
     // output row. A product is a unit iff every factor is a unit, even
     // over a composite modulus. A=1 has a distinct mean-zero solution.
@@ -134,10 +162,8 @@ const Basis = struct {
         const s = self.spec;
         const p = s.period;
         const f = self.field;
-        var forces: [13]Series = @splat(@splat(0));
-        for (forces[0..p], 0..) |*series, d| {
-            for (series[0..p], 0..) |*v, i| v.* = f.sub(self.geometric.u[(i + 1) * d % p], self.geometric.u[i * d % p]);
-        }
+        var phases: [13]Phase = undefined;
+        for (phases[0..p], 0..) |*v, d| v.* = self.phaseTerms(plan, d);
         const stride = f.pow(s.base, p);
         var a: u32 = 1;
         var ap: u32 = 1;
@@ -156,9 +182,10 @@ const Basis = struct {
             const r = plan.rows[t - 1];
             const inv_den = f.mul(reciprocal, r.anchors[1]);
             reciprocal = f.mul(reciprocal, r.anchors[0]);
-            const force = &forces[t % p];
+            const terms = &phases[t % p];
+            const force = &terms.force;
             const h = if (r.a == 1) try self.cycle(1, force.*) else self.solve(force, r.a, inv_den, t <= plan.tiny.len);
-            self.row(plan, t, r.a, inv_a, &h);
+            self.row(plan, t, terms, inv_a, &h);
             inv_a = f.mul(inv_a, s.base);
         }
     }
@@ -177,7 +204,7 @@ const Basis = struct {
         return h;
     }
 
-    fn row(self: *const Basis, plan: *Plan, t: u32, a: u32, inv_a: u32, h: *const Series) void {
+    fn row(self: *const Basis, plan: *Plan, t: u32, terms: *const Phase, inv_a: u32, h: *const Series) void {
         const s = self.spec;
         const f = self.field;
         const p = s.period;
@@ -185,18 +212,15 @@ const Basis = struct {
         const mean = f.mul(self.mean, f.add(f.mul(s.intercept, t), f.mul(s.slope, t * (t + 1) / 2)));
         const g = &self.geometric;
         const o = &self.ordinary;
-        const next = (d + 1) % p;
-        const initial = f.add(mean, f.sub(self.at(o, t, next), self.at(o, 0, 1)));
-        const w = f.add(s.intercept, s.slope);
-        const start = f.add(f.add(initial, w), f.mul(s.base - 1, s.initial));
-        const transient = f.add(start, f.sub(self.at(g, 0, 1), self.at(g, 0, 0)));
-        const corrected = f.sub(f.add(f.mul(a, transient), f.sub(self.at(g, t, d), self.at(g, t, next))), w);
         const span = f.mul(t, s.slope);
-        const seed = f.sub(f.add(corrected, f.sub(self.at(g, 0, 0), self.at(g, 0, d))), f.mul(span, h[1]));
-        const homogeneous = f.mul(self.unscale, f.mul(seed, inv_a));
+        // inv_a cancels the leading power exactly (base is a proved unit).
+        const start = f.add(mean, f.add(terms.start, f.mul(span, terms.slope)));
+        const rest = f.add(terms.rest, f.mul(span, f.sub(terms.delta, h[1])));
+        const homogeneous = f.mul(self.unscale, f.add(start, f.mul(rest, inv_a)));
         const scale = f.mul(self.unscale, s.slope);
         plan.rows[t - 1] = .{ .a = homogeneous, .anchors = .{ f.mul(scale, h[0]), f.mul(scale, h[p / 2]) } };
         if (t > plan.tiny.len) return;
+        const w = f.add(s.intercept, s.slope);
         const out = &plan.tiny[t - 1];
         for (0..p) |i| {
             const slot = (@as(u32, @intCast(i)) *% plan.bucket_mul) >> 28;
@@ -451,4 +475,30 @@ test "batch inversion preserves mean-zero cycles and rejects nonunits" {
     s.modulus = 3 * 10000019;
     _ = try Basis.init(s);
     try std.testing.expectError(error.SingularCycle, prepare(s));
+}
+test "phase terms preserve the unscaled row seed across all displacement classes" {
+    var spec = example;
+    spec.intercept = 7;
+    spec.slope = 3;
+    spec.initial = 91;
+    const plan = try prepare(spec);
+    const b = try Basis.init(spec);
+    const f = b.field;
+    const p = spec.period;
+    const g = &b.geometric;
+    const o = &b.ordinary;
+    for (0..p) |i| {
+        const d: u32 = @intCast(i);
+        const next = (d + 1) % p;
+        const terms = b.phaseTerms(&plan, d);
+        for ([_]u32{ p + d, 314 * p + d }) |t| {
+            const span = f.mul(t, spec.slope);
+            const w = f.add(spec.intercept, spec.slope);
+            const original = f.add(f.sub(b.at(o, t, next), b.at(o, 0, 1)), plan.seed);
+            try std.testing.expectEqual(original, f.add(terms.start, f.mul(span, terms.slope)));
+            const delta = f.sub(b.at(g, t, d), b.at(g, t, next));
+            const correction = f.sub(f.add(delta, f.sub(b.at(g, 0, 0), b.at(g, 0, d))), w);
+            try std.testing.expectEqual(correction, f.add(terms.rest, f.mul(span, terms.delta)));
+        }
+    }
 }

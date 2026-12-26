@@ -361,6 +361,10 @@ cut mixed by 5.6–5.8% and prefix by 12–17% vs the frozen source image.
 The witness still leads on both. Do not conflate a fixed division with
 `n / t`: the dynamic quotient and remainder still share one divide.
 
+At the new image, factoring phase-dependent coefficients out of the row
+loop saved another 13.6–21.8% cold vs the first bound implementation. This
+changes compilation, not the number of emitted runtime operations.
+
 ## Updating this record
 
 When a result changes what we know, update the relevant phenomenon here in

@@ -198,3 +198,45 @@ Track this separately from emitted-code speed. Pi 50M compile/run 1.001/1.001.
 Gate 6 prediction: preparation still dominates. Hoisting phase-only affine
 terms out of the row loop and cancelling a power with its inverse should
 reduce median cold compilation by ≥10% with no new allocation or image change.
+
+### Gate 6 after binding
+
+`just aot-recheck .zig-cache/gap-cold ../ring-v2-trial-runs/shared-3 3`.
+Twelve alternating process pairs per fixture, cold µs, paired ratio [min,max].
+All 552 ring images match the new pin. Phase-only terms now cost at most 13
+sets of evaluations rather than 4096. After distributing the inverse of the
+proved unit `base^t`, the homogeneous coefficient needs only one remaining
+inverse-power product. Fixed stack scratch grows by 13 × 16 bytes, tracked
+peak stays 65,534 bytes in seven allocations. No delay to the first call.
+
+| Fixture | Before | After | B/A |
+| --- | ---: | ---: | ---: |
+| t=1 | 633.1 | 598.2 | 0.826 [0.636,1.093] |
+| t=456 | 767.0 | 654.2 | 0.856 [0.699,1.010] |
+| t=911 | 787.0 | 601.0 | 0.806 [0.664,0.892] |
+| t=1366 | 787.8 | 618.8 | 0.844 [0.331,1.304] |
+| t=1821 | 633.8 | 526.7 | 0.840 [0.682,1.005] |
+| t=2276 | 654.8 | 583.1 | 0.862 [0.600,1.258] |
+| t=2731 | 785.5 | 629.3 | 0.799 [0.630,2.285] |
+| t=3186 | 744.0 | 609.5 | 0.798 [0.687,1.370] |
+| t=3641 | 635.9 | 532.2 | 0.840 [0.687,0.904] |
+| t=4096 | 765.4 | 554.9 | 0.782 [0.674,0.982] |
+| mixed | 648.1 | 545.4 | 0.840 [0.666,0.993] |
+| n<t | 641.7 | 559.3 | 0.858 [0.774,1.017] |
+| n~t | 666.0 | 532.3 | 0.834 [0.677,2.062] |
+| n=0 | 758.7 | 564.2 | 0.808 [0.660,0.894] |
+| n=111111 | 627.1 | 541.9 | 0.864 [0.746,0.938] |
+| n=222222 | 689.0 | 546.6 | 0.819 [0.594,3.177] |
+| n=333333 | 622.4 | 531.4 | 0.857 [0.715,0.876] |
+| n=444444 | 629.5 | 523.5 | 0.824 [0.662,0.884] |
+| n=555555 | 639.6 | 589.8 | 0.848 [0.618,1.168] |
+| n=666666 | 633.3 | 522.4 | 0.829 [0.684,0.947] |
+| n=777777 | 642.4 | 548.5 | 0.825 [0.662,1.007] |
+| n=888888 | 630.8 | 524.9 | 0.849 [0.667,1.026] |
+| n=1000000 | 636.3 | 536.3 | 0.844 [0.789,0.954] |
+
+All median cuts exceed 10% (13.6–21.8%). Batch execution ratios 0.988–1.013
+with unchanged bytes. No changes to other images or work counters. Phase
+solves and table construction remain the limiting work, still too expensive
+for the hypothetical 100 µs JIT budget. The operand directory is reusable if
+facts can be guarded before effects; its stores cannot replace those guards.

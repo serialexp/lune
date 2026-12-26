@@ -1610,3 +1610,6 @@ CPU 3, `~/Projects/ring-v2-trial-runs/gap-{1,2,3,4,5}` and `shared-{1,2}`.
 Rejected gap-4's changed control; gap-5 pins its predecessor. The source
 image changed deliberately, the data did not. The new pin follows the
 cross-compiler comparison, not the other way around.
+
+
+[Fixed-image follow-up](../ring-v2.md#gate-6-after-binding): `shared-3`, CPU 3, 522–654 µs after phase hoisting; 552 identical images.
