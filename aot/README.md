@@ -59,6 +59,59 @@ transfer to the independently developed JIT.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 
+## Shared compiler recheck
+
+For every shared compiler change, on the same x86-64-v3 Linux host:
+
+```sh
+just aot-baseline .zig-cache/before-change
+# Edit the compiler. Run correctness gates separately from measurements.
+just aot-recheck .zig-cache/before-change .zig-cache/after-change 3
+```
+
+Use fresh directories and only trusted local snapshots. Both recipes build
+first. Each captures a standalone Safe compiler, revision, working-tree status,
+toolchain, architecture and fixture contract. A report directory can itself
+be the next baseline. Use a durable directory under `~/Projects/` for evidence
+that must survive clearing the build cache. No checkout, private seeds,
+provider access, or submitted code. Budget ~50 MiB per report for the current
+matrix, including images; one process at a time, fixed sample counts, no
+per-item heap work inside the native batches.
+
+Read `summary.txt` for paired B/A medians [min,max] (below one is faster),
+`details.txt` for absolute timings, stages, sibling activity and deterministic
+changes. `samples.txt`, `batch-*.txt`, the two audit trees and images retain
+raw evidence. `A` is the saved compiler, `B` the newly built one. Both are
+measured now, pinned to the same CPU, alternating AB/BA. Inspect `status.txt`:
+a revision alone does not identify an uncommitted build.
+
+- SmallArray: verify and compare all 48 alternatives under both scorers,
+  including rank, estimate, bottleneck, instruction count, entry/end and
+  emitted bytes. Time both selected programs at 1M rounds plus the 1–16 word
+  count-scored variants at 65,536 rounds. The dependency model abstains on
+  those variants; the source tests check this explicitly.
+- Scalar nested loop: time derivation and 60,000-trip transform evaluation;
+  check the transform itself. There is no native image for this path.
+- Pi: 50k, 5M and 50M terms, filtered proof including replay counters.
+- Ring v2: 23 cold fixtures and 23 separately timed execution distributions.
+  Use the **batch** rows for execution conclusions, not the single cold call.
+  The public stream uses the existing independent oracle, warmup, 13 samples
+  of 256 calls and 16 process pairs. Its caller is built into the Safe tool;
+  compare within this matrix, not against another harness's absolute times.
+
+Each cold fixture uses 12 fresh process pairs, source in memory through mapping
+(or scalar derivation), then one run. Never pool rows. Wrong answers, unstable
+work within an arm, malformed samples, missing rows and incompatible snapshots
+fail the check. Intentional image changes are measurable: `image` flags a
+between-arm change, `off-pin` a departure from a frozen Pi/ring reference.
+Investigate these and changed selection, allocation or proof counts before
+accepting a change. Do not repin automatically. Timings are evidence, not test
+thresholds. Keep `just aot-test cost-test test` and workload-specific gates;
+this is not a replacement for the full-domain native trial or private holdouts.
+Extend [the registry](cost/recheck_cases.mah) and [tests](cost/test_recheck.mah)
+when adding a transferred workload. Capture a fresh baseline with the new
+contract before changing compiler behavior.
+
 ## Offline optimizer
 
 [Design 90](../docs/design/90-native-cost-graph.md) defines the offline

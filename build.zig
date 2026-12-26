@@ -232,7 +232,12 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });
-            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) addRingTemplate(b, bridge.root_module);
+            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) {
+                addRingTemplate(b, bridge.root_module);
+                bridge.root_module.addImport("ring_common", b.createModule(.{
+                    .root_source_file = b.path("aot/blind/ring/common.zig"),
+                }));
+            }
             tools.dependOn(&b.addInstallFile(bridge.getEmittedBin(), tool[0]).step);
         }
         // Only trusted helpers enter the build graph. Entrants are compiled

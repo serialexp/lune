@@ -1,5 +1,6 @@
 //! Offline driver. Only this layer reads source and writes diagnostic reports.
 pub const debug = @import("jit_unwind").debug;
+pub const ring_v2_input_consumer = true;
 const std = @import("std");
 const compiler = @import("aot/compiler.zig");
 const source = @import("aot/source_packed.zig");
@@ -83,10 +84,11 @@ fn gridSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, name: []co
     try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buf, "work {d} {d} {d} {d} {d}\n", .{ s.scalar, s.exact, s.tie_blocks, s.attempted, s.replayed }));
 }
 
-fn ringSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, args: anytype) !void {
-    const n = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
-    const t = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedLength, 10);
-    const path = args.next() orelse return error.ExpectedOutput;
+fn ringSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, args: anytype, batch: bool) !void {
+    const seed = if (batch) try @import("ring_common").parseSeed(args.next() orelse return error.MissingSeed) else null;
+    const n = if (batch) 0 else try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
+    const t = if (batch) 0 else try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedLength, 10);
+    const path = if (batch) "" else args.next() orelse return error.ExpectedOutput;
     if (args.next() != null) return error.ExtraArgument;
     var tracker = @import("src/mem.zig").TrackingAllocator.init(gpa);
     defer tracker.assertNoLeaks();
@@ -100,6 +102,10 @@ fn ringSample(io: std.Io, gpa: std.mem.Allocator, text: [:0]const u8, args: anyt
     defer kernel.deinit();
     sample.mark(.map);
     const total = sample.last - start;
+    if (seed) |value| {
+        const entry = kernel.page.entry(fn (u32, u32) callconv(.c) u32);
+        return @import("aot/blind/ring-v2/judge.zig").measure(entry, value);
+    }
     const result = try kernel.run(n, t);
     sample.mark(.run);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = kernel.page.code, .flags = .{ .exclusive = true } });
@@ -158,11 +164,14 @@ pub fn main(init: std.process.Init) !void {
     const grid_bench = eql(u8, action, "grid-bench");
     const sample = eql(u8, action, "grid-sample");
     const grid = sample or grid_bench or eql(u8, action, "grid");
-    const ring = eql(u8, action, "ring-sample");
-    if (!ring and !grid and !audit and !bench and !run and !eql(u8, action, "source")) return error.ExpectedAction;
-    const wanted = if (ring) "" else args.next() orelse return error.ExpectedModel;
+    const batch = eql(u8, action, "ring-batch");
+    const ring = batch or eql(u8, action, "ring-sample");
+    const packed_sample = eql(u8, action, "packed-sample");
+    const affine = eql(u8, action, "affine-sample");
+    if (!affine and !packed_sample and !ring and !grid and !audit and !bench and !run and !eql(u8, action, "source")) return error.ExpectedAction;
+    const wanted = if (ring or affine) "" else args.next() orelse return error.ExpectedModel;
     const both = eql(u8, wanted, "both");
-    if (!ring and !grid and !both and !eql(u8, wanted, "count") and !eql(u8, wanted, "dependency")) return error.ExpectedModel;
+    if (!affine and !ring and !grid and !both and !eql(u8, wanted, "count") and !eql(u8, wanted, "dependency")) return error.ExpectedModel;
     const io = init.io;
     const gpa = std.heap.c_allocator;
     var buf: [32769]u8 = undefined;
@@ -173,12 +182,20 @@ pub fn main(init: std.process.Init) !void {
         buf[data.len] = 0;
         break :blk buf[0..data.len :0];
     } else null;
-    if (ring) return ringSample(io, gpa, text.?, &args);
+    if (ring) return ringSample(io, gpa, text.?, &args, batch);
     if (grid) return gridAction(io, gpa, text.?, wanted, &args, grid_bench, sample);
     const rounds = if (bench or audit) 1 else try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedRounds, 10);
     if (rounds == 0) return error.InvalidCountdown;
+    if (affine) {
+        if (args.next() != null) return error.ExtraArgument;
+        return @import("aot/loop_samples.zig").scalar(io, gpa, text.?, rounds, now);
+    }
     const root = if (bench or run) "" else args.next() orelse return error.ExpectedOutput;
     if (args.next() != null) return error.ExtraArgument;
+    if (packed_sample) {
+        if (both) return error.ExpectedModel;
+        return @import("aot/loop_samples.zig").roundTrip(io, gpa, text.?, rounds, root, if (eql(u8, wanted, "count")) .count else .dependency, now);
+    }
     const loop: source.Loop = if (bench or run) undefined else if (text) |src| try source.derive(gpa, src) else .{
         .program = try ir.roundTrip(10, 2, 0, 1000000007),
         .checksum = 0,

@@ -1,0 +1,123 @@
+-- One registry of public, deterministic fixtures. No private trial inputs.
+local F = require("aot.blind.files")
+local S = require("aot.cost.compile_samples")
+local M = {}
+local packed = "bench/small_array.lua"
+local affine = "bench/loop_nest_seq.lua"
+local pi = require("aot.cost.leibniz")
+local ring = require("aot.cost.ring")
+M.sources = {
+    [packed] = "1c6c1df5fb8335489638505143f74726827430d0521396b9095c2bdeedf6badd",
+    [affine] = "e386682c4e3c95684a081d7e4e8fa4a3e0826c4e27a053475f47b735cd8bb326",
+    [pi.source] = pi.digest,
+    [ring.source] = ring.digest,
+}
+M.batch = { "ring-batch", ring.source, "20261226" }
+
+function M.cases(root)
+    local cases = {}
+    local function add(name, args, fixture, fields)
+        cases[#cases + 1] = {
+            name = name,
+            args = args,
+            fixture = fixture,
+            fields = fields or S.fieldsFor(fixture),
+        }
+    end
+    local fields = {
+        "candidates", "bytes", "allocs", "peak", "compile", "derive", "rank", "emit_map", "run",
+        "shortlist", "winner",
+    }
+    for _, model in ipairs({ "dependency", "count" }) do
+        add(
+            "packed/" .. model,
+            { "packed-sample", model, packed, "1000000" },
+            { bits = "20553769" },
+            fields
+        )
+    end
+    local source = F.read(packed)
+    local variant = require("aot.cost.packed_variant")
+    local n = 65536
+    local bits = tostring((96 + n * 4294967040 + n // 256 * 32640) % 97)
+    for width = 1, 16 do
+        local path = root .. "/width-" .. width .. ".mah"
+        F.write(path, variant(source, width))
+        add(
+            "width/" .. width,
+            { "packed-sample", "count", path, tostring(n) },
+            { bits = bits },
+            fields
+        )
+    end
+    add(
+        "affine/60000",
+        { "affine-sample", affine, "60000" },
+        { bits = "359730" },
+        { "steps", "allocs", "peak", "compile", "run", "initial", "scale", "bias", "modulus" }
+    )
+    for _, case in ipairs(pi.cases) do
+        add(
+            "pi/" .. case.n,
+            {
+                "grid-sample",
+                pi.name,
+                pi.source,
+                case.n,
+                case.n,
+            },
+            case
+        )
+    end
+    for _, case in ipairs(ring.cases) do
+        add("ring/" .. case.region, { "ring-sample", ring.source, case.n, case.t }, case)
+    end
+    return cases
+end
+
+function M.parse(case, line, size)
+    local fixture = case.fixture
+    if fixture.image then
+        local row = S.observation(line, fixture, size)
+        assert(
+            row.bytes == size and size > 0 and (fixture.t or row.scalar),
+            "missing image or proof work"
+        )
+        return row
+    end
+    local words = {}
+    for word in line:gmatch("%S+") do
+        words[#words + 1] = word
+    end
+    local scalar = case.args[1] == "affine-sample"
+    assert(
+        words[1] == (scalar and "affine1" or "packed1") and #words == #case.fields + 2,
+        "bad loop protocol"
+    )
+    assert(words[2] == fixture.bits, "loop result changed")
+    local row = {}
+    for i, key in ipairs(case.fields) do
+        local v = words[i + 2]
+        if key == "winner" then
+            assert(v:match("^[%w+_%-]+$") and #v <= 80)
+            row[key] = v
+        else
+            assert(v:match("^%d+$") and #v <= 15, "invalid " .. key)
+            row[key] = tonumber(v)
+        end
+    end
+    if scalar then
+        assert(
+            row.initial == 0 and row.scale == 1 and row.bias == 1506 and row.modulus == 1000003,
+            "affine proof changed"
+        )
+    else
+        assert(
+            row.bytes == size and size > 0 and row.shortlist > 0 and row.shortlist <= row.candidates
+        )
+        assert(row.derive + row.rank + row.emit_map == row.compile, "stage mismatch")
+    end
+    return row
+end
+
+return M

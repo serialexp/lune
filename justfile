@@ -380,6 +380,13 @@ aot-ring-compare output seed cpu="3": build
 aot-ring source n t image: aot-direct-build
     .zig-cache/aot-compile ring-sample {{quote(source)}} {{quote(n)}} {{quote(t)}} {{quote(image)}}
 
+# Freeze the current offline compiler before a shared change. Both paths must be fresh.
+aot-baseline directory: build aot-direct-build
+    ./zig-out/bin/mahina aot/cost/recheck.mah save {{quote(directory)}}
+
+aot-recheck baseline output cpu="3": build aot-direct-build
+    ./zig-out/bin/mahina aot/cost/recheck.mah compare {{quote(baseline)}} {{quote(output)}} {{quote(cpu)}}
+
 # Fresh-process gate 6 samples. Optional saved compiler is A; current is B.
 aot-profile output cpu="3" baseline="" workload="leibniz" mode="filtered": build aot-direct-build
     ./zig-out/bin/mahina aot/cost/profile.mah {{quote(output)}} {{quote(cpu)}} {{quote(baseline)}} {{quote(workload)}} {{quote(mode)}}

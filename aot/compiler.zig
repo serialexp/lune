@@ -36,13 +36,15 @@ pub const Executable = struct {
 };
 
 pub fn compile(gpa: std.mem.Allocator, text: [:0]const u8, options: Options) !Executable {
-    const loop = try source.derive(gpa, text);
-    return compileLoop(gpa, &loop, options);
+    return compileObserved(gpa, text, options, {});
 }
 
-pub fn compileLoop(gpa: std.mem.Allocator, loop: *const source.Loop, options: Options) !Executable {
+pub fn compileObserved(gpa: std.mem.Allocator, text: [:0]const u8, options: Options, observer: anytype) !Executable {
+    const loop = try source.derive(gpa, text);
+    if (@TypeOf(observer) != void) observer.mark(.derive);
     const ranking = try selection.rank(&loop.program, options);
-    return emit(gpa, loop, &ranking);
+    if (@TypeOf(observer) != void) observer.mark(.rank);
+    return emit(gpa, &loop, &ranking);
 }
 
 pub fn emit(gpa: std.mem.Allocator, loop: *const source.Loop, ranking: *const selection.Ranking) !Executable {

@@ -1,0 +1,82 @@
+local S = require("aot.cost.compile_samples")
+local M = {}
+
+function M.order(i)
+    return i % 2 == 1 and { "A", "B" } or { "B", "A" }
+end
+
+local timed = {
+    compile = true,
+    derive = true,
+    prove = true,
+    rank = true,
+    emit = true,
+    map = true,
+    emit_map = true,
+    run = true,
+}
+
+function M.compare(name, rows, fields, count, pin)
+    assert(#rows.A == count and #rows.B == count and count > 0, "incomplete pairs")
+    local details, changes = {}, {}
+    local function stable(key, arm)
+        local v = assert(rows[arm][1][key], "missing " .. key)
+        for _, row in ipairs(rows[arm]) do
+            assert(row[key] == v, name .. " unstable " .. key .. " in " .. arm)
+        end
+        return v
+    end
+    local function fixed(key)
+        local a, b = stable(key, "A"), stable(key, "B")
+        details[#details + 1] = key .. " " .. a .. " -> " .. b
+        if a ~= b then
+            changes[#changes + 1] = key
+        end
+        return a, b
+    end
+    local function timing(key)
+        local a, lo, hi = S.stats(rows.A, key)
+        local b, low, high = S.stats(rows.B, key)
+        local ratio = "n/a"
+        if lo > 0 then
+            local med, min, max = S.stats(rows.B, key, rows.A)
+            ratio = string.format("%.3f [%.3f,%.3f]", med, min, max)
+        end
+        details[#details + 1] = string.format(
+            "%s %.2f [%.2f,%.2f] -> %.2f [%.2f,%.2f] B/A %s",
+            key,
+            a,
+            lo,
+            hi,
+            b,
+            low,
+            high,
+            ratio
+        )
+        return ratio
+    end
+    local ratios = {}
+    for _, key in ipairs(fields) do
+        if timed[key] then
+            ratios[key] = timing(key)
+        else
+            fixed(key)
+        end
+    end
+    if rows.A[1].image then
+        local a, b = fixed("image")
+        if pin and (a ~= pin or b ~= pin) then
+            changes[#changes + 1] = "off-pin"
+        end
+    end
+    if rows.A[1].scalar then
+        for _, key in ipairs(S.work) do
+            fixed(key)
+        end
+    end
+    local flags = #changes > 0 and table.concat(changes, ",") or "-"
+    local line = name .. " | " .. (ratios.compile or "-") .. " | " .. ratios.run .. " | " .. flags
+    return line, name .. "\n  " .. table.concat(details, "\n  "), flags
+end
+
+return M

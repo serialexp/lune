@@ -1,0 +1,68 @@
+-- Include losing alternatives: a shared lowering change need not affect today's winner.
+local F = require("aot.blind.files")
+local json = require("tools.json")
+local M = {}
+
+function M.index(data)
+    assert(
+        data.schema == "offline-selection-v2" and #data.candidates > 0 and #data.candidates <= 64
+    )
+    local result = {}
+    for rank, c in ipairs(data.candidates) do
+        assert(not result[c.key] and c.key:match("^[%w_+%-]+$"), "invalid candidate key")
+        assert(type(c.binary) == "string" and #c.binary == 64 and c.binary:match("^%x+$"))
+        local score = c.score == json.null and "unsupported"
+            or tostring(c.score.estimate) .. "/" .. c.score.bottleneck
+        result[c.key] = table.concat(
+            {
+                rank,
+                c.instructions,
+                c.entry,
+                c["end"],
+                c.binary,
+                score,
+            },
+            " "
+        )
+    end
+    return result
+end
+
+function M.compare(a, b)
+    local changes = {}
+    for key, v in pairs(a) do
+        if b[key] ~= v then
+            changes[#changes + 1] = key .. " " .. v .. " -> " .. (b[key] or "removed")
+        end
+    end
+    for key, v in pairs(b) do
+        if not a[key] then
+            changes[#changes + 1] = key .. " added " .. v
+        end
+    end
+    table.sort(changes)
+    return changes
+end
+
+function M.run(root, invoke)
+    local function read(arm)
+        local path = root .. "/audit-" .. arm
+        invoke(arm, { "audit", "both", path })
+        return path
+    end
+    local a, b = read("A"), read("B")
+    local lines = {}
+    for _, model in ipairs({ "dependency", "count" }) do
+        local function load(dir)
+            return M.index(json.decode(F.read(dir .. "/" .. model .. "/selection.json"), "strict"))
+        end
+        local changes = M.compare(load(a), load(b))
+        lines[#lines + 1] = "audit/" .. model .. " changed alternatives: " .. #changes
+        if #changes > 0 then
+            lines[#lines + 1] = table.concat(changes, "\n")
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+return M

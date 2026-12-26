@@ -27,6 +27,12 @@ function M.parse(line, case, digest, imageBytes)
         M.requireRingImage(case.image)
     end
     assert(digest == case.image, "native image changed")
+    return M.observation(line, case, imageBytes)
+end
+
+-- A differential run records both hashes and reports drift after the full
+-- matrix. Frozen profiles still require exact bytes before accepting a row.
+function M.observation(line, case, imageBytes)
     local words = {}
     for word in line:gmatch("%S+") do
         words[#words + 1] = word

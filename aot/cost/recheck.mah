@@ -1,0 +1,195 @@
+-- Trusted local compilers only. Capture before changing shared compiler code.
+local F = require("aot.blind.files")
+local cases = require("aot.cost.recheck_cases")
+local report = require("aot.cost.recheck_report")
+local scores = require("aot.blind.scores")
+local W = require("aot.blind.workloads").get("ring-v2")
+local compiler = ".zig-cache/aot-compile"
+
+local function hash(path)
+    return F.cmd({ "sha256sum", "--", path }):sub(1, 64)
+end
+
+local function verify()
+    for path, pin in pairs(cases.sources) do
+        assert(hash(path) == pin, "fixture changed: " .. path)
+    end
+end
+
+local function contract()
+    local parts = { "recheck-v1", F.cmd({ "zig", "version" }), F.cmd({ "uname", "-m" }) }
+    for _, path in ipairs({
+        W.judge,
+        "aot/blind/ring/common.zig",
+        "aot/cost/packed_variant.mah",
+        "aot/cost/recheck_cases.mah",
+        "aot/cost/ring.mah",
+        "aot/cost/leibniz.mah",
+    }) do
+        parts[#parts + 1] = hash(path)
+    end
+    return table.concat(parts, " ")
+end
+
+local function snapshot(root)
+    F.cmd({ "mkdir", "-m700", "--", root })
+    local path = root .. "/compiler"
+    local digest = hash(compiler)
+    F.cmd({ "cp", "--", compiler, path })
+    assert(hash(path) == digest, "build changed during snapshot")
+    F.write(root .. "/status.txt", F.cmd({ "git", "status", "-sb" }) .. "\n")
+    local revision = F.cmd({ "git", "log", "-1", "--format=%H" })
+    F.publish(root .. "/manifest", contract() .. "\n" .. digest .. "\n" .. revision .. "\n")
+    return path
+end
+
+local function load(root)
+    local signature, digest, rev = F.read(root .. "/manifest"):match("^([^\n]+)\n(%x+)\n(%x+)\n$")
+    assert(signature == contract(), "baseline contract/toolchain mismatch")
+    assert(digest == hash(root .. "/compiler"), "compiler changed: " .. root)
+    return rev .. " compiler=" .. digest
+end
+
+verify()
+local base, root, cpu = arg[2], arg[3], arg[4]
+if arg[1] == "save" then
+    assert(#arg == 2)
+    snapshot(base)
+    print("Saved", base, load(base))
+    return
+end
+assert(arg[1] == "compare" and #arg == 4 and cpu:match("^%d+$"))
+local a = load(base)
+local binaries = { A = base .. "/compiler", B = snapshot(root) }
+local b = load(root)
+local ticks = scores.sibling(tonumber(cpu))
+local summary = {
+    "A " .. a,
+    "B " .. b,
+    "CPU " .. cpu .. "; paired B/A median [min,max]; lower is faster",
+    "case | compile | run | changed counters/images",
+}
+local raw, details = {}, { "ns per invocation; batch rows are ns/call" }
+
+local function record(name, rows, fields, count, pin, x, y)
+    local busy, total = ticks()
+    local line, detail = report.compare(name, rows, fields, count, pin)
+    summary[#summary + 1] = line
+    details[#details + 1] = detail
+        .. string.format("\n  sibling busy/total ticks %d/%d", busy - x, total - y)
+end
+
+local function invoke(arm, args)
+    local cmd = {
+        "taskset",
+        "-c",
+        cpu,
+        binaries[arm],
+        table.unpack(args),
+    }
+    cmd.check = false
+    cmd.timeout = 15
+    cmd.max_bytes = 65536
+    local child = proc.run(cmd)
+    assert(
+        child.ok and not child.truncated,
+        arm .. " " .. args[1] .. " failed: " .. string.decode(child.stderr):sub(1, 512)
+    )
+    return (string.decode(child.stdout):gsub("\n$", ""))
+end
+
+local function sample(case, index, i, arm)
+    local args = { table.unpack(case.args) }
+    local path = root .. "/" .. index .. "-" .. i .. arm .. ".bin"
+    local native = args[1] ~= "affine-sample"
+    if native then
+        args[#args + 1] = path
+    end
+    local line = invoke(arm, args)
+    local size = native and tonumber(F.cmd({
+                "stat",
+                "-c",
+                "%s",
+                "--",
+                path,
+            }))
+    local row = cases.parse(case, line, size)
+    if native then
+        row.image = hash(path)
+    end
+    raw[#raw + 1] = string.format(
+        "%s %d %s %s %s",
+        case.name,
+        i,
+        arm,
+        row.image or "-",
+        line:gsub("\n", " ")
+    )
+    return row
+end
+
+local failures = {}
+
+local function check(name, fn)
+    local ok, err = pcall(fn)
+    if not ok then
+        failures[#failures + 1] = name .. ": " .. tostring(err)
+        summary[#summary + 1] = "FAILED " .. failures[#failures]
+    end
+end
+
+check("packed audit", function()
+    local audit = require("aot.cost.recheck_audit").run(root, invoke)
+    details[#details + 1] = audit
+    for line in audit:gmatch("[^\n]+") do
+        if line:match("^audit/") then
+            summary[#summary + 1] = line
+        end
+    end
+end)
+for index, case in ipairs(cases.cases(root)) do
+    check(case.name, function()
+        local rows = {
+            A = {},
+            B = {},
+        }
+        local x, y = ticks()
+        for i = 1, 12 do
+            for _, arm in ipairs(report.order(i)) do
+                rows[arm][i] = sample(case, index, i, arm)
+            end
+        end
+        record(case.name, rows, case.fields, 12, case.fixture.image, x, y)
+    end)
+end
+check("ring batches", function()
+    local rows = {}
+    for _, name in ipairs(W.modes) do
+        rows[name] = {
+            A = {},
+            B = {},
+        }
+    end
+    local x, y = ticks()
+    for i = 1, 16 do
+        for _, arm in ipairs(report.order(i)) do
+            local text = invoke(arm, cases.batch)
+            F.write(root .. "/batch-" .. i .. arm .. ".txt", text .. "\n")
+            local result = scores.summarize(W, text)[tostring(W.sizes[1])]
+            for _, name in ipairs(W.modes) do
+                rows[name][arm][i] = { run = result.median_ns[name] }
+            end
+        end
+    end
+    for _, name in ipairs(W.modes) do
+        record("batch/" .. name, rows[name], { "run" }, 16, nil, x, y)
+    end
+end)
+verify()
+assert(load(base) == a and load(root) == b, "snapshot changed")
+F.write(root .. "/samples.txt", table.concat(raw, "\n") .. "\n")
+F.write(root .. "/details.txt", table.concat(details, "\n") .. "\n")
+local text = table.concat(summary, "\n") .. "\n"
+F.publish(root .. "/summary.txt", text)
+print(text)
+assert(#failures == 0, "incomplete recheck: " .. root .. "/summary.txt")

@@ -48,24 +48,7 @@ local function replace(s, old, new)
 end
 
 local function variant(n)
-    local payload = {}
-    for i = 1, n do
-        payload[i] = tostring(4294967296 - i)
-    end
-    local prefix = source:sub(1, source:find("-- Independent", 1, true) - 1)
-    return prefix .. string.format([[
-local src, dst, lanes = zeros(%d), zeros(%d), zeros(%d)
-assert(encode({ %s }, src))
-local acc = 96
-for k = rounds, 1, -1 do
-    src[#src] = k %% 256
-    assert(decode(src, lanes))
-    assert(encode(lanes, dst))
-    assert(same(dst, src))
-    acc = (acc + lanes[#lanes]) %% 97
-end
-print(acc)
-]], 2 + 4 * n, 2 + 4 * n, n, table.concat(payload, ", "))
+    return require("aot.cost.packed_variant")(source, n)
 end
 
 local function report(dir, src)
@@ -187,6 +170,7 @@ local function grid(root)
 end
 
 local function exercise(root)
+    require("aot.cost.test_recheck")(root, compiler, run, text)
     grid(root)
     require("aot.cost.test_ring_source")(root, compiler, run, text, digest, read, replace)
     local src = root .. "/input.mah"

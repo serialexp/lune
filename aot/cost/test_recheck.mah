@@ -1,0 +1,115 @@
+-- Structural checks, never speed assertions. Called with a private fixture tree.
+return function(root, compiler, run, text)
+    local C = require("aot.cost.recheck_cases")
+    local R = require("aot.cost.recheck_report")
+    local W = require("aot.blind.workloads").get("ring-v2")
+    local base = root .. "/snapshot"
+    local function snapshot(args, expected)
+        local cmd = { "./zig-out/bin/mahina", "aot/cost/recheck.mah", table.unpack(args) }
+        cmd.check = false
+        local result = proc.run(cmd)
+        if expected then
+            assert(result.code == 1 and string.decode(result.stderr):find(expected, 1, true))
+        else
+            assert(result.ok)
+        end
+    end
+    snapshot({ "save", base })
+    snapshot({ "save", base }, "failed: mkdir")
+    local F = require("aot.blind.files")
+    F.write(base .. "/compiler", "changed test snapshot")
+    snapshot({ "compare", base, root .. "/bad-report", "3" }, "compiler changed:")
+    F.write(base .. "/manifest", "malformed")
+    snapshot(
+        { "compare", base, root .. "/bad-report", "3" },
+        "baseline contract/toolchain mismatch"
+    )
+    run({ "test", "-e", root .. "/bad-report" }, true)
+    local audit = require("aot.cost.recheck_audit")
+    local diff = audit.compare(
+        { keep = "x", remove = "y", edit = "a" },
+        { keep = "x", add = "z", edit = "b" }
+    )
+    assert(
+        #diff == 3
+            and diff[1] == "add added z"
+            and diff[2] == "edit a -> b"
+            and diff[3] == "remove y -> removed"
+    )
+    assert(not pcall(audit.index, {
+            schema = "offline-selection-v2",
+            candidates = {},
+        }))
+    local audit_result = audit.run(root, function(_, args)
+        text({ compiler, table.unpack(args) })
+    end)
+    assert(
+        audit_result == "audit/dependency changed alternatives: 0\naudit/count changed alternatives: 0"
+    )
+    local cases = C.cases(root)
+    local seen = {}
+    for _, case in ipairs(cases) do
+        assert(not seen[case.name])
+        seen[case.name] = case
+    end
+    assert(#cases == 45 and #W.modes == 23)
+    for _, mode in ipairs(W.modes) do
+        assert(seen["ring/" .. (mode == "n near t" and "n~t" or mode)])
+    end
+    assert(table.concat(R.order(1)) == "AB" and table.concat(R.order(2)) == "BA")
+    local packed = seen["packed/dependency"]
+    local line = "packed1 20553769 48 304 134 135670 10 3 5 2 10 4 winner"
+    local a = C.parse(packed, line, 304)
+    local b = C.parse(packed, line:gsub("winner", "other"), 304)
+    assert(not pcall(C.parse, packed, line, 303))
+    assert(not pcall(C.parse, packed, line .. " trailing", 304))
+    assert(not pcall(C.parse, packed, line:gsub("20553769", "1"), 304))
+    assert(not pcall(C.parse, packed, line:gsub("10 3", "11 3"), 304))
+    a.image, b.image = "a", "b"
+    b.run, b.allocs = 20, 135
+    local rows = {
+        A = { a, a },
+        B = { b, b },
+    }
+    local summary, details, flags = R.compare("example", rows, packed.fields, 2, "a")
+    assert(flags == "allocs,winner,image,off-pin" and summary:find("2.000", 1, true))
+    assert(details:find("winner winner -> other", 1, true))
+    assert(not pcall(R.compare, "bad", rows, packed.fields, 3))
+    rows.B[2] = a
+    assert(not pcall(R.compare, "unstable", rows, packed.fields, 2))
+    local scalar = seen["affine/60000"]
+    assert(not pcall(C.parse, scalar, "affine1 359730 837 43 21372 100 10 0 1 1507 1000003"))
+    for _, case in ipairs({
+        packed,
+        seen["packed/count"],
+        seen["width/1"],
+        seen["width/16"],
+        scalar,
+    }) do
+        local cmd = { compiler, table.unpack(case.args) }
+        local image = root .. "/recheck-" .. case.name:gsub("/", "-") .. ".bin"
+        if case ~= scalar then
+            cmd[#cmd + 1] = image
+        end
+        local result = text(cmd)
+        local size = case ~= scalar and tonumber(text({ "stat", "-c", "%s", image }))
+        local row = C.parse(case, result, size)
+        if case ~= scalar then
+            assert(row.winner and row.candidates > 0)
+            run(cmd, true)
+        end
+    end
+    run(
+        {
+            compiler,
+            "packed-sample",
+            "both",
+            "bench/small_array.lua",
+            "1",
+            root .. "/bad",
+        },
+        true
+    )
+    run({ compiler, "ring-batch", "bench/loop_ring.lua", "0" }, true)
+    print("compiler recheck: matrix, paired deltas, image drift and rejection: OK")
+end

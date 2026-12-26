@@ -35,6 +35,18 @@ vocabulary decide which implementations compete.
    Mahina for orchestration, independent checks and reports. No new Python;
    migrate touched legacy scripts. Test locally with mocked providers first.
 
+## Standard shared-compiler regression check
+
+Before editing shared AOT compiler machinery, run `just aot-baseline <fresh-base>`.
+After the change run `just aot-recheck <base> <fresh-report> 3` on the same
+host, alongside the correctness gates. See `aot/README.md` → Shared compiler
+recheck. Review each changed image, selection, proof/work count and material
+stage or execution regression separately; report failures and inconclusive
+rows. Never silently refresh a pin, compare an edited tree with itself as
+before/after evidence, or turn timing into a unit-test threshold. Register
+new transferred workloads in the matrix as they land. These public regression
+fixtures do not replace private matched trials or authorize provider calls.
+
 ## Gates, in order
 
 ### 1. Freeze the question and establish our own native reference

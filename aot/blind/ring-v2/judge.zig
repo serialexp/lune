@@ -194,7 +194,12 @@ fn formatTimings(buf: *TimingBuffer, timings: Timings) ![]const u8 {
 fn run(seed: u32) !void {
     // The isolated runner supplies the 10 CPU-second limit and other limits.
     if (std.c.setrlimit(.NPROC, &.{ .cur = 0, .max = 0 }) != 0) return error.ProcessLimitFailed;
-    const timings = try judge(ring, seed);
+    try measure(ring, seed);
+}
+
+/// Also used by the trusted offline compiler with its own mapped entry.
+pub fn measure(entry: shared.Entry, seed: u32) !void {
+    const timings = try judge(entry, seed);
     var buf: TimingBuffer = undefined;
     try shared.writeAll(1, try formatTimings(&buf, timings));
 }
