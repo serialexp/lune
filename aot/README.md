@@ -2,7 +2,7 @@
 
 Status: in-process Zig source compiler for private packed round trips and certified alternating folds
 Owner: Bart
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 Start with the machine code we want to run. Measure it. Then work backwards
 until we can explain how ordinary Mahina source could produce it. **Do not
@@ -45,6 +45,9 @@ transfer to the independently developed JIT.
 
 ### Outstanding
 
+- [ ] **5 — Changing private arrays.** [Loop ring](blind/ring/README.md):
+  measure the whole checksum with runtime round count and length, then bound
+  the native result before source transfer and the compile-speed pass.
 - [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
   persistence, standalone ELF writer or replacement compiler CLI in this study.
 

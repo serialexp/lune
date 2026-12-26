@@ -200,7 +200,7 @@ local function sandbox(command, files, toolchain, output, cpu)
                 end
             end
             local why = r.timed_out and "timeout" or r.signal or tostring(r.code)
-            error("sandbox exit " .. why .. ": " .. detail)
+            error("sandbox exit " .. why .. " (" .. command[1] .. "): " .. detail)
         end
         local data = read_bytes(stdout, limit + 1)
         assert(not data or #data <= limit, "excessive output")

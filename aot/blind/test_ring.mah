@@ -1,0 +1,132 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("ring-v1")
+local invite = require("aot.blind.invitations").invite
+local runner = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+
+-- Fixed answers independently captured from the unchanged benchmark in tier 0.
+-- Keep these in agreement with the private judge's known-answer checks.
+local function check_tier_zero()
+    for _, v in ipairs({
+        { 0, 1, 0 },
+        { 0, 4096, 0 },
+        { 1, 1, 2 },
+        { 1, 13, 728 },
+        { 1, 4096, 50380787 },
+        { 2, 1, 64 },
+        { 2, 2, 253 },
+        { 3, 2, 7850 },
+        { 12, 13, 848082218 },
+        { 13, 13, 290549384 },
+        { 14, 13, 7031647 },
+        { 15, 16, 204895092 },
+        { 16, 16, 351748668 },
+        { 17, 16, 904209500 },
+        { 64, 64, 134410529 },
+        { 65, 64, 166739773 },
+        { 257, 37, 240922193 },
+        { 4097, 4096, 166648006 },
+        { 20000, 64, 865981136 },
+        { 80000, 16, 905003143 },
+        { 1000000, 1, 305891777 },
+        { 1000000, 3, 828922336 },
+    }) do
+        local n, t, expected = table.unpack(v)
+        local actual = F.cmd({
+            "./zig-out/bin/mahina",
+            "bench/loop_ring.lua",
+            tostring(n),
+            tostring(t),
+        })
+        assert(
+            actual == tostring(expected),
+            string.format("tier 0 ring(%d, %d): expected %d, got %s", n, t, expected, actual)
+        )
+    end
+end
+
+local function exercise(root)
+    assert(spec.zig and spec.header == "ring.h" and spec.unit == "call")
+    assert(#spec.sizes == 2 and spec.sizes[1] == 256 and spec.sizes[2] == 512)
+    assert(#spec.exports == 1 and spec.exports[1] == "ring")
+    assert(runner.validName(spec, "entry.zig") and not runner.validName(spec, "entry.c"))
+
+    local packet = F.packet(spec)
+    local prompt = "TASK.md\n\n" .. packet["TASK.md"] .. "\nring.h\n\n" .. packet["ring.h"]
+    local calls = 0
+    local dir = invite(
+        spec,
+        "claude",
+        root,
+        1,
+        function(cmd)
+            calls = calls + 1
+            assert(cmd.stdin == prompt)
+            assert(F.cmd({
+                    "/usr/bin/ls",
+                    "-A",
+                    cmd.cwd,
+                    env = { LC_ALL = "C" },
+                }) == "TASK.md\nring.h")
+            assert(F.read(cmd.cwd .. "/TASK.md") == packet["TASK.md"])
+            assert(F.read(cmd.cwd .. "/ring.h") == packet["ring.h"])
+            return {
+                ok = true,
+                stdout = string.encode('{"type":"result","result":"answer","session_id":"mock"}'),
+            }
+        end,
+        function()
+            return "mock"
+        end
+    )
+    assert(calls == 1 and F.read(dir .. "/prompt.txt") == prompt)
+    assert(F.read(dir .. "/answer.md") == "answer")
+
+    local cpu = assert(tonumber(F.cmd({
+                "cat",
+                "/proc/self/status",
+            }):match("Cpus_allowed_list:%s*(%d+)")))
+    local function run(file)
+        return runner.compiled(spec, file, function(exe, meta)
+            assert(meta.flags[1] == "zig-0.17.0" and meta.disassembly:find("<ring>", 1, true))
+            local summary = scores.summarize(spec, runner.measure(exe, cpu, 1234))
+            for _, size in ipairs(spec.sizes) do
+                assert(#summary[tostring(size)].raw_batch_ns.ring == 13)
+            end
+        end)
+    end
+    local function rejects(code, expected)
+        local path = root .. "/entry.zig"
+        F.write(path, code)
+        local ok, err = pcall(run, path)
+        assert(not ok and tostring(err):find(expected, 1, true), tostring(err))
+    end
+
+    rejects("export fn ring(_: u32, _: u32) u32 { return missing; }\n", "(/zig)")
+    run(spec.packet .. "/control/entry.zig")
+    rejects("export fn ring(_: u32, _: u32) u32 { return 0; }\n", "WrongResult")
+    rejects(
+        "export fn not_ring(_: u32, _: u32) u32 { return 0; }\n",
+        "expected ABI exports: missing ring"
+    )
+    rejects([[
+export fn ring(_: u32, _: u32) u32 {
+    const changed_mxcsr: u32 = 0x3f80;
+    asm volatile ("ldmxcsr (%[control])"
+        :
+        : [control] "r" (&changed_mxcsr),
+        : .{ .memory = true });
+    return 0;
+}
+]], "BadFpControls")
+    run(spec.packet .. "/reference/entry.zig")
+end
+
+check_tier_zero()
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-ring-XXXXXXXX" })
+local ok, err = pcall(exercise, root)
+F.cmd({ "rm", "-r", "--", root })
+if not ok then
+    error(err)
+end
+print("Zig ring packet, tier-0 checksums, sandboxed entries and rejections: OK")

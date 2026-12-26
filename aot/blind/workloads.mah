@@ -1,6 +1,22 @@
 -- Only registered IDs select paths, packet bytes, ABI and timing semantics.
 local root = "aot/blind/"
 local specs = {
+    ["ring-v1"] = {
+        packet = root .. "ring",
+        header = "ring.h",
+        hashes = {
+            ["TASK.md"] = "72600f82ee3341f6801a03ba84010c7d0b51e5bae9a3fd14b9b05f22691bdf4b",
+            ["ring.h"] = "038ed29bdff99d1bcc07d14b32c2f4fc4a47f1fbad276e56feb08d0340587b3b",
+        },
+        zig = true,
+        rejection_feedback = true,
+        judge = root .. "ring/judge.zig",
+        object = ".zig-cache/trial-ring.o",
+        exports = { "ring" },
+        sizes = { 256, 512 },
+        unit = "call",
+        archive = "ring-v1-trial-runs",
+    },
     ["grid-proof-v1"] = {
         packet = root .. "proof",
         header = "proof.h",

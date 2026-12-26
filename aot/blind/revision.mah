@@ -22,13 +22,17 @@ local function firstRound(spec, provider, root, allowFailure)
     return dir, meta.status
 end
 
+local function decision(spec, dir)
+    return dir .. (spec.rejection_feedback and "/decision.json" or "/accepted.json")
+end
+
 local function baseline(spec, provider, root)
     if spec.historical then
         local old = assert(spec.historical[provider])
         return root .. "/" .. old[1], old[2], old[3]
     end
     local dir = firstRound(spec, provider, root)
-    local pin = R.read(dir .. "/accepted.json")
+    local pin = R.read(decision(spec, dir))
     assert(validName(spec, pin.file), "invalid baseline name")
     return dir, pin.file, pin.sha256
 end
@@ -38,7 +42,7 @@ function M.pin(spec, provider, root, file, sha)
     assert(validName(spec, file), "invalid source name")
     local dir = firstRound(spec, provider, root)
     assert(F.digest(F.read(dir .. "/" .. file)) == sha, "source digest mismatch")
-    R.publish(dir .. "/accepted.json", { file = file, sha256 = sha })
+    R.publish(decision(spec, dir), { file = file, sha256 = sha })
 end
 
 function M.evidence(spec, provider, dir, name, sha)
@@ -126,9 +130,34 @@ function M.evidence(spec, provider, dir, name, sha)
     }
 end
 
+-- Only a fixed category crosses the boundary for a manually rejected answer.
+-- The operator pins the original response, never a repaired source or diagnostic.
+local reasons = {
+    build = "did not compile or link under the stated build contract",
+    contract = "failed contract review",
+    result = "failed correctness checks",
+    resource = "exceeded a resource limit",
+}
+
+function M.reject(spec, provider, root, category, sha)
+    assert(spec.rejection_feedback and reasons[category], "invalid rejection category")
+    local dir = firstRound(spec, provider, root)
+    assert(F.digest(F.read(dir .. "/answer.md")) == sha, "response digest mismatch")
+    R.publish(decision(spec, dir), { category = category, sha256 = sha })
+end
+
 function M.prompt(spec, provider, root)
     if spec.zig then
-        local _, status = firstRound(spec, provider, root, true)
+        local dir, status = firstRound(spec, provider, root, true)
+        if spec.rejection_feedback and status == "unscored; review isolation and source" then
+            local item = R.read(decision(spec, dir))
+            if item.category then
+                assert(not item.file and F.digest(F.read(dir .. "/answer.md")) == item.sha256)
+                return "\nRound 2. Your first submission "
+                    .. assert(reasons[item.category])
+                    .. ". No measurements were accepted. Return one complete replacement under the original contract. No tools."
+            end
+        end
         if status == "timeout" then
             return "\nRound 2. Your first request timed out. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
         end

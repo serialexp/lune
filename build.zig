@@ -227,18 +227,21 @@ pub fn build(b: *std.Build) void {
             }),
         });
         trial_tools.dependOn(&b.addInstallFile(redirect.getEmittedBin(), "trial-redirect").step);
-        const pi = b.createModule(.{
-            .root_source_file = b.path("aot/blind/pi/judge.zig"),
-            .target = target,
-            .optimize = .fast,
-            .link_libc = true,
-            .stack_protector = false,
-        });
-        runner.addImports(pi);
-        const judge = b.addObject(.{ .name = "trial-pi", .root_module = pi });
-        trial_tools.dependOn(&b.addInstallFile(judge.getEmittedBin(), "trial-pi.o").step);
-        const judge_tests = b.addTest(.{ .root_module = pi, .test_runner = runner.config() });
-        b.step("trial-judge-test", "Test the native trial oracle").dependOn(&b.addRunArtifact(judge_tests).step);
+        const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
+        inline for (.{ "pi", "ring" }) |id| {
+            const judge_module = b.createModule(.{
+                .root_source_file = b.path("aot/blind/" ++ id ++ "/judge.zig"),
+                .target = target,
+                .optimize = .fast,
+                .link_libc = true,
+                .stack_protector = false,
+            });
+            runner.addImports(judge_module);
+            const judge = b.addObject(.{ .name = "trial-" ++ id, .root_module = judge_module });
+            trial_tools.dependOn(&b.addInstallFile(judge.getEmittedBin(), "trial-" ++ id ++ ".o").step);
+            const judge_tests = b.addTest(.{ .root_module = judge_module, .test_runner = runner.config() });
+            judge_test_step.dependOn(&b.addRunArtifact(judge_tests).step);
+        }
 
         const proof = b.createModule(.{
             .root_source_file = b.path("aot_proof_judge.zig"),

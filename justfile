@@ -194,6 +194,9 @@ trial-revise workload provider: build
 trial-pin workload provider file sha256: build
     ./zig-out/bin/mahina aot/blind/operator.mah pin {{quote(workload)}} {{quote(provider)}} {{quote(file)}} {{quote(sha256)}}
 
+trial-reject workload provider category sha256: build
+    ./zig-out/bin/mahina aot/blind/operator.mah reject {{quote(workload)}} {{quote(provider)}} {{quote(category)}} {{quote(sha256)}}
+
 trial-export workload target: build
     ./zig-out/bin/mahina aot/blind/operator.mah export {{quote(workload)}} {{quote(target)}}
 
@@ -215,6 +218,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_sandbox.mah
     ./zig-out/bin/mahina aot/blind/test_pi.mah
     ./zig-out/bin/mahina aot/blind/test_proof.mah
+    ./zig-out/bin/mahina aot/blind/test_ring.mah
     python3 -B -m unittest discover -s aot/blind -v
 
 # Pi-specific full-domain certificate; independent of the codec grammar.

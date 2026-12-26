@@ -13,11 +13,15 @@ if action == "synthesize" then
     require("aot.blind.invitations").invite(spec, "claude", root, "synthesis")
     return
 end
-if action == "invite" or action == "revise" or action == "pin" then
+if action == "invite" or action == "revise" or action == "pin" or action == "reject" then
     local provider = arg[3]
     assert(require("aot.blind.providers").valid(provider), "unknown provider")
     local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive
-    if action == "pin" then
+    if action == "reject" then
+        assert(#arg == 5)
+        F.private(root)
+        require("aot.blind.revision").reject(spec, provider, root, arg[4], arg[5])
+    elseif action == "pin" then
         assert(#arg == 5)
         F.private(root)
         require("aot.blind.revision").pin(spec, provider, root, arg[4], arg[5])

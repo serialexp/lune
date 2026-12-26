@@ -8,6 +8,7 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
+| `ring-v1` | [TASK.md](ring/TASK.md) + `ring.h` | Zig ns/call, 256 and 512 varying calls | `ring-v1-trial-runs` |
 | `codec-v1` | [TASK.md](packet/TASK.md) + `codec.h` | ns/call at 50k and 1M; callable and round trip | `codec-trial-runs` |
 | `grid-proof-v1` | [TASK.md](proof/TASK.md) + `proof.h` | Zig certificate ns/term at 5M and 50M | `grid-proof-v1-trial-runs` |
 | `pi-v1` | [TASK.md](pi/TASK.md) + `pi.h` | ns/term at 50k and 5M; one whole call per sample | `pi-v1-trial-runs` |
@@ -39,11 +40,16 @@ switch. Record any uncertainty, tool use or unexpected context separately.
 ## Private revision
 
 For a new cohort, put only the reviewed `entry.c` or `entry.S` (only
-`entry.zig` for [grid-proof-v1](proof/README.md)) in that
+`entry.zig` for [grid-proof-v1](proof/README.md) and [ring-v1](ring/README.md)) in that
 provider's round-one directory. Record `score-1.json` through `score-5.json`
 there with the **provider key** as model and `blind` as provenance. After audit,
 `just trial-pin ID PROVIDER entry.S SHA256` (or the corresponding filename) checks the source and
-creates `accepted.json` once. The historical `codec-v1` cohort instead keeps its
+creates `accepted.json` once (`decision.json` for ring-v1). For a reviewed
+but rejected ring answer use `just trial-reject ring-v1 PROVIDER CATEGORY SHA256`
+with the digest of the original `answer.md` and one of `build`, `contract`,
+`result` or `resource`. Acceptance and rejection compete for the same exclusive
+record. Only fixed text for that category enters the private revision.
+The historical `codec-v1` cohort instead keeps its
 four original directory/source/hash pins, including `codex-02`. Its revision
 route replays that cohort, not a new first-round response.
 
@@ -52,7 +58,7 @@ route replays that cohort, not a new first-round response.
 conditions and disassembly. It recomputes medians from raw samples rather than
 trusting stored summaries. Only that entrant's own source, disassembly and
 summary accompany the task. No seed, ranking, raw reports or other solutions.
-An invalid baseline stops the request. For the Zig cohort only, an archived
+An invalid baseline stops the request. For Zig cohorts only, an archived
 `invalid or failed response` or `timeout` instead permits the one private revision with a
 fixed response-validation category and no source or timing. This is not a
 repeat of the first attempt. Never send raw failure diagnostics.

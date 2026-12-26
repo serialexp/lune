@@ -69,6 +69,34 @@ local function exercise(root)
         rejects(scores.summarize, spec, raw(spec == pi and codec or pi))
         rejects(scores.summarize, spec, "")
     end
+    local ring = W.get("ring-v1")
+    local function answer()
+        return {
+            ok = true,
+            stdout = string.encode(
+                '{"type":"result","result":"private diagnostics","session_id":"mock"}'
+            ),
+        }
+    end
+    local function mockVersion()
+        return "mock"
+    end
+    local sub = root .. "/reject"
+    local rejected = invite(ring, "claude", sub, 1, answer, mockVersion)
+    local digest = F.digest("private diagnostics")
+    rejects(revision.reject, pi, "claude", sub, "result", digest)
+    rejects(revision.reject, ring, "claude", sub, "raw diagnostic", digest)
+    rejects(revision.reject, ring, "claude", sub, "result", "wrong")
+    revision.reject(ring, "claude", sub, "result", digest)
+    rejects(revision.reject, ring, "claude", sub, "build", digest)
+    F.write(rejected .. "/entry.zig", "private diagnostics")
+    rejects(revision.pin, ring, "claude", sub, "entry.zig", digest)
+    local message = revision.prompt(ring, "claude", sub)
+    assert(
+        message:find("failed correctness checks", 1, true) and not message:find("private", 1, true)
+    )
+    F.write(rejected .. "/answer.md", "changed")
+    rejects(revision.prompt, ring, "claude", sub)
     local calls = 0
     local function version()
         return "mock-v1"
@@ -143,6 +171,20 @@ local function exercise(root)
     for i = 1, 5 do
         R.publish(dir .. "/score-" .. i .. ".json", r)
     end
+    local acceptedRoot = root .. "/accept"
+    local accepted = invite(ring, "claude", acceptedRoot, 1, answer, mockVersion)
+    F.write(accepted .. "/entry.zig", "source")
+    revision.pin(ring, "claude", acceptedRoot, "entry.zig", sha)
+    rejects(revision.reject, ring, "claude", acceptedRoot, "build", digest)
+    local evidence = R.read(dir .. "/score-1.json")
+    evidence.workload = ring.id
+    evidence.packet_sha256 = ring.hashes
+    evidence.scores = scores.summarize(ring, raw(ring))
+    for i = 1, 5 do
+        R.publish(accepted .. "/score-" .. i .. ".json", evidence)
+    end
+    local summary = revision.prompt(ring, "claude", acceptedRoot)
+    assert(summary:find("512 calls:", 1, true) and summary:find("ring: 7.000", 1, true))
     local path = dir .. "/score-5.json"
     for _, key in ipairs({
         "model",
