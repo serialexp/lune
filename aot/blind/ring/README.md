@@ -67,3 +67,4 @@ storage for execution. No compiler-speed, general optimality or JIT claim.
 
 [Independent attempts and matched comparison](round-1.md).
 [Private revisions](round-2.md).
+[Synthesis and paired comparisons](synthesis.md).
