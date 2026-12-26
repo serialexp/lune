@@ -122,7 +122,8 @@ export fn ring(_: u32, _: u32) u32 {
     local reference = spec.packet .. "/reference/entry.zig"
     run(reference)
     local full = require("aot.blind.workloads").get("ring-v2")
-    runner.compiled(full, reference, function(exe)
+    runner.compiled(full, reference, function(exe, meta)
+        assert(meta.sections:find(".rodata", 1, true))
         local rows = scores.summarize(full, runner.measure(exe, cpu, 1234))
         for _, mode in ipairs(full.modes) do
             assert(#rows["256"].raw_batch_ns[mode] == 13)

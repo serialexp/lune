@@ -236,7 +236,7 @@ local function inspect_object(obj, exports, imports)
     for _, section in ipairs(lifecycle) do
         assert(not sections:find(section, 1, true), "unexpected lifecycle section: " .. section)
     end
-    return tool("objdump", { "-dr", "-Mintel" })
+    return tool("objdump", { "-dr", "-Mintel" }), sections
 end
 
 local function packet_snapshot(spec, root)
@@ -328,7 +328,7 @@ function M.compiled(spec, source, callback)
         else
             sandbox(compile, { [name] = src, [spec.header] = header }, true, obj)
         end
-        local disassembly = inspect_object(obj, spec.exports, spec.imports)
+        local disassembly, sections = inspect_object(obj, spec.exports, spec.imports)
 
         local link = { gcc }
         append(link, flags)
@@ -359,6 +359,7 @@ function M.compiled(spec, source, callback)
             judge_sha256 = judge_hash,
             object_sha256 = object_hash,
             disassembly = disassembly,
+            sections = sections,
             workload = spec.id,
         })
     end)
