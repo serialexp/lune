@@ -8,12 +8,12 @@ Review historical SmallArray, Pi and grid-proof timing distributions against
 [the full-range rule](aot/blind/README.md). Preserve old evidence and separate
 any new protocol. No new provider authorization for those workloads.
 
-## AOT cyclic constant specialization (2026-12-26)
+## AOT caller placement (2026-12-26)
 
-[V2](aot/ring-v2.md) retired v1's uncached path. To isolate the remaining
-prefix and mixed gaps, compare constant-divisor lowering and plan addressing
-independently with both arguments dynamic. Re-freeze any new target before
-another compile-speed pass. No live JIT change.
+[Shared check](aot/ring-v2.md#late-specialization-supersedes-the-original-image):
+identical SmallArray dependency images showed different caller timings. Control
+for code alignment and stack/buffer placement independently of the compiler
+binary before attributing changes to the generated loop.
 
 ## A recorded builtin that declines aborts where it could stitch (noted 2026-12-21)
 

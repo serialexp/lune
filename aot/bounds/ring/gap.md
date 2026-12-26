@@ -161,3 +161,51 @@ multiply-high reciprocal, modulus and phase operands plus a separated steady
 path will improve mixed and prefix on both streams. Keep the generic path
 for unprovable divisors. Compare the actual mapped output, not just LLVM's
 fixed-constant controls. No new providers or changes to the live JIT.
+
+### First transfer and additional control
+
+`gap-2` had 56–96% sibling occupancy. With the other CPU job gone,
+`gap-3` repeated the same code (1/40 and 4/41 sibling ticks vs old).
+Mixed ratios 0.953/0.969 and prefix 0.841/0.847. Disassembly shows each
+inline-asm modulus definition survived separately even inside the unrolled
+power walk. Predict that explicitly sharing the invariant operand within
+one path will improve mixed without giving back the prefix benefit. Check
+all regions again before freezing.
+## Source transfer
+
+`gap-4` shared the modulus, but also moved the old control's load (first
+difference byte 731), so discard its old comparisons. `gap-5` restored
+and now checks the exact old code SHA; bound template plus directory
+`0c92fae59920` unchanged from gap-4. `just aot-ring-gap <fresh> 3 transfer`.
+Below, paired medians B/A [min,max] with B the mapped compiler output,
+A the old stencil or native witness. Both blocks saw SMT activity (15–32
+busy ticks in 41–49); compare paired samples, not separately divided
+medians. No universal win claimed from overlapping intervals. The primary
+mixed and prefix predictions held in both blocks. The mixed residual vs
+witness is 2.5–3.0%; the zero path still reads the initial value.
+
+| Region | old 1 | old 2 | witness 1 | witness 2 |
+| --- | ---: | ---: | ---: | ---: |
+| t=1 | 0.9566 [0.9552,0.9580] | 0.8759 [0.5403,1.4508] | 1.0342 [0.6943,1.0644] | 1.0315 [0.8485,1.0624] |
+| t=456 | 0.9345 [0.7910,1.2126] | 0.9823 [0.8112,1.1174] | 1.0308 [0.7275,1.0616] | 1.0464 [0.8965,1.1100] |
+| t=911 | 0.9413 [0.8973,1.4684] | 0.9385 [0.8145,0.9551] | 1.0347 [0.9189,1.3349] | 1.0264 [1.0261,1.0319] |
+| t=1366 | 0.9855 [0.9284,1.1038] | 0.9405 [0.7818,0.9921] | 1.0229 [0.8920,1.1478] | 1.0264 [0.9857,1.4322] |
+| t=1821 | 0.9563 [0.9516,0.9653] | 0.9622 [0.7927,1.1579] | 1.0422 [1.0340,1.0478] | 1.0324 [0.8028,1.1628] |
+| t=2276 | 0.9469 [0.9424,0.9518] | 0.9465 [0.6352,0.9511] | 1.0215 [0.9669,1.0589] | 1.0372 [0.8708,1.1115] |
+| t=2731 | 0.9413 [0.9372,0.9457] | 0.9491 [0.8128,1.2137] | 1.0319 [1.0211,1.5240] | 1.0430 [0.8481,1.2629] |
+| t=3186 | 0.9508 [0.6794,1.4241] | 0.9465 [0.8974,1.4419] | 1.0380 [0.8706,1.2658] | 1.0370 [0.8968,1.3596] |
+| t=3641 | 0.9503 [0.8108,1.1431] | 0.9585 [0.8880,1.0626] | 1.0399 [1.0372,1.0931] | 1.0318 [0.6609,1.0372] |
+| t=4096 | 0.9479 [0.7769,1.1113] | 0.9391 [0.7733,0.9896] | 1.0402 [0.9655,1.1456] | 1.0268 [0.9766,1.5579] |
+| mixed | 0.9417 [0.7398,0.9688] | 0.9438 [0.9211,0.9656] | 1.0304 [1.0247,1.3141] | 1.0249 [1.0204,1.5279] |
+| n<t | 0.8341 [0.7544,1.1425] | 0.8795 [0.6997,1.2026] | 1.0613 [1.0469,1.0768] | 1.0587 [0.8462,1.0729] |
+| n near t | 0.9225 [0.7717,1.1108] | 0.9121 [0.7677,1.0784] | 1.0890 [0.7086,1.6362] | 1.0720 [0.8845,1.2218] |
+| n=0 | 0.8399 [0.7369,0.9419] | 0.8805 [0.7199,1.1833] | 1.1134 [1.0907,1.1159] | 1.1305 [1.0172,1.1883] |
+| n=111111 | 0.9471 [0.6093,1.0676] | 0.9331 [0.7726,1.4546] | 1.0413 [0.9261,1.2946] | 1.0291 [0.8742,1.0324] |
+| n=222222 | 0.9740 [0.8144,1.1113] | 0.9381 [0.7607,1.0598] | 1.0321 [0.8599,1.3106] | 1.0074 [0.8677,1.2106] |
+| n=333333 | 0.9379 [0.9379,0.9467] | 0.9566 [0.9518,0.9612] | 1.0255 [0.6577,1.0265] | 1.0313 [0.7739,1.2608] |
+| n=444444 | 0.9436 [0.9083,1.0585] | 0.9475 [0.7976,1.2351] | 1.0261 [1.0203,1.4317] | 1.0321 [0.9806,1.0925] |
+| n=555555 | 0.9378 [0.9331,0.9424] | 0.9430 [0.7124,0.9477] | 1.0316 [1.0268,1.5323] | 1.0254 [0.6984,1.4459] |
+| n=666666 | 0.9373 [0.7678,1.1014] | 0.9563 [0.9475,1.1825] | 1.0335 [0.9335,1.1307] | 1.0317 [1.0263,1.0364] |
+| n=777777 | 0.9479 [0.6310,1.0355] | 0.9477 [0.9246,1.2476] | 1.0263 [1.0214,1.0315] | 1.0320 [0.8675,1.2901] |
+| n=888888 | 0.9419 [0.7103,0.9807] | 0.9477 [0.9430,1.1521] | 1.0420 [0.7910,1.0475] | 1.0038 [0.8854,1.1128] |
+| n=1000000 | 0.9481 [0.8197,1.1087] | 0.9417 [0.7843,1.0854] | 1.0525 [1.0465,1.5000] | 1.0959 [1.0269,1.2827] |

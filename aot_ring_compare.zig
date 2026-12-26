@@ -119,6 +119,7 @@ fn compare(entries: Entries, seed: u32, check: bool) !void {
 }
 
 fn control(gpa: std.mem.Allocator, plan: *const fold.Plan, name: []const u8) !native.Kernel {
+    if (std.mem.eql(u8, name, "bound")) return native.build(gpa, plan, {});
     if (plan.fold.modulus != 1_000_000_007 or plan.fold.period != 13 or plan.bucket_mul != 330382100) return error.WrongControlPlan;
     inline for (.{ "old", "split", "mod", "period", "base", "constants", "splitmod", "all" }) |key| {
         if (std.mem.eql(u8, name, key)) return native.buildStencil(gpa, plan, {}, @embedFile("gap-" ++ key));

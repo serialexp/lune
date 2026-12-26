@@ -166,3 +166,35 @@ whole budget. Reusing an already proved immutable plan could avoid rebuilding
 all rows, but cache ownership, invalidation and replay would need pricing.
 A smaller specialized table changes the target and needs a fresh execution
 comparison. Neither option permits skipping proofs based on observed inputs.
+
+## Late specialization (supersedes the original image)
+
+[Controls and matched results](bounds/ring/gap.md). Source and ABI unchanged.
+Freeze `15b756fd838180d15371b0f5ed52f9f6104c3641bdd9f7ff8ae2ee75737c7dd1`
+(65,112 bytes), compiler `3066f22d7f9e` saved in `shared-2/compiler`.
+All 276 new ring samples matched; the entire data suffix is unchanged.
+
+The linker records the offset, width and named slot of each immediate in a
+separate directory. Validate it at tool build time and unroll stores into the
+writable copy before mapping; no scanning, per-source LLVM, external pointers
+or edits to executable memory. Bind period, bucket scale, last line, modulus,
+reciprocal and shift. The proof in `reciprocal.zig` covers the full unsigned
+64-bit range here and the packed emitter's smaller range at shift zero.
+For a proved quotient, subtraction modulo 2^32 is exact because the remainder
+fits. A failed certificate (e.g. divisor seven) or signed immediate overflow
+(period two) selects the old checked stencil **at compile time**. The mapped
+entry has no initial saves, three pushes on the tiny arm and six on the
+steady arm. It still divides by dynamic t once. No absolute-address change.
+
+Shared check `just aot-recheck .zig-cache/gap-transfer <fresh> 3` before
+repinning. `shared-1` had 614/1206 sibling ticks on batches; `shared-2`
+47/1133 after the competing workload stopped. All 23 batch medians lower in
+the latter; mixed 0.939 and prefix 0.832. The 48 alternatives under both
+scorers, other images, answers, work counts and allocations were unchanged.
+Packed dependency execution was slower in these processes (1.287 and 1.134,
+second range 0.860–1.947); the caller moved but the selected bytes did not.
+Track this separately from emitted-code speed. Pi 50M compile/run 1.001/1.001.
+
+Gate 6 prediction: preparation still dominates. Hoisting phase-only affine
+terms out of the row loop and cancelling a power with its inverse should
+reduce median cold compilation by ≥10% with no new allocation or image change.

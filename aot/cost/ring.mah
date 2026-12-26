@@ -2,7 +2,7 @@
 -- These answers come from aot/blind/ring/common.zig's independent oracle.
 -- The source test also checks the small cases against the unchanged tier-0 script.
 -- Executable SHA-256 shared by all inputs; repin when the target image changes.
-local image = "5452c0fabf7e0c48f8e008e2ffcbb3cc330a1041cec36aaab81ed9fea612934a"
+local image = "15b756fd838180d15371b0f5ed52f9f6104c3641bdd9f7ff8ae2ee75737c7dd1"
 local cases = {
     { region = "t=1", n = "1000000", t = "1", bits = "305891777" },
     {

@@ -26,21 +26,36 @@ pub const Kernel = struct {
 
 const data_at = 2048;
 const stencil = @embedFile("ring-template");
+const Values = @import("ring_layout.zig").Operands;
+const Bound = @import("stencil.zig").Stencil(@embedFile("ring-bound"), Values);
+
+fn operands(plan: *const ring.Plan) ?Values {
+    const f = plan.fold;
+    // The prefix imulq sign-extends its immediate. Period two has a
+    // multiplier of 2^31, so keep that case on the ordinary stencil.
+    if (plan.bucket_mul > 0x7fffffff) return null;
+    const q = @import("reciprocal.zig").fullRange(f.modulus) orelse return null;
+    return .{ .modulus = f.modulus, .period = f.period, .bucket = plan.bucket_mul, .reciprocal = q.multiplier, .shift = q.shift, .last = f.period - 1 };
+}
 const image_len = data_at + @sizeOf(ring.Plan);
 
 /// `plan` must have been certified by ring.prepare. The image owns a snapshot
 /// of its data; neither the caller's allocation nor the Kernel's address is
 /// part of the emitted ABI.
 pub fn build(gpa: std.mem.Allocator, plan: *const ring.Plan, observer: anytype) !Kernel {
-    return buildStencil(gpa, plan, observer, stencil);
+    return materialize(gpa, plan, observer, stencil, operands(plan));
 }
 
 pub fn buildStencil(gpa: std.mem.Allocator, plan: *const ring.Plan, observer: anytype, comptime code: []const u8) !Kernel {
+    return materialize(gpa, plan, observer, code, null);
+}
+
+fn materialize(gpa: std.mem.Allocator, plan: *const ring.Plan, observer: anytype, comptime code: []const u8, values: ?Values) !Kernel {
     if (comptime !supported) return error.UnsupportedTarget;
     const image = try gpa.alloc(u8, image_len);
     defer gpa.free(image);
     @memset(image[0..data_at], 0xcc);
-    @memcpy(image[0..code.len], code);
+    if (values) |v| Bound.fill(image[0..Bound.code.len], v) else @memcpy(image[0..code.len], code);
     @memcpy(image[data_at..], std.mem.asBytes(plan));
     if (@TypeOf(observer) != void) observer.mark(.emit);
     return .{ .page = try pages.mapExecutable(image) };
@@ -73,6 +88,7 @@ test "ring native prefix, direct and reconstructed paths match the independent s
     if (comptime !supported) return error.SkipZigTest;
     for ([_]ring.Fold{
         measured_fold,
+        .{ .base = 31, .period = 2, .modulus = 1_000_000_007, .intercept = 1, .slope = 1, .initial = 7 },
         // Even lengths have unit multiplier: reconstruct from mean-zero anchors.
         .{ .base = 16777258, .period = 13, .modulus = 16777259, .intercept = 0, .slope = 1, .initial = 7 },
         .{ .base = 5, .period = 4, .modulus = 1_000_000_007, .intercept = 2, .slope = 0, .initial = 42 },
@@ -131,7 +147,19 @@ test "ring image contains the complete linked stencil and only source-owned data
     const plan = try ring.prepare(measured_fold);
     var kernel = try build(std.testing.allocator, &plan, {});
     defer kernel.deinit();
-    try std.testing.expectEqualSlices(u8, stencil, kernel.page.code[0..stencil.len]);
-    for (kernel.page.code[stencil.len..data_at]) |byte| try std.testing.expectEqual(0xcc, byte);
+    var expected: [Bound.code.len]u8 = undefined;
+    Bound.fill(&expected, operands(&plan).?);
+    try std.testing.expectEqualSlices(u8, &expected, kernel.page.code[0..expected.len]);
+    for (kernel.page.code[expected.len..data_at]) |byte| try std.testing.expectEqual(0xcc, byte);
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plan), kernel.page.code[data_at..]);
+}
+test "sign-extended phase operand falls back to unchanged generic image" {
+    if (comptime !supported) return error.SkipZigTest;
+    var fold = measured_fold;
+    fold.period = 2;
+    const plan = try ring.prepare(fold);
+    try std.testing.expect(operands(&plan) == null);
+    var kernel = try build(std.testing.allocator, &plan, {});
+    defer kernel.deinit();
+    try std.testing.expectEqualSlices(u8, stencil, kernel.page.code[0..stencil.len]);
 }

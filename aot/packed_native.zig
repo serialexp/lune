@@ -26,9 +26,8 @@ pub const Plan = struct {
         if (!width(self.first) or self.first > n or (self.last != 0 and (!width(self.last) or self.last >= n)) or self.first + self.last < n) return error.InvalidPlan;
         if (self.rebuild and (self.patch != 2 or self.checksum != 2 or self.first != 8 or n < 9)) return error.InvalidPlan;
         if (self.reduction == .early and self.modulus >= 1 << 31) return error.InvalidPlan;
-        const limit: u128 = 0xffffffff + @as(u128, if (self.reduction == .direct) self.modulus - 1 else 0);
-        const base = @as(u128, 1) << 64;
-        if (self.reduction != .divide and limit * (@as(u128, self.magic()) * self.modulus - base) >= base) return error.InvalidPlan;
+        const limit: u64 = 0xffffffff + @as(u64, if (self.reduction == .direct) self.modulus - 1 else 0);
+        if (self.reduction != .divide and @import("reciprocal.zig").certify(self.modulus, limit, 0) == null) return error.InvalidPlan;
     }
     fn width(n: u8) bool {
         return n == 4 or n == 8 or n == 16 or n == 32;

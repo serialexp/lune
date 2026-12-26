@@ -7,6 +7,7 @@ SECTIONS {
     ASSERT(cyclic == 0, "cyclic entry must start the image")
     ASSERT(SIZEOF(.text) <= 2048, "cyclic stencil too large")
     HIDDEN(cyclic_data = 2048);
+    .bindings : { *(.bindings) SHORT(SIZEOF(.text)) }
     /DISCARD/ : { *(.eh_frame*) *(.comment) *(.note*) }
     .unexpected : { *(.rodata*) *(.data*) *(.bss*) *(.got*) }
     ASSERT(SIZEOF(.unexpected) == 0, "unexpected cyclic stencil dependencies")

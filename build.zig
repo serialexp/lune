@@ -10,6 +10,7 @@ const pinned_zig_version = "0.17.0";
 // dependent byte; no invocation of LLVM or the linker on a Mahina compile.
 fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
     module.addAnonymousImport("ring-template", .{ .root_source_file = ringStencil(b, 0) });
+    module.addAnonymousImport("ring-bound", .{ .root_source_file = ringStencil(b, 17) });
 }
 
 fn ringStencil(b: *std.Build, mask: u8) std.Build.LazyPath {
@@ -30,6 +31,7 @@ fn ringStencil(b: *std.Build, mask: u8) std.Build.LazyPath {
     link.addArg("-o");
     const elf = link.addOutputFileArg("cyclic.elf");
     const copy = b.addSystemCommand(&.{ "objcopy", "-O", "binary", "-j", ".text" });
+    if (mask & 16 != 0) copy.addArgs(&.{ "-j", ".bindings" });
     copy.addFileArg(elf);
     return copy.addOutputFileArg("cyclic.bin");
 }
@@ -357,6 +359,7 @@ pub fn build(b: *std.Build) void {
         });
         addRingTemplate(b, matched);
         const controls = b.step("ring-gap", "Build and export matched cyclic controls");
+        controls.dependOn(&b.addInstallFile(ringStencil(b, 17), "gap/bound.bin").step);
         inline for (.{ "old", "split", "mod", "period", "base", "constants", "splitmod", "all" }, .{ 0, 1, 2, 4, 8, 6, 3, 15 }) |name, mask| {
             const bytes = ringStencil(b, mask);
             matched.addAnonymousImport("gap-" ++ name, .{ .root_source_file = bytes });

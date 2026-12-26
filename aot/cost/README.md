@@ -1602,3 +1602,11 @@ and 88-row image are historical. No submitted code enters the compiler.
 `d0d32a7f` vs batched row preparation, CPU 3, private
 `~/Projects/ring-v2-trial-runs/cold-2/`. 552 identical images, 536–679 µs
 cold medians after the change. No change to the execution comparison.
+
+## Cyclic late specialization (2026-12-26)
+
+[Controls](../bounds/ring/gap.md) at `d1bb1cb4` and [transfer](../ring-v2.md#late-specialization-supersedes-the-original-image).
+CPU 3, `~/Projects/ring-v2-trial-runs/gap-{1,2,3,4,5}` and `shared-{1,2}`.
+Rejected gap-4's changed control; gap-5 pins its predecessor. The source
+image changed deliberately, the data did not. The new pin follows the
+cross-compiler comparison, not the other way around.

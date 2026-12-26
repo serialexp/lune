@@ -7,6 +7,14 @@ pub const Fold = extern struct {
     slope: u32,
     initial: u32,
 };
+pub const Operands = struct {
+    modulus: u32,
+    period: u32,
+    bucket: u32,
+    reciprocal: u64,
+    shift: u8,
+    last: u32,
+};
 pub const Row = extern struct { a: u32, anchors: [2]u32 };
 pub const Line = extern struct { slope: u32, constant: u32 };
 pub const Block = extern struct { force: [4]u32, linear: u32 };

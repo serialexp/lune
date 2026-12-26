@@ -344,7 +344,7 @@ reduces transition time to 0.733× the strict control. No single ordering
 wins every control. Carry the full region vector, not a hot-path score.
 
 The [full-domain lowering](../ring-v2.md) removed per-call recovery. The
-source image still costs 1.10–1.13× the fixed-constant witness on mixed
+original source image cost 1.10–1.13× the fixed-constant witness on mixed
 inputs and 1.26–1.27× on prefixes. A position-independent base and dynamic
 reciprocal corrections differ from constant specialization. This comparison
 does not identify either change as the sole cause.
@@ -353,6 +353,13 @@ Batching the independent cyclic denominators and rolling powers cut cold
 compilation 53–55% across 23 fixtures at identical bytes. Preparation still
 costs 457–577 µs, far more than emission and mapping together. Charge the
 full table to compilation even if only one length is used at runtime.
+
+The [controlled swaps](../bounds/ring/gap.md) favor constant arithmetic,
+not blanket outlining. The latter alone cost ~1% mixed. Late binding of
+certified reciprocal, modulus and phase operands plus a split steady arm
+cut mixed by 5.6–5.8% and prefix by 12–17% vs the frozen source image.
+The witness still leads on both. Do not conflate a fixed division with
+`n / t`: the dynamic quotient and remainder still share one divide.
 
 ## Updating this record
 

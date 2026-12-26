@@ -4,10 +4,14 @@ local S = require("aot.cost.compile_samples")
 local W = require("aot.blind.workloads").get("ring-v2")
 local parse = require("aot.cost.ring_pairs")
 local root, cpu = arg[1], arg[2]
-assert(#arg == 2 and cpu:match("^%d+$"))
+if arg[3] == "" then
+    arg[3] = nil
+end
+assert((#arg == 2 or #arg == 3 and arg[3] == "transfer") and cpu:match("^%d+$"))
 local ticks = require("aot.blind.scores").sibling(tonumber(cpu))
 local exe = "zig-out/bin/ring-compare"
-local variants = { "old", "split", "mod", "period", "base", "constants", "splitmod", "all" }
+local variants = arg[3] and { "old", "bound" }
+    or { "old", "bound", "split", "mod", "period", "base", "constants", "splitmod", "all" }
 F.cmd({ "mkdir", "-m700", "--", root })
 
 local function hash(path)
@@ -19,7 +23,14 @@ local metadata = { binary .. " CPU " .. cpu }
 for _, v in ipairs(variants) do
     local path = "zig-out/gap/" .. v .. ".bin"
     F.cmd({ "cp", path, root .. "/" .. v .. ".bin" })
-    metadata[#metadata + 1] = v .. " " .. hash(path)
+    local digest = hash(path)
+    if v == "old" then
+        assert(
+            digest == "abfdff20c21cc67e983099de705aed1e2ddb1c7486a29b2e51324852acdc7785",
+            "old control changed"
+        )
+    end
+    metadata[#metadata + 1] = v .. " " .. digest
     F.cmd({ exe, "--check", "42", v })
 end
 local report = {}
