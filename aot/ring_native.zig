@@ -32,11 +32,15 @@ const image_len = data_at + @sizeOf(ring.Plan);
 /// of its data; neither the caller's allocation nor the Kernel's address is
 /// part of the emitted ABI.
 pub fn build(gpa: std.mem.Allocator, plan: *const ring.Plan, observer: anytype) !Kernel {
+    return buildStencil(gpa, plan, observer, stencil);
+}
+
+pub fn buildStencil(gpa: std.mem.Allocator, plan: *const ring.Plan, observer: anytype, comptime code: []const u8) !Kernel {
     if (comptime !supported) return error.UnsupportedTarget;
     const image = try gpa.alloc(u8, image_len);
     defer gpa.free(image);
     @memset(image[0..data_at], 0xcc);
-    @memcpy(image[0..stencil.len], stencil);
+    @memcpy(image[0..code.len], code);
     @memcpy(image[data_at..], std.mem.asBytes(plan));
     if (@TypeOf(observer) != void) observer.mark(.emit);
     return .{ .page = try pages.mapExecutable(image) };

@@ -1,0 +1,88 @@
+-- Reuse the matched caller and reducer. Private seeds never enter the report.
+local F = require("aot.blind.files")
+local S = require("aot.cost.compile_samples")
+local W = require("aot.blind.workloads").get("ring-v2")
+local parse = require("aot.cost.ring_pairs")
+local root, cpu = arg[1], arg[2]
+assert(#arg == 2 and cpu:match("^%d+$"))
+local ticks = require("aot.blind.scores").sibling(tonumber(cpu))
+local exe = "zig-out/bin/ring-compare"
+local variants = { "old", "split", "mod", "period", "base", "constants", "splitmod", "all" }
+F.cmd({ "mkdir", "-m700", "--", root })
+
+local function hash(path)
+    return F.cmd({ "sha256sum", path }):sub(1, 64)
+end
+
+local binary = hash(exe)
+local metadata = { binary .. " CPU " .. cpu }
+for _, v in ipairs(variants) do
+    local path = "zig-out/gap/" .. v .. ".bin"
+    F.cmd({ "cp", path, root .. "/" .. v .. ".bin" })
+    metadata[#metadata + 1] = v .. " " .. hash(path)
+    F.cmd({ exe, "--check", "42", v })
+end
+local report = {}
+for block = 1, 2 do
+    local seed = F.cmd({ "od", "-An", "-N4", "-tu4", "/dev/urandom" }):match("%d+")
+    assert(tonumber(seed) > 0)
+    F.write(root .. "/" .. block .. ".seed", seed .. "\n")
+    for _, ref in ipairs(block == 1 and { "old", "witness" } or { "witness", "old" }) do
+        local tableRows = {}
+        for k = 1, #variants do
+            local v = variants[block == 1 and k or #variants + 1 - k]
+            local name = block .. "-" .. ref .. "-" .. v
+            local x, y = ticks()
+            local data = F.cmd({
+                "taskset",
+                "-c",
+                cpu,
+                exe,
+                "--measure",
+                seed,
+                v,
+                ref,
+                max_bytes = 524288,
+            })
+            local u, z = ticks()
+            F.write(root .. "/" .. name .. ".txt", data .. "\n")
+            metadata[#metadata + 1] = name .. " sibling ticks " .. (u - x) .. "/" .. (z - y)
+            tableRows[v] = {}
+            for i, group in ipairs(parse(data)) do
+                local rows = {}
+                for j, pair in ipairs(group) do
+                    local a = S.stats(pair, "witness")
+                    local b = S.stats(pair, "source")
+                    rows[j] = { a = a, b = b, ratio = b / a }
+                end
+                local r, lo, hi = S.stats(rows, "ratio")
+                tableRows[v][i] = string.format("%.3f", r)
+                report[#report + 1] = string.format(
+                    "%s %s %.3f %.3f %.4f [%.4f,%.4f]",
+                    name,
+                    W.modes[i],
+                    S.stats(rows, "a"),
+                    S.stats(rows, "b"),
+                    r,
+                    lo,
+                    hi
+                )
+            end
+        end
+        local text = {
+            "| Region | " .. table.concat(variants, " | ") .. " |",
+            "| --- |" .. string.rep(" ---: |", #variants),
+        }
+        for i, mode in ipairs(W.modes) do
+            local line = { mode }
+            for _, v in ipairs(variants) do
+                line[#line + 1] = tableRows[v][i]
+            end
+            text[#text + 1] = "| " .. table.concat(line, " | ") .. " |"
+        end
+        F.write(root .. "/" .. block .. "-" .. ref .. ".md", table.concat(text, "\n") .. "\n")
+    end
+end
+assert(binary == hash(exe))
+F.write(root .. "/metadata.txt", table.concat(metadata, "\n") .. "\n")
+F.publish(root .. "/summary.txt", table.concat(report, "\n") .. "\n")

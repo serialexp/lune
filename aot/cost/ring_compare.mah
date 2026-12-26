@@ -2,37 +2,7 @@ local F = require("aot.blind.files")
 local S = require("aot.cost.compile_samples")
 local scores = require("aot.blind.scores")
 local W = require("aot.blind.workloads").get("ring-v2")
-local pairs, samples = 16, 13
-local count = W.sizes[1]
-
-local function summarize(data)
-    local rows = {}
-    local line_index = 0
-    for line in data:gmatch("[^\n]+") do
-        local mode, size, pair, a, b = line:match("^(%d+) (%d+) (%d+) (%d+) (%d+)$")
-        mode, size, pair, a, b = tonumber(mode),
-            tonumber(size),
-            tonumber(pair),
-            tonumber(a),
-            tonumber(b)
-        assert(
-            mode == line_index // (pairs * samples) and W.modes[mode + 1],
-            "invalid region order"
-        )
-        assert(
-            size == count and pair == line_index // samples % pairs,
-            "invalid pair or batch size"
-        )
-        assert(a and a > 0 and b and b > 0, "invalid timing sample")
-        rows[mode + 1] = rows[mode + 1] or {}
-        local group = rows[mode + 1]
-        group[pair + 1] = group[pair + 1] or {}
-        table.insert(group[pair + 1], { witness = a / count, source = b / count })
-        line_index = line_index + 1
-    end
-    assert(line_index == #W.modes * pairs * samples, "missing timing samples")
-    return rows
-end
+local summarize = require("aot.cost.ring_pairs")
 
 local data, output
 if #arg == 2 and arg[1] == "--summarize" then

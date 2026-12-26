@@ -9,6 +9,12 @@ const pinned_zig_version = "0.17.0";
 // One input-independent stencil. The runtime compiler fills every source-
 // dependent byte; no invocation of LLVM or the linker on a Mahina compile.
 fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
+    module.addAnonymousImport("ring-template", .{ .root_source_file = ringStencil(b, 0) });
+}
+
+fn ringStencil(b: *std.Build, mask: u8) std.Build.LazyPath {
+    const config = b.addOptions();
+    config.addOption(u8, "mask", mask);
     const obj = b.addObject(.{ .name = "cyclic", .use_llvm = true, .root_module = b.createModule(.{
         .root_source_file = b.path("aot/ring_template.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } }),
@@ -17,6 +23,7 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
         .strip = true,
         .stack_protector = false,
     }) });
+    obj.root_module.addOptions("shape", config);
     const link = b.addSystemCommand(&.{ "ld", "--no-undefined", "-T" });
     link.addFileArg(b.path("aot/ring_template.ld"));
     link.addFileArg(obj.getEmittedBin());
@@ -24,7 +31,7 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
     const elf = link.addOutputFileArg("cyclic.elf");
     const copy = b.addSystemCommand(&.{ "objcopy", "-O", "binary", "-j", ".text" });
     copy.addFileArg(elf);
-    module.addAnonymousImport("ring-template", .{ .root_source_file = copy.addOutputFileArg("cyclic.bin") });
+    return copy.addOutputFileArg("cyclic.bin");
 }
 
 pub fn build(b: *std.Build) void {
@@ -349,11 +356,18 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
         });
         addRingTemplate(b, matched);
+        const controls = b.step("ring-gap", "Build and export matched cyclic controls");
+        inline for (.{ "old", "split", "mod", "period", "base", "constants", "splitmod", "all" }, .{ 0, 1, 2, 4, 8, 6, 3, 15 }) |name, mask| {
+            const bytes = ringStencil(b, mask);
+            matched.addAnonymousImport("gap-" ++ name, .{ .root_source_file = bytes });
+            controls.dependOn(&b.addInstallFile(bytes, "gap/" ++ name ++ ".bin").step);
+        }
         matched.addImport("ring_common", b.createModule(.{
             .root_source_file = b.path("aot/blind/ring/common.zig"),
         }));
         matched.addObject(witness);
         const comparison = b.addExecutable(.{ .name = "ring-compare", .root_module = matched, .use_llvm = true });
+        controls.dependOn(&b.addInstallArtifact(comparison, .{}).step);
         b.step("ring-compare", "Build the 23-region full hybrid/source comparison").dependOn(&b.addInstallArtifact(comparison, .{}).step);
         const check_comparison = b.addRunArtifact(comparison);
         check_comparison.addArgs(&.{ "--check", "42" }); // public correctness seed, never timed

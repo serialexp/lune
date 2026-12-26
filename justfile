@@ -372,6 +372,11 @@ aot-grid source function limit n image: aot-direct-build
 aot-grid-bench source function limit n cpu="3": aot-direct-build
     taskset -c {{quote(cpu)}} .zig-cache/aot-compile grid-bench {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}}
 
+# Controlled stencil swaps against the old source image and full hybrid.
+aot-ring-gap output cpu="3": build
+    zig build ring-gap -Dcpu=x86_64_v3
+    ./zig-out/bin/mahina aot/cost/ring_gap.mah {{quote(output)}} {{quote(cpu)}}
+
 # Independent full hybrid vs source image on all 23 ring-v2 regions.
 aot-ring-compare output seed cpu="3": build
     zig build ring-compare -Dcpu=x86_64_v3

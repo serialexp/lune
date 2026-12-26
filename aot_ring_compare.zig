@@ -118,6 +118,14 @@ fn compare(entries: Entries, seed: u32, check: bool) !void {
     }
 }
 
+fn control(gpa: std.mem.Allocator, plan: *const fold.Plan, name: []const u8) !native.Kernel {
+    if (plan.fold.modulus != 1_000_000_007 or plan.fold.period != 13 or plan.bucket_mul != 330382100) return error.WrongControlPlan;
+    inline for (.{ "old", "split", "mod", "period", "base", "constants", "splitmod", "all" }) |key| {
+        if (std.mem.eql(u8, name, key)) return native.buildStencil(gpa, plan, {}, @embedFile("gap-" ++ key));
+    }
+    return error.UnknownControl;
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var args = init.args.iterate();
     defer args.deinit();
@@ -126,14 +134,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const check = std.mem.eql(u8, action, "--check");
     if (!check and !std.mem.eql(u8, action, "--measure")) return error.ExpectedAction;
     const seed = try shared.parseSeed(args.next() orelse return error.MissingSeed);
+    const variant = args.next();
+    const reference = args.next() orelse "witness";
     if (args.next() != null) return error.UnexpectedArgument;
 
     const gpa = std.heap.c_allocator;
     const spec = try source.derive(gpa, @embedFile("bench/loop_ring.lua"));
     const plan = try fold.prepare(spec);
-    var kernel = try native.build(gpa, &plan, {});
+    var kernel = if (variant) |v| try control(gpa, &plan, v) else try native.build(gpa, &plan, {});
     defer kernel.deinit();
-    const entries: Entries = .{ &ring, kernel.page.entry(fn (u32, u32) callconv(.c) u32) };
+    var old = if (std.mem.eql(u8, reference, "old")) try control(gpa, &plan, "old") else if (std.mem.eql(u8, reference, "witness")) null else return error.UnknownReference;
+    defer if (old) |*k| k.deinit();
+    const Entry = fn (u32, u32) callconv(.c) u32;
+    const entries: Entries = .{ if (old) |*k| k.page.entry(Entry) else &ring, kernel.page.entry(Entry) };
     for (entries) |entry| try shared.preflight(entry, seed);
     if (check) try checkDomain(entries, &plan);
     try compare(entries, seed, check);
