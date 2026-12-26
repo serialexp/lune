@@ -297,6 +297,48 @@ local function compileZig(src, obj)
     sandbox(command, files, false, obj)
 end
 
+-- Fixed public ABI. Neither paths, flags nor executable arguments come from
+-- the caller. Build the test separately so it cannot alter entry codegen.
+function M.practice(source, test, listing)
+    assert(type(source) == "string" and rawlen(source) <= limit, "invalid entry")
+    assert(type(test) == "string" and rawlen(test) <= limit, "invalid probe")
+    return with_scratch(function(root)
+        local function build(name, code, imports)
+            local src, obj = root .. "/" .. name .. ".zig", root .. "/" .. name .. ".o"
+            local f = assert(io.open(src, "w"))
+            f:write(code)
+            f:close()
+            compileZig(src, obj)
+            local disassembly, sections = inspect_object(obj, { name }, imports)
+            return obj, disassembly, sections
+        end
+        local entry, asm, sections = build("sieve", source)
+        local probe = build("probe", test, { sieve = true })
+        local exe = root .. "/practice"
+        local link = { gcc }
+        append(link, flags)
+        append(link, {
+            "-static",
+            "-Wl,-z,noexecstack",
+            "/lab.o",
+            "/probe.o",
+            "/sieve.o",
+            "-lm",
+            "-o",
+            "/product",
+        })
+        sandbox(
+            link,
+            { ["lab.o"] = ".zig-cache/trial-lab.o", ["probe.o"] = probe, ["sieve.o"] = entry },
+            true,
+            exe
+        )
+        local output = sandbox({ "/practice" }, { practice = exe }, false)
+        assert(output:match("^probe=%d+ cpu_ns=%d+\n$"), "invalid probe output")
+        return output .. (listing and (sections .. asm):sub(1, 12000) or "")
+    end)
+end
+
 function M.compiled(spec, source, callback)
     local name = source:match("([^/]+)$")
     assert(

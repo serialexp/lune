@@ -67,7 +67,10 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
     elseif round == 2 then
         body = body .. revision.prompt(spec, provider, root, lane)
     end
-    local prompt = P.prompt(provider, body)
+    if spec.lab then
+        assert(round == 1, "lab round one only")
+    end
+    local prompt = spec.lab and body or P.prompt(provider, body)
     -- Linux limits individual argv strings to 32 pages including the NUL.
     if provider == "agy" or provider == "grok" then
         assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
@@ -82,7 +85,8 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
                 F.write(work .. "/" .. name, data)
             end
         end
-        local argv, env = P.request(provider, work, prompt)
+        local profile = spec.lab and require("aot.blind.lab_profile") or P
+        local argv, env = profile.request(provider, work, prompt)
         local meta = {
             workload = spec.id,
             packet_sha256 = spec.hashes,
@@ -117,12 +121,27 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
         )
         local accepted, answer, model, session = false
         if called and stream then
-            accepted, answer, model, session = pcall(P.response, provider, stream)
+            accepted, answer, model, session = pcall(P.response, provider, stream, spec.lab)
         end
         if not accepted then
+            if spec.lab and stream then
+                -- Retain a bounded category, not raw tool traffic or model reasoning.
+                meta.validation = tostring(answer):match("unexpected [%a ]+")
+                    or "response shape or provider error"
+            end
             meta.status = called and not stream and reason or "invalid or failed response"
             F.write(path, R.encode(meta))
             error("invitation failed; inspect private run metadata")
+        end
+        if spec.lab then
+            local ok, result, entry = pcall(profile.collect, work, run, answer)
+            if not ok then
+                meta.status = "no verified final check"
+                F.write(path, R.encode(meta))
+                error("no verified final check")
+            end
+            answer = result
+            F.publish(run .. "/checked.zig", entry)
         end
         F.write(run .. "/answer.md", answer)
         meta.status = "unscored; review isolation and source"

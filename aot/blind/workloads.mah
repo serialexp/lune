@@ -149,6 +149,26 @@ local specs = {
         },
     },
 }
+-- Same mathematical contract and judge, different submission protocol.
+local sieve = specs["sieve-v1"]
+specs["sieve-v2"] = {
+    packet = root .. "sieve-v2",
+    header = sieve.header,
+    hashes = {
+        ["TASK.md"] = "9b16f524e563e065c811cbfce7dc1eb21ca1c956111c5367d5f75efe9793be24",
+        ["sieve.h"] = sieve.hashes["sieve.h"],
+    },
+    lab = true,
+    zig = true,
+    rejection_feedback = true,
+    judge = sieve.judge,
+    object = sieve.object,
+    exports = sieve.exports,
+    sizes = sieve.sizes,
+    unit = sieve.unit,
+    archive = "sieve-v2-trial-runs",
+    coverage = sieve.coverage,
+}
 local M = {}
 
 function M.get(id)

@@ -1,0 +1,160 @@
+-- Isolated session configuration. No host command, file or search tool.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local M = {}
+local instruction = "Use only ziglab check. Test, revise and finish with the checked source in the tool. Return notes as text."
+
+function M.install(work)
+    local dir = work .. "/lab"
+    F.cmd({ "mkdir", "-m700", dir })
+    for _, path in ipairs({
+        "zig-out/bin/mahina",
+        ".zig-cache/trial-lab.o",
+        ".zig-cache/trial-redirect",
+        "tools/json.mah",
+        "tools/json_identifiers.mah",
+        "aot/blind/lab.mah",
+        "aot/blind/files.mah",
+        "aot/blind/records.mah",
+        "aot/blind/sandbox.mah",
+    }) do
+        F.cmd({
+            "cp",
+            "--parents",
+            "--",
+            path,
+            dir,
+        })
+    end
+    return dir
+end
+
+function M.request(provider, work)
+    assert(provider == "claude" or provider == "codex", "no verified isolated lab profile")
+    assert(work:match("^/tmp/trial%-%w+$"))
+    local home = assert(os.getenv("HOME"))
+    local dir = M.install(work)
+    local args = {
+        "-i",
+        "-C",
+        dir,
+        "HOME=" .. home,
+        "PATH=/usr/bin",
+        dir .. "/zig-out/bin/mahina",
+        "aot/blind/lab.mah",
+    }
+    local cmd = {
+        "bwrap",
+        "--bind",
+        "/",
+        "/",
+        "--tmpfs",
+        home .. "/Projects",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--chdir",
+        work,
+        "--ro-bind",
+        "/dev/null",
+        home .. (provider == "claude" and "/.claude/CLAUDE.md" or "/.codex/AGENTS.md"),
+        "--",
+    }
+    local function add(t)
+        for _, s in ipairs(t) do
+            cmd[#cmd + 1] = s
+        end
+    end
+    if provider == "claude" then
+        local config = R.encode({
+            mcpServers = {
+                ziglab = { command = "/usr/bin/env", args = args },
+            },
+        })
+        add({
+            "claude",
+            "-p",
+            "--restricted",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+            "--system-prompt",
+            instruction,
+            "--tools",
+            "",
+            "--permission-mode",
+            "dontAsk",
+            "--allowedTools",
+            "mcp__ziglab__check",
+            "--mcp-config",
+            config,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        })
+        return cmd,
+            {
+                CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1",
+                CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1",
+                ENABLE_TOOL_SEARCH = "false",
+            }
+    end
+    add({
+        "codex",
+        "exec",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--sandbox",
+        "read-only",
+    })
+    for _, feature in ipairs({
+        "memories",
+        "shell_tool",
+        "unified_exec",
+        "shell_snapshot",
+        "hooks",
+        "multi_agent",
+        "skill_search",
+        "apps",
+    }) do
+        add({ "--disable", feature })
+    end
+    add({
+        "--enable",
+        "skip_host_skill_discovery",
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        'web_search="disabled"',
+        "-c",
+        "project_doc_max_bytes=0",
+        "-c",
+        'developer_instructions="' .. instruction .. '"',
+        "-c",
+        'mcp_servers.ziglab={command="/usr/bin/env",args='
+            .. R.encode(args)
+            .. ',enabled_tools=["check"],required=true,tool_timeout_sec=180}',
+        "--json",
+        "-",
+    })
+    return cmd, {}
+end
+
+function M.collect(work, run, notes)
+    local dir = work .. "/lab/"
+    local last = R.read(dir .. "last.json")
+    assert(last.ok and last.calls > 0, "last check failed")
+    local entry = F.read(dir .. "checked.zig")
+    assert(F.digest(entry) == last.sha256, "checked source changed")
+    R.publish(run .. "/checks.json", last)
+    F.publish(run .. "/notes.md", notes)
+    return "```zig\n" .. entry .. (entry:sub(-1) == "\n" and "" or "\n") .. "```\n\n" .. notes,
+        entry
+end
+
+return M

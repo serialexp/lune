@@ -187,7 +187,7 @@ local function checkBlock(value)
     checkTag(tag(container(value, "string").type))
 end
 
-local function checkMessage(message)
+local function checkMessage(message, lab)
     message = container(message, "string")
     if message.content ~= nil then
         -- Some CLI versions use a plain text message instead of block arrays.
@@ -195,12 +195,16 @@ local function checkMessage(message)
             return
         end
         for _, block in ipairs(container(message.content, "number")) do
-            checkBlock(block)
+            if lab and block.type == "tool_use" then
+                assert(block.name == "mcp__ziglab__check", "unexpected lab tool")
+            elseif not lab or block.type ~= "tool_result" then
+                checkBlock(block)
+            end
         end
     end
 end
 
-function p.response(provider, stream)
+function p.response(provider, stream, lab)
     assert(p.valid(provider), "unknown provider")
     assert(type(stream) == "string", "expected JSONL text")
     local answer, model, session
@@ -229,7 +233,12 @@ function p.response(provider, stream)
                 local item = container(event.item, "string")
                 local itemKind = checkTag(tag(item.type))
                 assert(
-                    itemKind == "agent_message" or itemKind == "reasoning",
+                    itemKind == "agent_message"
+                        or itemKind == "reasoning"
+                        or lab
+                            and itemKind == "mcp_tool_call"
+                            and item.server == "ziglab"
+                            and item.tool == "check",
                     "unexpected Codex action"
                 )
                 if kind == "item.completed" and itemKind == "agent_message" then
@@ -265,8 +274,13 @@ function p.response(provider, stream)
                     model = names
                 end
             end
+            if lab and kind == "system" and event.subtype == "init" then
+                for _, name in ipairs(event.tools) do
+                    assert(name == "mcp__ziglab__check", "unexpected tool advertised")
+                end
+            end
             if event.message ~= nil then
-                checkMessage(event.message)
+                checkMessage(event.message, lab and provider == "claude")
             end
             if kind == "stream_event" then
                 local inner = container(event.event, "string")

@@ -263,6 +263,18 @@ pub fn build(b: *std.Build) void {
             }),
         });
         trial_tools.dependOn(&b.addInstallFile(redirect.getEmittedBin(), "trial-redirect").step);
+        const lab = b.addObject(.{
+            .name = "trial-lab",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("aot/blind/lab_main.zig"),
+                .target = target,
+                .optimize = .fast,
+                .link_libc = true,
+                .stack_protector = false,
+                .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
+            }),
+        });
+        trial_tools.dependOn(&b.addInstallFile(lab.getEmittedBin(), "trial-lab.o").step);
         const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
         inline for (.{ "pi", "ring", "ring-v2", "sieve-v1" }) |id| {
             const judge_module = b.createModule(.{

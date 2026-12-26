@@ -1,0 +1,109 @@
+-- Stdio MCP. Only source text crosses into the fixed sandbox pipeline.
+local json = require("tools.json")
+local R = require("aot.blind.records")
+local F = require("aot.blind.files")
+local sandbox = require("aot.blind.sandbox")
+local tool = {
+    name = "check",
+    description = "Compile entry and probe separately and run probe. Omit unchanged text. Optional find/replace edits one unique entry substring. Failed builds retain edits. Returns probe u32 and CPU ns, or diagnostics.",
+    inputSchema = {
+        type = "object",
+        additionalProperties = false,
+        properties = {
+            entry = { type = "string", description = "Complete entry.zig exporting sieve" },
+            probe = {
+                type = "string",
+                description = "Test Zig source exporting probe() u32; may declare extern fn sieve(n: u32) u32;",
+            },
+            find = { type = "string" },
+            replace = { type = "string" },
+            listing = { type = "boolean" },
+        },
+    },
+}
+local entry, probe, calls = "", "", 0
+
+local function check(args)
+    assert(type(args) == "table")
+    for key, value in pairs(args) do
+        assert(
+            tool.inputSchema.properties[key] and type(value) == tool.inputSchema.properties[key].type,
+            "invalid field"
+        )
+    end
+    local source = args.entry or entry
+    if args.find or args.replace then
+        assert(
+            not args.entry and args.find and args.find ~= "" and args.replace,
+            "use find and replace without entry"
+        )
+        local a, b = source:find(args.find, 1, true)
+        assert(a and not source:find(args.find, a + 1, true), "find must match once")
+        source = source:sub(1, a - 1) .. args.replace .. source:sub(b + 1)
+    end
+    local tests = args.probe or probe
+    assert(rawlen(source) <= 1048576 and rawlen(tests) <= 1048576, "source too large")
+    entry, probe = source, tests
+    calls = calls + 1
+    local ok, out = pcall(sandbox.practice, entry, probe, args.listing)
+    if not ok then
+        out = tostring(out):match("(sandbox exit .*)")
+            or tostring(out):match("(unexpected symbol: .*)")
+            or tostring(out):match("(expected ABI exports: .*)")
+            or "build or run rejected"
+    end
+    local sha = F.digest(entry)
+    F.write("last.json", R.encode({ calls = calls, sha256 = sha, ok = ok }))
+    if ok then
+        F.write("checked.zig", entry)
+    end
+    return {
+        content = {
+            { type = "text", text = out .. "\nentry sha256=" .. sha },
+        },
+        isError = not ok,
+    }
+end
+
+local function dispatch(req)
+    if req.method == "initialize" then
+        return {
+            protocolVersion = req.params.protocolVersion,
+            capabilities = {
+                tools = {},
+            },
+            serverInfo = { name = "ziglab", version = "1.0.0" },
+        }
+    elseif req.method == "tools/list" then
+        return {
+            tools = { tool },
+        }
+    elseif req.method == "ping" then
+        return {}
+    elseif req.method == "tools/call" and req.params.name == "check" then
+        return check(req.params.arguments)
+    end
+end
+
+while true do
+    local line = io.read("l")
+    if not line then
+        break
+    end
+    assert(rawlen(line) <= 4194304)
+    local req = json.decode(line, "strict")
+    if req.id ~= nil then
+        local ok, result = pcall(dispatch, req)
+        local reply = { jsonrpc = "2.0", id = req.id }
+        if ok and result then
+            reply.result = result
+        else
+            reply.error = {
+                code = ok and -32601 or -32602,
+                message = ok and "unknown method" or "invalid arguments or nonunique edit",
+            }
+        end
+        print(R.encode(reply))
+        io.flush()
+    end
+end

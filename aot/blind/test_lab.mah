@@ -1,0 +1,129 @@
+-- Run the real MCP process in each profile's outer namespace. Replace the
+-- provider CLI with the declared server command; no provider is contacted.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local W = require("aot.blind.workloads")
+local P = require("aot.blind.providers")
+local invite = require("aot.blind.invitations").invite
+local json = require("tools.json")
+local spec = W.get("sieve-v2")
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-test-XXXXXXXX" })
+local streams = { claude = [[
+{"type":"system","subtype":"init","tools":["mcp__ziglab__check"]}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__ziglab__check"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result"}]}}
+{"type":"result","result":"notes"}
+]], codex = [[
+{"type":"item.completed","item":{"type":"mcp_tool_call","server":"ziglab","tool":"check"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"notes"}}
+]] }
+local source = "export fn sieve(n:u32) u32 {return n + 1;}"
+
+local function exercise(provider)
+    local stream = streams[provider]
+    assert(not pcall(P.response, provider, stream))
+    assert(not pcall(P.response, provider, stream:gsub("ziglab", "other"), true))
+    local function mock(cmd)
+        assert(
+            cmd.stdin:find("Prime count v2", 1, true) and not cmd.stdin:find("No tools", 1, true)
+        )
+        local argv, args = {}, nil
+        local start
+        for i, item in ipairs(cmd) do
+            if item == "bwrap" then
+                start = true
+            end
+            if start then
+                argv[#argv + 1] = item
+            end
+            if item == "--" then
+                start = false
+            end
+            if item == "--mcp-config" then
+                args = json.decode(cmd[i + 1], "strict").mcpServers.ziglab.args
+            elseif item:match("^mcp_servers.ziglab=") then
+                args = json.decode(item:match("args=(%b[])"), "strict")
+            end
+        end
+        assert(args and argv[1] == "bwrap")
+        argv[#argv + 1] = "/usr/bin/env"
+        for _, a in ipairs(args) do
+            argv[#argv + 1] = a
+        end
+        local req = {}
+        local function call(args, method)
+            req[#req + 1] = R.encode({
+                jsonrpc = "2.0",
+                method = method or "tools/call",
+                id = #req + 1,
+                params = { protocolVersion = "2025-06-18", name = "check", arguments = args },
+            })
+        end
+        call({}, "initialize")
+        call({}, "tools/list")
+        call({ path = "/etc/passwd" })
+        call({
+            entry = "not Zig",
+            probe = "extern fn sieve(n:u32) u32; export fn probe() u32 {return sieve(41);}",
+        })
+        call({ entry = source, listing = true })
+        call({ find = "n + 1", replace = "n + 2" })
+        call({ find = "missing", replace = "a" })
+        call({ entry = 'export fn sieve(_:u32) u32 {return @embedFile("/judge.o").len;}' })
+        call({ entry = "export fn sieve(n:u32) u32 {return n + 2;}" })
+        argv.stdin = table.concat(req, "\n") .. "\n"
+        argv.cwd = cmd.cwd
+        local rows = {}
+        for line in F.cmd(argv):gmatch("[^\n]+") do
+            local row = json.decode(line, "strict")
+            rows[row.id] = row
+        end
+        assert(rows[1].result.serverInfo.name == "ziglab" and #rows[2].result.tools == 1)
+        assert(rows[3].error and rows[7].error)
+        local function output(i)
+            return rows[i].result.content[1].text
+        end
+        assert(rows[4].result.isError and output(4):find("/entry.zig", 1, true), output(4))
+        assert(
+            output(5):find("probe=42", 1, true) and output(5):find("<sieve>", 1, true),
+            output(5)
+        )
+        assert(output(6):find("probe=43", 1, true), output(6))
+        assert(rows[8].result.isError and output(8):find("judge.o", 1, true), output(8))
+        assert(output(9):find("probe=43", 1, true))
+        return { ok = true, stdout = string.encode(stream) }
+    end
+    local dir = invite(spec, provider, root, 1, mock, function()
+        return "mock"
+    end)
+    assert(F.read(dir .. "/checked.zig") == source:gsub("1", "2"))
+    assert(R.read(dir .. "/checks.json").calls == 5)
+end
+
+local ok, err = pcall(function()
+    for _, p in ipairs({ "agy", "grok" }) do
+        assert(
+            not pcall(
+                invite,
+                spec,
+                p,
+                root,
+                1,
+                function()
+                    error("must not launch")
+                end,
+                function()
+                    return "mock"
+                end
+            )
+        )
+        assert(not pcall(F.read, root .. "/" .. p .. "-r1/run.json"))
+    end
+    exercise("claude")
+    exercise("codex")
+end)
+F.cmd({ "rm", "-r", "--", root })
+if not ok then
+    error(err)
+end
+print("Private Zig lab: isolated compile, diagnostics, edit, execution and provider gates OK")

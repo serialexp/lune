@@ -8,6 +8,7 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
+| `sieve-v2` | [isolated Zig lab](sieve-v2/README.md) | same 14 regions, ns/call | `sieve-v2-trial-runs` |
 | `sieve-v1` | [operator reference](sieve-v1/README.md) | 14 regions, ns/call | `sieve-v1-trial-runs` |
 | `ring-v2` | [revisions](ring-v2/README.md) | 23 full-range regions, ns/call | `ring-v2-trial-runs` |
 | `ring-v1` | [TASK.md](ring/TASK.md) + `ring.h` | Zig ns/call, 256 and 512 varying calls | `ring-v1-trial-runs` |
@@ -92,6 +93,9 @@ seed. Score the audited result with provenance `synthesis`, then pair against
 each latest valid entry. Do not use this route for historical codec replay.
 
 ## Handoff
+
+For `sieve-v2` use the [lab profile](sieve-v2/README.md) instead of the
+text-only handoff in step 1. Do not enable general host tools.
 
 1. Run `just trial-export ID /absolute/fresh-directory` from the root with a
    destination outside the checkout. It writes only `TASK.md` and the registered header. Attach those
