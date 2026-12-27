@@ -3,7 +3,9 @@
 [Task](TASK.md) · [ABI](sieve.h) · [v1 judge, oracle and baseline](../sieve-v1/README.md)
 
 Bart initially authorized one fresh round-one session per eligible provider,
-then [private revisions](#private-revisions) for the three verified entrants only. V1 is sealed. Only the submission process changes:
+then [private revisions](#private-revisions) for the three verified entrants only.
+[Round one](round-1.md) and [round two](round-2.md) are sealed. V1 is sealed.
+Only the submission process changes:
 same count-only domain, budgets, 14 separate regions, judge object and
 operator source. No entrant needs to remember pre-release Zig syntax unaided.
 
