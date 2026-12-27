@@ -1,0 +1,34 @@
+-- Public cold inputs. The last three are representatives, not mixed timings.
+local image = "263c2cdfc4fd994d025d1952cc6425d1e0a9c5b9f9f0793ac1c7a37d330f0568"
+local cases = {}
+for _, row in ipairs({
+    { 2, 1 },
+    { 444446, 37299 },
+    { 888890, 70478 },
+    { 1333334, 102383 },
+    { 1777778, 133508 },
+    { 2222223, 164165 },
+    { 2666667, 194400 },
+    { 3111111, 224244 },
+    { 3555555, 253776 },
+    { 4000000, 283146 },
+    { 1000000, 78498 },
+    { 2345678, 172595, "mixed" },
+    { 4095, 564, "small" },
+    { 3996002, 282898, "square" },
+}) do
+    cases[#cases + 1] = {
+        region = row[3] or "n=" .. row[1],
+        n = tostring(row[1]),
+        bits = tostring(row[2]),
+        rank = true,
+        image = image,
+    }
+end
+return {
+    name = "nsieve",
+    source = "bench/sieve_int.lua",
+    cases = cases,
+    image = image,
+    digest = "99f404eca82c7d70ea0de0cc77faed01dfaded9d2c570ef092759294691f92ac",
+}

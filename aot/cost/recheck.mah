@@ -24,6 +24,7 @@ local function contract()
         "aot/cost/packed_variant.mah",
         "aot/cost/recheck_cases.mah",
         "aot/cost/ring.mah",
+        "aot/cost/rank.mah",
         "aot/cost/leibniz.mah",
     }) do
         parts[#parts + 1] = hash(path)

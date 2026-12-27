@@ -13,6 +13,26 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
     module.addAnonymousImport("ring-bound", .{ .root_source_file = ringStencil(b, 17) });
 }
 
+fn addRankTemplate(b: *std.Build, module: *std.Build.Module) void {
+    // Match the isolated object pipeline: LLD reorders mergeable constants.
+    const obj = b.addObject(.{ .name = "rank", .use_llvm = true, .use_lld = false, .root_module = b.createModule(.{
+        .root_source_file = b.path("aot/rank_template.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } }),
+        .optimize = .fast,
+        .pic = false,
+        .strip = true,
+        .stack_protector = false,
+    }) });
+    const link = b.addSystemCommand(&.{ "ld", "--no-undefined", "-T" });
+    link.addFileArg(b.path("aot/rank_template.ld"));
+    link.addFileArg(obj.getEmittedBin());
+    link.addArg("-o");
+    const elf = link.addOutputFileArg("rank.elf");
+    const copy = b.addSystemCommand(&.{ "objcopy", "-O", "binary", "-j", ".text", "-j", ".constants" });
+    copy.addFileArg(elf);
+    module.addAnonymousImport("rank-template", .{ .root_source_file = copy.addOutputFileArg("rank.bin") });
+}
+
 fn ringStencil(b: *std.Build, mask: u8) std.Build.LazyPath {
     const config = b.addOptions();
     config.addOption(u8, "mask", mask);
@@ -243,6 +263,7 @@ pub fn build(b: *std.Build) void {
             });
             if (comptime std.mem.eql(u8, tool[0], "aot-compile")) {
                 addRingTemplate(b, bridge.root_module);
+                addRankTemplate(b, bridge.root_module);
                 bridge.root_module.addImport("ring_common", b.createModule(.{
                     .root_source_file = b.path("aot/blind/ring/common.zig"),
                 }));
@@ -394,6 +415,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         addRingTemplate(b, reference);
+        addRankTemplate(b, reference);
         runner.addImports(reference);
         // The evaluator imports the real parser and bytecode compiler. Their
         // transitive VM tests belong to the sharded test step, not this one.

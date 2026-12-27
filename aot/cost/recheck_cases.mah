@@ -6,11 +6,13 @@ local packed = "bench/small_array.lua"
 local affine = "bench/loop_nest_seq.lua"
 local pi = require("aot.cost.leibniz")
 local ring = require("aot.cost.ring")
+local rank = require("aot.cost.rank")
 M.sources = {
     [packed] = "1c6c1df5fb8335489638505143f74726827430d0521396b9095c2bdeedf6badd",
     [affine] = "e386682c4e3c95684a081d7e4e8fa4a3e0826c4e27a053475f47b735cd8bb326",
     [pi.source] = pi.digest,
     [ring.source] = ring.digest,
+    [rank.source] = rank.digest,
 }
 M.batch = { "ring-batch", ring.source, "20261226" }
 
@@ -72,6 +74,9 @@ function M.cases(root)
     for _, case in ipairs(ring.cases) do
         add("ring/" .. case.region, { "ring-sample", ring.source, case.n, case.t }, case)
     end
+    for _, case in ipairs(rank.cases) do
+        add("rank/" .. case.region, { "rank-sample", rank.name, rank.source, case.n }, case)
+    end
     return cases
 end
 
@@ -80,7 +85,7 @@ function M.parse(case, line, size)
     if fixture.image then
         local row = S.observation(line, fixture, size)
         assert(
-            row.bytes == size and size > 0 and (fixture.t or row.scalar),
+            row.bytes == size and size > 0 and (fixture.t or fixture.rank or row.scalar),
             "missing image or proof work"
         )
         return row

@@ -52,7 +52,10 @@ return function(root, compiler, run, text)
         assert(not seen[case.name])
         seen[case.name] = case
     end
-    assert(#cases == 45 and #W.modes == 23)
+    assert(#cases == 59 and #W.modes == 23)
+    for _, mode in ipairs(require("aot.blind.workloads").get("sieve-v2").modes) do
+        assert(seen["rank/" .. mode])
+    end
     for _, mode in ipairs(W.modes) do
         assert(seen["ring/" .. (mode == "n near t" and "n~t" or mode)])
     end

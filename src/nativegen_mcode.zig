@@ -86,6 +86,12 @@ pub const ExecPage = struct {
 /// non-empty. Used by the exec-memory unit tests and the `compile(gpa, t)` test
 /// entry point; the production path co-locates code in an `McodeArena` instead.
 pub fn mapExecutable(code: []const u8) MapError!ExecPage {
+    return mapImage(code, &.{});
+}
+
+/// Trusted x86-64 image with absolute signed disp32 fields containing
+/// image-relative addends. Relocate only the RW copy, before registration.
+pub fn mapImage(code: []const u8, offsets: []const usize) MapError!ExecPage {
     if (comptime !is_x64_linux) return error.UnsupportedTarget;
     std.debug.assert(code.len > 0);
 
@@ -99,13 +105,20 @@ pub fn mapExecutable(code: []const u8) MapError!ExecPage {
         null,
         len,
         .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .@"32BIT" = offsets.len != 0 },
         -1,
         0,
     ) catch return error.MmapFailed;
     errdefer posix.munmap(mem);
 
     @memcpy(mem[0..code.len], code);
+    for (offsets) |offset| {
+        if (offset > code.len or code.len - offset < 4) return error.MmapFailed;
+        const field = mem[offset..][0..4];
+        const addend = std.mem.readInt(u32, field, .little);
+        if (addend >= code.len or @intFromPtr(mem.ptr) + addend > 0x7fffffff) return error.MmapFailed;
+        std.mem.writeInt(u32, field, @intCast(@intFromPtr(mem.ptr) + addend), .little);
+    }
 
     // Flip to read + execute. After this the page is no longer writable (W^X).
     // Raw syscall + errno (mirrors std.Thread's stack-guard mprotect).

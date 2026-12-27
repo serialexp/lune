@@ -7,7 +7,7 @@ M.fields = {
 M.work = { "scalar", "exact", "tie_blocks", "attempted", "replayed" }
 
 function M.fieldsFor(case)
-    if not case.t then
+    if not case.t and not case.rank then
         return M.fields
     end
     local fields = { table.unpack(M.fields) }
@@ -40,7 +40,9 @@ function M.observation(line, case, imageBytes)
     local fields = M.fieldsFor(case)
     local base = #fields + 2
     local measured = #words == base + 1 + #M.work and words[base + 1] == "work"
-    if case.t then
+    if case.rank then
+        assert(#words == base and words[1] == "rank1", "invalid rank sample")
+    elseif case.t then
         assert(#words == base and words[1] == "ring2", "invalid ring sample")
     else
         assert((#words == base or measured) and words[1] == "grid1", "invalid sample")
@@ -53,7 +55,12 @@ function M.observation(line, case, imageBytes)
         row[key] = tonumber(v)
     end
     assert(row.compile == row.derive + row.prove + row.emit + row.map, "stage mismatch")
-    if case.t then
+    if case.rank then
+        assert(
+            row.rows == 7805 and row.bytes == 66928 and row.bytes == imageBytes,
+            "changed rank layout"
+        )
+    elseif case.t then
         assert(row.rows == 4096, "changed coefficient domain")
         assert(row.bytes > 0 and row.bytes == imageBytes, "incorrect native image size")
     end

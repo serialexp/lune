@@ -93,6 +93,9 @@ a revision alone does not identify an uncommitted build.
 - Scalar nested loop: time derivation and 60,000-trip transform evaluation;
   check the transform itself. There is no native image for this path.
 - Pi: 50k, 5M and 50M terms, filtered proof including replay counters.
+- [Private mark rank](rank.md): 14 cold fixtures, including three public
+  representatives (not substitutes for mixed execution). `just aot-profile
+  <fresh-directory> 3 "" rank` checks the complete zero-based image.
 - Ring v2: 23 cold fixtures and 23 separately timed execution distributions.
   Use the **batch** rows for execution conclusions, not the single cold call.
   The public stream uses the existing independent oracle, warmup, 13 samples

@@ -1,0 +1,84 @@
+return function(root, compiler, run, text, digest, read, replace)
+    local spec = require("aot.cost.rank")
+    local samples = require("aot.cost.compile_samples")
+    local F = require("aot.blind.files")
+    assert(digest(spec.source) == spec.digest)
+    local source = read(spec.source)
+    for i, case in ipairs(spec.cases) do
+        local path = root .. "/rank-" .. i
+        local line = text({
+            compiler,
+            "rank-sample",
+            spec.name,
+            spec.source,
+            case.n,
+            path,
+        })
+        local row = samples.parse(line, case, digest(path), 66928)
+        assert(row.peak < 1024 * 1024 and row.rows == 7805)
+        assert(not pcall(samples.parse, line, case, case.image, 66927))
+        assert(not pcall(samples.parse, line .. " 0", case, case.image, 66928))
+    end
+    local path = root .. "/rank-rejected"
+    local function reject(file, n)
+        run(
+            {
+                compiler,
+                "rank-sample",
+                spec.name,
+                file,
+                n,
+                path,
+            },
+            true
+        )
+        run({ "test", "-e", path }, true)
+    end
+    for _, n in ipairs({ "1", "4000001", "3.5", "-2", "4294967300" }) do
+        reject(spec.source, n)
+    end
+    local file = root .. "/mutation.lua"
+    for _, change in ipairs({
+        { "p[i] = true", "p[i] = false" },
+        { "p[i] = true", "p[i] = true; print(p)" },
+        { "for i = 2, m do", "for i = 2.0, m do" },
+        { "for i = 2, m do", "for i = 2, m, 2 do" },
+        { "if p[i] then", "if p[m] then" },
+        { "i + i, m, i do", "i + i, m, 2*i do" },
+        { "i + i, m, i do", "3*i, m, i do" },
+        { "p[k] = false", "p[i] = false" },
+        { "for k = i + i", "for p = i + i" },
+        { "count = count + 1", "count = count + 2" },
+        { "return count", "return count, p" },
+        { "nsieve({}, N)", "nsieve(arg, N)" },
+        { "nsieve({}, N)", "nsieve({1}, N)" },
+        { "local N = tonumber", "local nsieve = print; local N = tonumber" },
+        { "N = 2\nend", "nsieve = print\nend" },
+    }) do
+        F.write(file, replace(source, change[1], change[2]))
+        reject(file, "100")
+    end
+    F.write(file, [[local function survivors(flags, top)
+    local hits = 0
+    for x = 2, top do flags[x] = false end
+    for d = 2, top, 1 do
+        if not flags[d] then
+            hits += 1
+            for j = 2*d, top, d do flags[j] = true end
+        end
+    end
+    return hits
+end
+local size = 100
+return survivors({}, size)
+]])
+    local line = text({
+        compiler,
+        "rank-sample",
+        "survivors",
+        file,
+        "100",
+        path,
+    })
+    assert(line:match("^rank1 25 ") and digest(path) == spec.image)
+end

@@ -172,6 +172,7 @@ end
 local function exercise(root)
     require("aot.cost.test_recheck")(root, compiler, run, text)
     grid(root)
+    require("aot.cost.test_rank_source")(root, compiler, run, text, digest, read, replace)
     require("aot.cost.test_ring_source")(root, compiler, run, text, digest, read, replace)
     local src = root .. "/input.mah"
     local function write(s)

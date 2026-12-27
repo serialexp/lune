@@ -403,6 +403,10 @@ aot-ring-compare output seed cpu="3": build
     zig build ring-compare -Dcpu=x86_64_v3
     ./zig-out/bin/mahina aot/cost/ring_compare.mah {{quote(output)}} {{quote(seed)}} {{quote(cpu)}}
 
+# Extract the count at a fresh-array call; the host supplies the integer limit.
+aot-rank source function n image: aot-direct-build
+    .zig-cache/aot-compile rank-sample {{quote(function)}} {{quote(source)}} {{quote(n)}} {{quote(image)}}
+
 aot-ring source n t image: aot-direct-build
     .zig-cache/aot-compile ring-sample {{quote(source)}} {{quote(n)}} {{quote(t)}} {{quote(image)}}
 
