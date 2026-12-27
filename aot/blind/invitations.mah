@@ -125,7 +125,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
         body = body .. feedback
     end
     if spec.lab then
-        assert(round == 1 or round == 2 and initial, "unsupported lab round")
+        assert(round == 1 or round == 2 and initial or synthesis, "unsupported lab round")
     end
     local prompt = spec.lab and body or P.prompt(provider, body)
     -- Linux limits individual argv strings to 32 pages including the NUL.

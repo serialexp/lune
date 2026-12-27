@@ -128,6 +128,19 @@ five rotating scores and two 16-pair blocks against that entrant's original
 with reversed starting order. Same CPU, judge and seed. Report all 14 regions;
 keep the last valid source on failure. No automatic promotion of a subset win.
 
+## Separate synthesis
+
+Bart authorized one fresh `just --no-deps trial-synthesize sieve-v2` after
+both rounds. The private manifest orders five numbered entries without
+ranking. Check the registry digest, decision, final lab check, parent for
+revisions, and five consistent scores per entry. The three originals and
+both valid revisions must appear exactly once. No operator, failed sources,
+provider labels, notes, private seed or raw samples. Claude receives the
+original packet, numbered sources, listings and recomputed summaries via
+stdin. Start with an empty lab, unchanged limits, no retries. Review and
+verify unchanged bytes before scoring with `synthesis` provenance. Compare
+against the latest valid entry per entrant in both starting orders.
+
 ## Operator freeze
 
 `~/Projects/sieve-v2-trial-runs/measure.mah` used the tested tools before

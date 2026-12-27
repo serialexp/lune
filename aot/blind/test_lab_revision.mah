@@ -7,6 +7,88 @@ local spec = require("aot.blind.workloads").get("sieve-v2")
 local root = F.cmd({ "mktemp", "-d", "/tmp/trial-test-XXXXXXXX" })
 local paths = { claude = "", codex = "/post-fix", agy = "/acp" }
 
+local function synthesis()
+    local entries = {}
+    for provider, path in pairs(paths) do
+        local pin = spec.lab_baselines[provider]
+        local first = root .. path .. "/" .. provider .. "-r1"
+        entries[#entries + 1] = {
+            provider = provider,
+            round = 1,
+            file = "entry.zig",
+            sha256 = pin.sha,
+        }
+        if pin.revision_sha then
+            local dir = root .. "/" .. provider .. "-r2"
+            F.private(dir)
+            local source = "revised-" .. provider
+            pin.revision_sha = F.digest(source)
+            local meta = R.read(first .. "/run.json")
+            meta.round = 2
+            meta.baseline_sha256 = pin.sha
+            F.write(dir .. "/run.json", R.encode(meta))
+            F.write(dir .. "/entry.zig", source)
+            F.write(dir .. "/checked.zig", source)
+            F.write(dir .. "/checks.json", R.encode({ ok = true, sha256 = pin.revision_sha }))
+            R.publish(dir .. "/decision.json", { file = "entry.zig", sha256 = pin.revision_sha })
+            local score = R.read(first .. "/score-1.json")
+            score.entry_sha256 = pin.revision_sha
+            for i = 1, 5 do
+                R.publish(dir .. "/score-" .. i .. ".json", score)
+            end
+            entries[#entries + 1] = {
+                provider = provider,
+                round = 2,
+                file = "entry.zig",
+                sha256 = pin.revision_sha,
+            }
+        end
+    end
+    local launches = 0
+    local function mock(cmd)
+        launches = launches + 1
+        assert(
+            cmd.stdin:find("Entry 5 (entry.zig)", 1, true) and cmd.stdin:find("revised-agy", 1, true)
+        )
+        for _, s in ipairs({
+            "38192746",
+            "private-judge-digest",
+            "No tools",
+            "raw_batch_ns",
+            "post-fix",
+            "revised-codex",
+        }) do
+            assert(not cmd.stdin:find(s, 1, true))
+        end
+        assert(not pcall(F.read, cmd.cwd .. "/lab/initial.zig"))
+        return { timed_out = true }
+    end
+    local function attempt()
+        F.write(root .. "/synthesis-inputs.json", R.encode({
+                workload = spec.id,
+                entries = entries,
+            }))
+        invite(spec, "claude", root, "synthesis", mock, function()
+            return "mock"
+        end)
+    end
+    local last = table.remove(entries)
+    assert(not pcall(attempt) and launches == 0)
+    entries[5] = entries[1]
+    assert(not pcall(attempt) and launches == 0)
+    entries[5] = {
+        provider = "codex",
+        round = 2,
+        file = "entry.zig",
+        sha256 = spec.lab_baselines.codex.sha,
+    }
+    assert(not pcall(attempt) and launches == 0)
+    entries[5] = last
+    assert(not pcall(attempt) and launches == 1)
+    assert(R.read(root .. "/synthesis/run.json").status == "timeout")
+    assert(not pcall(attempt) and launches == 1)
+end
+
 local function exercise()
     local lines = {}
     for i = 0, 13 do
@@ -42,7 +124,7 @@ local function exercise()
                 logical_cpu = 3,
                 entry_sha256 = sha,
                 packet_sha256 = spec.hashes,
-                judge_sha256 = "private",
+                judge_sha256 = "private-judge-digest",
                 object_sha256 = "obj",
                 gcc = "13.3.0",
                 flags = { "-O3" },
@@ -102,7 +184,9 @@ local function exercise()
         assert(not pcall(attempt) and launches == 1)
         F.write(dir .. "/checked.zig", "other")
         assert(not pcall(revision.prompt, spec, provider, root))
+        F.write(dir .. "/checked.zig", initial)
     end
+    synthesis()
 end
 
 local ok, err = pcall(exercise)

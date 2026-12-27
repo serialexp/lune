@@ -161,6 +161,7 @@ specs["sieve-v2"] = {
     lab = true,
     lab_baselines = {
         claude = {
+            revision_sha = "b764904efd7ae8867dd4321d436f55075f5a9bd5eb387b635a7585866bdfa0af",
             path = "",
             sha = "873da66273d8dc56dcf94b14cc340f4657002c342a1eab404b99d4d22ea0c695",
         },
@@ -169,6 +170,7 @@ specs["sieve-v2"] = {
             sha = "8fe5d08c3a9226542ef6be1dc643d40a705c3d9c6cfe5843a87e1fc522fa0680",
         },
         agy = {
+            revision_sha = "718c0ebd94530cb6e5579c9dea04cd0a3daf532a7ff3464c6d3f29d1185cc055",
             path = "/acp",
             sha = "82a237b078f907b8d4bfed214a7b4d5dbe8438d568d979661d4f527f884ed0be",
         },
