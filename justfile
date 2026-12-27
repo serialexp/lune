@@ -232,6 +232,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_proof.mah
     ./zig-out/bin/mahina aot/blind/test_ring.mah
     ./zig-out/bin/mahina aot/blind/test_sieve.mah
+    zig test aot/bounds/sieve/search.zig
     ./zig-out/bin/mahina aot/blind/test_lab.mah
     ./zig-out/bin/mahina aot/blind/test_lab.mah deny
     ./zig-out/bin/mahina aot/blind/test_lab_revision.mah
@@ -246,6 +247,10 @@ trial-ring-bounds output: _trial-tools
 trial-ring-full output: _trial-tools
     zig build ring-full -Dcpu=x86_64_v3 --summary all
     ./zig-out/bin/mahina aot/bounds/ring/full.mah {{quote(output)}}
+
+# Full-domain work profile and four-tag cutoff certificate.
+trial-sieve-bounds:
+    zig run aot/bounds/sieve/search.zig -O ReleaseSafe
 
 # Pi-specific full-domain certificate; independent of the codec grammar.
 trial-pi-bounds:

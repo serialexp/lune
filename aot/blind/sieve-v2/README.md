@@ -143,6 +143,8 @@ stdin. Start with an empty lab, unchanged limits, no retries. Review and
 verify unchanged bytes before scoring with `synthesis` provenance. Compare
 against the latest valid entry per entrant in both starting orders.
 
+[Local cutoff challenge, bounds and source obligations](bounds.md) follow synthesis.
+
 ## Operator freeze
 
 `~/Projects/sieve-v2-trial-runs/measure.mah` used the tested tools before
