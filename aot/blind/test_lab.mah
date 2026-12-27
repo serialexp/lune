@@ -32,12 +32,16 @@ streams.agy = [==[
 ]==]
 local source = "export fn sieve(n:u32) u32 {return n + 1;}"
 
+local denied = false
+
 local function exercise(provider)
     local stream = streams[provider]
     assert(not pcall(P.response, provider, stream))
     assert(not pcall(P.response, provider, stream:gsub("ziglab", "other"), true))
     local function mock(cmd)
-        local prompt = cmd.stdin or cmd[#cmd]
+        local prompt = provider == "agy" and F.read(cmd.cwd .. "/lab/packet.txt")
+            or cmd.stdin
+            or cmd[#cmd]
         assert(prompt:find("Prime count v2", 1, true) and not prompt:find("No tools", 1, true))
         local argv, args = {}, nil
         local start
@@ -58,9 +62,27 @@ local function exercise(provider)
             end
         end
         if provider == "agy" then
-            args = json.decode(F.read(cmd.cwd .. "/lab/agy.json"), "strict").mcpServers.ziglab.args
-            local s = json.decode(F.read(cmd.cwd .. "/lab/settings.json"), "strict")
-            assert(#s.permissions.deny == 6 and s.permissions.allow[1] == "mcp(ziglab/check)")
+            local dir = cmd.cwd .. "/lab"
+            assert(
+                cmd[#cmd] == "EXEC:agy acp --disable-telemetry --add-dir " .. cmd.cwd .. "/hooks"
+            )
+            F.cmd({ "cp", "aot/blind/mock_acp.mah", dir })
+            cmd[#cmd] = "EXEC:/usr/bin/env -C "
+                .. dir
+                .. " "
+                .. dir
+                .. "/zig-out/bin/mahina mock_acp.mah "
+                .. (arg[1] == "deny" and "deny" or "allow")
+            cmd.timeout = 30
+            cmd.stderr = "capture"
+            local result = proc.run(cmd)
+            if not result.ok then
+                print(string.decode(result.stderr))
+            end
+            if arg[1] == "deny" then
+                denied = F.read(dir .. "/denial-ok") == "yes"
+            end
+            return result
         elseif provider == "grok" then
             args = json.decode(F.read(cmd.cwd .. "/lab/grok.toml"):match("args=(%b[])"), "strict")
             assert(table.concat(cmd, " "):find("--deny Read(**)", 1, true))
@@ -126,7 +148,13 @@ local function exercise(provider)
         return provider == "codex" and "codex-cli 0.172.0" or "mock"
     end)
     assert(F.read(dir .. "/checked.zig") == source:gsub("1", "2"))
-    assert(R.read(dir .. "/checks.json").calls == 7)
+    if provider == "agy" then
+        assert(F.read(dir .. "/notes.md") == "notes")
+        local status = R.read(dir .. "/run.json").acp
+        assert(status.grants == 1 and status.calls == 1 and status.phase == "complete")
+    else
+        assert(R.read(dir .. "/checks.json").calls == 7)
+    end
 end
 
 local ok, err = pcall(function()
@@ -155,7 +183,48 @@ local ok, err = pcall(function()
     assert(not pcall(P.response, "agy", dispatch:gsub("ziglab", "other"), true))
     assert(not pcall(P.response, "agy", dispatch:gsub("check", "other"), true))
     assert(not pcall(P.response, "agy", dispatch:gsub('"tool"', '"checkpoint"'), true))
-    if arg[1] == "archive" then
+    local policy = require("aot.blind.agy_policy")
+    local wrapped = {
+        name = "call_mcp_tool",
+        args = { ServerName = "ziglab", ToolName = "check" },
+    }
+    assert(policy.check(wrapped))
+    wrapped.args.ServerName = "other"
+    assert(not policy.check(wrapped))
+    local req = {
+        toolCall = { toolCallId = "t" },
+        options = {
+            { kind = "allow_once", optionId = "once" },
+        },
+    }
+    assert(not policy.permission(req, {}))
+    assert(policy.permission(req, { t = true }) == "once")
+    for _, name in ipairs({
+        "read_file",
+        "write_file",
+        "run_command",
+        "search_web",
+        "invoke_subagent",
+        "mcp_other_check",
+        "call_mcp_tool",
+    }) do
+        req.toolCall.name = name
+        assert(not policy.permission(req, { t = true }))
+    end
+    req.toolCall.name = "mcp_ziglab_check"
+    req.options[1].kind = "allow_always"
+    assert(not policy.permission(req, {}))
+    if arg[1] == "deny" then
+        assert(not pcall(exercise, "agy"))
+        local m = R.read(root .. "/agy-r1/run.json")
+        assert(
+            denied and m.status == "ACP session rejected" and m.acp.phase == "permission" and m.checks == 0
+        )
+        return
+    elseif arg[1] == "acp" then
+        exercise("agy")
+        return
+    elseif arg[1] == "archive" then
         -- Fast replay of post-launch failure handling without invoking Zig.
         local dir = invite(
             spec,
@@ -280,6 +349,7 @@ if not ok then
     error(err)
 end
 print(
-    arg[1] == "archive" and "Lab rejection archive checks OK"
+    arg[1] == "deny" and "Antigravity hook denial and ACP cancellation OK"
+        or arg[1] == "archive" and "Lab rejection archive checks OK"
         or "Private Zig lab: isolated compile, diagnostics, edit, execution and provider gates OK"
 )

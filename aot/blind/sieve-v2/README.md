@@ -17,10 +17,9 @@ original, persist provider settings, or fall back to shell or text-only mode.
 Grok gets a private leader socket, no memory, no subagents, no web and only
 integration discovery/dispatch. Its temporary config disables Claude/Cursor
 compatibility and exposes one server. File-backed dispatch is denied.
-Antigravity gets an embedded server, fresh project, empty history, knowledge
-and plugin mounts and a single MCP config. Its CLI can still advertise built-ins;
-strict permissions deny file, terminal and URL actions. Reject unrelated tool
-steps. Both overlays mask global instructions and are local to Bubblewrap.
+Antigravity now uses a fresh [ACP session](#antigravity-acp-after-the-paid-sessions)
+with empty history, knowledge, log and plugin mounts. Both overlays mask global
+instructions and are local to Bubblewrap.
 Provider event validation keeps fixed failure categories, counts and last
 event class, never raw reasoning or diagnostic payloads. Codex reconnect
 notices require a fresh answer and a subsequent completed turn.
@@ -81,6 +80,32 @@ Grok. `just --no-deps trial-post-fix sieve-v2 PROVIDER` (codex, agy, grok)
 checks the last failed record and packet before reserving the corresponding
 `post-fix/PROVIDER-r1` directory exclusively. Same prompt, no feedback,
 no Claude rerun, no revision or synthesis. A timeout consumes the reservation.
+
+## Antigravity ACP after the paid sessions
+
+Both 1.6.4 print-mode logs show a soft-denied tool confirmation, followed
+by `approved=false` and cancellation (`McpTool` step 4 and `McpZiglabCheck`
+step 2 respectively). The explicit allow rule did not prevent the prompt.
+Neither attempt reached Zig. Keep the print decoder for historical streams.
+
+The lab now uses `/usr/bin/socat` to connect two stdio processes inside
+Bubblewrap: [a Mahina ACP client](../agy_acp.mah) and `agy acp`. As in
+agent-ui's `crates/antigravity/src/{runner,hook}.rs`, `session/new` supplies
+the one MCP server and `--add-dir` supplies read-only lifecycle hooks. Unlike
+agent-ui, no global permission bypass: the client selects only `allow_once`
+for an identified check. The wildcard [hook](../agy_hook.mah) denies every
+other tool, including native reads. The [policy](../agy_policy.mah) accepts
+only `mcp_ziglab_check` or an explicit `call_mcp_tool` for `ziglab/check`.
+No resume, filesystem or terminal client capabilities. Failure to identify a
+request, missing hooks, a denied action, incomplete calls, counts disagreeing
+between ACP, hook and lab, or missing final text invalidates the session.
+Only bounded phase/count diagnostics and the final response leave the client.
+
+`./zig-out/bin/mahina aot/blind/test_lab.mah acp` uses the actual transport,
+hooks and isolated compiler with a mock ACP peer; `deny` exercises refusals.
+`just trial-test` includes both. Real 1.6.4 answered `initialize` with ACP 1
+in a separate networkless empty-home check. Live tool dispatch remains
+unverified. This change neither reopens a reservation nor authorizes a call.
 
 ## Operator freeze
 

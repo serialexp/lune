@@ -49,6 +49,13 @@ local function launch(provider, work, argv, env, prompt, run, meta)
         meta.signal = result.signal
         meta.output_bytes = rawlen(result.stdout or "")
     end
+    local acp = meta and provider == "agy"
+    if acp then
+        local ok, status = pcall(R.read, work .. "/lab/acp-status.json")
+        if ok then
+            meta.acp = status
+        end
+    end
     if result.timed_out then
         return nil, "timeout"
     end
@@ -57,6 +64,12 @@ local function launch(provider, work, argv, env, prompt, run, meta)
     end
     if result.truncated then
         return nil, "response limit exceeded"
+    end
+    if acp then
+        if not meta.acp or meta.acp.phase ~= "complete" then
+            return nil, "ACP session rejected"
+        end
+        return F.read(work .. "/lab/acp-answer.json")
     end
     return string.decode(result.stdout)
 end
@@ -95,7 +108,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
     end
     local prompt = spec.lab and body or P.prompt(provider, body)
     -- Linux limits individual argv strings to 32 pages including the NUL.
-    if provider == "agy" or provider == "grok" then
+    if provider == "agy" and not spec.lab or provider == "grok" then
         assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
     end
     if replacement then

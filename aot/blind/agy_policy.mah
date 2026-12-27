@@ -1,0 +1,39 @@
+-- Shared by the ACP client and the independent PreToolUse process.
+local M = {}
+
+function M.check(call)
+    if type(call) ~= "table" then
+        return false
+    end
+    if call.name == "mcp_ziglab_check" then
+        return true
+    end
+    if call.name ~= "call_mcp_tool" or (call.args and call.rawInput) then
+        return false
+    end
+    local input = call.rawInput or call.args
+    return type(input) == "table" and input.ServerName == "ziglab" and input.ToolName == "check"
+end
+
+function M.permission(params, known)
+    local call = params.toolCall
+    if type(call) ~= "table" or type(call.toolCallId) ~= "string" then
+        return
+    end
+    -- ACP can send a sparse update for an already identified call. Never
+    -- infer identity from a human-readable title or select allow_always.
+    if not M.check(call)
+        and not (known[call.toolCallId]
+            and not call.name
+            and not call.rawInput
+            and not call.args) then
+        return
+    end
+    for _, option in ipairs(params.options) do
+        if option.kind == "allow_once" and type(option.optionId) == "string" then
+            return option.optionId
+        end
+    end
+end
+
+return M

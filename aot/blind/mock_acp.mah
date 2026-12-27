@@ -1,0 +1,144 @@
+-- Test peer run in place of agy, never installed in a real invitation.
+local R = require("aot.blind.records")
+local F = require("aot.blind.files")
+local json = require("tools.json")
+
+local function read()
+    return json.decode(assert(io.read("l")), "strict")
+end
+
+local function send(msg)
+    msg.jsonrpc = "2.0"
+    print(R.encode(msg))
+    io.flush()
+end
+
+local function request(method)
+    local msg = read()
+    assert(msg.method == method)
+    return msg.params
+end
+
+local init = request("initialize")
+assert(
+    init.protocolVersion == 1
+        and not init.clientCapabilities.terminal
+        and not init.clientCapabilities.fs.readTextFile
+)
+send({
+    id = 1,
+    result = { protocolVersion = 1 },
+})
+assert(request("authenticate").methodId == "oauth-personal")
+send({
+    id = 2,
+    result = {},
+})
+local setup = request("session/new")
+local server = setup.mcpServers[1]
+assert(#setup.mcpServers == 1 and server.name == "ziglab" and server.command == "/usr/bin/env")
+send({
+    id = 3,
+    result = { sessionId = "fresh" },
+})
+local p = request("session/prompt")
+assert(p.sessionId == "fresh" and #p.prompt == 1 and p.prompt[1].text == F.read("packet.txt"))
+local hook = R.read(setup.cwd .. "/hooks/.agents/hooks.json").ziglab
+
+local function invoke(command, req)
+    local cmd = { stdin = R.encode(req) }
+    for word in command:gmatch("%S+") do
+        cmd[#cmd + 1] = word
+    end
+    return json.decode(F.cmd(cmd), "strict")
+end
+
+assert(hook.PreToolUse[1].matcher == "*")
+assert(invoke(hook.SessionStart[1].command, { hookEventName = "SessionStart" }).injectSteps)
+
+local function update(u)
+    send({
+        method = "session/update",
+        params = { sessionId = "fresh", update = u },
+    })
+end
+
+local call = {
+    toolCallId = "t",
+    name = "mcp_ziglab_check",
+    sessionUpdate = "tool_call",
+    status = "in_progress",
+}
+local mode = arg[1]
+if mode == "deny" then
+    for _, name in ipairs({
+        "read_file",
+        "write_file",
+        "search_web",
+        "invoke_subagent",
+        "mcp_other_check",
+        "unknown",
+    }) do
+        assert(invoke(hook.PreToolUse[1].hooks[1].command, {
+                hookEventName = "PreToolUse",
+                toolCall = { name = name },
+            }).decision == "deny")
+    end
+    call.name = "run_command"
+end
+local verdict = invoke(hook.PreToolUse[1].hooks[1].command, {
+    hookEventName = "PreToolUse",
+    toolCall = call,
+})
+assert(verdict.decision == (mode == "deny" and "deny" or "allow"))
+send({
+    id = "p",
+    method = "session/request_permission",
+    params = {
+        sessionId = "fresh",
+        toolCall = call,
+        options = {
+            { kind = "allow_always", optionId = "all" },
+            { kind = "allow_once", optionId = "one" },
+        },
+    },
+})
+local reply = read().result.outcome
+if mode == "deny" then
+    assert(reply.outcome == "cancelled")
+    F.write("denial-ok", "yes")
+    return
+end
+assert(reply.outcome == "selected" and reply.optionId == "one")
+update({
+    sessionUpdate = "agent_thought_chunk",
+    content = { type = "text", text = "private" },
+})
+update(call)
+local cmd = { server.command, stdin = R.encode({
+        jsonrpc = "2.0",
+        id = 1,
+        method = "tools/call",
+        params = {
+            name = "check",
+            arguments = {
+                entry = "export fn sieve(n:u32) u32 {return n + 2;}",
+                probe = "extern fn sieve(n:u32) u32; export fn probe() u32 {return sieve(41);}",
+            },
+        },
+    }) .. "\n" }
+for _, arg in ipairs(server.args) do
+    cmd[#cmd + 1] = arg
+end
+assert(json.decode(F.cmd(cmd), "strict").result.content[1].text:find("probe=43", 1, true))
+update({ sessionUpdate = "tool_call_update", toolCallId = "t", status = "completed" })
+for _, text in ipairs({ "no", "tes" }) do
+    update({
+        sessionUpdate = "agent_message_chunk",
+        content = { type = "text", text = text },
+    })
+end
+send({
+    id = 4,
+    result = { stopReason = "end_turn" },
+})

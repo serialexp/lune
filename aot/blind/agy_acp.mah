@@ -1,0 +1,144 @@
+-- One fresh ACP session. stdout is exclusively JSON-RPC; only a validated
+-- terminal answer crosses back to the operator, never raw updates or thoughts.
+local R = require("aot.blind.records")
+local F = require("aot.blind.files")
+local policy = require("aot.blind.agy_policy")
+local json = require("tools.json")
+local config = R.read("acp.json")
+local session, chunks, known, pending = nil, {}, {}, {}
+local bytes, events, calls, grants = 0, 0, 0, 0
+local phase = "initialize"
+local passive = {
+    agent_thought_chunk = true,
+    user_message_chunk = true,
+    usage_update = true,
+    session_info_update = true,
+    config_option_update = true,
+    available_commands_update = true,
+    current_mode_update = true,
+    plan = true,
+}
+
+local function send(msg)
+    msg.jsonrpc = "2.0"
+    print(R.encode(msg))
+    io.flush()
+end
+
+local function update(u)
+    local kind = u.sessionUpdate
+    phase = "update"
+    if kind == "tool_call" or kind == "tool_call_update" then
+        local id = u.toolCallId
+        assert(type(id) == "string" and id ~= "")
+        if not known[id] or u.name or u.rawInput or u.args then
+            assert(policy.check(u), "unexpected tool")
+        end
+        if not known[id] then
+            assert(kind == "tool_call")
+            known[id] = true
+            calls = calls + 1
+        end
+        pending[id] = u.status ~= "completed" and u.status ~= "failed" or nil
+        chunks = {}
+    elseif kind == "agent_message_chunk" then
+        assert(u.content.type == "text" and type(u.content.text) == "string")
+        chunks[#chunks + 1] = u.content.text
+    else
+        assert(passive[kind])
+    end
+end
+
+local function request(id, method, params)
+    phase = method
+    send({ id = id, method = method, params = params })
+    while true do
+        local line = assert(io.read("l"))
+        events = events + 1
+        bytes = bytes + rawlen(line) + 1
+        assert(events <= 65536 and bytes <= 16777216 and rawlen(line) < 4194304)
+        local msg = json.decode(line, "strict")
+        assert(msg.jsonrpc == "2.0" and not msg.error)
+        if not msg.method then
+            assert(msg.id == id and type(msg.result) == "table")
+            return msg.result
+        end
+        local p = msg.params
+        if msg.method == "session/update" and not msg.id then
+            assert(
+                type(p.sessionId) == "string"
+                    and (session == p.sessionId or id == 3 and passive[p.update.sessionUpdate])
+            )
+            update(p.update)
+            phase = method
+        elseif msg.method == "session/request_permission" and msg.id then
+            phase = "permission"
+            local option = id == 4 and p.sessionId == session and policy.permission(p, pending)
+            local outcome = option and { outcome = "selected", optionId = option }
+                or { outcome = "cancelled" }
+            send({
+                id = msg.id,
+                result = { outcome = outcome },
+            })
+            assert(option)
+            grants = grants + 1
+            phase = method
+        else
+            phase = "unexpected request"
+            error("unsupported ACP method")
+        end
+    end
+end
+
+local function run()
+    local init = request(1, "initialize", {
+        protocolVersion = 1,
+        clientCapabilities = {
+            fs = { readTextFile = false, writeTextFile = false },
+            terminal = false,
+        },
+    })
+    assert(init.protocolVersion == 1)
+    request(2, "authenticate", { methodId = "oauth-personal" })
+    local created = request(3, "session/new", {
+        cwd = config.cwd,
+        mcpServers = { config.server },
+    })
+    session = created.sessionId
+    assert(type(session) == "string" and session ~= "")
+    local result = request(4, "session/prompt", {
+        sessionId = session,
+        prompt = {
+            { type = "text", text = F.read("packet.txt") },
+        },
+    })
+    assert(result.stopReason == "end_turn" and calls > 0 and not next(pending))
+    phase = "hook evidence"
+    assert(F.read("hook-start") == "yes")
+    assert(proc.run({
+            "/usr/bin/test",
+            "!",
+            "-e",
+            "hook-denied",
+            check = false,
+        }).ok)
+    assert(rawlen(F.read("hook-check")) == calls and R.read("last.json").calls == calls)
+    phase = "answer"
+    local text = table.concat(chunks)
+    assert(text:find("%S") and rawlen(text) <= 524288)
+    return {
+        event = "result",
+        result = { conversation_id = session, response = text },
+    }
+end
+
+local ok, result = pcall(run)
+R.publish("acp-status.json", {
+    phase = ok and "complete" or phase,
+    events = events,
+    calls = calls,
+    grants = grants,
+})
+if ok then
+    R.publish("acp-answer.json", result)
+end

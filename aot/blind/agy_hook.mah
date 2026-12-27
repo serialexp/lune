@@ -1,0 +1,35 @@
+local R = require("aot.blind.records")
+local policy = require("aot.blind.agy_policy")
+local F = require("aot.blind.files")
+
+local function answer()
+    local raw = io.read("a")
+    assert(rawlen(raw) <= 4194304)
+    local req = require("tools.json").decode(raw, "strict")
+    if req.hookEventName == "SessionStart" then
+        F.write("hook-start", "yes")
+        return {
+            injectSteps = {
+                {
+                    systemMessage = {
+                        systemMessage = "Use only mcp_ziglab_check. No other tools, files, commands, web access or subagents.",
+                    },
+                },
+            },
+        }
+    end
+    if req.hookEventName == "PreToolUse" and policy.check(req.toolCall) then
+        local marker = assert(io.open("hook-check", "a"))
+        marker:write("+")
+        marker:close()
+        return { decision = "allow" }
+    end
+end
+
+local ok, result = pcall(answer)
+if not ok or not result then
+    pcall(F.write, "hook-denied", "yes")
+    print(R.encode({ decision = "deny", reason = "Only ziglab.check is available." }))
+else
+    print(R.encode(result))
+end

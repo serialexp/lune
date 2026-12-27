@@ -91,6 +91,7 @@ function M.configure(cmd, provider, home, work, args, prompt)
             ".gemini/antigravity-cli/mcp",
             ".gemini/antigravity-cli/annotations",
             ".gemini/antigravity-cli/cache",
+            ".gemini/antigravity-cli/log",
             ".gemini/antigravity-cli/plugins",
             ".gemini/antigravity-cli/skills",
             ".gemini/antigravity-cli/hooks",
@@ -100,47 +101,79 @@ function M.configure(cmd, provider, home, work, args, prompt)
             ".gemini/AGENTS.md",
             ".gemini/antigravity-cli/GEMINI.md",
         })
-        local config = work .. "/lab/agy.json"
-        F.write(config, R.encode({
-                mcpServers = {
-                    ziglab = { command = "/usr/bin/env", args = args },
+        local dir = work .. "/lab"
+        for _, name in ipairs({ "agy_policy", "agy_acp", "agy_hook" }) do
+            local path = "aot/blind/" .. name .. ".mah"
+            F.cmd({
+                "cp",
+                "--parents",
+                "--",
+                path,
+                dir,
+            })
+        end
+        local hooks = work .. "/hooks"
+        F.cmd({ "mkdir", "-p", hooks .. "/.agents" })
+        -- work is restricted to /tmp/trial-<alnum>. No provider input or
+        -- packet text is interpolated into either command line.
+        local client = "/usr/bin/env -i -C "
+            .. dir
+            .. " PATH=/usr/bin "
+            .. dir
+            .. "/zig-out/bin/mahina aot/blind/agy_"
+        local handler = {
+            { type = "command", command = client .. "hook.mah" },
+        }
+        F.write(hooks .. "/.agents/hooks.json", R.encode({
+                ziglab = {
+                    SessionStart = handler,
+                    PreToolUse = {
+                        { matcher = "*", hooks = handler },
+                    },
                 },
             }))
-        local settings = R.encode({
-            toolPermission = "strict",
-            permissions = {
-                deny = {
-                    "command(*)",
-                    "read_file(*)",
-                    "write_file(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                    "download_url(*)",
+        F.write(dir .. "/packet.txt", prompt)
+        F.write(dir .. "/acp.json", R.encode({
+                cwd = work,
+                server = {
+                    name = "ziglab",
+                    command = "/usr/bin/env",
+                    args = args,
+                    env = {
+                        { name = "PATH", value = "/usr/bin" },
+                    },
                 },
-                allow = { "mcp(ziglab/check)" },
-            },
-        })
-        F.write(work .. "/lab/settings.json", settings)
+            }))
+        F.write(dir .. "/settings.json", R.encode({ toolPermission = "strict" }))
         append(cmd, {
             "--ro-bind",
-            config,
-            home .. "/.gemini/config/mcp_config.json",
+            hooks,
+            hooks,
             "--ro-bind",
-            work .. "/lab/settings.json",
+            dir .. "/aot",
+            dir .. "/aot",
+            "--ro-bind",
+            dir .. "/tools",
+            dir .. "/tools",
+            "--ro-bind",
+            dir .. "/zig-out",
+            dir .. "/zig-out",
+            "--ro-bind",
+            dir .. "/.zig-cache",
+            dir .. "/.zig-cache",
+            "--ro-bind",
+            dir .. "/acp.json",
+            dir .. "/acp.json",
+            "--ro-bind",
+            dir .. "/packet.txt",
+            dir .. "/packet.txt",
+            "--ro-bind",
+            dir .. "/settings.json",
             home .. "/.gemini/antigravity-cli/settings.json",
             "--",
-            "agy",
-            "--no-server",
-            "--new-project",
-            "--disable-slash-commands",
-            "--settings",
-            settings,
-            "--output-format",
-            "stream-json",
-            "--print-timeout",
-            "30m",
-            "--print",
-            prompt,
+            "/usr/bin/socat",
+            "EXEC:" .. client .. "acp.mah",
+            "EXEC:agy acp --disable-telemetry --add-dir " .. hooks,
         })
     end
 end
