@@ -1,0 +1,113 @@
+-- Offline round-two controls: private sources, disjoint roots, real probe.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local revision = require("aot.blind.revision")
+local invite = require("aot.blind.invitations").invite
+local spec = require("aot.blind.workloads").get("sieve-v2")
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-test-XXXXXXXX" })
+local paths = { claude = "", codex = "/post-fix", agy = "/acp" }
+
+local function exercise()
+    local lines = {}
+    for i = 0, 13 do
+        for j = 1, 13 do
+            lines[#lines + 1] = string.format("8 %d %d", i, 8 * j)
+        end
+    end
+    local scores = require("aot.blind.scores").summarize(spec, table.concat(lines, "\n"))
+    for provider, path in pairs(paths) do
+        local dir = root .. path .. "/" .. provider .. "-r1"
+        F.private(dir)
+        local source = "export fn sieve(n:u32) u32 {return n+1;} // own-" .. provider
+        local sha = F.digest(source)
+        assert(spec.lab_baselines[provider].path == path)
+        spec.lab_baselines[provider].sha = sha
+        R.publish(dir .. "/run.json", {
+            provider = provider,
+            round = 1,
+            workload = spec.id,
+            packet_sha256 = spec.hashes,
+            status = "unscored; review isolation and source",
+        })
+        F.write(dir .. "/entry.zig", source)
+        F.write(dir .. "/checked.zig", source)
+        R.publish(dir .. "/checks.json", { ok = true, sha256 = sha })
+        revision.pin(spec, provider, root .. path, "entry.zig", sha)
+        for i = 1, 5 do
+            R.publish(dir .. "/score-" .. i .. ".json", {
+                workload = spec.id,
+                model = provider,
+                provenance = "blind",
+                seed = 38192746,
+                logical_cpu = 3,
+                entry_sha256 = sha,
+                packet_sha256 = spec.hashes,
+                judge_sha256 = "private",
+                object_sha256 = "obj",
+                gcc = "13.3.0",
+                flags = { "-O3" },
+                disassembly = "listing-" .. provider,
+                scores = scores,
+            })
+        end
+    end
+    assert(not pcall(revision.prompt, spec, "grok", root))
+    for provider, path in pairs(paths) do
+        local dir = root .. path .. "/" .. provider .. "-r1"
+        local prompt, initial = revision.prompt(spec, provider, root)
+        assert(initial == F.read(dir .. "/entry.zig") and prompt:find(initial, 1, true))
+        for other in pairs(paths) do
+            for _, prefix in ipairs({ "own-", "listing-" }) do
+                assert((prompt:find(prefix .. other, 1, true) ~= nil) == (other == provider))
+            end
+        end
+        for _, s in ipairs({ "38192746", "private", "No tools", "raw_batch_ns" }) do
+            assert(not prompt:find(s, 1, true))
+        end
+        assert(prompt:find("square: 7.000", 1, true))
+        local launches = 0
+        local function mock(cmd)
+            launches = launches + 1
+            local lab = cmd.cwd .. "/lab/"
+            assert((cmd.stdin or F.read(lab .. "packet.txt")):find(prompt, 1, true))
+            assert(F.read(lab .. "initial.zig") == initial)
+            if provider == "agy" then
+                local argv = { "/usr/bin/env", stdin = R.encode({
+                        jsonrpc = "2.0",
+                        id = 1,
+                        method = "tools/call",
+                        params = {
+                            name = "check",
+                            arguments = {
+                                probe = "extern fn sieve(n:u32) u32; export fn probe() u32 {return sieve(41);}",
+                            },
+                        },
+                    }) .. "\n" }
+                for _, a in ipairs(R.read(lab .. "acp.json").server.args) do
+                    argv[#argv + 1] = a
+                end
+                assert(F.cmd(argv):find("probe=42", 1, true))
+                assert(F.read(lab .. "checked.zig") == initial)
+            end
+            return { timed_out = true }
+        end
+        local function attempt()
+            invite(spec, provider, root, 2, mock, function()
+                return "mock"
+            end)
+        end
+        assert(not pcall(attempt) and launches == 1)
+        local m = R.read(root .. "/" .. provider .. "-r2/run.json")
+        assert(m.status == "timeout" and m.baseline_sha256 == F.digest(initial))
+        assert(not pcall(attempt) and launches == 1)
+        F.write(dir .. "/checked.zig", "other")
+        assert(not pcall(revision.prompt, spec, provider, root))
+    end
+end
+
+local ok, err = pcall(exercise)
+F.cmd({ "rm", "-r", "--", root })
+if not ok then
+    error(err)
+end
+print("Private lab revision routing, preloaded probe and exclusive reservations OK")

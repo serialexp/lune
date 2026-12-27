@@ -159,6 +159,20 @@ specs["sieve-v2"] = {
         ["sieve.h"] = sieve.hashes["sieve.h"],
     },
     lab = true,
+    lab_baselines = {
+        claude = {
+            path = "",
+            sha = "873da66273d8dc56dcf94b14cc340f4657002c342a1eab404b99d4d22ea0c695",
+        },
+        codex = {
+            path = "/post-fix",
+            sha = "8fe5d08c3a9226542ef6be1dc643d40a705c3d9c6cfe5843a87e1fc522fa0680",
+        },
+        agy = {
+            path = "/acp",
+            sha = "82a237b078f907b8d4bfed214a7b4d5dbe8438d568d979661d4f527f884ed0be",
+        },
+    },
     zig = true,
     rejection_feedback = true,
     judge = sieve.judge,

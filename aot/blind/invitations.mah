@@ -116,13 +116,16 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
         .. spec.header
         .. "\n\n"
         .. packet[spec.header]
+    local initial
     if synthesis then
         body = body .. require("aot.blind.synthesis").prompt(spec, root)
     elseif round == 2 then
-        body = body .. revision.prompt(spec, provider, root, lane)
+        local feedback
+        feedback, initial = revision.prompt(spec, provider, root, lane)
+        body = body .. feedback
     end
     if spec.lab then
-        assert(round == 1, "lab round one only")
+        assert(round == 1 or round == 2 and initial, "unsupported lab round")
     end
     local prompt = spec.lab and body or P.prompt(provider, body)
     -- Linux limits individual argv strings to 32 pages including the NUL.
@@ -155,13 +158,14 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
             end
         end
         local profile = spec.lab and require("aot.blind.lab_profile") or P
-        local argv, env = profile.request(provider, work, prompt)
+        local argv, env = profile.request(provider, work, prompt, initial)
         local meta = {
             workload = spec.id,
             packet_sha256 = spec.hashes,
             provider = provider,
             round = round,
             lane = lane,
+            baseline_sha256 = initial and F.digest(initial),
             replacement = replacement,
             utc = os.date("!%Y-%m-%dT%H:%M:%SZ"),
             version = (getVersion or version)(provider, work),

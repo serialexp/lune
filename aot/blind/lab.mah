@@ -23,7 +23,8 @@ local tool = {
         },
     },
 }
-local entry, probe, calls = "", "", 0
+local entry = os.getenv("LAB_REVISION") == "1" and F.read("initial.zig") or ""
+local probe, calls = "", 0
 local deadline = assert(tonumber(os.getenv("LAB_DEADLINE")))
 
 local function remaining()

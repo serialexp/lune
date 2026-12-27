@@ -2,8 +2,8 @@
 
 [Task](TASK.md) · [ABI](sieve.h) · [v1 judge, oracle and baseline](../sieve-v1/README.md)
 
-Bart authorized one fresh round-one session per eligible provider, no
-revisions or synthesis. V1 is sealed. Only the submission process changes:
+Bart initially authorized one fresh round-one session per eligible provider,
+then [private revisions](#private-revisions) for the three verified entrants only. V1 is sealed. Only the submission process changes:
 same count-only domain, budgets, 14 separate regions, judge object and
 operator source. No entrant needs to remember pre-release Zig syntax unaided.
 
@@ -109,6 +109,22 @@ unverified at that stage. Bart subsequently authorized one blind ACP session.
 `just --no-deps trial-agy-acp sieve-v2` checks the prior print failure and
 packet hashes before reserving `acp/agy-r1` exclusively. No feedback, resume,
 replacement of old records or automatic retry.
+
+## Private revisions
+
+One `just --no-deps trial-revise sieve-v2 PROVIDER` each for `claude`, `codex`,
+`agy`, after `just trial-test`. No Grok, synthesis, resume or automatic retry.
+The registry fixes the accepted SHA-256 and root (original, `post-fix/`, `acp/`
+respectively). Check the matching round-one record, decision, final lab check,
+source and five scores. Only that entrant's source, disassembly and per-region
+summary accompany the original packet. The lab starts with those source bytes
+and **no** probe or successful receipt. A fresh final check remains mandatory.
+Reserve `PROVIDER-r2/` in the original archive once, including on timeout.
+
+Audit unchanged source and object, check independently across the domain, run
+five rotating scores and two 16-pair blocks against that entrant's original
+with reversed starting order. Same CPU, judge and seed. Report all 14 regions;
+keep the last valid source on failure. No automatic promotion of a subset win.
 
 ## Operator freeze
 

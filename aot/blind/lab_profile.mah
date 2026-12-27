@@ -29,17 +29,21 @@ function M.install(work)
     return dir
 end
 
-function M.request(provider, work, prompt)
+function M.request(provider, work, prompt, initial)
     assert(require("aot.blind.providers").valid(provider))
     assert(work:match("^/tmp/trial%-%w+$"))
     local home = assert(os.getenv("HOME"))
     local dir = M.install(work)
+    if initial then
+        F.write(dir .. "/initial.zig", initial)
+    end
     local args = {
         "-i",
         "-C",
         dir,
         "HOME=" .. home,
         "PATH=/usr/bin",
+        "LAB_REVISION=" .. (initial and "1" or "0"),
         "LAB_DEADLINE=" .. (os.time() + 1800),
         dir .. "/zig-out/bin/mahina",
         "aot/blind/lab.mah",
