@@ -120,17 +120,75 @@ local ok, err = pcall(function()
     local reconnect = '{"type":"error","message":"Reconnecting... 1/5"}\n' .. streams.codex
     assert(not pcall(P.response, "codex", reconnect, true))
     assert(P.response("codex", reconnect .. '{"type":"turn.completed"}', true) == "notes")
-    exercise("claude")
-    exercise("codex")
-    exercise("agy")
-    exercise("grok")
+    if arg[1] == "archive" then
+        -- Fast replay of post-launch failure handling without invoking Zig.
+        local dir = invite(
+            spec,
+            "claude",
+            root,
+            1,
+            function(cmd)
+                F.write(cmd.cwd .. "/lab/checked.zig", source)
+                R.publish(cmd.cwd .. "/lab/last.json", {
+                    ok = true,
+                    calls = 2,
+                    sha256 = F.digest(source),
+                })
+                return { ok = true, stdout = string.encode(streams.claude) }
+            end,
+            function()
+                return "mock"
+            end
+        )
+        assert(F.read(dir .. "/checked.zig") == source and F.read(dir .. "/practice.zig") == source)
+        F.private(root .. "/codex-r1")
+        R.publish(root .. "/codex-r1/run.json", {
+            provider = "codex",
+            round = 1,
+            workload = spec.id,
+            packet_sha256 = spec.hashes,
+            status = "attempted",
+        })
+    else
+        exercise("claude")
+        exercise("codex")
+        exercise("agy")
+        exercise("grok")
+    end
+    local diag = {}
+    assert(
+        not pcall(
+            P.response,
+            "codex",
+            '{"type":"item.completed","item":{"type":"error","message":"private"}}',
+            true,
+            diag
+        )
+    )
+    assert(diag.item_class == "error" and not R.encode(diag):find("private", 1, true))
+    assert(
+        not pcall(
+            P.response,
+            "agy",
+            '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command"}}',
+            true,
+            diag
+        )
+    )
+    assert(diag.step_class == "tool" and not diag.lab_tool)
     local function replace()
         return invite(
             spec,
             "codex",
             root,
             1,
-            function()
+            function(cmd)
+                F.write(cmd.cwd .. "/lab/checked.zig", source)
+                R.publish(cmd.cwd .. "/lab/last.json", {
+                    ok = true,
+                    calls = 73,
+                    sha256 = F.digest(source),
+                })
                 return {
                     ok = true,
                     stdout = string.encode('{"type":"turn.failed","error":{"message":"private"}}'),
@@ -152,8 +210,14 @@ local ok, err = pcall(function()
     assert(
         failure.validation == "provider reported an error"
             and failure.last_event == "failure"
-            and failure.checks == 0
+            and failure.checks == 73
+            and failure.final_check
     )
+    local rejected = root .. "/codex-r1-replacement/"
+    assert(
+        F.read(rejected .. "practice.zig") == source and failure.practice_sha256 == F.digest(source)
+    )
+    assert(not pcall(F.read, rejected .. "checked.zig"))
     assert(not R.encode(failure):find("private", 1, true))
     assert(not pcall(replace) and R.read(original).status == m.status)
     assert(P.failureCategory("no completed answer") == "no completed answer")
@@ -164,4 +228,7 @@ F.cmd({ "rm", "-r", "--", root })
 if not ok then
     error(err)
 end
-print("Private Zig lab: isolated compile, diagnostics, edit, execution and provider gates OK")
+print(
+    arg[1] == "archive" and "Lab rejection archive checks OK"
+        or "Private Zig lab: isolated compile, diagnostics, edit, execution and provider gates OK"
+)

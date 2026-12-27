@@ -141,6 +141,9 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
             runProcess or proc.run,
             spec.lab and meta or nil
         )
+        if spec.lab then
+            profile.archive(work, run, meta)
+        end
         local accepted, answer, model, session = false
         if called and stream then
             accepted, answer, model, session = pcall(
@@ -150,11 +153,6 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
                 spec.lab,
                 spec.lab and meta or nil
             )
-        end
-        if spec.lab then
-            local ok, last = pcall(R.read, work .. "/lab/last.json")
-            meta.checks = ok and last.calls or 0
-            meta.final_check = ok and last.ok or false
         end
         if not accepted then
             if spec.lab and stream then
@@ -166,7 +164,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
             error("invitation failed; inspect private run metadata")
         end
         if spec.lab then
-            local ok, result, entry = pcall(profile.collect, work, run, answer)
+            local ok, result, entry = pcall(profile.collect, run, answer)
             if not ok then
                 meta.status = "no verified final check"
                 F.write(path, R.encode(meta))

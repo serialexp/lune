@@ -42,6 +42,10 @@ address-space, file and output caps apply. No paths, commands, options or
 executable arguments accepted. The tool returns diagnostics or probe result
 and CPU time, optionally a bounded object listing. Self-tests are not scores.
 
+After the Codex replacement exposed a cleanup bug, archive `practice.zig`
+(the most recent successful build, not necessarily the final attempt) before
+parsing the response. Never score this file. An invalid stream can leave
+practice evidence but not `checked.zig` or an accepted answer.
 Keep `checks.json`, `checked.zig` and the exact notes separately. Verify the
 last call succeeded and its digest matches the source. Review that file before
 copying it byte-for-byte to `entry.zig` for standard isolated `trial-score`;

@@ -308,6 +308,18 @@ function p.response(provider, stream, lab, diagnostics)
             session = provenance(event.thread_id, session)
             if event.item ~= nil or kind:match("^item%.") then
                 local item = container(event.item, "string")
+                if diagnostics then
+                    diagnostics.item_class = ({
+                        error = "error",
+                        mcp_tool_call = "mcp",
+                        agent_message = "answer",
+                        reasoning = "reasoning",
+                        command_execution = "command",
+                        file_change = "file",
+                        web_search = "web",
+                    })[item.type]
+                        or "other"
+                end
                 local itemKind = checkTag(tag(item.type))
                 assert(
                     itemKind == "agent_message"
@@ -326,6 +338,17 @@ function p.response(provider, stream, lab, diagnostics)
             session = provenance(event.conversation_id, session)
             if event.step_update ~= nil or kind == "step_update" then
                 local step = container(event.step_update, "string")
+                if diagnostics then
+                    diagnostics.step_class = ({
+                        tool = "tool",
+                        checkpoint = "checkpoint",
+                        agent_response = "answer",
+                        user_input = "input",
+                        run_command = "command",
+                    })[step.step_type]
+                        or "other"
+                    diagnostics.lab_tool = labTool("agy", step.tool_name)
+                end
                 local stepKind = checkTag(tag(step.step_type))
                 assert(
                     not step.subagent_info or step.subagent_info == json.null,

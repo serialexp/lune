@@ -152,13 +152,28 @@ function M.request(provider, work, prompt)
     return cmd, {}
 end
 
-function M.collect(work, run, notes)
+-- Preserve the last successful lab result even when the provider stream is
+-- rejected. It is evidence, not a submission: no pin without valid metadata.
+function M.archive(work, run, meta)
     local dir = work .. "/lab/"
-    local last = R.read(dir .. "last.json")
+    local ok, last = pcall(R.read, dir .. "last.json")
+    meta.checks = ok and last.calls or 0
+    meta.final_check = ok and last.ok or false
+    local found, entry = pcall(F.read, dir .. "checked.zig")
+    if found then
+        meta.practice_sha256 = F.digest(entry)
+        F.publish(run .. "/practice.zig", entry)
+    end
+    if ok then
+        R.publish(run .. "/checks.json", last)
+    end
+end
+
+function M.collect(run, notes)
+    local last = R.read(run .. "/checks.json")
     assert(last.ok and last.calls > 0, "last check failed")
-    local entry = F.read(dir .. "checked.zig")
+    local entry = F.read(run .. "/practice.zig")
     assert(F.digest(entry) == last.sha256, "checked source changed")
-    R.publish(run .. "/checks.json", last)
     F.publish(run .. "/notes.md", notes)
     return "```zig\n" .. entry .. (entry:sub(-1) == "\n" and "" or "\n") .. "```\n\n" .. notes,
         entry
