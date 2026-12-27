@@ -10,7 +10,7 @@ private revisions or synthesis. No change to the live VM or source compiler.
 - Codex CLI 0.172.0: response validation failed after 23s. No qualifying
   source. The retained category cannot distinguish a provider error from
   an event the parser did not understand. Not a Zig compilation result.
-- Antigravity and Grok: not launched; see isolation limits in the protocol.
+- Antigravity and Grok: not launched in this initial block. See the follow-up below.
 
 ## What was measured
 
@@ -69,3 +69,24 @@ at n=2. No comparison against another provider qualified.
 | mixed | 23.75 [23.75,25.12] | 41705.56 | 25.62 | 1589.31 [1059.54,1700.54] |
 | small | 11.38 [11.25,12.50] | 301.12 | 12.50 | 24.19 [15.50,28.96] |
 | square | 23.75 [23.75,25.00] | 29410.06 | 25.75 | 1129.45 [749.03,1208.41] |
+
+## Additional authorized sessions, 2026-12-27
+
+`bdef98b9`, same public prompt bytes, judge and limits. One explicit Codex
+replacement in `codex-r1-replacement/` (original record unchanged), one
+Antigravity and one Grok session. No private feedback or synthesis.
+
+- Antigravity 1.6.4: exit 0, rejected at event 4 (unexpected step), no
+  completed lab checks. The recorded category cannot identify the specific
+  action or distinguish an unfamiliar event representation from another tool.
+- Codex 0.172.0: exit 0, 73 lab calls, final probe ran. The event filter
+  rejected event 2 (item, provider error). This is **not** a failing Zig
+  test. The launcher cleaned up checked source after validation failed, so
+  no independent scoring is possible. Subsequent launches archive practice
+  source before parsing but still require validation for admission.
+- Grok 1.0.106: timed out at the 30-minute session limit after six
+  completed checks. The last check failed. No final submission.
+
+No additional candidate qualified for any of the 14 regions. No further
+paid attempts authorized. Keep these integration outcomes distinct from
+algorithm quality; no provider comparison follows from missing entries.
