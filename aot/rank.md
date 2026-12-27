@@ -85,3 +85,52 @@ keep visible for the next comparison. The new matrix adds 14 cold fixtures
 only after comparing the original 45. `rank-cold/` contains the first
 12-process profiles per input: 1.88–2.90 ms median total, 437,528 tracked
 peak bytes, 59 allocations. Directory construction dominates.
+
+## Time to the same image
+
+Baseline `b64d52e8`, `rank-before/compiler` (814963d6e2a9), `just aot-profile
+<fresh> 3 <saved-compiler> rank`. Prediction: at least 20% lower cold compile
+median with the same guards and bytes, under 1 MiB tracked heap. The first
+nine odd factors cost 2,066,952 individual clears. Their masks repeat every
+product of grouped primes in words (64 integers per word). Generate periods
+105, 143, 323 and 667, copy the first, intersect the others, restore the nine
+primes. This costs 5,856 mask clears, 250,016 word outputs and nine restores
+(`rank-work.zig`); largest temporary 2,668 bytes. No cache, deferred setup or
+precomputed directory.
+
+`rank-wheel/`, CPU 3, 12 alternating fresh-process pairs per input, Safe
+compiler c89d648b6c7c. Times in ns. Last three rows are public cold examples,
+not distributions. All 336 images match; 59 allocations and 437,528 tracked
+peak bytes in both arms. See `summary.txt` and `samples.txt` for all stages.
+
+| Region | Compile A | Compile B | B/A median [min,max] | Directory A → B |
+|---|---:|---:|---:|---:|
+| n=2 | 2554563.0 | 1245764.5 | 0.5242 [0.3437,1.3068] | 2403418.5 → 1097816.0 |
+| n=444446 | 2213376.0 | 1042642.0 | 0.5228 [0.3770,0.6025] | 2058008.0 → 914466.0 |
+| n=888890 | 2700457.0 | 1397940.5 | 0.5243 [0.3721,0.5773] | 2555113.5 → 1241552.0 |
+| n=1333334 | 1882473.0 | 1021216.5 | 0.5414 [0.4218,0.7399] | 1759987.0 → 898466.5 |
+| n=1777778 | 2340394.5 | 1008357.0 | 0.5233 [0.3847,0.7460] | 2208536.0 → 887505.0 |
+| n=2222223 | 1854906.0 | 991320.5 | 0.5360 [0.4753,0.5783] | 1732741.5 → 876254.5 |
+| n=2666667 | 3067753.5 | 1679887.0 | 0.5394 [0.4312,0.6812] | 2815709.5 → 1407003.0 |
+| n=3111111 | 3182314.5 | 1781698.0 | 0.5419 [0.3969,0.9416] | 2881628.0 → 1473899.0 |
+| n=3555555 | 3093351.5 | 1668295.0 | 0.5467 [0.4753,0.6749] | 2834464.5 → 1412829.0 |
+| n=4000000 | 3018165.0 | 1499422.5 | 0.5080 [0.4228,0.7377] | 2835977.0 → 1329096.5 |
+| n=1000000 | 2896952.5 | 1521002.5 | 0.5138 [0.3585,0.7750] | 2711398.5 → 1338479.5 |
+| mixed | 2843311.0 | 1484503.5 | 0.5226 [0.3858,0.5683] | 2679442.5 → 1315811.0 |
+| small | 2808485.0 | 1504731.5 | 0.5339 [0.4862,0.7601] | 2627224.5 → 1305827.0 |
+| square | 2977468.5 | 1581596.5 | 0.5282 [0.4705,1.2809] | 2784956.5 → 1397645.5 |
+Independent `rank-before` → `rank-after` recheck: all 59 cold and 23 batch
+rows, both selection audits, no changed images or counters. Rank compile
+ratios 0.512–0.638, all paired ranges below one. Non-rank compile outliers
+were widths 8 and 16 (1.072 and 1.075, mostly derivation) and affine (1.052),
+all ranges crossing one. Ring batch ratios 0.986–1.005. Pi 50k map ratio
+0.835 [0.387,1.120] between these builds; this does not isolate the earlier
+mapping change. No run-time gain inferred from single cold calls.
+
+Directory construction still dominates. Further tuning these loops would not
+change the choice between millisecond-scale cold preparation and calling an
+already built image. No warm compiler cache was measured. For a future JIT,
+private allocation, monotone writes and count proofs may transfer; check call
+identity and integer bounds before effects, retaining ordinary execution on
+failure. Reuse could avoid directory work, but allocation, trace visibility
+and replay still need accounting. No claim this fits a tracing budget.

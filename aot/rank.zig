@@ -35,10 +35,41 @@ const Workspace = struct {
     bits: [blocks]u32,
     checkpoints: [blocks][3]u8,
 
+    // For odd p the mask repeats every p words. Combine coprime periods
+    // while their product still fits in L1. Generate at compile invocation,
+    // not tool build; restore the basis primes only after all clears.
+    fn wheel(self: *Workspace, comptime factors: []const usize, comptime first: bool) void {
+        const period = comptime blk: {
+            var words: usize = 1;
+            for (factors) |p| words *= p;
+            break :blk words;
+        };
+        var mask: [period]u32 = @splat(0xffffffff);
+        inline for (factors) |p| {
+            var n: usize = p;
+            while (n < 64 * period) : (n += 2 * p) mask[n / 64] &= ~bit(n);
+        }
+        var start: usize = 0;
+        while (start < blocks) : (start += period) {
+            const len = @min(period, blocks - start);
+            const dst = self.bits[start..][0..len];
+            if (first) {
+                @memcpy(dst, mask[0..len]);
+            } else {
+                for (dst, mask[0..len]) |*word, keep| word.* &= keep;
+            }
+        }
+    }
+
     fn mark(self: *Workspace) !void {
-        @memset(&self.bits, 0xffffffff);
+        const groups = .{ &[_]usize{ 3, 5, 7 }, &[_]usize{ 11, 13 }, &[_]usize{ 17, 19 }, &[_]usize{ 23, 29 } };
+        inline for (groups, 0..) |group, i| self.wheel(group, i == 0);
         var primes: usize = 0;
-        var p: usize = 3;
+        inline for (groups) |group| {
+            inline for (group) |q| self.bits[0] |= bit(q);
+            primes += group.len;
+        }
+        var p: usize = 31;
         while (p * p < 64 * blocks) : (p += 2) {
             if (self.bits[p / 64] & bit(p) == 0) continue;
             var n = p * p;
@@ -95,4 +126,17 @@ pub fn prepare(gpa: std.mem.Allocator, effects: Effects, directory: *Directory) 
     defer gpa.destroy(work);
     try work.mark();
     try work.pack(directory);
+}
+
+test "wheel phases preserve basis primes and reject every small-factor composite" {
+    const work = try std.testing.allocator.create(Workspace);
+    defer std.testing.allocator.destroy(work);
+    try work.mark();
+    for ([_]usize{ 3, 5, 7, 11, 13, 17, 19, 23, 29, 31 }) |p| {
+        try std.testing.expect(work.bits[0] & Workspace.bit(p) != 0);
+        var n = p * p;
+        while (n < 64 * blocks) : (n += p * 2) {
+            try std.testing.expect(work.bits[n / 64] & Workspace.bit(n) == 0);
+        }
+    }
 }
