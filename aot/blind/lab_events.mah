@@ -1,0 +1,57 @@
+-- Lab-only wire formats. Never persist provider messages, tool inputs or output.
+local M = {}
+
+-- codex-cli 0.172.0, exec/src/event_processor_with_jsonl_output.rs:
+-- warnings, deprecations and reroutes are completed ErrorItems. Critical
+-- errors are top-level events. Never silently admit a model change.
+function M.codexItem(kind, item, diagnostics)
+    if kind == "item.completed" and item.type == "error" then
+        assert(type(item.message) == "string" and item.message:find("%S"), "malformed CLI event")
+        if diagnostics and diagnostics.version then
+            assert(diagnostics.version == "codex-cli 0.172.0", "unverified Codex warning format")
+        end
+        for key in pairs(item) do
+            assert(key == "id" or key == "type" or key == "message", "malformed CLI event")
+        end
+        assert(not item.message:match("^model rerouted:"), "provider reported an error")
+        if diagnostics then
+            diagnostics.warning_items = (diagnostics.warning_items or 0) + 1
+        end
+        return "warning"
+    end
+    assert(
+        item.type == "agent_message"
+            or item.type == "reasoning"
+            or item.type == "todo_list"
+            or item.type == "mcp_tool_call" and item.server == "ziglab" and item.tool == "check",
+        "unexpected Codex action"
+    )
+    return item.type
+end
+
+function M.agyTool(step, diagnostics)
+    local name, info = step.tool_name, step.tool_info
+    local direct = name == "mcp_ziglab_check"
+        or name == "mcp__ziglab__check"
+        or name == "ziglab__check"
+    local wrapped = name == "call_mcp_tool"
+    if diagnostics then
+        diagnostics.tool_class = direct and "direct"
+            or wrapped and "dispatch"
+            or name == "read_file" and "read"
+            or name == "run_command" and "command"
+            or "other"
+    end
+    if info ~= nil and (type(info) ~= "table" or info.name ~= name) then
+        return false
+    end
+    if wrapped then
+        local params = info and info.parameters
+        return type(params) == "table"
+            and params.ServerName == "ziglab"
+            and params.ToolName == "check"
+    end
+    return direct
+end
+
+return M

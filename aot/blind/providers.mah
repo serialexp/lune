@@ -195,6 +195,7 @@ function p.failureCategory(err)
         "oversized CLI event",
         "malformed CLI event",
         "unexpected Codex action",
+        "unverified Codex warning format",
         "unexpected Antigravity action",
         "unexpected lab tool",
         "unexpected tool advertised",
@@ -207,12 +208,11 @@ function p.failureCategory(err)
     return "invalid event encoding"
 end
 
+local labEvents = require("aot.blind.lab_events")
+
 local function labTool(provider, name)
     if provider == "grok" then
         return name == "search_tool" or name == "use_tool" or name == "ziglab__check"
-    end
-    if provider == "agy" then
-        return name == "mcp_ziglab_check" or name == "mcp__ziglab__check" or name == "ziglab__check"
     end
     return name == "mcp__ziglab__check"
 end
@@ -260,7 +260,9 @@ function p.response(provider, stream, lab, diagnostics)
     assert(p.valid(provider), "unknown provider")
     assert(type(stream) == "string", "expected JSONL text")
     local answer, model, session
-    local needsCompletion = false
+    local codexLab = lab and provider == "codex"
+    local needsCompletion = codexLab
+    local completed = false
     -- Consume each line once even on Unicode streams; no repeated slicing or
     -- code-point indexing into the entire capture. Allow an unterminated last line.
     for line, lf in stream:gmatch("([^\n]*)(\n?)") do
@@ -277,6 +279,21 @@ function p.response(provider, stream, lab, diagnostics)
         if diagnostics then
             diagnostics.events = (diagnostics.events or 0) + 1
             diagnostics.last_event = eventNames[kind] or "other"
+        end
+        if codexLab then
+            assert(not completed, "malformed CLI event")
+            local itemEvent = kind == "item.started"
+                or kind == "item.updated"
+                or kind == "item.completed"
+            malformed(itemEvent == (event.item ~= nil))
+            malformed(
+                itemEvent
+                    or kind == "thread.started"
+                    or kind == "turn.started"
+                    or kind == "turn.completed"
+                    or kind == "error"
+                    or kind == "turn.failed"
+            )
         end
         -- Codex emits transient connection errors before reconnecting. Require
         -- a completed turn after any such event, never accept a failed turn.
@@ -303,6 +320,7 @@ function p.response(provider, stream, lab, diagnostics)
         noError(event.error)
         if provider == "codex" then
             if kind == "turn.completed" then
+                completed = true
                 needsCompletion = false
             end
             session = provenance(event.thread_id, session)
@@ -320,24 +338,36 @@ function p.response(provider, stream, lab, diagnostics)
                     })[item.type]
                         or "other"
                 end
-                local itemKind = checkTag(tag(item.type))
-                assert(
-                    itemKind == "agent_message"
-                        or itemKind == "reasoning"
-                        or lab
-                            and itemKind == "mcp_tool_call"
-                            and item.server == "ziglab"
-                            and item.tool == "check",
-                    "unexpected Codex action"
-                )
+                local itemKind = tag(item.type)
+                if codexLab then
+                    itemKind = labEvents.codexItem(kind, item, diagnostics)
+                    if itemKind == "mcp_tool_call" then
+                        answer = nil
+                    end
+                else
+                    checkTag(itemKind)
+                    assert(
+                        itemKind == "agent_message" or itemKind == "reasoning",
+                        "unexpected Codex action"
+                    )
+                end
                 if kind == "item.completed" and itemKind == "agent_message" then
                     answer = text(item.text)
                 end
             end
         elseif provider == "agy" then
+            if lab then
+                assert(
+                    kind == "init" or kind == "step_update" or kind == "result",
+                    "unexpected Antigravity action"
+                )
+                malformed(not completed and (kind == "step_update") == (event.step_update ~= nil))
+                completed = kind == "result"
+            end
             session = provenance(event.conversation_id, session)
             if event.step_update ~= nil or kind == "step_update" then
                 local step = container(event.step_update, "string")
+                local allowed = lab and labEvents.agyTool(step, diagnostics)
                 if diagnostics then
                     diagnostics.step_class = ({
                         tool = "tool",
@@ -347,9 +377,15 @@ function p.response(provider, stream, lab, diagnostics)
                         run_command = "command",
                     })[step.step_type]
                         or "other"
-                    diagnostics.lab_tool = labTool("agy", step.tool_name)
+                    diagnostics.lab_tool = allowed
                 end
                 local stepKind = checkTag(tag(step.step_type))
+                if lab and stepKind ~= "tool" then
+                    assert(
+                        not step.tool_name and not step.tool_info,
+                        "unexpected Antigravity action"
+                    )
+                end
                 assert(
                     not step.subagent_info or step.subagent_info == json.null,
                     "unexpected Antigravity action"
@@ -358,10 +394,7 @@ function p.response(provider, stream, lab, diagnostics)
                     stepKind == "user_input"
                         or stepKind == "agent_response"
                         or lab and stepKind == "checkpoint"
-                        or lab
-                            and stepKind == "tool"
-                            and labTool("agy", step.tool_name)
-                            and (not step.tool_info or step.tool_info.name == step.tool_name),
+                        or lab and stepKind == "tool" and allowed,
                     "unexpected Antigravity action"
                 )
             end

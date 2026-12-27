@@ -14,8 +14,12 @@ local streams = { claude = [[
 {"type":"user","message":{"content":[{"type":"tool_result"}]}}
 {"type":"result","result":"notes"}
 ]], codex = [[
+{"type":"thread.started","thread_id":"test"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"private warning"}}
+{"type":"turn.started"}
 {"type":"item.completed","item":{"type":"mcp_tool_call","server":"ziglab","tool":"check"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"notes"}}
+{"type":"turn.completed"}
 ]] }
 streams.grok = [==[
 {"type":"system","subtype":"init","tools":["search_tool","use_tool"],"mcp_servers":[{"name":"ziglab"}]}
@@ -87,14 +91,23 @@ local function exercise(provider)
         call({ find = "missing", replace = "a" })
         call({ entry = 'export fn sieve(_:u32) u32 {return @embedFile("/judge.o").len;}' })
         call({ entry = "export fn sieve(n:u32) u32 {return n + 2;}" })
-        argv.stdin = table.concat(req, "\n") .. "\n"
         argv.cwd = cmd.cwd
+        if provider == "codex" then
+            -- End a real MCP stream on a bad edit after a successful build.
+            argv.stdin = table.concat(req, "\n", 1, 7) .. "\n"
+            F.cmd(argv)
+            local last = R.read(cmd.cwd .. "/lab/last.json")
+            assert(last.calls == 5 and not last.ok and not last.sha256)
+            assert(F.read(cmd.cwd .. "/lab/checked.zig") == source:gsub("1", "2"))
+        end
+        argv.stdin = table.concat(req, "\n") .. "\n"
         local rows = {}
         for line in F.cmd(argv):gmatch("[^\n]+") do
             local row = json.decode(line, "strict")
             rows[row.id] = row
         end
         assert(rows[1].result.serverInfo.name == "ziglab" and #rows[2].result.tools == 1)
+        assert(rows[2].result.tools[1]._meta["antigravity/alwaysLoad"])
         assert(rows[3].error and rows[7].error)
         local function output(i)
             return rows[i].result.content[1].text
@@ -106,20 +119,42 @@ local function exercise(provider)
         )
         assert(output(6):find("probe=43", 1, true), output(6))
         assert(rows[8].result.isError and output(8):find("judge.o", 1, true), output(8))
-        assert(output(9):find("probe=43", 1, true))
+        assert(output(9):find("probe=43", 1, true) and output(9):match("seconds left: %d+"))
         return { ok = true, stdout = string.encode(stream) }
     end
     local dir = invite(spec, provider, root, 1, mock, function()
-        return "mock"
+        return provider == "codex" and "codex-cli 0.172.0" or "mock"
     end)
     assert(F.read(dir .. "/checked.zig") == source:gsub("1", "2"))
-    assert(R.read(dir .. "/checks.json").calls == 5)
+    assert(R.read(dir .. "/checks.json").calls == 7)
 end
 
 local ok, err = pcall(function()
     local reconnect = '{"type":"error","message":"Reconnecting... 1/5"}\n' .. streams.codex
-    assert(not pcall(P.response, "codex", reconnect, true))
-    assert(P.response("codex", reconnect .. '{"type":"turn.completed"}', true) == "notes")
+    local warnings = {}
+    assert(P.response("codex", reconnect, true, warnings) == "notes")
+    assert(not pcall(P.response, "codex", reconnect, true, { version = "unknown" }))
+    assert(not pcall(P.response, "codex", reconnect .. streams.codex, true))
+    assert(not pcall(P.response, "agy", streams.agy .. streams.agy, true))
+    assert(warnings.warning_items == 1 and warnings.connection_events == 1)
+    assert(not R.encode(warnings):find("private", 1, true))
+    assert(not pcall(P.response, "codex", reconnect:gsub('{"type":"turn.completed"}', ""), true))
+    assert(
+        not pcall(P.response, "codex", reconnect:gsub("private warning", "model rerouted: x"), true)
+    )
+    assert(not pcall(P.response, "codex", reconnect:gsub("turn.completed", "turn.failed"), true))
+    assert(
+        not pcall(P.response, "codex", reconnect:gsub("mcp_tool_call", "command_execution"), true)
+    )
+    assert(not pcall(P.response, "codex", reconnect:gsub("Reconnecting", "fatal"), true))
+    local dispatch = [[
+{"event":"step_update","step_update":{"step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"ziglab","ToolName":"check"}}}}
+{"event":"result","result":{"response":"notes"}}
+]]
+    assert(P.response("agy", dispatch, true) == "notes")
+    assert(not pcall(P.response, "agy", dispatch:gsub("ziglab", "other"), true))
+    assert(not pcall(P.response, "agy", dispatch:gsub("check", "other"), true))
+    assert(not pcall(P.response, "agy", dispatch:gsub('"tool"', '"checkpoint"'), true))
     if arg[1] == "archive" then
         -- Fast replay of post-launch failure handling without invoking Zig.
         local dir = invite(

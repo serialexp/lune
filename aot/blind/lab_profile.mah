@@ -40,6 +40,7 @@ function M.request(provider, work, prompt)
         dir,
         "HOME=" .. home,
         "PATH=/usr/bin",
+        "LAB_DEADLINE=" .. (os.time() + 1800),
         dir .. "/zig-out/bin/mahina",
         "aot/blind/lab.mah",
     }

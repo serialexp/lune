@@ -52,6 +52,28 @@ copying it byte-for-byte to `entry.zig` for standard isolated `trial-score`;
 never reconstruct it from prose. No source repair or retries. A missing tool,
 failed final check or invalid response does not qualify. Local controls use
 mock providers and run the real tool under all four namespace configurations.
+## Post-round harness changes (offline only)
+
+- [Codex 0.172.0 JSONL encoder](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs):
+  `item.completed` with an `error` item encodes notices including warnings,
+  deprecations and model reroutes, not a failed turn. Count warnings without
+  keeping payloads; reject reroutes, unexpected item shapes and unverified CLI
+  versions for that exception. Allow plan bookkeeping, not additional tools.
+  Require notes after the last lab action and a terminal `turn.completed`.
+- Antigravity 1.6.4 advertises `antigravity/alwaysLoad` in its installed CLI.
+  Request eager loading so the tool schema needs no file read. Validate
+  direct names or `call_mcp_tool` with matching `tool_info` and explicit
+  `ServerName=ziglab`, `ToolName=check`. Unknown steps still fail closed.
+- All participants see approximate remaining seconds on check replies. The
+  launcher still enforces 1800 seconds. `checks.json` now counts every tool
+  request, invalidating any earlier success before validation or compilation;
+  a rejected edit cannot leave an eligible stale entry.
+
+`./zig-out/bin/mahina aot/blind/test_lab.mah archive` replays synthetic event
+and archival controls; `just trial-test` also runs the real isolated lab with
+mock clients. These changes do not establish the lost notice or step contents,
+resolve a provider timeout, or reopen any [sealed attempt](round-1.md).
+
 ## Operator freeze
 
 `~/Projects/sieve-v2-trial-runs/measure.mah` used the tested tools before

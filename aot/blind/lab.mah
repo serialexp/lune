@@ -5,6 +5,7 @@ local F = require("aot.blind.files")
 local sandbox = require("aot.blind.sandbox")
 local tool = {
     name = "check",
+    _meta = { ["antigravity/alwaysLoad"] = true },
     annotations = { destructiveHint = false, openWorldHint = false, readOnlyHint = false },
     description = "Compile entry and probe separately and run probe. Omit unchanged text. Optional find/replace edits one unique entry substring. Failed builds retain edits. Returns probe u32 and CPU ns, or diagnostics.",
     inputSchema = {
@@ -23,6 +24,11 @@ local tool = {
     },
 }
 local entry, probe, calls = "", "", 0
+local deadline = assert(tonumber(os.getenv("LAB_DEADLINE")))
+
+local function remaining()
+    return "\napproximate session seconds left: " .. math.max(0, deadline - os.time())
+end
 
 local function check(args)
     assert(type(args) == "table")
@@ -45,7 +51,6 @@ local function check(args)
     local tests = args.probe or probe
     assert(rawlen(source) <= 1048576 and rawlen(tests) <= 1048576, "source too large")
     entry, probe = source, tests
-    calls = calls + 1
     local ok, out = pcall(sandbox.practice, entry, probe, args.listing)
     if not ok then
         out = tostring(out):match("(sandbox exit .*)")
@@ -54,13 +59,18 @@ local function check(args)
             or "build or run rejected"
     end
     local sha = F.digest(entry)
-    F.write("last.json", R.encode({ calls = calls, sha256 = sha, ok = ok }))
     if ok then
         F.write("checked.zig", entry)
     end
+    F.write("last.json", R.encode({
+            calls = calls,
+            sha256 = sha,
+            ok = ok,
+            outcome = ok and "ran" or "build or run rejected",
+        }))
     return {
         content = {
-            { type = "text", text = out .. "\nentry sha256=" .. sha },
+            { type = "text", text = out .. "\nentry sha256=" .. sha .. remaining() },
         },
         isError = not ok,
     }
@@ -81,7 +91,16 @@ local function dispatch(req)
         }
     elseif req.method == "ping" then
         return {}
-    elseif req.method == "tools/call" and req.params.name == "check" then
+    elseif req.method == "tools/call" then
+        -- Invalidate the previous success before parsing or compiling. Even
+        -- an interrupted build or rejected edit must not submit stale code.
+        calls = calls + 1
+        F.write("last.json", R.encode({
+                calls = calls,
+                ok = false,
+                outcome = "incomplete or invalid",
+            }))
+        assert(req.params.name == "check")
         return check(req.params.arguments)
     end
 end
@@ -101,7 +120,8 @@ while true do
         else
             reply.error = {
                 code = ok and -32601 or -32602,
-                message = ok and "unknown method" or "invalid arguments or nonunique edit",
+                message = ok and "unknown method"
+                    or "invalid arguments or nonunique edit" .. remaining(),
             }
         end
         print(R.encode(reply))
