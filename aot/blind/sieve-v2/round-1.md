@@ -90,3 +90,114 @@ Antigravity and one Grok session. No private feedback or synthesis.
 No additional candidate qualified for any of the 14 regions. No further
 paid attempts authorized. Keep these integration outcomes distinct from
 algorithm quality; no provider comparison follows from missing entries.
+## Post-fix blind sessions, 2026-12-27
+
+Bart subsequently authorized three fresh trials. `35b45d6f`, `just --no-deps
+trial-post-fix sieve-v2 PROVIDER`, one each, no feedback. All three started
+04:33:26 UTC and received byte-identical copies of Claude's original prompt.
+Records under `~/Projects/sieve-v2-trial-runs/post-fix/`; older records intact.
+
+- Antigravity 1.6.4 exited 0 after 17s. The validator recognized the direct
+  lab tool and reached the result event, but no check was recorded and the
+  answer was empty. The stream does not establish why dispatch stopped.
+- Grok 1.0.106 reached 30 minutes after two calls. The last build or run
+  failed. Prior practice source quarantined. Neither route qualifies in any
+  region; no inference about algorithm quality.
+- Codex 0.172.0 completed in 28m03s with one warning and 116 checks. Final
+  digest `8fe5d08c3a92`. No evidence of outside context in the notes or code.
+
+### Codex source audit
+
+A compile-time sieve in the two coprime residue classes mod 6 emits a prefix
+index. Each group of eight 64-integer blocks shares a 16-bit minimum after
+subtracting four primes per block. Six bits per block encode the difference
+and a sufficient prime cutoff. Deltas ≥12 force the final cutoff so that
+subtracting `12 * min(code / 12, 3)` always recovers the delta. This is a
+general immutable table, not a timed-case lookup. Below block 64 a direct
+mask counts 2 in the slot for 1 (every query includes 2). At the maximum
+input the block is 62,500, the last index is 7,804 of 7,805 and no partial
+mask is needed.
+
+For partial large blocks AVX2 strikes at most 32 odd positions, using 64,
+128, 192 or all 302 odd primes through 2000 (the last batch can stop at 240
+below the next factor's square). No prime itself is struck above 4095.
+The fixed-point phase error in slot units is at most
+`1999 * (62500 * 8 / 2^32 + 1 / 2^16) < 0.27`, below the half-slot bias.
+Vector shifts beyond 31 yield zero; BMI2 BZHI and POPCNT count the requested
+prefix. No external data, allocation or mutable state.
+
+The inspected object exports only `sieve`, uses x86-64-v3 instructions and
+saves only RBP (8 bytes). Text 1,447 bytes, read-only data 65,452 bytes plus
+72 bytes of unwind data: **65,524 bytes**, 12 below the cap. The unchanged
+source passed the independent segmented probe on **all 3,999,999 inputs**.
+Final digest, five score disassemblies and decision pin agree.
+
+### Measurements after the fix
+
+CPU 3, original seed and judge object, eight calls per batch. Each table
+shows ns per whole call; ratios are median [min,max] over 16 alternating
+pairs. Median sibling activity 0% in each block. Private `post-fix/` holds
+`verify.mah`, `round1.mah`, `report.mah`, `head-to-head.mah`, `pin.mah`, raw
+samples and object listings. No aggregation across regions or blocks.
+
+| Region | Codex standalone (5) | Operator | Codex | Operator/Codex |
+|---|---:|---:|---:|---:|
+| n=2 | 11.25 [11.25,11.25] | 11.25 | 11.25 | 1.00 [1.00,1.00] |
+| n=444446 | 16.25 [16.25,16.25] | 14144.62 | 16.25 | 870.48 [865.24,930.59] |
+| n=888890 | 16.25 [16.25,16.38] | 23045.00 | 16.25 | 1418.27 [1412.80,1522.36] |
+| n=1333334 | 17.62 [17.50,18.75] | 30700.62 | 17.50 | 1753.07 [1638.47,1758.86] |
+| n=1777778 | 17.62 [17.50,18.75] | 37631.12 | 17.50 | 2150.35 [2123.98,2155.39] |
+| n=2222223 | 13.75 [13.75,13.88] | 44060.62 | 13.75 | 3204.41 [3188.06,3210.74] |
+| n=2666667 | 13.75 [13.75,13.75] | 50152.06 | 13.75 | 3646.83 [3348.94,3658.95] |
+| n=3111111 | 21.25 [21.25,22.50] | 56021.12 | 21.25 | 2636.29 [2616.60,2648.78] |
+| n=3555555 | 21.25 [21.25,22.50] | 61601.06 | 21.25 | 2894.75 [2877.14,2927.07] |
+| n=4000000 | 11.25 [11.25,11.25] | 67050.62 | 11.25 | 5956.93 [5895.00,6035.53] |
+| n=1000000 | 11.38 [11.25,11.38] | 25021.88 | 11.25 | 2223.50 [2187.93,2278.27] |
+| mixed | 16.25 [16.25,17.50] | 38190.94 | 16.25 | 2350.21 [2337.45,2394.48] |
+| small | 11.25 [11.25,11.25] | 274.25 | 11.25 | 24.38 [24.16,24.71] |
+| square | 17.50 [16.38,17.50] | 27189.69 | 16.38 | 1655.35 [1546.26,1705.20] |
+
+Claude first in the opening pair:
+
+| Region | Claude | Codex | Claude/Codex |
+|---|---:|---:|---:|
+| n=2 | 11.25 | 11.25 | 1.00 [0.69,1.12] |
+| n=444446 | 22.50 | 16.25 | 1.38 [1.06,1.39] |
+| n=888890 | 22.50 | 16.25 | 1.38 [1.38,1.49] |
+| n=1333334 | 22.50 | 17.50 | 1.29 [1.20,1.29] |
+| n=1777778 | 22.50 | 17.50 | 1.29 [1.20,1.36] |
+| n=2222223 | 22.50 | 13.75 | 1.64 [1.51,1.65] |
+| n=2666667 | 22.50 | 13.75 | 1.64 [1.51,1.65] |
+| n=3111111 | 22.50 | 21.25 | 1.06 [1.05,1.12] |
+| n=3555555 | 22.50 | 21.25 | 1.06 [1.05,1.12] |
+| n=4000000 | 22.50 | 11.25 | 2.00 [1.80,2.68] |
+| n=1000000 | 22.50 | 11.25 | 2.00 [1.98,2.76] |
+| mixed | 22.50 | 16.25 | 1.38 [1.37,1.93] |
+| small | 11.25 | 11.25 | 1.00 [0.75,1.00] |
+| square | 22.50 | 16.38 | 1.37 [1.29,1.39] |
+
+Codex first in the opening pair:
+
+| Region | Claude | Codex | Claude/Codex |
+|---|---:|---:|---:|
+| n=2 | 11.25 | 11.25 | 1.00 [0.75,1.11] |
+| n=444446 | 22.50 | 16.25 | 1.38 [1.12,1.47] |
+| n=888890 | 22.50 | 16.25 | 1.38 [1.20,1.39] |
+| n=1333334 | 22.50 | 17.50 | 1.29 [1.05,1.36] |
+| n=1777778 | 22.50 | 17.50 | 1.29 [1.00,1.29] |
+| n=2222223 | 22.50 | 13.75 | 1.64 [1.64,1.65] |
+| n=2666667 | 22.50 | 13.75 | 1.64 [1.64,1.73] |
+| n=3111111 | 22.50 | 21.25 | 1.06 [1.05,1.18] |
+| n=3555555 | 22.50 | 21.25 | 1.06 [1.05,1.12] |
+| n=4000000 | 22.50 | 11.25 | 2.00 [1.90,2.00] |
+| n=1000000 | 22.50 | 11.25 | 2.00 [2.00,2.22] |
+| mixed | 22.50 | 16.25 | 1.38 [1.29,1.46] |
+| small | 11.25 | 11.25 | 1.00 [1.00,1.00] |
+| square | 22.50 | 16.38 | 1.37 [1.00,1.38] |
+
+Codex had lower medians in 12 regions in both orders. Neither n=2 nor
+small separated. Both 1M and 4M are exact block boundaries (no vector
+strikes); their 2× result is not the mixed result (1.38×). These are
+measurements of bounded-domain native implementations, not a general
+lower bound or a speedup of the Mahina compiler. All three post-fix
+reservations are spent. No private feedback, synthesis or further attempts.
