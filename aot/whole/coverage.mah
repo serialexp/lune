@@ -1,0 +1,63 @@
+-- The only way to count a script is to compile it using the public CLI,
+-- remove the input, and compare the resulting program to tier zero.
+local F = require("aot.blind.files")
+local cases = require("aot.cost.recheck_cases")
+local paths = {}
+for path in pairs(cases.sources) do
+    paths[#paths + 1] = path
+end
+table.sort(paths)
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/whole.XXXXXXXX" })
+local passed = 0
+
+local function check(path, i)
+    local bytes = F.read(path)
+    assert(F.digest(bytes) == cases.sources[path], "source changed")
+    local exe = root .. "/script-" .. i
+    local input = exe .. ".lua"
+    F.write(input, bytes)
+    local result = proc.run({
+        ".zig-cache/aot-compile",
+        input,
+        env = { PATH = "" },
+        check = false,
+        timeout = 30,
+    })
+    os.remove(input)
+    if not result.ok then
+        assert(result.code == 1 and not result.signal and not result.timed_out, "compiler failed")
+        assert(not proc.run({ "test", "-e", exe, check = false }).ok, "unexpected output")
+        local diagnostic = string.decode(result.stderr)
+        assert(diagnostic:sub(1, #input) == input, diagnostic)
+        print(path .. diagnostic:sub(#input + 1):match("^[^\n]+"))
+        return
+    end
+    for _, args in ipairs({
+        {},
+        { "3", "7" },
+        { "123", "13" },
+    }) do
+        local function run(cmd)
+            cmd.env = { PATH = "" }
+            cmd.timeout = 120
+            local r = proc.run(cmd)
+            assert(r.ok and not r.truncated)
+            return string.decode(r.stdout)
+        end
+        assert(run({ exe, table.unpack(args) }) == run({
+                    "./zig-out/bin/mahina",
+                    path,
+                    table.unpack(args),
+                }), path)
+    end
+    os.remove(exe)
+    passed = passed + 1
+    print(path .. ": standalone output matched")
+end
+
+for i, path in ipairs(paths) do
+    check(path, i)
+end
+os.remove(root)
+print(string.format("Standalone script coverage: %d/%d", passed, #paths))
+assert(passed == #paths, "whole-script coverage incomplete")

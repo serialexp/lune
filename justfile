@@ -370,6 +370,10 @@ aot-direct-build:
 aot-compile script: aot-direct-build
     .zig-cache/aot-compile {{quote(script)}}
 
+# Strict end-to-end gate, independent of the historical kernel witnesses.
+aot-whole-check: build aot-direct-build
+    ./zig-out/bin/mahina aot/whole/coverage.mah
+
 aot-select output model="dependency": aot-direct-build
     .zig-cache/aot-witnesses audit {{quote(model)}} {{quote(output)}}
 
