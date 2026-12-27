@@ -130,6 +130,8 @@ keep the last valid source on failure. No automatic promotion of a subset win.
 
 ## Separate synthesis
 
+[Sealed results](synthesis.md) — same machine instructions as Codex R1.
+
 Bart authorized one fresh `just --no-deps trial-synthesize sieve-v2` after
 both rounds. The private manifest orders five numbered entries without
 ranking. Check the registry digest, decision, final lab check, parent for
