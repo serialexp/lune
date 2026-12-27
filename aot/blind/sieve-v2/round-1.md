@@ -201,3 +201,148 @@ strikes); their 2× result is not the mixed result (1.38×). These are
 measurements of bounded-domain native implementations, not a general
 lower bound or a speedup of the Mahina compiler. All three post-fix
 reservations are spent. No private feedback, synthesis or further attempts.
+## Antigravity ACP, 2026-12-27
+
+Bart authorized one fresh Antigravity attempt after the two print-mode
+confirmations were automatically denied. `bd2bc0aa`, `just --no-deps
+trial-agy-acp sieve-v2`. CLI 1.6.4, 05:41:41–06:09:14 UTC. Prompt identical
+to the original Claude packet. No feedback, model override or other provider
+requests. 574 ACP events, 54 one-time grants, 54 matching pre-tool records
+and 54 lab requests. Last probe ran; no denied tool or outside context
+observed. Accepted `82a237b078f9`. Previous attempts remain sealed.
+
+### Audit
+
+The submitted Zig computes prime counts directly for odd arguments through
+32,767 (slot zero represents 2), then uses mod-30 wheel masks and prefix
+counts through 230,399. Both tables also serve the general algorithm: they
+are immutable, generated at compile time and independent of the timing set.
+Above that, Lehmer counting removes factors up to the fourth root and
+subtracts the remaining two- and three-factor composites. A fourth such
+factor would exceed n. Inclusion-exclusion uses a symmetric half period for
+the first seven primes, then at most seven more primes. Products of five
+of those exceed 4M. Four-factor quotients are between 1 and 10, so their
+contributions are one each. Triple quotients fit the 320-entry table.
+
+The three-factor correction splits at prime 47. For smaller first factors p,
+n < p⁴, so the last quotient is at most 43²−1 = 1,848. For p ≥ 47 it is at
+most floor(4M / 47²) = 1,810. Both fit 1,856 slots. The shrinking square-root
+bound uses at most π(292) = 61 indices, below 65. Double precision preserves
+the integer square-root floor at these magnitudes. The 32-bit rounded-up
+reciprocals for divisors ≤240 have error numerator <240, with 240 × 4M < 2³²;
+the wider reciprocals have compile-time checks. No per-call allocation.
+
+The pinned Zig 0.17 LLVM backend adds `~{flags}` to the BZHI constraints
+(verified with an isolated instruction probe). The inspected v3 object has
+4,783 text bytes, 63,942 read-only bytes and 120 unwind bytes (64,062 total
+non-code allocated bytes), no external dependencies or mutable data, a tail
+jump to the large path, and stack accesses within 192 bytes of entry RSP.
+The unchanged submission matched independent segmented marks for **all
+3,999,999 inputs**. Source, final check, five score disassemblies and pin agree.
+
+### Measurements
+
+Same CPU 3, seed, judge object and caller as above. Times in ns/whole call.
+Standalone median [min,max] of five process medians. Each paired block uses
+16 alternating pairs; ratio columns give median [min,max] of individual pair
+ratios. Median SMT sibling activity was zero in each block. Private scripts,
+pin, assembly and samples: `~/Projects/sieve-v2-trial-runs/acp/` (`verify.mah`,
+`round1.mah`, `report.mah`, `head-to-head.mah`, `pin.mah`).
+
+| Region | Antigravity standalone | Operator | Antigravity | Operator/Antigravity |
+|---|---:|---:|---:|---:|
+| n=2 | 11.25 [11.25,11.25] | 11.25 | 11.25 | 1.00 [1.00,1.11] |
+| n=444446 | 92.62 [92.62,92.62] | 14208.50 | 92.62 | 153.42 [152.77,155.40] |
+| n=888890 | 119.00 [118.88,119.00] | 23184.06 | 119.00 | 194.91 [194.23,198.67] |
+| n=1333334 | 139.00 [139.00,139.12] | 30911.00 | 139.00 | 222.40 [221.19,225.62] |
+| n=1777778 | 160.38 [160.25,160.38] | 37895.38 | 160.25 | 236.50 [234.96,239.47] |
+| n=2222223 | 175.38 [174.12,175.38] | 44385.62 | 174.12 | 254.27 [251.83,255.86] |
+| n=2666667 | 195.25 [194.12,195.38] | 50567.19 | 194.12 | 260.31 [257.65,263.79] |
+| n=3111111 | 206.62 [205.38,206.62] | 56440.06 | 205.38 | 274.44 [271.77,277.20] |
+| n=3555555 | 215.38 [214.12,215.38] | 62147.62 | 214.19 | 289.56 [286.21,290.97] |
+| n=4000000 | 227.88 [227.88,228.00] | 67575.25 | 227.88 | 296.41 [237.98,298.69] |
+| n=1000000 | 120.25 [120.25,121.50] | 25226.62 | 120.25 | 209.95 [163.89,212.31] |
+| mixed | 154.12 [154.00,199.12] | 38503.44 | 154.00 | 250.25 [248.68,252.52] |
+| small | 11.25 [11.25,13.75] | 275.50 | 11.25 | 24.49 [24.38,24.60] |
+| square | 115.25 [115.12,116.50] | 27396.25 | 115.25 | 237.73 [232.61,239.70] |
+
+Codex first in the opening pair:
+
+| Region | Codex | Antigravity | Antigravity/Codex |
+|---|---:|---:|---:|
+| n=2 | 11.25 | 11.25 | 1.00 [1.00,1.00] |
+| n=444446 | 16.25 | 92.62 | 5.70 [5.62,6.21] |
+| n=888890 | 16.25 | 118.31 | 7.28 [7.25,7.40] |
+| n=1333334 | 17.50 | 137.75 | 7.87 [7.82,8.01] |
+| n=1777778 | 17.50 | 159.69 | 9.09 [8.49,9.23] |
+| n=2222223 | 13.75 | 174.12 | 12.66 [12.54,12.75] |
+| n=2666667 | 13.75 | 194.12 | 14.12 [13.99,14.21] |
+| n=3111111 | 21.25 | 205.38 | 9.66 [9.61,11.55] |
+| n=3555555 | 21.25 | 214.12 | 10.08 [9.96,12.44] |
+| n=4000000 | 11.25 | 226.75 | 20.16 [20.14,24.49] |
+| n=1000000 | 11.25 | 120.25 | 10.69 [10.46,12.80] |
+| mixed | 16.25 | 154.00 | 9.48 [9.40,9.55] |
+| small | 11.25 | 11.25 | 1.00 [1.00,1.00] |
+| square | 16.38 | 115.25 | 7.04 [6.58,7.11] |
+
+Antigravity first in the opening pair:
+
+| Region | Codex | Antigravity | Antigravity/Codex |
+|---|---:|---:|---:|
+| n=2 | 11.25 | 11.25 | 1.00 [0.69,1.00] |
+| n=444446 | 16.25 | 91.50 | 5.63 [4.67,5.70] |
+| n=888890 | 16.25 | 117.75 | 7.25 [6.41,7.32] |
+| n=1333334 | 17.50 | 137.75 | 7.87 [6.60,7.94] |
+| n=1777778 | 17.56 | 160.25 | 9.09 [7.61,9.16] |
+| n=2222223 | 13.75 | 174.12 | 12.66 [10.09,12.75] |
+| n=2666667 | 13.75 | 194.12 | 14.07 [11.24,14.21] |
+| n=3111111 | 21.25 | 205.38 | 9.66 [8.21,12.38] |
+| n=3555555 | 21.25 | 214.12 | 10.08 [7.79,10.14] |
+| n=4000000 | 11.25 | 226.62 | 20.14 [15.36,20.27] |
+| n=1000000 | 11.25 | 119.00 | 10.58 [8.02,10.69] |
+| mixed | 16.25 | 152.88 | 9.41 [7.76,9.48] |
+| small | 11.25 | 11.25 | 1.00 [0.75,1.34] |
+| square | 17.50 | 115.25 | 6.65 [5.48,7.17] |
+
+Claude first in the opening pair:
+
+| Region | Claude | Antigravity | Antigravity/Claude |
+|---|---:|---:|---:|
+| n=2 | 11.25 | 11.25 | 1.00 [1.00,1.00] |
+| n=444446 | 22.50 | 92.62 | 4.12 [3.90,4.32] |
+| n=888890 | 22.50 | 119.00 | 5.29 [5.23,5.54] |
+| n=1333334 | 22.50 | 139.00 | 6.18 [6.14,6.40] |
+| n=1777778 | 22.50 | 160.31 | 7.12 [7.08,7.35] |
+| n=2222223 | 22.50 | 174.69 | 7.74 [7.33,7.96] |
+| n=2666667 | 22.50 | 195.31 | 8.66 [8.23,8.74] |
+| n=3111111 | 22.50 | 206.06 | 9.13 [8.70,9.24] |
+| n=3555555 | 22.50 | 215.38 | 9.57 [9.46,9.63] |
+| n=4000000 | 22.50 | 227.88 | 10.13 [10.08,10.72] |
+| n=1000000 | 22.50 | 120.25 | 5.34 [5.06,5.46] |
+| mixed | 22.50 | 154.00 | 6.84 [6.49,6.92] |
+| small | 11.25 | 11.25 | 1.00 [1.00,1.00] |
+| square | 22.50 | 115.25 | 5.12 [5.09,5.23] |
+
+Antigravity first in the opening pair:
+
+| Region | Claude | Antigravity | Antigravity/Claude |
+|---|---:|---:|---:|
+| n=2 | 11.25 | 11.25 | 1.00 [1.00,1.80] |
+| n=444446 | 22.56 | 92.62 | 4.09 [3.90,5.57] |
+| n=888890 | 22.50 | 118.94 | 5.28 [5.20,7.79] |
+| n=1333334 | 22.50 | 137.75 | 6.12 [6.12,7.80] |
+| n=1777778 | 22.50 | 159.12 | 7.07 [6.70,9.07] |
+| n=2222223 | 22.50 | 174.12 | 7.74 [7.69,9.74] |
+| n=2666667 | 22.50 | 194.12 | 8.63 [8.17,13.08] |
+| n=3111111 | 22.50 | 205.38 | 9.13 [6.85,13.07] |
+| n=3555555 | 22.50 | 214.12 | 9.52 [6.82,9.57] |
+| n=4000000 | 22.50 | 226.62 | 10.07 [7.26,10.19] |
+| n=1000000 | 22.56 | 120.12 | 5.30 [3.65,5.34] |
+| mixed | 22.50 | 154.00 | 6.83 [4.72,6.90] |
+| small | 11.25 | 11.25 | 1.00 [0.69,1.00] |
+| square | 22.50 | 115.25 | 5.12 [3.38,5.17] |
+
+Antigravity beats the operator in 13 regions and ties at n=2. Against both
+other entrants it ties at n=2 and small and takes longer in the other 12
+regions in both orders. Its mixed ratio to Codex is 9.48× and 9.41×; to
+Claude 6.84× and 6.83×. The ACP slot is spent. No revisions or synthesis.
