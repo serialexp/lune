@@ -105,7 +105,10 @@ Only bounded phase/count diagnostics and the final response leave the client.
 hooks and isolated compiler with a mock ACP peer; `deny` exercises refusals.
 `just trial-test` includes both. Real 1.6.4 answered `initialize` with ACP 1
 in a separate networkless empty-home check. Live tool dispatch remains
-unverified. This change neither reopens a reservation nor authorizes a call.
+unverified at that stage. Bart subsequently authorized one blind ACP session.
+`just --no-deps trial-agy-acp sieve-v2` checks the prior print failure and
+packet hashes before reserving `acp/agy-r1` exclusively. No feedback, resume,
+replacement of old records or automatic retry.
 
 ## Operator freeze
 

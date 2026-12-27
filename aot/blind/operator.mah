@@ -7,6 +7,12 @@ if action == "export" then
     F.export(spec, arg[3])
     return
 end
+if action == "agy-acp" then
+    assert(#arg == 2)
+    local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive
+    require("aot.blind.invitations").agyAcp(spec, root)
+    return
+end
 if action == "post-fix" then
     assert(#arg == 3)
     local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive

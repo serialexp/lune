@@ -340,6 +340,26 @@ local ok, err = pcall(function()
     assert(R.read(root .. "/post-fix/codex-r1/run.json").status == "timeout")
     assert(not pcall(attempt, "codex") and launches == 1)
     assert(R.read(rejected .. "run.json").checks == 73)
+    local function acp()
+        return require("aot.blind.invitations").agyAcp(spec, root, failed, function()
+            return "mock"
+        end)
+    end
+    assert(not pcall(acp) and launches == 1)
+    F.private(root .. "/post-fix/agy-r1")
+    R.publish(root .. "/post-fix/agy-r1/run.json", {
+        provider = "agy",
+        round = 1,
+        workload = spec.id,
+        status = "invalid or failed response",
+        checks = 0,
+        validation = "no completed answer",
+        tool_class = "direct",
+        packet_sha256 = spec.hashes,
+    })
+    assert(not pcall(acp) and launches == 2)
+    assert(R.read(root .. "/acp/agy-r1/run.json").status == "timeout")
+    assert(not pcall(acp) and launches == 2)
     assert(P.failureCategory("no completed answer") == "no completed answer")
     assert(P.failureCategory("unexpected Codex action") == "unexpected Codex action")
     assert(not pcall(P.response, "grok", streams.grok:gsub('"tool_input":{}', '"file":"x"'), true))

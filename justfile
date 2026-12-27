@@ -183,6 +183,10 @@ trial-grok workload: build
 trial-codex workload: build
     ./zig-out/bin/mahina aot/blind/operator.mah invite {{quote(workload)}} codex
 
+# One fresh Antigravity ACP attempt after the print-mode denial.
+trial-agy-acp workload: build
+    ./zig-out/bin/mahina aot/blind/operator.mah agy-acp {{quote(workload)}}
+
 # One post-fix paid attempt per previously failed sieve-v2 route.
 trial-post-fix workload provider: build
     ./zig-out/bin/mahina aot/blind/operator.mah post-fix {{quote(workload)}} {{quote(provider)}}

@@ -22,6 +22,24 @@ function M.rerun(spec, provider, root, runProcess, getVersion)
     return M.invite(spec, provider, root .. "/post-fix", 1, runProcess, getVersion)
 end
 
+-- ACP replaces the failed print transport, not the packet or trial round.
+function M.agyAcp(spec, root, runProcess, getVersion)
+    assert(spec.id == "sieve-v2" and spec.lab)
+    local prior = R.read(root .. "/post-fix/agy-r1/run.json")
+    assert(
+        prior.provider == "agy"
+            and prior.round == 1
+            and prior.workload == spec.id
+            and prior.status == "invalid or failed response"
+            and prior.checks == 0
+            and prior.validation == "no completed answer"
+            and prior.tool_class == "direct"
+            and R.encode(prior.packet_sha256) == R.encode(spec.hashes),
+        "no matching print failure"
+    )
+    return M.invite(spec, "agy", root .. "/acp", 1, runProcess, getVersion)
+end
+
 local function launch(provider, work, argv, env, prompt, run, meta)
     local cmd = {}
     -- An explicit proc.run env replaces the environment. Apply just the
