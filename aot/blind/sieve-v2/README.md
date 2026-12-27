@@ -74,6 +74,14 @@ and archival controls; `just trial-test` also runs the real isolated lab with
 mock clients. These changes do not establish the lost notice or step contents,
 resolve a provider timeout, or reopen any [sealed attempt](round-1.md).
 
+## Post-fix first-round reservations
+
+Bart authorized one further blind attempt each for Codex, Antigravity and
+Grok. `just --no-deps trial-post-fix sieve-v2 PROVIDER` (codex, agy, grok)
+checks the last failed record and packet before reserving the corresponding
+`post-fix/PROVIDER-r1` directory exclusively. Same prompt, no feedback,
+no Claude rerun, no revision or synthesis. A timeout consumes the reservation.
+
 ## Operator freeze
 
 `~/Projects/sieve-v2-trial-runs/measure.mah` used the tested tools before

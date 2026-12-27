@@ -4,6 +4,24 @@ local P = require("aot.blind.providers")
 local revision = require("aot.blind.revision")
 local M = {}
 
+-- One fixed namespace for the three authorized post-fix attempts. Keep the
+-- normal exclusive reservation and never let the caller choose a suffix.
+function M.rerun(spec, provider, root, runProcess, getVersion)
+    assert(spec.id == "sieve-v2" and spec.lab)
+    assert(provider == "codex" or provider == "agy" or provider == "grok")
+    local previous = provider == "codex" and "codex-r1-replacement" or provider .. "-r1"
+    local record = R.read(root .. "/" .. previous .. "/run.json")
+    assert(
+        record.provider == provider
+            and record.workload == spec.id
+            and record.round == 1
+            and record.status == (provider == "grok" and "timeout" or "invalid or failed response")
+            and R.encode(record.packet_sha256) == R.encode(spec.hashes),
+        "no matching failed session"
+    )
+    return M.invite(spec, provider, root .. "/post-fix", 1, runProcess, getVersion)
+end
+
 local function launch(provider, work, argv, env, prompt, run, meta)
     local cmd = {}
     -- An explicit proc.run env replaces the environment. Apply just the

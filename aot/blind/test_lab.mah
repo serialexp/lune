@@ -255,6 +255,22 @@ local ok, err = pcall(function()
     assert(not pcall(F.read, rejected .. "checked.zig"))
     assert(not R.encode(failure):find("private", 1, true))
     assert(not pcall(replace) and R.read(original).status == m.status)
+    local rerun = require("aot.blind.invitations").rerun
+    local launches = 0
+    local function failed()
+        launches = launches + 1
+        return { ok = false, timed_out = true }
+    end
+    local function attempt(provider)
+        return rerun(spec, provider, root, failed, function()
+            return "mock"
+        end)
+    end
+    assert(not pcall(attempt, "claude") and not pcall(attempt, "grok") and launches == 0)
+    assert(not pcall(attempt, "codex") and launches == 1)
+    assert(R.read(root .. "/post-fix/codex-r1/run.json").status == "timeout")
+    assert(not pcall(attempt, "codex") and launches == 1)
+    assert(R.read(rejected .. "run.json").checks == 73)
     assert(P.failureCategory("no completed answer") == "no completed answer")
     assert(P.failureCategory("unexpected Codex action") == "unexpected Codex action")
     assert(not pcall(P.response, "grok", streams.grok:gsub('"tool_input":{}', '"file":"x"'), true))

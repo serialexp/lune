@@ -7,6 +7,12 @@ if action == "export" then
     F.export(spec, arg[3])
     return
 end
+if action == "post-fix" then
+    assert(#arg == 3)
+    local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive
+    require("aot.blind.invitations").rerun(spec, arg[3], root)
+    return
+end
 if action == "replace-codex" then
     assert(#arg == 2 and spec.id == "sieve-v2")
     local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive

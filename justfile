@@ -183,6 +183,10 @@ trial-grok workload: build
 trial-codex workload: build
     ./zig-out/bin/mahina aot/blind/operator.mah invite {{quote(workload)}} codex
 
+# One post-fix paid attempt per previously failed sieve-v2 route.
+trial-post-fix workload provider: build
+    ./zig-out/bin/mahina aot/blind/operator.mah post-fix {{quote(workload)}} {{quote(provider)}}
+
 # One explicitly authorized replacement, never overwrite the failed attempt.
 trial-codex-replacement workload: build
     ./zig-out/bin/mahina aot/blind/operator.mah replace-codex {{quote(workload)}}
