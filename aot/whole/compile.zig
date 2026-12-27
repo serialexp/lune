@@ -35,9 +35,10 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, failure: *Failure) 
     if (diags.hasErrors()) return error.InvalidSource;
     var out = Output{ .gpa = gpa };
     defer out.deinit();
-    var at: usize = 0;
-    @import("lower.zig").lower(&out, chunk.proto, &at) catch |err| {
-        failure.* = .{ .line = chunk.proto.spans[at].line, .operation = @tagName(chunk.proto.code[at].op) };
+    const lowering = @import("lower.zig");
+    var at = lowering.Location{ .proto = chunk.proto };
+    lowering.lower(&out, chunk.proto, &at) catch |err| {
+        failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
         return err;
     };
     return out.emit();

@@ -13,6 +13,9 @@ const Fact = union(enum) {
     constant: Value,
     arg,
     argument: u16,
+    closure: *const bc.Proto,
+    table: *Table,
+    tonumber,
     io,
     write,
     print,
@@ -26,6 +29,18 @@ const Fact = union(enum) {
             .argument => unsupported,
             else => true,
         };
+    }
+};
+
+// Only dense non-nil prefixes have a proved length.
+const Table = struct {
+    items: std.ArrayList(Fact) = .empty,
+
+    fn put(self: *Table, gpa: std.mem.Allocator, key: i64, value: Fact) !void {
+        if (key < 1 or key > self.items.items.len + 1 or value == .argument or
+            (value == .constant and value.constant.isNil())) return unsupported;
+        const i: usize = @intCast(key - 1);
+        if (i == self.items.items.len) try self.items.append(gpa, value) else self.items.items[i] = value;
     }
 };
 
@@ -89,16 +104,36 @@ fn target(next: usize, delta: i32) usize {
     return @intCast(@as(i64, @intCast(next)) + delta);
 }
 
-pub fn lower(out: *Output, p: *const bc.Proto, at: *usize) !void {
-    const regs = try out.gpa.alloc(Fact, p.num_registers);
-    defer out.gpa.free(regs);
+pub const Location = struct { proto: *const bc.Proto, pc: usize = 0 };
+const State = struct {
+    arena: std.mem.Allocator,
+    at: *Location,
+    fuel: usize = 50_000,
+    frames: [32][]Fact = @splat(&.{}),
+};
+
+pub fn lower(out: *Output, p: *const bc.Proto, at: *Location) !void {
+    var arena = std.heap.ArenaAllocator.init(out.gpa);
+    defer arena.deinit();
+    var state = State{ .arena = arena.allocator(), .at = at };
+    _ = try frame(&state, out, p, &.{}, 0);
+}
+
+fn frame(state: *State, out: *Output, p: *const bc.Proto, args: []const Fact, depth: usize) anyerror!?Fact {
+    if (depth == state.frames.len or p.num_registers > state.fuel) return error.ProofBudget;
+    state.fuel -= p.num_registers;
+    const slots = &state.frames[depth];
+    if (slots.len < p.num_registers) slots.* = try state.arena.alloc(Fact, @max(p.num_registers, slots.len * 2));
+    const regs = slots.*[0..p.num_registers];
     @memset(regs, .{ .constant = Value.nil() });
+    const fixed = @min(args.len, p.num_params);
+    @memcpy(regs[0..fixed], args[0..fixed]);
     var next: usize = 0;
-    var fuel: usize = 50_000;
+    var top: ?usize = null;
     while (next < p.code.len) {
-        at.* = next;
-        if (fuel == 0) return error.ProofBudget;
-        fuel -= 1;
+        state.at.* = .{ .proto = p, .pc = next };
+        if (state.fuel == 0) return error.ProofBudget;
+        state.fuel -= 1;
         const ins = p.code[next];
         next += 1;
         const a = ins.a;
@@ -108,7 +143,7 @@ pub fn lower(out: *Output, p: *const bc.Proto, at: *usize) !void {
             const x = try regs[b].known();
             const y = if (form.shape == .rr) try regs[c].known() else p.constants[c];
             regs[a] = .{ .constant = if (form.shape == .kr) try arithmetic(form.base, y, x) else try arithmetic(form.base, x, y) };
-        } else if (bc.condBranchOf(ins, at.*)) |branch| {
+        } else if (bc.condBranchOf(ins, next - 1)) |branch| {
             const holds = switch (branch.cond) {
                 .truthy => try regs[a].truth(),
                 .not_nil => !(try regs[a].known()).isNil(),
@@ -119,7 +154,32 @@ pub fn lower(out: *Output, p: *const bc.Proto, at: *usize) !void {
             const equal = arith.eq(try regs[b].known(), bc.eqConstant(ins, p) orelse try regs[c].known());
             regs[a] = .{ .constant = Value.boolean(equal != form.negate) };
         } else switch (ins.op) {
-            .halt, .ret => return,
+            .halt => return null,
+            .ret => {
+                if (depth == 0 or b == 0) return null;
+                if (b != 1) return unsupported;
+                return regs[a];
+            },
+            .closure => {
+                const child = p.protos[b];
+                if (child.upvalues.len != 0 or child.is_vararg) return unsupported;
+                regs[a] = .{ .closure = child };
+            },
+            .new_table => {
+                const table = try state.arena.create(Table);
+                table.* = .{};
+                regs[a] = .{ .table = table };
+            },
+            .set_list => {
+                if (regs[c] != .table or b == bc.all_results or b > state.fuel) return unsupported;
+                state.fuel -= b;
+                for (regs[a..][0..b], 0..) |v, i| try regs[c].table.put(state.arena, @as(i64, ins.aux) + @as(i64, @intCast(i)), v);
+            },
+            .set_index => {
+                const key = try regs[b].known();
+                if (regs[a] != .table or !key.isInt()) return unsupported;
+                try regs[a].table.put(state.arena, key.asInt(), regs[c]);
+            },
             .load_nil => regs[a] = .{ .constant = Value.nil() },
             .load_bool => regs[a] = .{ .constant = Value.boolean(b != 0) },
             .load_const => regs[a] = .{ .constant = p.constants[b] },
@@ -127,7 +187,10 @@ pub fn lower(out: *Output, p: *const bc.Proto, at: *usize) !void {
             .move => regs[a] = regs[b],
             .neg => regs[a] = .{ .constant = try arith.neg(try regs[b].known()) },
             .not => regs[a] = .{ .constant = Value.boolean(!try regs[b].truth()) },
-            .len => regs[a] = .{ .constant = Value.int(@intCast((string(try regs[b].known()) orelse return unsupported).cpLen())) },
+            .len => {
+                const size = if (regs[b] == .table) regs[b].table.items.items.len else (string(try regs[b].known()) orelse return unsupported).cpLen();
+                regs[a] = .{ .constant = Value.int(@intCast(size)) };
+            },
             .jmp => next = target(next, ins.aux),
             .loop => {},
             .for_prep, .for_loop => {
@@ -148,7 +211,7 @@ pub fn lower(out: *Output, p: *const bc.Proto, at: *usize) !void {
             },
             .get_global => {
                 const name = (string(p.constants[b]) orelse return unsupported).bytes();
-                regs[a] = if (std.mem.eql(u8, name, "print")) .print else if (std.mem.eql(u8, name, "io")) .io else if (std.mem.eql(u8, name, "arg")) .arg else return unsupported;
+                regs[a] = if (std.mem.eql(u8, name, "print")) .print else if (std.mem.eql(u8, name, "io")) .io else if (std.mem.eql(u8, name, "arg")) .arg else if (std.mem.eql(u8, name, "tonumber")) .tonumber else return unsupported;
             },
             .get_field => {
                 if (regs[b] != .io or !std.mem.eql(u8, (string(p.constants[c]) orelse return unsupported).bytes(), "write")) return unsupported;
@@ -156,12 +219,37 @@ pub fn lower(out: *Output, p: *const bc.Proto, at: *usize) !void {
             },
             .get_index => {
                 const i = try regs[c].known();
-                if (regs[b] != .arg or !i.isInt() or i.asInt() < 1 or i.asInt() > 65535) return unsupported;
-                regs[a] = .{ .argument = @intCast(i.asInt()) };
+                if (!i.isInt()) return unsupported;
+                const k = i.asInt();
+                if (regs[b] == .table) {
+                    const items = regs[b].table.items.items;
+                    regs[a] = if (k > 0 and k <= items.len) items[@intCast(k - 1)] else .{ .constant = Value.nil() };
+                } else if (regs[b] == .arg and k >= 1 and k <= 65535) {
+                    regs[a] = .{ .argument = @intCast(k) };
+                } else return unsupported;
             },
             .call => {
-                if (c != 0 or b == bc.all_results or (regs[a] != .write and regs[a] != .print)) return unsupported;
-                try output(out, regs[a + 1 ..][0..b], regs[a] == .print);
+                const end = if (b == bc.all_results) top orelse return unsupported else @as(usize, a) + 1 + b;
+                top = null;
+                const inputs = regs[a + 1 .. end];
+                if (inputs.len > state.fuel) return error.ProofBudget;
+                state.fuel -= inputs.len;
+                const value: ?Fact = switch (regs[a]) {
+                    .print, .write => blk: {
+                        if (c != 0) return unsupported;
+                        try output(out, inputs, regs[a] == .print);
+                        break :blk null;
+                    },
+                    .tonumber => if (inputs.len == 1) .{ .constant = arith.toNumber(try inputs[0].known(), null) } else return unsupported,
+                    .closure => |child| try frame(state, out, child, inputs, depth + 1),
+                    else => return unsupported,
+                };
+                if (c == bc.all_results) {
+                    top = @as(usize, a) + @intFromBool(value != null);
+                    if (value) |v| regs[a] = v;
+                } else if (c == 1) {
+                    regs[a] = value orelse .{ .constant = Value.nil() };
+                } else if (c != 0) return unsupported;
             },
             else => return unsupported,
         }

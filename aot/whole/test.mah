@@ -44,10 +44,16 @@ return function(root)
     program("escapes", [=[io.write("abc\0\n"); print([[text]], "\u{1F600}")]=], {})
     program("dead", [[if false then print({}) end]], {})
     program("empty", "", {})
+    program("call", [[local function sum(t) local s=0 for i=1,#t do s=s+t[i] end return s end
+local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
+    program("pass", [[local function ident(x) return x end print(ident(arg[1]))]], { "dynamic" })
+    program("empty-return", [[local function f() end print("one",f())]], {})
     local file = root .. "/unsupported.mah"
     for _, source in ipairs({
-        "print('before')\nlocal t = {}",
+        "print('before')\nlocal t = {}; print(t)",
         "while true do end",
+        "local t={}; t[3]=5; print(#t)",
+        "local function f() return 1,2 end print(f())",
         "local =",
         "print(1)\0print(2)",
     }) do
