@@ -5,6 +5,7 @@ local F = require("aot.blind.files")
 local sandbox = require("aot.blind.sandbox")
 local tool = {
     name = "check",
+    annotations = { destructiveHint = false, openWorldHint = false, readOnlyHint = false },
     description = "Compile entry and probe separately and run probe. Omit unchanged text. Optional find/replace edits one unique entry substring. Failed builds retain edits. Returns probe u32 and CPU ns, or diagnostics.",
     inputSchema = {
         type = "object",

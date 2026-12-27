@@ -187,6 +187,36 @@ local function checkBlock(value)
     checkTag(tag(container(value, "string").type))
 end
 
+-- Archive only fixed categories. Never include event payloads or parser text.
+function p.failureCategory(err)
+    for _, reason in ipairs({
+        "provider reported an error",
+        "no completed answer",
+        "oversized CLI event",
+        "malformed CLI event",
+        "unexpected Codex action",
+        "unexpected Antigravity action",
+        "unexpected lab tool",
+        "unexpected tool advertised",
+        "unexpected tool use",
+    }) do
+        if tostring(err):find(reason, 1, true) then
+            return reason
+        end
+    end
+    return "invalid event encoding"
+end
+
+local function labTool(provider, name)
+    if provider == "grok" then
+        return name == "search_tool" or name == "use_tool" or name == "ziglab__check"
+    end
+    if provider == "agy" then
+        return name == "mcp_ziglab_check" or name == "mcp__ziglab__check" or name == "ziglab__check"
+    end
+    return name == "mcp__ziglab__check"
+end
+
 local function checkMessage(message, lab)
     message = container(message, "string")
     if message.content ~= nil then
@@ -196,7 +226,14 @@ local function checkMessage(message, lab)
         end
         for _, block in ipairs(container(message.content, "number")) do
             if lab and block.type == "tool_use" then
-                assert(block.name == "mcp__ziglab__check", "unexpected lab tool")
+                assert(labTool(lab, block.name), "unexpected lab tool")
+                if block.name == "use_tool" then
+                    local input = container(block.input, "string")
+                    assert(
+                        input.tool_name == "ziglab__check" and not input.file and not input.tool_input_file,
+                        "unexpected lab tool"
+                    )
+                end
             elseif not lab or block.type ~= "tool_result" then
                 checkBlock(block)
             end
@@ -204,10 +241,26 @@ local function checkMessage(message, lab)
     end
 end
 
-function p.response(provider, stream, lab)
+local eventNames = {
+    ["thread.started"] = "thread",
+    ["turn.started"] = "start",
+    ["turn.failed"] = "failure",
+    ["turn.completed"] = "complete",
+    ["item.started"] = "item",
+    ["item.completed"] = "item",
+    step_update = "step",
+    result = "result",
+    error = "error",
+    assistant = "assistant",
+    user = "user",
+    system = "system",
+}
+
+function p.response(provider, stream, lab, diagnostics)
     assert(p.valid(provider), "unknown provider")
     assert(type(stream) == "string", "expected JSONL text")
     local answer, model, session
+    local needsCompletion = false
     -- Consume each line once even on Unicode streams; no repeated slicing or
     -- code-point indexing into the entire capture. Allow an unterminated last line.
     for line, lf in stream:gmatch("([^\n]*)(\n?)") do
@@ -221,13 +274,37 @@ function p.response(provider, stream, lab)
         if provider == "agy" then
             kind = event.event
         end
-        checkTag(tag(kind))
+        if diagnostics then
+            diagnostics.events = (diagnostics.events or 0) + 1
+            diagnostics.last_event = eventNames[kind] or "other"
+        end
+        -- Codex emits transient connection errors before reconnecting. Require
+        -- a completed turn after any such event, never accept a failed turn.
+        if provider == "codex"
+            and lab
+            and kind == "error"
+            and type(event.message) == "string"
+            and event.message:match("^Reconnecting")
+            and not event.item
+            and not event.error
+            and not event.is_error then
+            if diagnostics then
+                diagnostics.connection_events = (diagnostics.connection_events or 0) + 1
+            end
+            answer = nil
+            needsCompletion = true
+        else
+            checkTag(tag(kind))
+        end
         malformed(
             event.is_error == nil or event.is_error == json.null or type(event.is_error) == "boolean"
         )
         noError(event.is_error)
         noError(event.error)
         if provider == "codex" then
+            if kind == "turn.completed" then
+                needsCompletion = false
+            end
             session = provenance(event.thread_id, session)
             if event.item ~= nil or kind:match("^item%.") then
                 local item = container(event.item, "string")
@@ -251,7 +328,17 @@ function p.response(provider, stream, lab)
                 local step = container(event.step_update, "string")
                 local stepKind = checkTag(tag(step.step_type))
                 assert(
-                    stepKind == "user_input" or stepKind == "agent_response",
+                    not step.subagent_info or step.subagent_info == json.null,
+                    "unexpected Antigravity action"
+                )
+                assert(
+                    stepKind == "user_input"
+                        or stepKind == "agent_response"
+                        or lab and stepKind == "checkpoint"
+                        or lab
+                            and stepKind == "tool"
+                            and labTool("agy", step.tool_name)
+                            and (not step.tool_info or step.tool_info.name == step.tool_name),
                     "unexpected Antigravity action"
                 )
             end
@@ -275,12 +362,15 @@ function p.response(provider, stream, lab)
                 end
             end
             if lab and kind == "system" and event.subtype == "init" then
+                for _, server in ipairs(event.mcp_servers or {}) do
+                    assert(server.name == "ziglab", "unexpected tool advertised")
+                end
                 for _, name in ipairs(event.tools) do
-                    assert(name == "mcp__ziglab__check", "unexpected tool advertised")
+                    assert(labTool(provider, name), "unexpected tool advertised")
                 end
             end
             if event.message ~= nil then
-                checkMessage(event.message, lab and provider == "claude")
+                checkMessage(event.message, lab and provider)
             end
             if kind == "stream_event" then
                 local inner = container(event.event, "string")
@@ -302,6 +392,7 @@ function p.response(provider, stream, lab)
             end
         end
     end
+    assert(not needsCompletion, "provider reported an error")
     -- Preserve the original answer bytes, but reject whitespace-only answers.
     assert(
         answer

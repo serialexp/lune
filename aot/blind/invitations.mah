@@ -4,7 +4,7 @@ local P = require("aot.blind.providers")
 local revision = require("aot.blind.revision")
 local M = {}
 
-local function launch(provider, work, argv, env, prompt, run)
+local function launch(provider, work, argv, env, prompt, run, meta)
     local cmd = {}
     -- An explicit proc.run env replaces the environment. Apply just the
     -- profile's overrides, without copying inherited variables into records.
@@ -26,6 +26,11 @@ local function launch(provider, work, argv, env, prompt, run)
     cmd.max_bytes = 16777216
     cmd.stderr = "null"
     local result = run(cmd)
+    if meta then
+        meta.exit_code = result.code
+        meta.signal = result.signal
+        meta.output_bytes = rawlen(result.stdout or "")
+    end
     if result.timed_out then
         return nil, "timeout"
     end
@@ -42,7 +47,7 @@ local function version(provider, work)
     return F.cmd({ provider, "--version", cwd = work })
 end
 
-function M.invite(spec, provider, root, round, runProcess, getVersion)
+function M.invite(spec, provider, root, round, runProcess, getVersion, replacement)
     local lane
     if spec.revisions then
         assert(round == 2, "revision-only cohort")
@@ -75,10 +80,25 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
     if provider == "agy" or provider == "grok" then
         assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
     end
+    if replacement then
+        assert(spec.id == "sieve-v2" and provider == "codex" and round == 1)
+        local original = R.read(root .. "/codex-r1/run.json")
+        assert(
+            original.provider == provider
+                and original.workload == spec.id
+                and original.round == 1
+                and original.status == "invalid or failed response"
+                and R.encode(original.packet_sha256) == R.encode(spec.hashes),
+            "no failed original"
+        )
+    end
     local work = F.cmd({ "mktemp", "-d", "/tmp/trial-XXXXXXXX" })
     local run = root
         .. "/"
-        .. (lane and "revision-" .. lane or synthesis and "synthesis" or provider .. "-r" .. round)
+        .. (replacement and "codex-r1-replacement"
+            or lane and "revision-" .. lane
+            or synthesis and "synthesis"
+            or provider .. "-r" .. round)
     local ok, err = pcall(function()
         if provider == "claude" then
             for name, data in pairs(packet) do
@@ -93,6 +113,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
             provider = provider,
             round = round,
             lane = lane,
+            replacement = replacement,
             utc = os.date("!%Y-%m-%dT%H:%M:%SZ"),
             version = (getVersion or version)(provider, work),
             cwd = work,
@@ -117,17 +138,28 @@ function M.invite(spec, provider, root, round, runProcess, getVersion)
             argv,
             env,
             prompt,
-            runProcess or proc.run
+            runProcess or proc.run,
+            spec.lab and meta or nil
         )
         local accepted, answer, model, session = false
         if called and stream then
-            accepted, answer, model, session = pcall(P.response, provider, stream, spec.lab)
+            accepted, answer, model, session = pcall(
+                P.response,
+                provider,
+                stream,
+                spec.lab,
+                spec.lab and meta or nil
+            )
+        end
+        if spec.lab then
+            local ok, last = pcall(R.read, work .. "/lab/last.json")
+            meta.checks = ok and last.calls or 0
+            meta.final_check = ok and last.ok or false
         end
         if not accepted then
             if spec.lab and stream then
                 -- Retain a bounded category, not raw tool traffic or model reasoning.
-                meta.validation = tostring(answer):match("unexpected [%a ]+")
-                    or "response shape or provider error"
+                meta.validation = P.failureCategory(answer)
             end
             meta.status = called and not stream and reason or "invalid or failed response"
             F.write(path, R.encode(meta))

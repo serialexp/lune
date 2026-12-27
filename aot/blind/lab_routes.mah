@@ -1,0 +1,148 @@
+-- Configuration overlays exist only inside the provider mount namespace.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local M = {}
+
+local function append(argv, t)
+    for _, v in ipairs(t) do
+        argv[#argv + 1] = v
+    end
+end
+
+local function mask(argv, home, dirs)
+    for _, d in ipairs(dirs) do
+        local path = home .. "/" .. d
+        if proc.run({ "/usr/bin/test", "-d", path, check = false }).ok then
+            append(argv, { "--tmpfs", path })
+        end
+    end
+end
+
+local function blank(argv, home, files)
+    for _, d in ipairs(files) do
+        local path = home .. "/" .. d
+        if proc.run({ "/usr/bin/test", "-f", path, check = false }).ok then
+            append(argv, { "--ro-bind", "/dev/null", path })
+        end
+    end
+end
+
+function M.configure(cmd, provider, home, work, args, prompt)
+    mask(cmd, home, { ".claude", ".cursor", ".agents", ".codex" })
+    blank(cmd, home, { ".claude.json", "CLAUDE.md", "AGENTS.md", "GEMINI.md" })
+    if provider == "grok" then
+        mask(cmd, home, {
+            ".grok/hooks",
+            ".grok/installed-plugins",
+            ".grok/memory-v2",
+            ".grok/sessions",
+            ".grok/skills",
+            ".grok/rules",
+            ".grok/agents",
+        })
+        blank(cmd, home, { ".grok/AGENTS.md", ".grok/CLAUDE.md", ".grok/GROK.md" })
+        local config = work .. "/lab/grok.toml"
+        local off = "\nskills=false\nrules=false\nagents=false\nmcps=false\nhooks=false\nsessions=false\n"
+        F.write(
+            config,
+            "[compat.claude]"
+                .. off
+                .. "[compat.cursor]"
+                .. off
+                .. '[mcp_servers.ziglab]\ncommand="/usr/bin/env"\nargs='
+                .. R.encode(args)
+                .. "\n"
+        )
+        append(cmd, {
+            "--ro-bind",
+            config,
+            home .. "/.grok/config.toml",
+            "--",
+            "grok",
+            "--leader-socket",
+            work .. "/leader.sock",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--tools",
+            "search_tool,use_tool",
+            "--permission-mode",
+            "dontAsk",
+            "--deny",
+            "Read(**)",
+            "--allow",
+            "MCPTool(ziglab__check)",
+            "--verbatim",
+            "--output-format",
+            "stream-json",
+            "-p",
+            prompt,
+        })
+    else
+        assert(provider == "agy")
+        mask(cmd, home, {
+            ".gemini/config",
+            ".gemini/antigravity",
+            ".gemini/tmp",
+            ".gemini/antigravity-cli/knowledge",
+            ".gemini/antigravity-cli/brain",
+            ".gemini/antigravity-cli/conversations",
+            ".gemini/antigravity-cli/implicit",
+            ".gemini/antigravity-cli/mcp",
+            ".gemini/antigravity-cli/annotations",
+            ".gemini/antigravity-cli/cache",
+            ".gemini/antigravity-cli/plugins",
+            ".gemini/antigravity-cli/skills",
+            ".gemini/antigravity-cli/hooks",
+        })
+        blank(cmd, home, {
+            ".gemini/GEMINI.md",
+            ".gemini/AGENTS.md",
+            ".gemini/antigravity-cli/GEMINI.md",
+        })
+        local config = work .. "/lab/agy.json"
+        F.write(config, R.encode({
+                mcpServers = {
+                    ziglab = { command = "/usr/bin/env", args = args },
+                },
+            }))
+        local settings = R.encode({
+            toolPermission = "strict",
+            permissions = {
+                deny = {
+                    "command(*)",
+                    "read_file(*)",
+                    "write_file(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                },
+                allow = { "mcp(ziglab/check)" },
+            },
+        })
+        F.write(work .. "/lab/settings.json", settings)
+        append(cmd, {
+            "--ro-bind",
+            config,
+            home .. "/.gemini/config/mcp_config.json",
+            "--ro-bind",
+            work .. "/lab/settings.json",
+            home .. "/.gemini/antigravity-cli/settings.json",
+            "--",
+            "agy",
+            "--no-server",
+            "--new-project",
+            "--disable-slash-commands",
+            "--settings",
+            settings,
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            "30m",
+            "--print",
+            prompt,
+        })
+    end
+end
+
+return M

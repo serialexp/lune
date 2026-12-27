@@ -2,13 +2,6 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
-## Blind lab diagnostics (2026-12-26)
-
-Codex sieve-v2 ended with a generic validation category after 23s. Before
-further paid sessions distinguish CLI error vs unsupported event vs absent
-completed answer with sanitized event metadata, never raw model reasoning,
-private inputs or credentials. No retry under the original authorization.
-
 ## Trial coverage audit (2026-12-26)
 
 Review historical SmallArray, Pi and grid-proof timing distributions against

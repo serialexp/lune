@@ -7,12 +7,23 @@ revisions or synthesis. V1 is sealed. Only the submission process changes:
 same count-only domain, budgets, 14 separate regions, judge object and
 operator source. No entrant needs to remember pre-release Zig syntax unaided.
 
-Run `just trial-test` before the paid `just trial-claude sieve-v2` and
-`just trial-codex sieve-v2` routes. Use `--no-deps` with the tested tools.
-No other routes admitted. Antigravity lacks a verified memory-off profile;
-Grok leaked outside instructions in v1 and its CLI has no verified isolated
-per-invocation MCP configuration here. Do not modify persistent provider
-settings or fall back to a shell or text-only attempt.
+Run `just trial-test` before paid requests; use `--no-deps` with the tested
+tools. After the initial Claude and Codex sessions Bart authorized one each
+for `trial-grok`, `trial-agy` and `trial-codex-replacement` with `sieve-v2`.
+The replacement requires the original failed Codex record with matching
+packet and reserves `codex-r1-replacement` exclusively. Never overwrite the
+original, persist provider settings, or fall back to shell or text-only mode.
+
+Grok gets a private leader socket, no memory, no subagents, no web and only
+integration discovery/dispatch. Its temporary config disables Claude/Cursor
+compatibility and exposes one server. File-backed dispatch is denied.
+Antigravity gets an embedded server, fresh project, empty history, knowledge
+and plugin mounts and a single MCP config. Its CLI can still advertise built-ins;
+strict permissions deny file, terminal and URL actions. Reject unrelated tool
+steps. Both overlays mask global instructions and are local to Bubblewrap.
+Provider event validation keeps fixed failure categories, counts and last
+event class, never raw reasoning or diagnostic payloads. Codex reconnect
+notices require a fresh answer and a subsequent completed turn.
 
 The provider CLI needs its ordinary model connection. Its temporary cwd is
 fresh, Projects and the global instruction file masked, normal tools disabled.
@@ -36,7 +47,7 @@ last call succeeded and its digest matches the source. Review that file before
 copying it byte-for-byte to `entry.zig` for standard isolated `trial-score`;
 never reconstruct it from prose. No source repair or retries. A missing tool,
 failed final check or invalid response does not qualify. Local controls use
-mock providers and run the real tool under both namespace configurations.
+mock providers and run the real tool under all four namespace configurations.
 ## Operator freeze
 
 `~/Projects/sieve-v2-trial-runs/measure.mah` used the tested tools before

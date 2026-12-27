@@ -17,6 +17,15 @@ local streams = { claude = [[
 {"type":"item.completed","item":{"type":"mcp_tool_call","server":"ziglab","tool":"check"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"notes"}}
 ]] }
+streams.grok = [==[
+{"type":"system","subtype":"init","tools":["search_tool","use_tool"],"mcp_servers":[{"name":"ziglab"}]}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"use_tool","input":{"tool_name":"ziglab__check","tool_input":{}}}]}}
+{"type":"result","result":"notes"}
+]==]
+streams.agy = [==[
+{"event":"step_update","step_update":{"step_type":"tool","tool_name":"mcp_ziglab_check","tool_info":{"name":"mcp_ziglab_check"}}}
+{"event":"result","result":{"response":"notes"}}
+]==]
 local source = "export fn sieve(n:u32) u32 {return n + 1;}"
 
 local function exercise(provider)
@@ -24,9 +33,8 @@ local function exercise(provider)
     assert(not pcall(P.response, provider, stream))
     assert(not pcall(P.response, provider, stream:gsub("ziglab", "other"), true))
     local function mock(cmd)
-        assert(
-            cmd.stdin:find("Prime count v2", 1, true) and not cmd.stdin:find("No tools", 1, true)
-        )
+        local prompt = cmd.stdin or cmd[#cmd]
+        assert(prompt:find("Prime count v2", 1, true) and not prompt:find("No tools", 1, true))
         local argv, args = {}, nil
         local start
         for i, item in ipairs(cmd) do
@@ -44,6 +52,14 @@ local function exercise(provider)
             elseif item:match("^mcp_servers.ziglab=") then
                 args = json.decode(item:match("args=(%b[])"), "strict")
             end
+        end
+        if provider == "agy" then
+            args = json.decode(F.read(cmd.cwd .. "/lab/agy.json"), "strict").mcpServers.ziglab.args
+            local s = json.decode(F.read(cmd.cwd .. "/lab/settings.json"), "strict")
+            assert(#s.permissions.deny == 6 and s.permissions.allow[1] == "mcp(ziglab/check)")
+        elseif provider == "grok" then
+            args = json.decode(F.read(cmd.cwd .. "/lab/grok.toml"):match("args=(%b[])"), "strict")
+            assert(table.concat(cmd, " "):find("--deny Read(**)", 1, true))
         end
         assert(args and argv[1] == "bwrap")
         argv[#argv + 1] = "/usr/bin/env"
@@ -101,26 +117,48 @@ local function exercise(provider)
 end
 
 local ok, err = pcall(function()
-    for _, p in ipairs({ "agy", "grok" }) do
-        assert(
-            not pcall(
-                invite,
-                spec,
-                p,
-                root,
-                1,
-                function()
-                    error("must not launch")
-                end,
-                function()
-                    return "mock"
-                end
-            )
-        )
-        assert(not pcall(F.read, root .. "/" .. p .. "-r1/run.json"))
-    end
+    local reconnect = '{"type":"error","message":"Reconnecting... 1/5"}\n' .. streams.codex
+    assert(not pcall(P.response, "codex", reconnect, true))
+    assert(P.response("codex", reconnect .. '{"type":"turn.completed"}', true) == "notes")
     exercise("claude")
     exercise("codex")
+    exercise("agy")
+    exercise("grok")
+    local function replace()
+        return invite(
+            spec,
+            "codex",
+            root,
+            1,
+            function()
+                return {
+                    ok = true,
+                    stdout = string.encode('{"type":"turn.failed","error":{"message":"private"}}'),
+                }
+            end,
+            function()
+                return "mock"
+            end,
+            true
+        )
+    end
+    assert(not pcall(replace))
+    local original = root .. "/codex-r1/run.json"
+    local m = R.read(original)
+    m.status = "invalid or failed response"
+    F.write(original, R.encode(m))
+    assert(not pcall(replace))
+    local failure = R.read(root .. "/codex-r1-replacement/run.json")
+    assert(
+        failure.validation == "provider reported an error"
+            and failure.last_event == "failure"
+            and failure.checks == 0
+    )
+    assert(not R.encode(failure):find("private", 1, true))
+    assert(not pcall(replace) and R.read(original).status == m.status)
+    assert(P.failureCategory("no completed answer") == "no completed answer")
+    assert(P.failureCategory("unexpected Codex action") == "unexpected Codex action")
+    assert(not pcall(P.response, "grok", streams.grok:gsub('"tool_input":{}', '"file":"x"'), true))
 end)
 F.cmd({ "rm", "-r", "--", root })
 if not ok then

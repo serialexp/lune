@@ -29,8 +29,8 @@ function M.install(work)
     return dir
 end
 
-function M.request(provider, work)
-    assert(provider == "claude" or provider == "codex", "no verified isolated lab profile")
+function M.request(provider, work, prompt)
+    assert(require("aot.blind.providers").valid(provider))
     assert(work:match("^/tmp/trial%-%w+$"))
     local home = assert(os.getenv("HOME"))
     local dir = M.install(work)
@@ -56,16 +56,22 @@ function M.request(provider, work)
         "/proc",
         "--chdir",
         work,
-        "--ro-bind",
-        "/dev/null",
-        home .. (provider == "claude" and "/.claude/CLAUDE.md" or "/.codex/AGENTS.md"),
-        "--",
     }
+    if provider == "grok" or provider == "agy" then
+        require("aot.blind.lab_routes").configure(cmd, provider, home, work, args, prompt)
+        return cmd, {}
+    end
     local function add(t)
         for _, s in ipairs(t) do
             cmd[#cmd + 1] = s
         end
     end
+    add({
+        "--ro-bind",
+        "/dev/null",
+        home .. (provider == "claude" and "/.claude/CLAUDE.md" or "/.codex/AGENTS.md"),
+        "--",
+    })
     if provider == "claude" then
         local config = R.encode({
             mcpServers = {
@@ -114,6 +120,7 @@ function M.request(provider, work)
     })
     for _, feature in ipairs({
         "memories",
+        "code_mode",
         "shell_tool",
         "unified_exec",
         "shell_snapshot",
