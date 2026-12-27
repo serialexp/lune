@@ -366,13 +366,17 @@ aot-witness output model="dependency":
 aot-direct-build:
     zig build aot-tools --prefix .zig-cache
 
+# Compile one whole script to a sibling executable. No workload selector.
+aot-compile script: aot-direct-build
+    .zig-cache/aot-compile {{quote(script)}}
+
 aot-select output model="dependency": aot-direct-build
-    .zig-cache/aot-compile audit {{quote(model)}} {{quote(output)}}
+    .zig-cache/aot-witnesses audit {{quote(model)}} {{quote(output)}}
 
 alias aot-direct := aot-select
 
 aot-direct-check output: aot-direct-build
-    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model both --direct .zig-cache/aot-compile --compare
+    /usr/bin/python3 -B aot/cost/optimize.py {{quote(output)}} --model both --direct .zig-cache/aot-witnesses --compare
 
 aot-direct-bench output cpu="3": aot-direct-build
     /usr/bin/python3 -B aot/cost/direct_bench.py {{quote(output)}} {{quote(cpu)}}
@@ -381,17 +385,17 @@ aot-source-test: build aot-direct-build
     ./zig-out/bin/mahina aot/cost/test_source.mah
 
 aot-source source rounds output model="both": aot-direct-build
-    .zig-cache/aot-compile source {{quote(model)}} {{quote(source)}} {{quote(rounds)}} {{quote(output)}}
+    .zig-cache/aot-witnesses source {{quote(model)}} {{quote(source)}} {{quote(rounds)}} {{quote(output)}}
 
 aot-run source rounds model="dependency": aot-direct-build
-    .zig-cache/aot-compile run {{quote(model)}} {{quote(source)}} {{quote(rounds)}}
+    .zig-cache/aot-witnesses run {{quote(model)}} {{quote(source)}} {{quote(rounds)}}
 
 # Callable-only specialization. The explicit limit is a checked contract.
 aot-grid source function limit n image: aot-direct-build
-    .zig-cache/aot-compile grid {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}} {{quote(image)}}
+    .zig-cache/aot-witnesses grid {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}} {{quote(image)}}
 
 aot-grid-bench source function limit n cpu="3": aot-direct-build
-    taskset -c {{quote(cpu)}} .zig-cache/aot-compile grid-bench {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}}
+    taskset -c {{quote(cpu)}} .zig-cache/aot-witnesses grid-bench {{quote(function)}} {{quote(source)}} {{quote(limit)}} {{quote(n)}}
 
 # Controlled stencil swaps against the old source image and full hybrid.
 aot-ring-gap output cpu="3" mode="": build
@@ -405,10 +409,10 @@ aot-ring-compare output seed cpu="3": build
 
 # Extract the count at a fresh-array call; the host supplies the integer limit.
 aot-rank source function n image: aot-direct-build
-    .zig-cache/aot-compile rank-sample {{quote(function)}} {{quote(source)}} {{quote(n)}} {{quote(image)}}
+    .zig-cache/aot-witnesses rank-sample {{quote(function)}} {{quote(source)}} {{quote(n)}} {{quote(image)}}
 
 aot-ring source n t image: aot-direct-build
-    .zig-cache/aot-compile ring-sample {{quote(source)}} {{quote(n)}} {{quote(t)}} {{quote(image)}}
+    .zig-cache/aot-witnesses ring-sample {{quote(source)}} {{quote(n)}} {{quote(t)}} {{quote(image)}}
 
 # Freeze the current offline compiler before a shared change. Both paths must be fresh.
 aot-baseline directory: build aot-direct-build
@@ -422,4 +426,4 @@ aot-profile output cpu="3" baseline="" workload="leibniz" mode="filtered": build
     ./zig-out/bin/mahina aot/cost/profile.mah {{quote(output)}} {{quote(cpu)}} {{quote(baseline)}} {{quote(workload)}} {{quote(mode)}}
 
 aot-compile-bench source="bench/small_array.lua" model="both" cpu="3": aot-direct-build
-    taskset -c {{quote(cpu)}} .zig-cache/aot-compile bench {{quote(model)}} {{quote(source)}}
+    taskset -c {{quote(cpu)}} .zig-cache/aot-witnesses bench {{quote(model)}} {{quote(source)}}

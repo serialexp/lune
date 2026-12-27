@@ -250,7 +250,7 @@ pub fn build(b: *std.Build) void {
         // Cache the offline tools independently of both the VM and the input
         // program. Repeated source compilations should not rebuild the tools.
         const tools = b.step("aot-tools", "Build the offline source and native bridges");
-        inline for (.{ .{ "aot-compile", "aot_compile.zig" }, .{ "aot-direct", "aot_direct.zig" } }) |tool| {
+        inline for (.{ .{ "aot-compile", "aot_whole.zig" }, .{ "aot-witnesses", "aot_compile.zig" }, .{ "aot-direct", "aot_direct.zig" } }) |tool| {
             const bridge = b.addExecutable(.{
                 .name = tool[0],
                 .root_module = b.createModule(.{
@@ -261,7 +261,7 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });
-            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) {
+            if (comptime std.mem.eql(u8, tool[0], "aot-witnesses")) {
                 addRingTemplate(b, bridge.root_module);
                 addRankTemplate(b, bridge.root_module);
                 bridge.root_module.addImport("ring_common", b.createModule(.{

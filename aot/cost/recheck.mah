@@ -4,7 +4,7 @@ local cases = require("aot.cost.recheck_cases")
 local report = require("aot.cost.recheck_report")
 local scores = require("aot.blind.scores")
 local W = require("aot.blind.workloads").get("ring-v2")
-local compiler = ".zig-cache/aot-compile"
+local compiler = ".zig-cache/aot-witnesses"
 
 local function hash(path)
     return F.cmd({ "sha256sum", "--", path }):sub(1, 64)

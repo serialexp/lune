@@ -1,0 +1,62 @@
+-- Whole-script gate: run the emitted file after removing its source, with
+-- no tools on PATH. No witness action or compiler-specific argument.
+return function(root)
+    local F = require("aot.blind.files")
+    local compiler = ".zig-cache/aot-compile"
+    local function invoke(cmd, reject)
+        cmd.env = { PATH = "" }
+        cmd.timeout = 10
+        cmd.check = false
+        cmd.max_bytes = 1048576
+        local r = proc.run(cmd)
+        assert(not r.signal and not r.timed_out and not r.truncated, cmd[1])
+        assert(r.ok == not reject, cmd[1] .. ": " .. string.decode(r.stderr))
+        return string.decode(reject and r.stderr or r.stdout)
+    end
+    local function program(name, source, args)
+        local exe = root .. "/" .. name
+        local path = exe .. ".lua"
+        F.write(path, source)
+        local expected = invoke({ "./zig-out/bin/mahina", path, table.unpack(args) })
+        assert(invoke({ compiler, path }) == "")
+        local hash = F.cmd({ "sha256sum", exe }):sub(1, 64)
+        assert(invoke({ compiler, path }, true):find("PathAlreadyExists", 1, true))
+        assert(F.cmd({ "sha256sum", exe }):sub(1, 64) == hash)
+        os.remove(path)
+        assert(invoke({ exe, table.unpack(args) }) == expected, name)
+        return hash
+    end
+    local direct = program("direct", [[print("first", "second")]], {})
+    assert(
+        direct
+            == program(
+                "a different name",
+                [[local a = "first"; local b = a; a = "second"; print(b, a)]],
+                {}
+            )
+    )
+    program("args", [[local x=arg[2]; print(arg[1], x, arg[3]); io.write("!", 7)]], { "", "東京" })
+    program(
+        "loops",
+        [[local x=1; for i=10,1,-1 do x=x+i*i end if x > 2 then print(x, true, nil, 7/2, #"東京") end]],
+        {}
+    )
+    program("escapes", [=[io.write("abc\0\n"); print([[text]], "\u{1F600}")]=], {})
+    program("dead", [[if false then print({}) end]], {})
+    program("empty", "", {})
+    local file = root .. "/unsupported.mah"
+    for _, source in ipairs({
+        "print('before')\nlocal t = {}",
+        "while true do end",
+        "local =",
+        "print(1)\0print(2)",
+    }) do
+        F.write(file, source)
+        local diagnostic = invoke({ compiler, file }, true)
+        assert(diagnostic:find(file .. ":", 1, true), diagnostic)
+        assert(not proc.run({ "test", "-e", root .. "/unsupported", check = false }).ok)
+    end
+    print(
+        "whole scripts: standalone execution, immutable copies, runtime arguments and refusal: OK"
+    )
+end

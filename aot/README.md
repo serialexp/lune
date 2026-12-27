@@ -1,6 +1,6 @@
 # Mahina — native compilation, working backwards
 
-Status: in-process Zig source compiler for private packed round trips and certified alternating folds
+Status: partial standalone compiler; the five historical kernel experiments are separate witnesses
 Owner: Bart
 Last updated: 2026-12-26
 
@@ -56,8 +56,17 @@ transfer to the independently developed JIT.
 
 ### Outstanding
 
-- [ ] **Defer integration.** No changes to the live JIT path, new syntax, profile
-  persistence, standalone ELF writer or replacement compiler CLI in this study.
+`just aot-compile path/to/script.lua` builds the tools and invokes
+`.zig-cache/aot-compile path/to/script.lua`. It writes `path/to/script`
+(exclusive, no overwrite). Linux x86-64 only. No interpreter, dynamic loader,
+external compiler, workload selection or source lookup in the emitted ELF.
+The standalone path lowers production bytecode, **not** the five witness
+analyzers. Unsupported reachable operations are compile errors, not fallback.
+
+The experimental driver is now `.zig-cache/aot-witnesses`. Its measurements
+are targets, **not standalone coverage**. `aot-recheck` compares this historical
+driver; passing it does not establish whole-program compilation or parity.
+No live JIT changes.
 
 ## Shared compiler recheck
 

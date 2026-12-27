@@ -23,7 +23,7 @@ local function hash(path)
 end
 
 assert(hash(spec.source) == spec.digest, "source changed")
-local binaries = { B = ".zig-cache/aot-compile" }
+local binaries = { B = ".zig-cache/aot-witnesses" }
 if baseline ~= "" then
     binaries.A = baseline
 elseif mode == "compare" then

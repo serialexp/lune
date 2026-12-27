@@ -1,7 +1,7 @@
 -- Run from the repository root with just aot-source-test.
 local json = require("tools.json")
 local protocol = require("aot.cost.source_protocol")
-local compiler = ".zig-cache/aot-compile"
+local compiler = ".zig-cache/aot-witnesses"
 
 local function run(cmd, reject)
     cmd.timeout = 10
@@ -170,6 +170,7 @@ local function grid(root)
 end
 
 local function exercise(root)
+    require("aot.whole.test")(root)
     require("aot.cost.test_recheck")(root, compiler, run, text)
     grid(root)
     require("aot.cost.test_rank_source")(root, compiler, run, text, digest, read, replace)
