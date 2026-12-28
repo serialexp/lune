@@ -4,6 +4,7 @@ const x = @import("../../src/x64.zig");
 const A = x.Assembler;
 const ir = @import("ir.zig");
 const t = @import("table_probe.zig");
+const order = @import("table_order.zig");
 const storage = @import("table_storage.zig");
 const extent = @import("table_extent.zig");
 const heap = @import("heap.zig");
@@ -16,17 +17,24 @@ pub const Code = struct {
     remove: L,
     insert: L,
     length: L,
-    pub fn init(a: *A) !Code {
-        return .{ .probe = try a.label(), .grow = try a.label(), .remove = try a.label(), .insert = try a.label(), .length = try a.label() };
+    walk: ?L,
+    order: ?order.Code,
+    pub fn init(a: *A, g: *const ir.Graph) !Code {
+        return .{ .walk = if (@import("order_flow.zig").enabled(g)) try a.label() else null, .order = if (g.ordered) try order.Code.init(a) else null, .probe = try a.label(), .grow = try a.label(), .remove = try a.label(), .insert = try a.label(), .length = try a.label() };
     }
     pub fn finish(c: Code, a: *A, h: heap.Heap) !void {
         try t.emit(a, c.probe);
         a.bind(c.grow);
-        try storage.grow(a, c.probe, h);
+        try storage.grow(a, c.probe, h, c.order);
         a.bind(c.remove);
         try storage.remove(a);
         a.bind(c.insert);
-        try extent.insert(a, c.probe);
+        try extent.insert(a, c.probe, c.order);
+        if (c.order) |o| try o.finish(a);
+        if (c.walk) |walk| {
+            a.bind(walk);
+            try order.walk(a, c.probe, c.order);
+        }
         a.bind(c.length);
         try extent.length(a, c.probe);
     }
@@ -53,8 +61,9 @@ pub const Code = struct {
         switch (ins) {
             .array => |arr| {
                 const slots = (t.inline_start - heap.header + t.initial * t.entry) / 16;
-                try ctx.heap.?.create(v, arr.dst, slots - 1, 0, try ctx.fault("out of memory at {s}:{d}", .{ ctx.path, ctx.line }));
+                try ctx.heap.?.create(v, arr.dst, slots - 1, if (arr.ordered) order.inline_bytes / 16 else 0, try ctx.fault("out of memory at {s}:{d}", .{ ctx.path, ctx.line }));
                 try storage.initialize(a);
+                if (arr.ordered) try order.initialize(a);
             },
             .len => |l| {
                 try v.load(.{ .reg = l.table }, .rdi, .r8);
@@ -169,6 +178,12 @@ pub const Code = struct {
                 try a.jcc(.b, erase);
                 a.bind(hash);
                 try a.subMemReg(.rdi, t.hashed, .rcx);
+                if (c.order) |o| {
+                    try order.skipPlain(a, erase);
+                    try a.push(.rax);
+                    try call(a, o.erase);
+                    try a.pop(.rax);
+                }
                 a.bind(erase);
                 try call(a, c.remove);
                 a.bind(done);

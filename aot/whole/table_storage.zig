@@ -4,6 +4,7 @@
 const x = @import("../../src/x64.zig");
 const A = x.Assembler;
 const t = @import("table_probe.zig");
+const order = @import("table_order.zig");
 const heap = @import("heap.zig");
 const call = @import("stream.zig").call;
 
@@ -60,7 +61,7 @@ pub fn remove(a: *A) !void {
 
 /// rdi header, return rax=0 on failure. No collection between publication
 /// and finishing the copy. No register-home clobbers even across syscalls.
-pub fn grow(a: *A, probe: x.Label, h: heap.Heap) !void {
+pub fn grow(a: *A, probe: x.Label, h: heap.Heap, ordered: ?order.Code) !void {
     const ready = try a.label();
     const attempt = try a.label();
     const mapped = try a.label();
@@ -78,6 +79,7 @@ pub fn grow(a: *A, probe: x.Label, h: heap.Heap) !void {
     try a.movRegMem(.rsi, .rdi, t.mask);
     try a.addRegImm32(.rsi, 1);
     try a.shlRegImm8(.rsi, 6);
+    if (ordered != null) try order.extendMapping(a);
     try a.xorRegReg(.rdi, .rdi);
     try a.movRegImm32(.rdx, 3);
     try a.movRegImm32(.r10, 0x22);
@@ -104,9 +106,14 @@ pub fn grow(a: *A, probe: x.Label, h: heap.Heap) !void {
     try a.push(.rcx);
     try a.push(.r8);
     try a.movMemReg(.rdi, t.data, .rax);
-    try a.addRegReg(.rax, .rsi);
-    try a.movMemReg(.rdi, heap.end, .rax);
     try a.movRegReg(.rcx, .rsi);
+    if (ordered != null) {
+        try a.movRegReg(.rcx, .r9);
+        try a.subRegReg(.rcx, .r8);
+        try a.addRegReg(.rcx, .rcx);
+    }
+    try a.addRegReg(.rax, .rcx);
+    try a.movMemReg(.rdi, heap.end, .rax);
     try a.shrRegImm8(.rcx, 5);
     try a.subRegImm32(.rcx, 1);
     try a.movMemReg(.rdi, t.mask, .rcx);
@@ -133,6 +140,12 @@ pub fn grow(a: *A, probe: x.Label, h: heap.Heap) !void {
     try a.addRegImm32(.r8, t.entry);
     try a.cmpRegReg(.r8, .r9);
     try a.jcc(.b, loop);
+    if (ordered) |o| {
+        const plain = try a.label();
+        try order.skipPlain(a, plain);
+        try call(a, o.grow);
+        a.bind(plain);
+    }
     try a.pop(.rdi);
     try a.pop(.rsi);
     try a.cmpRegImm32(.rsi, 0);

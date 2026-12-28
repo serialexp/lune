@@ -7,7 +7,7 @@ const call = @import("stream.zig").call;
 const end = @import("heap.zig").end;
 
 /// Called after a new entry was installed. rdi table, rsi key, rdx kind.
-pub fn insert(a: *A, probe: x.Label) !void {
+pub fn insert(a: *A, probe: x.Label, order: ?@import("table_order.zig").Code) !void {
     const hash = try a.label();
     const append = try a.label();
     const migrate = try a.label();
@@ -27,7 +27,10 @@ pub fn insert(a: *A, probe: x.Label) !void {
     a.bind(hash);
     try a.movRegImm32(.rcx, 1);
     try a.addMemReg(.rdi, t.hashed, .rcx);
-    try a.ret();
+    if (order) |o| {
+        try @import("table_order.zig").skipPlain(a, done);
+        try a.jmp(o.append);
+    } else try a.ret();
     a.bind(append);
     try a.addRegImm32(.rsi, 1);
     try a.movMemReg(.rdi, t.size, .rsi);

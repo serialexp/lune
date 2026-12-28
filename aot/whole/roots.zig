@@ -154,7 +154,30 @@ pub fn trimReloads(g: *ir.Graph, block: ir.Block, after: usize) void {
     }
 }
 const Edge = struct { from: Id, next: ?Id };
-const Flow = struct {
+pub const Flow = struct {
+    pub fn init(g: *const ir.Graph) !Flow {
+        const a = g.arena;
+        const n = g.blocks.items.len;
+        var flow = Flow{ .heads = try a.alloc(?Id, n), .links = try a.alloc(Edge, n * 2), .work = try a.alloc(Id, n), .pending = try a.alloc(bool, n) };
+        @memset(flow.heads, null);
+        @memset(flow.pending, false);
+        for (g.blocks.items, 0..) |b, i| {
+            const id: Id = @intCast(i);
+            switch (b.term) {
+                .jump => |to| flow.link(id, to),
+                .branch => |v| {
+                    flow.link(id, v.yes);
+                    flow.link(id, v.no);
+                },
+                .counted => |v| {
+                    flow.link(id, v.body);
+                    flow.link(id, v.done);
+                },
+                .exit, .unreachable_block => {},
+            }
+        }
+        return flow;
+    }
     heads: []?Id,
     links: []Edge,
     count: Id = 0,
@@ -166,7 +189,7 @@ const Flow = struct {
         f.heads[to] = f.count;
         f.count += 1;
     }
-    fn enqueue(f: *Flow, id: Id) void {
+    pub fn enqueue(f: *Flow, id: Id) void {
         if (f.pending[id]) return;
         f.pending[id] = true;
         f.work[f.n] = id;
@@ -205,24 +228,7 @@ fn solve(g: *const ir.Graph, points: []const usize, active: ?[]const bool) ![]co
     @memset(index, null);
     for (points, 0..) |op, i| index[op] = i;
     const rows = try a.alloc(u64, n);
-    var flow = Flow{ .heads = try a.alloc(?Id, n), .links = try a.alloc(Edge, n * 2), .work = try a.alloc(Id, n), .pending = try a.alloc(bool, n) };
-    @memset(flow.heads, null);
-    @memset(flow.pending, false);
-    for (g.blocks.items, 0..) |b, i| {
-        const id: Id = @intCast(i);
-        switch (b.term) {
-            .jump => |to| flow.link(id, to),
-            .branch => |v| {
-                flow.link(id, v.yes);
-                flow.link(id, v.no);
-            },
-            .counted => |v| {
-                flow.link(id, v.body);
-                flow.link(id, v.done);
-            },
-            .exit, .unreachable_block => {},
-        }
-    }
+    var flow = try Flow.init(g);
     for (0..width) |word| {
         if (active) |stripes| if (!stripes[word]) continue;
         @memset(rows, 0);

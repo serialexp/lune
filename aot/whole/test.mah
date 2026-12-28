@@ -473,7 +473,7 @@ print(g())]=], "" },
     end
     for name in pairs(_G) do
         F.write(file, name .. "=nil")
-        if name == "ipairs" then
+        if name == "ipairs" or name == "pairs" or name == "next" then
             invoke({ compiler, file })
             os.remove(root .. "/unsupported")
         else

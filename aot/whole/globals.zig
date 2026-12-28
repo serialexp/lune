@@ -10,7 +10,7 @@ pub const reserved = [_][]const u8{
     "print", "warn", "math", "table", "next", "pairs", "ipairs", "type", "tostring", "tonumber", "select", "rawequal", "rawget", "rawset", "rawlen", "setmetatable", "getmetatable", "os", "string", "pcall", "xpcall", "error", "assert", "debug", "load", "loadfile", "dofile", "require", "package", "io", "coroutine", "json", "arg", "_VERSION", "_G", "proc", "aio",
 };
 pub fn library(name: []const u8) ?ir.Library {
-    if (std.mem.eql(u8, name, "ipairs")) return .ipairs;
+    inline for ([_]ir.Library{ .ipairs, .next, .pairs }) |f| if (std.mem.eql(u8, name, f.name())) return f;
     return null;
 }
 const Binding = struct { id: ir.Id, writes: usize = 0, direct: ?ir.Type = null, scalar: bool = false };

@@ -16,6 +16,7 @@ const stride = 64;
 fn mask(used: u64) u64 {
     var bits = used;
     if (used & (@as(u64, 1) << @backingInt(F.ipairs)) != 0) bits |= @as(u64, 1) << @backingInt(F.inext);
+    if (used & (@as(u64, 1) << @backingInt(F.pairs)) != 0) bits |= @as(u64, 1) << @backingInt(F.next);
     return bits;
 }
 pub fn space(used: u64) i32 {
@@ -85,7 +86,7 @@ pub const Code = struct {
             a.bind(entry orelse continue);
             const f: F = @fromBackingInt(@intCast(i));
             switch (f) {
-                .ipairs, .inext => try iterator(ctx, f),
+                .ipairs, .inext, .next, .pairs => try iterator(ctx, f),
             }
         }
     }
@@ -133,13 +134,13 @@ fn iterator(ctx: anytype, f: F) !void {
     a.bind(missing);
     try bad(ctx, f, "no value");
     a.bind(valid);
-    if (f == .ipairs) {
-        try ctx.library.address(a, .inext, .rax);
+    if (f == .ipairs or f == .pairs) {
+        try ctx.library.address(a, if (f == .ipairs) .inext else .next, .rax);
         try a.movRegImm32(.rdx, 7);
         try a.movMemReg(.rsp, 24, .rdi);
         try a.movMemImm32(.rsp, 32, 6);
         try a.movMemImm32(.rsp, 8, 0);
-        try a.movMemImm32(.rsp, 16, 1);
+        try a.movMemImm32(.rsp, 16, @intFromBool(f == .ipairs));
         return result(a, 3);
     }
     const step = try a.label();
@@ -150,9 +151,7 @@ fn iterator(ctx: anytype, f: F) !void {
     try a.movRegMem(.rdx, .rsi, -24);
     try a.movRegMem(.rsi, .rsi, -32);
     a.bind(step);
-    try @import("iteration.zig").advance(ctx);
-    try a.cmpQwordMemImm32(.rax, 24, 0);
-    try a.jcc(.e, empty);
+    try @import("iteration.zig").advance(ctx, f, empty);
     try a.movRegMem(.rcx, .rax, 16);
     try a.movMemReg(.rsp, 24, .rcx);
     try a.movRegMem(.rcx, .rax, 24);

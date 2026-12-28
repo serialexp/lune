@@ -79,10 +79,10 @@ pub fn invoke(builder: *lift.Builder, callee: Type, params: []const Type, slots:
     if (want == ir.open) return;
     const state = if (params.len == 0) Type{ .kind = .mixed } else params[0];
     @memset(slots[0..want], .{ .kind = .mixed });
-    if (library == .ipairs) {
-        if (want > 0) slots[0] = ir.Library.inext.value();
+    if (library == .ipairs or library == .pairs) {
+        if (want > 0) slots[0] = if (library == .ipairs) ir.Library.inext.value() else ir.Library.next.value();
         if (want > 1) slots[1] = state;
-        if (want > 2) slots[2] = .{ .kind = .int, .literal = 0 };
+        if (want > 2) slots[2] = if (library == .ipairs) .{ .kind = .int, .literal = 0 } else .{ .kind = .nil };
         if (want > 3) @memset(slots[3..want], .{ .kind = .nil });
     }
 }

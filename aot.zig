@@ -8,6 +8,7 @@ test {
     _ = @import("aot/whole/source_file.zig");
     _ = @import("aot/whole/power.zig");
     _ = @import("aot/whole/roots.zig");
+    _ = @import("aot/whole/order_flow.zig");
     _ = @import("aot/packed_native.zig");
     _ = @import("aot/packed_lower.zig");
     _ = @import("aot/selection.zig");

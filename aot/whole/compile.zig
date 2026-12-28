@@ -69,6 +69,7 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
             try @import("extent.zig").plan(body.graph);
             try @import("facts.zig").analyze(body.graph);
         };
+        try @import("order_flow.zig").plan(&builder.graph);
         failure.operation = "native emission";
         return @import("emit.zig").emit(gpa, &builder.graph, path);
     };

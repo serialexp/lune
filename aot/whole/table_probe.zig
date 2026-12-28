@@ -67,6 +67,13 @@ pub fn home(a: *A) !void {
     a.bind(mixed);
     try a.movRegMem(.rax, .rsi, heap.identity);
     a.bind(plain);
+    try mix(a);
+    try a.andRegMem(.rax, .rdi, mask);
+    try a.shlRegImm8(.rax, 5);
+    try a.addRegMem(.rax, .rdi, data);
+}
+
+pub fn mix(a: *A) !void {
     // SplitMix finalizer on payload and key category. Sequential indices
     // and high-bit-only differences both perturb the low index bits.
     try a.movRegImm64(.r10, -7046029254386353131);
@@ -81,7 +88,4 @@ pub fn home(a: *A) !void {
             try a.imulRegReg(.rax, .r10);
         }
     }
-    try a.andRegMem(.rax, .rdi, mask);
-    try a.shlRegImm8(.rax, 5);
-    try a.addRegMem(.rax, .rdi, data);
 }

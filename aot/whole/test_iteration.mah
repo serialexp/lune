@@ -1,0 +1,44 @@
+-- Compare actual keys and continuation controls, not just a commutative sum.
+return function(check)
+    check("pairs-order", [=[local t={b=2,a=1,c=3,[false]=7,[true]=8,[0]=0,[2]=222,[1]=111}
+    t.a=9 t.b=nil t.b=10 t[arg[1]]=12
+    for k,v,x in pairs(t) do print(k,v,x) end
+    for k,v in next,t,nil do print(k,v) end
+    print(next(t,-0.0)) print(next(t,1.0)) print(next(t,'missing')) print(next({}))
+    local f,s,c=pairs(t) print(f==next,s==t,c==nil,f(s,c))]=], "東京")
+    check("pairs-mutate", [=[local t={a=1,b=2,c=3,d=4}
+    for k,v in pairs(t) do print(k,v) if k=='a' then t.b=nil t.e=5 end t[k]=nil end
+    print(next(t)) t.a=1 t.b=2 t.c=3 t.a=nil t.b=nil print(next(t,'a')) print(next(t,'b'))
+    t.c=88 print(next(t,'a')) t[1]=9 print(next(t,'b')) t.d=4 print(next(t,'a')) print(next(t,'b'))]=], "")
+    check("pairs-grow", [=[local t={a=10,b=11,c=12} t.a=nil
+    for i=1,200 do t[i]=i end print(next(t,'a'))
+    for i=1,3000 do t[-i]=i end
+    local n=0 for k,v in pairs(t) do n=n+1 if n<5 or n>3199 then print(n,k,v) end end print(n)
+    for i=1,12000 do local k=-i%111-1111 t[k]=nil t[k]=i end
+    for i=1,3000 do t[-i]=nil end print(next(t,'b'))]=], "")
+    check(
+        "pairs-objects",
+        [=[local x={} local y={} local f=function() end local t={[x]=1,[y]=2,[f]=3,[ipairs]=4}
+    t[x]=nil for i=1,256 do t[i]={i} end print(next(t,x)) t[false]=5 print(next(t,x))
+    for k,v in pairs(t) do if v==2 or v==3 or v==4 or v==5 then print(k,v) end end]=],
+        ""
+    )
+    check("pairs-alias", [=[local function apply(f,t) return f(t) end local funcs={pairs,next}
+    local t={a=1,b=2} local outer={t} for k,v in apply(funcs[1],outer[1]) do
+    for j,w in pairs(t) do print(k,v,j,w) end end
+    next=nil print(funcs[2](t)) print(pairs(t))]=], "")
+    check(
+        "pairs-churn",
+        [==[local t={} local keys={0,1,2,3,4,5,6,7,8,9,10,11,12,13,22,31,32,33,1234,-1,-2,5.5,6.0,-0.0,'',arg[1],false,true,{},next}
+    local state=712
+    for i=1,10000 do
+        state=(state*48271)%2147483647 local k=keys[state%30+1]
+        if state%7<3 then t[k]=nil else t[k]=i end
+        if i%97==0 then for j,v in pairs(t) do print(j,v) end end
+        if i%13==0 then print(next(t,k)) end
+    end]==],
+        "key"
+    )
+    check("pairs-failure", [[local t={pairs} t[1](nil)]], "")
+    check("next-failure", [[local function f(x) return next(x) end f(false)]], "")
+end

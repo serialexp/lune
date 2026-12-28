@@ -734,7 +734,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     defer c.pool.deinit(gpa);
     c.argv = try @import("startup.zig").arguments(&a, g);
     if (g.general and heap_space == 0) return error.UnsupportedOperation;
-    if (g.general) c.tables = try @import("tables.zig").Code.init(&a);
+    if (g.general) c.tables = try @import("tables.zig").Code.init(&a, g);
     if (heap_space != 0) c.heap = try Heap.init(&a, g, -size - heap_space);
     try c.library.start(&a, g, -size + @import("stream.zig").space);
     c.entries = try g.arena.alloc(Label, g.bodies.len);

@@ -56,6 +56,14 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   location and traceback. `ipairs` and its iterator support both paths.
   A known iterator over a table probes the current index directly and stops
   at the first nil, with no cursor, snapshot or ordering metadata.
+  `pairs` returns the original `next` descriptor even if its global was
+  rebound. Known loops step directly; aliases use the same live traversal.
+  `order_flow.zig` propagates demand back to allocation sites, conservatively
+  including escapes, cross-stripe copies and bodies exceeding its work limit.
+  Ordered tables alone reserve an untraced trailer of 32-byte records in
+  their bucket mapping. Live keys and values stay in traced buckets; deleted
+  controls retain scalar identities, not managed references. Generated code
+  maintains order through growth, deletion, migration and reinsertion.
 - **Managed values.** Fixed list constructors up to 251 items use emitted
   size-class allocation, tagged root maps and iterative mark/sweep. The
   compiler's `--stress-gc` collects before each managed allocation;

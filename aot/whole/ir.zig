@@ -8,6 +8,12 @@ pub const Kind = enum { nil, boolean, mixed, int, float, numeric, optional, stri
 pub const Library = enum {
     ipairs,
     inext,
+    next,
+    pairs,
+
+    pub fn observesOrder(f: Library) bool {
+        return f == .next or f == .pairs;
+    }
 
     pub fn name(f: Library) []const u8 {
         return if (f == .inext) "@ipairs_iter" else @tagName(f);
@@ -98,7 +104,7 @@ pub const Inst = union(enum) {
     argument: u16,
     read_arg: struct { dst: Id, index: u16 },
     print: struct { src: Id, kind: Kind },
-    array: struct { dst: Id, size: u32, header: Id, fields: u32 = 0, managed: bool = false, dynamic: bool = false, flags: bool = true, bytes: bool = true },
+    array: struct { ordered: bool = false, dst: Id, size: u32, header: Id, fields: u32 = 0, managed: bool = false, dynamic: bool = false, flags: bool = true, bytes: bool = true },
     get_field: struct { dst: Id, table: Id, owner: Id, field: Id },
     set_field: struct { src: Id, table: Id, owner: Id, field: Id },
     nop,
@@ -130,6 +136,7 @@ pub const Graph = struct {
     general: bool = false,
     functions: bool = false,
     libraries: u64 = 0,
+    ordered: bool = false,
     initial: [@typeInfo(Library).@"enum".field_names.len]?Id = @splat(null),
     bodies: []Body = &.{},
     globals: Id = 0,

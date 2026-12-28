@@ -26,11 +26,9 @@ pub fn direct(ctx: anytype, c: ir.Invoke) !void {
     const v = ctx.v;
     try v.read(c.args.first, .rdi);
     try v.load(.{ .reg = c.args.first + 1 }, .rsi, .rdx);
-    try advance(ctx);
     const empty = try a.label();
     const done = try a.label();
-    try a.cmpQwordMemImm32(.rax, 24, 0);
-    try a.jcc(.e, empty);
+    try advance(ctx, c.library.?, empty);
     try v.save(c.dst, .rsi, .rdx);
     if (c.want > 1) {
         try a.movRegMem(.rcx, .rax, 16);
@@ -48,8 +46,13 @@ pub fn direct(ctx: anytype, c: ir.Invoke) !void {
     }
 }
 
-pub fn advance(ctx: anytype) !void {
+pub fn advance(ctx: anytype, f: ir.Library, empty: @import("../../src/x64.zig").Label) !void {
     const a = ctx.a;
+    if (f == .next) {
+        try @import("stream.zig").call(a, ctx.tables.?.walk.?);
+        try a.cmpRegImm32(.rax, 0);
+        return a.jcc(.e, empty);
+    }
     const step_label = try a.label();
     try a.cmpRegImm32(.rdx, 1);
     try a.jcc(.e, step_label);
@@ -58,4 +61,6 @@ pub fn advance(ctx: anytype) !void {
     a.bind(step_label);
     try a.addRegImm32(.rsi, 1);
     try @import("stream.zig").call(a, ctx.tables.?.probe);
+    try a.cmpQwordMemImm32(.rax, 24, 0);
+    try a.jcc(.e, empty);
 }

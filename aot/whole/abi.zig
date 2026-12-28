@@ -182,7 +182,7 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     const g = ctx.graph;
     try ctx.mark(.body);
     if (c.library) |f| {
-        if (c.table_step and f == .inext) return @import("iteration.zig").direct(ctx, c);
+        if (c.table_step and (f == .inext or f == .next)) return @import("iteration.zig").direct(ctx, c);
         try regs.materialize(ctx.v, c.args);
         try span(a, g, c.args);
         try @import("stream.zig").call(a, ctx.library.entries[@backingInt(f)].?);
