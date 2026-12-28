@@ -22,7 +22,11 @@ land; move whole phases to Done once everything inside them is checked.
 - [x] **P0 — sized `new_table`** (§4.1): `c` = hash entries, the hash part
   allocated at its final size (`HashPart.reserve`, `opNewTableSized`).
   `{x=,y=,z=,w=}` 1823 → 1565 instructions. Narrower than planned: no `b`
-  (see "As built").
+  (see "As built"). The recorder carries `c` as `tnew.aux` so both trace
+  executors allocate the same capacity as tier 0, including for duplicate
+  fields or runtime nils. Literal nil writes never need a new slot and are
+  excluded from the hint, not from the actual store sequence. Zero keeps
+  the unsized allocation path.
 - [x] **P1 — `set_list`** (§4.2–4.5): a run of positional values stored by one
   instruction, from consecutive registers, into an array part allocated
   once in the lane the sequential stores would have ended on

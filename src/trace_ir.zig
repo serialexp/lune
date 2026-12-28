@@ -779,8 +779,9 @@ pub const IrOp = enum(u8) {
     /// ordered effect root: never CSE'd, DCE'd, hoisted or sunk, and only
     /// legal in an `inline_effects` trace (its OOM outcome needs the
     /// per-bytecode snapshot + `.raise` contract — entry replay
-    /// would re-consume an object ID). Executes `Heap.newTable` EXACTLY once
-    /// via the `table_runtime.tnew` shim (D5); on OOM the executor restores
+    /// would re-consume an object ID). `aux` holds the bytecode constructor’s
+    /// u16 hash reservation. Calls `tnewSized` for a nonzero reservation or
+    /// `tnew` otherwise, exactly once (D5); on OOM the executor restores
     /// the op's snapshot and exits `.raise` — never an ordinary
     /// deopt, never a retry. Wire ordinal 88.
     tnew,

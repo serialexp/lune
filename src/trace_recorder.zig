@@ -2460,7 +2460,7 @@ pub const RecordingSession = struct {
             .new_table => {
                 if (self.kind == .glue) return self.abort(.nyi_opcode);
                 if (!self.precise) return self.abort(.needs_precise);
-                self.setReg(instr.a, try self.emitAlloc(.{ .op = .tnew, .ty = .heap }));
+                self.setReg(instr.a, try self.emitAlloc(.{ .op = .tnew, .ty = .heap, .aux = instr.c }));
             },
 
             // Doc 82 §5: a template's per-hole conversion and its one join.

@@ -14138,3 +14138,39 @@ test "sibling_handoff 0-progress cap-yield: default-flags repro terminates and m
     });
     try testing.expectEqualStrings(w0.buffered(), wn.buffered());
 }
+
+test "tnew: recorded reservation survives optimization, duplicate keys and nil values" {
+    const Check = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            const Table = @import("table.zig").Table;
+            const records = Table.fromHeader(vm.globals.get(try vm.heap.internValue("records")).asHeap());
+            for (1..401) |i| {
+                const t = Table.fromHeader(records.getInt(@intCast(i)).asHeap());
+                // Five potential stores, but only three unique keys. Growing
+                // from scratch would leave four slots instead of eight.
+                try testing.expectEqual(@as(u32, 8), t.hash.capacity());
+                try testing.expectEqual(@as(u32, 3), t.hash.count());
+            }
+            if (mode == .off) return;
+            for (vm.trace.registry.cache.items) |ct| {
+                for (ct.code.instrs) |ins| {
+                    if (ins.op != .tnew or ins.aux == 0) continue;
+                    try testing.expect(ct.code.inline_effects);
+                    try testing.expectEqual(@as(i64, 5), ins.aux);
+                    return;
+                }
+            }
+            return error.MissingSizedAllocation;
+        }
+    };
+    try util.expectProgramTuned(
+        \\records = {}
+        \\local s = 0
+        \\for i = 1, 400 do
+        \\  local t = {x=i, y=i, z=i, x=i+2, y=i+1, q=nil, ["a"]=nil}
+        \\  records[i] = t
+        \\  s = s + t.y
+        \\end
+        \\print(s)
+    , "80600\n", .{ .inspect = Check.inspect });
+}

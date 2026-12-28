@@ -73,6 +73,13 @@ pub noinline fn tnew(heap: *Heap, out: **table.Table) callconv(.c) Status {
     return .ok;
 }
 
+/// Same publication and failure contract, with the interpreter's reservation.
+pub noinline fn tnewSized(heap: *Heap, out: **table.Table, nhash: u32) callconv(.c) Status {
+    const t = heap.newTableSized(nhash) catch return .out_of_memory;
+    out.* = t;
+    return .ok;
+}
+
 /// Positional constructor store (`set_list`) on a non-grid, writable,
 /// metatable-free table. Values `0..n-1` are staged in `heap.fmt_args`. Runs
 /// the exact same `Table.storeRun` + tail `Table.set` sequence as tier-0
@@ -573,4 +580,18 @@ test "tsetRun: chooses exact lane, cap, and frozen at runtime for mixed, narrow,
     try testing.expectEqual(Status.ok, tsetRun(&heap, &hole.header, 1, 2));
     try testing.expect(hole.getInt(1).isNil());
     try testing.expectEqual(@as(i64, 7), hole.getInt(2).asInt());
+}
+
+test "tnew: a sized constructor avoids reallocation through the final field" {
+    const testing = std.testing;
+    const mem = @import("mem.zig");
+    var tracker = mem.TrackingAllocator.init(testing.allocator);
+    var heap = Heap.init(tracker.allocator());
+    defer heap.deinit();
+    var t: *table.Table = undefined;
+    try testing.expectEqual(Status.ok, tnewSized(&heap, &t, 50));
+    const allocated = tracker.stats.alloc_count;
+    for (0..50) |i| try t.hash.put(heap.gpa, Value.int(-1 - @as(i64, @intCast(i))), Value.int(1));
+    try testing.expectEqual(allocated, tracker.stats.alloc_count);
+    try testing.expectEqual(@as(u32, 50), t.hash.count());
 }

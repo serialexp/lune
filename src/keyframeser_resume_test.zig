@@ -1777,3 +1777,18 @@ test "doc 73 §7: every cut through waiting tasks and the drain resumes after re
         gpa.free(try expectResumeWith(gpa, source, .{ .after_safepoints = cut }, ref, &installTaskGlobals));
     }
 }
+
+test "tnew: replay a partially filled sized record across every cut" {
+    const gpa = testing.allocator;
+    const source =
+        \\local function value(x) return x * 2 end
+        \\local t = {x=1, y=2, z=value(3), w=4, y=5, missing=nil, last=value(7)}
+        \\print(t.x,t.y,t.z,t.w,t.missing,t.last)
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    var cut: u64 = 1;
+    while (cut < ref.total_safepoints) : (cut += 1) {
+        gpa.free(try expectResume(gpa, source, .{ .after_safepoints = cut }, ref));
+    }
+}
