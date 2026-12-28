@@ -57,3 +57,23 @@ CPU 3, five process medians, 13 batches of 64 per region. Shortest: ordinary
 mixed 892.28, subnormal 4920.16. Private results in
 `~/Projects/{shortest,significant}-v1-trial-runs/own/results.json`; 16 and
 272 separate regions. Both are references to improve, not optimality claims.
+## Sealed comparison protocol
+
+Each `regions.csv` contains the median of five process medians in ns/call.
+Each `paired.csv` is a **ratio**: median of synthesis / column candidate in
+16 alternating process pairs on CPU 3, same seed, reused objects. Lower
+than one favors synthesis. Each private `~/Projects/<id>-trial-runs` has
+`paired-<name>.json` including disassemblies, raw samples and sibling ticks.
+The original operator references are `own`, never synthesis inputs.
+
+- [Parsing](../blind/number-v1/paired.csv): synthesis 0.824 short, 0.118
+  mixed vs own; signed edges 1.002 vs Codex R1.
+- [UTF-8](../blind/utf8-v1/paired.csv): synthesis 0.929 short ASCII and
+  0.323 mixed vs own. Compared to Claude R2, short ASCII 0.847 but mixed
+  1.070. The first independent process ranking reversed on ASCII.
+- [Integer](../blind/decimal-v1/paired.csv): synthesis 0.480 full and
+  0.860 short vs own, but 1.279 for unpadded zero. Against Claude R2,
+  short width eight loses at 1.214, unpadded short wins at 0.697.
+- [Shortest](../blind/shortest-v1/paired.csv) and
+  [significant](../blind/significant-v1/paired.csv) keep every exponent
+  region and the latter all 17 precision crossings. No pooled score.
