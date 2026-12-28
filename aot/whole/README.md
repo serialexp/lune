@@ -98,7 +98,11 @@ stdout digest and stderr. Program output is streamed through a digest so
 large output does not change the check or require an unbounded capture.
 
 Use `.zig-cache/aot-compile --report-passes [--disable=NAME] script.lua`.
-The normal one-argument command is silent. For each changed pass the check
+The normal one-argument command is silent. Add `--code-map` to report
+contiguous `range START END PART` intervals relative to the ELF entry (not
+file offset zero) for native CFG images. The end is exclusive. For PIE cycle
+samples subtract the mapped base and entry offset from the recorded PC.
+`--report-passes` counts image bytes from entry, excluding the ELF headers. For each changed pass the check
 recompiles with that pass disabled and checks the result against tier zero.
 A different binary is counted once, a refusal marked `required`, and a
 byte-identical result is not counted. Deltas are disabled minus enabled,

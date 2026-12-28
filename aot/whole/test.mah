@@ -349,6 +349,16 @@ print(integrate(tonumber(arg[1]) or 19))]]
     local report = invoke({ compiler, "--report-passes", audit })
     assert(report:find("pass narrow 1", 1, true) and report:find("pass reduce 1", 1, true), report)
     local enabled = invoke({ root .. "/switch", "137" })
+    local image = F.cmd({ "sha256sum", root .. "/switch" })
+    os.remove(root .. "/switch")
+    local mapped = invoke({ compiler, "--code-map", audit })
+    local offset = 0
+    for first, last in mapped:gmatch("range (%d+) (%d+) %w+") do
+        assert(tonumber(first) == offset and tonumber(last) > offset)
+        offset = tonumber(last)
+    end
+    assert(offset == tonumber(report:match("bytes (%d+)")))
+    assert(F.cmd({ "sha256sum", root .. "/switch" }) == image)
     os.remove(root .. "/switch")
     for pass in report:gmatch("pass ([%w_]+) [01]") do
         local off = invoke({ compiler, "--report-passes", "--disable=" .. pass, audit })

@@ -6,7 +6,8 @@ const ir = @import("ir.zig");
 const V = @import("machine.zig").ValueCode;
 const Label = x.Label;
 const Asm = x.Assembler;
-const Literal = struct { label: Label, bytes: []const u8 };
+const Part = @import("code_map.zig").Part;
+const Literal = struct { label: Label, bytes: []const u8, part: Part = .data };
 const Heap = @import("heap.zig").Heap;
 const abi = @import("abi.zig");
 const Code = struct {
@@ -42,6 +43,9 @@ const Code = struct {
     has_decimal: bool = false,
     pool: std.ArrayList(Literal) = .empty,
     interned: std.StringHashMapUnmanaged(Label) = .empty,
+    pub fn mark(self: *Code, part: Part) !void {
+        try self.graph.options.map.end(part, self.a.code.items.len);
+    }
     pub fn location(self: *Code) ![]const u8 {
         if (self.graph.body == 0) return std.fmt.allocPrint(self.arena, "    {s}:{d}: in main chunk\n", .{ self.path, self.line });
         return std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '{s}'\n", .{ self.path, self.line, self.graph.bodies[self.graph.body].name });
@@ -694,6 +698,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     for (c.entries) |*entry| entry.* = try a.label();
     for (c.direct) |*entry| entry.* = try a.label();
     if (c.direct.len != 0) a.bind(c.direct[0]);
+    try c.mark(.startup);
     for (0..@max(1, g.bodies.len)) |k| {
         const body = if (g.bodies.len == 0) g else g.bodies[k].graph;
         if (g.bodies.len != 0) a.bind(c.entries[k]);
@@ -703,6 +708,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
             c.v = .{ .a = &a, .homes = local.physical, .xmm = local.xmm };
             c.fp = &.{};
             c.labels = try g.arena.alloc(Label, body.blocks.items.len);
+            try c.mark(.body);
             try abi.enter(&c, g.bodies[k]);
         }
         for (c.labels) |*l| l.* = try a.label();
@@ -734,11 +740,12 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
             try c.term(block.term, i + 1);
         }
     }
+    try c.mark(.body);
     for (c.faults.items) |fault| {
         a.bind(fault.label);
         try c.call(c.stream.flush);
         const msg = try a.label();
-        try c.pool.append(gpa, .{ .label = msg, .bytes = fault.bytes });
+        try c.pool.append(gpa, .{ .label = msg, .bytes = fault.bytes, .part = .messages });
         try a.code.appendSlice(gpa, &.{ 0x48, 0x8d, 0x35 });
         try a.recordFixup(msg);
         try a.movRegImm32(.rdx, @intCast(fault.bytes.len));
@@ -746,15 +753,18 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         try c.call(c.stream.raw);
         try a.jmp(c.fail);
     }
+    try c.mark(.faults);
     a.bind(c.fail);
     if (g.bodies.len != 0) try abi.unwind(&c);
     try exit(&a, 1);
     try c.stream.emit(&a);
     if (c.tables) |t| try t.finish(&a, c.heap.?);
-    if (c.heap) |h| try h.emit(&a);
+    if (c.heap) |h| try h.emit(&a, &g.options.map);
+    try c.mark(.shared);
     for (c.pool.items) |t| {
         a.bind(t.label);
         try a.code.appendSlice(gpa, t.bytes);
+        try c.mark(t.part);
     }
     if (c.has_parse) {
         try @import("elf.zig").alignLeaf(&a);
@@ -777,5 +787,6 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         try a.code.appendSlice(gpa, @embedFile("significant-leaf"));
     }
     try a.resolve();
+    try c.mark(.leaves);
     return a.code.toOwnedSlice(gpa);
 }

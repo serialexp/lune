@@ -276,7 +276,7 @@ pub const Heap = struct {
         try a.jcc(.ne, loop);
         a.bind(done);
     }
-    pub fn emit(h: Heap, a: *A) !void {
+    pub fn emit(h: Heap, a: *A, ranges: *@import("code_map.zig").Map) !void {
         a.bind(h.collect);
         try a.movMemImm32(.r15, h.base + live, 0);
         if (h.globals != 0) {
@@ -348,9 +348,11 @@ pub const Heap = struct {
         try a.cmovccRegReg(.b, .rax, .rcx);
         try a.movMemReg(.r15, h.base + budget, .rax);
         try a.ret();
+        try ranges.end(.shared, a.code.items.len);
         for (h.sites) |s| {
             a.bind(s.label);
             try a.code.appendSlice(a.gpa, std.mem.sliceAsBytes(s.row));
         }
+        try ranges.end(.maps, a.code.items.len);
     }
 };

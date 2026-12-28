@@ -136,6 +136,7 @@ pub fn enter(ctx: anytype, b: ir.Body) !void {
         try ctx.v.write(id, .r8);
         try ctx.v.tag(id, 7);
     }
+    try ctx.mark(.prologue);
     const bound = try a.label();
     if (b.params <= 2 and !b.variadic) {
         try a.cmpRegImm32(.rcx, -1);
@@ -160,6 +161,7 @@ pub fn enter(ctx: anytype, b: ir.Body) !void {
         try a.xorRegReg(.rax, .rax);
         try a.code.appendSlice(a.gpa, &.{ 0xf3, 0x48, 0xab });
     }
+    try ctx.mark(.normalize);
     a.bind(bound);
 }
 fn publish(a: *A, g: *const ir.Graph) !void {
@@ -171,6 +173,7 @@ fn publish(a: *A, g: *const ir.Graph) !void {
 fn invoke(ctx: anytype, c: ir.Invoke) !void {
     const a = ctx.a;
     const g = ctx.graph;
+    try ctx.mark(.body);
     const caller = g.bodies[g.body];
     if (c.target == null) {
         const valid = try a.label();
@@ -184,16 +187,20 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
         try a.jmp(try ctx.fault("attempt to call a number value{s} at {s}:{d}", .{ c.info, ctx.path, ctx.line }));
         a.bind(valid);
     }
+    try ctx.mark(.dispatch);
     if (c.collects) try ctx.heap.?.storeMap(ctx.v);
+    try ctx.mark(.roots);
     const line = try ctx.location();
     const label = try a.label();
-    try ctx.pool.append(a.gpa, .{ .label = label, .bytes = line });
+    try ctx.pool.append(a.gpa, .{ .label = label, .bytes = line, .part = .traces });
     try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x05 });
     try a.recordFixup(label);
     try a.movMemReg(.rbp, site, .rax);
     try a.movMemImm32(.rbp, site_len, @intCast(line.len));
+    try ctx.mark(.location);
     try span(a, g, c.args);
     try ctx.v.read(c.dst, .r8);
+    try ctx.mark(.args);
     try a.movRegMem(.r10, .rbp, depth);
     try a.addRegImm32(.r10, 1);
     try a.movRegImm32(.r9, caller.registers);
@@ -220,6 +227,7 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
         try a.shlRegImm8(.rax, 4);
         try a.subRegReg(.rdi, .rax);
     }
+    try ctx.mark(.checks);
     try a.subRegImm32(.rdi, header);
     if (c.target) |id| {
         const b = g.bodies[id];
@@ -229,6 +237,7 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
             try @import("stream.zig").call(a, ctx.direct[id]);
         } else try @import("stream.zig").call(a, ctx.entries[id]);
     } else try a.callMem(.r8, 0);
+    try ctx.mark(.call);
     if (c.want == ir.open) {
         try publish(a, g);
     } else {
@@ -272,12 +281,17 @@ pub fn emit(ctx: anytype, ins: ir.Inst) !void {
     const v = ctx.v;
     const g = ctx.graph;
     switch (ins) {
-        .invoke => |c| try invoke(ctx, c),
+        .invoke => |c| {
+            try invoke(ctx, c);
+            try ctx.mark(.results);
+        },
         .give => |r| {
+            try ctx.mark(.body);
             try span(a, g, r);
             if (r.count == 1) try v.load(.{ .reg = r.first }, .rax, .rdx);
             try a.movRegMem(.rbp, .rbp, parent);
             try a.addRegImm32(.rsp, 328);
+            try ctx.mark(.give);
             try a.ret();
         },
         .spread => |first| {

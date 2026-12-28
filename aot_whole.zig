@@ -24,6 +24,10 @@ pub fn main(init: std.process.Init) !void {
             options.stress_gc = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--code-map")) {
+            options.map.arena = init.arena.allocator();
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--report-passes")) {
             report = true;
             continue;
@@ -40,4 +44,5 @@ pub fn main(init: std.process.Init) !void {
     // allocator injected, but reclaim the CLI's scratch in a single batch.
     try @import("aot/whole/compile.zig").file(init.io, init.arena.allocator(), script, &options);
     if (report) try options.report(init.io);
+    if (options.map.arena != null) try options.map.report(init.io);
 }

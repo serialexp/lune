@@ -286,3 +286,31 @@ path compiles; normal execution uses 100 levels to stay below the guest
 stack limit. The table loop visits all 1000 entries. JIT relevance: separate
 call-site proofs from the tagged fallback and describe suspended roots at
 collecting calls. These data do not measure a JIT change.
+
+### Where call bytes and cycles went
+
+`--code-map` plus `perf record -e cycles:u -c 120003` on CPU 3, raw data
+and script in `../sieve-v2-trial-runs/objects-v1-local/call-abi/` (`pre/`,
+`profile.mah`). The source paths here differ from the preceding measurements;
+each embedded diagnostic includes that path. Byte counts exclude ELF headers.
+
+Part | chain 1000 B | table 1000 B | dispatch cycles/call | fib cycles/call
+---|---:|---:|---:|---:
+body incl. loop and inline allocation | 645902 | 1006740 | 82.75 | 66.69
+argument normalization | 109000 | 109000 | 5.11 | 3.55
+prologue | 49000 | 49000 | 3.50 | 8.62
+checks and frame address | 60002 | 60 | 2.93 | 2.37
+indirect dispatch guard | 73926 | 74 | .58 | 3.53
+call + arguments | 29049 | 29 | .38 | .39
+return + result adjustment | 142036 | 34108 | 14.88 | 11.84
+caller location + traceback data | 109895 | 106 | 1.25 | .88
+root maps | 16000 | 16008 | 0 | 0
+fault stubs + messages including local tracebacks | 1781503 | 1995072 | 0 | 0
+shared code incl. probes | 2345 | 2466 | 19.10 | 0
+startup, literal data, numeric leaves | 142446 | 142361 | 0 | 0
+
+Sampling estimates include skid. Dispatch (5M calls, 5437 samples) and
+recursive-fib (31, 4356617 calls, 3553 samples) show no cost from executed
+faults; the aim there is smaller images and less compile work. The return
+category includes the actual `ret`, not just result moves. Attribute by
+recorded PC, not source line or a count of instructions in the disassembly.

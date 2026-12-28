@@ -4,6 +4,7 @@ pub const Pass = enum { constants, allocation, induction, flags, narrow, fill, r
 pub const Options = struct {
     disabled: ?Pass = null,
     stress_gc: bool = false,
+    map: @import("code_map.zig").Map = .{},
     bodies: usize = 0,
     ops: usize = 0,
     image_bytes: usize = 0,
