@@ -83,19 +83,19 @@ pub fn parseFloat(t: []const u8) ?f64 {
     var i: usize = 0;
     if (i < t.len and (t[i] == '-' or t[i] == '+')) i += 1;
     const hex = i + 1 < t.len and t[i] == '0' and (t[i + 1] == 'x' or t[i + 1] == 'X');
-    if (hex) i += 2;
+    if (hex) return parseHexFloat(t[i + 2 ..], t[0] == '-');
     var digits: usize = 0;
     var point = false;
     while (i < t.len) : (i += 1) {
         const c = t[i];
         if (c == '.' and !point) {
             point = true;
-        } else if (if (hex) hexValue(c) != null else (c >= '0' and c <= '9')) {
+        } else if (c >= '0' and c <= '9') {
             digits += 1;
         } else break;
     }
     if (digits == 0) return null;
-    if (i < t.len and (if (hex) (t[i] == 'p' or t[i] == 'P') else (t[i] == 'e' or t[i] == 'E'))) {
+    if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
         i += 1;
         if (i < t.len and (t[i] == '-' or t[i] == '+')) i += 1;
         const exp_start = i;
@@ -106,6 +106,67 @@ pub fn parseFloat(t: []const u8) ?f64 {
     // The grammar above is a subset of what std's parser reads (it also
     // takes `_` separators and `inf`/`nan`, which never get this far).
     return std.fmt.parseFloat(f64, t) catch unreachable;
+}
+
+/// The pinned std parser cuts long hexadecimal inputs at a decimal threshold,
+/// sometimes before the rounding bit. Keep 15 significant nibbles (57..60
+/// bits), plus whether any later bit is set. Round once, at the final spacing.
+fn parseHexFloat(s: []const u8, negative: bool) ?f64 {
+    var prefix: u64 = 0;
+    var sticky = false;
+    var point: ?usize = null;
+    var digits: usize = 0;
+    var kept: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '.' and point == null) {
+            point = digits;
+            continue;
+        }
+        const d = hexValue(s[i]) orelse break;
+        digits += 1;
+        if (prefix < 1 << 56) {
+            prefix = prefix << 4 | d;
+            kept += 1; // includes leading zeroes
+        } else sticky = sticky or d != 0;
+    }
+    if (digits == 0) return null;
+    // A slice contributes at most 4 * maxInt(usize) bits of displacement.
+    // Beyond that plus the binary64 range, further exponent digits cannot
+    // change the answer, but must still be checked for syntax.
+    var exponent: i128 = 0;
+    if (i < s.len) {
+        if (s[i] != 'p' and s[i] != 'P') return null;
+        i += 1;
+        const minus = i < s.len and s[i] == '-';
+        if (i < s.len and (minus or s[i] == '+')) i += 1;
+        if (i == s.len) return null;
+        for (s[i..]) |c| {
+            const d = c -% '0';
+            if (d > 9) return null;
+            if (exponent < 1 << 68) exponent = exponent * 10 + d;
+        }
+        if (minus) exponent = -exponent;
+    }
+    const sign: u64 = if (negative) 1 << 63 else 0;
+    if (prefix == 0) return @bitCast(sign);
+    const top = 63 - @clz(prefix);
+    exponent += 4 * (@as(i128, point orelse digits) - kept) + top;
+    if (exponent < -1075) return @bitCast(sign);
+    if (exponent > 1023) return @bitCast(sign | 0x7ff0000000000000);
+
+    // Align the leading one to bit 62. Even the half-minimum-subnormal
+    // case now has a representable shift (63) and a separate guard bit.
+    const aligned = prefix << @as(u6, @intCast(62 - top));
+    const shift: u6 = @intCast(10 + @max(0, -1022 - exponent));
+    const half = @as(u64, 1) << (shift - 1);
+    const tail = aligned & ((half << 1) - 1);
+    const m = aligned >> shift;
+    const up = tail > half or (tail == half and (sticky or m & 1 != 0));
+    // Include the implicit bit by addition; a carry into the next binade
+    // also handles the smallest normal and overflow to infinity.
+    const field: u64 = @intCast(@max(0, exponent + 1022));
+    return @bitCast(sign | ((field << 52) + m + @intFromBool(up)));
 }
 
 /// Lua's `b_str2int` (`tonumber(s, base)`, `base` in 2..36): space, an
@@ -218,10 +279,11 @@ test "floats: decimal and hex, correctly rounded" {
 
 test "not numerals: separators, other prefixes, inf/nan, stray text" {
     const bad = [_][]const u8{
-        "",       "+",     "-",       ".",    "e5",    "1e",     "1e+",   "0x",   "0x.",  "0xp1",
-        "1_000",  "1__0",  "_10",     "10_",  "0b101", "0o17",   "0x_10", "inf",  "-inf", "nan",
-        "infinity", "1 2", "12a",     "a12",  "1.2.3", "1e5.0",  "0x1e+5", "1p3",  "0x1p", "٤٢",
-        "--1",    "+-1",   "0x1.8e3p", " 1",  "1 ",
+        "",                     "+",                        "-",        ".",   "e5",    "1e",      "1e+",     "0x",    "0x.",   "0xp1",
+        "1_000",                "1__0",                     "_10",      "10_", "0b101", "0o17",    "0x_10",   "inf",   "-inf",  "nan",
+        "infinity",             "1 2",                      "12a",      "a12", "1.2.3", "1e5.0",   "0x1e+5",  "1p3",   "0x1p",
+        "٤٢",
+        "--1",                  "+-1",                      "0x1.8e3p", " 1",  "1 ",    "0x1..p0", "0x1p++0", "0x1p-", "0x1p+", "0x.p0",
         // Past 18 digits the checked loop must still reject a non-digit.
         "1234567890123456789x", "12345678901234567890123x",
     };
@@ -244,4 +306,26 @@ test "tonumber with a base: b_str2int" {
     try testing.expectEqual(@as(?i64, null), parseBase("0x10", 16));
     try testing.expectEqual(@as(?i64, null), parseBase("1.0", 10));
     try testing.expectEqual(@as(?i64, null), parseBase("1\x000", 10));
+}
+
+test "hex floats: sticky tails, exponent cancellation and gradual underflow" {
+    const zeros: [4096]u8 = @splat('0');
+    try expectNumeral("0x1.00000000000008001p0", .{ .float = 0x1.0000000000001p0 });
+    try expectNumeral("0x1.0000000000000801p0", .{ .float = 0x1.0000000000001p0 });
+    try expectNumeral("0x1.00000000000008" ++ zeros ++ "p0", .{ .float = 1 });
+    try expectNumeral("0x1.00000000000008" ++ zeros ++ "1p0", .{ .float = 0x1.0000000000001p0 });
+    try expectNumeral("-0X." ++ zeros ++ "8P+16385", .{ .float = -1 });
+    try expectNumeral("0x1" ++ zeros ++ "p-16384", .{ .float = 1 });
+    try expectNumeral("-0x1p-1075", .{ .float = -0.0 });
+    try expectNumeral("0x1.00000000000000001p-1075", .{ .float = 0x1p-1074 });
+    try expectNumeral("0x3p-1075", .{ .float = 0x1p-1073 });
+    try expectNumeral("0x5p-1075", .{ .float = 0x1p-1073 });
+    try expectNumeral("0x1.fffffffffffffp-1023", .{ .float = 0x1p-1022 });
+    try expectNumeral("0x1.fffffffffffff7ffp1023", .{ .float = 0x1.fffffffffffffp1023 });
+    try expectNumeral("-0x1.fffffffffffff8p1023", .{ .float = -std.math.inf(f64) });
+    const huge: [128]u8 = @splat('9');
+    try expectNumeral("-0x0p" ++ huge, .{ .float = -0.0 });
+    try expectNumeral("-0x1p-" ++ huge, .{ .float = -0.0 });
+    try expectNumeral("-0x1p+" ++ huge, .{ .float = -std.math.inf(f64) });
+    try expectNumeral("0x1p" ++ huge ++ "x", null);
 }
