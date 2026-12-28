@@ -4,7 +4,7 @@
 const std = @import("std");
 
 pub const Id = u32;
-pub const Kind = enum { nil, boolean, int, float, numeric, optional, string, table, argument, builtin, closure, unknown };
+pub const Kind = enum { nil, boolean, int, float, numeric, optional, string, formatted, table, argument, builtin, closure, unknown };
 pub const Builtin = enum { arg, tonumber, print, io, write, math, floor, string, format, assertion, raise };
 pub const Type = struct {
     kind: Kind,
@@ -28,6 +28,8 @@ pub const Inst = union(enum) {
     binary: struct { dst: Id, x: Operand, y: Operand, op: Binary },
     parse: struct { dst: Id, index: u16 },
     text: []const u8,
+    format: struct { dst: Id, src: Id, precision: u8 = 0, width: u8 = 0, arg: u16 },
+    buffer: Id,
     argument: u16,
     print: struct { src: Id, kind: Kind },
     array: struct { dst: Id, size: u32 },

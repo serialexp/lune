@@ -18,7 +18,7 @@ pub const Failure = struct {
     }
 };
 
-pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, failure: *Failure) ![]u8 {
+pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, failure: *Failure) ![]u8 {
     if (std.mem.findScalar(u8, source, 0) != null) return error.InvalidSource;
     var diags = Diagnostics.init(gpa);
     defer diags.deinit();
@@ -49,7 +49,7 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, failure: *Failure) 
         };
         try @import("optimize.zig").run(&builder.graph);
         failure.operation = "native emission";
-        return @import("emit.zig").emit(gpa, &builder.graph);
+        return @import("emit.zig").emit(gpa, &builder.graph, path);
     };
     return out.emit();
 }
@@ -61,7 +61,7 @@ pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     if (data.len == buf.len) return error.SourceTooLarge;
     buf[data.len] = 0;
     var failure = Failure{};
-    const code = compile(gpa, buf[0..data.len :0], &failure) catch |err| {
+    const code = compile(gpa, buf[0..data.len :0], path, &failure) catch |err| {
         var msg: [4608]u8 = undefined;
         try std.Io.File.stderr().writeStreamingAll(io, try std.mem.print(&msg, "{s}:{d}: {s} ({s})\n", .{ path, failure.line, @errorName(err), failure.operation }));
         return err;

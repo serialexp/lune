@@ -54,6 +54,7 @@ pub const Builder = struct {
     graph: ir.Graph,
     at: *Location,
     strings: std.ArrayList([]const u8) = .empty,
+    formats: std.ArrayList([]const ir.Inst) = .empty,
     closures: std.ArrayList(Closure) = .empty,
     cells: usize = 0,
     pub fn build(self: *Builder, p: *const bc.Proto) !void {
@@ -62,12 +63,53 @@ pub const Builder = struct {
     fn output(self: *Builder, t: Type, id: Id) !void {
         const g = &self.graph;
         switch (t.kind) {
+            .formatted => for (self.formats.items[t.info]) |piece| try g.add(piece),
             .argument => try g.add(.{ .argument = @intCast(t.info) }),
             .string => try g.add(.{ .text = self.strings.items[t.info] }),
             .nil => try g.add(.{ .text = "nil" }),
             .int, .numeric, .float, .boolean, .optional => try g.add(.{ .print = .{ .src = id, .kind = t.kind } }),
             else => return unsupported,
         }
+    }
+    fn format(self: *Builder, args: []const Type, base: Id) !Type {
+        if (args.len == 0 or args[0].kind != .string) return unsupported;
+        const fmt = self.strings.items[args[0].info];
+        const g = &self.graph;
+        var pieces: std.ArrayList(ir.Inst) = .empty;
+        var pos: usize = 0;
+        var arg: usize = 1;
+        while (pos < fmt.len) {
+            const start = pos;
+            while (pos < fmt.len and fmt[pos] != '%') pos += 1;
+            if (pos > start) try pieces.append(g.arena, .{ .text = fmt[start..pos] });
+            if (pos == fmt.len) break;
+            pos += 1;
+            if (pos < fmt.len and fmt[pos] == '%') {
+                pos += 1;
+                try pieces.append(g.arena, .{ .text = "%" });
+                continue;
+            }
+            if (arg >= args.len or !args[arg].numeric()) return unsupported;
+            const precision = pos < fmt.len and fmt[pos] == '.';
+            if (precision) pos += 1;
+            if (pos < fmt.len and fmt[pos] == '0') return unsupported;
+            var n: u16 = 0;
+            while (pos < fmt.len and fmt[pos] -% '0' < 10) : (pos += 1) {
+                n = n * 10 + (fmt[pos] - '0');
+                if (n > 99) return unsupported;
+            }
+            if (pos == fmt.len) return unsupported;
+            const general = fmt[pos] == 'g';
+            if ((general and ((precision and n == 0) or n > 17 or (!precision and n != 0))) or (!general and (precision or fmt[pos] != 'd'))) return unsupported;
+            const dst = try g.regs(2 + @max(@as(usize, 2), (@as(usize, n) + 15) / 16));
+            try g.add(.{ .format = .{ .dst = dst, .src = base + @as(Id, @intCast(arg)), .arg = @intCast(arg + 1), .precision = if (general) @intCast(if (n == 0) 6 else n) else 0, .width = if (general) 0 else @intCast(n) } });
+            try pieces.append(g.arena, .{ .buffer = dst });
+            pos += 1;
+            arg += 1;
+        }
+        const index = self.formats.items.len;
+        try self.formats.append(g.arena, pieces.items);
+        return .{ .kind = .formatted, .info = @intCast(index) };
     }
     fn frame(self: *Builder, p: *const bc.Proto, args: []const Type, captures: []const Type, ret: ?*Return, depth: usize) anyerror!Id {
         if (depth > 20 or p.is_vararg or p.num_params != args.len) return unsupported;
@@ -230,6 +272,9 @@ pub const Builder = struct {
                             try self.output(t, dst + 1 + @as(Id, @intCast(i)));
                         }
                         if (is(callee, .print)) try g.add(.{ .text = "\n" });
+                    } else if (is(callee, .format)) {
+                        const value = try self.format(params, dst + 1);
+                        regs[a] = value;
                     } else if (is(callee, .tonumber)) {
                         if (params.len != 1 or params[0].kind != .argument) return unsupported;
                         try g.add(.{ .parse = .{ .dst = dst, .index = @intCast(params[0].info) } });

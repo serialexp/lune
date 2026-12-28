@@ -13,11 +13,27 @@ const Code = struct {
     labels: []Label,
     write: Label,
     fail: Label,
+    stderr: Label,
+    path: []const u8,
+    arena: std.mem.Allocator,
+    line: u32 = 1,
+    faults: std.ArrayList(Literal) = .empty,
+
     parse: Label,
     decimal: Label,
+    shortest: Label,
+    significant: Label,
+    has_shortest: bool = false,
+    has_significant: bool = false,
     has_parse: bool = false,
     has_decimal: bool = false,
     pool: std.ArrayList(Literal) = .empty,
+    fn fault(self: *Code, comptime fmt: []const u8, args: anytype) !Label {
+        const label = try self.a.label();
+        const bytes = try std.fmt.allocPrint(self.arena, "mahina: runtime error: " ++ fmt ++ "\n", args);
+        try self.faults.append(self.arena, .{ .label = label, .bytes = bytes });
+        return label;
+    }
     fn call(self: *Code, l: Label) !void {
         try self.a.code.append(self.a.gpa, 0xe8);
         try self.a.recordFixup(l);
@@ -79,7 +95,29 @@ const Code = struct {
             a.bind(done);
             return;
         }
-        if (kind != .int) return error.UnsupportedOutputType;
+        const done = try a.label();
+        if (kind != .int) {
+            const integer = try a.label();
+            try self.v.load(.{ .reg = id }, .rdi, .r8);
+            if (kind == .optional) {
+                const valid = try a.label();
+                try a.cmpRegImm32(.r8, 0);
+                try a.jcc(.ne, valid);
+                try self.literal("nil");
+                try a.jmp(done);
+                a.bind(valid);
+            }
+            try a.cmpRegImm32(.r8, 1);
+            try a.jcc(.e, integer);
+            self.has_shortest = true;
+            try a.movRegReg(.rsi, .rsp);
+            try self.call(self.shortest);
+            try a.movRegReg(.rdx, .rax);
+            try a.movRegReg(.rsi, .rsp);
+            try self.call(self.write);
+            try a.jmp(done);
+            a.bind(integer);
+        }
         self.has_decimal = true;
         try self.v.read(id, .rdi);
         try a.movRegReg(.rsi, .rsp);
@@ -91,6 +129,7 @@ const Code = struct {
         try a.addRegImm32(.rdx, 256);
         try a.subRegReg(.rdx, .rax);
         try self.call(self.write);
+        a.bind(done);
     }
     fn op(self: *Code, ins: ir.Inst) !void {
         const a = self.a;
@@ -102,10 +141,54 @@ const Code = struct {
                 try v.save(c.dst, .rax, .r8);
             },
             .binary => |b| {
-                try v.binary(b.op, b.x, b.y, self.fail);
+                const fail = if (b.op == .mod) try self.fault("attempt to perform integer division or modulo by zero at {s}:{d}", .{ self.path, self.line }) else self.fail;
+                try v.binary(b.op, b.x, b.y, fail);
                 try v.save(b.dst, .rax, .r8);
             },
             .parse => |p| try self.argument(p.index, p.dst),
+            .format => |f| {
+                try v.load(.{ .reg = f.src }, .rdi, .r8);
+                if (f.precision != 0) {
+                    self.has_significant = true;
+                    try v.number(.rdi, .r8, x.xmm0);
+                    try a.movqRegXmm(.rdi, x.xmm0);
+                    try a.movRegImm32(.rsi, f.precision);
+                    try a.movRegReg(.rdx, .rbp);
+                    try a.addRegImm32(.rdx, V.offset(f.dst + 3));
+                    try self.call(self.significant);
+                    try a.movRegReg(.rsi, .rbp);
+                    try a.addRegImm32(.rsi, V.offset(f.dst + 3));
+                    try v.write(f.dst, .rsi);
+                    try v.write(f.dst + 1, .rax);
+                } else {
+                    self.has_decimal = true;
+                    const integer = try a.label();
+                    try a.cmpRegImm32(.r8, 1);
+                    try a.jcc(.e, integer);
+                    try a.movqXmmReg(x.xmm0, .rdi);
+                    try a.cvttsd2siRegReg(.rdi, x.xmm0);
+                    try a.cvtsi2sdRegReg(x.xmm1, .rdi);
+                    try a.ucomisdRegReg(x.xmm0, x.xmm1);
+                    const bad = try self.fault("{s}:{d}: bad argument #{d} to 'format' (number has no integer representation)", .{ self.path, self.line, f.arg });
+                    try a.jcc(.ne, bad);
+                    try a.jcc(.p, bad);
+                    a.bind(integer);
+                    try a.movRegReg(.rsi, .rbp);
+                    try a.addRegImm32(.rsi, V.offset(f.dst + 1));
+                    try a.movRegImm32(.rdx, f.width);
+                    try self.call(self.decimal);
+                    try a.movRegReg(.rdx, .rbp);
+                    try a.addRegImm32(.rdx, V.offset(f.dst + 1));
+                    try a.subRegReg(.rdx, .rax);
+                    try v.write(f.dst, .rax);
+                    try v.write(f.dst + 1, .rdx);
+                }
+            },
+            .buffer => |id| {
+                try v.read(id, .rsi);
+                try v.read(id + 1, .rdx);
+                try self.call(self.write);
+            },
             .text => |t| try self.literal(t),
             .argument => |i| try self.argument(i, null),
             .print => |p| try self.print(p.src, p.kind),
@@ -189,6 +272,7 @@ const Code = struct {
             .counted => |c| {
                 const r = c.base;
                 const done = self.labels[c.done];
+                const zero = try self.fault("'for' step is zero at {s}:{d}", .{ self.path, self.line });
                 const descend = try a.label();
                 const within = try a.label();
                 const integer = try a.label();
@@ -204,7 +288,7 @@ const Code = struct {
                 try v.number(.rcx, .r9, x.xmm1);
                 try a.xorpdRegReg(x.xmm2, x.xmm2);
                 try a.ucomisdRegReg(x.xmm1, x.xmm2);
-                try a.jcc(.e, self.fail);
+                try a.jcc(.e, zero);
                 if (c.advance) try a.addsdRegReg(x.xmm0, x.xmm1);
                 try a.movqRegXmm(.rax, x.xmm0);
                 try a.movRegImm32(.r8, 2);
@@ -212,7 +296,7 @@ const Code = struct {
                 try a.jmp(compare);
                 a.bind(integer);
                 try a.cmpRegImm32(.rcx, 0);
-                try a.jcc(.e, self.fail);
+                try a.jcc(.e, zero);
                 if (c.advance) {
                     try a.addRegReg(.rax, .rcx);
                     try a.jcc(.o, done);
@@ -240,30 +324,43 @@ fn exit(a: *Asm, status: u32) !void {
     try a.movRegImm32(.rax, 60);
     try a.code.appendSlice(a.gpa, &.{ 0x0f, 0x05 });
 }
-pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph) ![]u8 {
+pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     var a = Asm.init(gpa);
     defer a.deinit();
     try @import("startup.zig").emit(&a);
     const homes = try @import("allocation.zig").Homes.init(g);
-    var c = Code{ .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .write = try a.label(), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label() };
+    var c = Code{ .path = path, .arena = g.arena, .stderr = try a.label(), .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .write = try a.label(), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
     for (c.labels) |*l| l.* = try a.label();
     try a.movRegReg(.rbp, .rsp);
     try a.subRegImm32(.rsp, @intCast(g.count * 16 + 256));
     for (g.blocks.items, 0..) |block, i| {
+        c.line = block.line;
         a.bind(c.labels[i]);
         for (g.ops.items[block.first..block.end]) |ins| try c.op(ins);
         try c.term(block.term, i + 1);
     }
+    for (c.faults.items) |fault| {
+        a.bind(fault.label);
+        const msg = try a.label();
+        try c.pool.append(gpa, .{ .label = msg, .bytes = fault.bytes });
+        try a.code.appendSlice(gpa, &.{ 0x48, 0x8d, 0x35 });
+        try a.recordFixup(msg);
+        try a.movRegImm32(.rdx, @intCast(fault.bytes.len));
+        try a.movRegImm32(.rdi, 2);
+        try c.call(c.stderr);
+        try a.jmp(c.fail);
+    }
     a.bind(c.fail);
     try exit(&a, 1);
     a.bind(c.write);
+    try a.movRegImm32(.rdi, 1);
+    a.bind(c.stderr);
     const done = try a.label();
     try a.cmpRegImm32(.rdx, 0);
     try a.jcc(.e, done);
     const retry = try a.label();
     a.bind(retry);
-    try a.movRegImm32(.rdi, 1);
     try a.movRegImm32(.rax, 1);
     try a.code.appendSlice(gpa, &.{ 0x0f, 0x05 });
     try a.cmpRegImm32(.rax, -4);
@@ -286,6 +383,14 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph) ![]u8 {
     if (c.has_decimal) {
         a.bind(c.decimal);
         try a.code.appendSlice(gpa, @embedFile("decimal-leaf"));
+    }
+    if (c.has_shortest) {
+        a.bind(c.shortest);
+        try a.code.appendSlice(gpa, @embedFile("shortest-leaf"));
+    }
+    if (c.has_significant) {
+        a.bind(c.significant);
+        try a.code.appendSlice(gpa, @embedFile("significant-leaf"));
     }
     try a.resolve();
     return a.code.toOwnedSlice(gpa);
