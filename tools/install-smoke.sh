@@ -6,13 +6,16 @@
 #   tools/install-smoke.sh <cli-dir>
 #
 # Checks, on this host's platform (Linux or macOS):
-#   - the latest-release lookup (a `releases/latest` redirect) and a pinned
-#     MAHINA_VERSION both install a `mahina` whose --version names the commit
-#     the archives were built from, and which runs a script;
+#   - the lookup of the highest release in gothab's release list (past
+#     pre-releases, older lines released later, and release notes that quote
+#     the list's own fields) and a pinned MAHINA_VERSION both install a
+#     `mahina` whose --version names the commit the archives were built from,
+#     and which runs a script;
+#   - a list with no release fails with a message and installs nothing;
 #   - installing again replaces the binary in place;
 #   - a SHA256SUMS that doesn't match the archive makes the install fail and
 #     leaves the installed binary alone.
-# Needs python3 (the server) and curl.
+# Needs curl, and node >= 22.18 or bun (the server).
 set -euo pipefail
 
 [[ $# -eq 1 ]] || {
@@ -21,7 +24,11 @@ set -euo pipefail
 }
 root=$(cd "$(dirname "$0")/.." && pwd)
 cli=$(cd "$1" && pwd)
-version=v0.0.0-smoke
+version=v0.10.0
+js=$(command -v node || command -v bun) || {
+    echo "install-smoke: needs node >= 22.18 or bun" >&2
+    exit 1
+}
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/install-smoke.XXXXXX")
 server_pid=
@@ -46,31 +53,11 @@ done
 (cd "$rel" && sha256sum mahina-* >"mahina-$version-SHA256SUMS" 2>/dev/null ||
     shasum -a 256 mahina-* >"mahina-$version-SHA256SUMS")
 
-# A static server that also answers /latest the way GitHub does: a redirect
-# to /tag/<tag>, whose page the installer never needs.
-python3 - "$work/srv" "$version" >"$work/server.log" 2>&1 <<'EOF' &
-import http.server, os, sys
-root, version = sys.argv[1], sys.argv[2]
-os.chdir(root)
-class H(http.server.SimpleHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/latest":
-            self.send_response(302)
-            self.send_header("Location", f"/tag/{version}")
-            self.end_headers()
-        elif self.path.startswith("/tag/"):
-            self.send_response(200)
-            self.end_headers()
-        else:
-            super().do_GET()
-    do_HEAD = do_GET
-s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-print(f"port {s.server_address[1]}", flush=True)
-s.serve_forever()
-EOF
+# gothab's release list and downloads, faked (see the file's own comment).
+"$js" "$root/tools/fake-release-server.ts" "$work/srv" "$version" >"$work/server.log" 2>&1 &
 server_pid=$!
 port=
-# A cold python3 on the macOS runners can take well over 10s to start.
+# A cold start on the macOS runners can take well over 10s.
 for _ in $(seq 1 600); do
     port=$(sed -n 's/^port //p' "$work/server.log")
     [[ -n $port ]] && break
@@ -89,7 +76,7 @@ check_installed() {
     [[ $("$bin/mahina" -e 'print(6 * 7)') == 42 ]] || fail "$1: the installed mahina can't run a chunk"
 }
 
-# Latest release, through the redirect.
+# The highest release in the list.
 MAHINA_BASE_URL=$base MAHINA_INSTALL_DIR=$bin sh "$root/install.sh" >"$work/out" 2>&1 ||
     fail "latest install: $(cat "$work/out")"
 grep -q "installing mahina $version for" "$work/out" || fail "latest install picked: $(cat "$work/out")"
@@ -99,6 +86,14 @@ check_installed "latest install"
 MAHINA_BASE_URL=$base MAHINA_VERSION=$version MAHINA_INSTALL_DIR=$bin sh "$root/install.sh" >"$work/out" 2>&1 ||
     fail "pinned reinstall: $(cat "$work/out")"
 check_installed "pinned reinstall"
+
+# No release to install: a message, and the install stays as it was.
+before=$(cksum <"$bin/mahina")
+if MAHINA_BASE_URL=$base/none MAHINA_INSTALL_DIR=$bin sh "$root/install.sh" >"$work/out" 2>&1; then
+    fail "an empty release list installed something: $(cat "$work/out")"
+fi
+grep -q "found no release" "$work/out" || fail "an empty release list failed for another reason: $(cat "$work/out")"
+[[ $(cksum <"$bin/mahina") == "$before" ]] || fail "a failed lookup changed the installed binary"
 
 # A tampered checksum: refused, and the install stays as it was.
 before=$(cksum <"$bin/mahina")

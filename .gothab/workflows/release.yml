@@ -160,6 +160,11 @@ jobs:
       - name: Smoke-test the CLI
         run: bash tools/cli-smoke.sh --strict mahina-cli x86_64-linux
 
+      # For install-smoke's stand-in release server.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       # install.sh against these archives, served like a release (no
       # publishing needed).
       - name: Smoke-test install.sh

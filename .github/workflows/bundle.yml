@@ -202,6 +202,11 @@ jobs:
       - name: Smoke-test the CLI
         run: bash tools/cli-smoke.sh --strict mahina-cli ${{ matrix.platform }}
 
+      # For install-smoke's stand-in release server.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       # install.sh against these archives, served like a release (no
       # publishing needed). Linux and macOS only, as install.sh is.
       - name: Smoke-test install.sh
