@@ -1,0 +1,165 @@
+-- Operator experiments only. Never change an entry or its recorded evidence.
+local F = require("aot.blind.files")
+local root = "aot/trials/records/dense-alloc-v1/"
+local mode, path = arg[1], arg[2]
+assert(#arg == 2)
+local src = F.read(root .. "entry.S")
+assert(F.digest(src) == "5d98ac014810a212c3bfcd0c1c19343969dcfc68f095c957c83e53a5dd220730")
+
+local function swap(from, to)
+    local a, b = src:find(from, 1, true)
+    assert(a and not src:find(from, b + 1, true))
+    src = src:sub(1, a - 1) .. to .. src:sub(b + 1)
+end
+
+if mode == "witness" then
+    -- First growth from zero reserves eight pages. Ordinary one-shot allocations
+    -- stay exact; on reserve failure an exact retry cannot change logical count.
+    swap("    je alloc_dense", [[    jne .Llive
+    cmp rsi,4096
+    jae alloc_dense
+    push rsi
+    push rdi
+    sub rsp,8
+    mov esi,4096
+    call alloc_dense
+    add rsp,8
+    pop rdi
+    pop rsi
+    test eax,eax
+    jnz alloc_dense
+    mov [rdi+8],rsi
+    ret
+.Llive:]])
+    swap("    add rax,rax", "    shl rax,2")
+    swap("then double", "then quadruple")
+elseif mode == "huge" or mode == "prefault" then
+    -- Change only advice, not mapping size, release or growth.
+    local threshold = mode == "huge" and 2097152 or 65536
+    local advice = mode == "huge" and 14 or 23
+    swap("    mov [rdi+16],rsi", [[    mov [rdi+16],rsi
+    cmp rsi,]] .. threshold .. [[
+
+    jb .Lok
+    mov rdi,rax
+    mov edx,]] .. advice .. [[
+
+    mov eax,28
+    syscall]])
+elseif mode == "break" then
+    -- One exclusive break owner. Other buffers and any move off the break use
+    -- the original mapping path. Never shrink the break past another owner.
+    swap("    mov rdx,rdi\n    mov r9,rsi", [[    cmp qword ptr [rip+.Lowner],0
+    jne .Lmap
+    mov r8,rdi
+    xor edi,edi
+    mov eax,12
+    syscall
+    mov r9,rax
+    lea rdx,[rax+7]
+    and rdx,-8
+    lea rdi,[rdx+rsi*8]
+    cmp rdi,rdx
+    jbe .Lfallback
+    mov eax,12
+    syscall
+    cmp rax,rdi
+    jne .Lfallback
+    mov [rip+.Lowner],r9
+    mov [r8],rdx
+    mov [r8+8],rsi
+    mov [r8+24],r9
+    jmp .Lok
+.Lfallback:
+    mov rdi,r8
+.Lmap:
+    mov rdx,rdi
+    mov r9,rsi]])
+    swap("    mov r9,rdi\n    mov r8,rsi", [[    cmp qword ptr [rdi+24],0
+    je .Lmapped
+    push rbx
+    mov rbx,rdi
+    sub rsp,32
+    pxor xmm0,xmm0
+    movaps [rsp],xmm0
+    movaps [rsp+16],xmm0
+    mov rdi,rsp
+    call alloc_dense
+    test eax,eax
+    jnz .Lreturn
+    mov rdi,[rsp]
+    mov rsi,[rbx]
+    mov rcx,[rbx+8]
+    rep movsq
+    mov rdi,rbx
+    call free_dense
+    movaps xmm0,[rsp]
+    movaps xmm1,[rsp+16]
+    movups [rbx],xmm0
+    movups [rbx+16],xmm1
+.Lreturn:
+    add rsp,32
+    pop rbx
+    ret
+.Lmapped:
+    mov r9,rdi
+    mov r8,rsi]])
+    swap("free_dense:\n    mov rdx,rdi", [[.bss
+.p2align 3
+.Lowner: .quad 0
+.text
+free_dense:
+    mov rdx,rdi
+    mov rdi,[rdx+24]
+    test rdi,rdi
+    jz .Lnormal
+    mov eax,12
+    syscall
+    cmp rax,rdi
+    jne .Loom
+    xor eax,eax
+    mov [rip+.Lowner],rax
+    mov [rdx+24],rax
+    jmp .Lclear
+.Lnormal:
+    mov rdi,rdx]])
+    swap("    mov [rdx],rax", ".Lclear:\n    mov [rdx],rax")
+elseif mode == "release" or mode == "discard" then
+    local hash, body = F.read(root .. "revision-claude.txt"):match("^(%x+)\nentry%.c\n(.*)$")
+    assert(
+        hash == "e29715aad116cd7a8eac7c00550deec893e6e1dd260f3ac3b978ed336e9c7345"
+            and F.digest(body) == hash
+    )
+    src = body
+    if mode == "release" then
+        swap("if (S.live && S.ncache < SLOTS", "if (0 && S.live && S.ncache < SLOTS")
+    else
+        -- Only dead payloads can be discarded. Preserve the reservation until
+        -- reuse or last release; no hints can leak into an empty session.
+        swap(
+            "        c->p = p;",
+            "        (void)sys3(28, (long)p, (long)len, 4);\n        c->p = p;"
+        )
+    end
+    assert(path:match("/entry%.c$"))
+else
+    local hash, body = F.read(root .. "synthesis.txt"):match("^(%x+)\nentry%.c\n(.*)$")
+    assert(
+        hash == "2dd6b31ea00e9cf0a525b23ad9378cc662912b7806ebb5ffaedc68e56f9e96cf"
+            and F.digest(body) == hash
+    )
+    src = body
+    if mode == "nosmall" then
+        swap("#define SMALL      8184ull", "#define SMALL      0ull")
+        swap("sizeof S == 65536", "sizeof S == 64")
+    elseif mode == "nohint" then
+        swap("                hint_huge(a, ARENA);", "                /* ordinary arena pages */")
+    else
+        assert(mode == "tight")
+        swap("(208ull << 10)", "(2ull << 20)")
+    end
+    assert(path:match("/entry%.c$"))
+end
+assert(path:match("/entry%.[cS]$"))
+F.publish(path, src)
+print(mode, F.digest(src))
