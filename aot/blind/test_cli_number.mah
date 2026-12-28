@@ -35,6 +35,29 @@ for name, digest in pairs(spec.hashes) do
     assert(F.digest(F.read(pin .. name)) == digest)
 end
 
+local feedback = require("aot.blind.cli-number-v1.feedback")
+local mock = {
+    modes = { "sample" },
+}
+local scores = {
+    median_ns = { sample = 4 },
+    range_ns = {
+        sample = { 3, 5 },
+    },
+}
+local row = "sample\tnative\t111\t222\t333\t444\t5\t3\t0\t3\t0\t4\t3\t5\n"
+assert(feedback(mock, row, scores):find("sample: 111 222 333 444 5", 1, true))
+for _, bad in ipairs({
+    "",
+    row .. row,
+    row:gsub("native", "jit"),
+    row:gsub("111", "private"),
+    row:gsub("444", "0"),
+    (row:gsub("4\t3\t5", "6\t3\t5")),
+}) do
+    assert(not pcall(feedback, mock, bad, scores))
+end
+
 local function verify(file)
     sandbox.compiled(spec, file, function(exe, meta, link)
         assert(

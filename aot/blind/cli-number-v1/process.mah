@@ -5,7 +5,8 @@ local spec = require("aot.blind.workloads").get("cli-number-v1")
 local corpus = "../aot-open-corpus/"
 local h = dofile(corpus .. "capability/host.lua")
 local root = F.cmd({ "mktemp", "-d", F.cmd({ "realpath", "-e", arg[1] }) .. "/local.XXXXXXXX" })
-assert(#arg == 3 or #arg == 4)
+assert(#arg == 3 or #arg == 4 or #arg == 6)
+local entry = arg[5]
 local cpu = assert(tonumber(arg[3]))
 local seed = arg[4] and tonumber(F.read(arg[4])) or tonumber(F.cmd({
             "od", "-An", "-N4", "-tu4", "/dev/urandom",
@@ -153,17 +154,41 @@ end
 
 local log = assert(io.open(root .. "/samples.tsv", "w"))
 
-sandbox.compiled(spec, spec.reference, function(exe, meta, link)
-    meta.seed = seed
-    meta.model = "operator"
-    meta.logical_cpu = cpu
-    meta.provenance = "control"
-    meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
-    R.publish(root .. "/callable.json", meta)
-    local rows = require("aot.blind.cli-number-v1.scripts")(
-        sandbox.denseCases(exe, cpu, seed),
-        spec
-    )
+local function scripts(exe)
+    return require("aot.blind.cli-number-v1.scripts")(sandbox.denseCases(exe, cpu, seed), spec)
+end
+
+-- Entrants cannot supply the base descriptor, even after a callable pass.
+local trusted = entry and sandbox.compiled(spec, spec.reference, scripts)
+sandbox.compiled(spec, entry or spec.reference, function(exe, meta, link)
+    if entry then
+        local prior = R.read(arg[6])
+        assert(prior.workload == spec.id and prior.logical_cpu == cpu and prior.seed == seed)
+        for _, key in ipairs({
+            "entry_sha256",
+            "object_sha256",
+            "judge_sha256",
+            "gcc",
+            "disassembly",
+            "sections",
+        }) do
+            assert(meta[key] == prior[key], key)
+        end
+        assert(
+            R.encode(meta.packet_sha256) == R.encode(prior.packet_sha256)
+                and R.encode(meta.flags) == R.encode(prior.flags)
+        )
+        require("aot.blind.scores").reduce(spec, prior.scores)
+        R.publish(root .. "/callable.json", prior)
+    else
+        meta.seed = seed
+        meta.model = "operator"
+        meta.logical_cpu = cpu
+        meta.provenance = "control"
+        meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+        R.publish(root .. "/callable.json", meta)
+    end
+    local rows = trusted or scripts(exe)
     for i, label in ipairs(spec.modes) do
         local dir = root .. "/" .. i
         F.cmd({ "mkdir", dir })
@@ -171,27 +196,31 @@ sandbox.compiled(spec, spec.reference, function(exe, meta, link)
         F.publish(dir .. "/bases.S", rows[i].descriptor)
         link(dir .. "/native", dir .. "/bases.S")
         local engines = { "assembly", "tier0", "jit" }
-        local result = proc.run({
-            previous,
-            "program.lua",
-            cwd = dir,
-            check = false,
-            timeout = 15,
-        })
-        if result.ok then
-            engines[4] = "previous"
+        if entry then
+            engines = { "native" }
         else
-            local err = h.text(result.stderr)
-            assert(
-                result.code == 1
-                    and #result.stdout == 0
-                    and err:match(
-                        "^program%.lua:%d+: UnsupportedOperation %(call%)\nerror: UnsupportedOperation\n$"
-                    ),
-                err
-            )
-            F.publish(dir .. "/refusal", err)
-            log:write(label, "\tprevious\trefused\t1\t0\t0\n")
+            local result = proc.run({
+                previous,
+                "program.lua",
+                cwd = dir,
+                check = false,
+                timeout = 15,
+            })
+            if result.ok then
+                engines[4] = "previous"
+            else
+                local err = h.text(result.stderr)
+                assert(
+                    result.code == 1
+                        and #result.stdout == 0
+                        and err:match(
+                            "^program%.lua:%d+: UnsupportedOperation %(call%)\nerror: UnsupportedOperation\n$"
+                        ),
+                    err
+                )
+                F.publish(dir .. "/refusal", err)
+                log:write(label, "\tprevious\trefused\t1\t0\t0\n")
+            end
         end
         local want = run("tier0", "oracle", i)
         for rep = 1, 3 do

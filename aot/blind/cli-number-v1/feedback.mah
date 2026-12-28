@@ -1,0 +1,43 @@
+-- The prompt is rebuilt from fixed mode names and checked numeric fields.
+-- Never forward report text, diagnostics, arbitrary labels or another lane.
+return function(spec, text, first)
+    local rows = {
+        "Whole process: warm/cold median CPU ns (3 each), peak bytes, ELF bytes, syscalls:",
+    }
+    local count = 0
+    local seen = {}
+    for line in text:gmatch("[^\n]+") do
+        if not line:match("^region\tengine\t") then
+            local mode, w, c, peak, image, calls, m, lo, hi = line:match(
+                "^([^\t]+)\tnative\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t(%d+)\t3\t%d+\t3\t%d+\t(%d+)\t(%d+)\t(%d+)$"
+            )
+            count = count + 1
+            assert(
+                mode and mode == spec.modes[count] and not seen[mode],
+                "unexpected process region"
+            )
+            seen[mode] = true
+            assert(
+                tonumber(m) == first.median_ns[mode]
+                    and tonumber(lo) == first.range_ns[mode][1]
+                    and tonumber(hi) == first.range_ns[mode][2],
+                "unmatched process score"
+            )
+            local fields = {}
+            for _, s in ipairs({
+                w,
+                c,
+                peak,
+                image,
+                calls,
+            }) do
+                local n = assert(tonumber(s))
+                assert(math.type(n) == "integer" and n > 0 and n <= 10000000000)
+                fields[#fields + 1] = tostring(n)
+            end
+            rows[#rows + 1] = mode .. ": " .. table.concat(fields, " ")
+        end
+    end
+    assert(count == #spec.modes, "incomplete process scores")
+    return table.concat(rows, "\n")
+end

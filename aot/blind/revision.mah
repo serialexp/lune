@@ -129,6 +129,13 @@ function M.evidence(spec, provider, dir, name, sha)
         end
     end
     local first = reports[1]
+    if spec.id == "cli-number-v1" then
+        lines[#lines + 1] = require("aot.blind.cli-number-v1.feedback")(
+            spec,
+            F.read(dir .. "/native.tsv"),
+            first.scores["1"]
+        )
+    end
     return {
         source = source,
         timings = table.concat(lines, "\n"),
