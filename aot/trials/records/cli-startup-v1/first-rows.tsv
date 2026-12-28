@@ -1,0 +1,3 @@
+first	2026-12-28T11:33:05Z	first-claude.txt	c201897c5e48f1faf6b68ce2e44c79aaa6e6aa4fa12b68660995ec56350ea383	claude	default	claude-opus-5-6	accepted
+first	2026-12-28T11:33:05Z	first-codex.txt	105991e6f084e940a55750b565c3015e3ebd253bcffc24f3238f45c5aa361b8d	codex	default	unreported	accepted
+first	2026-12-28T11:33:05Z	first-agy.txt	4aadd58da2c42cbe21902219d1d7b8b37ca2cbf36c0280ba4323850550c07736	agy	gemini-4-neon-high	unreported	failed
