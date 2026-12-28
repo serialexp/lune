@@ -12,6 +12,30 @@ for _, width in ipairs({ "8", "mixed" }) do
     end
 end
 local specs = {
+    ["utf8-v1"] = {
+        packet = root .. "utf8-v1",
+        header = "utf8.h",
+        hashes = {
+            ["TASK.md"] = "24cd865bff9b93cda744e834ffcab989b969d06d25722dcbf4b4f56be3c63f56",
+            ["utf8.h"] = "bd3a9e4703ca05600b4513ac3a0ad29c012abc4a9c9dfce63469c4f25c5ec148",
+        },
+        zig = true,
+        pic = true,
+        text_leaf = true,
+        rejection_feedback = true,
+        judge = root .. "utf8-v1/judge.zig",
+        object = ".zig-cache/trial-utf8-v1.o",
+        exports = { "utf8" },
+        sizes = { 32 },
+        unit = "call",
+        archive = "utf8-v1-trial-runs",
+        coverage = {
+            axes = {
+                { "length", 0, 131071 },
+            },
+            mixed = { "ascii", "two", "three", "four", "mixed", "early", "late", "truncated" },
+        },
+    },
     ["number-v1"] = {
         packet = root .. "number-v1",
         header = "number.h",

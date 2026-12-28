@@ -84,5 +84,6 @@ exercise(
     "const R=extern struct{bits:i64,kind:u64};export fn number(_:[*]const u8)R{return .{.bits=0,.kind=0};}",
     18
 )
+exercise("utf8-v1", "aot/whole/utf8.zig", "export fn utf8(_:[*]const u8)u32{return 1;}", 18)
 F.cmd({ "rm", "-r", "--", root })
 print("Text leaves: mock Neon routing, sandboxed reference, coverage and refusal: OK")
