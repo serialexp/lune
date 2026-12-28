@@ -396,7 +396,8 @@ function M.compiled(spec, source, callback)
         end
         local disassembly, sections = inspect_object(obj, spec.exports, spec.imports)
 
-        if spec.id == "cli-print-v1" or spec.id == "cli-print-v2" then
+        local startup = spec.id == "cli-startup-v1"
+        if startup or spec.id == "cli-print-v1" or spec.id == "cli-print-v2" then
             local code, data = 0, 0
             for size, attr in sections:gmatch(
                 "%s%x+%s+%x+%s+(%x+)%s+%x+%s+([A-Z]+)%s+%d+%s+%d+%s+%d+%s*\n"
@@ -411,7 +412,10 @@ function M.compiled(spec, source, callback)
                     end
                 end
             end
-            assert(code > 0 and code <= 8192 and data <= 12288, "object budget")
+            assert(
+                code > 0 and code <= (startup and 4096 or 8192) and data <= (startup and 4096 or 12288),
+                "object budget"
+            )
         end
         local link = { gcc }
         append(link, gccFlags)
@@ -438,6 +442,25 @@ function M.compiled(spec, source, callback)
         end
         append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
+            if startup then
+                assert(not descriptor)
+                sandbox(
+                    {
+                        gcc,
+                        "-static",
+                        "-nostdlib",
+                        "-s",
+                        "-Wl,-e,cli_start,-z,noexecstack,-z,noseparate-code",
+                        "/entry.o",
+                        "-o",
+                        "/product",
+                    },
+                    { ["entry.o"] = obj },
+                    true,
+                    output
+                )
+                return
+            end
             if spec.id == "cli-print-v1" or spec.id == "cli-print-v2" then
                 assert(descriptor)
                 sandbox(

@@ -1,0 +1,108 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("cli-startup-v1")
+local sandbox = require("aot.blind.sandbox")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+assert(
+    spec.local_only
+        and spec.mask_agy
+        and spec.dense_routes
+        and spec.rejection_feedback
+        and spec.freestanding_flags
+)
+assert(
+    #spec.modes == 64
+        and spec.modes[11] == "no-args"
+        and spec.modes[54] == "args=256"
+        and spec.modes[64] == "final-position=32767"
+)
+assert(not sandbox.validName(spec, "entry.zig"))
+local ok, reason = pcall(
+    require("aot.blind.invitations").invite,
+    spec,
+    "claude",
+    "/not-accessible",
+    1,
+    function()
+        error("unexpected provider")
+    end
+)
+assert(not ok and tostring(reason):find("local controls only", 1, true))
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/startup.XXXXXXXX" })
+local source = F.read(spec.reference)
+
+local function verify(file)
+    sandbox.compiled(spec, file, function(exe, meta, link)
+        assert(
+            F.packet(spec)["TASK.md"]:find("GCC 13.3.0 " .. table.concat(meta.flags, " "), 1, true)
+        )
+        local row = require("aot.blind.scores").summarize(
+            spec,
+            sandbox.measure(exe, cpu, 4294967295)
+        )["1"]
+        for _, name in ipairs(spec.modes) do
+            assert(#row.raw_batch_ns[name] == 13)
+        end
+        link(root .. "/native")
+        local h = dofile("../aot-open-corpus/capability/host.lua")
+        F.write(root .. "/empty.lua", "")
+        for _, i in ipairs({ 1, 11, 14, 16, 22, 36, 39, 40, 41, 44, 54, 64 }) do
+            local function run(path, vm)
+                local bind = {
+                    "--ro-bind",
+                    path,
+                    "/work/program",
+                    "--ro-bind",
+                    ".zig-cache/trial-startup-args",
+                    "/tools/args",
+                    "--ro-bind",
+                    root .. "/empty.lua",
+                    "/work/empty.lua",
+                }
+                local cmd = { "/tools/args", "1", tostring(i), "/work/program" }
+                if vm then
+                    cmd[5] = "empty.lua"
+                end
+                return h.run(nil, bind, cmd)
+            end
+            local vm = run("./zig-out/bin/mahina", true)
+            local native = run(root .. "/native", false)
+            assert(
+                (vm.code == 0 or vm.code == 1)
+                    and vm.code == native.code
+                    and #vm.stdout == 0
+                    and #native.stdout == 0
+                    and h.same(vm.stderr, native.stderr),
+                spec.modes[i]
+            )
+        end
+        assert(os.remove(root .. "/empty.lua") and os.remove(root .. "/native"))
+    end)
+end
+
+verify(spec.reference)
+
+local function reject(old, new, why)
+    local a, b = source:find(old, 1, true)
+    assert(a)
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. new .. source:sub(b + 1))
+    local accepted, err = pcall(verify, root .. "/entry.S")
+    assert(not accepted and tostring(err):find(why, 1, true), tostring(err))
+end
+
+reject("cmp al, 0xc2", "cmp al, 0xc0", "BadDiagnostic")
+reject("mov r9b, 0x9f", "mov r9b, 0xbf", "BadDiagnostic")
+reject("mov r9b, 0x8f", "mov r9b, 0xbf", "BadDiagnostic")
+reject("cmp rax, -4", "cmp rax, -3", "BadDiagnostic")
+reject("mov eax, 2", "mov eax, 1", "BadFailure")
+reject("mov edi, 2", "mov edi, 1", "BadSink")
+reject(".Lok:", ".Lok:\n    mov dword ptr [rsp-4],0x3f80\n    ldmxcsr [rsp-4]", "BadFpControls")
+reject(".Lnext:", ".Lnext:\n    mov qword ptr [rsi],0", "Mutation")
+reject(".Lascii:", ".Lascii:\n    mov r11, [rcx]", "sandbox exit")
+reject(".text", ".text\n.zero 4096", "object budget")
+reject(".Lmsg:", ".zero 4096\n.Lmsg:", "object budget")
+reject(".text", ".data\n.long 1\n.text", "mutable static data")
+reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+assert(os.remove(root .. "/entry.S") and os.remove(root))
+print(
+    "cli-startup-v1: raw argv parity, timed regions, UTF-8, fault, ABI, isolation and budget controls checked"
+)
