@@ -11,6 +11,12 @@ passing parity test is not a native reference. A compiler feature is not the
 first deliverable. Do not let an existing IR, benchmark name or current proof
 vocabulary decide which implementations compete.
 
+**A trial ends with a general rule that speeds up unrelated programs, not with
+reproducing that one program's machine code** (`CLAUDE.md`, Rule Z-6). The
+native reference shows what is possible and why. The compiler change is the
+general rule learned from it. If no general rule comes out, record what was
+learned and leave the compiler unchanged.
+
 ## Recover the experiment before acting
 
 1. Read Bart's latest instructions, `CLAUDE.md`, `aot/README.md` (especially
@@ -138,9 +144,14 @@ body. Neither shortest nor fastest observed means globally optimal.
 
 For each important instruction or eliminated operation list the required fact,
 its proof or guard, a counterexample and recovery obligation. Observations can
-price a choice, never legalize it. Reproduce native witnesses from hand-built
-semantic effects, then derive those facts from unchanged source. Check emitted
-bytes modulo relocation, observable behavior and rejection cases independently.
+price a choice, never legalize it. State the general rule behind each gain and
+the kinds of unrelated program it should help before writing it. Derive its
+facts from unchanged source; check observable behavior and rejection cases
+independently. Do not aim to reproduce the witness image: a proved match on one
+program's shape, a prefilled answer or a closed form for one kind of sum is
+still a benchmark recognizer. Measure the rule with it switched on and off, for
+compile time and run time, on real scripts and other programs its author did
+not write or see. Remove it if it helps only one program or its variations.
 Keep legal generation, dependency graphs, replaceable scoring and selection
 separate. Extract reusable boundaries as evidence identifies them; no benchmark
 recognizers. Leave the live JIT alone unless explicitly asked.
@@ -152,11 +163,12 @@ Do not chase a residual that cannot change the decision. Run applicable `just`
 gates (`aot-test`, `aot-source-test`, `cost-test`, `test`); never use wall-clock
 assertions as correctness tests.
 
-### 6. Reach the same machine code faster and record potential JIT uses
+### 6. Compile faster with the same output and record potential JIT uses
 
-Every workload round includes this gate after source reproduction. Freeze the
-best measured image, unchanged source, accepted domain, proof obligations,
-guards, recovery and caller. The first compilation timing is the baseline.
+Every workload round includes this gate after the general rule lands. Freeze
+the compiler's own output for the measured programs, unchanged sources,
+accepted domain, proof obligations, guards, recovery and caller. The first
+compilation timing is the baseline.
 
 1. Profile cold AOT compilation from source to callable code. Optimize the
    dominant work and verify the same image modulo relocation. Follow
