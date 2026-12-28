@@ -1,0 +1,98 @@
+local F = require("aot.blind.files")
+local runner = require("aot.blind.sandbox")
+local spec = require("aot.blind.workloads").get("cli-print-v1")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+assert(spec.local_only and spec.mask_agy and #spec.modes == 73)
+assert(spec.modes[11] == "digits=1" and spec.modes[29] == "digits=19" and spec.modes[41] == "error")
+assert(not runner.validName(spec, "entry.zig"))
+local called = false
+local ok, err = pcall(
+    require("aot.blind.invitations").invite,
+    spec,
+    "agy",
+    "/not-accessible",
+    1,
+    function()
+        called = true
+    end
+)
+assert(not called and not ok and tostring(err):find("local controls only", 1, true))
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/cli-print.XXXXXXXX" })
+local entry = spec.packet .. "/reference/entry.S"
+local source = F.read(entry)
+
+local function verify(path)
+    runner.compiled(spec, path, function(exe, meta, link)
+        assert(not meta.disassembly:find("zmm", 1, true))
+        local text = runner.measure(exe, cpu, 1)
+        local summary = require("aot.blind.scores").summarize(spec, text)["1"]
+        for _, name in ipairs(spec.modes) do
+            assert(#summary.raw_batch_ns[name] == 13)
+        end
+        local rows = require("aot.blind.cli-print-v1.streams")(runner.denseCases(exe, cpu, 1), spec)
+        assert(rows[62].lua:find("print()", 1, true))
+        assert(rows[30].lua:find("0x8000000000000000", 1, true))
+        assert(rows[41].lua:find("for i=1,2,0", 1, true))
+        local src = root .. "/events.S"
+        F.publish(src, rows[41].asm)
+        link(root .. "/program", src)
+        local h = dofile("../aot-open-corpus/capability/host.lua")
+        local function run(binary, script)
+            local bind = { "--ro-bind", binary, "/work/app" }
+            local cmd = { "/work/app" }
+            if script then
+                F.publish(root .. "/program.lua", script)
+                for _, value in ipairs({
+                    "--ro-bind",
+                    root .. "/program.lua",
+                    "/work/program.lua",
+                }) do
+                    bind[#bind + 1] = value
+                end
+                cmd[2] = "program.lua"
+                cmd[3] = "x"
+            end
+            return h.run(nil, bind, cmd)
+        end
+        local vm = run("./zig-out/bin/mahina", rows[41].lua)
+        local native = run(root .. "/program")
+        assert(
+            vm.code == 1
+                and native.code == 1
+                and h.same(vm.stdout, native.stdout)
+                and h.same(vm.stderr, native.stderr)
+        )
+        for _, name in ipairs({ "program", "program.lua", "events.S" }) do
+            assert(os.remove(root .. "/" .. name))
+        end
+    end)
+end
+
+verify(entry)
+
+local function reject(old, new, why)
+    local a, b = source:find(old, 1, true)
+    assert(a)
+    local path = root .. "/entry.S"
+    F.write(path, source:sub(1, a - 1) .. new .. source:sub(b + 1))
+    local accepted, reason = pcall(verify, path)
+    assert(not accepted and tostring(reason):find(why, 1, true), tostring(reason))
+end
+
+reject("mov byte ptr [r15],9", "mov byte ptr [r15],32", "WrongOutput")
+reject("cmp rax,-4", "cmp rax,-3", "WrongOutput")
+reject("mov eax,2\n.Ldone", "mov eax,0\n.Ldone", "BadFailure")
+reject("mov [rbp+4096],edx", "mov dword ptr [rbp+4096],0", "LineNotFlushed")
+reject("run_print:", "run_print:\n    mov qword ptr [rdi+8],1", "InputModified")
+reject(
+    "    pop rbp\n    ret",
+    "    pop rbp\n    mov dword ptr [rsp-4],0x3f80\n    ldmxcsr [rsp-4]\n    ret",
+    "BadFpControls"
+)
+reject(".globl run_print", ".globl extra\nextra: ret\n.globl run_print", "unexpected extra")
+reject(".Lpow:", ".zero 12288\n.Lpow:", "object budget")
+reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+assert(os.remove(root .. "/entry.S") and os.remove(root))
+print(
+    "cli-print-v1: all streams, real exit/diagnostic, compact budget, fault, ABI and isolation controls checked"
+)

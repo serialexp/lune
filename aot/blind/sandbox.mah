@@ -391,6 +391,23 @@ function M.compiled(spec, source, callback)
         end
         local disassembly, sections = inspect_object(obj, spec.exports, spec.imports)
 
+        if spec.id == "cli-print-v1" then
+            local code, data = 0, 0
+            for size, attr in sections:gmatch(
+                "%s%x+%s+%x+%s+(%x+)%s+%x+%s+([A-Z]+)%s+%d+%s+%d+%s+%d+%s*\n"
+            ) do
+                if attr:find("A", 1, true) then
+                    local n = tonumber(size, 16)
+                    assert(n == 0 or not attr:find("W", 1, true), "mutable static data")
+                    if attr:find("X", 1, true) then
+                        code = code + n
+                    else
+                        data = data + n
+                    end
+                end
+            end
+            assert(code > 0 and code <= 8192 and data <= 12288, "object budget")
+        end
         local link = { gcc }
         append(link, flags)
         append(link, { "-static", "-Wl,-z,noexecstack" })
@@ -415,7 +432,27 @@ function M.compiled(spec, source, callback)
             end
         end
         append(recorded_flags, flags)
-        local function standalone(output)
+        local function standalone(output, descriptor)
+            if spec.id == "cli-print-v1" then
+                assert(descriptor)
+                sandbox(
+                    {
+                        gcc,
+                        "-static",
+                        "-nostdlib",
+                        "-s",
+                        "-Wl,-e,cli_start,-z,noexecstack,-z,noseparate-code",
+                        "/events.S",
+                        "/entry.o",
+                        "-o",
+                        "/product",
+                    },
+                    { ["events.S"] = descriptor, ["entry.o"] = obj },
+                    true,
+                    output
+                )
+                return
+            end
             assert(spec.id == "dense-loop-v1")
             sandbox(
                 {

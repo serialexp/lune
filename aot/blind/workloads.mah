@@ -42,7 +42,46 @@ local function floatSpec(name, taskHash, headerHash)
     }
 end
 
+local printMix = {}
+for i = 1, 19 do
+    printMix[i] = "digits=" .. i
+end
+for _, key in ipairs({
+    "extrema", "special", "powers", "halfway", "subnormal", "tabs", "buffer-1", "buffer",
+    "buffer+1", "line", "retry", "error",
+}) do
+    printMix[#printMix + 1] = key
+end
 local specs = {
+    ["cli-print-v1"] = {
+        packet = root .. "cli-print-v1",
+        header = "print.h",
+        local_only = true,
+        mask_agy = true,
+        dense_routes = true,
+        rejection_feedback = true,
+        hashes = {
+            ["TASK.md"] = "f2512ffcd408ff072ee7efe1c177506112cf3236b4b92fa7d75a1e7d398cf1b8",
+            ["print.h"] = "5b92b65ba32360d9f1748fe9f61d13fb0fd404cfcede4692562fe6301cfcb348",
+        },
+        judge = root .. "cli-print-v1/judge.zig",
+        object = ".zig-cache/trial-cli-print-v1.o",
+        exports = { "run_print", "cli_start" },
+        imports = { program = true },
+        sizes = { 1 },
+        unit = "stream",
+        archive = "cli-print-v1-trial-runs",
+        coverage = {
+            axes = {
+                { "exponent", 0, 2047 },
+                { "fraction", 0, 0xfffffffffffff },
+                { "bytes", 0, 32768 },
+                { "arity", 0, 63 },
+                { "holdout", 0, 1 },
+            },
+            mixed = printMix,
+        },
+    },
     ["dense-loop-v1"] = {
         packet = root .. "dense-loop-v1",
         header = "dense.h",

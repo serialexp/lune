@@ -1,0 +1,72 @@
+-- Generate both immutable process descriptors and ordinary source literals
+-- from the isolated Zig judge's exact bit records, never its rendered text.
+local function number(bits)
+    local sign = bits < 0 and "-" or ""
+    local e = (bits >> 52) & 2047
+    local f = bits & 0xfffffffffffff
+    if e == 2047 then
+        if f == 0 then
+            return sign .. "(1/0)"
+        end
+        return bits < 0 and "(0/0)" or "-(0/0)"
+    end
+    return sign .. string.format("0x%d.%013xp%d", e == 0 and 0 or 1, f, math.max(e, 1) - 1023)
+end
+
+local function materialize(events)
+    local code = { "if arg[1] then " }
+    local data = {
+        ".section .rodata\n.balign 8\n.globl program\nprogram: .quad events,",
+        tostring(#events),
+        "\nevents:\n",
+    }
+    local spans = {}
+    local row = {}
+    for i, e in ipairs(events) do
+        local k, v = e[1], e[2]
+        local ptr = "0"
+        if k == 6 then
+            code[#code + 1] = "print(" .. table.concat(row, ",") .. "); "
+            row = {}
+        elseif k == 7 then
+            code[#code + 1] = "for i=1,2,0 do end; "
+            ptr = "bytes" .. i
+            local text = "mahina: runtime error: 'for' step is zero at program.lua:1\n"
+            assert(#text == v)
+            spans[#spans + 1] = ptr .. ': .ascii "' .. text:sub(1, -2) .. '\\n"\n'
+        elseif k == 2 then
+            ptr = "bytes" .. i
+            local text = v == 6 and "abc\\x00\\t\\n" or string.rep("x", v)
+            row[#row + 1] = '"' .. text .. '"'
+            spans[#spans + 1] = ptr
+                .. ': .ascii "'
+                .. (v == 6 and "abc\\000\\t\\n" or text)
+                .. '"\n'
+        else
+            row[#row + 1] = k == 0 and string.format("0x%x", v)
+                or k == 1 and number(v)
+                or ({ "nil", "false", "true" })[k - 2]
+        end
+        data[#data + 1] = string.format("    .quad %d,%d,%s\n", k, v, ptr)
+    end
+    assert(#row == 0)
+    return table.concat(code) .. "end\n",
+        table.concat(data) .. table.concat(spans) .. '.section .note.GNU-stack,"",@progbits\n'
+end
+
+return function(dump, spec)
+    local batches = {}
+    for mode, k, v in dump:gmatch("(%d+) (%d+) (%-?%d+)\n") do
+        local i = tonumber(mode) + 1
+        batches[i] = batches[i] or {}
+        local bits = tonumber(v)
+        assert(math.type(bits) == "integer")
+        table.insert(batches[i], { tonumber(k), bits })
+    end
+    assert(#batches == #spec.modes)
+    for i, events in ipairs(batches) do
+        local lua, asm = materialize(events)
+        batches[i] = { lua = lua, asm = asm }
+    end
+    return batches
+end
