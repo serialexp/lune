@@ -154,6 +154,12 @@ pub const ErrorClass = enum(u8) {
     not_seekable = 9,
     /// Removing a directory that still has entries.
     not_empty = 10,
+    /// Treating a non-directory as a directory (`fs.list("file")`, `fs.mkdir("file/sub")`).
+    not_a_directory = 11,
+    /// Too many levels of symbolic links.
+    symlink_loop = 12,
+    /// Built-in depth or entry limit reached (`fs.walk`, `fs.list`, `fs.glob`).
+    limit_exceeded = 13,
 
     pub fn text(self: ErrorClass) []const u8 {
         return switch (self) {
@@ -167,6 +173,9 @@ pub const ErrorClass = enum(u8) {
             .not_writable => "not open for writing",
             .not_seekable => "not seekable",
             .not_empty => "directory not empty",
+            .not_a_directory => "not a directory",
+            .symlink_loop => "too many levels of symbolic links",
+            .limit_exceeded => "limit exceeded",
         };
     }
 };
@@ -252,6 +261,32 @@ pub const HostSystem = struct {
         /// A fresh temporary file name.
         tmpname: ?*const fn (ctx: *anyopaque) Result([]const u8) = null,
 
+        // ---- filesystem metadata, traversal & mutations (doc 93) ----
+        /// Metadata for `path` (following symlinks when `follow_symlinks`).
+        stat: ?*const fn (ctx: *anyopaque, path: []const u8, follow_symlinks: bool) Result(FsStat) = null,
+        /// Whether `path` exists (following symlinks; any entry kind).
+        probeExists: ?*const fn (ctx: *anyopaque, path: []const u8) bool = null,
+        /// Whether `path` exists and is a directory (following symlinks).
+        probeIsDir: ?*const fn (ctx: *anyopaque, path: []const u8) bool = null,
+        /// Immediate entry names of `req.dir`, returned as a canonical `fs_list`
+        /// format-0 (or failure) byte record valid until the next host call.
+        listDir: ?*const fn (ctx: *anyopaque, req: FsListRequest) FsListOutcome = null,
+        /// Recursive traversal of `req.dir`, returned as a canonical `fs_list`
+        /// format-0/1 (or failure) byte record valid until the next host call.
+        walkDir: ?*const fn (ctx: *anyopaque, req: FsWalkRequest) FsListOutcome = null,
+        /// Create directory `path` (`parents`: create missing ancestors and
+        /// succeed if already a directory; `mode`: 12-bit POSIX permission bits).
+        mkdir: ?*const fn (ctx: *anyopaque, path: []const u8, parents: bool, mode: u16) ?ErrorClass = null,
+        /// Create a uniquely named empty directory with mode 0700 (POSIX) and
+        /// return its path (valid until the next host call).
+        mkdtemp: ?*const fn (ctx: *anyopaque, prefix: []const u8, dir: ?[]const u8) Result([]const u8) = null,
+        /// Change permissions on `path` (12-bit POSIX bits; owner-write bit maps
+        /// to `FILE_ATTRIBUTE_READONLY` on Windows).
+        chmod: ?*const fn (ctx: *anyopaque, path: []const u8, mode: u16) ?ErrorClass = null,
+        /// Recursively delete `path` without following symlinks, refusing CWD,
+        /// any ancestor of CWD, or any filesystem root.
+        removeAll: ?*const fn (ctx: *anyopaque, path: []const u8, stop: ?StopPoll) FsRemoveAllOutcome = null,
+
         // ---- environment ----
         /// An environment variable, or null if unset (`""` if set but empty).
         getenv: ?*const fn (ctx: *anyopaque, name: []const u8) ?[]const u8 = null,
@@ -259,6 +294,8 @@ pub const HostSystem = struct {
         /// The slices are valid only during the call to `visit`. A host without
         /// this function has an empty environment as far as `os.environ` goes.
         environ: ?*const fn (ctx: *anyopaque, visit: EnvVisitFn, visit_ctx: *anyopaque) void = null,
+        /// Logical CPUs available to the process (always `>= 1`).
+        cpuCount: ?*const fn (ctx: *anyopaque) u32 = null,
 
         // ---- the working directory and the environment (doc 75 §6) ----
         /// Set a variable of the environment `getenv`, `environ` and an
@@ -487,4 +524,274 @@ pub fn encodeLocalZone(zone: LocalZone, buf: *[max_local_zone_len]u8) []const u8
 /// decoder has checked it is at least `local_zone_fixed_len` bytes.
 pub fn decodeLocalZone(rec: []const u8) LocalZone {
     return .{ .offset = std.mem.readInt(i32, rec[0..4], .little), .dst = rec[4] != 0, .abbr = rec[local_zone_fixed_len..] };
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem metadata, traversal & recursive removal (doc 93)
+// ---------------------------------------------------------------------------
+
+/// Entry kind reported by `fs.stat` and `fs.walk`. Ordinals are part of the
+/// `fs_stat` and `fs_list` wire records (append-only).
+pub const FsKind = enum(u8) {
+    file = 0,
+    directory = 1,
+    symlink = 2,
+    fifo = 3,
+    socket = 4,
+    char_device = 5,
+    block_device = 6,
+    other = 7,
+
+    pub fn name(self: FsKind) []const u8 {
+        return switch (self) {
+            .file => "file",
+            .directory => "directory",
+            .symlink => "symlink",
+            .fifo => "fifo",
+            .socket => "socket",
+            .char_device => "char_device",
+            .block_device => "block_device",
+            .other => "other",
+        };
+    }
+
+    pub fn fromName(s: []const u8) ?FsKind {
+        if (std.mem.eql(u8, s, "file")) return .file;
+        if (std.mem.eql(u8, s, "directory")) return .directory;
+        if (std.mem.eql(u8, s, "symlink")) return .symlink;
+        if (std.mem.eql(u8, s, "fifo")) return .fifo;
+        if (std.mem.eql(u8, s, "socket")) return .socket;
+        if (std.mem.eql(u8, s, "char_device")) return .char_device;
+        if (std.mem.eql(u8, s, "block_device")) return .block_device;
+        if (std.mem.eql(u8, s, "other")) return .other;
+        return null;
+    }
+
+    pub fn bit(self: FsKind) u8 {
+        return @as(u8, 1) << @intCast(@intFromEnum(self));
+    }
+};
+
+pub const fs_all_kinds_mask: u8 = 0xFF;
+
+/// Metadata returned by `HostSystem.VTable.stat` (doc 93 §2.2).
+pub const FsStat = struct {
+    kind: FsKind,
+    size: u64,
+    mode: u16,
+    mtime_ns: i64,
+    readonly: bool,
+};
+
+/// Fixed binary length of an `fs_stat` effect byte record (doc 93 §5.1):
+/// `u8 kind`, `u8 flags` (bit 0 = readonly), `u64 size`, `u64 mode`, `i64 mtime_ns`.
+pub const fs_stat_record_len: usize = 26;
+
+pub fn encodeFsStat(st: FsStat, buf: *[fs_stat_record_len]u8) []const u8 {
+    buf[0] = @intFromEnum(st.kind);
+    buf[1] = @intFromBool(st.readonly);
+    std.mem.writeInt(u64, buf[2..10], st.size, .little);
+    std.mem.writeInt(u64, buf[10..18], @as(u64, st.mode), .little);
+    std.mem.writeInt(i64, buf[18..26], st.mtime_ns, .little);
+    return buf[0..fs_stat_record_len];
+}
+
+pub fn decodeFsStat(rec: []const u8) ?FsStat {
+    if (rec.len != fs_stat_record_len) return null;
+    const kind = std.enums.fromInt(FsKind, rec[0]) orelse return null;
+    if (rec[1] > 1) return null;
+    const mode64 = std.mem.readInt(u64, rec[10..18], .little);
+    if (mode64 > 0x0FFF) return null;
+    return .{
+        .kind = kind,
+        .readonly = rec[1] != 0,
+        .size = std.mem.readInt(u64, rec[2..10], .little),
+        .mode = @intCast(mode64),
+        .mtime_ns = std.mem.readInt(i64, rec[18..26], .little),
+    };
+}
+
+/// Why a long host traversal (`list`/`walk`/`glob`/`remove_all`) was cut short
+/// by the VM (doc 93 §6.4).
+pub const StopReason = enum(u8) {
+    none = 0,
+    interrupted = 1,
+    terminated = 2,
+};
+
+/// Lightweight poll callback passed into host traversal loops so Ctrl-C
+/// (`Heap.interruptPending`) and debugger terminate (`DebugHooks.flag_terminate`)
+/// unwind promptly without logging partial effects.
+pub const StopPoll = struct {
+    ctx: *anyopaque,
+    poll: *const fn (ctx: *anyopaque) StopReason,
+
+    pub fn check(self: ?StopPoll) StopReason {
+        const p = self orelse return .none;
+        return p.poll(p.ctx);
+    }
+};
+
+/// Built-in default depth ceiling when `opts.max_depth` is omitted (doc 93 §6.4).
+pub const fs_default_max_depth: u16 = 256;
+/// Hard ceiling for caller-supplied `opts.max_depth`.
+pub const fs_hard_max_depth: u16 = 4096;
+/// Default maximum kept entries for `list`/`walk`/`glob` (`0` = unlimited).
+pub const fs_default_max_entries: usize = 1_000_000;
+
+/// Optional host-side filter callback (used by `fs.glob`) evaluated before an
+/// entry is copied into the output scratch arena.
+pub const FsWalkMatchFn = *const fn (ctx: *anyopaque, rel_path: []const u8, kind: FsKind) bool;
+
+pub const FsListRequest = struct {
+    dir: []const u8,
+    max_entries: usize = fs_default_max_entries,
+    skip_non_utf8: bool = false,
+    stop: ?StopPoll = null,
+};
+
+pub const FsWalkRequest = struct {
+    dir: []const u8,
+    follow_symlinks: bool = false,
+    skip_hidden: bool = false,
+    skip_non_utf8: bool = false,
+    kinds: u8 = fs_all_kinds_mask,
+    /// When non-null, stops descending quietly at that depth (`1..4096`).
+    /// When null, uses `fs_default_max_depth` and fails with `limit_exceeded`
+    /// naming the directory if exceeded.
+    max_depth: ?u16 = null,
+    max_entries: usize = fs_default_max_entries,
+    match_ctx: ?*anyopaque = null,
+    match_fn: ?FsWalkMatchFn = null,
+    /// Optional prefix prepended to emitted `rel_path` (used by `fs.glob` when
+    /// walking a literal subdirectory prefix).
+    result_prefix: []const u8 = "",
+    /// Starting depth offset when `dir` is already a literal subdirectory prefix
+    /// beneath the caller's root (`fs.glob`), so both built-in and caller depth
+    /// ceilings are measured from the true root.
+    initial_depth: u16 = 0,
+    /// `true` = format 1 (walk entries `{path, kind, depth}` in DFS pre-order
+    /// with sorted siblings); `false` = format 0 (paths only, globally sorted).
+    include_meta: bool = true,
+    stop: ?StopPoll = null,
+};
+
+pub const FsListOutcome = union(enum) {
+    /// Canonical `fs_list` byte record (doc 93 §5.2), valid until next host call.
+    encoded: []const u8,
+    /// Cancelled mid-traversal by VM interrupt or debugger terminate.
+    stopped: StopReason,
+    /// Host out of memory.
+    out_of_memory,
+};
+
+pub const FsRemoveAllOutcome = union(enum) {
+    removed,
+    missing,
+    /// Target refused as CWD, ancestor of CWD, or filesystem root.
+    unsafe_path,
+    /// Mid-tree or root host failure; `path` is valid UTF-8 and valid until next host call.
+    fail: struct { class: ErrorClass, path: []const u8 },
+    stopped: StopReason,
+    out_of_memory,
+};
+
+/// Encode an `fs_list` failure record into `out` (`[1, class, u32 path_len, path]`).
+pub fn encodeFsListFail(gpa: std.mem.Allocator, out: *std.ArrayList(u8), class: ErrorClass, path: []const u8) std.mem.Allocator.Error!void {
+    out.clearRetainingCapacity();
+    try out.ensureUnusedCapacity(gpa, 6 + path.len);
+    out.appendAssumeCapacity(1);
+    out.appendAssumeCapacity(@intFromEnum(class));
+    out.appendSliceAssumeCapacity(&std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(path.len))));
+    out.appendSliceAssumeCapacity(path);
+}
+
+/// Pure, zero-allocation validator for an `fs_list` byte record (doc 93 §5.2).
+/// Used on replay BEFORE advancing `effect_cursor` or allocating Lua tables.
+pub fn validateFsList(rec: []const u8, expected_format: u8) bool {
+    if (rec.len < 6) return false;
+    const status = rec[0];
+    if (status == 1) {
+        _ = std.enums.fromInt(ErrorClass, rec[1]) orelse return false;
+        const path_len = std.mem.readInt(u32, rec[2..6], .little);
+        if (rec.len - 6 != path_len) return false;
+        return std.unicode.utf8ValidateSlice(rec[6..]);
+    }
+    if (status != 0) return false;
+    const fmt = rec[1];
+    if (fmt != expected_format) return false;
+    const count = std.mem.readInt(u32, rec[2..6], .little);
+    var pos: usize = 6;
+    if (fmt == 0) {
+        if (count > (rec.len - 6) / 4) return false;
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            if (rec.len - pos < 4) return false;
+            const len = std.mem.readInt(u32, rec[pos..][0..4], .little);
+            pos += 4;
+            if (rec.len - pos < len) return false;
+            if (!std.unicode.utf8ValidateSlice(rec[pos..][0..len])) return false;
+            pos += len;
+        }
+    } else if (fmt == 1) {
+        if (count > (rec.len - 6) / 7) return false;
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            if (rec.len - pos < 7) return false;
+            _ = std.enums.fromInt(FsKind, rec[pos]) orelse return false;
+            const len = std.mem.readInt(u32, rec[pos + 3 ..][0..4], .little);
+            pos += 7;
+            if (rec.len - pos < len) return false;
+            if (!std.unicode.utf8ValidateSlice(rec[pos..][0..len])) return false;
+            pos += len;
+        }
+    } else {
+        return false;
+    }
+    return pos == rec.len;
+}
+
+/// Encode an `fs_remove_all` effect byte record into `out` (doc 93 §5.1):
+/// `0` = removed, `1` = missing, `2` = failed `[u8 class][u32 path_len][path]`,
+/// `3` = unsafe_path (host-dependent refusal, replayed as a catchable error).
+pub fn encodeFsRemoveAll(gpa: std.mem.Allocator, out: *std.ArrayList(u8), status: union(enum) { removed, missing, unsafe_path, fail: struct { class: ErrorClass, path: []const u8 } }) std.mem.Allocator.Error!void {
+    out.clearRetainingCapacity();
+    switch (status) {
+        .removed => try out.append(gpa, 0),
+        .missing => try out.append(gpa, 1),
+        .unsafe_path => try out.append(gpa, 3),
+        .fail => |f| {
+            try out.ensureUnusedCapacity(gpa, 6 + f.path.len);
+            out.appendAssumeCapacity(2);
+            out.appendAssumeCapacity(@intFromEnum(f.class));
+            out.appendSliceAssumeCapacity(&std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(f.path.len))));
+            out.appendSliceAssumeCapacity(f.path);
+        },
+    }
+}
+
+pub const DecodedRemoveAll = union(enum) {
+    removed,
+    missing,
+    unsafe_path,
+    fail: struct { class: ErrorClass, path: []const u8 },
+};
+
+pub fn decodeFsRemoveAll(rec: []const u8) ?DecodedRemoveAll {
+    if (rec.len == 0) return null;
+    return switch (rec[0]) {
+        0 => if (rec.len == 1) .removed else null,
+        1 => if (rec.len == 1) .missing else null,
+        2 => blk: {
+            if (rec.len < 6) break :blk null;
+            const class = std.enums.fromInt(ErrorClass, rec[1]) orelse break :blk null;
+            const len = std.mem.readInt(u32, rec[2..6], .little);
+            if (rec.len - 6 != len) break :blk null;
+            const path = rec[6..];
+            if (!std.unicode.utf8ValidateSlice(path)) break :blk null;
+            break :blk .{ .fail = .{ .class = class, .path = path } };
+        },
+        3 => if (rec.len == 1) .unsafe_path else null,
+        else => null,
+    };
 }

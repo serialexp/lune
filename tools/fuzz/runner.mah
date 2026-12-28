@@ -16,7 +16,7 @@ local Gen = require("tools.fuzz.generate")
 local M = {}
 
 -- Must match `snapshot_format_version` in `src/keyframeser.zig`.
-M.SNAPSHOT_VERSION = 32
+M.SNAPSHOT_VERSION = 33
 
 local MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 local SUPPORTED_FLAGS_CACHE = {}

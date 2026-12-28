@@ -63,6 +63,7 @@ test "hand-built snapshot edge corpus round-trips byte-exact" {
             .globals_id = 2,
             .string_metatable_id = 0,
             .file_metatable_id = 0,
+            .rng_metatable_id = 0,
             .io_input_id = 0,
             .io_output_id = 0,
             .next_file_id = 3,
@@ -224,7 +225,7 @@ test "VM-driven snapshot captures a complete, non-dangling heap graph" {
             // to a present object — no dangling reference.
             var refs: std.ArrayList(u32) = .empty;
             for (kf.objects) |o| switch (o.body) {
-                .HeapString, .HeapNative, .HeapFile, .HeapBytes, .HeapHostNative => {},
+                .HeapString, .HeapNative, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng => {},
                 .HeapTable => |t| {
                     for (t.array) |v| if (refId(v)) |id| try refs.append(a, id);
                     for (t.entries) |e| {
@@ -265,7 +266,7 @@ test "VM-driven snapshot captures a complete, non-dangling heap graph" {
                 .HeapNative => n_native += 1,
                 .HeapString => n_string += 1,
                 .HeapFile => {}, // io.stdout / io.stderr
-                .HeapThread, .HeapBytes, .HeapHostNative => {},
+                .HeapThread, .HeapBytes, .HeapHostNative, .HeapRng => {},
             };
             try testing.expect(n_table >= 2); // globals + g
             try testing.expect(n_closure >= 1); // g.add
@@ -298,6 +299,10 @@ test "snapshot wire enum ordinals (HeapObject.obj_type) are a pinned contract" {
     try testing.expectEqual(@as(u8, 4), @intFromEnum(ObjectType.upvalue));
     try testing.expectEqual(@as(u8, 5), @intFromEnum(ObjectType.typed_array));
     try testing.expectEqual(@as(u8, 6), @intFromEnum(ObjectType.host));
+    try testing.expectEqual(@as(u8, 7), @intFromEnum(ObjectType.file));
+    try testing.expectEqual(@as(u8, 8), @intFromEnum(ObjectType.thread));
+    try testing.expectEqual(@as(u8, 9), @intFromEnum(ObjectType.bytebuf));
+    try testing.expectEqual(@as(u8, 11), @intFromEnum(ObjectType.rng));
 }
 
 /// Doc 61 P4 probe: tries a capture from wherever it is called and records

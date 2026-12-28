@@ -4192,6 +4192,104 @@ export class HeapBytesDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
+ * Doc 93 §7.2 (v33): an independent seeded PRNG userdata (`math.rng`). Carries its four Xoshiro256++ state words; restore rejects the illegal all-zero fixed point.
+ */
+export interface HeapRngInput {
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s0: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s1: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s2: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s3: bigint;
+}
+
+/**
+ * Doc 93 §7.2 (v33): an independent seeded PRNG userdata (`math.rng`). Carries its four Xoshiro256++ state words; restore rejects the illegal all-zero fixed point.
+ */
+export interface HeapRngOutput {
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s0: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s1: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s2: bigint;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  s3: bigint;
+}
+
+export type HeapRng = HeapRngOutput;
+
+export class HeapRngEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: HeapRngInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint64(value.s0, "little_endian");
+    this.writeUint64(value.s1, "little_endian");
+    this.writeUint64(value.s2, "little_endian");
+    this.writeUint64(value.s3, "little_endian");
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a HeapRng value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: HeapRng): number {
+    return 32; // s0 + s1 + s2 + s3
+  }
+}
+
+export class HeapRngDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): HeapRngOutput {
+    const value: any = {};
+
+    value.s0 = this.readUint64("little_endian");
+    value.s1 = this.readUint64("little_endian");
+    value.s2 = this.readUint64("little_endian");
+    value.s3 = this.readUint64("little_endian");
+    return value;
+  }
+}
+
+/**
  * A stack that isn't running (doc 73): its live register window (a slot dead at capture is a DeadSlot tombstone, by the same keep set the collector walks it with), its call frames, bottom first, and its open upvalues. Laid out exactly as Keyframe's stack/frames/open_upvalues, which describe the running stack.
  */
 export interface ThreadContextInput {
@@ -4818,7 +4916,7 @@ export class HeapThreadDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8, bytebuf=9; one value has no ObjectType of its own: 10 is a native an embedding host registered, HeapHostNative, whose ObjectType is native). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
+ * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8, bytebuf=9, rng=11; one value has no ObjectType of its own: 10 is a native an embedding host registered, HeapHostNative, whose ObjectType is native). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
  */
 export interface HeapObjectInput {
   /**
@@ -4838,7 +4936,7 @@ export interface HeapObjectInput {
    * @remarks
    *
    * Discriminator: field 'obj_type'
-   * Variants: 9
+   * Variants: 10
    * - HeapString (when value === 0)
    * - HeapTable (when value === 1)
    * - HeapClosure (when value === 2)
@@ -4848,12 +4946,13 @@ export interface HeapObjectInput {
    * - HeapThread (when value === 8)
    * - HeapBytes (when value === 9)
    * - HeapHostNative (when value === 10)
+   * - HeapRng (when value === 11)
    */
-  body: { type: 'HeapString'; value: HeapStringInput } | { type: 'HeapTable'; value: HeapTableInput } | { type: 'HeapClosure'; value: HeapClosureInput } | { type: 'HeapNative'; value: HeapNativeInput } | { type: 'HeapUpvalue'; value: HeapUpvalueInput } | { type: 'HeapFile'; value: HeapFileInput } | { type: 'HeapThread'; value: HeapThreadInput } | { type: 'HeapBytes'; value: HeapBytesInput } | { type: 'HeapHostNative'; value: HeapHostNativeInput };
+  body: { type: 'HeapString'; value: HeapStringInput } | { type: 'HeapTable'; value: HeapTableInput } | { type: 'HeapClosure'; value: HeapClosureInput } | { type: 'HeapNative'; value: HeapNativeInput } | { type: 'HeapUpvalue'; value: HeapUpvalueInput } | { type: 'HeapFile'; value: HeapFileInput } | { type: 'HeapThread'; value: HeapThreadInput } | { type: 'HeapBytes'; value: HeapBytesInput } | { type: 'HeapHostNative'; value: HeapHostNativeInput } | { type: 'HeapRng'; value: HeapRngInput };
 }
 
 /**
- * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8, bytebuf=9; one value has no ObjectType of its own: 10 is a native an embedding host registered, HeapHostNative, whose ObjectType is native). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
+ * One heap object in a snapshot, tagged by `obj_type` (mirrors object.ObjectType: string=0, table=1, function=2, native=3, upvalue=4, file=7, thread=8, bytebuf=9, rng=11; one value has no ObjectType of its own: 10 is a native an embedding host registered, HeapHostNative, whose ObjectType is native). `id` is the object's stable GcHeader.id and the key every HeapRef points at. typed_array(5)/host(6) have no variant yet — emitting one is a serializer bug (UnsupportedObject), not a silent drop.
  */
 export interface HeapObjectOutput {
   /**
@@ -4873,7 +4972,7 @@ export interface HeapObjectOutput {
    * @remarks
    *
    * Discriminator: field 'obj_type'
-   * Variants: 9
+   * Variants: 10
    * - HeapString (when value === 0)
    * - HeapTable (when value === 1)
    * - HeapClosure (when value === 2)
@@ -4883,8 +4982,9 @@ export interface HeapObjectOutput {
    * - HeapThread (when value === 8)
    * - HeapBytes (when value === 9)
    * - HeapHostNative (when value === 10)
+   * - HeapRng (when value === 11)
    */
-  body: { type: 'HeapString'; value: HeapStringOutput } | { type: 'HeapTable'; value: HeapTableOutput } | { type: 'HeapClosure'; value: HeapClosureOutput } | { type: 'HeapNative'; value: HeapNativeOutput } | { type: 'HeapUpvalue'; value: HeapUpvalueOutput } | { type: 'HeapFile'; value: HeapFileOutput } | { type: 'HeapThread'; value: HeapThreadOutput } | { type: 'HeapBytes'; value: HeapBytesOutput } | { type: 'HeapHostNative'; value: HeapHostNativeOutput };
+  body: { type: 'HeapString'; value: HeapStringOutput } | { type: 'HeapTable'; value: HeapTableOutput } | { type: 'HeapClosure'; value: HeapClosureOutput } | { type: 'HeapNative'; value: HeapNativeOutput } | { type: 'HeapUpvalue'; value: HeapUpvalueOutput } | { type: 'HeapFile'; value: HeapFileOutput } | { type: 'HeapThread'; value: HeapThreadOutput } | { type: 'HeapBytes'; value: HeapBytesOutput } | { type: 'HeapHostNative'; value: HeapHostNativeOutput } | { type: 'HeapRng'; value: HeapRngOutput };
 }
 
 export type HeapObject = HeapObjectOutput;
@@ -4902,6 +5002,7 @@ export const enum HeapObjectBodyVariant {
   HeapThread = 'HeapThread',
   HeapBytes = 'HeapBytes',
   HeapHostNative = 'HeapHostNative',
+  HeapRng = 'HeapRng',
 }
 
 export class HeapObjectEncoder extends BitStreamEncoder {
@@ -4979,6 +5080,13 @@ export class HeapObjectEncoder extends BitStreamEncoder {
       for (const byte of encoded_value) {
         this.writeUint8(byte);
       }
+    }
+    else if (value.body.type === 'HeapRng') {
+      const encoder_value = new HeapRngEncoder();
+      const encoded_value = encoder_value.encode(value.body.value);
+      for (const byte of encoded_value) {
+        this.writeUint8(byte);
+      }
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.body as any).type}`);
     }
@@ -5026,6 +5134,10 @@ export class HeapObjectEncoder extends BitStreamEncoder {
     }
     else if (value.body.type === 'HeapHostNative') {
       const _enc = new HeapHostNativeEncoder();
+      size += _enc.calculateSize(value.body.value);
+    }
+    else if (value.body.type === 'HeapRng') {
+      const _enc = new HeapRngEncoder();
       size += _enc.calculateSize(value.body.value);
     }
     else {
@@ -5099,6 +5211,12 @@ export class HeapObjectDecoder extends SeekableBitStreamDecoder {
       const payload = decoder.decode();
       this.byteOffset += decoder.byteOffset;
       value.body = { type: 'HeapHostNative', value: payload };
+    }
+    else if (value.obj_type === 11) {
+      const decoder = new HeapRngDecoder(this.bytes.slice(this.byteOffset), value);
+      const payload = decoder.decode();
+      this.byteOffset += decoder.byteOffset;
+      value.body = { type: 'HeapRng', value: payload };
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${value.obj_type}`);
     }
@@ -5976,6 +6094,11 @@ export interface KeyframeInput {
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
    */
+  rng_metatable_id: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
   io_input_id: number;
   /**
    * 32-bit Unsigned Integer
@@ -6149,6 +6272,11 @@ export interface KeyframeOutput {
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
    */
+  rng_metatable_id: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
   io_input_id: number;
   /**
    * 32-bit Unsigned Integer
@@ -6315,6 +6443,7 @@ export class KeyframeEncoder extends BitStreamEncoder {
     this.writeUint32(value.globals_id, "little_endian");
     this.writeUint32(value.string_metatable_id, "little_endian");
     this.writeUint32(value.file_metatable_id, "little_endian");
+    this.writeUint32(value.rng_metatable_id, "little_endian");
     this.writeUint32(value.io_input_id, "little_endian");
     this.writeUint32(value.io_output_id, "little_endian");
     this.writeUint32(value.next_file_id, "little_endian");
@@ -6430,7 +6559,7 @@ export class KeyframeEncoder extends BitStreamEncoder {
    */
   calculateSize(value: Keyframe): number {
     let size = 0;
-    size += 36; // globals_id + string_metatable_id + file_metatable_id + io_input_id + io_output_id + next_file_id + next_obj_id + gc_target
+    size += 40; // globals_id + string_metatable_id + file_metatable_id + rng_metatable_id + io_input_id + io_output_id + next_file_id + next_obj_id + gc_target
     // objects: array (kind: length_prefixed)
     for (const item of value.objects) {
       const objects_itemEncoder = new HeapObjectEncoder();
@@ -6510,6 +6639,7 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
     value.globals_id = this.readUint32("little_endian");
     value.string_metatable_id = this.readUint32("little_endian");
     value.file_metatable_id = this.readUint32("little_endian");
+    value.rng_metatable_id = this.readUint32("little_endian");
     value.io_input_id = this.readUint32("little_endian");
     value.io_output_id = this.readUint32("little_endian");
     value.next_file_id = this.readUint32("little_endian");
@@ -6575,6 +6705,12 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
         const payload = decoder.decode();
         this.byteOffset += decoder.byteOffset;
         objects__iter.body = { type: 'HeapHostNative', value: payload };
+      }
+      else if (objects__iter.obj_type === 11) {
+        const decoder = new HeapRngDecoder(this.bytes.slice(this.byteOffset), objects__iter);
+        const payload = decoder.decode();
+        this.byteOffset += decoder.byteOffset;
+        objects__iter.body = { type: 'HeapRng', value: payload };
       } else {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${objects__iter.obj_type}`);
       }
@@ -7763,6 +7899,7 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
     value.keyframe.globals_id = this.readUint32("little_endian");
     value.keyframe.string_metatable_id = this.readUint32("little_endian");
     value.keyframe.file_metatable_id = this.readUint32("little_endian");
+    value.keyframe.rng_metatable_id = this.readUint32("little_endian");
     value.keyframe.io_input_id = this.readUint32("little_endian");
     value.keyframe.io_output_id = this.readUint32("little_endian");
     value.keyframe.next_file_id = this.readUint32("little_endian");
@@ -7828,6 +7965,12 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
         const payload = decoder.decode();
         this.byteOffset += decoder.byteOffset;
         keyframe_objects__iter.body = { type: 'HeapHostNative', value: payload };
+      }
+      else if (keyframe_objects__iter.obj_type === 11) {
+        const decoder = new HeapRngDecoder(this.bytes.slice(this.byteOffset), keyframe_objects__iter);
+        const payload = decoder.decode();
+        this.byteOffset += decoder.byteOffset;
+        keyframe_objects__iter.body = { type: 'HeapRng', value: payload };
       } else {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${keyframe_objects__iter.obj_type}`);
       }

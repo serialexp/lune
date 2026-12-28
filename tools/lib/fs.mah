@@ -1,6 +1,7 @@
 -- Path, filesystem, and host-environment helpers for mahina CLI tools.
 
 local bytes = require("tools.lib.bytes")
+local std_fs = fs
 
 local M = {}
 
@@ -199,71 +200,32 @@ function M.relpath(p, base)
 end
 
 function M.exists(p)
-    local ok, f = pcall(io.open, p, "rb")
-    if ok and f then
-        pcall(f.close, f)
-        return true
-    end
-    if type(f) == "string" and f:find("not found", 1, true) then
-        return false
-    end
-    local r = proc.run({
-        "test",
-        "-e",
-        p,
-        stdout = "null",
-        stderr = "null",
-        check = false,
-    })
-    return r.ok
+    return std_fs.exists(p)
 end
 
 function M.is_dir(p)
-    local r = proc.run({
-        "test",
-        "-d",
-        p,
-        stdout = "null",
-        stderr = "null",
-        check = false,
-    })
-    return r.ok
+    return std_fs.is_dir(p)
 end
 
 function M.mkdir_p(p)
     if p == "" or p == "." then
         return
     end
-    proc.run({
-        "mkdir",
-        "-p",
-        p,
-        stdout = "null",
-        stderr = "capture",
-    })
+    std_fs.mkdir(p, { parents = true })
 end
 
 function M.mkdtemp(prefix)
-    local tmpl = (prefix or "mahina-tmp") .. ".XXXXXX"
-    local tmpdir = os.getenv("TMPDIR") or "/tmp"
-    local r = proc.run({
-        "mktemp",
-        "-d",
-        M.join(tmpdir, tmpl),
-        stdout = "capture",
-        stderr = "capture",
-    })
-    return bytes.decode_lossy(r.stdout):gsub("%s+$", "")
+    return std_fs.mkdtemp((prefix or "mahina-tmp") .. ".")
 end
 
 function M.chmod(p, mode)
-    proc.run({
-        "chmod",
-        mode,
-        p,
-        stdout = "null",
-        stderr = "capture",
-    })
+    if mode == "+x" then
+        local st = std_fs.stat(p)
+        local cur = tonumber(st.mode, 8)
+        std_fs.chmod(p, cur | tonumber("111", 8))
+        return
+    end
+    std_fs.chmod(p, mode)
 end
 
 function M.make_executable(p)
@@ -275,13 +237,7 @@ function M.remove_tree(p)
     if norm == "" or norm == "/" or norm == "." or norm == ".." then
         error("fs.remove_tree: refusing unsafe path '" .. tostring(p) .. "'")
     end
-    proc.run({
-        "rm",
-        "-rf",
-        norm,
-        stdout = "null",
-        stderr = "capture",
-    })
+    std_fs.remove_all(norm)
 end
 
 function M.read_text(p)
@@ -338,45 +294,20 @@ function M.find_files(dir, exts)
     if not M.is_dir(abs_dir) then
         return {}
     end
-    local cmd = {
-        "find",
-        abs_dir,
-        "(",
-        "-name",
-        ".*",
-        "-prune",
-        ")",
-        "-o",
-        "-type",
-        "f",
-    }
+    local pat = "**"
     if exts and #exts > 0 then
-        cmd[#cmd + 1] = "("
-        for i = 1, #exts do
-            if i > 1 then
-                cmd[#cmd + 1] = "-o"
-            end
-            cmd[#cmd + 1] = "-name"
-            cmd[#cmd + 1] = "*." .. exts[i]
+        if #exts == 1 then
+            pat = "**/*." .. exts[1]
+        else
+            pat = "**/*.{" .. table.concat(exts, ",") .. "}"
         end
-        cmd[#cmd + 1] = ")"
     end
-    cmd[#cmd + 1] = "-print"
-    cmd.stdout = "capture"
-    cmd.stderr = "capture"
-    cmd.max_bytes = 16 * 1024 * 1024
-    local r = proc.run(cmd)
-    if r.truncated then
-        error("fs.find_files: output truncated while listing " .. abs_dir)
-    end
-    local text = bytes.decode_lossy(r.stdout)
+    local rels = std_fs.glob(pat, abs_dir, { skip_hidden = true })
+    local prefix = abs_dir == "/" and "/" or (abs_dir .. "/")
     local out = {}
-    local n = 0
-    for line in text:gmatch("[^\n]+") do
-        n = n + 1
-        out[n] = line
+    for i = 1, #rels do
+        out[i] = prefix .. rels[i]
     end
-    table.sort(out)
     return out
 end
 
@@ -396,27 +327,7 @@ function M.repo_root(script_path, levels_up)
 end
 
 function M.cpu_count()
-    local ok, r = pcall(proc.run, { "nproc", stdout = "capture", stderr = "null", check = false })
-    if ok and r.ok then
-        local n = tonumber(bytes.decode_lossy(r.stdout):match("%d+"))
-        if n and n >= 1 then
-            return n
-        end
-    end
-    local ok2, r2 = pcall(proc.run, {
-        "getconf",
-        "_NPROCESSORS_ONLN",
-        stdout = "capture",
-        stderr = "null",
-        check = false,
-    })
-    if ok2 and r2.ok then
-        local n = tonumber(bytes.decode_lossy(r2.stdout):match("%d+"))
-        if n and n >= 1 then
-            return n
-        end
-    end
-    return 4
+    return os.cpu_count()
 end
 
 function M.git_rev(root)

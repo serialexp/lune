@@ -32,6 +32,7 @@ pub const builtin_modules = [_][]const u8{
     "math",
     "os",
     "io",
+    "fs",
     "json",
     "debug",
     "proc",

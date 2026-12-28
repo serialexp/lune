@@ -608,6 +608,18 @@ pub const EffectKind = enum(u8) {
     /// Logs a boolean (`true` = readable non-directory file exists, `false` = absent)
     /// without reading file content so replay reaches the same verdict with files gone.
     file_exists = 23,
+    /// Doc 93 §5.1: `fs.stat(path [, opts])`. Fixed 26-byte record or `fail(ErrorClass)`.
+    fs_stat = 24,
+    /// Doc 93 §5.1–§5.2: `fs.list`, `fs.walk`, `fs.glob`. One canonical byte
+    /// record (status byte + sorted entries or offending failure path).
+    fs_list = 25,
+    /// Doc 93 §5.1: `os.cpu_count()`. Positive integer logical CPU count.
+    cpu_count = 26,
+    /// Doc 93 §5.1: `fs.exists`, `fs.is_dir`. Boolean probe.
+    fs_probe = 27,
+    /// Doc 93 §5.1: `fs.remove_all`. Single byte record (`0` removed, `1` missing,
+    /// `2` + class + offending UTF-8 path).
+    fs_remove_all = 28,
 };
 
 /// Doc 63 §5.9 (Q4): the disturb count at which a native stops being traced.

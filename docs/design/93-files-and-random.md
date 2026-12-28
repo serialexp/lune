@@ -11,13 +11,15 @@ Last updated: 2026-12-28
 ### Done
 
 - [x] **Design review.** Settled Q1–Q8 and review findings (octal string modes, `userdata` type name, mid-traversal error paths, built-in vs caller `max_depth`, interrupt/terminate polling, identity-based `remove_all` CWD/ancestor guard and safe handle-stack reopen, `agent-ui` `fs.glob`/`fs.list` alignment, frozen/holey table rules).
+- [x] **Phase 1 — Pinned PRNG core and `HeapRng` object.** Self-contained `src/rng.zig` (Xoshiro256++, SplitMix64, SHA-256 string seeding), `ObjectType.rng` GC object, keyframe serialization (`SnapshotFile` v32 → v33, provisional), `math.rng` methods (`next_u64`, `float`, `int`, `bool`, `choice`, `shuffle`, `sample`), and `tools/fuzz/rng.mah` migration.
+- [x] **Phase 2 — Host seam, effect-log v15 (provisional), and OS backend.** `HostSystem.VTable` additions (`stat`, `probe`, `listDir`, `walkDir`, `mkdir`, `mkdtemp`, `chmod`, `removeAll`, `cpuCount`), `EffectKind` additions (`EffectFile` v14 → v15), POSIX fd-relative and Windows reparse-safe `host_system.zig` implementations with interrupt/terminate polling and CWD-ancestor identity guard, and `os.cpu_count()`.
+- [x] **Phase 3 — `fs` stdlib module, glob matcher, and `pkg_resolve` wiring.** `src/stdlib/fs.zig` (`exists`, `is_dir`, `stat`, `list`, `walk`, `glob`, `mkdir`, `mkdtemp`, `chmod`, `remove_all`), pure `O(|pat| · |text|)` two-pointer glob matcher (wasm-clean, zero recursion/allocations), `pkg_resolve.builtin_modules` update (`"fs"`), `docs/lua-stdlib-inventory.csv` update, C/Rust/wasm embedding coverage, and `tools/lib/fs.mah` simplification.
+
+- [x] **Phase 4 — Scale, replay, and adversarial verification.** Run every example in this doc, 100k-entry verification, symlink-cycle & TOCTOU tests (including bounded FD-stack reopen symlink swap), record/replay parity with files deleted before replay, and full gates (`just test`, `just hashgate`, `zig build wasm`, Rust tests, ReleaseSafe).
 
 ### Outstanding
 
-- [ ] **Phase 1 — Pinned PRNG core and `HeapRng` object.** Self-contained `src/rng.zig` (Xoshiro256++, SplitMix64, SHA-256 string seeding), `ObjectType.rng` GC object, keyframe serialization (`SnapshotFile` v32 → v33, provisional), `math.rng` methods (`next_u64`, `float`, `int`, `bool`, `choice`, `shuffle`, `sample`), and `tools/fuzz/rng.mah` migration.
-- [ ] **Phase 2 — Host seam, effect-log v15 (provisional), and OS backend.** `HostSystem.VTable` additions (`stat`, `probe`, `listDir`, `walkDir`, `mkdir`, `mkdtemp`, `chmod`, `removeAll`, `cpuCount`), `EffectKind` additions (`EffectFile` v14 → v15), POSIX fd-relative and Windows reparse-safe `host_system.zig` implementations with interrupt/terminate polling and CWD-ancestor identity guard, and `os.cpu_count()`.
-- [ ] **Phase 3 — `fs` stdlib module, glob matcher, and `pkg_resolve` wiring.** `src/stdlib/fs.zig` (`exists`, `is_dir`, `stat`, `list`, `walk`, `glob`, `mkdir`, `mkdtemp`, `chmod`, `remove_all`), pure linear-time glob matcher (wasm-clean), `pkg_resolve.builtin_modules` update (`"fs"`), `docs/lua-stdlib-inventory.csv` update, C/Rust/wasm embedding coverage, and `tools/lib/fs.mah` simplification.
-- [ ] **Phase 4 — Scale, replay, and adversarial verification.** Run every example in this doc, 100k-entry verification, symlink-cycle & TOCTOU tests (including bounded FD-stack reopen symlink swap), record/replay parity with files deleted before replay, and full gates (`just test`, `just hashgate`, `zig build wasm`, Rust tests, ReleaseSafe).
+*(All phases complete.)*
 
 ---
 
@@ -50,7 +52,8 @@ Filesystem operations live in a new built-in `fs` module, CPU count lives at `os
 
 Consistent with `io` (doc 65 §4.4), `os`, and `aio`:
 
-- **Invalid arguments** (wrong type, bad option key/value, bad mode string/range, empty integer interval, invalid glob syntax, `NUL` byte in a path, non-UTF-8 path, refusing CWD/ancestor in `remove_all`) **always raise** a catchable located error before touching the host or the effect log.
+- **Invalid arguments** (wrong type, bad option key/value, bad mode string/range, empty integer interval, invalid glob syntax, `NUL` byte in a path, non-UTF-8 path, empty path `""` in `remove_all`) **always raise** a catchable located error before touching the host or the effect log.
+- **`fs.remove_all` unsafe-target refusal** (`.`, `..`, trailing `.`/`..`, CWD, any ancestor of CWD, filesystem root, or mount root) depends on host path/CWD state, so it **always raises** a catchable located error (in both default and `--lua-io-errors` modes) **and logs** status `3` (`unsafe_path`) in `.fs_remove_all` so record/replay reproduces the refusal deterministically independent of the replay host's CWD.
 - **Host failures** (not found, permission denied, already exists, not a directory, directory not empty, non-UTF-8 directory entry, symlink loop, limit exceeded, I/O error) **raise a catchable located error by default** formatted from mahina's own `ErrorClass.text()` (never OS `strerror`), e.g. `cannot list 'src/missing': not found`.
 - **Mid-traversal failures (`walk`, `glob`, `remove_all`):**
   - If a child entry vanishes (`not_found`) between being listed and being opened/statted/unlinked, it is **skipped silently**.
@@ -353,7 +356,7 @@ Built on top of packages v14 (`file_exists = 23`):
 | `fs_list` *(new)* | `25` | `fs.list`, `fs.walk`, `fs.glob` | `bytes` (single compact sorted record OR failed record carrying offending path, §5.2) |
 | `cpu_count` *(new)* | `26` | `os.cpu_count` | `value(int)` (positive logical CPU count) |
 | `fs_probe` *(new)* | `27` | `fs.exists`, `fs.is_dir` | `value(boolean)` |
-| `fs_remove_all` *(new)* | `28` | `fs.remove_all` | `bytes` (`[u8 status]`: `0` = removed `true`, `1` = missing `false`, `2` = failed `[u8 ErrorClass] [u32 path_len] [UTF-8 offending_path]`) |
+| `fs_remove_all` *(new)* | `28` | `fs.remove_all` | `bytes` (`[u8 status]`: `0` = removed `true`, `1` = missing `false`, `2` = failed `[u8 ErrorClass] [u32 path_len] [UTF-8 offending_path]`, `3` = `unsafe_path` refusal) |
 
 Notes:
 
@@ -412,21 +415,24 @@ mahina strings are valid UTF-8 (doc 65 D3). On POSIX, raw filenames can contain 
 
 `fs.remove_all` must **never** follow a symlink out of the target tree — even if another process concurrently replaces a subdirectory with a symlink while `remove_all` is running (TOCTOU attack) — and must **never** delete the working directory, any ancestor of it, or a filesystem root.
 
-- **Empty/CWD/ancestor/root guard (identity-based, not text-only):**
-  - Reject empty path `""` up front as a bad-argument error.
-  - When the target is a directory (opened no-follow, and verified non-reparse-point on Windows), compute its OS directory identity: `(dev: u64, ino: u64)` from `fstat(target_fd)` on POSIX, or `(volume_serial: u32, file_index: u64)` from `GetFileInformationByHandle` on Windows.
-  - Walk upward from the host's current working directory (`.`, `..`, `../..`, … via no-follow `openDir` until parent identity equals child identity — the filesystem root), comparing each ancestor's identity against the target's identity. Also compare against the target's own parent (`openDir(target, "..")` identity == target identity catches a root on another mount/drive letter such as `"D:\\"`).
-  - If the target matches CWD, any ancestor of CWD, or any filesystem root — however spelled (`"."`, `".."`, `"sub/.."`, `"/abs/path/to/cwd"`, `"/"`, `"C:\\"`, bind mount) — close the handle without deleting anything and raise a bad-argument error.
-- **Root path handling:** First inspect the root with no-follow (`lstat` / `statFile(..., .{ .follow_symlinks = false })`):
+- **Target path parsing & pinned-parent resolution (before any OS work):**
+  - Reject empty path `""` up front before touching the host or effect log.
+  - Parse `path` into `(parent, bare_name, had_trailing_sep)` using platform path syntax without lexically collapsing intermediate `..` (so `..` after a symlink is resolved faithfully by the OS). Immediately reject roots (`/`, `//`, `C:\`, `C:`, `\\server\share`, `\\?\C:\`, `\\?\UNC\...`) and ambiguous terminal `.` / `..` components (`dir/.`, `dir/sub/..`, `link/.`, `link/..`, Windows non-verbatim `. `/ `.. `) with `.unsafe_path` before touching the filesystem.
+  - Pin `parent_dir` with `openDir(parent, .{ .follow_symlinks = true })` and perform EVERY root stat, open, unlink, and final `rmdir` on bare `bare_name` relative to `parent_dir` (never re-resolving `path` from CWD).
+- **Empty/CWD/ancestor/root/mount guard (fail-closed, identity-based):**
+  - When the target is a directory (opened no-follow relative to `parent_dir`, and verified non-reparse-point on Windows), compute OS directory identities `(dev, ino)` (POSIX) or `(volume_serial, file_index)` (Windows).
+  - Refuse (`.unsafe_path`, failing **closed** on any open/identity error or exhausting the 4,096-step ancestor walk before proving root) if `target` matches CWD, any ancestor of CWD, any filesystem root (`parent_id == target_id`), any cross-device mount root (`parent_id.dev != target_id.dev`), or any same-device bind mount (`target/.. != pinned_parent`).
+- **Root path handling (relative to `pinned_parent`):** Inspect `bare_name` with no-follow (`statFile(..., .{ .follow_symlinks = false })`):
   - If `not_found`: return `false`.
-  - If symlink (or Windows reparse point): unlink the link itself (`deleteFile`, or `deleteDir` on Windows if it has the directory attribute, e.g. an NTFS junction or directory symlink) without descending; return `true`.
-  - If non-directory: `deleteFile`; return `true`.
-  - If directory: open it with `follow_symlinks = false` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` on POSIX; `FILE_OPEN_REPARSE_POINT` on Windows), verify on Windows that `FILE_ATTRIBUTE_REPARSE_POINT` is clear (closing and calling `RemoveDirectoryW` if it raced into a junction/symlink), run the CWD/ancestor/root identity guard above, then descend.
+  - If non-directory or symlink AND `had_trailing_sep` (e.g. `link/`, `link//`, `file/`, `dangling/`): refuse with `ErrorClass.not_a_directory` and delete **nothing**.
+  - If bare symlink (or Windows reparse point): unlink the link itself (`deleteFile`, or `deleteDir` on Windows for directory reparse points) relative to `pinned_parent` without descending; return `true`.
+  - If bare non-directory: unlink via handle-relative `deleteFile` (with handle-relative Windows readonly clear on `AccessDenied`); return `true`.
+  - If directory: open strictly no-follow relative to `pinned_parent`, verify non-reparse-point on Windows (failing with `not_a_directory` if `had_trailing_sep`), run the fail-closed CWD/ancestor/root/mount guard above, descend, and finish with `pinned_parent.deleteDir(bare_name)`.
 - **Recursive descent (fd-relative, zero path re-resolution):**
   - Every child is operated on relative to its open parent directory handle (`dir_fd`), never by concatenating paths from CWD.
   - **POSIX:** Verified in Zig 0.17.0 `std.Io.Dir.openDir` (`lib/std/Io/Threaded.zig:5388`): passes `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` to `openat`. If a subdirectory is swapped for a symlink between `readdir` and `openat`, the kernel atomically rejects `openat` with `ELOOP`/`ENOTDIR` (`error.SymLinkLoop` / `error.NotDir`), and we fall back to `unlinkat(parent_fd, name, 0)` to unlink the symlink itself without ever crossing it. Files and symlinks are removed via `unlinkat(parent_fd, name, 0)`; emptied subdirectories via `unlinkat(parent_fd, name, AT_REMOVEDIR)`.
   - **Windows:** Verified in Zig 0.17.0 `std.Io.Dir.openDirWindows` (`lib/std/Io/Threaded.zig:5521`): passes `DIRECTORY_FILE | OPEN_REPARSE_POINT` to `NtCreateFile`. **Crucial Windows subtlety:** on Windows, `OPEN_REPARSE_POINT` *succeeds* when opening a directory symlink or NTFS junction (unlike POSIX `O_NOFOLLOW`, which fails with `ELOOP`). Therefore, after opening any child directory handle on Windows, we **must** inspect its attributes (`GetFileInformationByHandleEx` / `FileAttributeTagInfo` on the handle itself) and if `FILE_ATTRIBUTE_REPARSE_POINT` is set, immediately close the handle and remove the reparse point via `deleteDir` (`RemoveDirectoryW`) without calling `iterate` on it.
-  - **Bounded open FDs with safe reopening:** Keep `root_dir` permanently open at slot 0 and maintain a bounded stack of open directory handles (default cap `64`, parameterized in tests so small-cap reopen paths are directly tested) alongside the relative component names from `root_dir`. Whenever descent exceeds the handle-stack cap and an ancestor must be reopened to pop back up, reopen **component-by-component from `root_dir`** using `openDir(cur, component, .{ .follow_symlinks = false })` (plus the Windows `FILE_ATTRIBUTE_REPARSE_POINT` check on every reopened handle). Never reconstruct a path from CWD. If any component was swapped for a symlink during the reopen (`ELOOP`/`ENOTDIR` on POSIX or `FILE_ATTRIBUTE_REPARSE_POINT` on Windows), abort that subtree immediately without crossing the link (and record the error if appropriate). `std.Io.Dir.deleteTree` is a cost model for bounded FDs, not our safety proof; Phase 4 includes a dedicated symlink-swap test at the handle-reopen boundary.
+  - **Bounded open FDs with safe sub-quadratic reopening:** Keep `root_dir` permanently open at slot 0 and maintain a bounded stack of open directory handles (default cap `64`, parameterized in tests so small-cap reopen paths are directly tested) alongside the relative component names from `root_dir`. Whenever descent exceeds the handle-stack cap and an ancestor must be reopened to pop back up, reopen **component-by-component from the deepest open ancestor** using `openDir(cur, component, .{ .follow_symlinks = false })` (plus the Windows `FILE_ATTRIBUTE_REPARSE_POINT` check and interrupt/terminate polling on every step), retaining both a trailing window below the target and evenly-spaced checkpoint handles within `max_fds` so deep-chain unwind stays `O(depth log depth)` instead of `O(depth^2)`. Never reconstruct a path from CWD. If any component was swapped for a symlink during the reopen (`ELOOP`/`ENOTDIR` on POSIX or `FILE_ATTRIBUTE_REPARSE_POINT` on Windows), abort that subtree immediately without crossing the link (and record the error if appropriate). `std.Io.Dir.deleteTree` is a cost model for bounded FDs, not our safety proof; Phase 4 includes a dedicated symlink-swap test at the handle-reopen boundary.
   - **Continue-on-error:** On a mid-tree failure other than `not_found` (which is skipped as already gone), record the first `(ErrorClass, offending_path)` and keep removing sibling entries and subtrees before returning that first failure.
 
 ### 6.3 Windows behaviour summary
@@ -435,7 +441,7 @@ mahina strings are valid UTF-8 (doc 65 D3). On POSIX, raw filenames can contain 
 - **Symlinks & junctions:** Treated as `kind = "symlink"` in `stat(..., { follow_symlinks = false })`, `list`, and `walk`; never followed by `remove_all`.
 - **`chmod`:** Maps `(mode & 0x80) == 0` (owner-write bit `0200` octal) to `FILE_ATTRIBUTE_READONLY`; other POSIX permission bits are ignored.
 - **`mkdtemp`:** Uses `TEMP`/`TMP`/`USERPROFILE` via `RealSystem.tempDir()` and exclusive directory creation.
-- **Read-only files in `remove_all`:** On Windows, deleting a file with `FILE_ATTRIBUTE_READONLY` fails with `AccessDenied` even when the owner has full control (breaking cleanup of `.git/objects` packs). On `AccessDenied` during Windows `remove_all`, clear `FILE_ATTRIBUTE_READONLY` and retry `DeleteFileW` once (matching Go's `os.RemoveAll`). POSIX permission checks remain unchanged.
+- **Read-only files in `remove_all`:** On Windows, deleting a file with `FILE_ATTRIBUTE_READONLY` fails with `AccessDenied` even when the owner has full control (breaking cleanup of `.git/objects` packs). On `AccessDenied` during Windows `remove_all`, open the entry handle-relative to `parent_dir` with `NtCreateFile(..., OPEN_REPARSE_POINT | NON_DIRECTORY_FILE)`, verify it is not a reparse point, clear `FILE_ATTRIBUTE_READONLY` via `NtSetInformationFile(.Basic)`, and retry `parent_dir.deleteFile` once without ever resolving from CWD. POSIX permission checks remain unchanged.
 
 ### 6.4 Explicit limits and cancellation
 
@@ -523,7 +529,7 @@ Currently `Vm.rng` (`src/interp.zig:17483`) delegates to Zig's `std.Random.Xoshi
     }
     ```
   - On restore: validate `(s0 | s1 | s2 | s3) != 0` (else `error.InvalidVmState` / `error.InvalidRngState`), identical to `VmState.rng` (`src/keyframeser.zig:1960`).
-  - Hidden method table `"@rng"` is registered in `base_natives` so restored `RngObject`s automatically get their metatable with zero extra keyframe fields (identical to `"@file"`).
+  - Hidden method table `"@rng"` is registered in `base_natives`, and both the shared `@rng` metatable and its `__index` methods table are frozen (`readonly = true`, matching `@file`) so script code cannot corrupt method dispatch or snapshot restoration.
 
 ### 7.3 What becomes of `tools/fuzz/rng.mah`
 
@@ -595,7 +601,7 @@ Rule #20 requires analyzing realistic and adversarial scale before implementatio
 
 1. **Phase 1 — Pinned PRNG core and `HeapRng` object.** `src/rng.zig`, `ObjectType.rng`, keyframe v33 (`schema/trace.json`, `src/keyframeser.zig`), `math.rng` + methods (`userdata` type, `rng (0x...)` tostring, frozen/holey table semantics), `math.random` unified onto `src/rng.zig`, `tools/fuzz/rng.mah` migration, unit + keyframe + replay tests.
 2. **Phase 2 — Host seam, effect-log v15, and OS backend.** `system.zig` (`ErrorClass` additions, `HostSystem.VTable` hooks, stop-poll callback), `function.zig` / `effectlog.zig` / `effectser.zig` (v15), `host_system.zig` (POSIX fd-relative & Windows reparse-safe implementations, identity-based CWD/ancestor guard, safe handle-stack reopen, `cpuCount`), `os.cpu_count()`.
-3. **Phase 3 — `fs` stdlib module, glob matcher, and `pkg_resolve` wiring.** Pure linear-time glob matcher (`src/glob.zig`), `src/stdlib/fs.zig`, `pkg_resolve.builtin_modules` update (`"fs"`), `docs/lua-stdlib-inventory.csv`, C/Rust/wasm embedding tests, `tools/lib/fs.mah` migration.
+3. **Phase 3 — `fs` stdlib module, glob matcher, and `pkg_resolve` wiring.** Pure `O(|pat| · |text|)` two-pointer glob matcher (`src/glob.zig`), `src/stdlib/fs.zig`, `pkg_resolve.builtin_modules` update (`"fs"`), `docs/lua-stdlib-inventory.csv`, C/Rust/wasm embedding tests, `tools/lib/fs.mah` migration.
 4. **Phase 4 — Scale, replay, and adversarial verification.** Run every example from this doc, 100k-entry verification, symlink-cycle & TOCTOU tests (including bounded FD-stack reopen symlink swap), delete-before-replay parity tests, full gates (`just test`, `just hashgate`, `zig build wasm`, Rust tests, ReleaseSafe).
 
 ---

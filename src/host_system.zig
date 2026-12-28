@@ -12,6 +12,7 @@ const mio = @import("io.zig");
 const datetime = @import("datetime.zig");
 const tzif = @import("tzif.zig");
 const proc_host = @import("proc_host.zig");
+const fs_host = @import("fs_host.zig");
 
 const Io = std.Io;
 const HostSystem = seam.HostSystem;
@@ -51,6 +52,8 @@ pub const RealSystem = struct {
     /// Background programs (`proc.spawn`), by the number the VM holds.
     jobs: std.AutoHashMapUnmanaged(seam.ProcJobId, *JobBox) = .empty,
     next_job: seam.ProcJobId = 1,
+    /// Reusable scratch for `fs_host` borrowed slices (doc 93).
+    fs_scratch: fs_host.Scratch = .{},
 
     /// For the CLI, with the process environment from `Init`.
     pub fn init(gpa: std.mem.Allocator, io: Io, env_map: ?*std.process.Environ.Map) RealSystem {
@@ -59,6 +62,7 @@ pub const RealSystem = struct {
 
     pub fn deinit(self: *RealSystem) void {
         self.dropLast();
+        self.fs_scratch.deinit(self.gpa);
         if (self.owned_env) |*m| m.deinit();
         self.proc_capture.deinit(self.gpa);
         // Programs still running when the VM closes do not outlive it.
@@ -86,8 +90,18 @@ pub const RealSystem = struct {
     const vtable: HostSystem.VTable = .{
         .readFile = &readFile,
         .fileExists = &fileExists,
+        .stat = &fsStat,
+        .probeExists = &fsProbeExists,
+        .probeIsDir = &fsProbeIsDir,
+        .listDir = &fsListDir,
+        .walkDir = &fsWalkDir,
+        .mkdir = &fsMkdir,
+        .mkdtemp = &fsMkdtemp,
+        .chmod = &fsChmod,
+        .removeAll = &fsRemoveAll,
         .getenv = &getenv,
         .environ = &environ,
+        .cpuCount = &cpuCount,
         .setenv = &setenv,
         .chdir = &chdir,
         .getcwd = &getcwd,
@@ -241,20 +255,62 @@ pub const RealSystem = struct {
         }
     };
 
-    /// The class of an OS error (doc 65 §4.2): what the program sees,
-    /// instead of the OS's own text.
+    /// The class of an OS error (doc 65 §4.2, doc 93 §2.1): what the program
+    /// sees, instead of the OS's own text.
     pub fn classOf(err: anyerror) seam.ErrorClass {
-        return switch (err) {
-            error.FileNotFound, error.NotDir => .not_found,
-            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => .permission_denied,
-            error.PathAlreadyExists => .exists,
-            error.IsDir => .is_a_directory,
-            error.DirNotEmpty => .not_empty,
-            error.Unseekable => .not_seekable,
-            error.NotOpenForReading => .not_readable,
-            error.NotOpenForWriting => .not_writable,
-            else => .other,
-        };
+        return fs_host.classOf(err);
+    }
+
+    // ---- filesystem metadata, traversal & mutations (doc 93) ----
+
+    fn fsStat(ctx: *anyopaque, path: []const u8, follow_symlinks: bool) seam.Result(seam.FsStat) {
+        const self = of(ctx);
+        return fs_host.stat(self.gpa, self.io, path, follow_symlinks);
+    }
+
+    fn fsProbeExists(ctx: *anyopaque, path: []const u8) bool {
+        const self = of(ctx);
+        return fs_host.probeExists(self.io, path);
+    }
+
+    fn fsProbeIsDir(ctx: *anyopaque, path: []const u8) bool {
+        const self = of(ctx);
+        return fs_host.probeIsDir(self.io, path);
+    }
+
+    fn fsListDir(ctx: *anyopaque, req: seam.FsListRequest) seam.FsListOutcome {
+        const self = of(ctx);
+        return fs_host.listDir(self.gpa, self.io, &self.fs_scratch, req);
+    }
+
+    fn fsWalkDir(ctx: *anyopaque, req: seam.FsWalkRequest) seam.FsListOutcome {
+        const self = of(ctx);
+        return fs_host.walkDir(self.gpa, self.io, &self.fs_scratch, req);
+    }
+
+    fn fsMkdir(ctx: *anyopaque, path: []const u8, parents: bool, mode: u16) ?seam.ErrorClass {
+        const self = of(ctx);
+        return fs_host.mkdir(self.io, path, parents, mode);
+    }
+
+    fn fsMkdtemp(ctx: *anyopaque, prefix: []const u8, dir: ?[]const u8) seam.Result([]const u8) {
+        const self = of(ctx);
+        const base = dir orelse self.tempDir();
+        return fs_host.mkdtemp(self.gpa, self.io, &self.fs_scratch, prefix, base);
+    }
+
+    fn fsChmod(ctx: *anyopaque, path: []const u8, mode: u16) ?seam.ErrorClass {
+        const self = of(ctx);
+        return fs_host.chmod(self.gpa, path, mode);
+    }
+
+    fn fsRemoveAll(ctx: *anyopaque, path: []const u8, stop: ?seam.StopPoll) seam.FsRemoveAllOutcome {
+        const self = of(ctx);
+        return fs_host.removeAll(self.gpa, self.io, &self.fs_scratch, path, stop);
+    }
+
+    fn cpuCount(_: *anyopaque) u32 {
+        return fs_host.cpuCount();
     }
 
     fn handleOf(self: *RealSystem, id: seam.FileId) ?*Handle {

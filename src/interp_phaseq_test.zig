@@ -44,7 +44,7 @@ test "phase Q: a runtime-built find pattern only a trace pins is swept as in tie
         \\for k = 1, 5000 do local junk = {} end
         \\local again = "%d" .. "+"
         \\print({})
-    , "2000\ntable: 0x1\n", .{ .next_heap_id = .{ 0x14a8, 0x14a8 } });
+    , "2000\ntable: 0x1\n", .{ .next_heap_id = .{ 0x14b9, 0x14b9 } });
 }
 
 test "phase Q: a runtime-built gmatch pattern only a trace pins is swept as in tier-0" {
@@ -62,7 +62,7 @@ test "phase Q: a runtime-built gmatch pattern only a trace pins is swept as in t
         \\for k = 1, 5000 do local junk = {} end
         \\local again = "%d" .. "+"
         \\print({})
-    , "1800\ntable: 0x1\n", .{ .next_heap_id = .{ 0x15d7, 0x15d7 } });
+    , "1800\ntable: 0x1\n", .{ .next_heap_id = .{ 0x15e8, 0x15e8 } });
 }
 
 const installCollect = util.installCollect;
@@ -92,7 +92,7 @@ test "phase Q: a collection from a host call retires a patched trace and re-entr
         \\pcall(function() collect() end)
         \\print(f("%d" .. "+"))
         \\print({})
-    , "2000\n2000\n2000\ntable: 0x1\n", .{ .setup = installCollect, .inspect = expectRetiredInJitLegs, .next_heap_id = .{ 0x125, 0x125 } });
+    , "2000\n2000\n2000\ntable: 0x1\n", .{ .setup = installCollect, .inspect = expectRetiredInJitLegs, .next_heap_id = .{ 0x136, 0x136 } });
 }
 
 /// How many armed links the checking collector has seen survive a teardown,

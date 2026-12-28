@@ -32,6 +32,11 @@ pub const ObjectType = enum(u8) {
     /// A growable byte buffer an activation builds a result in
     /// (`bytebuf.zig`, doc 68 §7.4); never a program-visible value.
     bytebuf,
+    /// An independent seeded PRNG userdata (`rng.zig`, doc 93 §7).
+    /// Explicitly assigned 11 because wire `obj_type = 10` is reserved for
+    /// `HeapHostNative` in `schema/trace.json`, keeping `@intFromEnum(h.type)`
+    /// 1-to-1 with `HeapObject.obj_type`.
+    rng = 11,
     _,
 };
 

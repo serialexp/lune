@@ -43,6 +43,9 @@ const bytecode = @import("bytecode.zig");
 const system = @import("system.zig");
 const File = @import("file.zig").File;
 const ByteBuf = @import("bytebuf.zig").ByteBuf;
+const rng_mod = @import("rng.zig");
+const Rng = rng_mod.Rng;
+const RngObject = rng_mod.RngObject;
 const stack_mem = @import("stack_mem.zig");
 const GcHeader = object.GcHeader;
 const GcColor = object.GcColor;
@@ -1196,6 +1199,13 @@ pub const Heap = struct {
         return f;
     }
 
+    /// Allocate a seeded PRNG userdata (doc 93 §7.2) and register it with the heap.
+    pub fn newRng(self: *Heap, state: Rng) std.mem.Allocator.Error!*RngObject {
+        const r = try RngObject.create(self.gpa, state);
+        self.link(&r.header);
+        return r;
+    }
+
     /// Allocate a byte buffer (doc 68 §7.4) owning `list`, and register it
     /// with the heap. Charges the pacing for the bytes it already holds.
     pub fn newByteBuf(self: *Heap, list: std.ArrayList(u8)) std.mem.Allocator.Error!*ByteBuf {
@@ -1405,7 +1415,7 @@ pub const Heap = struct {
     fn blacken(self: *Heap, h: *GcHeader) void {
         switch (h.type) {
             // Leaves: no heap children. A `File`'s path is owned bytes.
-            .string, .file, .bytebuf => {},
+            .string, .file, .bytebuf, .rng => {},
             // A `Native`'s name is a borrowed/static slice, not a heap
             // String; its bound values (`coroutine.wrap`'s coroutine) are
             // its only children.
@@ -1580,6 +1590,7 @@ fn destroyObject(heap: *Heap, h: *GcHeader) void {
         .native => Native.fromHeader(h).destroy(gpa),
         .upvalue => Upvalue.fromHeader(h).destroy(gpa),
         .file => File.fromHeader(h).destroy(gpa),
+        .rng => RngObject.fromHeader(h).destroy(gpa),
         .bytebuf => {
             const b = ByteBuf.fromHeader(h);
             heap.string_debt -= b.charged;

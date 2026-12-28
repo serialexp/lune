@@ -37,6 +37,9 @@ const trace = @import("trace.zig");
 const system = @import("system.zig");
 const filemod = @import("file.zig");
 const File = filemod.File;
+const rng_mod = @import("rng.zig");
+const Rng = rng_mod.Rng;
+const RngObject = rng_mod.RngObject;
 const ByteBuf = @import("bytebuf.zig").ByteBuf;
 const coroutine = @import("coroutine.zig");
 const native_act = @import("native_act.zig");
@@ -206,7 +209,10 @@ pub const schema = @import("gen/trace_schema.zig");
 /// v32 (doc 92 §5.3/§5.5): `Keyframe` carries `pkg_resolved` (remembered
 /// `(owner, name) -> pkg:...` resolutions) and in-flight `.require` activations
 /// carry `caller_owner` in `R6`.
-pub const snapshot_format_version: u32 = 32;
+/// v33 (doc 93 §7.2): `HeapObject` gained `HeapRng` (obj_type 11: four u64
+/// Xoshiro256++ words) and `Keyframe` gained `rng_metatable_id` (1-based
+/// optional id for the shared `@rng` metatable).
+pub const snapshot_format_version: u32 = 33;
 
 /// Empty `PkgMap` wire value, for hand-built test keyframes.
 pub const no_pkg_map: schema.PkgMap = effectser.no_pkg_map;
@@ -324,7 +330,7 @@ fn orderedEntries(a: std.mem.Allocator, t: *const table.Table) ![]schema.TableEn
 /// Otherwise a file carries the fingerprint it was restored with, if any.
 /// A coroutine's stack is read through `vm` (`toSchemaThread`).
 pub fn toSchemaHeapObject(a: std.mem.Allocator, vm: *Vm, h: *GcHeader, live: ?system.HostSystem) !schema.HeapObject {
-    const Body = schema.BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative;
+    const Body = @FieldType(schema.HeapObject, "body");
     const body: Body = switch (h.type) {
         .string => .{ .HeapString = .{ .bytes = string.String.fromHeader(h).bytes() } },
         .table => blk: {
@@ -416,6 +422,10 @@ pub fn toSchemaHeapObject(a: std.mem.Allocator, vm: *Vm, h: *GcHeader, live: ?sy
         },
         .thread => .{ .HeapThread = try toSchemaThread(a, vm, Thread.fromHeader(h)) },
         .bytebuf => .{ .HeapBytes = .{ .bytes = ByteBuf.fromHeader(h).bytes() } },
+        .rng => blk: {
+            const s = RngObject.fromHeader(h).state.s;
+            break :blk .{ .HeapRng = .{ .s0 = s[0], .s1 = s[1], .s2 = s[2], .s3 = s[3] } };
+        },
         else => return error.UnsupportedObject, // typed_array / host: no F2a variant
     };
     return .{ .id = h.id, .obj_type = @intFromEnum(h.type), .body = body };
@@ -655,6 +665,8 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
             // Doc 65: the file metatable and the default input/output, VM-level
             // roots like the string metatable (1-based optional ids).
             .file_metatable_id = if (vm.file_metatable) |t| t.header.id + 1 else 0,
+            // Doc 93: the shared rng metatable (1-based optional id).
+            .rng_metatable_id = if (vm.rng_metatable) |t| t.header.id + 1 else 0,
             .io_input_id = if (vm.io_input) |f| f.header.id + 1 else 0,
             .io_output_id = if (vm.io_output) |f| f.header.id + 1 else 0,
             .next_file_id = vm.next_file_id,
@@ -770,6 +782,7 @@ pub const RestoreError = error{
     InvalidTableLane, // a table's lane/grid does not describe its values (unknown lane, a value that does not fit, a malformed grid)
     InvalidRehashThreshold, // a table's rehash trigger is below 4 or past usize
     InvalidFile, // a file handle's kind or mode byte is not one the encoder writes, or it has more than one fingerprint
+    InvalidRngState, // v33: a HeapRng carries the illegal all-zero Xoshiro256++ fixed point
     FileRootNotAFile, // io_input_id / io_output_id resolves to a non-file object
     InvalidTaskLib, // task_lib_id resolves to something other than a table whose first entry is a closure of a loaded chunk
     InvalidAioOps, // aio_ops_id resolves to a non-table, or one holding something other than an operation record under an id below aio_next_id (or aio_next_id is 0)
@@ -1507,6 +1520,12 @@ fn restoreImpl(
                 vm.heap.chargeByteBuf(b);
                 break :blk &b.header;
             },
+            .HeapRng => |hr| blk: {
+                const state = Rng.fromState(.{ hr.s0, hr.s1, hr.s2, hr.s3 }) orelse return error.InvalidRngState;
+                const r = try RngObject.create(gpa, state);
+                vm.heap.linkRestored(&r.header, o.id);
+                break :blk &r.header;
+            },
             .HeapThread => |ht| blk: {
                 try checkThreadShape(ht, kf.current_id != 0 and kf.current_id - 1 == o.id);
                 if (ht.kind == thread_kind_main and vm.main_thread != null) return error.InvalidThread;
@@ -1616,7 +1635,7 @@ fn restoreImpl(
     for (kf.objects) |o| {
         const h = idmap.get(o.id).?;
         switch (o.body) {
-            .HeapString, .HeapFile, .HeapBytes, .HeapHostNative => {},
+            .HeapString, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng => {},
             .HeapNative => |hn| {
                 const n = function.Native.fromHeader(h);
                 for (hn.bound, n.bound) |sv, *v| v.* = try fromSchemaValue(sv, &idmap);
@@ -1826,8 +1845,21 @@ fn restoreImpl(
         vm.file_metatable = table.Table.fromHeader(mh);
         // Its `__index` is the methods table (`Vm.initIoStreams`).
         const methods = vm.file_metatable.?.get(vm.mm.index);
-        if (!(methods.isHeap() and methods.heapType() == .table)) return error.MetatableNotATable;
-        vm.file_methods = table.Table.fromHeader(methods.asHeap());
+        vm.file_methods = if (methods.isHeap() and methods.heapType() == .table)
+            table.Table.fromHeader(methods.asHeap())
+        else
+            null;
+    }
+    if (kf.rng_metatable_id != 0) {
+        const rh = idmap.get(kf.rng_metatable_id - 1) orelse return error.UnresolvedHeapRef;
+        if (rh.type != .table) return error.MetatableNotATable;
+        vm.rng_metatable = table.Table.fromHeader(rh);
+        // Its `__index` is the hidden `@rng` methods table (`Vm.initRngMetatable`).
+        const methods = vm.rng_metatable.?.get(vm.mm.index);
+        vm.rng_methods = if (methods.isHeap() and methods.heapType() == .table)
+            table.Table.fromHeader(methods.asHeap())
+        else
+            null;
     }
     // A real run's VM (metatable support built) has every library native;
     // a snapshot without one could not run its `pairs`.

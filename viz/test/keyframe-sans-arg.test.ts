@@ -50,6 +50,7 @@ class Kf {
         globals_id: globalsId,
         string_metatable_id: 0,
         file_metatable_id: 0,
+        rng_metatable_id: 0,
         io_input_id: 0,
         io_output_id: 0,
         next_file_id: 0,

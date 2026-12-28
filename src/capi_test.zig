@@ -894,3 +894,43 @@ test "capi: mh_set_packages once-only lifecycle, reader error propagation, and C
     _ = try evalOne(box2, "return 1");
     try testing.expectEqual(capi.mh_status.err_api, capi.mh_set_packages(box2, &map, &capiTestPkgRead, &ctx));
 }
+
+test "doc 93: C API system groups gate fs and os.cpu_count while math.rng is always installed" {
+    // MH_SYSTEM_NONE: fs == nil, os.cpu_count == nil, math.rng is always present and deterministic.
+    {
+        const box = try capi.createVm(testing.allocator, .{ .system = 0 });
+        defer freeVm(box);
+        const v = try evalOne(box,
+            \\local r1 = math.rng("seed")
+            \\local r2 = math.rng("seed")
+            \\return (fs == nil) and (os.cpu_count == nil) and (type(math.rng) == "function") and (type(r1) == "userdata") and (r1:next_u64() == r2:next_u64())
+        );
+        var b: c_int = 0;
+        try testing.expectEqual(capi.mh_status.ok, capi.mh_value_bool(v, &b));
+        try testing.expectEqual(@as(c_int, 1), b);
+    }
+
+    // MH_SYSTEM_FILES (bit 0 = 1): fs is installed and require("fs") == fs; os.cpu_count still nil.
+    {
+        const box = try capi.createVm(testing.allocator, .{ .system = 1 });
+        defer freeVm(box);
+        const v = try evalOne(box,
+            \\return (type(fs) == "table") and (type(fs.stat) == "function") and (require("fs") == fs) and (os.cpu_count == nil)
+        );
+        var b: c_int = 0;
+        try testing.expectEqual(capi.mh_status.ok, capi.mh_value_bool(v, &b));
+        try testing.expectEqual(@as(c_int, 1), b);
+    }
+
+    // MH_SYSTEM_ENV (bit 2 = 4): os.cpu_count() >= 1; fs still nil.
+    {
+        const box = try capi.createVm(testing.allocator, .{ .system = 4 });
+        defer freeVm(box);
+        const v = try evalOne(box,
+            \\return (fs == nil) and (type(os.cpu_count) == "function") and (os.cpu_count() >= 1)
+        );
+        var b: c_int = 0;
+        try testing.expectEqual(capi.mh_status.ok, capi.mh_value_bool(v, &b));
+        try testing.expectEqual(@as(c_int, 1), b);
+    }
+}

@@ -465,7 +465,17 @@ test "[REQ-27.4] os: getcwd raises when the host cannot say, and the replay rais
 }
 
 test "[REQ-27.6] os: setenv, chdir and getcwd are absent without the env group" {
-    const r = try run(testing.allocator, .{ .groups = .{} }, "print(os.setenv, os.chdir, os.getcwd)");
+    const r = try run(testing.allocator, .{ .groups = .{} }, "print(os.setenv, os.chdir, os.getcwd, os.cpu_count)");
     defer r.deinit(testing.allocator);
-    try testing.expectEqualStrings("nil\tnil\tnil\n", r.out);
+    try testing.expectEqualStrings("nil\tnil\tnil\tnil\n", r.out);
+}
+
+test "doc 93: os.cpu_count records and replays one cpu_count effect without touching host" {
+    var host = FakeHost.init(testing.allocator);
+    defer host.deinit();
+    host.cpu_count = 16;
+    const r = try recordReplay(testing.allocator, &host, .{}, "print(os.cpu_count(), math.type(os.cpu_count()))");
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("16\tinteger\n", r.out);
+    try testing.expectEqualSlices(EffectKind, &.{ .cpu_count, .cpu_count }, r.kinds);
 }

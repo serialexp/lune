@@ -331,6 +331,7 @@ fn searchPathN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usiz
 // ---------------------------------------------------------------------------
 
 fn isBuiltinEnabled(vm: *const Vm, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "fs")) return vm.system_groups.files;
     if (std.mem.eql(u8, name, "proc")) return vm.system_groups.proc;
     if (std.mem.eql(u8, name, "aio")) return vm.aio_enabled and (vm.system_groups.clock or vm.system_groups.files);
     return true;

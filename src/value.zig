@@ -238,7 +238,7 @@ pub const Value = extern struct {
                 .table, .typed_array => .table,
                 .function, .native => .function,
                 .upvalue => .upvalue,
-                .host, .file, .bytebuf => .userdata,
+                .host, .file, .bytebuf, .rng => .userdata,
                 .thread => .thread,
                 _ => .value,
             },

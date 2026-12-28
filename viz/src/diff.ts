@@ -160,6 +160,7 @@ export function keyframeSansArg(bytes: Uint8Array): string {
     // The io library's roots (doc 65): the file metatable, the default files
     // and the handle-id counter, all deterministic.
     file_metatable: Number(kf.file_metatable_id) > 0 ? visit(Number(kf.file_metatable_id) - 1) : -1,
+    rng_metatable: Number(kf.rng_metatable_id) > 0 ? visit(Number(kf.rng_metatable_id) - 1) : -1,
     io_input: Number(kf.io_input_id) > 0 ? visit(Number(kf.io_input_id) - 1) : -1,
     io_output: Number(kf.io_output_id) > 0 ? visit(Number(kf.io_output_id) - 1) : -1,
     next_file_id: kf.next_file_id,
@@ -243,6 +244,11 @@ export function keyframeSansArg(bytes: Uint8Array): string {
           has_stack: t.has_stack,
           context: t.context.map(canonContext),
         };
+        break;
+      }
+      case 11: { // seeded PRNG userdata (doc 93 §7.2)
+        const r = o.body.value;
+        body = { rng: [r.s0.toString(), r.s1.toString(), r.s2.toString(), r.s3.toString()] };
         break;
       }
       default:

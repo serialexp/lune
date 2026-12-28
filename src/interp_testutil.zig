@@ -353,6 +353,8 @@ pub const FakeHost = struct {
     tmp_name: [32]u8 = undefined,
     /// The environment `os.environ` lists: name/value pairs.
     vars: []const [2][]const u8 = &.{},
+    /// Logical CPU count `os.cpu_count()` answers (doc 93).
+    cpu_count: u32 = 4,
     /// What `proc` answers, and a few facts about the last request.
     proc_result: seam.ProcResult = .{ .fail = .{ .class = .not_found } },
     proc_calls: usize = 0,
@@ -680,6 +682,10 @@ pub const FakeHost = struct {
         return null;
     }
 
+    fn cpuCountFn(ctx: *anyopaque) u32 {
+        return of(ctx).cpu_count;
+    }
+
     const vtable: HostSystem.VTable = .{
         .open = &openFn,
         .tmpfile = &tmpfileFn,
@@ -698,6 +704,7 @@ pub const FakeHost = struct {
         .wallSeconds = &wallSecondsFn,
         .localZone = &localZoneFn,
         .environ = &environFn,
+        .cpuCount = &cpuCountFn,
         .setenv = &setenvFn,
         .chdir = &chdirFn,
         .getcwd = &getcwdFn,

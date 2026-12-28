@@ -104,6 +104,10 @@ pub const interp = @import("interp.zig");
 /// concatenates, so library code stays out of the interpreter core. Re-exported
 /// here so `zig build test` analyses and runs each library's unit tests.
 pub const stdlib_math = @import("stdlib/math.zig");
+pub const rng = @import("rng.zig");
+pub const glob = @import("glob.zig");
+pub const stdlib_rng = @import("stdlib/rng.zig");
+pub const stdlib_fs = @import("stdlib/fs.zig");
 pub const stdlib_table = @import("stdlib/table.zig");
 pub const stdlib_json = @import("stdlib/json.zig");
 pub const stdlib_base = @import("stdlib/base.zig");
@@ -201,12 +205,15 @@ test {
     _ = io;
     _ = system;
     _ = host_system;
+    _ = @import("fs_host.zig");
     _ = @import("proc_host.zig");
     _ = lineedit;
     _ = repl;
     _ = aio_host;
     _ = aio_virtual;
     _ = @import("file.zig");
+    _ = rng;
+    _ = glob;
     _ = @import("coroutine.zig");
     _ = native_act;
     _ = format_doc;

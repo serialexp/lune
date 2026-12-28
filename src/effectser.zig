@@ -65,7 +65,10 @@ pub const schema = @import("gen/trace_schema.zig");
 /// so replay resolves `require()` without reading manifests or disk.
 /// v14 (doc 92 §5.2): `file_exists` (23), a boolean existence check for
 /// ambiguity detection during `require` without reading file contents.
-pub const effect_format_version: u32 = 14;
+/// v15 (doc 93 §5.1, provisional): `fs_stat` (24), `fs_list` (25),
+/// `cpu_count` (26), `fs_probe` (27), `fs_remove_all` (28), plus `ErrorClass`
+/// additions 11–13 (`not_a_directory`, `symlink_loop`, `limit_exceeded`).
+pub const effect_format_version: u32 = 15;
 
 pub const no_pkg_map: schema.PkgMap = .{ .has_project_root = 0, .owners = &.{} };
 
@@ -173,9 +176,10 @@ const Shape = enum {
     zone,
     /// How an `aio` operation ended: `nil`, the bytes it read, or a failure.
     nil_bytes_or_fail,
-    /// The environment record (`os.environ`): bytes, never a failure.
-    environ,
-    /// A finished program (`proc.run`): a byte record, or a start failure.
+    /// Always a byte record (`os.environ`, `fs.list`/`walk`/`glob`, `fs.remove_all`):
+    /// never a top-level `HostFail` (mid-tree failures carry their path inside the bytes).
+    bytes_only,
+    /// A byte record or a top-level `HostFail` (`proc.run`, `fs.stat`).
     bytes_or_fail,
     /// Doc 86 §9.6: a host record, which only a debug session's log holds.
     /// No file carries one, so a decoded one is refused, whatever its result.
@@ -184,7 +188,7 @@ const Shape = enum {
 
 fn resultShapeOf(kind: EffectKind) Shape {
     return switch (kind) {
-        .random_seed, .unicode_version, .wall_clock, .io_error_mode, .aio_complete => .int,
+        .random_seed, .unicode_version, .wall_clock, .io_error_mode, .aio_complete, .cpu_count => .int,
         .local_zone => .zone,
         .clock => .number,
         .getenv, .file_read => .string_or_nil,
@@ -193,10 +197,10 @@ fn resultShapeOf(kind: EffectKind) Shape {
         .fs_tmpname, .getcwd => .string_or_fail,
         .file_read_op => .read_value,
         .aio_result => .nil_bytes_or_fail,
-        .environ => .environ,
-        .proc_run => .bytes_or_fail,
+        .environ, .fs_list, .fs_remove_all => .bytes_only,
+        .proc_run, .fs_stat => .bytes_or_fail,
         .host => .session_only,
-        .file_exists => .boolean,
+        .file_exists, .fs_probe => .boolean,
     };
 }
 
@@ -207,9 +211,9 @@ fn checkResultShape(kind: EffectKind, result: Effect.Result) DecodeError!void {
     const ok = switch (result) {
         .fail => switch (shape) {
             .int_or_fail, .ok_or_fail, .string_or_fail, .read_value, .nil_bytes_or_fail, .bytes_or_fail => true,
-            .boolean, .int, .number, .string_or_nil, .zone, .environ, .session_only => false,
+            .boolean, .int, .number, .string_or_nil, .zone, .bytes_only, .session_only => false,
         },
-        .bytes => |span| shape == .read_value or shape == .nil_bytes_or_fail or shape == .environ or shape == .bytes_or_fail or (shape == .zone and span.len >= system.local_zone_fixed_len),
+        .bytes => |span| shape == .read_value or shape == .nil_bytes_or_fail or shape == .bytes_only or shape == .bytes_or_fail or (shape == .zone and span.len >= system.local_zone_fixed_len),
         .string => shape == .string_or_nil or shape == .string_or_fail or shape == .read_value,
         .value => |v| switch (shape) {
             .boolean => v.tag == .boolean,
@@ -217,7 +221,7 @@ fn checkResultShape(kind: EffectKind, result: Effect.Result) DecodeError!void {
             .number => v.tag == .int or v.tag == .float,
             .string_or_nil, .ok_or_fail, .nil_bytes_or_fail => v.tag == .nil,
             .read_value => v.tag == .nil or v.tag == .int or v.tag == .float,
-            .string_or_fail, .zone, .environ, .bytes_or_fail, .session_only => false,
+            .string_or_fail, .zone, .bytes_only, .bytes_or_fail, .session_only => false,
         },
     };
     if (!ok) return error.MismatchedEffectResult;
@@ -656,4 +660,64 @@ test "a heap value result is a serializer-side error" {
     var log = try testLog(&.{.{ .kind = .getenv, .result = .{ .value = Value.heap(&t.header) } }});
     defer log.deinit(gpa);
     try testing.expectError(error.UnsupportedEffectResult, encodeFile(gpa, &log));
+}
+
+test "doc 93 v15 effect kinds and new ErrorClass ordinals round-trip and enforce shapes" {
+    const gpa = testing.allocator;
+    var stat_buf: [system.fs_stat_record_len]u8 = undefined;
+    const stat_rec = system.encodeFsStat(.{
+        .kind = .file,
+        .size = 42,
+        .mode = 0o755,
+        .mtime_ns = 1_700_000_000_000_000_000,
+        .readonly = false,
+    }, &stat_buf);
+
+    var log: EffectLog = .{};
+    defer log.deinit(gpa);
+    try log.appendBytes(gpa, .fs_stat, stat_rec);
+    try log.append(gpa, .{ .kind = .fs_stat, .result = .{ .fail = .not_a_directory } });
+    try log.append(gpa, .{ .kind = .fs_stat, .result = .{ .fail = .symlink_loop } });
+    try log.append(gpa, .{ .kind = .fs_stat, .result = .{ .fail = .limit_exceeded } });
+    try log.appendBytes(gpa, .fs_list, &.{ 0, 0, 0, 0, 0, 0 });
+    try log.append(gpa, Effect.of(.cpu_count, Value.int(8)));
+    try log.append(gpa, Effect.of(.fs_probe, Value.boolean(true)));
+    try log.append(gpa, Effect.of(.fs_probe, Value.boolean(false)));
+    try log.appendBytes(gpa, .fs_remove_all, &.{0});
+
+    const bytes = try encodeFile(gpa, &log);
+    defer gpa.free(bytes);
+    var back: EffectLog = .{};
+    defer back.deinit(gpa);
+    try decodeInto(&back, gpa, bytes);
+    try testing.expectEqual(log.len(), back.len());
+    const decoded_stat = system.decodeFsStat(back.bytesOf(back.entries.items[0].result.bytes)).?;
+    try testing.expectEqual(system.FsKind.file, decoded_stat.kind);
+    try testing.expectEqual(@as(u16, 0o755), decoded_stat.mode);
+    try testing.expectEqual(system.ErrorClass.not_a_directory, back.entries.items[1].result.fail);
+    try testing.expectEqual(system.ErrorClass.symlink_loop, back.entries.items[2].result.fail);
+    try testing.expectEqual(system.ErrorClass.limit_exceeded, back.entries.items[3].result.fail);
+    try testing.expectEqual(@as(i64, 8), back.entries.items[5].result.value.asInt());
+    try testing.expect(back.entries.items[6].result.value.asBool());
+    try testing.expect(!back.entries.items[7].result.value.asBool());
+    try testing.expectEqual(system.DecodedRemoveAll.removed, system.decodeFsRemoveAll(back.bytesOf(back.entries.items[8].result.bytes)).?);
+
+    // Shape mismatches rejected at decode:
+    const bad_cases = [_]struct { kind: EffectKind, res: schema.EffectResult }{
+        .{ .kind = .cpu_count, .res = .{ .tag = 1, .body = .{ .ConstBool = .{ .v = 1 } } } },
+        .{ .kind = .fs_probe, .res = .{ .tag = 2, .body = .{ .ConstInt = .{ .v = 1 } } } },
+        .{ .kind = .fs_list, .res = .{ .tag = 6, .body = .{ .HostFail = .{ .class = 1 } } } },
+        .{ .kind = .fs_remove_all, .res = .{ .tag = 6, .body = .{ .HostFail = .{ .class = 1 } } } },
+        .{ .kind = .fs_stat, .res = .{ .tag = 0, .body = .{ .ConstNil = .{ .pad = 0 } } } },
+    };
+    for (bad_cases) |c| {
+        const file: schema.EffectFile = .{ .version = effect_format_version, .effects = &.{
+            .{ .kind = @intFromEnum(c.kind), .result = c.res },
+        }, .pkg_map = no_pkg_map };
+        const enc = try file.encode(gpa);
+        defer gpa.free(enc);
+        var sink: EffectLog = .{};
+        defer sink.deinit(gpa);
+        try testing.expectError(error.MismatchedEffectResult, decodeInto(&sink, gpa, enc));
+    }
 }

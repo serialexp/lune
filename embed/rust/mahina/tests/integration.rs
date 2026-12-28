@@ -1297,3 +1297,55 @@ fn package_reader_self_replace_reentrancy_and_panic_are_safe() {
         assert_eq!(out[2].as_str().unwrap().to_string_lossy(), "SURVIVED");
     }
 }
+
+#[test]
+fn doc_93_fs_and_cpu_count_respect_system_groups_and_custom_host_fs() {
+    // System::NONE: fs == nil, os.cpu_count == nil, math.rng is always available.
+    {
+        let vm = Vm::new().unwrap();
+        let out = vm
+            .eval(
+                "local r = math.rng('rust') return fs == nil, os.cpu_count == nil, type(r), r:int(1, 10) >= 1",
+                "t",
+            )
+            .unwrap();
+        assert_eq!(out[0], Value::Bool(true));
+        assert_eq!(out[1], Value::Bool(true));
+        assert_eq!(out[2].as_str().unwrap().as_bytes(), b"userdata");
+        assert_eq!(out[3], Value::Bool(true));
+    }
+
+    // System::FILES installs fs and package.loaded.fs; System::ENV installs os.cpu_count.
+    {
+        let vm = Vm::with_config(Config {
+            system: System::FILES | System::ENV,
+            ..Config::default()
+        })
+        .unwrap();
+        let out = vm
+            .eval(
+                "return type(fs.glob), require('fs') == fs, os.cpu_count() >= 1",
+                "t",
+            )
+            .unwrap();
+        assert_eq!(out[0].as_str().unwrap().as_bytes(), b"function");
+        assert_eq!(out[1], Value::Bool(true));
+        assert_eq!(out[2], Value::Bool(true));
+    }
+
+    // Custom host `fs` global with System::NONE (doc 93 §4.1, e.g. agent-ui):
+    // works with zero interference, and setting package.loaded.fs makes require("fs") return it.
+    {
+        let vm = Vm::new().unwrap();
+        vm.eval(
+            "fs = { custom = true } package.loaded.fs = fs",
+            "host_setup",
+        )
+        .unwrap();
+        let out = vm
+            .eval("return fs.custom, require('fs') == fs", "t")
+            .unwrap();
+        assert_eq!(out[0], Value::Bool(true));
+        assert_eq!(out[1], Value::Bool(true));
+    }
+}

@@ -339,6 +339,11 @@ fn writeValueWithNumber(w: *Writer, v: Value, number: ?u64) Writer.Error!void {
                     try w.print("file ({s}<object {d}>)", .{ if (closed) "closed, " else "", v.asHeap().id });
                 }
             },
+            // A seeded PRNG userdata (doc 93 §2.4): matches File's display shape.
+            .rng => if (number) |n|
+                try w.print("rng (0x{x})", .{n})
+            else
+                try w.print("rng (<object {d}>)", .{v.asHeap().id}),
             else => if (number) |n|
                 try w.print("{s}: 0x{x}", .{ @tagName(v.heapType()), n })
             else

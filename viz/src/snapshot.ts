@@ -83,6 +83,8 @@ function heapRefDisplay(id: number, obj: HeapObjectOutput | undefined, number: b
     case "HeapFile":
       if (number === undefined) return obj.body.value.closed !== 0 ? `file (closed, object #${id})` : `file#${id}`;
       return obj.body.value.closed !== 0 ? "file (closed)" : `file (0x${number.toString(16)})`;
+    case "HeapRng":
+      return number === undefined ? `rng#${id}` : `rng (0x${number.toString(16)})`;
     case "HeapThread":
       return label("thread");
     default:

@@ -11663,7 +11663,7 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
         \\print(f(300))
         \\print({})
         \\
-    , "89801.5\t300\ntable: 0x1\n", .{ .inspect = &P1Precise.executed, .next_heap_id = .{ 0x249, 0x249 } });
+    , "89801.5\t300\ntable: 0x1\n", .{ .inspect = &P1Precise.executed, .next_heap_id = .{ 0x25a, 0x25a } });
 }
 
 test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {

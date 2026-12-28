@@ -60,9 +60,12 @@ const stdload = @import("stdlib/load.zig");
 const stdpackage = @import("stdlib/package.zig");
 const stdio = @import("stdlib/io.zig");
 const stdos = @import("stdlib/os.zig");
+const stdfs = @import("stdlib/fs.zig");
 const stdproc = @import("stdlib/proc.zig");
 const stdcoroutine = @import("stdlib/coroutine.zig");
 const stdaio = @import("stdlib/aio.zig");
+const stdrng = @import("stdlib/rng.zig");
+const rng_mod = @import("rng.zig");
 const File = @import("file.zig").File;
 const unicode_case = @import("gen/unicode_case.zig");
 const Value = value.Value;
@@ -325,10 +328,10 @@ pub const ModuleConst = function.ModuleConst;
 /// observable program output, so it must never derive from a runtime/host source).
 pub const mahina_version = "mahina 0.0.0";
 
-pub const base_natives = core_natives ++ stdmath.natives ++ stdtable.natives ++
+pub const base_natives = core_natives ++ stdmath.natives ++ stdrng.natives ++ stdtable.natives ++
     stdbase.natives ++ stdbasic.natives ++ stdstring.natives ++ stderrors.natives ++
     stddebug.natives ++ stdload.natives ++ stdpackage.natives ++ stdio.natives ++ stdos.natives ++
-    stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives ++ stdjson.natives;
+    stdfs.natives ++ stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives ++ stdjson.natives;
 
 comptime {
     // `pure ⇒ !effect` (doc 17, H-4 / 9-A(i)). `pure` and `effect` are independent
@@ -1409,10 +1412,10 @@ pub const Vm = struct {
     /// The interface groups whose natives are installed (`enableSystem`).
     system_groups: system.Groups = .none,
     /// The VM's PRNG, seeded lazily from the first `random()` call's seed (an
-    /// effect). `std.Random.Xoshiro256` is pinned *by name* (not `DefaultPrng`) so
-    /// the draw stream is a stable part of the language: a given seed reproduces
-    /// the same sequence across runs and across the native/wasm engines.
-    rng: ?std.Random.Xoshiro256 = null,
+    /// effect). Uses our own pinned Xoshiro256++ engine (`rng.Rng`, doc 93 §7)
+    /// so the draw stream is a stable part of the language across Zig versions,
+    /// platforms, and the native/wasm engines.
+    rng: ?rng_mod.Rng = null,
     /// When true, append the source line of each safepoint's pending
     /// instruction to `safepoint_lines` (the replay driver's line-grain index).
     /// Off by default so tier-0 pays nothing — the normal run path is untouched.
@@ -1452,6 +1455,13 @@ pub const Vm = struct {
     /// (`getOrCreateModuleTable`). Rooted through `file_metatable` too;
     /// restore rebinds it from there.
     file_methods: ?*table.Table = null,
+    /// The shared metatable of every seeded PRNG userdata (doc 93 §7):
+    /// `__index` is the hidden `@rng` methods table, `__name` is `"rng"`.
+    /// Built by `initRngMetatable`; a VM-level root like `file_metatable`.
+    rng_metatable: ?*table.Table = null,
+    /// The PRNG methods (`r:float`, `r:int`, …), `rng_metatable`'s `__index`:
+    /// `stdrng.methods_module` installs here (`getOrCreateModuleTable`).
+    rng_methods: ?*table.Table = null,
     /// The natives the library hands back to the program (`function.
     /// LibNative`), filled by `defineNative` and the keyframe restorer.
     /// VM-level roots, so they survive the program dropping every other
@@ -1826,6 +1836,7 @@ pub const Vm = struct {
         try vm.installBaseLib();
         try vm.initMetatableSupport();
         try vm.initIoStreams();
+        try vm.initRngMetatable();
         return vm;
     }
 
@@ -1840,10 +1851,28 @@ pub const Vm = struct {
         try fmt.set(self.gpa, self.mm.index, Value.heap(&methods.header));
         try fmt.set(self.gpa, try self.heap.internValue("__name"), try self.heap.internValue("FILE*"));
         try fmt.set(self.gpa, self.mm.close, self.libNative(.io_file_close));
+        // Freeze the shared metatable and method table so scripts cannot break
+        // method dispatch or snapshot restoration across all FILE* userdata.
+        methods.header.flags.readonly = true;
+        fmt.header.flags.readonly = true;
         self.file_metatable = fmt;
         const out = try self.newStdStream(system.stdout_id, .stdout, .write, "stdout");
         _ = try self.newStdStream(system.stderr_id, .stderr, .write, "stderr");
         self.io_output = out;
+    }
+
+    /// The shared metatable for seeded PRNG userdata (`math.rng`, doc 93 §7):
+    /// `__index` points to the hidden `@rng` methods table and `__name` is `"rng"`.
+    fn initRngMetatable(self: *Vm) Error!void {
+        const methods = try self.getOrCreateModuleTable(stdrng.methods_module);
+        const rmt = try self.heap.newTable();
+        try rmt.set(self.gpa, self.mm.index, Value.heap(&methods.header));
+        try rmt.set(self.gpa, try self.heap.internValue("__name"), try self.heap.internValue("rng"));
+        // Freeze the shared metatable and method table so scripts cannot corrupt
+        // every `math.rng` instance or snapshot restoration.
+        methods.header.flags.readonly = true;
+        rmt.header.flags.readonly = true;
+        self.rng_metatable = rmt;
     }
 
     /// A standard stream's handle, set as `io.<field>`.
@@ -2949,6 +2978,10 @@ pub const Vm = struct {
         if (std.mem.eql(u8, name, stdio.methods_module)) {
             if (self.file_methods == null) self.file_methods = try self.heap.newTable();
             return self.file_methods.?;
+        }
+        if (std.mem.eql(u8, name, stdrng.methods_module)) {
+            if (self.rng_methods == null) self.rng_methods = try self.heap.newTable();
+            return self.rng_methods.?;
         }
         const key = try self.heap.internValue(name);
         const existing = self.globals.get(key);
@@ -5543,9 +5576,11 @@ pub const Vm = struct {
         for (self.type_names) |v| if (v.isHeap()) cb(ctx, v.asHeap());
         for (self.subtype_names) |v| if (v.isHeap()) cb(ctx, v.asHeap());
         if (self.string_metatable) |smt| cb(ctx, &smt.header);
-        // 9. the file metatable and the default input/output handles (doc 65).
+        // 9. the file metatable, rng metatable, and the default input/output handles.
         if (self.file_metatable) |fmt| cb(ctx, &fmt.header);
         if (self.file_methods) |t| cb(ctx, &t.header);
+        if (self.rng_metatable) |rmt| cb(ctx, &rmt.header);
+        if (self.rng_methods) |t| cb(ctx, &t.header);
         for (self.lib_natives) |n| if (n) |nat| cb(ctx, &nat.header);
         if (self.io_input) |f| cb(ctx, &f.header);
         if (self.io_output) |f| cb(ctx, &f.header);
@@ -15968,6 +16003,7 @@ pub const Vm = struct {
             .table => table.Table.fromHeader(v.asHeap()).metatable,
             .string => self.string_metatable,
             .file => self.file_metatable,
+            .rng => self.rng_metatable,
             else => null,
         };
     }
@@ -17137,7 +17173,7 @@ fn peekLoggedEffect(self: *Vm, kind: EffectKind) Error!Effect.Result {
 /// needs to know whether the recording had a source. In `replay` it reads the
 /// seed back from the log. Called lazily by `nativeRandom` the first time
 /// `random()` runs; subsequent draws need no effect.
-fn obtainRandomSeed(self: *Vm) Error!u64 {
+pub fn obtainRandomSeed(self: *Vm) Error!u64 {
     const seed = switch (self.effect_mode) {
         .off, .record => blk: {
             const seed = if (self.random_seed_source) |src| src.seed(src.ctx) else default_random_seed;
@@ -17240,6 +17276,20 @@ pub fn recordHostBytes(self: *Vm, kind: EffectKind, content: []const u8) Error!v
 /// is interned now (`loggedValue`); a `bytes` result's content is
 /// `effect_log.bytesOf(span)`, and the native builds a fresh byte array from
 /// it.
+/// Inspect the next logged effect of `kind` without advancing `effect_cursor`
+/// or allocating, so replay callers can validate the payload before committing.
+pub fn peekReplayHost(self: *Vm, kind: EffectKind) Error!Effect.Result {
+    std.debug.assert(self.effect_mode == .replay);
+    return peekLoggedEffect(self, kind);
+}
+
+/// Advance `effect_cursor` after a `peekReplayHost` payload has been validated.
+pub fn commitReplayHost(self: *Vm) void {
+    std.debug.assert(self.effect_mode == .replay);
+    self.effect_cursor += 1;
+    onEffectCommitted(self);
+}
+
 pub fn replayHost(self: *Vm, kind: EffectKind) Error!HostResult {
     std.debug.assert(self.effect_mode == .replay);
     const r: HostResult = switch (try peekLoggedEffect(self, kind)) {
@@ -17425,32 +17475,13 @@ fn nativeNsClock(ctx: *anyopaque, args: []const Value) anyerror!Value {
     return Value.int(clock.sinceEpochNs());
 }
 
-/// Uniform `u64` in `[0, span]` inclusive, drawn from `rng`. Mirrors PUC Lua's
-/// `project` (lmathlib.c): spread `span`'s bits rightward into the smallest
-/// Mersenne number `lim >= span`, mask each raw word with `lim`, and reject any
-/// result still above `span` — so every value in `[0, span]` is equally likely
-/// regardless of whether the interval size is a power of two. Implemented on the
-/// raw `Xoshiro256.next()` word stream (not `std.Random.intRangeAtMost`) to keep
-/// the integer draw a pure function of *our* code plus the pinned engine, off the
-/// churning std surface (Rule Z-2) — so the stream is reproducible across runs,
-/// replay, and the native/wasm engines. `span == maxInt(u64)` makes `lim` all-ones
-/// (no rejection); `span == 0` returns 0 after consuming one word.
-fn projectU64(rng: *std.Random.Xoshiro256, span: u64) u64 {
-    var lim = span;
-    var sh: u6 = 1;
-    while (lim & (lim +% 1) != 0) : (sh = sh *% 2) lim |= lim >> sh;
-    var r = rng.next() & lim;
-    while (r > span) r = rng.next() & lim;
-    return r;
-}
-
 /// `math.random([m [, n]])` — drawn from the VM's own PRNG. The nondeterministic
 /// *input* is a single seed (the `.random_seed` effect), obtained lazily on the
 /// first call (or set explicitly by `math.randomseed`) and recorded once; every
 /// draw after that is pure VM state, so replay reproduces the whole stream from
-/// that one logged seed. The PRNG is `std.Random.Xoshiro256` (pinned by name —
-/// see `Vm.rng`), so a given seed yields the same sequence across runs and across
-/// the native/wasm engines. Three forms (Lua 5.4):
+/// that one logged seed. The PRNG is our pinned Xoshiro256++ engine (`rng.Rng`,
+/// doc 93 §7), so a given seed yields the same sequence across runs, Zig
+/// upgrades, and the native/wasm engines. Three forms (Lua 5.4):
 ///   - no args → float in `[0,1)`;
 ///   - one arg `n` → integer in `[1,n]`, except `n == 0` → a full-width random
 ///     integer (all 64 bits);
@@ -17485,16 +17516,12 @@ fn nativeRandom(ctx: *anyopaque, args: []const Value) anyerror!Value {
 
     // Known-valid (or the 0-arg float form): now seed lazily — on the first draw,
     // or honour an explicit `math.randomseed` that already set `vm.rng`.
-    if (vm.rng == null) vm.rng = std.Random.Xoshiro256.init(try obtainRandomSeed(vm));
+    if (vm.rng == null) vm.rng = rng_mod.Rng.seedInt(try obtainRandomSeed(vm));
     const rng = &vm.rng.?;
 
-    if (args.len == 0) return Value.float(rng.random().float(f64));
-    if (full_width) return Value.int(@bitCast(rng.next()));
-    // Project a raw word into [0, up-low] (unsigned span: can't overflow even for
-    // the full [mininteger, maxinteger] interval), then shift back up to [low, up].
-    const span: u64 = @as(u64, @bitCast(up)) -% @as(u64, @bitCast(low));
-    const p = projectU64(rng, span);
-    return Value.int(@bitCast(@as(u64, @bitCast(low)) +% p));
+    if (args.len == 0) return Value.float(rng.nextFloat());
+    if (full_width) return Value.int(@bitCast(rng.nextU64()));
+    return Value.int(rng.nextIntRange(low, up));
 }
 
 /// `math.randomseed([x])` — (re)seed the VM's PRNG. With an integer argument the
@@ -17511,7 +17538,7 @@ fn nativeRandomseed(ctx: *anyopaque, args: []const Value) anyerror!Value {
         try obtainRandomSeed(vm)
     else
         @bitCast(try vm.intArg(args, 0));
-    vm.rng = std.Random.Xoshiro256.init(seed);
+    vm.rng = rng_mod.Rng.seedInt(seed);
     return Value.int(@bitCast(seed));
 }
 
@@ -17835,11 +17862,13 @@ pub inline fn recordingMirrorInstr(proto: *const Proto, pc: usize, fetched: Inst
 test {
     _ = @import("interp_bytecode_test.zig");
     _ = @import("interp_stdlib_test.zig");
+    _ = @import("interp_rng_test.zig");
     _ = @import("interp_semantics_test.zig");
     _ = @import("interp_determinism_test.zig");
     _ = @import("interp_effects_test.zig");
     _ = @import("interp_io_test.zig");
     _ = @import("interp_os_test.zig");
+    _ = @import("interp_fs_test.zig");
     _ = @import("interp_interrupt_test.zig");
     _ = @import("interp_proc_test.zig");
     _ = @import("interp_lua_compat_test.zig");

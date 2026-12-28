@@ -1320,6 +1320,7 @@ test "pkg_require: builtin_modules matches every module table in _G on a full CL
     const trap_files = [_]@typeInfo(@FieldType(FakeFs, "entries")).pointer.child{
         .{ .path = "./proc.mah", .content = "return 'HIJACK_PROC'" },
         .{ .path = "./aio.mah", .content = "return 'HIJACK_AIO'" },
+        .{ .path = "./fs.mah", .content = "return 'HIJACK_FS'" },
         .{ .path = "./debug.mah", .content = "return 'HIJACK_DEBUG'" },
         .{ .path = "./json.mah", .content = "return 'HIJACK_JSON'" },
     };
@@ -1333,12 +1334,13 @@ test "pkg_require: builtin_modules matches every module table in _G on a full CL
         \\print(
         \\  require("proc") == proc,
         \\  require("aio") == aio,
+        \\  require("fs") == fs,
         \\  require("debug") == debug,
         \\  require("json") == json,
         \\  require("_G") == _G
         \\)
     );
-    try testing.expectEqualStrings("true\ttrue\ttrue\ttrue\ttrue\n", sink.buffered());
+    try testing.expectEqualStrings("true\ttrue\ttrue\ttrue\ttrue\ttrue\n", sink.buffered());
 }
 
 test "pkg_require: disabled proc/aio system groups never allow local files to hijack require, and manifest/lockfile refuse proc/aio/debug" {
@@ -1350,6 +1352,7 @@ test "pkg_require: disabled proc/aio system groups never allow local files to hi
     const trap_files = [_]@typeInfo(@FieldType(FakeFs, "entries")).pointer.child{
         .{ .path = "./proc.mah", .content = "return 'HIJACK_PROC'" },
         .{ .path = "./aio.mah", .content = "return 'HIJACK_AIO'" },
+        .{ .path = "./fs.mah", .content = "return 'HIJACK_FS'" },
     };
     var ffs = FakeFs{ .entries = &trap_files };
     var vm = try Vm.init(gpa);
@@ -1362,19 +1365,21 @@ test "pkg_require: disabled proc/aio system groups never allow local files to hi
     try util.compileRun(gpa, &vm,
         \\local ok_p, err_p = pcall(require, "proc")
         \\local ok_a, err_a = pcall(require, "aio")
-        \\print(proc == nil, aio == nil, package.loaded.proc == nil, package.loaded.aio == nil)
+        \\local ok_f, err_f = pcall(require, "fs")
+        \\print(proc == nil, aio == nil, fs == nil, package.loaded.proc == nil, package.loaded.aio == nil, package.loaded.fs == nil)
         \\print(ok_p, string.find(err_p, "not enabled", 1, true) ~= nil)
         \\print(ok_a, string.find(err_a, "not enabled", 1, true) ~= nil)
+        \\print(ok_f, string.find(err_f, "not enabled", 1, true) ~= nil)
         \\print(require("debug") == debug, require("io") == io, require("os") == os)
     );
     try testing.expectEqualStrings(
-        "true\ttrue\ttrue\ttrue\nfalse\ttrue\nfalse\ttrue\ntrue\ttrue\ttrue\n",
+        "true\ttrue\ttrue\ttrue\ttrue\ttrue\nfalse\ttrue\nfalse\ttrue\nfalse\ttrue\ntrue\ttrue\ttrue\n",
         sink.buffered(),
     );
 
-    // Manifest and lockfile refuse `proc`, `aio`, `debug` as dependency keys
+    // Manifest and lockfile refuse `proc`, `aio`, `fs`, `debug` as dependency keys
     // (same as `io`/`os`, regardless of `[runtime].system`).
-    for ([_][]const u8{ "proc", "aio", "debug" }) |mod| {
+    for ([_][]const u8{ "proc", "aio", "fs", "debug" }) |mod| {
         const m_src = try std.fmt.allocPrint(gpa, "version = 1\n[runtime]\nsystem = []\n[dependencies]\n{s} = \"acme/x@1.0\"\n", .{mod});
         defer gpa.free(m_src);
         var mp = try pkg_manifest.parseOwned(gpa, m_src, .project);
@@ -1654,17 +1659,19 @@ test "pkg_require: mixed abs/rel package.path deduplicates against cwd, tracks o
         try testing.expectEqualStrings("false\ttrue\n", sink.buffered());
     }
 }
+
 test "pkg_require: clearing an enabled built-in from package.loaded reports cleared (not disabled), even if global is nil, and preload can replace it" {
     const gpa = testing.allocator;
 
     const trap_files = [_]@typeInfo(@FieldType(FakeFs, "entries")).pointer.child{
         .{ .path = "./json.mah", .content = "return 'SHADOW_JSON'" },
+        .{ .path = "./fs.mah", .content = "return 'SHADOW_FS'" },
         .{ .path = "./proc.mah", .content = "return 'SHADOW_PROC'" },
         .{ .path = "./aio.mah", .content = "return 'SHADOW_AIO'" },
     };
 
     // 1. Enabled built-ins cleared from package.loaded (and _G) -> "cleared from package.loaded"
-    //    (never "not enabled", never falls through to ./json.mah / ./proc.mah / ./aio.mah),
+    //    (never "not enabled", never falls through to ./json.mah / ./fs.mah / ./proc.mah / ./aio.mah),
     //    and package.preload[name] can still supply a replacement.
     {
         var ffs = FakeFs{ .entries = &trap_files };
@@ -1679,31 +1686,34 @@ test "pkg_require: clearing an enabled built-in from package.loaded reports clea
 
         try util.compileRun(gpa, &vm,
             \\package.loaded.json = nil; json = nil
+            \\package.loaded.fs = nil; fs = nil
             \\package.loaded.proc = nil; proc = nil
             \\package.loaded.aio = nil; aio = nil
             \\local ok_j, err_j = pcall(require, "json")
+            \\local ok_f, err_f = pcall(require, "fs")
             \\local ok_p, err_p = pcall(require, "proc")
             \\local ok_a, err_a = pcall(require, "aio")
             \\print(ok_j, string.find(err_j, "cleared from package.loaded", 1, true) ~= nil, string.find(err_j, "package.preload", 1, true) ~= nil, string.find(err_j, "not enabled", 1, true) == nil)
+            \\print(ok_f, string.find(err_f, "cleared from package.loaded", 1, true) ~= nil, string.find(err_f, "not enabled", 1, true) == nil)
             \\print(ok_p, string.find(err_p, "cleared from package.loaded", 1, true) ~= nil, string.find(err_p, "not enabled", 1, true) == nil)
             \\print(ok_a, string.find(err_a, "cleared from package.loaded", 1, true) ~= nil, string.find(err_a, "not enabled", 1, true) == nil)
             \\package.preload.json = function() return "PRELOAD_JSON" end
             \\print(require("json"))
         );
         try testing.expectEqualStrings(
-            "false\ttrue\ttrue\ttrue\nfalse\ttrue\ttrue\nfalse\ttrue\ttrue\nPRELOAD_JSON\t:preload:\n",
+            "false\ttrue\ttrue\ttrue\nfalse\ttrue\ttrue\nfalse\ttrue\ttrue\nfalse\ttrue\ttrue\nPRELOAD_JSON\t:preload:\n",
             sink.buffered(),
         );
         try testing.expectEqual(@as(usize, 0), ffs.read_calls);
     }
 
-    // 2. Disabled groups (proc off, aio off or enableAio never called) -> "not enabled"
+    // 2. Disabled groups (files off, proc off, aio off or enableAio never called) -> "not enabled"
     //    (never "cleared from package.loaded").
     {
         var ffs = FakeFs{ .entries = &trap_files };
         var vm = try Vm.init(gpa);
         defer vm.deinit();
-        // Enable clock (not proc) and do NOT call enableAio.
+        // Enable clock (not files, not proc) and do NOT call enableAio.
         try vm.enableSystem(.{ .clock = true });
         vm.system = ffs.system();
         var sink_buf: [512]u8 = undefined;
@@ -1711,13 +1721,15 @@ test "pkg_require: clearing an enabled built-in from package.loaded reports clea
         vm.out = &sink;
 
         try util.compileRun(gpa, &vm,
+            \\local ok_f, err_f = pcall(require, "fs")
             \\local ok_p, err_p = pcall(require, "proc")
             \\local ok_a, err_a = pcall(require, "aio")
+            \\print(ok_f, string.find(err_f, "not enabled", 1, true) ~= nil, string.find(err_f, "cleared", 1, true) == nil)
             \\print(ok_p, string.find(err_p, "not enabled", 1, true) ~= nil, string.find(err_p, "cleared", 1, true) == nil)
             \\print(ok_a, string.find(err_a, "not enabled", 1, true) ~= nil, string.find(err_a, "cleared", 1, true) == nil)
         );
         try testing.expectEqualStrings(
-            "false\ttrue\ttrue\nfalse\ttrue\ttrue\n",
+            "false\ttrue\ttrue\nfalse\ttrue\ttrue\nfalse\ttrue\ttrue\n",
             sink.buffered(),
         );
         try testing.expectEqual(@as(usize, 0), ffs.read_calls);

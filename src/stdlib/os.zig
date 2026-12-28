@@ -551,6 +551,34 @@ fn osEnvironN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize
     return io.putResults(out, &.{Value.heap(&t.header)});
 }
 
+/// `os.cpu_count()`: number of logical CPUs available to the process (`>= 1`).
+/// Not in Lua. One `cpu_count` effect per call; replay returns the logged count.
+fn osCpuCountN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
+    _ = args;
+    const vm = vmOf(ctx);
+    const n: i64 = switch (vm.effect_mode) {
+        .replay => blk: {
+            const v = switch (try interp.peekReplayHost(vm, .cpu_count)) {
+                .value => |val| val,
+                else => return error.EffectKindMismatch,
+            };
+            if (!v.isInt() or v.asInt() < 1) return error.EffectKindMismatch;
+            interp.commitReplayHost(vm);
+            break :blk v.asInt();
+        },
+        .off, .record => blk: {
+            const raw: u32 = if (vm.system) |sys|
+                if (sys.vtable.cpuCount) |f| f(sys.ctx) else 1
+            else
+                1;
+            const count: i64 = @intCast(@max(@as(u32, 1), raw));
+            try interp.recordHost(vm, .cpu_count, .{ .value = Value.int(count) });
+            break :blk count;
+        },
+    };
+    return io.putResults(out, &.{Value.int(n)});
+}
+
 // ---------------------------------------------------------------------------
 // os.exit
 // ---------------------------------------------------------------------------
@@ -590,4 +618,5 @@ pub const natives = [_]function.BaseNative{
     entry("os.setenv", &osSetenvN, "setenv", .{ .env = true }),
     entry("os.chdir", &osChdirN, "chdir", .{ .env = true }),
     entry("os.getcwd", &osGetcwdN, "getcwd", .{ .env = true }),
+    entry("os.cpu_count", &osCpuCountN, "cpu_count", .{ .env = true }),
 };

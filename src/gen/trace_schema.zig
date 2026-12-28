@@ -5,7 +5,7 @@ const binschema = @import("binschema");
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_ConstString = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, ConstString: ConstString };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_HeapRef = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, HeapRef: HeapRef };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_HeapRef_DeadSlot = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, HeapRef: HeapRef, DeadSlot: DeadSlot };
-pub const BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative = union(enum) { HeapString: HeapString, HeapTable: HeapTable, HeapClosure: HeapClosure, HeapNative: HeapNative, HeapUpvalue: HeapUpvalue, HeapFile: HeapFile, HeapThread: HeapThread, HeapBytes: HeapBytes, HeapHostNative: HeapHostNative };
+pub const BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative_HeapRng = union(enum) { HeapString: HeapString, HeapTable: HeapTable, HeapClosure: HeapClosure, HeapNative: HeapNative, HeapUpvalue: HeapUpvalue, HeapFile: HeapFile, HeapThread: HeapThread, HeapBytes: HeapBytes, HeapHostNative: HeapHostNative, HeapRng: HeapRng };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_ConstString_EffectBytes_HostFail = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, ConstString: ConstString, EffectBytes: EffectBytes, HostFail: HostFail };
 
 pub const ConstInt = struct {
@@ -1372,6 +1372,46 @@ pub const HeapBytes = struct {
     }
 };
 
+pub const HeapRng = struct {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+
+    pub fn encode(self: HeapRng, allocator: std.mem.Allocator) binschema.Error![]u8 {
+        var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
+        errdefer enc.deinit();
+        var ctx = binschema.EncodeContext.init(allocator);
+        defer ctx.deinit();
+        try self.encodeInto(&enc, &ctx);
+        return enc.finish();
+    }
+
+    pub fn encodeInto(self: HeapRng, enc: *binschema.BitStreamEncoder, ctx: *binschema.EncodeContext) binschema.Error!void {
+        _ = ctx;
+        try enc.writeUint64(self.s0, .little_endian);
+        try enc.writeUint64(self.s1, .little_endian);
+        try enc.writeUint64(self.s2, .little_endian);
+        try enc.writeUint64(self.s3, .little_endian);
+    }
+
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!HeapRng {
+        var dec = binschema.BitStreamDecoder.init(bytes, .lsb_first);
+        return decodeWith(allocator, &dec, null);
+    }
+
+    pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!HeapRng {
+        _ = allocator;
+        _ = root;
+        var result: HeapRng = undefined;
+        result.s0 = try dec.readUint64(.little_endian);
+        result.s1 = try dec.readUint64(.little_endian);
+        result.s2 = try dec.readUint64(.little_endian);
+        result.s3 = try dec.readUint64(.little_endian);
+        return result;
+    }
+};
+
 pub const ThreadContext = struct {
     stack: []const StackValue,
     frames: []const FrameRef,
@@ -1525,7 +1565,7 @@ pub const HeapThread = struct {
 pub const HeapObject = struct {
     id: u32,
     obj_type: u8,
-    body: BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative,
+    body: BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative_HeapRng,
 
     pub fn encode(self: HeapObject, allocator: std.mem.Allocator) binschema.Error![]u8 {
         var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
@@ -1549,6 +1589,7 @@ pub const HeapObject = struct {
             .HeapThread => |_uv_6| try _uv_6.encodeInto(enc, ctx),
             .HeapBytes => |_uv_7| try _uv_7.encodeInto(enc, ctx),
             .HeapHostNative => |_uv_8| try _uv_8.encodeInto(enc, ctx),
+            .HeapRng => |_uv_9| try _uv_9.encodeInto(enc, ctx),
         }
     }
 
@@ -1587,6 +1628,9 @@ pub const HeapObject = struct {
         }
         else if (result.obj_type == 10) {
             result.body = .{ .HeapHostNative = try HeapHostNative.decodeWith(allocator, dec, root) };
+        }
+        else if (result.obj_type == 11) {
+            result.body = .{ .HeapRng = try HeapRng.decodeWith(allocator, dec, root) };
         }
         else {
             return error.InvalidVariant;
@@ -1900,6 +1944,7 @@ pub const Keyframe = struct {
     globals_id: u32,
     string_metatable_id: u32,
     file_metatable_id: u32,
+    rng_metatable_id: u32,
     io_input_id: u32,
     io_output_id: u32,
     next_file_id: u32,
@@ -1936,6 +1981,7 @@ pub const Keyframe = struct {
         try enc.writeUint32(self.globals_id, .little_endian);
         try enc.writeUint32(self.string_metatable_id, .little_endian);
         try enc.writeUint32(self.file_metatable_id, .little_endian);
+        try enc.writeUint32(self.rng_metatable_id, .little_endian);
         try enc.writeUint32(self.io_input_id, .little_endian);
         try enc.writeUint32(self.io_output_id, .little_endian);
         try enc.writeUint32(self.next_file_id, .little_endian);
@@ -1997,6 +2043,7 @@ pub const Keyframe = struct {
         result.globals_id = try dec.readUint32(.little_endian);
         result.string_metatable_id = try dec.readUint32(.little_endian);
         result.file_metatable_id = try dec.readUint32(.little_endian);
+        result.rng_metatable_id = try dec.readUint32(.little_endian);
         result.io_input_id = try dec.readUint32(.little_endian);
         result.io_output_id = try dec.readUint32(.little_endian);
         result.next_file_id = try dec.readUint32(.little_endian);
