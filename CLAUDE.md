@@ -105,6 +105,10 @@ just an instrument that tells us where general speed is missing; fix the general
 gap it reveals, not the instrument's reading. When in doubt, prefer the more
 general mechanism that still helps the benchmark at hand.
 
+**A speed claim needs results on real scripts and other programs the author
+didn't write or see, for both compile time and run time. An optimization that
+helps only one program or its variations is removed.**
+
 ### Rule Z-7: If the foundation is wrong, fix the foundation now — do not spend a week polishing around a known structural change.
 
 Incremental work is valuable only when the current architecture is sound and the
