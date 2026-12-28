@@ -61,7 +61,7 @@ pub fn start(a: *A) !void {
     try a.addRegImm32(.r14, block);
 }
 
-fn linux(a: *A, l: Labels) !void {
+pub fn linux(a: *A, l: Labels) !void {
     a.bind(l.os_write);
     try a.movRegImm32(.rax, 1);
     try a.movRegImm32(.rdi, 1);

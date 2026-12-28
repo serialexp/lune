@@ -1,0 +1,43 @@
+trial-v1	dense-alloc-v1	5046e71e6298a3d4affea9000377a6d11558ea8a
+packet	2026-12-28T18:33:40Z	TASK.md	77925dfd9d859066cb156efdd945f440d168cbef7fd55586bf554ad3074c69e3	claude,codex,agy
+own	2026-12-28T18:33:40Z	entry.S	5d98ac014810a212c3bfcd0c1c19343969dcfc68f095c957c83e53a5dd220730
+first	2026-12-28T18:45:21Z	first-claude.txt	a32f6aa660d2df295c7a88a1f7ca973a758716532814345781158e7c2e84cb21	claude	default	claude-opus-5-6	accepted
+first	2026-12-28T18:45:21Z	first-codex.txt	24513b55794013a5369cb2ee8f2436b21a7b5b775e49cbfbeb72923f849b3201	codex	default	unreported	accepted
+first	2026-12-28T18:45:21Z	first-agy.txt	0bcd40d6352fc0761a036328b1c1ddeda4b4e57459c3c6306a53b9d55278f33a	agy	gemini-4-neon-high	unreported	failed
+revision	2026-12-28T18:53:30Z	revision-claude.txt	4118959ed88a98e4ebbadd78f5f898672b1b170e845081d8132ba8559ccff4a6	claude	default	claude-opus-5-6	accepted
+revision	2026-12-28T18:53:30Z	revision-codex.txt	e237606f76cb6311e2ecdcfa749ddf260c3ad1c262345b341636829c6c9f6aa4	codex	default	unreported	accepted
+revision	2026-12-28T18:53:30Z	revision-agy.txt	81e90e217ad38415195df4014d4ac101031a52eb28d504bb0a582e20a40a2334	agy	gemini-4-neon-high	unreported	accepted
+synthesis	2026-12-28T18:57:34Z	synthesis.txt	28d7bae7c202a5bdfd4529649760884e345a8cf818a53144f8c0cd0e79aff0f4	claude	default	claude-opus-5-6
+bounds	2026-12-28T23:41:29Z	bounds.md	1e29a5d7109e790ddc27b4e2414923b8aff7a680a62d12229c39e1cf99a1e148
+candidate	2026-12-28T23:41:29Z	candidate.tsv	82342cfbd7a208a9851c513678f6729314e5344700d3c0fb2d6c38c3eb0da5f5
+public	2026-12-28T23:41:29Z	public.tsv	fc2e13843587b91d121e3d586a4f748c737682c1fb7ceab483b4dd736ab2e29e
+private	2026-12-28T23:41:29Z	private.tsv	fde9f6650b01718f817e911b73b66a1619988a713167c8c72a8c967e31ae2ff5	c0501d9b14e5f0d58d3a56c4a8093218b0c41543	private.sha256	453c98d208f22bd92a26be2eae97ddeb2757e68a3b8090de9ca7d9f40dcfa94b
+rule	2026-12-28T23:41:29Z	rule.md	e7496ac1c47513720ea602fc28ab38303f59dd640bcf4a29eda104705c22b5e8	Use stack storage up to 512 words, exact-reserve nonfaulting unit fills, private anonymous mmap with MADV_POPULATE_WRITE/MADV_HUGEPAGE bands, and geometric MREMAP_MAYMOVE growth with exact retry and clean OOM unwinding.
+unrelated	2026-12-28T23:41:29Z	unrelated.tsv	54d30f1797e428a3eabcd5b7357e5f6108ae9982ec81709dfb8ce8b5f664e7e8
+covers	dense_alloc.A	4541937fc7d3c24ef04029ec05421701362969c2ccae26f40ed04027aa3bf9b1
+covers	dense_alloc.Labels	47397b22e10db1234b9cea66d1612d79d039b6bf0e27afe17e2101919ff345d2
+covers	dense_alloc.capacity	fcfb6216575221a2393bc0d294cbc3ca19e7ead8d70b5078d8e488a6be6bb7f9
+covers	dense_alloc.data	77c9505ec3005b7ab4126b42db72005800102752ea2c045b86525f6c0ad0c146
+covers	dense_alloc.length	eb90370c5aac430df56a3759e9462fe67733ac2e08d842bc66585dc49a67492d
+covers	dense_alloc.rt	f0b90171cc3c447e00f80a8fd0a78bd261be61549de2310a8f933ce2ed83a9c1
+covers	dense_alloc.size	c4ada1141aa667e609af5cfe4c6c7c00bf5ddd3b801248c05038acbaecdcbd13
+covers	dense_alloc.x	5c11839f14359d84dd3f5c64d7e77a92c4f66c3e2ae90156de0940e2dd923fad
+covers	fn.dense_alloc.Labels.emit	b20e96b4fc92a685bc1bf20c5d3af2ca875ca73ad1d55cc2f8ac6e76dadf7658
+covers	fn.dense_alloc.Labels.init	a16a1110365357e5e579a42d438c8563d577985dc2850db682dd97a6695d857b
+covers	fn.dense_alloc.address	d81cb02c7e180ac0d0aaa8afb96ab883f9ae08f6813a23af605e996d72d9109f
+covers	fn.dense_alloc.clear	477f8588e6b7d9252a3d4e9bab9bf3d22493d6ce74617620813ae6a789ba5259
+covers	fn.dense_alloc.linux	7af532d4e06c8c523699eebda9e13ae8b51d1912223e22f79528df94774b708f
+covers	fn.dense_alloc.scratch	d77df41fe3c309530acc5bc4b0735a579495779d6df7c3af98bff0e42f58285d
+reason	public	tiny	previous	warm_ns	50000 to 52000 ns; increase within previous/candidate spreads of 26000/44000 ns.
+reason	public	tiny	previous	cold_ns	68000 to 69000 ns; increase within previous/candidate spreads of 67000/40000 ns.
+reason	public	tiny	previous	image_bytes	2135 to 5756 bytes; general dense classification, formatting and error paths linked while reducing syscalls 4 to 3.
+reason	public	tiny	previous	compile_ns	322000 to 339000 ns; increase within previous/candidate spreads of 101000/80000 ns with dense analysis pass.
+reason	public	inventory	previous	warm_ns	692000 to 988000 ns; dense native path replaces 145728-byte legacy image with 9173-byte ELF and beats JIT 1687000 ns warm.
+reason	public	inventory	previous	cold_ns	744000 to 864000 ns; dense native path replaces 145728-byte legacy image with 9173-byte ELF and beats JIT 2752000 ns cold.
+reason	public	inventory	previous	peak_bytes	393216 to 3145728 bytes; private anonymous mmap of 400000-word dense array with MADV_HUGEPAGE, below JIT 5724160 bytes.
+reason	public	inventory	previous	syscall_count	5 to 6 syscalls; anonymous mmap/madvise/munmap for the 400000-word dense array while shrinking ELF 145728 to 9173 bytes.
+reason	public	survey	previous	peak_bytes	196608 to 1966080 bytes; private anonymous mmap of 200000-word dense array with MADV_POPULATE_WRITE, beating previous warm/cold and JIT 5330944 bytes.
+reason	public	survey	previous	syscall_count	5 to 6 syscalls; anonymous mmap/madvise/munmap for the 200000-word dense array while shrinking ELF 146048 to 9240 bytes.
+reason	public	sensors	previous	warm_ns	123000 to 211000 ns; dense native path replaces 146944-byte legacy image with 9739-byte ELF, cuts syscalls 5 to 3, and beats JIT 1068000 ns warm.
+reason	public	sensors	previous	cold_ns	162000 to 230000 ns; dense native path replaces 146944-byte legacy image with 9739-byte ELF, cuts syscalls 5 to 3, and beats JIT 2143000 ns cold.
+reason	unrelated	random	previous	warm_ns	58000 to 59000 ns; byte-identical 143552-byte ELFs, increase within previous/candidate spreads of 28000/18000 ns.

@@ -1040,6 +1040,22 @@ pub const Assembler = struct {
         try self.sseRM(0xF2, false, 0x11, src, base, disp);
     }
 
+    fn movsdSib(self: *Assembler, opcode: u8, reg: Reg, base: Reg, index: Reg, disp: i32) !void {
+        try self.b(0xF2);
+        try self.rex(false, reg.hi(), index.hi(), base.hi());
+        try self.b(0x0F);
+        try self.b(opcode);
+        try self.modrmMemSib(reg.lo(), base, index, sibScale(8), disp);
+    }
+    /// `movsd dst, [base+index*8+disp]`.
+    pub fn movsdRegMemSib(self: *Assembler, dst: Reg, base: Reg, index: Reg, disp: i32) !void {
+        try self.movsdSib(0x10, dst, base, index, disp);
+    }
+    /// `movsd [base+index*8+disp], src`.
+    pub fn movsdMemSibReg(self: *Assembler, base: Reg, index: Reg, disp: i32, src: Reg) !void {
+        try self.movsdSib(0x11, src, base, index, disp);
+    }
+
     /// `addsd dst, src` — F2 0F 58 /r.
     pub fn addsdRegReg(self: *Assembler, dst: Reg, src: Reg) !void {
         try self.sseRR(0xF2, false, 0x58, dst, src);
@@ -1753,6 +1769,24 @@ test "enc: SSE2 scalar-double arith (reg, reg)" {
     try expectEnc(&.{ 0x66, 0x0F, 0x57, 0xC0 }, struct {
         fn f(a: *Assembler) !void {
             try a.xorpdRegReg(xmm0, xmm0);
+        }
+    }.f);
+}
+
+test "enc: SSE2 scalar-double indexed memory, REX and displacement boundaries" {
+    try expectEnc(&.{ 0xF2, 0x0F, 0x10, 0x04, 0xDF }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movsdRegMemSib(xmm0, .rdi, .rbx, 0);
+        }
+    }.f);
+    try expectEnc(&.{ 0xF2, 0x47, 0x0F, 0x11, 0x4C, 0xE5, 0xF8 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movsdMemSibReg(.r13, .r12, -8, xmm9);
+        }
+    }.f);
+    try expectEnc(&.{ 0xF2, 0x45, 0x0F, 0x10, 0x84, 0xCD, 0x80, 0, 0, 0 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movsdRegMemSib(xmm8, .r13, .rcx, 128);
         }
     }.f);
 }

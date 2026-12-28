@@ -336,6 +336,250 @@ assert(matches(t,n)) print(matches(t,n+1))]], { "3" })
         [[local n=tonumber(arg[1]) or 0 local s=0 for i=9223372036854775806,n,2 do s=s+1 end print(s)]],
         { "1e30" }
     )
+    for j, size in ipairs({ "0", "1", "2", "3", "4", "5", "6", "100" }) do
+        program("dense-interior" .. j, [[local n=tonumber(arg[1]) local a={}
+for i=1,n do a[i]=i*math.maxinteger end
+for i=1,#a do local l,x,y,z=a[i-2],a[i-1],a[i+1],a[i+2]
+if l==nil then l=5 end if x==nil then x=6 end if y==nil then y=7 end if z==nil then z=8 end
+a[i]=(l+x+a[i]+y-z)%997 end
+for i=#a,1,-1 do a[i]=((a[i+1] or 2)+(a[i+2] or 5)+a[i]+(a[i-1] or 7)+(a[i-2] or 9))%1024 end
+local s=0 for i=1,#a do s=s*7+a[i] end print(s,#a,a[n],a[1])]], { size })
+    end
+    program("dense-pairs", [[local m=tonumber(arg[1]) local s=0
+for i=-35,31 do s=s+i//m-i%m+i//m end
+for i=-35,31 do s=s+i%m-i//m+i%m end
+for i=-35,31 do s=s+i//13-i%13+i//13-i%13 end print(s)]], { "-13" })
+    program("dense-clones", [[local n=tonumber(arg[1]) or 7 local a,b={},{}
+for i=1,n do a[i],b[i]=i,-i end
+local function step(x,y,k) y[1]=x[1]+1 y[k]=x[k]+1 for i=2,k-1 do y[i]=x[i-1]+x[i+1] end end
+local function run(y,x,k) step(x,y,k) end
+for p=1,5 do run(b,a,n) a,b=b,a end print(a[1],a[2],a[n],b[3])]], { "10" })
+    local function many(name, source, runs)
+        local exe = root .. "/" .. name
+        local path = exe .. ".lua"
+        F.write(path, source)
+        local expected = {}
+        for i, args in ipairs(runs) do
+            expected[i] = invoke({ "./zig-out/bin/mahina", path, table.unpack(args) })
+        end
+        assert(invoke({ compiler, path }) == "")
+        os.remove(path)
+        for i, args in ipairs(runs) do
+            assert(invoke({ exe, table.unpack(args) }) == expected[i], name .. "#" .. i)
+        end
+    end
+    local sizes = { "0", "1", "2", "3", "4", "5", "6", "100" }
+    local helper_runs = {}
+    for _, n in ipairs(sizes) do
+        for _, p in ipairs({ "1", "2", "5" }) do
+            helper_runs[#helper_runs + 1] = { n, p }
+        end
+    end
+    many(
+        "dense-helper-empty-b",
+        [[local n=tonumber(arg[1],10) or 7 local steps=tonumber(arg[2],10) or 5
+local a,b={},{} for i=1,n do a[i]=(i*17)%997 end
+local function step(src,dst,len)
+for i=1,len do local l2,l1,r1,r2=src[i-2],src[i-1],src[i+1],src[i+2]
+local v=src[i] if l2==nil then l2=0 end if l1==nil then l1=0 end
+if r1==nil then r1=0 end if r2==nil then r2=0 end
+dst[i]=(v+l2+l1+r1+r2)%997 end end
+for p=1,steps do step(a,b,n) a,b=b,a end
+local s=0 for i=1,n do s=s+a[i] end print(#a,#b,s,a[1],a[n])]],
+        helper_runs
+    )
+    local single_runs = {}
+    for _, n in ipairs(sizes) do
+        single_runs[#single_runs + 1] = { n }
+    end
+    many("dense-helper-len-src", [[local n=tonumber(arg[1],10) or 7
+local a,b={},{} for i=1,n do a[i]=(i*19)%997 end
+local function step(src,dst)
+for i=1,#src do local l2,l1,r1,r2=src[i-2],src[i-1],src[i+1],src[i+2]
+if l2==nil then l2=0 end if l1==nil then l1=0 end
+if r1==nil then r1=0 end if r2==nil then r2=0 end
+dst[i]=(src[i]+l2+l1+r1+r2)%997 end end
+for p=1,5 do step(a,b) a,b=b,a end
+local s=0 for i=1,#a do s=s+a[i] end print(#a,#b,s,a[1],a[n])]], single_runs)
+    many("dense-helper-outer-var", [[local n=tonumber(arg[1],10) or 7
+local a,b={},{} for i=1,n do a[i]=(i*23)%997 end
+local function step(src,dst,len)
+local l2,l1,r1,r2
+for i=1,len do l2,l1,r1,r2=src[i-2],src[i-1],src[i+1],src[i+2]
+if l2==nil then l2=0 end if l1==nil then l1=0 end
+if r1==nil then r1=0 end if r2==nil then r2=0 end
+dst[i]=(src[i]+l2+l1+r1+r2)%997 end end
+for p=1,5 do step(a,b,n) a,b=b,a end
+local s=0 for i=1,n do s=s+a[i] end print(#a,#b,s,a[1],a[n])]], single_runs)
+    many("dense-helper-outer-live", [[local n=tonumber(arg[1],10) or 7
+local a,b={},{} for i=1,n do a[i]=(i*29)%997 end
+local function step(src,dst,len)
+local l2,l1,r1,r2=11,22,33,44
+for i=1,len do l2,l1,r1,r2=src[i-2],src[i-1],src[i+1],src[i+2]
+if l2==nil then l2=0 end if l1==nil then l1=0 end
+if r1==nil then r1=0 end if r2==nil then r2=0 end
+dst[i]=(src[i]+l2+l1+r1+r2)%997 end
+return l2,l1,r1,r2 end
+local w,x,y,z for p=1,3 do w,x,y,z=step(a,b,n) a,b=b,a end
+local s=0 for i=1,n do s=s+a[i] end print(#a,s,w,x,y,z)]], single_runs)
+    local div_runs = {
+        { "0", "0" },
+    }
+    for _, n in ipairs(sizes) do
+        for _, m in ipairs({ "997", "-1", "1", "-13", "13" }) do
+            div_runs[#div_runs + 1] = { n, m }
+        end
+    end
+    many(
+        "dense-helper-var-div",
+        [[local n=tonumber(arg[1],10) or 7 local m=tonumber(arg[2],10) or 997
+local a,b={},{} for i=1,n do a[i]=i*31-50 end
+local function step(src,dst,len,d)
+for i=1,len do local l1,r1=src[i-1] or 0,src[i+1] or 0
+dst[i]=(src[i]+l1+r1)%d end end
+for p=1,4 do step(a,b,n,m) a,b=b,a end
+local s=0 for i=1,n do s=s+a[i] end print(#a,s,a[1],a[n])]],
+        div_runs
+    )
+    many(
+        "dense-helper-upval-div",
+        [[local n=tonumber(arg[1],10) or 7 local m=tonumber(arg[2],10) or 997
+local a,b={},{} for i=1,n do a[i]=i*37-50 end
+local function step(src,dst,len)
+for i=1,len do local l1,r1=src[i-1] or 0,src[i+1] or 0
+dst[i]=(src[i]+l1+r1)%m end end
+for p=1,4 do step(a,b,n) a,b=b,a end
+local s=0 for i=1,n do s=s+a[i] end print(#a,s,a[1],a[n])]],
+        div_runs
+    )
+    local step_runs = {}
+    for _, n in ipairs(sizes) do
+        for _, d in ipairs({ "-2", "-1", "1", "2" }) do
+            step_runs[#step_runs + 1] = { n, d }
+        end
+    end
+    many(
+        "dense-helper-dyn-step",
+        [[local n=tonumber(arg[1],10) or 7 local d=tonumber(arg[2],10) or 1
+local a,b={},{} for i=1,n do a[i]=(i*41)%997 b[i]=0 end
+local function step(src,dst,len,st)
+local lo,hi=1,len if st<0 then lo,hi=len,1 end
+for i=lo,hi,st do local l2,l1,r1,r2=src[i-2],src[i-1],src[i+1],src[i+2]
+if l2==nil then l2=0 end if l1==nil then l1=0 end
+if r1==nil then r1=0 end if r2==nil then r2=0 end
+dst[i]=(src[i]+l2+l1+r1+r2)%997 end end
+for p=1,4 do step(a,b,n,d) a,b=b,a end
+local s=0 for i=1,n do s=s+a[i] end print(#a,s,a[1],a[n])]],
+        step_runs
+    )
+    local cfg_runs = {}
+    for _, n in ipairs(sizes) do
+        for _, st in ipairs({ "-2", "-1", "1", "2" }) do
+            cfg_runs[#cfg_runs + 1] = { n, st, "997" }
+        end
+    end
+    for _, m in ipairs({ "-1", "1", "-13", "13" }) do
+        cfg_runs[#cfg_runs + 1] = { "7", "1", m }
+        cfg_runs[#cfg_runs + 1] = { "7", "-1", m }
+    end
+    cfg_runs[#cfg_runs + 1] = { "0", "1", "0" }
+    cfg_runs[#cfg_runs + 1] = { "7", "1.0", "997" }
+    cfg_runs[#cfg_runs + 1] = { "7.5", "1", "997" }
+    many(
+        "dense-helper-cfg-fields",
+        [[local n=tonumber(arg[1]) or 7 local st=tonumber(arg[2]) or 1 local mod=tonumber(arg[3],10) or 997
+local a,b={},{} for i=1,n do a[i],b[i]=i*3-7,i end
+local lo,hi=1,n if st<0 then lo,hi=n,1 end
+local cfg={lo=lo,hi=hi,st=st,mod=mod}
+local function step(src,dst,x0,x1,dx,m)
+for i=x0,x1,dx do local l2,l1,r1,r2=src[i-2],src[i-1],src[i+1],src[i+2]
+if l2==nil then l2=0 end if l1==nil then l1=0 end
+if r1==nil then r1=0 end if r2==nil then r2=0 end
+dst[i]=(l2+l1+src[i]+r1+r2)%m end end
+for p=1,4 do step(a,b,cfg.lo,cfg.hi,cfg.st,cfg.mod) a,b=b,a end
+local s=0 for i=1,n do s=s+a[i] end print(#a,#b,s,a[1],a[n],b[2])]],
+        cfg_runs
+    )
+    many("dense-helper-cfg-float", [[local n=tonumber(arg[1]) or 7 local lo=tonumber(arg[2]) or 1.0
+local a,b={},{} for i=1,n do a[i],b[i]=i*0.5,0.0 end
+local cfg={lo=lo,hi=n,st=1,scale=0.25}
+local function step(src,dst,x0,x1,dx,sc)
+for i=x0,x1,dx do dst[i]=(src[i]+(src[i-1] or 0.0))*sc end end
+for p=1,3 do step(a,b,cfg.lo,cfg.hi,cfg.st,cfg.scale) a,b=b,a end
+print(#a,a[1],a[n])]], {
+        { "0", "1.0" },
+        { "1", "1.0" },
+        { "5", "1.0" },
+        { "7", "2.0" },
+        { "7", "1" },
+    })
+    program("dense-probe-division", [[local a={} local s=0 for i=1,19 do a[i]=1-i*5 end
+for i=1,19 do local l,x,y,z=a[i-2],a[i-1],a[i+1],a[i+2] local v,c=0,0
+if l~=nil then v=v+l c=c+1 end if x~=nil then v=v+x c=c+1 end
+if y~=nil then v=v+y c=c+1 end if z~=nil then v=v+z c=c+1 end
+s=s+v//c+v%c end print(s)]], {})
+    program("dense-step", [[local r=tonumber(arg[1]) local s,t=math.maxinteger,math.mininteger
+for i=45,-63,r do s=s+i*r+1 t=t-i*3+r end print(s,t)
+for i=math.mininteger,math.maxinteger,1152921504606846976 do s=s+i end print(s)]], { "-3" })
+    program("dense-tail", [[local s=math.maxinteger
+for i=math.mininteger+45,math.mininteger,-3 do s=s-(i*3+17)+2*i end
+for i=math.maxinteger-17,math.maxinteger do s=s+i end print(s)]], {})
+    program("dense-floor", [[local s=0 for i=-15,25 do s=s+math.floor(i/3) end
+for i=math.maxinteger-6,math.maxinteger do s=s+math.floor(i*2.0) end print(s)]], {})
+    program("dense-edges", [[local a,b={},{} for i=1,43 do a[i],b[i]=i,i end
+for p=1,5 do for j=2,#a-1 do b[j]=a[j-1]+a[j+1]+p end a,b=b,a end
+local s=0 for i=0,#a+1 do local v=a[i] if v then s=s+v end end print(s,a[2],b[3])]], {})
+    program("dense-neighbors", [[local a={} local n=tonumber(arg[1]) or 7
+for i=1,n do a[i]=i*0.5 end local s=0.0 local last=nil
+for i=1,n do local l,r=a[i-2],a[i+2] last=a[i+1]
+if l~=nil then s=s+l end if r==nil then s=s-1 else s=s+r end end print(s,last)]], { "8" })
+    for j, size in ipairs({ "1", "2", "9" }) do
+        program("dense-role-point" .. j, [[local n=tonumber(arg[1]) or 7 local a,b={},{}
+for i=1,n do a[i],b[i]=i,-i end for p=1,3 do b[1]=a[1]+1 b[n]=a[n]+1
+for i=2,n-1 do local l,r=a[i-2],a[i+2] local v=a[i]+p
+if l~=nil then v=v+l end if r~=nil then v=v-r end b[i]=v end a,b=b,a end
+print(a[1],a[n],a[2],b[3],#a,#b)]], { size })
+    end
+    program("dense-optional-join", [[local a,b={},{} for i=1,13 do a[i],b[i]=i,i end local s=0
+for i=1,13 do local l=a[i-1] local v=a[i] if l~=nil then v=v+l end b[i]=v s=s+(a[i+1] or a[i]) end
+print(s,b[1],b[7],b[13])]], {})
+    program("dense-fp-stream", [[local a={} for i=1,13 do a[i]=i*0.125 end local s=0.0
+for i=1,13 do s=s+(a[i-1] or 1)+(a[i+1] or a[i]) end
+for p=1,7 do for i=2,12 do a[i]=0.25*a[i-1]+0.5*a[i]+0.25*a[i+1]+p end end
+for i=12,1,-1 do a[i]=a[i]-a[i+1] end print(s,a[1],a[2],a[12])]], {})
+    program("dense-late-guard", [[local n=math.floor(tonumber(arg[1]) or 7) local a={}
+for i=1,n do if i==1 then a[i]=13 else a[i]=i end end
+if n>=2 then for i=n-1,1,-1 do a[i]=a[i]+i end end print(#a,a[1],a[n-1])]], { "7.5" })
+    for j, key in ipairs({ "0", "-5", "10.5", "2.0" }) do
+        program("dense-point" .. j, [[local a,b={},{} for i=1,5 do a[i],b[i]=i,-i end
+local k=tonumber(arg[1]) b[k]=a[k] print(#b,b[2],b[k])]], { key })
+    end
+    program("dense-defaults", [[local a={} for i=1,11 do a[i]=i*0.25 end local s=0.0
+for i=1,11 do local l=a[i-1] or 0 local r=a[i+1] if r==nil then r=0 end
+if a[i-2]~=nil then s=s+a[i-2] end s=s+l-r end print(s)]], {})
+    program("dense-delayed", [[local a={} for i=1,11 do a[i]=i end local s=0
+for i=1,11 do local u,v,w,x,y,z=a[i-3],a[i-2],a[i-1],a[i+1],a[i+2],a[i+3]
+if u~=nil then s=s+u end if v==nil then s=s-1 else s=s+v end if w then s=s-w end
+if x then s=s+x end if y then s=s-y end if z then s=s-z end end print(s)]], {})
+    program("dense-mixed-branch", [[local x=0.5 for i=1,97 do
+if i%5==0 then x=x+i*0.25 elseif x<0 then x=x+1.25 else x=x-i*0.125 end end
+local s=0 for i=9007199254740991,9007199254740995 do
+if 9007199254740992.0<i then s=s+1 end end print(s,x)]], {})
+    for j, steps in ipairs({ "0", "1", "4", "5" }) do
+        program("dense-parallel" .. j, [[local n=math.floor(tonumber(arg[1]) or 7)
+if n<3 then return end local a,b={},{} for i=1,n do a[i]=i end for i=1,n do b[i]=0 end
+for p=1,tonumber(arg[2]) do b[1]=a[1] b[n]=a[n] for i=2,n-1 do b[i]=a[i-1]+a[i+1]+p end a,b=b,a end
+for i=n-1,1,-1 do a[i]=a[i]-i end print(a[2],b[3],a[n+1])]], { "9.25", steps })
+        program("dense-first-fill" .. j, [[local n=tonumber(arg[1]) or 9 local a,b={},{}
+for i=1,n do a[i]=i end for p=1,tonumber(arg[2]) do
+for i=1,n do b[i]=a[i]+p end a,b=b,a end print(a[2],b[3],#a,#b,a[0])]], { "8.5", steps })
+    end
+    program(
+        "dense-counter",
+        [[local a={} local k=0 for i=1,32769 do if i%3~=0 then k=k+1 a[k]=i end end
+local s=0 for i=0,#a+1 do local v=a[i] if v~=nil then s=s+v end end print(#a,s)]],
+        {}
+    )
     program(
         "flags-hole",
         [[local n=tonumber(arg[1]) or 3 local t={} for i=2,n do t[i]=false end print(t[1],t[2],t[n+1])]],
@@ -362,7 +606,14 @@ print(integrate(tonumber(arg[1]) or 19))]]
         end
     end
     local audit = root .. "/switch.lua"
-    F.write(audit, F.read("aot/whole/examples/inventory.mah"))
+    -- Exercise the legacy pass switches independently of dense-loop selection.
+    F.write(audit, [[local n = tonumber(arg[1]) or 400000
+local bins = {}
+for i = 1, n do bins[i] = i % 41 end
+local stock = 0
+for i = 1, #bins do stock = stock + bins[i] end
+while stock > 0 do print(stock) break end
+if stock == 0 then print(stock) end]])
     local report = invoke({ compiler, "--report-passes", audit })
     assert(report:find("pass narrow 1", 1, true) and report:find("pass reduce 1", 1, true), report)
     local enabled = invoke({ root .. "/switch", "137" })
@@ -418,6 +669,32 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         { [[local n=tonumber(arg[1]) or 0 assert(n==3)]], "4" },
         { [[local x=tonumber(arg[1]) or 1 print("before") print(string.format("%8d",x))]], "1.5" },
         { [[local x=tonumber(arg[1]) or 1 print(4%x)]], "0" },
+        { [[local cfg={lo=1,hi=5,st=1,mod=tonumber(arg[1],10)}
+local a,b={},{} for i=1,5 do a[i],b[i]=i,i end
+local function step(src,dst,lo,hi,st,m)
+for i=lo,hi,st do dst[i]=(src[i]+(src[i-1] or 0))%m end end
+step(a,b,cfg.lo,cfg.hi,cfg.st,cfg.mod) print(b[1])]], "0" },
+        { [[local cfg={lo=1,hi=5,st=1,mod=tonumber(arg[1],10)}
+local a,b={},{} for i=1,5 do a[i],b[i]=i,i end
+local function step(src,dst,lo,hi,st,m)
+for i=lo,hi,st do dst[i]=(src[i]+(src[i-1] or 0))%m end end
+step(a,b,cfg.lo,cfg.hi,cfg.st,cfg.mod) print(b[1])]], "bogus" },
+        { [[local cfg={lo=1,hi=5,st=tonumber(arg[1],10)}
+local a,b={},{} for i=1,5 do a[i],b[i]=i,i end
+local function step(src,dst,lo,hi,st)
+for i=lo,hi,st do dst[i]=src[i]+1 end end
+step(a,b,cfg.lo,cfg.hi,cfg.st) print(b[1])]], "bogus" },
+        { [[local a={} for i=1,5 do a[i]=i end
+local cfg={lo=math.maxinteger-1,hi=math.maxinteger,st=tonumber(arg[1],10) or 1}
+local s=0 for i=cfg.lo,cfg.hi,cfg.st do s=s+a[i+2] end print(s)]], "1" },
+        { [[local cfg={lo=1,hi=7,st=tonumber(arg[1]) or 1,mod=997}
+local a,b={},{} for i=1,7 do a[i],b[i]=i,i end
+local function step(src,dst,lo,hi,st,m)
+for i=lo,hi,st do dst[i]=(src[i]+(src[i-1] or 0))%m end end
+step(a,b,cfg.lo,cfg.hi,cfg.st,cfg.mod) print(b[1])]], "1.5" },
+        { [[local m=tonumber(arg[1],10) or 1 local a,b={},{} for i=1,5 do a[i]=i end
+local function step(src,dst,len) for i=1,len do dst[i]=(src[i]+(src[i-1] or 0))%m end end
+for p=1,3 do step(a,b,5) a,b=b,a end print(a[1])]], "0" },
         { [[local x=tonumber(arg[1]) or 1 print(4//x)]], "0" },
         { [[local x=tonumber(arg[1]) or 1 print(~x)]], "2.0" },
         { [[local x=tonumber(arg[1]) or 1 print(5&x)]], "2.75" },
@@ -436,11 +713,25 @@ print(g())]=], "" },
         { [=[local t={} t[0.0/0.0]=1]=], "" },
         { [=[global x=3 global x=4]=], "" },
         { [[local i=0 repeat global function f() return 1 end i=i+1 until i==2]], "" },
+        { [[local a,b={},{} for i=1,5 do a[i],b[i]=i,-i end local k=0/0 b[k]=a[k] ]], "" },
+        { [[local n=tonumber(arg[1]) local a={} for i=1,n do a[i]=i end print("before")
+for i=2,n-1 do a[i]=a[i-1]+a[i+1] end]], "-9223372036854775808" },
+        { [[local n=tonumber(arg[1]) local a={} for i=1,n do a[i]=i end print("before")
+for i=n-1,1,-1 do a[i]=a[i]+a[i+1] end]], "10.5" },
+        { [[local n=tonumber(arg[1]) local a,b={},{} for i=1,n do a[i],b[i]=i,i end
+for p=1,3 do b[1]=a[1]+1 b[n]=a[n]+1 a,b=b,a end]], "0" },
+        { [[local n=tonumber(arg[1]) local a,b={},{} for i=1,n do a[i],b[i]=i,i end
+for p=1,3 do b[1]=a[1]+1 b[n]=a[n]+1 a,b=b,a end]], "10.5" },
+        { [[local a,b={},{} for i=1,7 do a[i],b[i]=i,i end local k=0/0 b[k]=a[k]+1]], "" },
         { [[x=nil print(x+1)]], "" },
         { [[x=false print(x+1)]], "" },
         { [[x="text" print(x+1)]], "" },
         { [[local n=tonumber(arg[1]) or 1 local t={} for i=1,n do t[i]=i end print(t[n+1]+2)]], "3" },
         { [[local x=tonumber(arg[1]) or 1 for i=1,3,x do print(i) end]], "0" },
+        {
+            [=[local a,b={},{} for i=1,4 do a[i],b[i]=i,i end local s=0 for p=1,2 do for j=1,#a do s=s+b[j] end for i=1,12 do a[i]=i end end print(s)]=],
+            "",
+        },
     }) do
         local exe = root .. "/error" .. i
         local src = exe .. ".lua"
