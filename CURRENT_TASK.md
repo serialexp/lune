@@ -5,7 +5,7 @@ PACKAGES (doc 92), PAUSED BEFORE PHASE 5 (Bart, 2026-12-29; steered by @kind-wea
 
 FULL TEST RUNS go on exodus (Bart, 2026-12-29), never on leviticus: rsync the tree to exodus:mahina-gates/<dir> without caches, PATH needs ~/bin/zig-x86_64-linux-0.17.0, ~/.cargo/bin and ~/.nvm/versions/node/v24.11.1/bin. Locally only targeted tests with -Dtest-shards=1.
 
-WINDOWS RUNTIME GAP (found 2026-12-29): Zig 0.17.0 `dirSetFilePermissions` panics on Windows (std/Io/Threaded.zig ~8506), and `src/pkg/cache.zig` calls `Dir.setFilePermissions`, so package install would panic on real Windows.
+WINDOWS (2026-12-29): never set permissions with `Dir.setFilePermissions` (panics on Windows in Zig 0.17.0); use `cache.setPathPermissions`. Cache tests and `cache verify|clean` pass under Wine; `install` stops under Wine at `File.lock` (Wine lacks `NtLockFile`), so install has not run on any Windows.
 
 NO PUSH until the packages work and docs 93 to 96 are all on main (Bart, 2026-12-28).
 
