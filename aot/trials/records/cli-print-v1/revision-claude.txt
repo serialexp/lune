@@ -1,0 +1,468 @@
+30f19eefcd48783398a34562b801190cc6061be717a2a3f7783b21735866b6dc
+entry.c
+#include "print.h"
+
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef unsigned char u8;
+__extension__ typedef unsigned __int128 u128;
+
+/* No canary: there is no TLS and no __stack_chk_fail in this executable. */
+#define FN  static __attribute__((no_stack_protector))
+#define INL static inline __attribute__((always_inline, no_stack_protector))
+#define NOI static __attribute__((noinline, no_stack_protector))
+
+#define BLOCK 4096u
+#define SLACK 128u
+#define ASC   0x3030303030303030ull
+#define E8    100000000ull
+#define E16   10000000000000000ull
+
+/* ---- 128-bit powers of ten, evaluated as integer constant expressions ----
+   Each power is carried as a normalized 192-bit truncated significand a:b:c.
+   Table entry = ceiling of the normalized 128-bit significand of 10^i.  */
+#define LO(x)   ((u64)(x))
+#define W(x)    ((u128)(u64)(x))
+#define J(x, y) ((W(x) << 64) | W(y))
+
+enum { P00i = 0, P00a = 0x8000000000000000ull, P00b = 0, P00c = 0 };
+enum { N00i = 0, N00a = 0x8000000000000000ull, N00b = 0, N00c = 0 };
+
+/* times 5, then renormalize by 2 or 3 bits */
+#define PSTEP(p, n) enum { \
+    P##n##i = P##p##i + 1, \
+    P##n##l = LO(W(P##p##c) * 5), \
+    P##n##m = LO(W(P##p##b) * 5 + ((W(P##p##c) * 5) >> 64)), \
+    P##n##o = LO(W(P##p##a) * 5 + ((W(P##p##b) * 5 + ((W(P##p##c) * 5) >> 64)) >> 64)), \
+    P##n##t = LO((W(P##p##a) * 5 + ((W(P##p##b) * 5 + ((W(P##p##c) * 5) >> 64)) >> 64)) >> 64), \
+    P##n##s = 2 + (P##n##t >> 2), \
+    P##n##a = LO(J(P##n##t, P##n##o) >> P##n##s), \
+    P##n##b = LO(J(P##n##o, P##n##m) >> P##n##s), \
+    P##n##c = LO(J(P##n##m, P##n##l) >> P##n##s) };
+
+/* shift left 2 or 3 bits, then long division by 5 */
+#define NSTEP(p, n) enum { \
+    N##n##i = N##p##i + 1, \
+    N##n##s = LO(N##p##a) >= 0xA000000000000000ull ? 2 : 3, \
+    N##n##t = LO(LO(N##p##a) >> (64 - N##n##s)), \
+    N##n##x = LO(J(N##p##a, N##p##b) >> (64 - N##n##s)), \
+    N##n##y = LO(J(N##p##b, N##p##c) >> (64 - N##n##s)), \
+    N##n##z = LO(LO(N##p##c) << N##n##s), \
+    N##n##a = LO(J(N##n##t, N##n##x) / 5), \
+    N##n##r = LO(J(N##n##t, N##n##x) % 5), \
+    N##n##b = LO(J(N##n##r, N##n##y) / 5), \
+    N##n##u = LO(J(N##n##r, N##n##y) % 5), \
+    N##n##c = LO(J(N##n##u, N##n##z) / 5) };
+
+#define DEC(F, h, g) \
+    F(h##0, h##1) F(h##1, h##2) F(h##2, h##3) F(h##3, h##4) F(h##4, h##5) \
+    F(h##5, h##6) F(h##6, h##7) F(h##7, h##8) F(h##8, h##9) F(h##9, g##0)
+
+#define TO290(F) \
+    DEC(F, 0, 1) DEC(F, 1, 2) DEC(F, 2, 3) DEC(F, 3, 4) DEC(F, 4, 5) \
+    DEC(F, 5, 6) DEC(F, 6, 7) DEC(F, 7, 8) DEC(F, 8, 9) DEC(F, 9, 10) \
+    DEC(F, 10, 11) DEC(F, 11, 12) DEC(F, 12, 13) DEC(F, 13, 14) DEC(F, 14, 15) \
+    DEC(F, 15, 16) DEC(F, 16, 17) DEC(F, 17, 18) DEC(F, 18, 19) DEC(F, 19, 20) \
+    DEC(F, 20, 21) DEC(F, 21, 22) DEC(F, 22, 23) DEC(F, 23, 24) DEC(F, 24, 25) \
+    DEC(F, 25, 26) DEC(F, 26, 27) DEC(F, 27, 28) DEC(F, 28, 29)
+
+#define POSITIVE(F) TO290(F) \
+    DEC(F, 29, 30) DEC(F, 30, 31) DEC(F, 31, 32) \
+    F(320, 321) F(321, 322) F(322, 323) F(323, 324)
+#define NEGATIVE(F) TO290(F) F(290, 291) F(291, 292)
+
+POSITIVE(PSTEP)
+NEGATIVE(NSTEP)
+
+typedef struct { u64 hi, lo; } Pow;
+
+/* 5^i fits in 128 bits exactly through i = 55. */
+#define PROW(p, n) [292 + P##n##i] = { \
+    LO((J(P##n##a, P##n##b) + (P##n##i > 55)) >> 64), \
+    LO(J(P##n##a, P##n##b) + (P##n##i > 55)) },
+#define NROW(p, n) [292 - N##n##i] = { \
+    LO((J(N##n##a, N##n##b) + 1) >> 64), \
+    LO(J(N##n##a, N##n##b) + 1) },
+
+static const Pow pow10_tab[617] = {
+    [292] = { 0x8000000000000000ull, 0 },
+    POSITIVE(PROW)
+    NEGATIVE(NROW)
+};
+
+/* ---- memory helpers: fixed-size builtins only, so no libcalls ---- */
+INL void st8(u8 *p, u64 v) { __builtin_memcpy(p, &v, 8); }
+INL void st16(u8 *p, u128 v) { __builtin_memcpy(p, &v, 16); }
+
+typedef long long V4 __attribute__((vector_size(32)));
+INL void mv32(u8 *d, const u8 *s)
+{
+    V4 v;
+    __builtin_memcpy(&v, s, 32);
+    __builtin_memcpy(d, &v, 32);
+}
+
+INL void copy(u8 *d, const u8 *s, u64 n)
+{
+    if (n >= 16) {
+        if (n > 32) {
+            u64 i = 0, end = n - 32;
+            do {
+                mv32(d + i, s + i);
+                i += 32;
+                /* opaque index: prevents conversion into a memcpy call */
+                __asm__("" : "+r"(i));
+            } while (i < end);
+            mv32(d + end, s + end);
+            return;
+        }
+        u128 a, b;
+        __builtin_memcpy(&a, s, 16);
+        __builtin_memcpy(&b, s + n - 16, 16);
+        st16(d, a);
+        st16(d + n - 16, b);
+        return;
+    }
+    if (n >= 8) {
+        u64 a, b;
+        __builtin_memcpy(&a, s, 8);
+        __builtin_memcpy(&b, s + n - 8, 8);
+        st8(d, a);
+        st8(d + n - 8, b);
+        return;
+    }
+    if (n >= 4) {
+        u32 a, b;
+        __builtin_memcpy(&a, s, 4);
+        __builtin_memcpy(&b, s + n - 4, 4);
+        __builtin_memcpy(d, &a, 4);
+        __builtin_memcpy(d + n - 4, &b, 4);
+        return;
+    }
+    if (n) {
+        u8 a = s[0], b = s[n >> 1], c = s[n - 1];
+        d[0] = a;
+        d[n >> 1] = b;
+        d[n - 1] = c;
+    }
+}
+
+/* ---- decimal digits ---- */
+
+/* v < 10^8 -> eight digit values, most significant in the lowest byte */
+INL u64 dig8(u32 v)
+{
+    u64 x = (u64)(v / 10000) | ((u64)(v % 10000) << 32);
+    u64 t = ((x * 10486) >> 20) & 0x0000007f0000007full;
+    x = t | ((x - t * 100) << 16);
+    t = ((x * 103) >> 10) & 0x000f000f000f000full;
+    return t | ((x - t * 10) << 8);
+}
+
+/* v < 10^8 without leading zeros; stores 8 bytes */
+INL u8 *put_head(u8 *p, u32 v)
+{
+    u64 z = dig8(v);
+    unsigned skip = (unsigned)__builtin_ctzll(z | (1ull << 56)) >> 3;
+    st8(p, (z + ASC) >> (skip * 8));
+    return p + (8 - skip);
+}
+
+INL u8 *put_u64(u8 *p, u64 u)
+{
+    if (u < E8)
+        return put_head(p, (u32)u);
+    if (u < E16) {
+        p = put_head(p, (u32)(u / E8));
+        st8(p, dig8((u32)(u % E8)) + ASC);
+        return p + 8;
+    }
+    u64 r = u % E16;
+    p = put_head(p, (u32)(u / E16));
+    st8(p, dig8((u32)(r / E8)) + ASC);
+    st8(p + 8, dig8((u32)(r % E8)) + ASC);
+    return p + 16;
+}
+
+/* high part of g * cp, rounded to odd */
+INL u64 rto(const Pow *g, u64 cp)
+{
+    u64 x1 = (u64)(((u128)g->lo * cp) >> 64);
+    u128 y = (u128)g->hi * cp + x1;
+    return (u64)(y >> 64) | ((u64)y > 1);
+}
+
+NOI u8 *put_f64(u8 *p, u64 bits)
+{
+    *p = '-';
+    p += bits >> 63;
+    u64 a = bits & 0x7fffffffffffffffull;
+    if (a >= 0x7ff0000000000000ull) {
+        if (a > 0x7ff0000000000000ull)
+            __builtin_memcpy(p, "nan", 4);
+        else
+            __builtin_memcpy(p, "inf", 4);
+        return p + 3;
+    }
+
+    double d;
+    __builtin_memcpy(&d, &a, 8);
+    if (d < 0x1p53) {
+        int64_t i = (int64_t)d;
+        if ((double)i == d)
+            return put_u64(p, (u64)i);
+    }
+
+    /* Schubfach */
+    u64 frac = a & 0x000fffffffffffffull, c;
+    int e = (int)(a >> 52), q;
+    if (e) {
+        c = frac | (1ull << 52);
+        q = e - 1075;
+    } else {
+        c = frac;
+        q = -1074;
+    }
+    int closer = frac == 0 && e > 1;
+    int k = (q * 1262611 - (closer ? 524031 : 0)) >> 22;
+    int h = q + ((-k * 1741647) >> 19) + 1;
+    const Pow *g = &pow10_tab[292 - k];
+    u64 odd = c & 1, cb = c << 2;
+    u64 vb = rto(g, cb << h);
+    u64 lower = rto(g, (cb - 2 + (u64)closer) << h) + odd;
+    u64 upper = rto(g, (cb + 2) << h) - odd;
+
+    u64 s = vb >> 2, sp = s / 10, t = sp * 40, D;
+    int up = lower <= t, wp = t + 40 <= upper;
+    if (s >= 10 && up != wp) {
+        D = sp + (u64)wp;
+        k++;
+    } else {
+        t = s * 4;
+        int ui = lower <= t, wi = t + 4 <= upper;
+        int near = ((vb & 3) + (s & 1)) > 2;
+        D = s + (u64)(ui != wi ? wi : near);
+    }
+
+    /* normalize to exactly 17 digits */
+    while (__builtin_expect(D < E16 / 100, 0)) {
+        D *= 10;
+        k--;
+    }
+    if (D < E16 / 10) {
+        D *= 100;
+        k -= 2;
+    }
+    if (D < E16) {
+        D *= 10;
+        k--;
+    }
+    int E = k + 16;
+
+    u64 top = D / E16, rest = D - top * E16;
+    u64 z1 = dig8((u32)(rest / E8)), z2 = dig8((u32)(rest % E8));
+    int nd;                                   /* significant digits */
+    if (z2)
+        nd = 17 - (__builtin_clzll(z2) >> 3);
+    else if (z1)
+        nd = 9 - (__builtin_clzll(z1) >> 3);
+    else
+        nd = 1;
+    u8 lead = (u8)('0' + top);
+    u128 w = ((u128)(z2 + ASC) << 64) | (z1 + ASC);
+
+    if (E >= 0 && E <= 20) {
+        p[0] = lead;
+        st16(p + 1, w);
+        if (nd <= E + 1) {
+            st8(p + 17, ASC);
+            return p + E + 1;
+        }
+        /* here E <= 15 */
+        p[E + 1] = '.';
+        st16(p + E + 2, w >> (8 * E));
+        return p + nd + 1;
+    }
+    if (E < 0 && E >= -7) {
+        st8(p, 0x3030303030302e30ull);        /* "0.000000" */
+        p += 1 - E;
+        p[0] = lead;
+        st16(p + 1, w);
+        return p + nd;
+    }
+
+    p[0] = lead;
+    p[1] = '.';
+    st16(p + 2, w);
+    p += nd == 1 ? 1 : nd + 1;
+    p[0] = 'e';
+    p[1] = E < 0 ? '-' : '+';
+    p += 2;
+    u32 x = (u32)(E < 0 ? -E : E);
+    if (x >= 100) {
+        *p++ = (u8)('0' + x / 100);
+        x %= 100;
+        *p++ = (u8)('0' + x / 10);
+    } else if (x >= 10) {
+        *p++ = (u8)('0' + x / 10);
+    }
+    *p++ = (u8)('0' + x % 10);
+    return p;
+}
+
+/* ---- output ---- */
+
+/* 0 = everything accepted, 2 = abort */
+NOI int drain(Sink sink, int fd, const u8 *s, u64 n)
+{
+    while (n) {
+        int64_t r = sink(fd, s, n);
+        if ((u64)r - 1 < n) {
+            s += r;
+            n -= (u64)r;
+        } else if (r != -4) {
+            return 2;
+        }
+    }
+    return 0;
+}
+
+/* String that does not fit in the current block; null on abort. */
+NOI u8 *put_long(Sink sink, u8 *buf, u8 *p, const u8 *s, u64 n)
+{
+    if (p != buf) {
+        u64 room = (u64)(buf + BLOCK - p);
+        copy(p, s, room);
+        if (drain(sink, 1, buf, BLOCK))
+            return 0;
+        s += room;
+        n -= room;
+    }
+    u64 direct = n & ~(u64)(BLOCK - 1);
+    if (direct) {
+        if (drain(sink, 1, s, direct))
+            return 0;
+        s += direct;
+        n -= direct;
+    }
+    copy(buf, s, n);
+    return buf + n;
+}
+
+__attribute__((no_stack_protector))
+int run_print(const Event *events, uint64_t count, uint64_t line_buffered,
+              Sink write_some)
+{
+    u8 buf[BLOCK + SLACK] __attribute__((aligned(32)));
+    u8 *p = buf, *const lim = buf + BLOCK;
+    u64 args = 0;
+
+    /* invariant at the loop head: p < lim */
+    for (u64 i = 0; i < count; i++) {
+        const Event *ev = &events[i];
+        u64 kind = ev->kind, is_arg = kind < 6;
+        *p = '\t';
+        p += args & is_arg;
+        args = is_arg;
+
+        switch (kind) {
+        case 0: {
+            u64 u = ev->bits, neg = u >> 63;
+            *p = '-';
+            p += neg;
+            p = put_u64(p, neg ? 0 - u : u);
+            break;
+        }
+        case 1:
+            p = put_f64(p, ev->bits);
+            break;
+        case 2: {
+            u64 n = ev->bits;
+            if (n <= (u64)(lim - p)) {
+                copy(p, ev->data, n);
+                p += n;
+            } else {
+                p = put_long(write_some, buf, p, ev->data, n);
+                if (!p)
+                    return 2;
+            }
+            break;
+        }
+        case 3:
+            __builtin_memcpy(p, "nil", 4);
+            p += 3;
+            break;
+        case 4:
+            __builtin_memcpy(p, "false\0\0", 8);
+            p += 5;
+            break;
+        case 5:
+            __builtin_memcpy(p, "true", 4);
+            p += 4;
+            break;
+        case 6:
+            *p++ = '\n';
+            if (line_buffered) {
+                if (drain(write_some, 1, buf, (u64)(p - buf)))
+                    return 2;
+                p = buf;
+            }
+            break;
+        case 7:
+            if (drain(write_some, 1, buf, (u64)(p - buf)))
+                return 2;
+            if (drain(write_some, 2, ev->data, ev->bits))
+                return 2;
+            return 1;
+        default:
+            break;
+        }
+
+        if (__builtin_expect(p >= lim, 0)) {
+            if (drain(write_some, 1, buf, BLOCK))
+                return 2;
+            /* a number overruns the block by fewer than 32 bytes */
+            mv32(buf, lim);
+            p = buf + (p - lim);
+        }
+    }
+    return drain(write_some, 1, buf, (u64)(p - buf));
+}
+
+/* ---- Linux process ---- */
+INL int64_t sys3(int64_t nr, int64_t a, int64_t b, int64_t c)
+{
+    int64_t r;
+    __asm__ volatile("syscall" : "=a"(r)
+                     : "0"(nr), "D"(a), "S"(b), "d"(c)
+                     : "rcx", "r11", "memory", "cc");
+    return r;
+}
+
+FN int64_t sys_write(int fd, const unsigned char *s, uint64_t n)
+{
+    return sys3(1, fd, (int64_t)s, (int64_t)n);
+}
+
+__attribute__((used, noinline, noclone, noreturn, no_stack_protector))
+static void cli_main(void)
+{
+    u64 termios_buf[16];                      /* exceeds kernel termios */
+    u64 tty = sys3(16, 1, 0x5401, (int64_t)termios_buf) == 0;
+    int rc = run_print(program.events, program.count, tty, sys_write);
+    for (;;)
+        sys3(60, rc, 0, 0);
+}
+
+/* At process entry rsp is 16-byte aligned; call gives cli_main a normal frame. */
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 6\n"
+    ".globl cli_start\n"
+    ".type cli_start, @function\n"
+    "cli_start:\n"
+    "\txorl %ebp, %ebp\n"
+    "\tcall cli_main\n"
+    "\tud2\n"
+    ".size cli_start, .-cli_start\n"
+    ".popsection\n");
