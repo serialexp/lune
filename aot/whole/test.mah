@@ -431,6 +431,7 @@ print(g())]=], "" },
             string.decode(got.stderr) .. " vs " .. string.decode(want.stderr)
         )
     end
+    require("aot.whole.test_calls")(root, compiler, invoke)
     local file = root .. "/unsupported.mah"
     for name in pairs(string) do
         F.write(file, "local t={x='hello'} print(t.x." .. name .. "==nil)")
@@ -441,18 +442,9 @@ print(g())]=], "" },
         assert(invoke({ compiler, file }, true):find("UnsupportedBuiltinAssignment", 1, true), name)
     end
     for _, source in ipairs({
-        "print('before')\nlocal t = {}; print(t)",
-        "local t=nil if tonumber(arg[1]) then t={} end print(t)",
-        "local t={function() return 1 end} print(t[1])",
-        "local t={x={}} print(t.x)",
-        "local x=0 local function f() x={} end f() print(x)",
-        "local n=tonumber(arg[1]) or 2 local f=function() return 1 end for i=1,n do print(f()) f=function() return 2 end end",
-        "local t={} t[1]=t print(t[1])",
         "local t={x='hello'} print(t.x.len)",
-        "while true do end",
         "local x=tonumber(arg[1]) or 2 print(x^x)",
         "local x=tonumber(arg[1]) or 2 print(x^17)",
-        "local function f(x) if x>0 then return 1,2 end return 1 end print(f(tonumber(arg[1]) or 0))",
         "local =",
         "print(1)\0print(2)",
     }) do

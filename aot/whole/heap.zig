@@ -12,12 +12,13 @@ const Label = x.Label;
 pub const mark = 24;
 pub const link = 32;
 pub const end = 40;
-pub const meta = 48;
+pub const display_id = 48;
 pub const identity = 56;
 pub const header = 64;
 pub const tag = 6;
 const classes = 6;
 const Class = struct { slabs: i32, free: i32, stride: i32 };
+const abi = @import("abi.zig");
 const Site = struct { row: []const u64, label: Label };
 pub const Heap = struct {
     base: i32,
@@ -26,6 +27,7 @@ pub const Heap = struct {
     general: bool,
     sites: []Site,
     cursor: usize = 0,
+    globals: ir.Id,
     collect: Label,
     trace: Label,
     used: [classes]bool = @splat(false),
@@ -34,26 +36,30 @@ pub const Heap = struct {
     const grey = 8;
     const serial = 16;
     pub const retry = 24;
-    const root = 32;
+    pub const display = 32;
     const live = 40;
     fn class(h: Heap, i: usize) Class {
         const slot = h.base + 64 + @as(i32, @intCast(i)) * 16;
         return .{ .slabs = slot, .free = slot + 8, .stride = @as(i32, 128) << @intCast(i) };
     }
-    pub fn init(a: *A, g: *const ir.Graph, base: i32) !?Heap {
+    fn appendSites(a: *A, g: *const ir.Graph, sites: *std.ArrayList(Site)) !void {
         var points: std.ArrayList(usize) = .empty;
         for (g.blocks.items) |b| for (b.first..b.end) |i| {
             const op = g.ops.items[i];
-            if (op == .environment or (op == .array and op.array.managed) or (g.general and (op == .store or op == .set_field))) try points.append(g.arena, i);
+            if (op == .environment or (op == .invoke and op.invoke.collects) or op == .store_tail or (op == .array and op.array.managed) or (g.general and (op == .store or op == .set_field))) try points.append(g.arena, i);
         };
-        if (points.items.len == 0) return null;
+        if (points.items.len == 0) return;
         const maps = try @import("roots.zig").maps(g, points.items);
         const width = (g.count + 63) / 64;
-        const sites = try g.arena.alloc(Site, points.items.len);
-        for (sites, 0..) |*s, i| s.* = .{ .row = maps[i * width ..][0..width], .label = try a.label() };
-        for (0..space / 8) |i| try a.movMemImm32(.rbp, base + @as(i32, @intCast(i * 8)), 0);
-        try a.movMemImm32(.rbp, base + budget, 65536);
-        return .{ .base = base, .sites = sites, .slab = g.options.slab_bytes, .stress = g.options.stress_gc, .general = g.general, .collect = try a.label(), .trace = try a.label() };
+        for (0..points.items.len) |i| try sites.append(g.arena, .{ .row = maps[i * width ..][0..width], .label = try a.label() });
+    }
+    pub fn init(a: *A, g: *const ir.Graph, base: i32) !?Heap {
+        var sites: std.ArrayList(Site) = .empty;
+        if (g.bodies.len == 0) try appendSites(a, g, &sites) else for (g.bodies) |b| try appendSites(a, b.graph, &sites);
+        if (sites.items.len == 0 and !g.general) return null;
+        for (0..space / 8) |i| try a.movMemImm32(.r15, base + @as(i32, @intCast(i * 8)), 0);
+        try a.movMemImm32(.r15, base + budget, 65536);
+        return .{ .base = base, .sites = sites.items, .globals = g.globals, .slab = g.options.slab_bytes, .stress = g.options.stress_gc, .general = g.general, .collect = try a.label(), .trace = try a.label() };
     }
     pub fn storeMap(h: *Heap, v: V) !void {
         const site = h.sites[h.cursor];
@@ -64,7 +70,7 @@ pub const Heap = struct {
         try h.spill(v, site);
         try call(v.a, h.collect);
     }
-    fn spill(h: *Heap, v: V, site: Site) !void {
+    fn spill(_: *Heap, v: V, site: Site) !void {
         // Only allocated register homes need spilling; the collector never
         // writes through a root, and preserves all callee-saved homes.
         const a = v.a;
@@ -78,7 +84,8 @@ pub const Heap = struct {
         }
         try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x05 });
         try a.recordFixup(site.label);
-        try a.movMemReg(.rbp, h.base + root, .rax);
+        try a.movMemReg(.rbp, abi.map, .rax);
+        try a.movMemImm32(.rbp, abi.words, @intCast(site.row.len));
     }
     pub fn create(h: *Heap, v: V, dst: ir.Id, capacity: u32, fields: u32, fail: Label) !void {
         const a = v.a;
@@ -95,21 +102,21 @@ pub const Heap = struct {
         const refill = try a.label();
         const mapped = try a.label();
         const ready = try a.label();
-        try a.movMemImm32(.rbp, h.base + retry, 0);
+        try a.movMemImm32(.r15, h.base + retry, 0);
         if (!h.stress) {
-            try a.cmpQwordMemImm32(.rbp, h.base + budget, 0);
+            try a.cmpQwordMemImm32(.r15, h.base + budget, 0);
             try a.jcc(.g, attempt);
         }
         try h.publish(v, site);
         a.bind(attempt);
-        try a.movRegMem(.rax, .rbp, c.free);
+        try a.movRegMem(.rax, .r15, c.free);
         try a.cmpRegImm32(.rax, 0);
         try a.jcc(.e, bump);
         try a.movRegMem(.rcx, .rax, link);
-        try a.movMemReg(.rbp, c.free, .rcx);
+        try a.movMemReg(.r15, c.free, .rcx);
         try a.jmp(ready);
         a.bind(bump);
-        try a.movRegMem(.rdx, .rbp, c.slabs);
+        try a.movRegMem(.rdx, .r15, c.slabs);
         try a.cmpRegImm32(.rdx, 0);
         try a.jcc(.e, refill);
         const take = try a.label();
@@ -133,16 +140,16 @@ pub const Heap = struct {
         try a.code.appendSlice(a.gpa, &.{ 0x0f, 0x05 });
         try a.cmpRegImm32(.rax, 0);
         try a.jcc(.ge, mapped);
-        try a.cmpQwordMemImm32(.rbp, h.base + retry, 0);
+        try a.cmpQwordMemImm32(.r15, h.base + retry, 0);
         try a.jcc(.ne, fail);
-        try a.movMemImm32(.rbp, h.base + retry, 1);
+        try a.movMemImm32(.r15, h.base + retry, 1);
         try h.publish(v, site);
         try a.jmp(attempt);
         a.bind(mapped);
         try a.movRegReg(.rdx, .rax);
-        try a.movRegMem(.rcx, .rbp, c.slabs);
+        try a.movRegMem(.rcx, .r15, c.slabs);
         try a.movMemReg(.rdx, 0, .rcx);
-        try a.movMemReg(.rbp, c.slabs, .rdx);
+        try a.movMemReg(.r15, c.slabs, .rdx);
         try a.addRegImm32(.rax, 64);
         try a.movMemReg(.rdx, 8, .rax);
         try a.addRegImm32(.rax, @divFloor(h.slab - 64, c.stride) * c.stride);
@@ -150,12 +157,12 @@ pub const Heap = struct {
         try a.jmp(take);
         a.bind(ready);
         try a.movRegImm32(.rcx, @intCast(c.stride));
-        try a.subMemReg(.rbp, h.base + budget, .rcx);
+        try a.subMemReg(.r15, h.base + budget, .rcx);
         try h.assignIdentity(a);
         try a.movMemImm32(.rax, 0, 0);
         try a.movMemImm32(.rax, 8, @intCast(capacity));
         try a.movMemImm32(.rax, mark, 0);
-        try a.movMemImm32(.rax, meta, 0);
+        try a.movMemImm32(.rax, display_id, 0);
         try a.movRegReg(.rdi, .rax);
         try a.addRegImm32(.rdi, header);
         try a.movMemReg(.rax, 16, .rdi);
@@ -168,9 +175,9 @@ pub const Heap = struct {
         try a.movMemReg(.rax, end, .rdi);
     }
     fn assignIdentity(h: Heap, a: *A) !void {
-        try a.movRegMem(.rcx, .rbp, h.base + serial);
+        try a.movRegMem(.rcx, .r15, h.base + serial);
         try a.addRegImm32(.rcx, 1);
-        try a.movMemReg(.rbp, h.base + serial, .rcx);
+        try a.movMemReg(.r15, h.base + serial, .rcx);
         try a.movMemReg(.rax, identity, .rcx);
     }
     // rsi walks a tagged range, rdi points one past it. Enqueue only
@@ -180,9 +187,9 @@ pub const Heap = struct {
         try a.cmpQwordMemImm32(.rax, mark, 0);
         try a.jcc(.ne, skip);
         try a.movMemImm32(.rax, mark, 1);
-        try a.movRegMem(.rcx, .rbp, h.base + grey);
+        try a.movRegMem(.rcx, .r15, h.base + grey);
         try a.movMemReg(.rax, link, .rcx);
-        try a.movMemReg(.rbp, h.base + grey, .rax);
+        try a.movMemReg(.r15, h.base + grey, .rax);
         a.bind(skip);
     }
     fn sweep(h: Heap, a: *A, c: Class) !void {
@@ -192,14 +199,14 @@ pub const Heap = struct {
         const advance = try a.label();
         const keep = try a.label();
         const done = try a.label();
-        try a.movMemImm32(.rbp, c.free, 0);
-        try a.movRegReg(.r8, .rbp);
+        try a.movMemImm32(.r15, c.free, 0);
+        try a.movRegReg(.r8, .r15);
         try a.addRegImm32(.r8, c.slabs);
         a.bind(slab);
         try a.movRegMem(.rdi, .r8, 0);
         try a.cmpRegImm32(.rdi, 0);
         try a.jcc(.e, done);
-        try a.movRegMem(.r9, .rbp, c.free);
+        try a.movRegMem(.r9, .r15, c.free);
         try a.movRegMem(.rdx, .rdi, 8);
         try a.movRegReg(.rsi, .rdi);
         try a.addRegImm32(.rsi, 64);
@@ -229,16 +236,16 @@ pub const Heap = struct {
             try a.pop(.rdi);
             a.bind(local);
         }
-        try a.movRegMem(.rax, .rbp, c.free);
+        try a.movRegMem(.rax, .r15, c.free);
         try a.movMemReg(.rdx, link, .rax);
-        try a.movMemReg(.rbp, c.free, .rdx);
+        try a.movMemReg(.r15, c.free, .rdx);
         a.bind(advance);
         try a.cmpRegReg(.rdx, .rsi);
         try a.jcc(.a, next);
         try a.cmpRegImm32(.r10, 0);
         try a.jcc(.ne, keep);
         // Roll back the slab's free-list segment before releasing its pages.
-        try a.movMemReg(.rbp, c.free, .r9);
+        try a.movMemReg(.r15, c.free, .r9);
         try a.movRegMem(.rax, .rdi, 0);
         try a.movMemReg(.r8, 0, .rax);
         try a.movRegImm32(.rax, 11);
@@ -246,18 +253,49 @@ pub const Heap = struct {
         try a.code.appendSlice(a.gpa, &.{ 0x0f, 0x05 });
         try a.jmp(slab);
         a.bind(keep);
-        try a.addMemReg(.rbp, h.base + live, .r10);
+        try a.addMemReg(.r15, h.base + live, .r10);
         try a.movRegReg(.r8, .rdi);
         try a.jmp(slab);
         a.bind(done);
     }
+    // rdi one past the first descending value, r8 number of tagged values.
+    fn span(h: Heap, a: *A) !void {
+        const loop = try a.label();
+        const done = try a.label();
+        const skip = try a.label();
+        try a.cmpRegImm32(.r8, 0);
+        try a.jcc(.e, done);
+        a.bind(loop);
+        try a.subRegImm32(.rdi, 16);
+        try a.cmpQwordMemImm32(.rdi, 8, tag);
+        try a.jcc(.b, skip);
+        try a.movRegMem(.rax, .rdi, 0);
+        try h.shade(a);
+        a.bind(skip);
+        try a.subRegImm32(.r8, 1);
+        try a.jcc(.ne, loop);
+        a.bind(done);
+    }
     pub fn emit(h: Heap, a: *A) !void {
         a.bind(h.collect);
-        try a.movRegMem(.rsi, .rbp, h.base + root);
-        const width = h.sites[0].row.len;
-        try a.movMemImm32(.rbp, h.base + live, @intCast(width * 8));
-        try a.movRegReg(.rdi, .rbp);
-        try a.movRegImm32(.r8, @intCast(width));
+        try a.movMemImm32(.r15, h.base + live, 0);
+        if (h.globals != 0) {
+            try a.movRegReg(.rdi, .r15);
+            try a.movRegImm32(.r8, h.globals);
+            try h.span(a);
+        }
+        const frame = try a.label();
+        try a.movRegReg(.r10, .rbp);
+        a.bind(frame);
+        try a.movRegMem(.rdi, .r10, abi.tail_ptr);
+        try a.movRegMem(.r8, .r10, abi.tail_count);
+        try h.span(a);
+        try a.movRegMem(.rsi, .r10, abi.map);
+        try a.movRegReg(.rdi, .r10);
+        try a.movRegMem(.r8, .r10, abi.words);
+        try a.movRegReg(.rax, .r8);
+        try a.shlRegImm8(.rax, 3);
+        try a.addMemReg(.r15, h.base + live, .rax);
         const word = try a.label();
         const bit = try a.label();
         const skip = try a.label();
@@ -278,15 +316,18 @@ pub const Heap = struct {
         try a.addRegImm32(.rsi, 8);
         try a.subRegImm32(.r8, 1);
         try a.jcc(.ne, word);
+        try a.movRegMem(.r10, .r10, abi.parent);
+        try a.cmpRegImm32(.r10, 0);
+        try a.jcc(.ne, frame);
         a.bind(h.trace);
         const sweep_start = try a.label();
         const slot = try a.label();
         const step = try a.label();
-        try a.movRegMem(.rdx, .rbp, h.base + grey);
+        try a.movRegMem(.rdx, .r15, h.base + grey);
         try a.cmpRegImm32(.rdx, 0);
         try a.jcc(.e, sweep_start);
         try a.movRegMem(.rax, .rdx, link);
-        try a.movMemReg(.rbp, h.base + grey, .rax);
+        try a.movMemReg(.r15, h.base + grey, .rax);
         try a.movRegMem(.rsi, .rdx, 16);
         try a.movRegMem(.rdi, .rdx, end);
         a.bind(slot);
@@ -301,11 +342,11 @@ pub const Heap = struct {
         try a.jmp(slot);
         a.bind(sweep_start);
         for (h.used, 0..) |used, i| if (used) try h.sweep(a, h.class(i));
-        try a.movRegMem(.rax, .rbp, h.base + live);
+        try a.movRegMem(.rax, .r15, h.base + live);
         try a.movRegImm32(.rcx, 65536);
         try a.cmpRegReg(.rax, .rcx);
         try a.cmovccRegReg(.b, .rax, .rcx);
-        try a.movMemReg(.rbp, h.base + budget, .rax);
+        try a.movMemReg(.r15, h.base + budget, .rax);
         try a.ret();
         for (h.sites) |s| {
             a.bind(s.label);

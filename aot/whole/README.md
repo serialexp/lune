@@ -18,11 +18,23 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
 - **Function values.** Rebound globals, local functions, methods and
   table-held closures use tagged environments and shared mutable cells.
   Each lexical activation owns its cells, including captured loop locals.
-  Calls expand to disjoint windows with nil padding and extra-argument
-  truncation. Indirect calls select among a bounded set of generated bodies;
-  the CFG checks that all reachable code IDs are covered, including those
-  on backedges. Recursive calls, indirect factories, variable open result
-  counts and calls outside the expansion budget are still refused.
+  `abi.zig` passes an environment and a counted tagged span to one native
+  body per callable Proto. Closures hold native entries, not selectors.
+  Recursive and indirect calls use the same linked frames, live maps and
+  open result spans. Fixed consumers pad with nil or truncate; varargs,
+  returns, calls, list constructors and print can consume a dynamic tail.
+  Proved fixed calls can pass up to two arguments and one result in registers.
+  Inlining is optional (entry calls only, 128 bytecodes per leaf, 1,536 total).
+  Reverse call edges propagate effects through cycles; indirect sites share
+  a single union of all callable bodies. `--report-passes` includes body,
+  operation and image byte counts. Tests scale chains and indirect tables
+  from 10 to 1,000 functions; no selector bitset or expansion limit remains.
+  The guest limits are 200 frames including entry and 65,536 logical slots;
+  tail positions still push a frame. These are distinct from physical
+  temporary homes. The compiler accepts at most 1 MiB of source and uses
+  signed 32-bit displacements. Captured locals starting on non-counted loop
+  headers, writes of call results straight into captured cells and first-class
+  host functions are not generally supported.
 - **Managed values.** Fixed list constructors up to 251 items use emitted
   size-class allocation, tagged root maps and iterative mark/sweep. The
   compiler's `--stress-gc` collects before each managed allocation;
@@ -42,9 +54,9 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   `--load-eighths=N` experiments with occupancy limits from 3/8 to 7/8.
   Nested tables, cyclic references, identity keys and script globals use
   this same representation. Dynamic receivers check their tag; reassignment
-  on a backedge invalidates the entry layout. A bounded flow analysis refuses
-  possible object printing and string method values, conservatively merging
-  like-named fields across tables and numeric slots across all indices.
+  on a backedge invalidates the entry layout. Printing a table or closure
+  assigns a hexadecimal display number at first conversion, independently
+  of allocation and hashing. Unresolved string methods are still refused.
 - **Optimization.** Specialization is by operation and storage facts. There
   is no quotient-grid or modular recurrence replacement. Historical witness
   scores are not compiler results.

@@ -43,13 +43,27 @@ const Stripe = struct {
                 s.use(v.env);
                 s.use(v.src);
             },
-            inline .floor, .logical_not, .entry_id => |v| {
+            .invoke => |c| {
+                if (c.want != ir.open) for (0..c.want) |i| s.def(c.dst + @as(Id, @intCast(i)));
+                s.use(c.dst);
+                for (0..c.args.fixed) |i| s.use(c.args.first + @as(Id, @intCast(i)));
+            },
+            .give => |r| for (0..r.fixed) |i| s.use(r.first + @as(Id, @intCast(i))),
+            .global_read => |v| s.def(v.dst),
+            .global_write => |v| s.use(v.src),
+            .vararg => |v| {
+                s.def(v.dst);
+                if (v.index) |id| s.use(id);
+            },
+            .store_tail => |v| s.use(v.table),
+            inline .floor, .logical_not => |v| {
                 s.def(v.dst);
                 s.use(v.src);
             },
-            .format => |v| s.use(v.src),
+            .format => |v| if (v.tail == null) s.use(v.src),
+            .clear_tail => {},
             .assertion => |id| s.use(id),
-            .check_global => |v| s.use(v.id),
+            .check_global, .spread, .print_tail => {},
             .check_number => |v| s.use(v.src),
             .check_table => |v| s.use(v.src),
             .print => |v| s.use(v.src),
@@ -79,7 +93,7 @@ const Stripe = struct {
                 s.def(v.dst);
                 s.use(v.table);
             },
-            .nop, .unknown_entry, .buffer, .text, .argument, .error_start, .error_end => {},
+            .nop, .buffer, .text, .argument, .error_start, .error_end => {},
         }
     }
     fn end(s: *Stripe, term: ir.Term, rows: []const u64) void {

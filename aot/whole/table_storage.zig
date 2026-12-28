@@ -67,12 +67,12 @@ pub fn grow(a: *A, probe: x.Label, h: heap.Heap) !void {
     const failed = try a.label();
     try a.push(.rdi);
     if (!h.stress) {
-        try a.cmpQwordMemImm32(.rbp, h.base + heap.Heap.budget, 0);
+        try a.cmpQwordMemImm32(.r15, h.base + heap.Heap.budget, 0);
         try a.jcc(.g, ready);
     }
     try call(a, h.collect);
     a.bind(ready);
-    try a.movMemImm32(.rbp, h.base + heap.Heap.retry, 0);
+    try a.movMemImm32(.r15, h.base + heap.Heap.retry, 0);
     a.bind(attempt);
     try a.movRegMem(.rdi, .rsp, 0);
     try a.movRegMem(.rsi, .rdi, t.mask);
@@ -87,9 +87,9 @@ pub fn grow(a: *A, probe: x.Label, h: heap.Heap) !void {
     try a.code.appendSlice(a.gpa, &.{ 0x0f, 0x05 });
     try a.cmpRegImm32(.rax, 0);
     try a.jcc(.ge, mapped);
-    try a.cmpQwordMemImm32(.rbp, h.base + heap.Heap.retry, 0);
+    try a.cmpQwordMemImm32(.r15, h.base + heap.Heap.retry, 0);
     try a.jcc(.ne, failed);
-    try a.movMemImm32(.rbp, h.base + heap.Heap.retry, 1);
+    try a.movMemImm32(.r15, h.base + heap.Heap.retry, 1);
     try call(a, h.collect);
     try a.jmp(attempt);
     a.bind(failed);
@@ -113,7 +113,7 @@ pub fn grow(a: *A, probe: x.Label, h: heap.Heap) !void {
     try a.addRegImm32(.rsi, 4095);
     try a.andRegImm32(.rsi, -4096);
     try a.movMemReg(.rdi, t.mapped, .rsi);
-    try a.subMemReg(.rbp, h.base + heap.Heap.budget, .rsi);
+    try a.subMemReg(.r15, h.base + heap.Heap.budget, .rsi);
     const loop = try a.label();
     const skip = try a.label();
     const done = try a.label();

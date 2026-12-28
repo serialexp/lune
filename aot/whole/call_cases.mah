@@ -1,0 +1,25 @@
+-- Two independent graph shapes: a deep direct-name chain and one indirect
+-- site with many targets. Always depend on runtime input.
+return function(shape, n)
+    local lines = { "local x=tonumber(arg[1]) or 1" }
+    if shape == "chain" then
+        lines[#lines + 1] = "function c1(x) return x+1 end"
+        for i = 2, n do
+            lines[#lines + 1] = "function c" .. i .. "(x) return c" .. (i - 1) .. "(x)+1 end"
+        end
+        -- The 1000-deep path must compile, but cannot run to completion under
+        -- the ordinary 200-frame limit. Exercise a shorter suffix by default.
+        lines[#lines + 1] = "if x<0 then print(c"
+            .. n
+            .. "(x)) else print(c"
+            .. math.min(100, n)
+            .. "(x)) end"
+    else
+        lines[#lines + 1] = "local t={}"
+        for i = 1, n do
+            lines[#lines + 1] = "t[" .. i .. "]=function(x) return x+" .. i .. " end"
+        end
+        lines[#lines + 1] = "for i=1," .. n .. " do x=t[i](x) end print(x)"
+    end
+    return table.concat(lines, "\n")
+end

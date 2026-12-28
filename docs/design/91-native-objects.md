@@ -1,6 +1,6 @@
 # 91 — Objects in standalone native programs
 
-Status: partial — generated collection, tables and captured cells landed; native call frames outstanding
+Status: partial — native frames, open spans and cross-frame collection implemented; call performance, text and input outstanding
 Owner: Bart + agents
 Last updated: 2026-12-28
 
@@ -14,11 +14,12 @@ Last updated: 2026-12-28
 
 - [x] **Values and roots.** Generated slab allocation and iterative tracing use live tagged slot maps. `aot/whole/test.mah` exercises collection before every allocation.
 - [x] **Tables.** Checked growth, mixed layouts, nested constructors and cycles use stable headers and tagged backing storage.
-- [x] **Environments.** Closures share traced cells; methods evaluate their receiver once. The first indirect-call implementation expands bounded alternatives, not the native ABI below.
+- [x] **Environments.** Closures share traced cells; methods evaluate their receiver once.
+- [x] **Calls.** `aot/whole/abi.zig` emits one body per callable Proto, checked recursive frames, open spans and varargs. Suspended callers publish precise root maps. Direct entry and bounded leaf inlining are optional. `test_calls.mah` checks depth, slot limits, output, errors, GC and graph scaling.
 
 ### Outstanding
 
-- [ ] **Calls.** Replace candidate expansion with a single native body per Proto, checked recursive frames, open spans, varargs and cross-frame roots. Make direct calls and bounded inlining optional optimizations.
+- [ ] **Call performance.** Attribute bytes and cycles, share cold paths and specialize fixed indirect and proved numeric calls. Measure unrelated scripts, compilation and execution together (steering, 2026-12-28).
 - [ ] **Traversal.** Generate canonical next/pairs and ipairs; retain the runtime-string-key traversal refusal.
 - [ ] **Errors and metatables.** Add protected call edges and metamethod dispatch.
 - [ ] **Text.** Add dynamic strings, conversions, comparisons, patterns and string/table library operations.

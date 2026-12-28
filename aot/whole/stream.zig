@@ -35,13 +35,13 @@ pub const Stream = struct {
         try a.movRegImm32(.rsi, 0x5401);
         try a.movRegReg(.rdx, .rsp);
         try syscall(a);
-        try a.movMemReg(.rbp, s.tty, .rax);
-        try a.movMemImm32(.rbp, s.used, 0);
+        try a.movMemReg(.r15, s.tty, .rax);
+        try a.movMemImm32(.r15, s.used, 0);
         return s;
     }
     pub fn newline(s: Stream, a: *A) !void {
         const done = try a.label();
-        try a.cmpQwordMemImm32(.rbp, s.tty, 0);
+        try a.cmpQwordMemImm32(.r15, s.tty, 0);
         try a.jcc(.ne, done);
         try call(a, s.flush);
         a.bind(done);
@@ -50,7 +50,7 @@ pub const Stream = struct {
         const copy = try a.label();
         const done = try a.label();
         a.bind(s.append);
-        try a.movRegMem(.rax, .rbp, s.used);
+        try a.movRegMem(.rax, .r15, s.used);
         try a.movRegReg(.rcx, .rax);
         try a.addRegReg(.rcx, .rdx);
         try a.cmpRegImm32(.rcx, capacity);
@@ -66,16 +66,16 @@ pub const Stream = struct {
         // Tier zero drains the triggering piece as well as pending bytes.
         try a.jmp(s.raw);
         a.bind(copy);
-        try a.movMemReg(.rbp, s.used, .rcx);
-        try a.leaRegMemSib(.rdi, .rbp, .rax, 1, s.data);
+        try a.movMemReg(.r15, s.used, .rcx);
+        try a.leaRegMemSib(.rdi, .r15, .rax, 1, s.data);
         try a.movRegReg(.rcx, .rdx);
         try a.code.appendSlice(a.gpa, &.{ 0xf3, 0xa4 }); // rep movsb
         try a.ret();
         a.bind(s.flush);
-        try a.movRegReg(.rsi, .rbp);
+        try a.movRegReg(.rsi, .r15);
         try a.addRegImm32(.rsi, s.data);
-        try a.movRegMem(.rdx, .rbp, s.used);
-        try a.movMemImm32(.rbp, s.used, 0);
+        try a.movRegMem(.rdx, .r15, s.used);
+        try a.movMemImm32(.r15, s.used, 0);
         try a.movRegImm32(.rdi, 1);
         a.bind(s.raw);
         try a.xorRegReg(.rax, .rax);

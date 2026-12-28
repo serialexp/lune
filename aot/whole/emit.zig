@@ -8,7 +8,10 @@ const Label = x.Label;
 const Asm = x.Assembler;
 const Literal = struct { label: Label, bytes: []const u8 };
 const Heap = @import("heap.zig").Heap;
+const abi = @import("abi.zig");
 const Code = struct {
+    entries: []Label = &.{},
+    direct: []Label = &.{},
     heap: ?Heap = null,
     tables: ?@import("tables.zig").Code = null,
     a: *Asm,
@@ -39,8 +42,12 @@ const Code = struct {
     has_decimal: bool = false,
     pool: std.ArrayList(Literal) = .empty,
     interned: std.StringHashMapUnmanaged(Label) = .empty,
+    pub fn location(self: *Code) ![]const u8 {
+        if (self.graph.body == 0) return std.fmt.allocPrint(self.arena, "    {s}:{d}: in main chunk\n", .{ self.path, self.line });
+        return std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '{s}'\n", .{ self.path, self.line, self.graph.bodies[self.graph.body].name });
+    }
     fn trace(self: *Code) ![]const u8 {
-        if (self.frame == null) return "";
+        if (self.frame == null and self.graph.body == 0) return "";
         if (self.traceback) |s| return s;
         var text: std.ArrayList(u8) = .empty;
         try text.appendSlice(self.arena, "stack traceback:\n");
@@ -51,7 +58,7 @@ const Code = struct {
             frame = f.parent;
             line = f.caller_line;
         }
-        try text.appendSlice(self.arena, try std.fmt.allocPrint(self.arena, "    {s}:{d}: in main chunk\n", .{ self.path, line }));
+        if (self.frame == null) try text.appendSlice(self.arena, try self.location()) else try text.appendSlice(self.arena, try std.fmt.allocPrint(self.arena, "    {s}:{d}: in main chunk\n", .{ self.path, line }));
         self.traceback = text.items;
         return text.items;
     }
@@ -67,7 +74,7 @@ const Code = struct {
         try @import("stream.zig").call(self.a, l);
         if (leaf) for (self.fp) |id| try self.a.movsdRegMem(self.v.xmm[id].?, .rbp, V.offset(id));
     }
-    fn write(self: *Code) !void {
+    pub fn write(self: *Code) !void {
         if (self.diagnostic) {
             try self.a.movRegImm32(.rdi, 2);
             return self.call(self.stream.raw);
@@ -78,7 +85,7 @@ const Code = struct {
         try self.a.cmpRegImm32(.rax, 0);
         try self.a.jcc(.l, self.host_error.?);
     }
-    fn literal(self: *Code, s: []const u8) !void {
+    pub fn literal(self: *Code, s: []const u8) !void {
         if (s.len == 0) return;
         const a = self.a;
         const l = try a.label();
@@ -92,9 +99,9 @@ const Code = struct {
         const a = self.a;
         const none = try a.label();
         const done = try a.label();
-        try a.cmpQwordMemImm32(.rbp, 0, i);
+        try a.cmpQwordMemImm32(.r15, 0, i);
         try a.jcc(.be, none);
-        try a.movRegMem(.rdi, .rbp, 8 + 8 * @as(i32, i));
+        try a.movRegMem(.rdi, .r15, 8 + 8 * @as(i32, i));
         if (parse) |dst| {
             self.has_parse = true;
             try self.call(self.parse);
@@ -121,7 +128,7 @@ const Code = struct {
             a.bind(done);
         }
     }
-    fn print(self: *Code, id: ir.Id, kind: ir.Kind) anyerror!void {
+    pub fn print(self: *Code, id: ir.Id, kind: ir.Kind) anyerror!void {
         const a = self.a;
         if (kind == .boolean) {
             const no = try a.label();
@@ -161,6 +168,13 @@ const Code = struct {
                 try self.write();
                 try a.jmp(done);
                 a.bind(number);
+                if (self.graph.general) {
+                    const scalar = try a.label();
+                    try a.cmpRegImm32(.r8, 6);
+                    try a.jcc(.b, scalar);
+                    try @import("identity.zig").display(self, id, done);
+                    a.bind(scalar);
+                }
             }
             try a.cmpRegImm32(.r8, 1);
             try a.jcc(.e, integer);
@@ -276,9 +290,10 @@ const Code = struct {
         }
         switch (ins) {
             .nop => {},
-            .environment, .get_slot, .put_slot, .entry_id, .unknown_entry => try @import("environment.zig").emit(self, ins),
+            .invoke, .give, .spread, .vararg, .global_read, .global_write, .print_tail, .store_tail => try abi.emit(self, ins),
+            .environment, .get_slot, .put_slot => try @import("environment.zig").emit(self, ins),
             .check_global => |cell| {
-                try a.cmpQwordMemImm32(.rbp, V.offset(cell.id) + 8, 0);
+                try a.cmpQwordMemImm32(.r15, V.offset(cell.id) + 8, 0);
                 try a.jcc(.ne, try self.fault("global '{s}' already defined at {s}:{d}", .{ cell.name, self.path, self.line }));
             },
             .literal_string => |s| {
@@ -310,7 +325,7 @@ const Code = struct {
                 try self.literal("\n");
                 try self.literal(try self.trace());
                 self.diagnostic = false;
-                try exit(a, 1);
+                try a.jmp(self.fail);
             },
             .floor => |f| {
                 try v.load(.{ .reg = f.src }, .rax, .r8);
@@ -333,8 +348,21 @@ const Code = struct {
                 try v.save(f.dst, .rax, .r8);
             },
             .parse => |p| try self.argument(p.index, p.dst),
+            .clear_tail => try a.movMemImm32(.rbp, abi.tail_count, 0),
             .format => |f| {
-                try v.load(.{ .reg = f.src }, .rdi, .r8);
+                if (f.tail) |i| {
+                    try a.cmpQwordMemImm32(.rbp, abi.tail_count, @intCast(i));
+                    try a.jcc(.be, try self.fault("{s}:{d}: bad argument #{d} to 'format' (no value)", .{ self.path, self.line, f.arg }));
+                    try a.movRegMem(.rsi, .rbp, abi.tail_ptr);
+                    try a.movRegMem(.rdi, .rsi, V.offset(i));
+                    try a.movRegMem(.r8, .rsi, V.offset(i) + 8);
+                } else try v.load(.{ .reg = f.src }, .rdi, .r8);
+                if (f.guard) {
+                    inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" }, .{ 5, "string" }, .{ 6, "table" }, .{ 7, "function" } }) |bad| {
+                        try a.cmpRegImm32(.r8, bad[0]);
+                        try a.jcc(.e, try self.fault("{s}:{d}: bad argument #{d} to 'format' (number expected, got {s})", .{ self.path, self.line, f.arg, bad[1] }));
+                    }
+                }
                 if (f.precision != 0) {
                     self.has_significant = true;
                     try v.number(.rdi, .r8, x.xmm0);
@@ -651,44 +679,60 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     defer a.deinit();
     try @import("startup.zig").emit(&a);
     const homes = try @import("allocation.zig").Homes.init(g);
-    try a.movRegReg(.rbp, .rsp);
-    const size: i32 = @intCast(g.count * 16 + @import("stream.zig").space);
-    const heap_space: i32 = for (g.ops.items) |op| {
+    const size: i32 = @intCast(g.globals * 16 + @import("stream.zig").space);
+    const heap_space: i32 = if (g.general) Heap.space else for (g.ops.items) |op| {
         if (op == .environment or (op == .array and op.array.managed)) break Heap.space;
     } else 0;
-    try a.subRegImm32(.rsp, size + 320 + heap_space);
+    try abi.start(&a, g, size + heap_space);
     var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical, .xmm = homes.xmm }, .fp = homes.live[0..homes.count], .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
     if (g.general and heap_space == 0) return error.UnsupportedOperation;
     if (g.general) c.tables = try @import("tables.zig").Code.init(&a);
     if (heap_space != 0) c.heap = try Heap.init(&a, g, -size - heap_space);
-    for (c.labels) |*l| l.* = try a.label();
-    c.infallible = g.blocks.items.len == 2 and g.ops.items.len == 1 and g.ops.items[0] == .text and g.ops.items[0].text.len <= 4096;
-    for (g.blocks.items, 0..) |block, i| {
-        c.frame = block.frame;
-        c.traceback = null;
-        c.line = block.line;
-        c.typed = block.typed;
-        a.bind(c.labels[i]);
-        c.host_error = null;
-        const ops = g.ops.items[block.first..block.end];
-        var newline = false;
-        for (ops) |ins| if (ins == .text and std.mem.findScalar(u8, ins.text, '\n') != null) {
-            newline = true;
-        };
-        try c.effects(ops);
-        if (newline) try c.stream.newline(&a);
-        if (!g.general and g.options.enabled(.fill)) {
-            const before = a.code.items.len;
-            try @import("fill.zig").emit(g, c.v, i, c.labels);
-            if (a.code.items.len != before) g.options.note(.fill);
+    c.entries = try g.arena.alloc(Label, g.bodies.len);
+    c.direct = try g.arena.alloc(Label, g.bodies.len);
+    for (c.entries) |*entry| entry.* = try a.label();
+    for (c.direct) |*entry| entry.* = try a.label();
+    if (c.direct.len != 0) a.bind(c.direct[0]);
+    for (0..@max(1, g.bodies.len)) |k| {
+        const body = if (g.bodies.len == 0) g else g.bodies[k].graph;
+        if (g.bodies.len != 0) a.bind(c.entries[k]);
+        if (k != 0) {
+            c.graph = body;
+            const local = try @import("allocation.zig").Homes.init(body);
+            c.v = .{ .a = &a, .homes = local.physical, .xmm = local.xmm };
+            c.fp = &.{};
+            c.labels = try g.arena.alloc(Label, body.blocks.items.len);
+            try abi.enter(&c, g.bodies[k]);
         }
-        if (!g.general and g.options.enabled(.reduce)) {
-            const before = a.code.items.len;
-            try @import("reduce.zig").emit(g, c.v, i, c.labels);
-            if (a.code.items.len != before) g.options.note(.reduce);
+        for (c.labels) |*l| l.* = try a.label();
+        c.infallible = g.blocks.items.len == 2 and g.ops.items.len == 1 and g.ops.items[0] == .text and g.ops.items[0].text.len <= 4096;
+        for (body.blocks.items, 0..) |block, i| {
+            c.frame = block.frame;
+            c.traceback = null;
+            c.line = block.line;
+            c.typed = block.typed;
+            a.bind(c.labels[i]);
+            c.host_error = null;
+            const ops = body.ops.items[block.first..block.end];
+            var newline = false;
+            for (ops) |ins| if (ins == .text and std.mem.findScalar(u8, ins.text, '\n') != null) {
+                newline = true;
+            };
+            try c.effects(ops);
+            if (newline) try c.stream.newline(&a);
+            if (!g.general and g.options.enabled(.fill)) {
+                const before = a.code.items.len;
+                try @import("fill.zig").emit(g, c.v, i, c.labels);
+                if (a.code.items.len != before) g.options.note(.fill);
+            }
+            if (!g.general and g.options.enabled(.reduce)) {
+                const before = a.code.items.len;
+                try @import("reduce.zig").emit(g, c.v, i, c.labels);
+                if (a.code.items.len != before) g.options.note(.reduce);
+            }
+            try c.term(block.term, i + 1);
         }
-        try c.term(block.term, i + 1);
     }
     for (c.faults.items) |fault| {
         a.bind(fault.label);
@@ -703,6 +747,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         try a.jmp(c.fail);
     }
     a.bind(c.fail);
+    if (g.bodies.len != 0) try abi.unwind(&c);
     try exit(&a, 1);
     try c.stream.emit(&a);
     if (c.tables) |t| try t.finish(&a, c.heap.?);

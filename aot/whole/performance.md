@@ -248,3 +248,41 @@ Functions | bytes | median | min–max
 
 These are direct calls, not escaping closures. The optional forward analysis
 can abstain as graphs grow; these are not per-function slopes.
+
+## Native call frames, before the master merge
+
+`../sieve-v2-trial-runs/objects-v1-local/call-abi/{run.mah,timings}`:
+CPU 3, `perf stat` task-clock ms, one warmup then five rotating samples,
+including startup and publication for compile columns. All accepted outputs
+compared against ReleaseFast tier zero. Old compiler: `36bdebb6`. New compiler:
+first native activation ABI. Dispatch and mutual are local controls. No
+outside or held-out evidence; these are not general speed claims.
+
+Program (argument) | old compile | compile | old run | run | tier zero | native JIT
+---|---:|---:|---:|---:|---:|---:
+call_small_fn (1000000) | .541 | .794 | 3.565 | 5.866 | 64.715 | 3.767
+call_two_shapes (500000) | .710 | .964 | 11.061 | 10.764 | 53.354 | 1.860
+recursive-fib (27) | refused | .973 | — | 15.008 | 22.996 | 13.696
+mutual (100000) | refused | .978 | — | 22.049 | 30.674 | 65.918
+dispatch (500000) | .633 | .931 | 3.764 | 13.856 | 18.631 | 12.322
+
+The small-function ranges overlap (3.223–5.928 vs 2.908–5.936). The
+indirect two-function dispatch regression is clear. Mandatory expansion
+previously eliminated those calls but failed on recursion and large sets.
+Measure table probes and general calls separately before specializing.
+
+Generated shape | functions | IR instructions | ELF bytes | compile ms
+---|---:|---:|---:|---:
+chain | 10 | 91 | 175952 | .920
+chain | 100 | 811 | 440144 | 2.086
+chain | 1000 | 8011 | 3105040 | 19.676
+table | 10 | 74 | 179664 | 1.036
+table | 100 | 614 | 462096 | 2.276
+table | 1000 | 6014 | 3298960 | 12.257
+
+These count entry plus one body per declared function. The chain uses global
+names (calls within functions still use the actual binding). A 1000-deep
+path compiles; normal execution uses 100 levels to stay below the guest
+stack limit. The table loop visits all 1000 entries. JIT relevance: separate
+call-site proofs from the tagged fallback and describe suspended roots at
+collecting calls. These data do not measure a JIT change.

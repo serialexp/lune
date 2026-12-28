@@ -7,7 +7,9 @@ const float = 2;
 const boolean = 4;
 const nil = 8;
 const number = int | float;
-const any = number | boolean | nil;
+const other = 16;
+const string = 32;
+const any = number | boolean | nil | other | string;
 fn get(row: []const u8, o: ir.Operand) u8 {
     return switch (o) {
         .reg => row[o.reg],
@@ -60,10 +62,23 @@ fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
         .parse => |p| row[p.dst] = number | nil,
         .logical_not => |p| row[p.dst] = boolean,
         .load => |p| row[p.dst] = any,
-        inline .array, .environment, .get_slot => |p| row[p.dst] = any,
+        inline .array, .environment => |p| row[p.dst] = other,
+        .get_slot => |p| row[p.dst] = any,
         .get_field => |v| row[v.dst] = any,
-        .literal_string => |p| row[p.dst] = any,
-        inline .entry_id, .len => |p| row[p.dst] = int,
+        .literal_string => |p| row[p.dst] = string,
+        .len => |p| row[p.dst] = int,
+        inline .global_read, .vararg => |p| row[p.dst] = any,
+        .invoke => |c| if (c.want != ir.open) {
+            @memset(row[c.dst..][0..c.want], any);
+            if (c.want != 0) row[c.dst] = switch (c.result) {
+                .int => int,
+                .float => float,
+                .numeric => number,
+                .nil => nil,
+                .boolean => boolean,
+                else => any,
+            };
+        },
         .floor => |p| row[p.dst] = number,
         .check_number => |*p| {
             if (annotate) p.proven = row[p.src] & ~@as(u8, number) == 0;
@@ -110,8 +125,8 @@ const Flow = struct {
                 .jump => |j| try f.send(j, row),
                 .branch => |br| {
                     try f.send(br.no, row);
-                    if (br.condition == .truth) row[br.condition.truth] &= number | boolean;
-                    if (br.condition == .present) row[br.condition.present] &= number | boolean;
+                    if (br.condition == .truth) row[br.condition.truth] &= number | boolean | other | string;
+                    if (br.condition == .present) row[br.condition.present] &= number | boolean | other | string;
                     try f.send(br.yes, row);
                 },
                 .counted => |c| {
@@ -127,10 +142,14 @@ const Flow = struct {
     }
 };
 pub fn analyze(g: *ir.Graph) !void {
-    if (!g.options.enabled(.typed) or g.count == 0) return;
+    if (g.count == 0) return;
+    const typed = g.options.enabled(.typed);
+    const methods = @import("identity.zig");
+    const needs_check = methods.needed(g);
+    if (!typed and !needs_check) return;
     const n = g.blocks.items.len;
     const cells = n * g.count;
-    if (cells > 4000000) return;
+    if (cells > 4000000) return methods.checkUnknown(g);
     const a = g.arena;
     var f = Flow{ .rows = try a.alloc(u8, cells), .seen = try a.alloc(bool, n), .pending = try a.alloc(bool, n), .queue = try a.alloc(Id, n) };
     @memset(f.rows, 0);
@@ -138,11 +157,17 @@ pub fn analyze(g: *ir.Graph) !void {
     @memset(f.pending, false);
     const row = try a.alloc(u8, g.count);
     @memset(row, any);
-    f.run(g, row) catch return;
+    f.run(g, row) catch return methods.checkUnknown(g);
     for (g.blocks.items, 0..) |*b, i| {
         if (!f.seen[i]) continue;
         @memcpy(row, f.rows[i * g.count ..][0..g.count]);
-        for (g.ops.items[b.first..b.end]) |*op| step(row, op, true);
+        for (g.ops.items[b.first..b.end]) |*op| {
+            if (needs_check) if (methods.receiver(g, op.*)) |id| {
+                if (row[id] & string != 0) return error.UnsupportedStringMethod;
+            };
+            step(row, op, typed);
+        }
+        if (!typed) continue;
         if (b.term == .branch and b.term.branch.condition == .compare) {
             const c = &b.term.branch.condition.compare;
             c.left = kind(get(row, c.x));

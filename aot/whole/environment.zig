@@ -16,29 +16,19 @@ pub fn emit(ctx: anytype, op: ir.Inst) !void {
     const v = ctx.v;
     const a = ctx.a;
     switch (op) {
-        .entry_id => |e| {
-            try v.load(.{ .reg = e.src }, .rax, .r8);
-            const valid = try a.label();
-            try a.cmpRegImm32(.r8, function);
-            try a.jcc(.e, valid);
-            inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" }, .{ 5, "string" }, .{ 6, "table" } }) |kind| {
-                try a.cmpRegImm32(.r8, kind[0]);
-                try a.jcc(.e, try ctx.fault("attempt to call a {s} value{s} at {s}:{d}", .{ kind[1], e.info, ctx.path, ctx.line }));
-            }
-            try a.jmp(try ctx.fault("attempt to call a number value{s} at {s}:{d}", .{ e.info, ctx.path, ctx.line }));
-            a.bind(valid);
-            try a.movRegMem(.rax, .rax, 0);
-            try v.write(e.dst, .rax);
-            try v.tag(e.dst, 1);
-        },
-        .unknown_entry => try a.jmp(ctx.fail),
         .environment => |e| {
             const slots: u32 = @intCast(@max(e.slots, 1));
             try ctx.heap.?.create(v, e.dst, (first - heap.header) / 16 + slots - 1, 0, try ctx.fault("out of memory at {s}:{d}", .{ ctx.path, ctx.line }));
             try a.movRegReg(.rcx, .rax);
             try a.addRegImm32(.rcx, first);
             try a.movMemReg(.rax, 16, .rcx);
-            if (e.target) |target| try a.movMemImm32(.rax, 0, @intCast(target));
+            if (e.target) |target| {
+                // Position-independent native entry, never a dispatch index.
+                try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x0d });
+                try a.recordFixup(ctx.entries[target]);
+                try a.movMemReg(.rax, 0, .rcx);
+                try a.movMemImm32(.rax, 8, @intCast(ctx.graph.bodies[target].registers));
+            }
             try v.tag(e.dst, if (e.target != null) function else cell);
         },
         .get_slot => |s| {
@@ -72,7 +62,6 @@ pub const Scope = struct {
                 if (!desc.in_stack) continue;
                 const local = for (p.locals) |l| {
                     cells.* += 1;
-                    if (cells.* > 1_000_000) return error.ProofBudget;
                     if (l.loc == .reg and l.loc.reg == desc.index and pc >= l.start_pc and pc < l.end_pc) break l;
                 } else return error.UnsupportedCapture;
                 for (result.items) |binding| {
@@ -81,7 +70,6 @@ pub const Scope = struct {
             }
         }
         cells.* += result.items.len * p.code.len;
-        if (cells.* > 1_000_000) return error.ProofBudget;
         return .{ .bindings = result.items };
     }
     // A lexical start coinciding with a backward target is a new binding

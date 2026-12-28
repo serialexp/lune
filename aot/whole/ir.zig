@@ -38,6 +38,24 @@ pub fn bitwise(op: Binary) bool {
         else => false,
     };
 }
+pub const open = @import("../../src/bytecode.zig").all_results;
+pub const Span = struct { first: Id, count: u16, fixed: Id, kind: Kind = .unknown };
+pub const Invoke = struct { dst: Id, args: Span, want: u16, target: ?Id, info: []const u8, result: Kind = .unknown, collects: bool = true, checked: bool = true };
+pub const Summary = struct {
+    result: Kind = .unknown,
+    arity: ?u16 = null,
+    mutates: bool = false,
+    output: bool = false,
+    collects: bool = false,
+};
+pub const Body = struct {
+    graph: *Graph,
+    name: []const u8,
+    params: u16,
+    registers: u32,
+    variadic: bool,
+    summary: Summary = .{},
+};
 pub const Inst = union(enum) {
     copy: struct { dst: Id, src: Operand, same_tag: bool = false, kind: Kind = .unknown },
     binary: struct { dst: Id, same_tag: bool = false, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },
@@ -46,11 +64,18 @@ pub const Inst = union(enum) {
     environment: struct { dst: Id, slots: u32, target: ?Id = null },
     get_slot: struct { dst: Id, env: Id, origin: ?Id = null, index: u32 = 0, capture: bool = false },
     put_slot: struct { src: Id, env: Id, origin: ?Id = null, index: u32 = 0, capture: bool = false },
-    entry_id: struct { dst: Id, src: Id, info: []const u8, targets: u64 },
-    unknown_entry,
+    invoke: Invoke,
+    give: Span,
+    spread: Id,
+    vararg: struct { dst: Id, index: ?Id = null, length: bool = false },
+    print_tail: struct { first: Id, tab: bool, tmp: Id },
+    store_tail: struct { first: Id, table: Id, index: Id, tmp: Id, start: i32 },
+    global_read: struct { dst: Id, id: Id },
+    global_write: struct { src: Id, id: Id },
     check_global: struct { id: Id, name: []const u8 },
     literal_string: struct { dst: Id, bytes: []const u8 },
-    format: struct { dst: Id, src: Id, precision: u8 = 0, width: u8 = 0, arg: u16 },
+    clear_tail,
+    format: struct { dst: Id, src: Id, tail: ?Id = null, guard: bool = false, precision: u8 = 0, width: u8 = 0, arg: u16 },
     buffer: Id,
     floor: struct { dst: Id, src: Id },
     assertion: Id,
@@ -63,7 +88,7 @@ pub const Inst = union(enum) {
     set_field: struct { src: Id, table: Id, owner: Id, field: Id },
     nop,
     reserve: struct { table: Id, limit: Id, successor: bool = false, owner: Id },
-    load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool },
+    load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool, non_string_key: bool = false },
     store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false, boolean: bool = false },
     len: struct { dst: Id, table: Id, owner: Id },
     check_table: struct { src: Id, info: []const u8, read: bool },
@@ -79,7 +104,7 @@ pub const Term = union(enum) {
     counted: struct { base: Id, advance: bool, integral: bool, body: Id, done: Id, initial: ?i64, step: ?i64, limit: ?i64 },
 };
 pub const Frame = struct { target: Id, name: []const u8, caller_line: u32, parent: ?*const Frame };
-pub const Block = struct { dispatch: ?struct { src: Id, target: Id } = null, frame: ?*const Frame = null, typed: bool = false, live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
+pub const Block = struct { frame: ?*const Frame = null, typed: bool = false, live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
 pub const Graph = struct {
     arena: std.mem.Allocator,
     options: *@import("passes.zig").Options,
@@ -89,22 +114,24 @@ pub const Graph = struct {
     proof_line: u32 = 1,
     general: bool = false,
     functions: bool = false,
+    bodies: []Body = &.{},
+    globals: Id = 0,
+    body: Id = 0,
+    environment_home: ?Id = null,
     fields: []Field = &.{},
     pub const Field = struct { owner: Id, name: []const u8, slot: Id };
     pub fn reserve(self: *Graph, n: usize) !Id {
-        if (n > 65536 - self.blocks.items.len) return error.ProofBudget;
         const start = self.blocks.items.len;
         for (0..n) |_| try self.blocks.append(self.arena, .{});
         return @intCast(start);
     }
     pub fn regs(self: *Graph, n: usize) !Id {
         const first = self.count;
-        if (n > 32768 - first) return error.ProofBudget;
+        if (n > 0x07ffffff - first) return error.FrameDisplacementOverflow;
         self.count += @intCast(n);
         return first;
     }
     pub fn add(self: *Graph, op: Inst) !void {
-        if (self.ops.items.len >= 131072) return error.ProofBudget;
         try self.ops.append(self.arena, op);
     }
 };

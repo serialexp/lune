@@ -41,7 +41,7 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
     const evaluated = if (options.enabled(.constants)) lowering.lower(&out, chunk.proto, &at) else error.UnsupportedOperation;
     evaluated catch |err| {
         failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
-        if (err != error.UnsupportedOperation) return err;
+        if (err != error.UnsupportedOperation and err != error.ProofBudget) return err;
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         var builder = @import("lift.zig").Builder{ .graph = .{ .arena = arena.allocator(), .options = options }, .at = &at };
@@ -53,8 +53,15 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
             failure.* = .{ .line = builder.graph.proof_line, .operation = "storage proof" };
             return why;
         };
-        try @import("identity.zig").check(&builder.graph);
+        options.bodies = @max(1, builder.graph.bodies.len);
+        options.ops = if (builder.graph.bodies.len == 0) builder.graph.ops.items.len else 0;
+        for (builder.graph.bodies) |body| options.ops += body.graph.ops.items.len;
+        try @import("summaries.zig").solve(builder.graph.bodies);
         try @import("facts.zig").analyze(&builder.graph);
+        for (builder.graph.bodies) |body| if (body.graph.body != 0) {
+            try @import("extent.zig").plan(body.graph);
+            try @import("facts.zig").analyze(body.graph);
+        };
         failure.operation = "native emission";
         return @import("emit.zig").emit(gpa, &builder.graph, path);
     };
@@ -64,8 +71,10 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
 
 pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8, options: *Options) !void {
     if (comptime !@import("../../src/nativegen_mcode.zig").is_x64_linux) return error.UnsupportedTarget;
-    var buf: [32769]u8 = undefined;
-    const data = try std.Io.Dir.cwd().readFile(io, path, &buf);
+    // Read once without placing a large source buffer on the compiler stack.
+    const buf = try gpa.alloc(u8, 1024 * 1024 + 1);
+    defer gpa.free(buf);
+    const data = try std.Io.Dir.cwd().readFile(io, path, buf);
     if (data.len == buf.len) return error.SourceTooLarge;
     buf[data.len] = 0;
     var failure = Failure{};
@@ -75,6 +84,7 @@ pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8, options: *Opti
         return err;
     };
     defer gpa.free(code);
+    options.image_bytes = code.len;
     const ext = std.mem.endsWith(u8, path, ".lua") or std.mem.endsWith(u8, path, ".mah");
     const dest = if (ext) path[0 .. path.len - 4] else try std.mem.concat(gpa, u8, &.{ path, ".out" });
     defer if (!ext) gpa.free(dest);

@@ -77,6 +77,7 @@ pub const Builder = struct {
     strings: std.ArrayList([]const u8) = .empty,
     formats: std.ArrayList([]const ir.Inst) = .empty,
     closures: std.ArrayList(Closure) = .empty,
+    inline_left: usize = 1536,
     globals: @import("globals.zig").Globals = .{},
     cells: usize = 0,
     fields: std.ArrayList(ir.Graph.Field) = .empty,
@@ -121,22 +122,46 @@ pub const Builder = struct {
         return entry.value_ptr.*;
     }
     pub fn build(self: *Builder, p: *const bc.Proto) !void {
-        try self.globals.collect(&self.graph, p, 0);
-        try self.globals.initialize(&self.graph);
+        const g = &self.graph;
+        const a = g.arena;
+        try self.globals.collect(g, p, 0);
+        try self.closures.append(a, .{ .proto = p, .captures = &.{} });
         _ = try self.frame(p, &.{}, &.{}, null, 0);
-        self.graph.fields = self.fields.items;
-        if (self.graph.functions) {
-            self.graph.general = true;
-        } else {
-            // No function value escapes. Keep cell lifetimes explicit but
-            // elide empty environments for statically bound calls.
-            for (self.graph.ops.items) |*op| {
+        g.fields = self.fields.items;
+        if (!g.functions) {
+            for (g.ops.items) |op| if (op == .environment and op.environment.target != null and op.environment.slots != 0) {
+                g.functions = true;
+                break;
+            };
+        }
+        if (!g.functions) {
+            for (g.ops.items) |*op| {
                 if (op.* == .environment and op.environment.target != null and op.environment.slots == 0) {
                     const dst = op.environment.dst;
                     op.* = .{ .copy = .{ .dst = dst, .src = .{ .boolean = true } } };
                 }
             }
+            return;
         }
+        g.general = true;
+        var bodies: std.ArrayList(ir.Body) = .empty;
+        var i: Id = 0;
+        while (i < self.closures.items.len) : (i += 1) {
+            const cl = self.closures.items[i];
+            const child = cl.proto;
+            const body = if (i == 0) g else blk: {
+                const b = try a.create(Builder);
+                b.* = .{ .graph = .{ .arena = a, .options = g.options, .body = i, .globals = g.globals, .general = true, .functions = true }, .at = self.at, .globals = self.globals, .closures = self.closures, .inline_left = 0 };
+                const args = try a.alloc(Type, child.num_params);
+                @memset(args, .{ .kind = .mixed });
+                _ = try b.frame(child, args, cl.captures, null, 0);
+                b.graph.fields = b.fields.items;
+                self.closures = b.closures;
+                break :blk &b.graph;
+            };
+            try bodies.append(a, .{ .graph = body, .name = child.name, .params = child.num_params, .registers = child.num_registers, .variadic = child.is_vararg });
+        }
+        for (bodies.items) |body| body.graph.bodies = bodies.items;
     }
     fn comparisonOperand(self: *Builder, v: Value) !Op {
         if (!v.isHeap()) return operand(v);
@@ -147,6 +172,10 @@ pub const Builder = struct {
     fn output(self: *Builder, t: Type, id: Id) !void {
         const g = &self.graph;
         switch (t.kind) {
+            .closure, .table => {
+                try self.slot(t);
+                try g.add(.{ .print = .{ .src = id, .kind = .mixed } });
+            },
             .formatted => for (self.formats.items[t.info]) |piece| try g.add(piece),
             .argument => try g.add(.{ .argument = @intCast(t.info) }),
             .string => try g.add(.{ .text = self.strings.items[t.info] }),
@@ -155,7 +184,7 @@ pub const Builder = struct {
             else => return unsupported,
         }
     }
-    fn format(self: *Builder, args: []const Type, base: Id) !Type {
+    fn format(self: *Builder, args: []const Type, base: Id, tail: bool) !Type {
         if (args.len == 0 or args[0].kind != .string) return unsupported;
         const fmt = self.strings.items[args[0].info];
         const g = &self.graph;
@@ -173,7 +202,8 @@ pub const Builder = struct {
                 try pieces.append(g.arena, .{ .text = "%" });
                 continue;
             }
-            if (arg >= args.len or !args[arg].numeric()) return unsupported;
+            if (arg >= args.len and !tail) return unsupported;
+            if (arg < args.len and !args[arg].numeric() and args[arg].kind != .mixed) return unsupported;
             const precision = pos < fmt.len and fmt[pos] == '.';
             if (precision) pos += 1;
             if (pos < fmt.len and fmt[pos] == '0') return unsupported;
@@ -186,7 +216,7 @@ pub const Builder = struct {
             const general = fmt[pos] == 'g';
             if ((general and ((precision and n == 0) or n > 17 or (!precision and n != 0))) or (!general and (precision or fmt[pos] != 'd'))) return unsupported;
             const dst = try g.regs(2 + @max(@as(usize, 2), (@as(usize, n) + 15) / 16));
-            try g.add(.{ .format = .{ .dst = dst, .src = base + @as(Id, @intCast(arg)), .arg = @intCast(arg + 1), .precision = if (general) @intCast(if (n == 0) 6 else n) else 0, .width = if (general) 0 else @intCast(n) } });
+            try g.add(.{ .format = .{ .dst = dst, .src = if (arg < args.len) base + @as(Id, @intCast(arg)) else 0, .tail = if (arg >= args.len) @intCast(arg - args.len) else null, .guard = arg >= args.len or !args[arg].numeric(), .arg = @intCast(arg + 1), .precision = if (general) @intCast(if (n == 0) 6 else n) else 0, .width = if (general) 0 else @intCast(n) } });
             try pieces.append(g.arena, .{ .buffer = dst });
             pos += 1;
             arg += 1;
@@ -195,8 +225,8 @@ pub const Builder = struct {
         try self.formats.append(g.arena, pieces.items);
         return .{ .kind = .formatted, .info = @intCast(index) };
     }
-    pub fn frame(self: *Builder, p: *const bc.Proto, args: []const Type, captures: []const Capture, ret: ?*Return, depth: usize) anyerror!Id {
-        if (depth > 20 or p.is_vararg or p.num_params != args.len) return unsupported;
+    pub fn frame(self: *Builder, p: *const bc.Proto, args: []const Type, bindings: []const Capture, ret: ?*Return, depth: usize) anyerror!Id {
+        if (p.num_params != args.len) return unsupported;
         const g = &self.graph;
         // Open calls may return beyond the bytecode's fixed register count.
         // Reserve a bounded tail only for frames which use this convention.
@@ -205,6 +235,13 @@ pub const Builder = struct {
             size = @max(size, @as(usize, ins.a) + 64);
         };
         const base = try g.regs(size);
+        var captures = bindings;
+        if (g.body != 0 and ret == null and bindings.len != 0) {
+            g.environment_home = try g.regs(1);
+            _ = try g.reserve(1);
+            captures = try env.unpack(g, g.environment_home.?, bindings);
+            g.blocks.items[0] = .{ .end = g.ops.items.len, .term = .{ .jump = 1 } };
+        }
         const start = try g.reserve(p.code.len);
         const scope = try env.Scope.init(g, p, &self.cells);
         const regs = try g.arena.alloc(Type, size);
@@ -228,6 +265,7 @@ pub const Builder = struct {
         var live = true;
         var skip_until: usize = 0;
         var top: ?usize = null;
+        var dynamic = false;
         for (p.code, 0..) |ins, pc| {
             if (incoming[pc]) |row| {
                 if (live) {
@@ -239,14 +277,12 @@ pub const Builder = struct {
             if (back[pc] != 0) {
                 try scope.checkHeader(p, pc, back[pc]);
                 self.cells += p.num_registers;
-                if (self.cells > 1_000_000) return error.ProofBudget;
                 for (regs[0..p.num_registers], 0..) |*t, i| {
                     if (t.kind != .table and t.kind != .string and t.kind != .nil and t.kind != .closure) continue;
                     if (p.reg_live.available() and !p.reg_live.liveIn(@intCast(pc), @intCast(i))) continue;
                     for (p.code[pc..back[pc]], pc..) |op, pos| {
                         self.cells += 1;
-                        if (self.cells > 1_000_000) return error.ProofBudget;
-                        if (liveness.mayWrite(op, @intCast(pos), p.code.len, @intCast(i))) {
+                        if (self.cells > 1_000_000 or liveness.mayWrite(op, @intCast(pos), p.code.len, @intCast(i))) {
                             if (t.kind == .table) g.general = true;
                             if (t.kind == .closure) g.functions = true;
                             t.* = .{ .kind = .mixed };
@@ -300,11 +336,11 @@ pub const Builder = struct {
                 const no = if (br.on_true) next else dest;
                 if (br.cond == .compare and bc.cmpBranchOf(ins.op).?.rel != .eq) {
                     if (bc.cmpConstant(ins, p)) |k| if (!k.isNumber()) return unsupported;
-                    if (!regs[b].numeric() and !(regs[b].kind == .mixed and bc.cmpConstant(ins, p) != null)) return unsupported;
+                    if (!regs[b].numeric() and regs[b].kind != .mixed) return unsupported;
                     if (regs[b].kind == .numeric or regs[b].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
                     if (bc.cmpConstant(ins, p) == null) {
-                        if (!regs[c].numeric()) return unsupported;
-                        if (regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
+                        if (!regs[c].numeric() and regs[c].kind != .mixed) return unsupported;
+                        if (regs[c].kind == .numeric or regs[c].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
                     }
                 }
                 if (br.cond == .compare and (!regs[b].tagged() or (bc.cmpConstant(ins, p) == null and !regs[c].tagged()))) return unsupported;
@@ -352,9 +388,9 @@ pub const Builder = struct {
                     if (regs[b].tagged()) try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b), .kind = regs[b].kind } });
                 },
                 .lt, .le, .gt, .ge => {
-                    if ((!regs[b].numeric() and regs[b].kind != .mixed) or !regs[c].numeric()) return unsupported;
+                    if ((!regs[b].numeric() and regs[b].kind != .mixed) or (!regs[c].numeric() and regs[c].kind != .mixed)) return unsupported;
                     if (regs[b].kind == .numeric or regs[b].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
-                    if (regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
+                    if (regs[c].kind == .numeric or regs[c].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
                     const op: ir.Binary = switch (ins.op) {
                         .lt => .lt,
                         .le => .le,
@@ -403,7 +439,7 @@ pub const Builder = struct {
                     const name = try text(p.constants[b]);
                     regs[a] = try self.globals.read(g, name, dst) orelse try global(name);
                 },
-                .set_global, .def_global => try self.globals.write(g, try text(p.constants[b]), dst, regs[a], ins.op == .def_global, depth == 0 and id >= skip_until, self.strings.items),
+                .set_global, .def_global => try self.globals.write(g, try text(p.constants[b]), dst, regs[a], ins.op == .def_global, g.body == 0 and depth == 0 and id >= skip_until),
                 .get_field => {
                     const key = try text(p.constants[c]);
                     if (regs[b].kind != .builtin) {
@@ -422,7 +458,7 @@ pub const Builder = struct {
                         const owner = try self.container(regs[b], base + b, b, true);
                         try self.slot(regs[c]);
                         if (!regs[c].numeric() and regs[c].kind != .nil) g.general = true;
-                        try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c), .owner = owner, .integer_key = regs[c].kind == .int } });
+                        try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c), .owner = owner, .integer_key = regs[c].kind == .int, .non_string_key = regs[c].kind != .string and regs[c].kind != .mixed } });
                         regs[a] = .{ .kind = if (g.general) .mixed else .numeric };
                     }
                 },
@@ -436,13 +472,13 @@ pub const Builder = struct {
                     try self.slot(regs[extra]);
                     g.general = true;
                     const tmp = try g.regs(1);
-                    try g.add(.{ .load = .{ .table = base + tab, .index = reg(base + key), .dst = tmp, .owner = owner, .integer_key = regs[key].kind == .int } });
+                    try g.add(.{ .load = .{ .table = base + tab, .index = reg(base + key), .dst = tmp, .owner = owner, .integer_key = regs[key].kind == .int, .non_string_key = regs[key].kind != .string and regs[key].kind != .mixed } });
                     _ = try self.container(.{ .kind = .mixed }, tmp, null, !store);
                     if (store) {
                         try self.slot(regs[c]);
                         try g.add(.{ .store = .{ .table = tmp, .index = reg(base + c), .value = reg(base + extra), .owner = 0xffffffff, .integer_key = regs[c].kind == .int } });
                     } else {
-                        try g.add(.{ .load = .{ .table = tmp, .index = reg(base + extra), .dst = dst, .owner = 0xffffffff, .integer_key = regs[extra].kind == .int } });
+                        try g.add(.{ .load = .{ .table = tmp, .index = reg(base + extra), .dst = dst, .owner = 0xffffffff, .integer_key = regs[extra].kind == .int, .non_string_key = regs[extra].kind != .string and regs[extra].kind != .mixed } });
                         regs[a] = .{ .kind = .mixed };
                     }
                 },
@@ -464,12 +500,18 @@ pub const Builder = struct {
                     try g.add(.{ .store = .{ .table = dst, .owner = owner, .key = regs[b].literal, .boolean = regs[c].kind == .boolean, .integer_key = regs[b].kind == .int, .index = reg(base + b), .value = reg(base + c) } });
                 },
                 .set_list => {
-                    if (b == bc.all_results or regs[c].kind != .table) return unsupported;
-                    for (regs[a..][0..b]) |t| {
+                    if (regs[c].kind != .table) return unsupported;
+                    const prefix = if (b == bc.all_results) (top orelse return unsupported) - a else b;
+                    for (regs[a..][0..prefix]) |t| {
                         try self.slot(t);
                         if (!t.numeric() and t.kind != .boolean) g.general = true;
                     }
-                    for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .owner = regs[c].info, .list = true, .boolean = regs[a + i].kind == .boolean, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
+                    for (0..prefix) |i| try g.add(.{ .store = .{ .table = base + c, .owner = regs[c].info, .list = true, .boolean = regs[a + i].kind == .boolean, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
+                    if (b == bc.all_results and dynamic) {
+                        g.general = true;
+                        try g.add(.{ .store_tail = .{ .table = base + c, .first = dst + @as(Id, @intCast(prefix)), .start = ins.aux + @as(i32, @intCast(prefix)), .index = try g.regs(1), .tmp = try g.regs(1) } });
+                        dynamic = false;
+                    }
                 },
                 .len => {
                     if (regs[b].kind != .table and regs[b].kind != .mixed and regs[b].kind != .numeric) return unsupported;
@@ -480,7 +522,9 @@ pub const Builder = struct {
                 .jmp => block.term = .{ .jump = target(next, ins.aux) },
                 .loop, .close_upvalues => {},
                 .for_prep, .for_loop => {
-                    for (regs[a..][0..3]) |t| if (!t.numeric()) return unsupported;
+                    for (regs[a..][0..3], 0..) |t, i| {
+                        if (t.kind == .mixed) try g.add(.{ .check_number = .{ .src = dst + @as(Id, @intCast(i)) } }) else if (!t.numeric()) return unsupported;
+                    }
                     const advance = ins.op == .for_loop;
                     const other = target(next, ins.aux);
                     block.term = .{ .counted = .{ .base = dst, .initial = regs[a].literal, .step = regs[a + 2].literal, .limit = regs[a + 1].literal, .advance = advance, .integral = regs[a].kind == .int and regs[a + 2].kind == .int, .body = if (advance) other else next, .done = if (advance) next else other + 1 } };
@@ -509,11 +553,23 @@ pub const Builder = struct {
                     if (regs[a].kind == .closure) g.functions = true;
                     try g.add(.{ .put_slot = .{ .src = dst, .env = captures[b].cell.home, .origin = captures[b].cell.origin } });
                 },
+                .vararg_first, .vararg_len, .vararg_get => {
+                    try g.add(.{ .vararg = .{ .dst = dst, .index = if (ins.op == .vararg_get) base + b else null, .length = ins.op == .vararg_len } });
+                    regs[a] = .{ .kind = if (ins.op == .vararg_len) .int else .mixed };
+                },
+                .vararg_spread => {
+                    try g.add(.{ .spread = dst });
+                    dynamic = true;
+                    top = a;
+                },
                 .call => {
                     const end = if (b == bc.all_results) top orelse return unsupported else @as(usize, a) + 1 + b;
                     const params = regs[a + 1 .. end];
                     const callee = regs[a];
+                    const tail = b == bc.all_results and dynamic;
                     top = null;
+                    dynamic = false;
+                    if (tail and callee.kind == .builtin and !is(callee, .print) and !is(callee, .format)) return unsupported;
                     if (is(callee, .print) or is(callee, .write)) {
                         if (c != 0) return unsupported;
                         for (params, 0..) |t, i| {
@@ -521,9 +577,10 @@ pub const Builder = struct {
                             if (i != 0 and is(callee, .print)) try g.add(.{ .text = "\t" });
                             try self.output(t, dst + 1 + @as(Id, @intCast(i)));
                         }
+                        if (tail) try g.add(.{ .print_tail = .{ .first = base + @as(Id, @intCast(end)), .tab = params.len != 0, .tmp = try g.regs(1) } });
                         if (is(callee, .print)) try g.add(.{ .text = "\n" });
                     } else if (is(callee, .assertion)) {
-                        if (c != 0 or params.len != 1 or params[0].kind != .boolean) return unsupported;
+                        if (c != 0 or params.len != 1 or !params[0].tagged()) return unsupported;
                         try g.add(.{ .assertion = dst + 1 });
                     } else if (is(callee, .raise)) {
                         if (c != 0 or params.len != 1 or (params[0].kind != .formatted and params[0].kind != .string)) return unsupported;
@@ -535,19 +592,30 @@ pub const Builder = struct {
                         try g.add(.{ .floor = .{ .dst = dst, .src = dst + 1 } });
                         regs[a] = .{ .kind = .numeric };
                     } else if (is(callee, .format)) {
-                        const value = try self.format(params, dst + 1);
+                        const value = try self.format(params, dst + 1, tail);
+                        if (tail) try g.add(.clear_tail);
                         regs[a] = value;
                     } else if (is(callee, .tonumber)) {
                         if (params.len != 1 or params[0].kind != .argument) return unsupported;
                         try g.add(.{ .parse = .{ .dst = dst, .index = @intCast(params[0].info) } });
                         regs[a] = .{ .kind = .optional };
                     } else if (callee.kind == .closure or callee.kind == .mixed) {
-                        const count = try @import("calls.zig").lower(self, callee, params, regs[a..], dst, c, id, block, depth);
-                        @import("roots.zig").trimReloads(g, g.blocks.items[id], after);
-                        if (c == bc.all_results) top = @as(usize, a) + count;
-                        continue;
+                        const calls = @import("calls.zig");
+                        if (!tail and calls.canInline(self, callee, c, depth)) {
+                            const count = try calls.expand(self, callee, params, regs[a..], dst, c, id, block, depth);
+                            @import("roots.zig").trimReloads(g, g.blocks.items[id], after);
+                            if (c == bc.all_results) top = @as(usize, a) + count;
+                            continue;
+                        }
+                        try calls.invoke(self, callee, params, regs[a..], dst, c, tail, block);
+                        if (c == bc.all_results) {
+                            dynamic = true;
+                            top = a;
+                        }
                     } else return unsupported;
-                    if (c == bc.all_results) top = @as(usize, a) + 1 else if (c > 1) return unsupported;
+                    if (callee.kind == .builtin) {
+                        if (c == bc.all_results) top = @as(usize, a) + 1 else if (c > 1) return unsupported;
+                    }
                 },
                 .ret, .halt => {
                     if (ret) |r| {
@@ -555,6 +623,11 @@ pub const Builder = struct {
                         if (end < a or end > regs.len) return unsupported;
                         try r.send(g, dst, regs[a..end]);
                         block.term = .{ .jump = r.to };
+                    } else if (g.body != 0) {
+                        const fixed: Id = if (b == bc.all_results) @intCast((top orelse return unsupported) - a) else b;
+                        for (regs[a..][0..fixed]) |t| if (!t.tagged()) return unsupported;
+                        try g.add(.{ .give = .{ .kind = if (fixed != 0) regs[a].kind else .unknown, .first = dst, .count = if (b == bc.all_results and dynamic) ir.open else @intCast(fixed), .fixed = fixed } });
+                        block.term = .unreachable_block;
                     } else block.term = .exit;
                     live = false;
                 },
@@ -574,7 +647,6 @@ pub const Builder = struct {
                 if (e > id) {
                     skip_until = @max(skip_until, e);
                     self.cells += regs.len;
-                    if (self.cells > 1_000_000) return error.ProofBudget;
                     const row = &incoming[e - start];
                     if (row.*) |old| {
                         for (old, regs) |*t, v| t.* = t.join(v, g);
@@ -586,6 +658,19 @@ pub const Builder = struct {
                 }
                 if (block.term == .jump) live = false;
             }
+        }
+        if (ret == null) {
+            var prefix: Id = 0;
+            for (g.ops.items) |op| switch (op) {
+                .invoke => |c| if (c.args.count == ir.open) {
+                    prefix = @max(prefix, c.args.fixed);
+                },
+                .give => |r| if (r.count == ir.open) {
+                    prefix = @max(prefix, r.fixed);
+                },
+                else => {},
+            };
+            _ = try g.regs(prefix);
         }
         return start;
     }
