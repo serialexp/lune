@@ -71,6 +71,10 @@ Never promote a subset win to a domain win. A fixed answer for the board argumen
 a legal faster algorithm merely because the current compiler cannot express it.
 
 Write and measure our best native code **before seeing other submissions**.
+Our reference is x86-64 assembly; entries are C or assembly (`entry.c` or
+`entry.S`), never Zig. A Zig build shows what LLVM makes of the program: keep
+it as a labelled comparison only. Older sealed cohorts that took `entry.zig`
+stay as they are and are no precedent for a new packet.
 Keep it out of the blind cohort. Only compare identical contracts. Freeze the
 public packet, private oracle, resource limits, scoring protocol and revision
 budget before invitations. Exercise the judge on a correct control, deliberately
