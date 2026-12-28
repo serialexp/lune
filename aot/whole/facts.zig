@@ -61,6 +61,7 @@ fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
         .logical_not => |p| row[p.dst] = boolean,
         .load => |p| row[p.dst] = any,
         .array => |p| row[p.dst] = any,
+        .literal_string => |p| row[p.dst] = any,
         .len => |p| row[p.dst] = int,
         .floor => |p| row[p.dst] = number,
         .check_number => |*p| {

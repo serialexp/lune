@@ -124,6 +124,20 @@ while x<n do x=inc(x) if x>8.0 then break end print(string.format("%.3g",x)) end
     )
     program("unordered", [[local n=tonumber(arg[1]) or 0 local x=n/0.0
 if x>0.0 then print(1) elseif x==x then print(2) else print(3) end]], { "0" })
+    program("globals", [[print(total)
+total=tonumber(arg[1]) or 2
+function add(x) total=total+x return total end
+function report(x) return add(x),total end
+print(report(3)) total=false print(total) total=nil print(total)
+total="東京" print(total) total=1.25 print(total)]], { "7" })
+    for i, n in ipairs({ "0", "1", "2" }) do
+        program("global-join" .. i, [[local n=tonumber(arg[1]) or 0
+if n>0 then flag=false else flag=3.75 end
+if flag then print("yes") end print(flag)
+for i=1,n do flag=i*2 end print(flag)]], { n })
+    end
+    program("global-loop", [[counter=7 while counter>0 do counter=counter-1 end print(counter)
+left="x" right="x" print(left==right,left=="x") right="y" print(left==right)]], {})
     program("dead", [[if false then print({}) end]], {})
     local recurrence = [[local n=tonumber(arg[2]) or 7
 local x=17
@@ -287,6 +301,11 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         { [[local x=tonumber(arg[1]) or 1 print(4//x)]], "0" },
         { [[local x=tonumber(arg[1]) or 1 print(~x)]], "2.0" },
         { [[local x=tonumber(arg[1]) or 1 print(5&x)]], "2.75" },
+        { [[global x=3 global x=4]], "" },
+        { [[local i=0 repeat global function f() return 1 end i=i+1 until i==2]], "" },
+        { [[x=nil print(x+1)]], "" },
+        { [[x=false print(x+1)]], "" },
+        { [[x="text" print(x+1)]], "" },
         { [[local n=tonumber(arg[1]) or 1 local t={} for i=1,n do t[i]=i end print(t[n+1]+2)]], "3" },
         { [[local x=tonumber(arg[1]) or 1 for i=1,3,x do print(i) end]], "0" },
     }) do
@@ -314,6 +333,10 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         )
     end
     local file = root .. "/unsupported.mah"
+    for name in pairs(_G) do
+        F.write(file, name .. "=nil")
+        assert(invoke({ compiler, file }, true):find("UnsupportedBuiltinAssignment", 1, true), name)
+    end
     for _, source in ipairs({
         "print('before')\nlocal t = {}; print(t)",
         "while true do end",

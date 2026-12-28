@@ -75,8 +75,17 @@ pub const Builder = struct {
     formats: std.ArrayList([]const ir.Inst) = .empty,
     closures: std.ArrayList(Closure) = .empty,
     cells: usize = 0,
+    globals: @import("globals.zig").Globals = .{},
     pub fn build(self: *Builder, p: *const bc.Proto) !void {
+        try self.globals.collect(&self.graph, p, 0);
+        try self.globals.initialize(&self.graph);
         _ = try self.frame(p, &.{}, &.{}, null, 0);
+    }
+    fn comparisonOperand(self: *Builder, v: Value) !Op {
+        if (!v.isHeap()) return operand(v);
+        const id = try self.graph.regs(1);
+        try self.graph.add(.{ .literal_string = .{ .dst = id, .bytes = try text(v) } });
+        return reg(id);
     }
     fn output(self: *Builder, t: Type, id: Id) !void {
         const g = &self.graph;
@@ -146,6 +155,7 @@ pub const Builder = struct {
         const incoming = try g.arena.alloc(?[]Type, p.code.len);
         @memset(incoming, null);
         var live = true;
+        var skip_until: usize = 0;
         var top: ?usize = null;
         for (p.code, 0..) |ins, pc| {
             if (incoming[pc]) |row| {
@@ -182,9 +192,10 @@ pub const Builder = struct {
                 };
                 const x = reg(base + b);
                 const y = if (form.shape == .rr) reg(base + c) else try operand(p.constants[c]);
-                if (!regs[b].numeric() or (form.shape == .rr and !regs[c].numeric())) return unsupported;
-                if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b } });
-                if (form.shape == .rr and regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c } });
+                if ((!regs[b].numeric() and regs[b].kind != .mixed) or (form.shape == .rr and !regs[c].numeric() and regs[c].kind != .mixed)) return unsupported;
+                if (regs[b].kind == .numeric or regs[b].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + b } });
+                if (form.shape == .rr and (regs[c].kind == .numeric or regs[c].kind == .mixed)) try g.add(.{ .check_number = .{ .src = base + c } });
+                if (ir.bitwise(op) and (regs[b].kind == .mixed or (form.shape == .rr and regs[c].kind == .mixed))) return unsupported;
                 if (op == .pow and (form.shape != .rk or @import("power.zig").exponent(y) == null)) return error.UnsupportedExponent;
                 const tx = regs[b].kind;
                 const ty = if (form.shape == .rr) regs[c].kind else if (y == .int) ir.Kind.int else ir.Kind.float;
@@ -196,15 +207,16 @@ pub const Builder = struct {
                 const yes = if (br.on_true) dest else next;
                 const no = if (br.on_true) next else dest;
                 if (br.cond == .compare and bc.cmpBranchOf(ins.op).?.rel != .eq) {
-                    if (!regs[b].numeric()) return unsupported;
-                    if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
+                    if (bc.cmpConstant(ins, p)) |k| if (!k.isNumber()) return unsupported;
+                    if (!regs[b].numeric() and !(regs[b].kind == .mixed and bc.cmpConstant(ins, p) != null)) return unsupported;
+                    if (regs[b].kind == .numeric or regs[b].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
                     if (bc.cmpConstant(ins, p) == null) {
                         if (!regs[c].numeric()) return unsupported;
                         if (regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
                     }
                 }
                 const condition: ir.Test = switch (br.cond) {
-                    .compare => .{ .compare = .{ .op = rel(bc.cmpBranchOf(ins.op).?.rel), .x = reg(base + b), .y = if (bc.cmpConstant(ins, p)) |v| try operand(v) else reg(base + c) } },
+                    .compare => .{ .compare = .{ .op = rel(bc.cmpBranchOf(ins.op).?.rel), .x = reg(base + b), .y = if (bc.cmpConstant(ins, p)) |v| try self.comparisonOperand(v) else reg(base + c) } },
                     .truthy => .{ .truth = dst },
                     .not_nil => .{ .present = dst },
                 };
@@ -213,7 +225,7 @@ pub const Builder = struct {
                     block.term = .{ .jump = if (regs[a].kind == .nil) no else yes };
                 } else block.term = .{ .branch = .{ .condition = condition, .yes = yes, .no = no } };
             } else if (bc.eqFormOf(ins.op)) |form| {
-                try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = if (bc.eqConstant(ins, p)) |v| try operand(v) else reg(base + c), .op = if (form.negate) .ne else .eq } });
+                try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = if (bc.eqConstant(ins, p)) |v| try self.comparisonOperand(v) else reg(base + c), .op = if (form.negate) .ne else .eq } });
                 regs[a] = .{ .kind = .boolean };
             } else switch (ins.op) {
                 .load_int, .load_const, .load_bool, .load_nil => {
@@ -226,6 +238,7 @@ pub const Builder = struct {
                     if (v.isHeap()) {
                         regs[a] = .{ .kind = .string, .info = @intCast(self.strings.items.len) };
                         try self.strings.append(g.arena, try text(v));
+                        try g.add(.{ .literal_string = .{ .dst = dst, .bytes = try text(v) } });
                     } else {
                         const src = try operand(v);
                         regs[a] = switch (src) {
@@ -243,8 +256,8 @@ pub const Builder = struct {
                     try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b), .kind = regs[b].kind } });
                 },
                 .lt, .le, .gt, .ge => {
-                    if (!regs[b].numeric() or !regs[c].numeric()) return unsupported;
-                    if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
+                    if ((!regs[b].numeric() and regs[b].kind != .mixed) or !regs[c].numeric()) return unsupported;
+                    if (regs[b].kind == .numeric or regs[b].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
                     if (regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
                     const op: ir.Binary = switch (ins.op) {
                         .lt => .lt,
@@ -257,9 +270,10 @@ pub const Builder = struct {
                     regs[a] = .{ .kind = .boolean };
                 },
                 .neg, .bnot => {
-                    if (!regs[b].numeric()) return unsupported;
-                    if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b } });
+                    if (!regs[b].numeric() and regs[b].kind != .mixed) return unsupported;
+                    if (regs[b].kind == .numeric or regs[b].kind == .mixed) try g.add(.{ .check_number = .{ .src = base + b } });
                     const invert = ins.op == .bnot;
+                    if (invert and regs[b].kind == .mixed) return unsupported;
                     regs[a] = .{ .kind = if (invert) .int else regs[b].kind };
                     try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = .{ .int = -1 }, .op = if (invert) .bxor else .neg } });
                 },
@@ -288,7 +302,11 @@ pub const Builder = struct {
                     regs[a] = .{ .kind = .formatted, .info = @intCast(self.formats.items.len) };
                     try self.formats.append(g.arena, pieces);
                 },
-                .get_global => regs[a] = try global(try text(p.constants[b])),
+                .get_global => {
+                    const name = try text(p.constants[b]);
+                    regs[a] = try self.globals.read(g, name, dst) orelse try global(name);
+                },
+                .set_global, .def_global => try self.globals.write(g, try text(p.constants[b]), dst, regs[a], ins.op == .def_global, depth == 0 and id >= skip_until, self.strings.items),
                 .get_field => {
                     const key = try text(p.constants[c]);
                     regs[a] = if (is(regs[b], .io) and std.mem.eql(u8, key, "write")) builtin(.write) else if (is(regs[b], .math) and std.mem.eql(u8, key, "floor")) builtin(.floor) else if (is(regs[b], .string) and std.mem.eql(u8, key, "format")) builtin(.format) else return unsupported;
@@ -412,6 +430,7 @@ pub const Builder = struct {
             };
             if (edge) |e| {
                 if (e > id) {
+                    skip_until = @max(skip_until, e);
                     self.cells += regs.len;
                     if (self.cells > 1_000_000) return error.ProofBudget;
                     const row = &incoming[e - start];

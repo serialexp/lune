@@ -30,6 +30,7 @@ fn step(f: []?i64, op: ir.Inst, shapes: []const Shape) void {
         .load => |v| f[v.dst] = null,
         .parse => |v| f[v.dst] = null,
         .array => |v| f[v.dst] = null,
+        .literal_string => |v| f[v.dst] = null,
         else => {},
     }
 }

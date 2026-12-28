@@ -36,6 +36,7 @@ fn record(op: ir.Inst, f: []Source) void {
         .len => |l| f[l.dst] = .{ .length = l.owner },
         .load => |l| f[l.dst] = .unknown,
         .parse => |p| f[p.dst] = .unknown,
+        .literal_string => |p| f[p.dst] = .unknown,
         else => {},
     }
 }

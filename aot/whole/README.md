@@ -11,6 +11,10 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   inlines supported calls, assigns disjoint virtual register ranges and
   lowers branches to explicit successors. Values have stable homes across
   backedges. Terminal errors and ordered writes are part of the graph.
+- **Globals.** Script scalar cells are initialized before entry and shared
+  across inlined calls. A unique, dominating function definition can be
+  called directly. The CLI's own bindings cannot yet be reassigned. Static
+  string values use interned, length-prefixed image data, not a heap.
 - **Storage.** Track table allocation identities across calls. Sequential
   fills reserve their storage once, with Linux anonymous mappings rather
   than a generic table implementation. Missing reads produce nil. Guarded

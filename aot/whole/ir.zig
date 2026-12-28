@@ -34,6 +34,8 @@ pub const Inst = union(enum) {
     binary: struct { dst: Id, same_tag: bool = false, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },
     parse: struct { dst: Id, index: u16 },
     text: []const u8,
+    check_global: struct { id: Id, name: []const u8 },
+    literal_string: struct { dst: Id, bytes: []const u8 },
     format: struct { dst: Id, src: Id, precision: u8 = 0, width: u8 = 0, arg: u16 },
     buffer: Id,
     floor: struct { dst: Id, src: Id },

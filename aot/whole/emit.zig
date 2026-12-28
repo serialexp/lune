@@ -33,6 +33,7 @@ const Code = struct {
     has_parse: bool = false,
     has_decimal: bool = false,
     pool: std.ArrayList(Literal) = .empty,
+    interned: std.StringHashMapUnmanaged(Label) = .empty,
     fn fault(self: *Code, comptime fmt: []const u8, args: anytype) !Label {
         const label = try self.a.label();
         const bytes = try std.fmt.allocPrint(self.arena, "mahina: runtime error: " ++ fmt ++ "\n", args);
@@ -130,6 +131,15 @@ const Code = struct {
                 try self.print(id, .boolean);
                 try a.jmp(done);
                 a.bind(numeric);
+                const number = try a.label();
+                try a.cmpRegImm32(.r8, 5);
+                try a.jcc(.ne, number);
+                try a.movRegMem(.rdx, .rdi, 0);
+                try a.movRegReg(.rsi, .rdi);
+                try a.addRegImm32(.rsi, 8);
+                try self.write();
+                try a.jmp(done);
+                a.bind(number);
             }
             try a.cmpRegImm32(.r8, 1);
             try a.jcc(.e, integer);
@@ -226,6 +236,26 @@ const Code = struct {
             return;
         }
         switch (ins) {
+            .check_global => |cell| {
+                try a.cmpQwordMemImm32(.rbp, V.offset(cell.id) + 8, 0);
+                try a.jcc(.ne, try self.fault("global '{s}' already defined at {s}:{d}", .{ cell.name, self.path, self.line }));
+            },
+            .literal_string => |s| {
+                const entry = try self.interned.getOrPut(self.arena, s.bytes);
+                if (!entry.found_existing) {
+                    const data = try self.arena.alloc(u8, 8 + s.bytes.len);
+                    const len: u64 = s.bytes.len;
+                    @memcpy(data[0..8], std.mem.asBytes(&len));
+                    @memcpy(data[8..], s.bytes);
+                    entry.value_ptr.* = try a.label();
+                    try self.pool.append(a.gpa, .{ .label = entry.value_ptr.*, .bytes = data });
+                }
+                const label = entry.value_ptr.*;
+                try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x05 });
+                try a.recordFixup(label);
+                try v.write(s.dst, .rax);
+                try v.tag(s.dst, 5);
+            },
             .copy => |c| {
                 try v.load(c.src, .rax, .r8);
                 try v.save(c.dst, .rax, .r8);
@@ -323,6 +353,9 @@ const Code = struct {
                 try a.jcc(.e, nil);
                 try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, 3);
                 try a.jcc(.e, boolean);
+                try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, 5);
+                const string = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with string") else "string with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a string value at {s}:{d}", .{ self.path, self.line });
+                try a.jcc(.e, string);
             },
             .logical_not => |n| {
                 try v.truth(n.src, false);

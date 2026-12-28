@@ -30,7 +30,7 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
     var heap = Heap.init(gpa);
     defer heap.deinit();
     var chunk = try compiler.compileWithOptions(gpa, &heap, source, tree.root, &diags, .{
-        .known_globals = &.{ "arg", "print", "io", "tonumber", "string", "math", "assert", "error" },
+        .known_globals = &@import("globals.zig").reserved,
     });
     defer chunk.deinit();
     if (diags.hasErrors()) return error.InvalidSource;
