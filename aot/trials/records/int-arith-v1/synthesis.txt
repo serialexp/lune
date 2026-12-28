@@ -1,0 +1,552 @@
+0c73d8a1e3b0dd7df2043b061b020f4fb58d3188718c8d1c707d39a903b57b18
+entry.S
+/* entry.S - Tagged arithmetic v1 (Linux SysV AMD64, x86-64-v3)
+ * in:  edi=op  rsi=x.bits  rdx=x.kind  rcx=y.bits  r8=y.kind
+ * out: rax=bits  rdx=kind | status<<32
+ * Leaf function; uses only caller-saved registers and no stack. */
+
+    .text
+    .p2align 6
+    .globl arithmetic
+    .type arithmetic, @function
+
+/* Exactly one operand is an integer: convert it, giving xmm0=x, xmm1=y. */
+    .macro PROMOTE
+    movl    %edx, %eax
+    orl     %r8d, %eax
+    cmpl    $3, %eax
+    jne     .Ltype_error
+    vxorps      %xmm5, %xmm5, %xmm5
+    vcvtsi2sdq  %rsi, %xmm5, %xmm2
+    vcvtsi2sdq  %rcx, %xmm5, %xmm4
+    vmovq       %rsi, %xmm0
+    vmovq       %rcx, %xmm1
+    shlq        $63, %rdx
+    vmovq       %rdx, %xmm3
+    vblendvpd   %xmm3, %xmm2, %xmm0, %xmm0
+    vblendvpd   %xmm3, %xmm1, %xmm4, %xmm1
+    .endm
+
+arithmetic:
+    movl    %edx, %eax
+    andl    %r8d, %eax              /* 1: both int, 2: both f64, 0: other */
+    cmpl    $3, %edi
+    ja      .Lhigh
+    je      .Lneg
+    cmpl    $1, %edi
+    je      .Lsub
+    ja      .Lmul
+
+    cmpl    $1, %eax
+    jne     .Ladd_non_ii
+    leaq    (%rsi,%rcx), %rax
+    ret
+.Ladd_non_ii:
+    jb      .Ladd_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lsub:
+    cmpl    $1, %eax
+    jne     .Lsub_non_ii
+    movq    %rsi, %rax
+    subq    %rcx, %rax
+    ret
+.Lsub_non_ii:
+    jb      .Lsub_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vsubsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lmul:
+    cmpl    $1, %eax
+    jne     .Lmul_non_ii
+    movq    %rsi, %rax
+    imulq   %rcx, %rax
+    ret
+.Lmul_non_ii:
+    jb      .Lmul_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vmulsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lneg:
+    movq    %rsi, %rax
+    negq    %rax
+    btcq    $63, %rsi
+    cmpl    $1, %edx
+    jb      .Ltype_error
+    cmovneq %rsi, %rax
+    ret
+
+    .p2align 4
+.Lhigh:
+    cmpl    $6, %edi
+    ja      .Lfloor
+    je      .Lmod
+    cmpl    $4, %edi
+    je      .Ldiv
+
+    /* FLOOR_DIV */
+    cmpl    $1, %eax
+    jne     .Lfloordiv_non_ii
+    leaq    1(%rcx), %rax
+    cmpq    $1, %rax
+    jbe     .Lfloordiv_int_special
+    movq    %rsi, %rax
+    cqto
+    idivq   %rcx
+    xorq    %rdx, %rcx
+    sarq    $63, %rcx
+    testq   %rdx, %rdx
+    cmovzq  %rdx, %rcx
+    addq    %rcx, %rax
+    movl    $1, %edx
+    ret
+.Lfloordiv_non_ii:
+    jb      .Lfloordiv_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vdivsd      %xmm1, %xmm0, %xmm0
+    vroundsd    $9, %xmm0, %xmm0, %xmm0
+    vmovq       %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lfloor:
+    cmpl    $1, %edx
+    jb      .Lbad_argument
+    je      .Lfloor_int
+    vmovq       %rsi, %xmm0
+    vroundsd    $9, %xmm0, %xmm0, %xmm0
+    vcvttsd2siq %xmm0, %rax
+    cmpq    $1, %rax                /* overflows only for INT64_MIN */
+    jo      .Lfloor_special
+    movl    $1, %edx
+    ret
+.Lfloor_int:
+    movq    %rsi, %rax
+    ret
+.Lfloor_special:
+    vmovq   %xmm0, %rcx
+    movabsq $0xc3e0000000000000, %r9
+    movl    $1, %edx
+    cmpq    %r9, %rcx               /* exactly -2^63 is an integer */
+    je      .Lfloor_ret
+    movq    %rcx, %rax
+    movl    $2, %edx
+.Lfloor_ret:
+    ret
+
+    .p2align 4
+.Ldiv:
+    cmpl    $1, %eax
+    jb      .Ldiv_mixed
+    je      .Ldiv_ii
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vdivsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    ret
+.Ldiv_ii:
+    vxorps      %xmm5, %xmm5, %xmm5
+    vcvtsi2sdq  %rsi, %xmm5, %xmm0
+    vcvtsi2sdq  %rcx, %xmm5, %xmm1
+    vdivsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+    .p2align 4
+.Lmod:
+    cmpl    $1, %eax
+    jne     .Lmod_non_ii
+    leaq    1(%rcx), %rax
+    cmpq    $1, %rax
+    jbe     .Lmod_int_special
+    movq    %rsi, %rax
+    cqto
+    idivq   %rcx
+    movq    %rdx, %rax
+    movq    %rcx, %r9
+    xorq    %rdx, %rcx
+    sarq    $63, %rcx
+    testq   %rdx, %rdx
+    cmovzq  %rdx, %rcx
+    andq    %r9, %rcx
+    addq    %rcx, %rax
+    movl    $1, %edx
+    ret
+.Lmod_non_ii:
+    jb      .Lmod_mixed
+.Lmod_fp:
+    movabsq $0x7fffffffffffffff, %r9
+    movabsq $0x7ff0000000000000, %r10
+    movq    %rsi, %rax
+    andq    %r9, %rax               /* ax = |x| */
+    movq    %rcx, %r8
+    andq    %r9, %r8                /* ay = |y| */
+    cmpq    %r10, %rax
+    jae     .Lmod_invalid           /* x infinite or NaN */
+    leaq    -1(%r8), %r11
+    cmpq    %r10, %r11
+    jae     .Lmod_invalid           /* y zero or NaN */
+    cmpq    %r8, %rax
+    jb      .Lmod_lt
+    je      .Lmod_zero
+    movq    %r8, %r11
+    shrq    $53, %r11
+    jz      .Lmod_slow              /* tiny y: avoid subnormal FP */
+
+    vmovq   %rax, %xmm2
+    vmovq   %r8, %xmm3
+    vdivsd  %xmm3, %xmm2, %xmm4
+    vmovq   %xmm4, %r11
+    movabsq $0x4340000000000000, %r10
+    cmpq    %r10, %r11              /* quotient >= 2^53? */
+    jae     .Lmod_slow
+    vroundsd     $11, %xmm4, %xmm4, %xmm4
+    vfnmadd231sd %xmm3, %xmm4, %xmm2    /* exact */
+    vmovq   %xmm2, %rdi
+    testq   %rdi, %rdi
+    jz      .Lmod_zero
+    js      .Lmod_fix
+
+    /* rdi=nonzero magnitude, rsi=x, rcx=y, r8=|y| */
+.Lmod_sign:
+    movq    %rsi, %rax
+    xorq    %rcx, %rax
+    js      .Lmod_opposite
+    shrq    $63, %rsi
+    shlq    $63, %rsi
+    leaq    (%rsi,%rdi), %rax
+    movl    $2, %edx
+    ret
+.Lmod_opposite:
+    movq    %r8, %rax
+    shrq    $53, %rax
+    jz      .Lmod_opposite_tiny
+    shrq    $63, %rsi
+    shlq    $63, %rsi
+    orq     %rdi, %rsi
+.Lmod_add_y:
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+.Lmod_opposite_tiny:                /* encodings are integers here */
+    subq    %rdi, %r8
+    shrq    $63, %rcx
+    shlq    $63, %rcx
+    leaq    (%r8,%rcx), %rax
+    movl    $2, %edx
+    ret
+
+.Lmod_fix:                          /* quotient had rounded up to integer */
+    vaddsd  %xmm3, %xmm2, %xmm2
+    vmovq   %xmm2, %rdi
+    jmp     .Lmod_sign
+
+    .p2align 4
+.Lmod_lt:
+    testq   %rax, %rax
+    jz      .Lmod_ret_x
+    movq    %rsi, %rax
+    xorq    %rcx, %rax
+    js      .Lmod_add_y
+.Lmod_ret_x:
+    movq    %rsi, %rax
+    movl    $2, %edx
+    ret
+
+.Lmod_slow_zero:
+    vmovq   %xmm0, %rsi
+.Lmod_zero:
+    movq    %rsi, %rax
+    shrq    $63, %rax
+    shlq    $63, %rax
+    movl    $2, %edx
+    ret
+
+.Lmod_invalid:
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vmulsd  %xmm1, %xmm0, %xmm0
+    vdivsd  %xmm0, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+    /* |x| > |y| > 0, with a tiny y or a quotient >= 2^53. */
+    .p2align 4
+.Lmod_slow:
+    movq    %rax, %rdx
+    shrq    $53, %rdx
+    jnz     .Lmod_big
+    divq    %r8                     /* rdx = 0; integer encodings */
+    movq    %rdx, %rdi
+    testq   %rdx, %rdx
+    jz      .Lmod_zero
+    jmp     .Lmod_sign
+
+.Lmod_big:
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    movabsq $0x000fffffffffffff, %r10
+    leaq    1(%r10), %r11
+    movq    %rax, %r9
+    shrq    $52, %r9
+    decl    %r9d                    /* ex */
+    andq    %r10, %rax
+    orq     %r11, %rax              /* mx */
+    movq    %r8, %rsi
+    shrq    $52, %rsi
+    jz      .Lmod_unpacked          /* subnormal: m = ay, ey = 0 */
+    andq    %r10, %r8
+    orq     %r11, %r8               /* m */
+    decl    %esi                    /* ey */
+.Lmod_unpacked:
+    lzcntq  %r8, %rcx
+    subl    $11, %ecx               /* lz: m<<lz is in [2^52,2^53) */
+    subl    %esi, %r9d              /* ex-ey */
+    leal    (%r9,%rcx), %edi        /* n = ex-ey+lz >= 0 */
+    cmpl    $63, %edi
+    ja      .Lmod_far
+
+    /* One 128/64 division; high half < 2^52 <= divisor. */
+    shlxq   %rcx, %r8, %r8
+    movq    %rax, %rdx
+    shrq    $1, %rdx
+    shlxq   %rdi, %rax, %rax
+    notl    %edi
+    shrxq   %rdi, %rdx, %rdx
+    divq    %r8
+    shrxq   %rcx, %rdx, %rdx
+
+    /* rdx = remainder in units of exponent esi */
+.Lmod_repack:
+    testq   %rdx, %rdx
+    jz      .Lmod_slow_zero
+    lzcntq  %rdx, %rax
+    subl    $11, %eax
+    cmpl    %esi, %eax
+    cmoval  %esi, %eax              /* stop at the subnormal range */
+    shlxq   %rax, %rdx, %rdi
+    subl    %eax, %esi
+    shlq    $52, %rsi
+    addq    %rsi, %rdi
+    vmovq   %xmm0, %rsi
+    vmovq   %xmm1, %rcx
+    movq    %rcx, %r8
+    btrq    $63, %r8
+    jmp     .Lmod_sign
+
+.Lmod_far:
+    blsrq   %r8, %rdx
+    jz      .Lmod_slow_zero         /* power-of-two y divides x (n >= 64) */
+    cmpl    $372, %edi
+    ja      .Lmod_mont
+
+    /* Reciprocal reduction, 62 bits per step. d in [2^52,2^53),
+       v = floor((2^116-1)/d); every partial remainder is < 2d. */
+    movq    %rax, %r9
+    shlxq   %rcx, %r8, %r8          /* d */
+    movq    %r10, %rdx
+    movq    $-1, %rax
+    divq    %r8
+    movq    %rax, %r10              /* v */
+    .p2align 4
+.Lmod_recip_loop:
+    movq    %r9, %rdx
+    shlq    $10, %rdx
+    shlq    $62, %r9
+    mulxq   %r10, %r11, %rdx
+    imulq   %r8, %rdx
+    subq    %rdx, %r9
+    subl    $62, %edi
+    cmpl    $62, %edi
+    ja      .Lmod_recip_loop
+
+    movq    %r9, %rdx
+    shlq    $10, %rdx
+    shlxq   %rdi, %r9, %r9
+    mulxq   %r10, %r11, %rdx
+    movl    $62, %eax
+    subl    %edi, %eax
+    shrxq   %rax, %rdx, %rdx
+    imulq   %r8, %rdx
+    subq    %rdx, %r9
+    movq    %r9, %rdx
+    subq    %r8, %rdx
+    cmovbq  %r9, %rdx
+    shrxq   %rcx, %rdx, %rdx
+    jmp     .Lmod_repack
+
+    /* Montgomery exponentiation. m odd >= 3 with b bits, s = 61-b.
+       a = 2^(64+k) mod m, kept in (0,2m). A step maps k to 2k+s+bit,
+       so K = k+s maps to 2K+bit. Final K = n-10+s; start with K <= 60. */
+    .p2align 4
+.Lmod_mont:
+    tzcntq  %r8, %rdx
+    shrxq   %rdx, %r8, %r8
+    addl    %edx, %esi
+    subl    %edx, %r9d              /* n */
+    shlq    $10, %rax
+    vmovq   %rax, %xmm2             /* mx * 2^10 */
+    lzcntq  %r8, %rax
+    leal    -3(%rax), %ecx          /* s */
+    leal    -13(%r9,%rax), %r9d     /* K */
+    lzcntl  %r9d, %eax
+    movl    $26, %edi
+    subl    %eax, %edi
+    shrxl   %edi, %r9d, %eax
+    cmpl    $61, %eax
+    sbbl    $-1, %edi               /* j squarings */
+    shrxl   %edi, %r9d, %eax
+    movl    $1, %r11d
+    subl    %ecx, %eax              /* k0; CF set if negative */
+    shlxq   %rax, %r11, %r11        /* 2^(k0 mod 64); flags preserved */
+    movl    $0, %eax
+    movl    $0, %edx
+    cmovbq  %r11, %rax
+    cmovaeq %r11, %rdx
+    divq    %r8                     /* rdx = 2^(64+k0) mod m */
+
+    /* inv = m^-1 mod 2^64: 5, 10, 20, 40, 80 correct bits */
+    leaq    (%r8,%r8,2), %r10
+    xorq    $2, %r10
+    movq    %r8, %r11
+    imulq   %r10, %r11
+    movl    $1, %eax
+    subq    %r11, %rax
+    leaq    1(%rax), %r11
+    imulq   %r11, %r10
+    imulq   %rax, %rax
+    leaq    1(%rax), %r11
+    imulq   %r11, %r10
+    imulq   %rax, %rax
+    leaq    1(%rax), %r11
+    imulq   %r11, %r10
+    imulq   %rax, %rax
+    leaq    1(%rax), %r11
+    imulq   %r11, %r10
+
+    .p2align 4
+.Lmod_mont_loop:
+    decl    %edi
+    shrxl   %edi, %r9d, %eax
+    andl    $1, %eax
+    addl    %ecx, %eax
+    shlxq   %rax, %rdx, %rax
+    mulxq   %rax, %rax, %r11
+    imulq   %r10, %rax
+    addq    %r8, %r11
+    mulq    %r8
+    subq    %rdx, %r11
+    movq    %r11, %rdx
+    testl   %edi, %edi
+    jnz     .Lmod_mont_loop
+
+    vmovq   %xmm2, %rax
+    mulxq   %rax, %rax, %r11
+    imulq   %r10, %rax
+    mulq    %r8
+    subq    %rdx, %r11
+    leaq    (%r11,%r8), %rdx
+    cmovaeq %r11, %rdx
+    jmp     .Lmod_repack
+
+    /* ---------------- mixed kinds and errors ---------------- */
+    .p2align 4
+.Ladd_mixed:
+    PROMOTE
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+    .p2align 4
+.Lsub_mixed:
+    PROMOTE
+    vsubsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+    .p2align 4
+.Lmul_mixed:
+    PROMOTE
+    vmulsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+    .p2align 4
+.Ldiv_mixed:
+    PROMOTE
+    vdivsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+    .p2align 4
+.Lfloordiv_mixed:
+    PROMOTE
+    vdivsd      %xmm1, %xmm0, %xmm0
+    vroundsd    $9, %xmm0, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+    .p2align 4
+.Lmod_mixed:
+    PROMOTE
+    vmovq   %xmm0, %rsi
+    vmovq   %xmm1, %rcx
+    jmp     .Lmod_fp
+
+.Lfloordiv_int_special:
+    testq   %rcx, %rcx
+    jz      .Lzero_divisor
+    movq    %rsi, %rax
+    negq    %rax
+    ret
+
+.Lmod_int_special:
+    testq   %rcx, %rcx
+    jz      .Lzero_divisor
+    xorl    %eax, %eax
+    ret
+
+.Lzero_divisor:
+    xorl    %eax, %eax
+    movl    $1, %edx
+    shlq    $32, %rdx
+    ret
+
+.Ltype_error:
+    xorl    %eax, %eax
+    movl    $2, %edx
+    shlq    $32, %rdx
+    ret
+
+.Lbad_argument:
+    xorl    %eax, %eax
+    movl    $3, %edx
+    shlq    $32, %rdx
+    ret
+
+    .size arithmetic, .-arithmetic
+    .section .note.GNU-stack,"",@progbits
