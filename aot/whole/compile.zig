@@ -4,6 +4,7 @@ const Diagnostics = @import("../../src/diag.zig").Diagnostics;
 const Heap = @import("../../src/gc.zig").Heap;
 const parser = @import("../../src/parser.zig");
 const compiler = @import("../../src/compiler.zig");
+const Options = @import("passes.zig").Options;
 const Output = @import("output.zig").Output;
 
 pub const Failure = struct {
@@ -18,7 +19,7 @@ pub const Failure = struct {
     }
 };
 
-pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, failure: *Failure) ![]u8 {
+pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, options: *Options, failure: *Failure) ![]u8 {
     if (std.mem.findScalar(u8, source, 0) != null) return error.InvalidSource;
     var diags = Diagnostics.init(gpa);
     defer diags.deinit();
@@ -37,12 +38,13 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, f
     defer out.deinit();
     const lowering = @import("lower.zig");
     var at = lowering.Location{ .proto = chunk.proto };
-    lowering.lower(&out, chunk.proto, &at) catch |err| {
+    const evaluated = if (options.enabled(.constants)) lowering.lower(&out, chunk.proto, &at) else error.UnsupportedOperation;
+    evaluated catch |err| {
         failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
         if (err != error.UnsupportedOperation) return err;
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        var builder = @import("lift.zig").Builder{ .graph = .{ .arena = arena.allocator() }, .at = &at };
+        var builder = @import("lift.zig").Builder{ .graph = .{ .arena = arena.allocator(), .options = options }, .at = &at };
         builder.build(chunk.proto) catch |why| {
             failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
             return why;
@@ -54,17 +56,18 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, f
         failure.operation = "native emission";
         return @import("emit.zig").emit(gpa, &builder.graph, path);
     };
+    options.note(.constants);
     return out.emit();
 }
 
-pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8, options: *Options) !void {
     if (comptime !@import("../../src/nativegen_mcode.zig").is_x64_linux) return error.UnsupportedTarget;
     var buf: [32769]u8 = undefined;
     const data = try std.Io.Dir.cwd().readFile(io, path, &buf);
     if (data.len == buf.len) return error.SourceTooLarge;
     buf[data.len] = 0;
     var failure = Failure{};
-    const code = compile(gpa, buf[0..data.len :0], path, &failure) catch |err| {
+    const code = compile(gpa, buf[0..data.len :0], path, options, &failure) catch |err| {
         var msg: [4608]u8 = undefined;
         try std.Io.File.stderr().writeStreamingAll(io, try std.mem.print(&msg, "{s}:{d}: {s} ({s})\n", .{ path, failure.line, @errorName(err), failure.operation }));
         return err;

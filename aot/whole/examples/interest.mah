@@ -1,0 +1,8 @@
+local days = tonumber(arg[1]) or 1000000
+local balance = 550.0
+local day = 0
+while day < days do
+    balance = balance * 1.000001 + 0.03
+    day = day + 1
+end
+print(balance)

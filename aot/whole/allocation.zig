@@ -16,6 +16,7 @@ pub const Homes = struct {
         const h = Homes{ .physical = try g.arena.alloc(?Reg, g.count), .weights = try g.arena.alloc(u32, g.count) };
         @memset(h.physical, null);
         @memset(h.weights, 0);
+        if (!g.options.enabled(.allocation)) return h;
         var w: u32 = 1;
         for (g.blocks.items) |b| {
             for (g.ops.items[b.first..b.end]) |op| switch (op) {
@@ -51,6 +52,7 @@ pub const Homes = struct {
                 best = i;
             };
             const k = best orelse break;
+            g.options.note(.allocation);
             h.physical[k] = r;
             h.weights[k] = 0;
         }

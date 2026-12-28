@@ -54,6 +54,7 @@ pub const Term = union(enum) {
 pub const Block = struct { live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
 pub const Graph = struct {
     arena: std.mem.Allocator,
+    options: *@import("passes.zig").Options,
     blocks: std.ArrayList(Block) = .empty,
     ops: std.ArrayList(Inst) = .empty,
     count: Id = 0,

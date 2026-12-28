@@ -1,5 +1,9 @@
 # Whole-script measurements
 
+**Provisional only.** These programs were visible to the compiler author.
+Neither these examples nor the five fixtures establish a general speed claim.
+Independent real-script and unseen compile/run measurements are still required.
+
 **Historical measurements below.** The nested 0.040 ms came from a narrow
 modular recurrence replacement and pi 9.93 ms from the alternating quotient
 replacement. Both were removed. They do not describe the general compiler.

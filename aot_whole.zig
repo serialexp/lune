@@ -5,7 +5,22 @@ pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     defer args.deinit();
     _ = args.next();
-    const script = args.next() orelse return error.ExpectedScript;
+    const passes = @import("aot/whole/passes.zig");
+    var options = passes.Options{};
+    var report = false;
+    const script = while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--report-passes")) {
+            report = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--disable=")) {
+            if (options.disabled != null) return error.ExtraArgument;
+            options.disabled = std.meta.stringToEnum(passes.Pass, arg[10..]) orelse return error.UnknownPass;
+            continue;
+        }
+        break arg;
+    } else return error.ExpectedScript;
     if (args.next() != null) return error.ExtraArgument;
-    return @import("aot/whole/compile.zig").file(init.io, init.gpa, script);
+    try @import("aot/whole/compile.zig").file(init.io, init.gpa, script, &options);
+    if (report) try options.report(init.io);
 }

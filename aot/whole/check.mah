@@ -1,0 +1,222 @@
+-- One command for a directory, including every refused input. Only programs
+-- accepted by the compiler are executed; use with trusted source trees.
+local F = require("aot.blind.files")
+local directory = assert(arg[1], "directory required")
+local reps = tonumber(arg[2]) or 3
+assert(math.type(reps) == "integer" and reps >= 1 and reps <= 31 and reps % 2 == 1)
+local compiler = ".zig-cache/aot-compile"
+local cli = "./zig-out/bin/mahina"
+local paths = {}
+for path in F.cmd({
+    "fd",
+    "-0",
+    "-t",
+    "f",
+    "-e",
+    "lua",
+    "-e",
+    "mah",
+    "--",
+    ".",
+    directory,
+}):gmatch("[^%z]+") do
+    paths[#paths + 1] = path
+end
+table.sort(paths)
+assert(#paths > 0, "no programs")
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/ablate.XXXXXXXX" })
+local src = root .. "/input.lua"
+local exe = root .. "/input"
+local totals = {}
+local failed, matched, refused = 0, 0, 0
+
+local function run(cmd)
+    local timed = {
+        "/usr/bin/perf",
+        "stat",
+        "-x,",
+        "-e",
+        "task-clock",
+        "--",
+        table.unpack(cmd),
+    }
+    local r, stage
+    if cmd[1] == compiler then
+        timed.timeout = 60
+        timed.check = false
+        timed.env = { PATH = "" }
+        r = proc.run(timed)
+        stage = r
+    else
+        -- Keep memory bounded even for programs producing millions of lines.
+        -- The digest runs outside the timed child and includes every byte.
+        r = proc.pipe({
+            timed,
+            { "/usr/bin/sha256sum" },
+            timeout = 60,
+            check = false,
+            env = { PATH = "" },
+        })
+        stage = r.stages[1]
+        assert(r.stages[2].ok, "output digest failed")
+    end
+    local err = string.decode(stage.stderr)
+    local time = tonumber(err:match(",task%-clock[^,]*,(%d+),"))
+    assert(
+        time and not stage.signal and not r.timed_out and not r.truncated,
+        "process failure: " .. cmd[1] .. " " .. err:sub(1, 120)
+    )
+    local diagnostic = err:gsub("[%d.]+,msec,task%-clock[^\n]*\n?", "")
+    return time / 1000000, stage.code, string.decode(r.stdout), diagnostic
+end
+
+local function middle(samples)
+    table.sort(samples)
+    return samples[(#samples + 1) // 2]
+end
+
+local function measure(cmd, expect)
+    local samples = {}
+    for i = 1, reps do
+        local t, code, out, err = run(cmd)
+        local key = code .. ":" .. #out .. ":" .. out .. err
+        assert(
+            not expect or key == expect,
+            "output/status mismatch: " .. cmd[1] .. " " .. err:sub(1, 100)
+        )
+        expect = key
+        samples[i] = t
+    end
+    return middle(samples), expect
+end
+
+local function compile(disable)
+    local cmd = { compiler, "--report-passes" }
+    if disable then
+        cmd[#cmd + 1] = "--disable=" .. disable
+    end
+    cmd[#cmd + 1] = src
+    local samples, passes = {}, nil
+    for i = 1, reps do
+        local t, code, out, err = run(cmd)
+        if code ~= 0 then
+            assert(
+                code == 1 and err:find(src .. ":", 1, true),
+                "compiler error: " .. err:sub(1, 160)
+            )
+            return nil, err:match("^[^\n]+")
+        end
+        assert(not passes or passes == out, "unstable pass report")
+        passes = out
+        samples[i] = t
+        if i < reps then
+            assert(os.remove(exe))
+        end
+    end
+    return middle(samples), passes
+end
+
+local function check(path)
+    F.write(src, F.read(path))
+    local cold, passes = compile()
+    if not cold then
+        refused = refused + 1
+        print(path, "refused", passes:sub(#src + 1))
+        return
+    end
+    local tier, expect = measure({ cli, src })
+    local jit = measure({ cli, "--trace", "--jit-native", src }, expect)
+    local native = measure({ exe }, expect)
+    local hash = F.cmd({ "sha256sum", exe }):sub(1, 64)
+    assert(os.remove(exe))
+    local changes = {}
+    for pass, changed in passes:gmatch("pass ([%w_]+) ([01])") do
+        local row = totals[pass]
+            or {
+                changed = 0,
+                measured = 0,
+                compile = 0,
+                run = 0,
+                wins = 0,
+            }
+        totals[pass] = row
+        if changed == "1" then
+            local off, info = compile(pass)
+            if not off then
+                row.changed = row.changed + 1
+                changes[#changes + 1] = pass .. "=required"
+            else
+                assert(info:find("pass " .. pass .. " 0", 1, true))
+                local other = F.cmd({ "sha256sum", exe }):sub(1, 64)
+                if other ~= hash then
+                    local runtime = measure({ exe }, expect)
+                    row.changed = row.changed + 1
+                    row.measured = row.measured + 1
+                    row.compile = row.compile + (off - cold)
+                    row.run = row.run + (runtime - native)
+                    if runtime > native then
+                        row.wins = row.wins + 1
+                    end
+                    changes[#changes + 1] = string.format(
+                        "%s=%+.4f/%+.4f",
+                        pass,
+                        off - cold,
+                        runtime - native
+                    )
+                end
+                assert(os.remove(exe))
+            end
+        end
+    end
+    matched = matched + 1
+    print(
+        string.format(
+            "%s matched compile=%.4f native=%.4f tier0=%.4f jit=%.4f %s",
+            path,
+            cold,
+            native,
+            tier,
+            jit,
+            table.concat(changes, " ")
+        )
+    )
+end
+
+print(
+    "ms, median of "
+        .. reps
+        .. "; per pass: disabled minus enabled compile/run; positive means enabled is faster"
+)
+for _, path in ipairs(paths) do
+    local ok, why = pcall(check, path)
+    if not ok then
+        failed = failed + 1
+        print(path, "FAILED", tostring(why))
+        os.remove(exe)
+    end
+    os.remove(src)
+end
+os.remove(root)
+local names = {}
+for pass in pairs(totals) do
+    names[#names + 1] = pass
+end
+table.sort(names)
+for _, pass in ipairs(names) do
+    local r = totals[pass]
+    print(
+        string.format(
+            "pass %s changed=%d measured=%d faster=%d sum_compile=%+.4f sum_run=%+.4f",
+            pass,
+            r.changed,
+            r.measured,
+            r.wins,
+            r.compile,
+            r.run
+        )
+    )
+end
+print(
+    string.format("programs=%d matched=%d refused=%d failed=%d", #paths, matched, refused, failed)
+)
+assert(failed == 0, "differential check failed")

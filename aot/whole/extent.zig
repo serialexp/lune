@@ -113,6 +113,18 @@ pub fn plan(g: *ir.Graph) !void {
             prep.end = g.ops.items.len;
         }
     }
+    for (g.ops.items) |*op| if (op.* == .array) {
+        const arr = &op.array;
+        if (!arr.dynamic and arr.size == 0) {
+            arr.flags = false;
+            arr.bytes = false;
+            continue;
+        }
+        if (!g.options.enabled(.flags)) arr.flags = false;
+        if (!g.options.enabled(.narrow)) arr.bytes = false;
+        if (arr.flags) g.options.note(.flags);
+        if (arr.bytes) g.options.note(.narrow);
+    };
     const proved = try @import("ranges.zig").stores(g, shapes);
     @memset(facts, .unknown);
     @memset(loops, null);

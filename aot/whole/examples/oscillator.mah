@@ -1,0 +1,9 @@
+local steps = tonumber(arg[1]) or 800000
+local x, v = 1.0, 0.0
+local tick = 0
+while tick < steps do
+    v = v * 0.999999 - x * 0.001
+    x = x + v * 0.001
+    tick = tick + 1
+end
+print(x, v)

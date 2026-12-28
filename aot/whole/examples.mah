@@ -1,1 +1,4 @@
-return { "seating", "frames", "dirty", "inventory", "survey", "sensors" }
+return {
+    "seating", "frames", "dirty", "inventory", "survey", "sensors", "interest", "oscillator",
+    "random",
+}

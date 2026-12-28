@@ -402,7 +402,10 @@ const Code = struct {
                 const r = c.base;
                 const done = self.labels[c.done];
                 const zero = try self.fault("'for' step is zero at {s}:{d}", .{ self.path, self.line });
-                if (c.integral) return @import("counted.zig").emit(v, t, self.labels, next, zero);
+                if (c.integral and self.graph.options.enabled(.induction)) {
+                    self.graph.options.note(.induction);
+                    return @import("counted.zig").emit(v, t, self.labels, next, zero);
+                }
                 const descend = try a.label();
                 const within = try a.label();
                 const integer = try a.label();
@@ -468,9 +471,21 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         c.line = block.line;
         a.bind(c.labels[i]);
         for (g.ops.items[block.first..block.end]) |ins| try c.op(ins);
-        try @import("fill.zig").emit(g, c.v, i, c.labels);
-        try @import("reduce.zig").emit(g, c.v, i, c.labels);
-        try @import("scalar_loop.zig").emit(g, c.v, i, c.labels);
+        if (g.options.enabled(.fill)) {
+            const before = a.code.items.len;
+            try @import("fill.zig").emit(g, c.v, i, c.labels);
+            if (a.code.items.len != before) g.options.note(.fill);
+        }
+        if (g.options.enabled(.reduce)) {
+            const before = a.code.items.len;
+            try @import("reduce.zig").emit(g, c.v, i, c.labels);
+            if (a.code.items.len != before) g.options.note(.reduce);
+        }
+        if (g.options.enabled(.scalar)) {
+            const before = a.code.items.len;
+            try @import("scalar_loop.zig").emit(g, c.v, i, c.labels);
+            if (a.code.items.len != before) g.options.note(.scalar);
+        }
         try c.term(block.term, i + 1);
     }
     for (c.faults.items) |fault| {

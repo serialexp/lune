@@ -1,0 +1,8 @@
+local count = tonumber(arg[1]) or 2500000
+local seed = 413
+local i = 0
+while i < count do
+    seed = seed * 6364136223846793005 + 1
+    i = i + 1
+end
+print(seed)

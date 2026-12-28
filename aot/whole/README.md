@@ -33,3 +33,25 @@ stdout, stderr (normalizing the renamed path only) and exit status against
 tier zero. `just aot-whole-bench fresh.json 3` runs nine rotated ReleaseFast
 process samples after a warmup. CLI compile time includes publication;
 execution includes process startup and output. Neither is a kernel time.
+
+## Development pass check
+
+`just aot-check-directory <trusted-directory> [odd-reps] [cpu]` recursively
+checks `.lua` and `.mah` files with default arguments. It copies each input
+to a private scratch name, compiles there, and only runs programs accepted
+by the compiler. Use **trusted scripts**; this is not a sandbox. Requires
+Linux `perf stat` task-clock access, `fd` and `sha256sum`. The same source
+path goes to tier zero and the JIT. All three must agree on exit status,
+stdout digest and stderr. Program output is streamed through a digest so
+large output does not change the check or require an unbounded capture.
+
+Use `.zig-cache/aot-compile --report-passes [--disable=NAME] script.lua`.
+The normal one-argument command is silent. For each changed pass the check
+recompiles with that pass disabled and checks the result against tier zero.
+A different binary is counted once, a refusal marked `required`, and a
+byte-identical result is not counted. Deltas are disabled minus enabled,
+compile/run in milliseconds. Disabling a prerequisite can also remove
+dependent passes; these are marginal measurements, not additive speedups.
+Reported totals include negative and noisy deltas. The examples are controls,
+not independent speed evidence. Use real and unseen programs before claiming
+a general gain.

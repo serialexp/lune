@@ -162,6 +162,20 @@ print(integrate(tonumber(arg[1]) or 19))]]
             program(name .. n, source, { n })
         end
     end
+    local audit = root .. "/switch.lua"
+    F.write(audit, F.read("aot/whole/examples/inventory.mah"))
+    local report = invoke({ compiler, "--report-passes", audit })
+    assert(report:find("pass narrow 1", 1, true) and report:find("pass reduce 1", 1, true), report)
+    local enabled = invoke({ root .. "/switch", "137" })
+    os.remove(root .. "/switch")
+    for pass in report:gmatch("pass ([%w_]+) [01]") do
+        local off = invoke({ compiler, "--report-passes", "--disable=" .. pass, audit })
+        assert(off:find("pass " .. pass .. " 0", 1, true), off)
+        assert(invoke({ root .. "/switch", "137" }) == enabled)
+        os.remove(root .. "/switch")
+    end
+    assert(invoke({ compiler, "--disable=missing", audit }, true):find("UnknownPass", 1, true))
+    os.remove(audit)
     program("empty", "", {})
     program("call", [[local function sum(t) local s=0 for i=1,#t do s=s+t[i] end return s end
 local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
