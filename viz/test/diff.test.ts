@@ -71,6 +71,7 @@ const integerCorpus: { name: string; src: string }[] = [
   { name: "table of ints", src: "local t = {a = 1, b = 2, c = 3}\nprint(t.a + t.b + t.c)\n" },
   { name: "nested arithmetic", src: "local x = 7\nlocal y = (x * 3 + 1) % 5\nprint(y)\n" },
   { name: "string interning", src: 'local a = "mahina"\nlocal b = "mahina"\nprint(a)\nprint(b)\n' },
+  { name: "display numbers", src: 'shown = {}\ntostring({})\nprint(shown, string.format("%p", "text"))\n' },
   // Doc 73: a suspended coroutine (its own stack in the keyframe) and a dead one.
   {
     name: "coroutines",

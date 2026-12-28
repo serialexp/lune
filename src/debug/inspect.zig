@@ -276,7 +276,7 @@ pub const Inspector = struct {
                 .normal => .normal,
                 .suspended => .suspended,
             };
-            try list.append(arena, .{ .id = threadId(t), .name = try std.fmt.allocPrint(arena, "coroutine 0x{x}", .{h.id}), .status = status });
+            try list.append(arena, .{ .id = threadId(t), .name = try render(vm, arena, Value.heap(h)), .status = status });
         }
         std.mem.sort(ThreadInfo, list.items[1..], {}, struct {
             fn lt(_: void, a: ThreadInfo, b: ThreadInfo) bool {
@@ -417,10 +417,10 @@ pub const Inspector = struct {
                 while (i < hi) : (i += 1) {
                     const slot = f.varargs_base + i;
                     const v: Value = .{ .tag = @enumFromInt(sv.tags[slot]), .payload = .{ .bits = sv.payloads[slot] } };
-                    try out.append(arena, try self.variable(arena, try std.fmt.allocPrint(arena, "[{d}]", .{i + 1}), v));
+                    try out.append(arena, try self.variable(vm, arena, try std.fmt.allocPrint(arena, "[{d}]", .{i + 1}), v));
                 }
             },
-            .object => |v| try self.objectChildren(arena, v, filter, start, count, &out),
+            .object => |v| try self.objectChildren(vm, arena, v, filter, start, count, &out),
             .group => |g| {
                 var skipped: u32 = 0;
                 var n: u32 = 0;
@@ -435,7 +435,7 @@ pub const Inspector = struct {
                     }
                     if (count != 0 and n == count) break;
                     n += 1;
-                    try out.append(arena, try self.entry(arena, node));
+                    try out.append(arena, try self.entry(vm, arena, node));
                 }
             },
         }
@@ -475,11 +475,11 @@ pub const Inspector = struct {
                     if (live.available() and sc.pc < sc.proto.code.len and !live.liveIn(sc.pc, r)) {
                         try out.append(arena, .{ .name = lv.name, .value = "<unavailable>" });
                     } else {
-                        try out.append(arena, try self.variable(arena, lv.name, sc.reg(r)));
+                        try out.append(arena, try self.variable(vm, arena, lv.name, sc.reg(r)));
                     }
                 },
                 .literal => |span| switch (try eval.foldedValue(arena, vm, sc, lv.name, span)) {
-                    .ok => |v| try out.append(arena, try self.variableOfVal(arena, lv.name, v)),
+                    .ok => |v| try out.append(arena, try self.variableOfVal(vm, arena, lv.name, v)),
                     .refused, .failed => |why| try out.append(arena, .{
                         .name = lv.name,
                         .value = try std.fmt.allocPrint(arena, "<unavailable: {s}>", .{why}),
@@ -503,24 +503,24 @@ pub const Inspector = struct {
     fn upvaluesOf(self: *Inspector, vm: *Vm, arena: Allocator, fr: FrameRef) Error![]Variable {
         const sc = self.scopeAt(vm, fr);
         const cl = sc.closure orelse return &.{};
-        return self.closureUpvalues(arena, cl);
+        return self.closureUpvalues(vm, arena, cl);
     }
 
-    fn closureUpvalues(self: *Inspector, arena: Allocator, cl: *const function.Closure) Error![]Variable {
+    fn closureUpvalues(self: *Inspector, vm: *const Vm, arena: Allocator, cl: *const function.Closure) Error![]Variable {
         var out: std.ArrayList(Variable) = .empty;
         for (cl.upvalues, 0..) |cell, i| {
             const v: Value = .{ .tag = @enumFromInt(cell.tag.*), .payload = .{ .bits = cell.payload.* } };
-            try out.append(arena, try self.variable(arena, cl.proto.upvalName(i) orelse "?", v));
+            try out.append(arena, try self.variable(vm, arena, cl.proto.upvalName(i) orelse "?", v));
         }
         return out.items;
     }
 
-    fn objectChildren(self: *Inspector, arena: Allocator, v: Value, filter: Filter, start: u32, count: u32, out: *std.ArrayList(Variable)) Error!void {
+    fn objectChildren(self: *Inspector, vm: *const Vm, arena: Allocator, v: Value, filter: Filter, start: u32, count: u32, out: *std.ArrayList(Variable)) Error!void {
         if (v.isRowView() or !v.isHeap()) return;
         switch (v.heapType()) {
-            .table => try self.tableChildren(arena, Table.fromHeader(v.asHeap()), filter, start, count, out),
+            .table => try self.tableChildren(vm, arena, Table.fromHeader(v.asHeap()), filter, start, count, out),
             .function => {
-                const all = try self.closureUpvalues(arena, function.Closure.fromHeader(v.asHeap()));
+                const all = try self.closureUpvalues(vm, arena, function.Closure.fromHeader(v.asHeap()));
                 try out.appendSlice(arena, pageOf(Variable, all, start, count));
             },
             else => {},
@@ -557,7 +557,7 @@ pub const Inspector = struct {
     /// A table's children (§7.2). Positions: the array part, then the named
     /// ones (`[metatable]`, key 0, the hash part or its groups); `filter`
     /// picks one run, and `start`/`count` page within what it picks.
-    fn tableChildren(self: *Inspector, arena: Allocator, t: *Table, filter: Filter, start: u32, count: u32, out: *std.ArrayList(Variable)) Error!void {
+    fn tableChildren(self: *Inspector, vm: *const Vm, arena: Allocator, t: *Table, filter: Filter, start: u32, count: u32, out: *std.ArrayList(Variable)) Error!void {
         const idx_n: u32 = indexedCount(t);
         const named_n: u32 = namedCount(t);
         const first_named: u32 = if (filter == .all) idx_n else 0;
@@ -573,7 +573,7 @@ pub const Inspector = struct {
             var j = lo;
             while (j < @min(hi, idx_n)) : (j += 1) {
                 const key: i64 = @as(i64, j) + 1;
-                try out.append(arena, try self.variable(arena, try std.fmt.allocPrint(arena, "[{d}]", .{key}), t.getInt(key)));
+                try out.append(arena, try self.variable(vm, arena, try std.fmt.allocPrint(arena, "[{d}]", .{key}), t.getInt(key)));
             }
         }
         if (filter == .indexed or hi <= first_named) return;
@@ -597,9 +597,9 @@ pub const Inspector = struct {
                 // `[metatable]` first, then key 0.
                 const meta_slot = t.metatable != null and n == 0;
                 if (meta_slot) {
-                    try out.append(arena, try self.variable(arena, "[metatable]", Value.heap(&t.metatable.?.header)));
+                    try out.append(arena, try self.variable(vm, arena, "[metatable]", Value.heap(&t.metatable.?.header)));
                 } else {
-                    try out.append(arena, try self.variable(arena, "[0]", t.array.get(0)));
+                    try out.append(arena, try self.variable(vm, arena, "[0]", t.array.get(0)));
                 }
                 continue;
             }
@@ -613,34 +613,34 @@ pub const Inspector = struct {
                     .ref = try self.add(.{ .group = .{ .table = t, .lo = g_lo, .hi = g_hi } }),
                 });
             } else {
-                try out.append(arena, try self.entry(arena, live.items[g]));
+                try out.append(arena, try self.entry(vm, arena, live.items[g]));
             }
         }
     }
 
     /// One hash node as a variable named by its key.
-    fn entry(self: *Inspector, arena: Allocator, node: *const hash_part.Node) Error!Variable {
+    fn entry(self: *Inspector, vm: *const Vm, arena: Allocator, node: *const hash_part.Node) Error!Variable {
         const k = node.key();
         const name = if (!k.isRowView() and k.isHeap() and k.heapType() == .string)
             try textOf(arena, string.String.fromHeader(k.asHeap()).bytes(), false)
         else
-            try std.fmt.allocPrint(arena, "[{s}]", .{try render(arena, k)});
-        return self.variable(arena, name, node.value);
+            try std.fmt.allocPrint(arena, "[{s}]", .{try render(vm, arena, k)});
+        return self.variable(vm, arena, name, node.value);
     }
 
     // ---- rendering -------------------------------------------------------
 
-    fn variableOfVal(self: *Inspector, arena: Allocator, name: []const u8, v: eval.Val) Error!Variable {
+    fn variableOfVal(self: *Inspector, vm: *const Vm, arena: Allocator, name: []const u8, v: eval.Val) Error!Variable {
         return switch (v) {
-            .value => |x| self.variable(arena, name, x),
+            .value => |x| self.variable(vm, arena, name, x),
             .text => |bytes| .{ .name = name, .value = try textOf(arena, bytes, true), .type_name = "string" },
         };
     }
 
     /// `v` as a variable: its text and type, and a reference when it has
     /// children to list.
-    pub fn variable(self: *Inspector, arena: Allocator, name: []const u8, v: Value) Error!Variable {
-        var out: Variable = .{ .name = name, .value = try render(arena, v), .type_name = if (v.isRowView()) "table" else v.typeName() };
+    pub fn variable(self: *Inspector, vm: *const Vm, arena: Allocator, name: []const u8, v: Value) Error!Variable {
+        var out: Variable = .{ .name = name, .value = try render(vm, arena, v), .type_name = if (v.isRowView()) "table" else v.typeName() };
         if (v.isRowView() or !v.isHeap()) return out;
         switch (v.heapType()) {
             .table => {
@@ -662,14 +662,13 @@ pub const Inspector = struct {
     }
 };
 
-/// A value as text, capped, and never through `__tostring` or `__name`
-/// (D6): a string is quoted, anything else is `io.writeValue`'s form.
-pub fn render(arena: Allocator, v: Value) Allocator.Error![]const u8 {
+/// A value as text, capped, and never through `__tostring` or `__name` (D6).
+pub fn render(vm: *const Vm, arena: Allocator, v: Value) Allocator.Error![]const u8 {
     if (!v.isRowView() and v.isHeap() and v.heapType() == .string)
         return textOf(arena, string.String.fromHeader(v.asHeap()).bytes(), true);
     var buf: [128]u8 = undefined;
     var w = io.Writer.fixed(&buf);
-    io.writeValue(&w, v) catch {};
+    io.inspectValue(&w, vm.heap, v) catch unreachable;
     return arena.dupe(u8, w.buffered());
 }
 

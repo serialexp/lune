@@ -456,7 +456,7 @@ test "doc 76 D11 / uncaught_fault: error object __tostring opens <close> and rai
     defer arena.deinit();
     const fault = try vm.describeFault(err, arena.allocator());
     try testing.expect(vm.uncaught_fault == null);
-    try testing.expectEqualStrings("(error object is a table value)", fault.message);
+    try testing.expectEqualStrings("table: 0x1", fault.message);
     try testing.expectEqual(@as(usize, 3), fault.frames.len);
     try testing.expectEqualStrings("inner", fault.frames[0].name);
     try testing.expectEqualStrings("outer", fault.frames[1].name);

@@ -2485,8 +2485,12 @@ pub const RecordingSession = struct {
     fn recTostr(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto) !void {
         const slot: u16 = instr.a;
         const v = regs.get(slot);
-        if (v.isHeap() and v.heapType() == .string) return;
-        if (v.isHeap() and v.heapType() == .table) return self.recTostrHandler(instr, regs, proto, v);
+        if (v.isHeap()) return switch (v.heapType()) {
+            .string => {},
+            .table => self.recTostrHandler(instr, regs, proto, v),
+            else => self.abort(.host_barrier),
+        };
+        if (v.isRowView()) return self.abort(.host_barrier);
         try self.recTostrScalar(slot, v);
     }
 
@@ -2531,7 +2535,7 @@ pub const RecordingSession = struct {
         const raw = try self.refOf(slot);
         const ref = (try self.pinPrim(raw, v, .a)) orelse raw;
         if (self.konstValueOf(ref)) |kv| {
-            if (kv.isHeap()) return self.abort(.bad_type);
+            if (kv.isHeap() or kv.isRowView()) return self.abort(.bad_type);
             var buf: [128]u8 = undefined;
             var w = io.Writer.fixed(&buf);
             io.writeValue(&w, kv) catch unreachable; // scalars render in <32 bytes
@@ -7745,7 +7749,7 @@ pub const RecordingSession = struct {
         const arg_raw = try self.refOf(arg_slot);
         const arg_ref = (try self.pinPrim(arg_raw, argv, .a1)) orelse arg_raw;
         if (self.konstValueOf(arg_ref)) |kv| {
-            if (!kv.isHeap()) {
+            if (!kv.isHeap() and !kv.isRowView()) {
                 try self.guardBuiltinCallee(instr.a, .tostring);
                 var buf: [128]u8 = undefined;
                 var w = io.Writer.fixed(&buf);

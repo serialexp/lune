@@ -321,6 +321,29 @@ test "F2c: resume from a mid-execution keyframe reproduces output and final stat
     }
 }
 
+test "display numbers survive a keyframe with the last numbered object swept" {
+    const gpa = testing.allocator;
+    const source =
+        \\local saved = {}
+        \\print(saved)
+        \\tostring({})
+        \\for i = 1, 5000 do local junk = {} end
+        \\local function finish() print(saved, {}) end
+        \\finish()
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    try testing.expectEqualStrings("table: 0x1\ntable: 0x1\ttable: 0x3\n", ref.full_out);
+    const mid = try expectResume(gpa, source, .{ .min_depth = 2, .after_safepoints = 1 }, ref);
+    defer gpa.free(mid);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const decoded = try @import("keyframeser.zig").schema.SnapshotFile.decode(arena.allocator(), mid);
+    try testing.expectEqual(@as(u64, 3), decoded.keyframe.next_display_number);
+    try testing.expectEqual(@as(usize, 1), decoded.keyframe.display_numbers.len);
+    try testing.expectEqual(@as(u64, 1), decoded.keyframe.display_numbers[0].number);
+}
+
 test "F2c: linking-shaped nested numeric-for resumes from a tier-0 keyframe" {
     // Feasibility finding for doc 15: `referenceRun` and `expectResume` create a
     // fresh `Vm.init` and never set `vm.trace.config.enabled`, whose default is
@@ -675,6 +698,8 @@ fn expectTwoFrameWindowError(second_base: u32, stack: []const schema.StackValue)
             .io_output_id = 0,
             .next_file_id = 3,
             .next_obj_id = 10,
+            .next_display_number = 1,
+            .display_numbers = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
@@ -769,6 +794,8 @@ test "doc 86: a frame's visit_pc outside its proto is rejected (InvalidFrameVisi
             .io_output_id = 0,
             .next_file_id = 3,
             .next_obj_id = 10,
+            .next_display_number = 1,
+            .display_numbers = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
@@ -814,6 +841,8 @@ test "F2c: a frame window that doesn't tile from 0 is rejected (FrameWindowMisma
             .io_output_id = 0,
             .next_file_id = 3,
             .next_obj_id = 10,
+            .next_display_number = 1,
+            .display_numbers = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },

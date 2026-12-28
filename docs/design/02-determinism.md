@@ -2,7 +2,7 @@
 
 Status: partial — host-effect boundary + record/replay (clock F2d, random F2e, the `io`/`os` host inputs doc 65) + keyframe capture/restore/resume landed; record-once/replay-to-k driver now in the browser (Phase 7 v8); cross-platform-FP guarantee + guard-snapshots outstanding
 Owner: Bart
-Last updated: 2026-10-29
+Last updated: 2026-12-28
 
 Prerequisite for **Phase 3** (the host-effect boundary must exist in the calling
 convention) and **Phase 5** (replay) in `00-architecture.md`. Deterministic
@@ -13,6 +13,16 @@ that for a time-travel debugger it *is* the architecture.
 ## Implementation status
 
 ### Done
+
+- [x] **Lazy display numbers.** Default text conversion of a non-string
+      reference uses one VM-wide sequence starting at 1. `print`, `tostring`,
+      string templates, `string.format` (`%s`, `%p`) and uncaught error text
+      share it. A row view uses the parent's number plus its row index. `%p`
+      of a string is `(null)`. Protected calls preserve raised objects as
+      values until the program converts them. The weak side table allocates
+      on the first conversion and the collector visits only its entries.
+      Keyframe v29 preserves the table and counter. Debugger rendering reads
+      the table and marks unnumbered objects with diagnostic handles.
 
 - [x] **Host-effect boundary — structural seam** (Phase 3). Every external
       interaction is a host function (`Native`, `src/function.zig`): a
@@ -137,12 +147,12 @@ that for a time-travel debugger it *is* the architecture.
       changes.)
 - [x] **Heap-object identity is deterministic.** Every heap object carries a
       stable, monotonic `GcHeader.id` stamped at allocation by the heap's single
-      link-in chokepoint (`src/gc.zig` `link`), and observable rendering
-      (`io.writeValue` for `print` of a table/function) shows that id, **never**
-      `@intFromPtr`. So no ASLR address leaks into a program's output. This id is
-      also the identity a keyframe's heap graph keys on
-      (`01-trace-lifecycle.md`, `04-snapshot-replay-schema.md`). **Identity by id
-      is now total**, not just for rendering/hashing: `value.zig` `eql` compares
+      link-in chokepoint (`src/gc.zig` `link`). Keyframes use it as the object's
+      graph reference (`01-trace-lifecycle.md`, `04-snapshot-replay-schema.md`).
+      Text originally used this id to avoid leaking addresses. The display
+      sequence now gives text the same address independence and lets programs
+      allocate arbitrary junk before the first conversion without affecting it.
+      `value.zig` `eql` compares
       two heap refs by `GcHeader.id` rather than address (F2c). Within one heap
       this is equivalent — interning makes equal content the same object, and ids
       are unique and never reused — but it is **load-bearing across heaps for
@@ -152,6 +162,13 @@ that for a time-travel debugger it *is* the architecture.
       Address equality would make a resumed `get_global`/table lookup miss its own
       restored key; id equality resolves it, and it aligns `eql` with the
       already-id-based `table.ValueContext.hash`.
+      Display-number assignment commits at the default conversion, even if
+      its result is discarded or a later operation raises. Trace execution
+      falls back before conversions that could assign a number. Replay
+      re-executes conversions in program order, including at an uncaught error
+      boundary, so it needs no host effect-log entries for display numbers.
+      `pairs`/`next` and exact allocation-count keyframes still constrain
+      allocation equivalence independently of text.
 - [~] **Table iteration order.** Address-independent and deterministic
       (constrains the table/shape model). **The address dependency is now fixed:**
       `table.ValueContext.hash` hashes a heap key by its stable `GcHeader.id`, not
@@ -339,7 +356,7 @@ that for a time-travel debugger it *is* the architecture.
       output, the **serialized trace cache** (`traceser.encodeFile`), **and the
       serialized keyframe snapshot** (`keyframeser.encodeSnapshot` — the full
       reachable heap graph + roots), plus an address-leak canary (`print` of a heap
-      object renders a small stable id, never an ASLR address). The snapshot
+      object renders the first display number). The snapshot
       assertion is the strongest of the three: it serializes the entire heap graph,
       so any address leaking into object identity, edge order, or table iteration
       order diverges the bytes — it is what caught the address-dependent table-key
@@ -420,6 +437,7 @@ accounting that makes "deterministic" true rather than aspirational.
 | Environment / args | log | `os.getenv` logs each read, `EffectKind.getenv`=2 (the bare `getenv`/`argc`/`argv`, kinds 3–4, are gone: doc 65 Q3). `arg` is VM state before the run, so the keyframe carries it. `os.environ()` (doc 75) logs the whole environment as one byte record, `EffectKind.environ`=19, sorted by name; the table is rebuilt from the record in every mode. `os.setenv`/`os.chdir` (doc 75 §6) log their outcome as `fs_mutate`=12 and replay skips the change; `os.getcwd()` logs the directory, `EffectKind.getcwd`=21 |
 | `io` error mode | pin per recording | `io_error_mode`=16, recorded once; a replay under the other mode refuses (doc 65 §4.4) |
 | Program output (stdout, stderr, `print`) | not an input | written to the VM's output seam (`Vm.out`/`Vm.err`) in every mode, never logged (doc 65 §4.3, §6) |
+| Object display numbers | deterministic VM state | assigned on default conversion, kept in keyframes and recomputed during execution |
 | `os.exit` | not an input | logs nothing; a replay reaches the same call and ends there (doc 65 §7) |
 | Unicode case table | pin version per recording | **landed (S-C)**: `string.upper`/`lower` use a compiled-in simple-case table; its version is recorded once as `EffectKind.unicode_version`=6 and re-asserted on replay (fatal mismatch) |
 | Hash seed | fix per recording | header |

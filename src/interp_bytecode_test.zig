@@ -105,8 +105,8 @@ test "describeFault: an uncaught error object renders through __tostring" {
     const diag = @import("diag.zig");
     const cases = [_]struct { src: [:0]const u8, want: []const u8 }{
         .{ .src = "error(setmetatable({}, {__tostring = function() return 'custom!' end}))", .want = "custom!" },
-        .{ .src = "error(setmetatable({}, {__tostring = function() error('inner') end}))", .want = "(error object is a table value)" },
-        .{ .src = "error({})", .want = "(error object is a table value)" },
+        .{ .src = "error(setmetatable({}, {__tostring = function() error('inner') end}))", .want = "table: 0x1" },
+        .{ .src = "error({})", .want = "table: 0x1" },
     };
     for (cases) |c| {
         var diags = diag.Diagnostics.init(testing.allocator);

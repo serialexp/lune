@@ -41,7 +41,7 @@ const Vm = interp.Vm;
 
 const util = @import("interp_testutil.zig");
 const expectProgram = util.expectProgram;
-const expectProgramByGc = util.expectProgramByGc;
+const expectProgramTuned = util.expectProgramTuned;
 
 // ---------------------------------------------------------------------------
 // GC-specific behaviour (Phase 4). The stress mode above already proves
@@ -113,14 +113,14 @@ test "gc: per-iteration garbage is reclaimed (heap stays bounded)" {
 test "gc: a string only a trace's constant pool names is swept as in tier-0 (doc 61 Phase Q)" {
     // `tostring(7)` inside a hot loop folds to an interned "7" in the trace's
     // constant pool. Once `f` returns nothing else names it, so tier-0 sweeps it
-    // and the later `tostring(7)` re-interns, taking an object id. A pool that
-    // roots its constants keeps "7" alive in the JIT legs only, so they skip
-    // that allocation and print the table one id lower.
+    // and the later `tostring(7)` re-interns, taking an internal id. A pool
+    // that roots its constants keeps "7" alive in the JIT legs only, so they
+    // skip that allocation and leave the internal counter one id lower.
     //
     // Doc 61 §6: `s` is dead after `#s`, so a collection frees "7" even
     // inside the loop. The stress legs collect at every safepoint and so
     // re-intern it on every iteration, 1999 ids more.
-    try expectProgramByGc(
+    try expectProgramTuned(
         \\local function f()
         \\  local n = 0
         \\  for i = 1, 2000 do local s = tostring(7) n = n + #s end
@@ -130,14 +130,12 @@ test "gc: a string only a trace's constant pool names is swept as in tier-0 (doc
         \\for k = 1, 5000 do local junk = {} end
         \\local again = tostring(7)
         \\print({})
-    , "2000\ntable: 0x14a3\n", "2000\ntable: 0x1c72\n", .{});
+    , "2000\ntable: 0x1\n", .{ .next_heap_id = .{ 0x14a4, 0x1c73 } });
 }
 
 // Doc 61 §8 determinism. Each program leaves a heap value in a register
-// that is dead from some exit on, collects, then re-interns that value and
-// prints a fresh table's id: a tier whose slab still holds the stale value
-// keeps it alive across the collection, skips the re-intern allocation and
-// prints a lower id. Every trace mode must print its GC discipline's id.
+// that is dead from some exit on, collects, then re-interns that value. A
+// stale slot keeps the value alive and leaves the internal counter lower.
 
 /// The inner loop's `s` holds a string at its last iteration. It is dead
 /// after the loop, so the linked loop-done flush may leave the slab copy
@@ -194,15 +192,15 @@ const cli_hotloop = (trace.TraceConfig{}).hotloop;
 // Pins the entry-replay linked flush; a committed loop-done takes its exit
 // side instead (doc 89 §6.15 item 8).
 test "doc 61 §8: a linked numeric-for whose body leaves a dead string agrees in every tier" {
-    try expectProgramByGc(linkedForSource(""), "2040\ntable: 0x14c0\n", "2040\ntable: 0x1952\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .inspect = &LoopDone.linked });
+    try expectProgramTuned(linkedForSource(""), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .inspect = &LoopDone.linked, .next_heap_id = .{ 0x14c1, 0x1953 } });
 }
 
 test "doc 61 §8: the same linked numeric-for over a non-maskable proto declines the flush and agrees" {
-    try expectProgramByGc(linkedForSource("unmask(f)\n"), "2040\ntable: 0x14c2\n", "2040\ntable: 0x1954\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .setup = &util.installUnmask, .inspect = &LoopDone.declined });
+    try expectProgramTuned(linkedForSource("unmask(f)\n"), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .setup = &util.installUnmask, .inspect = &LoopDone.declined, .next_heap_id = .{ 0x14c3, 0x1955 } });
 }
 
 test "doc 89: a committed loop-done over a non-maskable proto links, and every tier agrees" {
-    try expectProgramByGc(linkedForSource("unmask(f)\n"), "2040\ntable: 0x14c2\n", "2040\ntable: 0x1954\n", .{ .hotloop = cli_hotloop, .setup = &util.installUnmask, .inspect = &LoopDone.linkedCommitted });
+    try expectProgramTuned(linkedForSource("unmask(f)\n"), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .setup = &util.installUnmask, .inspect = &LoopDone.linkedCommitted, .next_heap_id = .{ 0x14c3, 0x1955 } });
 }
 
 /// The native leg reached the chain's call A: a linked burst ran the inner
@@ -241,7 +239,7 @@ test "doc 61 §5 site 5: a chain burst over an inner loop whose flush declines r
 // re-intern of "x" — tier-0 printed 0x178f and the traced tiers 0x1790.
 // Under the masked walk every tier roots the same registers.
 test "doc 61 §8: a φ the dead-φ filter drops leaves the same heap in every tier" {
-    try expectProgramByGc(
+    try expectProgramTuned(
         \\local function fill()
         \\  local t = {}
         \\  for j = 1, 400 do
@@ -261,7 +259,7 @@ test "doc 61 §8: a φ the dead-φ filter drops leaves the same heap in every ti
         \\for k = 1, 5000 do local junk = {} end
         \\local x = string.char(1400)
         \\print({})
-    , "table: 0x17c5\n", "table: 0x17c5\n", .{});
+    , "table: 0x1\n", .{ .next_heap_id = .{ 0x17c6, 0x17c6 } });
 }
 
 /// Doc 61 §9b witness: an ordinary (non-precise) allocating trace ran, and
@@ -289,7 +287,7 @@ fn ranAllocatingTrace(vm: *Vm, mode: util.TraceMode) anyerror!void {
 // traced tiers an earlier string. Neither is rooted, so the re-intern of
 // "1400" allocates in every tier.
 test "doc 61 §9b: an allocating trace's dropped φ leaves the same heap in every tier" {
-    try expectProgramByGc(
+    try expectProgramTuned(
         \\local s = nil
         \\for j = 1, 400 do
         \\  for i = 1, 100 do s = tostring(1000 + j) end
@@ -297,7 +295,7 @@ test "doc 61 §9b: an allocating trace's dropped φ leaves the same heap in ever
         \\for k = 1, 5000 do local junk = {} end
         \\local x = tostring(1400)
         \\print({})
-    , "table: 0x1631\n", "table: 0xb0e1\n", .{ .inspect = &ranAllocatingTrace });
+    , "table: 0x1\n", .{ .inspect = &ranAllocatingTrace, .next_heap_id = .{ 0x1632, 0xb0e2 } });
 }
 
 // Site 3's exit-snapshot programs live with the register probe

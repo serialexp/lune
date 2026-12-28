@@ -385,7 +385,17 @@
         { "name": "aio_next_id",   "type": "uint64" },
         { "name": "vm_state",      "type": "VmState" },
         { "name": "host_roots",    "type": "HostRoots" },
-        { "name": "host_entry",    "type": "array", "kind": "length_prefixed", "length_type": "uint8", "items": { "type": "HostEntry" } }
+        { "name": "host_entry",    "type": "array", "kind": "length_prefixed", "length_type": "uint8", "items": { "type": "HostEntry" } },
+        { "name": "next_display_number", "type": "uint64" },
+        { "name": "display_numbers", "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "DisplayNumber" } }
+      ]
+    },
+
+    "DisplayNumber": {
+      "description": "A non-string heap object's program-visible display number. Keyframes carry only assigned entries, ordered by number. The next display number is stored separately and starts at 1.",
+      "sequence": [
+        { "name": "object_id", "type": "uint32" },
+        { "name": "number", "type": "uint64" }
       ]
     },
 

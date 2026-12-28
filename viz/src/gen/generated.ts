@@ -5581,6 +5581,21 @@ export interface KeyframeInput {
    * Length prefix type: uint8
    */
   host_entry: HostEntryInput[];
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  next_display_number: bigint;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  display_numbers: DisplayNumberInput[];
 }
 
 /**
@@ -5725,6 +5740,21 @@ export interface KeyframeOutput {
    * Length prefix type: uint8
    */
   host_entry: HostEntryOutput[];
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  next_display_number: bigint;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  display_numbers: DisplayNumberOutput[];
 }
 
 export type Keyframe = KeyframeOutput;
@@ -5825,6 +5855,16 @@ export class KeyframeEncoder extends BitStreamEncoder {
         this.writeUint8(byte);
       }
     }
+    this.writeUint64(value.next_display_number, "little_endian");
+    this.writeUint32(value.display_numbers.length, "little_endian");
+    for (let value_display_numbers__iter_index = 0; value_display_numbers__iter_index < value.display_numbers.length; value_display_numbers__iter_index++) {
+      const value_display_numbers__iter = value.display_numbers[value_display_numbers__iter_index];
+      const encoder_value_display_numbers__iter = new DisplayNumberEncoder();
+      const encoded_value_display_numbers__iter = encoder_value_display_numbers__iter.encode(value_display_numbers__iter);
+      for (const byte of encoded_value_display_numbers__iter) {
+        this.writeUint8(byte);
+      }
+    }
     return this.finish();
   }
 
@@ -5882,7 +5922,13 @@ export class KeyframeEncoder extends BitStreamEncoder {
       const host_entry_itemEncoder = new HostEntryEncoder();
       size += host_entry_itemEncoder.calculateSize(item);
     }
-    size += 1; // length prefix (uint8)
+    size += 9; // length prefix (uint8) + next_display_number
+    // display_numbers: array (kind: length_prefixed)
+    for (const item of value.display_numbers) {
+      const display_numbers_itemEncoder = new DisplayNumberEncoder();
+      size += display_numbers_itemEncoder.calculateSize(item);
+    }
+    size += 4; // length prefix (uint32)
     return size;
   }
 }
@@ -6262,6 +6308,90 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
       host_entry__iter.begin = this.readUint64("little_endian");
       value.host_entry.push(host_entry__iter);
     }
+    value.next_display_number = this.readUint64("little_endian");
+    value.display_numbers = [];
+    const display_numbers_length = this.readUint32("little_endian");
+    for (let i = 0; i < display_numbers_length; i++) {
+      let display_numbers__iter: any;
+      display_numbers__iter = {};
+      display_numbers__iter.object_id = this.readUint32("little_endian");
+      display_numbers__iter.number = this.readUint64("little_endian");
+      value.display_numbers.push(display_numbers__iter);
+    }
+    return value;
+  }
+}
+
+/**
+ * A non-string heap object's program-visible display number. Keyframes carry only assigned entries, ordered by number. The next display number is stored separately and starts at 1.
+ */
+export interface DisplayNumberInput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  object_id: number;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  number: bigint;
+}
+
+/**
+ * A non-string heap object's program-visible display number. Keyframes carry only assigned entries, ordered by number. The next display number is stored separately and starts at 1.
+ */
+export interface DisplayNumberOutput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  object_id: number;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  number: bigint;
+}
+
+export type DisplayNumber = DisplayNumberOutput;
+
+export class DisplayNumberEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: DisplayNumberInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint32(value.object_id, "little_endian");
+    this.writeUint64(value.number, "little_endian");
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a DisplayNumber value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: DisplayNumber): number {
+    return 12; // object_id + number
+  }
+}
+
+export class DisplayNumberDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): DisplayNumberOutput {
+    const value: any = {};
+
+    value.object_id = this.readUint32("little_endian");
+    value.number = this.readUint64("little_endian");
     return value;
   }
 }
@@ -7368,6 +7498,16 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
       keyframe_host_entry__iter.want = this.readUint64("little_endian");
       keyframe_host_entry__iter.begin = this.readUint64("little_endian");
       value.keyframe.host_entry.push(keyframe_host_entry__iter);
+    }
+    value.keyframe.next_display_number = this.readUint64("little_endian");
+    value.keyframe.display_numbers = [];
+    const keyframe_display_numbers_length = this.readUint32("little_endian");
+    for (let i = 0; i < keyframe_display_numbers_length; i++) {
+      let keyframe_display_numbers__iter: any;
+      keyframe_display_numbers__iter = {};
+      keyframe_display_numbers__iter.object_id = this.readUint32("little_endian");
+      keyframe_display_numbers__iter.number = this.readUint64("little_endian");
+      value.keyframe.display_numbers.push(keyframe_display_numbers__iter);
     }
     return value;
   }

@@ -68,6 +68,8 @@ test "hand-built snapshot edge corpus round-trips byte-exact" {
             .io_output_id = 0,
             .next_file_id = 3,
             .next_obj_id = 8,
+            .next_display_number = 1,
+            .display_numbers = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 0, .obj_type = 0, .body = .{ .HeapString = .{ .bytes = "a\x00b\xff\xfe" } } },

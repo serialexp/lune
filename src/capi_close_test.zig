@@ -271,10 +271,10 @@ test "doc 76 §6.2: the handlers get an error object itself, and the host the te
             // own variables are closed, and is not run again.
             try e.expectFailed(
                 e.eval("raise(object(function(o) local t <close> = closer('t') log[#log + 1] = 'ran' error('no text', 0) end))"),
-                "(error object is a table value)",
+                "table: 0x1",
                 "true7|ran|t=no text",
             );
-            try e.expectFailed(e.eval("raise({ n = 8 })"), "(error object is a table value)", "true8");
+            try e.expectFailed(e.eval("raise({ n = 8 })"), "table: 0x2", "true8");
             // Raised with no frame of the program's on the stack.
             try ok(e.eval("raw = error obj = object(function(o) return 'bare ' .. o.n end)"));
             try e.expectFailed(e.call(try e.global("raw"), &.{try e.global("obj")}), "bare 7", "");
@@ -543,7 +543,7 @@ test "doc 76 D11 / uncaught_fault: host entry clears uncaught_fault across __clo
                     \\})
                     \\error(obj)
                 ),
-                "(error object is a table value)",
+                "table: 0x1",
                 "t=tostr_fail",
             );
             try testing.expect(e.box.vm.uncaught_fault == null);

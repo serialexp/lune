@@ -134,10 +134,8 @@ pub const Heap = struct {
     object_count: usize = 0,
     /// Monotonic allocation counter — the next `GcHeader.id` to hand out. Never
     /// reset (not even by a collection), so every object allocated in a run has a
-    /// unique, stable id, and the id *sequence* is reproducible because allocation
-    /// order follows the deterministic execution. This is the identity used for
-    /// observable rendering (`io.writeValue`) and, later, keyframe heap graphs —
-    /// addresses are deliberately never observed (docs/design/02-determinism.md).
+    /// unique, stable internal id for heap graphs, lookup, and key ordering.
+    /// Program text uses the independent display counter below.
     next_obj_id: u32 = 0,
     /// Doc 86 §9.6: a scratch VM's id index, which the sweep keeps exact
     /// (`idindex.zig`). Null in every other VM.
@@ -291,6 +289,10 @@ pub const Heap = struct {
     /// same 32-byte layout). Plain memory: no roots, no serialization, valid
     /// only between a `tnext` and its immediately following `kvload`s.
     next_pair: [2]Value = .{ Value.nil(), Value.nil() },
+    /// Non-owning display numbers for objects converted to text by the program.
+    /// Dense keys let a collection visit just the numbered objects before sweep.
+    display_numbers: std.AutoArrayHashMapUnmanaged(*const GcHeader, u64) = .empty,
+    next_display_number: u64 = 1,
 
     pub fn init(gpa: std.mem.Allocator) Heap {
         return .{ .gpa = gpa };
@@ -299,6 +301,7 @@ pub const Heap = struct {
     /// Free every object, the worklist, and the interning table. After this the
     /// heap is unusable.
     pub fn deinit(self: *Heap) void {
+        self.display_numbers.deinit(self.gpa);
         var it = self.objects;
         while (it) |h| {
             const next = h.next;
@@ -324,6 +327,19 @@ pub const Heap = struct {
         // This is the single allocation chokepoint, so every heap object gets one.
         self.linkRestored(h, self.next_obj_id);
         self.next_obj_id += 1;
+    }
+
+    /// The first default text conversion commits a number for this object.
+    /// Reserve the entry before advancing the counter, so OOM consumes no number.
+    pub fn displayNumber(self: *Heap, h: *const GcHeader) std.mem.Allocator.Error!u64 {
+        std.debug.assert(h.type != .string);
+        if (self.display_numbers.get(h)) |number| return number;
+        const number = self.next_display_number;
+        const next, const overflow = @addWithOverflow(number, 1);
+        if (overflow != 0) return error.OutOfMemory;
+        try self.display_numbers.putNoClobber(self.gpa, h, number);
+        self.next_display_number = next;
+        return number;
     }
 
     /// Restore-only: thread `h` onto the sweep list with an **explicit** id taken
@@ -1460,6 +1476,13 @@ pub const Heap = struct {
     /// step): the rebuild reuses the existing bucket array, and the optional
     /// shrink below treats OOM as "keep the current table".
     pub fn sweep(self: *Heap) void {
+        // Remove weak entries before sweeping their headers. Each swapped-in
+        // entry has already been checked because the walk runs backwards.
+        var i = self.display_numbers.count();
+        while (i != 0) {
+            i -= 1;
+            if (willFree(self.display_numbers.keys()[i])) self.display_numbers.swapRemoveAt(i);
+        }
         // One test per collection: only a scratch VM's sweep updates an id
         // index.
         if (self.id_index) |ix| self.sweepWith(true, ix) else self.sweepWith(false, undefined);
@@ -1660,6 +1683,28 @@ fn collectWithRoots(heap: *Heap, roots: []const *GcHeader) !void {
     for (roots) |r| heap.markHeader(r);
     heap.traceAll();
     heap.sweep();
+}
+
+test "display numbers neither root objects nor advance on allocation failure" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var heap = Heap.init(failing.allocator());
+    defer heap.deinit();
+    const kept = try heap.newTable();
+    const dead = try heap.newTable();
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, heap.displayNumber(&kept.header));
+    try testing.expectEqual(@as(u64, 1), heap.next_display_number);
+    try testing.expectEqual(@as(usize, 0), heap.display_numbers.count());
+
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(@as(u64, 1), try heap.displayNumber(&kept.header));
+    try testing.expectEqual(@as(u64, 2), try heap.displayNumber(&dead.header));
+    try collectWithRoots(&heap, &.{&kept.header});
+    try testing.expectEqual(@as(usize, 1), heap.object_count);
+    try testing.expectEqual(@as(usize, 1), heap.display_numbers.count());
+    try testing.expectEqual(@as(u64, 1), try heap.displayNumber(&kept.header));
+    const fresh = try heap.newTable();
+    try testing.expectEqual(@as(u64, 3), try heap.displayNumber(&fresh.header));
 }
 
 test "sweep frees an unreachable object and de-interns it" {

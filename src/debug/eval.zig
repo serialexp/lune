@@ -568,7 +568,7 @@ const Evaluator = struct {
                         return self.refuse("a hole's value has a __tostring metamethod", .{});
                     var buf: [128]u8 = undefined;
                     var w = io.Writer.fixed(&buf);
-                    io.writeValue(&w, x) catch unreachable; // a scalar or "kind: 0x<id>" always fits
+                    io.inspectValue(&w, self.vm.heap, x) catch unreachable;
                     try out.appendSlice(self.arena, w.buffered());
                 },
             }

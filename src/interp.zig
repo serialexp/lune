@@ -3217,15 +3217,6 @@ pub const Vm = struct {
         return std.fmt.bufPrint(buf, "(error object is a {s} value)", .{ev.typeName()}) catch unreachable;
     }
 
-    /// `renderErrorValue` for an error nothing caught: like Lua's standalone
-    /// interpreter, an error object with a `__tostring` metamethod reports
-    /// that text. A handler that fails, or returns a non-string, falls back
-    /// to the plain rendering.
-    fn renderUncaughtError(self: *Vm, ev: Value, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        const text = self.uncaughtToString(ev) catch null;
-        return if (text) |t| arena.dupe(u8, strBytes(t).?) else renderErrorValue(ev, arena);
-    }
-
     /// The `__tostring` text of `ev`, the pending error nothing caught, or
     /// null when it is a string or a number, or has no `__tostring`. The
     /// handler is guest code and runs protected, above the faulting frames,
@@ -3469,7 +3460,7 @@ pub const Vm = struct {
             const captured = self.uncaught_fault;
             const cs = if (captured == null) self.callSiteAt(1) else null;
             const message = if (self.pending_error) |ev|
-                try self.renderUncaughtError(ev, arena)
+                try renderErrorValue(ev, arena)
             else
                 try arena.dupe(u8, "error");
             return .{
@@ -5491,7 +5482,7 @@ pub const Vm = struct {
     fn closeUncaught(self: *Vm, err: Error) Error {
         if (self.current != null) return err;
         self.clearUncaughtFault();
-        return self.closeEscaped(0, err, true);
+        return self.finishUncaughtError(self.closeEscaped(0, err, true));
     }
 
     /// Doc 76 §6.2, doc 59 §3.6: what every host entry does first with an
@@ -5507,16 +5498,26 @@ pub const Vm = struct {
     pub fn escapeHostEntry(self: *Vm, entry_depth: u32, err: Error) Error {
         const final = self.closeEscaped(entry_depth, err, true);
         self.reg_top_pending = false;
+        return self.finishUncaughtError(final);
+    }
+
+    /// Commit uncaught error text before handing control to the reporter. Replay
+    /// runs the same conversion even when it has no reporter. Protected calls
+    /// retain the original value as long as the error stays inside the program.
+    fn finishUncaughtError(self: *Vm, final: Error) Error {
         if (final != Error.LuaError) return final;
         const ev = self.pending_error orelse return final;
         const text = self.uncaughtToString(ev) catch |e| blk: {
             if (!catchable(e)) return e;
-            // Rendered here, so that the host's report does not run the
-            // failed handler again.
-            var buf: [64]u8 = undefined;
-            break :blk self.heap.internValue(errorObjectText(ev, &buf)) catch return Error.OutOfMemory;
+            break :blk null;
         };
-        if (text) |t| self.pending_error = t;
+        if (text) |t| {
+            self.pending_error = t;
+        } else if (ev.isRowView() or (ev.isHeap() and ev.heapType() != .string)) {
+            var buf: [128]u8 = undefined;
+            const bytes = io.programValueText(&buf, self.heap, ev) catch return Error.OutOfMemory;
+            self.pending_error = self.heap.internValue(bytes) catch return Error.OutOfMemory;
+        }
         return final;
     }
 
@@ -15774,9 +15775,7 @@ pub const Vm = struct {
             return try self.tostringAnswer(r);
         }
         var buf: [128]u8 = undefined;
-        var w = io.Writer.fixed(&buf);
-        io.writeValue(&w, v) catch unreachable; // a scalar or "kind: 0x<id>" always fits
-        return try self.heap.internValue(w.buffered());
+        return try self.heap.internValue(try io.programValueText(&buf, self.heap, v));
     }
 
     /// The concatenation of the `c` strings in `regs[b ..]` (`interp`): the
@@ -17305,7 +17304,7 @@ fn printLoop(vm: *Vm, args: anytype, i: *usize, answer: ?Value) anyerror!?Value 
         // (no interning on the common path).
         const h = vm.tostringHandler(arg);
         if (h.isNil()) {
-            try io.writeValue(w, arg);
+            try io.writeProgramValue(w, vm.heap, arg);
         } else if (isLuaFunction(h)) {
             return h;
         } else {

@@ -8588,6 +8588,7 @@ const PackMarks = struct {
         n = 0;
         const native = try vm.heap.newNative(&call, "mark");
         try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("mark"), Value.heap(&native.header));
+        try util.installObjectId(vm);
     }
 
     /// The pins' own exits fired: between each pair of marks the program
@@ -8617,7 +8618,6 @@ test "doc 89 §6.17 P0: table.pack pins its arguments before the tnew, so a fail
     // key string `"n"` between calls, and each re-interning takes an id, on
     // every mode alike.
     try util.expectProgramByGc(
-        \\local function id(t) return tonumber(string.sub(tostring(t), 8)) end
         \\local function f1() end
         \\local function f2() end
         \\local mt = {}
@@ -8642,7 +8642,7 @@ test "doc 89 §6.17 P0: table.pack pins its arguments before the tnew, so a fail
         \\for k = 1, 5 do packt(3, meta) end
         \\mark()
         \\local m1 = {}
-        \\print(id(m1) - id(m0))
+        \\print(object_id(m1) - object_id(m0))
     , "632\n", "1261\n", .{ .setup = PackMarks.install, .inspect = PackMarks.inspect });
 }
 
@@ -11698,7 +11698,7 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
         \\print(f(300))
         \\print({})
         \\
-    , "89801.5\t300\ntable: 0x248\n", .{ .inspect = &P1Precise.executed });
+    , "89801.5\t300\ntable: 0x1\n", .{ .inspect = &P1Precise.executed, .next_heap_id = .{ 0x249, 0x249 } });
 }
 
 test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {
@@ -12339,17 +12339,19 @@ test "tostring() of a table with a Lua __tostring keeps tier 0's object ids" {
     // Tier 0 runs the handler from the `.tostring` native activation, whose
     // fresh closure takes an object id. A trace that inlined the handler
     // minted no closure, so every later id shifted on both traced tiers
-    // (review round 28). The call is a host barrier now. The ids are read
-    // as a difference, which does not depend on where the VM's ids start.
+    // (review round 28). The call is a host barrier now. Read that allocation
+    // stream through the test witness and verify that the overridden table
+    // takes no display number.
     try util.expectProgramTuned(
-        \\local function id(v) return tonumber(string.match(tostring(v), "0x(%x+)"), 16) end
         \\local obj = setmetatable({}, {__tostring = function(t) return "x" end})
-        \\local before = id({})
+        \\local before = {}
+        \\tostring(before)
         \\local s = 0
         \\for i = 1, 2000 do s = s + #tostring(obj) end
-        \\print(s, id({}) - before)
+        \\local after = {}
+        \\print(s, object_id(after) - object_id(before), tostring(after))
         \\
-    , "2000\t2003\n", .{});
+    , "2000\t2002\ttable: 0x2\n", .{ .setup = util.installObjectId });
 }
 
 test "an inlined template __tostring handler raises tier 0's stack overflow at the depth tier 0 does" {

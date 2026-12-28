@@ -58,39 +58,40 @@ const enum ObjType {
   Upvalue = 4,
 }
 
-/** A coroutine as `tostring` renders it (src/io.zig): `thread: 0x…`. */
+/** The coroutine's internal handle in replay and trace navigation. */
 export function threadLabel(id: number): string {
-  return `thread: 0x${id.toString(16)}`;
+  return `thread#${id}`;
 }
 
 /** A short tag for a heap object reference, given the resolved object (or null
  *  if the id wasn't in the snapshot — should not happen for a reachable graph). */
-function heapRefDisplay(id: number, obj: HeapObjectOutput | undefined): string {
+function heapRefDisplay(id: number, obj: HeapObjectOutput | undefined, number: bigint | undefined): string {
   if (!obj) return `#${id}`;
+  const label = (kind: string) => number === undefined ? `${kind}#${id}` : `${kind}: 0x${number.toString(16)}`;
   switch (obj.body.type) {
     case "HeapString":
       return `"${bytesToDisplay(obj.body.value.bytes)}"`;
     case "HeapTable":
-      return `table#${id}`;
+      return label("table");
     case "HeapClosure":
-      return `function#${id}`;
+      return label("function");
     case "HeapNative":
     case "HeapHostNative":
-      return `native#${id}`;
+      return label("native");
     case "HeapUpvalue":
-      return `upvalue#${id}`;
+      return label("upvalue");
     case "HeapFile":
-      // As `tostring` renders a handle (src/io.zig).
-      return obj.body.value.closed !== 0 ? "file (closed)" : `file (0x${id.toString(16)})`;
+      if (number === undefined) return obj.body.value.closed !== 0 ? `file (closed, object #${id})` : `file#${id}`;
+      return obj.body.value.closed !== 0 ? "file (closed)" : `file (0x${number.toString(16)})`;
     case "HeapThread":
-      return threadLabel(id);
+      return label("thread");
     default:
       return `#${id}`;
   }
 }
 
 /** Format a snapshot Value for display, resolving heap refs against `objects`. */
-function valueDisplay(v: SnapValueOutput, objects: Map<number, HeapObjectOutput>): string {
+function valueDisplay(v: SnapValueOutput, objects: Map<number, HeapObjectOutput>, numbers: Map<number, bigint>): string {
   switch (v.tag) {
     case Tag.Nil:
       return "nil";
@@ -101,7 +102,10 @@ function valueDisplay(v: SnapValueOutput, objects: Map<number, HeapObjectOutput>
     case Tag.Float:
       return v.body.type === "ConstFloat" ? floatToDisplay(v.body.value.v) : "?";
     case Tag.HeapRef:
-      if (v.body.type === "HeapRef") return heapRefDisplay(v.body.value.id, objects.get(v.body.value.id));
+      if (v.body.type === "HeapRef") {
+        const id = v.body.value.id;
+        return heapRefDisplay(id, objects.get(id), numbers.get(id));
+      }
       return "?";
     default:
       return "?";
@@ -110,12 +114,12 @@ function valueDisplay(v: SnapValueOutput, objects: Map<number, HeapObjectOutput>
 
 /** The bare display of a table key: a string key shows unquoted (it's a name);
  *  any other key falls back to its value form. */
-function keyDisplay(k: SnapValueOutput, objects: Map<number, HeapObjectOutput>): string {
+function keyDisplay(k: SnapValueOutput, objects: Map<number, HeapObjectOutput>, numbers: Map<number, bigint>): string {
   if (k.tag === Tag.HeapRef && k.body.type === "HeapRef") {
     const obj = objects.get(k.body.value.id);
     if (obj && obj.body.type === "HeapString") return bytesToDisplay(obj.body.value.bytes);
   }
-  return valueDisplay(k, objects);
+  return valueDisplay(k, objects, numbers);
 }
 
 /**
@@ -136,13 +140,15 @@ export function decodeSnapshot(blob: Uint8Array, names: readonly StepLocal[] = [
 
   const objects = new Map<number, HeapObjectOutput>();
   for (const o of kf.objects) objects.set(o.id, o);
+  const numbers = new Map<number, bigint>();
+  for (const { object_id, number } of kf.display_numbers) numbers.set(object_id, number);
 
   // Globals: the string-keyed (hash-part) entries of the globals table.
   const globals: NamedValue[] = [];
   const globalsObj = objects.get(kf.globals_id);
   if (globalsObj && globalsObj.body.type === "HeapTable") {
     for (const e of globalsObj.body.value.entries) {
-      globals.push({ label: keyDisplay(e.key, objects), value: valueDisplay(e.val, objects) });
+      globals.push({ label: keyDisplay(e.key, objects, numbers), value: valueDisplay(e.val, objects, numbers) });
     }
     globals.sort((a, b) => a.label.localeCompare(b.label));
   }
@@ -161,7 +167,7 @@ export function decodeSnapshot(blob: Uint8Array, names: readonly StepLocal[] = [
       if (sv.body.type === "DeadSlot") {
         locals.push({ label, value: "—", dead: true });
       } else {
-        locals.push({ label, value: valueDisplay(sv as SnapValueOutput, objects) });
+        locals.push({ label, value: valueDisplay(sv as SnapValueOutput, objects, numbers) });
       }
     }
   }

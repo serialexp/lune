@@ -64,7 +64,7 @@ fn bType(ctx: *anyopaque, args: []const Value) anyerror!Value {
 
 /// `tostring(v)` — render `v` to a string. A `__tostring` metamethod wins first
 /// (it must return a string). Otherwise a string returns itself (no copy); any
-/// other value is rendered through `io.writeValue` (the same text `print` emits,
+/// other value is rendered through `io.programValueText` (the same text `print` emits,
 /// so the two never disagree) into a bounded stack buffer, then interned.
 fn bToString(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
@@ -83,9 +83,7 @@ fn bToString(ctx: *anyopaque, args: []const Value) anyerror!Value {
     // Non-string renderings are bounded: scalars (<~32 bytes) and the
     // "kind: 0x<id>" identity form for heap objects. 128 bytes is ample.
     var buf: [128]u8 = undefined;
-    var w = io.Writer.fixed(&buf);
-    io.writeValue(&w, v) catch unreachable; // fixed buffer is large enough
-    return vm.heap.internValue(w.buffered());
+    return vm.heap.internValue(try io.programValueText(&buf, vm.heap, v));
 }
 
 // ---------------------------------------------------------------------------

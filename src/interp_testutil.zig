@@ -114,6 +114,8 @@ pub const CapturedOpts = struct {
     /// test-only natives or globals.
     setup: ?*const fn (*Vm) anyerror!void = null,
     inspect: ?*const fn (*Vm, TraceMode) anyerror!void = null,
+    /// Exact internal allocation witness in the normal and GC stress legs.
+    next_heap_id: ?[2]u32 = null,
     /// `expectProgramFault`: the expected message carries the fault's place
     /// (`main:3: …`) even where the report keeps it apart, so the test pins
     /// the line too.
@@ -147,6 +149,7 @@ pub fn runCapturedTuned(
     try testing.expect(!diags.hasErrors());
 
     _ = try vm.run(chunk.proto);
+    if (opts.next_heap_id) |ids| try testing.expectEqual(ids[@intFromBool(stress)], vm.heap.next_obj_id);
     if (opts.inspect) |inspect| try inspect(&vm, mode);
 }
 
@@ -263,12 +266,8 @@ pub fn installUnmask(vm: *Vm) !void {
     try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("unmask"), Value.heap(&native.header));
 }
 
-/// `expectProgram` for output that depends on when collections run, such as
-/// an object id printed after a dead string was re-interned. Doc 61's masked
-/// walk frees an object as soon as only dead registers name it, so the stress
-/// legs (a collection at every safepoint) free more often and may print other
-/// ids than the normal legs (§9). Every trace mode must still print exactly
-/// its GC discipline's expected output.
+/// `expectProgram` for tests that expose internal allocation state as output.
+/// Every trace mode must still match its own GC discipline.
 pub fn expectProgramByGc(source: [:0]const u8, normal: []const u8, stress_expected: []const u8, opts: CapturedOpts) !void {
     inline for (.{ false, true }) |stress| {
         inline for (.{ .off, .record_only, .record_execute_noopt, .record_execute, .record_execute_native }) |mode| {
@@ -777,6 +776,17 @@ fn collectNative(ctx: *anyopaque, args: []const Value) anyerror!Value {
 pub fn installCollect(vm: *Vm) anyerror!void {
     const native = try vm.heap.newNative(collectNative, "collect");
     try vm.globals.set(vm.gpa, try vm.heap.internValue("collect"), Value.heap(&native.header));
+}
+
+/// Test-only witness for where two objects fell in the allocation stream.
+pub fn installObjectId(vm: *Vm) anyerror!void {
+    const func = struct {
+        fn call(_: *anyopaque, args: []const Value) anyerror!Value {
+            return Value.int(args[0].asHeap().id);
+        }
+    }.call;
+    const native = try vm.heap.newNative(&func, "object_id");
+    try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("object_id"), Value.heap(&native.header));
 }
 
 /// Doc 68 §5.1: a program that runs Lua code from `table.sort`'s

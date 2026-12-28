@@ -13,6 +13,8 @@
 //! buffered serialization for traces (binschema, Phase 5b).
 
 const std = @import("std");
+const Heap = @import("gc.zig").Heap;
+const GcHeader = @import("object.zig").GcHeader;
 const value = @import("value.zig");
 const string = @import("string.zig");
 const File = @import("file.zig").File;
@@ -273,10 +275,50 @@ pub fn formatFloat(buf: []u8, x: f64) []const u8 {
     return buf[0 .. n + exp.len];
 }
 
-/// Render a `Value` to `w` in a human-readable, debugger-friendly form. The
-/// canonical text form of a value lives here (one place), separate from the
-/// `Value` type itself so the type stays free of the churny writer dependency.
+fn displayObject(v: Value) ?*const GcHeader {
+    return switch (v.tag) {
+        .heap_ref => if (v.heapType() == .string) null else v.asHeap(),
+        .row_view => v.rowViewParent(),
+        else => null,
+    };
+}
+
+/// Render for tools without a heap, using diagnostic labels for objects.
 pub fn writeValue(w: *Writer, v: Value) Writer.Error!void {
+    return writeValueWithNumber(w, v, null);
+}
+
+/// Inspect existing display numbers without advancing the program's counter.
+pub fn inspectValue(w: *Writer, heap: *const Heap, v: Value) Writer.Error!void {
+    const number = if (displayObject(v)) |h| heap.display_numbers.get(h) else null;
+    return writeValueWithNumber(w, v, number);
+}
+
+/// Default text conversion in the program, including assignment of the number.
+pub fn writeProgramValue(w: *Writer, heap: *Heap, v: Value) (Writer.Error || std.mem.Allocator.Error)!void {
+    const number = if (displayObject(v)) |h| try heap.displayNumber(h) else null;
+    return writeValueWithNumber(w, v, number);
+}
+
+/// The bounded fallback text of a non-string program value.
+pub fn programValueText(buf: *[128]u8, heap: *Heap, v: Value) std.mem.Allocator.Error![]const u8 {
+    const number = if (displayObject(v)) |h| try heap.displayNumber(h) else null;
+    var w = Writer.fixed(buf);
+    writeValueWithNumber(&w, v, number) catch unreachable;
+    return w.buffered();
+}
+
+/// `%p` text shares the default conversion's identity, including for row views.
+pub fn programPointerText(buf: []u8, heap: *Heap, v: Value) std.mem.Allocator.Error![]const u8 {
+    const h = displayObject(v) orelse return "(null)";
+    const number = try heap.displayNumber(h);
+    return if (v.isRowView())
+        std.fmt.bufPrint(buf, "0x{x}#{d}", .{ number, v.rowViewRow() }) catch unreachable
+    else
+        std.fmt.bufPrint(buf, "0x{x}", .{number}) catch unreachable;
+}
+
+fn writeValueWithNumber(w: *Writer, v: Value, number: ?u64) Writer.Error!void {
     switch (v.tag) {
         .nil => try w.writeAll("nil"),
         .boolean => try w.writeAll(if (v.asBool()) "true" else "false"),
@@ -288,25 +330,25 @@ pub fn writeValue(w: *Writer, v: Value) Writer.Error!void {
         .heap_ref => switch (v.heapType()) {
             // Strings print as their raw bytes (Lua `print`/`tostring` style).
             .string => try w.writeAll(string.String.fromHeader(v.asHeap()).bytes()),
-            // A file handle, Lua-style ("file (0x…)" / "file (closed)"), with
-            // the same stable id as any other object.
-            .file => if (File.fromHeader(v.asHeap()).closed)
-                try w.writeAll("file (closed)")
+            // A file handle, Lua-style ("file (0x…)" / "file (closed)").
+            .file => {
+                const closed = File.fromHeader(v.asHeap()).closed;
+                if (number) |n| {
+                    if (closed) try w.writeAll("file (closed)") else try w.print("file (0x{x})", .{n});
+                } else {
+                    try w.print("file ({s}<object {d}>)", .{ if (closed) "closed, " else "", v.asHeap().id });
+                }
+            },
+            else => if (number) |n|
+                try w.print("{s}: 0x{x}", .{ @tagName(v.heapType()), n })
             else
-                try w.print("file (0x{x})", .{v.asHeap().id}),
-            // Other objects: kind + identity (e.g. "table: 0x3"). The identity is
-            // the object's stable, heap-assigned `id` — NOT its address — so the
-            // output is deterministic and reproducible run-to-run, never leaking
-            // ASLR into a program's observable behaviour (docs/design/02).
-            else => try w.print("{s}: 0x{x}", .{
-                @tagName(v.heapType()),
-                v.asHeap().id,
-            }),
+                try w.print("{s}: <object {d}>", .{ @tagName(v.heapType()), v.asHeap().id }),
         },
-        // A transient grid row handle. Diagnostic form only — Phase 3 makes
-        // `tostring(a[i])` render exactly like a table. Identity is the parent's
-        // stable id + the row, never an address (determinism).
-        .row_view => try w.print("table: 0x{x}#{d}", .{ v.rowViewParent().id, v.rowViewRow() }),
+        // Transient grid rows use their parent's number with the row index.
+        .row_view => if (number) |n|
+            try w.print("table: 0x{x}#{d}", .{ n, v.rowViewRow() })
+        else
+            try w.print("table: <object {d}>#{d}", .{ v.rowViewParent().id, v.rowViewRow() }),
     }
 }
 
@@ -368,11 +410,33 @@ test "writeValue prints a real string's bytes" {
     try std.testing.expectEqualStrings("hello", renderValue(&buf, Value.heap(&str.header)));
 }
 
-test "writeValue renders other heap kinds with kind + identity" {
+test "writeValue uses a diagnostic label without assigning a display number" {
     const object = @import("object.zig");
     var hdr = object.GcHeader.init(.table);
     var buf: [64]u8 = undefined;
     const s = renderValue(&buf, Value.heap(&hdr));
-    // e.g. "table: 0x7ffd…"
-    try std.testing.expect(std.mem.startsWith(u8, s, "table: 0x"));
+    try std.testing.expectEqualStrings("table: <object 0>", s);
+}
+
+test "display numbers share a parent across grid rows and a counter across files" {
+    const testing = std.testing;
+    var heap = Heap.init(testing.allocator);
+    defer heap.deinit();
+    const t = try heap.newTable();
+    const file = try heap.newFile(0, .stdout, .{ .kind = .write }, "");
+    const row = Value.rowView(&t.header, 3);
+    const parent = Value.heap(&t.header);
+    var buf: [128]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    try inspectValue(&w, &heap, row);
+    try testing.expectEqualStrings("table: <object 0>#3", w.buffered());
+    try testing.expectEqual(@as(u64, 1), heap.next_display_number);
+
+    try testing.expectEqualStrings("0x1#3", try programPointerText(&buf, &heap, row));
+    try testing.expectEqualStrings("table: 0x1", try programValueText(&buf, &heap, parent));
+    try testing.expectEqualStrings("file (0x2)", try programValueText(&buf, &heap, Value.heap(&file.header)));
+    w = Writer.fixed(&buf);
+    try inspectValue(&w, &heap, row);
+    try testing.expectEqualStrings("table: 0x1#3", w.buffered());
+    try testing.expectEqual(@as(u64, 3), heap.next_display_number);
 }

@@ -8,6 +8,10 @@ _default:
 build:
     zig build
 
+# Build the browser VM consumed by the visualiser and its protocol tests.
+wasm:
+    zig build wasm
+
 # Build the optimized CLI (ReleaseFast) — the binary benchmarks must use.
 release:
     zig build -Doptimize=ReleaseFast
