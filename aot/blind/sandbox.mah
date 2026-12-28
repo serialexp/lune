@@ -386,6 +386,9 @@ function M.compiled(spec, source, callback)
             assert(not spec.zig)
             append(gccFlags, { "-fno-stack-protector", "-fno-tree-loop-distribute-patterns" })
         end
+        if spec.strict_fp then
+            append(gccFlags, { "-ffp-contract=off" })
+        end
         local compile = { gcc }
         append(compile, gccFlags)
         append(compile, { "-c", "/" .. name, "-o", "/product" })
@@ -398,6 +401,7 @@ function M.compiled(spec, source, callback)
 
         local startup = spec.id == "cli-startup-v1"
         if startup
+            or spec.id == "int-arith-v1"
             or spec.id == "cli-number-v1"
             or spec.id == "cli-print-v1"
             or spec.id == "cli-print-v2" then
@@ -445,6 +449,39 @@ function M.compiled(spec, source, callback)
         end
         append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
+            if spec.id == "int-arith-v1" then
+                assert(descriptor)
+                sandbox(
+                    {
+                        gcc,
+                        "-static",
+                        "-nostdlib",
+                        "-s",
+                        "-Wl,-e,cli_start,-z,noexecstack,-z,noseparate-code",
+                        "/caller.S",
+                        "/startup.S",
+                        "/print.S",
+                        "/number.S",
+                        "/steps.S",
+                        "/entry.o",
+                        "-o",
+                        "/product",
+                    },
+                    {
+                        ["caller.S"] = spec.packet .. "/caller.S",
+                        ["startup.S"] = "aot/blind/cli-number-v1/startup.S",
+                        ["print.S"] = "aot/blind/cli-number-v1/print.S",
+                        ["validate.S"] = "aot/blind/cli-startup-v1/reference/entry.S",
+                        ["render.S"] = "aot/blind/cli-print-v1/reference/entry.S",
+                        ["number.S"] = "aot/blind/cli-number-v1/reference/entry.S",
+                        ["steps.S"] = descriptor,
+                        ["entry.o"] = obj,
+                    },
+                    true,
+                    output
+                )
+                return
+            end
             if spec.id == "cli-number-v1" then
                 assert(descriptor)
                 sandbox(

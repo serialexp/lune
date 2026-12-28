@@ -1,0 +1,95 @@
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local spec = require("aot.blind.workloads").get("int-arith-v1")
+local root = assert(arg[1])
+local meta = R.read(root .. "/callable.json")
+assert(meta.workload == spec.id and R.encode(meta.packet_sha256) == R.encode(spec.hashes))
+assert(#arg == 2 and meta.entry_sha256 == F.digest(F.read(spec.reference)))
+local scores = require("aot.blind.scores").reduce(spec, meta.scores)["1"]
+local engines = { "assembly", "tier0", "jit", "previous" }
+local rows = {}
+for _, name in ipairs(spec.modes) do
+    rows[name] = {}
+    for _, e in ipairs(engines) do
+        rows[name][e] = {
+            warm = {},
+            cold = {},
+            peak = 0,
+        }
+    end
+end
+for line in F.read(root .. "/samples.tsv"):gmatch("[^\n]+") do
+    local name, engine, phase, rep, ns, peak = line:match(
+        "^([^\t]+)\t([^\t]+)\t(%w+)\t(%d+)\t(%d+)\t(%d+)$"
+    )
+    local v = rows[name][engine]
+    if phase == "refused" then
+        assert(engine == "previous" and not v.refused and ns == "0" and peak == "0" and rep == "1")
+        v.refused = true
+    else
+        assert(tonumber(ns) > 0 and tonumber(peak) > 0)
+        if phase == "trace" then
+            assert(not v.calls and rep == "1")
+            v.calls, v.bytes = tonumber(ns), tonumber(peak)
+        else
+            local t = v[phase]
+            assert(tonumber(rep) == #t + 1)
+            t[#t + 1] = tonumber(ns)
+            v.peak = math.max(v.peak, tonumber(peak))
+        end
+    end
+end
+local report = {
+    "region\tengine\twarm_ns\tcold_ns\tpeak_bytes\timage_bytes\tsyscall_count\twarm_n\twarm_spread_ns\tcold_n\tcold_spread_ns\tcallable_ns_per_batch\tcallable_min\tcallable_max\n",
+}
+local failed = 0
+for _, name in ipairs(spec.modes) do
+    local data = rows[name]
+    for _, e in ipairs(engines) do
+        local v = data[e]
+        local w, c = v.warm, v.cold
+        if v.refused then
+            assert(#w == 0 and #c == 0 and not v.calls)
+            report[#report + 1] = name .. "\tprevious\trefused\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n"
+        else
+            assert(#w == 3 and #c == 3 and v.calls and v.bytes)
+            table.sort(w)
+            table.sort(c)
+            local tail = "-\t-\t-"
+            if e == "assembly" then
+                tail = table.concat(
+                    { scores.median_ns[name], scores.range_ns[name][1], scores.range_ns[name][2] },
+                    "\t"
+                )
+            end
+            report[#report + 1] = table.concat(
+                {
+                    name,
+                    e,
+                    w[2],
+                    c[2],
+                    v.peak,
+                    v.bytes,
+                    v.calls,
+                    3,
+                    w[3] - w[1],
+                    3,
+                    c[3] - c[1],
+                    tail,
+                },
+                "\t"
+            )
+                .. "\n"
+        end
+    end
+    for _, phase in ipairs({ "warm", "cold" }) do
+        local baseline = data.jit[phase][2]
+        if data.assembly[phase][2] > baseline then
+            print("JIT PROCESS FAILURE", name, phase)
+            failed = failed + 1
+        end
+    end
+end
+F.publish(arg[2], table.concat(report))
+print(#spec.modes, "regions", failed .. " losses")
+assert(failed == 0)

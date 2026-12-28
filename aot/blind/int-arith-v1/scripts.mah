@@ -1,0 +1,48 @@
+-- Only the trusted reference judge exports inputs. No operand values or
+-- computed answers enter the descriptor. Print every intermediate result.
+return function(text, spec)
+    local rows = {}
+    local ops = {
+        [0] = "+",
+        "-",
+        "*",
+        "neg",
+        "/",
+        "//",
+        "%",
+        "floor",
+    }
+    local slots = { [0] = "v", "a", "b", "c" }
+    for line in text:gmatch("[^\n]+") do
+        local a, b, c, steps = line:match("^(%S+) (%S+) (%S+) (%d+)$")
+        assert(steps and #steps >= 3 and #steps <= 768 and #steps % 3 == 0)
+        local body = {
+            "local a=tonumber(arg[1])",
+            "local b=tonumber(arg[2])",
+            "local c=tonumber(arg[3])",
+            "local v",
+        }
+        local data = {}
+        for op, x, y in steps:gmatch("([0-7])([0-3])([0-3])") do
+            local k, l, r = ops[tonumber(op)], slots[tonumber(x)], slots[tonumber(y)]
+            local expr = k == "neg" and "-" .. l
+                or k == "floor" and "math.floor(" .. l .. ")"
+                or l .. " " .. k .. " " .. r
+            body[#body + 1] = "v=" .. expr
+            body[#body + 1] = "print(v)"
+            data[#data + 1] = ".byte " .. op .. "," .. x .. "," .. y
+        end
+        assert(#data * 3 == #steps)
+        rows[#rows + 1] = {
+            args = { a, b, c },
+            source = table.concat(body, "\n") .. "\n",
+            descriptor = ".section .rodata\n.balign 8\n.globl steps\nsteps: .quad "
+                .. #data
+                .. "\n"
+                .. table.concat(data, "\n")
+                .. '\n.section .note.GNU-stack,"",@progbits\n',
+        }
+    end
+    assert(#rows == #spec.modes)
+    return rows
+end

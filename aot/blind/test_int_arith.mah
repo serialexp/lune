@@ -1,0 +1,153 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("int-arith-v1")
+local sandbox = require("aot.blind.sandbox")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+assert(
+    spec.local_only
+        and spec.mask_agy
+        and spec.dense_routes
+        and spec.rejection_feedback
+        and spec.freestanding_flags
+        and spec.strict_fp
+)
+assert(
+    #spec.modes == 82
+        and spec.modes[10] == "count=256"
+        and spec.modes[44] == "split-rounding"
+        and spec.modes[62] == "exponent-gap=2097"
+        and spec.modes[72] == "divisor-shift=62"
+        and spec.modes[82] == "floor-exponent-offset=2097"
+)
+assert(not sandbox.validName(spec, "entry.zig"))
+for _, provider in ipairs({ "claude", "codex", "agy", "grok" }) do
+    local ok, reason = pcall(
+        require("aot.blind.invitations").invite,
+        spec,
+        provider,
+        "/not-accessible",
+        1,
+        function()
+            error("unexpected provider")
+        end
+    )
+    assert(not ok and tostring(reason):find("local controls only", 1, true))
+end
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/arith.XXXXXXXX" })
+local source = F.read(spec.reference)
+local scripts = require("aot.blind.int-arith-v1.scripts")
+assert(not pcall(scripts, "1 2 3 019\n", {
+        modes = { "bad" },
+    }))
+
+local function verify(path)
+    sandbox.compiled(spec, path, function(exe, meta, link)
+        assert(
+            F.packet(spec)["TASK.md"]:find("GCC 13.3.0 " .. table.concat(meta.flags, " "), 1, true)
+        )
+        local row = require("aot.blind.scores").summarize(
+            spec,
+            sandbox.measure(exe, cpu, 4294967295)
+        )["1"]
+        for _, name in ipairs(spec.modes) do
+            assert(#row.raw_batch_ns[name] == 13)
+        end
+        local cases = scripts(sandbox.denseCases(exe, cpu, 1), spec)
+        local h = dofile("../aot-open-corpus/capability/host.lua")
+        for _, i in ipairs({
+            1, 10, 15, 18, 22, 23, 35, 36, 37, 38, 40, 44, 45, 46, 47, 48, 49, 50, 51, 52, 62, 72,
+            82,
+        }) do
+            local case = cases[i]
+            F.write(root .. "/steps.S", case.descriptor)
+            F.write(root .. "/program.lua", case.source)
+            link(root .. "/native", root .. "/steps.S")
+            local function run(path, vm)
+                local bind = {
+                    "--ro-bind",
+                    path,
+                    "/work/program",
+                    "--ro-bind",
+                    root .. "/program.lua",
+                    "/work/program.lua",
+                }
+                local cmd = { "/work/program" }
+                if vm then
+                    cmd[2] = "program.lua"
+                end
+                for _, v in ipairs(case.args) do
+                    cmd[#cmd + 1] = v
+                end
+                return h.run(nil, bind, cmd)
+            end
+            local vm = run("./zig-out/bin/mahina", true)
+            local native = run(root .. "/native", false)
+            local failure = i >= 46 and i <= 49
+            assert(
+                not h.fault(vm)
+                    and not h.fault(native)
+                    and vm.code == (failure and 1 or 0)
+                    and native.code == vm.code
+                    and h.same(vm.stderr, native.stderr)
+                    and h.same(vm.stdout, native.stdout),
+                spec.modes[i] .. " " .. h.text(vm.stderr) .. h.text(native.stderr)
+            )
+            if failure then
+                assert(
+                    h.text(vm.stdout) == "2\n" and h.text(vm.stderr):find("program.lua:7", 1, true)
+                )
+            end
+            assert(os.remove(root .. "/native"))
+        end
+    end)
+end
+
+verify(spec.reference)
+
+local function reject(old, new, why)
+    local a, b = source:find(old, 1, true)
+    assert(a)
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. new .. source:sub(b + 1))
+    local accepted, err = pcall(sandbox.compiled, spec, root .. "/entry.S", function(exe)
+        sandbox.measure(exe, cpu, 42)
+    end)
+    assert(not accepted and tostring(err):find(why, 1, true), tostring(err))
+end
+
+reject(".Ladd:", ".Ladd:\n    inc rax", "WrongBits")
+reject(".Lfloat:", ".Lfloat:\n    mov edx,1\n    ret", "WrongTag")
+reject(".Lzero:", ".Lzero:\n    xor edx,edx\n    ret", "WrongStatus")
+reject("jnz .Lreduce", "nop", "WrongBits")
+reject("arithmetic:", "arithmetic:\n    xor r15d,r15d", "BadAbi")
+reject("arithmetic:", "arithmetic:\n    std", "BadAbi")
+reject("arithmetic:", "arithmetic:\n    fld1", "BadAbi")
+reject(
+    "arithmetic:",
+    "arithmetic:\n    mov dword ptr [rsp-4],0x3f80\n    ldmxcsr [rsp-4]",
+    "BadFpControls"
+)
+reject(".text", ".text\n.zero 8192", "object budget")
+reject(".text", ".section .rodata\n.zero 12289\n.text", "object budget")
+reject(".text", ".data\n.long 1\n.text", "mutable static data")
+reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+-- Compile a C control containing an otherwise contractible expression.
+F.write(root .. "/entry.c", [[#include "arith.h"
+Number arithmetic(uint32_t op, Number a, Number b) {
+ union { uint64_t u; double d; } x={a.bits},y={b.bits};
+ x.d=x.d*y.d-1.0;
+ return (Number){x.u,BINARY64,OK};
+}
+]])
+sandbox.compiled(spec, root .. "/entry.c", function(_, meta)
+    assert(
+        meta.disassembly:find("vmulsd", 1, true)
+            and meta.disassembly:find("vsubsd", 1, true)
+            and not meta.disassembly:find("vfm")
+    )
+end)
+for _, name in ipairs({ "entry.S", "entry.c", "program.lua", "steps.S" }) do
+    assert(os.remove(root .. "/" .. name))
+end
+assert(os.remove(root))
+print(
+    "int-arith-v1: bits, tags, statuses, split FP, ABI, isolation, budgets, routes and CLI checked"
+)

@@ -263,6 +263,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_cli_print_v2.mah
     ./zig-out/bin/mahina aot/blind/test_cli_startup.mah
     ./zig-out/bin/mahina aot/blind/test_cli_number.mah
+    ./zig-out/bin/mahina aot/blind/test_int_arith.mah
 
 # Enumerate the bounded ring grammar and judge each standalone witness.
 trial-ring-bounds output: _trial-tools
