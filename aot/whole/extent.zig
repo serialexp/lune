@@ -39,6 +39,17 @@ fn record(op: ir.Inst, f: []Source) void {
         else => {},
     }
 }
+fn byteValue(g: *ir.Graph, i: usize, value: ir.Operand, loops: []const ?Id) bool {
+    if (i == 0 or value != .reg) return false;
+    const prev = g.blocks.items[i - 1];
+    if (prev.term != .jump or prev.term.jump != i or prev.end != prev.first + 1) return false;
+    const op = g.ops.items[prev.first];
+    if (op != .binary) return false;
+    const b = op.binary;
+    if (b.dst != value.reg or b.op != .mod or b.x != .reg or b.y != .int or b.y.int <= 0 or b.y.int > 255) return false;
+    const header = loops[b.x.reg] orelse return false;
+    return g.blocks.items[header].term.counted.integral;
+}
 pub fn plan(g: *ir.Graph) !void {
     const loops = try g.arena.alloc(?Id, g.count);
     @memset(loops, null);
@@ -68,6 +79,9 @@ pub fn plan(g: *ir.Graph) !void {
             const shape = &shapes[s.owner];
             const arr = &g.ops.items[g.blocks.items[s.owner].first].array;
             if (!s.boolean) arr.flags = false;
+            // The value must be the immediately dominating remainder of an
+            // integer induction. Any other writer keeps the wide layout.
+            if (s.boolean or !byteValue(g, i, s.value, loops)) arr.bytes = false;
             if (s.list) {
                 if (s.index.int != arr.size + 1) return unsupported;
                 arr.size += 1;
@@ -88,6 +102,7 @@ pub fn plan(g: *ir.Graph) !void {
             };
             if (!straight) continue;
             shape.dense = t.initial == 1;
+            if (!shape.dense) arr.bytes = false;
             shape.fixed = t.limit;
             const limit = facts[t.base + 1];
             if (limit == .copy) shape.limit = limit.copy;

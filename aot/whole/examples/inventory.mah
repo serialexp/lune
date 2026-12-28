@@ -1,0 +1,10 @@
+local n = tonumber(arg[1]) or 400000
+local bins = {}
+for i = 1, n do
+    bins[i] = i % 41
+end
+local stock = 0
+for i = 1, #bins do
+    stock = stock + bins[i]
+end
+print(stock)

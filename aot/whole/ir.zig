@@ -23,7 +23,6 @@ pub const Type = struct {
 pub const Operand = union(enum) { reg: Id, int: i64, float: f64, boolean: bool, nil };
 pub const Binary = enum { add, sub, mul, div, mod, eq, ne, lt, le, gt, ge };
 pub const Inst = union(enum) {
-    fold: @import("recurrence.zig").Fold,
     copy: struct { dst: Id, src: Operand, kind: Kind = .unknown },
     binary: struct { dst: Id, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },
     parse: struct { dst: Id, index: u16 },
@@ -36,7 +35,7 @@ pub const Inst = union(enum) {
     error_end,
     argument: u16,
     print: struct { src: Id, kind: Kind },
-    array: struct { dst: Id, size: u32, header: Id, dynamic: bool = false, flags: bool = true },
+    array: struct { dst: Id, size: u32, header: Id, dynamic: bool = false, flags: bool = true, bytes: bool = true },
     reserve: struct { table: Id, limit: Id, successor: bool = false, owner: Id },
     load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool },
     store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false, boolean: bool = false },

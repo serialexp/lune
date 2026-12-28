@@ -1,0 +1,13 @@
+local passes = tonumber(arg[1]) or 5000
+local readings = {}
+for i = 1, 128 do
+    readings[i] = i % 101
+end
+local checksum = 17
+for k = 1, passes do
+    for j = 1, #readings do
+        checksum = checksum + readings[j] * j
+    end
+    checksum = (checksum + k) % 65537
+end
+print(checksum)

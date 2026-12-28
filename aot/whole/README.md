@@ -16,10 +16,9 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   than a generic table implementation. Missing reads produce nil. Guarded
   equality facts and bounded loop evaluation can prove indexing into fixed
   arrays. Unproved growth and observable sparse borders are unsupported.
-- **Optimization.** The optional recurrence pass evaluates a pure counted
-  region with a symbolic carry and constant private arrays. Every intermediate
-  must fit the inductive domain; otherwise the original control flow remains.
-  The result is an ordinary virtual register, not a special output form.
+- **Optimization.** Specialization is by operation and storage facts. There
+  is no quotient-grid or modular recurrence replacement. Historical witness
+  scores are not compiler results.
 - **Emission.** The allocator reserves callee-saved payload registers for
   high-use values and spills the rest. The emitter generates branches,
   arithmetic, comparisons and table accesses, and includes only needed

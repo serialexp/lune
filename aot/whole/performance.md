@@ -1,5 +1,10 @@
 # Whole-script measurements
 
+**Historical measurements below.** The nested 0.040 ms came from a narrow
+modular recurrence replacement and pi 9.93 ms from the alternating quotient
+replacement. Both were removed. They do not describe the general compiler.
+The rank and cyclic whole-shape transfers are excluded.
+
 `just aot-whole-bench ../sieve-v2-trial-runs/whole-before-opt.json 3` at
 `0b14b86c`. Linux perf task-clock (ms), default arguments, nine rotated
 samples and one warmup. Setup is the same program with first argument zero,
@@ -59,3 +64,25 @@ seating 2.62→0.39, frames 1.71→0.25, dirty 4.31→0.71 and sieve 18.30→11.
 The unrelated examples are measurement rows and tier-zero parity tests at
 0, 1, 31, 32, 33 and fractional lengths. Sieve still computes every strike;
 no rank directory or program-specific substitution is involved.
+
+## General compiler, after removing both narrow passes
+
+`whole-general.json`, CPU 3, same protocol. These results supersede the
+nested recurrence and quotient measurements above. In particular **pi is
+close to the JIT**, not a clear win. No rank or cyclic transfer.
+
+| program | compile | standalone | setup | tier 0 | JIT |
+|---|---:|---:|---:|---:|---:|
+| nested | .583 | 9.497 | .052 | 46.089 | 20.675 |
+| ring | .579 | .452 | .042 | 22.455 | 3.468 |
+| pi | .467 | 37.470 | .030 | 668.771 | 37.985 |
+| sieve | .359 | 9.189 | .037 | 108.910 | 16.132 |
+| small | 1.131 | 14.129 | .055 | 62.292 | 24.805 |
+
+Inventory totals, weighted survey scores and a rolling sensor checksum
+exercise the same narrower integer storage and AVX2 reductions as ordinary
+array walks. Single-run before→after ms: 2.37→0.90, 1.85→0.42, 1.43→0.10.
+`vpsadbw` sums groups of bytes; weighted scans widen to qwords and use
+four unsigned 32×32 products, retaining wrapping accumulation. A noninteger
+carry stays ordered on the original graph. The historical witness recheck
+`whole-before-grid` → `whole-after-grid` changed no image or work counter.

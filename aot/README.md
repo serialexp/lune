@@ -63,6 +63,7 @@ external compiler, workload selection or source lookup in the emitted ELF.
 The [standalone path](whole/README.md) lowers production bytecode, **not** the five witness
 analyzers. Unsupported reachable operations are compile errors, not fallback.
 
+Neither the narrow modular recurrence nor the alternating quotient replacement belongs in the standalone compiler.
 The experimental driver is now `.zig-cache/aot-witnesses`. Its measurements
 are targets, **not standalone coverage**. `aot-recheck` compares this historical
 driver; passing it does not establish whole-program compilation or parity.

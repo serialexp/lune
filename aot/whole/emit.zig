@@ -143,11 +143,13 @@ const Code = struct {
     fn flags(self: *Code, owner: ir.Id) bool {
         return self.graph.ops.items[self.graph.blocks.items[owner].first].array.flags;
     }
+    fn byteArray(self: *Code, owner: ir.Id) bool {
+        return self.graph.ops.items[self.graph.blocks.items[owner].first].array.bytes;
+    }
     fn op(self: *Code, ins: ir.Inst) !void {
         const a = self.a;
         const v = self.v;
         switch (ins) {
-            .fold => |f| try @import("recurrence.zig").emit(v, f),
             .copy => |c| {
                 try v.load(c.src, .rax, .r8);
                 try v.save(c.dst, .rax, .r8);
@@ -261,7 +263,7 @@ const Code = struct {
                 try v.tag(t.dst, 4);
                 if (t.size != 0) {
                     try a.movRegImm32(.rsi, t.size);
-                    try @import("storage.zig").reserve(v, t.dst, t.flags, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
+                    try @import("storage.zig").reserve(v, t.dst, t.flags or t.bytes, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
                 }
             },
             .reserve => |r| {
@@ -280,7 +282,7 @@ const Code = struct {
                 if (r.successor) try a.addRegImm32(.rsi, 1);
                 const oom = try self.fault("out of memory at {s}:{d}", .{ self.path, self.line });
                 if (r.successor) try a.jcc(.o, oom);
-                try @import("storage.zig").reserve(v, r.table, self.flags(r.owner), oom);
+                try @import("storage.zig").reserve(v, r.table, self.flags(r.owner) or self.byteArray(r.owner), oom);
             },
             .len => |l| {
                 try v.read(l.table, .rcx);
@@ -320,7 +322,7 @@ const Code = struct {
                 try a.movMemReg(.r10, 0, .rcx);
                 a.bind(old);
                 try a.movRegMem(.r10, .r10, 16);
-                if (self.flags(s.owner)) {
+                if (self.flags(s.owner) or self.byteArray(s.owner)) {
                     try a.addRegImm32(.rax, 1);
                     try a.storeMemSibReg(.r10, .rcx, 1, 0, .rax);
                 } else {
@@ -355,11 +357,11 @@ const Code = struct {
                 try a.cmpRegMem(.rcx, .r10, 0);
                 try a.jcc(.g, missing);
                 try a.movRegMem(.r10, .r10, 16);
-                if (self.flags(l.owner)) {
+                if (self.flags(l.owner) or self.byteArray(l.owner)) {
                     try a.loadRegMemSib(.rax, .r10, .rcx, 1, false, 0);
                     try a.subRegImm32(.rax, 1);
                     try a.jcc(.s, missing);
-                    try a.movRegImm32(.r8, 3);
+                    try a.movRegImm32(.r8, if (self.flags(l.owner)) 3 else 1);
                 } else {
                     try a.shlRegImm8(.rcx, 4);
                     try a.addRegReg(.r10, .rcx);
@@ -467,6 +469,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         a.bind(c.labels[i]);
         for (g.ops.items[block.first..block.end]) |ins| try c.op(ins);
         try @import("fill.zig").emit(g, c.v, i, c.labels);
+        try @import("reduce.zig").emit(g, c.v, i, c.labels);
         try @import("scalar_loop.zig").emit(g, c.v, i, c.labels);
         try c.term(block.term, i + 1);
     }
