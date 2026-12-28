@@ -1,0 +1,445 @@
+51fee057caa9e36a7c9fdf0a695d626742fd081dbc7b37de298225e02fc1db80
+entry.c
+#include "dense.h"
+#include <immintrin.h>
+
+typedef uint64_t U;
+typedef int64_t I;
+
+#define SIGN (UINT64_C(1) << 63)
+#define FRAC ((UINT64_C(1) << 52) - 1)
+
+static inline double as_double(U x)
+{
+    union { U u; double d; } v = { .u = x };
+    return v.d;
+}
+
+static inline U as_bits(double x)
+{
+    union { U u; double d; } v = { .d = x };
+    return v.u;
+}
+
+/* Inclusive upper bound after reflecting a descending floating loop. */
+static inline double float_bound(Value limit, unsigned rev)
+{
+    if (limit.kind) {
+        double d = as_double(limit.bits);
+        return rev ? -d : d;
+    }
+
+    I v = (I)limit.bits;
+    double d = (double)v;
+    unsigned high, low;
+
+    if (d == 0x1p63) {
+        high = 1;
+        low = 0;
+    } else {
+        I t = (I)d;
+        high = t > v;
+        low = t < v;
+    }
+
+    if (rev)
+        d = -d;
+
+    if (rev ? low : high) {
+        U b = as_bits(d);
+        b += (b & SIGN) ? UINT64_C(1) : UINT64_MAX;
+        d = as_double(b);
+    }
+    return d;
+}
+
+/* Number of terms at distance at most span, capped at cap. */
+static inline U terms(U span, U stride, U cap)
+{
+    if (stride == 1)
+        return span >= cap - 1 ? cap : span + 1;
+
+    if ((__uint128_t)stride * (cap - 1) <= span)
+        return cap;
+
+    return span / stride + 1;
+}
+
+/* left counts the initial run on the lower side of the sign boundary
+   in the reflected, increasing coordinate system. */
+static inline U integer_count(const Input *in, U n, unsigned rev, U *left)
+{
+    U bound;
+
+    if (!in->limit.kind) {
+        bound = in->limit.bits;
+    } else {
+        double d = as_double(in->limit.bits);
+
+        if (d != d)
+            return 0;
+
+        if (d >= 0x1p63) {
+            if (rev)
+                return 0;
+            bound = SIGN - 1;
+        } else if (d < -0x1p63) {
+            if (!rev)
+                return 0;
+            bound = SIGN;
+        } else {
+            I t = (I)d;
+            double r = (double)t;
+            if (rev)
+                t += r < d;
+            else
+                t -= r > d;
+            bound = (U)t;
+        }
+    }
+
+    U mask = rev ? UINT64_MAX : 0;
+    U x = in->first.bits ^ SIGN ^ mask;
+    U hi = bound ^ SIGN ^ mask;
+    U s = rev ? (U)0 - in->step.bits : in->step.bits;
+
+    if (x > hi)
+        return 0;
+
+    U k = terms(hi - x, s, n);
+
+    if (x >= SIGN)
+        *left = 0;
+    else if (hi < SIGN)
+        *left = k;
+    else
+        *left = terms(SIGN - 1 - x, s, k);
+
+    return k;
+}
+
+static inline unsigned lower_side(double x, unsigned rev)
+{
+    return rev ? x <= 0.0 : x < 0.0;
+}
+
+static inline U floating_count(const Input *in, U n, double step,
+                               unsigned rev, U *left)
+{
+    double x = in->first.kind
+             ? as_double(in->first.bits)
+             : (double)(I)in->first.bits;
+    double hi = float_bound(in->limit, rev);
+    double s = step;
+
+    if (rev) {
+        x = -x;
+        s = -s;
+    }
+
+    U k = 0;
+    U l = 0;
+    U hb = as_bits(hi);
+
+    while (x <= hi) {
+        ++k;
+        if (lower_side(x, rev))
+            l = k;
+        if (k == n)
+            break;
+
+        double y = x + s;
+
+        if (y == x) {
+            if (lower_side(x, rev))
+                l = n;
+            k = n;
+            break;
+        }
+
+        U xb = as_bits(x);
+        U yb = as_bits(y);
+
+        /*
+         * Within one binade, addition is translation on an equally
+         * spaced lattice. Start the shortcut at y so that a halfway
+         * addition has already established even significand parity.
+         */
+        if (((xb ^ yb) & ~FRAC) == 0 && y <= hi) {
+            double z = y + s;
+
+            if (z == y) {
+                if (lower_side(y, rev))
+                    l = n;
+                k = n;
+                break;
+            }
+
+            U zb = as_bits(z);
+            if (((yb ^ zb) & ~FRAC) == 0 && z > y) {
+                unsigned neg = (unsigned)(yb >> 63);
+                U f = yb & FRAC;
+
+                /*
+                 * Exclude the lower-magnitude power-of-two endpoint
+                 * when approaching it from the negative side.
+                 */
+                if (!neg || (zb & FRAC) != 0) {
+                    U stride = neg ? yb - zb : zb - yb;
+                    U room = neg ? f - 1 : FRAC - f;
+
+                    if (((yb ^ hb) & ~FRAC) == 0) {
+                        U dist = neg ? yb - hb : hb - yb;
+                        if (dist < room)
+                            room = dist;
+                    }
+
+                    U run = terms(room, stride, n - k);
+                    k += run;
+                    if (lower_side(y, rev))
+                        l = k;
+
+                    if (k == n)
+                        break;
+
+                    U delta = (run - 1) * stride;
+                    U last = neg ? yb - delta : yb + delta;
+                    x = as_double(last) + s;
+                    continue;
+                }
+            }
+        }
+
+        x = y;
+    }
+
+    *left = l;
+    return k;
+}
+
+/*
+ * Each row describes the affine interior, the first four boundary
+ * corrections for each possible initial offset, and the correction
+ * following a change of seven in that offset.
+ */
+typedef struct {
+    I slope, bias, scale;
+    I correction_sum[4];
+    I tail_sum;
+    I fix[4][4];
+    I tail[4];
+} Row;
+
+#define FIX(a,c0,c1,c2,c3,d0,d1,d2,d3) \
+    { (c0)-(a)*(d0), (c1)-(a)*(d1), \
+      (c2)-(a)*(d2), (c3)-(a)*(d3) }
+
+#define ROW(m,b,w,c0,c1,c2,c3,d0,d1,d2,d3) \
+    { (m), (b), (w), \
+      { (c0)+(c1)+(c2)+(c3), \
+        (c0)+(c1)+(c2)+(c3)-((d0)+(d1)+(d2)+(d3)), \
+        (c0)+(c1)+(c2)+(c3)-7*((d0)+(d1)+(d2)+(d3)), \
+        (c0)+(c1)+(c2)+(c3)-8*((d0)+(d1)+(d2)+(d3)) }, \
+      7*((d0)+(d1)+(d2)+(d3)), \
+      { FIX(0,c0,c1,c2,c3,d0,d1,d2,d3), \
+        FIX(1,c0,c1,c2,c3,d0,d1,d2,d3), \
+        FIX(7,c0,c1,c2,c3,d0,d1,d2,d3), \
+        FIX(8,c0,c1,c2,c3,d0,d1,d2,d3) }, \
+      { 7*(d0), 7*(d1), 7*(d2), 7*(d3) } }
+
+static const Row rows[4] = {
+    ROW( 6,  -2,  2,  0,  0, 0, 0,  1,  0, 0, 0),
+    ROW(12,  -8,  4,  2,  0, 0, 0,  3,  1, 0, 0),
+    ROW(24, -25,  8, 10,  2, 0, 0,  7,  4, 1, 0),
+    ROW(48, -70, 16, 35, 12, 2, 0, 15, 11, 5, 1)
+};
+
+#undef ROW
+#undef FIX
+
+static inline void ramp(U *dst, U len, I start, I m)
+{
+    if (len >= 4) {
+        __m256i v = _mm256_setr_epi64x(
+            start, start + m, start + 2*m, start + 3*m);
+        __m256i step4 = _mm256_set1_epi64x(4*m);
+
+        if (len >= 16) {
+            __m256i step8 = _mm256_set1_epi64x(8*m);
+            __m256i step12 = _mm256_set1_epi64x(12*m);
+            __m256i step16 = _mm256_set1_epi64x(16*m);
+
+            do {
+                _mm256_storeu_si256((__m256i_u *)(dst), v);
+                _mm256_storeu_si256((__m256i_u *)(dst + 4),
+                                     _mm256_add_epi64(v, step4));
+                _mm256_storeu_si256((__m256i_u *)(dst + 8),
+                                     _mm256_add_epi64(v, step8));
+                _mm256_storeu_si256((__m256i_u *)(dst + 12),
+                                     _mm256_add_epi64(v, step12));
+                v = _mm256_add_epi64(v, step16);
+                dst += 16;
+                len -= 16;
+            } while (len >= 16);
+        }
+
+        while (len >= 4) {
+            _mm256_storeu_si256((__m256i_u *)dst, v);
+            v = _mm256_add_epi64(v, step4);
+            dst += 4;
+            len -= 4;
+        }
+
+        start = _mm256_extract_epi64(v, 0);
+    }
+
+    if (len) {
+        dst[0] = (U)start;
+        if (len >= 2)
+            dst[1] = (U)(start + m);
+        if (len >= 3)
+            dst[2] = (U)(start + 2*m);
+    }
+}
+
+static inline I emit(U *cells, U k, U left, unsigned rev,
+                     unsigned fp, const Row *r)
+{
+    unsigned negative = !rev;
+
+    if (left == 0) {
+        negative = rev;
+        left = k;
+    }
+
+    unsigned idx = fp + 2*negative;
+    I a = (I)fp + 7*(I)negative;
+    I m = r->slope;
+    I b = r->bias + r->scale*a;
+    I change = negative ? -7 : 7;
+    I shift = change*r->scale;
+    U right = k - left;
+
+    if (k < 4) {
+        I sum = 0;
+        for (U j = 0; j < k; ++j) {
+            I v = m*(I)(j + 1) + b + r->fix[idx][j];
+            if (j >= left) {
+                I t = r->tail[j - left];
+                v += shift + (negative ? t : -t);
+            }
+            cells[j] = (U)v;
+            sum += v;
+        }
+        return sum;
+    }
+
+    ramp(cells, left, m + b, m);
+
+    I sum = (I)k * (m*(I)(k + 1)/2 + b)
+          + r->correction_sum[idx];
+
+    if (right) {
+        ramp(cells + left, right, m*(I)(left + 1) + b + shift, m);
+        sum += shift*(I)right;
+    }
+
+    __m256i head = _mm256_loadu_si256((const __m256i_u *)cells);
+    __m256i fix = _mm256_loadu_si256(
+        (const __m256i_u *)r->fix[idx]);
+    _mm256_storeu_si256((__m256i_u *)cells,
+                         _mm256_add_epi64(head, fix));
+
+    if (right >= 4) {
+        U *p = cells + left;
+        __m256i v = _mm256_loadu_si256((const __m256i_u *)p);
+        __m256i t = _mm256_loadu_si256(
+            (const __m256i_u *)r->tail);
+
+        if (negative) {
+            v = _mm256_add_epi64(v, t);
+            sum += r->tail_sum;
+        } else {
+            v = _mm256_sub_epi64(v, t);
+            sum -= r->tail_sum;
+        }
+
+        _mm256_storeu_si256((__m256i_u *)p, v);
+    } else {
+        for (U j = 0; j < right; ++j) {
+            I t = negative ? r->tail[j] : -r->tail[j];
+            cells[left + j] += (U)t;
+            sum += t;
+        }
+    }
+
+    return sum;
+}
+
+void dense(const Input *in, Result *out, uint64_t *cells)
+{
+    U n = in->n;
+    U status;
+
+    if (n > UINT64_MAX / 16) {
+        status = 5;
+        goto error;
+    }
+    if (n > 65536) {
+        status = 6;
+        goto error;
+    }
+    if (in->first.kind > 1) {
+        status = 1;
+        goto error;
+    }
+    if (in->limit.kind > 1) {
+        status = 2;
+        goto error;
+    }
+    if (in->step.kind > 1) {
+        status = 3;
+        goto error;
+    }
+
+    U sb = in->step.bits;
+    if (in->step.kind ? !(sb & ~SIGN) : !sb) {
+        status = 4;
+        goto error;
+    }
+
+    unsigned fp = (unsigned)(in->first.kind | in->step.kind);
+    U k = 0;
+    U left = 0;
+    unsigned rev = 0;
+
+    if (n) {
+        if (fp) {
+            double step = in->step.kind
+                        ? as_double(sb) : (double)(I)sb;
+            rev = !(step > 0.0);
+            k = floating_count(in, n, step, rev, &left);
+        } else {
+            rev = (unsigned)(sb >> 63);
+            k = integer_count(in, n, rev, &left);
+        }
+    }
+
+    Result result = { 0, k, fp, 0, 0, 0 };
+
+    if (k) {
+        result.sum = (U)emit(cells, k, left, rev, fp,
+                             &rows[in->passes - 1]);
+        U index = (U)in->probe - 1;
+        if (index < k) {
+            result.present = 1;
+            result.value = cells[index];
+        }
+    }
+
+    *out = result;
+    return;
+
+error:
+    *out = (Result){ status, 0, 0, 0, 0, 0 };
+}
