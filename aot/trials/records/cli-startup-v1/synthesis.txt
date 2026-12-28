@@ -1,0 +1,295 @@
+6b2aa4696874e94ade0728b1271282174a0addcc8897ca7198862400a3d23de7
+entry.S
+/* entry.S: strict UTF-8 argv validation, no-CRT entry, x86-64-v3 SysV.
+   No byte after a string's NUL is ever architecturally loaded. */
+
+#define HEAD 34         /* bytes consumed before vector windows are used */
+
+        /* Two bytes, one branch. The second load addresses the next byte
+           only if the first was nonzero; otherwise it rereads the NUL. */
+        .macro  SCAN off, reg
+        cmpb    %cl, \off(%rax)
+        setne   %\reg\()b
+        cmpb    %cl, \off(%rax,%\reg)
+        je      .Lnul\off
+        .endm
+
+        .macro  FOUND off, reg
+.Lnul\off:
+        leaq    \off(%rax,%\reg), %rax
+        jmp     .Ltail
+        .endm
+
+        /* ymm0 = 32 bytes at off(rax). Sets ZF iff no error ends there. */
+        .macro  CHECK off
+        vmovdqu \off-1(%rax), %ymm1
+        vmovdqu \off-2(%rax), %ymm4
+        vmovdqu \off-3(%rax), %ymm5
+        vpsrlw  $4, %ymm0, %ymm2
+        vpsrlw  $4, %ymm1, %ymm3
+        vpand   %ymm8, %ymm1, %ymm1
+        vpand   %ymm8, %ymm2, %ymm2
+        vpand   %ymm8, %ymm3, %ymm3
+        vpshufb %ymm1, %ymm12, %ymm1
+        vpshufb %ymm2, %ymm13, %ymm2
+        vpshufb %ymm3, %ymm11, %ymm3
+        vpsubusb %ymm9, %ymm4, %ymm4
+        vpsubusb %ymm10, %ymm5, %ymm5
+        vpand   %ymm1, %ymm3, %ymm3
+        vpor    %ymm4, %ymm5, %ymm5
+        vpand   %ymm3, %ymm2, %ymm2
+        vpand   %ymm14, %ymm5, %ymm5
+        vpxor   %ymm5, %ymm2, %ymm2
+        vptest  %ymm2, %ymm2
+        .endm
+
+        .text
+        .p2align 6
+        .globl  validate_argv
+        .type   validate_argv, @function
+validate_argv:
+        cmpq    $1, %rdi
+        jbe     .Lok
+        leaq    (%rsi,%rdi,8), %rdi     /* end of argv */
+        xorl    %ecx, %ecx              /* zero throughout validation */
+        .p2align 4
+.Lnext:
+        addq    $8, %rsi
+        cmpq    %rdi, %rsi
+        je      .Lok
+        movq    (%rsi), %rax
+
+        /* Head: signed compare finds NUL or non-ASCII, byte by byte. */
+        .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33
+        cmpb    %cl, \i(%rax)
+        jle     .Lstop\i
+        .endr
+        addq    $HEAD, %rax
+
+        /* rax is at least HEAD bytes into the string; all before is valid. */
+.Lbulk:
+        xorl    %r8d, %r8d
+        xorl    %r9d, %r9d
+        xorl    %r10d, %r10d
+        xorl    %r11d, %r11d
+        vpbroadcastb .Lc0f(%rip), %ymm8
+        vpbroadcastb .Lc60(%rip), %ymm9
+        vpbroadcastb .Lc70(%rip), %ymm10
+        vpbroadcastb .Lc80(%rip), %ymm14
+        vbroadcasti128 .Lt1h(%rip), %ymm11
+        vbroadcasti128 .Lt1l(%rip), %ymm12
+        vbroadcasti128 .Lt2h(%rip), %ymm13
+
+        .p2align 6
+.Lblock:
+        SCAN    0, r8
+        SCAN    2, r9
+        SCAN    4, r10
+        SCAN    6, r11
+        SCAN    8, r8
+        SCAN    10, r9
+        SCAN    12, r10
+        SCAN    14, r11
+        SCAN    16, r8
+        SCAN    18, r9
+        SCAN    20, r10
+        SCAN    22, r11
+        SCAN    24, r8
+        SCAN    26, r9
+        SCAN    28, r10
+        SCAN    30, r11
+        /* All 32 bytes are non-NUL, so a vector load is now permitted. */
+        vmovdqu (%rax), %ymm0
+        vpor    -3(%rax), %ymm0, %ymm1
+        addq    $32, %rax
+        vptest  %ymm14, %ymm1
+        jz      .Lblock                 /* 35 ASCII bytes: nothing to check */
+        CHECK   -32
+        jz      .Lblock
+        jmp     .Linvalid
+
+        /* rax addresses the NUL. Check the 32 bytes ending with it. */
+        .p2align 4
+.Ltail:
+        vmovdqu -31(%rax), %ymm0
+        vpor    -34(%rax), %ymm0, %ymm1
+        vptest  %ymm14, %ymm1
+        jz      .Lclean
+        CHECK   -31
+        jnz     .Linvalid
+.Lclean:
+        vzeroupper
+        jmp     .Lnext
+
+        FOUND   0, r8
+        FOUND   2, r9
+        FOUND   4, r10
+        FOUND   6, r11
+        FOUND   8, r8
+        FOUND   10, r9
+        FOUND   12, r10
+        FOUND   14, r11
+        FOUND   16, r8
+        FOUND   18, r9
+        FOUND   20, r10
+        FOUND   22, r11
+        FOUND   24, r8
+        FOUND   26, r9
+        FOUND   28, r10
+        FOUND   30, r11
+
+.Lok:
+        xorl    %eax, %eax
+        ret
+
+        /* Flags still hold byte-versus-zero: equal means NUL. */
+        .irp i,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33
+.Lstop\i:
+        je      .Lnext
+        addq    $\i, %rax
+        jmp     .Lscalar
+        .endr
+.Lstop0:
+        je      .Lnext
+
+        /* Scalar validation until HEAD bytes have been consumed. */
+.Lscalar:
+        movq    (%rsi), %r8
+        addq    $HEAD, %r8
+        jmp     .Lload
+
+        .p2align 4
+.Lascii1:
+        incq    %rax
+.Lstep:
+        cmpq    %r8, %rax
+        jae     .Lbulk
+.Lload:
+        movzbl  (%rax), %r9d
+        testb   %r9b, %r9b
+        jg      .Lascii1
+        je      .Lnext
+        cmpl    $0xE0, %r9d
+        jae     .Lwide
+        cmpl    $0xC2, %r9d
+        jb      .Linvalid
+        cmpb    $-64, 1(%rax)
+        jge     .Linvalid
+        addq    $2, %rax
+        jmp     .Lstep
+
+        .p2align 4
+.Lwide:
+        cmpb    $-64, 1(%rax)           /* any lead here needs one */
+        jge     .Linvalid
+        cmpl    $0xF0, %r9d
+        jae     .Lfour
+        cmpl    $0xE0, %r9d
+        je      .Le0
+        cmpl    $0xED, %r9d
+        je      .Led
+.Lthird:
+        cmpb    $-64, 2(%rax)
+        jge     .Linvalid
+        addq    $3, %rax
+        jmp     .Lstep
+.Le0:
+        cmpb    $-96, 1(%rax)
+        jge     .Lthird
+        jmp     .Linvalid
+.Led:
+        cmpb    $-96, 1(%rax)
+        jl      .Lthird
+        jmp     .Linvalid
+
+.Lfour:
+        je      .Lf0                    /* flags: lead versus F0 */
+        cmpl    $0xF4, %r9d
+        ja      .Linvalid
+        je      .Lf4
+.Lfourtail:
+        cmpb    $-64, 2(%rax)
+        jge     .Linvalid
+        cmpb    $-64, 3(%rax)
+        jge     .Linvalid
+        addq    $4, %rax
+        jmp     .Lstep
+.Lf0:
+        cmpb    $-112, 1(%rax)
+        jge     .Lfourtail
+        jmp     .Linvalid
+.Lf4:
+        cmpb    $-112, 1(%rax)
+        jl      .Lfourtail
+
+.Linvalid:
+        vzeroupper
+        pushq   %rbx
+        pushq   %rbp
+        pushq   %r12                    /* rsp is now 16-byte aligned */
+        movq    %rdx, %rbx
+        leaq    .Lmessage(%rip), %rbp
+        movl    $56, %r12d
+.Lwrite:
+        movl    $2, %edi
+        movq    %rbp, %rsi
+        movq    %r12, %rdx
+        call    *%rbx
+        cmpq    $-4, %rax
+        je      .Lwrite
+        leaq    -1(%rax), %rcx
+        cmpq    %r12, %rcx
+        jae     .Lsinkbad               /* zero, negative or over-length */
+        addq    %rax, %rbp
+        subq    %rax, %r12
+        jne     .Lwrite
+        movl    $1, %eax
+        jmp     .Lrestore
+.Lsinkbad:
+        movl    $2, %eax
+.Lrestore:
+        popq    %r12
+        popq    %rbp
+        popq    %rbx
+        ret
+        .size   validate_argv, .-validate_argv
+
+        .p2align 4
+        .globl  cli_start
+        .type   cli_start, @function
+cli_start:
+        xorl    %ebp, %ebp
+        movq    (%rsp), %rdi
+        leaq    8(%rsp), %rsi
+        leaq    .Lsyswrite(%rip), %rdx
+        call    validate_argv
+        movl    %eax, %edi
+        movl    $60, %eax
+        syscall
+        ud2
+        .size   cli_start, .-cli_start
+
+.Lsyswrite:
+        movl    $1, %eax
+        syscall
+        ret
+
+        /* Read-only constants share the code page to avoid another fault. */
+        .p2align 6
+.Lt1h:  /* previous byte, high nibble */
+        .byte   0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02
+        .byte   0x80, 0x80, 0x80, 0x80, 0x21, 0x01, 0x15, 0x49
+.Lt1l:  /* previous byte, low nibble */
+        .byte   0xE7, 0xA3, 0x83, 0x83, 0x8B, 0xCB, 0xCB, 0xCB
+        .byte   0xCB, 0xCB, 0xCB, 0xCB, 0xCB, 0xDB, 0xCB, 0xCB
+.Lt2h:  /* current byte, high nibble */
+        .byte   0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01
+        .byte   0xE6, 0xAE, 0xBA, 0xBA, 0x01, 0x01, 0x01, 0x01
+.Lc0f:  .byte   0x0F
+.Lc60:  .byte   0x60
+.Lc70:  .byte   0x70
+.Lc80:  .byte   0x80
+.Lmessage:
+        .ascii  "mahina: error: command-line argument is not valid UTF-8\n"
+
+        .section .note.GNU-stack, "", @progbits
