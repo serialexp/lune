@@ -477,6 +477,8 @@ print(g())]=], "" },
     end
     for _, source in ipairs({
         "local t={x='hello'} print(t.x.len)",
+        "local function f() end for k in f,nil,nil,{} do print(k) end",
+        "local function f() end for k in f do local g=function() return k end print(g()) end",
         "local x=tonumber(arg[1]) or 2 print(x^x)",
         "local x=tonumber(arg[1]) or 2 print(x^17)",
         "local =",

@@ -523,7 +523,21 @@ pub const Builder = struct {
                     try g.add(.{ .len = .{ .dst = dst, .table = base + b, .owner = if (regs[b].kind == .table) regs[b].info else 0xffffffff } });
                     regs[a] = .{ .kind = .int };
                 },
-                .jmp => block.term = .{ .jump = target(next, ins.aux) },
+                .jmp, .tfor_prep => {
+                    // No other tbc producer is admitted. A statically nil
+                    // fourth result needs neither registration nor a close.
+                    if (ins.op == .tfor_prep and regs[a + 4].kind != .nil) return unsupported;
+                    block.term = .{ .jump = target(next, ins.aux) };
+                },
+                .close => {},
+                .itern => try @import("iteration.zig").step(self, block, regs, a, c),
+                .tfor_loop => {
+                    // The hidden control is dead on exit. Publish before
+                    // branching so false continues and only nil terminates.
+                    try g.add(.{ .copy = .{ .dst = dst + 2, .src = reg(dst + 3) } });
+                    regs[a + 2] = regs[a + 3];
+                    block.term = .{ .branch = .{ .condition = .{ .present = dst + 3 }, .yes = target(next, ins.aux), .no = next } };
+                },
                 .loop, .close_upvalues => {},
                 .for_prep, .for_loop => {
                     for (regs[a..][0..3], 0..) |t, i| {
@@ -621,7 +635,7 @@ pub const Builder = struct {
                         if (c == bc.all_results) top = @as(usize, a) + 1 else if (c > 1) return unsupported;
                     }
                 },
-                .ret, .halt => {
+                .ret, .ret_close, .halt => {
                     if (ret) |r| {
                         const end = if (b == bc.all_results) top orelse return unsupported else @as(usize, a) + b;
                         if (end < a or end > regs.len) return unsupported;
@@ -659,7 +673,18 @@ pub const Builder = struct {
                     } else row.* = try g.arena.dupe(Type, regs);
                     if (refine) regs[a] = .{ .kind = if (block.term.branch.yes == e) .nil else .numeric };
                 }
-                if (block.term == .jump) live = false;
+                if (block.term == .jump) {
+                    live = false;
+                    // The preheader jumps over the body to the step. Seed
+                    // the body types from its results, not stale temporaries.
+                    if (bc.loopExtentFor(p, @intCast(pc + 1))) |loop| {
+                        if (loop.back_edge_op == .tfor_loop) {
+                            const step = p.code[loop.back_edge_pc - 1];
+                            @memset(regs[step.a + 2 ..][0 .. step.c + 1], .{ .kind = .mixed });
+                            live = true;
+                        }
+                    }
+                }
             }
         }
         if (ret == null) {

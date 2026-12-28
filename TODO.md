@@ -2,6 +2,14 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Generic for captures (2026-12-28)
+
+`src/compiler.zig:2132,2147,868`: `endScope` drops the named variables but
+not the unused iterator window. With fewer than three names, `close_upvalues`
+can miss a captured loop variable. `local t={} for k,v in pairs({10,20}) do
+t[k]=function() return k,v end end print(t[1]())` prints nil,10 instead of
+1,10. Reported to steering; AOT refuses generic loop variable captures until fixed.
+
 ## Trial coverage audit (2026-12-26)
 
 Review historical SmallArray, Pi and grid-proof timing distributions against

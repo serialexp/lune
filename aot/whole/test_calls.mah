@@ -50,6 +50,31 @@ print(field({x=4}),wide(1,2,3),open(1,2))]])
             ""
         )
     end
+    check("iterator", [==[local function step(t,k)
+        if k==nil then return false,t[1] end
+        if k==false then return 2,t[2] end
+    end
+    local sum=0
+    for k,v,x in step,{4,7},nil do print(k,v,x) sum=sum+v end
+    print(sum)]==], "")
+    check("iterator-capture", [==[local function step(n,k) if k<n then return k+1,{k} end end
+    local t={}
+    for k,v in step,4,0 do local i,x=k,v t[k]=function() return i,x[1] end if k==3 then break end end
+    print(t[1]()) print(t[3]())]==], "")
+    check(
+        "iterator-empty",
+        [[local function step() end for k in step do print(1) end print(2)]],
+        ""
+    )
+    check(
+        "iterator-empty-body",
+        [=[local n=0 local function step() n=n+1 if n<3 then return false end end
+    for k in step do end print(n)]=],
+        ""
+    )
+    check("iterator-factory", [[local function step(_,k) if k<4 then return k+1 end end
+    local function make() return step,nil,0 end
+    for k in make() do if k==2 then break end print(k) end]], "")
     check("display", [=[local t={} local f=function(...) return ... end
     local a={t,f} print(f(f,t,a,t)) for i=1,15 do print({}) end print(a[1],a[2])]=], "")
     check("display-capture", [[local x=0 local function f() x={} end f() x[1]=x print(x,x[1])]], "")

@@ -42,9 +42,12 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   The guest limits are 200 frames including entry and 65,536 logical slots;
   tail positions still push a frame. These are distinct from physical
   temporary homes. The compiler accepts at most 1 MiB of source and uses
-  signed 32-bit displacements. Captured locals starting on non-counted loop
-  headers, writes of call results straight into captured cells and first-class
-  host functions are not generally supported.
+  signed 32-bit displacements. Generic `for` calls use the same ABI; the
+  hidden control survives the body and only nil terminates. A fourth
+  closing result must be statically nil. Generic loop variable captures
+  are refused pending the tier-zero close fix. Other non-counted loop
+  header captures, writes of call results straight into captured cells and
+  first-class host functions are not generally supported.
 - **Managed values.** Fixed list constructors up to 251 items use emitted
   size-class allocation, tagged root maps and iterative mark/sweep. The
   compiler's `--stress-gc` collects before each managed allocation;
