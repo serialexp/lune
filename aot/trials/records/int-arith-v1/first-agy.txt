@@ -1,0 +1,612 @@
+1988ad5fa1309cbd91ae2d286857bbde84597e95f7a9095ec48ecc1ee618437a
+entry.S
+/* entry.S - Tagged arithmetic v1 (Linux SysV AMD64, x86-64-v3) */
+
+    .text
+    .p2align 6
+    .globl arithmetic
+    .type arithmetic, @function
+arithmetic:
+    .cfi_startproc
+    /*
+     * SysV AMD64 ABI:
+     *   %edi = op (0..7)
+     *   %rsi = x.bits, %edx = x.kind (upper 32 bits = x.status == 0)
+     *   %rcx = y.bits, %r8d = y.kind (upper 32 bits = y.status == 0)
+     * Return:
+     *   %rax = res.bits, %edx = res.kind, %rdx[63:32] = res.status
+     */
+    movl    %edi, %eax
+    leaq    .Ljt(%rip), %r9
+    movslq  (%r9,%rax,4), %r10
+    addq    %r9, %r10
+    jmp     *%r10
+
+    /* ==================== HOT PATHS ==================== */
+
+    .p2align 4
+.Ladd:
+    movl    %edx, %eax
+    andl    %r8d, %eax
+    cmpl    $1, %eax
+    jne     .Ladd_non_ii
+    leaq    (%rsi,%rcx), %rax
+    ret
+.Ladd_non_ii:
+    jb      .Ladd_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lsub:
+    movl    %edx, %eax
+    andl    %r8d, %eax
+    cmpl    $1, %eax
+    jne     .Lsub_non_ii
+    movq    %rsi, %rax
+    subq    %rcx, %rax
+    ret
+.Lsub_non_ii:
+    jb      .Lsub_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vsubsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lmul:
+    movl    %edx, %eax
+    andl    %r8d, %eax
+    cmpl    $1, %eax
+    jne     .Lmul_non_ii
+    movq    %rsi, %rax
+    imulq   %rcx, %rax
+    ret
+.Lmul_non_ii:
+    jb      .Lmul_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vmulsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lneg:
+    testl   %edx, %edx
+    jz      .Ltype_error
+    movq    %rsi, %rax
+    negq    %rax
+    movabsq $0x8000000000000000, %rcx
+    xorq    %rsi, %rcx
+    cmpl    $1, %edx
+    cmovneq %rcx, %rax
+    ret
+
+    .p2align 4
+.Ldiv:
+    testl   %edx, %edx
+    jz      .Ltype_error
+    testl   %r8d, %r8d
+    jz      .Ltype_error
+    vxorps      %xmm2, %xmm2, %xmm2
+    vxorps      %xmm4, %xmm4, %xmm4
+    vcvtsi2sdq  %rsi, %xmm2, %xmm2
+    vcvtsi2sdq  %rcx, %xmm4, %xmm4
+    vmovq       %rsi, %xmm0
+    vmovq       %rcx, %xmm1
+    shlq        $63, %rdx
+    shlq        $63, %r8
+    vmovq       %rdx, %xmm3
+    vmovq       %r8, %xmm5
+    vblendvpd   %xmm3, %xmm2, %xmm0, %xmm0
+    vblendvpd   %xmm5, %xmm4, %xmm1, %xmm1
+    vdivsd      %xmm1, %xmm0, %xmm0
+    vmovq       %xmm0, %rax
+    movl        $2, %edx
+    ret
+
+    .p2align 4
+.Lfloor:
+    cmpl    $1, %edx
+    ja      .Lfloor_f64
+    jb      .Lbad_argument
+    movq    %rsi, %rax
+    ret
+.Lfloor_f64:
+    vmovq       %rsi, %xmm0
+    vroundsd    $9, %xmm0, %xmm0, %xmm0
+    vcvttsd2siq %xmm0, %rax
+    vmovq       %xmm0, %rcx
+    movabsq     $0x8000000000000000, %r8
+    movabsq     $0xc3e0000000000000, %r9
+    cmpq        %r8, %rax
+    sete        %dl
+    cmpq        %r9, %rcx
+    setne       %r8b
+    andb        %r8b, %dl
+    cmovnzq     %rcx, %rax
+    movzbl      %dl, %edx
+    incl        %edx
+    ret
+
+    .p2align 4
+.Lfloordiv:
+    movl    %edx, %eax
+    andl    %r8d, %eax
+    cmpl    $1, %eax
+    jne     .Lfloordiv_non_ii
+    leaq    1(%rcx), %rax
+    cmpq    $1, %rax
+    jbe     .Lfloordiv_int_special
+    movq    %rsi, %rax
+    cqto
+    idivq   %rcx
+    xorq    %rdx, %rcx
+    sarq    $63, %rcx
+    testq   %rdx, %rdx
+    cmovzq  %rdx, %rcx
+    addq    %rcx, %rax
+    movl    $1, %edx
+    ret
+.Lfloordiv_non_ii:
+    jb      .Lfloordiv_mixed
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+.Lfloordiv_fp_exec:
+    vdivsd      %xmm1, %xmm0, %xmm0
+    vroundsd    $9, %xmm0, %xmm0, %xmm0
+    vmovq       %xmm0, %rax
+    ret
+
+    .p2align 4
+.Lmod:
+    movl    %edx, %eax
+    andl    %r8d, %eax
+    cmpl    $1, %eax
+    jne     .Lmod_non_ii
+    leaq    1(%rcx), %rax
+    cmpq    $1, %rax
+    jbe     .Lmod_int_special
+    movq    %rsi, %rax
+    cqto
+    idivq   %rcx
+    movq    %rdx, %rax
+    movq    %rcx, %r9
+    xorq    %rdx, %rcx
+    sarq    $63, %rcx
+    testq   %rdx, %rdx
+    cmovzq  %rdx, %rcx
+    andq    %r9, %rcx
+    addq    %rcx, %rax
+    movl    $1, %edx
+    ret
+.Lmod_non_ii:
+    jb      .Lmod_mixed
+.Lmod_fp:
+    /* %rsi = x_bits, %rcx = y_bits */
+    movabsq $0x7fffffffffffffff, %r9
+    movq    %rsi, %rax
+    andq    %r9, %rax                   /* ax = |x| */
+    movq    %rcx, %r8
+    andq    %r9, %r8                    /* ay = |y| */
+    movabsq $0x7ff0000000000000, %r10
+    cmpq    %r10, %rax                  /* x is Inf or NaN? */
+    jae     .Lmod_fp_invalid
+    cmpq    %r10, %r8                   /* y is NaN? */
+    ja      .Lmod_fp_invalid
+    testq   %r8, %r8                    /* y is +-0.0? */
+    jz      .Lmod_fp_invalid
+
+    cmpq    %r8, %rax                   /* |x| vs |y| */
+    jb      .Lmod_fp_lt
+    je      .Lmod_fp_eq
+
+    /* Strictly 0 < |y| < |x| < Inf */
+    vmovq   %rsi, %xmm0                 /* save x_bits */
+    vmovq   %rcx, %xmm1                 /* save y_bits */
+
+    movabsq $0x000fffffffffffff, %r10
+    movabsq $0x0010000000000000, %r11
+    movq    %rax, %rdi
+    shrq    $52, %rdi                   /* ex */
+    jz      .Lmod_unpack_x_sub
+    movq    %rax, %rsi
+    andq    %r10, %rsi
+    orq     %r11, %rsi                  /* mx in [2^52, 2^53) */
+.Lmod_unpack_y:
+    movq    %r8, %r9
+    shrq    $52, %r9                    /* ey */
+    jz      .Lmod_unpack_y_sub
+    movq    %r8, %rcx
+    andq    %r10, %rcx
+    orq     %r11, %rcx                  /* my in [2^52, 2^53) */
+.Lmod_unpacked:
+    movq    %rsi, %rax
+    subq    %rcx, %rax
+    cmovaeq %rax, %rsi                  /* 0 <= mx < my */
+    testq   %rsi, %rsi
+    jz      .Lmod_fp_zero
+
+    subq    %r9, %rdi                   /* diff = ex - ey in 0..2097 */
+    jz      .Lmod_fp_repack
+    cmpq    $64, %rdi
+    jae     .Lmod_fp_big_diff
+
+    /* 1 <= diff <= 63: single 128/64 divq */
+    movq    %rcx, %r8
+    movl    %edi, %ecx
+    movq    %rsi, %rax
+    shlq    %cl, %rax
+    movl    $64, %ecx
+    subl    %edi, %ecx
+    movq    %rsi, %rdx
+    shrq    %cl, %rdx
+    divq    %r8
+    movq    %rdx, %rsi
+    testq   %rsi, %rsi
+    jz      .Lmod_fp_zero
+
+.Lmod_fp_repack:
+    lzcntq  %rsi, %rax
+    leal    -11(%rax), %ecx             /* shift = lz - 11 in 0..52 */
+    shlq    %cl, %rsi                   /* rem_norm in [2^52, 2^53) */
+    subq    %rcx, %r9                   /* e = ey - shift */
+    cmpq    $1, %r9
+    jl      .Lmod_fp_repack_sub
+    movabsq $0x000fffffffffffff, %rax
+    andq    %rax, %rsi
+    shlq    $52, %r9
+    orq     %r9, %rsi
+.Lmod_fp_apply_sign:
+    vmovq   %xmm0, %rax                 /* x_bits */
+    vmovq   %xmm1, %rcx                 /* y_bits */
+    movabsq $0x8000000000000000, %rdx
+    andq    %rax, %rdx                  /* sx */
+    orq     %rdx, %rsi                  /* m_bits (nonzero, sign of x) */
+    xorq    %rcx, %rax                  /* signbit(x) != signbit(y)? */
+    jns     .Lmod_fp_done
+    vmovq   %rsi, %xmm0
+    vaddsd  %xmm1, %xmm0, %xmm0         /* m + y */
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+.Lmod_fp_done:
+    movq    %rsi, %rax
+    movl    $2, %edx
+    ret
+
+.Lmod_fp_lt:
+    /* |x| < |y| (covers x == +-0.0 and finite x mod +-Inf) */
+    testq   %rax, %rax
+    jz      .Lmod_fp_ret_x
+    movq    %rsi, %rdx
+    xorq    %rcx, %rdx
+    jns     .Lmod_fp_ret_x
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vaddsd  %xmm1, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+.Lmod_fp_ret_x:
+    movq    %rsi, %rax
+    movl    $2, %edx
+    ret
+
+.Lmod_fp_eq:
+    movabsq $0x8000000000000000, %rax
+    andq    %rsi, %rax
+    movl    $2, %edx
+    ret
+
+    /* ==================== COLD / MIXED / EXCEPTIONAL PATHS ==================== */
+
+.Lzero_divisor:
+    xorl    %eax, %eax
+    movl    $1, %edx
+    shlq    $32, %rdx
+    ret
+
+.Ltype_error:
+    xorl    %eax, %eax
+    movl    $2, %edx
+    shlq    $32, %rdx
+    ret
+
+.Lbad_argument:
+    xorl    %eax, %eax
+    movl    $3, %edx
+    shlq    $32, %rdx
+    ret
+
+.Lfloordiv_int_special:
+    testq   %rcx, %rcx
+    jz      .Lzero_divisor
+    movq    %rsi, %rax
+    negq    %rax
+    ret
+
+.Lmod_int_special:
+    testq   %rcx, %rcx
+    jz      .Lzero_divisor
+    xorl    %eax, %eax
+    ret
+
+.Ladd_mixed:
+    movl    %edx, %eax
+    orl     %r8d, %eax
+    cmpl    $3, %eax
+    jne     .Ltype_error
+    vxorps      %xmm2, %xmm2, %xmm2
+    vxorps      %xmm4, %xmm4, %xmm4
+    vcvtsi2sdq  %rsi, %xmm2, %xmm2
+    vcvtsi2sdq  %rcx, %xmm4, %xmm4
+    vmovq       %rsi, %xmm0
+    vmovq       %rcx, %xmm1
+    shlq        $63, %rdx
+    vmovq       %rdx, %xmm3
+    vblendvpd   %xmm3, %xmm2, %xmm0, %xmm0
+    vblendvpd   %xmm3, %xmm1, %xmm4, %xmm1
+    vaddsd      %xmm1, %xmm0, %xmm0
+    vmovq       %xmm0, %rax
+    movl        $2, %edx
+    ret
+
+.Lsub_mixed:
+    movl    %edx, %eax
+    orl     %r8d, %eax
+    cmpl    $3, %eax
+    jne     .Ltype_error
+    vxorps      %xmm2, %xmm2, %xmm2
+    vxorps      %xmm4, %xmm4, %xmm4
+    vcvtsi2sdq  %rsi, %xmm2, %xmm2
+    vcvtsi2sdq  %rcx, %xmm4, %xmm4
+    vmovq       %rsi, %xmm0
+    vmovq       %rcx, %xmm1
+    shlq        $63, %rdx
+    vmovq       %rdx, %xmm3
+    vblendvpd   %xmm3, %xmm2, %xmm0, %xmm0
+    vblendvpd   %xmm3, %xmm1, %xmm4, %xmm1
+    vsubsd      %xmm1, %xmm0, %xmm0
+    vmovq       %xmm0, %rax
+    movl        $2, %edx
+    ret
+
+.Lmul_mixed:
+    movl    %edx, %eax
+    orl     %r8d, %eax
+    cmpl    $3, %eax
+    jne     .Ltype_error
+    vxorps      %xmm2, %xmm2, %xmm2
+    vxorps      %xmm4, %xmm4, %xmm4
+    vcvtsi2sdq  %rsi, %xmm2, %xmm2
+    vcvtsi2sdq  %rcx, %xmm4, %xmm4
+    vmovq       %rsi, %xmm0
+    vmovq       %rcx, %xmm1
+    shlq        $63, %rdx
+    vmovq       %rdx, %xmm3
+    vblendvpd   %xmm3, %xmm2, %xmm0, %xmm0
+    vblendvpd   %xmm3, %xmm1, %xmm4, %xmm1
+    vmulsd      %xmm1, %xmm0, %xmm0
+    vmovq       %xmm0, %rax
+    movl        $2, %edx
+    ret
+
+.Lfloordiv_mixed:
+    movl    %edx, %eax
+    orl     %r8d, %eax
+    cmpl    $3, %eax
+    jne     .Ltype_error
+    vxorps      %xmm2, %xmm2, %xmm2
+    vxorps      %xmm4, %xmm4, %xmm4
+    vcvtsi2sdq  %rsi, %xmm2, %xmm2
+    vcvtsi2sdq  %rcx, %xmm4, %xmm4
+    vmovq       %rsi, %xmm0
+    vmovq       %rcx, %xmm1
+    shlq        $63, %rdx
+    vmovq       %rdx, %xmm3
+    vblendvpd   %xmm3, %xmm2, %xmm0, %xmm0
+    vblendvpd   %xmm3, %xmm1, %xmm4, %xmm1
+    movl        $2, %edx
+    jmp         .Lfloordiv_fp_exec
+
+.Lmod_mixed:
+    movl    %edx, %eax
+    orl     %r8d, %eax
+    cmpl    $3, %eax
+    jne     .Ltype_error
+    vxorps      %xmm2, %xmm2, %xmm2
+    vxorps      %xmm4, %xmm4, %xmm4
+    vcvtsi2sdq  %rsi, %xmm2, %xmm2
+    vcvtsi2sdq  %rcx, %xmm4, %xmm4
+    vmovq       %rsi, %xmm0
+    vmovq       %rcx, %xmm1
+    shlq        $63, %rdx
+    vmovq       %rdx, %xmm3
+    vblendvpd   %xmm3, %xmm2, %xmm0, %xmm0
+    vblendvpd   %xmm3, %xmm1, %xmm4, %xmm1
+    vmovq       %xmm0, %rsi
+    vmovq       %xmm1, %rcx
+    jmp         .Lmod_fp
+
+.Lmod_fp_invalid:
+    vmovq   %rsi, %xmm0
+    vmovq   %rcx, %xmm1
+    vmulsd  %xmm1, %xmm0, %xmm0
+    vdivsd  %xmm0, %xmm0, %xmm0
+    vmovq   %xmm0, %rax
+    movl    $2, %edx
+    ret
+
+.Lmod_fp_zero:
+    vmovq   %xmm0, %rax
+    movabsq $0x8000000000000000, %rcx
+    andq    %rcx, %rax
+    movl    $2, %edx
+    ret
+
+.Lmod_unpack_x_sub:
+    lzcntq  %rax, %rdx
+    leal    -11(%rdx), %ecx
+    movq    %rax, %rsi
+    shlq    %cl, %rsi
+    movl    $12, %edi
+    subq    %rdx, %rdi
+    jmp     .Lmod_unpack_y
+
+.Lmod_unpack_y_sub:
+    lzcntq  %r8, %rdx
+    leal    -11(%rdx), %ecx
+    movq    %r8, %rax
+    shlq    %cl, %rax
+    movq    %rax, %rcx
+    movl    $12, %r9d
+    subq    %rdx, %r9
+    jmp     .Lmod_unpacked
+
+.Lmod_fp_repack_sub:
+    movl    $1, %ecx
+    subl    %r9d, %ecx
+    shrq    %cl, %rsi
+    jmp     .Lmod_fp_apply_sign
+
+.Lmod_fp_big_diff:
+    cmpq    $256, %rdi
+    ja      .Lmod_fp_huge_diff
+    /* 64 <= diff <= 256: 1..4 iterations of 64-bit reduction */
+    movq    %rcx, %r8
+.Lmod_div64_loop:
+    movq    %rsi, %rdx
+    xorl    %eax, %eax
+    divq    %r8
+    movq    %rdx, %rsi
+    testq   %rsi, %rsi
+    jz      .Lmod_fp_zero
+    subq    $64, %rdi
+    cmpq    $64, %rdi
+    jae     .Lmod_div64_loop
+    testq   %rdi, %rdi
+    jz      .Lmod_fp_repack
+    movl    %edi, %ecx
+    movq    %rsi, %rax
+    shlq    %cl, %rax
+    movl    $64, %ecx
+    subl    %edi, %ecx
+    movq    %rsi, %rdx
+    shrq    %cl, %rdx
+    divq    %r8
+    movq    %rdx, %rsi
+    testq   %rsi, %rsi
+    jz      .Lmod_fp_zero
+    jmp     .Lmod_fp_repack
+
+.Lmod_fp_huge_diff:
+    /*
+     * 257 <= diff <= 2097: O(log diff) modular exponentiation via
+     * Moller-Granlund preinverted 128/64 remainder (d = my << 11 in [2^63, 2^64)).
+     * Computes A = (2^diff mod my) << 11 in 3..6 squarings, then (A * mx) % d.
+     */
+    vmovq   %r9, %xmm2                  /* save ey */
+    vmovq   %rsi, %xmm3                 /* save mx */
+
+    movq    %rcx, %r8
+    shlq    $11, %r8                    /* d = my << 11 */
+    movq    %r8, %rdx
+    notq    %rdx                        /* ~d < d */
+    movq    $-1, %rax
+    divq    %r8
+    movq    %rax, %r9                   /* v = floor((2^128 - 1) / d) - 2^64 */
+
+    lzcntq  %rdi, %rax                  /* lz in 52..55 */
+    movl    $58, %ecx
+    subl    %eax, %ecx                  /* k = 58 - lz in 3..6 */
+    movq    %rdi, %rax
+    shrq    %cl, %rax                   /* e_top = diff >> k */
+    cmpq    $51, %rax
+    jbe     .Lmod_huge_init
+    incl    %ecx
+    shrq    $1, %rax                    /* e_top in 26..51 => 2^e_top < 2^52 <= my */
+.Lmod_huge_init:
+    movl    %ecx, %r11d
+    leal    11(%rax), %ecx              /* e_top + 11 in 37..62 */
+    movl    $1, %esi
+    shlq    %cl, %rsi                   /* A = (2^e_top) << 11 < d */
+    movl    %r11d, %ecx
+
+.Lmod_huge_loop:
+    decl    %ecx
+    movq    %rsi, %rax
+    shrq    $11, %rax                   /* a = A >> 11 */
+    mulq    %rsi                        /* rdx:rax = (a^2) << 11, rdx < d */
+
+    movq    %rax, %r10
+    movq    %rdx, %r11
+    movq    %rdx, %rax
+    mulq    %r9
+    addq    %r10, %rax
+    adcq    %r11, %rdx
+    incq    %rdx
+    imulq   %r8, %rdx
+    subq    %rdx, %r10
+    leaq    (%r10,%r8), %r11
+    cmpq    %rax, %r10
+    cmovaq  %r11, %r10
+    movq    %r10, %rsi
+    subq    %r8, %r10
+    cmovaeq %r10, %rsi
+
+    btq     %rcx, %rdi
+    jnc     .Lmod_huge_next
+    movq    %rsi, %r10
+    subq    %r8, %r10
+    addq    %rsi, %r10                  /* CF=1 iff 2*A >= d */
+    leaq    (%rsi,%rsi), %rsi
+    cmovcq  %r10, %rsi
+
+.Lmod_huge_next:
+    testl   %ecx, %ecx
+    jnz     .Lmod_huge_loop
+
+    vmovq   %xmm3, %rax                 /* mx */
+    mulq    %rsi                        /* rdx:rax = A * mx, rdx < d */
+
+    movq    %rax, %r10
+    movq    %rdx, %r11
+    movq    %rdx, %rax
+    mulq    %r9
+    addq    %r10, %rax
+    adcq    %r11, %rdx
+    incq    %rdx
+    imulq   %r8, %rdx
+    subq    %rdx, %r10
+    leaq    (%r10,%r8), %r11
+    cmpq    %rax, %r10
+    cmovaq  %r11, %r10
+    movq    %r10, %rsi
+    subq    %r8, %r10
+    cmovaeq %r10, %rsi
+
+    vmovq   %xmm2, %r9                  /* restore ey */
+    shrq    $11, %rsi                   /* rem = ((mx * 2^diff) % my) */
+    jz      .Lmod_fp_zero
+    jmp     .Lmod_fp_repack
+    .cfi_endproc
+    .size arithmetic, .-arithmetic
+
+    .section .rodata
+    .p2align 2
+.Ljt:
+    .long .Ladd - .Ljt
+    .long .Lsub - .Ljt
+    .long .Lmul - .Ljt
+    .long .Lneg - .Ljt
+    .long .Ldiv - .Ljt
+    .long .Lfloordiv - .Ljt
+    .long .Lmod - .Ljt
+    .long .Lfloor - .Ljt
+
+    .section .note.GNU-stack,"",@progbits

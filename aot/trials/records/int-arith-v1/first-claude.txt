@@ -1,0 +1,229 @@
+8ad9c67a5b1126dbbc85db5bc8faebbf5ba3cb67bf19cdb01c157997837c04b5
+entry.c
+#include "arith.h"
+
+typedef uint64_t u64;
+typedef unsigned __int128 u128;
+
+#define INLINE static inline __attribute__((always_inline))
+#define LIKELY(c) __builtin_expect(!!(c), 1)
+#define UNLIKELY(c) __builtin_expect(!!(c), 0)
+
+#define SIGN 0x8000000000000000ull
+#define INF  0x7ff0000000000000ull
+#define HID  0x0010000000000000ull
+#define FRAC 0x000fffffffffffffull
+
+typedef union { u64 u; double d; } Bits;
+
+INLINE double from_bits(u64 u) { Bits b; b.u = u; return b.d; }
+INLINE u64 to_bits(double d) { Bits b; b.d = d; return b.u; }
+
+INLINE Number int_result(u64 v) { return (Number){ v, INTEGER, OK }; }
+INLINE Number flt_bits(u64 v) { return (Number){ v, BINARY64, OK }; }
+INLINE Number flt_result(double d) { return flt_bits(to_bits(d)); }
+INLINE Number fail(uint32_t s) { return (Number){ 0, NONNUMBER, s }; }
+
+INLINE double num(Number n)
+{
+    if (n.kind == INTEGER)
+        return (double)(int64_t)n.bits;
+    return from_bits(n.bits);
+}
+
+/* Commutative operations use asm so the compiler cannot swap operands:
+   the first source has NaN priority. */
+INLINE double add_ordered(double a, double b)
+{
+    double r;
+    __asm__("vaddsd %2, %1, %0" : "=x"(r) : "x"(a), "xm"(b));
+    return r;
+}
+
+INLINE double mul_ordered(double a, double b)
+{
+    double r;
+    __asm__("vmulsd %2, %1, %0" : "=x"(r) : "x"(a), "xm"(b));
+    return r;
+}
+
+/* (hi:lo) mod m; requires hi < m. */
+INLINE u64 mod128(u64 hi, u64 lo, u64 m)
+{
+    u64 q, r;
+    __asm__("divq %4" : "=a"(q), "=d"(r)
+            : "0"(lo), "1"(hi), "r"(m) : "cc");
+    (void)q;
+    return r;
+}
+
+/* a*b/2^64 mod m, in [1, 2m-1]; requires a*b < m*2^64. */
+INLINE u64 mont(u64 a, u64 b, u64 m, u64 inv)
+{
+    u128 t = (u128)a * b;
+    u64 q = (u64)t * inv;
+    return (u64)(t >> 64) - (u64)(((u128)q * m) >> 64) + m;
+}
+
+/* Exact remainder of positive finite magnitudes, quotient >= 2^53.
+   This implies x is normal and n >= 1 after removing y's factors of 2. */
+static __attribute__((noinline)) u64 rem_big(u64 ax, u64 ay)
+{
+    unsigned ex = (unsigned)(ax >> 52) - 1;
+    unsigned ey = (unsigned)(ay >> 52);
+    u64 mx = (ax & FRAC) | HID;
+    u64 m = ay & FRAC;
+    if (ey) {
+        m |= HID;
+        ey--;
+    }
+    unsigned tz = (unsigned)__builtin_ctzll(m);
+    m >>= tz;
+    ey += tz;
+    unsigned n = ex - ey;
+    u64 r;
+
+    if (n < 384) {
+        unsigned s = n < 11 ? n : 11;
+        r = (mx << s) % m;
+        n -= s;
+        while (n >= 64) {
+            r = mod128(r, 0, m);
+            n -= 64;
+        }
+        if (n)
+            r = mod128(r >> (64 - n), r << n, m);
+    } else {
+        /* n <= 2045. Keep a = 2^(64+k) mod m, k a binary prefix of n. */
+        u64 inv = (3 * m) ^ 2;
+        inv *= 2 - m * inv;
+        inv *= 2 - m * inv;
+        inv *= 2 - m * inv;
+        inv *= 2 - m * inv;
+
+        u64 h = 1ull << (n >> 5);
+        if (h >= m)
+            h %= m;
+        u64 a = mod128(h, 0, m);
+        for (int i = 4; i >= 0; i--)
+            a = mont(a << ((n >> i) & 1), a, m, inv);
+        r = mont(mx, a, m, inv);
+        if (r >= m)
+            r -= m;
+    }
+
+    if (!r)
+        return 0;
+    unsigned sh = (unsigned)__builtin_clzll(r) - 11;
+    if (ey >= sh)
+        return (r << sh) + ((u64)(ey - sh) << 52);
+    return r << ey;
+}
+
+INLINE Number float_mod(double x, double y)
+{
+    u64 bx = to_bits(x), by = to_bits(y);
+    u64 ax = bx & ~SIGN, ay = by & ~SIGN;
+
+    if (UNLIKELY(ax >= INF || ay - 1 >= INF)) {
+        double p = mul_ordered(x, y);
+        return flt_result(p / p);
+    }
+
+    u64 mag;
+    if (ax < ay) {
+        mag = ax;
+    } else {
+        double dx = from_bits(ax), dy = from_bits(ay);
+        double q = dx / dy;
+        if (LIKELY(q < 0x1p53)) {
+            double r = __builtin_fma(-__builtin_trunc(q), dy, dx);
+            if (UNLIKELY(r < 0.0))
+                r += dy;
+            mag = to_bits(r);
+        } else {
+            mag = rem_big(ax, ay);
+        }
+    }
+
+    u64 m = mag | (bx & SIGN);
+    /* Adding -0 is an identity, including for either signed zero. */
+    u64 adj = (mag != 0 && (int64_t)(bx ^ by) < 0) ? by : SIGN;
+    return flt_result(from_bits(m) + from_bits(adj));
+}
+
+#define BOTH_INT  LIKELY((x.kind & y.kind) == INTEGER)
+#define CHECK2    do { if (UNLIKELY(!x.kind || !y.kind)) \
+                       return fail(TYPE_ERROR); } while (0)
+
+Number arithmetic(uint32_t op, Number x, Number y)
+{
+    switch (op) {
+    case ADD:
+        if (BOTH_INT)
+            return int_result(x.bits + y.bits);
+        CHECK2;
+        return flt_result(add_ordered(num(x), num(y)));
+
+    case SUB:
+        if (BOTH_INT)
+            return int_result(x.bits - y.bits);
+        CHECK2;
+        return flt_result(num(x) - num(y));
+
+    case MUL:
+        if (BOTH_INT)
+            return int_result(x.bits * y.bits);
+        CHECK2;
+        return flt_result(mul_ordered(num(x), num(y)));
+
+    case NEG:
+        if (x.kind == INTEGER)
+            return int_result(0 - x.bits);
+        if (UNLIKELY(!x.kind))
+            return fail(TYPE_ERROR);
+        return flt_bits(x.bits ^ SIGN);
+
+    case DIV:
+        CHECK2;
+        return flt_result(num(x) / num(y));
+
+    case FLOOR_DIV:
+        if (BOTH_INT) {
+            int64_t a = (int64_t)x.bits, b = (int64_t)y.bits;
+            if (UNLIKELY(b == 0))
+                return fail(ZERO_DIVISOR);
+            if (UNLIKELY(b == -1))
+                return int_result(0 - x.bits);
+            int64_t q = a / b, r = a % b;
+            return int_result((u64)q - (u64)((r != 0) & ((r ^ b) < 0)));
+        }
+        CHECK2;
+        return flt_result(__builtin_floor(num(x) / num(y)));
+
+    case MOD:
+        if (BOTH_INT) {
+            int64_t a = (int64_t)x.bits, b = (int64_t)y.bits;
+            if (UNLIKELY(b == 0))
+                return fail(ZERO_DIVISOR);
+            if (UNLIKELY(b == -1))
+                return int_result(0);
+            int64_t r = a % b;
+            u64 fix = 0 - (u64)((r != 0) & ((r ^ b) < 0));
+            return int_result((u64)r + (y.bits & fix));
+        }
+        CHECK2;
+        return float_mod(num(x), num(y));
+
+    default: { /* FLOOR */
+        if (x.kind == INTEGER)
+            return int_result(x.bits);
+        if (UNLIKELY(!x.kind))
+            return fail(BAD_ARGUMENT);
+        double f = __builtin_floor(from_bits(x.bits));
+        if (LIKELY(f >= -0x1p63 && f < 0x1p63))
+            return int_result((u64)(int64_t)f);
+        return flt_result(f);
+    }
+    }
+}
