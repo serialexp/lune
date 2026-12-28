@@ -36,10 +36,10 @@ pub const Inst = union(enum) {
     error_end,
     argument: u16,
     print: struct { src: Id, kind: Kind },
-    array: struct { dst: Id, size: u32, header: Id, dynamic: bool = false },
-    reserve: struct { table: Id, limit: Id, successor: bool = false },
+    array: struct { dst: Id, size: u32, header: Id, dynamic: bool = false, flags: bool = true },
+    reserve: struct { table: Id, limit: Id, successor: bool = false, owner: Id },
     load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool },
-    store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false },
+    store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false, boolean: bool = false },
     len: struct { dst: Id, table: Id, owner: Id },
     check_number: struct { src: Id, comparison: bool = false, right: bool = false },
     logical_not: struct { dst: Id, src: Id },
@@ -50,7 +50,7 @@ pub const Term = union(enum) {
     unreachable_block,
     jump: Id,
     branch: struct { condition: Test, yes: Id, no: Id },
-    counted: struct { base: Id, advance: bool, body: Id, done: Id, initial: ?i64, step: ?i64, limit: ?i64 },
+    counted: struct { base: Id, advance: bool, integral: bool, body: Id, done: Id, initial: ?i64, step: ?i64, limit: ?i64 },
 };
 pub const Block = struct { first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
 pub const Graph = struct {

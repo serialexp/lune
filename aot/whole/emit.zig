@@ -11,6 +11,7 @@ const Code = struct {
     a: *Asm,
     v: V,
     labels: []Label,
+    graph: *const ir.Graph,
     write: Label,
     fail: Label,
     stderr: Label,
@@ -139,6 +140,9 @@ const Code = struct {
         try self.call(self.write);
         a.bind(done);
     }
+    fn flags(self: *Code, owner: ir.Id) bool {
+        return self.graph.ops.items[self.graph.blocks.items[owner].first].array.flags;
+    }
     fn op(self: *Code, ins: ir.Inst) !void {
         const a = self.a;
         const v = self.v;
@@ -257,7 +261,7 @@ const Code = struct {
                 try v.tag(t.dst, 4);
                 if (t.size != 0) {
                     try a.movRegImm32(.rsi, t.size);
-                    try @import("storage.zig").reserve(v, t.dst, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
+                    try @import("storage.zig").reserve(v, t.dst, t.flags, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
                 }
             },
             .reserve => |r| {
@@ -276,7 +280,7 @@ const Code = struct {
                 if (r.successor) try a.addRegImm32(.rsi, 1);
                 const oom = try self.fault("out of memory at {s}:{d}", .{ self.path, self.line });
                 if (r.successor) try a.jcc(.o, oom);
-                try @import("storage.zig").reserve(v, r.table, oom);
+                try @import("storage.zig").reserve(v, r.table, self.flags(r.owner), oom);
             },
             .len => |l| {
                 try v.read(l.table, .rcx);
@@ -316,10 +320,15 @@ const Code = struct {
                 try a.movMemReg(.r10, 0, .rcx);
                 a.bind(old);
                 try a.movRegMem(.r10, .r10, 16);
-                try a.shlRegImm8(.rcx, 4);
-                try a.addRegReg(.r10, .rcx);
-                try a.movMemReg(.r10, 0, .rax);
-                try a.movMemReg(.r10, 8, .r8);
+                if (self.flags(s.owner)) {
+                    try a.addRegImm32(.rax, 1);
+                    try a.storeMemSibReg(.r10, .rcx, 1, 0, .rax);
+                } else {
+                    try a.shlRegImm8(.rcx, 4);
+                    try a.addRegReg(.r10, .rcx);
+                    try a.movMemReg(.r10, 0, .rax);
+                    try a.movMemReg(.r10, 8, .r8);
+                }
                 a.bind(skip);
             },
             .load => |l| {
@@ -346,10 +355,17 @@ const Code = struct {
                 try a.cmpRegMem(.rcx, .r10, 0);
                 try a.jcc(.g, missing);
                 try a.movRegMem(.r10, .r10, 16);
-                try a.shlRegImm8(.rcx, 4);
-                try a.addRegReg(.r10, .rcx);
-                try a.movRegMem(.rax, .r10, 0);
-                try a.movRegMem(.r8, .r10, 8);
+                if (self.flags(l.owner)) {
+                    try a.loadRegMemSib(.rax, .r10, .rcx, 1, false, 0);
+                    try a.subRegImm32(.rax, 1);
+                    try a.jcc(.s, missing);
+                    try a.movRegImm32(.r8, 3);
+                } else {
+                    try a.shlRegImm8(.rcx, 4);
+                    try a.addRegReg(.r10, .rcx);
+                    try a.movRegMem(.rax, .r10, 0);
+                    try a.movRegMem(.r8, .r10, 8);
+                }
                 try a.jmp(ready);
                 a.bind(missing);
                 try a.xorRegReg(.rax, .rax);
@@ -384,6 +400,7 @@ const Code = struct {
                 const r = c.base;
                 const done = self.labels[c.done];
                 const zero = try self.fault("'for' step is zero at {s}:{d}", .{ self.path, self.line });
+                if (c.integral) return @import("counted.zig").emit(v, t, self.labels, next, zero);
                 const descend = try a.label();
                 const within = try a.label();
                 const integer = try a.label();
@@ -440,7 +457,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     defer a.deinit();
     try @import("startup.zig").emit(&a);
     const homes = try @import("allocation.zig").Homes.init(g);
-    var c = Code{ .path = path, .arena = g.arena, .stderr = try a.label(), .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .write = try a.label(), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
+    var c = Code{ .graph = g, .path = path, .arena = g.arena, .stderr = try a.label(), .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .write = try a.label(), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
     for (c.labels) |*l| l.* = try a.label();
     try a.movRegReg(.rbp, .rsp);

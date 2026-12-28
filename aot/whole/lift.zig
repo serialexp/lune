@@ -259,12 +259,12 @@ pub const Builder = struct {
                 },
                 .set_index => {
                     if (regs[a].kind != .table or (!regs[b].numeric() and regs[b].kind != .nil) or (!regs[c].numeric() and regs[c].kind != .boolean)) return unsupported;
-                    try g.add(.{ .store = .{ .table = dst, .owner = regs[a].info, .key = regs[b].literal, .integer_key = regs[b].kind == .int, .index = reg(base + b), .value = reg(base + c) } });
+                    try g.add(.{ .store = .{ .table = dst, .owner = regs[a].info, .key = regs[b].literal, .boolean = regs[c].kind == .boolean, .integer_key = regs[b].kind == .int, .index = reg(base + b), .value = reg(base + c) } });
                 },
                 .set_list => {
                     if (b == bc.all_results or regs[c].kind != .table) return unsupported;
                     for (regs[a..][0..b]) |t| if (!t.numeric() and t.kind != .boolean) return unsupported;
-                    for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .owner = regs[c].info, .list = true, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
+                    for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .owner = regs[c].info, .list = true, .boolean = regs[a + i].kind == .boolean, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
                 },
                 .len => {
                     if (regs[b].kind != .table) return unsupported;
@@ -277,7 +277,7 @@ pub const Builder = struct {
                     for (regs[a..][0..3]) |t| if (!t.numeric()) return unsupported;
                     const advance = ins.op == .for_loop;
                     const other = target(next, ins.aux);
-                    block.term = .{ .counted = .{ .base = dst, .initial = regs[a].literal, .step = regs[a + 2].literal, .limit = regs[a + 1].literal, .advance = advance, .body = if (advance) other else next, .done = if (advance) next else other + 1 } };
+                    block.term = .{ .counted = .{ .base = dst, .initial = regs[a].literal, .step = regs[a + 2].literal, .limit = regs[a + 1].literal, .advance = advance, .integral = regs[a].kind == .int and regs[a + 2].kind == .int, .body = if (advance) other else next, .done = if (advance) next else other + 1 } };
                     regs[a].literal = null;
                     regs[a + 3] = .{ .kind = if (regs[a].kind == .int and regs[a + 2].kind == .int) .int else .numeric };
                 },

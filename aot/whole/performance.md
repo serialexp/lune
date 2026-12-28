@@ -1,0 +1,35 @@
+# Whole-script measurements
+
+`just aot-whole-bench ../sieve-v2-trial-runs/whole-before-opt.json 3` at
+`0b14b86c`. Linux perf task-clock (ms), default arguments, nine rotated
+samples and one warmup. Setup is the same program with first argument zero,
+not a subtraction of a fixed parent-process polling delay. Subtract the
+corresponding setup median to estimate incremental compute; if the result
+is within startup spread it isn't measurable by this method.
+
+| script | native | setup | tier 0 | setup | native JIT | setup | compiler |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| nested | .040 | .046 | 44.638 | .316 | 17.485 | .331 | .571 |
+| ring | 6.452 | .043 | 20.812 | .345 | 3.467 | .596 | .599 |
+| pi | 225.874 | .040 | 731.760 | .326 | 39.514 | .340 | .574 |
+| sieve | 106.415 | .043 | 111.928 | .314 | 18.047 | .325 | .483 |
+| small | 16.460 | .062 | 63.746 | .398 | 25.594 | .626 | 1.506 |
+
+The first process-clock report (`whole-initial.json`) included the parent's
+polling delay and is **not** the baseline for compute. Compiler time here
+includes process launch and exclusive publication.
+
+`perf record -e cycles:u -c 200000` and `objdump -D -b binary -mi386:x86-64
+-Mintel --start-address=176`, default inputs, archived in
+`~/Projects/sieve-v2-trial-runs/whole-profile/`. Of 9470 pi samples, 2502
+land on the move from XMM to RAX at 0xb24 and 1986 on a spill at 0x965.
+Sieve: 4228 of 17434 on loading a boolean tag at 0x15ec and 3447 on its
+store at 0x1644; the 16-byte stride is visible at 0x163a. Ring and small
+likewise show per-element tag loads, spills and guard branches. Nested is
+already reduced to a closed recurrence, too short for a sample profile.
+
+The first general changes normalize integer induction limits once and
+represent boolean-only tables with one byte per cell (absent, false, true).
+The unspecialized path remains for float induction, mixed element kinds
+and fractional keys. Single-run task-clock after this change: ring 4.76,
+sieve 18.30, small 15.13 ms. Not a parity claim.

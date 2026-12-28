@@ -2,7 +2,7 @@
 //! Linux anonymous zero pages provide nil slots; slot zero is reserved.
 const x = @import("../../src/x64.zig");
 const V = @import("machine.zig").ValueCode;
-pub fn reserve(v: V, id: u32, fail: x.Label) !void {
+pub fn reserve(v: V, id: u32, flags: bool, fail: x.Label) !void {
     const a = v.a;
     const done = try a.label();
     try v.read(id, .rax);
@@ -13,7 +13,7 @@ pub fn reserve(v: V, id: u32, fail: x.Label) !void {
     try a.jcc(.a, fail);
     try a.movMemReg(.rax, 8, .rsi);
     try a.addRegImm32(.rsi, 1);
-    try a.shlRegImm8(.rsi, 4);
+    if (!flags) try a.shlRegImm8(.rsi, 4);
     try a.xorRegReg(.rdi, .rdi);
     try a.movRegImm32(.rdx, 3);
     try a.movRegImm32(.r10, 0x22);

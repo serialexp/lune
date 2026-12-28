@@ -67,6 +67,7 @@ pub fn plan(g: *ir.Graph) !void {
             const s = op.store;
             const shape = &shapes[s.owner];
             const arr = &g.ops.items[g.blocks.items[s.owner].first].array;
+            if (!s.boolean) arr.flags = false;
             if (s.list) {
                 if (s.index.int != arr.size + 1) return unsupported;
                 arr.size += 1;
@@ -93,7 +94,7 @@ pub fn plan(g: *ir.Graph) !void {
             arr.dynamic = true;
             prep.first = g.ops.items.len;
             shape.reserve = prep.first;
-            try g.add(.{ .reserve = .{ .table = s.table, .limit = t.base + 1 } });
+            try g.add(.{ .reserve = .{ .table = s.table, .owner = s.owner, .limit = t.base + 1 } });
             prep.end = g.ops.items.len;
         }
     }
