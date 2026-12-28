@@ -64,6 +64,8 @@ test "hand-built snapshot edge corpus round-trips byte-exact" {
             .string_metatable_id = 0,
             .file_metatable_id = 0,
             .rng_metatable_id = 0,
+            .bytes_metatable_id = 0,
+            .sha256_metatable_id = 0,
             .io_input_id = 0,
             .io_output_id = 0,
             .next_file_id = 3,
@@ -225,7 +227,7 @@ test "VM-driven snapshot captures a complete, non-dangling heap graph" {
             // to a present object — no dangling reference.
             var refs: std.ArrayList(u32) = .empty;
             for (kf.objects) |o| switch (o.body) {
-                .HeapString, .HeapNative, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng => {},
+                .HeapString, .HeapNative, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256 => {},
                 .HeapTable => |t| {
                     for (t.array) |v| if (refId(v)) |id| try refs.append(a, id);
                     for (t.entries) |e| {
@@ -266,7 +268,7 @@ test "VM-driven snapshot captures a complete, non-dangling heap graph" {
                 .HeapNative => n_native += 1,
                 .HeapString => n_string += 1,
                 .HeapFile => {}, // io.stdout / io.stderr
-                .HeapThread, .HeapBytes, .HeapHostNative, .HeapRng => {},
+                .HeapThread, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256 => {},
             };
             try testing.expect(n_table >= 2); // globals + g
             try testing.expect(n_closure >= 1); // g.add
@@ -303,6 +305,8 @@ test "snapshot wire enum ordinals (HeapObject.obj_type) are a pinned contract" {
     try testing.expectEqual(@as(u8, 8), @intFromEnum(ObjectType.thread));
     try testing.expectEqual(@as(u8, 9), @intFromEnum(ObjectType.bytebuf));
     try testing.expectEqual(@as(u8, 11), @intFromEnum(ObjectType.rng));
+    try testing.expectEqual(@as(u8, 12), @intFromEnum(ObjectType.bytes));
+    try testing.expectEqual(@as(u8, 13), @intFromEnum(ObjectType.sha256));
 }
 
 /// Doc 61 P4 probe: tries a capture from wherever it is called and records

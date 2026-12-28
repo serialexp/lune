@@ -444,6 +444,85 @@ impl PartialEq for Str {
     }
 }
 
+/// A guest compact `bytes` buffer (doc 94), rooted.
+///
+/// The buffer has fixed length and lives in the non-moving GC heap for as long
+/// as this handle lives. Because guest code can mutate `bytes` contents in
+/// place (`b[i] = v`) through `&Vm`, safe reads copy out via [`Bytes::to_vec`]
+/// or [`Bytes::copy_into`]; zero-copy borrowing is [`Bytes::as_slice`], which
+/// is `unsafe`.
+#[derive(Clone)]
+pub struct Bytes(Handle);
+
+impl Bytes {
+    fn raw_str(&self) -> sys::mh_str {
+        let raw = self.0.raw().expect(STALE_SCRATCH_VALUE);
+        let mut s = sys::mh_str::empty();
+        let st = unsafe { sys::mh_value_bytes(self.0.inner.vm(), raw, &mut s) };
+        debug_assert_eq!(st, sys::MH_OK);
+        s
+    }
+
+    /// Borrow the buffer only for the duration of a non-VM-invoking closure.
+    fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let s = self.raw_str();
+        f(unsafe { s.as_slice() })
+    }
+
+    /// Borrow the buffer's bytes zero-copy from the non-moving GC heap.
+    /// Panics if this handle came from a stale pure-replay scratch value.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` buffers are mutable from guest code (`b[i] = v`, `b:fill`,
+    /// `b:copy`, `b:pack_into`). The caller must guarantee that no guest code
+    /// or VM operation mutates this buffer while the returned `&[u8]` is live.
+    /// Prefer [`Bytes::to_vec`] or [`Bytes::copy_into`] when a copy is acceptable.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        let s = self.raw_str();
+        unsafe { s.as_slice() }
+    }
+
+    /// Copy the buffer's current contents into a newly allocated `Vec<u8>`.
+    /// Panics if this handle came from a stale pure-replay scratch value.
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.with_slice(|s| s.to_vec())
+    }
+
+    /// Copy up to `dst.len()` bytes from the start of the buffer into `dst`,
+    /// returning the number of bytes copied (`self.len().min(dst.len())`).
+    /// Panics if this handle came from a stale pure-replay scratch value.
+    pub fn copy_into(&self, dst: &mut [u8]) -> usize {
+        self.with_slice(|src| {
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.raw_str().len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.with_slice(|s| write!(f, "Bytes({s:?})"))
+    }
+}
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.with_slice(|a| other.with_slice(|b| a == b))
+    }
+}
+
+impl Eq for Bytes {}
+
 /// A guest table, rooted.
 #[derive(Clone)]
 pub struct Table(Handle);
@@ -505,6 +584,7 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Str(Str),
+    Bytes(Bytes),
     Table(Table),
     Function(Function),
     Other(Opaque),
@@ -517,6 +597,7 @@ impl Value {
             Value::Bool(_) => "boolean",
             Value::Int(_) | Value::Float(_) => "number",
             Value::Str(_) => "string",
+            Value::Bytes(_) => "bytes",
             Value::Table(_) => "table",
             Value::Function(_) => "function",
             Value::Other(_) => "value",
@@ -545,6 +626,13 @@ impl Value {
         }
     }
 
+    pub fn as_bytes(&self) -> Result<&Bytes> {
+        match self {
+            Value::Bytes(b) => Ok(b),
+            _ => Err(Error::Type { expected: "bytes", got: self.type_name() }),
+        }
+    }
+
     pub fn as_table(&self) -> Result<&Table> {
         match self {
             Value::Table(t) => Ok(t),
@@ -567,7 +655,11 @@ impl Value {
     #[inline]
     fn handle(&self) -> Option<&Handle> {
         match self {
-            Value::Str(Str(h)) | Value::Table(Table(h)) | Value::Function(Function(h)) | Value::Other(Opaque(h)) => Some(h),
+            Value::Str(Str(h))
+            | Value::Bytes(Bytes(h))
+            | Value::Table(Table(h))
+            | Value::Function(Function(h))
+            | Value::Other(Opaque(h)) => Some(h),
             _ => None,
         }
     }
@@ -605,6 +697,7 @@ impl Value {
                     Value::Float(f)
                 }
                 sys::MH_STRING => Value::Str(Str(Handle::new(inner, raw)?)),
+                sys::MH_BYTES => Value::Bytes(Bytes(Handle::new(inner, raw)?)),
                 sys::MH_TABLE => Value::Table(Table(Handle::new(inner, raw)?)),
                 sys::MH_FUNCTION => Value::Function(Function(Handle::new(inner, raw)?)),
                 _ => Value::Other(Opaque(Handle::new(inner, raw)?)),
@@ -621,6 +714,7 @@ impl fmt::Debug for Value {
             Value::Int(i) => write!(f, "Int({i})"),
             Value::Float(x) => write!(f, "Float({x})"),
             Value::Str(s) => s.fmt(f),
+            Value::Bytes(b) => b.fmt(f),
             Value::Table(_) => write!(f, "Table"),
             Value::Function(_) => write!(f, "Function"),
             Value::Other(_) => write!(f, "Other"),
@@ -638,6 +732,7 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (a, b) => match (a.handle(), b.handle()) {
                 (Some(ha), Some(hb)) => {
                     Rc::ptr_eq(&ha.inner, &hb.inner)
@@ -672,6 +767,11 @@ impl From<()> for Value {
         Value::Nil
     }
 }
+impl From<Bytes> for Value {
+    fn from(b: Bytes) -> Value {
+        Value::Bytes(b)
+    }
+}
 
 /// The type name of a raw value, for conversion errors.
 fn raw_type_name(raw: sys::mh_value) -> &'static str {
@@ -680,6 +780,7 @@ fn raw_type_name(raw: sys::mh_value) -> &'static str {
         sys::MH_BOOL => "boolean",
         sys::MH_INT | sys::MH_FLOAT => "number",
         sys::MH_STRING => "string",
+        sys::MH_BYTES => "bytes",
         sys::MH_TABLE => "table",
         sys::MH_FUNCTION => "function",
         _ => "value",
@@ -836,7 +937,7 @@ macro_rules! handle_into_value {
     )*};
 }
 
-handle_into_value!(Str => Str, Table => Table, Function => Function);
+handle_into_value!(Str => Str, Bytes => Bytes, Table => Table, Function => Function);
 
 impl<T: IntoValue> IntoValue for Option<T> {
     #[inline]
@@ -995,7 +1096,7 @@ macro_rules! handle_from_value {
     )*};
 }
 
-handle_from_value!(Str => Str, "string"; Table => Table, "table"; Function => Function, "function");
+handle_from_value!(Str => Str, "string"; Bytes => Bytes, "bytes"; Table => Table, "table"; Function => Function, "function");
 
 impl<T: FromValue> FromValue for Option<T> {
     fn from_raw_value(inner: &Rc<VmInner>, raw: sys::mh_value) -> Result<Self> {
@@ -1220,6 +1321,16 @@ impl Vm {
         let st = unsafe { sys::mh_string_new(self.inner.vm(), sys::mh_str::from_slice(s.as_ref()), &mut out) };
         self.inner.status(st)?;
         Value::from_raw(&self.inner, out)
+    }
+
+    pub fn create_bytes(&self, data: &[u8]) -> Result<Bytes> {
+        let mut out = sys::mh_value::zeroed();
+        let st = unsafe { sys::mh_bytes_new(self.inner.vm(), sys::mh_str::from_slice(data), &mut out) };
+        self.inner.status(st)?;
+        match Value::from_raw(&self.inner, out)? {
+            Value::Bytes(b) => Ok(b),
+            _ => unreachable!(),
+        }
     }
 
     pub fn create_table(&self) -> Result<Table> {

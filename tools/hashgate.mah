@@ -78,7 +78,6 @@ if _dir then
 end
 
 local args = require("tools.lib.args")
-local bytes = require("tools.lib.bytes")
 local corpus = require("tools.lib.corpus")
 local digest = require("tools.lib.digest")
 local fs = require("tools.lib.fs")
@@ -88,6 +87,7 @@ local M = {}
 
 local MAX_CAPTURE_BYTES = 1 * 1024 * 1024
 local PIPE_STDERR_MAX_BYTES = 256 * 1024
+local EMPTY_SHA256 = bytes.sha256(""):hex()
 
 function M.split_tabs(line)
     local parts = {}
@@ -403,13 +403,13 @@ local function observe(mahina, benches, extra_flags, jobs_n, reps, timeout_s)
             local hex = nil
             if not fatal then
                 local td0 = os.nsclock()
-                hex = digest.sha256_bytes(res.stdout)
+                hex = bytes.sha256(res.stdout):hex()
                 digest_ns = digest_ns + (os.nsclock() - td0)
             end
             runs.items[meta.rep] = {
                 rc = res.code,
                 digest = hex,
-                err = bytes.decode_lossy(res.stderr),
+                err = res.stderr:decode("replace"),
                 fatal = fatal,
             }
         end,
@@ -444,7 +444,7 @@ local function observe(mahina, benches, extra_flags, jobs_n, reps, timeout_s)
             item.runs.items[item.rep] = {
                 rc = pres.code,
                 digest = pres.digest,
-                err = bytes.decode_lossy(pres.stderr),
+                err = pres.stderr:decode("replace"),
                 fatal = fatal,
             }
         end
@@ -517,7 +517,7 @@ function M.report_coverage(observed)
     local total_rows = 0
     for _, entry in pairs(observed) do
         total_rows = total_rows + 1
-        if entry.digest == digest.EMPTY_SHA256 then
+        if entry.digest == EMPTY_SHA256 then
             empty_rows = empty_rows + 1
             silent_set[entry.name] = true
         end

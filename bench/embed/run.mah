@@ -38,7 +38,6 @@ if _src:match("embed[/\\]run%.mah$") or _src == "run.mah" then
 end
 
 local args = require("tools.lib.args")
-local bytes = require("tools.lib.bytes")
 local fs = require("tools.lib.fs")
 
 local M = {}
@@ -204,8 +203,8 @@ local function run_host(exe, reps)
             max_bytes = 1024 * 1024,
             check = false,
         })
-        local out_text = bytes.decode_lossy(r.stdout)
-        local err_text = bytes.decode_lossy(r.stderr)
+        local out_text = r.stdout:decode("replace")
+        local err_text = r.stderr:decode("replace")
         if not r.ok then
             io.stderr:write(string.format("error: %s failed:\n%s%s\n", exe, out_text, err_text))
             os.exit(1)

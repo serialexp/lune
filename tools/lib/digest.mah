@@ -1,12 +1,11 @@
--- SHA-256 digests over raw byte arrays (never UTF-8-decoded before hashing).
--- Bridges the lack of a built-in hash library by calling `sha256sum` (with a
--- `shasum -a 256` fallback on macOS) over stdin bytes.
-
-local bytes = require("tools.lib.bytes")
+-- Streaming subprocess-stdout SHA-256 via `proc.pipe` into `sha256sum`/`shasum`.
+--
+-- In-memory and file SHA-256 now use mahina's built-in `bytes.sha256` /
+-- `bytes.sha256_new` (doc 94). `pipe_sha256` remains only to hash arbitrarily
+-- large subprocess stdout (e.g. `io_write`'s 100 MiB output) without materializing
+-- it in memory, and disappears once doc 95's streaming `job:read_stdout()` lands.
 
 local M = {}
-
-M.EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 local hash_cmd = nil
 
@@ -16,7 +15,7 @@ local function pick_hash_cmd()
     end
     local ok, r = pcall(proc.run, {
         "sha256sum",
-        stdin = {},
+        stdin = "",
         stdout = "capture",
         stderr = "capture",
         check = false,
@@ -29,7 +28,7 @@ local function pick_hash_cmd()
         "shasum",
         "-a",
         "256",
-        stdin = {},
+        stdin = "",
         stdout = "capture",
         stderr = "capture",
         check = false,
@@ -42,7 +41,7 @@ local function pick_hash_cmd()
 end
 
 local function parse_hex_digest(out_bytes, label)
-    local text = bytes.decode_lossy(out_bytes)
+    local text = out_bytes:decode("replace")
     local hex = text:match("^([0-9a-fA-F]+)")
     if not hex or #hex ~= 64 then
         error("digest: unexpected output from " .. label .. ": " .. text)
@@ -50,46 +49,8 @@ local function parse_hex_digest(out_bytes, label)
     return hex:lower()
 end
 
-function M.sha256_bytes(data)
-    if data == nil or #data == 0 then
-        return M.EMPTY_SHA256
-    end
-    local base = pick_hash_cmd()
-    local cmd = {}
-    for i = 1, #base do
-        cmd[i] = base[i]
-    end
-    cmd.stdin = data
-    cmd.stdout = "capture"
-    cmd.stderr = "capture"
-    cmd.max_bytes = 4096
-    local r = proc.run(cmd)
-    return parse_hex_digest(r.stdout, base[1])
-end
-
-function M.sha256_string(s)
-    if s == nil or #s == 0 then
-        return M.EMPTY_SHA256
-    end
-    return M.sha256_bytes(string.encode(s))
-end
-
-function M.sha256_file(path)
-    local base = pick_hash_cmd()
-    local cmd = {}
-    for i = 1, #base do
-        cmd[i] = base[i]
-    end
-    cmd[#cmd + 1] = path
-    cmd.stdout = "capture"
-    cmd.stderr = "capture"
-    cmd.max_bytes = 4096
-    local r = proc.run(cmd)
-    return parse_hex_digest(r.stdout, base[1])
-end
-
 -- Run `argv` with its raw stdout streamed directly through an OS pipe into
--- sha256sum/shasum (zero Lua byte-array allocation; handles arbitrarily large
+-- sha256sum/shasum (zero Lua byte-buffer allocation; handles arbitrarily large
 -- stdout such as `io_write`'s 100 MiB output without truncating).
 function M.pipe_sha256(argv, opts)
     opts = opts or {}
@@ -127,8 +88,8 @@ function M.pipe_sha256(argv, opts)
         return {
             ok = false,
             start_error = tostring(res),
-            stdout = {},
-            stderr = {},
+            stdout = bytes.new(0),
+            stderr = bytes.new(0),
             elapsed_ns = elapsed_ns,
         }
     end
@@ -136,14 +97,14 @@ function M.pipe_sha256(argv, opts)
         return {
             ok = false,
             timed_out = true,
-            stdout = {},
-            stderr = {},
+            stdout = bytes.new(0),
+            stderr = bytes.new(0),
             elapsed_ns = elapsed_ns,
         }
     end
     local s1 = res.stages and res.stages[1]
     local s2 = res.stages and res.stages[2]
-    local s1_err = (s1 and s1.stderr) or {}
+    local s1_err = (s1 and s1.stderr) or bytes.new(0)
     if not s1 or not s2 then
         return {
             ok = false,

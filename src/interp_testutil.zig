@@ -242,7 +242,7 @@ pub fn expectProgram(source: [:0]const u8, expected: []const u8) !void {
 pub fn expectProgramTuned(source: [:0]const u8, expected: []const u8, opts: CapturedOpts) !void {
     inline for (.{ false, true }) |stress| {
         inline for (.{ .off, .record_only, .record_execute_noopt, .record_execute, .record_execute_native }) |mode| {
-            var buf: [256]u8 = undefined;
+            var buf: [512]u8 = undefined;
             var sink = io.Writer.fixed(&buf);
             try runCapturedTuned(testing.allocator, source, &sink, stress, mode, opts);
             try testing.expectEqualStrings(expected, sink.buffered());

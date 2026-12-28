@@ -1064,3 +1064,70 @@ test "[REQ-50.3] closing the VM kills a job that ignores SIGTERM" {
     try testing.expectEqual(Reaped{ .signaled = @intFromEnum(posix.SIG.KILL) }, job.ended[0].?);
     try testing.expect(groupGone(pgid));
 }
+
+test "proc_host: spawn (own_input = true) copies mutable stdin bytes at call time (doc 94 §2.4)" {
+    if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
+    var threaded = Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var cap: Capture = .{};
+    defer cap.deinit(testing.allocator);
+    var job = Job.init(testing.allocator, &cap);
+    defer job.deinit();
+
+    var input = [_]u8{ 'A', 'B', 'C', 'D' };
+    const fail = start(&job, threaded.io(), null, .{
+        .stages = &.{&.{ "/bin/sh", "-c", "sleep 0.05; cat" }},
+        .stdin = .{ .bytes = &input },
+        .stdout = .capture,
+        .stderr = .discard,
+        .max_bytes = 64,
+    }, true);
+    try testing.expect(fail == null);
+
+    // Mutate caller buffer immediately after spawn: child must still see "ABCD".
+    input[0] = 'X';
+    input[1] = 'Y';
+
+    job.wait();
+    try testing.expectEqualStrings("ABCD", cap.out.finish());
+}
+
+test "proc_host: vm proc.spawn copies mutable guest bytes stdin at call time (doc 94 §2.4)" {
+    if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const interp = @import("interp.zig");
+    const parser = @import("parser.zig");
+    const compiler = @import("compiler.zig");
+    const diag = @import("diag.zig");
+    const host_system = @import("host_system.zig");
+
+    var real_sys = host_system.RealSystem.init(gpa, mio.hostIo(), null);
+    defer real_sys.deinit();
+
+    var out_buf: [256]u8 = undefined;
+    var sink = mio.Writer.fixed(&out_buf);
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+    vm.out = &sink;
+    vm.system = real_sys.system();
+    try vm.enableSystem(.{ .proc = true });
+
+    const source =
+        \\local b = bytes.from_table({ 65, 66, 67, 68 })
+        \\local j = proc.spawn({ "/bin/sh", "-c", "sleep 0.05; cat", stdin = b, stdout = "capture", stderr = "null" })
+        \\b:fill(88) -- mutate guest bytes immediately after spawn
+        \\local r = j:wait()
+        \\assert(type(r.stdout) == "bytes")
+        \\assert(r.stdout == bytes.from_table({ 65, 66, 67, 68 }))
+        \\print(r.stdout:decode())
+    ;
+
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, source, &diags);
+    defer tree.deinit();
+    var chunk = try compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+    defer chunk.deinit();
+    _ = try vm.run(chunk.proto);
+    try testing.expectEqualStrings("ABCD\n", sink.buffered());
+}

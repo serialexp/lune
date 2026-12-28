@@ -35,7 +35,6 @@ if _dir then
 end
 
 local args = require("tools.lib.args")
-local bytes = require("tools.lib.bytes")
 local corpus = require("tools.lib.corpus")
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
@@ -299,7 +298,7 @@ function M.main(argv)
     local not_jit_debug = false
     for i, b in ipairs(benches) do
         local res = results[i]
-        local text = bytes.decode_lossy(res.stderr)
+        local text = res.stderr:decode("replace")
         local row = M.parse(b.name, text)
         row.rc = res.code or -1
         if res.start_error then

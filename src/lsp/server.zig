@@ -2236,6 +2236,23 @@ test "library: hover, signature help, and members after a dot, from the stdlib t
         try testing.expectEqualStrings("string.format(formatstring, ...)", it.object.get("detail").?.string);
     }
     try testing.expect(found);
+
+    // Doc 94: `bytes` hover, signature help, and member completion.
+    h.server.known_globals = &.{ "print", "string", "bytes" };
+    const b_hover = try askAt(&h, "local b = bytes.sha256(x)", "textDocument/hover", 0, 18, "");
+    try testing.expect(std.mem.indexOf(u8, b_hover.object.get("result").?.object.get("contents").?.object.get("value").?.string, "bytes.sha256(data)") != null);
+    const b_sig = try askAt(&h, "bytes.pack_into(b, ", "textDocument/signatureHelp", 0, 19, "");
+    try testing.expectEqual(@as(i64, 1), b_sig.object.get("result").?.object.get("activeParameter").?.integer);
+    try testing.expectEqualStrings("bytes.pack_into(b, pos, fmt, ...)", b_sig.object.get("result").?.object.get("signatures").?.array.items[0].object.get("label").?.string);
+    const b_members = try askAt(&h, "local x = bytes.", "textDocument/completion", 0, 16, "");
+    var found_pack = false;
+    for (b_members.object.get("result").?.object.get("items").?.array.items) |it| {
+        if (std.mem.eql(u8, it.object.get("label").?.string, "unpack")) {
+            found_pack = true;
+            try testing.expectEqualStrings("bytes.unpack(b, fmt [, pos])", it.object.get("detail").?.string);
+        }
+    }
+    try testing.expect(found_pack);
 }
 
 // ---- syntax over the wire (doc 74 §7.1) ----

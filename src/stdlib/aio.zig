@@ -30,6 +30,7 @@ const interp = @import("../interp.zig");
 const system = @import("../system.zig");
 const table = @import("../table.zig");
 const stdio = @import("io.zig");
+const Bytes = @import("../bytes_obj.zig").Bytes;
 
 const Value = value.Value;
 const Vm = interp.Vm;
@@ -128,18 +129,18 @@ fn aioRead(ctx: *anyopaque, args: []const Value) anyerror!Value {
     return begin(vm, kind, args[0], .{ .read = path });
 }
 
-/// `aio.write`/`aio.append`: `data` is copied by the host at `start`.
+/// `aio.write`/`aio.append`: `data` is copied by the host at `start` (doc 94 §2.4).
 fn writeOp(vm: *Vm, args: []const Value, kind: Kind) anyerror!Value {
     const path = try pathArg(vm, args);
-    if (args.len < 2) return vm.badArg(2, "string or byte array", null);
+    if (args.len < 2) return vm.badArg(2, "string or bytes", null);
     const d = args[1];
     var buf: [64]u8 = undefined;
     const data: []const u8 = if (d.isNumber() or interp.strBytes(d) != null)
         try interp.coerceConcat(d, &buf)
-    else if (stdio.asByteArray(d)) |t| blk: {
-        try stdio.checkByteArray(vm, t);
-        break :blk try stdio.byteArrayBytes(vm, t);
-    } else return vm.badArg(2, "string or byte array", d);
+    else if (Bytes.asBytes(d)) |b|
+        b.bytes()
+    else
+        return vm.badArg(2, "string or bytes", d);
     try interp.noteIoErrorMode(vm);
     return begin(vm, kind, args[0], .{ .write = .{ .path = path, .data = data, .append = kind == .append } });
 }

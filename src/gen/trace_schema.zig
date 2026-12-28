@@ -5,7 +5,7 @@ const binschema = @import("binschema");
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_ConstString = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, ConstString: ConstString };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_HeapRef = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, HeapRef: HeapRef };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_HeapRef_DeadSlot = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, HeapRef: HeapRef, DeadSlot: DeadSlot };
-pub const BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative_HeapRng = union(enum) { HeapString: HeapString, HeapTable: HeapTable, HeapClosure: HeapClosure, HeapNative: HeapNative, HeapUpvalue: HeapUpvalue, HeapFile: HeapFile, HeapThread: HeapThread, HeapBytes: HeapBytes, HeapHostNative: HeapHostNative, HeapRng: HeapRng };
+pub const BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative_HeapRng_HeapByteBuffer_HeapSha256 = union(enum) { HeapString: HeapString, HeapTable: HeapTable, HeapClosure: HeapClosure, HeapNative: HeapNative, HeapUpvalue: HeapUpvalue, HeapFile: HeapFile, HeapThread: HeapThread, HeapBytes: HeapBytes, HeapHostNative: HeapHostNative, HeapRng: HeapRng, HeapByteBuffer: HeapByteBuffer, HeapSha256: HeapSha256 };
 pub const BsUnion_ConstNil_ConstBool_ConstInt_ConstFloat_ConstString_EffectBytes_HostFail = union(enum) { ConstNil: ConstNil, ConstBool: ConstBool, ConstInt: ConstInt, ConstFloat: ConstFloat, ConstString: ConstString, EffectBytes: EffectBytes, HostFail: HostFail };
 
 pub const ConstInt = struct {
@@ -1412,6 +1412,88 @@ pub const HeapRng = struct {
     }
 };
 
+pub const HeapByteBuffer = struct {
+    bytes: []const u8,
+
+    pub fn encode(self: HeapByteBuffer, allocator: std.mem.Allocator) binschema.Error![]u8 {
+        var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
+        errdefer enc.deinit();
+        var ctx = binschema.EncodeContext.init(allocator);
+        defer ctx.deinit();
+        try self.encodeInto(&enc, &ctx);
+        return enc.finish();
+    }
+
+    pub fn encodeInto(self: HeapByteBuffer, enc: *binschema.BitStreamEncoder, ctx: *binschema.EncodeContext) binschema.Error!void {
+        _ = ctx;
+        try enc.writeUint32(@intCast(self.bytes.len), .little_endian);
+        try enc.writeBytes(self.bytes);
+    }
+
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!HeapByteBuffer {
+        var dec = binschema.BitStreamDecoder.init(bytes, .lsb_first);
+        return decodeWith(allocator, &dec, null);
+    }
+
+    pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!HeapByteBuffer {
+        _ = allocator;
+        _ = root;
+        var result: HeapByteBuffer = undefined;
+        const _len_0 = try dec.readUint32(.little_endian);
+        result.bytes = try dec.readBytesSlice(_len_0);
+        return result;
+    }
+};
+
+pub const HeapSha256 = struct {
+    s: []const u32,
+    buf: []const u8,
+    total_len: u64,
+
+    pub fn encode(self: HeapSha256, allocator: std.mem.Allocator) binschema.Error![]u8 {
+        var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
+        errdefer enc.deinit();
+        var ctx = binschema.EncodeContext.init(allocator);
+        defer ctx.deinit();
+        try self.encodeInto(&enc, &ctx);
+        return enc.finish();
+    }
+
+    pub fn encodeInto(self: HeapSha256, enc: *binschema.BitStreamEncoder, ctx: *binschema.EncodeContext) binschema.Error!void {
+        _ = ctx;
+        try enc.writeUint8(@intCast(self.s.len));
+        for (self.s) |_item_0| {
+            try enc.writeUint32(_item_0, .little_endian);
+        }
+        try enc.writeUint8(@intCast(self.buf.len));
+        try enc.writeBytes(self.buf);
+        try enc.writeUint64(self.total_len, .little_endian);
+    }
+
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!HeapSha256 {
+        var dec = binschema.BitStreamDecoder.init(bytes, .lsb_first);
+        return decodeWith(allocator, &dec, null);
+    }
+
+    pub fn decodeWith(allocator: std.mem.Allocator, dec: *binschema.BitStreamDecoder, root: ?*anyopaque) binschema.Error!HeapSha256 {
+        _ = root;
+        var result: HeapSha256 = undefined;
+        const _len_4 = try dec.readUint8();
+        const _cnt_5: usize = try binschema.checkedUsize(_len_4);
+        if (_cnt_5 > dec.remainingBytes() / 4) return error.IncompleteData;
+        const _buf_7 = try allocator.alloc(u32, _cnt_5);
+        errdefer allocator.free(_buf_7);
+        for (0.._buf_7.len) |_i_6| {
+            _buf_7[_i_6] = try dec.readUint32(.little_endian);
+        }
+        result.s = _buf_7;
+        const _len_8 = try dec.readUint8();
+        result.buf = try dec.readBytesSlice(_len_8);
+        result.total_len = try dec.readUint64(.little_endian);
+        return result;
+    }
+};
+
 pub const ThreadContext = struct {
     stack: []const StackValue,
     frames: []const FrameRef,
@@ -1565,7 +1647,7 @@ pub const HeapThread = struct {
 pub const HeapObject = struct {
     id: u32,
     obj_type: u8,
-    body: BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative_HeapRng,
+    body: BsUnion_HeapString_HeapTable_HeapClosure_HeapNative_HeapUpvalue_HeapFile_HeapThread_HeapBytes_HeapHostNative_HeapRng_HeapByteBuffer_HeapSha256,
 
     pub fn encode(self: HeapObject, allocator: std.mem.Allocator) binschema.Error![]u8 {
         var enc = binschema.BitStreamEncoder.init(allocator, .lsb_first);
@@ -1590,6 +1672,8 @@ pub const HeapObject = struct {
             .HeapBytes => |_uv_7| try _uv_7.encodeInto(enc, ctx),
             .HeapHostNative => |_uv_8| try _uv_8.encodeInto(enc, ctx),
             .HeapRng => |_uv_9| try _uv_9.encodeInto(enc, ctx),
+            .HeapByteBuffer => |_uv_10| try _uv_10.encodeInto(enc, ctx),
+            .HeapSha256 => |_uv_11| try _uv_11.encodeInto(enc, ctx),
         }
     }
 
@@ -1631,6 +1715,12 @@ pub const HeapObject = struct {
         }
         else if (result.obj_type == 11) {
             result.body = .{ .HeapRng = try HeapRng.decodeWith(allocator, dec, root) };
+        }
+        else if (result.obj_type == 12) {
+            result.body = .{ .HeapByteBuffer = try HeapByteBuffer.decodeWith(allocator, dec, root) };
+        }
+        else if (result.obj_type == 13) {
+            result.body = .{ .HeapSha256 = try HeapSha256.decodeWith(allocator, dec, root) };
         }
         else {
             return error.InvalidVariant;
@@ -1945,6 +2035,8 @@ pub const Keyframe = struct {
     string_metatable_id: u32,
     file_metatable_id: u32,
     rng_metatable_id: u32,
+    bytes_metatable_id: u32,
+    sha256_metatable_id: u32,
     io_input_id: u32,
     io_output_id: u32,
     next_file_id: u32,
@@ -1982,6 +2074,8 @@ pub const Keyframe = struct {
         try enc.writeUint32(self.string_metatable_id, .little_endian);
         try enc.writeUint32(self.file_metatable_id, .little_endian);
         try enc.writeUint32(self.rng_metatable_id, .little_endian);
+        try enc.writeUint32(self.bytes_metatable_id, .little_endian);
+        try enc.writeUint32(self.sha256_metatable_id, .little_endian);
         try enc.writeUint32(self.io_input_id, .little_endian);
         try enc.writeUint32(self.io_output_id, .little_endian);
         try enc.writeUint32(self.next_file_id, .little_endian);
@@ -2044,6 +2138,8 @@ pub const Keyframe = struct {
         result.string_metatable_id = try dec.readUint32(.little_endian);
         result.file_metatable_id = try dec.readUint32(.little_endian);
         result.rng_metatable_id = try dec.readUint32(.little_endian);
+        result.bytes_metatable_id = try dec.readUint32(.little_endian);
+        result.sha256_metatable_id = try dec.readUint32(.little_endian);
         result.io_input_id = try dec.readUint32(.little_endian);
         result.io_output_id = try dec.readUint32(.little_endian);
         result.next_file_id = try dec.readUint32(.little_endian);

@@ -204,7 +204,7 @@ test "native error names rank unregistered aliases by length and then rendered b
         \\package.loaded = false
         \\print(pcall(step, false))
     ;
-    const suffix = "' (table expected, got boolean)\n";
+    const suffix = "' (table or bytes expected, got boolean)\n";
     const expected = "false\tbad argument #1 to 'a-.z" ++ suffix ++
         "false\tbad argument #1 to 'a.ab" ++ suffix ++
         "false\tbad argument #1 to 'z" ++ suffix ++

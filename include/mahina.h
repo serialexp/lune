@@ -20,7 +20,7 @@
  * any thread may call.
  *
  * VALUE LIFETIME (the one rule to internalize): an mh_value with a heap type
- * (string/table/function) is BORROWED. It stays valid:
+ * (string/bytes/table/function) is BORROWED. It stays valid:
  *   - until the next API call on this VM that can allocate or run guest code
  *     (such calls clear the internal "parked results" root when the VM is
  *     idle) — EXCEPT values you pass as arguments to that very call, which
@@ -28,11 +28,14 @@
  *   - indefinitely, while an mh_ref you created for it is alive.
  * Inside a host callback nothing is cleared, so values obtained there stay
  *  valid for the whole callback. mh_ref_create / the pure accessors
- * (mh_value_type/int/float/bool/truthy/str, mh_last_error, mh_output,
+ * (mh_value_type/int/float/bool/truthy/str/bytes, mh_last_error, mh_output,
  * mh_collect, mh_mem_stats_get) never invalidate anything.
  *
  * String bytes returned by mh_value_str are borrowed from the (non-moving)
- * GC heap and stay valid exactly as long as the value itself (above).
+ * GC heap and stay valid exactly as long as the value itself (above). Buffer
+ * bytes returned by mh_value_bytes follow the same lifetime, and because
+ * bytes values are mutable in place, the slice contents are also invalidated
+ * if guest code or a VM call mutates the buffer.
  *
  * ERRORS: failing calls return an mh_status and store a rendered message
  * retrievable with mh_last_error (borrowed until the next failing call).
@@ -96,7 +99,8 @@ typedef enum mh_type {
     MH_STRING = 4,
     MH_TABLE = 5,
     MH_FUNCTION = 6,
-    MH_OTHER = 7
+    MH_OTHER = 7,
+    MH_BYTES = 8
 } mh_type;
 
 /* Borrowed bytes + length. Never NUL-terminated by contract. */
@@ -300,6 +304,8 @@ mh_value mh_int(int64_t i);
 mh_value mh_float(double f);
 /* Intern host bytes as a guest string (result parked). */
 mh_status mh_string_new(mh_vm *vm, mh_str bytes, mh_value *out);
+/* Copy host bytes into a new mutable guest bytes buffer (result parked). */
+mh_status mh_bytes_new(mh_vm *vm, mh_str data, mh_value *out);
 
 mh_type mh_value_type(mh_value v);
 int mh_value_truthy(mh_value v); /* Lua truthiness */
@@ -308,6 +314,9 @@ mh_status mh_value_float(mh_value v, double *out);  /* int or float tag    */
 mh_status mh_value_bool(mh_value v, int *out);      /* bool tag only       */
 /* Borrowed string bytes (see VALUE LIFETIME above). */
 mh_status mh_value_str(mh_vm *vm, mh_value v, mh_str *out);
+/* Borrowed bytes buffer slice (see VALUE LIFETIME above; valid until next VM
+ * call, buffer mutation, or GC). */
+mh_status mh_value_bytes(mh_vm *vm, mh_value v, mh_str *out);
 
 /* ---- globals ------------------------------------------------------------ */
 

@@ -10,7 +10,6 @@ elseif _src == "test_fuzz_jit.mah" then
     package.path = "../?.mah;../?/init.mah"
 end
 
-local bytes = require("tools.lib.bytes")
 local corpus = require("tools.lib.corpus")
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
@@ -37,41 +36,12 @@ local function make_sh_binary(dir, name, body)
     return path
 end
 
-local function make_u32_le(v)
-    return { v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff }
-end
-
-local function make_u64_le(v)
-    return {
-        v & 0xff,
-        (v >> 8) & 0xff,
-        (v >> 16) & 0xff,
-        (v >> 24) & 0xff,
-        (v >> 32) & 0xff,
-        (v >> 40) & 0xff,
-        (v >> 48) & 0xff,
-        (v >> 56) & 0xff,
-    }
-end
-
-local function repeat_byte(b, count)
-    local out = {}
-    for i = 1, count do
-        out[i] = b
-    end
-    return out
-end
-
 local function make_str_bytes(s)
     local raw = string.encode(s)
-    local out = make_u32_le(#raw)
-    for i = 1, #raw do
-        out[#out + 1] = raw[i]
-    end
-    return out
+    return bytes.concat(bytes.pack("<I4", #raw), raw)
 end
 
--- Build a synthetic v32 SnapshotFile byte array with `version`, `payload`,
+-- Build a synthetic SnapshotFile byte buffer with `version`, `payload`,
 -- `safepoint_seq`, `next_display_number`, `display_entries`, and optional
 -- `pkg_spec` (`{ has_root = 0|1, owners = {...}, resolved = {...} }`).
 local function make_keyframe_blob(
@@ -83,53 +53,42 @@ local function make_keyframe_blob(
     pkg_spec
 )
     local chunks = {
-        make_u32_le(version), -- SnapshotFile.version
+        bytes.pack("<I4", version), -- SnapshotFile.version
         payload_bytes,
-        make_u64_le(safepoint_seq), -- vm_state.safepoint_seq
-        repeat_byte(0x11, 33), -- vm_state 33 fixed tail bytes
-        repeat_byte(0, 13), -- host_roots (12 zeros) + host_entry.len (1 zero)
-        make_u64_le(next_disp), -- next_display_number
-        make_u32_le(#display_entries), -- display_numbers.len
+        bytes.pack("<I8", safepoint_seq), -- vm_state.safepoint_seq
+        bytes.new(33, 0x11), -- vm_state 33 fixed tail bytes
+        bytes.new(13, 0), -- host_roots (12 zeros) + host_entry.len (1 zero)
+        bytes.pack("<I8", next_disp), -- next_display_number
+        bytes.pack("<I4", #display_entries), -- display_numbers.len
     }
     for i = 1, #display_entries do
         local e = display_entries[i]
-        chunks[#chunks + 1] = make_u32_le(e[1])
-        chunks[#chunks + 1] = make_u64_le(e[2])
+        chunks[#chunks + 1] = bytes.pack("<I4I8", e[1], e[2])
     end
     local has_root = (pkg_spec and pkg_spec.has_root) or 0
     local owners = (pkg_spec and pkg_spec.owners) or {}
     local resolved = (pkg_spec and pkg_spec.resolved) or {}
-    chunks[#chunks + 1] = { has_root }
-    chunks[#chunks + 1] = make_u32_le(#owners)
+    chunks[#chunks + 1] = bytes.pack("<BI4", has_root, #owners)
     for i = 1, #owners do
         local o = owners[i]
-        chunks[#chunks + 1] = { o.kind }
+        chunks[#chunks + 1] = bytes.pack("B", o.kind)
         chunks[#chunks + 1] = make_str_bytes(o.key_prefix)
         chunks[#chunks + 1] = make_str_bytes(o.shown_prefix)
         local deps = o.deps or {}
-        chunks[#chunks + 1] = make_u32_le(#deps)
+        chunks[#chunks + 1] = bytes.pack("<I4", #deps)
         for j = 1, #deps do
             chunks[#chunks + 1] = make_str_bytes(deps[j].key)
-            chunks[#chunks + 1] = make_u32_le(deps[j].owner)
+            chunks[#chunks + 1] = bytes.pack("<I4", deps[j].owner)
         end
     end
-    chunks[#chunks + 1] = make_u32_le(#resolved)
+    chunks[#chunks + 1] = bytes.pack("<I4", #resolved)
     for i = 1, #resolved do
         local r = resolved[i]
-        chunks[#chunks + 1] = make_u32_le(r.owner)
+        chunks[#chunks + 1] = bytes.pack("<I4", r.owner)
         chunks[#chunks + 1] = make_str_bytes(r.name)
         chunks[#chunks + 1] = make_str_bytes(r.key)
     end
-    local out = {}
-    local n = 0
-    for i = 1, #chunks do
-        local c = chunks[i]
-        for j = 1, #c do
-            n = n + 1
-            out[n] = c[j]
-        end
-    end
-    return out
+    return bytes.concat(table.unpack(chunks))
 end
 
 local function concat_mode_flags(mode_list)
@@ -169,7 +128,7 @@ local function trace_coverage(shape, seed_count)
         local results = pool.run(tasks, { jobs = JOBS })
         for i = 1, #tasks do
             local seed = tasks[i].seed
-            local text = bytes.decode_lossy(results[i].stderr)
+            local text = results[i].stderr:decode("replace")
             local entries_s = text:match("trace entries:%s+(%d+)")
             if entries_s and tonumber(entries_s) > 0 then
                 entered[#entered + 1] = seed
@@ -259,8 +218,8 @@ T.test("a seed gives the same program in every process and seed order", function
             timeout = 60,
             max_bytes = 16 * 1024 * 1024,
         })
-        T.eq(r.code, 0, "show subprocess failed: " .. bytes.decode_lossy(r.stderr))
-        T.eq(bytes.decode_lossy(r.stdout), here, "subprocess --show mismatch for salt=" .. salt)
+        T.eq(r.code, 0, "show subprocess failed: " .. r.stderr:decode("replace"))
+        T.eq(r.stdout:decode("replace"), here, "subprocess --show mismatch for salt=" .. salt)
     end
 end)
 
@@ -304,8 +263,8 @@ T.test("programs run cleanly on tier 0 (25 seeds x all 11 shapes)", function()
             T.eq(r.start_error, nil, label .. " start_error")
             T.eq(r.timed_out, false, label .. " timed_out")
             T.eq(r.signal, nil, label .. " signal")
-            T.eq(r.code, 0, label .. " stderr=" .. bytes.decode_lossy(r.stderr))
-            T.eq(#r.stderr, 0, label .. " non-empty stderr=" .. bytes.decode_lossy(r.stderr))
+            T.eq(r.code, 0, label .. " stderr=" .. r.stderr:decode("replace"))
+            T.eq(#r.stderr, 0, label .. " non-empty stderr=" .. r.stderr:decode("replace"))
             T.ok(#r.stdout > 0, label .. " empty stdout")
         end
     end)
@@ -344,7 +303,7 @@ T.test("a program that agrees is deleted", function()
             { with_variants = true, timeout = 60 }
         )
         T.eq(want.rc, 0)
-        T.eq(bytes.decode_lossy(want.stdout), "1\n")
+        T.eq(want.stdout:decode("replace"), "1\n")
         T.eq(#want.stderr, 0)
         T.eq(#diffs, 0)
         T.ok(not fs.exists(path), "agreeing script was not deleted: " .. path)
@@ -374,7 +333,7 @@ echo 1
         T.eq(diffs[1].binary, broken)
         T.eq(diffs[1].mode, "jit")
         T.eq(diffs[1].got.rc, 0)
-        T.eq(bytes.decode_lossy(diffs[1].got.stdout), "2\n")
+        T.eq(diffs[1].got.stdout:decode("replace"), "2\n")
         T.eq(fs.basename(path), "glue-7.lua")
         T.eq(fs.read_text(path), fuzz_jit.generate("glue", 7))
     end)
@@ -528,7 +487,7 @@ T.test("long shape exhausts default recorder budgets (too_long and no_snapshot)"
         for i = 1, #tasks do
             local r = results[i]
             T.eq(r.code, 0, "long seed " .. tostring(tasks[i].seed) .. " failed")
-            local text = bytes.decode_lossy(r.stderr)
+            local text = r.stderr:decode("replace")
             if text:find("too_long", 1, true) then
                 too_long = too_long + 1
             end
@@ -602,12 +561,12 @@ printf '%s\n' "$out"
             tmp,
             { with_variants = false, timeout = 60, limit_flags = lf, check_keyframes = false }
         )
-        T.eq(bytes.decode_lossy(want.stdout), "\n")
+        T.eq(want.stdout:decode("replace"), "\n")
         T.eq(#diffs, 2)
         T.eq(diffs[1].mode, "trace")
         T.eq(diffs[2].mode, "jit")
         for i = 1, #diffs do
-            local out = bytes.decode_lossy(diffs[i].got.stdout)
+            local out = diffs[i].got.stdout:decode("replace")
             for j = 1, #lf do
                 T.ok(out:find(lf[j], 1, true) ~= nil, "missing " .. lf[j] .. " in " .. out)
             end
@@ -631,7 +590,7 @@ T.test("aliases shape generates freeze, setmetatable, tclone, and sencode", func
         if src:find("table.clone(", 1, true) then
             saw_tclone = true
         end
-        if src:find("string.encode(", 1, true) then
+        if src:find("local t = { 99, 98, 97 }", 1, true) then
             saw_sencode = true
         end
     end
@@ -756,29 +715,19 @@ echo 1
 end)
 
 T.test(
-    "keyframe normalization checks current version (v33) strictly and catches payload diffs",
+    "keyframe normalization checks current version (v34) strictly and catches payload diffs",
     function()
         local cur = fuzz_jit.SNAPSHOT_VERSION
-        T.eq(cur, 33)
+        T.eq(cur, 34)
 
         -- Pure unit check on synthetic v32 keyframes with K=0 and K=3 DisplayNumbers.
-        local pay_a = repeat_byte(0x41, 24)
-        local pay_b = repeat_byte(0x42, 24)
+        local pay_a = bytes.new(24, 0x41)
+        local pay_b = bytes.new(24, 0x42)
         local v32_k0_s1 = make_keyframe_blob(cur, pay_a, 11, 1, {})
         local v32_k0_s2 = make_keyframe_blob(cur, pay_a, 99999, 1, {})
         local v32_k0_diff = make_keyframe_blob(cur, pay_b, 11, 1, {})
-        T.ok(
-            bytes.equal(
-                fuzz_jit.normalize_keyframe(v32_k0_s1),
-                fuzz_jit.normalize_keyframe(v32_k0_s2)
-            )
-        )
-        T.ok(
-            not bytes.equal(
-                fuzz_jit.normalize_keyframe(v32_k0_s1),
-                fuzz_jit.normalize_keyframe(v32_k0_diff)
-            )
-        )
+        T.eq(fuzz_jit.normalize_keyframe(v32_k0_s1), fuzz_jit.normalize_keyframe(v32_k0_s2))
+        T.ok(fuzz_jit.normalize_keyframe(v32_k0_s1) ~= fuzz_jit.normalize_keyframe(v32_k0_diff))
 
         local disps = {
             { 10, 1 },
@@ -792,17 +741,9 @@ T.test(
             { 43, 2 },
             { 99, 5 },
         })
+        T.eq(fuzz_jit.normalize_keyframe(v32_k3_s1), fuzz_jit.normalize_keyframe(v32_k3_s2))
         T.ok(
-            bytes.equal(
-                fuzz_jit.normalize_keyframe(v32_k3_s1),
-                fuzz_jit.normalize_keyframe(v32_k3_s2)
-            )
-        )
-        T.ok(
-            not bytes.equal(
-                fuzz_jit.normalize_keyframe(v32_k3_s1),
-                fuzz_jit.normalize_keyframe(v32_k3_diff_disp)
-            )
+            fuzz_jit.normalize_keyframe(v32_k3_s1) ~= fuzz_jit.normalize_keyframe(v32_k3_diff_disp)
         )
 
         -- Non-empty pkg_map and pkg_resolved are parsed properly and diffs in them are caught.
@@ -838,21 +779,11 @@ T.test(
         local v32_pkg_s1 = make_keyframe_blob(cur, pay_a, 77, 6, disps, pkg_a)
         local v32_pkg_s2 = make_keyframe_blob(cur, pay_a, 8888, 6, disps, pkg_a)
         local v32_pkg_diff = make_keyframe_blob(cur, pay_a, 77, 6, disps, pkg_b)
-        T.ok(
-            bytes.equal(
-                fuzz_jit.normalize_keyframe(v32_pkg_s1),
-                fuzz_jit.normalize_keyframe(v32_pkg_s2)
-            )
-        )
-        T.ok(
-            not bytes.equal(
-                fuzz_jit.normalize_keyframe(v32_pkg_s1),
-                fuzz_jit.normalize_keyframe(v32_pkg_diff)
-            )
-        )
+        T.eq(fuzz_jit.normalize_keyframe(v32_pkg_s1), fuzz_jit.normalize_keyframe(v32_pkg_s2))
+        T.ok(fuzz_jit.normalize_keyframe(v32_pkg_s1) ~= fuzz_jit.normalize_keyframe(v32_pkg_diff))
 
-        -- Any other snapshot format version (v28..v32, v34) must raise an error naming both versions.
-        for _, bad_ver in ipairs({ 28, 29, 30, 31, 32, 34 }) do
+        -- Any other snapshot format version (v28..v33, v35) must raise an error naming both versions.
+        for _, bad_ver in ipairs({ 28, 29, 30, 31, 32, 33, 35 }) do
             local bad_blob = make_keyframe_blob(bad_ver, pay_a, 11, 1, {})
             local ok, err = pcall(fuzz_jit.normalize_keyframe, bad_blob)
             T.eq(ok, false, "expected error for snapshot version " .. tostring(bad_ver))
@@ -867,8 +798,8 @@ T.test(
             )
         end
 
-        -- Stand-in binary check (POSIX sh + printf): v33 blob, payload diff vs seq-only diff.
-        -- v33 header: version=33 (0x21 = \041 LE), 20-byte payload, 8-byte safepoint_seq,
+        -- Stand-in binary check (POSIX sh + printf): v34 blob, payload diff vs seq-only diff.
+        -- v34 header: version=34 (0x22 = \042 LE), 20-byte payload, 8-byte safepoint_seq,
         -- 46 zero bytes (33 vm_state tail + 13 host zeros), next_display_number=1,
         -- display_numbers.len=0, empty pkg_map (5 zeros) + empty pkg_resolved (4 zeros).
         with_tmp(function(tmp)
@@ -887,9 +818,9 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_trace" -eq 1 ] && [ "$is_jit" -eq 0 ]; then
-        printf '\041\000\000\000BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\042\000\000\000BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
     else
-        printf '\041\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\042\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
     printf '\001\000\000\000\000\000\000\000' >> "$kf"
@@ -905,7 +836,7 @@ fi
             )
             T.eq(#diffs, 1)
             T.eq(diffs[1].mode, "trace")
-            T.ok(bytes.decode_lossy(diffs[1].got.stderr):find("keyframe differs:", 1, true) ~= nil)
+            T.ok(diffs[1].got.stderr:decode("replace"):find("keyframe differs:", 1, true) ~= nil)
             T.ok(fs.exists(path))
 
             local kf_seq = make_sh_binary(tmp, "kf_seq", [[
@@ -921,9 +852,9 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_jit" -eq 1 ]; then
-        printf '\041\000\000\000AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
+        printf '\042\000\000\000AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
     else
-        printf '\041\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\042\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
     printf '\001\000\000\000\000\000\000\000' >> "$kf"
@@ -1023,8 +954,8 @@ T.test(
                 cwd = other_dir,
                 timeout = 30,
             })
-            T.eq(r.code, 0, "stderr=" .. bytes.decode_lossy(r.stderr))
-            T.eq(bytes.decode_lossy(r.stdout), "-- glue 0\n" .. fuzz_jit.generate("glue", 0))
+            T.eq(r.code, 0, "stderr=" .. r.stderr:decode("replace"))
+            T.eq(r.stdout:decode("replace"), "-- glue 0\n" .. fuzz_jit.generate("glue", 0))
         end)
     end
 )

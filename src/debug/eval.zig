@@ -40,6 +40,8 @@ const strlit = @import("../strlit.zig");
 const table = @import("../table.zig");
 const function = @import("../function.zig");
 const string = @import("../string.zig");
+const bytes_obj = @import("../bytes_obj.zig");
+const byte_ops = @import("../bytes.zig");
 const io = @import("../io.zig");
 const Diagnostics = @import("../diag.zig").Diagnostics;
 
@@ -332,6 +334,20 @@ const Evaluator = struct {
         switch (obj.heapType()) {
             .table => {},
             .string => return self.refuse("indexing a string goes through its metatable", .{}),
+            .bytes => {
+                const rk: Value = switch (key) {
+                    .value => |v| table.normalizeKey(v),
+                    .text => return self.refuse("indexing a bytes goes through its metatable", .{}),
+                };
+                if (rk.isInt()) {
+                    const b = bytes_obj.Bytes.fromHeader(obj.asHeap());
+                    const i = rk.asInt();
+                    if (i >= 1 and i <= @as(i64, @intCast(b.len)))
+                        return Value.int(b.bytes()[@intCast(i - 1)]);
+                    return Value.nil();
+                }
+                return self.refuse("indexing a bytes goes through its metatable", .{});
+            },
             .typed_array => return self.refuse("evaluate does not read typed arrays yet", .{}),
             else => if (self.metatable(obj) != null)
                 return self.refuse("indexing a {s} goes through its metatable", .{obj.typeName()})
@@ -498,6 +514,12 @@ const Evaluator = struct {
         const x = a.value;
         const y = b.value;
         if (arith.eq(x, y)) return true;
+        if (x.isHeap() and x.heapType() == .bytes and y.isHeap() and y.heapType() == .bytes) {
+            return byte_ops.eql(
+                bytes_obj.Bytes.fromHeader(x.asHeap()).bytes(),
+                bytes_obj.Bytes.fromHeader(y.asHeap()).bytes(),
+            );
+        }
         const tables = x.isHeap() and x.heapType() == .table and y.isHeap() and y.heapType() == .table;
         if (tables and (self.hasMeta(x, self.vm.mm.eq) or self.hasMeta(y, self.vm.mm.eq)))
             return self.refuse("comparing two tables with an __eq metamethod", .{});

@@ -86,6 +86,7 @@ pub const dap = @import("dap.zig");
 
 /// Phase 3 — runtime heap objects + bytecode ISA + tier-0 interpreter.
 pub const string = @import("string.zig");
+pub const bytes_obj = @import("bytes_obj.zig");
 pub const array = @import("array.zig");
 /// The owned hash part backing `Table.hash` (doc 49) — extern layout for the
 /// JIT's inline HREFK access.
@@ -113,6 +114,7 @@ pub const stdlib_json = @import("stdlib/json.zig");
 pub const stdlib_base = @import("stdlib/base.zig");
 pub const stdlib_basic = @import("stdlib/basic.zig");
 pub const stdlib_string = @import("stdlib/string.zig");
+pub const stdlib_bytes = @import("stdlib/bytes.zig");
 pub const stdlib_pattern = @import("stdlib/pattern.zig");
 /// Exact binary64 → decimal conversion backing `string.format`'s `%f`/`%e`/`%g`.
 pub const stdlib_decimal = @import("stdlib/decimal.zig");
@@ -241,6 +243,8 @@ test {
     _ = dap;
     _ = @import("strlit.zig");
     _ = string;
+    _ = bytes_obj;
+    _ = stdlib_bytes;
     _ = array;
     _ = table;
     _ = function;

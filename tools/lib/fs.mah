@@ -1,6 +1,5 @@
 -- Path, filesystem, and host-environment helpers for mahina CLI tools.
 
-local bytes = require("tools.lib.bytes")
 local std_fs = fs
 
 local M = {}
@@ -257,7 +256,7 @@ function M.read_bytes(p)
     if not ok then
         error(data, 0)
     end
-    return data or {}
+    return data or bytes.new(0)
 end
 
 function M.write_text(p, text)
@@ -343,7 +342,7 @@ function M.git_rev(root)
         check = false,
     })
     if ok and r.ok then
-        local rev = bytes.decode_lossy(r.stdout):gsub("%s+", "")
+        local rev = r.stdout:decode("replace"):gsub("%s+", "")
         if rev ~= "" then
             return rev
         end

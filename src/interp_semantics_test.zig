@@ -660,31 +660,33 @@ test "errmsg: a math native names the function and the argument, located" {
 // byte-identical across all modes via `expectProgram`. A `load` native is a
 // trace barrier like any native, so the compile never perturbs the JIT.
 
-test "string.encode: s:encode() yields a byte array (UTF-8) across all modes" {
+test "string.encode: s:encode() yields a bytes buffer (UTF-8) across all modes" {
     try expectProgram(
         \\local b = ("Hi"):encode()
-        \\print(b[1], b[2], #b)
+        \\print(type(b), b[1], b[2], #b)
         \\local e = ("é"):encode()
-        \\print(e[1], e[2], #e)
+        \\print(type(e), e[1], e[2], #e)
         \\
     ,
-        "72\t105\t2\n195\t169\t2\n",
+        "bytes\t72\t105\t2\nbytes\t195\t169\t2\n",
     );
 }
 
-test "string.decode: round-trips encode and reads a hand-built byte array" {
+test "string.decode: round-trips encode, decodes bytes, supports replace mode, rejects tables" {
     try expectProgram(
         \\print(string.decode(("héllo"):encode()) == "héllo")
-        \\print(string.decode({72, 105, 33}))
+        \\print(string.decode(bytes.from_table({72, 105, 33})))
+        \\print(string.decode(bytes.from_hex("61ff62"), "replace") == "a\u{FFFD}b")
+        \\print(pcall(string.decode, {72, 105, 33}))
         \\
     ,
-        "true\nHi!\n",
+        "true\nHi!\ntrue\nfalse\tbad argument #1 to 'string.decode' (bytes expected, got table)\n",
     );
 }
 
 test "string.decode: malformed UTF-8 is a catchable error" {
     try expectProgram(
-        \\local ok, msg = pcall(string.decode, {0xA9})
+        \\local ok, msg = pcall(string.decode, bytes.from_table({0xA9}))
         \\print(ok, type(msg))
         \\
     ,
@@ -1779,8 +1781,8 @@ test "doc 66: `itern` steps `ipairs` exactly as its native does" {
         \\print(pcall(function() for i, v in f, "ab", 0 do end end))
         \\
     ,
-        "false\tmain:2: bad argument #1 to '@ipairs_iter' (table expected, got number)\n" ++
-            "false\tmain:3: bad argument #1 to '@ipairs_iter' (table expected, got string)\n",
+        "false\tmain:2: bad argument #1 to '@ipairs_iter' (table or bytes expected, got number)\n" ++
+            "false\tmain:3: bad argument #1 to '@ipairs_iter' (table or bytes expected, got string)\n",
     );
 }
 
@@ -4725,15 +4727,15 @@ test "8-mode: string.encode, string.decode, string.codes, string.gmatch" {
         \\  local back = string.decode(bytes)
         \\  acc = acc + #bytes + #back + bytes[1]
         \\end
-        \\local raw = { 65, 66, 67, 195, 169 }
+        \\local raw = bytes.from_table({ 65, 66, 67, 195, 169 })
         \\for i = 1, 200 do
         \\  local s = string.decode(raw)
         \\  acc = acc + #s
         \\end
-        \\if not pcall(string.decode, { 256 }) then errs = errs + 1 end
-        \\if not pcall(string.decode, { -1 }) then errs = errs + 10 end
-        \\if not pcall(string.decode, { 0xff, 0xfe }) then errs = errs + 100 end
-        \\if not pcall(string.decode, { "x" }) then errs = errs + 1000 end
+        \\if not pcall(string.decode, { 65 }) then errs = errs + 1 end
+        \\if not pcall(string.decode, bytes.from_hex("fffe")) then errs = errs + 10 end
+        \\if not pcall(string.decode, raw, "badmode") then errs = errs + 100 end
+        \\if not pcall(string.decode, 123) then errs = errs + 1000 end
         \\for i = 1, 200 do
         \\  local fn_c, st_c = string.codes("abé")
         \\  local idx, cp = fn_c(st_c)

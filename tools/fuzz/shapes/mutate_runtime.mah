@@ -803,16 +803,16 @@ function M:build_string_table(alias_kind, ctrl, regime, sw, n)
         self:add('local dummy = string.encode("abcdef")')
         self:add("local box = { dummy, buf }")
         self:emit_selector(n, sw, regime, false)
-        local mut_choice = self.r:choice({ "change_byte", "widen_str", "shrink", "freeze" })
+        local mut_choice = self.r:choice({ "change_byte", "bad_utf8", "fill", "freeze_refusal" })
         local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
             if mut_choice == "change_byte" then
                 self:add(u .. "[1] = 90")
-            elseif mut_choice == "widen_str" then
-                self:add(u .. '[2] = "bad"')
-            elseif mut_choice == "shrink" then
-                self:add("if #" .. u .. " > 2 then table.remove(" .. u .. ") end")
+            elseif mut_choice == "bad_utf8" then
+                self:add(u .. "[2] = 255")
+            elseif mut_choice == "fill" then
+                self:add(u .. ":fill(65, 2, 4)")
             else
-                self:add("if not table.isfrozen(" .. u .. ") then table.freeze(" .. u .. ") end")
+                self:add("local _ = pcall(table.freeze, " .. u .. ")")
             end
         end)
         self:add("local function call_sdec(b) return string.decode(b) end")
@@ -825,8 +825,7 @@ function M:build_string_table(alias_kind, ctrl, regime, sw, n)
             )
             invoke("sel[i]")
         end)
-        self:add("local l1, i1, p1, c1 = obs_tbl(buf)")
-        self:add("print(acc, err_cnt, l1, i1, p1, c1, tostring({}))")
+        self:add('print(acc, err_cnt, #buf, buf:hex(), buf:decode("replace"), tostring({}))')
         return
     end
 

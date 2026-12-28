@@ -26,6 +26,7 @@ const regwindow = @import("regwindow.zig");
 const gc = @import("gc.zig");
 const object = @import("object.zig");
 const string = @import("string.zig");
+const bytes_obj = @import("bytes_obj.zig");
 const table = @import("table.zig");
 const array = @import("array.zig");
 const function = @import("function.zig");
@@ -54,6 +55,7 @@ const native_act = @import("native_act.zig");
 const stdbase = @import("stdlib/base.zig");
 const stdbasic = @import("stdlib/basic.zig");
 const stdstring = @import("stdlib/string.zig");
+const stdbytes = @import("stdlib/bytes.zig");
 const stderrors = @import("stdlib/errors.zig");
 const stddebug = @import("stdlib/debug.zig");
 const stdload = @import("stdlib/load.zig");
@@ -329,7 +331,7 @@ pub const ModuleConst = function.ModuleConst;
 pub const mahina_version = "mahina 0.0.0";
 
 pub const base_natives = core_natives ++ stdmath.natives ++ stdrng.natives ++ stdtable.natives ++
-    stdbase.natives ++ stdbasic.natives ++ stdstring.natives ++ stderrors.natives ++
+    stdbase.natives ++ stdbasic.natives ++ stdstring.natives ++ stdbytes.natives ++ stderrors.natives ++
     stddebug.natives ++ stdload.natives ++ stdpackage.natives ++ stdio.natives ++ stdos.natives ++
     stdfs.natives ++ stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives ++ stdjson.natives;
 
@@ -1446,6 +1448,17 @@ pub const Vm = struct {
     /// restorer rebinds it. Referenced from the VM (not `globals`), so it is
     /// GC-rooted explicitly via `forEachRootHeader`.
     string_metatable: ?*table.Table = null,
+    /// The shared built-in **bytes metatable** (doc 94): `__index` is the
+    /// `bytes` module table and `__metatable` is `"bytes"`. VM-level root.
+    bytes_metatable: ?*table.Table = null,
+    /// The shared metatable of every incremental SHA-256 hasher (doc 94 §6):
+    /// `__index` is the hidden `@sha256` methods table, `__metatable` and
+    /// `__name` are `"SHA256"`. VM-level root.
+    sha256_metatable: ?*table.Table = null,
+    /// The SHA-256 hasher methods (`h:update`, `h:digest`, `h:hex`, `h:clone`),
+    /// the SHA-256 metatable's `__index`. Rooted through `sha256_metatable`
+    /// too; restore rebinds it from there.
+    sha256_methods: ?*table.Table = null,
     /// The shared metatable of every file handle (doc 65 §4.1): `__index` is
     /// the hidden `@file` methods table, `__name` is `"FILE*"`. Built by
     /// `initIoStreams`; a VM-level root like `string_metatable`.
@@ -1926,6 +1939,20 @@ pub const Vm = struct {
         try smt.set(self.gpa, self.mm.index, Value.heap(&string_mod.header));
         self.string_metatable = smt;
         self.heap.string_metatable = &smt.header;
+        // Doc 94: shared bytes metatable (`__index = bytes`, `__metatable = "bytes"`).
+        const bytes_mod = try self.getOrCreateModuleTable("bytes");
+        const bmt = try self.heap.newTable();
+        try bmt.set(self.gpa, self.mm.index, Value.heap(&bytes_mod.header));
+        try bmt.set(self.gpa, self.mm.metatable, try self.heap.internValue("bytes"));
+        self.bytes_metatable = bmt;
+        // Doc 94 §6: shared SHA-256 hasher metatable (`__index = @sha256`,
+        // `__metatable = "SHA256"`, `__name = "SHA256"`).
+        const sha_methods = try self.getOrCreateModuleTable(stdbytes.sha256_methods_module);
+        const shamt = try self.heap.newTable();
+        try shamt.set(self.gpa, self.mm.index, Value.heap(&sha_methods.header));
+        try shamt.set(self.gpa, self.mm.metatable, try self.heap.internValue("SHA256"));
+        try shamt.set(self.gpa, try self.heap.internValue("__name"), try self.heap.internValue("SHA256"));
+        self.sha256_metatable = shamt;
     }
 
     /// Build a VM with **no seeded heap**: an empty heap (`next_obj_id == 0`, no
@@ -2983,6 +3010,10 @@ pub const Vm = struct {
             if (self.rng_methods == null) self.rng_methods = try self.heap.newTable();
             return self.rng_methods.?;
         }
+        if (std.mem.eql(u8, name, stdbytes.sha256_methods_module)) {
+            if (self.sha256_methods == null) self.sha256_methods = try self.heap.newTable();
+            return self.sha256_methods.?;
+        }
         const key = try self.heap.internValue(name);
         const existing = self.globals.get(key);
         if (existing.isHeap() and existing.heapType() == .table) {
@@ -3793,6 +3824,7 @@ pub const Vm = struct {
                 if (store) {
                     if (key.isNil()) return .{ .bad_key = "table index is nil" };
                     if (key.isFloat() and std.math.isNan(key.asFloat())) return .{ .bad_key = "table index is NaN" };
+                    if (key.isHeap() and key.heapType() == .bytes) return .{ .bad_key = "table index is bytes" };
                 }
                 return .{ .found = Value.nil() };
             }
@@ -5576,6 +5608,9 @@ pub const Vm = struct {
         for (self.type_names) |v| if (v.isHeap()) cb(ctx, v.asHeap());
         for (self.subtype_names) |v| if (v.isHeap()) cb(ctx, v.asHeap());
         if (self.string_metatable) |smt| cb(ctx, &smt.header);
+        if (self.bytes_metatable) |bmt| cb(ctx, &bmt.header);
+        if (self.sha256_metatable) |shamt| cb(ctx, &shamt.header);
+        if (self.sha256_methods) |t| cb(ctx, &t.header);
         // 9. the file metatable, rng metatable, and the default input/output handles.
         if (self.file_metatable) |fmt| cb(ctx, &fmt.header);
         if (self.file_methods) |t| cb(ctx, &t.header);
@@ -12851,6 +12886,7 @@ pub const Vm = struct {
                 if (!v.isHeap()) return slowTail(mode, st, pc, instr, vm, tags, payloads);
                 switch (v.heapType()) {
                     .string => regs.setInt(instr.a, @intCast(string.String.fromHeader(v.asHeap()).cpLen())),
+                    .bytes => regs.setInt(instr.a, @intCast(bytes_obj.Bytes.fromHeader(v.asHeap()).len)),
                     .table => {
                         const t = table.Table.fromHeader(v.asHeap());
                         if (t.metatable != null) return slowTail(mode, st, pc, instr, vm, tags, payloads);
@@ -13095,7 +13131,7 @@ pub const Vm = struct {
                 const x = (Value{ .tag = .heap_ref, .payload = .{ .bits = pb } }).asHeap();
                 const y = (Value{ .tag = .heap_ref, .payload = .{ .bits = pc_ } }).asHeap();
                 if (x.id == y.id) break :blk .yes;
-                if (x.type == .table and y.type == .table) break :blk .slow;
+                if ((x.type == .table and y.type == .table) or (x.type == .bytes and y.type == .bytes)) break :blk .slow;
                 break :blk .no;
             },
             .row_view => .slow,
@@ -13920,6 +13956,15 @@ pub const Vm = struct {
                 const a: usize = instr.a;
                 const s = regs.get(a + 1);
                 const ctrl = regs.get(a + 2);
+                if (s.isHeap() and s.heapType() == .bytes and ctrl.isInt()) {
+                    const b = bytes_obj.Bytes.fromHeader(s.asHeap());
+                    const j = ctrl.asInt() +% 1;
+                    if (j >= 1 and j <= @as(i64, @intCast(b.len)))
+                        writeIternStep(regs, a, instr.c, Value.int(j), Value.int(b.bytes()[@intCast(j - 1)]))
+                    else
+                        writeIternStep(regs, a, instr.c, Value.nil(), Value.nil());
+                    return dispatchTailFrom(mode, st, pc, instrNext(instr), vm, tags, payloads);
+                }
                 if (s.isHeap() and s.heapType() == .table and ctrl.isInt()) {
                     const t = table.Table.fromHeader(s.asHeap());
                     if (!t.array.isGrid()) {
@@ -14022,6 +14067,13 @@ pub const Vm = struct {
                             if (tbl.metatable == null) break :blk Value.nil();
                         }
                     }
+                    if (container.isHeap() and container.heapType() == .bytes and key.isInt()) {
+                        const b = bytes_obj.Bytes.fromHeader(container.asHeap());
+                        const i = key.asInt();
+                        if (i >= 1 and i <= @as(i64, @intCast(b.len)))
+                            break :blk Value.int(b.bytes()[@intCast(i - 1)]);
+                        break :blk Value.nil();
+                    }
                     // Heap-key fast path (`t.name`, `o:method`): the lookup
                     // and any `__index` chain of plain tables, inline.
                     if (container.isHeap() and container.heapType() == .table and key.isHeap()) {
@@ -14100,6 +14152,15 @@ pub const Vm = struct {
                         const asize: i64 = @intCast(tbl.array.asize);
                         if ((i == asize and asize < tbl.array.cap) or (tbl.array.cap == 0 and @as(u64, @bitCast(i)) <= 1))
                             return coldTail(mode, st, pc, instr, vm, tags, payloads);
+                    }
+                    if (container.isHeap() and container.heapType() == .bytes and key.isInt() and val.isInt()) {
+                        const b = bytes_obj.Bytes.fromHeader(container.asHeap());
+                        const i = key.asInt();
+                        const v = val.asInt();
+                        if (i >= 1 and i <= @as(i64, @intCast(b.len)) and v >= 0 and v <= 255) {
+                            b.mutBytes()[@intCast(i - 1)] = @intCast(v);
+                            break :fast;
+                        }
                     }
                     // Heap-key mirror (`t.name = v`): a key live in the hash
                     // part takes a non-nil value in place, which is what
@@ -16002,6 +16063,8 @@ pub const Vm = struct {
         return switch (v.heapType()) {
             .table => table.Table.fromHeader(v.asHeap()).metatable,
             .string => self.string_metatable,
+            .bytes => self.bytes_metatable,
+            .sha256 => self.sha256_metatable,
             .file => self.file_metatable,
             .rng => self.rng_metatable,
             else => null,
@@ -16283,12 +16346,23 @@ pub const Vm = struct {
     /// Null when a handler's frame was pushed (`metaCall`).
     fn valuesEqual(self: *Vm, a: Value, b: Value) Error!?bool {
         if (arith.eq(a, b)) return true;
-        if (a.isHeap() and a.heapType() == .table and b.isHeap() and b.heapType() == .table) {
-            var handler = self.metamethod(a, self.mm.eq);
-            if (handler.isNil()) handler = self.metamethod(b, self.mm.eq);
-            if (!handler.isNil()) {
-                const r = (try self.metaCall(handler, &.{ a, b }, 0)) orelse return null;
-                return r.isTruthy();
+        if (a.isHeap() and b.isHeap()) {
+            const at = a.heapType();
+            const bt = b.heapType();
+            if (at == .bytes and bt == .bytes) {
+                return try bytes_obj.eqlInterruptible(
+                    self.heap,
+                    bytes_obj.Bytes.fromHeader(a.asHeap()).bytes(),
+                    bytes_obj.Bytes.fromHeader(b.asHeap()).bytes(),
+                );
+            }
+            if (at == .table and bt == .table) {
+                var handler = self.metamethod(a, self.mm.eq);
+                if (handler.isNil()) handler = self.metamethod(b, self.mm.eq);
+                if (!handler.isNil()) {
+                    const r = (try self.metaCall(handler, &.{ a, b }, 0)) orelse return null;
+                    return r.isTruthy();
+                }
             }
         }
         return false;
@@ -16566,6 +16640,18 @@ pub const Vm = struct {
             // cells. (An *outer* grid `t[i]` already minted this handle via
             // `Table.getInt`; this is the *inner* index.)
             if (cur.isRowView()) return .{ .value = table.Table.rowViewGet(cur, key) };
+            // Compact `bytes` (doc 94): 1-based integer index returns u8 or nil;
+            // non-integer keys fall through to `bytes_metatable.__index`.
+            if (cur.isHeap() and cur.heapType() == .bytes) {
+                const nk = table.normalizeKey(key);
+                if (nk.isInt()) {
+                    const b = bytes_obj.Bytes.fromHeader(cur.asHeap());
+                    const i = nk.asInt();
+                    if (i >= 1 and i <= @as(i64, @intCast(b.len)))
+                        return .{ .value = Value.int(b.bytes()[@intCast(i - 1)]) };
+                    return .{ .value = Value.nil() };
+                }
+            }
             // Raw read when `cur` is a table; a present field short-circuits.
             if (cur.isHeap() and cur.heapType() == .table) {
                 // Gate (doc 14, Phase 4c): a grid is touched *only* by the fused
@@ -16652,6 +16738,20 @@ pub const Vm = struct {
                 try self.heap.deflateGrid(parent);
                 cur = parent.getInt(@as(i64, @intCast(row_idx)) + 1); // the real row table now
                 continue;
+            }
+            if (cur.isHeap() and cur.heapType() == .bytes) {
+                const b = bytes_obj.Bytes.fromHeader(cur.asHeap());
+                const nk = table.normalizeKey(key);
+                if (!nk.isInt())
+                    return self.raiseLocatedError("bytes index must be an integer", 1);
+                const i = nk.asInt();
+                if (i < 1 or i > @as(i64, @intCast(b.len)))
+                    return self.raiseLocatedError("bytes index out of range", 1);
+                const nv = table.normalizeKey(val);
+                if (!nv.isInt() or nv.asInt() < 0 or nv.asInt() > 255)
+                    return self.raiseLocatedError("bytes value must be an integer in 0..255", 1);
+                b.mutBytes()[@intCast(i - 1)] = @intCast(nv.asInt());
+                return null;
             }
             if (cur.isHeap() and cur.heapType() == .table) {
                 const t = table.Table.fromHeader(cur.asHeap());
@@ -17830,6 +17930,7 @@ pub fn lenOf(v: Value) Error!Value {
     if (v.isHeap()) {
         return switch (v.heapType()) {
             .string => Value.int(@intCast(string.String.fromHeader(v.asHeap()).cpLen())),
+            .bytes => Value.int(@intCast(bytes_obj.Bytes.fromHeader(v.asHeap()).len)),
             .table => Value.int(table.Table.fromHeader(v.asHeap()).length()),
             else => Error.TypeError,
         };
@@ -17861,6 +17962,7 @@ pub inline fn recordingMirrorInstr(proto: *const Proto, pc: usize, fetched: Inst
 
 test {
     _ = @import("interp_bytecode_test.zig");
+    _ = @import("interp_bytes_test.zig");
     _ = @import("interp_stdlib_test.zig");
     _ = @import("interp_rng_test.zig");
     _ = @import("interp_semantics_test.zig");

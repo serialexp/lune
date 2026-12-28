@@ -32,8 +32,8 @@ local function make_result(raw, start_error, elapsed_ns)
             timed_out = false,
             truncated = false,
             start_error = tostring(start_error),
-            stdout = {},
-            stderr = {},
+            stdout = bytes.new(0),
+            stderr = bytes.new(0),
             elapsed_ns = elapsed_ns,
         }
     end
@@ -44,8 +44,8 @@ local function make_result(raw, start_error, elapsed_ns)
         timed_out = raw.timed_out or false,
         truncated = raw.truncated or false,
         start_error = nil,
-        stdout = raw.stdout or {},
-        stderr = raw.stderr or {},
+        stdout = raw.stdout or bytes.new(0),
+        stderr = raw.stderr or bytes.new(0),
         elapsed_ns = elapsed_ns,
     }
 end

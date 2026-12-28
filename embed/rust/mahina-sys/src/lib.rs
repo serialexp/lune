@@ -36,6 +36,7 @@ pub const MH_STRING: mh_type = 4;
 pub const MH_TABLE: mh_type = 5;
 pub const MH_FUNCTION: mh_type = 6;
 pub const MH_OTHER: mh_type = 7;
+pub const MH_BYTES: mh_type = 8;
 
 // ---- data types ------------------------------------------------------------
 
@@ -262,6 +263,7 @@ extern "C" {
     pub fn mh_int(i: i64) -> mh_value;
     pub fn mh_float(f: f64) -> mh_value;
     pub fn mh_string_new(vm: *mut mh_vm, bytes: mh_str, out: *mut mh_value) -> mh_status;
+    pub fn mh_bytes_new(vm: *mut mh_vm, data: mh_str, out: *mut mh_value) -> mh_status;
 
     pub fn mh_value_type(v: mh_value) -> mh_type;
     pub fn mh_value_truthy(v: mh_value) -> c_int;
@@ -269,6 +271,7 @@ extern "C" {
     pub fn mh_value_float(v: mh_value, out: *mut f64) -> mh_status;
     pub fn mh_value_bool(v: mh_value, out: *mut c_int) -> mh_status;
     pub fn mh_value_str(vm: *mut mh_vm, v: mh_value, out: *mut mh_str) -> mh_status;
+    pub fn mh_value_bytes(vm: *mut mh_vm, v: mh_value, out: *mut mh_str) -> mh_status;
 
     pub fn mh_global_get(vm: *mut mh_vm, name: mh_str, out: *mut mh_value) -> mh_status;
     pub fn mh_global_set(vm: *mut mh_vm, name: mh_str, val: mh_value) -> mh_status;

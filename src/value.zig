@@ -226,7 +226,7 @@ pub const Value = extern struct {
 
     /// The `type(v)` names, one tag per distinct string; `typeName` is the
     /// tag's name. `Vm.type_names` caches each as an interned string.
-    pub const TypeName = enum(u8) { nil, boolean, number, string, table, function, upvalue, userdata, thread, value };
+    pub const TypeName = enum(u8) { nil, boolean, number, string, table, function, upvalue, userdata, thread, bytes, value };
 
     pub fn typeNameId(self: Value) TypeName {
         return switch (self.tag) {
@@ -238,8 +238,9 @@ pub const Value = extern struct {
                 .table, .typed_array => .table,
                 .function, .native => .function,
                 .upvalue => .upvalue,
-                .host, .file, .bytebuf, .rng => .userdata,
+                .host, .file, .bytebuf, .rng, .sha256 => .userdata,
                 .thread => .thread,
+                .bytes => .bytes,
                 _ => .value,
             },
             // A grid row is observationally a table.

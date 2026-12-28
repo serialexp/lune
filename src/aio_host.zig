@@ -319,3 +319,70 @@ test "aio host: closing with jobs queued and timers set drops them" {
     try testing.expect(ah.vtable.start(ah.ctx, 2, .{ .read = "does-not-exist" }));
     h.deinit();
 }
+
+test "aio host: vm aio.write and aio.append copy mutable bytes at call time (doc 94 §2.4)" {
+    const gpa = testing.allocator;
+    const interp = @import("interp.zig");
+    const parser = @import("parser.zig");
+    const compiler = @import("compiler.zig");
+    const diag = @import("diag.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [256]u8 = undefined;
+    const dir_prefix = scratchPath(&pbuf, &tmp, "");
+
+    var h = AioHost.init(gpa, mio.hostIo());
+    defer h.deinit();
+
+    var out_buf: [256]u8 = undefined;
+    var sink = mio.Writer.fixed(&out_buf);
+    var vm = try interp.Vm.init(gpa);
+    defer vm.deinit();
+    vm.out = &sink;
+    try vm.enableSystem(.{ .files = true, .clock = true });
+    try vm.enableAio(h.host());
+
+    // Pass temp directory prefix via a global so the Lua script writes real
+    // files through the real AioHost worker pool. Queue 8 concurrent writes
+    // (> worker_count = 4) and mutate every guest `bytes` buffer immediately
+    // after `aio.write` / `aio.append` before awaiting any of them.
+    try vm.globals.set(gpa, try vm.heap.internValue("TMP_DIR"), try vm.heap.internValue(dir_prefix));
+    const source =
+        \\local n = 8
+        \\local payload_len = 8192
+        \\local wops = {}
+        \\for i = 1, n do
+        \\    local b = bytes.new(payload_len, 64 + i)
+        \\    wops[i] = aio.write(TMP_DIR .. "f" .. i .. ".bin", b)
+        \\    b:fill(0x58) -- overwrite immediately after queueing
+        \\end
+        \\for i = 1, n do assert(await(wops[i]) == true) end
+        \\
+        \\local aops = {}
+        \\for i = 1, n do
+        \\    local b = bytes.new(1024, 96 + i)
+        \\    aops[i] = aio.append(TMP_DIR .. "f" .. i .. ".bin", b)
+        \\    b:fill(0x59) -- overwrite immediately after queueing
+        \\end
+        \\for i = 1, n do assert(await(aops[i]) == true) end
+        \\
+        \\for i = 1, n do
+        \\    local got = await aio.read(TMP_DIR .. "f" .. i .. ".bin", "b")
+        \\    assert(type(got) == "bytes")
+        \\    assert(#got == payload_len + 1024)
+        \\    assert(got:slice(1, payload_len) == bytes.new(payload_len, 64 + i))
+        \\    assert(got:slice(payload_len + 1, #got) == bytes.new(1024, 96 + i))
+        \\end
+        \\print("aio_host_copy_ok")
+    ;
+
+    var diags = diag.Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = try parser.parse(gpa, source, &diags);
+    defer tree.deinit();
+    var chunk = try compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+    defer chunk.deinit();
+    _ = try vm.run(chunk.proto);
+    try testing.expectEqualStrings("aio_host_copy_ok\n", sink.buffered());
+}

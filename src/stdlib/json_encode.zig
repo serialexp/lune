@@ -9,11 +9,23 @@ const String = @import("../string.zig").String;
 const max_depth = 64;
 const max_bytes = 16 * 1024 * 1024;
 
-pub fn encode(vm: *interp.Vm, input: Value, null_value: Value, empty_array_marker: Value) anyerror!Value {
+pub const EncodeOpts = struct {
+    indent: ?[]const u8 = null,
+    sort_keys: bool = false,
+};
+
+pub fn encode(
+    vm: *interp.Vm,
+    input: Value,
+    null_value: Value,
+    empty_array_marker: Value,
+    opts: EncodeOpts,
+) anyerror!Value {
     var enc: Encoder = .{
         .vm = vm,
         .null_table = Table.fromHeader(null_value.asHeap()),
         .empty_array = Table.fromHeader(empty_array_marker.asHeap()),
+        .opts = opts,
     };
     defer enc.out.deinit(vm.gpa);
     defer enc.sparse.deinit(vm.gpa);
@@ -21,24 +33,41 @@ pub fn encode(vm: *interp.Vm, input: Value, null_value: Value, empty_array_marke
     return vm.heap.internValue(enc.out.items);
 }
 
+const ObjEntry = struct {
+    key: *const String,
+    val: Value,
+
+    fn lessThan(_: void, a: ObjEntry, b: ObjEntry) bool {
+        return std.mem.order(u8, a.key.bytes(), b.key.bytes()) == .lt;
+    }
+};
+
 const Encoder = struct {
     vm: *interp.Vm,
     null_table: *const Table,
     empty_array: *const Table,
+    opts: EncodeOpts = .{},
     out: std.ArrayList(u8) = .empty,
     path: [max_depth]*const Table = undefined,
     // A large, mostly deleted backing store can encode to just a few bytes.
     // For those tables only, reuse the already emitted bytes on a DAG revisit
     // rather than repeating a scan of all the dead slots. Store offsets (not
     // slices into the growing buffer) and the relative depth of the result.
-    sparse: std.AutoHashMapUnmanaged(*const Table, Rendered) = .empty,
+    // In indent mode, output depends on nesting depth (< max_depth = 64), so
+    // key by (table, depth); in compact mode depth is normalized to 0.
+    sparse: std.AutoHashMapUnmanaged(SparseKey, Rendered) = .empty,
 
+    const SparseKey = struct { table: *const Table, depth: u8 };
     const Rendered = struct { first: usize, len: usize, height: usize };
     const Shape = union(enum) { empty, array: usize, object };
     const Error = interp.Error;
 
     fn fail(self: *const Encoder, message: []const u8) Error {
         return self.vm.raiseLocatedError(message, 1);
+    }
+
+    inline fn checkInterrupt(self: *const Encoder) Error!void {
+        if (self.vm.heap.interruptPending()) return error.Interrupted;
     }
 
     fn remaining(self: *const Encoder) usize {
@@ -63,6 +92,14 @@ const Encoder = struct {
         self.out.appendSliceAssumeCapacity(bytes);
     }
 
+    fn emitIndent(self: *Encoder, level: usize) Error!void {
+        const unit = self.opts.indent orelse return;
+        if (unit.len == 0 or level == 0) return;
+        const total = std.math.mul(usize, unit.len, level) catch return self.noSpace();
+        try self.reserve(total);
+        for (0..level) |_| self.out.appendSliceAssumeCapacity(unit);
+    }
+
     fn writeString(self: *Encoder, s: *const String) Error!void {
         const bytes = s.bytes();
         const budget = self.remaining();
@@ -73,6 +110,7 @@ const Encoder = struct {
         const hex = "0123456789abcdef";
         var start: usize = 0;
         for (bytes, 0..) |byte, i| {
+            if (i != 0 and (i & 4095) == 0) try self.checkInterrupt();
             var control = [6]u8{ '\\', 'u', '0', '0', undefined, undefined };
             const escaped: []const u8 = switch (byte) {
                 '"' => "\\\"",
@@ -152,6 +190,7 @@ const Encoder = struct {
         if (t.array.asize != 0) {
             if (!t.array.get(0).isNil()) return self.fail("json.encode: array indices must be positive integers");
             for (1..t.array.asize) |i| {
+                if ((i & 4095) == 0) try self.checkInterrupt();
                 if (t.array.get(i).isNil()) continue;
                 if (i != dense + 1) return self.fail("json.encode: array has holes");
                 dense = i;
@@ -170,6 +209,7 @@ const Encoder = struct {
         var it = t.hash.iterator();
         var left = hash_count;
         while (left != 0) : (left -= 1) {
+            if ((left & 4095) == 0) try self.checkInterrupt();
             const key = it.next().?.key;
             if (key.isInt() and key.asInt() > 0) {
                 integers = true;
@@ -188,6 +228,7 @@ const Encoder = struct {
     }
 
     fn writeTable(self: *Encoder, t: *Table, depth: usize) Error!usize {
+        try self.checkInterrupt();
         if (t == self.null_table) {
             try self.emit("null");
             return 0;
@@ -200,7 +241,9 @@ const Encoder = struct {
         for (self.path[0..depth]) |ancestor| {
             if (ancestor == t) return self.fail("json.encode: cyclic table");
         }
-        if (self.sparse.get(t)) |cached| {
+        const pretty = self.opts.indent != null;
+        const sparse_key: SparseKey = .{ .table = t, .depth = if (pretty) @intCast(depth) else 0 };
+        if (self.sparse.get(sparse_key)) |cached| {
             // On a budget failure, walk normally to preserve error precedence
             // regardless of whether the backing layout triggered memoization.
             if (cached.height <= max_depth - depth and cached.len <= self.remaining()) {
@@ -226,25 +269,94 @@ const Encoder = struct {
         switch (shape) {
             .empty => try self.emit(if (t.metatable == self.empty_array) "[]" else "{}"),
             .array => |n| {
-                try self.emit("[");
-                for (1..n + 1) |i| {
-                    if (i != 1) try self.emit(",");
-                    height = @max(height, 1 + try self.writeValue(t.getInt(@intCast(i)), depth + 1));
+                if (pretty) {
+                    try self.emit("[\n");
+                    for (1..n + 1) |i| {
+                        if ((i & 4095) == 0) try self.checkInterrupt();
+                        if (i != 1) try self.emit(",\n");
+                        try self.emitIndent(depth + 1);
+                        height = @max(height, 1 + try self.writeValue(t.getInt(@intCast(i)), depth + 1));
+                    }
+                    try self.emit("\n");
+                    try self.emitIndent(depth);
+                    try self.emit("]");
+                } else {
+                    try self.emit("[");
+                    for (1..n + 1) |i| {
+                        if ((i & 4095) == 0) try self.checkInterrupt();
+                        if (i != 1) try self.emit(",");
+                        height = @max(height, 1 + try self.writeValue(t.getInt(@intCast(i)), depth + 1));
+                    }
+                    try self.emit("]");
                 }
-                try self.emit("]");
             },
             .object => {
-                try self.emit("{");
-                // Object fields use exactly the same insertion order as `next`.
-                var previous: ?Value = null;
-                while (t.hash.nextLive(previous)) |entry| {
-                    if (previous != null) try self.emit(",");
-                    try self.writeString(String.fromHeader(entry.key.asHeap()));
-                    try self.emit(":");
-                    height = @max(height, 1 + try self.writeValue(entry.value_ptr.*, depth + 1));
-                    previous = entry.key;
+                if (self.opts.sort_keys) {
+                    const hash_live = t.hash.count();
+                    const entries = try self.vm.gpa.alloc(ObjEntry, hash_live);
+                    defer self.vm.gpa.free(entries);
+                    var it = t.hash.iterator();
+                    for (entries, 0..) |*slot, idx| {
+                        if ((idx & 4095) == 0) try self.checkInterrupt();
+                        const e = it.next().?;
+                        slot.* = .{ .key = String.fromHeader(e.key.asHeap()), .val = e.value_ptr.* };
+                    }
+                    std.mem.sortUnstable(ObjEntry, entries, {}, ObjEntry.lessThan);
+                    if (pretty) {
+                        try self.emit("{\n");
+                        for (entries, 0..) |entry, idx| {
+                            if ((idx & 4095) == 0) try self.checkInterrupt();
+                            if (idx != 0) try self.emit(",\n");
+                            try self.emitIndent(depth + 1);
+                            try self.writeString(entry.key);
+                            try self.emit(": ");
+                            height = @max(height, 1 + try self.writeValue(entry.val, depth + 1));
+                        }
+                        try self.emit("\n");
+                        try self.emitIndent(depth);
+                        try self.emit("}");
+                    } else {
+                        try self.emit("{");
+                        for (entries, 0..) |entry, idx| {
+                            if ((idx & 4095) == 0) try self.checkInterrupt();
+                            if (idx != 0) try self.emit(",");
+                            try self.writeString(entry.key);
+                            try self.emit(":");
+                            height = @max(height, 1 + try self.writeValue(entry.val, depth + 1));
+                        }
+                        try self.emit("}");
+                    }
+                } else if (pretty) {
+                    try self.emit("{\n");
+                    var previous: ?Value = null;
+                    var idx: usize = 0;
+                    while (t.hash.nextLive(previous)) |entry| : (idx += 1) {
+                        if ((idx & 4095) == 0) try self.checkInterrupt();
+                        if (previous != null) try self.emit(",\n");
+                        try self.emitIndent(depth + 1);
+                        try self.writeString(String.fromHeader(entry.key.asHeap()));
+                        try self.emit(": ");
+                        height = @max(height, 1 + try self.writeValue(entry.value_ptr.*, depth + 1));
+                        previous = entry.key;
+                    }
+                    try self.emit("\n");
+                    try self.emitIndent(depth);
+                    try self.emit("}");
+                } else {
+                    try self.emit("{");
+                    // Object fields use exactly the same insertion order as `next`.
+                    var previous: ?Value = null;
+                    var idx: usize = 0;
+                    while (t.hash.nextLive(previous)) |entry| : (idx += 1) {
+                        if ((idx & 4095) == 0) try self.checkInterrupt();
+                        if (previous != null) try self.emit(",");
+                        try self.writeString(String.fromHeader(entry.key.asHeap()));
+                        try self.emit(":");
+                        height = @max(height, 1 + try self.writeValue(entry.value_ptr.*, depth + 1));
+                        previous = entry.key;
+                    }
+                    try self.emit("}");
                 }
-                try self.emit("}");
             },
         }
         const array_live = switch (shape) {
@@ -255,7 +367,7 @@ const Encoder = struct {
         if (t.array.asize -| array_live > @max(64, array_live) or
             (hash_live != 0 and t.hash.capacity() / 4 > @max(16, hash_live)))
         {
-            try self.sparse.put(self.vm.gpa, t, .{ .first = first, .len = self.out.items.len - first, .height = height });
+            try self.sparse.put(self.vm.gpa, sparse_key, .{ .first = first, .len = self.out.items.len - first, .height = height });
         }
         return height;
     }

@@ -87,6 +87,16 @@ function heapRefDisplay(id: number, obj: HeapObjectOutput | undefined, number: b
       return number === undefined ? `rng#${id}` : `rng (0x${number.toString(16)})`;
     case "HeapThread":
       return label("thread");
+    case "HeapByteBuffer": {
+      const raw = obj.body.value.bytes;
+      const previewLen = Math.min(raw.length, 8);
+      let hex = "";
+      for (let i = 0; i < previewLen; i++) hex += raw[i].toString(16).padStart(2, "0");
+      if (raw.length > previewLen) hex += "…";
+      return raw.length === 0 ? "bytes[0]" : `bytes[${raw.length}] (${hex})`;
+    }
+    case "HeapSha256":
+      return label("sha256");
     default:
       return `#${id}`;
   }

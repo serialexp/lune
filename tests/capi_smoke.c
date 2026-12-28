@@ -91,6 +91,19 @@ int main(void) {
     mh_str sv;
     assert(mh_value_str(vm, out[0], &sv) == MH_OK);
     assert(sv.len == 4 && memcmp(sv.ptr, "id-7", 4) == 0);
+    assert(mh_value_bytes(vm, out[0], &sv) == MH_ERR_API);
+
+    /* bytes round-trip */
+    const uint8_t raw_in[4] = { 0x00, 0x41, 0xff, 0x7f };
+    mh_value bv;
+    assert(mh_bytes_new(vm, (mh_str){ raw_in, 4 }, &bv) == MH_OK);
+    assert(mh_value_type(bv) == MH_BYTES);
+    assert(mh_global_set(vm, MH_STR("buf"), bv) == MH_OK);
+    assert(mh_eval(vm, MH_STR("assert(type(buf) == 'bytes' and #buf == 4 and buf[3] == 255); buf[2] = 66; return buf"), MH_STR("smoke"), out, 1, &n) == MH_OK);
+    assert(n == 1 && mh_value_type(out[0]) == MH_BYTES);
+    mh_str bslice;
+    assert(mh_value_bytes(vm, out[0], &bslice) == MH_OK);
+    assert(bslice.len == 4 && bslice.ptr[0] == 0x00 && bslice.ptr[1] == 66 && bslice.ptr[2] == 0xff && bslice.ptr[3] == 0x7f);
 
     /* host fn + guest call-out */
     assert(mh_register_fn(vm, MH_STR("add"), 0, host_add, NULL, NULL) == MH_OK);

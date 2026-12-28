@@ -198,6 +198,7 @@ fn bRawSet(ctx: *anyopaque, args: []const Value) anyerror!Value {
     // Unlocated, as Lua's: the key check fails inside the native.
     if (k.isNil()) return vm.raiseLocatedError("table index is nil", 0);
     if (k.isFloat() and std.math.isNan(k.asFloat())) return vm.raiseLocatedError("table index is NaN", 0);
+    if (k.isHeap() and k.heapType() == .bytes) return vm.raiseLocatedError("table index is bytes", 0);
     try t.set(vm.gpa, k, v);
     return args[0];
 }

@@ -50,11 +50,9 @@ if _dir then
 end
 
 local args = require("tools.lib.args")
-local bytes = require("tools.lib.bytes")
 local corpus = require("tools.lib.corpus")
 local digest = require("tools.lib.digest")
 local fs = require("tools.lib.fs")
-local json_fmt = require("tools.lib.json_fmt")
 local pool = require("tools.lib.pool")
 
 local M = {}
@@ -91,13 +89,13 @@ local function outputs_equal(a, b)
     local da = type(a) == "table" and a._digest or nil
     local db = type(b) == "table" and b._digest or nil
     if da == nil and db == nil then
-        return bytes.equal(a, b)
+        return a == b
     end
     if da == nil then
-        da = digest.sha256_bytes(a)
+        da = bytes.sha256(a):hex()
     end
     if db == nil then
-        db = digest.sha256_bytes(b)
+        db = bytes.sha256(b):hex()
     end
     return da == db
 end
@@ -135,7 +133,7 @@ local function run_once(cmd, want_time, cwd, capture_stdout)
         and not res.timed_out
         and not res.signal then
         local pres = digest.pipe_sha256(cmd, { cwd = cwd, max_bytes = 256 * 1024 })
-        local perr = bytes.decode_lossy(pres.stderr)
+        local perr = pres.stderr:decode("replace")
         local exec_ns = want_time and M.parse_exec_ns(perr) or nil
         local failed_msg = nil
         if pres.start_error then
@@ -153,7 +151,7 @@ local function run_once(cmd, want_time, cwd, capture_stdout)
         end
         return pres.ok and not failed_msg, { _digest = pres.digest }, perr, exec_ns, failed_msg
     end
-    local err_text = bytes.decode_lossy(res.stderr)
+    local err_text = res.stderr:decode("replace")
     local exec_ns = nil
     if want_time then
         exec_ns = M.parse_exec_ns(err_text)
@@ -168,7 +166,7 @@ local function run_once(cmd, want_time, cwd, capture_stdout)
     elseif res.truncated then
         failed_msg = "output truncated"
     elseif not res.ok then
-        local out_text = bytes.decode_lossy(res.stdout)
+        local out_text = res.stdout:decode("replace")
         failed_msg = corpus.short(err_text ~= "" and err_text or out_text)
     end
     return res.ok and not failed_msg, res.stdout, err_text, exec_ns, failed_msg
@@ -596,7 +594,7 @@ function M.main(argv)
             have_luajit = have_lj,
             rows = #rows > 0 and rows or json.empty_array,
         }
-        fs.write_text(opts.json, json_fmt.encode(blob, { indent = 2, sort_keys = true }))
+        fs.write_text(opts.json, json.encode(blob, { indent = 2, sort_keys = true }) .. "\n")
         print("wrote " .. opts.json)
     end
 

@@ -52,6 +52,7 @@ const compiler = mahina.compiler;
 const parser = mahina.parser;
 const diag = mahina.diag;
 const table = mahina.table;
+const bytes_obj = mahina.bytes_obj;
 const mem = mahina.mem;
 const io = mahina.io;
 const system = mahina.system;
@@ -184,6 +185,7 @@ pub const mh_type = enum(c_int) {
     table = 5,
     function = 6,
     other = 7,
+    bytes = 8,
 };
 
 /// Borrowed bytes + length (never NUL-terminated by contract).
@@ -506,6 +508,7 @@ fn typeOf(v: Value) mh_type {
         .float => .float,
         .heap_ref => switch (v.heapType()) {
             .string => .string,
+            .bytes => .bytes,
             .table, .typed_array => .table,
             .function, .native => .function,
             else => .other,
@@ -1856,6 +1859,40 @@ pub export fn mh_string_new(vm: ?*VmBox, bytes: mh_str, out: ?*mh_value) mh_stat
         inline else => |m| {
             if (parkClearOp(box, comptime m.mode())) |s| return s;
             putC(o, hostops.intern(&box.vm, comptime m.mode(), b) catch return oom(box));
+        },
+    }
+    return .ok;
+}
+
+/// Borrowed bytes buffer slice — valid under VALUE LIFETIME until the next VM
+/// call, buffer mutation, or GC.
+/// Doc 63 §5.6 exempt: reads the value passed in.
+pub export fn mh_value_bytes(vm: ?*VmBox, v: mh_value, out: ?*mh_str) mh_status {
+    const box = vm orelse return .err_api;
+    const o = out orelse return .err_api;
+    const val = fromC(v) orelse return badValue(box);
+    const b = bytes_obj.Bytes.asBytes(val) orelse {
+        setLastError(box, "value is not bytes");
+        return .err_api;
+    };
+    o.* = asStr(b.bytes());
+    return .ok;
+}
+
+/// Copy host bytes into a new mutable guest `bytes` buffer (parked).
+/// Doc 63 §5.6 exempt: an allocation with no reentry, no collection, and no
+/// change to any existing object.
+pub export fn mh_bytes_new(vm: ?*VmBox, data: mh_str, out: ?*mh_value) mh_status {
+    const box = vm orelse return .err_api;
+    const o = out orelse return .err_api;
+    const a = admit(box, .value);
+    if (a == .refused) return refuseEntry(box);
+    const b = strSlice(data) orelse return badStr(box);
+    switch (a) {
+        .refused => unreachable,
+        inline else => |m| {
+            if (parkClearOp(box, comptime m.mode())) |s| return s;
+            putC(o, hostops.bytesNew(&box.vm, comptime m.mode(), b) catch return oom(box));
         },
     }
     return .ok;

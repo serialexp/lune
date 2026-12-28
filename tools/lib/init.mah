@@ -2,11 +2,9 @@
 
 return {
     args = require("tools.lib.args"),
-    bytes = require("tools.lib.bytes"),
     corpus = require("tools.lib.corpus"),
     digest = require("tools.lib.digest"),
     fs = require("tools.lib.fs"),
-    json_fmt = require("tools.lib.json_fmt"),
     pool = require("tools.lib.pool"),
     test = require("tools.lib.test"),
 }

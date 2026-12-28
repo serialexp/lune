@@ -14,7 +14,6 @@ if _dir then
     package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
 end
 
-local bytes = require("tools.lib.bytes")
 local fs = require("tools.lib.fs")
 
 local M = {}
@@ -48,7 +47,7 @@ local function list_frag_files(dir)
     })
     local out = {}
     if r.ok then
-        local text = bytes.decode_lossy(r.stdout)
+        local text = r.stdout:decode("replace")
         for line in text:gmatch("[^\r\n]+") do
             out[#out + 1] = line
         end

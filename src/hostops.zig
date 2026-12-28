@@ -133,6 +133,18 @@ pub fn intern(vm: *Vm, comptime mode: Mode, bytes: []const u8) error{OutOfMemory
     return v;
 }
 
+/// Copy host bytes into a new mutable guest `bytes` buffer, parked (`mh_bytes_new`).
+pub fn bytesNew(vm: *Vm, comptime mode: Mode, data: []const u8) error{OutOfMemory}!Value {
+    const b = try vm.heap.newBytesCopy(data);
+    const v = Value.heap(&b.header);
+    park(vm, v) catch |e| {
+        if (mode == .record) lost(vm);
+        return e;
+    };
+    logDone(vm, mode, .{ .bytes_new = .{ .bytes = data, .id = b.header.id } });
+    return v;
+}
+
 /// A new empty table, parked (`mh_table_new`).
 pub fn tableNew(vm: *Vm, comptime mode: Mode) error{OutOfMemory}!Value {
     const t = try vm.heap.newTable();

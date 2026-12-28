@@ -332,6 +332,20 @@ test "members: the library's functions a program may use, after its dot" {
         try testing.expect(!std.mem.eql(u8, m.label, "pack"));
     }
     try testing.expect(has_format);
+    // Doc 94: `bytes.` offers the built-in bytes library members.
+    var an_b: Analysis = undefined;
+    defer an_b.deinit();
+    const off_b = try analyseAt(&an_b, a, "x = bytes.|");
+    const ms_b = try members(a, &an_b, off_b, .all);
+    var has_pack = false;
+    var has_sha256 = false;
+    var has_pack_into = false;
+    for (ms_b) |m| {
+        if (std.mem.eql(u8, m.label, "pack")) has_pack = true;
+        if (std.mem.eql(u8, m.label, "sha256")) has_sha256 = true;
+        if (std.mem.eql(u8, m.label, "pack_into")) has_pack_into = true;
+    }
+    try testing.expect(has_pack and has_sha256 and has_pack_into);
 }
 
 test "members: nothing for a local's dot, after a colon, or for a name that is no library" {

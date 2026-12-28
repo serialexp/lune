@@ -28,6 +28,7 @@ pub const builtin_modules = [_][]const u8{
     "package",
     "coroutine",
     "string",
+    "bytes",
     "table",
     "math",
     "os",

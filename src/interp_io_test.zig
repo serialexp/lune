@@ -118,7 +118,7 @@ test "[REQ-60.1] [REQ-60.2] io: read formats cross host buffers (3-byte fills)" 
     , "hello wörld\n42\t3.5\t16\t-70\n\n\nñan\n\ndú\nlast\nnil\tnil\t\n");
 }
 
-test "[REQ-61.1] [REQ-61.2] [REQ-61.3] io: a count reads code points, a binary count reads bytes into a byte array" {
+test "[REQ-61.1] [REQ-61.2] [REQ-61.3] io: a count reads code points, a binary count reads bytes into a bytes buffer" {
     var host = FakeHost.init(testing.allocator);
     defer host.deinit();
     try host.put("u.txt", "äöü€x");
@@ -128,12 +128,12 @@ test "[REQ-61.1] [REQ-61.2] [REQ-61.3] io: a count reads code points, a binary c
         \\f:close()
         \\local b = io.open("u.txt", "rb")
         \\local a = b:read(3)
-        \\print(#a, a[1], a[2], a[3])
+        \\print(type(a), #a, a[1], a[2], a[3])
         \\print(pcall(b.read, b, "l"))
         \\package.loaded.reader_alias = { read = b.read }
         \\print(pcall(b.read, b, "l"))
         \\b:close()
-    , "äöü€\tx\n3\t195\t164\t195\n" ++
+    , "äöü€\tx\nbytes\t3\t195\t164\t195\n" ++
         "false\tbad argument #2 to '?' (format not allowed on a binary file)\n" ++
         "false\tbad argument #2 to 'reader_alias.read' (format not allowed on a binary file)\n");
 }
@@ -174,15 +174,15 @@ test "[REQ-65.1] [REQ-65.2] [REQ-65.3] io: a file to-be-closed is closed with it
     try testing.expectEqual(@as(usize, 0), host.handles.count());
 }
 
-test "[REQ-64.1] [REQ-64.2] io: binary writes take byte arrays" {
+test "[REQ-64.1] [REQ-64.2] io: binary writes take bytes buffers and reject plain tables" {
     var host = FakeHost.init(testing.allocator);
     defer host.deinit();
     try expectOut(&host,
         \\local f = io.open("b.bin", "wb")
-        \\f:write({0x41, 0x42}, "C")
-        \\print(pcall(f.write, f, {256}))
+        \\f:write(bytes.from_table({0x41, 0x42}), "C")
+        \\print(pcall(f.write, f, {0x44}))
         \\f:close()
-    , "false\tbyte array element is not a byte (an integer 0..255)\n");
+    , "false\tbad argument #2 to '?' (string or bytes expected, got table)\n");
     try testing.expectEqualStrings("ABC", host.contentOf("b.bin").?);
 }
 

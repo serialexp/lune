@@ -203,6 +203,10 @@ fn perform(vm: *Vm, host: Host, rec: Record) OpError!?[]const u8 {
             const v = try hostops.intern(vm, .replay, r.bytes);
             if (v.asHeap().id != r.id) return "a string the host made has another id in the replay";
         },
+        .bytes_new => |r| {
+            const v = try hostops.bytesNew(vm, .replay, r.bytes);
+            if (v.asHeap().id != r.id) return "a bytes buffer the host made has another id in the replay";
+        },
         .table_new => |r| {
             const v = try hostops.tableNew(vm, .replay);
             if (v.asHeap().id != r.id) return "a table the host made has another id in the replay";

@@ -1,4 +1,4 @@
--- Aliases shape: fresh tables (`tnew`, `tclone`, `sencode`) mutated through
+-- Aliases shape: fresh tables (`tnew`, `tclone`) mutated through
 -- aliases (`table.freeze`, `setmetatable` with `__newindex`/`__index`) after
 -- trace recording.
 
@@ -12,7 +12,7 @@ end
 
 function Aliases:build()
     local origin = self.r:choice({
-        "tnew_empty", "tnew_list", "tclone_plain", "tclone_meta", "sencode",
+        "tnew_empty", "tnew_list", "tclone_plain", "tclone_meta", "tnew_bytes",
     })
     local escape = self.r:choice({ "bucket_array", "bucket_hash", "nested_ctor" })
     local mutation = self.r:choice({ "freeze", "setmt_newindex", "setmt_index" })
@@ -62,7 +62,7 @@ function Aliases:build()
             elseif origin == "tclone_meta" then
                 self:add("local t = table.clone(src_m)")
             else
-                self:add('local t = string.encode("cba")')
+                self:add("local t = { 99, 98, 97 }")
             end
 
             if control then

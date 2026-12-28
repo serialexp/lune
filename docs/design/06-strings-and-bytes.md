@@ -11,8 +11,10 @@ is not usable. So mahina makes the split that Python 3, Swift, and Rust all made
 and that Lua (and Go's "unvalidated UTF-8 bytes") did not:
 
 - **A `string` is a sequence of Unicode scalar values (code points).** It is text.
-- **An array of bytes is an array of bytes** — an ordinary mahina array of small
-  integers. That is the binary type.
+- **Binary data is a compact `bytes` buffer** — originally prototyped here as a
+  `u8`-lane integer table, and superseded by a dedicated `bytes` heap type with
+  `bytes.*` operations, `pack`/`unpack`, lossy UTF-8 decode, and SHA-256 in
+  `docs/design/94-bytes.md`.
 - The boundary between them is **explicit and fallible** (`encode` / `decode`),
   because converting bytes → text is the one operation that can fail.
 

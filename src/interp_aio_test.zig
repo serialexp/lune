@@ -233,12 +233,28 @@ test "aio: write, append and read a whole file, text or bytes" {
         \\print(await aio.append("f.txt", 42))
         \\print(await aio.read("f.txt"))
         \\local b = await aio.read("f.txt", "b")
-        \\print(#b, b[1], b[2], b[3])
+        \\print(type(b), #b, b[1], b[2], b[3])
         \\print(await aio.write("g.bin", (await aio.read("f.txt", "b"))))
         \\print(await aio.read("g.bin"))
-    , "true\ntrue\nhéllo42\n8\t104\t195\t169\ntrue\nhéllo42\n");
+    , "true\ntrue\nhéllo42\nbytes\t8\t104\t195\t169\ntrue\nhéllo42\n");
     defer testing.allocator.free(kinds);
     try testing.expectEqual(EffectKind.io_error_mode, kinds[0]);
+}
+
+test "aio: write and append copy mutable bytes at the call (doc 94 §2.4)" {
+    const kinds = try expectAio(&.{}, .{},
+        \\local b1 = bytes.from_table({ 65, 66, 67 })
+        \\local t1 = aio.write("mut.bin", b1)
+        \\b1[1] = 88
+        \\assert(await t1 == true)
+        \\local b2 = bytes.from_table({ 68, 69 })
+        \\local t2 = aio.append("mut.bin", b2)
+        \\b2[1] = 89
+        \\assert(await t2 == true)
+        \\local got = await aio.read("mut.bin", "b")
+        \\print(got:decode(), b1:decode(), b2:decode())
+    , "ABCDE\tXBC\tYE\n");
+    defer testing.allocator.free(kinds);
 }
 
 test "aio: reads in flight together come back in the host's order" {
@@ -290,13 +306,13 @@ test "aio: bad arguments raise at the call and start nothing" {
         \\print(pcall(aio.read, 1))
         \\print(pcall(aio.read, "f", "x"))
         \\print(pcall(aio.write, "f", true))
-        \\print(pcall(aio.write, "f", { 1, 300 }))
+        \\print(pcall(aio.write, "f", { 1, 2 }))
     , "false\tbad argument #1 to 'aio.sleep' (number expected, got string)\n" ++
         "false\tbad argument #1 to 'aio.sleep' (negative or NaN duration)\n" ++
         "false\tbad argument #1 to 'aio.read' (string expected, got number)\n" ++
         "false\tbad argument #2 to 'aio.read' (invalid mode)\n" ++
-        "false\tbad argument #2 to 'aio.write' (string or byte array expected, got boolean)\n" ++
-        "false\tbyte array element is not a byte (an integer 0..255)\n");
+        "false\tbad argument #2 to 'aio.write' (string or bytes expected, got boolean)\n" ++
+        "false\tbad argument #2 to 'aio.write' (string or bytes expected, got table)\n");
     defer testing.allocator.free(kinds);
     try testing.expectEqual(@as(usize, 0), kinds.len);
 }

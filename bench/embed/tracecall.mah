@@ -30,7 +30,6 @@ if _src:match("embed[/\\]tracecall%.mah$") or _src == "tracecall.mah" then
 end
 
 local args = require("tools.lib.args")
-local bytes = require("tools.lib.bytes")
 local fs = require("tools.lib.fs")
 
 local M = {}
@@ -135,13 +134,13 @@ local function count_shape(exe, shape, iters, jit)
     cmd.max_bytes = 1024 * 1024
     cmd.check = true
     local r = proc.run(cmd)
-    local err_text = bytes.decode_lossy(r.stderr)
+    local err_text = r.stderr:decode("replace")
     local instr = M.parse_perf_instructions(err_text)
     if instr == nil then
         io.stderr:write(string.format("no instruction count for %s: %s\n", shape, err_text))
         os.exit(1)
     end
-    local out_text = bytes.decode_lossy(r.stdout):gsub("^%s+", ""):gsub("%s+$", "")
+    local out_text = r.stdout:decode("replace"):gsub("^%s+", ""):gsub("%s+$", "")
     return instr, out_text
 end
 

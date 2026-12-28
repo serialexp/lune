@@ -357,7 +357,7 @@ test "native error names survive rebuilding the loaded module tables from a keyf
     ;
     const ref = try referenceRun(gpa, source);
     defer ref.deinit(gpa);
-    try testing.expectEqualStrings("false\tbad argument #1 to 'a.a' (table expected, got boolean)\n", ref.full_out);
+    try testing.expectEqualStrings("false\tbad argument #1 to 'a.a' (table or bytes expected, got boolean)\n", ref.full_out);
     gpa.free(try expectResume(gpa, source, .{ .min_depth = 2, .after_safepoints = 1 }, ref));
 }
 
@@ -712,6 +712,8 @@ fn expectTwoFrameWindowError(second_base: u32, stack: []const schema.StackValue)
             .string_metatable_id = 0,
             .file_metatable_id = 0,
             .rng_metatable_id = 0,
+            .bytes_metatable_id = 0,
+            .sha256_metatable_id = 0,
             .io_input_id = 0,
             .io_output_id = 0,
             .next_file_id = 3,
@@ -811,6 +813,8 @@ test "doc 86: a frame's visit_pc outside its proto is rejected (InvalidFrameVisi
             .string_metatable_id = 0,
             .file_metatable_id = 0,
             .rng_metatable_id = 0,
+            .bytes_metatable_id = 0,
+            .sha256_metatable_id = 0,
             .io_input_id = 0,
             .io_output_id = 0,
             .next_file_id = 3,
@@ -861,6 +865,8 @@ test "F2c: a frame window that doesn't tile from 0 is rejected (FrameWindowMisma
             .string_metatable_id = 0,
             .file_metatable_id = 0,
             .rng_metatable_id = 0,
+            .bytes_metatable_id = 0,
+            .sha256_metatable_id = 0,
             .io_input_id = 0,
             .io_output_id = 0,
             .next_file_id = 3,

@@ -41,6 +41,9 @@ const rng_mod = @import("rng.zig");
 const Rng = rng_mod.Rng;
 const RngObject = rng_mod.RngObject;
 const ByteBuf = @import("bytebuf.zig").ByteBuf;
+const bytes_obj = @import("bytes_obj.zig");
+const Bytes = bytes_obj.Bytes;
+const Sha256Obj = bytes_obj.Sha256Obj;
 const coroutine = @import("coroutine.zig");
 const native_act = @import("native_act.zig");
 const stdaio = @import("stdlib/aio.zig");
@@ -212,14 +215,18 @@ pub const schema = @import("gen/trace_schema.zig");
 /// v33 (doc 93 §7.2): `HeapObject` gained `HeapRng` (obj_type 11: four u64
 /// Xoshiro256++ words) and `Keyframe` gained `rng_metatable_id` (1-based
 /// optional id for the shared `@rng` metatable).
-pub const snapshot_format_version: u32 = 33;
+/// v34 (doc 94): `HeapObject` gained `HeapByteBuffer` (obj_type 12: compact
+/// `bytes`) and `HeapSha256` (obj_type 13: streaming SHA-256 hasher);
+/// `Keyframe` gained `bytes_metatable_id` and `sha256_metatable_id` (1-based
+/// optional ids right after `rng_metatable_id`).
+pub const snapshot_format_version: u32 = 34;
 
 /// Empty `PkgMap` wire value, for hand-built test keyframes.
 pub const no_pkg_map: schema.PkgMap = effectser.no_pkg_map;
 
-/// `HeapObject.obj_type` of a `HeapHostNative`. Every other value mirrors
-/// `object.ObjectType`; a host native's ObjectType is `native`, but its body
-/// is not a `HeapNative`, so it has a tag of its own.
+/// `HeapObject.obj_type` for host natives (which share `ObjectType.native`
+/// with VM natives). All other `ObjectType` variants (`rng = 11`, `bytes = 12`,
+/// `sha256 = 13`) match `@intFromEnum(h.type)` 1-to-1.
 const obj_type_host_native: u8 = 10;
 
 /// Map a live `Value` to its wire form. A `heap_ref` becomes a `HeapRef` holding
@@ -425,6 +432,17 @@ pub fn toSchemaHeapObject(a: std.mem.Allocator, vm: *Vm, h: *GcHeader, live: ?sy
         .rng => blk: {
             const s = RngObject.fromHeader(h).state.s;
             break :blk .{ .HeapRng = .{ .s0 = s[0], .s1 = s[1], .s2 = s[2], .s3 = s[3] } };
+        },
+        .bytes => .{ .HeapByteBuffer = .{ .bytes = Bytes.fromHeader(h).bytes() } },
+        .sha256 => blk: {
+            const sh = Sha256Obj.fromHeader(h);
+            const s_words = try a.alloc(u32, 8);
+            @memcpy(s_words, &sh.state.s);
+            break :blk .{ .HeapSha256 = .{
+                .s = s_words,
+                .buf = sh.state.buf[0..sh.state.buf_len],
+                .total_len = sh.state.total_len,
+            } };
         },
         else => return error.UnsupportedObject, // typed_array / host: no F2a variant
     };
@@ -667,6 +685,8 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
             .file_metatable_id = if (vm.file_metatable) |t| t.header.id + 1 else 0,
             // Doc 93: the shared rng metatable (1-based optional id).
             .rng_metatable_id = if (vm.rng_metatable) |t| t.header.id + 1 else 0,
+            .bytes_metatable_id = if (vm.bytes_metatable) |t| t.header.id + 1 else 0,
+            .sha256_metatable_id = if (vm.sha256_metatable) |t| t.header.id + 1 else 0,
             .io_input_id = if (vm.io_input) |f| f.header.id + 1 else 0,
             .io_output_id = if (vm.io_output) |f| f.header.id + 1 else 0,
             .next_file_id = vm.next_file_id,
@@ -1526,6 +1546,24 @@ fn restoreImpl(
                 vm.heap.linkRestored(&r.header, o.id);
                 break :blk &r.header;
             },
+            .HeapByteBuffer => |hb| blk: {
+                const b = try Bytes.createCopy(gpa, hb.bytes);
+                vm.heap.linkRestoredBytes(b, o.id);
+                break :blk &b.header;
+            },
+            .HeapSha256 => |hs| blk: {
+                if (hs.s.len != 8 or hs.buf.len >= 64 or hs.total_len > bytes_obj.max_sha256_bytes or (hs.total_len % 64) != hs.buf.len)
+                    return error.InvalidVmState;
+                var state = std.crypto.hash.sha2.Sha256.init(.{});
+                @memcpy(&state.s, hs.s);
+                @memset(&state.buf, 0);
+                if (hs.buf.len != 0) @memcpy(state.buf[0..hs.buf.len], hs.buf);
+                state.buf_len = @intCast(hs.buf.len);
+                state.total_len = hs.total_len;
+                const sh = try Sha256Obj.createFromState(gpa, &state);
+                vm.heap.linkRestoredSha256(sh, o.id);
+                break :blk &sh.header;
+            },
             .HeapThread => |ht| blk: {
                 try checkThreadShape(ht, kf.current_id != 0 and kf.current_id - 1 == o.id);
                 if (ht.kind == thread_kind_main and vm.main_thread != null) return error.InvalidThread;
@@ -1635,7 +1673,7 @@ fn restoreImpl(
     for (kf.objects) |o| {
         const h = idmap.get(o.id).?;
         switch (o.body) {
-            .HeapString, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng => {},
+            .HeapString, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256 => {},
             .HeapNative => |hn| {
                 const n = function.Native.fromHeader(h);
                 for (hn.bound, n.bound) |sv, *v| v.* = try fromSchemaValue(sv, &idmap);
@@ -1691,7 +1729,7 @@ fn restoreImpl(
                         continue;
                     }
                     const nk = table.normalizeKey(try fromSchemaValue(e.key, &idmap));
-                    if (nk.isNil() or (nk.isFloat() and std.math.isNan(nk.asFloat()))) return error.TypeError;
+                    if (nk.isNil() or (nk.isFloat() and std.math.isNan(nk.asFloat())) or (nk.isHeap() and nk.heapType() == .bytes)) return error.TypeError;
                     if (nk.isInt() and arr.ArrayPart.inArray(nk.asInt(), t.array.asize))
                         return error.ArrayResidentKeyInHash;
                     try t.hash.restoreOrdered(total, nk, null, v);
@@ -1860,6 +1898,19 @@ fn restoreImpl(
             table.Table.fromHeader(methods.asHeap())
         else
             null;
+    }
+    if (kf.bytes_metatable_id != 0) {
+        const mh = idmap.get(kf.bytes_metatable_id - 1) orelse return error.UnresolvedHeapRef;
+        if (mh.type != .table) return error.MetatableNotATable;
+        vm.bytes_metatable = table.Table.fromHeader(mh);
+    }
+    if (kf.sha256_metatable_id != 0) {
+        const mh = idmap.get(kf.sha256_metatable_id - 1) orelse return error.UnresolvedHeapRef;
+        if (mh.type != .table) return error.MetatableNotATable;
+        vm.sha256_metatable = table.Table.fromHeader(mh);
+        const methods = vm.sha256_metatable.?.get(vm.mm.index);
+        if (!(methods.isHeap() and methods.heapType() == .table)) return error.MetatableNotATable;
+        vm.sha256_methods = table.Table.fromHeader(methods.asHeap());
     }
     // A real run's VM (metatable support built) has every library native;
     // a snapshot without one could not run its `pairs`.

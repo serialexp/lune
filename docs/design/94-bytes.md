@@ -1,6 +1,6 @@
 # 94 — Compact `bytes`, SHA-256, lossy UTF-8, and `json.encode` — Design
 
-Status: approved (Q1–Q5 decided 2026-12-28) — not yet implemented
+Status: implemented (Phases 1–6 done 2026-12-28; native JIT lowering tracked as pre-release blocker)
 Owner: Bart
 Last updated: 2026-12-28
 
@@ -12,10 +12,9 @@ were settled on 2026-12-28; Phases 1–6 implement them in a shadow checkout
 `just test`, `just embed-test`, `just hashgate`, `zig build wasm`, `viz` tests
 and build, and `just fuzz 0-49 --variants`.
 
-*Provisional numbering:* `ObjectType` ordinals, `HeapObject.obj_type` wire
-tags, and `snapshot_format_version` below are provisional. Docs 93 and 96 also
-add heap object types; planned landing order is **93, 94, 95, 96**, and later
-landings renumber to match `master`.
+*Numbering (synced after doc 93):* `ObjectType.rng = 11` (`HeapRng = 11`),
+`ObjectType.bytes = 12` (`HeapByteBuffer = 12`), `ObjectType.sha256 = 13`
+(`HeapSha256 = 13`); `SnapshotFile` v34 (doc 93 is v33), `EffectFile` v15.
 
 ### Done
 
@@ -26,42 +25,42 @@ landings renumber to match `master`.
   under `bytes`), Q3=A (one-shot `bytes.sha256` returns 32-byte `bytes`),
   Q4=B (`bytes` refused as a table key on write; reads return `nil`), Q5=A
   (no trailing newline in `json.encode`). 2026-12-28.
-
-### Outstanding
-
-- [ ] **Phase 1 — `bytes` heap object, VM ops, GC pacing, `pack`/`unpack`, and
-  keyframes** (§2–§5). `src/bytes.zig` (`ObjectType.bytes`), `opLen` /
+- [x] **Phase 1 — `bytes` heap object, VM ops, GC pacing, `pack`/`unpack`, and
+  keyframes** (§2–§5). `src/bytes_obj.zig` (`ObjectType.bytes`), `opLen` /
   `opGetIndex` / `opSetIndex` / `valuesEqual` fast & slow paths, `type(b) ==
   "bytes"`, table-key refusal on write (Q4=B), byte-charged GC pacing
   (`gc.stringUnits`), `bytes` built-in module & shared metatable
   (`src/stdlib/bytes.zig`, `pkg_resolve.builtin_modules`), `bytes.pack` /
   `bytes.pack_into` / `bytes.unpack` / `bytes.packsize` (§5), turning off JIT
   recording of `sencode`/`sdecode` (the only JIT change, §3.1), snapshot format
-  bump (`HeapByteBuffer`, `HeapSha256`, `schema/trace.json`, regenerated
-  Zig/TS codecs, `viz/src/snapshot.ts`), and 100 MB measurements (§2.2).
-- [ ] **Phase 2 — Streaming & one-shot SHA-256** (§6). `std.crypto.sha2.Sha256`
+  v34 (`HeapByteBuffer`, `HeapSha256`, `schema/trace.json`, regenerated Zig/TS
+  codecs, `viz/src/snapshot.ts`), and 100 MB measurements (§2.2). 2026-12-28.
+- [x] **Phase 2 — Streaming & one-shot SHA-256** (§6). `std.crypto.hash.sha2.Sha256`
   wrapper (`ObjectType.sha256`, 105-byte serializable state), pure (no effect),
   plus 100 MB timing on both native-host and baseline `-Dtarget=x86_64-linux`
-  (`tools/mahina-cli.sh`) ReleaseFast builds (§2.2, §6).
-- [ ] **Phase 3 — Lossy UTF-8 decoding, seam convergence, and LSP** (§4).
+  (`tools/mahina-cli.sh`) ReleaseFast builds (§2.2, §6). 2026-12-28.
+- [x] **Phase 3 — Lossy UTF-8 decoding, seam convergence, and LSP** (§4).
   `string.encode` returning `bytes`, `string.decode(b [, "strict" | "replace"])`
   and `b:decode([mode])`, `io` `"b"`-mode reads/writes, `aio` binary
-  read/write/append (with post-call mutation tests), `proc` captured/streaming/
-  stdin (§4.3, synced with doc 95, with post-call mutation tests),
+  read/write/append (with post-call mutation tests), `proc` captured/stdin
+  (§4.3, synced with doc 95, with post-call mutation tests),
   `docs/lua-stdlib-inventory.csv` (and `src/lsp/` hover/completion/signatures),
   `docs/differences-from-lua.md`, tests, benchmarks, fuzz shapes, and
-  before/after measurements of real-script byte loops (§3.2).
-- [ ] **Phase 4 — C and Rust embedding APIs** (§2.3). `MH_BYTES`,
-  `mh_bytes_new`, `mh_value_bytes` in `include/mahina.h` / `src/capi.zig`, and
-  `Value::Bytes(Bytes)` in `embed/rust/mahina/`.
-- [ ] **Phase 5 — `json.encode(v [, opts])`** (§7). `indent` and `sort_keys`
+  before/after measurements of real-script byte loops (§3.2). 2026-12-28.
+- [x] **Phase 4 — C and Rust embedding APIs** (§2.3). `MH_BYTES`,
+  `mh_bytes_new`, `mh_value_bytes` in `include/mahina.h` / `src/capi.zig`
+  (plus `hostrec`/`hostops`/`hostreplay`), and `Value::Bytes(Bytes)` in
+  `embed/rust/mahina/`. 2026-12-28.
+- [x] **Phase 5 — `json.encode(v [, opts])`** (§7). `indent` and `sort_keys`
   options in `src/stdlib/json.zig` / `src/stdlib/json_encode.zig`, skipping the
-  depth-insensitive `sparse` cache when indented.
-- [ ] **Phase 6 — Retire `tools/lib` workarounds** (§8). Delete
+  depth-insensitive `sparse` cache when indented. 2026-12-28.
+- [x] **Phase 6 — Retire `tools/lib` workarounds** (§8). Deleted
   `tools/lib/bytes.mah`, `tools/lib/json_fmt.mah`, and the non-pipeline parts
-  of `tools/lib/digest.mah` (the whole file once doc 95's streaming reads
-  land); replace manual `u32_le`/`u64_le` helpers in `tools/fuzz/`. Record the
-  release-blocking JIT follow-up below in `TODO.md`.
+  of `tools/lib/digest.mah` (`pipe_sha256` remains until doc 95 streaming reads
+  land); replaced manual `u32_le`/`u64_le` helpers in `tools/fuzz/`. Recorded
+  the release-blocking JIT follow-up in `TODO.md`. 2026-12-28.
+
+### Outstanding
 - [ ] **Release blocker before the next release containing doc 94 — native JIT
   lowering for `bytes` indexing, `string.encode`, and `string.decode`** (§3).
   `IrOp.sencode`/`sdecode` and their direct IR/lowering tests stay intact in
@@ -126,8 +125,8 @@ to patch in first.
 | **Table key (`t[b]`)** | Refused on write (Q4=B): `t[b] = v` raises a clear error (`table index is bytes`) on `Table.set`'s non-integer branch; `t[b]` naturally returns `nil` (as for `NaN`), costing nothing on other key types. | Keyed by identity (`GcHeader.id`); `{65} == {65}` is already `false`. |
 | **`table.*` & `table.freeze`** | Refused with the standard clear bad-argument error (`bad argument #1 to 'table.freeze' (table expected, got bytes)`), as is `setmetatable(b, ...)`. `bytes` provides byte-safe `slice`, `concat`, `clone`, `copy`, `fill`, `pack`/`pack_into`/`unpack`. | All `table.*` functions run on byte arrays — including footguns (`table.insert(b, "x")` widens to 16 B/slot; `table.concat(b)` decimal-stringifies bytes into `"72105"`). |
 | **GC accounting** | Exact byte-charged pacing via `Heap.string_debt` (charging `len / nominal_object_bytes` = `len / 256` units on creation and refunding in `destroyObject`, reusing doc 80 §3 verbatim). A 100 MB (100,000,000 B) buffer charges 390,625 units immediately. Zero impact on `Table` or JIT `astore_append`. | **0 bytes charged today.** A loop reading 100 MB files looks like 1 object per file and allocates gigabytes before the 1,024-object threshold fires. Charging `ArrayPart` bytes on `Table` requires deterministic charge/refund hooks across every alloc, grow, shrink, widen, deflate, restore, and native JIT `astore_append` path. |
-| **Keyframes** | Raw length-prefixed bytes (`HeapByteBuffer`, provisional `obj_type = 11`; tag 9 `HeapBytes` is internal `ByteBuf`, tag 10 is `HeapHostNative`). Snapshot format **32 → 33** (provisional). **100 MB = 100.0 MB** on wire (1.00×). | `HeapTable` encodes every array slot as a 9-byte `SnapValue` (`tag: u8` + `payload: u64`): **100 MB = 900.0 MB** on wire (9×) plus a 900 MB `ArrayList(SnapValue)` during capture. Fixing this requires a special packed-u8 wire encoding in `HeapTable`, which still bumps the snapshot format. |
-| **C & Rust APIs** | Adds `MH_BYTES = 8` to `mh_type`, `mh_bytes_new(vm, mh_str, &out)` and `mh_value_bytes(vm, v, &out)` (zero-copy `const uint8_t *ptr, size_t len` slice, identical to `mh_value_str`), and `Value::Bytes(Bytes)` in Rust (`as_slice(&self) -> &[u8]`, `vm.create_bytes(&[u8])`). O(1) at 100 MB. | Remains `MH_TABLE` / `Value::Table`. Embedders either make 100M `mh_table_get` FFI calls or rely on a fallible `mh_table_as_bytes` helper that fails whenever the table is not a gap-free `u8` run. |
+| **Keyframes** | Raw length-prefixed bytes (`HeapByteBuffer`, `obj_type = 12`; tag 9 `HeapBytes` is internal `ByteBuf`, tag 10 is `HeapHostNative`, tag 11 is doc 93's `HeapRng`). Snapshot format **33 → 34**. **100 MB = 100.0 MB** on wire (1.00×). | `HeapTable` encodes every array slot as a 9-byte `SnapValue` (`tag: u8` + `payload: u64`): **100 MB = 900.0 MB** on wire (9×) plus a 900 MB `ArrayList(SnapValue)` during capture. Fixing this requires a special packed-u8 wire encoding in `HeapTable`, which still bumps the snapshot format. |
+| **C & Rust APIs** | Adds `MH_BYTES = 8` to `mh_type`, `mh_bytes_new(vm, mh_str, &out)` and `mh_value_bytes(vm, v, &out)` (zero-copy `const uint8_t *ptr, size_t len` slice, identical to `mh_value_str`), and `Value::Bytes(Bytes)` in Rust (safe `to_vec`/`copy_into`/`len`/`is_empty`, `unsafe fn as_slice(&self) -> &[u8]`, and `vm.create_bytes(&[u8])`). O(1) at 100 MB. | Remains `MH_TABLE` / `Value::Table`. Embedders either make 100M `mh_table_get` FFI calls or rely on a fallible `mh_table_as_bytes` helper that fails whenever the table is not a gap-free `u8` run. |
 | **wasm** | Pure Zig (`src/bytes.zig`, `std.crypto.sha2.Sha256`), zero `std.Io`/OS use (Rule Z-2). Works identically on `wasm32-freestanding`. | Already works on wasm32. |
 | **Visualiser (`viz/`)** | Regenerate `viz/src/gen/generated.ts` from `schema/trace.json` and add `HeapByteBuffer` + `HeapSha256` cases in `viz/src/snapshot.ts` (`heapRefDisplay` showing e.g. `bytes[N]` with a short hex preview). | Renders as `table: 0x…`, and a large `HeapTable` materialises millions of JS `SnapValue` objects in the browser decoder. |
 | **JIT (on hold)** | Recording aborts on `b[i]`/`b[i]=v`/`#b`/`b==b2`/`string.encode`/`string.decode` → tier-0 fallback (slower for ad-hoc per-byte Lua loops; see §3). Bulk native ops (`==`, `slice`, `hex`, `pack`/`unpack`, `sha256`, `decode`) run in Zig. | Already JIT-compiled via `.u8` lane (`aload` `movzx`, `astore`, `alen`, `sencode`, `sdecode`). |
@@ -137,24 +136,24 @@ to patch in first.
 Exact structural sizes at 100 MB (100,000,000 bytes) and measured baselines on
 this machine (Linux x86-64, ReleaseFast; `io_read_all_bin` from doc 65 §9;
 `proc.run` 102.4 MB capture from `io_write 25000` measured 2026-12-28).
-Runtime rows marked *TBD* will be replaced with measured numbers during
-Phases 1–3 before reporting — including SHA-256 built with baseline
-`-Dtarget=x86_64-linux` (matching `tools/mahina-cli.sh`, which takes Zig std's
-software path; see §6).
+Measured on Linux x86-64 (`-Doptimize=ReleaseFast`, median of 3 runs; baseline
+measured on `2ad95842` before Phase 1, Option A measured after Phase 3, and
+shipped SHA-256 measured with `-Dtarget=x86_64-linux` matching
+`tools/mahina-cli.sh`):
 
-| Metric (100 MB) | Today (`u8`-lane `Table`) | Option A (`ObjectType.bytes`) |
+| Metric (100 MB) | Before (`u8`-lane `Table`) | Option A (`ObjectType.bytes`) |
 |---|---|---|
 | **Live heap footprint** | **112.5 MB** (`initBytes`: 100 MB data + 12.5 MB presence bitmap + slot 0); **225 MB peak** during `string.encode` (`t.set` doubling); **1,600 MB** if widened to `.value` | **100.0 MB** exact payload + 32 B header (1.00×; `LargeBlockCache` allocates blocks > 64 MiB at exact size, 64-B aligned) |
 | **Keyframe wire size** | **900.0 MB** (100M × 9 B `SnapValue`) | **100.0 MB** (+ 4 B length prefix) |
 | **GC pacing units charged** | **0 units** (invisible until object count hits `next_gc`) | **390,625 units** (`100_000_000 / 256`) |
-| **`io.open(..., "rb"):read("a")`** | **63 ms** (measured, doc 65 §9) | *TBD (measure in Phase 3)* |
-| **`proc.run` 102.4 MB capture** | **614 ms** (measured; 3.4 ms `stdout="null"`) | *TBD (measure in Phase 3)* |
-| **`string.encode(s)`** | *TBD (measure baseline in Phase 3)* | *TBD (measure in Phase 3)* |
-| **`string.decode(b)` (valid UTF-8)** | *TBD (measure baseline in Phase 3)* | *TBD (measure in Phase 3)* |
-| **`a == b` (equal 100 MB)** | *TBD (Lua loop baseline in Phase 1)* | *TBD (measure `std.mem.eql` in Phase 1)* |
-| **`bytes.sha256(b)` (native `-Doptimize=ReleaseFast`)** | N/A (`sha256sum` subprocess) | *TBD (measure in Phase 2)* |
-| **`bytes.sha256(b)` (shipped `-Dtarget=x86_64-linux`)** | N/A | *TBD (measure in Phase 2; software path)* |
-| **Real-script byte loops** | *TBD (measure baseline before Phase 3)* | *TBD (measure after Phase 3, §3.2)* |
+| **`io.open(..., "rb"):read("a")`** | **65.3 ms** (doc 65 §9: 63 ms) | **68.3 ms** median (warm 49.6 ms; 12.5% less RAM) |
+| **`proc.run` 100 MiB (104.9 MB) capture** | **614 ms** | **165.8 ms** (3.7× faster; `stdout="null"` 30.8 ms) |
+| **`string.encode(s)`** | **540.1 ms** | **31.6 ms** (17.1× faster) |
+| **`string.decode(b)` (valid UTF-8)** | **643.4 ms** | **17.7 ms** (36.3× faster) |
+| **`a == b` (equal 100 MB)** | **880.9 ms** tier-0 / **151.2 ms** JIT (Lua loop) | **15.2 ms** (`std.mem.eql`; 58× vs tier-0, 10× vs JIT) |
+| **`bytes.sha256(b)` (native `-Doptimize=ReleaseFast`)** | N/A (`sha256sum` subprocess) | **46.9 ms** (2,130 MB/s; SHA-NI + AVX2) |
+| **`bytes.sha256(b)` (shipped `-Dtarget=x86_64-linux`)** | N/A | **227.8 ms** (439 MB/s; Zig std software path) |
+| **Real-script byte loops (`check-jit-boundaries` / `Rng.new` 50k)** | **1,851 ms** / **66.6 ms** tier-0; **1,938 ms** / **36.1 ms** JIT | **1,750 ms** (-5.5%) / **45.7 ms** (-31.4%) tier-0; **2,430 ms** (+25.4%) / **48.6 ms** (+34.7%) JIT *(confirming §3.2 pre-release JIT blocker)* |
 
 ### 2.3 Verdict and layout: Option A (`ObjectType.bytes`)
 
@@ -175,13 +174,14 @@ pub const Bytes = struct {
 };
 ```
 
-- **Ordinals and wire tags (provisional — renumbered at landing):**
-  `ObjectType` (`src/object.zig`) appends `bytes` (provisional ordinal 10) and
-  `sha256` (provisional ordinal 11). `ObjectType.bytebuf` (ordinal 9) remains
-  the internal native-activation scratch buffer and is never program-visible.
-  On the keyframe wire, `HeapObject.obj_type` 10 is already `HeapHostNative`,
-  so `HeapByteBuffer` takes provisional wire tag 11 and `HeapSha256` takes
-  provisional wire tag 12.
+- **Ordinals and wire tags (renumbered after doc 93):**
+  `ObjectType` (`src/object.zig`) assigns `bytes = 12` and `sha256 = 13`
+  (after doc 93's `rng = 11`; wire tag 10 is reserved for `HeapHostNative`).
+  `ObjectType.bytebuf` (ordinal 9) remains the internal native-activation
+  scratch buffer and is never program-visible. On the keyframe wire,
+  `HeapObject.obj_type` 10 is `HeapHostNative`, 11 is `HeapRng`, 12 is
+  `HeapByteBuffer`, and 13 is `HeapSha256`, keeping `@intFromEnum(h.type)`
+  1-to-1 with `HeapObject.obj_type`.
 - **Types and metatables:** `Value.TypeName` (`src/value.zig`) adds `.bytes`
   (`type(b) == "bytes"`). A `sha256` hasher reports `type(h) == "userdata"`
   (matching `file`), with `__name = "SHA256"`. `Vm` holds two rooted shared
@@ -204,8 +204,11 @@ pub const Bytes = struct {
   (borrowed slice, valid under the existing `VALUE LIFETIME` rules until the
   next VM call, mutation, or GC).
 - **Rust crate (`embed/rust/mahina/`):** adds `Value::Bytes(Bytes)` with
-  `Bytes::as_slice(&self) -> &[u8]` (or `to_vec`) and `Vm::create_bytes(&self,
-  data: &[u8]) -> Result<Bytes>`.
+  safe `Bytes::to_vec(&self) -> Vec<u8>`, `Bytes::copy_into(&self, dst: &mut [u8]) -> usize`,
+  `Bytes::len(&self) -> usize`, `Bytes::is_empty(&self) -> bool`,
+  `unsafe fn Bytes::as_slice(&self) -> &[u8]` (caller must guarantee no guest
+  mutation while the slice lives, since `Vm::eval(&self)` can mutate the
+  buffer), and `Vm::create_bytes(&self, data: &[u8]) -> Result<Bytes>`.
 - **Doc 92 built-in module name reservation:** adding `"bytes"` to
   `pkg_resolve.builtin_modules` (`src/pkg_resolve.zig`) claims the bare module
   name `bytes` globally: no project may `require("bytes")` for a local
@@ -477,8 +480,8 @@ redundant `b:bytes()`).
 | `bytes.concat(...)` | Concatenate any number of `bytes` values into one new `bytes` in a single allocation (`..` stays text-only; strings convert explicitly via `s:encode()`). |
 | `bytes.pack(fmt, ...)` | Pack values according to `fmt` into a new `bytes`. |
 | `bytes.packsize(fmt)` | Return exact byte size of a fixed-size format string (raises on variable-length `s`/`z`). |
-| `bytes.pack_into(b, pos, fmt, ...)` / `b:pack_into(pos, fmt, ...)` | Pack values according to `fmt` directly into `b` starting at 1-based `pos`, returning `next_pos`; validates total size before writing so an overflow raises without modifying `b`. |
-| `bytes.unpack(b, fmt [, pos])` / `b:unpack(fmt [, pos])` | Unpack values from `b` starting at 1-based `pos` (default `1`, negative from end), returning `v1, ..., vk, next_pos`. |
+| `bytes.pack_into(b, pos, fmt, ...)` / `b:pack_into(pos, fmt, ...)` | Pack values according to `fmt` directly into `b` starting at 1-based `pos`, returning `next_pos`; alignment is relative to buffer start (matching `unpack`), and total size/args are validated before writing so an overflow raises without modifying `b`. |
+| `bytes.unpack(b, fmt [, pos])` / `b:unpack(fmt [, pos])` | Unpack values from `b` starting at 1-based `pos` (default `1`, negative from end; alignment relative to buffer start, matching Lua 5.4), returning `v1, ..., vk, next_pos`. |
 | `bytes.slice(b [, i [, j]])` / `b:slice([i [, j]])` | Copy subrange `i..j` (1-based inclusive, negative from end, clamped like `string.sub`) into a new `bytes`. |
 | `bytes.clone(b)` / `b:clone()` | Copy `b` into a fresh `bytes` (equivalent to `b:slice(1, #b)`). |
 | `bytes.hex(b)` / `b:hex()` | Lowercase hex `string` (`2 * #b` ASCII chars). |
@@ -505,7 +508,8 @@ arm64, and wasm32 always produce byte-identical output (doc 02):
   - `l` / `L` / `j` / `J`: signed / unsigned 8-byte (`i64` / `u64`, fixed —
     never host `long`)
   - `T` (`size_t`) is **rejected** (differs between wasm32 and 64-bit native).
-- **Floats:** `f` (IEEE-754 binary32), `d` and `n` (IEEE-754 binary64).
+- **Floats:** `f` (IEEE-754 binary32), `d` and `n` (IEEE-754 binary64); NaN is
+  canonicalised on pack to positive quiet NaN (`0x7fc00000` / `0x7ff8000000000000`).
 - **Byte runs:**
   - `cN`: fixed `N`-byte `bytes` (zero-padded on pack if shorter, raises if
     longer; unpacks as a `bytes` of length `N`; pack accepts `bytes` or
@@ -514,9 +518,14 @@ arm64, and wasm32 always produce byte-identical output (doc 02):
     `1..8`, default `4`, fixed — never `size_t`)
   - `z`: NUL-terminated `bytes` (pack rejects embedded NUL; unpack returns
     `bytes` up to NUL)
-- **Padding & alignment:** `x` (one zero byte), `Xop` (align to `op`), `![n]`
-  (max alignment `n`, power of 2 in `1..16`; bare `!` without `n` is rejected
-  as host-dependent; default max alignment is `1`, i.e. packed).
+- **Padding & alignment:** `x` (one zero byte), `Xop` (align to `op`; `X` may
+  not follow `X`), `![n]` (max alignment `n`, power of 2 in `1..16`; bare `!`
+  without `n` is rejected as host-dependent; default max alignment is `1`,
+  i.e. packed). Effective alignment (`min(natural_align, max_align)`) must be
+  a power of 2 (e.g. `<!4 i3` raises, matching Lua 5.4). Alignment offsets in
+  both `unpack` and `pack_into` are computed relative to the start of the
+  buffer (offset 0), so `b:pack_into(pos, fmt, ...)` and `b:unpack(fmt, pos)`
+  always round-trip and match Lua 5.4 `string.unpack`.
 
 Example in `tools/fuzz/runner.mah`:
 ```lua
@@ -552,7 +561,7 @@ backed by Zig 0.17.0's `std.crypto.sha2.Sha256` (`lib/std/crypto/sha2.zig`):
 - **Non-destructive finalization:** `:digest()` and `:hex()` copy the 105-byte
   `Sha256` state struct before calling `.final(&out)`, so calling `:hex()` does
   not corrupt or close `h` (matches Python `hashlib.sha256`).
-- **Keyframe serialization (`HeapSha256`, provisional `obj_type = 12`):**
+- **Keyframe serialization (`HeapSha256`, `obj_type = 13`):**
   `std.crypto.sha2.Sha256`'s entire state is four plain fields (`s: [8]u32`,
   `buf: [64]u8`, `buf_len: u8`, `total_len: u64` — 105 bytes total, zero heap
   allocations). Serializing those 105 bytes in `schema/trace.json` guarantees
@@ -641,10 +650,9 @@ once doc 95's streaming `job:read_stdout()` lands.
 
 ## 9. Phasing
 
-Starting from the packages branch state on `master` (`effect_format_version =
-14`, `snapshot_format_version = 32`; ordinals/tags/versions provisional for
-landing order 93, 94, 95, 96), each phase is its own commit with tests in
-`~/Projects/lune-shadow-bytes`:
+Synced on top of `e2254063` (packages + doc 93, `effect_format_version = 15`,
+`snapshot_format_version = 33` → `34`; `ObjectType.bytes = 12`, `sha256 = 13`),
+each phase is its own commit with tests in `~/Projects/lune-shadow-bytes`:
 
 1. **Phase 1 — `bytes` core + `pack`/`pack_into`/`unpack` + keyframes + JIT
    barrier:** `src/bytes.zig`, `src/stdlib/bytes.zig`, VM opcodes, table-key

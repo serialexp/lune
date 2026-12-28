@@ -6,11 +6,6 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
 
 Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
 
-- **SHA-256 / cryptographic digest** (`tools/hashgate.mah`, `tools/lib/digest.mah`):
-  - *Needed*: SHA-256 over arbitrary raw stdout/file bytes without UTF-8 decoding.
-  - *Mahina now*: no hashing or crypto module.
-  - *Workaround*: `proc.run({ "sha256sum", stdin = bytes })` (with `shasum -a 256` fallback), spawning a child process per non-empty digest.
-  - *Suggested API*: `crypto.sha256(bytes_or_str)` returning lowercase 64-char hex (and/or raw 32-byte array).
 - **Directory listing & recursive file discovery / glob** (`tools/lib/corpus.mah`, `tools/lib/fs.mah`):
   - *Needed*: recursively find `bench/**/*.{mah,lua}` skipping hidden directories, sorted.
   - *Mahina now*: `io`/`os` only open, remove, or rename known paths; no directory iteration or globbing.
@@ -21,16 +16,11 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: `os.tmpname()` creates a single temp file, `os.remove()` deletes only a file or empty dir; no `stat`, `mkdir`, `chmod`, `mkdtemp`, or recursive delete.
   - *Workaround*: `pcall(io.open, p, "rb")` probe for `exists`, plus `proc.run` for `test -d`, `mkdir -p`, `mktemp -d`, `chmod`, `rm -rf`.
   - *Suggested API*: `fs.stat(path)`, `fs.mkdir(path [, { parents = true }])`, `fs.mkdtemp(prefix)`, `fs.chmod(path, mode)`, `fs.remove_all(path)`.
-- **Streaming subprocess stdout / `proc.spawn` pipelines & compact byte buffers** (`tools/hashgate.mah`, `bench/run.mah`):
-  - *Needed*: hash or compare > 64 MiB of raw subprocess stdout (e.g. `bench/stdlib/io_write.lua` emits 100 MiB) in parallel without exhausting memory or hitting `max_bytes`.
-  - *Mahina now*: `proc.spawn` runs only a single command (no pipeline stages) and `stdout = "capture"` copies bytes into a Lua byte-array table (8-byte `Value` per byte, capped by `max_bytes`); `proc.pipe` streams unlimited bytes between processes via OS pipes but is synchronous only. There is no `stdout = { file = path }` redirection either.
-  - *Workaround*: run normal jobs in parallel via `proc.spawn` with a 1 MiB capture cap, and re-run any truncated job synchronously through `proc.pipe({ prog, hash_cmd })` so stdout streams directly into `sha256sum`.
-  - *Suggested API*: allow pipeline stages in `proc.spawn`, support file redirection (`stdout = { file = path }`), and/or provide a compact 1-byte-per-element `Bytes` buffer type.
-- **Pretty-printed / sorted-key JSON encoding** (`tools/lib/json_fmt.mah`, `bench/run.mah`, `tools/bench_profile.mah`):
-  - *Needed*: 2-space indented JSON output matching Python's `json.dump(..., indent=2)` (with deterministic key ordering and optional `sort_keys`).
-  - *Mahina now*: `json.encode(v)` emits compact single-line JSON only, with no options table for indentation or key sorting.
-  - *Workaround*: hand-written `tools/lib/json_fmt.mah` wrapping `json.encode` for scalar escaping and formatting arrays/objects with 2-space indentation.
-  - *Suggested API*: `json.encode(v, { indent = 2, sort_keys = true })`.
+- **Streaming subprocess stdout / `proc.spawn` pipelines** (`tools/hashgate.mah`, `bench/run.mah`, `tools/lib/digest.mah`):
+  - *Needed*: hash or compare > 64 MiB of raw subprocess stdout (e.g. `bench/stdlib/io_write.lua` emits 100 MiB) in parallel without holding it all in memory or hitting `max_bytes`.
+  - *Mahina now*: compact `bytes` and built-in `bytes.sha256` / `bytes.sha256_new` are implemented (doc 94), but `proc.spawn` runs only a single command with no streaming `job:read_stdout()` or file redirection (`stdout = { file = path }`); `proc.pipe` streams unlimited bytes between processes but is synchronous only.
+  - *Workaround*: `tools/lib/digest.mah` keeps `pipe_sha256` to re-run truncated jobs through `proc.pipe({ prog, hash_cmd })` until doc 95's streaming `job:read_stdout()` lands.
+  - *Suggested API*: streaming `job:read_stdout([n])` / `job:read_stderr([n])` and `stdout = { file = path }` (doc 95).
 - **Regex alternation & non-Lua-pattern matching** (`tools/jit_board.mah`, `tools/glue-census.mah`, `tools/lib/corpus.mah`):
   - *Needed*: alternation (`in-place (ordinary|committed)`, `(\w+)\s*=\s*(?:"([^"]*)"|(\S+))`), word boundaries (`@bench\b(.*)$`), and multi-match regex scanning.
   - *Mahina now*: Lua-style string patterns only (no `|`, no `(?:...)`, no `\b`).
@@ -51,11 +41,6 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: no `os.cpu_count()`.
   - *Workaround*: `proc.run({ "nproc" })` with `getconf _NPROCESSORS_ONLN` fallback.
   - *Suggested API*: `os.cpu_count()`.
-- **Lossy UTF-8 decoding & byte-array primitives** (`tools/lib/bytes.mah`):
-  - *Needed*: decode arbitrary child stderr to displayable text (`errors="replace"`), compare raw stdout byte arrays for equality, slice/hex-encode/decode byte arrays.
-  - *Mahina now*: `string.decode(bytes)` raises on any invalid UTF-8 byte; byte arrays are plain tables with no bulk compare/slice/hex ops.
-  - *Workaround*: `pcall(string.decode, arr)` fast path with a manual UTF-8 decoder substituting `U+FFFD`, plus Lua loops for `equal`/`slice`/`to_hex`/`from_hex`.
-  - *Suggested API*: `string.decode(bytes, "replace")` and a small `bytes` helper module (`bytes.equal`, `bytes.slice`, `bytes.to_hex`, `bytes.from_hex`).
 - **CLI argument parsing** (`tools/lib/args.mah`):
   - *Needed*: `argparse`-style flags, `--opt=val` / `--opt val`, repeatable `--flag`, multi-arg `--compare A B`, positionals, typed ints/floats, `--help`.
   - *Mahina now*: raw `arg[]` table only.
@@ -71,11 +56,9 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: `math.random` / `math.randomseed` is a single VM-wide generator with integer seeds only and no collection helpers.
   - *Workaround*: pure-mahina 64-bit SplitMix64 PRNG object seeded via FNV-1a from strings in `tools/fuzz/rng.mah`.
   - *Suggested API*: `math.rng(seed)` (or `random.new(seed)`) returning an independent PRNG handle with `:int(lo, hi)`, `:float()`, `:choice(t)`, `:shuffle(t)`.
-- **Fixed-width little-endian integer unpacking on byte arrays** (`tools/fuzz/runner.mah`):
-  - *Needed*: read `u32`/`u64` fields (`SnapshotFile.version`, `next_display_number`, `display_numbers.len`, `DisplayNumber.number`) from raw binary keyframe files to validate format version and zero `vm_state.safepoint_seq`.
-  - *Mahina now*: no `string.unpack` or binary integer readers on byte arrays (mahina strings are strictly UTF-8, and byte arrays are plain tables of `0..255`).
-  - *Workaround*: manual bit-shift helpers (`u32_le`, `u64_le`) over byte arrays in `tools/fuzz/runner.mah`.
-  - *Suggested API*: `bytes.read_u32_le(buf, offset)` / `bytes.read_u64_le(buf, offset)` (and matching writers) on a compact `Bytes` buffer type.
+- **Release blocker (doc 94 §3) — native JIT lowering for `bytes` indexing, `string.encode`, and `string.decode`:**
+  - *Needed*: before the next release containing doc 94 (`ObjectType.bytes`), implement native JIT recording/lowering for `bytes` (`guard_bytes`, `blen`, `bload`, `bstore`) and update `IrOp.sencode` / `IrOp.sdecode` (currently `.recorded` is disabled in `src/stdlib/string.zig` while `IrOp.sencode`/`sdecode` and their direct IR/lowering tests remain intact).
+  - *Impact*: per-byte Lua loops over `bytes` currently fall back to tier-0 under `--trace --jit-native` (`tools/check-jit-boundaries.mah` 1938 -> 2430 ms, `tools/fuzz/rng.mah` `Rng.new` 50k 36.1 -> 48.6 ms).
 
 ## `mahina self-update` and a new-version notice (Bart, 2026-12-28)
 

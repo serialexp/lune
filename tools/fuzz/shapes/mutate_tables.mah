@@ -905,7 +905,7 @@ function M:build_frozen(alias_kind, ctrl, regime, sw, n)
                 elseif fresh_src == "tclone" then
                     self:add("local t = table.clone(src)")
                 else
-                    self:add('local t = string.encode("dcba")')
+                    self:add("local t = { 100, 99, 98, 97 }")
                 end
                 self:add("box[2] = t")
                 invoke("sel[i]")
@@ -1123,7 +1123,7 @@ function M:build_metatable(alias_kind, ctrl, regime, sw, n)
             elseif fresh_src == "tclone" then
                 self:add("local t = table.clone(src)")
             else
-                self:add('local t = string.encode("ab")')
+                self:add("local t = { 97, 98 }")
             end
             self:add("box[2] = t")
             tvar = "t"

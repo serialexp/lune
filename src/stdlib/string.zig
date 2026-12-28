@@ -32,6 +32,8 @@ const pattern = @import("pattern.zig");
 const decimal = @import("decimal.zig");
 const io = @import("../io.zig");
 const byte_ops = @import("../bytes.zig");
+const bytes_obj = @import("../bytes_obj.zig");
+const stdbytes = @import("bytes.zig");
 const gc = @import("../gc.zig");
 const native_act = @import("../native_act.zig");
 const ByteBuf = @import("../bytebuf.zig").ByteBuf;
@@ -2442,48 +2444,30 @@ fn copyOut(src: []const Value, out: []Value) usize {
 
 /// `string.encode(s)` / `s:encode()` — a string's UTF-8 bytes as a **byte array**
 /// (an ordinary mahina array: a table with integer keys `1..#bytes`, each value an
-/// integer `0..255`). Total: a valid string always has valid UTF-8 bytes, so this
-/// never fails. On all-ASCII content the result array is bit-identical to the
-/// string's bytes (the boundary is the identity function below U+0080).
-///
-/// Strings are interned-by-bytes and the byte buffer is exactly the thing we copy
-/// out, so this is a plain byte→int fan-out — no recorder, no effect, deterministic.
+/// `string.encode(s)` / `s:encode()` — a string's UTF-8 bytes as a `bytes`
+/// buffer (doc 94 §4.2). Total: a valid string always has valid UTF-8 bytes,
+/// so this never fails. Single exact-size `memcpy` of the string's bytes.
 fn sEncode(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
     const s = try strArg(vm, args, 0);
-    const t = try vm.heap.newTable();
-    for (s, 0..) |b, i| {
-        try t.set(vm.gpa, Value.int(@intCast(i + 1)), Value.int(@intCast(b)));
-    }
-    return Value.heap(&t.header);
+    const b = try vm.heap.newBytesCopy(s);
+    return Value.heap(&b.header);
 }
 
-/// `string.decode(bytes)` — interpret a **byte array** (a table whose sequence
-/// part holds integers `0..255`) as text, returning the interned string. This is
-/// the one *fallible* constructor: malformed UTF-8 raises a **catchable** error
-/// (so `pcall(string.decode, junk)` is the "try to read these bytes as text"
-/// idiom). A free function — byte arrays are plain tables with no metatable, so
-/// there is no `bytes:decode()`.
-///
-/// The sequence is `bytes[1 .. #bytes]`; each element must be an integer in
-/// `0..255` (a hole or non-integer is a catchable error, since it is not a byte).
-/// All-ASCII input cannot fail (the bytes already are valid UTF-8).
+/// `string.decode(b [, mode])` — interpret a `bytes` buffer as UTF-8 text,
+/// returning the interned string (doc 94 §4.2). Shares its core with
+/// `bytes.decode(b [, mode])` / `b:decode([mode])`:
+/// - `mode` omitted, `nil`, or `"strict"`: validates UTF-8 and raises a
+///   catchable error on any ill-formed sequence.
+/// - `mode == "replace"`: replaces each maximal subpart of an ill-formed
+///   subsequence with U+FFFD (WHATWG Encoding / Unicode §3.9).
+/// Plain tables are rejected (Rule #8).
 fn sDecode(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
-    const t = try tableArg(vm, args, 0);
-    const n = t.length();
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(vm.gpa);
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) {
-        const v = t.getInt(i);
-        if (!v.isInt()) return vm.raiseLocatedError("byte array contains a non-integer element", 1);
-        const code = v.asInt();
-        if (code < 0 or code > 255) return vm.raiseLocatedError("byte array element out of range (0..255)", 1);
-        try buf.append(vm.gpa, @intCast(code));
-    }
-    if (!std.unicode.utf8ValidateSlice(buf.items)) return vm.raiseLocatedError("invalid UTF-8 in byte array", 1);
-    return vm.heap.internValue(buf.items);
+    const b = if (args.len >= 1) bytes_obj.Bytes.asBytes(args[0]) else null;
+    if (b == null) return vm.badArg(1, "bytes", if (args.len >= 1) args[0] else null);
+    const mode_arg: ?Value = if (args.len >= 2) args[1] else null;
+    return stdbytes.decodeUtf8(vm, b.?.bytes(), mode_arg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2504,11 +2488,11 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "string.codepoint", .func = &sCodepoint1, .multi = &sCodepointN, .module = "string", .field = "codepoint", .recorded = .codepoint },
     .{ .name = "string.codes", .func = &sCodes1, .multi = &sCodesN, .module = "string", .field = "codes", .recorded = .codes },
     .{ .name = "string.format", .func = &sFormat, .module = "string", .field = "format", .recorded = .format },
-    // The text↔bytes boundary (design doc 06, S-A). `encode` is a `string` field
-    // so `s:encode()` resolves through the string metatable; `decode` is a plain
-    // module field (byte arrays have no metatable, so it stays a free function).
-    .{ .name = "string.encode", .func = &sEncode, .module = "string", .field = "encode", .recorded = .encode },
-    .{ .name = "string.decode", .func = &sDecode, .module = "string", .field = "decode", .recorded = .decode },
+    // The text↔bytes boundary (design doc 06, S-A; doc 94). JIT recording for
+    // `encode`/`decode` is intentionally disabled while JIT work is paused so
+    // traces fall back to tier-0 until native `bytes` IR lands.
+    .{ .name = "string.encode", .func = &sEncode, .module = "string", .field = "encode" },
+    .{ .name = "string.decode", .func = &sDecode, .module = "string", .field = "decode" },
     .{ .name = "string.find", .func = &sFind1, .multi = &sFindN, .module = "string", .field = "find", .recorded = .find },
     .{ .name = "string.match", .func = &sMatch1, .multi = &sMatchN, .module = "string", .field = "match", .recorded = .match },
     .{ .name = "string.gmatch", .func = &sGmatch1, .multi = &sGmatchN, .module = "string", .field = "gmatch", .recorded = .gmatch },
@@ -2999,39 +2983,26 @@ test "S-D: find/match/gmatch/gsub report and accept CHARACTER indices (multibyte
     try testing.expectEqual(@as(i64, 0), g2[1].asInt());
 }
 
-// --- encode / decode (S-A boundary) ----------------------------------------
-
-/// Read a decoded byte array's sequence into a freshly-allocated slice the caller
-/// frees, so a test can assert the exact `(len, bytes)`.
-fn arrBytes(v: Value) ![]u8 {
-    const t = Table.fromHeader(v.asHeap());
-    const n: usize = @intCast(t.length());
-    const out = try testing.allocator.alloc(u8, n);
-    for (0..n) |i| out[i] = @intCast(t.getInt(@intCast(i + 1)).asInt());
-    return out;
-}
+// --- encode / decode (S-A boundary / doc 94) -------------------------------
 
 test "string.encode: ASCII is the identity byte sequence; multibyte is UTF-8" {
     var vm = try Vm.init(testing.allocator);
     defer vm.deinit();
 
-    // ASCII: "Hi" → {72, 105}, bit-identical to the bytes.
-    const ascii = try arrBytes(try sEncode(@ptrCast(&vm), &.{try sv(&vm, "Hi")}));
-    defer testing.allocator.free(ascii);
-    try testing.expectEqualSlices(u8, &.{ 72, 105 }, ascii);
+    // ASCII: "Hi" → bytes {72, 105}, bit-identical to the bytes.
+    const ascii = bytes_obj.Bytes.asBytes(try sEncode(@ptrCast(&vm), &.{try sv(&vm, "Hi")})).?;
+    try testing.expectEqualSlices(u8, &.{ 72, 105 }, ascii.bytes());
 
     // Multibyte: "é" (U+00E9) → its 2 UTF-8 bytes {0xC3, 0xA9}.
-    const e = try arrBytes(try sEncode(@ptrCast(&vm), &.{try sv(&vm, "é")}));
-    defer testing.allocator.free(e);
-    try testing.expectEqualSlices(u8, &.{ 0xC3, 0xA9 }, e);
+    const e = bytes_obj.Bytes.asBytes(try sEncode(@ptrCast(&vm), &.{try sv(&vm, "é")})).?;
+    try testing.expectEqualSlices(u8, &.{ 0xC3, 0xA9 }, e.bytes());
 
-    // Empty string → empty array.
-    const empty = try arrBytes(try sEncode(@ptrCast(&vm), &.{try sv(&vm, "")}));
-    defer testing.allocator.free(empty);
+    // Empty string → empty bytes.
+    const empty = bytes_obj.Bytes.asBytes(try sEncode(@ptrCast(&vm), &.{try sv(&vm, "")})).?;
     try testing.expectEqual(@as(usize, 0), empty.len);
 }
 
-test "string.decode: round-trips encode, validates, and is catchably fallible" {
+test "string.decode: round-trips encode, validates, supports replace mode, rejects tables" {
     var vm = try Vm.init(testing.allocator);
     defer vm.deinit();
 
@@ -3041,28 +3012,26 @@ test "string.decode: round-trips encode, validates, and is catchably fallible" {
     try testing.expectEqual(s.asHeap(), decoded.asHeap()); // same interned object
     try testing.expectEqualStrings("héllo wörld", bytesOf(decoded));
 
-    // Build a byte array by hand and decode it.
+    // Build a bytes buffer directly and decode it.
+    const b = try vm.heap.newBytesCopy("Hi");
+    try testing.expectEqualStrings("Hi", bytesOf(try sDecode(@ptrCast(&vm), &.{Value.heap(&b.header)})));
+
+    // Invalid UTF-8 (lone continuation byte 0xA9): strict raises, replace yields U+FFFD.
+    const bad = try vm.heap.newBytesCopy(&.{0xA9});
+    try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{Value.heap(&bad.header)}));
+    try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{ Value.heap(&bad.header), try sv(&vm, "strict") }));
+    const replaced = try sDecode(@ptrCast(&vm), &.{ Value.heap(&bad.header), try sv(&vm, "replace") });
+    try testing.expectEqualStrings("\u{FFFD}", bytesOf(replaced));
+
+    // Unknown mode raises.
+    try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{ Value.heap(&b.header), try sv(&vm, "latin1") }));
+
+    // Plain table is rejected (Rule #8).
     const t = try vm.heap.newTable();
     try t.set(vm.gpa, Value.int(1), Value.int(72));
-    try t.set(vm.gpa, Value.int(2), Value.int(105));
-    try testing.expectEqualStrings("Hi", bytesOf(try sDecode(@ptrCast(&vm), &.{Value.heap(&t.header)})));
+    try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{Value.heap(&t.header)}));
 
-    // Invalid UTF-8 (lone continuation byte 0xA9) → catchable LuaError.
-    const bad = try vm.heap.newTable();
-    try bad.set(vm.gpa, Value.int(1), Value.int(0xA9));
-    try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{Value.heap(&bad.header)}));
-
-    // Out-of-range element → catchable LuaError.
-    const oor = try vm.heap.newTable();
-    try oor.set(vm.gpa, Value.int(1), Value.int(256));
-    try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{Value.heap(&oor.header)}));
-
-    // Non-integer element → catchable LuaError.
-    const nonint = try vm.heap.newTable();
-    try nonint.set(vm.gpa, Value.int(1), try sv(&vm, "x"));
-    try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{Value.heap(&nonint.header)}));
-
-    // Non-table argument → bad argument (also LuaError).
+    // Non-bytes argument → bad argument (also LuaError).
     try testing.expectError(error.LuaError, sDecode(@ptrCast(&vm), &.{Value.int(5)}));
 }
 

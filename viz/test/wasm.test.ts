@@ -338,7 +338,7 @@ test("native error names survive junk allocations and browser replay", () => {
     "print(pcall(step, false))",
     "print(pcall(abs, false))",
   ].join("\n");
-  const expected = "false\tbad argument #1 to 'm.a' (table expected, got boolean)\n" +
+  const expected = "false\tbad argument #1 to 'm.a' (table or bytes expected, got boolean)\n" +
     "false\tbad argument #1 to 'math.abs' (number expected, got boolean)\n";
   for (const prefix of ["", "for i = 1, 53 do local junk = {tostring(i)} end\n"]) {
     const source = prefix + body;

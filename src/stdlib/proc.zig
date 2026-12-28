@@ -29,10 +29,16 @@ const system = @import("../system.zig");
 const table = @import("../table.zig");
 const io = @import("io.zig");
 const base = @import("base.zig");
+const Bytes = @import("../bytes_obj.zig").Bytes;
 
 const Value = value.Value;
 const Vm = interp.Vm;
 const Table = table.Table;
+
+inline fn asTable(v: Value) ?*Table {
+    if (v.isHeap() and v.heapType() == .table) return Table.fromHeader(v.asHeap());
+    return null;
+}
 
 /// What `max_bytes` is when the call does not say (doc 75 §3.1).
 pub const default_max_bytes: usize = 64 * 1024;
@@ -129,17 +135,17 @@ fn outMode(vm: *Vm, v: Value, name: []const u8, comptime allow_merge: bool) anye
 
 fn parseStdin(vm: *Vm, v: Value) anyerror!system.ProcStdin {
     if (interp.strBytes(v)) |s| return .{ .bytes = s };
-    const t = io.asByteArray(v) orelse return optionError(vm, "'stdin' must be a string, a byte array, {{file = path}} or {{inherit = true}}, got {s}", .{v.typeName()});
+    if (Bytes.asBytes(v)) |b| return .{ .bytes = b.bytes() };
+    const t = asTable(v) orelse return optionError(vm, "'stdin' must be a string, bytes, {{file = path}} or {{inherit = true}}, got {s}", .{v.typeName()});
     const file = t.get(try vm.heap.internValue("file"));
     if (!file.isNil()) return .{ .file = try stringField(vm, file, "stdin.file") };
     const inherit = t.get(try vm.heap.internValue("inherit"));
     if (inherit.isBool() and inherit.asBool()) return .inherit;
-    try io.checkByteArray(vm, t);
-    return .{ .bytes = try io.byteArrayBytes(vm, t) };
+    return optionError(vm, "'stdin' must be a string, bytes, {{file = path}} or {{inherit = true}}", .{});
 }
 
 fn parseEnv(vm: *Vm, o: *Options, v: Value) anyerror!void {
-    const t = io.asByteArray(v) orelse return optionError(vm, "'env' must be a table of names to strings, got {s}", .{v.typeName()});
+    const t = asTable(v) orelse return optionError(vm, "'env' must be a table of names to strings, got {s}", .{v.typeName()});
     o.has_env = true;
     var ctrl = Value.nil();
     while (base.tableNext(t, ctrl)) |kv| {
@@ -219,7 +225,7 @@ fn parseCommon(vm: *Vm, o: *Options, t: *Table, n: i64) anyerror!void {
 
 /// `proc.run`'s table: one program's argv, plus options.
 fn parseRun(vm: *Vm, args: []const Value, o: *Options) anyerror!void {
-    const t = (if (args.len >= 1) io.asByteArray(args[0]) else null) orelse
+    const t = (if (args.len >= 1) asTable(args[0]) else null) orelse
         return vm.badArg(1, "table", if (args.len >= 1) args[0] else null);
     try parseArgv(vm, o, t, "argv", null);
     try parseCommon(vm, o, t, t.length());
@@ -227,14 +233,14 @@ fn parseRun(vm: *Vm, args: []const Value, o: *Options) anyerror!void {
 
 /// `proc.pipe`'s table: the stages' argv tables, plus options for the whole.
 fn parsePipe(vm: *Vm, args: []const Value, o: *Options) anyerror!void {
-    const t = (if (args.len >= 1) io.asByteArray(args[0]) else null) orelse
+    const t = (if (args.len >= 1) asTable(args[0]) else null) orelse
         return vm.badArg(1, "table", if (args.len >= 1) args[0] else null);
     const n = t.length();
     if (n < 1) return vm.badArgReason(1, "no stages: the table needs a table of argv for each stage at [1]");
     if (n > max_stages) return optionError(vm, "a pipeline has at most {d} stages", .{max_stages});
     var i: i64 = 1;
     while (i <= n) : (i += 1) {
-        const st = io.asByteArray(t.getInt(i)) orelse return optionError(vm, "stage {d} must be a table of strings, got {s}", .{ i, t.getInt(i).typeName() });
+        const st = asTable(t.getInt(i)) orelse return optionError(vm, "stage {d} must be a table of strings, got {s}", .{ i, t.getInt(i).typeName() });
         var label_buf: [24]u8 = undefined;
         const label = std.fmt.bufPrint(&label_buf, "stage {d}", .{i}) catch "stage";
         try parseArgv(vm, o, st, label, i);
@@ -506,7 +512,7 @@ fn raiseFailure(vm: *Vm, names: Names, f: *const Finished, pipeline: bool) anyer
 /// `__tostring` of a failure: its `message`.
 fn errorToString(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
-    const t = (if (args.len >= 1) io.asByteArray(args[0]) else null) orelse return vm.badArg(1, "table", if (args.len >= 1) args[0] else null);
+    const t = (if (args.len >= 1) asTable(args[0]) else null) orelse return vm.badArg(1, "table", if (args.len >= 1) args[0] else null);
     return t.get(try vm.heap.internValue("message"));
 }
 
@@ -652,7 +658,7 @@ const JobRef = struct {
 };
 
 fn jobRef(vm: *Vm, args: []const Value) anyerror!JobRef {
-    const t = (if (args.len >= 1) io.asByteArray(args[0]) else null) orelse
+    const t = (if (args.len >= 1) asTable(args[0]) else null) orelse
         return vm.badArg(1, "job", if (args.len >= 1) args[0] else null);
     const id = t.get(try vm.heap.internValue("id"));
     const program = interp.strBytes(t.get(try vm.heap.internValue("program")));

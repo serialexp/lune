@@ -11002,7 +11002,10 @@ test "tostring (string) and setmetatable (tsetmt) compile natively" {
     }.inspect });
 }
 
-test "string.encode, string.decode, string.codes, string.gmatch compile natively" {
+test "string.encode/decode (tier-0 parity) and string.codes/gmatch compile natively" {
+    // Doc 94 §3.1: string.encode/decode now return/take `bytes` and act as
+    // trace barriers until native `bytes` lowering lands; string.codes and
+    // string.gmatch continue to compile natively.
     try util.expectProgramTuned(
         \\local acc = 0
         \\for i = 1, 80 do
@@ -11020,22 +11023,12 @@ test "string.encode, string.decode, string.codes, string.gmatch compile natively
         \\print(acc)
     , "10640\n", .{ .hotguard = 2, .hotloop = 4, .inspect = &struct {
         fn inspect(vm: *Vm, mode: util.TraceMode) !void {
-            var sencodes: usize = 0;
-            var sdecodes: usize = 0;
             var native_bodies: usize = 0;
             for (vm.trace.registry.cache.items) |ct| {
-                for (ct.code.instrs) |ins| {
-                    if (ins.op == .sencode) sencodes += 1;
-                    if (ins.op == .sdecode) sdecodes += 1;
-                }
                 if (ct.native == .compiled) native_bodies += 1;
             }
-            if (mode == .record_only or mode == .record_execute or mode == .record_execute_native) {
-                try testing.expect(sencodes >= 1);
-                try testing.expect(sdecodes >= 1);
-            }
             if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux) {
-                try testing.expect(native_bodies >= 2);
+                try testing.expect(native_bodies >= 1);
             }
         }
     }.inspect });
@@ -11663,7 +11656,7 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
         \\print(f(300))
         \\print({})
         \\
-    , "89801.5\t300\ntable: 0x1\n", .{ .inspect = &P1Precise.executed, .next_heap_id = .{ 0x25a, 0x25a } });
+    , "89801.5\t300\ntable: 0x1\n", .{ .inspect = &P1Precise.executed, .next_heap_id = .{ 0x283, 0x283 } });
 }
 
 test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {

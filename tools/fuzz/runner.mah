@@ -5,9 +5,7 @@
 -- `--jit-native`, optional variants, and optional random flag configurations
 -- on one or more mahina binaries using `tools.lib.pool`.
 
-local bytes = require("tools.lib.bytes")
 local corpus = require("tools.lib.corpus")
-local digest = require("tools.lib.digest")
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
 local Configs = require("tools.fuzz.configs")
@@ -16,7 +14,7 @@ local Gen = require("tools.fuzz.generate")
 local M = {}
 
 -- Must match `snapshot_format_version` in `src/keyframeser.zig`.
-M.SNAPSHOT_VERSION = 33
+M.SNAPSHOT_VERSION = 34
 
 local MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 local SUPPORTED_FLAGS_CACHE = {}
@@ -55,42 +53,7 @@ local function copy_set(s)
     return out
 end
 
-local function u32_le(raw, pos)
-    return raw[pos] | (raw[pos + 1] << 8) | (raw[pos + 2] << 16) | (raw[pos + 3] << 24)
-end
-
-local function u64_le(raw, pos)
-    return raw[pos]
-        | (raw[pos + 1] << 8)
-        | (raw[pos + 2] << 16)
-        | (raw[pos + 3] << 24)
-        | (raw[pos + 4] << 32)
-        | (raw[pos + 5] << 40)
-        | (raw[pos + 6] << 48)
-        | (raw[pos + 7] << 56)
-end
-
-local function all_zero_range(raw, lo, hi)
-    for i = lo, hi do
-        if raw[i] ~= 0 then
-            return false
-        end
-    end
-    return true
-end
-
-local function copy_zeroing(raw, zero_lo, zero_hi)
-    local n = #raw
-    local out = {}
-    for i = 1, n do
-        if i >= zero_lo and i <= zero_hi then
-            out[i] = 0
-        else
-            out[i] = raw[i]
-        end
-    end
-    return out
-end
+local ZERO_13 = bytes.new(13)
 
 -- Validate and consume the v32 `pkg_map` + `pkg_resolved` suffix starting at
 -- `start_pos` (1-indexed). Returns true iff the wire layout parses cleanly and
@@ -105,7 +68,7 @@ local function parse_pkg_tail(raw, start_pos, n)
         return false
     end
     pos = pos + 1
-    local owners_len = u32_le(raw, pos)
+    local owners_len = raw:unpack("<I4", pos)
     pos = pos + 4
     if owners_len > (n - pos + 1) // 13 then
         return false
@@ -119,19 +82,19 @@ local function parse_pkg_tail(raw, start_pos, n)
             return false
         end
         pos = pos + 1
-        local kp_len = u32_le(raw, pos)
+        local kp_len = raw:unpack("<I4", pos)
         pos = pos + 4
         if pos + kp_len + 7 > n then
             return false
         end
         pos = pos + kp_len
-        local sp_len = u32_le(raw, pos)
+        local sp_len = raw:unpack("<I4", pos)
         pos = pos + 4
         if pos + sp_len + 3 > n then
             return false
         end
         pos = pos + sp_len
-        local deps_len = u32_le(raw, pos)
+        local deps_len = raw:unpack("<I4", pos)
         pos = pos + 4
         if deps_len > (n - pos + 1) // 8 then
             return false
@@ -140,7 +103,7 @@ local function parse_pkg_tail(raw, start_pos, n)
             if pos + 7 > n then
                 return false
             end
-            local key_len = u32_le(raw, pos)
+            local key_len = raw:unpack("<I4", pos)
             pos = pos + 4
             if pos + key_len + 3 > n then
                 return false
@@ -151,7 +114,7 @@ local function parse_pkg_tail(raw, start_pos, n)
     if pos + 3 > n then
         return false
     end
-    local res_len = u32_le(raw, pos)
+    local res_len = raw:unpack("<I4", pos)
     pos = pos + 4
     if res_len > (n - pos + 1) // 12 then
         return false
@@ -161,13 +124,13 @@ local function parse_pkg_tail(raw, start_pos, n)
             return false
         end
         pos = pos + 4
-        local name_len = u32_le(raw, pos)
+        local name_len = raw:unpack("<I4", pos)
         pos = pos + 4
         if pos + name_len + 3 > n then
             return false
         end
         pos = pos + name_len
-        local key_len = u32_le(raw, pos)
+        local key_len = raw:unpack("<I4", pos)
         pos = pos + 4
         if pos + key_len - 1 > n then
             return false
@@ -179,7 +142,7 @@ end
 
 -- Zero `vm_state.safepoint_seq` (the only tier-dependent SnapshotFile field).
 --
--- Supports only the current SnapshotFile format (`M.SNAPSHOT_VERSION`, v32).
+-- Supports only the current SnapshotFile format (`M.SNAPSHOT_VERSION`, v33).
 -- Checks the leading u32 version field first and raises an error naming both
 -- versions for any other format.
 --
@@ -210,7 +173,7 @@ function M.normalize_keyframe(raw)
         )
     end
 
-    local ver = u32_le(raw, 1)
+    local ver = raw:unpack("<I4", 1)
     if ver ~= M.SNAPSHOT_VERSION then
         error(
             string.format(
@@ -241,18 +204,18 @@ function M.normalize_keyframe(raw)
             local max_k = (disp_end - 70) // 12
             for k = 0, max_k do
                 local disp_len_pos = disp_end - k * 12 - 3
-                if u32_le(raw, disp_len_pos) == k then
+                if raw:unpack("<I4", disp_len_pos) == k then
                     local next_disp_pos = disp_len_pos - 8
-                    local next_disp = u64_le(raw, next_disp_pos)
+                    local next_disp = raw:unpack("<I8", next_disp_pos)
                     local zeros_start = next_disp_pos - 13
                     if zeros_start >= 46
                         and next_disp ~= 0
-                        and all_zero_range(raw, zeros_start, next_disp_pos - 1) then
+                        and raw:slice(zeros_start, next_disp_pos - 1) == ZERO_13 then
                         local valid = true
                         local prev = 0
                         local base = disp_end - k * 12 + 1
                         for j = 0, k - 1 do
-                            local num = u64_le(raw, base + j * 12 + 4)
+                            local num = raw:unpack("<I8", base + j * 12 + 4)
                             if not (math.ult(prev, num) and math.ult(num, next_disp)) then
                                 valid = false
                                 break
@@ -261,7 +224,9 @@ function M.normalize_keyframe(raw)
                         end
                         if valid then
                             local seq_start = zeros_start - 41
-                            return copy_zeroing(raw, seq_start, seq_start + 7)
+                            local copy = raw:clone()
+                            copy:pack_into(seq_start, "<I8", 0)
+                            return copy
                         end
                     end
                 end
@@ -298,7 +263,7 @@ function M.read_keyframe_digest(kf_path)
     if norm == nil then
         return nil
     end
-    return digest.sha256_bytes(norm)
+    return bytes.sha256(norm):hex()
 end
 
 -- Probe which optional region-churn trace CLI flags `binary` accepts.
@@ -504,7 +469,7 @@ function M.compare_mode_result(
     if cur.rc == "timeout" and want.rc ~= "timeout" then
         cur = {
             rc = "hang",
-            stdout = {},
+            stdout = bytes.new(0),
             stderr = string.encode(
                 string.format(
                     "hung: exceeded %.1fs (t0 finished in %.2fs)",
@@ -518,16 +483,14 @@ function M.compare_mode_result(
     -- of one that succeeds may carry diagnostics.
     local same
     if want.rc ~= 0 then
-        same = (cur.rc == want.rc)
-            and bytes.equal(cur.stdout, want.stdout)
-            and bytes.equal(cur.stderr, want.stderr)
+        same = (cur.rc == want.rc) and (cur.stdout == want.stdout) and (cur.stderr == want.stderr)
     else
-        same = (cur.rc == 0) and bytes.equal(cur.stdout, want.stdout)
+        same = (cur.rc == 0) and (cur.stdout == want.stdout)
     end
     if same and want.rc == 0 and check_keyframes then
-        if not bytes.equal(want_kf, got_kf) then
-            local want_hex = want_kf and digest.sha256_bytes(want_kf) or "None"
-            local got_hex = got_kf and digest.sha256_bytes(got_kf) or "None"
+        if want_kf ~= got_kf then
+            local want_hex = want_kf and bytes.sha256(want_kf):hex() or "None"
+            local got_hex = got_kf and bytes.sha256(got_kf):hex() or "None"
             same = false
             cur = {
                 rc = cur.rc,
@@ -862,25 +825,20 @@ local function starts_with_bytes(arr, prefix)
     if not arr or #arr < #p then
         return false
     end
-    for i = 1, #p do
-        if arr[i] ~= p[i] then
-            return false
-        end
-    end
-    return true
+    return arr:slice(1, #p) == p
 end
 
 function M.describe(result)
     local rc = result.rc
-    local stdout = result.stdout or {}
-    local stderr = result.stderr or {}
+    local stdout = result.stdout or bytes.new(0)
+    local stderr = result.stderr or bytes.new(0)
     if rc == "hang" then
-        local msg = #stderr > 0 and trim(bytes.decode_lossy(stderr)) or "hung"
+        local msg = #stderr > 0 and trim(stderr:decode("replace")) or "hung"
         return "HANG (" .. msg .. ")"
     end
     local text = "exit " .. tostring(rc) .. ", stdout " .. format_bytes_preview(stdout, 200)
     if #stderr > 0 and (rc ~= 0 or starts_with_bytes(stderr, "keyframe differs:")) then
-        local decoded = bytes.decode_lossy(stderr)
+        local decoded = stderr:decode("replace")
         if #decoded > 600 then
             decoded = decoded:sub(1, 600)
         end

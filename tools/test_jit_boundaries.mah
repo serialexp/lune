@@ -7,7 +7,6 @@ if _dir then
     package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
 end
 
-local bytes = require("tools.lib.bytes")
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
 local T = require("tools.lib.test")
@@ -342,7 +341,7 @@ T.test("CLI returns non-zero and prints path", function()
         write("trace.zig")
         local res = pool.run_one({ MAHINA, CHECKER_PATH, "--src", src })
         T.eq(res.code, 1)
-        local err_text = bytes.decode_lossy(res.stderr)
+        local err_text = res.stderr:decode("replace")
         T.ok(
             err_text:find("JIT boundary violation", 1, true) ~= nil,
             "missing violation text: " .. err_text

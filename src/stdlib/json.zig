@@ -7,6 +7,7 @@ const function = @import("../function.zig");
 const interp = @import("../interp.zig");
 const Value = @import("../value.zig").Value;
 const Table = @import("../table.zig").Table;
+const String = @import("../string.zig").String;
 const decoder = @import("json_decode.zig");
 const encoder = @import("json_encode.zig");
 
@@ -52,8 +53,65 @@ fn decode(ctx: *anyopaque, args: []const Value) anyerror!Value {
 fn encode(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm: *interp.Vm = @ptrCast(@alignCast(ctx));
     if (args.len == 0) return vm.badArgReason(1, "value expected");
+    const spaces: [64]u8 = @splat(' ');
+    var opts: encoder.EncodeOpts = .{};
+    if (args.len > 1 and !args[1].isNil()) {
+        if (!args[1].isHeap() or args[1].heapType() != .table) return vm.badArg(2, "table", args[1]);
+        const tbl = Table.fromHeader(args[1].asHeap());
+        if (tbl.array.isGrid()) {
+            if (tbl.array.gridRows() != 0)
+                return vm.badArgReason(2, "unknown option (expected 'indent' or 'sort_keys')");
+        } else {
+            for (0..tbl.array.asize) |i| {
+                if (!tbl.array.get(i).isNil())
+                    return vm.badArgReason(2, "unknown option (expected 'indent' or 'sort_keys')");
+            }
+        }
+        var it = tbl.hash.iterator();
+        var left = tbl.hash.count();
+        while (left != 0) : (left -= 1) {
+            const entry = it.next().?;
+            const k = interp.strBytes(entry.key) orelse
+                return vm.badArgReason(2, "unknown option (expected 'indent' or 'sort_keys')");
+            const val = entry.value_ptr.*;
+            if (std.mem.eql(u8, k, "indent")) {
+                if (val.isNil()) {
+                    opts.indent = null;
+                } else if (val.isBool()) {
+                    if (!val.asBool()) {
+                        opts.indent = null;
+                    } else {
+                        return vm.badArgReason(2, "indent must be false, an integer in 0..64, or a string of at most 64 bytes");
+                    }
+                } else if (val.isInt()) {
+                    const n = val.asInt();
+                    if (n < 0 or n > 64) return vm.badArgReason(2, "indent integer out of range (0..64)");
+                    opts.indent = spaces[0..@intCast(n)];
+                } else if (val.isHeap() and val.heapType() == .string) {
+                    const s = String.fromHeader(val.asHeap());
+                    const b = s.bytes();
+                    if (b.len > 64) return vm.badArgReason(2, "indent string exceeds 64 bytes");
+                    if (!s.isAscii() and !std.unicode.utf8ValidateSlice(b))
+                        return vm.badArgReason(2, "indent string is not valid UTF-8");
+                    opts.indent = b;
+                } else {
+                    return vm.badArgReason(2, "indent must be false, an integer in 0..64, or a string of at most 64 bytes");
+                }
+            } else if (std.mem.eql(u8, k, "sort_keys")) {
+                if (val.isNil()) {
+                    opts.sort_keys = false;
+                } else if (val.isBool()) {
+                    opts.sort_keys = val.asBool();
+                } else {
+                    return vm.badArgReason(2, "sort_keys must be a boolean");
+                }
+            } else {
+                return vm.badArgReason(2, "unknown option (expected 'indent' or 'sort_keys')");
+            }
+        }
+    }
     const bound = vm.calledNative().bound;
-    return encoder.encode(vm, args[0], bound[0], bound[1]);
+    return encoder.encode(vm, args[0], bound[0], bound[1], opts);
 }
 
 pub const natives = [_]function.BaseNative{

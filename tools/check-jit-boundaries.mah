@@ -140,7 +140,7 @@ local function decode_string_bytes(raw)
             end
         end
     end
-    local ok, s = pcall(string.decode, out)
+    local ok, s = pcall(string.decode, bytes.from_table(out))
     if ok then
         return s
     end
@@ -210,16 +210,15 @@ function M.tokenize_zig(source)
             tokens[nt] = { kind = kind, value = value, line = start_line }
         elseif is_alpha(c) then
             local start = i
-            local id_bytes = {}
-            local in_len = 0
             while i <= len and is_alnum(b[i]) do
-                in_len = in_len + 1
-                id_bytes[in_len] = b[i]
                 i = i + 1
             end
             nt = nt + 1
-            tokens[nt] = { kind = "identifier", value = string.decode(id_bytes), line = line }
-            local _ = start
+            tokens[nt] = {
+                kind = "identifier",
+                value = b:slice(start, i - 1):decode(),
+                line = line,
+            }
         else
             nt = nt + 1
             local sym = c < 128 and string.char(c) or "?"

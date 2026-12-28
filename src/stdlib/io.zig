@@ -32,6 +32,7 @@ const table = @import("../table.zig");
 const arith = @import("../arith.zig");
 const mio = @import("../io.zig");
 const File = @import("../file.zig").File;
+const Bytes = @import("../bytes_obj.zig").Bytes;
 
 const Value = value.Value;
 const Vm = interp.Vm;
@@ -579,11 +580,10 @@ fn readOne(vm: *Vm, f: *File, fmt: Format) anyerror!ReadOut {
     return r;
 }
 
-/// A fresh byte array holding `bytes`.
+/// A fresh `bytes` buffer holding `bytes` (doc 94 §4.1).
 pub fn byteArray(vm: *Vm, bytes: []const u8) anyerror!Value {
-    const t = try vm.heap.newTable();
-    try t.initBytes(vm.gpa, bytes);
-    return Value.heap(&t.header);
+    const b = try vm.heap.newBytesCopy(bytes);
+    return Value.heap(&b.header);
 }
 
 /// `file:read(...)` with the formats `fmts` (argument numbers from
@@ -736,49 +736,15 @@ fn linesIterN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize
 // Writing
 // ---------------------------------------------------------------------------
 
-/// The bytes of byte array `t` (`t[1 .. #t]`), borrowed when it is a `u8`
-/// run, else gathered into `Vm.io_scratch`. `checkByteArray` has already
-/// passed it.
-pub fn byteArrayBytes(vm: *Vm, t: *Table) anyerror![]const u8 {
-    if (t.byteRun()) |run| return run;
-    const scratch = &vm.io_scratch;
-    scratch.clearRetainingCapacity();
-    const n = t.length();
-    try scratch.ensureTotalCapacity(vm.gpa, @intCast(@max(n, 0)));
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) scratch.appendAssumeCapacity(@intCast(t.getInt(i).asInt()));
-    return scratch.items;
-}
-
-/// Raise unless every element of `t[1 .. #t]` is a byte (as `string.decode`
-/// does). A `u8` run is one by construction.
-pub fn checkByteArray(vm: *Vm, t: *Table) anyerror!void {
-    if (t.array.isGrid()) try vm.heap.deflateGrid(t);
-    if (t.byteRun() != null) return;
-    const n = t.length();
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) {
-        const v = t.getInt(i);
-        if (!v.isInt() or v.asInt() < 0 or v.asInt() > 255)
-            return vm.raiseLocatedError("byte array element is not a byte (an integer 0..255)", 1);
-    }
-}
-
-pub fn asByteArray(v: Value) ?*Table {
-    if (v.isHeap() and v.heapType() == .table) return Table.fromHeader(v.asHeap());
-    return null;
-}
-
 /// Check `file:write`'s values before anything is written, so a bad one
-/// writes nothing: strings and numbers; byte arrays too on a `b`-mode handle
-/// (Q1).
+/// writes nothing: strings and numbers; `bytes` too on a `b`-mode handle
+/// (doc 94 §4.1). Plain tables are rejected (Rule #8).
 fn checkWriteArgs(vm: *Vm, f: *const File, vals: []const Value, argbase: usize) anyerror!void {
     for (vals, 0..) |v, i| {
         if (v.isNumber() or interp.strBytes(v) != null) continue;
         if (f.mode.binary) {
-            const t = asByteArray(v) orelse return vm.badArg(argbase + i + 1, "string or byte array", v);
-            try checkByteArray(vm, t);
-            continue;
+            if (Bytes.asBytes(v) != null) continue;
+            return vm.badArg(argbase + i + 1, "string or bytes", v);
         }
         return vm.badArg(argbase + i + 1, "string", v);
     }
@@ -817,8 +783,8 @@ fn writeLive(vm: *Vm, f: *const File, vals: []const Value) anyerror!?ErrorClass 
     const write = sys.vtable.write orelse return .other;
     var buf: [64]u8 = undefined;
     for (vals) |v| {
-        const bytes = if (asByteArray(v)) |t| try byteArrayBytes(vm, t) else try interp.coerceConcat(v, &buf);
-        if (write(sys.ctx, f.id, bytes)) |c| return c;
+        const data = if (Bytes.asBytes(v)) |b| b.bytes() else try interp.coerceConcat(v, &buf);
+        if (write(sys.ctx, f.id, data)) |c| return c;
     }
     return null;
 }

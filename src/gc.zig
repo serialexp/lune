@@ -43,6 +43,8 @@ const bytecode = @import("bytecode.zig");
 const system = @import("system.zig");
 const File = @import("file.zig").File;
 const ByteBuf = @import("bytebuf.zig").ByteBuf;
+const Bytes = @import("bytes_obj.zig").Bytes;
+const Sha256Obj = @import("bytes_obj.zig").Sha256Obj;
 const rng_mod = @import("rng.zig");
 const Rng = rng_mod.Rng;
 const RngObject = rng_mod.RngObject;
@@ -366,6 +368,17 @@ pub const Heap = struct {
     pub fn linkRestoredThread(self: *Heap, h: *GcHeader, id: u32) void {
         self.linkRestored(h, id);
         self.thread_count += 1;
+    }
+
+    /// `linkRestored` for a `Bytes` object (doc 94), charging its byte debt.
+    pub fn linkRestoredBytes(self: *Heap, b: *Bytes, id: u32) void {
+        self.linkRestored(&b.header, id);
+        const units = stringUnits(b.len);
+        if (units != 0) self.chargeString(units);
+    }
+
+    pub fn linkRestoredSha256(self: *Heap, s: *Sha256Obj, id: u32) void {
+        self.linkRestored(&s.header, id);
     }
 
     /// Advance the monotonic id counter to at least `next`, so allocations after a
@@ -1215,6 +1228,51 @@ pub const Heap = struct {
         return b;
     }
 
+    /// Allocate a program-visible `Bytes` buffer (doc 94) of `len` uninitialized
+    /// bytes, registered with the heap and byte-charged against GC pacing.
+    /// Caller must initialize all `len` bytes before exposing the object.
+    pub fn newBytesUninit(self: *Heap, len: usize) std.mem.Allocator.Error!*Bytes {
+        const b = try Bytes.createUninit(self.gpa, len);
+        self.link(&b.header);
+        const units = stringUnits(len);
+        if (units != 0) self.chargeString(units);
+        return b;
+    }
+
+    /// Allocate a `Bytes` buffer of `len` bytes filled with `fill`, registered
+    /// and byte-charged against GC pacing.
+    pub fn newBytesFilled(self: *Heap, len: usize, fill: u8) std.mem.Allocator.Error!*Bytes {
+        const b = try Bytes.createFilled(self.gpa, len, fill);
+        self.link(&b.header);
+        const units = stringUnits(len);
+        if (units != 0) self.chargeString(units);
+        return b;
+    }
+
+    /// Allocate a `Bytes` buffer copied from `src`, registered and byte-charged.
+    pub fn newBytesCopy(self: *Heap, src: []const u8) std.mem.Allocator.Error!*Bytes {
+        const b = try Bytes.createCopy(self.gpa, src);
+        self.link(&b.header);
+        const units = stringUnits(src.len);
+        if (units != 0) self.chargeString(units);
+        return b;
+    }
+
+    /// Allocate a fresh incremental SHA-256 hasher (doc 94 §6), registered with
+    /// the heap.
+    pub fn newSha256(self: *Heap) std.mem.Allocator.Error!*Sha256Obj {
+        const s = try Sha256Obj.create(self.gpa);
+        self.link(&s.header);
+        return s;
+    }
+
+    /// Allocate a cloned incremental SHA-256 hasher from `src`.
+    pub fn newSha256Clone(self: *Heap, src: *const std.crypto.hash.sha2.Sha256) std.mem.Allocator.Error!*Sha256Obj {
+        const s = try Sha256Obj.createFromState(self.gpa, src);
+        self.link(&s.header);
+        return s;
+    }
+
     /// Charge the pacing for the bytes `b` has grown by since the last
     /// charge, as a string's bytes are (`stringUnits`).
     pub fn chargeByteBuf(self: *Heap, b: *ByteBuf) void {
@@ -1414,8 +1472,9 @@ pub const Heap = struct {
     /// the header so the collector knows where the child pointers live.
     fn blacken(self: *Heap, h: *GcHeader) void {
         switch (h.type) {
-            // Leaves: no heap children. A `File`'s path is owned bytes.
-            .string, .file, .bytebuf, .rng => {},
+            // Leaves: no heap children. A `File`'s path is owned bytes;
+            // `Bytes` holds raw u8s.
+            .string, .file, .bytebuf, .rng, .bytes, .sha256 => {},
             // A `Native`'s name is a borrowed/static slice, not a heap
             // String; its bound values (`coroutine.wrap`'s coroutine) are
             // its only children.
@@ -1596,6 +1655,12 @@ fn destroyObject(heap: *Heap, h: *GcHeader) void {
             heap.string_debt -= b.charged;
             b.destroy(gpa);
         },
+        .bytes => {
+            const b = Bytes.fromHeader(h);
+            heap.string_debt -= stringUnits(b.len);
+            b.destroy(gpa);
+        },
+        .sha256 => Sha256Obj.fromHeader(h).destroy(gpa),
         .thread => heap.thread_ops.?.destroy(heap, h),
         // typed_array (Phase 9b) and host (embedding) are not heap-allocated
         // here yet.

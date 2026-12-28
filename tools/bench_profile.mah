@@ -35,7 +35,6 @@ if _dir then
 end
 
 local fs = require("tools.lib.fs")
-local json_fmt = require("tools.lib.json_fmt")
 
 local M = {}
 
@@ -163,7 +162,7 @@ function M.main(argv)
     end
     local blob = json.decode(fs.read_text(list[1]))
     local report = M.build(blob)
-    fs.write_text(list[2], json_fmt.encode(report, { indent = 2, sort_keys = false }))
+    fs.write_text(list[2], json.encode(report, { indent = 2, sort_keys = false }) .. "\n")
     local m_count = report.measurements == json.empty_array and 0 or #report.measurements
     print(
         string.format(

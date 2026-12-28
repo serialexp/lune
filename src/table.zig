@@ -539,6 +539,10 @@ pub const Table = struct {
                 }
             }
             // otherwise falls through to the hash part
+        } else if (nk.isHeap() and nk.heapType() == .bytes) {
+            // Doc 94 Q4=B: `bytes` values are refused as table keys on write
+            // (zero cost on integer keys or reads, which miss `hash` → nil).
+            return Error.TypeError;
         }
 
         if (val.isNil()) {
@@ -560,6 +564,7 @@ pub const Table = struct {
     pub fn restoreEntry(self: *Table, gpa: std.mem.Allocator, key: Value, val: Value) Error!void {
         if (key.isNil()) return Error.TypeError;
         if (key.isFloat() and std.math.isNan(key.asFloat())) return Error.TypeError;
+        if (key.isHeap() and key.heapType() == .bytes) return Error.TypeError;
         try self.hash.put(gpa, normalizeKey(key), val);
     }
 

@@ -33,6 +33,7 @@ const std = @import("std");
 const value = @import("../value.zig");
 const function = @import("../function.zig");
 const table_mod = @import("../table.zig");
+const bytes_obj = @import("../bytes_obj.zig");
 const interp = @import("../interp.zig");
 
 const Value = value.Value;
@@ -75,6 +76,26 @@ fn iterableArg(vm: *Vm, args: []const Value, i: usize) anyerror!Value {
     const t = Table.fromHeader(v.asHeap());
     if (t.array.isGrid()) try vm.heap.deflateGrid(t);
     return v;
+}
+
+/// Like `iterableArg` but also accepts a `bytes` buffer (doc 94): `ipairs(b)`
+/// yields `(1, b[1]) .. (#b, b[#b])`. `pairs`/`next` stay table-only.
+fn ipairsArg(vm: *Vm, args: []const Value, i: usize) anyerror!Value {
+    if (i >= args.len) return vm.badArg(i + 1, "table or bytes", null);
+    const v = args[i];
+    if (v.isRowView()) return v;
+    if (v.isHeap()) {
+        switch (v.heapType()) {
+            .bytes => return v,
+            .table => {
+                const t = Table.fromHeader(v.asHeap());
+                if (t.array.isGrid()) try vm.heap.deflateGrid(t);
+                return v;
+            },
+            else => {},
+        }
+    }
+    return vm.badArg(i + 1, "table or bytes", v);
 }
 
 // ---------------------------------------------------------------------------
@@ -209,10 +230,17 @@ fn endOfTraversal(out: []Value) usize {
 // ipairs iterator — numeric, stops at the first nil
 // ---------------------------------------------------------------------------
 
-/// `container[j]` for an integer key over a table or `row_view` — the `ipairs`
-/// iterator's per-step read.
+/// `container[j]` for an integer key over a table, `row_view`, or `bytes` —
+/// the `ipairs` iterator's per-step read.
 fn iterableGetInt(container: Value, j: i64) Value {
     if (container.isRowView()) return Table.rowViewGet(container, Value.int(j));
+    if (container.heapType() == .bytes) {
+        const b = bytes_obj.Bytes.fromHeader(container.asHeap());
+        if (j >= 1 and j <= @as(i64, @intCast(b.len))) {
+            return Value.int(b.bytes()[@intCast(j - 1)]);
+        }
+        return Value.nil();
+    }
     return Table.fromHeader(container.asHeap()).getInt(j);
 }
 
@@ -221,7 +249,7 @@ fn iterableGetInt(container: Value, j: i64) Value {
 /// `math.maxinteger` control reads `t[math.mininteger]`.
 fn nInext1(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
-    const container = try iterableArg(vm, args, 0);
+    const container = try ipairsArg(vm, args, 0);
     const i = if (args.len >= 2 and args[1].isInt()) args[1].asInt() else 0;
     const j = i +% 1;
     return if (iterableGetInt(container, j).isNil()) Value.nil() else Value.int(j);
@@ -231,7 +259,7 @@ fn nInext1(ctx: *anyopaque, args: []const Value) anyerror!Value {
 /// first nil, as Lua's `ipairsaux` returns.
 fn nInextN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const vm = vmOf(ctx);
-    const container = try iterableArg(vm, args, 0);
+    const container = try ipairsArg(vm, args, 0);
     const i = if (args.len >= 2 and args[1].isInt()) args[1].asInt() else 0;
     const j = i +% 1;
     const v = iterableGetInt(container, j);
@@ -265,13 +293,13 @@ fn nPairsN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
 /// `ipairs(t)` → `(@ipairs_iter, t, 0)`. Primary projection is the iterator.
 fn nIpairs1(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
-    _ = try iterableArg(vm, args, 0);
+    _ = try ipairsArg(vm, args, 0);
     return vm.libNative(.ipairs_iter);
 }
 
 fn nIpairsN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const vm = vmOf(ctx);
-    const state = try iterableArg(vm, args, 0);
+    const state = try ipairsArg(vm, args, 0);
     const triple = [3]Value{ vm.libNative(.ipairs_iter), state, Value.int(0) };
     const w = @min(@as(usize, 3), out.len);
     var i: usize = 0;

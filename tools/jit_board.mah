@@ -43,7 +43,6 @@ if _dir then
 end
 
 local args = require("tools.lib.args")
-local bytes = require("tools.lib.bytes")
 local corpus = require("tools.lib.corpus")
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
@@ -143,7 +142,7 @@ function M.in_place_census(stats)
 end
 
 function M.native_bytes(dump)
-    local chunks = {}
+    local hex_chunks = {}
     for _, line in ipairs(split_lines(dump)) do
         local addr, hex_part = line:match("^  ([0-9a-f]+): ([0-9a-f ]+)$")
         if addr and #addr >= 4 then
@@ -155,19 +154,11 @@ function M.native_bytes(dump)
                 end
             end
             if ok_hex then
-                chunks[#chunks + 1] = bytes.from_hex(hex_part)
+                hex_chunks[#hex_chunks + 1] = hex_part:gsub("%s+", "")
             end
         end
     end
-    local out = {}
-    local k = 0
-    for _, chunk in ipairs(chunks) do
-        for i = 1, #chunk do
-            k = k + 1
-            out[k] = chunk[i]
-        end
-    end
-    return out
+    return bytes.from_hex(table.concat(hex_chunks))
 end
 
 function M.parse_compiled_sizes(dump)
@@ -260,7 +251,7 @@ local function perf_counts(mahina, bench, flags)
     cmd.max_bytes = MAX_CAPTURE_BYTES
     cmd.check = false
     local res = pool.run_one(cmd)
-    local err_text = bytes.decode_lossy(res.stderr)
+    local err_text = res.stderr:decode("replace")
     if res.start_error then
         error(bench.name .. ": failed to start perf: " .. res.start_error)
     end
@@ -321,7 +312,7 @@ local function run_text(mahina, bench, flags)
     cmd.max_bytes = MAX_CAPTURE_BYTES
     cmd.check = false
     local res = pool.run_one(cmd)
-    return bytes.decode_lossy(res.stderr)
+    return res.stderr:decode("replace")
 end
 
 function M.count_rsp_ops_from_disasm(dis)
@@ -353,7 +344,7 @@ local function rsp_operand_count(code)
             stderr = "capture",
             max_bytes = MAX_CAPTURE_BYTES,
         })
-        return M.count_rsp_ops_from_disasm(bytes.decode_lossy(r.stdout))
+        return M.count_rsp_ops_from_disasm(r.stdout:decode("replace"))
     end)
     pcall(os.remove, tmp)
     if not ok then

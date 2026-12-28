@@ -37,6 +37,10 @@ pub const ObjectType = enum(u8) {
     /// `HeapHostNative` in `schema/trace.json`, keeping `@intFromEnum(h.type)`
     /// 1-to-1 with `HeapObject.obj_type`.
     rng = 11,
+    /// A program-visible compact byte buffer (`bytes_obj.zig`, doc 94).
+    bytes = 12,
+    /// An incremental SHA-256 hasher (`bytes_obj.zig`, doc 94 §6).
+    sha256 = 13,
     _,
 };
 

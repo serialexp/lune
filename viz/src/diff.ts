@@ -161,6 +161,8 @@ export function keyframeSansArg(bytes: Uint8Array): string {
     // and the handle-id counter, all deterministic.
     file_metatable: Number(kf.file_metatable_id) > 0 ? visit(Number(kf.file_metatable_id) - 1) : -1,
     rng_metatable: Number(kf.rng_metatable_id) > 0 ? visit(Number(kf.rng_metatable_id) - 1) : -1,
+    bytes_metatable: Number(kf.bytes_metatable_id) > 0 ? visit(Number(kf.bytes_metatable_id) - 1) : -1,
+    sha256_metatable: Number(kf.sha256_metatable_id) > 0 ? visit(Number(kf.sha256_metatable_id) - 1) : -1,
     io_input: Number(kf.io_input_id) > 0 ? visit(Number(kf.io_input_id) - 1) : -1,
     io_output: Number(kf.io_output_id) > 0 ? visit(Number(kf.io_output_id) - 1) : -1,
     next_file_id: kf.next_file_id,
@@ -251,6 +253,16 @@ export function keyframeSansArg(bytes: Uint8Array): string {
         body = { rng: [r.s0.toString(), r.s1.toString(), r.s2.toString(), r.s3.toString()] };
         break;
       }
+      case 12: // compact bytes buffer (doc 94)
+        body = { bytes: Array.from(new Uint8Array(o.body.value.bytes)) };
+        break;
+      case 13: // streaming SHA-256 hasher (doc 94)
+        body = {
+          s: Array.from(o.body.value.s),
+          buf: Array.from(new Uint8Array(o.body.value.buf)),
+          total_len: String(o.body.value.total_len),
+        };
+        break;
       default:
         body = { unknown: o.obj_type };
     }

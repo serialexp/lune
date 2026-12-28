@@ -8,7 +8,6 @@ if _dir then
 end
 
 local args = require("tools.lib.args")
-local bytes = require("tools.lib.bytes")
 local corpus = require("tools.lib.corpus")
 local digest = require("tools.lib.digest")
 local fs = require("tools.lib.fs")
@@ -20,33 +19,32 @@ local ROOT = fs.repo_root(arg and arg[0], 1)
 
 -- --- bytes ---
 
-T.test("bytes.equal and slice and hex", function()
-    T.ok(bytes.equal({ 1, 2, 3 }, { 1, 2, 3 }))
-    T.ok(not bytes.equal({ 1, 2, 3 }, { 1, 2, 4 }))
-    T.ok(not bytes.equal({ 1, 2 }, { 1, 2, 3 }))
-    T.eq(bytes.slice({ 10, 20, 30, 40, 50 }, 2, 4), { 20, 30, 40 })
-    T.eq(bytes.slice({ 10, 20, 30, 40, 50 }, -2, -1), { 40, 50 })
-    T.eq(bytes.to_hex({ 0, 15, 16, 255 }), "000f10ff")
-    T.eq(bytes.from_hex("00 0f 10 ff"), { 0, 15, 16, 255 })
-end)
+local EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-T.test("bytes.decode_lossy handles valid and invalid UTF-8", function()
-    T.eq(bytes.decode_lossy(string.encode("hello café")), "hello café")
-    T.eq(bytes.decode_lossy({ 0x41, 0xFF, 0x42 }), "A\u{FFFD}B")
-    T.eq(bytes.decode_lossy({ 0xE2, 0x82, 0x41 }), "\u{FFFD}A")
+T.test("built-in bytes equality, slice, hex, and lossy decode", function()
+    T.ok(bytes.from_table({ 1, 2, 3 }) == bytes.from_table({ 1, 2, 3 }))
+    T.ok(bytes.from_table({ 1, 2, 3 }) ~= bytes.from_table({ 1, 2, 4 }))
+    T.ok(bytes.from_table({ 1, 2 }) ~= bytes.from_table({ 1, 2, 3 }))
+    T.eq(bytes.from_table({ 10, 20, 30, 40, 50 }):slice(2, 4), bytes.from_table({ 20, 30, 40 }))
+    T.eq(bytes.from_table({ 10, 20, 30, 40, 50 }):slice(-2, -1), bytes.from_table({ 40, 50 }))
+    T.eq(bytes.from_table({ 0, 15, 16, 255 }):hex(), "000f10ff")
+    T.eq(bytes.from_hex("000f10ff"), bytes.from_table({ 0, 15, 16, 255 }))
+    T.eq(string.encode("hello café"):decode("replace"), "hello café")
+    T.eq(bytes.from_table({ 0x41, 0xFF, 0x42 }):decode("replace"), "A\u{FFFD}B")
+    T.eq(bytes.from_table({ 0xE2, 0x82, 0x41 }):decode("replace"), "\u{FFFD}A")
 end)
 
 -- --- digest ---
 
-T.test("digest hashes empty, text, and raw non-UTF-8/NUL bytes", function()
-    T.eq(digest.sha256_bytes({}), digest.EMPTY_SHA256)
+T.test("bytes.sha256 hashes empty, text, and raw non-UTF-8/NUL bytes", function()
+    T.eq(bytes.sha256(bytes.new(0)):hex(), EMPTY_SHA256)
     T.eq(
-        digest.sha256_string("abc"),
+        bytes.sha256("abc"):hex(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     )
-    T.eq(digest.sha256_bytes({
-            0, 255, 128, 65,
-        }), "3507b01e644277ad3cd10dadd6e33cb801151e62e3cb899a67409ef701d6079c")
+    T.eq(bytes.sha256(bytes.from_table({
+                0, 255, 128, 65,
+            })):hex(), "3507b01e644277ad3cd10dadd6e33cb801151e62e3cb899a67409ef701d6079c")
 end)
 
 T.test(
@@ -208,14 +206,14 @@ end)
 -- --- hashgate pure ref parsing & diffing ---
 
 T.test("hashgate.parse_refs_text preserves empty argv column", function()
-    local text = "# comment\nfoo\tjit\t\t0\t" .. digest.EMPTY_SHA256 .. "\n"
+    local text = "# comment\nfoo\tjit\t\t0\t" .. EMPTY_SHA256 .. "\n"
     local refs = hashgate.parse_refs_text(text)
     local entry = refs[hashgate.ref_key("foo", "jit")]
     T.eq(entry.name, "foo")
     T.eq(entry.mode, "jit")
     T.eq(entry.argv, "")
     T.eq(entry.rc, 0)
-    T.eq(entry.digest, digest.EMPTY_SHA256)
+    T.eq(entry.digest, EMPTY_SHA256)
 end)
 
 T.test("hashgate.diff_observed catches mismatch, missing, extra, and fatal runs", function()
@@ -318,7 +316,7 @@ T.test(
                 "/bin/echo",
                 "--generate",
             })
-            T.eq(gen.ok, true, "generate d2_20 failed: " .. bytes.decode_lossy(gen.stderr))
+            T.eq(gen.ok, true, "generate d2_20 failed: " .. gen.stderr:decode("replace"))
 
             local pass = pool.run_one({
                 bin,
@@ -330,7 +328,7 @@ T.test(
                 "--mahina",
                 "/bin/echo",
             })
-            T.eq(pass.ok, true, "clean gate failed: " .. bytes.decode_lossy(pass.stdout))
+            T.eq(pass.ok, true, "clean gate failed: " .. pass.stdout:decode("replace"))
 
             -- Deliberately changed ref row -> must fail with MISMATCH.
             local orig = fs.read_text(ref_file)
@@ -361,7 +359,7 @@ T.test(
             })
             T.eq(mismatch.ok, false, "tampered ref must fail hashgate")
             T.ok(
-                bytes.decode_lossy(mismatch.stdout):find("MISMATCH", 1, true),
+                mismatch.stdout:decode("replace"):find("MISMATCH", 1, true),
                 "expected MISMATCH in stdout"
             )
 
@@ -394,7 +392,7 @@ T.test(
             })
             T.eq(sig_gate.ok, false, "signaled binary must fail hashgate")
             T.ok(
-                bytes.decode_lossy(sig_gate.stdout):find("signal", 1, true),
+                sig_gate.stdout:decode("replace"):find("signal", 1, true),
                 "expected signal report in stdout"
             )
 
@@ -471,9 +469,9 @@ T.test(
             local mahina = os.getenv("MAHINA") or fs.join(ROOT, "zig-out", "bin", "mahina")
             local tool = fs.join(ROOT, "tools", "hashgate.mah")
             local res = pool.run_one({ mahina, tool, "--help", cwd = tmp })
-            T.eq(res.code, 0, "expected --help exit 0, stderr: " .. bytes.decode_lossy(res.stderr))
+            T.eq(res.code, 0, "expected --help exit 0, stderr: " .. res.stderr:decode("replace"))
             T.ok(
-                bytes.decode_lossy(res.stdout):find("tools/hashgate.mah", 1, true) ~= nil,
+                res.stdout:decode("replace"):find("tools/hashgate.mah", 1, true) ~= nil,
                 "expected usage output from real args.mah"
             )
         end)

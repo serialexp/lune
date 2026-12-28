@@ -85,7 +85,7 @@ test "[REQ-12.1] [REQ-17.3] proc: a finished program is a table of how it ended 
         \\print(type(r.stdout), r.stdout[1], r.stdout[6])
     );
     defer r.deinit(testing.allocator);
-    try testing.expectEqualStrings("true\t0\tnil\thello\n\t0\tfalse\tfalse\ntable\t104\t10\n", r.out);
+    try testing.expectEqualStrings("true\t0\tnil\thello\n\t0\tfalse\tfalse\nbytes\t104\t10\n", r.out);
     try testing.expectEqual(@as(usize, 1), host.proc_calls);
     try testing.expectEqual(@as(usize, 2), host.proc_argc);
 }
@@ -164,7 +164,7 @@ test "[REQ-16.2] proc: streams that are not captured are absent" {
         \\print(type(s.stdout), s.stderr)
     );
     defer s.deinit(testing.allocator);
-    try testing.expectEqualStrings("table\tnil\n", s.out);
+    try testing.expectEqualStrings("bytes\tnil\n", s.out);
 }
 
 test "[REQ-14.1] proc: a program that cannot be started raises, whatever check says, and replays the same" {
@@ -208,7 +208,7 @@ test "[REQ-15.1] proc: options are checked, and a typo is an error rather than i
         "bad argument #1 to 'proc.run' ('max_bytes' must be a non-negative integer)\n" ++
         "bad argument #1 to 'proc.run' ('env.A' must be a string, got number)\n" ++
         "bad argument #1 to 'proc.run' ('env' has an invalid variable name 'A=B')\n" ++
-        "bad argument #1 to 'proc.run' ('stdin' must be a string, a byte array, {file = path} or {inherit = true}, got number)\n" ++
+        "bad argument #1 to 'proc.run' ('stdin' must be a string, bytes, {file = path} or {inherit = true}, got number)\n" ++
         "bad argument #1 to 'proc.run' ('check' must be a boolean)\n" ++
         "bad argument #1 to 'proc.run' (argv[2] must be a string, got number)\n" ++
         "bad argument #1 to 'proc.run' (table expected, got number)\n";

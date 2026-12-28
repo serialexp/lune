@@ -12,7 +12,6 @@ local bench_run = require("bench.run")
 local bench_profile = require("tools.bench_profile")
 local glue_census = require("tools.glue-census")
 local jit_board = require("tools.jit_board")
-local json_fmt = require("tools.lib.json_fmt")
 local T = require("tools.lib.test")
 
 T.test("bench/run.mah row formatting, exec_ns, res%, and TSV output", function()
@@ -125,7 +124,7 @@ T.test("bench_profile.build converts rows to Gothab V1 schema with contract rule
     T.eq(#filtered.contract.rules, 3)
 
     -- Round-trip through pretty JSON encoder.
-    local encoded = json_fmt.encode(report, { indent = 2 })
+    local encoded = json.encode(report, { indent = 2 })
     local decoded = json.decode(encoded)
     T.eq(decoded.schema_version, 1)
     T.eq(#decoded.contract.rules, 4)
@@ -158,7 +157,7 @@ T.test("jit_board parsing, in_place_census, hex bytes, TSV round-trip and compar
 
     local dump = "trace #1: compiled, 4 bytes of x86-64\n  0000: 90 c3 48 89\n"
     T.eq(jit_board.parse_compiled_sizes(dump), { 4 })
-    T.eq(jit_board.native_bytes(dump), { 0x90, 0xc3, 0x48, 0x89 })
+    T.eq(jit_board.native_bytes(dump), bytes.from_table({ 0x90, 0xc3, 0x48, 0x89 }))
     T.eq(
         jit_board.count_rsp_ops_from_disasm(
             "  0: mov (%rsp),%rax\n  4: add 8(%rsp,%rcx),%rax\n  8: ret\n"

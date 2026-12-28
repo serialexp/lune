@@ -1,6 +1,5 @@
--- f:read("a") of a 100 MB file in `rb` mode: mahina returns a byte array
--- (an integer table packed in the `u8` lane, doc 65 Q1), LuaJIT a string;
--- `#` is the byte count in both.
+-- f:read("a") of a 100 MB file in `rb` mode: mahina returns a `bytes` buffer
+-- (doc 94, Option A), LuaJIT a string; `#` is the byte count in both.
 --
 --   mahina              bench/stdlib/io_read_all_bin.lua   # tier-0
 --   luajit              bench/stdlib/io_read_all_bin.lua   # reference

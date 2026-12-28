@@ -1299,6 +1299,58 @@ fn package_reader_self_replace_reentrancy_and_panic_are_safe() {
 }
 
 #[test]
+fn bytes_round_trip_and_mutation() {
+    let vm = Vm::new().unwrap();
+    let empty = vm.create_bytes(&[]).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.to_vec(), Vec::<u8>::new());
+    let mut scratch = [0xaa; 4];
+    assert_eq!(empty.copy_into(&mut scratch), 0);
+    assert_eq!(scratch, [0xaa; 4]);
+
+    let buf = vm.create_bytes(&[0x00, 0x41, 0xff, 0x7f]).unwrap();
+    assert_eq!(buf.len(), 4);
+    assert_eq!(buf.to_vec(), vec![0x00, 0x41, 0xff, 0x7f]);
+    let mut small = [0u8; 2];
+    assert_eq!(buf.copy_into(&mut small), 2);
+    assert_eq!(small, [0x00, 0x41]);
+    vm.set_global("b", buf.clone()).unwrap();
+
+    let out = vm
+        .eval(
+            r#"
+            assert(type(b) == "bytes")
+            assert(#b == 4 and b[1] == 0 and b[2] == 65 and b[3] == 255 and b[4] == 127)
+            b[2] = 66
+            return b, b:sha256(), "not-bytes"
+            "#,
+            "bytes_embed.mah",
+        )
+        .unwrap();
+    assert_eq!(out[0].type_name(), "bytes");
+    let b_out = out[0].as_bytes().unwrap();
+    assert_eq!(b_out.to_vec(), vec![0x00, 0x42, 0xff, 0x7f]);
+    let mut full = [0u8; 6];
+    assert_eq!(buf.copy_into(&mut full), 4);
+    assert_eq!(&full[..4], &[0x00, 0x42, 0xff, 0x7f]);
+    assert_eq!(out[0], Value::Bytes(buf.clone()));
+
+    // Mutation through Vm::eval is observed freshly by safe to_vec / copy_into.
+    vm.eval("b[1] = 0x99", "mutate.mah").unwrap();
+    assert_eq!(buf.to_vec(), vec![0x99, 0x42, 0xff, 0x7f]);
+    // SAFETY: no guest code runs while this slice is live.
+    assert_eq!(unsafe { buf.as_slice() }, &[0x99, 0x42, 0xff, 0x7f]);
+
+    let digest = out[1].as_bytes().unwrap();
+    assert_eq!(digest.len(), 32);
+    assert!(out[2].as_bytes().is_err());
+
+    // Survives GC while held as a Rust handle.
+    vm.collect().unwrap();
+    assert_eq!(buf.to_vec(), vec![0x99, 0x42, 0xff, 0x7f]);
+}
+#[test]
 fn doc_93_fs_and_cpu_count_respect_system_groups_and_custom_host_fs() {
     // System::NONE: fs == nil, os.cpu_count == nil, math.rng is always available.
     {

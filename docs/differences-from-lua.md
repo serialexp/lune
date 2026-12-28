@@ -44,7 +44,7 @@ outside a task's own code then fails with "await would block".
 `aio.sleep(s)`, `aio.read(path [, "b"])`, `aio.write(path, data)` and
 `aio.append(path, data)` start an operation that runs while the program
 goes on and return it at once, for `await`. A read gives the whole file
-(a string that must be valid UTF-8, or with `"b"` a byte array); a write
+(a string that must be valid UTF-8, or with `"b"` a `bytes` buffer); a write
 gives `true`. A failure raises at the await, or under `--lua-io-errors`
 the await gives `nil, msg, code`. Tasks wake in the order operations
 finish, which a recording logs, so a replay wakes them the same way.
@@ -175,10 +175,14 @@ A string is a sequence of Unicode code points stored as valid UTF-8.
 `#s` counts code points, not bytes, and invalid UTF-8 never becomes a
 string: wherever bytes arrive from outside, they are checked, and bad
 bytes raise an error rather than being replaced or passed through.
-Binary data is a **byte array**: a table of integers `0..255` at keys
-`1..n`. `string.encode(s)` gives a string's UTF-8 bytes as a byte array;
-`string.decode(bytes)` turns valid UTF-8 bytes back into a string
-(`docs/design/06-strings-and-bytes.md`).
+Binary data is a **`bytes`** buffer (`type(b) == "bytes"`): a compact,
+fixed-length, mutable 1-based byte sequence (`b[i]` is `0..255`, `#b` is
+the byte length, `==` compares content, `ipairs(b)` iterates bytes, and
+`t[b] = v` is refused). `string.encode(s)` gives a string's UTF-8 bytes
+as a `bytes` buffer; `string.decode(b [, mode])` (or `b:decode([mode])`)
+turns UTF-8 bytes back into a string (`"strict"` by default, or `"replace"`
+substituting U+FFFD per WHATWG maximal subpart). See
+`docs/design/06-strings-and-bytes.md` and `docs/design/94-bytes.md`.
 
 What follows from that:
 
@@ -206,7 +210,10 @@ What follows from that:
   one `tostring` shows), not its address.
 - **`string.gmatch`** ignores the `init` argument (**not yet
   supported**), and its iterator only works inside a generic `for`.
-- **`string.pack`, `packsize`, `unpack`**: **not yet supported**.
+- **`string.pack`, `packsize`, `unpack`**: moved onto `bytes` as
+  `bytes.pack`, `bytes.pack_into`, `bytes.packsize`, and `bytes.unpack`
+  with deterministic fixed-width formats (`<`/`>` only; `=`, `T`, and bare
+  `!` are rejected). See `docs/design/94-bytes.md`.
 - **`math.random`** uses xoshiro256 like Lua 5.4, but draws a different
   sequence for the same seed, and `math.randomseed` returns one value.
   Without the `random` system interface every run uses the same seed.
@@ -221,7 +228,7 @@ What follows from that:
   before looking in `package.loaded`, in four steps: (1) names ending in
   `.mah` or `.lua` are direct file paths relative to the caller's root (dots
   are not mapped; `..`, absolute paths, and `:` are errors, including without
-  a `mahina.toml`); (2) built-ins (`_G`, `package`, `coroutine`, `string`, `table`, `math`, `os`, `io`, `fs`, `json`, `debug`, `proc`, `aio`; built-ins never fall through to `package.searchers`, dependencies, or local files — neither when a system group like `fs`/`proc`/`aio` is disabled nor when the script clears an enabled built-in from `package.loaded`, though `package.preload[name]` can still supply a replacement, whereas Lua would fall through to `package.searchers`) and `package.preload`; (3) the caller's
+  a `mahina.toml`); (2) built-ins (`_G`, `package`, `coroutine`, `string`, `table`, `math`, `os`, `io`, `fs`, `json`, `bytes`, `debug`, `proc`, `aio`; built-ins never fall through to `package.searchers`, dependencies, or local files — neither when a system group like `fs`/`proc`/`aio` is disabled nor when the script clears an enabled built-in from `package.loaded`, though `package.preload[name]` can still supply a replacement, whereas Lua would fall through to `package.searchers`) and `package.preload`; (3) the caller's
   declared package dependencies (short names; no fall-through on miss);
   (4) `package.searchers` for the project (default `package.path`:
   `./?.mah;./?/init.mah;./?.lua;./?/init.lua`), or the package's own root
@@ -336,13 +343,13 @@ A file opened without `b` is text:
 - Reading bytes that are not valid UTF-8 is an error (or `nil, message`
   under `--lua-io-errors`).
 
-A file opened with `b` (`"rb"`, `"wb"`, …) is binary: reads return byte
-arrays (`read(n)` counts bytes, `"a"` reads to the end, and `"l"`/`"L"`
-are refused), and `write` takes byte arrays as well as strings.
+A file opened with `b` (`"rb"`, `"wb"`, …) is binary: reads return `bytes`
+buffers (`read(n)` counts bytes, `"a"` reads to the end, and `"l"`/`"L"`
+are refused), and `write` takes `bytes` buffers as well as strings.
 
 ```lua
 local f = io.open("image.png", "rb")
-local bytes = f:read("a")      -- a table: bytes[1] == 137
+local buf = f:read("a")      -- bytes: type(buf) == "bytes", buf[1] == 137
 f:close()
 ```
 

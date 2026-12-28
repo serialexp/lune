@@ -28,6 +28,8 @@ pub const Op = enum(u8) {
     park_clear = 1,
     /// `mh_string_new`: bytes interned.
     intern,
+    /// `mh_bytes_new`: mutable bytes buffer allocated from host bytes.
+    bytes_new,
     /// `mh_table_new`.
     table_new,
     /// `mh_global_get`: the name interned, the global read and parked.
@@ -178,6 +180,7 @@ pub const List = struct {
 pub const Record = union(Op) {
     park_clear,
     intern: struct { bytes: []const u8, id: u32 },
+    bytes_new: struct { bytes: []const u8, id: u32 },
     table_new: struct { id: u32 },
     global_get: struct { name: []const u8, result: Val },
     global_set: struct { name: []const u8, val: Val },
@@ -280,6 +283,10 @@ pub const Writer = struct {
         switch (rec) {
             .park_clear, .collect => {},
             .intern => |r| {
+                try self.str(r.bytes);
+                try self.word32(r.id);
+            },
+            .bytes_new => |r| {
                 try self.str(r.bytes);
                 try self.word32(r.id);
             },
@@ -453,6 +460,7 @@ pub fn decode(bytes: []const u8) DecodeError!Record {
         .park_clear => .park_clear,
         .collect => .collect,
         .intern => .{ .intern = .{ .bytes = try r.str(), .id = try r.word32() } },
+        .bytes_new => .{ .bytes_new = .{ .bytes = try r.str(), .id = try r.word32() } },
         .table_new => .{ .table_new = .{ .id = try r.word32() } },
         .global_get => .{ .global_get = .{ .name = try r.str(), .result = try r.val() } },
         .global_set => .{ .global_set = .{ .name = try r.str(), .val = try r.val() } },
@@ -535,6 +543,7 @@ test "doc 86 §9.6: every host record round-trips, and every prefix of one is re
         .park_clear,
         .collect,
         .{ .intern = .{ .bytes = "a\x00b", .id = 9 } },
+        .{ .bytes_new = .{ .bytes = "\x00\xff", .id = 10 } },
         .{ .table_new = .{ .id = 12 } },
         .{ .global_get = .{ .name = "x", .result = h } },
         .{ .global_set = .{ .name = "", .val = f } },
