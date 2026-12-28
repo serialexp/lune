@@ -33,7 +33,7 @@ const Stripe = struct {
                 s.operand(v.y);
             },
             .parse => |v| s.def(v.dst),
-            .literal_string => |v| s.def(v.dst),
+            inline .read_arg, .literal_string => |v| s.def(v.dst),
             inline .array, .environment => |v| s.def(v.dst),
             .get_slot => |v| {
                 s.def(v.dst);
@@ -176,11 +176,30 @@ const Flow = struct {
 /// Flat map rows in operation order, one bit per tagged value home. Callers
 /// supply the exact allocating operation indices (not bytecode PCs).
 pub fn maps(g: *const ir.Graph, points: []const usize) ![]const u64 {
+    return solve(g, points, null);
+}
+
+/// Direct argument output and parsing bypass tagged homes. Do not build an
+/// intern pool for unused definitions; only solve stripes containing argv.
+pub fn trimArguments(g: *ir.Graph) !void {
+    const width = (g.count + 63) / 64;
+    var stripes: ?[]bool = null;
+    for (g.ops.items) |op| if (op == .read_arg) {
+        if (stripes == null) {
+            stripes = try g.arena.alloc(bool, width);
+            @memset(stripes.?, false);
+        }
+        stripes.?[op.read_arg.dst / 64] = true;
+    };
+    if (stripes) |active| _ = try solve(g, &.{}, active);
+}
+
+fn solve(g: *const ir.Graph, points: []const usize, active: ?[]const bool) ![]const u64 {
     const a = g.arena;
     const n = g.blocks.items.len;
     const width = (g.count + 63) / 64;
     const result = try a.alloc(u64, points.len * width);
-    if (result.len == 0) return result;
+    if (result.len == 0 and active == null) return result;
     const index = try a.alloc(?usize, g.ops.items.len);
     @memset(index, null);
     for (points, 0..) |op, i| index[op] = i;
@@ -204,6 +223,7 @@ pub fn maps(g: *const ir.Graph, points: []const usize) ![]const u64 {
         }
     }
     for (0..width) |word| {
+        if (active) |stripes| if (!stripes[word]) continue;
         @memset(rows, 0);
         for (0..n) |i| flow.enqueue(@intCast(i));
         while (flow.n != 0) {
@@ -227,6 +247,17 @@ pub fn maps(g: *const ir.Graph, points: []const usize) ![]const u64 {
                 edge = flow.links[e].next;
             }
         }
+        if (active != null) for (g.blocks.items) |b| {
+            var s = Stripe{ .base = @intCast(word * 64) };
+            s.end(b.term, rows);
+            var j = b.end;
+            while (j > b.first) {
+                j -= 1;
+                const op = &g.ops.items[j];
+                if (op.* == .read_arg and op.read_arg.dst / 64 == word and s.bits & s.bit(op.read_arg.dst) == 0) op.* = .nop;
+                s.step(op.*);
+            }
+        };
     }
     return result;
 }
@@ -287,4 +318,22 @@ test "closure allocation keeps the shared cell, not an overwritten result or dea
     try std.testing.expect(g.ops.items[0] == .get_slot and g.ops.items[1] == .nop);
     const live = try maps(&g, &.{ 0, 2, 3 });
     try std.testing.expect(live[0] == 18 and live[1] == 17 and live[2] == 21);
+}
+test "argument materialization follows uses through branch and loop edges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var options = @import("passes.zig").Options{};
+    var g = ir.Graph{ .arena = arena.allocator(), .options = &options };
+    _ = try g.regs(70);
+    _ = try g.reserve(3);
+    try g.add(.{ .read_arg = .{ .dst = 65, .index = 1 } });
+    try g.add(.{ .read_arg = .{ .dst = 2, .index = 2 } });
+    try g.add(.{ .read_arg = .{ .dst = 65, .index = 3 } });
+    try g.add(.{ .parse = .{ .dst = 2, .index = 2 } });
+    g.blocks.items[0] = .{ .end = 3, .term = .{ .jump = 1 } };
+    g.blocks.items[1] = .{ .first = 3, .end = 4, .term = .{ .branch = .{ .condition = .{ .truth = 65 }, .yes = 1, .no = 2 } } };
+    g.blocks.items[2] = .{ .first = 4, .end = 4, .term = .exit };
+    try trimArguments(&g);
+    try std.testing.expect(g.ops.items[0] == .nop and g.ops.items[1] == .nop);
+    try std.testing.expect(g.ops.items[2] == .read_arg);
 }

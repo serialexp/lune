@@ -74,6 +74,7 @@ fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
         .get_slot => |p| row[p.dst] = any,
         .get_field => |v| row[v.dst] = any,
         .literal_string => |p| row[p.dst] = string,
+        .read_arg => |p| row[p.dst] = string | nil,
         .len => |p| row[p.dst] = int,
         inline .global_read, .vararg => |p| row[p.dst] = any,
         .give => |*r| if (annotate and r.fixed > 0) {

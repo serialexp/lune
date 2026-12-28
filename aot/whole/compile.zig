@@ -60,10 +60,12 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         options.bodies = @max(1, builder.graph.bodies.len);
         options.ops = if (builder.graph.bodies.len == 0) builder.graph.ops.items.len else 0;
         for (builder.graph.bodies) |body| options.ops += body.graph.ops.items.len;
+        try @import("roots.zig").trimArguments(&builder.graph);
         try @import("summaries.zig").solve(builder.graph.bodies);
         try @import("facts.zig").analyze(&builder.graph);
         try @import("registers.zig").select(&builder.graph);
         for (builder.graph.bodies) |body| if (body.graph.body != 0) {
+            try @import("roots.zig").trimArguments(body.graph);
             try @import("extent.zig").plan(body.graph);
             try @import("facts.zig").analyze(body.graph);
         };

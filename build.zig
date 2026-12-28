@@ -15,7 +15,7 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
 
 fn addTextLeaves(b: *std.Build, module: *std.Build.Module) void {
     const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } });
-    inline for (.{ "decimal", "number", "utf8", "significant", "shortest" }) |name| {
+    inline for (.{ "decimal", "number", "utf8", "significant", "shortest", "arg_text" }) |name| {
         const obj = b.addObject(.{ .name = name, .use_llvm = true, .root_module = b.createModule(.{
             .root_source_file = b.path("aot/whole/" ++ name ++ ".zig"),
             .target = target,

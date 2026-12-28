@@ -41,6 +41,7 @@ const Code = struct {
     has_shortest: bool = false,
     has_significant: bool = false,
     has_parse: bool = false,
+    argv: ?@import("startup.zig").Pool = null,
     has_decimal: bool = false,
     pool: std.ArrayList(Literal) = .empty,
     interned: std.StringHashMapUnmanaged(Label) = .empty,
@@ -120,6 +121,7 @@ const Code = struct {
         try a.cmpQwordMemImm32(.r15, 0, i);
         try a.jcc(.be, none);
         try a.movRegMem(.rdi, .r15, 8 + 8 * @as(i32, i));
+        if (self.argv != null) try a.addRegImm32(.rdi, 24);
         if (parse) |dst| {
             self.has_parse = true;
             try self.call(self.parse);
@@ -284,15 +286,16 @@ const Code = struct {
     pub fn intern(self: *Code, bytes: []const u8) !Label {
         const entry = try self.interned.getOrPut(self.arena, bytes);
         if (!entry.found_existing) {
-            const data = try self.arena.alloc(u8, 24 + bytes.len);
+            const data = try self.arena.alloc(u8, 25 + bytes.len);
             const len: u64 = bytes.len;
-            const hash = @import("../../src/string.zig").denseHash(bytes);
+            const hash = @import("text_hash.zig").hash(bytes);
             @memcpy(data[0..8], std.mem.asBytes(&len));
             @memcpy(data[8..16], std.mem.asBytes(&hash));
             var points: u64 = 0;
             for (bytes) |b| points += @intFromBool((b & 0xc0) != 0x80);
             @memcpy(data[16..24], std.mem.asBytes(&points));
-            @memcpy(data[24..], bytes);
+            @memcpy(data[24..][0..bytes.len], bytes);
+            data[24 + bytes.len] = 0;
             entry.value_ptr.* = try self.a.label();
             try self.pool.append(self.a.gpa, .{ .label = entry.value_ptr.*, .bytes = data });
         }
@@ -313,6 +316,20 @@ const Code = struct {
             .check_global => |cell| {
                 try a.cmpQwordMemImm32(.r15, V.offset(cell.id) + 8, 0);
                 try a.jcc(.ne, try self.fault("global '{s}' already defined at {s}:{d}", .{ cell.name, self.path, self.line }));
+            },
+            .read_arg => |p| {
+                const missing = try a.label();
+                const done = try a.label();
+                try a.cmpQwordMemImm32(.r15, 0, p.index);
+                try a.jcc(.be, missing);
+                try a.movRegMem(.rax, .r15, 8 + 8 * @as(i32, p.index));
+                try a.movRegImm32(.rdx, 5);
+                try a.jmp(done);
+                a.bind(missing);
+                try a.xorRegReg(.rax, .rax);
+                try a.xorRegReg(.rdx, .rdx);
+                a.bind(done);
+                try v.save(p.dst, .rax, .rdx);
             },
             .literal_string => |s| {
                 const label = try self.intern(s.bytes);
@@ -704,6 +721,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     try abi.start(&a, g, size + heap_space);
     var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical, .xmm = homes.xmm }, .fp = homes.live[0..homes.count], .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
+    c.argv = try @import("startup.zig").arguments(&a, g);
     if (g.general and heap_space == 0) return error.UnsupportedOperation;
     if (g.general) c.tables = try @import("tables.zig").Code.init(&a);
     if (heap_space != 0) c.heap = try Heap.init(&a, g, -size - heap_space);
@@ -765,10 +783,14 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     if (c.heap) |h| try h.emit(&a, &g.options.map);
     try c.mark(.shared);
     for (c.pool.items) |t| {
+        if (c.argv != null and t.part == .data) while (a.code.items.len % 8 != 0) {
+            try a.code.append(gpa, 0);
+        };
         a.bind(t.label);
         try a.code.appendSlice(gpa, t.bytes);
         try c.mark(t.part);
     }
+    if (c.argv) |label| try @import("startup.zig").finish(&a, label, c.interned);
     if (c.has_parse) {
         try @import("elf.zig").alignLeaf(&a);
         a.bind(c.parse);

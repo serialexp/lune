@@ -399,3 +399,12 @@ sandpile_relaxation has no nested functions and costs +112k. Do not assign
 all remaining work to calls. The old bridge pinned Safe at a421b3fd;
 4f9c289e inherited it. Keep checked casts, bounds and arithmetic during
 compiler development. Fast is a parity and timing peer, not the default.
+### Truthiness and tagged argv
+
+`call-abi/versions.mah read-safe read-fast truth-safe truth-fast`, CPU 3,
+same protocol but all 43 open programs accepted by a6285526. No compilation
+regressions in coverage on that set. Summed compilation medians: Safe
+20.135 → 20.466 ms, Fast 19.124 → 19.975 ms. Instructions 49.572 → 53.919 M
+and 32.208 → 35.198 M respectively. This enables tagged joins, not a speed
+claim. Avoid generating the startup string pool when only direct argument
+printing or number parsing consumes the argument.

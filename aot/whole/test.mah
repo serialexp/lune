@@ -35,6 +35,23 @@ return function(root)
                 {}
             )
     )
+    local truth = [=[local a=arg[1] or 'seed'
+local function choose(x,y) return x and y or x end
+local t={seed=7,['東京']=9} t[a]=11
+print(arg[1] and 7 or 4,a,not arg[1],#a,a=='seed',a==arg[2],t.seed,t['東京'],t[a])
+print(choose(false,7),choose(nil,8),choose(0,'ok'),choose('',true),choose({},42))
+local v=0 for i=1,4 do print(v or 'lost') v=i==1 and 'x' or i==2 and {} or false end
+local hit=0 local function touch() hit=hit+1 return 'hit' end
+print(a or touch(),false and touch(),arg[1] or touch(),hit)]=]
+    for i, args in ipairs({
+        {},
+        { "" },
+        { "seed", "seed" },
+        { "東京", "東京" },
+        { "0" },
+    }) do
+        program("truth" .. i, truth, args)
+    end
     program("args", [[local x=arg[2]; print(arg[1], x, arg[3]); io.write("!", 7)]], { "", "東京" })
     program(
         "loops",

@@ -40,7 +40,7 @@ pub const Globals = struct {
         }
         if (t.kind == .table) g.general = true;
         switch (t.kind) {
-            .string, .closure, .table, .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .global_write = .{ .id = cell.id, .src = src } }),
+            .string, .argument, .closure, .table, .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .global_write = .{ .id = cell.id, .src = src } }),
             else => return error.UnsupportedGlobalValue,
         }
     }

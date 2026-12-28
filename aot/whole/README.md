@@ -14,7 +14,11 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
 - **Globals.** Script scalar cells are initialized before entry and shared
   across inlined calls. A unique, dominating function definition can be
   called directly. The CLI's own bindings cannot yet be reassigned. Static
-  string values use interned, length-prefixed image data, not a heap.
+  string values use interned, length-prefixed image data. When arguments
+  escape direct output or parsing, startup interns validated argv bytes
+  with image literals in one process-lifetime mapping. Missing arguments
+  are nil; empty strings and zero are truthy. Branches preserve the selected
+  tagged operand, not just a boolean. Live maps remove unused argv loads.
 - **Function values.** Rebound globals, local functions, methods and
   table-held closures use tagged environments and shared mutable cells.
   Each lexical activation owns its cells, including captured loop locals.

@@ -36,7 +36,9 @@ fn derive(g: *const ir.Graph, id: usize) ?Effect {
                 table = l.table;
             },
             .check_number => |c| {
-                if (values[c.src] != .item and values[c.src] != .product) return null;
+                // A converged numeric carry check is a no-op; without a
+                // proof only item/product checks are covered by this fold.
+                if (!c.proven and values[c.src] != .item and values[c.src] != .product) return null;
             },
             .binary => |bin| {
                 if (bin.x != .reg or bin.y != .reg) return null;

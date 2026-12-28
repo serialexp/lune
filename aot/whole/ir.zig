@@ -15,7 +15,7 @@ pub const Type = struct {
     }
     pub fn tagged(t: Type) bool {
         return switch (t.kind) {
-            .nil, .boolean, .mixed, .int, .float, .numeric, .optional, .string, .table, .closure => true,
+            .nil, .boolean, .mixed, .int, .float, .numeric, .optional, .string, .argument, .table, .closure => true,
             else => false,
         };
     }
@@ -83,6 +83,7 @@ pub const Inst = union(enum) {
     error_start,
     error_end,
     argument: u16,
+    read_arg: struct { dst: Id, index: u16 },
     print: struct { src: Id, kind: Kind },
     array: struct { dst: Id, size: u32, header: Id, fields: u32 = 0, managed: bool = false, dynamic: bool = false, flags: bool = true, bytes: bool = true },
     get_field: struct { dst: Id, table: Id, owner: Id, field: Id },
