@@ -1,0 +1,354 @@
+-- Focused tests for tools/check-jit-boundaries.mah (21 tests ported from test_jit_boundaries.py).
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local bytes = require("tools.lib.bytes")
+local fs = require("tools.lib.fs")
+local pool = require("tools.lib.pool")
+local T = require("tools.lib.test")
+local checker = require("tools.check-jit-boundaries")
+
+local ROOT = fs.repo_root(arg and arg[0], 1)
+local CHECKER_PATH = fs.join(ROOT, "tools", "check-jit-boundaries.mah")
+local MAHINA = os.getenv("MAHINA") or fs.join(ROOT, "zig-out", "bin", "mahina")
+
+local function with_tmp_src(fn)
+    local tmp = fs.mkdtemp("mahina-jit-bounds-test-")
+    local src = fs.join(tmp, "src")
+    fs.mkdir_p(src)
+    local function write_src(name, contents)
+        local p = fs.join(src, name)
+        fs.mkdir_p(fs.dirname(p))
+        fs.write_text(p, contents or "")
+        return p
+    end
+    local function names(path)
+        local out = {}
+        for i = 1, #path do
+            out[i] = fs.basename(path[i])
+        end
+        return out
+    end
+    local ok, err = pcall(fn, src, write_src, names)
+    fs.remove_tree(tmp)
+    if not ok then
+        error(err, 0)
+    end
+end
+
+-- --- ImportLexingTests (4) ---
+
+T.test("comments, strings, chars, multiline, and tests are not imports", function()
+    with_tmp_src(function(_, write)
+        local source = write(
+            "sample.zig",
+            table.concat(
+                {
+                    '// const comment = @import("comment.zig");',
+                    'const ordinary = "@import(\\"string.zig\\") { test";',
+                    "const character = '@';",
+                    'const escaped = "quote: \\" and slash: \\\\";',
+                    "const multiline =",
+                    '    \\\\ @import("multiline.zig") {',
+                    '    \\\\ test "not syntax" { @import("also_fake.zig"); }',
+                    ";",
+                    'test "nested braces do not end exclusion early" {',
+                    '    if (true) { const fake = @import("test_body.zig"); }',
+                    '    const after_nested = @import("still_test.zig");',
+                    "}",
+                    'test { const anonymous_fake = @import("anonymous_test.zig"); }',
+                    'const real = @import("real.zig");',
+                },
+                "\n"
+            )
+        )
+        T.eq(checker.production_imports(source), { "real.zig" })
+    end)
+end)
+
+T.test("braces in test literals do not end test block", function()
+    with_tmp_src(function(_, write)
+        local source = write(
+            "sample.zig",
+            table.concat(
+                {
+                    ' test "{" {',
+                    '     const closing = "}";',
+                    "     const opening = '{';",
+                    '     const hidden = @import("hidden.zig");',
+                    " }",
+                    ' const real = @import("real.zig");',
+                },
+                "\n"
+            )
+        )
+        T.eq(checker.production_imports(source), { "real.zig" })
+    end)
+end)
+
+T.test("production import inside nested function is counted", function()
+    with_tmp_src(function(_, write)
+        local source = write(
+            "sample.zig",
+            table.concat(
+                {
+                    "fn choose() void {",
+                    "    if (enabled) {",
+                    '        const forbidden = @import("nativegen.zig");',
+                    "    }",
+                    "}",
+                },
+                "\n"
+            )
+        )
+        T.eq(checker.production_imports(source), { "nativegen.zig" })
+    end)
+end)
+
+T.test("dedicated test and testutil files and imports are excluded", function()
+    with_tmp_src(function(src, write)
+        write("ir_eval.zig", 'const helper = @import("helper_testutil.zig");\n')
+        write("helper_testutil.zig", 'const bad = @import("trace.zig");\n')
+        write("unrelated_test.zig", 'const bad = @import("trace.zig");\n')
+        write("trace.zig")
+        T.eq(checker.check_boundaries(src), {})
+    end)
+end)
+
+-- --- BoundaryTests (17) ---
+
+T.test("leaf rules accept clean dependencies", function()
+    with_tmp_src(function(src, write)
+        write("trace_exec.zig", 'const std = @import("std");\n')
+        write("ir_eval.zig", 'const vocabulary = @import("trace_ir.zig");\n')
+        write("trace_ir.zig")
+        write("tropt.zig", 'const evaluator = @import("ir_eval.zig");\n')
+        T.eq(checker.check_boundaries(src), {})
+    end)
+end)
+
+T.test("trace_exec rejects any project dependency", function()
+    with_tmp_src(function(src, write, names)
+        write("trace_exec.zig", 'const value = @import("value.zig");\n')
+        write("value.zig")
+        local violations = checker.check_boundaries(src)
+        T.eq(#violations, 1)
+        T.eq(names(violations[1].path), { "trace_exec.zig", "value.zig" })
+    end)
+end)
+
+T.test("transitive violation reports actionable path through cycle", function()
+    with_tmp_src(function(src, write, names)
+        write("tropt.zig", 'const first = @import("first.zig");\n')
+        write("first.zig", 'const second = @import("second.zig");\n')
+        write(
+            "second.zig",
+            'const cycle = @import("first.zig");\nconst backend = @import("nativegen.zig");\n'
+        )
+        write("nativegen.zig")
+        local violations = checker.check_boundaries(src)
+        T.eq(#violations, 1)
+        T.eq(names(violations[1].path), { "tropt.zig", "first.zig", "second.zig", "nativegen.zig" })
+        T.ok(
+            violations[1]:format(src):find(
+                "tropt.zig -> first.zig -> second.zig -> nativegen.zig",
+                1,
+                true
+            )
+                ~= nil
+        )
+    end)
+end)
+
+T.test("ir_eval and optional trace_code rules", function()
+    with_tmp_src(function(src, write, names)
+        write("ir_eval.zig", 'const helper = @import("eval_helper.zig");\n')
+        write("eval_helper.zig", 'const runtime = @import("irinterp.zig");\n')
+        write("irinterp.zig")
+        write("trace_code.zig", 'const helper = @import("code_helper.zig");\n')
+        write("code_helper.zig", 'const lifecycle = @import("trace.zig");\n')
+        write("trace.zig")
+        local violations = checker.check_boundaries(src)
+        T.eq(#violations, 2)
+        T.eq(
+            { names(violations[1].path), names(violations[2].path) },
+            {
+                { "ir_eval.zig", "eval_helper.zig", "irinterp.zig" },
+                { "trace_code.zig", "code_helper.zig", "trace.zig" },
+            }
+        )
+    end)
+end)
+
+T.test("executor and serializer direct contracts", function()
+    with_tmp_src(function(src, write, names)
+        write("trace.zig")
+        write("nativegen.zig", 'const bad = @import("trace.zig");')
+        write("irinterp.zig", 'const bad = @import("nativegen.zig");')
+        write("traceser.zig", 'const bad = @import("irinterp.zig");')
+        local violations = checker.check_boundaries(src)
+        T.eq(#violations, 3)
+        T.eq(
+            { names(violations[1].path), names(violations[2].path), names(violations[3].path) },
+            {
+                { "nativegen.zig", "trace.zig" },
+                { "irinterp.zig", "nativegen.zig" },
+                { "traceser.zig", "irinterp.zig" },
+            }
+        )
+    end)
+end)
+
+T.test("code consumers reject record dependency", function()
+    with_tmp_src(function(src, write)
+        write("trace_record.zig")
+        for _, name in ipairs({ "nativegen.zig", "irinterp.zig", "traceser.zig" }) do
+            write(name, 'const record = @import("trace_record.zig");')
+        end
+        T.eq(#checker.check_boundaries(src), 3)
+    end)
+end)
+
+T.test("entry registry rejects coordinator and policy", function()
+    with_tmp_src(function(src, write)
+        write("trace_record.zig")
+        write("trace_entry_registry.zig", 'const record = @import("trace_record.zig");')
+        T.eq(checker.check_boundaries(src), {})
+        write("trace.zig")
+        write("trace_regionops.zig")
+        write(
+            "trace_entry_registry.zig",
+            'const coordinator = @import("trace.zig");const policy = @import("trace_regionops.zig");'
+        )
+        T.eq(#checker.check_boundaries(src), 2)
+    end)
+end)
+
+T.test("native registry rejects coordinator and policy", function()
+    with_tmp_src(function(src, write)
+        write("trace_record.zig")
+        write("nativegen.zig")
+        write(
+            "trace_native_registry.zig",
+            'const record = @import("trace_record.zig");const backend = @import("nativegen.zig");'
+        )
+        T.eq(checker.check_boundaries(src), {})
+        write("trace_chain.zig")
+        write("trace_native_registry.zig", 'const bad = @import("trace_chain.zig");')
+        T.eq(#checker.check_boundaries(src), 1)
+    end)
+end)
+
+T.test("registry composes owners without coordinator", function()
+    with_tmp_src(function(src, write)
+        write("trace_native_registry.zig")
+        write("trace_entry_registry.zig")
+        write(
+            "trace_registry.zig",
+            'const native = @import("trace_native_registry.zig");const entry = @import("trace_entry_registry.zig");'
+        )
+        T.eq(checker.check_boundaries(src), {})
+        write("trace.zig")
+        write("trace_registry.zig", 'const bad = @import("trace.zig");')
+        T.eq(#checker.check_boundaries(src), 1)
+    end)
+end)
+
+T.test("policy and recording owners reject coordinator dependencies", function()
+    with_tmp_src(function(src, write)
+        write("trace.zig")
+        write("trace_registry.zig")
+        write("trace_region_policy.zig", 'const bad = @import("trace_registry.zig");')
+        write("trace_recording_session.zig", 'const bad = @import("trace.zig");')
+        T.eq(#checker.check_boundaries(src), 2)
+    end)
+end)
+
+T.test("body callout taking Vm is flagged", function()
+    with_tmp_src(function(src, write)
+        write("helpers.zig", "pub fn grow(vm: *Vm, n: u64) callconv(.c) u64 {\n    return n;\n}\n")
+        local violations = checker.check_boundaries(src)
+        T.eq(#violations, 1)
+        T.ok(violations[1].rule:find("grow", 1, true) ~= nil)
+        T.ok(violations[1].rule:find("frame-mutation authority", 1, true) ~= nil)
+    end)
+end)
+
+T.test("body callout taking NativeSeedCtx is flagged and allowlist is file-scoped", function()
+    with_tmp_src(function(src, write)
+        write(
+            "other.zig",
+            "fn nativeSeedFn(ctx: *const trace.NativeSeedCtx) callconv(.c) u64 {\n    return 0;\n}\n"
+        )
+        T.eq(#checker.check_boundaries(src), 1)
+    end)
+end)
+
+T.test("deleted push helper is no longer allowlisted", function()
+    with_tmp_src(function(src, write)
+        write(
+            "interp.zig",
+            "fn nativeSelfCallPush(ctx: *const trace.NativeSeedCtx) callconv(.c) u64 { return 0; }\n"
+        )
+        T.eq(#checker.check_boundaries(src), 1)
+    end)
+end)
+
+T.test("episode boundary helpers are allowlisted", function()
+    with_tmp_src(function(src, write)
+        write(
+            "interp.zig",
+            "fn nativeSeedFn(ctx: *const trace.NativeSeedCtx) callconv(.c) u64 { return 0; }\n"
+                .. "fn nativeFrameMotionAssert(ctx: *const trace.NativeSeedCtx, nreg: u64) callconv(.c) void {}\n"
+        )
+        T.eq(checker.check_boundaries(src), {})
+    end)
+end)
+
+T.test("heap callouts, fn pointer types, and zig ABI are not flagged", function()
+    with_tmp_src(function(src, write)
+        write(
+            "clean.zig",
+            "pub fn tnew(heap: *gc.Heap, hint: u64) callconv(.c) u64 { return hint; }\n"
+                .. "ctx_fn: ?*const fn (ctx: *const NativeSeedCtx) callconv(.c) u64 = null,\n"
+                .. "pub fn helper(vm: *Vm) void { _ = vm; }\n"
+                .. "pub fn install(f: *const fn (ctx: *const NativeSeedCtx) callconv(.c) u64) void { _ = f; }\n"
+        )
+        T.eq(checker.check_boundaries(src), {})
+    end)
+end)
+
+T.test("callout declarations inside test blocks are ignored", function()
+    with_tmp_src(function(src, write)
+        write(
+            "sample.zig",
+            'test "local" {\n'
+                .. "    const S = struct { fn bad(vm: *Vm) callconv(.c) u64 { return 0; } };\n"
+                .. "    _ = S;\n"
+                .. "}\n"
+        )
+        T.eq(checker.check_boundaries(src), {})
+    end)
+end)
+
+T.test("CLI returns non-zero and prints path", function()
+    with_tmp_src(function(src, write)
+        write("tropt.zig", 'const bad = @import("trace.zig");\n')
+        write("trace.zig")
+        local res = pool.run_one({ MAHINA, CHECKER_PATH, "--src", src })
+        T.eq(res.code, 1)
+        local err_text = bytes.decode_lossy(res.stderr)
+        T.ok(
+            err_text:find("JIT boundary violation", 1, true) ~= nil,
+            "missing violation text: " .. err_text
+        )
+        T.ok(err_text:find("tropt.zig -> trace.zig", 1, true) ~= nil, "missing path: " .. err_text)
+    end)
+end)
+
+os.exit(T.run("tools/test_jit_boundaries.mah"))

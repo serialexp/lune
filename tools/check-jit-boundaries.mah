@@ -1,0 +1,705 @@
+-- Check the focused production dependency boundaries from design document 41.
+--
+-- This is deliberately a small Zig import scanner rather than a general-purpose
+-- architecture checker. It understands enough Zig lexical structure to avoid
+-- counting imports in comments, literals, and `test` declarations.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local args = require("tools.lib.args")
+local fs = require("tools.lib.fs")
+
+local M = {}
+
+local B_SPACE = 32
+local B_TAB = 9
+local B_CR = 13
+local B_LF = 10
+local B_SLASH = 47
+local B_BSLASH = 92
+local B_DQUOTE = 34
+local B_SQUOTE = 39
+local B_UNDERSCORE = 95
+
+local SIMPLE_ESCAPES = {
+    [110] = 10, -- n -> \n
+    [114] = 13, -- r -> \r
+    [116] = 9, -- t -> \t
+    [92] = 92, -- \ -> \
+    [34] = 34, -- " -> "
+    [39] = 39, -- ' -> '
+    [48] = 0, -- 0 -> \0
+}
+
+local function is_alpha(c)
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == B_UNDERSCORE
+end
+
+local function is_alnum(c)
+    return is_alpha(c) or (c >= 48 and c <= 57)
+end
+
+local function hex_val(c)
+    if c >= 48 and c <= 57 then
+        return c - 48
+    elseif c >= 65 and c <= 70 then
+        return c - 55
+    elseif c >= 97 and c <= 102 then
+        return c - 87
+    end
+    return nil
+end
+
+local function decode_string_bytes(raw)
+    local out = {}
+    local n = 0
+    local i = 1
+    local len = #raw
+    while i <= len do
+        local c = raw[i]
+        if c ~= B_BSLASH or i + 1 > len then
+            n = n + 1
+            out[n] = c
+            i = i + 1
+        else
+            local esc = raw[i + 1]
+            local mapped = SIMPLE_ESCAPES[esc]
+            if mapped ~= nil then
+                n = n + 1
+                out[n] = mapped
+                i = i + 2
+            elseif esc == 120 and i + 3 <= len then -- \xHH
+                local hi = hex_val(raw[i + 2])
+                local lo = hex_val(raw[i + 3])
+                if hi and lo then
+                    n = n + 1
+                    out[n] = hi * 16 + lo
+                    i = i + 4
+                else
+                    n = n + 1
+                    out[n] = B_BSLASH
+                    i = i + 1
+                end
+            elseif esc == 117 and i + 2 <= len and raw[i + 2] == 123 then -- \u{...}
+                local close = nil
+                for k = i + 3, len do
+                    if raw[k] == 125 then
+                        close = k
+                        break
+                    end
+                end
+                local cp = nil
+                if close and close > i + 3 then
+                    local acc = 0
+                    local valid = true
+                    for k = i + 3, close - 1 do
+                        local hv = hex_val(raw[k])
+                        if not hv then
+                            valid = false
+                            break
+                        end
+                        acc = acc * 16 + hv
+                        if acc > 0x10FFFF then
+                            valid = false
+                            break
+                        end
+                    end
+                    if valid then
+                        cp = acc
+                    end
+                end
+                if cp ~= nil then
+                    local ok_u, encoded = pcall(function()
+                        return string.encode(string.char(cp))
+                    end)
+                    if ok_u and encoded then
+                        for k = 1, #encoded do
+                            n = n + 1
+                            out[n] = encoded[k]
+                        end
+                        i = close + 1
+                    else
+                        n = n + 1
+                        out[n] = B_BSLASH
+                        i = i + 1
+                    end
+                else
+                    n = n + 1
+                    out[n] = B_BSLASH
+                    i = i + 1
+                end
+            else
+                n = n + 1
+                out[n] = esc
+                i = i + 2
+            end
+        end
+    end
+    local ok, s = pcall(string.decode, out)
+    if ok then
+        return s
+    end
+    local chars = {}
+    for k = 1, n do
+        chars[k] = string.char(out[k] < 128 and out[k] or 63)
+    end
+    return table.concat(chars)
+end
+
+-- Return structural tokens, discarding comments and multiline literals.
+function M.tokenize_zig(source)
+    local b = string.encode(source)
+    local tokens = {}
+    local nt = 0
+    local i = 1
+    local line = 1
+    local len = #b
+
+    while i <= len do
+        local c = b[i]
+        if c == B_SPACE or c == B_TAB or c == B_CR then
+            i = i + 1
+        elseif c == B_LF then
+            line = line + 1
+            i = i + 1
+        elseif c == B_SLASH and i + 1 <= len and b[i + 1] == B_SLASH then
+            i = i + 2
+            while i <= len and b[i] ~= B_LF do
+                i = i + 1
+            end
+        elseif c == B_BSLASH and i + 1 <= len and b[i + 1] == B_BSLASH then
+            -- Zig multiline string line: runs to newline, no lexical punctuation.
+            i = i + 2
+            while i <= len and b[i] ~= B_LF do
+                i = i + 1
+            end
+        elseif c == B_DQUOTE or c == B_SQUOTE then
+            local quote = c
+            local start_line = line
+            i = i + 1
+            local raw = {}
+            local rn = 0
+            while i <= len do
+                local ch = b[i]
+                if ch == B_BSLASH and i + 1 <= len then
+                    rn = rn + 1
+                    raw[rn] = ch
+                    rn = rn + 1
+                    raw[rn] = b[i + 1]
+                    i = i + 2
+                elseif ch == quote then
+                    i = i + 1
+                    break
+                else
+                    if ch == B_LF then
+                        line = line + 1
+                    end
+                    rn = rn + 1
+                    raw[rn] = ch
+                    i = i + 1
+                end
+            end
+            local kind = (quote == B_DQUOTE) and "string" or "char"
+            local value = (kind == "string") and decode_string_bytes(raw) or ""
+            nt = nt + 1
+            tokens[nt] = { kind = kind, value = value, line = start_line }
+        elseif is_alpha(c) then
+            local start = i
+            local id_bytes = {}
+            local in_len = 0
+            while i <= len and is_alnum(b[i]) do
+                in_len = in_len + 1
+                id_bytes[in_len] = b[i]
+                i = i + 1
+            end
+            nt = nt + 1
+            tokens[nt] = { kind = "identifier", value = string.decode(id_bytes), line = line }
+            local _ = start
+        else
+            nt = nt + 1
+            local sym = c < 128 and string.char(c) or "?"
+            tokens[nt] = { kind = "symbol", value = sym, line = line }
+            i = i + 1
+        end
+    end
+    return tokens
+end
+
+local function without_test_blocks(tokens)
+    local prod = {}
+    local np = 0
+    local i = 1
+    local n = #tokens
+    while i <= n do
+        local tok = tokens[i]
+        if tok.kind == "identifier" and tok.value == "test" then
+            local opening = nil
+            local j = i + 1
+            local jmax = math.min(n, i + 4)
+            while j <= jmax do
+                local tj = tokens[j]
+                if tj.kind == "symbol" and tj.value == "{" then
+                    opening = j
+                    break
+                end
+                if tj.kind == "symbol" and (tj.value == ";" or tj.value == "}") then
+                    break
+                end
+                j = j + 1
+            end
+            if opening ~= nil then
+                local depth = 1
+                i = opening + 1
+                while i <= n and depth > 0 do
+                    local ti = tokens[i]
+                    if ti.kind == "symbol" and ti.value == "{" then
+                        depth = depth + 1
+                    elseif ti.kind == "symbol" and ti.value == "}" then
+                        depth = depth - 1
+                    end
+                    i = i + 1
+                end
+            else
+                np = np + 1
+                prod[np] = tok
+                i = i + 1
+            end
+        else
+            np = np + 1
+            prod[np] = tok
+            i = i + 1
+        end
+    end
+    return prod
+end
+
+local function imports_from_tokens(tokens)
+    local imports = {}
+    local n = #tokens
+    for i = 1, n - 4 do
+        if tokens[i].value == "@"
+            and tokens[i + 1].kind == "identifier"
+            and tokens[i + 1].value == "import"
+            and tokens[i + 2].value == "("
+            and tokens[i + 3].kind == "string"
+            and tokens[i + 4].value == ")" then
+            imports[#imports + 1] = tokens[i + 3].value
+        end
+    end
+    return imports
+end
+
+-- Extract string-valued `@import` calls from production portions of `path`.
+function M.production_imports(path)
+    local tokens = without_test_blocks(M.tokenize_zig(fs.read_text(path)))
+    return imports_from_tokens(tokens)
+end
+
+local function is_dedicated_test(path)
+    local name = fs.basename(path)
+    return name:sub(-9) == "_test.zig" or name:sub(-13) == "_testutil.zig"
+end
+
+local function path_under(path, root)
+    if path == root then
+        return true
+    end
+    local prefix = root:sub(-1) == "/" and root or (root .. "/")
+    return path:sub(1, #prefix) == prefix
+end
+
+local function rel_from(path, root)
+    local prefix = root:sub(-1) == "/" and root or (root .. "/")
+    if path:sub(1, #prefix) == prefix then
+        return path:sub(#prefix + 1)
+    end
+    return fs.relpath(path, root)
+end
+
+local function scan_sources(root)
+    local files = fs.find_files(root, { "zig" })
+    local prod_files = {}
+    local prod_set = {}
+    local tokens_by_file = {}
+    for _, raw_source in ipairs(files) do
+        local source = fs.normpath(fs.abspath(raw_source))
+        if not is_dedicated_test(source) then
+            prod_files[#prod_files + 1] = source
+            prod_set[source] = true
+        end
+    end
+    for _, source in ipairs(prod_files) do
+        tokens_by_file[source] = without_test_blocks(M.tokenize_zig(fs.read_text(source)))
+    end
+    return prod_files, prod_set, tokens_by_file
+end
+
+local function build_graph_from_scan(root, prod_files, prod_set, tokens_by_file)
+    local graph = {}
+    for _, source in ipairs(prod_files) do
+        local deps = {}
+        local seen = {}
+        local parent = fs.dirname(source)
+        for _, imported in ipairs(imports_from_tokens(tokens_by_file[source])) do
+            if imported:sub(-4) == ".zig" then
+                local dep = fs.normpath(fs.join(parent, imported))
+                if path_under(dep, root) and prod_set[dep] and not seen[dep] then
+                    seen[dep] = true
+                    deps[#deps + 1] = dep
+                end
+            end
+        end
+        graph[source] = deps
+    end
+    return graph
+end
+
+-- Build the local-.zig production import graph below `source_root`.
+function M.build_graph(source_root)
+    local root = fs.normpath(fs.abspath(source_root))
+    local prod_files, prod_set, tokens_by_file = scan_sources(root)
+    return build_graph_from_scan(root, prod_files, prod_set, tokens_by_file)
+end
+
+function M.format_violation(v, source_root)
+    local root = fs.normpath(fs.abspath(source_root))
+    local parts = {}
+    for i = 1, #v.path do
+        parts[i] = rel_from(v.path[i], root)
+    end
+    return string.format(
+        "JIT boundary violation: %s\n  dependency path: %s",
+        v.rule,
+        table.concat(parts, " -> ")
+    )
+end
+
+local function make_violation(rule, path)
+    return {
+        rule = rule,
+        path = path,
+        format = function(self, source_root)
+            return M.format_violation(self, source_root)
+        end,
+    }
+end
+
+local function path_to_any(graph, root_file, forbidden)
+    local queue = {
+        { root_file },
+    }
+    local head = 1
+    local tail = 1
+    local visited = { [root_file] = true }
+    while head <= tail do
+        local path = queue[head]
+        head = head + 1
+        local last = path[#path]
+        local deps = graph[last]
+        if deps then
+            for _, dep in ipairs(deps) do
+                local next_path = {}
+                for i = 1, #path do
+                    next_path[i] = path[i]
+                end
+                next_path[#next_path + 1] = dep
+                if forbidden[dep] then
+                    return next_path
+                end
+                if not visited[dep] then
+                    visited[dep] = true
+                    tail = tail + 1
+                    queue[tail] = next_path
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Doc 54 P1: body-callout authority rule.
+local CALLOUT_AUTHORITY_TYPES = { Vm = true, NativeSeedCtx = true }
+
+local EPISODE_BOUNDARY_ALLOWLIST = {
+    ["interp.zig:nativeSeedFn"] = true,
+    ["interp.zig:nativeFrameMotionAssert"] = true,
+    ["interp.zig:nativeHostCallFn"] = true,
+}
+
+local function c_abi_functions_from_tokens(tokens)
+    local found = {}
+    local i = 1
+    local n = #tokens
+    while i <= n do
+        local tok = tokens[i]
+        if tok.kind == "identifier"
+            and tok.value == "fn"
+            and i + 2 <= n
+            and tokens[i + 1].kind == "identifier"
+            and tokens[i + 2].kind == "symbol"
+            and tokens[i + 2].value == "(" then
+            local name = tokens[i + 1].value
+            local line = tokens[i + 1].line
+            local depth = 1
+            local j = i + 3
+            local params = {}
+            while j <= n and depth > 0 do
+                local inner = tokens[j]
+                if inner.kind == "symbol" and inner.value == "(" then
+                    depth = depth + 1
+                elseif inner.kind == "symbol" and inner.value == ")" then
+                    depth = depth - 1
+                elseif inner.kind == "identifier" then
+                    params[#params + 1] = inner.value
+                end
+                j = j + 1
+            end
+            local is_c_abi = false
+            local k = j
+            while k <= n do
+                local trailer = tokens[k]
+                if trailer.kind == "symbol" and (trailer.value == "{" or trailer.value == ";") then
+                    break
+                end
+                if trailer.kind == "identifier"
+                    and trailer.value == "callconv"
+                    and k + 4 <= n
+                    and tokens[k + 1].value == "("
+                    and tokens[k + 2].value == "."
+                    and tokens[k + 3].value == "c"
+                    and tokens[k + 4].value == ")" then
+                    is_c_abi = true
+                    break
+                end
+                k = k + 1
+            end
+            if is_c_abi then
+                found[#found + 1] = { name = name, line = line, params = params }
+            end
+            i = j
+        else
+            i = i + 1
+        end
+    end
+    return found
+end
+
+function M.c_abi_functions(path)
+    local tokens = without_test_blocks(M.tokenize_zig(fs.read_text(path)))
+    return c_abi_functions_from_tokens(tokens)
+end
+
+local function check_body_callouts_from_scan(root, prod_files, tokens_by_file)
+    local violations = {}
+    for _, source in ipairs(prod_files) do
+        local relative = rel_from(source, root)
+        for _, fn_info in ipairs(c_abi_functions_from_tokens(tokens_by_file[source])) do
+            local has_auth = false
+            for _, p in ipairs(fn_info.params) do
+                if CALLOUT_AUTHORITY_TYPES[p] then
+                    has_auth = true
+                    break
+                end
+            end
+            if has_auth and not EPISODE_BOUNDARY_ALLOWLIST[relative .. ":" .. fn_info.name] then
+                violations[#violations + 1] = make_violation(
+                    string.format(
+                        "C-ABI function `%s` (%s:%d) takes frame-mutation authority (*Vm / NativeSeedCtx); body callouts must take *Heap or value operands (doc 54 P1) — an episode-BOUNDARY helper goes on the allowlist only with a soundness argument",
+                        fn_info.name,
+                        relative,
+                        fn_info.line
+                    ),
+                    { source }
+                )
+            end
+        end
+    end
+    return violations
+end
+
+function M.check_body_callouts(source_root)
+    local root = fs.normpath(fs.abspath(source_root))
+    local prod_files, _, tokens_by_file = scan_sources(root)
+    return check_body_callouts_from_scan(root, prod_files, tokens_by_file)
+end
+
+local TRANSITIVE_LEAVES = {
+    "ir_eval.zig",
+    "tropt.zig",
+    "troptdiag.zig",
+    "trace_code.zig",
+    "trace_candidate.zig",
+    "trace_finalize.zig",
+    "trace_region_topology.zig",
+}
+
+local DIRECT_RULES = {
+    {
+        "nativegen.zig",
+        { "trace.zig", "trace_record.zig", "irinterp.zig" },
+    },
+    {
+        "irinterp.zig",
+        { "trace.zig", "trace_record.zig", "nativegen.zig" },
+    },
+    {
+        "traceser.zig",
+        { "trace.zig", "trace_record.zig", "irinterp.zig", "nativegen.zig" },
+    },
+    {
+        "trace_entry_registry.zig",
+        { "trace.zig", "trace_link.zig", "trace_regionops.zig", "trace_chain.zig" },
+    },
+    {
+        "trace_native_registry.zig",
+        { "trace.zig", "trace_link.zig", "trace_regionops.zig", "trace_chain.zig" },
+    },
+    {
+        "trace_registry.zig",
+        { "trace.zig", "trace_link.zig", "trace_regionops.zig", "trace_chain.zig" },
+    },
+    {
+        "trace_region_policy.zig",
+        {
+            "trace.zig",
+            "trace_link.zig",
+            "trace_regionops.zig",
+            "trace_chain.zig",
+            "trace_registry.zig",
+        },
+    },
+    {
+        "trace_region_observer.zig",
+        {
+            "trace.zig",
+            "trace_link.zig",
+            "trace_regionops.zig",
+            "trace_chain.zig",
+            "trace_registry.zig",
+        },
+    },
+    {
+        "trace_recording_session.zig",
+        {
+            "trace.zig",
+            "trace_link.zig",
+            "trace_regionops.zig",
+            "trace_registry.zig",
+            "nativegen.zig",
+        },
+    },
+    {
+        "trace_recorder.zig",
+        {
+            "trace.zig",
+            "trace_link.zig",
+            "trace_regionops.zig",
+            "trace_registry.zig",
+            "nativegen.zig",
+        },
+    },
+}
+
+function M.check_boundaries(source_root)
+    local root = fs.normpath(fs.abspath(source_root))
+    local prod_files, prod_set, tokens_by_file = scan_sources(root)
+    local graph = build_graph_from_scan(root, prod_files, prod_set, tokens_by_file)
+    local forbidden = {
+        [fs.normpath(fs.join(root, "trace.zig"))] = true,
+        [fs.normpath(fs.join(root, "irinterp.zig"))] = true,
+        [fs.normpath(fs.join(root, "nativegen.zig"))] = true,
+    }
+    local violations = {}
+
+    local trace_exec = fs.normpath(fs.join(root, "trace_exec.zig"))
+    if graph[trace_exec] and #graph[trace_exec] > 0 then
+        violations[#violations
+            + 1] = make_violation("trace_exec.zig must not depend on any project module", {
+            trace_exec,
+            graph[trace_exec][1],
+        })
+    end
+
+    for _, name in ipairs(TRANSITIVE_LEAVES) do
+        local entry = fs.normpath(fs.join(root, name))
+        if graph[entry] then
+            local path = path_to_any(graph, entry, forbidden)
+            if path then
+                violations[#violations + 1] = make_violation(
+                    name .. " must not depend transitively on trace.zig, irinterp.zig, or nativegen.zig",
+                    path
+                )
+            end
+        end
+    end
+
+    for _, rule in ipairs(DIRECT_RULES) do
+        local name = rule[1]
+        local blocked = rule[2]
+        local entry = fs.normpath(fs.join(root, name))
+        if graph[entry] then
+            local blocked_set = {}
+            for _, item in ipairs(blocked) do
+                blocked_set[fs.normpath(fs.join(root, item))] = true
+            end
+            for _, dep in ipairs(graph[entry]) do
+                if blocked_set[dep] then
+                    violations[#violations + 1] = make_violation(
+                        name .. " violates its direct ownership dependency boundary",
+                        { entry, dep }
+                    )
+                end
+            end
+        end
+    end
+
+    for _, v in ipairs(check_body_callouts_from_scan(root, prod_files, tokens_by_file)) do
+        violations[#violations + 1] = v
+    end
+    return violations
+end
+
+function M.main(argv)
+    local root = fs.repo_root(arg and arg[0], 1)
+    local opts = args.parse(
+        {
+            prog = "tools/check-jit-boundaries.mah",
+            description = "Check the focused production dependency boundaries from design document 41.",
+            options = {
+                {
+                    flag = "--src",
+                    name = "src",
+                    default = fs.join(root, "src"),
+                    help = "Zig source root (default: repository src directory)",
+                },
+            },
+        },
+        argv
+    )
+
+    if not fs.is_dir(opts.src) then
+        io.stderr:write("error: Zig source directory does not exist: " .. opts.src .. "\n")
+        return 2
+    end
+    local violations = M.check_boundaries(opts.src)
+    if #violations > 0 then
+        local resolved = fs.normpath(fs.abspath(opts.src))
+        for _, v in ipairs(violations) do
+            io.stderr:write(v:format(resolved) .. "\n")
+        end
+        return 1
+    end
+    print("JIT production dependency boundaries: OK")
+    return 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "check-jit-boundaries.mah" then
+    os.exit(M.main())
+end
+
+return M

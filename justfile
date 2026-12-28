@@ -45,9 +45,9 @@ test-tools: build
     ./zig-out/bin/mahina tools/test_hashgate.mah
 
 # Enforce the implemented JIT dependency boundaries, including scanner tests.
-check-jit-boundaries:
-    python3 -m unittest discover -s tools -p test_jit_boundaries.py
-    python3 tools/check-jit-boundaries.py
+check-jit-boundaries: build
+    ./zig-out/bin/mahina tools/test_jit_boundaries.mah
+    ./zig-out/bin/mahina tools/check-jit-boundaries.mah
 
 # Run the CLI (debug):  just run -- script.lua [args...]
 run *args:
